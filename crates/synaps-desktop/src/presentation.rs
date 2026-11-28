@@ -707,6 +707,17 @@ impl Presentation {
         self.seq += 1;
     }
 
+    /// [`Presentation::pin`], unpinning from the top at its anchor's call
+    /// `call` (D9). Stub: the call isn't kept yet.
+    pub(crate) fn pin_at(&mut self, conv: &str, b: &Block, _call: Option<&str>) -> Result<Placed, String> {
+        self.pin(conv, b)
+    }
+
+    /// The call `b`'s unpin from the top is anchored at (D9). Stub: none.
+    pub(crate) fn anchor(&self, _conv: &str, _b: &Block) -> Option<std::sync::Arc<str>> {
+        None
+    }
+
     /// `p` on `b` (module docs): what it does now.
     pub(crate) fn pin(&mut self, conv: &str, b: &Block) -> Result<Placed, String> {
         Self::movable(conv, b)?;

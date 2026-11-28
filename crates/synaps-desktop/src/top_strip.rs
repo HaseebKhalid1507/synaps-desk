@@ -193,9 +193,16 @@ impl AppView {
                         .child(div().w(px(w)).h(px(3.)).bg(p.well_d).child(div().h_full().w(px((w * k).round())).bg(fill)))
                         .child(div().font_family(fonts::MONO).text_px(m.meta).text_color(p.dim_t).child(format!("{}/{}", pr.n, pr.of)))
                 });
+                let said = format!("top-strip-text {id} {}", st.text);
                 line(h_flex())
                     .font_family(fonts::SANS)
-                    .child(cut(div()).text_px(m.label).text_color(text_c).child(crate::ask::shown(&st.text, cards_spec::Lines::Single)))
+                    .child(
+                        cut(div())
+                            .text_px(m.label)
+                            .text_color(text_c)
+                            .debug_selector(move || said.clone())
+                            .child(crate::ask::shown(&st.text, cards_spec::Lines::Single)),
+                    )
                     .children(st.detail.as_deref().filter(|d| !d.is_empty()).map(|d| {
                         cut(div())
                             .flex_shrink(4.)
@@ -208,9 +215,14 @@ impl AppView {
             }
             Body::Note(n) => {
                 let text_c = glow(6, bound_value(&s, |b| if let Body::Note(x) = b { Some(x.text.clone()) } else { None }), p.prose_t);
-                line(h_flex())
-                    .font_family(fonts::SANS)
-                    .child(cut(div()).text_px(m.label).text_color(text_c).child(crate::ask::shown(&n.text, cards_spec::Lines::Single)))
+                let said = format!("top-strip-text {id} {}", n.text);
+                line(h_flex()).font_family(fonts::SANS).child(
+                    cut(div())
+                        .text_px(m.label)
+                        .text_color(text_c)
+                        .debug_selector(move || said.clone())
+                        .child(crate::ask::shown(&n.text, cards_spec::Lines::Single)),
+                )
             }
             // The board puts nothing else on top (B7).
             _ => line(h_flex()),

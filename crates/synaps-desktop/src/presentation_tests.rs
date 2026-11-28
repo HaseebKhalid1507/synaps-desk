@@ -443,6 +443,41 @@ fn p_unpins_the_top_block_to_its_anchor_and_back() {
     );
 }
 
+/// Shady #119 P2 (D9): unpinned from the top, the entry keeps its anchor's
+/// call (what the desk draws it at, whatever the agent moves since: the
+/// call's row, found in the transcript), in memory and in the file; `p`
+/// again lets it go with the entry. A pin of a block not on top keeps none.
+#[test]
+fn an_unpin_from_the_top_keeps_its_anchors_call() {
+    let d = dir("p-top-call");
+    let mut h = H::default();
+    h.ops(json!([note("goal", "ship it")]));
+    h.ops(json!([{"op":"move","id":"goal","at":"top"}]));
+    h.ops(json!([note("plan", "x")]));
+    let mut p = presentation(&d);
+    let s = h.state();
+    let goal = s.block(&r("goal")).expect("live");
+    p.pin_at(J, goal, Some("toolu_top_a")).unwrap();
+    flush(&mut p);
+    assert_eq!(p.anchor(J, goal).as_deref(), Some("toolu_top_a"));
+    assert_eq!(reread(&d).anchor(J, goal).as_deref(), Some("toolu_top_a"), "a restart keeps it");
+    h.ops(json!([{"op":"move","id":"goal","at":"top"}]));
+    let s = h.state();
+    let goal = s.block(&r("goal")).expect("live");
+    assert_eq!(p.anchor(J, goal).as_deref(), Some("toolu_top_a"), "the agent's move since: the same");
+    p.pin_at(J, goal, Some("toolu_top_b")).unwrap();
+    flush(&mut p);
+    assert_eq!(p.anchor(J, goal), None, "p again: on top, no entry");
+    let plan = s.block(&r("plan")).expect("live");
+    p.pin_at(J, plan, Some("toolu_x")).unwrap();
+    assert_eq!(p.anchor(J, plan), None, "into the rail: no anchor");
+    // A long call isn't kept.
+    let mut q = presentation(&dir("p-top-call-long"));
+    q.pin_at(J, goal, Some(&"t".repeat(200))).unwrap();
+    assert_eq!(q.anchor(J, goal), None);
+    assert!(q.placed(J, goal).by_user);
+}
+
 /// `blocks.json` keeps a top placement as `top<anchor>`; an older desk's
 /// file (`t<n>`, a slot) reads as before.
 #[test]

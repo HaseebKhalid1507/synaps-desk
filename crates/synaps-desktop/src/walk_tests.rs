@@ -756,7 +756,7 @@ fn desires(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
 
 /// The desk restarts on the same files (the old one's locks let go): what
 /// it draws is what they kept.
-fn restart(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+pub(super) fn restart(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     landed(cx, w, view);
     let (d, p) = view.read_with(cx, |v, _| (v.wishes.desires.path().map(Into::into), v.wishes.pres.path().map(Into::into)));
     view.update(cx, |v, _| v.wishes = crate::rail_wishes::Stores::at_launch());
