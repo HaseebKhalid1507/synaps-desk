@@ -731,17 +731,18 @@ fn paths(s: &str) -> Vec<String> {
     out
 }
 
-/// [`FIELDS`] is every place the desk's source makes or draws a kit field,
-/// as many as there are, each shown by tests here (or said why not); and
-/// the desk names nothing of the kit's that makes a field of its own
-/// ([`KIT`]). A field added fails this until a test here shows its caret
-/// and it is listed.
-#[gpui_kit::test]
-fn every_field_in_the_source_is_shown_here(_: &mut TestAppContext) {
-    let here = include_str!("caret_rest_ui_tests.rs");
-    let mut found = std::collections::BTreeMap::new();
-    let mut kit = Vec::new();
-    for (file, text) in sources() {
+/// What is wrong with [`FIELDS`] and [`KIT`], for the desk's `sources` and
+/// this file's text, `here`: a line each, none when every place that makes
+/// or draws a field is listed where it is, as many times, each shown by
+/// tests here (or said why not), and the desk names nothing of the kit's
+/// that makes a field of its own. Read as LF whatever the checkout's line
+/// ends (Windows' is CRLF).
+fn inventory(here: &str, sources: &[(String, String)]) -> Vec<String> {
+    let lf = |s: &str| s.replace("\r\n", "\n");
+    let here = lf(here);
+    let (mut bad, mut found) = (Vec::new(), std::collections::BTreeMap::new());
+    for (file, text) in sources {
+        let text = lf(text);
         for ((f, m), n) in places(&text) {
             found.insert((file.clone(), f, m), n);
         }
@@ -754,32 +755,96 @@ fn every_field_in_the_source_is_shown_here(_: &mut TestAppContext) {
             for p in paths(rest) {
                 let mut seg = p.split("::").filter(|s| !s.is_empty());
                 let (first, second) = (seg.next().unwrap_or_default(), seg.next());
-                let ok = KIT.contains(&first) && (first != "input" || second.is_none_or(|s| KIT_INPUT.contains(&s)));
-                if !ok {
-                    kit.push(format!("{file}: {p}"));
+                if !(KIT.contains(&first) && (first != "input" || second.is_none_or(|s| KIT_INPUT.contains(&s)))) {
+                    bad.push(format!("{file}: the kit's {p}, not in KIT (it may make a field of its own: show it here, then list it)"));
                 }
             }
         }
     }
     let listed: std::collections::BTreeMap<_, _> =
         FIELDS.iter().map(|(file, f, m, n, _)| ((file.to_string(), f.to_string(), *m), *n)).collect();
-    assert_eq!(listed.len(), FIELDS.len(), "a place listed twice");
-    let missing: Vec<_> = found.iter().filter(|(k, n)| listed.get(*k) != Some(n)).collect();
-    let gone: Vec<_> = listed.iter().filter(|(k, n)| found.get(*k) != Some(n)).collect();
-    assert!(
-        missing.is_empty() && gone.is_empty(),
-        "every place that makes or draws a field, in FIELDS, with a test here that shows its caret:\n  in the source, not so listed: {missing:?}\n  listed, not so in the source: {gone:?}"
-    );
-    for (file, f, m, _, shown) in FIELDS {
-        match shown {
-            Shown::By(tests) => {
-                assert!(!tests.is_empty(), "{file} {f} {m}: no test");
-                for t in *tests {
-                    assert!(here.contains(&format!("#[gpui_kit::test]\nfn {t}(")), "{file} {f} {m}: no test {t} here");
+    if listed.len() != FIELDS.len() {
+        bad.push("FIELDS lists a place twice".into());
+    }
+    let keys: std::collections::BTreeSet<_> = found.keys().chain(listed.keys()).collect();
+    for k in keys {
+        let (file, f, m) = k;
+        let (src, fields) = (found.get(k).copied().unwrap_or(0), listed.get(k).copied().unwrap_or(0));
+        if src != fields {
+            bad.push(format!(
+                "({file:?}, {f:?}, {m:?}): {src} in the source, {fields} in FIELDS{}",
+                match (src, fields) {
+                    (_, 0) => ": new, or moved here? show its caret here, then list it",
+                    (0, _) => ": moved or gone? list it where it is now, with its tests",
+                    _ => ": one made or drawn more or less? show it here, then count it",
                 }
-            }
-            Shown::Not(why) => assert!(!why.is_empty(), "{file} {f} {m}: why not"),
+            ));
         }
     }
-    assert!(kit.is_empty(), "the kit's, not in KIT (it may make a field of its own: show it here, then list it): {kit:?}");
+    for (file, f, m, _, shown) in FIELDS {
+        match shown {
+            Shown::By([]) => bad.push(format!("({file:?}, {f:?}, {m:?}): no test")),
+            Shown::By(tests) => {
+                for t in tests.iter().filter(|t| !here.contains(&format!("#[gpui_kit::test]\nfn {t}("))) {
+                    bad.push(format!("({file:?}, {f:?}, {m:?}): no test {t} here"));
+                }
+            }
+            Shown::Not("") => bad.push(format!("({file:?}, {f:?}, {m:?}): why not shown")),
+            Shown::Not(_) => {}
+        }
+    }
+    bad
+}
+
+/// [`FIELDS`] is every place the desk's source makes or draws a kit field,
+/// as many as there are, each shown by tests here (or said why not); and
+/// the desk names nothing of the kit's that makes a field of its own
+/// ([`KIT`]). A field added fails this until a test here shows its caret
+/// and it is listed; one moved, until its entry moves with it.
+#[gpui_kit::test]
+fn every_field_in_the_source_is_shown_here(_: &mut TestAppContext) {
+    let bad = inventory(include_str!("caret_rest_ui_tests.rs"), &sources());
+    assert!(bad.is_empty(), "FIELDS and KIT, against the source (file, fn, what):\n  {}", bad.join("\n  "));
+}
+
+/// The inventory reads a CRLF checkout as it reads LF (#117: on Windows'
+/// CRLF it found no test here at all): this file and every source, each
+/// line ended CRLF, are clean as they are LF.
+#[gpui_kit::test]
+fn the_inventory_reads_crlf_as_lf(_: &mut TestAppContext) {
+    let (lf, crlf) = (|s: &str| s.replace("\r\n", "\n"), |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n"));
+    let here = include_str!("caret_rest_ui_tests.rs");
+    let each = |end: &dyn Fn(&str) -> String| {
+        let sources: Vec<_> = sources().iter().map(|(file, text)| (file.clone(), end(text))).collect();
+        assert!(sources.len() > 20 && sources.iter().all(|(_, t)| t.contains("\r\n") == end("\n").contains('\r')));
+        inventory(&end(here), &sources)
+    };
+    assert_eq!(each(&lf), Vec::<String>::new(), "LF");
+    assert_eq!(each(&crlf), Vec::<String>::new(), "CRLF");
+}
+
+/// A field moved to another file or fn fails the inventory by name, where
+/// it was and where it is, until its entry moves with it: as #118 moves
+/// Settings' two (`settings_view.rs`' `field` to `settings_controls.rs`,
+/// `render_settings`' to `settings_head`), here the palette's to a new
+/// file and the rail's to a new fn.
+#[gpui_kit::test]
+fn a_moved_field_is_named_where_it_was_and_is(_: &mut TestAppContext) {
+    let sources: Vec<_> = sources()
+        .into_iter()
+        .map(|(file, text)| match file.as_str() {
+            "palette.rs" => ("moved.rs".into(), text),
+            "chrome.rs" => (file, text.replace("fn render_rail(", "fn rail_body(")),
+            _ => (file, text),
+        })
+        .collect();
+    assert_eq!(
+        inventory(include_str!("caret_rest_ui_tests.rs"), &sources),
+        [
+            r#"("chrome.rs", "rail_body", "Input::new("): 1 in the source, 0 in FIELDS: new, or moved here? show its caret here, then list it"#,
+            r#"("chrome.rs", "render_rail", "Input::new("): 0 in the source, 1 in FIELDS: moved or gone? list it where it is now, with its tests"#,
+            r#"("moved.rs", "render_palette", "Input::new("): 1 in the source, 0 in FIELDS: new, or moved here? show its caret here, then list it"#,
+            r#"("palette.rs", "render_palette", "Input::new("): 0 in the source, 1 in FIELDS: moved or gone? list it where it is now, with its tests"#,
+        ]
+    );
 }
