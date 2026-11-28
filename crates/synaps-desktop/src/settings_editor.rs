@@ -2,14 +2,20 @@
 //! Part 5). Each input's text is capped (the kit's validator refuses an
 //! edit past it before it is recorded), and its undo history is charged
 //! from the kit's own edit events and kept within a byte budget: past the
-//! budget the input is rebuilt from its text, its history dropped with the
-//! old entity. The kit offers no other bound but a depth of 1,000 steps.
-//! An IME's composition is charged as it is marked, preedit by preedit,
-//! as the kit keeps it ([`AppView::field_marked`]). One that would pass
-//! the budget is refused on the same input ([`AppView::refuse_composition`]):
-//! no input is ever replaced while a composition is under way, since the
-//! platform's input handler keeps the input it was given until the window's
-//! next frame (Shady #116 R2-B1).
+//! budget the input's history is cleared on the same input, its text,
+//! caret, selection and scroll kept ([`AppView::reset_field`]). The kit
+//! offers no other bound but a depth of 1,000 steps. An IME's composition
+//! is charged as it is marked, preedit by preedit, as the kit keeps it
+//! ([`AppView::field_marked`]). One that would pass the budget is refused on
+//! the same input ([`AppView::refuse_composition`]).
+//!
+//! No reset replaces the input: the platform's input handler keeps the
+//! input the last frame gave it until the next frame is drawn, and may call
+//! it again before then, with no key dispatched between (Windows sends a
+//! composition's result and the next composition string in one message,
+//! gpui-pre-windows 0.3.12 events.rs:739–764, each through the handler it
+//! keeps, 1469–1476). Only closing a field replaces its input (Shady #116
+//! R2-B1, R3-B1).
 
 use gpui_kit::component::input::{Input, InputEditsEvent, InputEvent, InputState};
 use gpui_kit::{
@@ -24,7 +30,7 @@ pub(crate) const VALUE_BUDGET: u32 = 65_536;
 pub(crate) const FIND_CAP: usize = 256;
 pub(crate) const FIND_BUDGET: u32 = 16_384;
 
-/// Under an input whose history was rebuilt away, once.
+/// Under an input whose history was cleared at its budget, once.
 pub(crate) const CLEARED: &str = "Undo history cleared to keep memory in bounds.";
 
 /// Under an input whose composition was refused at its budget.
@@ -67,7 +73,7 @@ pub(crate) enum Pasted {
     Go,
     /// The text would pass the cap: nothing applies.
     Refuse,
-    /// Its charge would pass the budget: the input is rebuilt first, so
+    /// Its charge would pass the budget: the field is reset first, so
     /// the paste itself stays undoable.
     RebuildFirst,
 }
@@ -115,7 +121,7 @@ impl EditGuard {
     }
 
     /// An edit event's charge added: whether the budget is passed (the
-    /// input is to be rebuilt). An undo or a redo is charged too: the
+    /// field is to be reset). An undo or a redo is charged too: the
     /// event doesn't mark them, so the charge only ever overcounts.
     /// The text is `len` bytes after it. A composition's commit is one:
     /// its preedits were charged as they came ([`Self::marked`]).
@@ -172,8 +178,8 @@ impl EditGuard {
         }
     }
 
-    /// The input was rebuilt from its text: nothing charged, and no
-    /// composition on it.
+    /// The input's history was cleared, its text kept: nothing charged,
+    /// and no composition on it.
     pub(crate) fn rebuilt(&mut self) {
         self.charge = 0;
         self.cleared = true;
@@ -195,19 +201,6 @@ impl EditGuard {
     pub(crate) fn fresh(&mut self) {
         *self = EditGuard::new(self.cap(), self.budget);
     }
-}
-
-/// What a rebuild keeps of the input it replaces ([`AppView::new_field`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Keep {
-    /// Nothing: a fresh input (its focus, if it had it, goes to the root).
-    Nothing,
-    /// Its caret, selection and focus, and its scroll too with `scroll`.
-    /// Without, the next edit's caret decides the scroll: a paste made on
-    /// it next (Shady #116 B2: the kit applies a set scroll over its caret
-    /// follow at the first layout, gpui-base 0.9.1 element.rs:1057–1059,
-    /// so none is set).
-    Caret { scroll: bool },
 }
 
 /// A hash of text `v` and its marked range (`EditGuard::marked`'s `look`).
@@ -270,54 +263,32 @@ impl AppView {
     }
 
     /// A new entity for field `f` holding `text` (capped by the kit's
-    /// validator), and its subscriptions; the old one goes, with its
-    /// history and its buffers. What `keep` says of the old one carries
-    /// over (a rebuild). Never while a composition is under way on it
-    /// ([`Self::rebuild`]).
-    pub(crate) fn new_field(&mut self, f: Field, text: &str, keep: Keep, window: &mut Window, cx: &mut Context<Self>) {
+    /// validator), its caret at the end and its start in view, and its
+    /// subscriptions; the old one goes, with its history and its buffers.
+    /// For a field opened or closed only: a reset keeps its input
+    /// ([`Self::reset_field`]). Its focus, if it had it, goes to the root.
+    pub(crate) fn new_field(&mut self, f: Field, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let cap = self.field_guard(f).cap();
         let old = self.field_input(f).clone();
-        let (sel, reversed, scroll, focused) = {
-            let o = old.read(cx);
-            (o.selected_range(), o.is_selection_reversed(), o.scroll_offset(), o.focus_handle(cx).is_focused(window))
-        };
+        let focused = old.read(cx).focus_handle(cx).is_focused(window);
         let placeholder = (f == Field::Find).then_some("find a setting");
         let input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).validate(move |t, _| t.len() <= cap);
             if let Some(p) = placeholder {
                 s = s.placeholder(p);
             }
-            match keep {
-                // Fresh: the caret at the end, the start in view.
-                Keep::Nothing => s.set_value(text.to_string(), window, cx),
-                // A rebuild: its text as built, with no scroll of its own.
-                // `set_value` sets the start in view for the next paint over
-                // any caret follow (gpui-base 0.9.1 state.rs:1412–1419), so a
-                // paste made on the new input would have its caret out of
-                // view (Shady #116 B2).
-                Keep::Caret { .. } => s = s.default_value(text.to_string()),
-            }
+            s.set_value(text.to_string(), window, cx);
             s
         });
-        if let Keep::Caret { scroll: with } = keep {
-            input.update(cx, |s, cx| {
-                s.set_selected_range_with_direction(sel, reversed, cx);
-                if with {
-                    s.set_scroll_offset(scroll, cx);
-                }
-            });
-        }
         let subs = Self::field_subs(f, &input, window, cx);
         self.settings_accepted[f as usize] = text.to_string();
         match f {
-            Field::Value => (self.settings_input, self.settings_input_subs) = (input.clone(), subs),
-            Field::Find => (self.settings_find, self.settings_find_subs) = (input.clone(), subs),
+            Field::Value => (self.settings_input, self.settings_input_subs) = (input, subs),
+            Field::Find => (self.settings_find, self.settings_find_subs) = (input, subs),
         }
-        match (keep, focused) {
-            (Keep::Caret { .. }, true) => input.update(cx, |s, cx| s.focus(window, cx)),
-            // Not left on an input that is gone.
-            (Keep::Nothing, true) => window.focus(&self.focus, cx),
-            _ => {}
+        // Not left on an input that is gone.
+        if focused {
+            window.focus(&self.focus, cx);
         }
         // The old input goes through one more frame (see `render_retired`).
         // Of two replaced before a frame, only the first was ever drawn, so
@@ -332,12 +303,16 @@ impl AppView {
     /// Tests: a fresh input for field `f` in its place, holding its text,
     /// focused if it was; what the old one held past it is what its history
     /// held (PLAN §4's measure).
-    // STAND-IN (tests-first): a budget rebuild replaces the input, as
-    // ac54b7e's does; it is the same as one, less the guard's reset.
     #[cfg(test)]
     pub(crate) fn replace_field(&mut self, f: Field, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.field_input(f).read(cx).value().to_string();
-        self.new_field(f, &text, Keep::Caret { scroll: true }, window, cx);
+        let (text, focused) = {
+            let o = self.field_input(f).read(cx);
+            (o.value().to_string(), o.focus_handle(cx).is_focused(window))
+        };
+        self.new_field(f, &text, window, cx);
+        if focused {
+            self.field_input(f).clone().update(cx, |s, cx| s.focus(window, cx));
+        }
     }
 
     /// Field `f`'s subscriptions: its events, its edits charged, and its
@@ -371,7 +346,7 @@ impl AppView {
             let len = input.read(cx).text().len();
             if this.field_guard(f).edits(ev, len) {
                 // Never inside the input's own handler.
-                cx.defer_in(window, move |this, window, cx| this.rebuild_field(f, window, cx));
+                cx.defer_in(window, move |this, window, cx| this.reset_field(f, window, cx));
             }
         });
         // Deferred, it still runs before the update that notified returns
@@ -379,7 +354,7 @@ impl AppView {
         // it comes, app.rs:2162–2164), so before the platform's next call.
         let marked = cx.observe_in(input, window, move |this: &mut Self, input, window, cx| {
             if this.field_marked(f, &input, window, cx) {
-                cx.defer_in(window, move |this, window, cx| this.rebuild_field(f, window, cx));
+                cx.defer_in(window, move |this, window, cx| this.reset_field(f, window, cx));
             }
         });
         [events, edits, marked]
@@ -408,33 +383,42 @@ impl AppView {
         self.field_guard(f).marked(len, composition)
     }
 
-    /// Field `f` rebuilt from its own text, at its budget; mid composition,
-    /// the composition refused instead ([`Self::refuse_composition`]).
-    pub(crate) fn rebuild_field(&mut self, f: Field, window: &mut Window, cx: &mut Context<Self>) {
-        self.rebuild(f, true, window, cx);
-    }
-
-    /// [`Self::rebuild_field`]; without `scroll`, the scroll is not kept.
-    fn rebuild(&mut self, f: Field, scroll: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let old = self.field_input(f).clone();
-        if let Some(m16) = old.update(cx, |s, cx| s.marked_text_range(window, cx)) {
+    /// Field `f` at its budget: its history cleared on the same input, its
+    /// text, caret, selection and scroll kept; mid composition, the
+    /// composition refused instead ([`Self::refuse_composition`]). The kit's
+    /// `set_value` clears the history (gpui-base 0.9.1 state.rs:1281–1303:
+    /// `UndoManager::clear`, undo_manager.rs:332–339, its pending
+    /// composition too, and `ime_original_text`) and puts the caret at the
+    /// end and the start in view; the caret and selection are set back after
+    /// it, and the scroll, which the kit applies over its caret follow at the
+    /// next frame (element.rs:1057–1059), as an edit's would be. The two
+    /// stacks keep their slots (`Vec::clear`), at most the kit's depth of
+    /// them: part of the fixed part, as before the reset.
+    pub(crate) fn reset_field(&mut self, f: Field, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.field_input(f).clone();
+        if let Some(m16) = input.update(cx, |s, cx| s.marked_text_range(window, cx)) {
             self.refuse_composition(f, m16, window, cx);
             return;
         }
-        let text = old.read(cx).value().to_string();
-        self.new_field(f, &text, Keep::Caret { scroll }, window, cx);
+        let text = input.update(cx, |s, cx| {
+            let (text, sel, reversed, scroll) = (s.value().to_string(), s.selected_range(), s.is_selection_reversed(), s.scroll_offset());
+            s.set_value(text.clone(), window, cx);
+            s.set_selected_range_with_direction(sel, reversed, cx);
+            s.set_scroll_offset(scroll, cx);
+            text
+        });
         let g = self.field_guard(f);
         g.rebuilt();
         g.seen_len = text.len() as u32;
+        self.settings_accepted[f as usize] = text;
         self.views_changed(cx);
     }
 
     /// The composition under way on field `f` (marked over `m16`, UTF-16)
-    /// refused at the budget, on the same input: the platform's input
-    /// handler keeps the input it was given until the window's next frame,
-    /// so an input put in its place would miss the next preedit or the
-    /// commit (Shady #116 R2-B1; gpui-pre 0.3.12 window.rs:5633–5655). The
-    /// input goes back to its text before the composition, which ends it and
+    /// refused at the budget, on the same input (see the module's note; an
+    /// input put in its place would miss the next preedit or the commit,
+    /// Shady #116 R2-B1; gpui-pre 0.3.12 window.rs:5633–5655). The input
+    /// goes back to its text before the composition, which ends it and
     /// clears the kit's history, its pending composition too (gpui-base
     /// 0.9.1 `set_value`, state.rs; `UndoManager::clear`, undo_manager.rs:
     /// 332–336), and its note says why. Its caret goes where the composition
@@ -466,7 +450,7 @@ impl AppView {
     pub(crate) fn retire_value_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.defer_in(window, |this, window, cx| {
             if this.settings.editing.is_none() {
-                this.new_field(Field::Value, "", Keep::Nothing, window, cx);
+                this.new_field(Field::Value, "", window, cx);
                 this.settings_input_guard.fresh();
             }
         });
@@ -485,7 +469,7 @@ impl AppView {
             let used = g != EditGuard::new(g.cap(), self.field_budget(f)) || !self.field_input(f).read(cx).value().is_empty();
             if used {
                 self.settings.editing = None;
-                self.new_field(f, "", Keep::Nothing, window, cx);
+                self.new_field(f, "", window, cx);
                 self.field_guard(f).fresh();
             }
         }
@@ -500,8 +484,8 @@ impl AppView {
     }
 
     /// A paste into field `f`, before the kit's (capture phase): refused
-    /// whole past the cap; past the budget, the input rebuilt first and the
-    /// paste then made on the new one.
+    /// whole past the cap; past the budget, the field reset first and the
+    /// paste then made on it.
     pub(crate) fn field_paste(&mut self, f: Field, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
         // A single-line input drops the newlines.
@@ -518,15 +502,24 @@ impl AppView {
                 self.views_changed(cx);
             }
             Pasted::RebuildFirst => {
-                // The new input isn't drawn yet, so no action reaches it:
-                // the paste is made on it as the kit makes one, one atomic
-                // edit over the selection the rebuild kept. Its scroll is
-                // not kept: the paste's caret decides it, as it does an
-                // ordinary paste's (Shady #116 B2).
+                // Reset on the same input, then the paste made on it as the
+                // kit makes one, one atomic edit over the selection the reset
+                // kept. The reset's scroll is applied over the paste's caret
+                // follow at the next frame (gpui-base 0.9.1 element.rs:
+                // 1057–1059), and the pasted text is laid out only then: a
+                // paste that ends the text sets the text's end in view (the
+                // kit clamps the offset to it, element.rs:384–397), so its
+                // caret is in view, as an ordinary paste's is (Shady #116
+                // B2). One made within the text keeps the view it was made in.
                 cx.stop_propagation();
                 cx.defer_in(window, move |this, window, cx| {
-                    this.rebuild(f, false, window, cx);
-                    this.field_input(f).clone().update(cx, |s, cx| s.replace(text, window, cx));
+                    this.reset_field(f, window, cx);
+                    this.field_input(f).clone().update(cx, |s, cx| {
+                        s.replace(text, window, cx);
+                        if s.selected_range().start == s.value().len() {
+                            s.set_scroll_offset(gpui_kit::point(gpui_kit::px(f32::MIN), gpui_kit::px(0.)), cx);
+                        }
+                    });
                 });
             }
         }
