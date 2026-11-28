@@ -47,9 +47,7 @@ impl Render for Shell {
         // paint is every window draw: a frame that renders the app, one that
         // reuses its cache, and a beat's.
         let fx = self.fx.clone();
-        // STAND-IN (tests-first): no meter, as on main: it counts nothing.
-        let _ = &fx.window_paints;
-        let meter = canvas(|_, _, _| {}, move |_, _, _, _| {}).absolute().size_0();
+        let meter = canvas(|_, _, _| {}, move |_, _, _, _| fx.window_paints.set(fx.window_paints.get() + 1)).absolute().size_0();
         div()
             .relative()
             .size_full()

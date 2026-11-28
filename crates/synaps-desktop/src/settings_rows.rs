@@ -335,8 +335,7 @@ impl Reference {
                 let mut v = Vec::with_capacity(settings::ALL.len());
                 for d in &settings::ALL {
                     if let Some(x) = m.get(d.key) {
-                        // STAND-IN (tests-first): the value held whole, as main holds it.
-                        v.push((d.key, Box::from(x.as_str()), x.len() as u32));
+                        v.push((d.key, Box::from(capped(x, REFERENCE_MAX).as_ref()), x.len() as u32));
                     }
                 }
                 Ok(v)
@@ -478,10 +477,6 @@ impl Inventory {
         }
         // This app's rows.
         for (i, ((label, key, help), (value, lock))) in APP_ROWS.iter().zip(&src.app).enumerate() {
-            // STAND-IN (tests-first): no split panes row, as main has none.
-            if *key == "panes.split" {
-                continue;
-            }
             let mut r = RowState::new(RowId::new(Scope::App, i as u8), Section::App, label, key, help);
             r.shown = capped(value, SHOWN_MAX);
             r.lock = *lock;
@@ -510,9 +505,7 @@ impl Inventory {
         rows.push(warm);
         // The daemon's: the 22 synaps-dash writes, then the other 67, each
         // under its TUI category.
-        // STAND-IN (tests-first): no row carries the gate's reason, as on
-        // main (only the group's line says it).
-        self.gate = None;
+        self.gate = src.gate.err().map(Arc::from);
         let seen = crate::settings_effect::Observed { idle_exit_running: src.config.and_then(|c| c.idle_exit_running) };
         for (cat, keys) in settings::CONFIG_GROUPS {
             for key in keys {
@@ -520,12 +513,6 @@ impl Inventory {
                 let mut r = RowState::new(RowId::new(Scope::Daemon, ix as u8), Section::Config, d.label, d.key, d.help);
                 r.cat = Some(cat);
                 let snap = src.config.filter(|c| c.exposes(key));
-                // STAND-IN (tests-first): while a session is open, its keys the
-                // dash has leave their category for the session's rows, as on
-                // main.
-                if src.session.is_some() && snap.is_some() && settings::SESSION_KEYS.contains(key) {
-                    (r.section, r.cat) = (Section::Session, None);
-                }
                 let raw = snap.and_then(|c| c.value(key));
                 r.shown = match (snap, (src.sending)(key)) {
                     (Some(_), Some(v)) => capped(v, SHOWN_MAX),
@@ -546,11 +533,6 @@ impl Inventory {
         }
         for cat in CATS {
             for (ix, d) in settings::ALL.iter().enumerate().filter(|(_, d)| d.cat == cat && !writable_key(d.key)) {
-                // STAND-IN (tests-first): the eight terminal-only and derived
-                // keys aren't shown, as on main.
-                if settings::TERMINAL_ONLY.contains(&d.key) || d.key == "theme" || d.key == settings::DERIVED {
-                    continue;
-                }
                 let mut r = RowState::new(RowId::new(Scope::Daemon, ix as u8), Section::More, d.label, d.key, d.help);
                 r.cat = Some(cat);
                 r.lock = Some(if settings::TERMINAL_ONLY.contains(&d.key) || d.key == "theme" {
@@ -824,9 +806,16 @@ pub(crate) struct Pin {
 /// - The next head pushes it up by exactly the overlap; gone once it is
 ///   pushed wholly out.
 pub(crate) fn place_head(heads: &[usize], top: usize, at: impl Fn(usize) -> Option<f32>, pin: f32, h: f32) -> Option<Pin> {
-    // STAND-IN (tests-first): no crumb, as main has none.
-    let _ = (heads, top, at, pin, h);
-    None
+    let k = heads.partition_point(|&i| i <= top).checked_sub(1)?;
+    let head = heads[k];
+    // Above the top item, a head is above the list; the top item's own top
+    // is where the list laid it.
+    let natural = if head == top { at(head)? } else { f32::NEG_INFINITY };
+    if natural >= pin {
+        return None;
+    }
+    let y = heads.get(k + 1).and_then(|&n| at(n)).map_or(pin, |n| pin.min(n - h));
+    (y + h > 0.).then_some(Pin { item: head, y })
 }
 
 #[cfg(test)]

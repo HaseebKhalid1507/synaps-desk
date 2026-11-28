@@ -469,17 +469,6 @@ fn hash_of(value: &str) -> u64 {
     h.finish()
 }
 
-/// STAND-IN (tests-first): the heads and the index in main's tracked caps.
-const GROUPS: [&str; 7] = [
-    "C O N N E C T I O N",
-    "T H I S   A P P",
-    "T H I S   S E S S I O N",
-    "D A E M O N   C O N F I G",
-    "M O R E   D A E M O N   C O N F I G",
-    "P R O V I D E R S",
-    "P L U G I N S",
-];
-
 /// Where the column sits in the pane: its left edge and width.
 #[derive(Clone, Copy)]
 struct Geo {
@@ -1006,13 +995,6 @@ impl AppView {
         self.settings_sync(cx);
         let index = pane >= INDEX_FROM;
         let g = Geo::of(pane);
-        // STAND-IN (tests-first): every row built on each render, as main's
-        // scrolling column builds the whole page.
-        let all = self.settings.view.borrow().as_ref().map_or(0, |v| v.results.items.len());
-        for ix in 0..all {
-            self.fx.item_builds.set(self.fx.item_builds.get() + 1);
-            std::hint::black_box(self.settings_item(ix, g, p, cx));
-        }
         let list_state = self.settings.view.borrow().as_ref().map(|v| v.list.clone()).expect("the view, synced");
         let weak = cx.weak();
         let palette = *p;
@@ -1139,7 +1121,7 @@ impl AppView {
                     .pl(px(10.))
                     .cursor_pointer()
                     .when(on, |d| d.child(crate::glyph::bar(p.you_mark).debug_selector(move || format!("settings-index-bar {ix}"))))
-                    .child(sans(GROUPS[s.ix()], 13., 20., if on { p.ink } else { p.dim }))
+                    .child(sans(s.label(), 13., 20., if on { p.ink } else { p.dim }))
                     .hover(|d| d.text_color(p.ink))
                     .on_click(cx.listener(move |this, _, _, cx| this.settings_jump(s, cx))),
             );
@@ -1273,7 +1255,7 @@ impl AppView {
                     }))
                     .child(mono(if open { "−" } else { "+" }, 13., p.dim))
             })
-            .child(display(GROUPS[s.ix()], 17., p.header));
+            .child(display(s.label(), 17., p.header));
         v_flex()
             .pt(px(32.))
             .pb(px(8.))
