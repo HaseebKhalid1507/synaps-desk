@@ -40,6 +40,8 @@ mod gate_clock_tests;
 mod handback_edge_ui_tests;
 #[path = "handback_memo_ui_tests.rs"]
 mod handback_memo_ui_tests;
+#[path = "handback_settle_ui_tests.rs"]
+mod handback_settle_ui_tests;
 #[path = "handback_ui_tests.rs"]
 mod handback_ui_tests;
 #[path = "hang_tests.rs"]

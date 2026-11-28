@@ -391,3 +391,43 @@ fn settled_entries_past_the_cap_go_at_a_follow_never_a_flight() {
     assert!(h.get("t", &done[1]).is_none(), "the next oldest settled one made the room");
     assert!(h.get("t", &flight).is_some_and(bm::Entry::in_flight), "never the flight");
 }
+
+/// Shady #115 R4-2 (P2): `t` keeps 32 hand-backs not sent, `s` 32 out;
+/// `s` follows to `t` (64 kept: all recoverable; `s`'s check). With no
+/// new hand-back and no other follow, the engine takes `s`'s in, one by
+/// one: each goes as it settles, the session keeping max(32, what is
+/// recoverable), never one of `t`'s, the bytes kept falling with them.
+#[test]
+fn a_session_past_its_cap_gives_back_each_entry_the_engine_takes_in() {
+    use cards_spec::memo::{Event as Ev, State as M};
+    let many: Vec<Value> = (0..bm::CAP).map(|k| plan(&format!("p{k}"))).collect();
+    let st = board(&many);
+    let d = drawn(st.clone());
+    let t = Transcript::new();
+    let mut h = HandBacks::default();
+    let now = Instant::now();
+    let mut texts = Vec::new();
+    for (s, step) in [("t", "fix"), ("s", "deploy")] {
+        for k in 0..bm::CAP {
+            let e = edit(&st, &format!("p{k}"), set(&format!("steps.{step}.label"), json!(format!("{step} {k}"))));
+            let x = h.hand_back(s, &e, &line1(&format!("rename {step}")), &Trailer::default(), &t, Some(&d), now).expect("room");
+            if s == "t" {
+                assert!(h.refused(s, &x, "busy", now));
+            }
+            texts.push(x);
+        }
+    }
+    h.follow("s", "t", now);
+    assert_eq!(count(h.entries("t")), 2 * bm::CAP, "all kept");
+    let mut bytes = h.bytes();
+    for (k, x) in texts[bm::CAP..].iter().enumerate() {
+        assert_eq!(h.get("t", x).map(|e| e.state), Some(M::Checking), "{k}: checking since the follow");
+        h.on("t", Ev::Delivered { text: x }, now);
+        let left = 2 * bm::CAP - 1 - k;
+        assert_eq!(count(h.entries("t")), left.max(bm::CAP), "{k}: max(32, {left} recoverable)");
+        assert!(h.get("t", x).is_none(), "{k}: the one in the chat went");
+        assert!(h.bytes() < bytes, "{k}: its bytes with it");
+        bytes = h.bytes();
+    }
+    assert!(texts[..bm::CAP].iter().all(|x| h.get("t", x).map(|e| (e.state, e.retired)) == Some((M::NotSent, None))), "t's as they were");
+}
