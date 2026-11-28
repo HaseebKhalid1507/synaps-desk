@@ -135,6 +135,18 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use cards_spec::block::{self, Receipt};
 use cards_spec::board::{Board, EditOutcome, Event, Place, State, Visibility};
+
+/// The catalog this desk reads (synaps-cards `docs/blocks.md` §1.1, §6.4):
+/// `blocks/2`, `blocks/1` and the top strip (D9). Every board it folds,
+/// every re-fold and every call's binding read it; a `blocks/1` call
+/// still binds as `blocks/1` (the lowest catalog it is in).
+/// STUB (fail-first): f9ad20e's, `blocks/1`.
+pub const CATALOG: u32 = block::CATALOG;
+
+/// A board that reads [`CATALOG`], of conversation generation `g`.
+pub fn board(g: block::Generation) -> Board {
+    Board::new(g).reading(CATALOG)
+}
 use cards_spec::fold::{self, NAMES as CARD_NAMES};
 use serde_json::Value;
 
@@ -2089,7 +2101,9 @@ fn fates(events: &[Event], start: usize, end: usize, open: bool, mut each: impl 
                 (None, false) => Fate::Unbound,
                 (Some(r), false) => match (&events[pos], &events[r]) {
                     (Event::Call { input, .. }, Event::Result { text, .. }) => {
-                        let binds = block::parse_call(input).ok().is_some_and(|b| Receipt::parse(text).is_some_and(|r| r.binds(&b)));
+                        let binds = block::parse_call_in(input, CATALOG)
+                            .ok()
+                            .is_some_and(|b| Receipt::parse(text).is_some_and(|r| r.binds_in(&b, CATALOG)));
                         if binds { Fate::Bound } else { Fate::Unbound }
                     }
                     _ => Fate::Unbound,
@@ -2198,6 +2212,12 @@ pub struct Drawn {
     /// order (none: that call draws no row): where the desk draws one the
     /// user put into the transcript (§3.5's `p`).
     pub rail_rows: [Vec<Option<u64>>; 2],
+    /// The block on top (`blocks/2`, §6.4, D9), if one is: at most one, a
+    /// note or a status, the strip over the list; and its anchor's row, the
+    /// call that put it there (none: that call draws no row), where it
+    /// draws once the user unpins it (`p`) and as its tombstone.
+    pub top: Option<Shown>,
+    pub top_row: Option<u64>,
     /// The history's block calls that committed since the rows last took
     /// them, their rows and fates: each row keeps its fate once taken
     /// ([`HistoryBlocks::took`] with `committed_to`, how many so far).
@@ -2373,7 +2393,7 @@ impl Default for Worker {
             rows: Vec::new(),
             hist: 0,
             bytes: 0,
-            board: Board::new(block::Generation::of(&Value::Null)),
+            board: board(block::Generation::of(&Value::Null)),
             settled: Arc::default(),
             settled_heap: 0,
             cards: (0, 0),
@@ -2444,7 +2464,7 @@ impl Worker {
     /// history isn't one it can read on (a gap, or one it read past).
     fn on(&mut self, input: &Input) -> bool {
         if input.epoch != self.epoch {
-            *self = Worker { epoch: input.epoch, board: Board::new(input.generation), ..Worker::default() };
+            *self = Worker { epoch: input.epoch, board: board(input.generation), ..Worker::default() };
         }
         self.gap = self.hist < input.from;
         // The rows took these: let them go.
@@ -2738,11 +2758,14 @@ impl Worker {
         let rail =
             [block::Slot::Upper, block::Slot::End].map(|slot| view.list(Place::Rail(slot)).iter().filter_map(shown).collect::<Vec<_>>());
         let rail_rows = [0, 1].map(|k| rail[k].iter().map(|s| row(s.block.created.event)).collect::<Vec<_>>());
+        // STUB (fail-first): f9ad20e draws nothing on top.
+        let top: Option<Shown> = None;
+        let top_row: Option<u64> = None;
         // Its blocks are copies of the boards' (each block once at most):
         // B2's count of their blocks bounds them, heap included (its
         // own: a block's item ids and last writers are B2's to read).
         let (mut shown_n, mut bound_n) = (0, 0);
-        let tops = rows.values().flat_map(|r| &r.blocks).chain(rail.iter().flatten());
+        let tops = rows.values().flat_map(|r| &r.blocks).chain(rail.iter().flatten()).chain(&top);
         for s in tops.flat_map(|s| std::iter::once(s).chain(&s.members)) {
             shown_n += 1;
             bound_n += usize::from(s.bound.is_some());
@@ -2805,6 +2828,7 @@ impl Worker {
             + rows.values().map(|r| r.own_bytes()).sum::<usize>()
             + rail.iter().map(Shown::list_bytes).sum::<usize>()
             + rail_rows.iter().map(|r| r.capacity() * std::mem::size_of::<Option<u64>>()).sum::<usize>()
+            + top.as_ref().map_or(0, |s| Shown::list_bytes(&s.members))
             + blocks
             + ARC
             + committed.len() * std::mem::size_of::<(u64, Fate)>()
@@ -2818,6 +2842,8 @@ impl Worker {
             rows,
             rail,
             rail_rows,
+            top,
+            top_row,
             committed,
             committed_to: self.committed_from + self.committed.len() as u64,
             live: view.live(),

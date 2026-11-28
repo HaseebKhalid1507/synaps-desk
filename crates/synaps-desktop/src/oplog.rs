@@ -134,6 +134,8 @@ pub(crate) fn why(w: Why) -> &'static str {
         Why::Paths => "every path skipped",
         Why::Rewritten => "the block was rewritten",
         Why::Gone => "the block is gone",
+        // STUB (fail-first): the arms the pin needs, saying nothing.
+        Why::TopTaken | Why::TopKind | Why::OnTop => "",
     }
 }
 
@@ -788,6 +790,14 @@ mod tests {
         assert_eq!((unbound.did, unbound.id.as_str(), unbound.jump.as_ref()), ("call", "—", None));
         assert!(lines.iter().all(|l| l.time == "—"), "no time recorded: none, never now");
         assert_eq!(text(&lines[0]).split_whitespace().collect::<Vec<_>>(), ["—", "agent", "put", "now", "applied"]);
+    }
+
+    /// D9 (B7's `blocks/2`): the top strip's skips say why, each its own.
+    #[test]
+    fn the_top_strips_skips_say_why() {
+        use cards_spec::board::Why;
+        let said = [Why::TopTaken, Why::TopKind, Why::OnTop].map(super::why);
+        assert_eq!(said, ["another block holds the top", "only a note or a status goes on top", "the top block joins no group"]);
     }
 
     /// The blocks demo's board as a drawn board carries it: its live

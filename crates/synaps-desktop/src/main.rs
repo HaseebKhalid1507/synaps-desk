@@ -121,6 +121,7 @@ mod test_kit;
 mod test_waits;
 mod theme;
 mod times;
+mod top_strip;
 mod tray;
 mod turns;
 #[cfg(test)]

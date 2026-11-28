@@ -417,6 +417,44 @@ fn a_transcript_placement_stays_where_the_user_put_it() {
     assert_eq!(at(&p, &h, "r"), Placed { place: moved, by_user: false, agent_moved: false }, "reset: the agent's");
 }
 
+/// D9 (§6.4): `p` on the top strip's block unpins it, locally: it draws
+/// at its `Place::Top` anchor, the call that put it on top (not the one
+/// that created it), and stays there whatever the agent moves since; `p`
+/// again pins it back on top. A restart reads the unpin back.
+#[test]
+fn p_unpins_the_top_block_to_its_anchor_and_back() {
+    let d = dir("p-top");
+    let mut h = H::default();
+    let made = h.ops(json!([note("goal", "ship it")]));
+    let anchor = h.ops(json!([{"op":"move","id":"goal","at":"top"}]));
+    assert_ne!(made, anchor);
+    let mut p = presentation(&d);
+    assert_eq!(at(&p, &h, "goal"), Placed { place: Place::Top(anchor), by_user: false, agent_moved: false }, "the agent's: on top");
+    let unpinned = pin(&mut p, &h, "goal").unwrap();
+    assert_eq!(unpinned, Placed { place: Place::Transcript(anchor), by_user: true, agent_moved: false }, "at its anchor");
+    assert_eq!(at(&reread(&d), &h, "goal").place, Place::Transcript(anchor), "a restart keeps it");
+    // The agent patches it: still where the user put it.
+    h.ops(json!([{"op":"patch","id":"goal","set":{"text":"ship it now"}}]));
+    assert_eq!(at(&p, &h, "goal").place, Place::Transcript(anchor));
+    assert_eq!(
+        pin(&mut p, &h, "goal").unwrap(),
+        Placed { place: Place::Top(anchor), by_user: false, agent_moved: false },
+        "p again: on top"
+    );
+}
+
+/// `blocks.json` keeps a top placement as `top<anchor>`; an older desk's
+/// file (`t<n>`, a slot) reads as before.
+#[test]
+fn a_top_placement_round_trips_in_the_file() {
+    for p in [Place::Top(7), Place::Top(0), Place::Transcript(7), Place::Rail(Slot::End)] {
+        assert_eq!(place_of(&place_str(p)), Some(p), "{p:?}");
+    }
+    assert_eq!(place_str(Place::Top(12)), "top12");
+    assert_eq!(place_of("top"), None);
+    assert_eq!(place_of("topx"), None);
+}
+
 /// Writes that keep failing keep nothing but memory: no backlog (one
 /// write at a time, of memory whole, tried again at the next change), so
 /// nothing outgrows the store's caps (P2-5); the disk back, one write

@@ -171,6 +171,8 @@ fn place_str(p: Place) -> String {
     match p {
         Place::Rail(s) => s.as_str().to_string(),
         Place::Transcript(at) => format!("t{at}"),
+        // STUB (fail-first): the arm the pin needs, spelled as a transcript's.
+        Place::Top(at) => format!("t{at}"),
     }
 }
 

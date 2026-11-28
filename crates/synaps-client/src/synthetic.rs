@@ -180,9 +180,10 @@ pub fn block_input(ops: Value) -> Value {
 }
 
 /// The extension's result for a block call of `ops`: its receipt
-/// (blocks.md §1.6), which binds it.
+/// (blocks.md §1.6), which binds it, as the extension at `blocks/2` gives
+/// it (`blocks/1` for a call without a top op).
 pub fn block_receipt(ops: &Value) -> String {
-    match cards_spec::block::parse_call(&block_input(ops.clone())) {
+    match cards_spec::block::parse_call_in(&block_input(ops.clone()), crate::blocks::CATALOG) {
         Ok(b) => b.receipt().to_string(),
         Err(e) => format!("cards_block: {e}"),
     }
