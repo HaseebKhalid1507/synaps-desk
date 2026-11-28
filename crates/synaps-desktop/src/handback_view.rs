@@ -9,7 +9,10 @@
 //!   The draft then draws over the board marked `SENDING · r4` (or
 //!   `QUEUED`, `HELD`, `CHECKING`), takes no key and no new hold, until
 //!   its edit is out of flight and a board that has read the history it is
-//!   in is drawn ([`AppView::settle_sent_drafts`]): a drawing only.
+//!   in is drawn ([`AppView::settle_sent_drafts`]): a drawing only. It
+//!   names its own memo entry ([`crate::drafts::Draft::entry`]): that
+//!   entry alone says its word and settles it, never a twin of its text,
+//!   and it stays in the memo while the draft draws.
 //! - **Waiting for the notices' marks** (§3.5): a hand-back whose notices
 //!   aren't written yet waits ([`EditSend`], on its ticket). No memo entry
 //!   owns it then, so its draft does: marked waiting
@@ -375,8 +378,10 @@ impl AppView {
                 );
                 self.model.lives[lid].edit_sent(out.text.clone());
                 self.ride_went(lid, &out.text, ride.carrier, true);
-                if let Some(key) = held {
-                    self.block_drafts.sent(key, Some(s.body.clone()));
+                // Its draft draws, its entry's, until the board holds it.
+                if let Some((key, entry)) = held {
+                    self.block_drafts.sent(key, Some((s.body.clone(), entry)));
+                    self.model.memos.edits.pin(entry);
                 }
                 #[cfg(test)]
                 self.edit_sends.push(out);
@@ -396,8 +401,8 @@ impl AppView {
     }
 
     /// The wire's checks and the send (module docs): what went, and the
-    /// held draft's key (a new edit's, not a restore's).
-    fn edit_wire(&mut self, s: &EditSend, text: &str) -> Result<(EditOut, Option<u64>), String> {
+    /// held draft's key with its new entry (a new edit's, not a restore's).
+    fn edit_wire(&mut self, s: &EditSend, text: &str) -> Result<(EditOut, Option<(u64, EntryId)>), String> {
         // Its store first: one gone is never read (module docs).
         self.model.lives.get(s.lid).ok_or(STORE_LEFT)?;
         let (seq, session) = self.model.card_gate(s.lid)?;
@@ -462,8 +467,9 @@ impl AppView {
             // Nothing left: the memo stays as it was (module docs).
             return Err(STOPPED.into());
         }
+        let made = staged.made();
         self.model.memos.edits.commit(staged);
-        Ok((out, held))
+        Ok((out, held.zip(made)))
     }
 
     /// Retry, Resend or Discard (`what` none) of this desk's hand-back
@@ -549,11 +555,13 @@ impl AppView {
             let read = t.drawn().filter(|d| d.epoch == epoch).map(|d| d.rev);
             let mut done = |d: &mut Draft| {
                 let body = d.sent.as_deref().unwrap_or_default();
-                match memo.get(&session, body) {
-                    // Its session's memos let it go (in the chat, covered or
-                    // discarded, then evicted): done, unless one still has it
-                    // out, wherever (absent is no proof it went).
-                    None => !memo.flies_anywhere(body),
+                // Its own entry, never another of its text (module docs).
+                match d.entry.and_then(|id| memo.entry(&session, id)) {
+                    // Its session's memos let it go (covered or discarded,
+                    // then evicted: one it owns never is while it draws):
+                    // done, unless another session's has it out (absent is
+                    // no proof it went).
+                    None => !d.entry.is_some_and(|id| memo.flies(id)),
                     Some(e) if e.in_flight() => false,
                     Some(e) if e.state == State::InChat && e.retired.is_none() => {
                         if d.shown_at.is_none() && crate::handback::shows(t, body) {
@@ -584,9 +592,10 @@ impl AppView {
     /// The draft's header while it is sent (module docs): its delivery
     /// word.
     pub(crate) fn sent_head(&self, d: &Draft) -> Option<String> {
-        let body = d.sent.as_deref()?;
+        d.sent.as_ref()?;
         let session = self.model.lives[self.panes.cur.live].active.as_ref()?.session_id.as_str();
-        let word = match self.model.memos.edits.get(session, body).map(|e| e.state) {
+        let entry = d.entry.and_then(|id| self.model.memos.edits.entry(session, id));
+        let word = match entry.map(|e| e.state) {
             _ if d.waiting.is_some() => "WAITING",
             Some(State::Queued) => "QUEUED",
             Some(State::Held) => "HELD",
@@ -599,9 +608,9 @@ impl AppView {
 
     /// The words under a sent draft: its delivery's, as the memo says.
     pub(crate) fn sent_words(&self, d: &Draft) -> Option<String> {
-        let body = d.sent.as_deref()?;
+        d.sent.as_ref()?;
         let session = self.model.lives[self.panes.cur.live].active.as_ref()?.session_id.as_str();
-        Some(match self.model.memos.edits.get(session, body) {
+        Some(match d.entry.and_then(|id| self.model.memos.edits.entry(session, id)) {
             Some(e) if d.waiting.is_none() => crate::handback::words(e).0.to_string(),
             _ => "waiting for the rail's notices to be saved".into(),
         })

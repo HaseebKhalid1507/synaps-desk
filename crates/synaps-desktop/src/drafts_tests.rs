@@ -501,7 +501,7 @@ fn a_sent_draft_takes_no_new_hold_and_is_charged_its_body() {
     let key = d.key;
     let before = all.bytes();
     let body = "x".repeat(1000);
-    all.sent(key, Some(body.clone()));
+    all.sent(key, Some((body.clone(), crate::handback::EntryId(0))));
     assert!(all.bytes() >= before + 1000);
     assert_eq!(all.take("s", &b, g).err(), Some(crate::handback::SENDING));
     assert_eq!(all.settle_sent("s", &mut |d| d.sent.as_deref() != Some(&body)), Vec::<u64>::new(), "still out");

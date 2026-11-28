@@ -247,6 +247,10 @@ pub(crate) struct Draft {
     /// delivery, over the board until the board holds it (§3.7), and
     /// takes no key and no new hold.
     pub sent: Option<String>,
+    /// Its hand-back's memo entry, once it is on the wire: what alone
+    /// settles it and says its delivery, never another entry of its text
+    /// (a follow may bring a twin, retired or anywhere else).
+    pub entry: Option<crate::handback::EntryId>,
     /// Its hand-back waits for its notices' marks, on this ticket: not on
     /// the wire, and no memo entry owns it yet, so nothing settles or drops
     /// it, and only that wait lets go of it ([`Drafts::unwait`]). An end (a
@@ -298,6 +302,7 @@ impl Draft {
             serial: 0,
             back_to: None,
             sent: None,
+            entry: None,
             waiting: None,
             shown_at: None,
             checked: 0,
@@ -1376,11 +1381,12 @@ impl Drafts {
         any
     }
 
-    /// Draft `key` was handed back as `body`, on the wire (`None`: it
-    /// wasn't, after all: held again, or ended as it was).
-    pub(crate) fn sent(&mut self, key: u64, body: Option<String>) {
+    /// Draft `key` was handed back as `body`, on the wire, its memo entry
+    /// the one given (`None`: it wasn't, after all: held again, or ended as
+    /// it was).
+    pub(crate) fn sent(&mut self, key: u64, sent: Option<(String, crate::handback::EntryId)>) {
         if let Some(d) = self.by_key_mut(key) {
-            d.sent = body;
+            (d.sent, d.entry) = sent.unzip();
             d.waiting = None;
             d.shown_at = None;
             d.serial += 1;
@@ -1392,6 +1398,7 @@ impl Drafts {
     pub(crate) fn wait(&mut self, key: u64, ticket: u64, body: String) {
         if let Some(d) = self.by_key_mut(key) {
             d.sent = Some(body);
+            d.entry = None;
             d.waiting = Some(ticket);
             d.serial += 1;
         }
@@ -1404,9 +1411,16 @@ impl Drafts {
     pub(crate) fn unwait(&mut self, key: u64, ticket: u64) {
         if let Some(d) = self.by_key_mut(key).filter(|d| d.waiting == Some(ticket)) {
             d.sent = None;
+            d.entry = None;
             d.waiting = None;
             d.serial += 1;
         }
+    }
+
+    /// The entries the drafts on the wire own, every session's: kept while
+    /// they draw ([`crate::handback::HandBacks::pinned`]).
+    pub(crate) fn owned(&self) -> Vec<crate::handback::EntryId> {
+        self.all.iter().filter(|(_, d)| d.on_wire()).filter_map(|(_, d)| d.entry).collect()
     }
 
     /// Session `session`'s handed-back drafts on the wire that `done` says

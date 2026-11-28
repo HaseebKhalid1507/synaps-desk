@@ -1189,6 +1189,9 @@ impl AppView {
             self.drafts_follow(&from, &to, cx);
         }
         self.settle_sent_drafts();
+        // What the sent drafts still drawing own stays; the rest may go.
+        let owned = self.block_drafts.owned();
+        self.model.memos.edits.pinned(owned);
         for live in self.model.lives.ids() {
             let l = &self.model.lives[live];
             let Some(session) = l.active.as_ref().map(|a| a.session_id.clone()) else { continue };

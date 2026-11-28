@@ -431,3 +431,58 @@ fn a_session_past_its_cap_gives_back_each_entry_the_engine_takes_in() {
     }
     assert!(texts[..bm::CAP].iter().all(|x| h.get("t", x).map(|e| (e.state, e.retired)) == Some((M::NotSent, None))), "t's as they were");
 }
+
+/// Shady #115 R4-1/R4-2: an entry a sent draft owns ([`HandBacks::pin`])
+/// never goes for room while the draft draws. `t` keeps 32 not sent and
+/// one in the chat, pinned (33): it stays; unpinned, it goes (32). Then
+/// sixteen sessions, each with one hand-back, `s0`'s in the chat and
+/// pinned: its memo is no spare, so a 17th session is refused until the
+/// desk no longer names it.
+#[test]
+fn an_entry_a_sent_draft_owns_stays_until_the_draft_goes() {
+    use cards_spec::memo::{Event as Ev, State as M};
+    let many: Vec<Value> = (0..bm::CAP).map(|k| plan(&format!("p{k}"))).collect();
+    let st = board(&many);
+    let d = drawn(st.clone());
+    let t = Transcript::new();
+    let mut h = HandBacks::default();
+    let now = Instant::now();
+    let e = edit(&st, "p0", json!({"steps.deploy.label":"Ship"}));
+    let x = h.hand_back("s", &e, &line1("rename deploy"), &Trailer::default(), &t, Some(&d), now).expect("room");
+    let ours = h.id_of("s", &x).unwrap();
+    h.pin(ours);
+    for k in 0..bm::CAP {
+        let e = edit(&st, &format!("p{k}"), json!({"steps.fix.label":"Fixed"}));
+        let y = h.hand_back("t", &e, &line1("rename fix"), &Trailer::default(), &t, Some(&d), now).expect("room");
+        assert!(h.refused("t", &y, "busy", now));
+    }
+    h.follow("s", "t", now);
+    h.on("t", Ev::Delivered { text: &x }, now);
+    assert_eq!(h.entry("t", ours).map(|e| e.state), Some(M::InChat), "ours in the chat: the one settled");
+    assert_eq!(count(h.entries("t")), bm::CAP + 1, "pinned: it stays");
+    h.pinned(vec![ours]);
+    assert_eq!(count(h.entries("t")), bm::CAP + 1, "named again: it stays");
+    h.pinned(Vec::new());
+    assert_eq!(count(h.entries("t")), bm::CAP, "its draft went: it goes");
+    assert!(h.entry("t", ours).is_none());
+
+    let st = board(&[plan("p")]);
+    let d = drawn(st.clone());
+    let mut h = HandBacks::default();
+    let e = edit(&st, "p", json!({"steps.fix.state":"skipped"}));
+    let mut first = None;
+    for k in 0..SESSIONS_MAX {
+        let s = format!("s{k}");
+        let x = h.hand_back(&s, &e, &line1("skip fix"), &Trailer::default(), &t, Some(&d), now).expect("room");
+        if k == 0 {
+            h.on(&s, Ev::Echo { text: &x, driver: false }, now);
+            h.on(&s, Ev::Delivered { text: &x }, now);
+            first = h.id_of(&s, &x);
+        }
+    }
+    h.pin(first.unwrap());
+    let l1 = line1("skip fix");
+    assert_eq!(h.may_hand_back("s16", &e, &l1, &t, Some(&d)).err().as_deref(), Some(SESSIONS_FULL), "s0's memo is no spare");
+    h.pinned(Vec::new());
+    assert!(h.may_hand_back("s16", &e, &l1, &t, Some(&d)).is_ok(), "unpinned: it is");
+}

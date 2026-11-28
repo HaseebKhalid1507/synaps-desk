@@ -53,8 +53,17 @@
 //!   by it) for a hand-back to go, the oldest settled ones going past 32
 //!   entries in all (retired first, then in the chat), never a
 //!   recoverable one. A follow that brings more than 32 recoverable keeps
-//!   them all, and takes no hand-back until fewer must stay. A refusal is
-//!   the entry's whose memo's oldest sending it is (of two, the older).
+//!   them all, and takes no hand-back until fewer must stay; what of them
+//!   settles goes as it does (an event, a view), down to 32.
+//!   A refusal is the entry's whose memo's oldest sending it is (of two,
+//!   the older).
+//! - **A sent draft is its entry's** ([`HandBacks::pin`]): the draft a
+//!   hand-back went from names its entry by id, and draws, settles and
+//!   says its delivery by that entry alone, never another of its text
+//!   (a twin a follow brought may be retired, or anywhere else). While it
+//!   draws (until the board holds it), its entry never goes for room: the
+//!   desk names the entries its sent drafts own, and they stay until those
+//!   drafts go.
 //! - **Bounded** (§1.8): a session keeps 32 entries (more only while
 //!   more than 32 are recoverable, through a follow, never past
 //!   [`SESSIONS_MAX`] memos of 32), each at most [`ENTRY_MAX_BYTES`]; the
@@ -295,17 +304,25 @@ impl Part {
 
 /// A session's memos past its cap (module docs, "One memo"): its oldest
 /// settled entries go, whichever memo keeps them, retired ones first, then
-/// those in the chat, until it keeps `cap`; never a recoverable one. A memo
-/// left empty goes.
-fn trim(parts: &mut Vec<Part>, cap: usize) {
+/// those in the chat, until it keeps `cap`; never a recoverable one, nor
+/// one a sent draft owns (`pins`). A memo left empty goes. Whether any
+/// went.
+fn trim(parts: &mut Vec<Part>, cap: usize, pins: &[EntryId]) -> bool {
+    let mut any = false;
     while parts.iter().map(|p| p.ids.len()).sum::<usize>() > cap {
         let oldest = |f: &dyn Fn(&bm::Entry) -> bool| {
-            parts.iter().enumerate().flat_map(|(k, p)| p.each().filter(|(_, e)| f(e)).map(move |(id, _)| (id, k))).min()
+            parts
+                .iter()
+                .enumerate()
+                .flat_map(|(k, p)| p.each().filter(|(id, e)| f(e) && !pins.contains(id)).map(move |(id, _)| (id, k)))
+                .min()
         };
         let Some((id, k)) = oldest(&|e| e.retired.is_some()).or_else(|| oldest(&|e| e.state == State::InChat)) else { break };
         parts[k].forget(id);
+        any = true;
     }
     parts.retain(|p| !p.ids.is_empty());
+    any
 }
 
 /// The desk's block memos, by session (module docs).
@@ -324,6 +341,10 @@ pub(crate) struct HandBacks {
     last_sent: Option<Instant>,
     /// The next entry's id.
     next: u64,
+    /// The entries a sent draft owns while it draws ([`HandBacks::pin`]):
+    /// never evicted. The desk's on-wire drafts' (≤ their cap), and any
+    /// sent since it last named them.
+    pins: Vec<EntryId>,
 }
 
 /// A send staged on a copy of its session's memos (module docs): the text
@@ -344,6 +365,11 @@ impl Staged {
     /// The message to send: the body, the notices riding it.
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    /// A new hand-back's entry.
+    pub(crate) fn made(&self) -> Option<EntryId> {
+        self.made
     }
 }
 
@@ -392,6 +418,7 @@ impl HandBacks {
                             .sum::<usize>()
                 })
                 .sum::<usize>()
+            + self.pins.capacity() * std::mem::size_of::<EntryId>()
             + self.taken.capacity() * std::mem::size_of::<(String, Vec<Taken>)>()
             + self
                 .taken
@@ -432,6 +459,48 @@ impl HandBacks {
     fn drop_session(&mut self, session: &str) {
         self.by.remove(session);
         self.taken.remove(session);
+    }
+
+    /// `session` past its cap gives back what settled (module docs, "One
+    /// memo"): as an event or a view settles its entries (the clock never
+    /// does: it checks, and a check ends recoverable), not only at a
+    /// follow or a send.
+    fn squeeze(&mut self, session: &str) {
+        let Some(v) = self.by.get_mut(session) else { return };
+        if !trim(v, bm::CAP, &self.pins) {
+            return;
+        }
+        self.changes += 1;
+        if v.is_empty() {
+            self.drop_session(session);
+        }
+    }
+
+    /// Entry `id` went with a sent draft, which draws until the board
+    /// holds it (module docs, "A sent draft is its entry's"): it stays
+    /// until the desk no longer names it ([`HandBacks::pinned`]).
+    pub(crate) fn pin(&mut self, id: EntryId) {
+        if !self.pins.contains(&id) {
+            self.pins.push(id);
+        }
+    }
+
+    /// The entries the desk's sent drafts own now, all of them: any other
+    /// is free to go, and each session past its cap gives back what
+    /// settled.
+    pub(crate) fn pinned(&mut self, ids: Vec<EntryId>) {
+        if ids == self.pins {
+            return;
+        }
+        let freed = self.pins.iter().any(|p| !ids.contains(p));
+        self.pins = ids;
+        if freed {
+            let over: Vec<String> =
+                self.by.iter().filter(|(_, v)| v.iter().map(|p| p.ids.len()).sum::<usize>() > bm::CAP).map(|(s, _)| s.clone()).collect();
+            for s in over {
+                self.squeeze(&s);
+            }
+        }
     }
 
     /// The sessions each map keeps (tests: the two agree).
@@ -527,7 +596,7 @@ impl HandBacks {
                 p.covered(edit, &summary, &edits, now);
             }
         }
-        trim(&mut parts, bm::CAP);
+        trim(&mut parts, bm::CAP, &self.pins);
         Ok(Staged { session: session.to_string(), parts, made: Some(made), text, at: now })
     }
 
@@ -629,7 +698,7 @@ impl HandBacks {
         }
         let v = self.by.entry(to.to_string()).or_default();
         v.extend(came);
-        trim(v, bm::CAP);
+        trim(v, bm::CAP, &self.pins);
         log::info!(
             target: "synaps_desktop::handback",
             "hand-backs followed {from} to {to}: {} memos, {} entries there",
@@ -666,6 +735,7 @@ impl HandBacks {
                 }
             }
         }
+        self.squeeze(session);
     }
 
     pub(crate) fn tick(&mut self, now: Instant) {
@@ -700,6 +770,7 @@ impl HandBacks {
                 *changes += 1;
             }
         }
+        self.squeeze(session);
     }
 
     /// `session`'s view, for a send: its rows and what was taken in.
@@ -736,9 +807,11 @@ impl HandBacks {
 
     /// A kept memo with nothing that can't go: its session, its place.
     fn spare(&self) -> Option<(String, usize)> {
-        self.by
-            .iter()
-            .find_map(|(s, v)| v.iter().position(|p| !p.memo.entries().iter().any(bm::Entry::recoverable)).map(|i| (s.clone(), i)))
+        self.by.iter().find_map(|(s, v)| {
+            v.iter()
+                .position(|p| !p.memo.entries().iter().any(bm::Entry::recoverable) && !p.ids.iter().any(|i| self.pins.contains(i)))
+                .map(|i| (s.clone(), i))
+        })
     }
 
     /// The session's room for a hand-back of `edit` (module docs, "One
@@ -869,12 +942,10 @@ impl HandBacks {
         self.of(session).iter().find_map(|p| p.memo.in_flight(id, &of))
     }
 
-    /// Where hand-back `body` is on `session`, read across its memos: an
-    /// entry of it in flight, else one that can still be acted on, else
-    /// the newest. What a sent draft is drawn and settled by (its text is
-    /// what views and events move: two entries of one text move together,
-    /// but for one acted on). Never what an action names
-    /// ([`HandBacks::entry`]).
+    /// An entry of hand-back `body` on `session`, read across its memos:
+    /// one in flight, else one that can still be acted on, else the newest
+    /// (tests; the desk names an entry by its id: [`HandBacks::entry`]).
+    #[cfg(test)]
     pub(crate) fn get(&self, session: &str, body: &str) -> Option<&bm::Entry> {
         let body = message::split(body).0;
         self.entries(session)
@@ -884,10 +955,10 @@ impl HandBacks {
             .map(|x| x.1)
     }
 
-    /// Whether some session's memo has hand-back `body` in flight (a draft
-    /// whose own session's memos don't know it is no proof it went).
-    pub(crate) fn flies_anywhere(&self, body: &str) -> bool {
-        self.memos().filter_map(|m| m.get(body)).any(bm::Entry::in_flight)
+    /// Whether entry `id` is in flight, whichever session keeps it (a sent
+    /// draft whose own session's memos don't have it is no proof it went).
+    pub(crate) fn flies(&self, id: EntryId) -> bool {
+        self.by.values().flatten().any(|p| p.entry(id).is_some_and(bm::Entry::in_flight))
     }
 
     /// The id of the entry [`HandBacks::get`] picks (tests).
