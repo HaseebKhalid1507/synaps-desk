@@ -176,7 +176,7 @@ fn a_full_desk_or_memo_makes_room_when_one_is_discarded() {
         }
     }
     assert_eq!(h.may_hand_back("s16", &e, &line1("skip fix"), &t, Some(&d)).err().as_deref(), Some(SESSIONS_FULL));
-    assert!(h.forget("s0", &first), "Discard");
+    assert!(h.forget("s0", h.id_of("s0", &first).unwrap()), "Discard");
     h.may_hand_back("s16", &e, &line1("skip fix"), &t, Some(&d)).expect("room once one is discarded");
     // One session's memo, full of hand-backs not sent (each another
     // block's: none covers another; 32 blocks, the most a board has).
@@ -193,7 +193,7 @@ fn a_full_desk_or_memo_makes_room_when_one_is_discarded() {
     }
     let more = edit(&st, "p0", json!({"steps.deploy.label": "Deploy more"}));
     assert_eq!(h.may_hand_back("s", &more, &line1("rename more"), &t, Some(&d)).err().as_deref(), Some(bm::FULL));
-    assert!(h.forget("s", &texts[3]));
+    assert!(h.forget("s", h.id_of("s", &texts[3]).unwrap()));
     h.may_hand_back("s", &more, &line1("rename more"), &t, Some(&d)).expect("room once one is discarded");
 }
 
@@ -250,7 +250,7 @@ fn a_followed_session_takes_its_hand_backs_along() {
     assert!(h.get("s3", &b).is_none(), "nothing left under the old id");
     assert_eq!(h.get("s2", &b).map(|x| x.state), Some(M::Checking), "the new id's, checked on its view");
     assert_eq!(h.get("s2", &a).map(|x| x.state), Some(M::Checking), "its own as it was");
-    assert_eq!((h.len(), h.entries("s2").count()), (memos, 2), "two memos, both there");
+    assert_eq!((h.len(), h.entries("s2").len()), (memos, 2), "two memos, both there");
     let tag = st.block(&Ref::parse("p").unwrap()).unwrap().tag;
     assert!(h.in_flight("s2", &Ref::parse("p").unwrap(), tag).is_some());
     let third = edit(&st, "p", json!({"steps.fix.label":"Fix it"}));

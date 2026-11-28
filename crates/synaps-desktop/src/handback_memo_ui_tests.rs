@@ -212,7 +212,7 @@ fn not_confirmed_duplicates_each_resend_and_discard_their_own(cx: &mut TestAppCo
     st.sort_by_key(|s| format!("{s:?}"));
     assert_eq!(st, [M::Sending, M::Unconfirmed], "its own entry sends; the other's as it was");
     let discard = drawn_buttons(cx, w, &format!("edit-button {p} Discard"), &[&ours.body]);
-    assert_eq!(discard.len(), 1, "the one not in flight: {discard:?}");
+    assert_eq!(discard, [format!("edit-button {p} Discard")], "the older line's own entry went out: only the newer line keeps its Discard");
     button(cx, w, discard[0].clone());
     assert_eq!(states(cx, &view, &t, &ours.body), [M::Sending], "the one not in flight went, the one sending stays");
 }

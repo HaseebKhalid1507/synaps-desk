@@ -1101,9 +1101,13 @@ pub(super) fn delivery(cx: &mut TestAppContext, view: &Entity<AppView>, body: &s
     })
 }
 
-/// The hand-back with body `body` (one of this desk's): its entry's key.
-fn key_of(body: &str) -> u64 {
-    crate::handback_view::entry_key(body)
+/// The hand-back with body `body` (one of this desk's) on the session on
+/// screen: its entry's id, as its buttons carry it.
+fn key_of(cx: &mut TestAppContext, view: &Entity<AppView>, body: &str) -> u64 {
+    view.read_with(cx, |v, _| {
+        let s = v.model.lives[v.panes.cur.live].active.as_ref().unwrap().session_id.clone();
+        v.model.memos.edits.id_of(&s, body).expect("its entry").0
+    })
 }
 
 /// Shady #115 finding 7: every recoverable hand-back of the incarnation
@@ -1131,14 +1135,14 @@ fn an_older_disjoint_hand_back_stays_on_its_block_and_acts_on_itself(cx: &mut Te
     let line = delivery(cx, &view, &a);
     assert!(line.starts_with("hand-back not sent"), "{line}");
     assert!(has(cx, w, format!("edit-delivery {p} {line}")), "A's line is still there");
-    let retry = format!("edit-button {p} Retry {}", key_of(&a));
+    let retry = format!("edit-button {p} Retry {}", key_of(cx, &view, &a));
     assert!(has(cx, w, retry.clone()), "A's own Retry");
     button(cx, w, retry);
     assert_eq!(last(cx, &view).body, a, "the Retry is A's");
     assert_eq!(state(cx, &view, &a), Some(cards_spec::memo::State::Sending));
     refused(cx, w, &view, "busy");
     // A Retry makes A the newest: its buttons are the block's then.
-    let keyed = format!("edit-button {p} Discard {}", key_of(&a));
+    let keyed = format!("edit-button {p} Discard {}", key_of(cx, &view, &a));
     let sel = if has(cx, w, keyed.clone()) { keyed } else { format!("edit-button {p} Discard") };
     button(cx, w, sel);
     assert_eq!(state(cx, &view, &a), None, "A's Discard");
@@ -1161,7 +1165,7 @@ fn an_ended_blocks_hand_back_is_in_the_dock_with_copy_and_discard(cx: &mut TestA
     idle(cx, w, &view);
     assert_eq!(state(cx, &view, &out.body), Some(cards_spec::memo::State::Unconfirmed));
     lands(cx, w, &view, agent("toolu_rm", json!([{"op":"remove","id":"p"}])));
-    let k = key_of(&out.body);
+    let k = key_of(cx, &view, &out.body);
     let line = format!("hand-back of p r1 · {}", delivery(cx, &view, &out.body));
     assert!(line.contains("hand-back not confirmed"), "{line}");
     assert!(has(cx, w, format!("dock-hand-back {line}")), "in the dock: {line}");

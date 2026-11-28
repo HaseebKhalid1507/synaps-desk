@@ -86,7 +86,7 @@ use crate::app::AppView;
 use crate::desires::{Carry, Ride, Riding};
 use crate::drafts::{DRAFT_FULL, DRAFT_MAX_BYTES, Draft};
 use crate::fonts::{self, TextPx as _};
-use crate::handback::{EditOut, Line1, SENDING, Staging};
+use crate::handback::{EditOut, EntryId, Line1, SENDING, Staging};
 use crate::live::LiveId;
 use crate::theme::{Metrics, Palette};
 
@@ -133,8 +133,10 @@ pub(crate) enum What {
     New {
         restore: Option<Box<Draft>>,
     },
-    Retry,
-    Resend,
+    /// Entry `id`'s Retry, its Resend: that entry's, never another of
+    /// its text.
+    Retry(EntryId),
+    Resend(EntryId),
 }
 
 /// An edit on its way to the wire (its notices' marks first, maybe): its
@@ -233,11 +235,6 @@ fn says(e: &bm::Entry) -> bool {
     !((e.state == State::InChat && e.retired.is_none()) || e.retired == Some(bm::Retired::Here))
 }
 
-/// Entry `body`'s key in a selector: its older lines' buttons carry it.
-pub(crate) fn entry_key(body: &str) -> u64 {
-    crate::blocks::hash_of(body) & 0xffff_ffff
-}
-
 impl AppView {
     /// Store `lid`'s board keys are checked against: the newest, drawn or
     /// waiting under the lease ([`AppView::bound_board`]'s, any store).
@@ -296,8 +293,8 @@ impl AppView {
         let d = drawn.as_deref();
         let memo = &self.model.memos.edits;
         match &s.what {
-            What::Retry if !memo.may_retry(session, &s.body, t, d) => return Err(crate::lease::CHANGED.into()),
-            What::Resend if !memo.may_resend(session, &s.body, t, d) => return Err(crate::lease::CHANGED.into()),
+            What::Retry(id) if !memo.may_retry(session, *id, t, d) => return Err(crate::lease::CHANGED.into()),
+            What::Resend(id) if !memo.may_resend(session, *id, t, d) => return Err(crate::lease::CHANGED.into()),
             _ => {}
         }
         let rode = match self.wish_board(s.lid) {
@@ -443,8 +440,8 @@ impl AppView {
                 }
                 Staging::Send(memo.stage_hand_back(&session, &edit, &l1, &trailer, t, d, now)?)
             }
-            What::Retry => Staging::Send(memo.stage_retry(&session, &s.body, &trailer, t, d, now).ok_or(crate::lease::CHANGED)?),
-            What::Resend => memo.stage_resend(&session, &s.body, &trailer, t, d, now),
+            What::Retry(id) => Staging::Send(memo.stage_retry(&session, *id, &trailer, t, d, now).ok_or(crate::lease::CHANGED)?),
+            What::Resend(id) => memo.stage_resend(&session, *id, &trailer, t, d, now),
         };
         let staged = match staged {
             Staging::Send(st) => st,
@@ -470,24 +467,23 @@ impl AppView {
     }
 
     /// Retry, Resend or Discard (`what` none) of this desk's hand-back
-    /// `body` of block `id`'s incarnation `tag`, in the pane acted on: that
-    /// entry's, whichever is newest.
-    pub(crate) fn edit_again(&mut self, id: &Ref, tag: Tag, body: &str, what: Option<What>, cx: &mut Context<Self>) {
+    /// entry `entry` of block `id`'s incarnation `tag`, in the pane acted
+    /// on: that entry's, whatever else keeps its text.
+    pub(crate) fn edit_again(&mut self, id: &Ref, tag: Tag, entry: EntryId, what: Option<fn(EntryId) -> What>, cx: &mut Context<Self>) {
         let lid = self.panes.cur.live;
         let row = crate::blocks::row_id(id);
         let Some(session) = self.model.lives[lid].active.as_ref().map(|a| a.session_id.clone()) else { return };
-        if self.model.memos.edits.get(&session, body).is_none() {
-            return;
-        }
-        let Some(what) = what else {
-            self.model.memos.edits.forget(&session, body);
+        let Some(body) = self.model.memos.edits.entry(&session, entry).map(|e| e.text.clone()) else { return };
+        let Some(what) = what.map(|w| w(entry)) else {
+            self.model.memos.edits.forget(&session, entry);
             log::info!(target: "synaps_desktop::handback", "hand-back of {id}: discarded");
             self.after_card(row, cx);
             return;
         };
-        let r = self.model.card_gate(lid).and_then(|(seq, session)| {
-            self.send_edit(&session, EditSend { lid, seq, row, tag, body: body.to_string(), what, key: None }, cx)
-        });
+        let r = self
+            .model
+            .card_gate(lid)
+            .and_then(|(seq, session)| self.send_edit(&session, EditSend { lid, seq, row, tag, body, what, key: None }, cx));
         if let Err(why) = r {
             self.panes.cur.edit.note = Some((row, why));
         }
@@ -625,16 +621,16 @@ impl AppView {
 
     /// Block `s`'s delivery lines (row `id`): every hand-back of its
     /// incarnation this desk keeps while it says something, oldest first,
-    /// each with its own buttons (module docs). The newest one's buttons
-    /// are the block's (`edit-button {row} Retry`); an older one's carry its
-    /// key ([`entry_key`]).
+    /// each with its own buttons, aimed at its entry by id (module docs).
+    /// The newest one's buttons are the block's (`edit-button {row}
+    /// Retry`); an older one's carry its id (`edit-button {row} Retry 7`).
     pub(crate) fn edit_delivery(&self, s: &Shown, id: u64, p: &Palette, m: &Metrics, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lid = self.panes.cur.live;
         let l = &self.model.lives[lid];
         let session = l.active.as_ref()?.session_id.clone();
-        let all: Vec<&bm::Entry> = self.model.memos.edits.of_incarnation(&session, &s.block.id, s.block.tag).collect();
-        let newest = all.last().map(|e| e.text.clone());
-        let lines: Vec<&bm::Entry> = all.into_iter().filter(|e| says(e)).collect();
+        let all = self.model.memos.edits.of_incarnation(&session, &s.block.id, s.block.tag);
+        let newest = all.last().map(|x| x.0);
+        let lines: Vec<(EntryId, &bm::Entry)> = all.into_iter().filter(|(_, e)| says(e)).collect();
         if lines.is_empty() {
             return None;
         }
@@ -642,25 +638,25 @@ impl AppView {
         let gate = self.model.card_gate(lid).is_ok() && !self.edit_waits_on(lid, s.block.tag);
         let pane = self.panes.cur.id;
         let mut col = v_flex().w_full().gap(px(2.)).pb(px((6. * m.r).round()));
-        for e in lines {
+        for (eid, e) in lines {
             let (word, cause) = crate::handback::words(e);
             let text = match cause {
                 Some(c) => format!("{word} · {c}"),
                 None => word.to_string(),
             };
-            let retry = gate && self.model.memos.edits.may_retry(&session, &e.text, &l.transcript, drawn.as_deref());
-            let resend = gate && self.model.memos.edits.may_resend(&session, &e.text, &l.transcript, drawn.as_deref());
+            let retry = gate && self.model.memos.edits.may_retry(&session, eid, &l.transcript, drawn.as_deref());
+            let resend = gate && self.model.memos.edits.may_resend(&session, eid, &l.transcript, drawn.as_deref());
             let discard = !e.in_flight();
-            let key = (newest.as_deref() != Some(e.text.as_str())).then(|| entry_key(&e.text));
-            let (bid, tag, body) = (s.block.id.clone(), s.block.tag, e.text.clone());
-            let button = |label: &'static str, what: fn() -> Option<What>| {
-                let (bid, body) = (bid.clone(), body.clone());
+            let key = (newest != Some(eid)).then_some(eid.0);
+            let (bid, tag) = (s.block.id.clone(), s.block.tag);
+            let button = |label: &'static str, what: Option<fn(EntryId) -> What>| {
+                let bid = bid.clone();
                 let sel = match key {
                     Some(k) => format!("edit-button {id} {label} {k}"),
                     None => format!("edit-button {id} {label}"),
                 };
                 div()
-                    .id((label, id ^ key.unwrap_or(0)))
+                    .id((label, eid.0))
                     .flex_none()
                     .px(px(8.))
                     .cursor_pointer()
@@ -672,7 +668,7 @@ impl AppView {
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
-                        this.in_pane(pane, |this| this.edit_again(&bid, tag, &body, what(), cx));
+                        this.in_pane(pane, |this| this.edit_again(&bid, tag, eid, what, cx));
                     }))
             };
             let tt = text.clone();
@@ -694,9 +690,9 @@ impl AppView {
                             .text_color(if e.in_flight() { p.dim_t } else { p.warn })
                             .child(text),
                     )
-                    .when(retry, |d| d.child(button("Retry", || Some(What::Retry))))
-                    .when(resend, |d| d.child(button("Resend", || Some(What::Resend))))
-                    .when(discard, |d| d.child(button("Discard", || None))),
+                    .when(retry, |d| d.child(button("Retry", Some(What::Retry))))
+                    .when(resend, |d| d.child(button("Resend", Some(What::Resend))))
+                    .when(discard, |d| d.child(button("Discard", None))),
             );
         }
         Some(col.into_any_element())
@@ -706,8 +702,8 @@ impl AppView {
     /// board (replaced, removed, compacted away) while they say something
     /// (module docs): what the drafts dock lists, each with Copy (its line
     /// 1's words) and Discard, never a Resend (§3.7: it would apply
-    /// nothing). Their body and words.
-    pub(crate) fn ended_hand_backs(&self) -> Vec<(String, String)> {
+    /// nothing). Their entries' ids and words, oldest first.
+    pub(crate) fn ended_hand_backs(&self) -> Vec<(EntryId, String)> {
         let lid = self.panes.cur.live;
         let l = &self.model.lives[lid];
         let Some(session) = l.active.as_ref().map(|a| a.session_id.as_str()) else { return Vec::new() };
@@ -717,22 +713,24 @@ impl AppView {
             .memos
             .edits
             .entries(session)
-            .filter(|e| says(e) && !bm::Edits::live(&edits, &e.id, &e.of))
-            .map(|e| {
+            .into_iter()
+            .filter(|(_, e)| says(e) && !bm::Edits::live(&edits, &e.id, &e.of))
+            .map(|(eid, e)| {
                 let (word, cause) = crate::handback::words(e);
                 let w = match cause {
                     Some(c) => format!("{word} · {c}"),
                     None => word.to_string(),
                 };
-                (e.text.clone(), format!("hand-back of {} r{} · {w}", e.id, e.base))
+                (eid, format!("hand-back of {} r{} · {w}", e.id, e.base))
             })
             .collect()
     }
 
-    /// The dock's Copy on hand-back `body`: its line 1's words into the
-    /// composer, its entry discarded.
-    pub(crate) fn hand_back_copy(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// The dock's Copy on hand-back entry `entry`: its line 1's words into
+    /// the composer, its entry discarded.
+    pub(crate) fn hand_back_copy(&mut self, entry: EntryId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.model.lives[self.panes.cur.live].active.as_ref().map(|a| a.session_id.clone()) else { return };
+        let Some(body) = self.model.memos.edits.entry(&session, entry).map(|e| e.text.clone()) else { return };
         let line1 = body.split('\n').next().unwrap_or_default();
         let words = line1.split_once("] ").map_or(line1, |(_, w)| w).to_string();
         let c = self.panes.cur.composer.clone();
@@ -742,15 +740,15 @@ impl AppView {
             s.set_value(text, window, cx);
             s.focus(window, cx);
         });
-        self.model.memos.edits.forget(&session, body);
+        self.model.memos.edits.forget(&session, entry);
         log::info!(target: "synaps_desktop::handback", "an ended block's hand-back: copied to the composer");
         cx.notify();
     }
 
-    /// The dock's Discard on hand-back `body`.
-    pub(crate) fn hand_back_discard(&mut self, body: &str, cx: &mut Context<Self>) {
+    /// The dock's Discard on hand-back entry `entry`.
+    pub(crate) fn hand_back_discard(&mut self, entry: EntryId, cx: &mut Context<Self>) {
         let Some(session) = self.model.lives[self.panes.cur.live].active.as_ref().map(|a| a.session_id.clone()) else { return };
-        self.model.memos.edits.forget(&session, body);
+        self.model.memos.edits.forget(&session, entry);
         log::info!(target: "synaps_desktop::handback", "an ended block's hand-back: discarded");
         cx.notify();
     }

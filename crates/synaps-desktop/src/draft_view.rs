@@ -1901,10 +1901,9 @@ impl AppView {
                     .child(act("Discard", false)),
             );
         }
-        for (body, words) in ended {
-            let key = crate::handback_view::entry_key(&body);
+        for (entry, words) in ended {
+            let key = entry.0;
             let act = |label: &'static str, copy: bool| {
-                let body = body.clone();
                 div()
                     .id((label, key))
                     .flex_none()
@@ -1920,9 +1919,9 @@ impl AppView {
                         cx.stop_propagation();
                         this.in_pane(pane, |this| {
                             if copy {
-                                this.hand_back_copy(&body, window, cx);
+                                this.hand_back_copy(entry, window, cx);
                             } else {
-                                this.hand_back_discard(&body, cx);
+                                this.hand_back_discard(entry, cx);
                             }
                         });
                     }))

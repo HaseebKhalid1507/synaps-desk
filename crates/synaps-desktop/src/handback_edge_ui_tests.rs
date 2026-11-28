@@ -373,7 +373,11 @@ fn a_follow_into_a_session_with_a_memo_takes_the_hand_back_on_the_wire(cx: &mut 
     let retry = |cx: &mut TestAppContext, body: &str| {
         view.read_with(cx, |v, _| {
             let l = &v.model.lives[v.panes.cur.live];
-            v.model.memos.edits.may_retry(&t, body, &l.transcript, l.transcript.drawn().map(|d| &**d))
+            v.model
+                .memos
+                .edits
+                .id_of(&t, body)
+                .is_some_and(|id| v.model.memos.edits.may_retry(&t, id, &l.transcript, l.transcript.drawn().map(|d| &**d)))
         })
     };
     assert!(!retry(cx, &tp), "nor a Retry of T's own of p (another memo's) while ours is out");
