@@ -235,42 +235,161 @@ impl Family for Lock {
     }
 
     fn key(&self, pat: Pat, tick: Option<u32>) -> u32 {
-        let _ = (pat, tick);
-        0
+        match pat {
+            Pat::Run => turn_tick(tick),
+            Pat::Stream => tick.map_or(2, |t| (t / PER_BEAT) % 4),
+            Pat::Reconnect => tick.map_or(0, |t| (t / (2 * PER_BEAT)) % 2),
+            Pat::Queued | Pat::Needs => 0,
+        }
     }
 
     /// Running: the next tick while it turns, else the next step's first
     /// turning tick (NOTES: `u = tick % 20`; 6 wakes a step). Streaming:
     /// the next beat. Reconnecting: every other beat.
     fn next_change(&self, pat: Pat, tick: u32) -> Option<u32> {
-        let _ = (pat, tick);
-        None
+        match pat {
+            Pat::Run => {
+                let u = tick % STEP;
+                Some(if u < TURN { tick + 1 } else { tick - u + STEP + 1 })
+            }
+            Pat::Stream => Some((tick / PER_BEAT + 1) * PER_BEAT),
+            Pat::Reconnect => Some((tick / (2 * PER_BEAT) + 1) * 2 * PER_BEAT),
+            Pat::Queued | Pat::Needs => None,
+        }
     }
 
     fn pose(&self, pen: &mut dyn Pen, n: f32, pat: Pat, tick: Option<u32>, ink: Ink) {
-        let _ = (pen, n, pat, tick, ink);
+        let g = geo(n);
+        match pat {
+            Pat::Run => {
+                match turn_tick(tick) {
+                    0 => brackets(pen, &g, 0., ink.mark, ALL),
+                    u => turned(pen, n, u, ink.mark),
+                }
+                pip(pen, n, g.pip, ink.mark);
+            }
+            // The reticle as a field, a line typing across it.
+            Pat::Stream => {
+                brackets(pen, &g, 0., ink.at(0.5), ALL);
+                let typed = self.key(pat, tick);
+                let (xs, y, h) = if n >= LIFE { ([3., 7., 11.], 6., 4.) } else { ([1., 4., 7.], 4., 2.) };
+                for (i, x) in xs.into_iter().enumerate() {
+                    pen.quad(x, y, 2., h, ink.at(if (i as u32) < typed { 1. } else { UNLIT }));
+                }
+            }
+            Pat::Queued => brackets(pen, &g, 0., ink.at(0.74), ALL),
+            Pat::Needs => self.needs(pen, n, None, 0., ink),
+            // Searching: the two diagonals answer each other.
+            Pat::Reconnect => {
+                let pair = if self.key(pat, tick) == 1 { 0b1010 } else { 0b0101 };
+                brackets(pen, &g, 0., ink.at(0.22), ALL & !pair);
+                brackets(pen, &g, 0., ink.at(0.9), pair);
+            }
+        }
     }
 
     /// Locked on: the reticle squared up as a crosshair (the app's plus),
     /// its ticks closing in from 4 px out over 320 ms `out` as it pings;
     /// its pip breathing after.
     fn needs(&self, pen: &mut dyn Pen, n: f32, ping: Option<f32>, breath: f32, ink: Ink) {
-        let _ = (pen, n, ping, breath, ink);
+        let k = ping.map_or(1., |p| shot(SIG.mul_f32(p.clamp(0., 1.)), Duration::ZERO, ms(320), &ease::OUT));
+        let off = (1. - k) * 4.;
+        let c = ink.at((0.3 + k).min(1.));
+        let (len, e) = if n >= LIFE { (3., 2.) } else { (2., 1.) };
+        let m = n / 2. - 1.;
+        pen.quad(m, e - off, 2., len, c);
+        pen.quad(m, n - e - len + off, 2., len, c);
+        pen.quad(e - off, m, len, 2., c);
+        pen.quad(n - e - len + off, m, len, 2., c);
+        pip(pen, n, geo(n).pip, ink.at(1. - 0.6 * breath));
     }
 
     /// At 16 px the brackets are a mark's frame (the round ring's place).
     fn frame16(&self, pen: &mut dyn Pen, c: Hsla) {
-        let _ = (pen, c);
+        brackets(pen, &geo(LIFE), 0., c, ALL);
     }
 
     fn owns(&self, ch: &Change) -> Option<Duration> {
-        let _ = ch;
-        None
+        match (ch.from, ch.to) {
+            (f, Show::Mark(Outcome::Done)) if f.live() => Some(settle_len(Outcome::Done, ms(140), ch.tones)),
+            (f, Show::Mark(_)) if f.live() => Some(ms(310)),
+            (Show::Pat(Pat::Queued), t) if t.live() => Some(ms(260)),
+            _ => None,
+        }
     }
 
     fn change(&self, pen: &mut dyn Pen, n: f32, ch: &Change, t: Duration) -> Moving {
-        let _ = (pen, n, ch, t);
-        Moving::Frame
+        let g = geo(n);
+        let (c, ps, ground) = (n / 2., g.pip, ch.ground);
+        match ch.to {
+            // Release: the brackets turn once more, close on the centre and
+            // are gone; the pip fades; the tick is what is left.
+            Show::Mark(Outcome::Done) => {
+                let k = shot(t, Duration::ZERO, ms(170), &ease::INOUT);
+                if k < 1. {
+                    let shape: Vec<[f32; 4]> = rects(&g, k * (g.s / 2. - g.th), ALL).collect();
+                    turned_free(pen, n, &shape, k * FRAC_PI_2, mix(ground, ch.old, 1. - 0.7 * k));
+                }
+                if t < ms(120) {
+                    pip(pen, n, ps, mix(ground, ch.old, 1. - shot(t, ms(40), ms(80), &ease::OUT)));
+                }
+                settle(pen, n, Outcome::Done, t, ms(140), None, ch.tones);
+                settle_moving(t, ms(140))
+            }
+            // The brackets stay as the mark's frame (they go at 10 px); the
+            // pip becomes the mark.
+            Show::Mark(o) => {
+                let tone = ch.tones.of(o, 0.);
+                let level = lerp(1., o.frame().unwrap_or(1.), shot(t, ms(60), BASE, &ease::OUT));
+                let col = mix(ch.old, tone, shot(t, Duration::ZERO, ms(90), &ease::OUT));
+                if o == Outcome::Cancelled {
+                    // The pip flattens into the dash.
+                    let k = shot(t, Duration::ZERO, ms(180), &ease::OUT);
+                    if n >= LIFE {
+                        brackets(pen, &g, 0., mix(ground, col, level), ALL);
+                    } else if t < ms(180) {
+                        brackets(pen, &g, 0., mix(ground, col, 1. - k), ALL);
+                    }
+                    if t < ms(180) {
+                        let d = if n >= LIFE { [5., 7.25, 6., 1.5] } else { [1., 4., 8., 2.] };
+                        let s0 = c - ps / 2.;
+                        pen.quad(lerp(s0, d[0], k), lerp(s0, d[1], k), lerp(ps, d[2], k), lerp(ps, d[3], k), col);
+                    } else {
+                        mark(pen, n, o, 1., tone);
+                    }
+                    return Moving::Frame;
+                }
+                // Failed kicks out 1.5 px and back as it turns `err`.
+                if n >= LIFE {
+                    let kick = if o == Outcome::Failed { -1.5 * (PI * shot(t, Duration::ZERO, ms(220), &ease::OUT)).sin() } else { 0. };
+                    brackets(pen, &g, kick, mix(ground, col, level), ALL);
+                } else if t < ms(160) {
+                    brackets(pen, &g, 0., mix(ground, col, 1. - shot(t, Duration::ZERO, ms(160), &ease::OUT)), ALL);
+                }
+                // The pip turns 45° and shrinks as the mark writes on.
+                if t < ms(110) {
+                    let k = shot(t, Duration::ZERO, ms(110), &ease::INOUT);
+                    let s0 = c - ps / 2.;
+                    turned_free(pen, n, &[[s0, s0, ps, ps]], k * FRAC_PI_4, mix(ground, col, 1. - k * 0.999));
+                }
+                mark(pen, n, o, shot(t, ms(70), BASE - ms(40), &ease::LINEAR), tone);
+                Moving::Frame
+            }
+            // Acquire (queued → running): the pip lands, the brackets come
+            // up to full and take their first turn 30 ms in.
+            Show::Pat(_) => {
+                let k = shot(t, Duration::ZERO, ms(140), &ease::OUT);
+                let u = (t.saturating_sub(ms(30)).as_nanos() / TICK.as_nanos()) as u32;
+                let col = mix(ground, ch.new, lerp(0.74, 1., k));
+                if t > ms(30) && (1..TURN).contains(&u) {
+                    turned(pen, n, u, col);
+                } else {
+                    brackets(pen, &g, 0., col, ALL);
+                }
+                pip(pen, n, ps * k, ch.new);
+                Moving::Frame
+            }
+        }
     }
 }
 

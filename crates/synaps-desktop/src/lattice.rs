@@ -118,39 +118,108 @@ impl Family for Phosphor {
     }
 
     fn key(&self, pat: Pat, tick: Option<u32>) -> u32 {
-        let _ = (pat, tick);
-        0
+        let b = beat(tick);
+        match pat {
+            Pat::Run => b.map_or(2, |b| b % LAP),
+            Pat::Stream => b.map_or(2, |b| b % 4),
+            Pat::Reconnect => b.map_or(0, |b| b % 8),
+            Pat::Queued | Pat::Needs => 0,
+        }
     }
 
     /// Every beat while it moves.
     fn next_change(&self, pat: Pat, tick: u32) -> Option<u32> {
-        let _ = (pat, tick);
-        None
+        pat.ambient().then(|| (tick / PER_BEAT + 1) * PER_BEAT)
     }
 
     fn pose(&self, pen: &mut dyn Pen, n: f32, pat: Pat, tick: Option<u32>, ink: Ink) {
-        let _ = (pen, n, pat, tick, ink);
+        if pat == Pat::Needs {
+            return self.needs(pen, n, None, 0., ink);
+        }
+        paint(pen, n, &grid(pat, beat(tick)), ink);
     }
 
     /// The app's ping: a wave from the centre to the edges to the corners,
     /// lighting each as it passes, once; then the centre breathes.
     fn needs(&self, pen: &mut dyn Pen, n: f32, ping: Option<f32>, breath: f32, ink: Ink) {
-        let _ = (pen, n, ping, breath, ink);
+        let mut d = grid(Pat::Needs, None);
+        if let Some(k) = ping {
+            let f = k * 4.;
+            for (i, dot) in d.iter_mut().enumerate() {
+                let ring = match i {
+                    4 => 0.,
+                    1 | 3 | 5 | 7 => 1.,
+                    _ => 2.,
+                };
+                let boost = (1. - (ring - f).abs()).max(0.);
+                if boost > 0.5 {
+                    *dot = (1., true);
+                } else if boost > 0.2 && dot.0 < 0.45 {
+                    *dot = (0.45, false);
+                }
+            }
+        }
+        d[4].0 *= 1. - 0.6 * breath;
+        paint(pen, n, &d, ink);
     }
 
     /// The app's round ring (`life/ring.svg`).
     fn frame16(&self, pen: &mut dyn Pen, c: Hsla) {
-        let _ = (pen, c);
+        pen.sprite(SharedString::new_static(crate::glyph::LIFE_RING), 0., 0., LIFE, c);
     }
 
     fn owns(&self, ch: &Change) -> Option<Duration> {
-        let _ = ch;
-        None
+        match (ch.from, ch.to) {
+            (f, Show::Mark(o)) if f.live() => Some(settle_len(o, lead(o), ch.tones)),
+            (Show::Pat(Pat::Queued), Show::Pat(_)) => Some(ms(250)),
+            (Show::Pat(_), Show::Pat(_)) => Some(2 * TURN),
+            _ => None,
+        }
     }
 
     fn change(&self, pen: &mut dyn Pen, n: f32, ch: &Change, t: Duration) -> Moving {
-        let _ = (pen, n, ch, t);
-        Moving::Frame
+        match (ch.from, ch.to) {
+            // Fuse: every dot blooms full for 90 ms, then they go out
+            // diagonal by diagonal under the mark (cancelled: no fuse, the
+            // old pose goes out).
+            (Show::Pat(from), Show::Mark(o)) => {
+                let old = grid(from, beat(ch.old_tick));
+                let cancel = o == Outcome::Cancelled;
+                let start = if cancel { Duration::ZERO } else { ms(90) };
+                let mut d = [(0., false); 9];
+                for (i, dot) in d.iter_mut().enumerate() {
+                    *dot = if !cancel && t < ms(90) {
+                        (1., true)
+                    } else {
+                        let k = 1. - shot(t, start + STAGGER * diag(i), QUICK, &ease::LINEAR);
+                        ((if cancel { old[i].0 } else { 0.74 }) * k, !cancel)
+                    };
+                }
+                paint(pen, n, &d, ch.old_ink());
+                settle(pen, n, o, t, lead(o), Some(ch.ground), ch.tones);
+                settle_moving(t, lead(o))
+            }
+            // Ignite: the core blooms, and the new form leaves from it.
+            (Show::Pat(Pat::Queued), Show::Pat(to)) => {
+                let k = shot(t, Duration::ZERO, ms(250), &ease::OUT);
+                let new = grid(to, beat(ch.new_tick));
+                let mut d = new;
+                for (i, dot) in d.iter_mut().enumerate() {
+                    let from = if i == 4 { 1. } else { UN };
+                    *dot = (lerp(from, new[i].0, k), new[i].1 || (i == 4 && t < ms(130)));
+                }
+                paint(pen, n, &d, ch.new_ink());
+                Moving::Frame
+            }
+            // H2's turn, kept: the old pattern turned an eighth, then the
+            // new one arriving from an eighth back.
+            (Show::Pat(from), Show::Pat(to)) => {
+                let d = if t < TURN { turn(grid(from, beat(ch.old_tick)), 1) } else { turn(grid(to, beat(ch.new_tick)), -1) };
+                paint(pen, n, &d, ch.new_ink());
+                Moving::Frame
+            }
+            _ => Moving::Frame,
+        }
     }
 }
 

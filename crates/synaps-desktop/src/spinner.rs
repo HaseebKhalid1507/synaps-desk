@@ -79,8 +79,15 @@ impl SpinnerStyle {
     /// [`ENV`] for a run, else the saved choice, else Lock. A name it does
     /// not know is said (and the next source taken).
     pub(crate) fn resolve(env: Option<&str>, saved: Option<&str>) -> (SpinnerStyle, Vec<String>) {
-        let _ = (env, saved);
-        (SpinnerStyle::default(), Vec::new())
+        let mut said = Vec::new();
+        for (from, v) in [(ENV, env), ("settings.json's spinner", saved)] {
+            let Some(v) = v else { continue };
+            match SpinnerStyle::parse(v) {
+                Some(s) => return (s, said),
+                None => said.push(format!("{from} takes {}: {v}", SpinnerStyle::ALL.map(SpinnerStyle::key).join(", "))),
+            }
+        }
+        (SpinnerStyle::default(), said)
     }
 }
 
