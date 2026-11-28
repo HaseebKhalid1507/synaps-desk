@@ -486,3 +486,242 @@ fn an_entry_a_sent_draft_owns_stays_until_the_draft_goes() {
     h.pinned(Vec::new());
     assert!(h.may_hand_back("s16", &e, &l1, &t, Some(&d)).is_ok(), "unpinned: it is");
 }
+
+/// What a hand-back that needs B4 to evict, in a memo whose settled
+/// entries a sent draft owns, says; and the same edit as one a sent draft
+/// owns.
+const DRAWN_FULL: &str = "32 edits kept · waiting for the board to read what's in the chat";
+const DRAWN_SAME: &str = "this edit is in the chat · waiting for the board to read it";
+
+/// 32 plans `p0`…`p31` (`fix`, `deploy`): their board, drawn.
+fn plans_32() -> (State, Drawn) {
+    let many: Vec<Value> = (0..bm::CAP).map(|k| plan(&format!("p{k}"))).collect();
+    let st = board(&many);
+    let d = drawn(st.clone());
+    (st, d)
+}
+
+fn skip_fix(st: &State, k: usize) -> Edit {
+    edit(st, &format!("p{k}"), json!({"steps.fix.state":"skipped"}))
+}
+
+fn rename_deploy(st: &State, k: usize, label: &str) -> Edit {
+    edit(st, &format!("p{k}"), json!({"steps.deploy.label": label}))
+}
+
+/// A hand-back of `e` on `session`.
+fn send(h: &mut HandBacks, session: &str, e: &Edit, d: &Drawn) -> Result<String, String> {
+    h.hand_back(session, e, &line1("edit"), &Trailer::default(), &Transcript::new(), Some(d), Instant::now())
+}
+
+/// Whether `e` may be handed back on `session`, or why not.
+fn may(h: &HandBacks, session: &str, e: &Edit, d: &Drawn) -> Result<(), String> {
+    h.may_hand_back(session, e, &line1("edit"), &Transcript::new(), Some(d))
+}
+
+/// `session`'s hand-back `x` refused: not sent.
+fn refuse(h: &mut HandBacks, session: &str, x: &str) {
+    assert!(h.refused(session, x, "busy", Instant::now()), "refused");
+}
+
+/// `session`'s hand-back `x` echoed and taken in: in the chat. Its id.
+fn in_chat(h: &mut HandBacks, session: &str, x: &str) -> EntryId {
+    use cards_spec::memo::Event as Ev;
+    h.on(session, Ev::Echo { text: x, driver: false }, Instant::now());
+    h.on(session, Ev::Delivered { text: x }, Instant::now());
+    let id = h.id_of(session, x).expect("kept");
+    assert_eq!(h.entry(session, id).map(|e| e.state), Some(cards_spec::memo::State::InChat));
+    id
+}
+
+/// Shady #115 R5-1 (P2): B4's own eviction, in a memo at its cap, never
+/// takes an entry a sent draft owns ([`HandBacks::pin`]). `s` keeps X in
+/// the chat, pinned, then 31 not sent: one memo, full. A disjoint
+/// hand-back would have B4 evict X, its only settled entry: refused, by
+/// its admission and as it is staged, and nothing changes. Unpinned, it
+/// goes, B4 evicting X. Then X, pinned, is the oldest of three in the
+/// chat (X2, pinned too, then Y): the hand-back goes, Y in X's place, not
+/// X2. Then X, pinned, is
+/// the oldest retired, Y in the chat and R retired after it: R goes,
+/// retired ones first, as B4's own order.
+#[test]
+fn a_full_memos_own_eviction_spares_what_a_sent_draft_owns() {
+    let (st, d) = plans_32();
+    let disjoint = rename_deploy(&st, 0, "Ship 0");
+    let mut h = HandBacks::default();
+    let x = send(&mut h, "s", &rename_deploy(&st, 31, "Ship"), &d).expect("room");
+    let ours = in_chat(&mut h, "s", &x);
+    h.pin(ours);
+    for k in 0..bm::CAP - 1 {
+        let y = send(&mut h, "s", &skip_fix(&st, k), &d).expect("room");
+        refuse(&mut h, "s", &y);
+    }
+    let before: Vec<(EntryId, bm::Entry)> = h.entries("s").into_iter().map(|(i, e)| (i, e.clone())).collect();
+    assert_eq!(before.len(), bm::CAP);
+    assert_eq!(may(&h, "s", &disjoint, &d).err().as_deref(), Some(DRAWN_FULL), "B4 would evict X: refused");
+    assert_eq!(send(&mut h, "s", &disjoint, &d).err().as_deref(), Some(DRAWN_FULL), "staged too");
+    let after: Vec<(EntryId, bm::Entry)> = h.entries("s").into_iter().map(|(i, e)| (i, e.clone())).collect();
+    assert_eq!(after, before, "nothing changed: X stays");
+    h.pinned(Vec::new());
+    assert!(send(&mut h, "s", &disjoint, &d).is_ok(), "unpinned: it goes");
+    assert!(h.entry("s", ours).is_none(), "B4 evicts X");
+    assert_eq!(count(h.entries("s")), bm::CAP);
+
+    // X, pinned, then X2, pinned too, then 29 not sent, then Y in the chat.
+    let mut h = HandBacks::default();
+    let x = send(&mut h, "s", &rename_deploy(&st, 31, "Ship"), &d).expect("room");
+    let ours = in_chat(&mut h, "s", &x);
+    h.pin(ours);
+    let x2 = send(&mut h, "s", &rename_deploy(&st, 29, "Ship 29"), &d).expect("room");
+    let ours2 = in_chat(&mut h, "s", &x2);
+    h.pin(ours2);
+    for k in 0..bm::CAP - 3 {
+        let y = send(&mut h, "s", &skip_fix(&st, k), &d).expect("room");
+        refuse(&mut h, "s", &y);
+    }
+    let y = send(&mut h, "s", &rename_deploy(&st, 30, "Ship 30"), &d).expect("room");
+    let theirs = in_chat(&mut h, "s", &y);
+    assert_eq!(count(h.entries("s")), bm::CAP);
+    assert!(may(&h, "s", &disjoint, &d).is_ok(), "Y can go");
+    assert!(send(&mut h, "s", &disjoint, &d).is_ok(), "it goes");
+    assert!(h.entry("s", ours).is_some(), "X stays");
+    assert!(h.entry("s", ours2).is_some(), "X2 stays: pinned too");
+    assert!(h.entry("s", theirs).is_none(), "Y in its place");
+    assert_eq!(count(h.entries("s")), bm::CAP);
+
+    // X, pinned and retired (a later edit covers it, not sent); Y in the
+    // chat; R not sent, retired (a later edit covers it, not sent); 27 not
+    // sent.
+    let mut h = HandBacks::default();
+    let x = send(&mut h, "s", &rename_deploy(&st, 31, "Ship"), &d).expect("room");
+    let ours = in_chat(&mut h, "s", &x);
+    h.pin(ours);
+    let c = send(&mut h, "s", &rename_deploy(&st, 31, "Ship again"), &d).expect("room");
+    refuse(&mut h, "s", &c);
+    assert!(h.entry("s", ours).is_some_and(|e| e.retired.is_some()), "X retired");
+    let y = send(&mut h, "s", &rename_deploy(&st, 30, "Ship 30"), &d).expect("room");
+    let theirs = in_chat(&mut h, "s", &y);
+    let r = send(&mut h, "s", &skip_fix(&st, 29), &d).expect("room");
+    refuse(&mut h, "s", &r);
+    let rid = h.id_of("s", &r).unwrap();
+    let r2 = send(&mut h, "s", &edit(&st, "p29", json!({"steps.fix.state":"todo"})), &d).expect("room");
+    refuse(&mut h, "s", &r2);
+    assert!(h.entry("s", rid).is_some_and(|e| e.retired.is_some()), "R retired");
+    for k in 0..bm::CAP - 5 {
+        let z = send(&mut h, "s", &skip_fix(&st, k), &d).expect("room");
+        refuse(&mut h, "s", &z);
+    }
+    assert_eq!(count(h.entries("s")), bm::CAP);
+    assert!(send(&mut h, "s", &disjoint, &d).is_ok(), "it goes");
+    assert!(h.entry("s", ours).is_some(), "X stays");
+    assert!(h.entry("s", rid).is_none(), "R, retired, in its place");
+    assert!(h.entry("s", theirs).is_some(), "not Y, in the chat");
+    assert_eq!(count(h.entries("s")), bm::CAP);
+}
+
+/// Shady #115 R5-1 (P2), through another memo: `s` keeps X in the chat,
+/// pinned, then 31 not sent (one memo, full); `t` keeps p20's skip, not
+/// sent. `s` follows to `t`: X's memo is `t`'s second (33 kept). p20's
+/// skip again goes into `t`'s own memo (it keeps p20's), and B4's reading
+/// of it in X's memo would evict X: refused, by its admission and as it
+/// is staged, and nothing changes. Unpinned, it goes, X evicted from its
+/// memo, the session at 32. Then where something else can go: `t` keeps
+/// X in the chat, pinned, and retired (a later edit covers it, not sent),
+/// 29 not sent, and C, p20's skip, not sent (one memo, full); `s` a rename
+/// of p20's `deploy`, not sent. `s` follows to `t`. p20's skip and rename
+/// of `fix` goes into the memo `s` brought (the newest that keeps p20's);
+/// in `t`'s own it covers C (retired), and B4 would evict X, the oldest
+/// retired: C goes in its place, and X stays.
+#[test]
+fn a_full_memo_a_hand_back_covers_spares_what_a_sent_draft_owns() {
+    let (st, d) = plans_32();
+    let mut h = HandBacks::default();
+    let x = send(&mut h, "s", &rename_deploy(&st, 31, "Ship"), &d).expect("room");
+    let ours = in_chat(&mut h, "s", &x);
+    h.pin(ours);
+    for k in 0..16 {
+        let y = send(&mut h, "s", &skip_fix(&st, k), &d).expect("room");
+        refuse(&mut h, "s", &y);
+    }
+    for k in 0..15 {
+        let y = send(&mut h, "s", &rename_deploy(&st, k, "Ship k"), &d).expect("room");
+        refuse(&mut h, "s", &y);
+    }
+    let z = skip_fix(&st, 20);
+    let y = send(&mut h, "t", &z, &d).expect("room");
+    refuse(&mut h, "t", &y);
+    h.follow("s", "t", Instant::now());
+    let before: Vec<(EntryId, bm::Entry)> = h.entries("t").into_iter().map(|(i, e)| (i, e.clone())).collect();
+    assert_eq!(before.len(), bm::CAP + 1, "33 kept");
+    assert_eq!(h.of("t").len(), 2, "two memos");
+    assert_eq!(may(&h, "t", &z, &d).err().as_deref(), Some(DRAWN_FULL), "B4 would evict X in its memo: refused");
+    assert_eq!(send(&mut h, "t", &z, &d).err().as_deref(), Some(DRAWN_FULL), "staged too");
+    let after: Vec<(EntryId, bm::Entry)> = h.entries("t").into_iter().map(|(i, e)| (i, e.clone())).collect();
+    assert_eq!(after, before, "nothing changed: X stays");
+    h.pinned(Vec::new());
+    assert!(send(&mut h, "t", &z, &d).is_ok(), "unpinned: it goes");
+    assert!(h.entry("t", ours).is_none(), "X evicted from its memo");
+    assert_eq!(count(h.entries("t")), bm::CAP);
+
+    let mut h = HandBacks::default();
+    let x = send(&mut h, "t", &rename_deploy(&st, 31, "Ship"), &d).expect("room");
+    let ours = in_chat(&mut h, "t", &x);
+    h.pin(ours);
+    let again = send(&mut h, "t", &rename_deploy(&st, 31, "Ship again"), &d).expect("room");
+    refuse(&mut h, "t", &again);
+    assert!(h.entry("t", ours).is_some_and(|e| e.retired.is_some()), "X retired");
+    for k in 0..bm::CAP - 3 {
+        let y = send(&mut h, "t", &rename_deploy(&st, k, "Ship k"), &d).expect("room");
+        refuse(&mut h, "t", &y);
+    }
+    let c = send(&mut h, "t", &skip_fix(&st, 20), &d).expect("room");
+    refuse(&mut h, "t", &c);
+    let cid = h.id_of("t", &c).unwrap();
+    let y = send(&mut h, "s", &rename_deploy(&st, 20, "Other"), &d).expect("room");
+    refuse(&mut h, "s", &y);
+    h.follow("s", "t", Instant::now());
+    assert_eq!(h.of("t").len(), 2, "two memos");
+    assert_eq!(count(h.entries("t")), bm::CAP + 1, "33 kept");
+    let z = edit(&st, "p20", json!({"steps.fix.state":"skipped","steps.fix.label":"Fixed"}));
+    assert!(may(&h, "t", &z, &d).is_ok(), "C can go");
+    assert!(send(&mut h, "t", &z, &d).is_ok(), "it goes");
+    assert!(h.entry("t", ours).is_some_and(|e| e.retired.is_some()), "X stays");
+    assert!(h.entry("t", cid).is_none(), "C, covered, in its place");
+    assert!(h.id_of("t", &again).is_some(), "nothing else of t's went");
+    assert_eq!(count(h.entries("t")), bm::CAP + 1, "33: X pinned, the rest recoverable");
+}
+
+/// Shady #115 R5-1, the same edit again (B4 replaces its entry): `s` keeps
+/// X in the chat, pinned. X's edit again is refused, by its admission and
+/// as it is staged, and X stays; unpinned, it goes, X's entry replaced.
+/// Then through another memo: `t` keeps X, pinned, and `s` a skip of
+/// p5's `fix`, not sent; `s` follows to `t`. X's edit goes into the memo
+/// `s` brought (the newest that keeps p5's), and B4's reading of it in
+/// `t`'s own would replace X: refused, and X stays.
+#[test]
+fn the_same_edit_as_a_sent_drafts_entry_waits_for_its_draft() {
+    let (st, d) = plans_32();
+    let e = rename_deploy(&st, 5, "Ship");
+    let mut h = HandBacks::default();
+    let x = send(&mut h, "s", &e, &d).expect("room");
+    let ours = in_chat(&mut h, "s", &x);
+    h.pin(ours);
+    assert_eq!(may(&h, "s", &e, &d).err().as_deref(), Some(DRAWN_SAME), "it would replace X: refused");
+    assert_eq!(send(&mut h, "s", &e, &d).err().as_deref(), Some(DRAWN_SAME), "staged too");
+    assert_eq!(h.entry("s", ours).map(|e| e.state), Some(cards_spec::memo::State::InChat), "X stays");
+    h.pinned(Vec::new());
+    assert_eq!(send(&mut h, "s", &e, &d).as_deref(), Ok(x.as_str()), "unpinned: it goes");
+    assert!(h.entry("s", ours).is_none(), "X's entry replaced");
+
+    let mut h = HandBacks::default();
+    let x = send(&mut h, "t", &e, &d).expect("room");
+    let ours = in_chat(&mut h, "t", &x);
+    h.pin(ours);
+    let y = send(&mut h, "s", &skip_fix(&st, 5), &d).expect("room");
+    refuse(&mut h, "s", &y);
+    h.follow("s", "t", Instant::now());
+    assert_eq!(h.of("t").len(), 2, "two memos");
+    assert_eq!(may(&h, "t", &e, &d).err().as_deref(), Some(DRAWN_SAME), "it would replace X in t's own: refused");
+    assert_eq!(send(&mut h, "t", &e, &d).err().as_deref(), Some(DRAWN_SAME), "staged too");
+    assert_eq!(h.entry("t", ours).map(|e| e.state), Some(cards_spec::memo::State::InChat), "X stays");
+}

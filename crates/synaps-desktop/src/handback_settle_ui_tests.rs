@@ -1,13 +1,16 @@
-//! D8b's window tests for Shady #115 round 4 (synaps-cards `docs/blocks.md`
-//! v1.3 §1.8, §3.7): a sent draft is settled by its own entry, and a
-//! session past its cap gives back what settles.
+//! D8b's window tests for Shady #115 rounds 4 and 5 (synaps-cards
+//! `docs/blocks.md` v1.3 §1.8, §3.7): a sent draft is settled by its own
+//! entry, a session past its cap gives back what settles, and B4's own
+//! eviction never takes a sent draft's entry.
 //!
 //! The list: a sent draft whose session also keeps a retired twin of its
 //! text draws on, in the chat, until the board holds it (R4-1); a session
 //! that a follow left with 64 hand-backs to keep gives back its settled
 //! ones as they settle, by delivery and by its history, down to 32, and a
 //! sent draft's entry stays past the cap until its draft goes, even when
-//! a follow comes before the next frame (R4-2).
+//! a follow comes before the next frame (R4-2); a new hand-back that
+//! would have B4 evict a sent draft's entry for room, in its own memo or
+//! in another the session keeps, waits until the board holds it (R5-1).
 //!
 //! Each runs, unchanged, on the code before the fix.
 
@@ -455,4 +458,193 @@ fn nothing_between_a_send_and_the_next_frame_takes_a_sent_drafts_entry(cx: &mut 
     wait(cx, w, &view, 300);
     assert!(the_draft(cx, &view, "p").is_none(), "the board holds it: it goes");
     assert_eq!(all(cx, &view, &t).len(), n, "and X with it: 32");
+}
+
+// ── R5-1: B4's own eviction spares what a sent draft owns ───────────────
+
+/// What a hand-back that needs B4 to evict, in a memo whose settled
+/// entries a sent draft owns, says.
+const DRAWN_FULL: &str = "32 edits kept · waiting for the board to read what's in the chat";
+
+/// 16 notes `m0`…`m15`, then plans p and q (each `fix`, `test`, `deploy`).
+fn notes_and_plans() -> Vec<Value> {
+    let steps = json!([{"id":"fix","label":"Fix","state":"todo"},{"id":"test","label":"Test","state":"todo"},
+        {"id":"deploy","label":"Deploy","state":"todo"}]);
+    let mut h: Vec<Value> = call("toolu_m0", (0..16).map(put).collect()).into();
+    h.extend(call(
+        "toolu_p",
+        json!([{"op":"put","id":"p","kind":"plan","title":"Close the race","body":{"steps":steps}},
+            {"op":"put","id":"q","kind":"plan","title":"Ship it","body":{"steps":steps}}]),
+    ));
+    h
+}
+
+/// [`notes_and_plans`], whole, as [`settled_with`] holds it.
+fn notes_and_plans_history() -> Vec<Value> {
+    let mut h = vec![user("start")];
+    h.extend(notes_and_plans());
+    h.push(said_ok());
+    h
+}
+
+/// `session` keeps 31 hand-backs not sent, in one memo: m0…m15's text,
+/// m0…m14's title.
+fn refused_31(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str) {
+    for k in 0..16 {
+        let of = tag_of(cx, view, &format!("m{k}"));
+        for path in ["text", "title"].into_iter().filter(|p| k < 15 || *p == "text") {
+            let x = memo_hand_back(cx, view, session, &m_edit(&of, k, path, &format!("New {k}")));
+            memo_refused(cx, view, session, &x);
+        }
+    }
+}
+
+/// Mid-turn, p's `fix` skipped and handed back from its draft: X, a steer.
+fn x_from_ps_draft(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> crate::handback::EditOut {
+    turn(cx, w, view);
+    walk_take(cx, w, view, 1);
+    press(cx, w, "x");
+    press(cx, w, "enter");
+    let x = last(cx, view);
+    assert!(x.busy && x.body.starts_with("[block p ") && x.body.contains("steps.fix.state"), "a steer of p's skip: {}", x.body);
+    assert!(the_draft(cx, view, "p").is_some_and(|d| d.0.as_deref() == Some(x.body.as_str())), "its draft draws, sent");
+    x
+}
+
+/// q taken, its `fix` skipped, and Enter on its draft.
+fn hand_back_q(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    walk_take(cx, w, view, 0);
+    assert!(the_draft(cx, view, "q").is_some(), "q taken");
+    press(cx, w, "x");
+    press(cx, w, "enter");
+}
+
+/// Shady #115 R5-1 (P2), one memo: the session on screen keeps 31
+/// hand-backs not sent (16 notes' text, 15 notes' title). Mid-turn, p's
+/// skip of `fix` is handed back from its draft (X), the memo's 32nd. The
+/// engine takes X in; no row shows it: X is the memo's one settled
+/// entry, and its draft draws until the board holds it. q's skip of
+/// `fix`, disjoint, would have B4 evict X for room: it is refused, saying
+/// why, and nothing goes. X keeps its entry, its draft, header and
+/// footer; p takes no new hold, and X went once. Its row lands, the
+/// board's job for it hasn't: q's is still refused, and the draft still
+/// draws. The board holds it: the draft goes, and then q's goes, B4
+/// evicting X, the memo kept at 32.
+#[gpui_kit::test]
+fn a_full_memo_keeps_a_sent_drafts_entry_from_a_new_hand_back(cx: &mut TestAppContext) {
+    let (w, view) = settled_with(cx, notes_and_plans());
+    let p = row("p");
+    let s = sid(cx, &view);
+    refused_31(cx, &view, &s);
+    let x = x_from_ps_draft(cx, w, &view);
+    press(cx, w, "escape");
+    press(cx, w, "escape");
+    heard(
+        cx,
+        w,
+        &view,
+        vec![
+            json!({"ev": "steered", "text": x.text, "delivered": false}),
+            json!({"ev": "stream", "event": {"kind": "agent", "agent": "steering_delivered", "message": x.text}}),
+        ],
+    );
+    wait(cx, w, &view, 300);
+    let first = all(cx, &view, &s);
+    assert_eq!(first.len(), bm::CAP, "one memo, full: {}", first.len());
+    let ours = first.iter().find(|e| e.1 == x.body).map(|e| e.0).expect("X kept");
+    assert_eq!(first.iter().filter(|e| !recoverable(e)).map(|e| e.0).collect::<Vec<_>>(), [ours], "X in the chat, the one settled");
+    assert!(has(cx, w, format!("draft-head {p} IN THE CHAT · r1")), "its draft draws, in the chat");
+    // q's skip, disjoint: B4 would evict X.
+    hand_back_q(cx, w, &view);
+    assert_eq!(all(cx, &view, &s), first, "X stays, by its id, and nothing else moved");
+    assert_eq!(sends(cx, &view).len(), 1, "q's went nowhere");
+    assert!(footer(cx, w, "q", DRAWN_FULL), "q's says why");
+    press(cx, w, "escape");
+    press(cx, w, "escape");
+    assert!(the_draft(cx, &view, "p").is_some_and(|d| d.0.as_deref() == Some(x.body.as_str())), "X's draft draws on");
+    assert!(has(cx, w, format!("draft-head {p} IN THE CHAT · r1")), "its header");
+    assert!(footer(cx, w, "p", "in the chat"), "its footer");
+    // One edit in flight for p: no new hold, no second X.
+    walk_take(cx, w, &view, 1);
+    assert!(footer(cx, w, "p", SENDING), "p takes no new hold");
+    press(cx, w, "enter");
+    press(cx, w, "escape");
+    press(cx, w, "escape");
+    assert_eq!(sends(cx, &view).iter().filter(|o| o.body == x.body).count(), 1, "X went once");
+    // Its row lands; the board's job for it hasn't.
+    assert!(lands_before_the_board(cx, &view, vec![user(&x.text), said_ok()], "p", 3), "its row shows, the board stalls: it draws on");
+    assert!(all(cx, &view, &s).iter().any(|e| e.0 == ours), "X stays");
+    // The board holds it: the draft goes, and q's has room.
+    board(cx, w, &view);
+    wait(cx, w, &view, 300);
+    assert!(the_draft(cx, &view, "p").is_none(), "the board holds it: it goes");
+    assert!(all(cx, &view, &s).iter().any(|e| e.0 == ours), "X stays, settled, while nothing needs its room");
+    hand_back_q(cx, w, &view);
+    assert_eq!(sends(cx, &view).len(), 2, "q's goes");
+    assert!(last(cx, &view).body.starts_with("[block q "), "{}", last(cx, &view).body);
+    let now = all(cx, &view, &s);
+    assert!(now.iter().all(|e| e.0 != ours), "B4 evicted X");
+    assert_eq!(now.len(), bm::CAP, "the memo at 32");
+    assert_eq!(sends(cx, &view).iter().filter(|o| o.body == x.body).count(), 1, "X went once");
+}
+
+/// Shady #115 R5-1 (P2), through another memo: the session on screen
+/// keeps 31 hand-backs not sent; mid-turn, p's skip of `fix` is handed
+/// back from its draft (X), its memo's 32nd. `T` keeps a skip of q's
+/// `fix`, not sent. The session follows to `T`, X in the slot: X's memo
+/// is `T`'s second (33 kept). The engine takes X in, no row showing it.
+/// q's skip, from its draft, goes into `T`'s own memo (it keeps q's) and
+/// leaves X's to B4's reading of it there, which would evict X for room:
+/// it is refused, saying why, and nothing goes. X keeps its entry and
+/// its draft. Its row lands, the board's job for it hasn't: still
+/// refused, still drawing. The board holds it: the draft goes, then q's
+/// goes, X evicted from its memo, the session kept at 32.
+#[gpui_kit::test]
+fn a_full_memo_a_follow_brought_keeps_a_sent_drafts_entry_from_a_new_hand_back(cx: &mut TestAppContext) {
+    let (w, view) = settled_with(cx, notes_and_plans());
+    let p = row("p");
+    let s = sid(cx, &view);
+    let t = format!("{s}-t");
+    refused_31(cx, &view, &s);
+    let of = tag_of(cx, &view, "q");
+    let y = memo_hand_back(
+        cx,
+        &view,
+        &t,
+        &format!("[block q edited r1] Ship it → skip fix\n{{\"of\":\"{of}\",\"set\":{{\"steps.fix.state\":\"skipped\"}}}}"),
+    );
+    memo_refused(cx, &view, &t, &y);
+    let x = x_from_ps_draft(cx, w, &view);
+    press(cx, w, "escape");
+    press(cx, w, "escape");
+    attach_streaming(cx, w, &view, &t, &notes_and_plans_history(), Some(&x.text));
+    assert_eq!(sid(cx, &view), t, "followed");
+    delivered(cx, w, &view, &x.text);
+    let first = all(cx, &view, &t);
+    assert_eq!(first.len(), bm::CAP + 1, "33 kept: {}", first.len());
+    let ours = first.iter().find(|e| e.1 == x.body).map(|e| e.0).expect("X kept");
+    assert_eq!(first.iter().filter(|e| !recoverable(e)).map(|e| e.0).collect::<Vec<_>>(), [ours], "X in the chat, the one settled");
+    assert!(has(cx, w, format!("draft-head {p} IN THE CHAT · r1")), "its draft draws, in the chat");
+    // q's skip: into T's memo; B4's reading of it in X's would evict X.
+    hand_back_q(cx, w, &view);
+    assert_eq!(all(cx, &view, &t), first, "X stays, by its id, and nothing else moved");
+    assert_eq!(sends(cx, &view).len(), 1, "q's went nowhere");
+    assert!(footer(cx, w, "q", DRAWN_FULL), "q's says why");
+    press(cx, w, "escape");
+    press(cx, w, "escape");
+    assert!(the_draft(cx, &view, "p").is_some_and(|d| d.0.as_deref() == Some(x.body.as_str())), "X's draft draws on");
+    assert!(has(cx, w, format!("draft-head {p} IN THE CHAT · r1")), "its header");
+    assert!(footer(cx, w, "p", "in the chat"), "its footer");
+    assert!(lands_before_the_board(cx, &view, vec![user(&x.text), said_ok()], "p", 3), "its row shows, the board stalls: it draws on");
+    assert!(all(cx, &view, &t).iter().any(|e| e.0 == ours), "X stays");
+    board(cx, w, &view);
+    wait(cx, w, &view, 300);
+    assert!(the_draft(cx, &view, "p").is_none(), "the board holds it: it goes");
+    hand_back_q(cx, w, &view);
+    assert_eq!(sends(cx, &view).len(), 2, "q's goes");
+    assert!(last(cx, &view).body.starts_with("[block q "), "{}", last(cx, &view).body);
+    let now = all(cx, &view, &t);
+    assert!(now.iter().all(|e| e.0 != ours), "X evicted from its memo");
+    assert_eq!(now.len(), bm::CAP, "the session at 32: {now:?}");
+    assert_eq!(sends(cx, &view).iter().filter(|o| o.body == x.body).count(), 1, "X went once");
 }
