@@ -61,11 +61,21 @@
 //!   hand-back went from names its entry by id, and draws, settles and
 //!   says its delivery by that entry alone, never another of its text
 //!   (a twin a follow brought may be retired, or anywhere else). While it
-//!   draws (until the board holds it), its entry never goes for room: the
-//!   desk names the entries its sent drafts own, and they stay until those
-//!   drafts go.
+//!   draws (until the board holds it), its entry never goes, by any
+//!   path: the desk names the entries its sent drafts own, and they stay
+//!   until those drafts go. Not for the session's cap (the trim passes
+//!   them); not for B4's own cap in a memo, which a hand-back meets in the
+//!   memo it goes into and in B4's reading of it in each other
+//!   ([`Part::room`]: the oldest settled entry that isn't pinned goes
+//!   first instead, B4's order, and with none the hand-back waits,
+//!   [`DRAWN_FULL`]); not as the same edit again, which waits too
+//!   ([`DRAWN_SAME`]). Admission asks the same, so the button says it.
+//!   A Discard is the user's, no eviction: nothing offers one on an entry
+//!   in the chat, and one in flight offers it only in the dock, once its
+//!   block ended, which ends its draft too.
 //! - **Bounded** (§1.8): a session keeps 32 entries (more only while
-//!   more than 32 are recoverable, through a follow, never past
+//!   more than 32 are recoverable, through a follow, or while a sent
+//!   draft owns one, never past
 //!   [`SESSIONS_MAX`] memos of 32), each at most [`ENTRY_MAX_BYTES`]; the
 //!   desk keeps [`SESSIONS_MAX`] memos in all (a follow moves them, never
 //!   adds one), a memo going once it is empty, and a session's taken-in
@@ -97,6 +107,15 @@ pub(crate) const COMPACTED_AWAY: &str = "delivered · its block was compacted aw
 
 /// An edit of this incarnation is out (§3.7): the block takes no new hold.
 pub(crate) const SENDING: &str = "Sending…";
+
+/// A hand-back that needs B4 to evict for room in a memo whose settled
+/// entries the sent drafts own, all of them, waits until the board holds
+/// one ([`Part::room`]).
+pub(crate) const DRAWN_FULL: &str = "32 edits kept · waiting for the board to read what's in the chat";
+
+/// The same edit as one a sent draft owns waits until the board holds it
+/// ([`Part::room`]).
+pub(crate) const DRAWN_SAME: &str = "this edit is in the chat · waiting for the board to read it";
 
 /// Whether `body`'s line 1 starts as an edit of `id`'s does (§3.3),
 /// read without allocating (cards-spec's own check is private).
@@ -265,7 +284,50 @@ impl Part {
             .collect();
     }
 
-    /// B4's hand-back of `edit` on it: the message. Its new entry is `id`.
+    /// Room in it for B4's hand-back of `edit` that spares the entries
+    /// the sent drafts own (`pins`; module docs, "A sent draft is its
+    /// entry's"): the entry to evict first, if one must, or why there is
+    /// none. B4 replaces the same edit, and past its cap evicts its oldest
+    /// settled entry once it has retired what the edit covers. The same
+    /// edit as a pinned entry waits for its draft ([`DRAWN_SAME`]). A
+    /// pinned entry B4 would evict is spared: the oldest settled one that
+    /// isn't, in B4's order (retired ones, then those in the chat), goes
+    /// first instead, so B4 evicts nothing; with none, the memo has no room
+    /// ([`DRAWN_FULL`]). B4's reading on a copy: admission asks it too.
+    fn room(
+        &self,
+        edit: &Edit,
+        summary: &Summary<'_>,
+        edits: &DeskEdits<'_>,
+        now: Instant,
+        pins: &[EntryId],
+    ) -> Result<Option<EntryId>, &'static str> {
+        let Ok(body) = message::build(edit, summary) else { return Ok(None) };
+        if self.each().any(|(id, e)| e.text == body && pins.contains(&id)) {
+            return Err(DRAWN_SAME);
+        }
+        if self.memo.entries().iter().filter(|e| e.text != body).count() < bm::CAP {
+            return Ok(None);
+        }
+        let mut m = self.memo.clone();
+        if m.hand_back(edit, summary, &Trailer::default(), edits, now).is_err() {
+            return Ok(None);
+        }
+        // A memo's texts are unique: B4's copy names each kept entry by it.
+        let kept = |t: &str| m.entries().iter().any(|e| e.text == t);
+        if !self.each().any(|(id, e)| e.text != body && !kept(&e.text) && pins.contains(&id)) {
+            return Ok(None);
+        }
+        let id = |t: &str| self.each().find(|(_, e)| e.text == t).map(|(id, _)| id);
+        let free = |f: fn(&bm::Entry) -> bool| {
+            m.entries().iter().filter(|e| e.text != body && f(e)).filter_map(|e| id(&e.text)).find(|i| !pins.contains(i))
+        };
+        free(|e| e.retired.is_some()).or_else(|| free(|e| e.state == State::InChat)).map(Some).ok_or(DRAWN_FULL)
+    }
+
+    /// B4's hand-back of `edit` on it, sparing the entries the sent drafts
+    /// own (`pins`, [`Part::room`]): the message. Its new entry is `id`.
+    #[allow(clippy::too_many_arguments)]
     fn hand_back(
         &mut self,
         edit: &Edit,
@@ -274,9 +336,13 @@ impl Part {
         edits: &DeskEdits<'_>,
         now: Instant,
         id: EntryId,
-    ) -> Result<String, Refusal> {
+        pins: &[EntryId],
+    ) -> Result<String, String> {
+        if let Some(first) = self.room(edit, summary, edits, now, pins)? {
+            self.forget(first);
+        }
         let before = self.keyed();
-        let text = self.memo.hand_back(edit, summary, trailer, edits, now)?;
+        let text = self.memo.hand_back(edit, summary, trailer, edits, now).map_err(|r| refusal(&r))?;
         self.rekey(&before, Some(id));
         Ok(text)
     }
@@ -284,12 +350,25 @@ impl Part {
     /// What this desk's accepted hand-back of `edit` makes of it as another
     /// of the session's memos (module docs, "One memo"): what it covers
     /// retired here, the same edit gone, no entry added. B4's own reading,
-    /// its hand-back's entry forgotten again: nothing is sent.
-    fn covered(&mut self, edit: &Edit, summary: &Summary<'_>, edits: &DeskEdits<'_>, now: Instant) {
+    /// its hand-back's entry forgotten again: nothing is sent. It spares
+    /// the entries the sent drafts own (`pins`, [`Part::room`]), or the
+    /// hand-back waits (why).
+    fn covered(
+        &mut self,
+        edit: &Edit,
+        summary: &Summary<'_>,
+        edits: &DeskEdits<'_>,
+        now: Instant,
+        pins: &[EntryId],
+    ) -> Result<(), &'static str> {
+        if let Some(first) = self.room(edit, summary, edits, now, pins)? {
+            self.forget(first);
+        }
         let before = self.keyed();
-        let Ok(text) = self.memo.hand_back(edit, summary, &Trailer::default(), edits, now) else { return };
+        let Ok(text) = self.memo.hand_back(edit, summary, &Trailer::default(), edits, now) else { return Ok(()) };
         self.memo.forget(&text);
         self.rekey(&before, None);
+        Ok(())
     }
 
     /// Entry `id` goes (Discard, or evicted).
@@ -590,10 +669,10 @@ impl HandBacks {
             parts.len() - 1
         });
         let made = EntryId(self.next);
-        let text = parts[k].hand_back(edit, &summary, trailer, &edits, now, made).map_err(|r| refusal(&r))?;
+        let text = parts[k].hand_back(edit, &summary, trailer, &edits, now, made, &self.pins)?;
         for (i, p) in parts.iter_mut().enumerate() {
             if i != k {
-                p.covered(edit, &summary, &edits, now);
+                p.covered(edit, &summary, &edits, now, &self.pins)?;
             }
         }
         trim(&mut parts, bm::CAP, &self.pins);
@@ -856,7 +935,14 @@ impl HandBacks {
         if self.flies_elsewhere(session, slot, &edit.id, edit.of) {
             return Err(SENDING.into());
         }
-        self.session_room(session, edit, &l1.summary(), &edits)
+        self.session_room(session, edit, &l1.summary(), &edits)?;
+        // Each memo's room that spares the sent drafts' entries, as staging
+        // meets it there.
+        let now = Instant::now();
+        for p in self.of(session) {
+            p.room(edit, &l1.summary(), &edits, now, &self.pins)?;
+        }
+        Ok(())
     }
 
     /// A hand-back of `edit` on `session`, `trailer` riding it, staged and
