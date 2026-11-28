@@ -258,3 +258,136 @@ fn a_followed_session_takes_its_hand_backs_along() {
     let (by, taken) = h.sessions();
     assert!(taken.iter().all(|x| by.contains(x)) && !by.contains(&"s3"));
 }
+
+// ── Shady #115 round 3: a session's memos act as one ─────────────────
+
+/// What the memos' list gives, whichever shape it comes in (a list of
+/// entries with their ids; before round 3, an iterator of entries): round
+/// 3's tests run on the code before it too.
+fn each<I: IntoIterator>(i: I) -> I::IntoIter {
+    i.into_iter()
+}
+
+fn count<I: IntoIterator>(i: I) -> usize {
+    each(i).count()
+}
+
+/// `{path: value}`, a `set`.
+fn set(path: &str, value: Value) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert(path.into(), value);
+    Value::Object(m)
+}
+
+/// Shady #115 R3-2 (P2): `t` keeps a rename of p's `fix` not sent, and
+/// `s` another, with a disjoint rename of `deploy` and a skip of `fix`, all
+/// not sent; `t` keeps that same skip too. `s` follows to `t`. A third
+/// rename of `fix` covers both renames, in both memos (retired here), and
+/// the deploy rename stays; the skip again replaces both of its entries.
+#[test]
+fn a_covering_hand_back_retires_in_every_memo_of_its_session() {
+    use cards_spec::memo::State as M;
+    let st = board(&[plan("p")]);
+    let d = drawn(st.clone());
+    let t = Transcript::new();
+    let mut h = HandBacks::default();
+    let now = Instant::now();
+    let out = |h: &mut HandBacks, s: &str, path: &str, v: Value, words: &str| {
+        let x = h.hand_back(s, &edit(&st, "p", set(path, v)), &line1(words), &Trailer::default(), &t, Some(&d), now).expect("room");
+        assert!(h.refused(s, &x, "busy", now), "{words}: refused");
+        x
+    };
+    let a = out(&mut h, "t", "steps.fix.label", json!("Fix A"), "rename fix");
+    let skip_t = out(&mut h, "t", "steps.fix.state", json!("skipped"), "skip fix");
+    let b = out(&mut h, "s", "steps.fix.label", json!("Fix B"), "rename fix");
+    let c = out(&mut h, "s", "steps.deploy.label", json!("Ship"), "rename deploy");
+    let skip_s = out(&mut h, "s", "steps.fix.state", json!("skipped"), "skip fix");
+    assert_eq!(skip_t, skip_s, "the same edit in both memos");
+    h.follow("s", "t", now);
+    let fix_c = edit(&st, "p", json!({"steps.fix.label": "Fix C"}));
+    let x = h.hand_back("t", &fix_c, &line1("rename fix"), &Trailer::default(), &t, Some(&d), now).expect("room");
+    let of = |h: &HandBacks, x: &str| h.get("t", x).map(|e| (e.state, e.retired));
+    assert_eq!(of(&h, &a), Some((M::NotSent, Some(bm::Retired::Here))), "t's own rename: covered");
+    assert_eq!(of(&h, &b), Some((M::NotSent, Some(bm::Retired::Here))), "the one that came: covered too");
+    assert_eq!(of(&h, &c), Some((M::NotSent, None)), "disjoint: as it was");
+    // The rename refused (one flight an incarnation), then the skip
+    // handed back again.
+    assert!(h.refused("t", &x, "busy", now));
+    let n = count(h.entries("t"));
+    let skip = edit(&st, "p", json!({"steps.fix.state":"skipped"}));
+    let again = h.hand_back("t", &skip, &line1("skip fix"), &Trailer::default(), &t, Some(&d), now).expect("room");
+    assert_eq!(again, skip_t);
+    assert_eq!(h.get("t", &again).map(|e| e.state), Some(M::Sending));
+    assert_eq!(count(h.entries("t")), n - 1, "the same edit replaced its entry in both memos: one left of its text");
+}
+
+/// Shady #115 R3-3 (P2): two sessions with 32 hand-backs not sent each
+/// (renames of 32 plans' `fix`, and of their `deploy`), none covering
+/// another. One follows to the other: all 64 are kept, as they were, and
+/// the session takes no new hand-back, neither a disjoint one nor one
+/// that covers one of them (63 would still have to stay).
+#[test]
+fn two_full_memos_followed_keep_all_their_work_and_grow_no_more() {
+    use cards_spec::memo::State as M;
+    let many: Vec<Value> = (0..bm::CAP).map(|k| plan(&format!("p{k}"))).collect();
+    let st = board(&many);
+    let d = drawn(st.clone());
+    let t = Transcript::new();
+    let mut h = HandBacks::default();
+    let now = Instant::now();
+    let mut texts = Vec::new();
+    for (s, step) in [("t", "fix"), ("s", "deploy")] {
+        for k in 0..bm::CAP {
+            let e = edit(&st, &format!("p{k}"), set(&format!("steps.{step}.label"), json!(format!("{step} {k}"))));
+            let x = h.hand_back(s, &e, &line1(&format!("rename {step}")), &Trailer::default(), &t, Some(&d), now).expect("room");
+            assert!(h.refused(s, &x, "busy", now));
+            texts.push(x);
+        }
+    }
+    h.follow("s", "t", now);
+    assert_eq!(count(h.entries("t")), 2 * bm::CAP, "all kept");
+    assert!(texts.iter().all(|x| h.get("t", x).map(|e| (e.state, e.retired)) == Some((M::NotSent, None))), "as they were");
+    let disjoint = edit(&st, "p0", json!({"steps.fix.state":"skipped"}));
+    assert_eq!(h.may_hand_back("t", &disjoint, &line1("skip fix"), &t, Some(&d)).err().as_deref(), Some(bm::FULL));
+    let covering = edit(&st, "p0", json!({"steps.deploy.label":"Ship it"}));
+    assert_eq!(h.may_hand_back("t", &covering, &line1("rename deploy"), &t, Some(&d)).err().as_deref(), Some(bm::FULL), "63 would stay");
+    assert!(h.hand_back("t", &covering, &line1("rename deploy"), &Trailer::default(), &t, Some(&d), now).is_err());
+    assert_eq!(count(h.entries("t")), 2 * bm::CAP, "no growth");
+    assert!(texts.iter().all(|x| h.get("t", x).map(|e| (e.state, e.retired)) == Some((M::NotSent, None))), "and none lost");
+}
+
+/// Shady #115 R3-3: `t` keeps 32 hand-backs in the chat, `s` one on the
+/// wire; `s` follows to `t`. The session keeps 32: its oldest settled one
+/// goes, never the flight. A new hand-back keeps it at 32: the next
+/// oldest settled one makes its room.
+#[test]
+fn settled_entries_past_the_cap_go_at_a_follow_never_a_flight() {
+    use cards_spec::memo::{Event as Ev, State as M};
+    let many: Vec<Value> = (0..bm::CAP).map(|k| plan(&format!("p{k}"))).collect();
+    let st = board(&many);
+    let d = drawn(st.clone());
+    let t = Transcript::new();
+    let mut h = HandBacks::default();
+    let now = Instant::now();
+    let mut done = Vec::new();
+    for k in 0..bm::CAP {
+        let e = edit(&st, &format!("p{k}"), json!({"steps.fix.label":"Fixed"}));
+        let x = h.hand_back("t", &e, &line1("rename fix"), &Trailer::default(), &t, Some(&d), now).expect("room");
+        h.on("t", Ev::Echo { text: &x, driver: false }, now);
+        h.on("t", Ev::Delivered { text: &x }, now);
+        assert_eq!(h.get("t", &x).map(|e| e.state), Some(M::InChat));
+        done.push(x);
+    }
+    let e = edit(&st, "p0", json!({"steps.deploy.label":"Ship"}));
+    let flight = h.hand_back("s", &e, &line1("rename deploy"), &Trailer::default(), &t, Some(&d), now).expect("room");
+    h.follow("s", "t", now);
+    assert_eq!(count(h.entries("t")), bm::CAP, "the session's 32");
+    assert!(h.get("t", &flight).is_some_and(bm::Entry::in_flight), "the flight kept");
+    assert!(h.get("t", &done[0]).is_none(), "the oldest settled one went");
+    assert!(done[1..].iter().all(|x| h.get("t", x).is_some()));
+    let e = edit(&st, "p1", json!({"steps.deploy.label":"Ship"}));
+    h.hand_back("t", &e, &line1("rename deploy"), &Trailer::default(), &t, Some(&d), now).expect("room: a settled one goes");
+    assert_eq!(count(h.entries("t")), bm::CAP, "kept at 32");
+    assert!(h.get("t", &done[1]).is_none(), "the next oldest settled one made the room");
+    assert!(h.get("t", &flight).is_some_and(bm::Entry::in_flight), "never the flight");
+}

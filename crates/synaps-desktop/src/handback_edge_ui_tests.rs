@@ -129,7 +129,7 @@ fn reopen(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, i
     tail(cx, w, view);
 }
 
-fn waits(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+pub(super) fn waits(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
     view.read_with(cx, |v, _| v.edit_waits.len())
 }
 
@@ -186,7 +186,7 @@ fn a_failed_wait_lets_go_of_its_own_draft_never_a_copied_sessions(cx: &mut TestA
 /// The daemon's `Attached` for `id` with history `h` (and `queued`, the
 /// steer its slot holds) on the attachment on screen: the session follows
 /// to `id` when it is another.
-fn attach(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, id: &str, h: &[Value], queued: Option<&str>) {
+pub(super) fn attach(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, id: &str, h: &[Value], queued: Option<&str>) {
     let (seq, _) = attachment(cx, view);
     let frame = json!({"type": "attached", "client": 2, "input_owner": 2, "client_input": "shared",
         "meta": {"id": id, "model": "m", "lifecycle": "live"},
@@ -272,7 +272,7 @@ fn a_failed_wait_across_a_follow_lets_go_of_the_doubled_draft_only(cx: &mut Test
 
 /// Hand-back `text` (an edit of the session on screen's board) made on
 /// `session`'s memo directly, as a desk that sent it there would have.
-fn memo_hand_back(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str, text: &str) -> String {
+pub(super) fn memo_hand_back(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str, text: &str) -> String {
     let e = cards_spec::block::message::parse(text).expect("an edit");
     let words = text.split('\n').next().and_then(|l| l.split_once("] ")).map(|(_, w)| w).expect("line 1");
     let (title, piece) = words.split_once(" → ").expect("title and piece");
@@ -287,14 +287,14 @@ fn memo_hand_back(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str
 }
 
 /// `session`'s hand-back `text` refused: not sent, recoverable, no flight.
-fn memo_refused(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str, text: &str) {
+pub(super) fn memo_refused(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str, text: &str) {
     let hit = view.update(cx, |v, _| v.model.memos.edits.refused(session, text, "busy", Instant::now()));
     assert!(hit, "refused");
 }
 
 /// `session`'s hand-back `text` echoed, then taken in by the engine: in
 /// the chat.
-fn memo_delivered(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str, text: &str) {
+pub(super) fn memo_delivered(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str, text: &str) {
     view.update(cx, |v, _| {
         let e = &mut v.model.memos.edits;
         e.on(session, cards_spec::memo::Event::Echo { text, driver: false }, Instant::now());
@@ -302,7 +302,7 @@ fn memo_delivered(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str
     });
 }
 
-fn note_edit(of: &str, k: usize) -> String {
+pub(super) fn note_edit(of: &str, k: usize) -> String {
     format!("[block n edited r1] Root cause → text\n{{\"of\":\"{of}\",\"set\":{{\"text\":\"T's cause {k}\"}}}}")
 }
 
@@ -310,11 +310,22 @@ fn test_skip(of: &str) -> String {
     format!("[block p edited r1] Close the race → skip test\n{{\"of\":\"{of}\",\"set\":{{\"steps.test.state\":\"skipped\"}}}}")
 }
 
+/// What the memos' list gives, whichever shape it comes in (a list of
+/// entries with their ids; before round 3, an iterator of entries): round
+/// 3's tests run on the code before it too.
+fn each<I: IntoIterator>(i: I) -> I::IntoIter {
+    i.into_iter()
+}
+
+fn count<I: IntoIterator>(i: I) -> usize {
+    each(i).count()
+}
+
 /// What the desk's hand-back memos keep: memos, entries, bytes.
-fn kept(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str) -> (usize, usize, usize) {
+pub(super) fn kept(cx: &mut TestAppContext, view: &Entity<AppView>, session: &str) -> (usize, usize, usize) {
     view.read_with(cx, |v, _| {
         let e = &v.model.memos.edits;
-        (e.len(), e.entries(session).count(), e.bytes())
+        (e.len(), count(e.entries(session)), e.bytes())
     })
 }
 
@@ -416,11 +427,12 @@ fn a_follow_into_a_session_with_a_memo_sends_a_waiting_hand_back_there(cx: &mut 
     assert_eq!(sends(cx, &view).len(), 1);
 }
 
-/// Shady #115 R2-2 (P1): a follow into `T` whose memo is full (32 entries,
-/// in the chat or covered): nothing of either is lost or merged past a
-/// cap. Ours is T's, in flight, its draft on; the desk keeps two memos,
-/// each within B4's 32, all counted; a new hand-back of the note goes
-/// into T's memo and keeps it at 32.
+/// Shady #115 R2-2 (P1), and R3-3: a follow into `T` whose memo is full
+/// (32 entries, in the chat or covered): the session's cap is 32 across
+/// its memos, so its oldest settled entry goes, never ours. Ours is T's,
+/// in flight, its draft on; the desk keeps two memos, all counted. A new
+/// hand-back of the note goes, and the session keeps 32: another settled
+/// one makes its room.
 #[gpui_kit::test]
 fn a_follow_into_a_full_memo_keeps_both_within_their_caps(cx: &mut TestAppContext) {
     let (w, view) = planned(cx);
@@ -442,13 +454,13 @@ fn a_follow_into_a_full_memo_keeps_both_within_their_caps(cx: &mut TestAppContex
     assert!(matches!(st, Some(M::Held | M::Queued | M::Checking | M::Sending)), "ours, T's now: {st:?}");
     assert!(the_draft(cx, &view, "p").is_some_and(|d| d.0.is_some()), "its draft draws on");
     let (memos, entries, bytes) = kept(cx, &view, &t);
-    assert_eq!(entries, cards_spec::memo::block::CAP + 1, "none lost");
+    assert_eq!(entries, cards_spec::memo::block::CAP, "the session's 32: its oldest settled one went, never ours");
     assert!(memos <= crate::handback::SESSIONS_MAX && bytes >= entries * cards_spec::memo::block::ENTRY_MAX_BYTES, "{memos} {bytes}");
     super::handback_ui_tests::retitle_note(cx, w, &view, "The cause");
     let n = last(cx, &view).body;
     assert!(n.starts_with("[block n "), "{n}");
     assert_eq!(state(cx, &view, &n), Some(M::Sending), "a note's hand-back goes");
-    assert_eq!(kept(cx, &view, &t).1, cards_spec::memo::block::CAP + 1, "T's memo kept at 32, ours beside it");
+    assert_eq!(kept(cx, &view, &t).1, cards_spec::memo::block::CAP, "the session kept at 32");
     assert!(matches!(state(cx, &view, &ours.body), Some(M::Held | M::Queued | M::Checking | M::Sending)), "ours untouched");
 }
 
