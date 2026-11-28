@@ -140,8 +140,7 @@ use cards_spec::board::{Board, EditOutcome, Event, Place, State, Visibility};
 /// `blocks/2`, `blocks/1` and the top strip (D9). Every board it folds,
 /// every re-fold and every call's binding read it; a `blocks/1` call
 /// still binds as `blocks/1` (the lowest catalog it is in).
-/// STUB (fail-first): f9ad20e's, `blocks/1`.
-pub const CATALOG: u32 = block::CATALOG;
+pub const CATALOG: u32 = block::CATALOG_TOP;
 
 /// A board that reads [`CATALOG`], of conversation generation `g`.
 pub fn board(g: block::Generation) -> Board {
@@ -2758,9 +2757,11 @@ impl Worker {
         let rail =
             [block::Slot::Upper, block::Slot::End].map(|slot| view.list(Place::Rail(slot)).iter().filter_map(shown).collect::<Vec<_>>());
         let rail_rows = [0, 1].map(|k| rail[k].iter().map(|s| row(s.block.created.event)).collect::<Vec<_>>());
-        // STUB (fail-first): f9ad20e draws nothing on top.
-        let top: Option<Shown> = None;
-        let top_row: Option<u64> = None;
+        let top = view.top().and_then(|b| shown(&b.id));
+        let top_row = match view.top().map(|b| b.place) {
+            Some(Place::Top(at)) => row(at),
+            _ => None,
+        };
         // Its blocks are copies of the boards' (each block once at most):
         // B2's count of their blocks bounds them, heap included (its
         // own: a block's item ids and last writers are B2's to read).

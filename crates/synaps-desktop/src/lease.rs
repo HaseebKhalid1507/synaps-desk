@@ -268,10 +268,11 @@ fn find_in<'a>(d: &'a Drawn, pinned: &'a crate::blocks::Pinned, row: u64) -> Opt
 }
 
 /// Block row `row` on board `d`, a top-level block or a group's member,
-/// and for a member its group: a transcript row's, or a rail section's
-/// (one the user put into the transcript draws a row there).
+/// and for a member its group: a transcript row's, a rail section's (one
+/// the user put into the transcript draws a row there), or the block on
+/// top (D9: the strip's, or one the user unpinned).
 pub(crate) fn find_any(d: &Drawn, row: u64) -> Option<(&Shown, Option<&Shown>)> {
-    d.rows.values().flat_map(|rb| rb.blocks.iter()).chain(d.rail.iter().flatten()).find_map(|s| {
+    d.rows.values().flat_map(|rb| rb.blocks.iter()).chain(d.rail.iter().flatten()).chain(&d.top).find_map(|s| {
         if crate::blocks::row_id(&s.block.id) == row {
             return Some((s, None));
         }

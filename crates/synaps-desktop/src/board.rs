@@ -243,8 +243,9 @@ async fn refold(
     target: Target,
     stop: Arc<AtomicBool>,
 ) -> Option<Folded> {
+    // It reads what the board it re-folds read (D9: `blocks/2`).
     let mut rf = match Refold::to(generation, &events, target) {
-        Ok(rf) => rf,
+        Ok(rf) => rf.reading(synaps_client::blocks::CATALOG),
         Err(far) => return Some((Err(far), 0)),
     };
     loop {

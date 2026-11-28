@@ -173,12 +173,14 @@ impl Element for Layer {
         cx: &mut App,
     ) {
         if let Some(Pinned { el, cover }) = self.child.as_mut() {
-            window.with_content_mask(Some(ContentMask { bounds }), |window| el.paint(window, cx));
             // The list has painted and recorded its glyphs' sites; the beat
-            // layer paints them after this whole frame, so over the band.
+            // layer paints them after this whole frame, so over the band:
+            // they are trimmed first, then the layer's own (the top strip's
+            // glyph, D9) are recorded, and beat over it.
             if let Some(c) = cover.map(|c| c.intersect(&bounds)).filter(|c| !c.is_empty()) {
                 self.fx.cover_top(c);
             }
+            window.with_content_mask(Some(ContentMask { bounds }), |window| el.paint(window, cx));
         }
     }
 }

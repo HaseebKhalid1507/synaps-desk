@@ -313,6 +313,23 @@ pub fn blocks_history() -> Vec<Value> {
     ]
 }
 
+/// [`blocks_history`] with a mission on top (D9, `blocks/2`'s `at:"top"`):
+/// the agent pins the goal as its first call, then works as there.
+pub fn top_history() -> Vec<Value> {
+    let top = json!([{"op":"put","id":"mission","kind":"status","title":"Mission","at":"top","body":{
+        "text":"Close the refresh race without the retry band-aid","detail":"one lock per session id · staging next",
+        "progress":{"n":3,"of":5},"state":"working"}}]);
+    let mut h = blocks_history();
+    h.splice(
+        1..1,
+        [
+            said(vec![text("Pinning the goal over the transcript."), ops("toolu_t01", top.clone())]),
+            results(vec![("toolu_t01", block_receipt(&top))]),
+        ],
+    );
+    h
+}
+
 /// The plan [`rail_history`] keeps: 20 steps, the first 6 done, the 7th
 /// doing (blocks.md §6.2's "a full 20-step plan at rail width").
 fn rail_plan() -> Value {

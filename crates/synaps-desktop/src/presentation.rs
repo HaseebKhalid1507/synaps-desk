@@ -6,7 +6,9 @@
 //! - **Pin** (`p`, [`Presentation::pin`]) moves a transcript block to the
 //!   rail's upper slot, and `p` again brings it back; on a rail section it
 //!   brings it into the transcript, at the call that created it, and
-//!   there it stays, whatever the agent moves it to since.
+//!   there it stays, whatever the agent moves it to since. On the top
+//!   strip's block (D9, §6.4) it unpins it: it draws at its `Place::Top`
+//!   anchor, the call that put it on top, and `p` again pins it back.
 //! - **Slot** (`m`, [`Presentation::slot`]) moves a rail section between
 //!   `upper` and `end`. On a section the user moved, `m` again takes the
 //!   agent's placement; on a pinned one it moves the pin between slots.
@@ -171,8 +173,7 @@ fn place_str(p: Place) -> String {
     match p {
         Place::Rail(s) => s.as_str().to_string(),
         Place::Transcript(at) => format!("t{at}"),
-        // STUB (fail-first): the arm the pin needs, spelled as a transcript's.
-        Place::Top(at) => format!("t{at}"),
+        Place::Top(at) => format!("top{at}"),
     }
 }
 
@@ -185,6 +186,9 @@ fn slot_of(s: &str) -> Option<Slot> {
 }
 
 fn place_of(s: &str) -> Option<Place> {
+    if let Some(at) = s.strip_prefix("top") {
+        return at.parse().ok().map(Place::Top);
+    }
     slot_of(s).map(Place::Rail).or_else(|| s.strip_prefix('t')?.parse().ok().map(Place::Transcript))
 }
 
@@ -610,8 +614,13 @@ impl Presentation {
         };
         let place = match to {
             UserPlace::Rail(s) => Place::Rail(*s),
-            // Where the user put it, whatever the agent's `move` since.
-            UserPlace::Transcript => Place::Transcript(b.created.event),
+            // Where the user put it, whatever the agent's `move` since: at
+            // the call that created it, or, unpinned from the top strip,
+            // at its anchor then (D9).
+            UserPlace::Transcript => Place::Transcript(match agent {
+                Some(Place::Top(at)) => *at,
+                _ => b.created.event,
+            }),
         };
         Placed { place, by_user: true, agent_moved: agent.is_some_and(|a| a != b.place) }
     }
@@ -701,7 +710,8 @@ impl Presentation {
     /// `p` on `b` (module docs): what it does now.
     pub(crate) fn pin(&mut self, conv: &str, b: &Block) -> Result<Placed, String> {
         Self::movable(conv, b)?;
-        let on_rail = matches!(self.placed(conv, b).place, Place::Rail(_));
+        // From the rail, or the top strip (D9): into the transcript.
+        let on_rail = matches!(self.placed(conv, b).place, Place::Rail(_) | Place::Top(_));
         let c = self.book.conversations.entry(conv.to_string()).or_default();
         let had = c.placed(&b.id).cloned();
         c.entries.retain(|k| !matches!(&k.entry, Entry::Placed { r, .. } if *r == b.id));

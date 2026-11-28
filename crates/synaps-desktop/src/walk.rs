@@ -357,13 +357,18 @@ impl AppView {
         &mut self.wishes
     }
 
-    /// The walk's order in the pane acted on (module docs): its block rows
-    /// in reading order, then the rail's sections as drawn, upper first
+    /// The walk's order in the pane acted on (module docs): the top strip
+    /// (D9), its block rows in reading order, then the rail's sections as
+    /// drawn, upper first
     /// (a tombstone too: `u` shows it again), if the rail is this pane's
     /// and can be drawn.
     pub(crate) fn walk_order(&self) -> Vec<At> {
-        let mut out: Vec<At> =
-            self.panes.cur.disp.iter().filter(|d| matches!(d.kind, Kind::Block { .. })).map(|d| At::Block(d.id)).collect();
+        // The top strip first (D9): it is over the list.
+        let strip = self.strip_shown().map(|s| At::Block(crate::blocks::row_id(&s.block.id)));
+        let mut out: Vec<At> = strip
+            .into_iter()
+            .chain(self.panes.cur.disp.iter().filter(|d| matches!(d.kind, Kind::Block { .. })).map(|d| At::Block(d.id)))
+            .collect();
         if self.walk_rail_reachable()
             && let Some((_, lay)) = self.rail_layout()
         {
@@ -716,6 +721,8 @@ impl AppView {
             return;
         };
         match at {
+            // The strip is edited in the transcript, once `p` puts it there (D9).
+            At::Block(_) if matches!(f.place, Place::Top(_)) => self.walk_says(at, RAIL_TAKE, window, cx),
             At::Block(row) if f.tomb.is_none() && self.drawn_look(&f.s) == crate::rail_wishes::Look::Full => {
                 self.take_block(row, f.s.block.tag, crate::draft_view::Part::Take, window, cx);
             }
@@ -1294,8 +1301,16 @@ impl AppView {
         if d.offers(Wish::Pin, &s.block, rail) {
             // An agent's section goes into the transcript; anything else
             // into the rail, or back out of it.
+            // The top strip's block, unpinned, back on top (D9).
             let into = rail && matches!(s.block.place, Place::Rail(_));
-            v.push((Hover::Pin, if into { "transcript" } else { "rail" }));
+            let label = if into {
+                "transcript"
+            } else if matches!(s.block.place, Place::Top(_)) {
+                "top"
+            } else {
+                "rail"
+            };
+            v.push((Hover::Pin, label));
         }
         if rail && d.offers(Wish::Slot, &s.block, rail) {
             v.push((Hover::Slot, "⇅"));
@@ -1368,8 +1383,9 @@ impl AppView {
             .as_deref()
             .and_then(|d| crate::lease::find_any(d, row))
             .is_some_and(|(s, g)| g.is_none() && s.bound.as_ref().is_some_and(|b| b.tag == down.at.tag));
-        match self.block_shown(row) {
-            Some((_, s)) if held => self.hover_act(At::Block(row), act, &s, window, cx),
+        // A transcript row's, or the top strip's (D9).
+        match self.block_shown(row).map(|(_, s)| s).or_else(|| self.strip_at(row)) {
+            Some(s) if held => self.hover_act(At::Block(row), act, &s, window, cx),
             _ => self.panes.cur.lease.note = Some((row, CHANGED)),
         }
         if self.model.lives.ids().into_iter().any(|l| self.model.lives[l].board.waiting.is_some()) {
@@ -1587,8 +1603,13 @@ pub(crate) struct Found {
 /// Top-level block row `row` wherever board `d` has it (a rail slot, a
 /// transcript row), drawn or not: the agent's placement, no tombstone.
 fn on_board(d: &Drawn, row: u64) -> Option<Found> {
-    let s =
-        d.rail.iter().flatten().chain(d.rows.values().flat_map(|r| r.blocks.iter())).find(|s| crate::blocks::row_id(&s.block.id) == row)?;
+    let s = d
+        .rail
+        .iter()
+        .flatten()
+        .chain(d.rows.values().flat_map(|r| r.blocks.iter()))
+        .chain(&d.top)
+        .find(|s| crate::blocks::row_id(&s.block.id) == row)?;
     Some(Found { s: s.clone(), place: s.block.place, tomb: None })
 }
 

@@ -757,6 +757,15 @@ impl AppView {
         self.wishes.look(&self.conversation(self.panes.cur.live), d, s)
     }
 
+    /// [`AppView::look_on`] in store `live`'s transcript.
+    pub(crate) fn look_in(&self, live: LiveId, d: &Drawn, s: &Shown) -> Look {
+        #[cfg(test)]
+        if self.desires.is_some() {
+            return Look::Full;
+        }
+        self.wishes.look(&self.conversation(live), d, s)
+    }
+
     /// [`AppView::look_on`] once board `d` landed ([`Stores::look_landed`]).
     pub(crate) fn look_landed(&self, d: &Drawn, s: &Shown) -> Look {
         #[cfg(test)]
@@ -777,7 +786,9 @@ impl AppView {
 
     /// The agent's rail sections the user put into store `live`'s
     /// transcript (§3.5's `p`), on board `d`, by their creating call's row
-    /// ([`crate::blocks::Pinned`]).
+    /// ([`crate::blocks::Pinned`]); and the block on top where it doesn't
+    /// draw as the strip (D9: unpinned, or dismissed, its tombstone), at its
+    /// anchor's row.
     pub(crate) fn pinned_in(&self, live: LiveId, d: &Drawn) -> crate::blocks::Pinned {
         let mut out = crate::blocks::Pinned::new();
         let conv = self.conversation(live);
@@ -790,6 +801,11 @@ impl AppView {
                     out.entry(*row).or_default().push(s.clone());
                 }
             }
+        }
+        if let (Some(s), Some(row)) = (&d.top, d.top_row)
+            && self.strip_of(live, d).is_none()
+        {
+            out.entry(row).or_default().push(s.clone());
         }
         out
     }

@@ -9643,7 +9643,7 @@ impl AppView {
         let rows = (!hold).then(|| {
             let sticky = crate::sticky::layer(
                 self.fx.clone(),
-                cx.processor(move |this, b: Bounds<Pixels>, _, cx| this.in_drawn(id, |this| this.sticky_label(b, cx)).unwrap_or_default()),
+                cx.processor(move |this, b: Bounds<Pixels>, _, cx| this.in_drawn(id, |this| this.sticky_layer(b, cx)).unwrap_or_default()),
             );
             match boxed {
                 Some(w) => {

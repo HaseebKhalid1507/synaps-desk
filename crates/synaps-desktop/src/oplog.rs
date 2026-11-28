@@ -134,8 +134,10 @@ pub(crate) fn why(w: Why) -> &'static str {
         Why::Paths => "every path skipped",
         Why::Rewritten => "the block was rewritten",
         Why::Gone => "the block is gone",
-        // STUB (fail-first): the arms the pin needs, saying nothing.
-        Why::TopTaken | Why::TopKind | Why::OnTop => "",
+        // `blocks/2`'s top strip (B7, D9).
+        Why::TopTaken => "another block holds the top",
+        Why::TopKind => "only a note or a status goes on top",
+        Why::OnTop => "the top block joins no group",
     }
 }
 

@@ -1856,7 +1856,7 @@ impl AppView {
     /// to the gutter it closes and its rule fades as they leave it, coming
     /// back it is there from the start (Q5: pinned on its band while the
     /// layout is inline) and they travel into it.
-    pub(crate) fn sticky_label(&self, b: Bounds<Pixels>, cx: &App) -> Option<crate::sticky::Pinned> {
+    pub(crate) fn sticky_label(&self, b: Bounds<Pixels>, under: f32, cx: &App) -> Option<crate::sticky::Pinned> {
         let (p, m, lay) = (theme::palette(cx), theme::metrics(cx), self.panes.cur.layout);
         let k = lay.hang_k;
         // Placed as hanging, on their way to the gutter; inline, as inline.
@@ -1874,7 +1874,10 @@ impl AppView {
                 let top = kh * who_of(d, &p, &m).map_or(0., |w| w.2);
                 Some(f32::from(row.top() - b.top()) + gap_of(d.gap, &m) + top)
             };
-            crate::sticky::place(&self.panes.cur.disp, self.panes.cur.list.logical_scroll_top().item_ix, at, kh * m.pad_y, |i| h(kh, i))
+            // Inline, under the top strip if one draws (D9); hanging, in
+            // the gutter beside it.
+            let pin = kh * m.pad_y + (1. - kh) * under;
+            crate::sticky::place(&self.panes.cur.disp, self.panes.cur.list.logical_scroll_top().item_ix, at, pin, |i| h(kh, i))
         };
         let stuck = place(kh);
         // On the way, the label (and its time) is where it pins at the `k`
@@ -1941,7 +1944,38 @@ impl AppView {
         // The band's own `kh`: coming back inline it is whole once it moves.
         let lay = self.panes.cur.layout;
         let kh = if lay.hang || lay.hang_k >= 1. { lay.hang_k } else { 0. };
-        (1. - kh) * (theme::metrics(cx).body_line + 1.)
+        let m = theme::metrics(cx);
+        // The top strip over it (D9): its height and its rule.
+        let strip = self.strip_shown().map_or(0., |_| crate::top_strip::strip_h(&m) + 1.);
+        strip + (1. - kh) * (m.body_line + 1.)
+    }
+
+    /// The sticky layer's content (P15, D9): the top strip if one draws,
+    /// and the labels pinned (inline, under it). Its cover is both: the beat
+    /// layer paints nothing under them.
+    pub(crate) fn sticky_layer(&self, b: Bounds<Pixels>, cx: &mut Context<Self>) -> Option<crate::sticky::Pinned> {
+        let strip = self.top_strip(cx);
+        let under = strip.as_ref().map_or(0., |s| s.1);
+        let labels = self.sticky_label(b, under, cx);
+        let Some((el, h)) = strip else { return labels };
+        let lay = self.panes.cur.layout;
+        let band =
+            Bounds::from_corners(point(b.left() + px(lay.left), b.top()), point(b.left() + px(lay.left + lay.column), b.top() + px(h)));
+        let (labels, cover) = match labels {
+            // Both from the view's top: the lower bottom, the wider span.
+            Some(l) => {
+                let c = l.cover.map_or(band, |c| {
+                    Bounds::from_corners(
+                        point(c.left().min(band.left()), b.top()),
+                        point(c.right().max(band.right()), c.bottom().max(band.bottom())),
+                    )
+                });
+                (Some(l.el), Some(c))
+            }
+            None => (None, Some(band)),
+        };
+        let el = div().relative().w(b.size.width).h(b.size.height).children(labels).child(el).into_any_element();
+        Some(crate::sticky::Pinned { el, cover })
     }
 }
 

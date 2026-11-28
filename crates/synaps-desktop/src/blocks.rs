@@ -672,7 +672,7 @@ impl AppView {
     /// at the next input), on the header's own ground, wrapped to two
     /// lines at most. Nothing moves when it comes or goes, and the title
     /// keeps its room (decision #5 of #101).
-    fn block_says(&self, id: u64, g: &Geo, ground: Hsla, p: &Palette, m: &Metrics) -> Option<Div> {
+    pub(crate) fn block_says(&self, id: u64, g: &Geo, ground: Hsla, p: &Palette, m: &Metrics) -> Option<Div> {
         // The lease's note, else a take's or a draft key's (D8).
         let n: String = match self.panes.cur.lease.note.filter(|n| n.0 == id) {
             Some(n) => n.1.to_string(),
