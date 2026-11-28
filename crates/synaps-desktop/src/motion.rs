@@ -820,6 +820,13 @@ pub(crate) enum Beat {
     Life(crate::spinner::Pat),
 }
 
+/// A breath's next wake on the grid (its tick), `step` beats in at `beat`:
+/// its centre steps every other beat for its [`BREATHS`] breaths, then
+/// none (it holds still).
+fn breath_wake(beat: u32, step: u32) -> Option<u32> {
+    (step < BREATH_BEATS * BREATHS).then_some((beat / 2 + 1) * 2 * crate::spinner::PER_BEAT)
+}
+
 /// The beat layer's wakes as the executor kept them (the bench: does the
 /// quarter-beat grid hold?): how many, how late in all and at worst, and
 /// how many came a whole tick late (a pose skipped).
@@ -2524,9 +2531,9 @@ impl Motion {
                         let step = beat.saturating_sub(self.tick_of(at) / per);
                         let breath = crate::spinner::breath_of(step);
                         crate::spinner::family().needs(pen, 10., None, breath, ink);
-                        if step < BREATH_BEATS * BREATHS {
+                        if let Some(b) = breath_wake(beat, step) {
                             wants = true;
-                            soonest((beat / 2 + 1) * 2 * per);
+                            soonest(b);
                         }
                     }
                 }
@@ -3324,6 +3331,20 @@ mod tests {
             assert_eq!(m.demand(), (false, None), "nothing running drawn: nothing asked");
         }
         set_style(SpinnerStyle::Lock);
+    }
+
+    /// A breath wakes the layer every other beat, on the grid, for its
+    /// three breaths, then never again.
+    #[test]
+    fn a_breath_wakes_every_other_beat_then_stops() {
+        use super::{BREATH_BEATS, BREATHS, breath_wake};
+        let end = BREATH_BEATS * BREATHS;
+        for (beat, step) in [(0, 0), (7, 3), (40, end - 1)] {
+            let b = breath_wake(beat, step);
+            assert!(b.is_some_and(|b| b > beat * 4 && b % 8 == 0 && b - beat * 4 <= 8), "{beat} {step}: {b:?}");
+        }
+        assert_eq!(breath_wake(57, end), None, "three breaths: still");
+        assert_eq!(breath_wake(900, end + 40), None);
     }
 
     /// Reduced, Off and low power: a live indicator is its still pose and

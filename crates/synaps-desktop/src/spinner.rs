@@ -822,6 +822,24 @@ mod tests {
         set_style(SpinnerStyle::Lock);
     }
 
+    /// A change's kind (its selector, what draws it) is the family's own
+    /// only where the family owns that change; else the shared settle onto
+    /// a mark or the fade. Reduced: always the fade.
+    #[test]
+    fn a_changes_kind_is_its_familys_only_where_it_owns_one() {
+        let (ink, tones) = ink();
+        let ch = |from, to| Change { from, to, old: ink.mark, new: ink.mark, ground: ink.ground, tones, old_tick: None, new_tick: None };
+        let (run, stream, done) = (Show::Pat(Pat::Run), Show::Pat(Pat::Stream), Show::Mark(Outcome::Done));
+        set_style(SpinnerStyle::Lock);
+        assert_eq!(kind(&ch(run, done), Level::Full, true), "own");
+        assert_eq!(kind(&ch(run, done), Level::Full, false), "settle", "the switch off");
+        assert_eq!(kind(&ch(run, stream), Level::Full, true), "fade", "Lock owns no turn between its forms");
+        assert_eq!(kind(&ch(run, done), Level::Reduced, true), "fade");
+        set_style(SpinnerStyle::Phosphor);
+        assert_eq!(kind(&ch(run, stream), Level::Full, true), "own", "Phosphor's turn");
+        set_style(SpinnerStyle::Lock);
+    }
+
     /// Which changes a family draws itself (the mock's `transKind`): a
     /// live state onto a mark, and queued starting, at Full with the turn
     /// on; Phosphor's turn between its patterns too. Reduced: the `quick`

@@ -441,6 +441,35 @@ mod tests {
         assert_eq!(Lock.next_change(Pat::Reconnect, 8), Some(16), "the pairs swap every 2 beats");
     }
 
+    /// Release: the brackets turn and close first; the tick writes on only
+    /// from 140 ms, over `base`, and is whole by 340.
+    #[test]
+    fn the_release_writes_the_tick_on_from_140_ms() {
+        let ch = Change {
+            from: Show::Pat(Pat::Run),
+            to: Show::Mark(Outcome::Done),
+            old: ink().mark,
+            new: ink().mark,
+            ground: ink().ground,
+            tones: crate::spinner::Tones::one(ink().mark),
+            old_tick: Some(3),
+            new_tick: None,
+        };
+        let tick = |t: u64| {
+            let mut r = Recorder::new(1.);
+            Lock.change(&mut r, 16., &ch, ms(t));
+            r.prims.iter().find_map(|p| match p {
+                Prim::Sprite(path, ..) if path.starts_with("life/") => Some(path.to_string()),
+                _ => None,
+            })
+        };
+        for t in [0, 60, 120, 140] {
+            assert_eq!(tick(t), None, "{t} ms: the brackets first");
+        }
+        assert!(tick(200).is_some_and(|p| !p.ends_with("~12.svg")), "writing on: {:?}", tick(200));
+        assert!(tick(340).is_some_and(|p| p.ends_with("~12.svg")), "whole: {:?}", tick(340));
+    }
+
     fn draw(n: f32, pat: Pat, tick: Option<u32>) -> Vec<Prim> {
         let mut r = Recorder::new(1.);
         Lock.pose(&mut r, n, pat, tick, ink());
