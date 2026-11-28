@@ -64,6 +64,9 @@ mod settings_find_tests;
 mod settings_saved_tests;
 #[path = "settings_tests.rs"]
 mod settings_tests;
+// SCAFFOLD (PR 6 parent red, Shady #118 B5): PR 6's tests on main.
+#[path = "pr6_parent_tests.rs"]
+mod pr6_parent_tests;
 #[path = "walk_tests.rs"]
 mod walk_tests;
 

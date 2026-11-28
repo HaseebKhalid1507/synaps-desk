@@ -64,6 +64,9 @@ pub(crate) struct AppSettings {
     /// pane, as before them. (The tests' views start off, `Default`, or
     /// on with the `split-on-tests` feature: Shady #59 M1.)
     pub split: bool,
+    /// SCAFFOLD (PR 6 parent red): the name a PR 6 test reads off a
+    /// relaunch: what the file says (on when unset). Nothing reads it.
+    pub split_file: bool,
     /// Where the model picker's favourites and logins come from
     /// (`pickers.source`, [`crate::model_list::Source`]).
     pub pickers: crate::model_list::Source,
@@ -81,6 +84,7 @@ impl AppSettings {
             usage_range: get("usage_range").and_then(|r| Range::parse(&r)).unwrap_or_default(),
             usage_host: get("usage_host").filter(|h| h != "all"),
             split: split_env().unwrap_or_else(|| path.is_none_or(theme::load_split)),
+            split_file: path.is_none_or(theme::load_split),
             pickers: crate::model_list::Source::parse(path.and_then(|p| theme::load_value(p, crate::model_list::SETTING)).as_ref()),
             quiet: crate::presence::quiet(path.and_then(|p| theme::load_value(p, NOTIFY)).as_ref()),
         }
@@ -435,6 +439,8 @@ impl AppView {
         help: &'static str,
         build: impl FnOnce() -> (AnyElement, Vec<AnyElement>),
     ) {
+        // SCAFFOLD (PR 6 parent red): PR 6's row-build meter.
+        self.fx.item_builds.set(self.fx.item_builds.get() + 1);
         if let Some(found) = self.take(&Fields::new(label, key, help)) {
             let (control, under) = build();
             rows.push(Row { id: id.into(), label: label.into(), key, help, control, tag: None, under, found: Some(found) });
@@ -887,6 +893,8 @@ impl AppView {
     // ── layout ─────────────────────────────────────────────────────────
 
     fn render_row(&self, r: Row, first: bool, p: &Palette, cx: &ViewCx) -> AnyElement {
+        // SCAFFOLD (PR 6 parent red): PR 6's row-build meter.
+        self.fx.item_builds.set(self.fx.item_builds.get() + 1);
         let open = self.settings.open_help == Some(r.key);
         let search = self.settings.search.borrow();
         let hits = r.found.map_or(&[][..], |f| search.hits_of(f.row));
@@ -995,6 +1003,8 @@ impl AppView {
 
     /// The Settings view, `pane` px wide. Reads, never changes, the app.
     pub(crate) fn render_settings(&self, pane: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
+        // SCAFFOLD (PR 6 parent red): PR 6's pane-render meter.
+        self.fx.pane_renders.set(self.fx.pane_renders.get() + 1);
         let col = (pane - 48.).clamp(320., COLUMN);
         let index = pane >= INDEX_FROM;
         let left = if index { ((pane - col) / 2.).max(INDEX + 48.) } else { ((pane - col) / 2.).max(24.) };

@@ -25,6 +25,8 @@ use crate::motion::Motion;
 pub(crate) struct Shell {
     app: Entity<AppView>,
     beat: Entity<BeatLayer>,
+    // SCAFFOLD (PR 6 parent red): the window-paint meter's clock.
+    fx: Rc<Motion>,
 }
 
 #[cfg(test)]
@@ -33,11 +35,25 @@ impl Shell {
     pub(crate) fn app(&self) -> Entity<AppView> {
         self.app.clone()
     }
+
+    // SCAFFOLD (PR 6 parent red): the beat layer, for a beat-only frame.
+    pub(crate) fn beat(&self) -> Entity<BeatLayer> {
+        self.beat.clone()
+    }
 }
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().relative().size_full().child(self.app.clone().cached(StyleRefinement::default().size_full())).child(self.beat.clone())
+        // SCAFFOLD (PR 6 parent red): PR 6's window-paint meter, counting
+        // only (the root isn't cached: its paint is every window draw).
+        let fx = self.fx.clone();
+        let meter = canvas(|_, _, _| {}, move |_, _, _, _| fx.window_paints.set(fx.window_paints.get() + 1)).absolute().size_0();
+        div()
+            .relative()
+            .size_full()
+            .child(meter)
+            .child(self.app.clone().cached(StyleRefinement::default().size_full()))
+            .child(self.beat.clone())
     }
 }
 
@@ -78,8 +94,8 @@ pub(crate) fn open_window(
         if layered {
             fx.set_layer();
         }
-        let beat = cx.new(|_| BeatLayer { fx, app: app.entity_id() });
-        cx.new(|_| Shell { app, beat })
+        let beat = cx.new(|_| BeatLayer { fx: fx.clone(), app: app.entity_id() });
+        cx.new(|_| Shell { app, beat, fx })
     })?;
     Ok((window, built.expect("open_window ran its build closure")))
 }

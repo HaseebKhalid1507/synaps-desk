@@ -81,7 +81,14 @@ fn bounds(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Bounds<Pixe
     VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel.to_string())).unwrap_or_else(|| panic!("{sel}: not drawn"))
 }
 
-fn input(cx: &mut TestAppContext, w: AnyWindowHandle, ev: PlatformInput) {
+/// ADAPTER (PR 6 parent red): the name PR 6's tests call, as the
+/// parent-red suite reads main's page.
+pub(super) fn wheel_to(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
+    super::pr6_parent_tests::wheel_to(cx, w, sel);
+}
+
+// SCAFFOLD (PR 6 parent red): visible to the parent-red suite.
+pub(super) fn input(cx: &mut TestAppContext, w: AnyWindowHandle, ev: PlatformInput) {
     cx.update_window(w, |_, window, cx| {
         window.dispatch_event(ev, cx);
     })
@@ -89,7 +96,8 @@ fn input(cx: &mut TestAppContext, w: AnyWindowHandle, ev: PlatformInput) {
     cx.run_until_parked();
 }
 
-fn mouse(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, held: bool) {
+// SCAFFOLD (PR 6 parent red): visible to the parent-red suite.
+pub(super) fn mouse(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, held: bool) {
     let pressed_button = held.then_some(MouseButton::Left);
     input(cx, w, PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button, modifiers: Modifiers::default() }));
 }
@@ -208,7 +216,8 @@ struct DashState {
 }
 
 impl Dash {
-    fn new(values: Value) -> Dash {
+    // SCAFFOLD (PR 6 parent red): visible to the parent-red suite.
+    pub(super) fn new(values: Value) -> Dash {
         let l = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
         let port = l.local_addr().expect("its address").port();
         let values = values.as_object().cloned().unwrap_or_default();

@@ -1031,6 +1031,11 @@ pub(crate) struct Motion {
     beat_next: Cell<Option<Instant>>,
     /// Frames the beat layer painted (tests, the bench).
     pub(crate) layer_paints: Cell<u64>,
+    // SCAFFOLD (PR 6 parent red, Shady #118 B5): PR 6's meters, counting
+    // only: window paints, Settings pane renders, rows it built.
+    pub(crate) window_paints: Cell<u64>,
+    pub(crate) pane_renders: Cell<u64>,
+    pub(crate) item_builds: Cell<u64>,
     /// Timers armed so far (tests: one per change of deadline).
     pub(crate) arms: Cell<u64>,
     /// Tests move the clock with the executor's ([`Motion::clock`]): the
@@ -1381,6 +1386,9 @@ impl Motion {
             sites: RefCell::default(),
             beat_next: Cell::new(None),
             layer_paints: Cell::new(0),
+            window_paints: Cell::new(0),
+            pane_renders: Cell::new(0),
+            item_builds: Cell::new(0),
             arms: Cell::new(0),
             #[cfg(test)]
             skew: Rc::default(),

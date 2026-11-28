@@ -100,6 +100,10 @@ mod settings_effect;
 mod settings_find;
 mod settings_saved;
 mod settings_view;
+// SCAFFOLD (PR 6 parent red): the names PR 6's tests read.
+#[cfg(test)]
+#[path = "pr6_parent_rows.rs"]
+mod settings_rows;
 mod shell;
 mod split;
 #[cfg(all(test, unix))]
