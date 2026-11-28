@@ -474,7 +474,7 @@ pub(crate) struct Probe {
     socket: Option<PathBuf>,
     local: Option<Result<(), String>>,
     found: Option<Result<(Target, Source), String>>,
-    reference: Option<crate::settings::Reference>,
+    reference: Option<crate::settings_rows::Reference>,
 }
 
 /// [`Probe`] for the daemon `daemon` (its `Welcome`).
@@ -608,11 +608,21 @@ pub(crate) struct ViewCx<'a> {
     cx: &'a App,
 }
 
-#[cfg(test)]
 impl<'a> ViewCx<'a> {
-    /// The pane's context, for a bench that draws the page by itself.
-    pub(crate) fn of(view: WeakEntity<AppView>, cx: &'a App) -> Self {
+    /// The pane's context where its render isn't: a list's item, built in
+    /// its layout, and a bench that draws the page by itself.
+    pub(crate) fn new(view: WeakEntity<AppView>, cx: &'a App) -> Self {
         ViewCx { view, cx }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(view: WeakEntity<AppView>, cx: &'a App) -> Self {
+        Self::new(view, cx)
+    }
+
+    /// The app, for a closure that outlives the render.
+    pub(crate) fn weak(&self) -> WeakEntity<AppView> {
+        self.view.clone()
     }
 }
 
@@ -730,6 +740,7 @@ impl AppView {
     /// What Settings or Usage shows changed: its pane draws again (and the
     /// AppView, for the rail's foot and the tab strip).
     pub(crate) fn views_changed(&mut self, cx: &mut Context<Self>) {
+        self.settings.touch();
         for p in [self.settings_pane.clone(), self.usage_pane.clone()] {
             p.update(cx, |_, cx| cx.notify());
         }
@@ -763,11 +774,12 @@ impl AppView {
                             &v.effort,
                             v.context_window,
                             &v.compaction_model,
-                            (v.api_retries, v.subagent_timeout, v.max_tool_output, v.bash_timeout),
+                            (v.api_retries, v.subagent_timeout, v.max_tool_output, v.bash_timeout, v.bash_max_timeout),
                             prompt,
                         )
                     })
                     .hash(&mut h);
+                self.model.lives[self.panes.cur.live].stats.warm.as_ref().map(|w| &w.mode).hash(&mut h);
                 (self.panels, self.theme_source, self.accent_source, self.theme_follows_config).hash(&mut h);
             }
             Kind::Usage => self.model.sessions.iter().for_each(|s| s.id.hash(&mut h)),
@@ -801,8 +813,12 @@ impl AppView {
             self.dash.release(Kind::Usage);
         }
         if !self.open_on_screen(Kind::Settings) {
-            self.settings.reference = None;
-            self.settings.writes.clear();
+            // Out of sight, what it read goes, as before; the tab closed,
+            // its whole view (its rows, list, find and open row) with it.
+            self.settings.release_reads();
+            if !self.open_in_a_pane(Kind::Settings) {
+                self.settings.drop_view();
+            }
             self.dash.config = None;
             self.dash.serves = None;
             self.dash.release(Kind::Settings);
@@ -820,7 +836,7 @@ impl AppView {
             if self.dash.config.is_none() {
                 self.reread_config(cx);
             }
-            if self.settings.reference.is_none() {
+            if !self.settings.has_reference() {
                 self.read_reference(cx);
             }
         }
@@ -983,7 +999,7 @@ impl AppView {
             self.dash.serves = None;
             self.dash.answer = Answer::Unknown;
             self.dash.order.reset();
-            self.settings.writes.clear();
+            self.settings.clear_writes();
         }
         if moved {
             // Another store's numbers never stand under this one's header.
@@ -998,7 +1014,7 @@ impl AppView {
         }
         (self.dash.found, self.dash.local) = (p.found, p.local);
         if self.holds(Kind::Settings, ticket) {
-            self.settings.reference = p.reference;
+            self.settings.set_reference(p.reference);
         }
         if p.socket.is_some() {
             self.dash.socket = p.socket;
@@ -1006,7 +1022,7 @@ impl AppView {
         // Settings' REFERENCE values, asked for before this find proved the
         // daemon here, and not brought by it (asked for under a hold
         // Settings let go of since).
-        if std::mem::take(&mut self.dash.want_reference) && self.settings.reference.is_none() {
+        if std::mem::take(&mut self.dash.want_reference) && !self.settings.has_reference() {
             self.read_reference(cx);
         }
         let view = self.model.tabs.view();
@@ -1133,7 +1149,7 @@ impl AppView {
         if self.config_gate().is_err() {
             return;
         }
-        self.settings.writes.insert(key, Write::Sending(crate::settings::shown(key, value.as_deref())));
+        self.settings.write(key, Write::sending(&crate::settings::shown(key, value.as_deref())));
         if let Some(send) = self.dash.order.write(key, value) {
             self.send_write(send, cx);
         }
@@ -1198,7 +1214,7 @@ impl AppView {
                                         v.dash.config = Some(c);
                                     }
                                     if !newer {
-                                        v.settings.writes.remove(key);
+                                        v.settings.unwrite(key);
                                     }
                                 }
                                 Err(e) => {
@@ -1206,7 +1222,8 @@ impl AppView {
                                         v.dash_said(Err(&e), cx);
                                     }
                                     if held && !newer {
-                                        v.settings.writes.insert(key, Write::Refused(v.fail_text(&e)));
+                                        let why = v.fail_text(&e);
+                                        v.settings.write(key, Write::refused(&why));
                                     }
                                 }
                             }
@@ -1256,7 +1273,7 @@ impl AppView {
                 if held {
                     let rows: Vec<_> = self.dash.order.waiting().map(|(k, v)| (k, crate::settings::shown(k, v))).collect();
                     for (k, shown) in rows {
-                        self.settings.writes.insert(k, Write::Sending(shown));
+                        self.settings.write(k, Write::sending(&shown));
                     }
                 }
                 if let Some(n) = self.dash.order.resume() {
@@ -1266,7 +1283,7 @@ impl AppView {
             Err(why) if held => {
                 let why = format!("not sent: {why}");
                 for k in self.dash.order.abandon() {
-                    self.settings.writes.insert(k, Write::Refused(why.clone()));
+                    self.settings.write(k, Write::refused(&why));
                 }
             }
             Err(_) => {}
@@ -1490,7 +1507,7 @@ impl AppView {
                 v.lands(
                     move |v, cx| {
                         if v.holds(Kind::Settings, ticket) {
-                            v.settings.reference = Some(r);
+                            v.settings.set_reference(Some(r));
                             v.views_changed(cx);
                         }
                     },

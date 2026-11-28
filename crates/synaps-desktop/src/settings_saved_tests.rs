@@ -978,7 +978,7 @@ fn a_posts_receipt_is_its_daemons_whatever_the_window_shows(cx: &mut TestAppCont
             v.dash.serves = None;
             v.dash.answer = crate::views::Answer::Unknown;
             v.dash.order.reset();
-            v.settings.writes.clear();
+            v.settings.clear_writes();
             v.model.daemon = Some(crate::model::Daemon { version: "0.13.0".into(), profile: Some("other".into()), pid: 8 });
         });
     };

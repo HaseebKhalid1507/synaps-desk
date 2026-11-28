@@ -10380,8 +10380,13 @@ impl Render for AppView {
         // Settings hidden: what it showed is forgotten, so a value changed
         // meanwhile (Ctrl+=, the top bar's THEME) is history when it opens
         // again, not a save to glow for.
+        // No Settings tab open: its whole view goes (PLAN §3.6).
         if self.model.tabs.view() != Some(crate::tabs::Kind::Settings) {
-            self.settings.saved.get_mut().clear();
+            if !self.open_in_a_pane(crate::tabs::Kind::Settings) {
+                self.settings.drop_view();
+            } else if let Some(v) = self.settings.view.get_mut() {
+                v.inv.forget_glows();
+            }
         }
         // What moves in Settings or Usage (a segment's bar, a chart's
         // reveal) draws their pane again.
@@ -10458,6 +10463,7 @@ impl Render for AppView {
                 let first = self.view_seen.is_none();
                 self.view_seen = Some((key, scheme.clone()));
                 if !first {
+                    self.settings.touch();
                     let pane = self.pane(k).clone();
                     cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
                 }
@@ -10975,11 +10981,11 @@ impl Render for AppView {
                     this.close_picker(window, cx);
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"
-                    && (this.gear_menu || this.settings.editing.is_some() || this.settings.dropdown.is_some())
+                    && (this.gear_menu || this.settings.editing.is_some() || this.settings_opened().is_some())
                 {
-                    // The gear's menu, a settings field (left as it was) or a dropdown.
+                    // The gear's menu, a settings field (left as it was) or an open row.
                     this.gear_menu = false;
-                    this.settings.dropdown = None;
+                    this.settings_close();
                     if this.settings.editing.take().is_some() {
                         window.focus(&this.focus, cx);
                     }

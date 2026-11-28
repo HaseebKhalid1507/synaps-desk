@@ -1,0 +1,834 @@
+//! Settings' rows, as plain data (settings-overhaul PLAN v3.2 §1.1, §1.5,
+//! §3.3, §3.5, §3.6; PR 6).
+//!
+//! [`Inventory::build`] reads what each row shows from the app's state
+//! ([`Sources`]) into [`RowState`]s, once each time a value changes (a dash
+//! reply, a session's view, an app write), never because the page draws.
+//! [`Results::of`] walks them through the find, in the page's order, into
+//! the list's items: today's seven groups as sections ([`Section`]), the
+//! daemon's rows under their TUI categories, each found row once. The page
+//! builds only the items the list shows. [`place_head`] places the sticky
+//! crumb over the list (sticky.rs's `place`, for heads).
+//!
+//! Every container is reserved once to its cap (§3.6 Part 1), and
+//! [`Inventory::retained`] and [`Results::retained`] count what each holds.
+
+use std::mem::size_of;
+use std::sync::Arc;
+
+use gpui_kit::SharedString;
+
+use crate::settings::{self, Cat};
+use crate::settings_effect::{Effect, Evidence};
+use crate::settings_find::{Fields, Found, Rank, Search};
+
+/// The rows' cap: 14 app, 11 session, 89 daemon, 9 facts, 64 providers
+/// and 128 plugins ([`crate::settings_find::MAX_ROWS`]).
+pub(crate) const MAX_ROWS: usize = crate::settings_find::MAX_ROWS;
+pub(crate) const MAX_PROVIDERS: usize = 64;
+pub(crate) const MAX_PLUGINS: usize = 128;
+/// A provider's or a plugin's name is cut past this (then `…`).
+pub(crate) const NAME_MAX: usize = 64;
+/// A row's `shown` is cut past this (then `…`): the open row reads the
+/// whole value from its source.
+pub(crate) const SHOWN_MAX: usize = 256;
+/// The list's items: every row, 41 heads, and Often changed's 12 slots
+/// and head (PR 11): reserved once, never more.
+pub(crate) const MAX_ITEMS: usize = 369;
+const FACTS: usize = 9;
+
+/// Today's seven groups, in their order: the list's sections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum Section {
+    Connection,
+    App,
+    Session,
+    Config,
+    More,
+    Providers,
+    Plugins,
+}
+
+impl Section {
+    pub(crate) const ALL: [Section; 7] =
+        [Section::Connection, Section::App, Section::Session, Section::Config, Section::More, Section::Providers, Section::Plugins];
+
+    pub(crate) fn ix(self) -> usize {
+        self as usize
+    }
+
+    /// Its head, sentence case.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Section::Connection => "Connection",
+            Section::App => "This app",
+            Section::Session => "This session",
+            Section::Config => "Daemon config",
+            Section::More => "More daemon config",
+            Section::Providers => "Providers",
+            Section::Plugins => "Plugins",
+        }
+    }
+}
+
+/// Where a row writes: the gutter's word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum Scope {
+    App,
+    Session,
+    Daemon,
+    /// A fact: nothing writes it.
+    Info,
+}
+
+impl Scope {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Scope::App => "app",
+            Scope::Session => "session",
+            Scope::Daemon => "daemon",
+            Scope::Info => "info",
+        }
+    }
+}
+
+/// A row: its scope and its place in the scope's table. `session:thinking`
+/// and `daemon:thinking` are two rows, never sharing a draft, a write or a
+/// save time.
+/// - App: [`crate::settings_saved::AppKey`]'s place in `AppKey::ALL`.
+/// - Session: [`settings::SESSION_KEYS`]' place, then the system prompt
+///   (9) and keep-warm (10).
+/// - Daemon: the key's place in [`settings::ALL`].
+/// - Info: the 9 facts, then the providers (from 9), then the plugins
+///   (from 73).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RowId {
+    pub scope: Scope,
+    pub ix: u8,
+}
+
+const _: () = assert!(size_of::<RowId>() == 2);
+
+impl RowId {
+    pub(crate) const fn new(scope: Scope, ix: u8) -> RowId {
+        RowId { scope, ix }
+    }
+
+    /// The daemon row of `key`.
+    #[cfg(test)]
+    pub(crate) fn daemon(key: &str) -> Option<RowId> {
+        settings::ALL.iter().position(|d| d.key == key).map(|i| RowId::new(Scope::Daemon, i as u8))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn app(k: crate::settings_saved::AppKey) -> RowId {
+        RowId::new(Scope::App, k as u8)
+    }
+}
+
+/// Where the cursor or the open row is: a row in a section (Often changed,
+/// PR 11, shows some rows twice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slot {
+    pub row: RowId,
+    pub section: Section,
+}
+
+/// Why a row is read-only: its short reason in the closed row, its full
+/// one in the open row (PLAN §1.6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lock {
+    /// The config gate is closed: [`Inventory::gate`] says why.
+    Gate,
+    /// synaps-dash doesn't write the key; /settings in the TUI does.
+    TuiOnly,
+    /// The terminal UI's own.
+    TerminalOnly,
+    /// Derived from the model's capabilities.
+    Derived,
+    /// Pinned for this run, by this flag or variable.
+    Pinned(&'static str),
+    /// The daemon's values are unknown (the dash is down, not found or
+    /// another daemon's).
+    Unknown,
+    /// A session's value, read-only here (until PR 10).
+    Session,
+    /// No session on screen.
+    NoSession,
+    /// Edited in settings.json only (it can name a command).
+    FileOnly,
+}
+
+impl Lock {
+    /// Its short reason.
+    pub(crate) fn short(self) -> &'static str {
+        match self {
+            Lock::Gate => "remote",
+            Lock::TuiOnly => "TUI only",
+            Lock::TerminalOnly => "terminal only",
+            Lock::Derived => "derived",
+            Lock::Pinned(by) => by,
+            Lock::Unknown => "values unknown",
+            Lock::Session => "this session",
+            Lock::NoSession => "no session",
+            Lock::FileOnly => "settings.json",
+        }
+    }
+
+    /// Its full reason, for `key` (the gate's sentence: `gate`).
+    pub(crate) fn full(self, key: &str, gate: Option<&str>) -> String {
+        match self {
+            Lock::Gate => format!("{}: change it there with /settings, or forward its dash", gate.unwrap_or("the config gate is closed")),
+            Lock::TuiOnly => format!("synaps-dash doesn't write {key}: change it with /settings in the TUI"),
+            Lock::TerminalOnly => "the terminal UI's own: this app's look is This app's".into(),
+            Lock::Derived => "derived from the model's capabilities: read-only everywhere".into(),
+            Lock::Pinned(by) => format!("{by}: pinned for this run; the saved choice applies at the next launch"),
+            Lock::Unknown => "the daemon's values are unknown here".into(),
+            Lock::Session => "this session's own value: read-only here; the composer changes its model and thinking".into(),
+            Lock::NoSession => "no session on screen".into(),
+            Lock::FileOnly => "it can name a command: edit settings.json".into(),
+        }
+    }
+}
+
+/// A value's afterglow (motion.md §6.8), as `saved_glow` keeps it: the
+/// value's hash, whether it was being sent, when its glow begins, and the
+/// app write it waits for (its generation + 1; 0: none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Glow {
+    pub hash: u64,
+    pub since: Option<std::time::Instant>,
+    pub wait: u64,
+    pub sending: bool,
+    /// Seen at all (the first sight never glows).
+    pub seen: bool,
+}
+
+const _: () = assert!(size_of::<Glow>() == 40);
+
+/// A row as the list shows it. Its strings are `&'static` but for a
+/// provider's or a plugin's name and the shown value.
+#[derive(Clone, Debug)]
+pub(crate) struct RowState {
+    pub id: RowId,
+    pub section: Section,
+    /// Its TUI category (the daemon's rows).
+    pub cat: Option<Cat>,
+    pub effect: Option<Effect>,
+    pub lock: Option<Lock>,
+    pub label: &'static str,
+    /// A provider's or a plugin's name, in place of `label` (≤ 64 B).
+    pub name: Option<Arc<str>>,
+    /// Its name was cut inside a word ([`crate::settings_find::Fields::label_cut`]).
+    pub name_cut: bool,
+    pub key: &'static str,
+    pub help: &'static str,
+    /// What its control shows (≤ 256 B, then `…`).
+    pub shown: SharedString,
+    pub evidence: Evidence,
+    pub glow: Glow,
+}
+
+const _: () = assert!(size_of::<RowState>() <= 264);
+
+impl RowState {
+    fn new(id: RowId, section: Section, label: &'static str, key: &'static str, help: &'static str) -> Self {
+        RowState {
+            id,
+            section,
+            cat: None,
+            effect: None,
+            lock: None,
+            label,
+            name: None,
+            name_cut: false,
+            key,
+            help,
+            shown: SharedString::default(),
+            evidence: Evidence::Unobserved,
+            glow: Glow::default(),
+        }
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or(self.label)
+    }
+
+    /// It can be written now.
+    #[cfg(test)]
+    pub(crate) fn writable(&self) -> bool {
+        self.lock.is_none() && self.id.scope != Scope::Info
+    }
+
+    /// Its slot in its own section.
+    pub(crate) fn slot(&self) -> Slot {
+        Slot { row: self.id, section: self.section }
+    }
+
+    /// Bytes its payloads hold: an owned `shown` and an owned name, each
+    /// with its 16 B header (PLAN §3.6).
+    /// A fixed word is counted too: an overcount, never a miss.
+    #[cfg(test)]
+    fn heap(&self) -> usize {
+        let shown = if self.shown.is_empty() { 0 } else { self.shown.len() + 16 };
+        shown + self.name.as_ref().map_or(0, |n| n.len() + 16)
+    }
+}
+
+/// `s` cut back to a character at most `max` bytes long, then `…`.
+pub(crate) fn capped(s: &str, max: usize) -> SharedString {
+    if s.len() <= max {
+        return SharedString::from(s.to_string());
+    }
+    let ell = "…";
+    let mut end = max - ell.len();
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    SharedString::from(format!("{}{ell}", &s[..end]))
+}
+
+/// A name cut at [`NAME_MAX`], and whether the cut fell inside a word.
+fn name_of(s: &str) -> (Arc<str>, bool) {
+    let shown = capped(s, NAME_MAX);
+    let kept = shown.len() - if s.len() > NAME_MAX { "…".len() } else { 0 };
+    (Arc::from(shown.as_ref()), s[kept..].chars().next().is_some_and(crate::settings_find::is_word))
+}
+
+/// What a session row shows ([`Sources::session`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionSource {
+    /// Its 9 values, in [`settings::SESSION_KEYS`]' order.
+    pub values: [String; 9],
+    /// The prompt's length, when it has one of its own.
+    pub prompt: Option<usize>,
+    pub keepwarm: String,
+}
+
+/// A local daemon's config, for the read-only rows: its file and, per
+/// key, the value up to 256 B and its whole length (PLAN §3.6 Part 1).
+#[derive(Clone, Debug)]
+pub(crate) struct Reference {
+    /// The file (`~`-shortened), at most 4,096 B.
+    pub path: Box<str>,
+    pub values: Result<Vec<RefValue>, Box<str>>,
+}
+
+/// A local config value: its key, its value cut at [`REFERENCE_MAX`], and
+/// its whole length.
+pub(crate) type RefValue = (&'static str, Box<str>, u32);
+
+/// A reference value's cap.
+pub(crate) const REFERENCE_MAX: usize = 256;
+const PATH_MAX: usize = 4096;
+const ERROR_MAX: usize = 256;
+
+impl Reference {
+    /// From the config's text: each known key's value, its start kept.
+    pub(crate) fn of(path: &str, values: Result<&std::collections::HashMap<String, String>, &str>) -> Reference {
+        let path = capped(path, PATH_MAX).as_ref().into();
+        let values = match values {
+            Err(e) => Err(capped(e, ERROR_MAX).as_ref().into()),
+            Ok(m) => {
+                let mut v = Vec::with_capacity(settings::ALL.len());
+                for d in &settings::ALL {
+                    if let Some(x) = m.get(d.key) {
+                        // STAND-IN (tests-first): the value held whole, as main holds it.
+                        v.push((d.key, Box::from(x.as_str()), x.len() as u32));
+                    }
+                }
+                Ok(v)
+            }
+        };
+        Reference { path, values }
+    }
+
+    /// Key `key`'s value as read, and its whole length.
+    pub(crate) fn get(&self, key: &str) -> Option<(&str, u32)> {
+        self.values.as_ref().ok()?.iter().find(|(k, ..)| *k == key).map(|(_, v, n)| (v.as_ref(), *n))
+    }
+
+    /// Bytes held: the vector's capacity and each value, the path and the
+    /// error.
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        let Reference { path, values } = self;
+        size_of::<Self>()
+            + path.len()
+            + match values {
+                Ok(v) => v.capacity() * size_of::<(&'static str, Box<str>, u32)>() + v.iter().map(|(_, x, _)| x.len()).sum::<usize>(),
+                Err(e) => e.len(),
+            }
+    }
+}
+
+const _: () = assert!(size_of::<(&'static str, Box<str>, u32)>() == 40);
+
+/// What the rows read of the app. The connection's facts and the session's
+/// values come made; the rest is read here.
+pub(crate) struct Sources<'a> {
+    pub facts: [(&'static str, String); FACTS],
+    /// The app's rows' values, in `AppKey::ALL`'s order, and their locks.
+    pub app: [(String, Option<Lock>); crate::settings_saved::APP_KEYS],
+    /// The session on screen, if any.
+    pub session: Option<&'a SessionSource>,
+    pub config: Option<&'a crate::dash::ConfigSnapshot>,
+    /// The config gate (`Err`: why not).
+    pub gate: Result<(), &'a str>,
+    pub version: &'a str,
+    pub reference: Option<&'a Reference>,
+    /// A daemon key's value on its way ([`crate::settings_view::Write`]).
+    pub sending: &'a dyn Fn(&str) -> Option<&'a str>,
+    /// Each section's line (under its head).
+    pub lines: [String; 7],
+}
+
+/// The rows, as the list shows them: built when a value changes.
+pub(crate) struct Inventory {
+    pub rows: Vec<RowState>,
+    /// The closed gate's sentence, shared by every daemon row it locks.
+    pub gate: Option<Arc<str>>,
+    pub lines: [SharedString; 7],
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Inventory { rows: Vec::with_capacity(MAX_ROWS), gate: None, lines: Default::default() }
+    }
+}
+
+/// The app's rows: their labels, keys and help, in `AppKey::ALL`'s order.
+pub(crate) const APP_ROWS: [(&str, &str, &str); crate::settings_saved::APP_KEYS] = [
+    ("Theme", "theme", "One of the Synaps TUI's themes. Following the Synaps config shows the theme its `theme =` names."),
+    ("Accent", "accent", "Replaces the theme's “you” and focus colours; never a state."),
+    ("Text size", "text_size", "The centre pane's text, in px (Ctrl+= and Ctrl+- step it)."),
+    ("Motion", "motion", "Full, reduced (no movement, short fades) or off (nothing animates). Follows the system until you choose."),
+    (
+        "Card notifications",
+        crate::settings_view::NOTIFY,
+        "An OS notification when an agent waits on a card while the window, or its session, is not in front.",
+    ),
+    (
+        "Remember card choices",
+        crate::recall::SETTING,
+        "When an agent asks the same card question again in the same folder, the card starts with your last choice highlighted, marked “last time”. The highlight is only a starting point: nothing is ticked or sent for you, and Enter sends what's ticked (on a one-choice card, the option highlighted). Only which option you picked is kept, on this machine, never a note or a field's text.",
+    ),
+    ("Sessions rail", "rail_collapsed", "Shown or folded to its strip (Ctrl+B); its dragged width."),
+    ("Right panel", "right_collapsed", "Shown or folded to its strip (Ctrl+Alt+B); its dragged width."),
+    (
+        "Split panes",
+        "panes.split",
+        "Up to four sessions side by side (Ctrl+\\ splits the focused one). Off, the window is one pane, as before them.",
+    ),
+    ("Daemon label", "daemon_label", "Names a remote daemon in headers, since its Welcome carries no host name."),
+    (
+        "Dash URL",
+        "dash_url",
+        "A remote daemon's synaps-dash, through a forwarded port on 127.0.0.1 (other hosts are refused). Empty: a local daemon's own URL file, --dash, or $SYNAPS_DASH_URL. A token pasted with it is kept for this run only, never saved. Never writes config.",
+    ),
+    ("Usage opens on", "usage_range", "The range Usage shows when it opens."),
+    ("Usage host", "usage_host", "The host Usage shows when it opens: all, or one of those it has read."),
+    (
+        "Model picker source",
+        crate::model_list::SETTING,
+        "Where the model picker's favourites and logins come from. It can name a command, so it is edited in settings.json.",
+    ),
+];
+
+/// The session's rows beyond its 9 keys.
+pub(crate) const SYSTEM_PROMPT_HELP: &str =
+    "This session's system prompt (/prompt in the TUI). Applying and reloading from disk wait for the client's Set.";
+pub(crate) const KEEPWARM_HELP: &str = "This session's keep-warm, as its status says: off, auto, or stop after <N>h. Change it with /keepwarm in the TUI. — until the daemon answers: SynapsCLI 0.13.0 and later are asked. The pin is another setting.";
+
+/// The daemon's categories in the TUI's order, its terminal rows last.
+pub(crate) const CATS: [Cat; 8] =
+    [Cat::Model, Cat::Agent, Cat::Context, Cat::Budgets, Cat::Tools, Cat::Startup, Cat::Daemon, Cat::Appearance];
+
+/// A daemon key synaps-dash writes (one of [`settings::CONFIG_GROUPS`]').
+pub(crate) fn writable_key(key: &str) -> bool {
+    settings::is_config(key)
+}
+
+/// A session prompt's label, as today's page words it: `custom` for any
+/// prompt the session holds, `default` for none. (F2's `set · 1.2k chars`
+/// waits: the continuity suite's case 25 reads these two words.)
+pub(crate) fn prompt_label(len: Option<usize>) -> &'static str {
+    if len.is_some() { "custom" } else { "default" }
+}
+
+impl Inventory {
+    /// Every row, from `src`, in the page's order; each row's afterglow
+    /// kept from `self` (the same row), the rows' vector reused.
+    pub(crate) fn build(&mut self, src: &Sources) {
+        let mut glows = [Glow::default(); MAX_ROWS];
+        let mut kept = [RowId::new(Scope::Info, u8::MAX); MAX_ROWS];
+        for (i, r) in self.rows.iter().enumerate().take(MAX_ROWS) {
+            (glows[i], kept[i]) = (r.glow, r.id);
+        }
+        let old = self.rows.len().min(MAX_ROWS);
+        self.rows.clear();
+        let rows = &mut self.rows;
+        // The connection's facts.
+        for (i, (label, value)) in src.facts.iter().enumerate() {
+            let mut r = RowState::new(RowId::new(Scope::Info, i as u8), Section::Connection, label, "", "");
+            r.shown = capped(value, SHOWN_MAX);
+            rows.push(r);
+        }
+        // This app's rows.
+        for (i, ((label, key, help), (value, lock))) in APP_ROWS.iter().zip(&src.app).enumerate() {
+            // STAND-IN (tests-first): no split panes row, as main has none.
+            if *key == "panes.split" {
+                continue;
+            }
+            let mut r = RowState::new(RowId::new(Scope::App, i as u8), Section::App, label, key, help);
+            r.shown = capped(value, SHOWN_MAX);
+            r.lock = *lock;
+            r.effect = None;
+            rows.push(r);
+        }
+        // This session's.
+        for (i, key) in settings::SESSION_KEYS.iter().enumerate() {
+            let d = settings::def(key).expect("a session key is a row");
+            let mut r = RowState::new(RowId::new(Scope::Session, i as u8), Section::Session, d.label, d.key, d.help);
+            r.shown = match src.session {
+                Some(s) => capped(&s.values[i], SHOWN_MAX),
+                None => crate::usage::NONE.into(),
+            };
+            r.lock = Some(if src.session.is_some() { Lock::Session } else { Lock::NoSession });
+            rows.push(r);
+        }
+        let mut prompt =
+            RowState::new(RowId::new(Scope::Session, 9), Section::Session, "System prompt", "system_prompt", SYSTEM_PROMPT_HELP);
+        prompt.shown = prompt_label(src.session.and_then(|s| s.prompt)).into();
+        prompt.lock = Some(if src.session.is_some() { Lock::Session } else { Lock::NoSession });
+        rows.push(prompt);
+        let mut warm = RowState::new(RowId::new(Scope::Session, 10), Section::Session, "Cache keep-warm", "keepwarm", KEEPWARM_HELP);
+        warm.shown = src.session.map_or_else(|| crate::usage::NONE.into(), |s| capped(&s.keepwarm, SHOWN_MAX));
+        warm.lock = Some(if src.session.is_some() { Lock::Session } else { Lock::NoSession });
+        rows.push(warm);
+        // The daemon's: the 22 synaps-dash writes, then the other 67, each
+        // under its TUI category.
+        // STAND-IN (tests-first): no row carries the gate's reason, as on
+        // main (only the group's line says it).
+        self.gate = None;
+        let seen = crate::settings_effect::Observed { idle_exit_running: src.config.and_then(|c| c.idle_exit_running) };
+        for (cat, keys) in settings::CONFIG_GROUPS {
+            for key in keys {
+                let (ix, d) = settings::ALL.iter().enumerate().find(|(_, d)| d.key == *key).expect("a config key is a row");
+                let mut r = RowState::new(RowId::new(Scope::Daemon, ix as u8), Section::Config, d.label, d.key, d.help);
+                r.cat = Some(cat);
+                let snap = src.config.filter(|c| c.exposes(key));
+                // STAND-IN (tests-first): while a session is open, its keys the
+                // dash has leave their category for the session's rows, as on
+                // main.
+                if src.session.is_some() && snap.is_some() && settings::SESSION_KEYS.contains(key) {
+                    (r.section, r.cat) = (Section::Session, None);
+                }
+                let raw = snap.and_then(|c| c.value(key));
+                r.shown = match (snap, (src.sending)(key)) {
+                    (Some(_), Some(v)) => capped(v, SHOWN_MAX),
+                    (Some(_), None) => capped(&settings::shown(key, raw), SHOWN_MAX),
+                    (None, _) => reference_shown(src.reference, key),
+                };
+                r.lock = match (snap, src.gate) {
+                    (None, _) => Some(Lock::Unknown),
+                    (Some(_), Err(_)) => Some(Lock::Gate),
+                    (Some(_), Ok(())) => None,
+                };
+                if snap.is_some() {
+                    r.effect = crate::settings_effect::effect_of(key, src.version);
+                    r.evidence = crate::settings_effect::evidence(key, raw, &seen);
+                }
+                rows.push(r);
+            }
+        }
+        for cat in CATS {
+            for (ix, d) in settings::ALL.iter().enumerate().filter(|(_, d)| d.cat == cat && !writable_key(d.key)) {
+                // STAND-IN (tests-first): the eight terminal-only and derived
+                // keys aren't shown, as on main.
+                if settings::TERMINAL_ONLY.contains(&d.key) || d.key == "theme" || d.key == settings::DERIVED {
+                    continue;
+                }
+                let mut r = RowState::new(RowId::new(Scope::Daemon, ix as u8), Section::More, d.label, d.key, d.help);
+                r.cat = Some(cat);
+                r.lock = Some(if settings::TERMINAL_ONLY.contains(&d.key) || d.key == "theme" {
+                    Lock::TerminalOnly
+                } else if d.key == settings::DERIVED {
+                    Lock::Derived
+                } else {
+                    Lock::TuiOnly
+                });
+                r.shown = reference_shown(src.reference, d.key);
+                rows.push(r);
+            }
+        }
+        // The snapshot's providers and plugins.
+        if let Some(c) = src.config {
+            for (i, v) in c.providers.iter().take(MAX_PROVIDERS).enumerate() {
+                let mut r = RowState::new(RowId::new(Scope::Info, (FACTS + i) as u8), Section::Providers, "", "", "");
+                let (name, cut) = name_of(&v.name);
+                (r.name, r.name_cut) = (Some(name), cut);
+                let mut s = format!("{} · from {}", v.kind, v.source);
+                if let Some(n) = &v.note {
+                    s.push_str(&format!(" · {n}"));
+                }
+                r.shown = capped(&s, SHOWN_MAX);
+                rows.push(r);
+            }
+            for (i, v) in c.plugins.iter().take(MAX_PLUGINS).enumerate() {
+                let mut r = RowState::new(RowId::new(Scope::Info, (FACTS + MAX_PROVIDERS + i) as u8), Section::Plugins, "", "", "");
+                let (name, cut) = name_of(&v.name);
+                (r.name, r.name_cut) = (Some(name), cut);
+                let s = format!(
+                    "{}{} · {}",
+                    if v.enabled { "enabled" } else { "disabled" },
+                    v.version.as_deref().map(|x| format!(" · v{x}")).unwrap_or_default(),
+                    v.scope
+                );
+                r.shown = capped(&s, SHOWN_MAX);
+                rows.push(r);
+            }
+        }
+        for (i, l) in src.lines.iter().enumerate() {
+            if self.lines[i].as_ref() != l.as_str() {
+                self.lines[i] = SharedString::from(l.clone());
+            }
+        }
+        // The same row keeps its afterglow.
+        for (i, r) in self.rows.iter_mut().enumerate().take(old) {
+            if kept[i] == r.id {
+                r.glow = glows[i];
+            }
+        }
+        debug_assert!(self.rows.len() <= MAX_ROWS);
+    }
+
+    /// Row `id`, if it is in the list.
+    #[cfg(test)]
+    pub(crate) fn row(&self, id: RowId) -> Option<&RowState> {
+        self.rows.iter().find(|r| r.id == id)
+    }
+
+    pub(crate) fn row_mut(&mut self, id: RowId) -> Option<&mut RowState> {
+        self.rows.iter_mut().find(|r| r.id == id)
+    }
+
+    /// Every row's afterglow forgotten: what changes while Settings is
+    /// hidden is history when it shows again. Nothing freed or grown.
+    pub(crate) fn forget_glows(&mut self) {
+        for r in &mut self.rows {
+            r.glow = Glow::default();
+        }
+    }
+
+    /// Bytes held (PLAN §3.6: `size_of`, each buffer's capacity, each
+    /// owned string once, with its header).
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        let Inventory { rows, gate, lines } = self;
+        size_of::<Self>()
+            + rows.capacity() * size_of::<RowState>()
+            + rows.iter().map(RowState::heap).sum::<usize>()
+            + gate.as_ref().map_or(0, |g| g.len() + 16)
+            + lines.iter().map(|l| l.len() + 16).sum::<usize>()
+    }
+}
+
+/// What the list shows: a section's head, a category's head, a row (its
+/// place in the inventory), a section's empty note, or that nothing
+/// matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Item {
+    Head(Section),
+    Cat(Section, Cat),
+    Row(u16),
+    Empty(Section),
+    Nothing,
+}
+
+/// An item and its row's rank (0 for the rest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub item: Item,
+    pub rank: Rank,
+    /// The row's place in the find's walk (its hits').
+    pub found: u16,
+}
+
+const _: () = assert!(size_of::<Entry>() <= 32);
+
+/// A read-only daemon row's value: the local config's (`default` unset;
+/// past 256 B, its start and its length, the two within 256 B), `—` for a
+/// remote daemon or a config that could not be read.
+fn reference_shown(r: Option<&Reference>, key: &str) -> SharedString {
+    match r.map(|r| (&r.values, r.get(key))) {
+        Some((Ok(_), Some((v, n)))) if n as usize > v.len() => {
+            let tail = format!(" … {} bytes", crate::usage::thousands(u64::from(n)));
+            let v = v.trim_end_matches('…');
+            let mut end = v.len().min(SHOWN_MAX - tail.len());
+            while !v.is_char_boundary(end) {
+                end -= 1;
+            }
+            SharedString::from(format!("{}{tail}", &v[..end]))
+        }
+        Some((Ok(_), v)) => SharedString::from(settings::shown(key, v.map(|(v, _)| v))),
+        _ => crate::usage::NONE.into(),
+    }
+}
+
+/// The list's items, for the inventory and the query: each section with
+/// found rows (every section, with no query) under its head, the daemon's
+/// rows under their categories, each group's rows by rank.
+pub(crate) struct Results {
+    pub items: Vec<Entry>,
+    /// Rows found, per section.
+    pub counts: [u16; 7],
+}
+
+impl Default for Results {
+    fn default() -> Self {
+        Results { items: Vec::with_capacity(MAX_ITEMS), counts: [0; 7] }
+    }
+}
+
+impl Results {
+    /// The inventory walked through `search` (again when its end says so),
+    /// into the list's items, in place. `help(i)`: row `i`'s help when it
+    /// isn't its own (a plugin's description, read where it is). More's
+    /// rows are folded under its head unless `more_open` or a query is on,
+    /// as today's page folds them.
+    pub(crate) fn of<'h>(&mut self, inv: &Inventory, search: &mut Search, more_open: bool, help: impl Fn(&RowState) -> Option<&'h str>) {
+        let mut found: [Option<Found>; MAX_ROWS] = [None; MAX_ROWS];
+        let mut walk = |search: &mut Search| {
+            search.begin();
+            for (i, r) in inv.rows.iter().enumerate() {
+                found[i] = take(search, r, help(r));
+            }
+            search.end()
+        };
+        if walk(search) {
+            walk(search);
+        }
+        let on = !search.query().is_empty();
+        self.items.clear();
+        self.counts = [0; 7];
+        for s in Section::ALL {
+            let start = self.items.len();
+            self.items.push(Entry { item: Item::Head(s), rank: 0, found: 0 });
+            let mut any = false;
+            let group = |items: &mut Vec<Entry>, cat: Option<Cat>| {
+                let from = items.len();
+                if let Some(c) = cat {
+                    items.push(Entry { item: Item::Cat(s, c), rank: 0, found: 0 });
+                }
+                let first = items.len();
+                for (i, _) in inv.rows.iter().enumerate().filter(|(_, r)| r.section == s && r.cat == cat) {
+                    if let Some(f) = found[i] {
+                        items.push(Entry { item: Item::Row(i as u16), rank: f.rank, found: f.row });
+                    }
+                }
+                items[first..].sort_by_key(|e| e.rank);
+                if items.len() == first {
+                    items.truncate(from);
+                    0
+                } else {
+                    items.len() - first
+                }
+            };
+            if s == Section::More && !on && !more_open {
+                continue;
+            }
+            let n = match s {
+                Section::Config | Section::More => CATS.iter().map(|&c| group(&mut self.items, Some(c))).sum(),
+                _ => group(&mut self.items, None),
+            };
+            any |= n > 0;
+            self.counts[s.ix()] = n as u16;
+            if !any && on {
+                self.items.truncate(start);
+            } else if !any {
+                self.items.push(Entry { item: Item::Empty(s), rank: 0, found: 0 });
+            }
+        }
+        if on && self.items.is_empty() {
+            self.items.push(Entry { item: Item::Nothing, rank: 0, found: 0 });
+        }
+        debug_assert!(self.items.len() <= MAX_ITEMS);
+    }
+
+    /// The head item of section `s`.
+    pub(crate) fn head(&self, s: Section) -> Option<usize> {
+        self.items.iter().position(|e| e.item == Item::Head(s))
+    }
+
+    /// The section item `ix` is in.
+    pub(crate) fn section_at(&self, inv: &Inventory, ix: usize) -> Option<Section> {
+        self.items.get(..=ix.min(self.items.len().checked_sub(1)?))?.iter().rev().find_map(|e| match e.item {
+            Item::Head(s) | Item::Empty(s) | Item::Cat(s, _) => Some(s),
+            Item::Row(i) => Some(inv.rows[usize::from(i)].section),
+            Item::Nothing => None,
+        })
+    }
+
+    /// The heads' items (sections' and categories'), in order.
+    pub(crate) fn heads(&self) -> impl Iterator<Item = usize> + '_ {
+        self.items.iter().enumerate().filter(|(_, e)| matches!(e.item, Item::Head(_) | Item::Cat(..))).map(|(i, _)| i)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        let Results { items, counts: _ } = self;
+        size_of::<Self>() + items.capacity() * size_of::<Entry>()
+    }
+}
+
+/// Row `r` to the find: its own strings, `'static` (known by where they
+/// are), or a fact's, a provider's or a plugin's (known by what they say).
+fn take(search: &mut Search, r: &RowState, help: Option<&str>) -> Option<Found> {
+    match r.id.scope {
+        Scope::Info => {
+            // A cut name is found by what it kept, not by its `…` (a hit's
+            // place in it is the same).
+            let name = if r.name.is_some() { r.label().strip_suffix('…').unwrap_or(r.label()) } else { r.label() };
+            let f = Fields { help: help.unwrap_or(""), label_cut: r.name_cut, ..Fields::fact(name, &r.shown) };
+            search.take_made(&f)
+        }
+        Scope::Session if r.id.ix == 10 => {
+            // Keep-warm: found by its own words, else (unlit) by the config
+            // key's it shows. Both are taken, whatever is found: a walk
+            // takes the same rows.
+            let own = search.take(&Fields::new(r.label, r.key, r.help));
+            let by_key = settings::def("cache_keepwarm").and_then(|d| search.take_unlit(&Fields::new(d.label, d.key, d.help)));
+            own.or(by_key)
+        }
+        _ => search.take(&Fields::new(r.label, r.key, r.help)),
+    }
+}
+
+/// The crumb pinned over the list: the head item it repeats, and its top,
+/// in px from the list's top (negative: pushed partly out).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Pin {
+    pub item: usize,
+    pub y: f32,
+}
+
+/// The head to pin over the list (PLAN §3.5). `heads`: the head items, in
+/// order; `top`: the list's top item; `at(i)`: item `i`'s top in px from
+/// the list's top, if the list laid it out; `pin`: where the crumb sits;
+/// `h`: its height.
+/// - The last head at or above the top, once it would sit above `pin`
+///   (none while it is at `pin` or below: the head shows itself).
+/// - The next head pushes it up by exactly the overlap; gone once it is
+///   pushed wholly out.
+pub(crate) fn place_head(heads: &[usize], top: usize, at: impl Fn(usize) -> Option<f32>, pin: f32, h: f32) -> Option<Pin> {
+    // STAND-IN (tests-first): no crumb, as main has none.
+    let _ = (heads, top, at, pin, h);
+    None
+}
+
+#[cfg(test)]
+#[path = "settings_rows_tests.rs"]
+mod tests;

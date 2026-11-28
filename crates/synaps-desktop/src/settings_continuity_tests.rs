@@ -73,15 +73,73 @@ pub(super) fn page(cx: &mut TestAppContext, name: &str, size: (f32, f32)) -> Pag
     pg
 }
 
+/// On the page: [`on_page`].
 pub(super) fn drawn(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
-    VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel.to_string())).is_some()
+    on_page(cx, w, sel).is_some()
 }
 
+/// Where it is on the page: [`on_page`].
 fn bounds(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Bounds<Pixels> {
-    VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel.to_string())).unwrap_or_else(|| panic!("{sel}: not drawn"))
+    on_page(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"))
 }
 
-fn input(cx: &mut TestAppContext, w: AnyWindowHandle, ev: PlatformInput) {
+/// Painted in the last frame.
+pub(super) fn painted(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Option<Bounds<Pixels>> {
+    VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel.to_string()))
+}
+
+/// The app's view in `w` (`test_waits`' `app_of`).
+pub(super) fn app_of(cx: &mut TestAppContext, w: AnyWindowHandle) -> Entity<AppView> {
+    cx.update_window(w, |root, _, cx| {
+        let root = root.downcast::<gpui_kit::base::Root>().unwrap_or_else(|_| panic!("a Base root"));
+        let shell = root.read(cx).view().clone().downcast::<crate::beat::Shell>().unwrap_or_else(|_| panic!("the app's shell"));
+        shell.read(cx).app()
+    })
+    .expect("the window")
+}
+
+/// Taller than any page Settings lists.
+const TALL: f32 = 24_000.;
+
+/// What `sel` names on the whole page, as today's column laid every row
+/// out: where it is at the list's scroll, out of view or not. Settings'
+/// list draws only what is in view (PR 6), so when it holds more than it
+/// shows, the window is made tall enough for all of it for one look (the
+/// list at its top), then set back, the list's scroll with it. The page's
+/// own head, find and index (`settings-…`) are always in view.
+fn on_page(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Option<Bounds<Pixels>> {
+    if let Some(b) = painted(cx, w, sel) {
+        return Some(b);
+    }
+    if sel.starts_with("settings-") {
+        return None;
+    }
+    let view = app_of(cx, w);
+    let (top, y) = view.read_with(cx, |v, _| v.settings_list_at())?;
+    let size = cx.update_window(w, |_, window, _| window.viewport_size()).expect("the window");
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(size.width, px(TALL)));
+    view.update(cx, |v, cx| v.settings_list_to(gpui_kit::ListOffset { item_ix: 0, offset_in_item: px(0.) }, cx));
+    settle(cx, w, 8);
+    let found = painted(cx, w, sel).map(|b| Bounds { origin: point(b.origin.x, b.origin.y + px(y)), size: b.size });
+    VisualTestContext::from_window(w, cx).simulate_resize(size);
+    view.update(cx, |v, cx| v.settings_list_to(top, cx));
+    settle(cx, w, 8);
+    found
+}
+
+/// A list's item brought to the middle of the list's view, as a user
+/// scrolls to it, when the list holds more than it shows.
+fn reveal(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
+    if sel.starts_with("settings-") || app_of(cx, w).read_with(cx, |v, _| v.settings_list_at()).is_none() {
+        return;
+    }
+    if let Some(b) = on_page(cx, w, sel) {
+        app_of(cx, w).update(cx, |v, cx| v.settings_center(f32::from(b.center().y), cx));
+        settle(cx, w, 8);
+    }
+}
+
+pub(super) fn input(cx: &mut TestAppContext, w: AnyWindowHandle, ev: PlatformInput) {
     cx.update_window(w, |_, window, cx| {
         window.dispatch_event(ev, cx);
     })
@@ -89,7 +147,7 @@ fn input(cx: &mut TestAppContext, w: AnyWindowHandle, ev: PlatformInput) {
     cx.run_until_parked();
 }
 
-fn mouse(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, held: bool) {
+pub(super) fn mouse(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, held: bool) {
     let pressed_button = held.then_some(MouseButton::Left);
     input(cx, w, PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button, modifiers: Modifiers::default() }));
 }
@@ -108,8 +166,10 @@ fn up(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>) 
     );
 }
 
-/// A click on what `sel` names, and what it does drawn.
+/// A click on what `sel` names (scrolled into view first), and what it
+/// does drawn.
 pub(super) fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
+    reveal(cx, w, sel);
     let at = bounds(cx, w, sel).center();
     mouse(cx, w, at, false);
     down(cx, w, at);
@@ -208,7 +268,7 @@ struct DashState {
 }
 
 impl Dash {
-    fn new(values: Value) -> Dash {
+    pub(super) fn new(values: Value) -> Dash {
         let l = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
         let port = l.local_addr().expect("its address").port();
         let values = values.as_object().cloned().unwrap_or_default();
@@ -900,10 +960,26 @@ fn index_jump_scrolls_to_the_group(cx: &mut TestAppContext) {
     assert!(f32::from(bounds(cx, w, "group 3").top()) > top + 400., "DAEMON CONFIG starts far down");
     click(cx, w, "settings-index 3");
     // Child 0 is the title; every group is shown.
-    assert_eq!(pg.view.read_with(cx, |v, _| v.settings.scroll.top_item()), 4, "the top item");
+    assert_eq!(top_item(cx, &pg), 4, "the top item");
     let at = f32::from(bounds(cx, w, "group 3").top());
     assert!(at < top + 120., "at the top: {at} (the find box was at {top})");
     assert!(drawn(cx, w, "settings-index-bar 3") && !drawn(cx, w, "settings-index-bar 0"), "its bar");
+}
+
+/// The column's child at the top, as today's page counted them: child 0
+/// its title, then the 7 groups (the list's top item's section, plus one).
+fn top_item(cx: &mut TestAppContext, pg: &Page) -> usize {
+    pg.view.read_with(cx, |v, _| v.settings_top()).map_or(0, |s| s.ix() + 1)
+}
+
+/// Group `ix`'s head in view.
+fn head_in_view(cx: &mut TestAppContext, pg: &Page, ix: usize) {
+    reveal(cx, pg.w, &format!("group {ix}"));
+}
+
+/// The row whose full help shows (today's `open_help`): the open row's key.
+fn open_help(cx: &mut TestAppContext, pg: &Page) -> Option<&'static str> {
+    pg.view.read_with(cx, |v, _| v.settings_open_row_key())
 }
 
 /// 23. MORE DAEMON CONFIG's head unfolds it: its rows, read-only, with
@@ -914,12 +990,11 @@ fn more_daemon_config_unfolds(cx: &mut TestAppContext) {
     let pg = page(cx, "more", NARROW);
     let w = pg.w;
     let values = std::collections::HashMap::from([("process_scopes".to_string(), "off".to_string())]);
-    changed(cx, &pg, |v| v.settings.reference = Some(crate::settings::Reference { path: PATH.into(), values: Ok(Arc::new(values)) }));
+    changed(cx, &pg, |v| v.settings.set_reference(Some(crate::settings_rows::Reference::of(PATH, Ok(&values)))));
     let row = "reference process_scopes = off";
     assert!(!drawn(cx, w, row), "folded");
     // Its head in view (child 0 is the title).
-    pg.view.update(cx, |v, _| v.settings.scroll.scroll_to_top_of_item(5));
-    settle(cx, w, 8);
+    head_in_view(cx, &pg, 4);
     click(cx, w, "group 4");
     assert!(pg.view.read_with(cx, |v, _| v.settings.more_open));
     assert!(drawn(cx, w, row) && drawn(cx, w, "reference disabled_tools = default"), "its rows, with their values");
@@ -979,7 +1054,7 @@ fn full_help_and_the_prompt_body_are_readable(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, &first) && !drawn(cx, w, &full), "its first sentence");
     click(cx, w, &format!("help {key}"));
     assert!(drawn(cx, w, &full) && !drawn(cx, w, &first), "all of it");
-    assert_eq!(pg.view.read_with(cx, |v, _| v.settings.open_help), Some(key));
+    assert_eq!(open_help(cx, &pg), Some(key));
     click(cx, w, &format!("help {key}"));
     assert!(drawn(cx, w, &first) && !drawn(cx, w, &full), "its first sentence again");
     // Sixty rules, each its own, and a last line no other text has.

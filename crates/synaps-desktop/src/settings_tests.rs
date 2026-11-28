@@ -109,11 +109,11 @@ fn compaction_editor_says_which_values_it_takes(cx: &mut TestAppContext) {
     let help = crate::settings::def("compaction_model").expect("the row").help;
     assert!(help.contains("match") && help.contains("provider-small"), "the catalog is the CLI's");
     assert!(drawn(cx, w, "config-note-compaction_model"), "the editor says what it takes, and where the rest is set");
-    let write = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.settings.writes.get("compaction_model").cloned());
+    let write = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.settings_write("compaction_model"));
     for word in ["match", "provider-small", "auto", "default"] {
         commit_compaction(cx, w, &view, word);
         let refused = format!("compaction_model: expected provider/model, got \"{word}\"");
-        assert_eq!(write(cx), Some(crate::settings_view::Write::Refused(refused)), "{word}: refused here, not sent");
+        assert_eq!(write(cx), Some(crate::settings_view::Write::Refused(refused.into())), "{word}: refused here, not sent");
         assert!(drawn(cx, w, "config-note-compaction_model"), "{word}: the note stays beside the refusal");
     }
     // Empty unsets. Another write is out, so this one waits its turn (no

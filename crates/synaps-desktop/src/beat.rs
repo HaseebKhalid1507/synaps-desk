@@ -25,6 +25,7 @@ use crate::motion::Motion;
 pub(crate) struct Shell {
     app: Entity<AppView>,
     beat: Entity<BeatLayer>,
+    fx: Rc<Motion>,
 }
 
 #[cfg(test)]
@@ -33,11 +34,28 @@ impl Shell {
     pub(crate) fn app(&self) -> Entity<AppView> {
         self.app.clone()
     }
+
+    /// The beat layer (tests: a beat-only frame).
+    pub(crate) fn beat(&self) -> Entity<BeatLayer> {
+        self.beat.clone()
+    }
 }
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().relative().size_full().child(self.app.clone().cached(StyleRefinement::default().size_full())).child(self.beat.clone())
+        // The window-paint meter (PLAN §3.6): the root isn't cached, so its
+        // paint is every window draw: a frame that renders the app, one that
+        // reuses its cache, and a beat's.
+        let fx = self.fx.clone();
+        // STAND-IN (tests-first): no meter, as on main: it counts nothing.
+        let _ = &fx.window_paints;
+        let meter = canvas(|_, _, _| {}, move |_, _, _, _| {}).absolute().size_0();
+        div()
+            .relative()
+            .size_full()
+            .child(meter)
+            .child(self.app.clone().cached(StyleRefinement::default().size_full()))
+            .child(self.beat.clone())
     }
 }
 
@@ -78,8 +96,8 @@ pub(crate) fn open_window(
         if layered {
             fx.set_layer();
         }
-        let beat = cx.new(|_| BeatLayer { fx, app: app.entity_id() });
-        cx.new(|_| Shell { app, beat })
+        let beat = cx.new(|_| BeatLayer { fx: fx.clone(), app: app.entity_id() });
+        cx.new(|_| Shell { app, beat, fx })
     })?;
     Ok((window, built.expect("open_window ran its build closure")))
 }

@@ -21,8 +21,10 @@ fn settings(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>,
     settle(cx, w, 8);
 }
 
+/// On the page, in view or not (the continuity suite's: the list draws
+/// only what is in view).
 fn drawn(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
-    VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel.to_string())).is_some()
+    super::settings_continuity_tests::drawn(cx, w, sel)
 }
 
 fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
@@ -79,10 +81,7 @@ fn find_shows_the_help_sentence_with_the_hit(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "row app-recall"), "found by its help");
     assert!(drawn(cx, w, &format!("help-text {key} = … {}", RECALL[1])), "the sentence with the hit");
     assert!(!drawn(cx, w, &format!("help-text {key} = {}", RECALL[0])), "not the first");
-    view.update(cx, |v, cx| {
-        v.settings.open_help = Some(key);
-        cx.notify();
-    });
+    view.update(cx, |v, cx| v.settings_open_key(key, cx));
     settle(cx, w, 8);
     assert!(drawn(cx, w, &format!("help-text {key} = {}", RECALL.join(" "))), "opened: all of it");
 }
@@ -116,28 +115,29 @@ fn provider(name: &str) -> Provider {
 /// A query's rows are matched once (review P2-1): the page's scroll, a
 /// help opened, a resize and motion draw it again from what was found. A
 /// new query, or a change to what the page searches, is matched afresh.
+/// (From PR 6 the list draws without walking the rows: the pane's renders
+/// say it was drawn again.)
 #[gpui_kit::test]
 fn find_matches_per_query_not_per_frame(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     settings(cx, w, &view, "the");
     assert!(!drawn(cx, w, "settings-nothing the"), "rows found");
-    let (m, walks) = (find::matched(), find::walks());
+    let (m, renders, walks) = (find::matched(), view.read_with(cx, |v, _| v.fx.pane_renders.get()), find::walks());
     assert!(m > 0, "matched");
-    let top = view.read_with(cx, |v, _| v.settings.scroll.offset().y);
+    let top = view.read_with(cx, |v, _| v.settings_scroll_y());
     let wheel =
         ScrollEvent { position: point(px(800.), px(500.)), delta: ScrollDelta::Pixels(point(px(0.), px(-400.))), ..Default::default() };
     VisualTestContext::from_window(w, cx).simulate_event(wheel);
     settle(cx, w, 8);
-    assert!(view.read_with(cx, |v, _| v.settings.scroll.offset().y) < top, "scrolled");
-    view.update(cx, |v, cx| {
-        v.settings.open_help = Some("thinking");
-        v.views_changed(cx);
-    });
+    assert!(view.read_with(cx, |v, _| v.settings_scroll_y()) < top, "scrolled");
+    assert_eq!(find::walks(), walks, "a scroll walks no row: the list draws what it has");
+    view.update(cx, |v, cx| v.settings_open_key("thinking", cx));
     settle(cx, w, 8);
     VisualTestContext::from_window(w, cx).simulate_resize(size(px(1280.), px(860.)));
     settle(cx, w, 8);
     wait(cx, w, &view, 600);
-    assert!(find::walks() >= walks + 3, "drawn again: {} walks", find::walks() - walks);
+    let drawn_again = view.read_with(cx, |v, _| v.fx.pane_renders.get()) - renders;
+    assert!(drawn_again >= 3, "drawn again: {drawn_again} renders");
     assert_eq!(find::matched(), m, "no row matched again");
     settings(cx, w, &view, "thinkng");
     assert!(find::matched() > m && drawn(cx, w, "row config-thinking"), "a new query, matched");
@@ -163,28 +163,38 @@ fn find_reads_a_typo_past_an_unrelated_row(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "hits context_window label = Context|window"), "its words lit");
 }
 
-/// A plugin named past 65,535 bytes, a character across the cut: its hits
-/// end at characters (review P2-4). A typo the cut ends inside finds
-/// nothing; the word as typed is lit.
+/// A plugin named past its cut, a character across the cut: its hits end
+/// at characters (review P2-4). A typo the cut ends inside finds nothing;
+/// the word as typed is lit. The cut is a row's name's, 64 B (PLAN §3.6,
+/// PR 6; the find's own 65,535 B before it), `…` within it: the cut falls
+/// inside `é`, so the name is `caf` then `…`.
 #[gpui_kit::test]
 fn find_lights_a_long_name_within_its_characters(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
-    let name = format!("{}café", " ".repeat(65_531));
+    let lead = " ".repeat(crate::settings_rows::NAME_MAX - "…".len() - "caf".len() - 1);
+    let name = format!("{lead}café-plugin");
+    assert!(
+        name.len() > crate::settings_rows::NAME_MAX && !name.is_char_boundary(crate::settings_rows::NAME_MAX - "…".len()),
+        "a character across the cut"
+    );
+    let shown = format!("{lead}caf…");
     let plugin = Plugin { name: name.clone(), scope: "user".into(), enabled: true, ..Default::default() };
     with_config(cx, &view, Vec::new(), vec![plugin], false);
     settings(cx, w, &view, "caff");
-    assert!(!drawn(cx, w, &format!("fact {name} = enabled · user")), "a typo the cut ends inside: not found");
+    assert!(!drawn(cx, w, &format!("fact {shown} = enabled · user")), "a typo the cut ends inside: not found");
     settings(cx, w, &view, "caf");
-    assert!(drawn(cx, w, &format!("hits {name} label = caf")), "the word as typed, lit");
+    assert!(drawn(cx, w, &format!("hits {shown} label = caf")), "the word as typed, lit");
 }
 
-/// The keystroke's release bench (PLAN §3.6, review round 1). Each query
-/// is set as `settings_find` sets it, then the page drawn by itself as its
-/// pane draws it, its first draw for the query (`page`: the match, its
-/// sort and the page's elements), the page drawn again with the query the
-/// same (`page again`), then the window told and its next frames (`frame`:
-/// the window drawn, laid out and painted on the test platform). And the
-/// page with no query (what any draw of the whole page costs). The largest
+/// The keystroke's release bench (PLAN §3.6, review round 1; PR 6's
+/// gate: the whole page path under 1 ms at p99). Each query is set as
+/// `settings_find` sets it, then the page drawn by itself as its pane draws
+/// it and the items its list lays out (`page`: the rows built again, the
+/// match, its sort, the page and the visible items, as many as the list
+/// shows), the same drawn again with the query the same (`page again`),
+/// then the window told and its next frames (`frame`: the window drawn,
+/// laid out and painted on the test platform). And the page with no query
+/// (what any draw of it costs). The largest
 /// legitimate inventory: 64 providers and 128 plugins (names at 64 bytes)
 /// from a local daemon whose dash exposes every key. The matcher bench's
 /// 1,000 queries, each new, then the worst cases, each new too. On bella:
@@ -245,7 +255,11 @@ fn settings_find_keystroke_bench(cx: &mut TestAppContext) {
         queries.push(worst[i % worst.len()].to_string());
         queries.push(format!("zzq-between-{i}"));
     }
-    // The page drawn by itself, as its pane draws it.
+    // As many items as the list shows (in view and its overdraw).
+    let shown = view.read_with(cx, |v, _| v.settings_items_in_reach()) as usize;
+    println!("settings_find_keystroke_bench: the list shows {shown} items");
+    // The page drawn by itself, as its pane draws it, and the items its
+    // list lays out.
     let draw = |cx: &mut TestAppContext| {
         let at = std::time::Instant::now();
         cx.update(|cx| {
@@ -254,11 +268,17 @@ fn settings_find_keystroke_bench(cx: &mut TestAppContext) {
             let a = view.read(cx);
             let vc = crate::views::ViewCx::of(view.downgrade(), cx);
             std::hint::black_box(a.render_settings(a.view_width, &p, &vc));
+            std::hint::black_box(a.settings_items_built(shown, a.view_width, &p, &vc));
         });
         at.elapsed()
     };
-    // The page with no query: what any draw of it costs.
-    let mut bare: Vec<_> = (0..100).map(|_| draw(cx)).collect();
+    // The page with no query, its rows built again (a snapshot's draw).
+    let mut bare: Vec<_> = (0..100)
+        .map(|_| {
+            view.update(cx, |v, _| v.settings.touch());
+            draw(cx)
+        })
+        .collect();
     let n = queries.len();
     let (mut page, mut again, mut frame) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
     let mut worst = std::time::Duration::ZERO;
@@ -266,9 +286,7 @@ fn settings_find_keystroke_bench(cx: &mut TestAppContext) {
         // The query as `settings_find` sets it, the window not yet told: a
         // test app draws a window told at the end of the update (GPUI's
         // `flush_effects`), and this draw is the page's first.
-        view.update(cx, |v, _| {
-            v.settings.search.get_mut().set(find::Query::parse(t));
-        });
+        view.update(cx, |v, _| v.settings_query_set(find::Query::parse(t)));
         let drawn = draw(cx);
         page.push(drawn);
         if i >= first_worst && i % 2 == (first_worst % 2) {
@@ -295,6 +313,6 @@ fn settings_find_keystroke_bench(cx: &mut TestAppContext) {
     line("page, a new query (its first draw: match, sort, build), queries", &mut page);
     line("page again (the same query drawn again), queries", &mut again);
     line("frame (the window told: drawn, laid out and painted), queries", &mut frame);
-    line("no query (the whole page drawn), draws", &mut bare);
+    line("no query, its rows built again (a snapshot's draw: rows, page, visible items), draws", &mut bare);
     println!("settings_find_keystroke_bench worst cases: slowest page, a new query {:.1} µs", us(worst));
 }

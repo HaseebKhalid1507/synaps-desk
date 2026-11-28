@@ -89,6 +89,8 @@ pub(crate) enum Lock {
 
 /// The TUI's own switch: set, motion is off.
 pub(crate) const ENV_NO_BOOT_FX: &str = "SYNAPS_NO_BOOT_FX";
+/// A Settings row's reason, pinned by [`ENV_NO_BOOT_FX`].
+pub(crate) const PIN_NO_BOOT_FX: &str = "set by $SYNAPS_NO_BOOT_FX";
 
 /// The app's Motion setting (a `Global`): the pinned level, if any.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1031,6 +1033,11 @@ pub(crate) struct Motion {
     beat_next: Cell<Option<Instant>>,
     /// Frames the beat layer painted (tests, the bench).
     pub(crate) layer_paints: Cell<u64>,
+    /// Window draws: the root's paint, every frame (tests).
+    pub(crate) window_paints: Cell<u64>,
+    /// Settings pane renders, and the list items it built (tests).
+    pub(crate) pane_renders: Cell<u64>,
+    pub(crate) item_builds: Cell<u64>,
     /// Timers armed so far (tests: one per change of deadline).
     pub(crate) arms: Cell<u64>,
     /// Tests move the clock with the executor's ([`Motion::clock`]): the
@@ -1381,6 +1388,9 @@ impl Motion {
             sites: RefCell::default(),
             beat_next: Cell::new(None),
             layer_paints: Cell::new(0),
+            window_paints: Cell::new(0),
+            pane_renders: Cell::new(0),
+            item_builds: Cell::new(0),
             arms: Cell::new(0),
             #[cfg(test)]
             skew: Rc::default(),

@@ -169,10 +169,6 @@ impl AppBatch {
         self.0[k as usize].as_ref()
     }
 
-    pub(crate) fn contains_key(&self, key: &str) -> bool {
-        AppKey::of(key).is_some_and(|k| self.get(k).is_some())
-    }
-
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         *self = AppBatch::default();
@@ -820,7 +816,8 @@ impl AppView {
             AppKey::DashUrl => AppValue::of(s.dash_url.as_deref().map(crate::dash::strip_token)),
             AppKey::UsageRange => AppValue::Str(s.usage_range.key().into()),
             AppKey::UsageHost => str_or_null(s.usage_host.as_deref()),
-            AppKey::Split | AppKey::PickersSource => return None,
+            AppKey::Split => AppValue::Bool(s.split_saved),
+            AppKey::PickersSource => return None,
         })
     }
 
