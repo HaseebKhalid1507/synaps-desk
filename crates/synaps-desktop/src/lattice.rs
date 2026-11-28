@@ -1,285 +1,254 @@
-//! H2 · Turning lattice (indicators/proposal.md §6, Haseeb's pick): the
-//! one "live" family across the cards, the composer's state cell, the
-//! chips, the rail and the tabs. A 3×3 grid of 2 px dots on whole device
-//! pixels; each state is a pattern of levels. Running, one lit face of the
-//! ring (and a trailing dot, the core at 74 %) advances a quarter turn
-//! every [`STEP_BEATS`] beats through a 45° corner pose held one beat;
-//! streaming types its bottom row a dot a beat; reconnecting chases the
-//! ring. A turn of the grid is a shift of the ring's slots, so every pose,
-//! the state-change turn's too, is whole dots: nothing is rotated.
+//! Phosphor (spinners/NOTES.md, family 1): the lattice, evolved. The same
+//! 3×3 grid of dots on whole device pixels and the same beat, but running
+//! is a diagonal front of light crossing the grid and decaying behind it
+//! (phosphor), and at 16 px a lit dot blooms from 2 to 4 px. Streaming
+//! types its bottom row a dot a beat; reconnecting chases the ring; needs
+//! you is the plus, pinging once from the centre out and then breathing
+//! its centre.
 //!
-//! Every ambient pose is a pure function of the shared beat (the beat
-//! layer's grid, [`crate::motion::BEAT`]): an indicator repaints only when
-//! its pose changes (running 4 a second, streaming and reconnecting 8),
-//! phase-locked app-wide, and idle has none. Reduced, Off, low power and
-//! history: each state's still pose.
+//! Every pose is a pure function of the shared beat (four ticks of
+//! [`crate::spinner::TICK`]): a site repaints once a beat while it runs
+//! (8 a second, what streaming cost before), phase-locked app-wide.
+
+use std::time::Duration;
 
 use gpui_kit::*;
 
-/// A pose: each dot's level, row-major (`levels`' index; 0: not drawn).
-pub(crate) type Pose = [u8; 9];
+use crate::motion::{QUICK, STAGGER, ease};
+use crate::spinner::{
+    Change, Family, Ink, LIFE, Moving, Outcome, PER_BEAT, Pat, Pen, Show, SpinnerStyle, ms, settle, settle_len, settle_moving, shot,
+};
 
-/// The levels of `mark` over the ground (§6: 0.20 unlit, 0.45, 0.74, 1.0).
-const LEVELS: [f32; 5] = [0., 0.2, 0.45, 0.74, 1.];
-const UN: u8 = 1;
-const LOW: u8 = 2;
-const MID: u8 = 3;
-const LIT: u8 = 4;
+pub(crate) struct Phosphor;
+
+/// An unlit dot's level (`mark` over the ground).
+const UN: f32 = 0.16;
+
+/// A dot: its level and whether it blooms (16 px: 4 px, else 2).
+type Dot = (f32, bool);
+/// A pose: each dot, row-major.
+type Grid = [Dot; 9];
 
 /// The ring: the 8 outer dots, clockwise from the top-left.
 pub(crate) const RING: [usize; 8] = [0, 1, 2, 5, 8, 7, 6, 3];
 
-/// `LATTICE_STEP` (500 ms): a running face advances a quarter every 4
-/// beats (a 2 s lap); its 45° corner pose holds the step's first beat
-/// (125 ms; the proposal's 133 is a 30 Hz grid's 4 ticks: one beat keeps
-/// every pose on the one beat grid).
-pub(crate) const STEP_BEATS: u32 = 4;
+/// The running front's period, in beats (750 ms).
+const LAP: u32 = 6;
 
-/// What an indicator shows ([`pose`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Pat {
-    /// Work going on (a call, a worker, a busy session).
-    Run,
-    /// A call's output (or the answer) being written: 16 px only.
-    Stream,
-    /// Waiting its turn: the core at 74 %, `dim`.
-    Queued,
-    /// Needs you: the plus, `acc`.
-    Needs,
-    /// On its way (opening, reconnecting): a head chasing the ring, `dim`.
-    Reconnect,
+/// A dot's diagonal (0 at the top-left … 4 at the bottom-right).
+fn diag(i: usize) -> u32 {
+    (i % 3 + i / 3) as u32
 }
 
-impl Pat {
-    /// It moves on the beat (the beat layer paints it).
-    pub(crate) fn ambient(self) -> bool {
-        matches!(self, Pat::Run | Pat::Stream | Pat::Reconnect)
+/// `pat`'s pose at `beat` (`None`: its still).
+fn grid(pat: Pat, beat: Option<u32>) -> Grid {
+    let mut d = [(UN, false); 9];
+    match pat {
+        Pat::Run => {
+            let b = beat.unwrap_or(2);
+            for (i, dot) in d.iter_mut().enumerate() {
+                *dot = match (b + 4 * LAP - diag(i)) % LAP {
+                    0 => (1., true),
+                    1 => (0.66, true),
+                    2 => (0.4, false),
+                    3 => (0.24, false),
+                    _ => (UN, false),
+                };
+            }
+        }
+        Pat::Stream => {
+            let typed = beat.map_or(2, |b| b % 4);
+            for i in 0..3 {
+                d[i] = (0.3, false);
+                d[3 + i] = (0.5, false);
+                d[6 + i] = if (i as u32) < typed { (1., true) } else { (UN, false) };
+            }
+        }
+        Pat::Queued => d[4] = (0.74, false),
+        Pat::Needs => {
+            for i in [1, 3, 4, 5, 7] {
+                d[i] = (1., true);
+            }
+        }
+        Pat::Reconnect => {
+            let head = beat.unwrap_or(0) % 8;
+            for (k, l) in [(1., true), (0.6, false), (0.34, false)].into_iter().enumerate() {
+                d[RING[((head + 8 - k as u32) % 8) as usize]] = l;
+            }
+        }
     }
+    d
 }
 
-/// `p` turned `slots` eighths of a turn (45° each) clockwise: the ring
+/// `g` turned `slots` eighths of a turn (45° each) clockwise: the ring
 /// shifted, the centre fixed.
-pub(crate) fn turn(p: Pose, slots: i32) -> Pose {
-    let mut out = p;
+fn turn(g: Grid, slots: i32) -> Grid {
+    let mut out = g;
     for (i, &at) in RING.iter().enumerate() {
-        out[RING[(i as i32 + slots).rem_euclid(8) as usize]] = p[at];
+        out[RING[(i as i32 + slots).rem_euclid(8) as usize]] = g[at];
     }
     out
 }
 
-/// `pat`'s pose at `beat` (the shared grid's); `None`: its still pose.
-pub(crate) fn pose(pat: Pat, beat: Option<u32>) -> Pose {
-    match pat {
-        Pat::Run => {
-            // The face's first slot: on a step's first beat the 45° pose
-            // (one slot on), then the landing (two), held.
-            let base = beat.map_or(1, |b| {
-                let k = (b / STEP_BEATS) as i32;
-                if b.is_multiple_of(STEP_BEATS) { 2 * k - 1 } else { 2 * k }
-            });
-            let mut p = [UN; 9];
-            p[4] = MID;
-            p[RING[(base - 1).rem_euclid(8) as usize]] = LOW;
-            for j in 0..3 {
-                p[RING[(base + j).rem_euclid(8) as usize]] = LIT;
-            }
-            p
-        }
-        Pat::Stream => {
-            let typed = beat.map_or(1, |b| b % 4) as usize;
-            let mut p = [LOW, LOW, LOW, MID, MID, MID, UN, UN, UN];
-            for c in 0..typed.min(3) {
-                p[6 + c] = LIT;
-            }
-            p
-        }
-        Pat::Queued => [UN, UN, UN, UN, MID, UN, UN, UN, UN],
-        Pat::Needs => [UN, LIT, UN, LIT, LIT, LIT, UN, LIT, UN],
-        Pat::Reconnect => {
-            let head = beat.unwrap_or(0) % 8;
-            let mut p = [UN; 9];
-            for (i, l) in [LIT, MID, LOW].into_iter().enumerate() {
-                p[RING[(head as i32 - i as i32).rem_euclid(8) as usize]] = l;
-            }
-            p
-        }
-    }
-}
-
-/// The next beat after `beat` on which `pat`'s pose changes (none: it
-/// holds): what the beat layer arms its one timer to.
-pub(crate) fn next_change(pat: Pat, beat: u32) -> Option<u32> {
-    match pat {
-        Pat::Run if beat.is_multiple_of(STEP_BEATS) => Some(beat + 1),
-        Pat::Run => Some((beat / STEP_BEATS + 1) * STEP_BEATS),
-        Pat::Stream | Pat::Reconnect => Some(beat + 1),
-        _ => None,
-    }
-}
-
-/// A pose as numbers to draw: each dot's strength (0..1 of `mark` over the
-/// ground; 0: not drawn).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Dots {
-    pub(crate) a: [f32; 9],
-}
-
-impl Dots {
-    pub(crate) fn of(p: Pose) -> Dots {
-        Dots { a: p.map(|l| LEVELS[l.min(LIT) as usize]) }
-    }
-
-    /// Every dot at `k` of its strength (a turn's last pose at 74 %).
-    pub(crate) fn scaled(mut self, k: f32) -> Dots {
-        self.a = self.a.map(|a| a * k);
-        self
-    }
-
-    /// Nothing drawn.
-    pub(crate) fn none() -> Dots {
-        Dots { a: [0.; 9] }
-    }
-}
-
-/// A pose's code (3 bits a dot): its debug selector's number.
-pub(crate) fn code(p: Pose) -> u32 {
-    p.iter().fold(0, |c, &l| c << 3 | u32::from(l))
-}
-
-/// Where the dots sit in an `n` px box (16: cards, chips, the composer's
-/// cell; 10: the rail and the tabs).
-fn grid(n: f32) -> [f32; 3] {
-    if n >= 16. { [3., 7., 11.] } else { [1., 4., 7.] }
-}
-
-/// Paints `d` in the `n` px box at `origin`, `mark` over `ground`: one quad
-/// a lit dot, origins and sizes on device pixels (a 2 px dot stays one
-/// solid square at 1.25× or 1.5×). The app's frame and the beat layer
-/// paint the same.
-pub(crate) fn paint(window: &mut Window, origin: Point<Pixels>, n: f32, d: Dots, mark: Hsla, ground: Hsla) {
-    let s = window.scale_factor();
-    let snap = |v: f32| (v * s).round() / s;
-    let dot = snap(2.).max(1. / s);
-    let o = grid(n);
-    let (ox, oy) = (f32::from(origin.x), f32::from(origin.y));
-    for (i, &a) in d.a.iter().enumerate() {
+/// Paints `d` in the `n` px box: one dot a lit level, origins and sizes on
+/// device pixels (a 2 px dot stays one solid square at 1.25× or 1.5×).
+fn paint(pen: &mut dyn Pen, n: f32, d: &Grid, ink: Ink) {
+    let (o, cell) = if n >= LIFE { ([1., 6., 11.], 4.) } else { ([1., 4., 7.], 2.) };
+    for (i, &(a, big)) in d.iter().enumerate() {
         if a <= 0.004 {
             continue;
         }
         let (x, y) = (o[i % 3], o[i / 3]);
-        let c = crate::motion::mix(ground, mark, a.min(1.));
-        window.paint_quad(fill(Bounds::new(point(px(snap(ox + x)), px(snap(oy + y))), size(px(dot), px(dot))), c));
+        let c = ink.at(a.min(1.));
+        if n >= LIFE && !big { pen.dot(x + 1., y + 1., 2., c) } else { pen.dot(x, y, cell, c) }
     }
 }
 
-/// `d` as an element: the `n` px box painting it ([`paint`]), selected as
-/// `lattice-{sel:07x}`.
-pub(crate) fn el(n: f32, d: Dots, sel: u32, mark: Hsla, ground: Hsla) -> Div {
-    div()
-        .relative()
-        .flex_none()
-        .size(px(n))
-        .debug_selector(move || format!("lattice-{sel:07x}"))
-        .child(canvas(|_, _, _| {}, move |b, _, window, _| paint(window, b.origin, n, d, mark, ground)).absolute().inset_0())
+fn beat(tick: Option<u32>) -> Option<u32> {
+    tick.map(|t| t / PER_BEAT)
 }
 
-/// H2's state-change turn (§6, `TURN_ON_CHANGE`), `t` into it at Full:
-/// the old pattern turned +45° for [`TURN`], then the new one arriving
-/// from −45° for another; onto a mark (`new` none) the old one turned +90°
-/// at 74 %. `None`: the turn is over.
-pub(crate) fn turning(old: Pose, new: Option<Pose>, t: std::time::Duration) -> Option<Dots> {
-    if t < TURN {
-        Some(Dots::of(turn(old, 1)))
-    } else if t < 2 * TURN {
-        Some(match new {
-            Some(n) => Dots::of(turn(n, -1)),
-            None => Dots::of(turn(old, 2)).scaled(0.74),
-        })
-    } else {
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+impl Family for Phosphor {
+    fn style(&self) -> SpinnerStyle {
+        SpinnerStyle::Phosphor
+    }
+
+    fn key(&self, pat: Pat, tick: Option<u32>) -> u32 {
+        let _ = (pat, tick);
+        0
+    }
+
+    /// Every beat while it moves.
+    fn next_change(&self, pat: Pat, tick: u32) -> Option<u32> {
+        let _ = (pat, tick);
         None
     }
+
+    fn pose(&self, pen: &mut dyn Pen, n: f32, pat: Pat, tick: Option<u32>, ink: Ink) {
+        let _ = (pen, n, pat, tick, ink);
+    }
+
+    /// The app's ping: a wave from the centre to the edges to the corners,
+    /// lighting each as it passes, once; then the centre breathes.
+    fn needs(&self, pen: &mut dyn Pen, n: f32, ping: Option<f32>, breath: f32, ink: Ink) {
+        let _ = (pen, n, ping, breath, ink);
+    }
+
+    /// The app's round ring (`life/ring.svg`).
+    fn frame16(&self, pen: &mut dyn Pen, c: Hsla) {
+        let _ = (pen, c);
+    }
+
+    fn owns(&self, ch: &Change) -> Option<Duration> {
+        let _ = ch;
+        None
+    }
+
+    fn change(&self, pen: &mut dyn Pen, n: f32, ch: &Change, t: Duration) -> Moving {
+        let _ = (pen, n, ch, t);
+        Moving::Frame
+    }
 }
 
-/// `LATTICE_TURN`: each of a state change's two poses (66 ms: 2 ticks at
-/// 30 Hz, 1 at 15).
-pub(crate) const TURN: std::time::Duration = std::time::Duration::from_millis(66);
+/// Each of the turn's two poses (66 ms: 2 ticks at 30 Hz).
+const TURN: Duration = ms(66);
 
-/// After a turn onto a mark (§6): the old dots, turned +90° at 74 %, go out
-/// diagonal by diagonal (`quick` each, 30 ms apart), `t` after the turn.
-pub(crate) fn going_out(old: Pose, t: std::time::Duration, level: crate::motion::Level) -> Option<Dots> {
-    if level != crate::motion::Level::Full {
-        return None;
-    }
-    let mut d = Dots::of(turn(old, 2)).scaled(0.74);
-    let mut any = false;
-    for (i, a) in d.a.iter_mut().enumerate() {
-        let start = crate::motion::STAGGER * ((i / 3 + i % 3) as u32);
-        let k = t.saturating_sub(start).as_secs_f32() / crate::motion::QUICK.as_secs_f32();
-        *a *= 1. - k.min(1.);
-        any |= *a > 0.004;
-    }
-    any.then_some(d)
+/// Where the mark starts writing on after the fuse (cancelled: at once).
+fn lead(o: Outcome) -> Duration {
+    if o == Outcome::Cancelled { ms(40) } else { ms(150) }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LIT, Pat, RING, code, next_change, pose, turn};
+    use super::*;
+    // gpui_kit's glob brings its own `test`; the builtin one here.
+    use crate::spinner::{Prim, Recorder};
+    use std::prelude::v1::test;
 
-    /// A turn is a ring shift: two slots are 90°, eight a whole turn, the
-    /// centre fixed; nothing is rotated off the grid.
+    fn ink() -> Ink {
+        Ink { mark: hsla(0.9, 0.8, 0.6, 1.), ground: hsla(0.6, 0.2, 0.12, 1.) }
+    }
+
+    /// A turn is a ring shift: eight are a whole turn, the centre fixed, and
+    /// the plus is its own quarter turn.
     #[test]
     fn a_turn_is_a_ring_shift() {
-        let p = pose(Pat::Needs, None);
+        let p = grid(Pat::Needs, None);
         assert_eq!(turn(turn(p, 1), -1), p);
         assert_eq!(turn(p, 8), p);
         assert_eq!(turn(p, 2), p, "the plus is its own quarter turn");
         assert_ne!(turn(p, 1), p, "and an × at 45°");
+        let run = grid(Pat::Run, Some(3));
         for k in 0..8 {
-            assert_eq!(turn(pose(Pat::Run, Some(0)), k)[4], pose(Pat::Run, Some(0))[4], "the centre holds");
+            assert_eq!(turn(run, k)[4], run[4], "the centre holds");
         }
-        let run = pose(Pat::Run, Some(1));
-        assert_eq!(pose(Pat::Run, Some(5)), turn(run, 2), "a step is a quarter turn");
-        assert_eq!(pose(Pat::Run, Some(4)), turn(run, 1), "through its 45° corner pose");
-        let _ = RING;
     }
 
-    /// Running steps a quarter every 4 beats through one corner beat: its
-    /// pose changes twice a step (4 a second), streaming and reconnecting
-    /// every beat, the rest never.
+    /// Running: a front of light crosses the grid diagonal by diagonal, one
+    /// a beat, over a 6-beat lap; its head dots bloom.
     #[test]
-    fn a_running_pose_changes_only_at_its_steps() {
-        let mut changes = 0;
-        for b in 0..32u32 {
-            let next = next_change(Pat::Run, b).expect("running moves");
-            for c in b + 1..next {
-                assert_eq!(pose(Pat::Run, Some(c)), pose(Pat::Run, Some(b)), "held from {b} to {next}");
+    fn the_front_crosses_a_diagonal_a_beat() {
+        for b in 0..12u32 {
+            let g = grid(Pat::Run, Some(b));
+            for i in 0..9 {
+                let lit = g[i].0 == 1.;
+                assert_eq!(lit, (b % LAP) == diag(i), "beat {b}, dot {i}");
+                assert_eq!(g[i].1, matches!((b + 4 * LAP - diag(i)) % LAP, 0 | 1), "beat {b}, dot {i}: the head and its wake bloom");
             }
-            assert_ne!(pose(Pat::Run, Some(next)), pose(Pat::Run, Some(b)), "{b} → {next}");
-            changes += usize::from(pose(Pat::Run, Some(b + 1)) != pose(Pat::Run, Some(b)));
         }
-        assert_eq!(changes, 16, "2 changes a 4-beat step: 4 a second");
-        for b in 0..16 {
-            assert_eq!(next_change(Pat::Stream, b), Some(b + 1));
-            assert_eq!(next_change(Pat::Reconnect, b), Some(b + 1));
-        }
-        for p in [Pat::Queued, Pat::Needs] {
-            assert!(!p.ambient() && next_change(p, 3).is_none(), "{p:?} holds");
-        }
+        assert_eq!(grid(Pat::Run, None), grid(Pat::Run, Some(2)), "its still: the front across the middle");
+        assert_eq!(Phosphor.next_change(Pat::Run, 5), Some(8));
+        assert_eq!(Phosphor.next_change(Pat::Queued, 5), None);
+        let wakes = (0..32).filter(|t| Phosphor.key(Pat::Run, Some(*t)) != Phosphor.key(Pat::Run, Some(t + 1))).count();
+        assert_eq!(wakes, 8, "8 a second");
+    }
+
+    /// At 16 px a lit dot blooms 2 → 4 px on its 5-px grid (1, 6, 11); an
+    /// unlit one is 2 px in its middle. At 10 px every dot is 2 px (1, 4, 7).
+    #[test]
+    fn lit_dots_bloom_at_16_px() {
+        let mut r = Recorder::new(1.);
+        Phosphor.pose(&mut r, 16., Pat::Needs, None, ink());
+        let sizes: Vec<(f32, f32, f32)> =
+            r.prims.iter().map(|p| if let Prim::Quad(x, y, w, _, _) = p { (*x, *y, *w) } else { panic!() }).collect();
+        assert_eq!(sizes.len(), 9);
+        assert_eq!(sizes[4], (6., 6., 4.), "the centre lit, bloomed");
+        assert_eq!(sizes[0], (2., 2., 2.), "a corner unlit, 2 px in its cell");
+        let mut r = Recorder::new(1.);
+        Phosphor.pose(&mut r, 10., Pat::Needs, None, ink());
+        assert!(r.prims.iter().all(|p| matches!(p, Prim::Quad(_, _, 2., 2., _))));
+        assert!(matches!(r.prims[4], Prim::Quad(4., 4., 2., 2., _)));
     }
 
     /// Each state's still pose is its own shape: never colour alone.
     #[test]
-    fn every_lattice_still_pose_is_unique() {
+    fn every_phosphor_still_is_its_own() {
         let all = [Pat::Run, Pat::Stream, Pat::Queued, Pat::Needs, Pat::Reconnect];
-        let codes: std::collections::HashSet<u32> = all.iter().map(|&p| code(pose(p, None))).collect();
-        assert_eq!(codes.len(), all.len());
-        assert_eq!(pose(Pat::Run, None).iter().filter(|&&l| l == LIT).count(), 3, "running: one lit face");
-        // Every live pose fills the grid: the beat layer's paint covers the
-        // frame's still pose under it.
-        for p in [Pat::Run, Pat::Stream, Pat::Reconnect] {
-            for b in 0..16 {
-                assert!(pose(p, Some(b)).iter().all(|&l| l > 0), "{p:?} at {b}");
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(grid(*a, None), grid(*b, None), "{a:?} {b:?}");
             }
         }
+    }
+
+    /// Needs you's ping: a wave from the centre to the corners over its
+    /// one-shot; the breath dims the centre to 40 %.
+    #[test]
+    fn needs_you_pings_out_and_breathes() {
+        let dots = |ping: Option<f32>, breath: f32| {
+            let mut r = Recorder::new(1.);
+            Phosphor.needs(&mut r, 10., ping, breath, ink());
+            r.prims.iter().map(Prim::color).collect::<Vec<_>>()
+        };
+        let still = dots(None, 0.);
+        assert_eq!(still.len(), 9, "the plus's nine dots, lit or not");
+        assert_eq!(dots(Some(0.5), 0.)[0], ink().at(1.), "half way: the corners lit");
+        assert_eq!(dots(Some(0.5), 0.)[4], still[4]);
+        assert_ne!(dots(Some(0.), 0.)[0], ink().at(1.), "at its start the corners are dark");
+        assert_eq!(dots(None, 1.)[4], ink().at(1. - 0.6), "the centre at 40 %");
     }
 }

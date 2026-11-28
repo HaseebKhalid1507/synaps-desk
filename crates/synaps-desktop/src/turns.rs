@@ -2942,9 +2942,12 @@ pub(crate) fn glyph_code(g: Glyph) -> u64 {
 }
 
 /// A state glyph as it is now (motion.md §6, §7): `Run`, `Workers` and
-/// `Opening` spin on the beat (polish.md P1); `Needs` breathes from `breath` (the prompt's arrival)
-/// three times, then holds; a glyph that changed (`change`: when, and from
-/// what) writes on, draws its quads or (`fade`) cross-fades. Off: [`glyph::draw`].
+/// `Opening` move on the grid in the spinner style; `Needs` breathes from
+/// `breath` (the prompt's arrival) three times, then holds; a glyph that
+/// changed (`change`: when, and from what) plays the style's own change
+/// where it has one (a start, a live glyph onto its mark:
+/// [`glyph::own_change`]), else writes on, draws its quads or (`fade`)
+/// cross-fades. Off: still.
 pub(crate) fn live_glyph(
     fx: &std::rc::Rc<Motion>,
     g: Glyph,
@@ -2954,9 +2957,13 @@ pub(crate) fn live_glyph(
     breath: Option<Instant>,
     fade: bool,
 ) -> AnyElement {
+    if let Some((at, prev)) = change.filter(|c| !fade && (c.1 as usize) < Glyph::ALL.len())
+        && let Some(el) = glyph::own_change(fx, Glyph::ALL[prev as usize], g, mark, ground, at)
+    {
+        return el;
+    }
     match g {
-        // The braille family spins (the beat layer paints it over the
-        // cached frame).
+        // The live set moves (the beat layer paints it over the cached frame).
         Glyph::Run | Glyph::Workers | Glyph::Opening => glyph::spinning(fx, g, mark, ground),
         Glyph::Needs => {
             let step = breath.map(|t| fx.beats_since(t)).filter(|s| *s < motion::BREATH_BEATS * motion::BREATHS);
@@ -2974,9 +2981,9 @@ pub(crate) fn live_glyph(
                     return glyph::change(Some((from, mark)), g, mark, ground, p, true);
                 }
                 let (old, p) = fx.write_on(Some(at));
-                glyph::change_over(Some((from, fx.beat_at(at), mark)), g, mark, ground, old, p)
+                glyph::change_over(Some((from, fx.grid_at(at), mark)), g, mark, ground, old, p)
             }
-            None => glyph::draw(g, mark),
+            None => glyph::draw_on(g, mark, ground),
         },
     }
 }

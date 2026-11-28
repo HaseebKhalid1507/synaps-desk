@@ -643,10 +643,17 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
             }
             if opts.motion {
                 // The app's own frames and the beat layer's (a beat that
-                // repaints only the layer is not an app frame).
-                let counts =
-                    |cx: &mut AsyncWindowContext| view.update(cx, |v, _| (v.fx.frames(), v.fx.layer_paints.get())).unwrap_or((0, 0));
-                let stats = |cx: &mut AsyncWindowContext, t0: Instant, t1: Instant, c0: u64, f0: (u64, u64)| {
+                // repaints only the layer is not an app frame), and how late
+                // the layer's wakes fired (its worst since the last read).
+                let counts = |cx: &mut AsyncWindowContext| {
+                    view.update(cx, |v, _| {
+                        let lag = v.fx.lag.get();
+                        v.fx.lag.set(crate::motion::Lag { worst_us: 0, ..lag });
+                        (v.fx.frames(), v.fx.layer_paints.get(), lag)
+                    })
+                    .unwrap_or_default()
+                };
+                let stats = |cx: &mut AsyncWindowContext, t0: Instant, t1: Instant, c0: u64, f0: (u64, u64, crate::motion::Lag)| {
                     let cpu = cpu_ns().saturating_sub(c0) as f64 / 1e6;
                     let f1 = counts(cx);
                     let mut v = view
@@ -662,8 +669,17 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                     v["cpu_ms_per_frame"] = json!((n > 0).then(|| round(cpu / n as f64, 2)));
                     v["app_frames"] = json!(f1.0 - f0.0);
                     v["layer_paints"] = json!(f1.1 - f0.1);
+                    // The layer's timer (the quarter-beat grid, spinners/NOTES.md):
+                    // its wakes, how late on average and at worst, and the wakes a
+                    // whole tick late (a pose skipped).
+                    let wakes = f1.2.wakes - f0.2.wakes;
+                    v["layer_wakes"] = json!(wakes);
+                    v["layer_late_ms_mean"] = json!((wakes > 0).then(|| round((f1.2.late_us - f0.2.late_us) as f64 / wakes as f64 / 1e3, 3)));
+                    v["layer_late_ms_worst"] = json!(round(f1.2.worst_us as f64 / 1e3, 3));
+                    v["layer_skips"] = json!(f1.2.skips - f0.2.skips);
                     v
                 };
+                out["spinner"] = json!(crate::spinner::style().key());
                 let level = |cx: &mut AsyncWindowContext, l: crate::motion::Level| {
                     let _ = cx.update(|_, cx| {
                         cx.set_global(crate::motion::Setting { level: Some(l), lock: None });
@@ -1557,6 +1573,13 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                 out["beat_25_sites"] = json!(view.update(cx, |v, _| v.fx.site_count()).unwrap_or(0));
                 sleep(30.0).await;
                 out["beat_25_30s"] = stats(cx, t0, Instant::now(), c0, f0);
+                // The same 25 under Reduced: still poses, no sites, no timer.
+                level(cx, crate::motion::Level::Reduced);
+                let _ = upd(cx, &|_, _| {});
+                sleep(0.5).await;
+                let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
+                sleep(4.0).await;
+                out["beat_25_reduced"] = stats(cx, t0, Instant::now(), c0, f0);
                 level(cx, crate::motion::Level::Off);
                 let _ = upd(cx, &|_, _| {});
                 sleep(0.5).await;
@@ -1779,7 +1802,7 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                 out["load_5x5_30s"]["workers_running"] =
                     json!(view.update(cx, |v, _| v.model.lives[v.panes.cur.live].stats.subagents.running_count()).unwrap_or(0));
                 out["load_5x5_30s"]["sites"] = json!(view.update(cx, |v, _| v.fx.site_count()).unwrap_or(0));
-                out["load_5x5_30s"]["indicators"] = json!(view.update(cx, |v, _| v.fx.lattice_count()).unwrap_or(0));
+                out["load_5x5_30s"]["indicators"] = json!(view.update(cx, |v, _| v.fx.indicator_count()).unwrap_or(0));
                 // Gate 5's sample after the 5 × 5, where main's run ends
                 // (its `mem_end`): the cases after it are Q3's own.
                 out["mem_after_load_5x5"] = mem::sample();
@@ -1800,7 +1823,7 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                 sleep(30.0).await;
                 out["load_5x5_sweep_30s"] = stats(cx, t0, Instant::now(), c0, f0);
                 out["load_5x5_sweep_30s"]["sites"] = json!(view.update(cx, |v, _| v.fx.site_count()).unwrap_or(0));
-                out["load_5x5_sweep_30s"]["indicators"] = json!(view.update(cx, |v, _| v.fx.lattice_count()).unwrap_or(0));
+                out["load_5x5_sweep_30s"]["indicators"] = json!(view.update(cx, |v, _| v.fx.indicator_count()).unwrap_or(0));
                 out["load_5x5_sweep_30s"]["state"] = json!(view.update(cx, |v, _| {
                     v.model.tabs.current().map(|t| format!("{:?}", v.tab_state(t))).unwrap_or_default()
                 }).unwrap_or_default());
@@ -1842,7 +1865,7 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                     }
                     out[case] = stats(cx, t0, Instant::now(), c0, f0);
                     out[case]["changes"] = json!(changes);
-                    out[case]["indicators"] = json!(view.update(cx, |v, _| v.fx.lattice_count()).unwrap_or(0));
+                    out[case]["indicators"] = json!(view.update(cx, |v, _| v.fx.indicator_count()).unwrap_or(0));
                     out[case]["sites"] = json!(view.update(cx, |v, _| v.fx.site_count()).unwrap_or(0));
                 }
                 out["mem_end"] = mem::sample();

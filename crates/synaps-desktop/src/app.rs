@@ -8728,7 +8728,7 @@ impl AppView {
                     Some(t) => i.streaming && !t.result.is_empty(),
                     None => i.streaming,
                 });
-                let pat = if writing { crate::lattice::Pat::Stream } else { crate::lattice::Pat::Run };
+                let pat = if writing { crate::spinner::Pat::Stream } else { crate::spinner::Pat::Run };
                 div()
                     .debug_selector(|| "foot-lattice".into())
                     .child(div().debug_selector(move || format!("foot-{pat:?}")).child(glyph::live16(fx, pat, p.acc, p.user)))

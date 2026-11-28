@@ -721,9 +721,9 @@ fn a_glow_asks_for_frames_only_while_it_runs(cx: &mut TestAppContext) {
 /// and a plan step's state, sampled on the frames after it publishes: the
 /// text's afterglow is lit at Full through 400 ms and out by 600 (GLOW,
 /// 480 ms), at Reduced lit for its flash only (QUICK, 120 ms: out by 200),
-/// at Off never; the step's glyph turns (`life-turn`, inside its row) at
-/// Full in its first 132 ms (two TURNs) and is over by 200, and at Reduced
-/// and Off never turns at all.
+/// at Off never; the step's glyph plays its spinner family's own change
+/// (`spin-lock-own`, inside its row: Lock's release, the tick written and
+/// cooling over its first 1020 ms) at Full, and at Reduced and Off never.
 #[gpui_kit::test]
 fn a_glow_and_a_glyph_turn_keep_to_their_level_from_the_first_frame(cx: &mut TestAppContext) {
     use crate::motion::Level;
@@ -747,7 +747,7 @@ fn a_glow_and_a_glyph_turn_keep_to_their_level_from_the_first_frame(cx: &mut Tes
         let sample = |cx: &mut TestAppContext| {
             let lit = has(cx, w, format!("block-text {g} lit"));
             let step = bounds(cx, w, format!("block-step {q} s")).expect("the step drawn");
-            let turning = (0..3).filter_map(|n| bounds(cx, w, format!("life-turn {n}"))).any(|b| step.contains(&b.center()));
+            let turning = bounds(cx, w, "spin-lock-own Pat(Run) Mark(Done)".into()).is_some_and(|b| step.contains(&b.center()));
             (lit, turning)
         };
         let mut seen = vec![sample(cx)];
@@ -758,7 +758,7 @@ fn a_glow_and_a_glyph_turn_keep_to_their_level_from_the_first_frame(cx: &mut Tes
         let (lit, turn): (Vec<bool>, Vec<bool>) = seen.into_iter().unzip();
         // At 0, 60, 200, 400 and 600 ms.
         let (want_lit, want_turn) = match level {
-            Level::Full => ([true, true, true, true, false], [true, true, false, false, false]),
+            Level::Full => ([true, true, true, true, false], [true; 5]),
             Level::Reduced => ([true, true, false, false, false], [false; 5]),
             Level::Off => ([false; 5], [false; 5]),
         };
