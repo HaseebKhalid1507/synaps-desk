@@ -46,6 +46,12 @@ fn charge(cx: &mut TestAppContext, pg: &Page, f: Field) -> u32 {
     pg.view.update(cx, |v, _| v.field_guard(f).charge())
 }
 
+/// Field `f`'s resets at its budget since it opened (each clears its
+/// history; a composition refused is one).
+fn resets(cx: &mut TestAppContext, pg: &Page, f: Field) -> u32 {
+    pg.view.update(cx, |v, _| v.field_guard(f).resets)
+}
+
 /// An IME's preedit of `text` into field `f`, through the input handler
 /// the platform calls (`replace_and_mark_text_in_range`, over what is
 /// marked, else the selection), then two frames.
@@ -195,10 +201,11 @@ fn steady(cx: &mut TestAppContext, pg: &Page) {
 }
 
 /// Field `f`'s undo history, in bytes: what the account holds less what it
-/// holds once the input is rebuilt from its own text.
+/// holds once a fresh input, built from its own text, is in its place
+/// ([`AppView::replace_field`]): all the old one held past a fresh one's.
 fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
     let before = held(cx, pg);
-    cx.update_window(pg.w, |_, window, cx| pg.view.update(cx, |v, cx| v.rebuild_field(f, window, cx))).expect("the window");
+    cx.update_window(pg.w, |_, window, cx| pg.view.update(cx, |v, cx| v.replace_field(f, window, cx))).expect("the window");
     before - held(cx, pg)
 }
 
@@ -252,8 +259,8 @@ fn nth(i: usize, len: usize) -> String {
     format!("{head}{}", "v".repeat(len - head.len()))
 }
 
-/// What a churn left: the steps since the last rebuild, the rebuilds, and
-/// every input the field had.
+/// What a churn left: the steps since the last reset, the resets, and
+/// every input the field had (one: a reset keeps it).
 struct Churned {
     steps: isize,
     rebuilds: usize,
@@ -261,15 +268,17 @@ struct Churned {
 }
 
 /// `ops` on field `f` (each paste `len` bytes), checked after each: the
-/// charge within `budget`, the text the history model says (a rebuild
-/// leaves it, and clears the model's history), a paste's caret at its end,
-/// and the note once a rebuild has run.
+/// charge within `budget`, the text the history model says (a reset leaves
+/// it, and clears the model's history), the input the same one (a reset
+/// keeps it, Shady #116 R3-B1), a paste's caret at its end, and the note
+/// once a reset has run.
 fn churn(cx: &mut TestAppContext, pg: &Page, f: Field, ops: &[Op], len: usize, budget: u32) -> Churned {
     let (mut undo, mut redo): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut cur = text(cx, pg, f);
+    let first: EntityId = input(cx, pg, f).entity_id();
     let mut out = Churned { steps: 0, rebuilds: 0, inputs: vec![input(cx, pg, f).downgrade()] };
     for (n, op) in ops.iter().enumerate() {
-        let was: EntityId = input(cx, pg, f).entity_id();
+        let was = resets(cx, pg, f);
         let before = cur.clone();
         match *op {
             Op::Paste(i) => {
@@ -300,12 +309,12 @@ fn churn(cx: &mut TestAppContext, pg: &Page, f: Field, ops: &[Op], len: usize, b
                 out.steps += 1;
             }
         }
-        if input(cx, pg, f).entity_id() != was {
-            // Rebuilt: the text as it was, the history gone. A paste's
-            // rebuild came first, so the paste is its one step, and its
-            // undo restores the value from before it.
+        assert_eq!(input(cx, pg, f).entity_id(), first, "after {op:?} (step {n}): the same input");
+        if resets(cx, pg, f) != was {
+            // Reset: the text as it was, the history gone. A paste's reset
+            // came first, so the paste is its one step, and its undo
+            // restores the value from before it.
             out.rebuilds += 1;
-            out.inputs.push(input(cx, pg, f).downgrade());
             undo.clear();
             redo.clear();
             out.steps = if matches!(op, Op::Paste(_)) {
@@ -561,18 +570,20 @@ fn find_field_history_holds_its_budget(cx: &mut TestAppContext) {
     }
 }
 
-/// A paste whose charge would pass the budget rebuilds first, so it stays
-/// undoable: one undo restores the value from before it.
+/// A paste whose charge would pass the budget resets the field first, on
+/// the same input, so it stays undoable: one undo restores the value from
+/// before it.
 #[gpui_kit::test]
 fn a_paste_at_the_budget_rebuilds_first_and_stays_undoable(cx: &mut TestAppContext) {
     let pg = url_field(cx, "rebuild-first", &nth(0, VALUE_CAP));
     for i in 1..=3 {
         paste(cx, pg.w, &nth(i, VALUE_CAP));
     }
-    let was = input(cx, &pg, Field::Value).entity_id();
+    let (i, was) = (input(cx, &pg, Field::Value), resets(cx, &pg, Field::Value));
     assert!(charge(cx, &pg, Field::Value) + crate::settings_editor::EditGuard::charge_of(VALUE_CAP, VALUE_CAP, false) > VALUE_BUDGET);
     paste(cx, pg.w, &nth(4, VALUE_CAP));
-    assert_ne!(input(cx, &pg, Field::Value).entity_id(), was, "rebuilt first");
+    assert_eq!(resets(cx, &pg, Field::Value), was + 1, "reset first");
+    assert_eq!(input(cx, &pg, Field::Value), i, "on the same input");
     assert!(text(cx, &pg, Field::Value) == nth(4, VALUE_CAP), "then pasted");
     act(cx, pg.w, Undo);
     assert!(text(cx, &pg, Field::Value) == nth(3, VALUE_CAP), "one undo: the value before the paste");
@@ -642,15 +653,17 @@ fn a_composition_holds_its_fields_budget(cx: &mut TestAppContext) {
                 assert_eq!(marked(cx, &pg, f), Some(0..n), "{f:?} {end:?}, preedit {k}: still marked");
             }
             let fin = format!("{}!", nth(7, cap - 1));
+            let r = resets(cx, &pg, f);
             match end {
                 End::Commit | End::Undone => commit(cx, &pg, f, &fin),
                 End::Cancel => mark(cx, &pg, f, ""),
             }
             let left = if end == End::Cancel { String::new() } else { fin.clone() };
             assert!(text(cx, &pg, f) == left && marked(cx, &pg, f).is_none(), "{f:?} {end:?}: ended");
-            if input(cx, &pg, f).entity_id() != was {
-                // The commit's own charge passed the budget: rebuilt after it,
-                // the composition over.
+            assert_eq!(input(cx, &pg, f).entity_id(), was, "{f:?} {end:?}: ended, the same input");
+            if resets(cx, &pg, f) != r {
+                // The end's own charge passed the budget: reset after it, the
+                // composition over.
                 steps = 0;
             }
             if end == End::Undone {
@@ -662,9 +675,10 @@ fn a_composition_holds_its_fields_budget(cx: &mut TestAppContext) {
                 eprintln!("COMPOSITION {f:?} undone: the commit rebuilt the field: {}", steps == 0);
                 assert!(text(cx, &pg, f) == undone, "{f:?}: one undo, the text before the composition, or nothing past a rebuild");
                 // The undo's own charge may pass the budget (its event is the
-                // composition's changes, each charged): rebuilt after it,
-                // nothing to redo.
-                let rebuilt = input(cx, &pg, f).entity_id() != was;
+                // composition's changes, each charged): reset after it, on the
+                // same input, nothing to redo.
+                assert_eq!(input(cx, &pg, f).entity_id(), was, "{f:?}: undone, the same input");
+                let rebuilt = resets(cx, &pg, f) != r;
                 act(cx, pg.w, Redo);
                 eprintln!("COMPOSITION {f:?} redone: the undo rebuilt the field: {rebuilt}");
                 let redone = if rebuilt { undone } else { fin };
@@ -762,6 +776,86 @@ fn a_refused_composition_keeps_the_platforms_input(cx: &mut TestAppContext) {
     }
 }
 
+/// Shady #116 R3-B1: a commit or a cancel whose charge passes the budget
+/// resets the field on the same input, so what the platform sends next, in
+/// the same native message, lands on the field. Windows sends a
+/// composition's result and the next composition string in one
+/// `WM_IME_COMPOSITION`, each through the handler it keeps, with no key
+/// dispatched or frame drawn between (gpui-pre-windows 0.3.12
+/// events.rs:739–764, 1469–1476). On each field, empty, through the
+/// platform's handler as the last frame gave it (kept: [`adapter`]), frames
+/// between: distinct 100 B preedits up to just under the budget, 18 on the
+/// find field and 72 on the value field (712 B for the first, 912 B for each
+/// after, the charge pinned), then the commit of a distinct 100 B text (its
+/// event 200 B more) or a cancel (an empty preedit, 712 B more), which
+/// passes it; at once the next composition string, and its commit. The
+/// preedit is marked on the field after the text the end left, as the
+/// platform's handler sees it; the input the same one; the field reset once
+/// and said so; the commit on the field, its caret after it, the charge
+/// within the budget. Two frames on: the same text, the caret in view; one
+/// undo leaves the text before the second composition, a second nothing
+/// more (the reset cleared the history), one redo the commit.
+#[gpui_kit::test]
+fn a_budget_crossing_commit_keeps_the_platforms_input(cx: &mut TestAppContext) {
+    for (f, budget, n) in [(Field::Find, FIND_BUDGET, 18u32), (Field::Value, VALUE_BUDGET, 72)] {
+        for cancel in [false, true] {
+            let how = if cancel { "cancel" } else { "commit" };
+            let pg = match f {
+                Field::Value => url_field(cx, "crossing", ""),
+                Field::Find => find_field(cx, "crossing"),
+            };
+            let i = input(cx, &pg, f);
+            let mut h = adapter(cx, &pg, f);
+            let preedit = |k: u32| if k.is_multiple_of(2) { "a" } else { "b" }.repeat(100);
+            for k in 1..=n {
+                h.replace_and_mark_text_in_range(None, &preedit(k), None);
+                settle(cx, pg.w, 2);
+                assert_eq!(marked(cx, &pg, f), Some(0..100), "{f:?} {how}, preedit {k}: marked");
+            }
+            let c = charge(cx, &pg, f);
+            assert_eq!(c, 712 + (n - 1) * 912, "{f:?} {how}: {n} preedits charged");
+            let more = if cancel { 712 } else { 200 };
+            assert!(c <= budget && c + more > budget, "{f:?} {how}: the end passes the budget: {c} + {more} > {budget}");
+            let r = resets(cx, &pg, f);
+            // One native message from here: the end, then the next
+            // composition string.
+            let left = if cancel {
+                h.replace_and_mark_text_in_range(None, "", None);
+                String::new()
+            } else {
+                h.replace_text_in_range(None, &"c".repeat(100));
+                "c".repeat(100)
+            };
+            h.replace_and_mark_text_in_range(None, "z", None);
+            assert!(text(cx, &pg, f) == format!("{left}z"), "{f:?} {how}: the next preedit on the field");
+            assert_eq!(input(cx, &pg, f), i, "{f:?} {how}: the same input (the platform's)");
+            let m16 = left.len()..left.len() + 1;
+            assert_eq!(
+                (marked(cx, &pg, f), h.marked_text_range()),
+                (Some(m16.clone()), Some(m16)),
+                "{f:?} {how}: marked after the text the end left, as the platform sees it"
+            );
+            assert_eq!(resets(cx, &pg, f), r + 1, "{f:?} {how}: reset once");
+            assert_eq!(note(cx, &pg, f).as_deref(), Some(CLEARED), "{f:?} {how}: said");
+            h.replace_text_in_range(None, "y");
+            let done = format!("{left}y");
+            assert!(text(cx, &pg, f) == done, "{f:?} {how}: the commit on the field");
+            assert_eq!((marked(cx, &pg, f), h.marked_text_range()), (None, None), "{f:?} {how}: committed, nothing marked");
+            assert_eq!(i.read_with(cx, |s, _| s.selected_range()), done.len()..done.len(), "{f:?} {how}: the caret after the commit");
+            assert!(charge(cx, &pg, f) <= budget, "{f:?} {how}: within the budget");
+            settle(cx, pg.w, 2);
+            assert!(text(cx, &pg, f) == done, "{f:?} {how}: two frames on, the same text");
+            caret_in_view(cx, &pg, f, &format!("{f:?} {how}"));
+            act(cx, pg.w, Undo);
+            assert!(text(cx, &pg, f) == left, "{f:?} {how}: one undo, the text before the second composition");
+            act(cx, pg.w, Undo);
+            assert!(text(cx, &pg, f) == left, "{f:?} {how}: a second, nothing more: the reset cleared the history");
+            act(cx, pg.w, Redo);
+            assert!(text(cx, &pg, f) == done, "{f:?} {how}: one redo, the commit");
+        }
+    }
+}
+
 /// Shady #116 R2-B2: a composition refused at its budget keeps its caret in
 /// view. On each field, a long text (wider than the field), the caret at its
 /// end: one-byte preedits there, frames between, up to just under the
@@ -799,9 +893,10 @@ fn a_short_to_long_composition_refused_keeps_its_caret_in_view(cx: &mut TestAppC
     }
 }
 
-/// Shady #116 B2: a paste whose charge passes the budget rebuilds first and
-/// is made on the new input: its caret, at the paste's end, is in the
-/// field's view two frames on, as an ordinary paste's is. On each field,
+/// Shady #116 B2: a paste whose charge passes the budget resets the field
+/// first and is made on it, the same input (R3-B1): its caret, at the
+/// paste's end, is in the field's view two frames on, as an ordinary
+/// paste's is. On each field,
 /// from scroll zero (short pastes after long ones up to the budget), a
 /// long paste: the text, the caret's byte range and one undo as before.
 #[gpui_kit::test]
@@ -822,14 +917,15 @@ fn a_rebuild_first_paste_shows_its_caret(cx: &mut TestAppContext) {
             paste(cx, pg.w, short[(i + 1) % 2]);
             i += 1;
         }
-        let was = input(cx, &pg, f).entity_id();
+        let (was, r) = (input(cx, &pg, f).entity_id(), resets(cx, &pg, f));
         let before = text(cx, &pg, f);
         let zero = input(cx, &pg, f).read_with(cx, |s, _| s.scroll_offset());
         assert_eq!(zero.x, gpui_kit::px(0.), "{f:?}: from scroll zero");
         let long = nth(99, cap);
         paste(cx, pg.w, &long);
         settle(cx, pg.w, 2);
-        assert_ne!(input(cx, &pg, f).entity_id(), was, "{f:?}: rebuilt first");
+        assert_eq!(resets(cx, &pg, f), r + 1, "{f:?}: reset first");
+        assert_eq!(input(cx, &pg, f).entity_id(), was, "{f:?}: on the same input");
         assert!(text(cx, &pg, f) == long, "{f:?}: then pasted");
         let i = input(cx, &pg, f);
         assert_eq!(i.read_with(cx, |s, _| s.selected_range()), cap..cap, "{f:?}: the caret at its end");

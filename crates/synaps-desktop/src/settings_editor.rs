@@ -53,6 +53,9 @@ pub(crate) struct EditGuard {
     seen_hash: u64,
     /// A composition was under way then.
     composing: bool,
+    /// Tests: the resets so far ([`Self::rebuilt`]).
+    #[cfg(test)]
+    pub(crate) resets: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<EditGuard>() <= 64);
@@ -81,6 +84,8 @@ impl EditGuard {
             seen_len: 0,
             seen_hash: 0,
             composing: false,
+            #[cfg(test)]
+            resets: 0,
         }
     }
 
@@ -173,6 +178,10 @@ impl EditGuard {
         self.charge = 0;
         self.cleared = true;
         self.composing = false;
+        #[cfg(test)]
+        {
+            self.resets += 1;
+        }
     }
 
     /// A composition refused, the input set back to its text before it,
@@ -318,6 +327,17 @@ impl AppView {
             *slot = Some(old);
         }
         cx.notify();
+    }
+
+    /// Tests: a fresh input for field `f` in its place, holding its text,
+    /// focused if it was; what the old one held past it is what its history
+    /// held (PLAN §4's measure).
+    // STAND-IN (tests-first): a budget rebuild replaces the input, as
+    // ac54b7e's does; it is the same as one, less the guard's reset.
+    #[cfg(test)]
+    pub(crate) fn replace_field(&mut self, f: Field, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.field_input(f).read(cx).value().to_string();
+        self.new_field(f, &text, Keep::Caret { scroll: true }, window, cx);
     }
 
     /// Field `f`'s subscriptions: its events, its edits charged, and its
