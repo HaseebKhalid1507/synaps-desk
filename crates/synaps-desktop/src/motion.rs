@@ -1038,7 +1038,8 @@ pub(crate) struct Motion {
     /// Settings pane renders, and the list items it built (tests).
     pub(crate) pane_renders: Cell<u64>,
     pub(crate) item_builds: Cell<u64>,
-    /// SCAFFOLD (round 2 tests first, Shady #118): the bench's counters, never counted here.
+    /// The bench: nanoseconds in the Settings pane's renders, and in its
+    /// list's lazy builds (its items and its sticky crumb).
     #[cfg(test)]
     pub(crate) pane_ns: Cell<u64>,
     #[cfg(test)]

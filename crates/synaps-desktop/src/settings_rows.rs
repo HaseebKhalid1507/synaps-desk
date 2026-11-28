@@ -25,9 +25,6 @@ use crate::settings_find::{Fields, Found, Rank, Search};
 /// The rows' cap: 14 app, 11 session, 89 daemon, 9 facts, 64 providers
 /// and 128 plugins ([`crate::settings_find::MAX_ROWS`]).
 pub(crate) const MAX_ROWS: usize = crate::settings_find::MAX_ROWS;
-/// SCAFFOLD (round 2 tests first, Shady #118): the cuts the ceiling test names; nothing applies them.
-pub(crate) const LINE_MAX: usize = 512;
-pub(crate) const GATE_MAX: usize = 256;
 pub(crate) const MAX_PROVIDERS: usize = 64;
 pub(crate) const MAX_PLUGINS: usize = 128;
 /// A provider's or a plugin's name is cut past this (then `…`).
@@ -35,9 +32,17 @@ pub(crate) const NAME_MAX: usize = 64;
 /// A row's `shown` is cut past this (then `…`): the open row reads the
 /// whole value from its source.
 pub(crate) const SHOWN_MAX: usize = 256;
-/// The list's items: every row, 41 heads, and Often changed's 12 slots
-/// and head (PR 11): reserved once, never more.
-pub(crate) const MAX_ITEMS: usize = 369;
+/// A section's line, at most this (then `…`; Shady #118 A3): a path or a
+/// reason in it is any length (a dash's snapshot path, a daemon's error).
+/// The text whole stays with its owner (the dash's snapshot, the error).
+pub(crate) const LINE_MAX: usize = 512;
+/// The closed gate's sentence, shared by every daemon row it locks: at
+/// most this (then `…`).
+pub(crate) const GATE_MAX: usize = 256;
+/// The list's items: every row, 41 heads, the providers' and plugins'
+/// overflow lines, and Often changed's 12 slots and head (PR 11):
+/// reserved once, never more.
+pub(crate) const MAX_ITEMS: usize = 371;
 const FACTS: usize = 9;
 
 /// Today's seven groups, in their order: the list's sections.
@@ -282,15 +287,22 @@ impl RowState {
 
 /// `s` cut back to a character at most `max` bytes long, then `…`.
 pub(crate) fn capped(s: &str, max: usize) -> SharedString {
-    if s.len() <= max {
-        return SharedString::from(s.to_string());
+    match cut_at(s, max) {
+        (_, false) => SharedString::from(s.to_string()),
+        (kept, true) => SharedString::from(format!("{kept}…")),
     }
-    let ell = "…";
-    let mut end = max - ell.len();
+}
+
+/// What [`capped`] keeps of `s` before its `…`, and whether it cut.
+fn cut_at(s: &str, max: usize) -> (&str, bool) {
+    if s.len() <= max {
+        return (s, false);
+    }
+    let mut end = max - "…".len();
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    SharedString::from(format!("{}{ell}", &s[..end]))
+    (&s[..end], true)
 }
 
 /// A name cut at [`NAME_MAX`], and whether the cut fell inside a word.
@@ -393,14 +405,33 @@ pub(crate) struct Inventory {
     /// The closed gate's sentence, shared by every daemon row it locks.
     pub gate: Option<Arc<str>>,
     pub lines: [SharedString; 7],
-    /// SCAFFOLD (round 2 tests first, Shady #118): the name the caps test reads; never set.
+    /// The snapshot's providers and plugins past their caps, not rows.
     pub over: [u16; 2],
 }
 
 impl Default for Inventory {
     fn default() -> Self {
-        Inventory { rows: Vec::with_capacity(MAX_ROWS), gate: None, lines: Default::default(), over: [0; 2] }
+        Inventory { rows: Vec::with_capacity(MAX_ROWS), gate: None, lines: Default::default(), over: [0, 0] }
     }
+}
+
+/// A provider's row's value: its kind, where it's from, its note.
+pub(crate) fn provider_detail(v: &crate::dash::Provider) -> String {
+    let mut s = format!("{} · from {}", v.kind, v.source);
+    if let Some(n) = &v.note {
+        s.push_str(&format!(" · {n}"));
+    }
+    s
+}
+
+/// A plugin's row's value: on or off, its version, its scope.
+pub(crate) fn plugin_detail(v: &crate::dash::Plugin) -> String {
+    format!(
+        "{}{} · {}",
+        if v.enabled { "enabled" } else { "disabled" },
+        v.version.as_deref().map(|x| format!(" · v{x}")).unwrap_or_default(),
+        v.scope
+    )
 }
 
 /// The app's rows: their labels, keys and help, in `AppKey::ALL`'s order.
@@ -510,7 +541,7 @@ impl Inventory {
         rows.push(warm);
         // The daemon's: the 22 synaps-dash writes, then the other 67, each
         // under its TUI category.
-        self.gate = src.gate.err().map(Arc::from);
+        self.gate = src.gate.err().map(|g| Arc::from(capped(g, GATE_MAX).as_ref()));
         let seen = crate::settings_effect::Observed { idle_exit_running: src.config.and_then(|c| c.idle_exit_running) };
         for (cat, keys) in settings::CONFIG_GROUPS {
             for key in keys {
@@ -557,30 +588,27 @@ impl Inventory {
                 let mut r = RowState::new(RowId::new(Scope::Info, (FACTS + i) as u8), Section::Providers, "", "", "");
                 let (name, cut) = name_of(&v.name);
                 (r.name, r.name_cut) = (Some(name), cut);
-                let mut s = format!("{} · from {}", v.kind, v.source);
-                if let Some(n) = &v.note {
-                    s.push_str(&format!(" · {n}"));
-                }
-                r.shown = capped(&s, SHOWN_MAX);
+                r.shown = capped(&provider_detail(v), SHOWN_MAX);
                 rows.push(r);
             }
             for (i, v) in c.plugins.iter().take(MAX_PLUGINS).enumerate() {
                 let mut r = RowState::new(RowId::new(Scope::Info, (FACTS + MAX_PROVIDERS + i) as u8), Section::Plugins, "", "", "");
                 let (name, cut) = name_of(&v.name);
                 (r.name, r.name_cut) = (Some(name), cut);
-                let s = format!(
-                    "{}{} · {}",
-                    if v.enabled { "enabled" } else { "disabled" },
-                    v.version.as_deref().map(|x| format!(" · v{x}")).unwrap_or_default(),
-                    v.scope
-                );
-                r.shown = capped(&s, SHOWN_MAX);
+                r.shown = capped(&plugin_detail(v), SHOWN_MAX);
                 rows.push(r);
             }
         }
+        // Past the caps: how many the list doesn't hold (Shady #118 B3).
+        self.over = src.config.map_or([0, 0], |c| {
+            let past = |n: usize, cap: usize| u16::try_from(n.saturating_sub(cap)).unwrap_or(u16::MAX);
+            [past(c.providers.len(), MAX_PROVIDERS), past(c.plugins.len(), MAX_PLUGINS)]
+        });
         for (i, l) in src.lines.iter().enumerate() {
-            if self.lines[i].as_ref() != l.as_str() {
-                self.lines[i] = SharedString::from(l.clone());
+            let (kept, cut) = cut_at(l, LINE_MAX);
+            let same = if cut { self.lines[i].strip_suffix('…') == Some(kept) } else { self.lines[i].as_ref() == l.as_str() };
+            if !same {
+                self.lines[i] = capped(l, LINE_MAX);
             }
         }
         // The same row keeps its afterglow.
@@ -590,6 +618,15 @@ impl Inventory {
             }
         }
         debug_assert!(self.rows.len() <= MAX_ROWS);
+    }
+
+    /// Section `s`'s entries past its cap (Providers, Plugins).
+    pub(crate) fn over_in(&self, s: Section) -> u16 {
+        match s {
+            Section::Providers => self.over[0],
+            Section::Plugins => self.over[1],
+            _ => 0,
+        }
     }
 
     /// Row `id`, if it is in the list.
@@ -632,7 +669,8 @@ pub(crate) enum Item {
     Cat(Section, Cat),
     Row(u16),
     Empty(Section),
-    /// SCAFFOLD (round 2 tests first, Shady #118): the name the caps test reads; never listed.
+    /// Providers or Plugins past their cap: how many, not listed and not
+    /// searched (Shady #118 B3).
     Over(Section),
     Nothing,
 }
@@ -735,10 +773,16 @@ impl Results {
             };
             any |= n > 0;
             self.counts[s.ix()] = n as u16;
-            if !any && on {
+            // Past the cap, said under a query too: a find covers the rows,
+            // never what isn't one.
+            let over = inv.over_in(s) > 0;
+            if !any && on && !over {
                 self.items.truncate(start);
-            } else if !any {
+            } else if !any && !on {
                 self.items.push(Entry { item: Item::Empty(s), rank: 0, found: 0 });
+            }
+            if over {
+                self.items.push(Entry { item: Item::Over(s), rank: 0, found: 0 });
             }
         }
         if on && self.items.is_empty() {
@@ -755,10 +799,8 @@ impl Results {
     /// The section item `ix` is in.
     pub(crate) fn section_at(&self, inv: &Inventory, ix: usize) -> Option<Section> {
         self.items.get(..=ix.min(self.items.len().checked_sub(1)?))?.iter().rev().find_map(|e| match e.item {
-            Item::Head(s) | Item::Empty(s) | Item::Cat(s, _) => Some(s),
+            Item::Head(s) | Item::Empty(s) | Item::Over(s) | Item::Cat(s, _) => Some(s),
             Item::Row(i) => Some(inv.rows[usize::from(i)].section),
-            // SCAFFOLD (round 2 tests first, Shady #118): never listed.
-            Item::Over(s) => Some(s),
             Item::Nothing => None,
         })
     }

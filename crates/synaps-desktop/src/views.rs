@@ -143,8 +143,14 @@ pub(crate) struct ConfigOrder {
     writing: Option<&'static str>,
     /// The latest value per key, reserved once to [`ConfigOrder::QUEUE`]
     /// (the writable keys).
-    queued: Vec<(&'static str, Option<Box<str>>)>,
+    queued: Vec<Queued>,
 }
+
+/// A queued daemon write: its key and the latest value (`None` unsets).
+type Queued = (&'static str, Option<Box<str>>);
+
+/// PLAN §3.6 Part 2, the daemon write queue: 32 B an entry, plus its value.
+const _: () = assert!(std::mem::size_of::<Queued>() == 32);
 
 /// A write to send: its stamp, key and value (`None` unsets).
 pub(crate) type Send = (u64, &'static str, Option<String>);
@@ -195,7 +201,7 @@ impl ConfigOrder {
     /// The bytes it holds: its queue's reserve and values.
     #[cfg(test)]
     pub(crate) fn retained(&self) -> usize {
-        self.queued.capacity() * std::mem::size_of::<(&'static str, Option<Box<str>>)>()
+        self.queued.capacity() * std::mem::size_of::<Queued>()
             + self.queued.iter().map(|q| q.1.as_ref().map_or(0, |v| v.len())).sum::<usize>()
     }
 
@@ -567,8 +573,9 @@ pub(crate) fn now_ms() -> i64 {
 // ── the panes ─────────────────────────────────────────────────────────────
 
 /// Settings or Usage, drawn from the AppView's state in a view of its own
-/// that GPUI caches: an AppView frame (a session streaming behind it, the
-/// rail's poll, the clock) reuses its last paint. It draws again when
+/// that GPUI caches, drawn [`apart`] from the AppView's frame: an AppView
+/// frame (a session streaming behind it, the rail's poll, the clock)
+/// reuses its last paint. It draws again when
 /// notified ([`AppView::views_changed`], and [`AppView::view_inputs`] for
 /// what it reads of the rest of the app), on a scroll inside it, or when
 /// its bounds change.
@@ -590,6 +597,8 @@ impl Render for ViewPane {
         let p = crate::theme::palette(cx);
         let vc = ViewCx { view: self.app.clone(), cx };
         let a = app.read(cx);
+        #[cfg(test)]
+        let at = std::time::Instant::now();
         a.fx.in_pane(true);
         let el = match self.kind {
             Kind::Settings => a.render_settings(a.view_width, &p, &vc),
@@ -597,7 +606,100 @@ impl Render for ViewPane {
             Kind::Session | Kind::Worker => div().into_any_element(),
         };
         a.fx.in_pane(false);
+        #[cfg(test)]
+        a.fx.pane_ns.set(a.fx.pane_ns.get() + at.elapsed().as_nanos() as u64);
         el
+    }
+}
+
+/// A view's pane, drawn apart from the AppView's own draw (PLAN §3.6, the
+/// stream gate): laid out in its place in the AppView's tree, its prepaint
+/// and paint deferred to the window's root, clipped where it stands.
+///
+/// A cached view that draws afresh draws every cached view inside it
+/// afresh too: GPUI sets `window.refreshing` while it does (gpui-pre
+/// 0.3.12 `view.rs:570`, read by the cache check at `:558`). So the pane
+/// can't be a cached view inside the AppView's frame: each AppView frame
+/// (the rail's, a session streaming behind the view) would draw it again.
+/// A deferred draw is prepainted from the root (`window.rs:4104`, out of
+/// every view's draw), so the pane's cache holds unless the pane itself
+/// was notified, and it keeps its place in the AppView's dispatch tree
+/// (`defer_draw` records the parent node, `window.rs:4753`): focus, keys
+/// and actions go through the AppView as before.
+///
+/// Deferred, it paints after the whole tree, as a menu does, at priority 0
+/// (every menu, the picker and the palette are 1 or more). What the AppView
+/// draws over a pane (the side panels' and dividers' grabs, the drop layer)
+/// is deferred after it ([`over_panes`]), so it stays on top.
+pub(crate) struct Apart {
+    child: Option<AnyElement>,
+}
+
+/// `child` drawn apart ([`Apart`]).
+pub(crate) fn apart(child: impl IntoElement) -> Apart {
+    Apart { child: Some(child.into_any_element()) }
+}
+
+/// What the AppView draws over the panes, deferred after a pane drawn
+/// [`apart`], as it was drawn after it in the tree.
+pub(crate) fn over_panes(el: impl IntoElement) -> AnyElement {
+    deferred(el).into_any_element()
+}
+
+impl IntoElement for Apart {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Apart {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.as_mut().expect("an element is laid out once").request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let child = self.child.take().expect("an element is prepainted once");
+        let (at, mask) = (window.element_offset(), window.content_mask());
+        window.defer_draw(child, at, 0, Some(mask));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
     }
 }
 
@@ -610,14 +712,9 @@ pub(crate) struct ViewCx<'a> {
 
 impl<'a> ViewCx<'a> {
     /// The pane's context where its render isn't: a list's item, built in
-    /// its layout, and a bench that draws the page by itself.
+    /// its layout.
     pub(crate) fn new(view: WeakEntity<AppView>, cx: &'a App) -> Self {
         ViewCx { view, cx }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn of(view: WeakEntity<AppView>, cx: &'a App) -> Self {
-        Self::new(view, cx)
     }
 
     /// The app, for a closure that outlives the render.

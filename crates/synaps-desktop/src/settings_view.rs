@@ -161,11 +161,13 @@ pub(crate) struct AppSettings {
     /// the window is one pane, as before them. (The tests' views start off,
     /// `Default`, or on with the `split-on-tests` feature: Shady #59 M1.)
     pub split: bool,
-    /// What `panes.split` says in the file (on when unset): the next
-    /// launch's, unless the variable is set (PLAN §2.1).
-    pub split_saved: bool,
-    /// SCAFFOLD (round 2 tests first, Shady #118): the names the split tests set; nothing reads them.
+    /// Split panes as chosen here: what the writer saves to `panes.split`
+    /// (a save not landed yet, or one that failed, included).
     pub split_chosen: bool,
+    /// What `panes.split` says in the file (on when unset), as read at
+    /// launch or written by a save that landed: the next launch's, unless
+    /// the variable is set (PLAN §2.1). Only this is evidence of the next
+    /// launch (Shady #118 B1): a choice isn't, until it's saved.
     pub split_file: bool,
     /// Where the model picker's favourites and logins come from
     /// (`pickers.source`, [`crate::model_list::Source`]).
@@ -178,16 +180,15 @@ pub(crate) struct AppSettings {
 impl AppSettings {
     pub fn load(path: Option<&Path>) -> Self {
         let get = |k: &str| path.and_then(|p| theme::load_str(p, k));
-        let split_saved = path.is_none_or(theme::load_split);
+        let split_file = path.is_none_or(theme::load_split);
         AppSettings {
             daemon_label: get("daemon_label"),
             dash_url: get("dash_url"),
             usage_range: get("usage_range").and_then(|r| Range::parse(&r)).unwrap_or_default(),
             usage_host: get("usage_host").filter(|h| h != "all"),
-            split: split_env().unwrap_or(split_saved),
-            split_saved,
-            split_chosen: split_saved,
-            split_file: split_saved,
+            split: split_env().unwrap_or(split_file),
+            split_chosen: split_file,
+            split_file,
             pickers: crate::model_list::Source::parse(path.and_then(|p| theme::load_value(p, crate::model_list::SETTING)).as_ref()),
             quiet: crate::presence::quiet(path.and_then(|p| theme::load_value(p, NOTIFY)).as_ref()),
         }
@@ -259,6 +260,29 @@ pub(crate) struct SettingsView {
     /// ([`AppView::view_inputs`]); and the query the list's items are for.
     built: Option<(u64, bool, u64)>,
     query: Query,
+    /// The height the list gives an item it hasn't drawn (px), and the
+    /// width it last gave it at ([`guess`]).
+    hint: Cell<(f32, f32)>,
+}
+
+/// An item's height before the list draws it (Shady #118 A2): the list's
+/// length, so the scrollbar's extent and the wheel's reach, is the whole
+/// page's from its first frame, never the part drawn so far. GPUI's list
+/// counts an item it hasn't measured at its hint, or 0 without one
+/// (gpui-pre 0.3.12 `list.rs:1680–1693`); its scroll's end and the bar's
+/// drag read that length (`:1390–1403`, `:848–854`). Its one hint for all
+/// the items it hasn't drawn (`with_uniform_item_height`, `:347`; nothing
+/// measures them, no `measure_all`) is this page's mean, so the length is
+/// about right before the rows are seen and exact as they are. A guess
+/// leans long: a drag to the end lands past it and the list draws its end.
+fn guess(item: Item) -> f32 {
+    match item {
+        Item::Head(_) => 84.,
+        Item::Cat(..) => 40.,
+        Item::Row(_) => 72.,
+        Item::Empty(_) | Item::Over(_) => 36.,
+        Item::Nothing => 60.,
+    }
 }
 
 impl SettingsView {
@@ -273,6 +297,25 @@ impl SettingsView {
             reference: None,
             built: None,
             query: Query::EMPTY,
+            hint: Cell::new((0., f32::NAN)),
+        }
+    }
+
+    /// Every item the list hasn't measured gets the page's [`guess`]: as
+    /// the items change, and when the list's width changed (GPUI drops
+    /// every measure and hint then, `list.rs:1571–1582`, as at its first
+    /// layout). `width`: the list's, as laid out (`None`: as the items
+    /// changed).
+    fn hint(&self, width: Option<f32>) {
+        let (h, at) = self.hint.get();
+        if let Some(w) = width {
+            if w == at {
+                return;
+            }
+            self.hint.set((h, w));
+        }
+        if h > 0. {
+            self.list.clone().with_uniform_item_height(px(h));
         }
     }
 
@@ -281,7 +324,7 @@ impl SettingsView {
     /// (Part 4), measured by `retained_view_misses_no_heap_owner`.
     #[cfg(test)]
     pub(crate) fn retained(&self) -> usize {
-        let SettingsView { inv, results, list: _, search, open: _, writes, reference, built: _, query: _ } = self;
+        let SettingsView { inv, results, list: _, search, open: _, writes, reference, built: _, query: _, hint: _ } = self;
         size_of::<Self>() - size_of::<Inventory>() - size_of::<Results>() - size_of::<Search>() - size_of::<Writes>()
             + inv.retained()
             + results.retained()
@@ -322,6 +365,11 @@ impl std::ops::DerefMut for SettingsUi {
 }
 
 impl SettingsUi {
+    /// A daemon value is on its way for `key`.
+    pub(crate) fn is_sending(&self, key: &str) -> bool {
+        self.view.borrow().as_ref().is_some_and(|v| v.writes.sending(key).is_some())
+    }
+
     /// The rows are to be built again.
     pub(crate) fn touch(&self) {
         self.stamp.set(self.stamp.get().wrapping_add(1));
@@ -530,7 +578,7 @@ impl AppView {
             Pick::Split => {
                 // The next launch's: this run keeps the panes it has.
                 let on = value == "on";
-                self.app_settings.split_saved = on;
+                self.app_settings.split_chosen = on;
                 self.save_app(AppKey::Split, AppValue::Bool(on), cx);
             }
             Pick::Notify => {
@@ -651,6 +699,38 @@ impl AppView {
         let b = self.settings.view.borrow();
         let v = b.as_ref()?;
         v.results.section_at(&v.inv, v.list.logical_scroll_top().item_ix)
+    }
+
+    /// Tests: the section whose head is the list's top item, at its top.
+    #[cfg(test)]
+    pub(crate) fn settings_top_head(&self) -> Option<Section> {
+        let b = self.settings.view.borrow();
+        let v = b.as_ref()?;
+        let top = v.list.logical_scroll_top();
+        match v.results.items.get(top.item_ix)?.item {
+            Item::Head(s) if top.offset_in_item.abs() < px(1.) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Tests: section `s`'s head's top in the window (px), drawn or not:
+    /// each item above it as the list holds it, measured, else at the
+    /// list's guess. Moves and measures nothing.
+    #[cfg(test)]
+    pub(crate) fn settings_head_top(&self, s: Section) -> Option<f32> {
+        let b = self.settings.view.borrow();
+        let v = b.as_ref()?;
+        let at = v.results.head(s)?;
+        let top = v.list.logical_scroll_top();
+        if at < top.item_ix {
+            return None;
+        }
+        let guess = v.hint.get().0;
+        let mut y = f32::from(v.list.viewport_bounds().top() - top.offset_in_item);
+        for ix in top.item_ix..at {
+            y += v.list.bounds_for_item(ix).map_or(guess, |b| f32::from(b.size.height));
+        }
+        Some(y)
     }
 
     /// The sections the list shows, in order.
@@ -832,7 +912,7 @@ impl AppView {
             (on(self.recall.on()), None),
             (if self.panels.rail_collapsed { "folded" } else { "shown" }.into(), None),
             (if self.panels.right_collapsed { "folded" } else { "shown" }.into(), None),
-            (on(s.split_saved), split_pin),
+            (on(s.split_chosen), split_pin),
             (s.daemon_label.clone().unwrap_or_else(|| "none".into()), None),
             (s.dash_url.as_deref().map(crate::dash::strip_token).unwrap_or_else(|| "discover".into()), None),
             (s.usage_range.label().to_string(), None),
@@ -978,16 +1058,19 @@ impl AppView {
             config.filter(|_| r.section == Section::Plugins).and_then(|c| c.plugins.get(i)).map(|p| p.description.as_str())
         });
         let n = results.items.len();
+        let mean = results.items.iter().map(|e| guess(e.item)).sum::<f32>() / n.max(1) as f32;
+        v.hint.set((mean, v.hint.get().1));
         if *search.query() != *query || list.item_count() != n_old {
             *query = *search.query();
             list.reset(n);
-            return;
+            return v.hint(None);
         }
         let pre = old[..n_old].iter().zip(&results.items).take_while(|(o, e)| **o == e.item).count();
         let room = n_old.min(n) - pre;
         let suf = old[..n_old].iter().rev().zip(results.items.iter().rev()).take(room).take_while(|(o, e)| **o == e.item).count();
         if pre + suf < n_old.max(n) {
             list.splice(pre..n_old - suf, n - pre - suf);
+            v.hint(None);
         }
     }
 
@@ -1010,9 +1093,13 @@ impl AppView {
                 let vc = ViewCx::new(weak.clone(), cx);
                 let a = app.read(cx);
                 a.fx.item_builds.set(a.fx.item_builds.get() + 1);
+                #[cfg(test)]
+                let at = std::time::Instant::now();
                 a.fx.in_pane(true);
                 let el = a.settings_item(ix, g, &palette, &vc);
                 a.fx.in_pane(false);
+                #[cfg(test)]
+                a.fx.build_ns.set(a.fx.build_ns.get() + at.elapsed().as_nanos() as u64);
                 el
             })
             .size_full()
@@ -1022,14 +1109,34 @@ impl AppView {
             crate::sticky::layer(self.fx.clone(), move |b, _window, cx| {
                 let app = weak.upgrade()?;
                 let a = app.read(cx);
+                #[cfg(test)]
+                let at = std::time::Instant::now();
                 a.fx.in_pane(true);
                 let pinned = a.settings_crumb(b, g, &palette);
                 a.fx.in_pane(false);
+                #[cfg(test)]
+                a.fx.build_ns.set(a.fx.build_ns.get() + at.elapsed().as_nanos() as u64);
                 pinned
             })
         };
+        // After the list's layout, before the bar reads its length: a new
+        // width's items hinted again ([`SettingsView::hint`]).
+        let hints = {
+            let weak = weak.clone();
+            canvas(
+                move |_, _, cx| {
+                    let Some(app) = weak.upgrade() else { return };
+                    if let Some(v) = app.read(cx).settings.view.borrow().as_ref() {
+                        v.hint(Some(f32::from(v.list.viewport_bounds().size.width)));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0()
+        };
         let bar = crate::scrollbar::rows(&list_state, 0., &self.bars.settings);
-        let mut body = div().relative().flex_1().min_h_0().w_full().child(items).child(crumb).child(bar);
+        let mut body = div().relative().flex_1().min_h_0().w_full().child(items).child(hints).child(crumb).child(bar);
         if index {
             body = body.child(self.settings_index(g, p, cx));
         }
@@ -1232,14 +1339,23 @@ impl AppView {
                 };
                 sans(text, 13., 20., p.dim).py(px(8.)).into_any_element()
             }
+            (Item::Over(s), _) => {
+                let n = self.settings.view.borrow().as_ref().map_or(0, |v| v.inv.over_in(s));
+                let (cap, what) = match s {
+                    Section::Providers => (crate::settings_rows::MAX_PROVIDERS, if n == 1 { "provider" } else { "providers" }),
+                    _ => (crate::settings_rows::MAX_PLUGINS, if n == 1 { "plugin" } else { "plugins" }),
+                };
+                let text = format!("and {n} more {what}, past the list's {cap}: not listed, not searched");
+                let ix = s.ix();
+                let said = text.clone();
+                sans(text, 13., 20., p.dim).py(px(8.)).debug_selector(move || format!("over {ix} = {said}")).into_any_element()
+            }
             (Item::Nothing, _) => sans(format!("Nothing matches “{said}”."), 13., 20., p.dim)
                 .pt(px(40.))
                 .debug_selector(move || format!("settings-nothing {said}"))
                 .into_any_element(),
             (Item::Row(_), Some(d)) => self.row_item(d, p, cx),
             (Item::Row(_), None) => div().into_any_element(),
-            // SCAFFOLD (round 2 tests first, Shady #118): never listed.
-            (Item::Over(_), _) => div().into_any_element(),
         };
         h_flex().w_full().pl(px(g.left)).child(div().w(px(g.col)).flex_none().child(inner)).into_any_element()
     }
@@ -1280,7 +1396,7 @@ impl AppView {
         let r = &d.row;
         let hits = &d.hits[..d.n];
         if r.id.scope == Scope::Info {
-            return self.fact_row(r, hits, d.first, p);
+            return self.fact_row(r, hits, d.first, d.open, p, cx);
         }
         let (control, under, open, at) = match r.id.scope {
             Scope::App => self.app_row(r, d.open, p, cx),
@@ -1356,7 +1472,8 @@ impl AppView {
                 .child(mono(full, 12., p.dim).whitespace_normal().flex_1().min_w_0())
                 .debug_selector(move || format!("reason {key} = {said}"))
         });
-        let body = v_flex().flex_1().min_w_0().gap(px(2.)).child(line).children(under).children(reasons).children(open);
+        let whole = d.open.then(|| self.whole_of(r, &id, p, cx)).flatten();
+        let body = v_flex().flex_1().min_w_0().gap(px(2.)).child(line).children(under).children(reasons).children(whole).children(open);
         h_flex()
             .debug_selector(move || format!("row {id}"))
             .id(SharedString::from(format!("settings-row-{}-{}", r.id.scope.word(), r.id.ix)))
@@ -1371,20 +1488,20 @@ impl AppView {
             .into_any_element()
     }
 
-    /// A fact (Connection, a provider, a plugin): its label and value.
-    fn fact_row(&self, r: &RowState, hits: &[Hit], first: bool, p: &Palette) -> AnyElement {
+    /// A fact (Connection, a provider, a plugin): its label and value. A
+    /// click opens it: its name and value whole, where its row cut them.
+    fn fact_row(&self, r: &RowState, hits: &[Hit], first: bool, open: bool, p: &Palette, cx: &ViewCx) -> AnyElement {
         let label: SharedString = r.name.as_ref().map_or_else(|| r.label.into(), |n| SharedString::from(n.to_string()));
         let value = r.shown.clone();
         let (lr, vr) = (Runs::of(hits, find::LABEL, 0, label.len(), 0), Runs::of(hits, find::VALUE, 0, value.len(), 0));
         let said = (label.clone(), value.clone());
-        h_flex()
+        let id = row_name(r);
+        let slot = r.slot();
+        let line = h_flex()
             .debug_selector(move || format!("fact {} = {}", said.0, said.1))
             .w_full()
-            .min_h(px(36.))
-            .py(px(8.))
             .gap(px(0.))
             .items_center()
-            .when(!first, |d| d.border_t_1().border_color(p.hair))
             .child(mono(Scope::Info.word(), 12., p.dim).w(px(GUTTER)).flex_none())
             .child(
                 lit(sans_in(14., 22., p.ink), label.clone(), lr, p.you, Some((label.clone(), "label")))
@@ -1394,8 +1511,77 @@ impl AppView {
                     .overflow_hidden()
                     .text_ellipsis(),
             )
-            .child(lit(mono_in(13., p.prose), value, vr, p.you, Some((label, "value"))).flex_1().min_w_0().whitespace_normal())
+            .child(lit(mono_in(13., p.prose), value, vr, p.you, Some((label, "value"))).flex_1().min_w_0().whitespace_normal());
+        let whole = open.then(|| self.whole_of(r, &id, p, cx)).flatten();
+        v_flex()
+            .id(SharedString::from(format!("settings-row-{id}")))
+            .debug_selector(move || format!("row {id}"))
+            .w_full()
+            .min_h(px(36.))
+            .py(px(8.))
+            .gap(px(4.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.settings_open(slot, cx)))
+            .when(!first, |d| d.border_t_1().border_color(p.hair))
+            .when(open, |d| d.bg(p.raised))
+            .child(line)
+            .children(whole.map(|w| div().pl(px(GUTTER)).child(w)))
             .into_any_element()
+    }
+
+    /// An open row's name and value whole, where its row's preview cut
+    /// them (Shady #118 B2): at `whole-name <id> = …` and `whole <id> = …`.
+    fn whole_of(&self, r: &RowState, id: &str, p: &Palette, cx: &ViewCx) -> Option<AnyElement> {
+        let (name, value) = self.whole(r, cx);
+        if name.is_none() && value.is_none() {
+            return None;
+        }
+        let line = |text: String, what: &'static str| {
+            let (id, said) = (id.to_string(), text.clone());
+            mono(text, 12., p.prose).whitespace_normal().debug_selector(move || format!("{what} {id} = {said}"))
+        };
+        Some(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(2.))
+                .children(name.map(|n| line(n, "whole-name")))
+                .children(value.map(|v| line(v, "whole")))
+                .into_any_element(),
+        )
+    }
+
+    /// Row `r`'s name and value whole, where its preview cut them (`None`:
+    /// nothing cut): read from where they live (the connection, the app,
+    /// the session, the dash's snapshot), for the open row's draw, never
+    /// kept (PLAN §3.6: "The open row reads the full value from the
+    /// snapshot"). A local REFERENCE value keeps its start and length, by
+    /// design. Nothing runs to make one (a model list's command is named).
+    pub(crate) fn whole(&self, r: &RowState, cx: &App) -> (Option<String>, Option<String>) {
+        use crate::settings_rows::{MAX_PROVIDERS, plugin_detail, provider_detail};
+        let ix = usize::from(r.id.ix);
+        let (name, value) = match r.id.scope {
+            Scope::Info if r.section == Section::Connection => (None, self.connection_facts().0.get(ix).map(|f| f.1.clone())),
+            Scope::Info if r.section == Section::Providers => {
+                let v = self.shown_config().and_then(|c| c.providers.get(ix.saturating_sub(9)));
+                (v.map(|v| v.name.clone()), v.map(provider_detail))
+            }
+            Scope::Info => {
+                let v = self.shown_config().and_then(|c| c.plugins.get(ix.saturating_sub(9 + MAX_PROVIDERS)));
+                (v.map(|v| v.name.clone()), v.map(plugin_detail))
+            }
+            Scope::App => (None, self.app_values(cx).into_iter().nth(ix).map(|(v, _)| v)),
+            Scope::Session => {
+                let s = self.session_source();
+                (None, s.and_then(|s| if r.key == "keepwarm" { Some(s.keepwarm) } else { s.values.get(ix).cloned() }))
+            }
+            // A value on its way shows as sent, not as the snapshot's.
+            Scope::Daemon if r.section == Section::Config && !self.settings.is_sending(r.key) => {
+                (None, self.shown_config().filter(|c| c.exposes(r.key)).map(|c| settings::shown(r.key, c.value(r.key))))
+            }
+            Scope::Daemon => (None, None),
+        };
+        (name.filter(|n| r.name.as_deref() != Some(n.as_str())), value.filter(|v| v.as_str() != r.shown.as_ref()))
     }
 
     /// A read-only value: dim text, no border, then the rail's LOCKED glyph
@@ -1595,16 +1781,32 @@ impl AppView {
     }
 
     /// Split panes' line: when its change takes effect, and whether it
-    /// waits (the saved value differs from this run's, PLAN §2.1).
+    /// waits: the file's value against this run's (PLAN §2.1), never the
+    /// choice before it's saved (Shady #118 B1). A choice the file doesn't
+    /// hold yet says so: on its way, or (its save failed) the row's
+    /// `not saved` line says why.
     fn split_under(&self, p: &Palette) -> Option<AnyElement> {
         let s = &self.app_settings;
-        let (text, warn) = match crate::settings_effect::split_evidence(s.split_saved, s.split) {
+        let (text, warn) = match crate::settings_effect::split_evidence(s.split_file, s.split) {
             crate::settings_effect::Evidence::InForce => ("next launch · in force".to_string(), false),
             _ => ("waits for next launch".to_string(), true),
         };
         let said = text.clone();
         let line = mono(text, 12., if warn { p.warn } else { p.dim }).debug_selector(move || format!("effect panes.split = {said}"));
-        Some(if warn { div().debug_selector(|| "warn panes.split".into()).child(line).into_any_element() } else { line.into_any_element() })
+        let line =
+            if warn { div().debug_selector(|| "warn panes.split".into()).child(line).into_any_element() } else { line.into_any_element() };
+        let failed = self.settings.app_note.as_ref().is_some_and(|n| crate::settings_saved::AppKeySet(n.keys).has(AppKey::Split));
+        // A save on the way: the choice differs from the file, or a write
+        // of it is out or queued (an older one may land first).
+        let st = &self.settings;
+        let on_the_way =
+            st.app_dirty.keys().has(AppKey::Split) || st.app_writing.as_ref().is_some_and(|(b, _)| b.keys().has(AppKey::Split));
+        if failed || (s.split_chosen == s.split_file && !on_the_way) {
+            return Some(line);
+        }
+        let said = format!("{} · saving", if s.split_chosen { "on" } else { "off" });
+        let pending = mono(said.clone(), 12., p.dim).debug_selector(move || format!("pending panes.split = {said}"));
+        Some(v_flex().child(line).child(pending).into_any_element())
     }
 
     /// The theme picker's door, in an open row (today's, kept until PR 11).
@@ -1814,42 +2016,6 @@ impl AppView {
         self.saved_glow(row, value, sending)
     }
 
-    /// Where the list is, when it holds more than it shows (`None`: the
-    /// tab closed, or every item in view): its top, and how far it is
-    /// scrolled (a scroll handle's offset, ≤ 0).
-    #[cfg(test)]
-    pub(crate) fn settings_list_at(&self) -> Option<(ListOffset, f32)> {
-        let b = self.settings.view.borrow();
-        let l = &b.as_ref()?.list;
-        let (n, top, view) = (l.item_count(), l.logical_scroll_top(), l.viewport_bounds());
-        let fits = top.item_ix == 0
-            && top.offset_in_item == px(0.)
-            && n > 0
-            && l.bounds_for_item(n - 1).is_some_and(|b| b.bottom() <= view.bottom());
-        (!fits).then(|| (top, f32::from(l.scroll_px_offset_for_scrollbar().y)))
-    }
-
-    /// The list set to `top` (tests).
-    #[cfg(test)]
-    pub(crate) fn settings_list_to(&mut self, top: ListOffset, cx: &mut Context<Self>) {
-        if let Some(v) = self.settings.view.get_mut() {
-            v.list.scroll_to(top);
-        }
-        cx.notify();
-    }
-
-    /// The list scrolled so window `y` is at its view's middle (tests: as a
-    /// user brings a row into view; every item measured).
-    #[cfg(test)]
-    pub(crate) fn settings_center(&mut self, y: f32, cx: &mut Context<Self>) {
-        if let Some(v) = self.settings.view.get_mut() {
-            let now = -f32::from(v.list.scroll_px_offset_for_scrollbar().y);
-            let mid = f32::from(v.list.viewport_bounds().center().y);
-            v.list.set_offset_from_scrollbar(gpui_kit::point(px(0.), px(-(now + y - mid))));
-        }
-        cx.notify();
-    }
-
     /// The crumb's words, as the list was last laid out (tests).
     #[cfg(test)]
     pub(crate) fn settings_crumb_words(&self) -> Option<String> {
@@ -1860,50 +2026,6 @@ impl AppView {
     /// The list's items a frame may lay out: in view, or within the
     /// overdraw past either edge (tests).
     #[cfg(test)]
-    /// SCAFFOLD (round 2 tests first, Shady #118): the tests' accessors, as the work has them (the head's
-    /// top reads measured heights only: no guess here).
-    #[cfg(test)]
-    pub(crate) fn settings_top_head(&self) -> Option<Section> {
-        let b = self.settings.view.borrow();
-        let v = b.as_ref()?;
-        let top = v.list.logical_scroll_top();
-        match v.results.items.get(top.item_ix)?.item {
-            Item::Head(s) if top.offset_in_item.abs() < px(1.) => Some(s),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn settings_head_top(&self, s: Section) -> Option<f32> {
-        let b = self.settings.view.borrow();
-        let v = b.as_ref()?;
-        let at = v.results.head(s)?;
-        let top = v.list.logical_scroll_top();
-        if at < top.item_ix {
-            return None;
-        }
-        let mut y = f32::from(v.list.viewport_bounds().top() - top.offset_in_item);
-        for ix in top.item_ix..at {
-            y += v.list.bounds_for_item(ix).map_or(0., |b| f32::from(b.size.height));
-        }
-        Some(y)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn settings_listed(&self) -> (Vec<String>, Vec<usize>) {
-        let b = self.settings.view.borrow();
-        let Some(v) = b.as_ref() else { return Default::default() };
-        let rows = v.results.items.iter().filter_map(|e| match e.item {
-            Item::Row(ix) => v.inv.rows.get(usize::from(ix)).map(row_name),
-            _ => None,
-        });
-        let heads = v.results.items.iter().filter_map(|e| match e.item {
-            Item::Head(s) => Some(s.ix()),
-            _ => None,
-        });
-        (rows.collect(), heads.collect())
-    }
-
     pub(crate) fn settings_items_in_reach(&self) -> u64 {
         let b = self.settings.view.borrow();
         let Some(v) = b.as_ref() else { return 0 };
@@ -1919,24 +2041,29 @@ impl AppView {
         cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
     }
 
-    /// The list's first `n` items built, as its layout builds those in
-    /// view (the bench: the keystroke's page path, after the page).
-    #[cfg(test)]
-    pub(crate) fn settings_items_built(&self, n: usize, pane: f32, p: &Palette, cx: &ViewCx) -> usize {
-        let count = self.settings.view.borrow().as_ref().map_or(0, |v| v.results.items.len());
-        let g = Geo::of(pane);
-        for ix in 0..n.min(count) {
-            std::hint::black_box(self.settings_item(ix, g, p, cx));
-        }
-        n.min(count)
-    }
-
     /// The query set as `settings_find` sets it, the rows to be built
     /// again, no frame asked for (the bench).
     #[cfg(test)]
     pub(crate) fn settings_query_set(&mut self, q: crate::settings_find::Query) {
         self.settings.view().search.set(q);
         self.settings.touch();
+    }
+
+    /// Tests' inventory, drawn or not: the rows the list holds, by name
+    /// ([`row_name`]), and the sections whose heads it holds.
+    #[cfg(test)]
+    pub(crate) fn settings_listed(&self) -> (Vec<String>, Vec<usize>) {
+        let b = self.settings.view.borrow();
+        let Some(v) = b.as_ref() else { return Default::default() };
+        let rows = v.results.items.iter().filter_map(|e| match e.item {
+            Item::Row(ix) => v.inv.rows.get(usize::from(ix)).map(row_name),
+            _ => None,
+        });
+        let heads = v.results.items.iter().filter_map(|e| match e.item {
+            Item::Head(s) => Some(s.ix()),
+            _ => None,
+        });
+        (rows.collect(), heads.collect())
     }
 
     /// The find's query, as parsed.
@@ -1961,7 +2088,6 @@ impl SettingsUi {
 
 /// A row's name in `row <name>`: `app-…`, `session-…`, `config-…`, as
 /// today's page named them.
-// SCAFFOLD (round 2 tests first, Shady #118): visible to the tests.
 pub(crate) fn row_name(r: &RowState) -> String {
     match r.id.scope {
         Scope::App => match AppKey::ALL.get(usize::from(r.id.ix)) {

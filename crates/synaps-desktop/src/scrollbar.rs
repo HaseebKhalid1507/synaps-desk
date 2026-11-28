@@ -333,9 +333,27 @@ impl Scrolled for Rows {
     }
     /// GPUI's own scrollbar entry: a drag away from the end stops
     /// tail-following, one to the end re-arms it (the wheel's rule).
+    ///
+    /// To the end of a list that doesn't follow its tail (no glide): its
+    /// last item, at the bottom. GPUI maps a drag through the heights it
+    /// holds, guesses for rows not yet measured, and only a tail-follower
+    /// is re-anchored at the end (gpui-pre 0.3.12 `list.rs:1390–1430`);
+    /// anchored past the last item, its layout walks back from the end
+    /// (`list.rs:1136`), measuring as it goes.
     fn scroll_to(&self, at: Point<Pixels>) {
         if let Some((s, _)) = &self.glide {
             s.cancel();
+        }
+        let max = f32::from(self.list.max_offset_for_scrollbar().y) + self.pad;
+        if self.glide.is_none() && max > 0. && f32::from(at.y) >= max - 1. {
+            // Once: a drag held past the end asks nothing more.
+            let n = self.list.item_count();
+            let vp = self.list.viewport_bounds();
+            let shown = n > 0 && self.list.bounds_for_item(n - 1).is_some_and(|b| b.bottom() <= vp.bottom() + px(1.));
+            if !shown {
+                self.list.scroll_to(ListOffset { item_ix: n, offset_in_item: px(0.) });
+            }
+            return;
         }
         self.list.set_offset_from_scrollbar(neg(at));
     }
