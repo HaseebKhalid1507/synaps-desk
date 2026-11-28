@@ -1872,7 +1872,7 @@ impl AppView {
             let at = |i: usize| {
                 let (d, row) = (self.panes.cur.disp.get(i)?, self.panes.cur.list.bounds_for_item(i)?);
                 let top = kh * who_of(d, &p, &m).map_or(0., |w| w.2);
-                Some(f32::from(row.top() - b.top()) + gap_of(d.gap, &m) + top)
+                Some(f32::from(row.top() - b.top()) + self.head_room(i) + gap_of(d.gap, &m) + top)
             };
             // Inline, under the top strip if one draws (D9); hanging, in
             // the gutter beside it.

@@ -8,7 +8,9 @@
 //! - **Where.** Across the column, from the list's top. The labels pinned
 //!   inline (F8) pin under it; hanging ones keep the gutter beside it.
 //!   [`AppView::sticky_inset`] counts it, so a row brought into view (the
-//!   walk, a card, a prompt) clears it.
+//!   walk, a card, a prompt) clears it. The first row has head room under
+//!   it ([`AppView::head_room`]), so the transcript's start reads clear of
+//!   it at the list's top; rows past the first never move for it.
 //! - **What.** Two lines, each one line high whatever its content
 //!   ([`strip_h`]). Line 1 has the life glyph, the title, the kind and
 //!   `rN`, and a status's state word. Line 2 has a status's text, its

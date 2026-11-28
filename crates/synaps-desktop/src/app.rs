@@ -5801,7 +5801,7 @@ impl AppView {
         let head = match (summary.and_then(|ix| self.panes.cur.disp.get(ix)), self.panes.cur.metrics_last.get()) {
             (Some(d), Some(m)) => {
                 let g = crate::cards::Geo::of(&m);
-                turns::gap_of(d.gap, &m) + g.edge + g.inset + g.row
+                self.head_room(summary.unwrap_or(1)) + turns::gap_of(d.gap, &m) + g.edge + g.inset + g.row
             }
             _ => 41.,
         };
@@ -9460,6 +9460,12 @@ impl AppView {
         let slack = self.tail_slack(self.over_held_row(window));
         let geo = crate::cards::Geo::of(&m);
         self.panes.cur.metrics_last.set(Some(m));
+        // The first row's head room under the top strip (D9), measured
+        // again as it changes, before the list's layout.
+        let head = self.strip_shown().map_or(0., |_| crate::top_strip::strip_h(&m) + 1.);
+        if self.panes.cur.head.replace(head) != head {
+            self.panes.cur.list.remeasure_items(0..1);
+        }
         let id = self.panes.cur.id;
         // The bar held (S3, S6, a divider: below), or the rows the list
         // draws this frame, on one that re-wraps them (`rehint`, below).
@@ -9743,11 +9749,23 @@ impl AppView {
             el = div().w_full().child(el).child(room).into_any_element();
         }
         // The room an answered card gave up, under the last row.
-        match Some(slack).filter(|s| *s > 0. && ix + 1 == this.panes.cur.disp.len()) {
+        let el = match Some(slack).filter(|s| *s > 0. && ix + 1 == this.panes.cur.disp.len()) {
             // Whole pixels: the slack is a row's height too.
             Some(s) => div().w_full().child(el).child(div().h(px(s.round())).debug_selector(|| "fold-slack".into())).into_any_element(),
             None => el,
+        };
+        match this.head_room(ix) {
+            0. => el,
+            h => div().w_full().pt(px(h)).child(el).into_any_element(),
         }
+    }
+
+    /// The head room over display row `ix` (D9): over the first, while the
+    /// top strip draws, its height and its rule, so the transcript's start
+    /// reads clear of it at the list's top. Rows past it never move: the
+    /// strip is a layer over them ([`crate::top_strip`]).
+    pub(crate) fn head_room(&self, ix: usize) -> f32 {
+        if ix == 0 { self.panes.cur.head.get() } else { 0. }
     }
 
     /// One pane's state brought to this frame (split panes step 3), before
