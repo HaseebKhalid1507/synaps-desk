@@ -209,22 +209,92 @@ fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
     before - held(cx, pg)
 }
 
-/// The kit's fixed part per step (`T`): what 1,000 one-character steps of
-/// the value field hold, less their text, per step. Measured once.
-fn fixed_per_step(cx: &mut TestAppContext) -> isize {
-    let pg = url_field(cx, "fixed", "");
-    // Its budget lifted, so no rebuild clears what is measured.
-    pg.view.update(cx, |v, _| v.settings_input_guard = crate::settings_editor::EditGuard::new(VALUE_CAP, u32::MAX));
-    {
-        let i = input(cx, &pg, Field::Value);
-        for _ in 0..1000 {
-            cx.update_window(pg.w, |_, window, cx| i.update(cx, |s, cx| s.insert("x", window, cx))).expect("the window");
+/// `n` dispatches of action `a` to the window's focus, in one update: each
+/// its own step, one frame drawn after them all.
+fn many(cx: &mut TestAppContext, w: AnyWindowHandle, n: usize, a: impl Action) {
+    cx.update_window(w, |_, window, cx| {
+        for _ in 0..n {
+            window.dispatch_action(a.boxed_clone(), cx);
         }
+    })
+    .expect("the window");
+    cx.run_until_parked();
+}
+
+/// The value field open on nothing, its budget lifted: no reset clears what
+/// is measured.
+fn lifted(cx: &mut TestAppContext, name: &str) -> Page {
+    let pg = url_field(cx, name, "");
+    pg.view.update(cx, |v, _| v.settings_input_guard = EditGuard::new(VALUE_CAP, u32::MAX));
+    pg
+}
+
+/// `n` one-character steps on the value field, each its own update.
+fn steps(cx: &mut TestAppContext, pg: &Page, n: usize) {
+    let i = input(cx, pg, Field::Value);
+    for _ in 0..n {
+        cx.update_window(pg.w, |_, window, cx| i.update(cx, |s, cx| s.insert("x", window, cx))).expect("the window");
     }
     cx.run_until_parked();
-    let h = history(cx, &pg, Field::Value);
-    eprintln!("KIT-FIXED-RAW: 1,000 one-character steps hold {h} B");
-    (h - 1000).max(0) / 1000 + 1
+}
+
+/// The value field's history cleared in place, as a reset clears it: its
+/// own text set again (`set_value`).
+fn clear(cx: &mut TestAppContext, pg: &Page) {
+    let (i, v) = (input(cx, pg, Field::Value), text(cx, pg, Field::Value));
+    cx.update_window(pg.w, |_, window, cx| i.update(cx, |s, cx| s.set_value(v.clone(), window, cx))).expect("the window");
+    settle(cx, pg.w, 2);
+}
+
+/// The kit's fixed part, what a history holds past its text, in its two
+/// parts (Shady #116 R4-B2), measured once on the value field, its budget
+/// lifted:
+/// - `slot`, one slot of the undo or the redo stack: 1,000 one-character
+///   steps, their history then cleared in place as a reset clears it, leave
+///   their stack's slots alone (`Vec::clear` keeps its capacity: 1,024
+///   slots), over 1,024;
+/// - `record`, what a live step holds past its slot (its change, its cursor
+///   records, its character): what 1,000 steps hold, less their stack's
+///   slots, over 1,000.
+///
+/// Each rounded up.
+#[derive(Clone, Copy, Debug)]
+struct Fixed {
+    slot: isize,
+    record: isize,
+}
+
+impl Fixed {
+    /// What a history may hold past its charge: its `live` steps' records,
+    /// and the slots of its two stacks, which held at most `undo` and
+    /// `redo` steps since the input was made. A reset clears both stacks
+    /// and keeps their slots, for the input's life.
+    fn allows(&self, live: isize, undo: usize, redo: usize) -> isize {
+        self.record * live + self.slot * (slots(undo) + slots(redo))
+    }
+}
+
+/// The slots a stack keeps that held at most `n` steps: `Vec`'s growth, in
+/// doubling from 4 (std's for items of up to 1 KiB), up to the 1,024 the
+/// kit's depth of 1,000 takes.
+fn slots(n: usize) -> isize {
+    if n == 0 { 0 } else { n.next_power_of_two().max(4) as isize }
+}
+
+fn fixed(cx: &mut TestAppContext) -> Fixed {
+    let pg = lifted(cx, "fixed");
+    steps(cx, &pg, 1000);
+    let held = history(cx, &pg, Field::Value);
+    let pg = lifted(cx, "fixed-slots");
+    steps(cx, &pg, 1000);
+    clear(cx, &pg);
+    let kept = history(cx, &pg, Field::Value);
+    let slot = (kept + 1023) / 1024;
+    let record = ((held - 1024 * slot).max(0) + 999) / 1000;
+    eprintln!(
+        "KIT-FIXED: 1,000 one-character steps hold {held} B; cleared in place, {kept} B (their stack's 1,024 slots): a slot {slot} B, a step's record {record} B"
+    );
+    Fixed { slot, record }
 }
 
 /// One step of a churn.
@@ -259,11 +329,14 @@ fn nth(i: usize, len: usize) -> String {
     format!("{head}{}", "v".repeat(len - head.len()))
 }
 
-/// What a churn left: the steps since the last reset, the resets, and
+/// What a churn left: the steps since the last reset, the resets, the most
+/// steps its undo and its redo stack held (a reset keeps their slots), and
 /// every input the field had (one: a reset keeps it).
 struct Churned {
     steps: isize,
     rebuilds: usize,
+    undo_hw: usize,
+    redo_hw: usize,
     inputs: Vec<gpui_kit::WeakEntity<gpui_kit::component::input::InputState>>,
 }
 
@@ -276,7 +349,7 @@ fn churn(cx: &mut TestAppContext, pg: &Page, f: Field, ops: &[Op], len: usize, b
     let (mut undo, mut redo): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut cur = text(cx, pg, f);
     let first: EntityId = input(cx, pg, f).entity_id();
-    let mut out = Churned { steps: 0, rebuilds: 0, inputs: vec![input(cx, pg, f).downgrade()] };
+    let mut out = Churned { steps: 0, rebuilds: 0, undo_hw: 0, redo_hw: 0, inputs: vec![input(cx, pg, f).downgrade()] };
     for (n, op) in ops.iter().enumerate() {
         let was = resets(cx, pg, f);
         let before = cur.clone();
@@ -310,6 +383,8 @@ fn churn(cx: &mut TestAppContext, pg: &Page, f: Field, ops: &[Op], len: usize, b
             }
         }
         assert_eq!(input(cx, pg, f).entity_id(), first, "after {op:?} (step {n}): the same input");
+        // Before a reset clears them: their slots stay.
+        (out.undo_hw, out.redo_hw) = (out.undo_hw.max(undo.len()), out.redo_hw.max(redo.len()));
         if resets(cx, pg, f) != was {
             // Reset: the text as it was, the history gone. A paste's reset
             // came first, so the paste is its one step, and its undo
@@ -394,7 +469,10 @@ fn a_value_past_the_field_limit_does_not_open_the_field(cx: &mut TestAppContext)
 /// leaves nothing to undo; on the single-line input a refused edit leaves
 /// the text and records nothing. (The textarea has no validator to set:
 /// `validate` is the single-line input's only.) And the fixed part,
-/// measured: ≤ 512,000 B for 1,000 steps.
+/// measured in its two parts ([`Fixed`], Shady #116 R4-B2): each stack
+/// keeps slots of its own, which `set_value` (a reset) clears in place and
+/// keeps; at its high water, both stacks' 1,024 slots and 1,000 live steps,
+/// within the plan's 512,000 B.
 #[gpui_kit::test]
 fn kit_history_is_what_the_plan_assumes(cx: &mut TestAppContext) {
     crate::heap::mine();
@@ -515,10 +593,28 @@ fn kit_history_is_what_the_plan_assumes(cx: &mut TestAppContext) {
     caret_in_view(cx, &pg, Field::Value, "set back");
     act(cx, pg.w, Undo);
     assert!(text(cx, &pg, Field::Value) == long, "nothing to undo");
-    // The fixed part.
-    let t = fixed_per_step(cx);
-    eprintln!("KIT-FIXED: T = {t} B a step, {} B for 1,000 steps", 1000 * t);
-    assert!(1000 * t <= 512_000, "the fixed part: {} B", 1000 * t);
+    // The fixed part: a slot, and a step's record.
+    let fx = fixed(cx);
+    // Both stacks full: 1,000 steps, then 1,000 undos, every step on the
+    // redo stack and the undo stack's slots kept.
+    let pg = lifted(cx, "kit-both");
+    steps(cx, &pg, 1000);
+    many(cx, pg.w, 1000, Undo);
+    assert_eq!(text(cx, &pg, Field::Value), "", "all undone");
+    let both = history(cx, &pg, Field::Value);
+    // The high water: both stacks so, cleared in place, then 1,000 steps.
+    let pg = lifted(cx, "kit-high");
+    steps(cx, &pg, 1000);
+    many(cx, pg.w, 1000, Undo);
+    clear(cx, &pg);
+    steps(cx, &pg, 1000);
+    assert_eq!(text(cx, &pg, Field::Value).len(), 1000);
+    let high = history(cx, &pg, Field::Value);
+    let full = fx.allows(1000, 1000, 1000);
+    eprintln!("KIT-STACKS: both stacks full, {both} B; cleared in place and refilled, {high} B; the model's {full} B");
+    assert!(both <= full && both > full - 4096, "both stacks full: {both} B, the model's {full} B (a stack's slots its own)");
+    assert!(high <= full && high > full - 4096, "cleared in place and refilled: {high} B, the model's {full} B (both stacks' slots kept)");
+    assert!(full <= 512_000, "the fixed part's high water: {full} B");
 }
 
 // ── the budgets ───────────────────────────────────────────────────────
@@ -526,11 +622,12 @@ fn kit_history_is_what_the_plan_assumes(cx: &mut TestAppContext) {
 /// The value field's history within its 65,536 B budget through PLAN §4's
 /// churn of 4,096 B pastes: the charge after every step, and the bytes
 /// held at three checkpoints (each a run of its own), within the charge
-/// plus the kit's fixed part per step.
+/// plus the kit's fixed part: the live steps' records and the slots of
+/// both stacks as they grew ([`Fixed`]).
 #[gpui_kit::test]
 fn value_field_history_holds_its_budget(cx: &mut TestAppContext) {
     crate::heap::mine();
-    let t = fixed_per_step(cx);
+    let fx = fixed(cx);
     let ops = churn_ops();
     let third = ops.iter().position(|o| matches!(o, Op::Paste(3))).expect("the 3rd");
     let twelfth = ops.iter().position(|o| matches!(o, Op::Paste(13))).expect("the 13th") - 1;
@@ -539,9 +636,13 @@ fn value_field_history_holds_its_budget(cx: &mut TestAppContext) {
         let c = churn(cx, &pg, Field::Value, &ops[..=upto], VALUE_CAP, VALUE_BUDGET);
         let charged = charge(cx, &pg, Field::Value) as isize;
         let h = history(cx, &pg, Field::Value);
-        eprintln!("VALUE-HISTORY {name}: {h} B held, charge {charged}, {} steps, {} rebuilds", c.steps, c.rebuilds);
-        assert!(h <= charged + t * c.steps, "{name}: {h} B > the charge {charged} + {t} × {}", c.steps);
-        assert!(h <= VALUE_BUDGET as isize + t * c.steps, "{name}: {h} B");
+        let fixed = fx.allows(c.steps, c.undo_hw, c.redo_hw);
+        eprintln!(
+            "VALUE-HISTORY {name}: {h} B held, charge {charged}, {} steps, {} rebuilds, stacks of at most {} and {}: fixed part {fixed} B",
+            c.steps, c.rebuilds, c.undo_hw, c.redo_hw
+        );
+        assert!(h <= charged + fixed, "{name}: {h} B > the charge {charged} + the fixed part {fixed}");
+        assert!(h <= VALUE_BUDGET as isize + fixed, "{name}: {h} B");
         if name == "the end" {
             assert!(c.rebuilds > 0, "the budget was reached");
         }
@@ -552,7 +653,7 @@ fn value_field_history_holds_its_budget(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn find_field_history_holds_its_budget(cx: &mut TestAppContext) {
     crate::heap::mine();
-    let t = fixed_per_step(cx);
+    let fx = fixed(cx);
     let ops = churn_ops();
     let third = ops.iter().position(|o| matches!(o, Op::Paste(3))).expect("the 3rd");
     let twelfth = ops.iter().position(|o| matches!(o, Op::Paste(13))).expect("the 13th") - 1;
@@ -561,13 +662,85 @@ fn find_field_history_holds_its_budget(cx: &mut TestAppContext) {
         let c = churn(cx, &pg, Field::Find, &ops[..=upto], FIND_CAP, FIND_BUDGET);
         let charged = charge(cx, &pg, Field::Find) as isize;
         let h = history(cx, &pg, Field::Find);
-        eprintln!("FIND-HISTORY {name}: {h} B held, charge {charged}, {} steps, {} rebuilds", c.steps, c.rebuilds);
-        assert!(h <= charged + t * c.steps, "{name}: {h} B > the charge {charged} + {t} × {}", c.steps);
-        assert!(h <= FIND_BUDGET as isize + t * c.steps, "{name}: {h} B");
+        let fixed = fx.allows(c.steps, c.undo_hw, c.redo_hw);
+        eprintln!(
+            "FIND-HISTORY {name}: {h} B held, charge {charged}, {} steps, {} rebuilds, stacks of at most {} and {}: fixed part {fixed} B",
+            c.steps, c.rebuilds, c.undo_hw, c.redo_hw
+        );
+        assert!(h <= charged + fixed, "{name}: {h} B > the charge {charged} + the fixed part {fixed}");
+        assert!(h <= FIND_BUDGET as isize + fixed, "{name}: {h} B");
         if name == "the end" {
             assert!(c.rebuilds > 0, "the budget was reached");
         }
     }
+}
+
+/// Shady #116 R4-B2: a reset clears the field's history in place, so its
+/// stacks keep their slots for the input's life, and the fixed part counts
+/// them so, each stack's apart from the live steps' records ([`Fixed`]).
+/// His sequence, on the value field at its own budget: 1,000 one-byte
+/// pastes (each its own step, 2 B each), then undos of them (514 B each),
+/// the 124th passing the budget (at 65,736 B) and resetting the field;
+/// then 1,000 more pastes. Each checkpoint a run of its own, measured
+/// against a fresh input. After the reset: the stacks' slots (1,024 and
+/// 128) and nothing else, though nothing is charged and no step is live.
+/// After the refill: within the charge, the live steps' records and those
+/// slots, and the fixed part within the plan's 512,000 B. Then the field's
+/// close lets it all go: its input released, and the account down by what
+/// its history held, within 16 KiB.
+#[gpui_kit::test]
+fn a_reset_keeps_its_stacks_slots_in_the_fixed_part(cx: &mut TestAppContext) {
+    crate::heap::mine();
+    let fx = fixed(cx);
+    let run = |cx: &mut TestAppContext, refill: bool| -> Page {
+        let pg = url_field(cx, "retained", "");
+        let i = input(cx, &pg, Field::Value);
+        cx.write_to_clipboard(ClipboardItem::new_string("x".to_string()));
+        many(cx, pg.w, 1000, Paste);
+        assert_eq!((text(cx, &pg, Field::Value).len(), charge(cx, &pg, Field::Value)), (1000, 2000), "1,000 pastes");
+        many(cx, pg.w, 123, Undo);
+        let c = 2000 + 123 * EditGuard::charge_of(1, 0, false);
+        assert_eq!((charge(cx, &pg, Field::Value), resets(cx, &pg, Field::Value)), (c, 0), "123 undos, within the budget");
+        act(cx, pg.w, Undo);
+        assert_eq!((resets(cx, &pg, Field::Value), charge(cx, &pg, Field::Value)), (1, 0), "the 124th: reset");
+        assert_eq!(input(cx, &pg, Field::Value), i, "the same input");
+        assert_eq!(text(cx, &pg, Field::Value).len(), 876);
+        if refill {
+            many(cx, pg.w, 1000, Paste);
+            assert_eq!((text(cx, &pg, Field::Value).len(), charge(cx, &pg, Field::Value)), (1876, 2000), "1,000 more");
+            assert_eq!(resets(cx, &pg, Field::Value), 1, "no reset more");
+        }
+        pg
+    };
+    let pg = run(cx, false);
+    let h = history(cx, &pg, Field::Value);
+    let kept = fx.allows(0, 1000, 124);
+    eprintln!("RETAINED after the reset: {h} B held, charge 0, no live step; the stacks' slots {kept} B");
+    assert!(h <= kept, "after the reset: {h} B > the stacks' slots, {kept} B");
+    assert!(h >= fx.slot * 1024, "after the reset, the undo stack's slots kept: {h} B");
+    let pg = run(cx, true);
+    let charged = charge(cx, &pg, Field::Value) as isize;
+    let h = history(cx, &pg, Field::Value);
+    let fixed = fx.allows(1000, 1000, 124);
+    let per_step = (fx.slot * 1024 + fx.record * 1000 + 999) / 1000;
+    eprintln!(
+        "RETAINED after the refill: {h} B held, charge {charged}; the fixed part {fixed} B (records {} B, slots {} B); a fixed part of {per_step} B a live step alone allows {} B",
+        fx.record * 1000,
+        fixed - fx.record * 1000,
+        charged + per_step * 1000
+    );
+    assert!(h <= charged + fixed, "after the refill: {h} B > the charge {charged} + the fixed part {fixed}");
+    assert!(h - charged <= 512_000, "after the refill: the fixed part {} B", h - charged);
+    let pg = run(cx, true);
+    let old = input(cx, &pg, Field::Value).downgrade();
+    let before = held(cx, &pg);
+    press(cx, pg.w, "escape");
+    cx.run_until_parked();
+    let after = held(cx, &pg);
+    assert!(pg.view.read_with(cx, |v, _| v.settings.editing.is_none()), "closed");
+    assert!(old.upgrade().is_none(), "closed: the input released");
+    eprintln!("RETAINED closed: {} B let go, of {h} B its history held", before - after);
+    assert!(before - after >= h - 16_384, "closed: {} B let go, of {h} B its history held", before - after);
 }
 
 /// A paste whose charge would pass the budget resets the field first, on
@@ -612,14 +785,14 @@ enum End {
 /// nothing marked, and its note. After a refusal its text is selected again
 /// (a composition begun over it again). At least 100 preedits and two
 /// refusals, the last one kept; then committed (or cancelled): what the
-/// history holds within the charge plus the kit's fixed part a step, each
-/// preedit a step; and one undo of the commit leaves the text before the
+/// history holds within the charge plus the kit's fixed part, each preedit
+/// a live step ([`Fixed`]); and one undo of the commit leaves the text before the
 /// composition, one redo the commit (unless a rebuild after either, at the
 /// budget, left nothing to undo or redo).
 #[gpui_kit::test]
 fn a_composition_holds_its_fields_budget(cx: &mut TestAppContext) {
     crate::heap::mine();
-    let t = fixed_per_step(cx);
+    let fx = fixed(cx);
     for (f, cap, budget) in [(Field::Value, VALUE_CAP, VALUE_BUDGET), (Field::Find, FIND_CAP, FIND_BUDGET)] {
         let preedit = |k: usize| if k.is_multiple_of(2) { nth(k, cap) } else { "あ".repeat(cap / 3) };
         for end in [End::Commit, End::Undone, End::Cancel] {
@@ -688,7 +861,10 @@ fn a_composition_holds_its_fields_budget(cx: &mut TestAppContext) {
             let charged = charge(cx, &pg, f) as isize;
             let h = history(cx, &pg, f);
             eprintln!("COMPOSITION {f:?} {end:?}: {h} B held, charge {charged}, {steps} steps, {refusals} refused of {k}");
-            assert!(h <= charged + t * (steps + 1), "{f:?} {end:?}: {h} B > the charge {charged} + {t} × {}", steps + 1);
+            // Each preedit a live step, and the commit on the undo stack (on
+            // the find box, after the paste that filled it).
+            let fixed = fx.allows(steps + 1, 1, 0);
+            assert!(h <= charged + fixed, "{f:?} {end:?}: {h} B > the charge {charged} + the fixed part {fixed}");
         }
     }
 }
@@ -942,6 +1118,141 @@ fn a_rebuild_first_paste_shows_its_caret(cx: &mut TestAppContext) {
         );
         act(cx, pg.w, Undo);
         assert_eq!(text(cx, &pg, f), before, "{f:?}: one undo, the value before it");
+    }
+}
+
+/// How a selection is made ([`a_mid_text_rebuild_first_paste_shows_its_caret`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sel {
+    /// Its caret at its end, the view set back to its start.
+    Forward,
+    /// Its caret at its start, so in view there.
+    Reversed,
+}
+
+/// Field `f`'s caret, as the last prepaint drew it: its left edge.
+fn caret_x(cx: &mut TestAppContext, pg: &Page, f: Field) -> gpui_kit::Pixels {
+    input(cx, pg, f).read_with(cx, |s, _| s.prepaint_caret_geometry()).expect("a caret drawn").cursor_bounds().left()
+}
+
+/// Shady #116 R4-B1: a paste whose charge passes the budget, made within
+/// the text, shows its caret as an ordinary paste does, laid out with the
+/// pasted text. On each field near its budget, over its first `k` bytes
+/// (3,996 of the value field's 4,096, 198 of the find box's 256), the rest
+/// wider than the field, the view at the selection's start: a paste of `k`
+/// bytes whose charge passes the budget. It is as wide as what it replaces,
+/// or three times as wide (three-byte characters replaced by ASCII; the
+/// test text system lays each out one em wide), and the selection is made
+/// forward or reversed. Each: the same input, reset once, the text whole,
+/// the caret at the paste's end and, two frames on, in the field's view;
+/// one undo, the text before the paste. As a control, the paste as wide
+/// with the budget's room is an ordinary one: its caret is drawn at the
+/// same place.
+#[gpui_kit::test]
+fn a_mid_text_rebuild_first_paste_shows_its_caret(cx: &mut TestAppContext) {
+    for (f, cap, budget, k, fill) in [(Field::Value, VALUE_CAP, VALUE_BUDGET, 3996, 3), (Field::Find, FIND_CAP, FIND_BUDGET, 198, 10)] {
+        for (sel, grows) in [(Sel::Reversed, false), (Sel::Forward, false), (Sel::Reversed, true), (Sel::Forward, true)] {
+            let what = format!("{f:?} {sel:?}{}", if grows { ", three times as wide" } else { "" });
+            let head = if grows { "\u{3042}".repeat(k / 3) } else { nth(fill, k) };
+            let tail = "v".repeat(cap - k);
+            let base = format!("{head}{tail}");
+            let pasted = nth(99, k);
+            let mut drawn_at = Vec::new();
+            for room in [true, false] {
+                if room && grows {
+                    continue;
+                }
+                let pg = match f {
+                    Field::Value => url_field(cx, "mid-paste", &nth(0, cap)),
+                    Field::Find => {
+                        let pg = find_field(cx, "mid-paste");
+                        paste(cx, pg.w, &nth(0, cap));
+                        pg
+                    }
+                };
+                // Select-all replacements up to the budget, the last one the
+                // text pasted into; with room, that one only.
+                if !room {
+                    for n in 1..fill {
+                        paste(cx, pg.w, &nth(n, cap));
+                    }
+                }
+                paste(cx, pg.w, &base);
+                let (c, cost) = (charge(cx, &pg, f), EditGuard::charge_of(k, k, false));
+                if room {
+                    assert!(c + cost <= budget, "{what}, with room: {c} + {cost} within {budget}");
+                } else {
+                    assert!(c <= budget && c + cost > budget, "{what}: the paste passes the budget: {c} + {cost} > {budget}");
+                }
+                let i = input(cx, &pg, f);
+                i.update(cx, |s, cx| {
+                    s.set_selected_range_with_direction(0..k, sel == Sel::Reversed, cx);
+                    s.set_scroll_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)), cx);
+                });
+                settle(cx, pg.w, 2);
+                assert_eq!(i.read_with(cx, |s, _| s.scroll_offset().x), gpui_kit::px(0.), "{what}: the view at the selection's start");
+                let r = resets(cx, &pg, f);
+                cx.write_to_clipboard(ClipboardItem::new_string(pasted.clone()));
+                act(cx, pg.w, Paste);
+                settle(cx, pg.w, 2);
+                let how = if room { format!("{what}, with room") } else { what.clone() };
+                assert_eq!(resets(cx, &pg, f), r + u32::from(!room), "{how}: reset first (with room, not)");
+                assert_eq!(input(cx, &pg, f), i, "{how}: the same input");
+                assert!(text(cx, &pg, f) == format!("{pasted}{tail}"), "{how}: the text whole");
+                assert_eq!(i.read_with(cx, |s, _| s.selected_range()), k..k, "{how}: the caret at the paste's end");
+                eprintln!("MID-PASTE {how}: the caret drawn at x {:?}", caret_x(cx, &pg, f));
+                caret_in_view(cx, &pg, f, &how);
+                drawn_at.push(caret_x(cx, &pg, f));
+                act(cx, pg.w, Undo);
+                assert!(text(cx, &pg, f) == base, "{how}: one undo, the text before the paste");
+            }
+            if let [ordinary, reset] = drawn_at[..] {
+                let d = (ordinary - reset).abs();
+                assert!(d <= gpui_kit::px(1.), "{what}: the caret where an ordinary paste's is: x {reset:?}, {ordinary:?}");
+            }
+        }
+    }
+}
+
+/// Shady #116 R4-B1, the resets after an edit: a commit wider than its
+/// composition, whose charge passes the budget, keeps its caret in view. A
+/// reset sets the input's scroll back, and the kit applies a scroll so set
+/// over its caret follow at the next layout; what is set back is the view
+/// the edit's own caret follow gave, laid out with the edit (as for an
+/// undo's or a typed character's reset). On each field, empty: distinct
+/// preedits of 33 three-byte characters (99 B, 33 em wide) up to the
+/// budget, frames between, then the commit of an ASCII text just long
+/// enough to pass it, at least three times as wide. Two frames on: the
+/// same input, reset once, the text and the caret at its end, in the
+/// field's view.
+#[gpui_kit::test]
+fn a_budget_crossing_wide_commit_keeps_its_caret_in_view(cx: &mut TestAppContext) {
+    for (f, cap, budget) in [(Field::Find, FIND_CAP, FIND_BUDGET), (Field::Value, VALUE_CAP, VALUE_BUDGET)] {
+        let pg = match f {
+            Field::Value => url_field(cx, "wide-commit", ""),
+            Field::Find => find_field(cx, "wide-commit"),
+        };
+        let i = input(cx, &pg, f);
+        let preedit = |k: u32| if k.is_multiple_of(2) { "\u{3042}" } else { "\u{3044}" }.repeat(33);
+        let mut k = 0;
+        while charge(cx, &pg, f) + EditGuard::charge_of(if k == 0 { 0 } else { 99 }, 99, true) <= budget {
+            k += 1;
+            mark(cx, &pg, f, &preedit(k));
+            assert_eq!(marked(cx, &pg, f), Some(0..33), "{f:?}, preedit {k}: marked");
+        }
+        caret_in_view(cx, &pg, f, &format!("{f:?}, the last preedit"));
+        let long = ((budget - charge(cx, &pg, f)) / 2 + 1) as usize;
+        assert!((99..=cap).contains(&long), "{f:?}: a commit of {long} B passes the budget, within the cap");
+        let r = resets(cx, &pg, f);
+        let done = "c".repeat(long);
+        commit(cx, &pg, f, &done);
+        settle(cx, pg.w, 2);
+        assert_eq!(resets(cx, &pg, f), r + 1, "{f:?}: reset once, after the commit");
+        assert_eq!(input(cx, &pg, f), i, "{f:?}: the same input");
+        assert!(text(cx, &pg, f) == done && marked(cx, &pg, f).is_none(), "{f:?}: committed");
+        assert_eq!(i.read_with(cx, |s, _| s.selected_range()), long..long, "{f:?}: the caret at its end");
+        eprintln!("WIDE-COMMIT {f:?}: {k} preedits, a commit of {long} B, the caret drawn at x {:?}", caret_x(cx, &pg, f));
+        caret_in_view(cx, &pg, f, &format!("{f:?} committed"));
     }
 }
 
