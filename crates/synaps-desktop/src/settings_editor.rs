@@ -3,9 +3,10 @@
 //! edit past it before it is recorded), and its undo history is charged
 //! from the kit's own edit events and kept within a byte budget: past the
 //! budget the input's history is cleared on the same input, its text,
-//! caret, selection and scroll kept ([`AppView::reset_field`]). The kit
-//! offers no other bound but a depth of 1,000 steps. An IME's composition
-//! is charged as it is marked, preedit by preedit, as the kit keeps it
+//! caret, selection and scroll kept ([`AppView::reset_field`]), the window
+//! drawn each side of it ([`AppView::reset_drawn`]). The kit offers no other
+//! bound but a depth of 1,000 steps. An IME's composition is charged as it
+//! is marked, preedit by preedit, as the kit keeps it
 //! ([`AppView::field_marked`]). One that would pass the budget is refused on
 //! the same input ([`AppView::refuse_composition`]).
 //!
@@ -19,7 +20,8 @@
 
 use gpui_kit::component::input::{Input, InputEditsEvent, InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, ParentElement as _, Styled as _, Subscription, Window,
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, ParentElement as _, Styled as _, Subscription,
+    WeakEntity, Window,
 };
 
 use crate::app::AppView;
@@ -345,16 +347,12 @@ impl AppView {
         let edits = cx.subscribe_in(input, window, move |this: &mut Self, input, ev: &InputEditsEvent, window, cx| {
             let len = input.read(cx).text().len();
             if this.field_guard(f).edits(ev, len) {
-                // Never inside the input's own handler.
-                cx.defer_in(window, move |this, window, cx| this.reset_field(f, window, cx));
+                Self::reset_soon(f, None, window, cx);
             }
         });
-        // Deferred, it still runs before the update that notified returns
-        // (gpui-pre 0.3.12 `App::flush_effects` runs each `Effect::Defer` as
-        // it comes, app.rs:2162–2164), so before the platform's next call.
         let marked = cx.observe_in(input, window, move |this: &mut Self, input, window, cx| {
             if this.field_marked(f, &input, window, cx) {
-                cx.defer_in(window, move |this, window, cx| this.reset_field(f, window, cx));
+                Self::reset_soon(f, None, window, cx);
             }
         });
         [events, edits, marked]
@@ -383,6 +381,46 @@ impl AppView {
         self.field_guard(f).marked(len, composition)
     }
 
+    /// Field `f`'s reset ([`Self::reset_drawn`]), and then `paste` made on
+    /// it, deferred out of the handler that asked (the input's own, or a
+    /// paste's). Deferred, it still runs before the update that asked
+    /// returns (gpui-pre 0.3.12 `App::flush_effects` runs each
+    /// `Effect::Defer` as it comes, app.rs:2162–2164), so before the
+    /// platform's next call; and out of every view's update, so the window
+    /// can be drawn.
+    fn reset_soon(f: Field, paste: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let (view, handle) = (cx.weak_entity(), window.window_handle());
+        cx.defer(move |cx| {
+            handle.update(cx, |_, window, cx| Self::reset_drawn(&view, f, paste, window, cx)).ok();
+        });
+    }
+
+    /// Field `f` reset ([`Self::reset_field`]) with the window drawn each
+    /// side of it, so the reset changes no view (Shady #116 R4-B1). The
+    /// kit applies a scroll set on an input over its caret follow at the
+    /// next layout, and lets it go only at paint (gpui-base 0.9.1
+    /// element.rs:1057–1059, 3744; `set_scroll_offset`, state.rs:3547–3549;
+    /// `set_value`'s own, 1412–1419). Drawn first, the edit that passed the
+    /// budget (if one did) is laid out and its caret followed, so the scroll
+    /// the reset sets back is the view the edit gave. Drawn after, that
+    /// scroll is applied and let go, so the next edit's caret follow (the
+    /// platform's next call's, or `paste`, made on the reset field as the
+    /// kit makes one, one atomic edit over the selection kept) is measured
+    /// on its own layout, as an ordinary edit's is. Both are frames GPUI
+    /// would draw: one key's dispatch draws a window that needs it first
+    /// (gpui-pre 0.3.12 window.rs:6293–6296), and each is presented only if
+    /// it is still the last when the platform asks.
+    fn reset_drawn(view: &WeakEntity<Self>, f: Field, paste: Option<String>, window: &mut Window, cx: &mut App) {
+        window.draw(cx).clear(cx);
+        if view.update(cx, |this, cx| this.reset_field(f, window, cx)).is_err() {
+            return;
+        }
+        window.draw(cx).clear(cx);
+        if let Some(text) = paste {
+            view.update(cx, |this, cx| this.field_input(f).clone().update(cx, |s, cx| s.replace(text, window, cx))).ok();
+        }
+    }
+
     /// Field `f` at its budget: its history cleared on the same input, its
     /// text, caret, selection and scroll kept; mid composition, the
     /// composition refused instead ([`Self::refuse_composition`]). The kit's
@@ -390,10 +428,11 @@ impl AppView {
     /// `UndoManager::clear`, undo_manager.rs:332–339, its pending
     /// composition too, and `ime_original_text`) and puts the caret at the
     /// end and the start in view; the caret and selection are set back after
-    /// it, and the scroll, which the kit applies over its caret follow at the
-    /// next frame (element.rs:1057–1059), as an edit's would be. The two
-    /// stacks keep their slots (`Vec::clear`), at most the kit's depth of
-    /// them: part of the fixed part, as before the reset.
+    /// it, and the scroll as the last frame drew it ([`Self::reset_drawn`]).
+    /// `UndoManager::clear` empties the two stacks with `Vec::clear`, which
+    /// keeps their slots: each keeps the most it has held since the input
+    /// was made (at most 1,024 for the kit's depth of 1,000), until the
+    /// field closes (Shady #116 R4-B2; PR body, interpretation 7).
     pub(crate) fn reset_field(&mut self, f: Field, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.field_input(f).clone();
         if let Some(m16) = input.update(cx, |s, cx| s.marked_text_range(window, cx)) {
@@ -502,25 +541,11 @@ impl AppView {
                 self.views_changed(cx);
             }
             Pasted::RebuildFirst => {
-                // Reset on the same input, then the paste made on it as the
-                // kit makes one, one atomic edit over the selection the reset
-                // kept. The reset's scroll is applied over the paste's caret
-                // follow at the next frame (gpui-base 0.9.1 element.rs:
-                // 1057–1059), and the pasted text is laid out only then: a
-                // paste that ends the text sets the text's end in view (the
-                // kit clamps the offset to it, element.rs:384–397), so its
-                // caret is in view, as an ordinary paste's is (Shady #116
-                // B2). One made within the text keeps the view it was made in.
+                // Reset on the same input, then the paste made on it, its
+                // caret followed on the pasted text's layout (Shady #116 B2,
+                // R4-B1; see `reset_drawn`).
                 cx.stop_propagation();
-                cx.defer_in(window, move |this, window, cx| {
-                    this.reset_field(f, window, cx);
-                    this.field_input(f).clone().update(cx, |s, cx| {
-                        s.replace(text, window, cx);
-                        if s.selected_range().start == s.value().len() {
-                            s.set_scroll_offset(gpui_kit::point(gpui_kit::px(f32::MIN), gpui_kit::px(0.)), cx);
-                        }
-                    });
-                });
+                Self::reset_soon(f, Some(text), window, cx);
             }
         }
     }
