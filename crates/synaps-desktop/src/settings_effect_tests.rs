@@ -82,13 +82,19 @@ fn tagged(cx: &mut TestAppContext, pg: &Page, key: &str, word: &str) -> bool {
 /// The words under `key`'s row, all of them, as drawn (` | `-joined).
 fn under(cx: &mut TestAppContext, pg: &Page, key: &str, lines: &[&str]) -> bool {
     find(cx, pg, key);
-    drawn(cx, pg.w, &format!("effect {key} = {}", lines.join(" | ")))
+    seen_by_wheel(cx, pg, &format!("effect {key} = {}", lines.join(" | ")))
+}
+
+/// Found, then reached by the wheel at the window's size (`settings_continuity_tests::reach`), and
+/// seen there.
+fn seen_by_wheel(cx: &mut TestAppContext, pg: &Page, sel: &str) -> bool {
+    super::settings_continuity_tests::reach(cx, pg.w, sel) && drawn(cx, pg.w, sel)
 }
 
 /// A line under `key`'s row is in warn (a wait).
 fn warned(cx: &mut TestAppContext, pg: &Page, key: &str) -> bool {
     find(cx, pg, key);
-    drawn(cx, pg.w, &format!("warn {key}"))
+    seen_by_wheel(cx, pg, &format!("warn {key}"))
 }
 
 fn running(n: u64) -> String {

@@ -1038,6 +1038,11 @@ pub(crate) struct Motion {
     /// Settings pane renders, and the list items it built (tests).
     pub(crate) pane_renders: Cell<u64>,
     pub(crate) item_builds: Cell<u64>,
+    /// SCAFFOLD (round 2 tests first, Shady #118): the bench's counters, never counted here.
+    #[cfg(test)]
+    pub(crate) pane_ns: Cell<u64>,
+    #[cfg(test)]
+    pub(crate) build_ns: Cell<u64>,
     /// Timers armed so far (tests: one per change of deadline).
     pub(crate) arms: Cell<u64>,
     /// Tests move the clock with the executor's ([`Motion::clock`]): the
@@ -1391,6 +1396,10 @@ impl Motion {
             window_paints: Cell::new(0),
             pane_renders: Cell::new(0),
             item_builds: Cell::new(0),
+            #[cfg(test)]
+            pane_ns: Cell::new(0),
+            #[cfg(test)]
+            build_ns: Cell::new(0),
             arms: Cell::new(0),
             #[cfg(test)]
             skew: Rc::default(),

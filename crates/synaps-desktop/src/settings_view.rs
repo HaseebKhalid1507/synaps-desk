@@ -164,6 +164,9 @@ pub(crate) struct AppSettings {
     /// What `panes.split` says in the file (on when unset): the next
     /// launch's, unless the variable is set (PLAN §2.1).
     pub split_saved: bool,
+    /// SCAFFOLD (round 2 tests first, Shady #118): the names the split tests set; nothing reads them.
+    pub split_chosen: bool,
+    pub split_file: bool,
     /// Where the model picker's favourites and logins come from
     /// (`pickers.source`, [`crate::model_list::Source`]).
     pub pickers: crate::model_list::Source,
@@ -183,6 +186,8 @@ impl AppSettings {
             usage_host: get("usage_host").filter(|h| h != "all"),
             split: split_env().unwrap_or(split_saved),
             split_saved,
+            split_chosen: split_saved,
+            split_file: split_saved,
             pickers: crate::model_list::Source::parse(path.and_then(|p| theme::load_value(p, crate::model_list::SETTING)).as_ref()),
             quiet: crate::presence::quiet(path.and_then(|p| theme::load_value(p, NOTIFY)).as_ref()),
         }
@@ -1233,6 +1238,8 @@ impl AppView {
                 .into_any_element(),
             (Item::Row(_), Some(d)) => self.row_item(d, p, cx),
             (Item::Row(_), None) => div().into_any_element(),
+            // SCAFFOLD (round 2 tests first, Shady #118): never listed.
+            (Item::Over(_), _) => div().into_any_element(),
         };
         h_flex().w_full().pl(px(g.left)).child(div().w(px(g.col)).flex_none().child(inner)).into_any_element()
     }
@@ -1853,6 +1860,50 @@ impl AppView {
     /// The list's items a frame may lay out: in view, or within the
     /// overdraw past either edge (tests).
     #[cfg(test)]
+    /// SCAFFOLD (round 2 tests first, Shady #118): the tests' accessors, as the work has them (the head's
+    /// top reads measured heights only: no guess here).
+    #[cfg(test)]
+    pub(crate) fn settings_top_head(&self) -> Option<Section> {
+        let b = self.settings.view.borrow();
+        let v = b.as_ref()?;
+        let top = v.list.logical_scroll_top();
+        match v.results.items.get(top.item_ix)?.item {
+            Item::Head(s) if top.offset_in_item.abs() < px(1.) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_head_top(&self, s: Section) -> Option<f32> {
+        let b = self.settings.view.borrow();
+        let v = b.as_ref()?;
+        let at = v.results.head(s)?;
+        let top = v.list.logical_scroll_top();
+        if at < top.item_ix {
+            return None;
+        }
+        let mut y = f32::from(v.list.viewport_bounds().top() - top.offset_in_item);
+        for ix in top.item_ix..at {
+            y += v.list.bounds_for_item(ix).map_or(0., |b| f32::from(b.size.height));
+        }
+        Some(y)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_listed(&self) -> (Vec<String>, Vec<usize>) {
+        let b = self.settings.view.borrow();
+        let Some(v) = b.as_ref() else { return Default::default() };
+        let rows = v.results.items.iter().filter_map(|e| match e.item {
+            Item::Row(ix) => v.inv.rows.get(usize::from(ix)).map(row_name),
+            _ => None,
+        });
+        let heads = v.results.items.iter().filter_map(|e| match e.item {
+            Item::Head(s) => Some(s.ix()),
+            _ => None,
+        });
+        (rows.collect(), heads.collect())
+    }
+
     pub(crate) fn settings_items_in_reach(&self) -> u64 {
         let b = self.settings.view.borrow();
         let Some(v) = b.as_ref() else { return 0 };
@@ -1910,7 +1961,8 @@ impl SettingsUi {
 
 /// A row's name in `row <name>`: `app-…`, `session-…`, `config-…`, as
 /// today's page named them.
-fn row_name(r: &RowState) -> String {
+// SCAFFOLD (round 2 tests first, Shady #118): visible to the tests.
+pub(crate) fn row_name(r: &RowState) -> String {
     match r.id.scope {
         Scope::App => match AppKey::ALL.get(usize::from(r.id.ix)) {
             Some(AppKey::Theme) => "app-theme".into(),

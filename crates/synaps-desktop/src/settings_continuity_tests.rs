@@ -73,14 +73,14 @@ pub(super) fn page(cx: &mut TestAppContext, name: &str, size: (f32, f32)) -> Pag
     pg
 }
 
-/// On the page: [`on_page`].
+/// Seen in this frame at the window's size ([`seen`]).
 pub(super) fn drawn(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
-    on_page(cx, w, sel).is_some()
+    seen(cx, w, sel).is_some()
 }
 
-/// Where it is on the page: [`on_page`].
+/// Where it is, seen in this frame ([`seen`]).
 fn bounds(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Bounds<Pixels> {
-    on_page(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"))
+    seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not on screen"))
 }
 
 /// Painted in the last frame.
@@ -98,45 +98,121 @@ pub(super) fn app_of(cx: &mut TestAppContext, w: AnyWindowHandle) -> Entity<AppV
     .expect("the window")
 }
 
-/// Taller than any page Settings lists.
-const TALL: f32 = 24_000.;
-
-/// What `sel` names on the whole page, as today's column laid every row
-/// out: where it is at the list's scroll, out of view or not. Settings'
-/// list draws only what is in view (PR 6), so when it holds more than it
-/// shows, the window is made tall enough for all of it for one look (the
-/// list at its top), then set back, the list's scroll with it. The page's
-/// own head, find and index (`settings-…`) are always in view.
-fn on_page(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Option<Bounds<Pixels>> {
-    if let Some(b) = painted(cx, w, sel) {
-        return Some(b);
-    }
-    if sel.starts_with("settings-") {
-        return None;
-    }
+/// What of the Settings list a user sees, in the window: its view below
+/// the sticky band (none: no Settings list on screen).
+fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle) -> Option<Bounds<Pixels>> {
     let view = app_of(cx, w);
-    let (top, y) = view.read_with(cx, |v, _| v.settings_list_at())?;
-    let size = cx.update_window(w, |_, window, _| window.viewport_size()).expect("the window");
-    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(size.width, px(TALL)));
-    view.update(cx, |v, cx| v.settings_list_to(gpui_kit::ListOffset { item_ix: 0, offset_in_item: px(0.) }, cx));
-    settle(cx, w, 8);
-    let found = painted(cx, w, sel).map(|b| Bounds { origin: point(b.origin.x, b.origin.y + px(y)), size: b.size });
-    VisualTestContext::from_window(w, cx).simulate_resize(size);
-    view.update(cx, |v, cx| v.settings_list_to(top, cx));
-    settle(cx, w, 8);
-    found
+    let (vp, crumb) = view.read_with(cx, |v, _| {
+        let vp = v.settings.view.borrow().as_ref().map(|s| s.list.viewport_bounds())?;
+        Some((vp, v.settings_crumb_words()))
+    })?;
+    let band = crumb.and_then(|c| painted(cx, w, &format!("settings-crumb {c}"))).map_or(vp.top(), |b| b.bottom().max(vp.top()));
+    (vp.size.height > px(0.)).then(|| Bounds::from_corners(point(vp.left(), band), vp.bottom_right()))
 }
 
-/// A list's item brought to the middle of the list's view, as a user
-/// scrolls to it, when the list holds more than it shows.
-fn reveal(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
-    if sel.starts_with("settings-") || app_of(cx, w).read_with(cx, |v, _| v.settings_list_at()).is_none() {
-        return;
+/// What isn't in the Settings list: the page's own head, foot, index and
+/// crumb (`settings-…`), and the chrome's (`chrome.rs`: the theme picker
+/// over the page, the rail, the right panel, the top bar).
+const NOT_THE_LIST: [&str; 10] = ["settings-", "picker", "fav", "star", "pin-mark", "rail-", "right-", "strip-", "top-bar", "attention"];
+
+/// What `sel` names, as a user sees it in this frame, at the window's own
+/// size: painted, and for what the Settings list draws (every selector but
+/// [`NOT_THE_LIST`]'s), the part of it in the list's view below its sticky
+/// band. A row the list lays out past its view (its overdraw) isn't seen.
+/// Nothing here scrolls, resizes or measures (Shady #118 B4).
+fn seen(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Option<Bounds<Pixels>> {
+    let b = painted(cx, w, sel)?;
+    if NOT_THE_LIST.iter().any(|p| sel.starts_with(p)) {
+        return Some(b);
     }
-    if let Some(b) = on_page(cx, w, sel) {
-        app_of(cx, w).update(cx, |v, cx| v.settings_center(f32::from(b.center().y), cx));
-        settle(cx, w, 8);
+    let Some(view) = in_view(cx, w) else { return Some(b) };
+    let part = b.intersect(&view);
+    (part.size.height > px(0.) && part.size.width > px(0.)).then_some(part)
+}
+
+/// [`reach`], or a panic: `sel` brought into view by the wheel.
+pub(super) fn wheel_to(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
+    assert!(reach(cx, w, sel), "{sel}: the wheel never reached it");
+}
+
+/// The Settings list scrolled by the wheel, as a user does, until `sel` is
+/// in view with its top near the view's (below the band): first toward it
+/// if it is laid out, else a page at a time down, then from the top.
+/// `false`: it went through the whole list and never saw it.
+pub(super) fn reach(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
+    let Some(view) = in_view(cx, w) else { panic!("{sel}: no Settings list") };
+    let at = view.center();
+    let mut from_top = false;
+    for _ in 0..200 {
+        let view = in_view(cx, w).expect("the list");
+        if let Some(b) = painted(cx, w, sel) {
+            let dy = f32::from(b.top() - view.top()) - 24.;
+            if seen(cx, w, sel).is_some() && dy.abs() < 48. {
+                return true;
+            }
+            if dy.abs() >= 1. {
+                let was = scroll_y(cx, w);
+                wheel_by(cx, w, at, dy);
+                if (scroll_y(cx, w) - was).abs() >= 1. {
+                    continue;
+                }
+            }
+            if seen(cx, w, sel).is_some() {
+                return true;
+            }
+        }
+        let was = scroll_y(cx, w);
+        wheel_by(cx, w, at, f32::from(view.size.height) * 0.75);
+        if (scroll_y(cx, w) - was).abs() < 1. {
+            if from_top {
+                return false;
+            }
+            from_top = true;
+            wheel_by(cx, w, at, -1_000_000.);
+        }
     }
+    false
+}
+
+/// How far the Settings list is scrolled (px).
+fn scroll_y(cx: &mut TestAppContext, w: AnyWindowHandle) -> f32 {
+    -app_of(cx, w).read_with(cx, |v, _| v.settings_scroll_y())
+}
+
+/// One wheel event at `at`, `dy` px down, drawn.
+fn wheel_by(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, dy: f32) {
+    mouse(cx, w, at, false);
+    let ev = gpui_kit::ScrollEvent {
+        position: at,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    };
+    input(cx, w, PlatformInput::Scroll(ev));
+    settle(cx, w, 8);
+}
+
+/// An inventory helper, where off-screen existence is the contract: the
+/// groups whose heads the list holds, drawn or not. Moves nothing.
+fn listed_groups(cx: &mut TestAppContext, w: AnyWindowHandle) -> Vec<usize> {
+    app_of(cx, w).read_with(cx, |v, _| v.settings_listed().1)
+}
+
+/// An inventory helper: the list holds row `name` (`app-theme`,
+/// `reference-process_scopes`, …), drawn or not. Moves nothing.
+fn listed(cx: &mut TestAppContext, w: AnyWindowHandle, name: &str) -> bool {
+    app_of(cx, w).read_with(cx, |v, _| v.settings_listed().0.iter().any(|r| r == name))
+}
+
+/// An inventory helper, where off-screen existence is the contract: group
+/// `ix`'s head's top on the page (px, in the window), as the list holds it
+/// (measured rows, and its guess for the rest), drawn or not. Moves
+/// nothing.
+fn group_top(cx: &mut TestAppContext, pg: &Page, ix: usize) -> f32 {
+    pg.view
+        .read_with(cx, |v, _| v.settings_head_top(crate::settings_rows::Section::ALL[ix]))
+        .unwrap_or_else(|| panic!("group {ix}: listed"))
 }
 
 pub(super) fn input(cx: &mut TestAppContext, w: AnyWindowHandle, ev: PlatformInput) {
@@ -166,10 +242,9 @@ fn up(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>) 
     );
 }
 
-/// A click on what `sel` names (scrolled into view first), and what it
-/// does drawn.
+/// A click on what `sel` names, where it is seen ([`seen`]: never scrolled
+/// to; a case scrolls first, [`wheel_to`]), and what it does drawn.
 pub(super) fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
-    reveal(cx, w, sel);
     let at = bounds(cx, w, sel).center();
     mouse(cx, w, at, false);
     down(cx, w, at);
@@ -566,16 +641,20 @@ fn remote_rows_say_why(cx: &mut TestAppContext) {
     let why = "pid 7 is not in this machine's registry";
     changed(cx, &pg, |v| v.dash.local = Some(Err(why.into())));
     let link = format!("the daemon is not provably on this machine: {why}");
+    // Down to DAEMON CONFIG by its index entry, then each row by the wheel.
+    click(cx, w, "settings-index 3");
     assert!(drawn(cx, w, &format!("group-line 3 = {PATH} · CONFIG read-only: {link}")), "why, the first link");
     let keys: Vec<&str> = crate::settings::CONFIG_GROUPS.iter().flat_map(|(_, k)| k.iter().copied()).collect();
     assert_eq!(keys.len(), 22);
     for key in keys {
         let shown = crate::settings::shown(key, every_config_value()[key].as_str());
+        wheel_to(cx, w, &format!("locked {key} = {shown}"));
         assert!(drawn(cx, w, &format!("locked {key} = {shown}")), "{key}: its value, read-only");
         assert!(!drawn(cx, w, &format!("field-{key}")) && !drawn(cx, w, &format!("dropdown {key}")), "{key}: no field, no dropdown");
         let opts = crate::settings::config_choices(key).unwrap_or_default();
         assert!(opts.iter().all(|o| !drawn(cx, w, &format!("choice {key} {o}"))), "{key}: no segments");
     }
+    wheel_to(cx, w, "locked bash_timeout = 120");
     click(cx, w, "locked bash_timeout = 120");
     assert!(dash.posts().is_empty(), "nothing posts");
     assert_eq!(pg.view.read_with(cx, |v, _| v.config_gate()), Err(link), "the gate, closed");
@@ -864,8 +943,10 @@ fn pinned_theme_is_read_only_with_its_reason(cx: &mut TestAppContext) {
         cx.set_global(crate::motion::Setting { level: Some(crate::motion::Level::Reduced), lock: Some(crate::motion::Lock::Flag) })
     });
     changed(cx, &pg, |_| {});
+    wheel_to(cx, w, &format!("locked theme = {theme} · set by --theme for this run"));
     assert!(drawn(cx, w, &format!("locked theme = {theme} · set by --theme for this run")), "the theme, by its flag");
     assert!(drawn(cx, w, &format!("locked accent = none (the theme's) · set by ${}", crate::theme::ENV_ACCENT)), "the accent");
+    wheel_to(cx, w, "locked motion = reduced · set by --motion for this run");
     assert!(drawn(cx, w, "locked motion = reduced · set by --motion for this run"), "motion");
     assert!(!drawn(cx, w, "app-theme-pick") && !drawn(cx, w, "app-accent-pick"), "no door");
     assert!(!drawn(cx, w, "choice motion full"), "no choice");
@@ -957,7 +1038,7 @@ fn index_jump_scrolls_to_the_group(cx: &mut TestAppContext) {
     let w = pg.w;
     assert!(drawn(cx, w, "settings-index-bar 0") && !drawn(cx, w, "settings-index-bar 3"), "Connection in view");
     let top = f32::from(bounds(cx, w, "settings-find").top());
-    assert!(f32::from(bounds(cx, w, "group 3").top()) > top + 400., "DAEMON CONFIG starts far down");
+    assert!(group_top(cx, &pg, 3) > top + 400., "DAEMON CONFIG starts far down");
     click(cx, w, "settings-index 3");
     // Child 0 is the title; every group is shown.
     assert_eq!(top_item(cx, &pg), 4, "the top item");
@@ -967,14 +1048,11 @@ fn index_jump_scrolls_to_the_group(cx: &mut TestAppContext) {
 }
 
 /// The column's child at the top, as today's page counted them: child 0
-/// its title, then the 7 groups (the list's top item's section, plus one).
+/// its title, then the 7 groups. Here: the list's top item, when it is a
+/// group's head at the list's top (its section, plus one); anything else
+/// at the top (a row, a category, a head scrolled part out) is no group.
 fn top_item(cx: &mut TestAppContext, pg: &Page) -> usize {
-    pg.view.read_with(cx, |v, _| v.settings_top()).map_or(0, |s| s.ix() + 1)
-}
-
-/// Group `ix`'s head in view.
-fn head_in_view(cx: &mut TestAppContext, pg: &Page, ix: usize) {
-    reveal(cx, pg.w, &format!("group {ix}"));
+    pg.view.read_with(cx, |v, _| v.settings_top_head()).map_or(usize::MAX, |s| s.ix() + 1)
 }
 
 /// The row whose full help shows (today's `open_help`): the open row's key.
@@ -992,13 +1070,17 @@ fn more_daemon_config_unfolds(cx: &mut TestAppContext) {
     let values = std::collections::HashMap::from([("process_scopes".to_string(), "off".to_string())]);
     changed(cx, &pg, |v| v.settings.set_reference(Some(crate::settings_rows::Reference::of(PATH, Ok(&values)))));
     let row = "reference process_scopes = off";
+    assert!(!listed(cx, w, "reference-process_scopes"), "folded: not in the list");
     assert!(!drawn(cx, w, row), "folded");
-    // Its head in view (child 0 is the title).
-    head_in_view(cx, &pg, 4);
+    // Its head in view, by the wheel (child 0 is the title).
+    wheel_to(cx, w, "group 4");
     click(cx, w, "group 4");
     assert!(pg.view.read_with(cx, |v, _| v.settings.more_open));
+    wheel_to(cx, w, row);
     assert!(drawn(cx, w, row) && drawn(cx, w, "reference disabled_tools = default"), "its rows, with their values");
+    wheel_to(cx, w, "group 4");
     click(cx, w, "group 4");
+    assert!(!listed(cx, w, "reference-process_scopes"), "folded again: not in the list");
     assert!(!drawn(cx, w, row), "folded again");
 }
 
@@ -1009,14 +1091,17 @@ fn more_daemon_config_unfolds(cx: &mut TestAppContext) {
 fn find_narrows_and_clearing_restores(cx: &mut TestAppContext) {
     let pg = page(cx, "find", NARROW);
     let w = pg.w;
-    let groups = |cx: &mut TestAppContext| (0..7).filter(|ix| drawn(cx, w, &format!("group {ix}"))).collect::<Vec<_>>();
+    // Which groups the list holds (more than a window shows): inventory.
+    let groups = |cx: &mut TestAppContext| listed_groups(cx, w);
     assert_eq!(groups(cx), (0..7).collect::<Vec<_>>(), "every group");
     find(cx, w, "bash");
     let bash = ["row session-bash_timeout", "row session-bash_max_timeout", "row config-bash_timeout", "row config-bash_max_timeout"];
     for row in bash.into_iter().chain(["reference process_scopes = —", "reference disabled_tools = —"]) {
+        wheel_to(cx, w, row);
         assert!(drawn(cx, w, row), "{row}");
     }
     for row in ["row app-theme", "row app-motion", "row session-model", "row session-system", "row config-api_retries"] {
+        assert!(!listed(cx, w, row.trim_start_matches("row ")), "{row}: not in the list");
         assert!(!drawn(cx, w, row), "{row}: filtered out");
     }
     assert_eq!(groups(cx), vec![2, 3, 4], "THIS SESSION, DAEMON CONFIG and MORE DAEMON CONFIG alone");
@@ -1024,6 +1109,8 @@ fn find_narrows_and_clearing_restores(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "settings-nothing zzqx") && groups(cx).is_empty(), "nothing matches: it says so");
     find(cx, w, "");
     assert_eq!(groups(cx), (0..7).collect::<Vec<_>>(), "emptied: every group again");
+    wheel_to(cx, w, "row app-theme");
+    assert!(!listed(cx, w, "reference-process_scopes"), "MORE folded again: not in the list");
     assert!(drawn(cx, w, "row app-theme") && !drawn(cx, w, "reference process_scopes = —"), "MORE folded again");
 }
 
@@ -1078,5 +1165,6 @@ fn full_help_and_the_prompt_body_are_readable(cx: &mut TestAppContext) {
     let y = pg.view.read_with(cx, |v, _| f32::from(v.bars.prompt.scroll.offset().y));
     assert!(y < -100., "it scrolls: {y}");
     heard(cx, w, &pg.view, vec![session_view(None)]);
+    wheel_to(cx, w, "locked system_prompt = default");
     assert!(drawn(cx, w, "locked system_prompt = default") && drawn(cx, w, "system-prompt-none"), "the daemon's prompt");
 }

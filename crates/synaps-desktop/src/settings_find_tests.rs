@@ -50,6 +50,7 @@ fn find_highlights_the_hit(cx: &mut TestAppContext) {
         cx.notify();
     });
     settle(cx, w, 8);
+    super::settings_continuity_tests::wheel_to(cx, w, "reference cache_keepwarm = —");
     assert!(drawn(cx, w, "reference cache_keepwarm = —") && !drawn(cx, w, "hit-cache_keepwarm"), "no query: nothing lit");
 }
 
@@ -255,51 +256,17 @@ fn settings_find_keystroke_bench(cx: &mut TestAppContext) {
         queries.push(worst[i % worst.len()].to_string());
         queries.push(format!("zzq-between-{i}"));
     }
-    // As many items as the list shows (in view and its overdraw).
-    let shown = view.read_with(cx, |v, _| v.settings_items_in_reach()) as usize;
-    println!("settings_find_keystroke_bench: the list shows {shown} items");
-    // The page drawn by itself, as its pane draws it, and the items its
-    // list lays out.
-    let draw = |cx: &mut TestAppContext| {
-        let at = std::time::Instant::now();
-        cx.update(|cx| {
-            let cx: &gpui_kit::App = cx;
-            let p = crate::theme::palette(cx);
-            let a = view.read(cx);
-            let vc = crate::views::ViewCx::of(view.downgrade(), cx);
-            std::hint::black_box(a.render_settings(a.view_width, &p, &vc));
-            std::hint::black_box(a.settings_items_built(shown, a.view_width, &p, &vc));
-        });
-        at.elapsed()
-    };
-    // The page with no query, its rows built again (a snapshot's draw).
-    let mut bare: Vec<_> = (0..100)
-        .map(|_| {
-            view.update(cx, |v, _| v.settings.touch());
-            draw(cx)
-        })
-        .collect();
-    let n = queries.len();
-    let (mut page, mut again, mut frame) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-    let mut worst = std::time::Duration::ZERO;
-    for (i, t) in queries.iter().enumerate() {
-        // The query as `settings_find` sets it, the window not yet told: a
-        // test app draws a window told at the end of the update (GPUI's
-        // `flush_effects`), and this draw is the page's first.
-        view.update(cx, |v, _| v.settings_query_set(find::Query::parse(t)));
-        let drawn = draw(cx);
-        page.push(drawn);
-        if i >= first_worst && i % 2 == (first_worst % 2) {
-            worst = worst.max(drawn);
-        }
-        again.push(draw(cx));
-        // The window told, as `settings_find` tells it: its frame.
-        let at = std::time::Instant::now();
-        view.update(cx, |v, cx| v.views_changed(cx));
-        settle(cx, w, 2);
-        frame.push(at.elapsed());
-    }
+    // A keystroke's page path, timed where it runs, in the query's first
+    // real frame (Shady #118 A4): from the query parsed and set (as
+    // `settings_find` sets it) through the pane's render (the rows built
+    // again, the match, the sort, the list told, the page's elements) and
+    // every lazy build the list's layout asked for in that frame (each
+    // item it laid out, in view and its overdraw, as many times as it
+    // built one, and the sticky crumb). Not in it: GPUI's layout and
+    // paint and the rest of the window's frame (the `frame` line, the
+    // whole frame from the query set to its paint).
     let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
+    let ns = |n: u64| std::time::Duration::from_nanos(n);
     let line = |what: &str, v: &mut Vec<std::time::Duration>| {
         v.sort();
         let n = v.len();
@@ -310,9 +277,78 @@ fn settings_find_keystroke_bench(cx: &mut TestAppContext) {
             us(v[n - 1])
         );
     };
-    line("page, a new query (its first draw: match, sort, build), queries", &mut page);
-    line("page again (the same query drawn again), queries", &mut again);
-    line("frame (the window told: drawn, laid out and painted), queries", &mut frame);
-    line("no query, its rows built again (a snapshot's draw: rows, page, visible items), draws", &mut bare);
-    println!("settings_find_keystroke_bench worst cases: slowest page, a new query {:.1} µs", us(worst));
+    let meter = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| (v.fx.pane_ns.get(), v.fx.build_ns.get(), v.fx.item_builds.get(), v.fx.pane_renders.get()))
+    };
+    // One real frame after `change`: the page path's time (the change's
+    // own, plus the pane's renders and lazy builds), the frame's, and the
+    // items built against those the list then holds in reach.
+    let framed = |cx: &mut TestAppContext, change: &dyn Fn(&mut AppView, &mut gpui_kit::Context<AppView>)| {
+        let m0 = meter(cx);
+        let at = std::time::Instant::now();
+        let set = view.update(cx, |v, cx| {
+            let t0 = std::time::Instant::now();
+            change(v, cx);
+            let set = t0.elapsed();
+            v.views_changed(cx);
+            set
+        });
+        settle(cx, w, 2);
+        let frame = at.elapsed();
+        let m1 = meter(cx);
+        let reach = view.read_with(cx, |v, _| v.settings_items_in_reach());
+        (set + ns(m1.0 - m0.0) + ns(m1.1 - m0.1), frame, m1.2 - m0.2, reach, m1.3 - m0.3)
+    };
+    let mut all = Vec::new();
+    for (pane, size, open) in
+        [("narrow", (1440., 900.), false), ("wide", (1920., 1080.), false), ("tall, a row open", (1440., 2160.), true)]
+    {
+        VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(size.0), px(size.1)));
+        settle(cx, w, 8);
+        framed(cx, &|v, _| v.settings_query_set(find::Query::parse("")));
+        if open {
+            view.update(cx, |v, cx| v.settings_open_key("theme", cx));
+            settle(cx, w, 8);
+        }
+        let (mut page, mut frame) = (Vec::with_capacity(queries.len()), Vec::with_capacity(queries.len()));
+        let (mut worst, mut most) = (std::time::Duration::ZERO, 0);
+        for (i, t) in queries.iter().enumerate() {
+            let (took, whole, built, reach, renders) = framed(cx, &|v, _| v.settings_query_set(find::Query::parse(t)));
+            // What was timed is what the frame built: every item the list
+            // holds in reach, built in it (GPUI may build one twice).
+            assert!(renders >= 1 && built >= reach, "{pane}, “{t}”: {renders} renders, {built} items built, {reach} in reach");
+            most = most.max(built);
+            page.push(took);
+            frame.push(whole);
+            if i >= first_worst && i % 2 == (first_worst % 2) {
+                worst = worst.max(took);
+            }
+        }
+        println!("settings_find_keystroke_bench {pane} ({} × {} px): at most {most} items built in a query's frame", size.0, size.1);
+        all.extend(page.iter().copied());
+        line(&format!("{pane}: page path, a new query (its first frame: set, render, lazy builds), queries"), &mut page);
+        line(&format!("{pane}: frame (the query set to the window painted), queries"), &mut frame);
+        println!("settings_find_keystroke_bench {pane}: worst cases, slowest page path {:.1} µs", us(worst));
+    }
+    line("all panes: page path, a new query, queries", &mut all);
+    // Narrow again: the same query drawn again (no rows built), and the
+    // page with no query, its rows built again (a snapshot's draw).
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1440.), px(900.)));
+    settle(cx, w, 8);
+    let mut again: Vec<_> = queries
+        .iter()
+        .take(200)
+        .map(|t| {
+            framed(cx, &|v, _| v.settings_query_set(find::Query::parse(t)));
+            let m0 = meter(cx);
+            view.update(cx, |v, cx| v.settings_redraw(cx));
+            settle(cx, w, 2);
+            let m1 = meter(cx);
+            ns(m1.0 - m0.0) + ns(m1.1 - m0.1)
+        })
+        .collect();
+    line("narrow: page again (the same query, its rows not built), queries", &mut again);
+    framed(cx, &|v, _| v.settings_query_set(find::Query::parse("")));
+    let mut bare: Vec<_> = (0..100).map(|_| framed(cx, &|v, _| v.settings.touch()).0).collect();
+    line("narrow: no query, its rows built again (a snapshot's draw), draws", &mut bare);
 }

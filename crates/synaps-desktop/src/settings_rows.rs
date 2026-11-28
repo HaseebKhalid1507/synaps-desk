@@ -25,6 +25,9 @@ use crate::settings_find::{Fields, Found, Rank, Search};
 /// The rows' cap: 14 app, 11 session, 89 daemon, 9 facts, 64 providers
 /// and 128 plugins ([`crate::settings_find::MAX_ROWS`]).
 pub(crate) const MAX_ROWS: usize = crate::settings_find::MAX_ROWS;
+/// SCAFFOLD (round 2 tests first, Shady #118): the cuts the ceiling test names; nothing applies them.
+pub(crate) const LINE_MAX: usize = 512;
+pub(crate) const GATE_MAX: usize = 256;
 pub(crate) const MAX_PROVIDERS: usize = 64;
 pub(crate) const MAX_PLUGINS: usize = 128;
 /// A provider's or a plugin's name is cut past this (then `…`).
@@ -390,11 +393,13 @@ pub(crate) struct Inventory {
     /// The closed gate's sentence, shared by every daemon row it locks.
     pub gate: Option<Arc<str>>,
     pub lines: [SharedString; 7],
+    /// SCAFFOLD (round 2 tests first, Shady #118): the name the caps test reads; never set.
+    pub over: [u16; 2],
 }
 
 impl Default for Inventory {
     fn default() -> Self {
-        Inventory { rows: Vec::with_capacity(MAX_ROWS), gate: None, lines: Default::default() }
+        Inventory { rows: Vec::with_capacity(MAX_ROWS), gate: None, lines: Default::default(), over: [0; 2] }
     }
 }
 
@@ -609,7 +614,7 @@ impl Inventory {
     /// owned string once, with its header).
     #[cfg(test)]
     pub(crate) fn retained(&self) -> usize {
-        let Inventory { rows, gate, lines } = self;
+        let Inventory { rows, gate, lines, over: _ } = self;
         size_of::<Self>()
             + rows.capacity() * size_of::<RowState>()
             + rows.iter().map(RowState::heap).sum::<usize>()
@@ -627,6 +632,8 @@ pub(crate) enum Item {
     Cat(Section, Cat),
     Row(u16),
     Empty(Section),
+    /// SCAFFOLD (round 2 tests first, Shady #118): the name the caps test reads; never listed.
+    Over(Section),
     Nothing,
 }
 
@@ -750,6 +757,8 @@ impl Results {
         self.items.get(..=ix.min(self.items.len().checked_sub(1)?))?.iter().rev().find_map(|e| match e.item {
             Item::Head(s) | Item::Empty(s) | Item::Cat(s, _) => Some(s),
             Item::Row(i) => Some(inv.rows[usize::from(i)].section),
+            // SCAFFOLD (round 2 tests first, Shady #118): never listed.
+            Item::Over(s) => Some(s),
             Item::Nothing => None,
         })
     }
