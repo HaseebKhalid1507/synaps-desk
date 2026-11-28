@@ -277,13 +277,15 @@ impl Pen for WindowPen<'_> {
     }
 }
 
-/// A drawn primitive (tests, and what a change draws, counted).
+/// A drawn primitive (tests: what a pose draws).
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Prim {
     Quad(f32, f32, f32, f32, Hsla),
     Sprite(SharedString, f32, f32, f32, Hsla),
 }
 
+#[cfg(test)]
 impl Prim {
     pub(crate) fn color(&self) -> Hsla {
         match self {
@@ -293,17 +295,20 @@ impl Prim {
 }
 
 /// A pen that keeps what it is given (tests: what a pose draws).
+#[cfg(test)]
 pub(crate) struct Recorder {
     pub(crate) prims: Vec<Prim>,
     pub(crate) s: f32,
 }
 
+#[cfg(test)]
 impl Recorder {
     pub(crate) fn new(s: f32) -> Recorder {
         Recorder { prims: Vec::new(), s }
     }
 }
 
+#[cfg(test)]
 impl Pen for Recorder {
     fn quad(&mut self, x: f32, y: f32, w: f32, h: f32, c: Hsla) {
         self.prims.push(Prim::Quad(x, y, w, h, c));
@@ -601,7 +606,9 @@ pub(crate) fn kind(ch: &Change, level: Level, own: bool) -> &'static str {
     }
 }
 
-/// A change's length at `level` (0: none): how long it draws frames.
+/// A change's length at `level` (0: none): how long it draws frames
+/// (tests: [`change`] says when it is over).
+#[cfg(test)]
 pub(crate) fn change_len(ch: &Change, level: Level, own: bool) -> Duration {
     if ch.from == ch.to {
         return Duration::ZERO;

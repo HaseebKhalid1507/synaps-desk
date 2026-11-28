@@ -176,10 +176,13 @@ pub(crate) fn raster(rects: &[[f32; 4]], n: f32, angle: f32, s: f32) -> Vec<[f32
     out
 }
 
+/// A 10 px turn pose on whole pixels, by its tick and the scale's bits.
+type Turn10 = ((u32, u32), std::rc::Rc<[[f32; 4]]>);
+
 thread_local! {
     /// The 10 px turn's poses on whole pixels, by tick and scale: computed
     /// once each (the layer paints them 5 times a step).
-    static TURNS10: RefCell<Vec<((u32, u32), std::rc::Rc<[[f32; 4]]>)>> = const { RefCell::new(Vec::new()) };
+    static TURNS10: RefCell<Vec<Turn10>> = const { RefCell::new(Vec::new()) };
 }
 
 fn turn10(u: u32, s: f32) -> std::rc::Rc<[[f32; 4]]> {

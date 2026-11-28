@@ -263,10 +263,10 @@ mod tests {
     fn the_front_crosses_a_diagonal_a_beat() {
         for b in 0..12u32 {
             let g = grid(Pat::Run, Some(b));
-            for i in 0..9 {
-                let lit = g[i].0 == 1.;
+            for (i, d) in g.iter().enumerate() {
+                let lit = d.0 == 1.;
                 assert_eq!(lit, (b % LAP) == diag(i), "beat {b}, dot {i}");
-                assert_eq!(g[i].1, matches!((b + 4 * LAP - diag(i)) % LAP, 0 | 1), "beat {b}, dot {i}: the head and its wake bloom");
+                assert_eq!(d.1, matches!((b + 4 * LAP - diag(i)) % LAP, 0 | 1), "beat {b}, dot {i}: the head and its wake bloom");
             }
         }
         assert_eq!(grid(Pat::Run, None), grid(Pat::Run, Some(2)), "its still: the front across the middle");
