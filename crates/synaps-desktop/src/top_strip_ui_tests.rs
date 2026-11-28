@@ -116,7 +116,8 @@ fn away(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
 #[gpui_kit::test]
 fn the_strip_draws_over_the_list_and_reflows_nothing(cx: &mut TestAppContext) {
     let (w, view) = blocks_at(cx, 1280.);
-    scroll_to(cx, w, &view, 0);
+    // Read from a row past the first (the first's head room: below).
+    scroll_to(cx, w, &view, 3);
     let before = laid(cx, &view);
     assert!(before.len() > 4, "rows laid out: {before:?}");
     assert!(strip(cx, w, "goal").is_none());
@@ -150,6 +151,32 @@ fn the_strip_draws_over_the_list_and_reflows_nothing(cx: &mut TestAppContext) {
     );
     let s2 = strip(cx, w, "goal").expect("still the strip");
     assert_eq!(s2, s, "fixed: the same box");
+}
+
+/// The transcript's start reads clear of the strip: at the list's top the
+/// first row starts under it (its head room: the strip's height and its
+/// rule), so nothing of it is hidden there and its label is in its place,
+/// not pinned. Unpinned, the room goes with the strip.
+#[gpui_kit::test]
+fn the_transcripts_start_reads_clear_of_the_strip(cx: &mut TestAppContext) {
+    let (w, view) = blocks_at(cx, 1280.);
+    round(cx, w, &view, &[("toolu_top1", goal(), true)]);
+    scroll_to(cx, w, &view, 0);
+    let s = strip(cx, w, "goal");
+    assert!(s.is_some(), "the strip drawn");
+    let s = s.unwrap();
+    let first = view.read_with(cx, |v, _| v.panes.cur.disp[0].id);
+    let label = drawn(cx, w, format!("label {first}"));
+    assert!(label.top() >= s.bottom(), "the first label at {:?}, under the strip to {:?}", label.top(), s.bottom());
+    assert!(bounds(cx, w, format!("sticky {first}")).is_none(), "in its place, not pinned");
+    let pane = view.read_with(cx, |v, _| v.panes.cur.id.index());
+    let list = drawn(cx, w, format!("pane-list {pane}"));
+    let room = label.top() - list.top();
+    act(cx, w, "goal", "unpin");
+    away(cx, w, &view);
+    scroll_to(cx, w, &view, 0);
+    let label = drawn(cx, w, format!("label {first}"));
+    assert_eq!(room - (label.top() - list.top()), s.size.height, "unpinned: the room gone, {room:?}");
 }
 
 /// The cap of 1: a second put on top draws at its call, marked `op
