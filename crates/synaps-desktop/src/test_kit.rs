@@ -24,6 +24,8 @@ mod blocks_ui_tests;
 mod card_sync_tab_tests;
 #[path = "cards_d_tests.rs"]
 mod cards_d_tests;
+#[path = "caret_rest_ui_tests.rs"]
+mod caret_rest_ui_tests;
 #[path = "change_tests.rs"]
 mod change_tests;
 #[path = "drafts_edge_ui_tests.rs"]
