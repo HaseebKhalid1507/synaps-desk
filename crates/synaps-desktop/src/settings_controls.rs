@@ -383,6 +383,55 @@ pub(crate) mod tests {
         (all.iter().copied().filter(|c| near(*c, mark)).collect(), all)
     }
 
+    /// A theme file (`parse_theme_file`, over the default) whose prose
+    /// reads on its canvas but not on its code, nor its muted text: what
+    /// tells a control's own roles from the canvas's (in every built-in
+    /// theme the prose reads on the controls' grounds already, and
+    /// `ctl_fg` is the prose).
+    pub(crate) fn user_theme() -> crate::palettes::Raw {
+        crate::theme::parse_theme_file("message_bg = #0b0d14\ncode_bg = #3a3f4b\nclaude_text = #7d8290\nmuted = #6a7080\n")
+    }
+
+    /// What of Settings' controls does not read in `name` with `accent`
+    /// ([`the_settings_controls_read_in_every_theme`]).
+    fn unreadable(name: &str, raw: &crate::palettes::Raw, accent: Option<u32>, bad: &mut Vec<String>) {
+        let p = Palette::of(&resolve(raw, accent).0);
+        let texts = [
+            ("ink", p.ink),
+            ("ctl_fg", p.ctl_fg),
+            ("ctl_dim", p.ctl_dim),
+            ("glow 1/4", crate::motion::mix(p.ctl_fg, p.ink, 0.25)),
+            ("glow 1/2", crate::motion::mix(p.ctl_fg, p.ink, 0.5)),
+            ("glow 3/4", crate::motion::mix(p.ctl_fg, p.ink, 0.75)),
+        ];
+        for on in [false, true] {
+            for u in Under::ALL {
+                let g = ground(&p, on, u);
+                let mut check = |what: String, c: Hsla, floor: f64| {
+                    let r = contrast(rgb(c), rgb(g));
+                    if r < floor {
+                        bad.push(format!("{name} {accent:06x?} on {on} {u:?}: {what} {r:.2}:1 on {}", hex(g)));
+                    }
+                };
+                for (what, c) in texts {
+                    check(what.into(), c, TEXT);
+                }
+                if on {
+                    check("you_bar".into(), p.you_bar, MARK);
+                }
+                for s in SpinnerStyle::ALL {
+                    let (strokes, _) = preview(s, p.ctl_mark, g);
+                    if strokes.is_empty() {
+                        check(format!("{s:?}: no stroke in the mark"), g, MARK);
+                    }
+                    for c in strokes {
+                        check(format!("{s:?}'s stroke"), c, MARK);
+                    }
+                }
+            }
+        }
+    }
+
     /// Settings' controls read on each ground they are drawn on (Shady
     /// #121 P2: paper's choices were its prose on its dark code island,
     /// 1.18:1), in every built-in theme with every preset accent and a few
@@ -396,42 +445,25 @@ pub(crate) mod tests {
         let mut bad = Vec::new();
         for (name, raw) in crate::palettes::THEMES.iter() {
             for accent in accents() {
-                let p = Palette::of(&resolve(raw, accent).0);
-                let texts = [
-                    ("ink", p.ink),
-                    ("ctl_fg", p.ctl_fg),
-                    ("ctl_dim", p.ctl_dim),
-                    ("glow 1/4", crate::motion::mix(p.ctl_fg, p.ink, 0.25)),
-                    ("glow 1/2", crate::motion::mix(p.ctl_fg, p.ink, 0.5)),
-                    ("glow 3/4", crate::motion::mix(p.ctl_fg, p.ink, 0.75)),
-                ];
-                for on in [false, true] {
-                    for u in Under::ALL {
-                        let g = ground(&p, on, u);
-                        let mut check = |what: String, c: Hsla, floor: f64| {
-                            let r = contrast(rgb(c), rgb(g));
-                            if r < floor {
-                                bad.push(format!("{name} {accent:06x?} on {on} {u:?}: {what} {r:.2}:1 on {}", hex(g)));
-                            }
-                        };
-                        for (what, c) in texts {
-                            check(what.into(), c, TEXT);
-                        }
-                        if on {
-                            check("you_bar".into(), p.you_bar, MARK);
-                        }
-                        for s in SpinnerStyle::ALL {
-                            let (strokes, _) = preview(s, p.ctl_mark, g);
-                            if strokes.is_empty() {
-                                check(format!("{s:?}: no stroke in the mark"), g, MARK);
-                            }
-                            for c in strokes {
-                                check(format!("{s:?}'s stroke"), c, MARK);
-                            }
-                        }
-                    }
-                }
+                unreadable(name, raw, accent, &mut bad);
             }
+        }
+        assert!(bad.is_empty(), "{} unreadable:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+    }
+
+    /// And in a theme of the user's: one whose prose and muted text read
+    /// on its canvas, not on its code ([`user_theme`]). Round 2's
+    /// mutations: the controls' labels in `prose`, or `ctl_fg` floored on
+    /// the canvas alone, passed every built-in theme.
+    #[test]
+    fn a_user_themes_controls_read_too() {
+        let raw = user_theme();
+        let r = resolve(&raw, None).0;
+        assert!(contrast(r.prose, r.code) < TEXT && contrast(r.prose, r.canvas) >= TEXT, "its prose reads on its canvas, not on its code");
+        assert_eq!(r.well, r.code, "its ink reads on its code: the controls are on it");
+        let mut bad = Vec::new();
+        for accent in accents() {
+            unreadable("a theme file", &raw, accent, &mut bad);
         }
         assert!(bad.is_empty(), "{} unreadable:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
     }

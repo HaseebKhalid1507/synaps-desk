@@ -198,9 +198,14 @@ fn at(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Bounds<Pixels> 
     painted(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not painted"))
 }
 
-/// The page in `theme` with `accent` (as its picker applies one).
-fn themed(cx: &mut TestAppContext, w: AnyWindowHandle, theme: &str, accent: Option<u32>) -> crate::theme::Palette {
-    let raw = crate::theme::builtin(theme).expect("a built-in").1;
+/// The page in `theme` (`raw`) with `accent` (as its picker applies one).
+fn themed(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    theme: &str,
+    raw: crate::palettes::Raw,
+    accent: Option<u32>,
+) -> crate::theme::Palette {
     cx.update(|cx| {
         let text = cx.global::<crate::theme::Scheme>().choice.text;
         crate::theme::apply(crate::theme::Choice { theme: theme.into(), raw, accent, text }, cx);
@@ -242,12 +247,18 @@ fn preview_on(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle, g: H
 /// mixed on the ground it is painted on, its strokes at `MARK`. And the
 /// row the button and the choices came from (Text size) reads as well.
 fn the_row_reads(cx: &mut TestAppContext, theme: &str, accent: Option<u32>) {
+    let raw = crate::theme::builtin(theme).expect("a built-in").1;
+    the_row_reads_in(cx, theme, raw, accent);
+}
+
+/// [`the_row_reads`], in `theme` as `raw`.
+fn the_row_reads_in(cx: &mut TestAppContext, theme: &str, raw: crate::palettes::Raw, accent: Option<u32>) {
     use crate::settings_controls::{Under, ground};
     use crate::theme::TEXT;
     set_style(SpinnerStyle::Lock);
     let pg = page(cx, &format!("spinner-reads-{theme}"), NARROW);
     let w = pg.w;
-    let p = themed(cx, w, theme, accent);
+    let p = themed(cx, w, theme, raw, accent);
     find(cx, w, "spinner");
     // Closed: the value, in `ctl_fg` (its afterglow over), `▾` dim.
     let b = at(cx, w, "dropdown spinner");
@@ -346,4 +357,16 @@ fn the_spinner_row_reads_in_gruvbox_with_an_accent(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_spinner_row_reads_in_night_city(cx: &mut TestAppContext) {
     the_row_reads(cx, "night-city", None);
+}
+
+/// A theme of the user's whose prose reads on its canvas, not on its code
+/// (`settings_controls::tests::user_theme`): the names, the value and Text
+/// size's choices in `ctl_fg`, lifted off the prose (round 2's mutations
+/// that drew them in `prose` passed every built-in theme).
+#[gpui_kit::test]
+fn the_spinner_row_reads_in_a_user_theme(cx: &mut TestAppContext) {
+    let raw = crate::settings_controls::tests::user_theme();
+    let r = crate::theme::resolve(&raw, None).0;
+    assert_ne!(r.ctl_fg, r.prose, "its controls' labels are not its prose");
+    the_row_reads_in(cx, "a-theme-file", raw, None);
 }
