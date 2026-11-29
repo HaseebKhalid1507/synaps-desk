@@ -917,14 +917,17 @@ fn an_earlier_plan_draws_on_the_strip_as_its_kind_and_summary_and_opens_in_place
     assert!(has(cx, w, format!("walk-ring {n}")) && holds(cx, w, &view), "the walk on it");
 }
 
-/// R2.2, another kind: an earlier file draws as its kind and its path.
+/// R2.2, another kind: an earlier file draws as its kind and its path;
+/// its `open` clicked draws it whole at its row.
 #[gpui_kit::test]
 fn an_earlier_file_draws_on_the_strip_as_its_kind_and_path(cx: &mut TestAppContext) {
     let file = json!({"op":"put","id":"n","kind":"file","title":"The lock","body":{"path":"crates/relay/src/lock.rs","line":42,"state":"editing"}});
     let (w, view) = settled_with(cx, replaced_on_top(file));
     let n = row("n");
     let label = back_to_the_earlier(cx, w, &view, "file", "crates/relay/src/lock.rs:42");
-    press(cx, w, "o");
+    // Its `open`, clicked.
+    let at = drawn(cx, w, format!("top-strip-open {n}")).center();
+    click(cx, w, at);
     landed(cx, w, &view);
     assert!(strip(cx, w, "n").is_none() && in_view(cx, &view, "n"), "open at its row");
     assert!(has(cx, w, format!("block-rev {n} {label}")), "its revision there");
@@ -1007,13 +1010,15 @@ fn on_top_then_at(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<App
 /// R2.3, the head-room ruling extended: the strip going while the view's
 /// top is anywhere inside its head room counts as the very top: the rows
 /// slide up to the list's top over ~150 ms at Full (never one frame's
-/// jump, monotonic, rigid, no height changing), at once in Reduced and
-/// Off. At its bottom edge or below it, no row on screen moves, at any
-/// level: frame by frame.
+/// jump: no step over half the way or a device pixel, whichever is more;
+/// monotonic, rigid, no height changing), at once in Reduced and Off. A
+/// remainder under a device pixel has no slide to draw. At its bottom
+/// edge or below it, no row on screen moves, at any level: frame by frame.
 #[gpui_kit::test]
 fn the_strip_going_inside_its_head_room_slides_and_below_it_moves_nothing(cx: &mut TestAppContext) {
     let (w, view) = blocks_at(cx, 1280.);
     let inset = view.read_with(cx, |_, cx| strip_h(&crate::theme::metrics(cx)) + 1.);
+    let dpx = 1. / cx.update_window(w, |_, window, _| window.scale_factor()).expect("the window");
     let mut n = 0;
     for level in [Level::Full, Level::Reduced, Level::Off] {
         motion_level(cx, &view, level);
@@ -1031,9 +1036,14 @@ fn the_strip_going_inside_its_head_room_slides_and_below_it_moves_nothing(cx: &m
                 assert!((ds.last().unwrap() - to).abs() < 0.01, "{what}: up to the list's top: {ds:?}");
                 assert!(view_top(cx, &view).abs() < 0.01, "{what}: the view at the very top");
                 if level == Level::Full {
-                    assert!(ds.len() >= 8 && ds.len() <= 40, "{what}: over ~150 ms of frames: {ds:?}");
-                    assert!(ds[0] > to + 0.001, "{what}: never one frame's jump: {ds:?}");
-                    assert!(ds.windows(2).all(|p| p[1] <= p[0] && p[0] - p[1] <= (inset - off) / 2.), "{what}: monotonic, eased: {ds:?}");
+                    let step = ((inset - off) / 2.).max(dpx);
+                    assert!(ds.windows(2).all(|p| p[1] <= p[0] && p[0] - p[1] <= step), "{what}: monotonic, eased: {ds:?}");
+                    if -to > dpx {
+                        assert!(ds.len() >= 8 && ds.len() <= 40, "{what}: over ~150 ms of frames: {ds:?}");
+                        assert!(ds[0] > to + 0.001, "{what}: never one frame's jump: {ds:?}");
+                    } else {
+                        assert!(ds[0] - to <= step, "{what}: under a device pixel: {ds:?}");
+                    }
                 } else {
                     assert!(ds.iter().all(|d| (d - to).abs() < 0.01), "{what}: at once: {ds:?}");
                 }

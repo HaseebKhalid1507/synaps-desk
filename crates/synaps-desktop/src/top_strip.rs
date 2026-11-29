@@ -15,11 +15,25 @@
 //!   Scrolled into the transcript, its coming and going moves nothing on
 //!   screen (the list's scroll anchor keeps the rows still). At the very
 //!   top, the transcript slides clear of it over ~150 ms on the app's
-//!   easing, and back as it goes; at once in Reduced and Off.
+//!   easing, and back as it goes; at once in Reduced and Off. As it goes,
+//!   the view's top anywhere inside its head room is the very top: the
+//!   rows slide up to the list's top (never a frame's jump: no step over
+//!   a device pixel's); at its bottom edge or below it, no row on screen
+//!   moves.
 //! - **What.** Two lines, each one line high whatever its content
 //!   ([`strip_h`]). Line 1 has the life glyph, the title, the kind and
 //!   `rN`, and a status's state word. Line 2 has a status's text, its
 //!   detail and its meter, or a note's text. Both ellipsize.
+//! - **Its past** (D7's walk, §3.6) draws in it: the revision in view, its
+//!   label in place of `rN`, `loading r1…` until the re-fold scratch has
+//!   it, never the live block under a past label. An earlier incarnation
+//!   of a kind it doesn't draw (a plan, a file, a diff, behind
+//!   `— replaced —`) draws as its kind and label on line 1 and its
+//!   one-line summary on line 2, as a folded rail section does
+//!   ([`crate::agent_rail::summary`]), with `open`: `o` draws it whole at
+//!   its anchor's row, view only, until the view closes (`o` again, `]`
+//!   to the latest, Esc), and it is back on top. `R` restores none of
+//!   another incarnation.
 //! - **Look.** The cards-D language (§6.1): square, borderless, read by
 //!   its `card_d` fill. The accent spine marks it as living, and a 1 px
 //!   `hair` rule sits under it, as under the band, so a block scrolled up
@@ -73,6 +87,11 @@ pub(crate) fn strip_h(m: &Metrics) -> f32 {
     Geo::of(m).line * STRIP_LINES as f32 + 2. * pad_y(m)
 }
 
+/// Under this, px, the view is at an edge, and a remainder of the head
+/// room is nothing to slide: half a pixel, under a device pixel at 2x (the
+/// layout draws on device pixels).
+const EDGE: f32 = 0.5;
+
 /// The list's head room under the strip (module docs): a row of the
 /// list's own at its top while the strip draws ([`crate::turns::HEAD`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -86,6 +105,13 @@ pub(crate) struct Inset {
     pub slide: Option<(f32, f32, std::time::Instant)>,
 }
 
+/// The kinds the strip draws (B7 puts only these on top); a past
+/// revision of another (an earlier incarnation's) draws as its kind and
+/// summary (module docs).
+pub(crate) fn draws(b: &Body) -> bool {
+    matches!(b, Body::Note(_) | Body::Status(_))
+}
+
 /// The hover actions it offers (module docs).
 pub(crate) const STRIP_ACTS: [(Hover, &str); 2] = [(Hover::Pin, "unpin"), (Hover::Dismiss, "×")];
 
@@ -95,9 +121,10 @@ impl AppView {
     /// row of the list's own over the transcript's first. It comes and goes
     /// with the strip: scrolled into the transcript, at once, under the
     /// scroll anchor (GPUI's splice keeps the rows under the view still);
-    /// at the very top, sliding the transcript ([`motion::RAPID`] on
-    /// [`motion::ease::OUT`], spatial: at once in Reduced and Off), its row
-    /// gone at its slide's end.
+    /// at the very top (as it goes, the view's top anywhere inside it),
+    /// sliding the transcript ([`motion::RAPID`] on [`motion::ease::OUT`],
+    /// spatial: at once in Reduced and Off), its row gone at its slide's
+    /// end.
     pub(crate) fn sync_inset(&mut self, m: &Metrics) {
         use crate::turns::{HEAD, head_rows};
         use gpui_kit::ListOffset;
@@ -127,7 +154,7 @@ impl AppView {
         // tail that fits (drawn from the list's top: a long one's top is
         // out of view, where its slide shows nothing).
         let at = -f32::from(pane.list.scroll_px_offset_for_scrollbar().y);
-        let top = !fresh && (following || at <= 0.5);
+        let top = !fresh && (following || at <= EDGE);
         match (has, want) {
             (false, Some(to)) => {
                 pane.disp.insert(0, HEAD);
@@ -141,10 +168,14 @@ impl AppView {
                 i.slide = top.then_some((0., to, now));
             }
             (true, None) if !i.slide.is_some_and(|s| s.1 == 0.) => {
-                // What of it shows, from the view's top: it closes from
-                // there, the view on its top (where it is on screen).
+                // What of it shows, from the view's top: the view's top
+                // inside it is the very top, however little shows (the
+                // ruling, Shady #119 R2.3; under [`EDGE`] there's nothing
+                // to draw of a slide); it closes from there, the view on
+                // its top (where it is on screen). At its bottom edge or
+                // below, it goes at once under the anchor: no row moves.
                 let shows = if following { i.h } else { (i.h - at).max(0.) };
-                if !fresh && shows > 0.5 {
+                if !fresh && shows > EDGE {
                     if !following && at > 0. {
                         pane.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
                     }
@@ -175,12 +206,16 @@ impl AppView {
 
     /// The block on top of board `d` if it draws as store `live`'s strip:
     /// it isn't unpinned on this desk (`p`), nor dismissed (then it draws
-    /// at its anchor, its tombstone).
+    /// at its anchor, its tombstone), nor opened by the walk of the pane
+    /// acted on (`o`: its past revision of another kind, at its anchor).
     pub(crate) fn strip_of<'a>(&self, live: LiveId, d: &'a Drawn) -> Option<&'a Shown> {
         let s = d.top.as_ref()?;
         let conv = self.conversation(live);
         let pinned = matches!(self.block_desires().placed(&conv, &s.block), cards_spec::board::Place::Top(_));
-        (pinned && self.look_in(live, d, s) == crate::rail_wishes::Look::Full).then_some(s)
+        let row = row_id(&s.block.id);
+        let opened = live == self.panes.cur.live
+            && self.panes.cur.walk.walk.as_ref().is_some_and(|w| w.open && w.rev.is_some() && w.at == At::Block(row));
+        (pinned && !opened && self.look_in(live, d, s) == crate::rail_wishes::Look::Full).then_some(s)
     }
 
     /// The pane acted on's strip, on the board its rows draw: its own
@@ -218,6 +253,10 @@ impl AppView {
         let s = past.as_ref().and_then(|v| v.ready().cloned()).unwrap_or_else(|| live.clone());
         let streaming = past.is_none() && self.model.lives[self.panes.cur.live].shown().busy();
         let b0 = &s.block;
+        // An earlier incarnation's kind the strip doesn't draw: its kind,
+        // its label and its one-line summary (the rail's folded line), and
+        // `open` (`o`) to see it whole at its anchor's row.
+        let other = past.is_some() && wait.is_none() && !draws(&b0.body);
         let (life, word) = life_of(&b0.body, streaming);
         // The row's glow keys: unpinned, it glows on as its row; a past
         // revision has its own (stepping never glows).
@@ -227,6 +266,7 @@ impl AppView {
         let word_c = glow(2, bound_value(&s, |b| life_of(b, true).1), word_color(life, &p));
         let fit = crate::blocks::Fit::of(lay.column);
         let rev = match &past {
+            Some(v) if other => format!("{} · {}", b0.body.kind().as_str(), v.head()),
             Some(v) => v.head(),
             None if b0.pending => "pending".to_string(),
             None => format!("{} · r{}", b0.body.kind().as_str(), b0.rev),
@@ -306,6 +346,44 @@ impl AppView {
         let second = match &b0.body {
             // Waiting for its past revision: nothing of the live one.
             _ if wait.is_some() => line(h_flex()),
+            _ if other => {
+                let t = crate::agent_rail::summary(&s);
+                let said = format!("top-strip-summary {id} {t}");
+                let press = crate::lease::Press {
+                    at: crate::lease::Target { row: id, tag },
+                    act: crate::lease::Act::Hover(Hover::Open),
+                    group: None,
+                };
+                let (ink, hot) = (p.dim_t, p.prose_t);
+                let open = div()
+                    .id(("top-strip-open", id))
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(ink)
+                    .hover(move |st| st.text_color(hot))
+                    .debug_selector(move || format!("top-strip-open {id}"))
+                    .child("open")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.block_down(pane, press, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseUpEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.in_pane(pane, |this| this.hover_up(id, Hover::Open, window, cx));
+                        }),
+                    );
+                line(h_flex())
+                    .font_family(fonts::MONO)
+                    .text_px(m.meta)
+                    .child(cut(div()).text_color(p.dim_t).debug_selector(move || said.clone()).child(t))
+                    .child(div().flex_1().min_w(px(8.)))
+                    .child(open)
+            }
             Body::Status(st) => {
                 let text_c = glow(3, bound_value(&s, |b| if let Body::Status(x) = b { Some(x.text.clone()) } else { None }), p.prose_t);
                 let detail_c = glow(4, bound_value(&s, |b| if let Body::Status(x) = b { Some(x.detail.clone()) } else { None }), p.dim_t);

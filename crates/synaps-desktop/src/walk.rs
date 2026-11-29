@@ -57,6 +57,16 @@
 //!   palette's block commands (`x`, `u`, `p`) act on the block walked
 //!   when it opened, as painted ([`AppView::wish_at`]). `e` (take) and
 //!   `R` (restore) are D8's: nothing yet.
+//! - **The block on top** (D9, [`crate::top_strip`]) is walked first.
+//!   Its keys follow it where they move it, between the strip, its
+//!   anchor's row and a rail section the user pinned it to (`p`, `x`,
+//!   `u`, `o`): the walk goes there, its ring painted there afresh
+//!   ([`AppView::walk_follow`]). A past revision of a kind the strip
+//!   doesn't draw (an earlier incarnation's plan, file or diff, behind
+//!   `— replaced —`) draws there as its kind, its label and its one-line
+//!   summary; `o` (the strip's `open`) draws it in full at its anchor's
+//!   row, view only, for as long as the view is on it: `o` again, `]` to
+//!   the latest or Esc, and it is back on top.
 //! - **Undo** (§3.5): Ctrl+Z (Cmd+Z) in the walk undoes the last local
 //!   action, one level per block: a fold (a key's or a click's, in the
 //!   transcript or the rail), and through [`BlockDesires::undo`] a pin, a
@@ -186,18 +196,25 @@ pub(crate) struct Walk {
     /// section not painted yet, a panel opening): tried again as the next
     /// frames begin, this many more times.
     pub reveal: u8,
-    /// A key moved the block on top between the strip and its anchor's row
-    /// (D9: `p`, `x`, `u`): where it drew then, and until when the walk
-    /// waits for it to draw elsewhere ([`AppView::walk_follow`]).
+    /// A key moved the block on top between the strip, its anchor's row
+    /// and the rail (D9: `p`, `x`, `u`, `o`): where it drew then, and until
+    /// when the walk waits for it to draw elsewhere
+    /// ([`AppView::walk_follow`]).
     pub follow: Option<(Spot, Instant)>,
+    /// D9's `o`: the past revision in view of the block on top, of a kind
+    /// the strip doesn't draw, drawn in full at its anchor's row instead,
+    /// while the view is on it ([`AppView::walk_open`]).
+    pub open: bool,
 }
 
-/// Where the walked block on top draws (D9): the strip, or a row of the
-/// list (its anchor's: unpinned, or its tombstone).
+/// Where the walked block on top draws (D9): the strip, a row of the list
+/// (its anchor's: unpinned, opened or its tombstone), or a rail section
+/// (the user's pin).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Spot {
     Strip,
     Row,
+    Rail,
 }
 
 /// How long a key's move of the block on top is followed: its write lands
@@ -459,6 +476,7 @@ impl AppView {
             rev: None,
             reveal: 0,
             follow: None,
+            open: false,
         });
         window.focus(&focus, cx);
         self.walk_reveal(false, cx);
@@ -516,6 +534,12 @@ impl AppView {
             self.walk_leave(holds && !here, window, cx);
             return;
         }
+        // `o` ends with its view (`]`, Esc): back on top, the walk with it.
+        let until = self.fx.now() + FOLLOW;
+        if let Some(w) = self.panes.cur.walk.walk.as_mut().filter(|w| w.open && w.rev.is_none()) {
+            w.open = false;
+            w.follow = Some((Spot::Row, until));
+        }
         self.walk_follow(cx);
         let Some(w) = self.panes.cur.walk.walk.as_ref() else { return };
         // Its bringing into view, finished as the rows are laid out.
@@ -542,38 +566,80 @@ impl AppView {
         }
     }
 
-    /// Where the walked block on top draws now (D9), if it does: the strip,
-    /// or a row of the list.
+    /// Where the walked block on top draws now (D9), if it does: its rail
+    /// section while `at` is one and it's there, else the strip or a row
+    /// of the list.
     fn walk_spot(&self, at: At) -> Option<Spot> {
-        let At::Block(row) = at else { return None };
-        if self.strip_at(row).is_some() {
+        let row = at.row();
+        if matches!(at, At::Rail(_))
+            && self.rail_layout().is_some_and(|(_, l)| l.sections().any(|s| crate::blocks::row_id(&s.s.block.id) == row))
+        {
+            Some(Spot::Rail)
+        } else if self.strip_at(row).is_some() {
             Some(Spot::Strip)
         } else {
             self.panes.cur.disp.iter().any(|d| d.id == row && matches!(d.kind, Kind::Block { .. })).then_some(Spot::Row)
         }
     }
 
-    /// A key's move of the walked block on top (D9: `p`, `x`, `u` between
-    /// the strip and its anchor's row), followed: once its presentation
-    /// lands and it draws elsewhere, its old paint is stale (no key acts
-    /// until the ring paints it there, with its new token: a tombstone's)
-    /// and it is brought into view there. Frames come from its own work
-    /// (its write landing, its rows rebuilt), never one of the walk's.
+    /// A key's move of the walked block on top (D9: `p`, `x`, `u`, `o`
+    /// between the strip, its anchor's row and a rail section), followed:
+    /// once its presentation lands and it draws elsewhere, the walk is
+    /// there (a section's `At::Rail`, else the block's `At::Block`), its
+    /// old paint stale (no key acts until the ring paints it there, with
+    /// its new token: a tombstone's), and it is brought into view there.
+    /// Frames come from its own work (its write landing, its rows
+    /// rebuilt), never one of the walk's.
     fn walk_follow(&mut self, cx: &mut Context<Self>) {
         let Some((at, (from, until))) = self.panes.cur.walk.walk.as_ref().and_then(|w| Some((w.at, w.follow?))) else { return };
         let now = self.walk_spot(at);
-        let moved = now.is_some_and(|n| n != from);
-        if (moved || self.fx.now() >= until)
+        let moved = now.filter(|n| *n != from);
+        if (moved.is_some() || self.fx.now() >= until)
             && let Some(w) = self.panes.cur.walk.walk.as_mut()
         {
             w.follow = None;
-            if moved {
-                w.painted.set(None);
+        }
+        let Some(spot) = moved else { return };
+        let to = match spot {
+            Spot::Rail => At::Rail(at.row()),
+            Spot::Strip | Spot::Row => At::Block(at.row()),
+        };
+        let ix = (to != at).then(|| self.walk_order().iter().position(|a| *a == to)).flatten();
+        if let Some(w) = self.panes.cur.walk.walk.as_mut() {
+            w.at = to;
+            if let Some(ix) = ix {
+                w.ix = ix;
             }
+            w.painted.set(None);
         }
-        if moved {
-            self.walk_reveal(false, cx);
+        self.walk_reveal(false, cx);
+    }
+
+    /// The strip draws block `row`'s past revision in view as its kind and
+    /// summary (D9: an earlier incarnation's kind it doesn't draw), so `o`
+    /// opens it.
+    pub(crate) fn strip_opens(&self, row: u64) -> bool {
+        self.strip_at(row).is_some()
+            && self.walk_past(row).is_some_and(|p| p.ready().is_some_and(|s| !crate::top_strip::draws(&s.block.body)))
+    }
+
+    /// `o` on block `row` (D9, and the strip's `open`): the past revision
+    /// in view the strip draws as its kind and summary, drawn in full at
+    /// its anchor's row (view only: no presentation written); opened, back
+    /// on top. The walk follows it.
+    pub(crate) fn walk_open(&mut self, row: u64, cx: &mut Context<Self>) {
+        let Some(open) = self.panes.cur.walk.walk.as_ref().filter(|w| w.at == At::Block(row) && w.rev.is_some()).map(|w| w.open) else {
+            return;
+        };
+        if !open && !self.strip_opens(row) {
+            return;
         }
+        let until = self.fx.now() + FOLLOW;
+        if let Some(w) = self.panes.cur.walk.walk.as_mut() {
+            w.open = !open;
+            w.follow = Some((if open { Spot::Row } else { Spot::Strip }, until));
+        }
+        cx.notify();
     }
 
     /// The walked block brought into view: its list row, or its rail
@@ -684,7 +750,7 @@ impl AppView {
         let had_rev = w.rev.is_some();
         let now = self.fx.now();
         if let Some(w) = self.panes.cur.walk.walk.as_mut() {
-            (w.at, w.ix, w.since, w.rev, w.follow) = (order[next], next, now, None, None);
+            (w.at, w.ix, w.since, w.rev, w.follow, w.open) = (order[next], next, now, None, None, false);
             w.painted.set(None);
         }
         if had_rev {
@@ -948,7 +1014,7 @@ impl AppView {
             let now = self.fx.now();
             let had_rev = self.panes.cur.walk.walk.as_ref().is_some_and(|w| w.at != u.at && w.rev.is_some());
             if let Some(w) = self.panes.cur.walk.walk.as_mut().filter(|w| w.at != u.at) {
-                (w.at, w.ix, w.since, w.rev, w.follow) = (u.at, k, now, None, None);
+                (w.at, w.ix, w.since, w.rev, w.follow, w.open) = (u.at, k, now, None, None, false);
                 w.painted.set(None);
             }
             if had_rev {
@@ -1107,8 +1173,12 @@ impl AppView {
         let text = ks.key_char.clone().filter(|c| !c.is_empty() && !c.chars().any(char::is_control));
         // `R` (Shift+R) restores a past revision (§3.8, D8b).
         let restore = m.shift && key == "r";
-        let ours =
-            undo || restore || matches!(key, "j" | "k" | "down" | "up" | "z" | "c" | "x" | "u" | "p" | "m" | "[" | "]" | "e" | "escape");
+        let ours = undo
+            || restore
+            || matches!(key, "j" | "k" | "down" | "up" | "z" | "c" | "x" | "u" | "p" | "m" | "[" | "]" | "e" | "escape")
+            // `o` is the walk's only where it opens (D9): else a letter, typed.
+            || key == "o"
+                && self.panes.cur.walk.walk.as_ref().is_some_and(|w| w.rev.is_some() && (w.open || self.strip_opens(w.at.row())));
         cx.stop_propagation();
         if !shown {
             // Not painted yet: Esc and a printable key leave, the key
@@ -1163,6 +1233,11 @@ impl AppView {
             "u" => self.walk_wish(Wish::Show, window, cx),
             "p" => self.walk_wish(Wish::Pin, window, cx),
             "m" => self.walk_wish(Wish::Slot, window, cx),
+            "o" => {
+                if let Some(at) = self.walk_painted_at() {
+                    self.walk_open(at.row(), cx);
+                }
+            }
             "r" if restore => self.walk_restore(cx),
             "e" => self.walk_take(window, cx),
             _ => {}
@@ -1280,7 +1355,15 @@ impl AppView {
         let text = match &w.rev {
             Some(_) => {
                 let label = self.walk_past(w.at.row()).map(|pv| pv.label).unwrap_or_default();
-                format!("{label} · [ older · ] newer · esc latest")
+                // D9: the strip's past revision of another kind, opened.
+                let open = if w.open {
+                    " · o back on top"
+                } else if self.strip_opens(w.at.row()) {
+                    " · o open"
+                } else {
+                    ""
+                };
+                format!("{label} · [ older · ] newer · esc latest{open}")
             }
             None => status_keys(self.block_desires().wired(), cfg!(target_os = "macos")),
         };
@@ -1446,6 +1529,11 @@ impl AppView {
                     self.take_block(row, s.block.tag, crate::draft_view::Part::Take, window, cx);
                 }
             }
+            Hover::Open => {
+                if self.walk_to(at, window, cx) {
+                    self.walk_open(at.row(), cx);
+                }
+            }
             Hover::Rev => {
                 if self.walk_to(at, window, cx)
                     && let Some(board) = self.bound_board()
@@ -1583,7 +1671,7 @@ impl AppView {
         let now = self.fx.now();
         let had_rev = self.panes.cur.walk.walk.as_ref().is_some_and(|w| w.rev.is_some() && w.at != at);
         if let Some(w) = self.panes.cur.walk.walk.as_mut().filter(|w| w.at != at) {
-            (w.at, w.ix, w.since, w.rev, w.follow) = (at, k, now, None, None);
+            (w.at, w.ix, w.since, w.rev, w.follow, w.open) = (at, k, now, None, None, false);
             w.painted.set(None);
         }
         if had_rev {
@@ -1637,6 +1725,9 @@ pub(crate) enum Hover {
     Show(u64),
     /// Take it (D8, §3.2): an editable block's `e`.
     Edit,
+    /// The strip's past revision of another kind opened at its row (D9's
+    /// `o`).
+    Open,
 }
 
 /// A past revision as drawn (§3.6): its label, a later revision landed
