@@ -28,6 +28,7 @@
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -280,11 +281,17 @@ pub(crate) struct SettingsView {
     /// The scope chosen (PLAN §1.3), and the one the list's items are for.
     pub(crate) scope: ScopeTab,
     listed: ScopeTab,
-    /// The narrow crumb menu is open.
+    /// The narrow crumb menu is open, and where its button was last laid
+    /// out (in the window): a press there is the button's.
     pub(crate) menu: bool,
+    menu_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// A tree jump gliding (Full): the item it lands on, and the list's
     /// top as this glide last set it (the wheel moved it since: it stops).
     glide: Option<(usize, ListOffset)>,
+    /// The room after the list's last item (px, [`SettingsView::room`]),
+    /// and the jump it is held for: the item it landed at the top.
+    pub(crate) room: Cell<f32>,
+    landing: Option<usize>,
     /// The height the list gives an item it hasn't drawn (px), and the
     /// width it last gave it at ([`guess`]).
     hint: Cell<(f32, f32)>,
@@ -350,7 +357,10 @@ impl SettingsView {
             scope: ScopeTab::All,
             listed: ScopeTab::All,
             menu: false,
+            menu_at: Rc::default(),
             glide: None,
+            room: Cell::new(0.),
+            landing: None,
             hint: Cell::new((0., f32::NAN)),
             row: Cell::new(88.),
             #[cfg(test)]
@@ -376,6 +386,57 @@ impl SettingsView {
         if h > 0. {
             self.list.clone().with_uniform_item_height(px(h));
         }
+    }
+
+    /// The room after the list's last item: what lets a jump put a short
+    /// last category's head at the top (Shady #122 P2-2). GPUI lays a list
+    /// out from its top item down, and when what follows the top doesn't
+    /// fill the view it walks back up and moves the top there (gpui-pre
+    /// 0.3.12 `list.rs:1133–1188`): a jump near the end would land on an
+    /// earlier row. The room is the list's last item, so the bar's extent,
+    /// the wheel's reach and the list's offset all count it. A jump sets it
+    /// a view's height (nothing it follows is measured yet), and once both
+    /// are laid out what the head at the top needs, exactly; the list moved
+    /// off the landing, it shrinks to what is on screen of it, never more,
+    /// and none once it is off the view: the wheel never uncovers more of
+    /// it, and the list's own end comes back. Its height set anew: the
+    /// item measured again.
+    fn set_room(&self, h: f32) {
+        let n = self.results.items.len();
+        if (h - self.room.get()).abs() < 0.01 || self.list.item_count() != n + 1 {
+            return;
+        }
+        self.room.set(h);
+        self.list.splice(n..n + 1, 1);
+    }
+
+    /// The room after a layout ([`SettingsView::set_room`]): `true` when
+    /// it changed, for a frame that lays it out again.
+    fn room_after_layout(&self) -> bool {
+        let n = self.results.items.len();
+        let was = self.room.get();
+        let view = self.list.viewport_bounds();
+        let end = self.list.bounds_for_item(n);
+        let want = match (self.landing, end) {
+            // Landed (no glide on its way): what its head at the top needs,
+            // a quarter pixel spare (a layout's rounding never walks it).
+            (Some(t), Some(e)) if self.glide.is_none() => match self.list.bounds_for_item(t) {
+                Some(top) => {
+                    let need = f32::from(view.size.height - (e.top() - top.top()));
+                    if need > 0. { need + 0.25 } else { 0. }
+                }
+                None => was,
+            },
+            // Landed, the end not laid out: the head's category and the
+            // rest fill the view.
+            (Some(_), None) if self.glide.is_none() => 0.,
+            (Some(_), _) => was,
+            (None, Some(e)) => was.min(f32::from(view.bottom() - e.top()).max(0.)),
+            (None, None) => 0.,
+        };
+        let changed = (want - was).abs() >= 0.01;
+        self.set_room(want);
+        changed
     }
 
     /// The items' mean [`guess`], rows at their form's.
@@ -411,7 +472,10 @@ impl SettingsView {
             scope: _,
             listed: _,
             menu: _,
+            menu_at: _,
             glide: _,
+            room: _,
+            landing: _,
             hint: _,
             row: _,
             helps: _,
@@ -573,6 +637,20 @@ impl Runs {
         self.n == 0
     }
 
+    /// The runs before byte `to`, ended there.
+    fn clip(mut self, to: usize) -> Runs {
+        let mut k = 0;
+        for i in 0..usize::from(self.n) {
+            let (s, e) = self.at[i];
+            if usize::from(s) < to {
+                self.at[k] = (s, e.min(to as u16));
+                k += 1;
+            }
+        }
+        self.n = k as u8;
+        self
+    }
+
     fn iter(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         self.at[..usize::from(self.n)].iter().map(|&(s, e)| usize::from(s)..usize::from(e))
     }
@@ -613,11 +691,70 @@ fn hash_of(value: &str) -> u64 {
     h.finish()
 }
 
+/// A closed row's line of help (PLAN §1.6.1; Shady #122 P2-4): its first
+/// sentence, or the sentence that holds the find's first hit past it
+/// (with `…`, today's), when what the line shows (`fit` characters, at
+/// least) reaches the hit's end; else the line from a few words before the
+/// hit (`…` before it), so what it was found by is on the line, lit;
+/// [`cut_line`] cuts the rest at the line's width, `…` after it. Its hit
+/// runs, moved as the text is.
+fn closed_help(help: &str, hits: &[Hit], fit: usize) -> (SharedString, Runs) {
+    let lead = settings::first_sentence(help);
+    let Some(hit) = hits.iter().filter(|h| h.field == find::HELP).min_by_key(|h| h.start) else {
+        return (lead.into(), Runs::of(hits, find::HELP, 0, lead.len(), 0));
+    };
+    let (start, end) = (usize::from(hit.start), usize::from(hit.end));
+    let (from, to, mark) = match start >= lead.len() {
+        true => {
+            let s = settings::sentence_at(help, start);
+            (s.start, s.end, "… ")
+        }
+        false => (0, lead.len(), ""),
+    };
+    let chars = |s: &str| s.chars().count();
+    // The line's last character may be its cut's `…`.
+    let fit = fit.saturating_sub(1);
+    if chars(mark) + chars(&help[from..end]) <= fit {
+        let text: SharedString = if mark.is_empty() { help[from..to].into() } else { format!("{mark}{}", &help[from..to]).into() };
+        return (text, Runs::of(hits, find::HELP, from, to, mark.len()));
+    }
+    // From a word's start, at most what leaves the hit on the line.
+    let room = fit.saturating_sub(chars("… ") + chars(&help[start..end]));
+    let back = help[from..start].char_indices().rev().nth(room.saturating_sub(1)).map_or(from, |(i, _)| from + i);
+    let at = match help[back..start].find(' ') {
+        Some(i) if back > from => back + i + 1,
+        _ if back == from => from,
+        _ => start,
+    };
+    (format!("… {}", &help[at..to]).into(), Runs::of(hits, find::HELP, at, to, "… ".len()))
+}
+
+/// What a closed row's line shows of its help `text` (Shady #122 P2-4):
+/// all of it when it fits the line (`width`, [`Geo::lead`]), else what does
+/// with `…` after it, measured by GPUI's own truncation: its characters'
+/// advances, which never come to less than the shaped width (gpui-pre
+/// 0.3.12 `text_system/line_wrapper.rs:348`, and `elements/text.rs:715–727`
+/// on why). Cut here, not by the text element's `text_ellipsis` alone:
+/// that shapes the whole line and then its cut (`elements/text.rs:704–753`),
+/// two entries a row in the window's line cache where this is one. The
+/// hit stays on it: [`closed_help`] put it in the first `fit_chars`, at
+/// the mono advance, wider than the sans one. Its runs, ended at the cut.
+fn cut_line(text: SharedString, runs: Runs, width: f32, cx: &App) -> (SharedString, Runs) {
+    let mut wrapper = cx.text_system().line_wrapper(font(fonts::SANS), px(13.));
+    let (line, _) = wrapper.truncate_line(text.clone(), px(width), "…", &[], TruncateFrom::End);
+    if line == text {
+        return (text, runs);
+    }
+    let end = line.len() - "…".len();
+    (line, runs.clip(end))
+}
+
 /// Where things sit in a pane `P` wide (PLAN §1.2), in px from its left:
 /// the block (the tree, its gap and the list), the tree, and the list's
 /// column; a row's gutter and control column, its meta beside the control
 /// (wide) or under it, its control on a line of its own (under 640); the
-/// head compact (a pane under 760 tall). Settings' chrome is fixed px.
+/// head compact (a pane under 760 tall). Narrow, how the scope bar fits
+/// ([`Geo::fit`]). Settings' chrome is fixed px.
 #[derive(Clone, Copy, Debug)]
 struct Geo {
     block: (f32, f32),
@@ -629,23 +766,75 @@ struct Geo {
     meta: bool,
     stack: bool,
     compact: bool,
-    /// The pane's height.
-    height: f32,
+    /// The scope tabs' gap; narrow, the crumb menu on a row of its own
+    /// under them (they and it don't fit one); the tabs scroll sideways
+    /// (they don't fit the block at their least gap). Compact, the title
+    /// on the find's row (a block under 400 gives the find its room).
+    tab_gap: f32,
+    crumb_row: bool,
+    tabs_scroll: bool,
+    title: bool,
 }
+
+/// A mono 13 character's advance (px): IBM Plex Mono's 600 units an em,
+/// the scope tabs' face. Sans text is narrower on average, so a line's
+/// characters at this advance are what fits at least ([`Geo::fit_chars`]).
+const MONO_13: f32 = 7.8;
+
+/// The crumb menu's width, and its button's at most.
+const MENU_W: f32 = 280.;
+
+/// The crumb menu's button at its least beside the tabs: its words' room
+/// for a short category (`Look`, `Limits`), and `▾`.
+const CRUMB_MIN: f32 = 120.;
 
 impl Geo {
     /// A margin at least this each side.
     const MARGIN: f32 = 24.;
 
-    /// A closed row's height before it is drawn: its help wraps in what
-    /// the gutter, the control and the meta leave it (its line count about
-    /// the help's length over that width), under its label; under 640 its
-    /// control's line too. Fitted to the page's rows as drawn at 588 to
-    /// 1608 px panes (within 3 px a row).
+    /// A closed row's height before it is drawn (PLAN §1.6.1): its label
+    /// line and one line of help between 10 px pads, 64, and its rule;
+    /// under 640 its control's line too (8 and 28). Its meta under its
+    /// control (medium) fits the same two lines.
     fn row_guess(self) -> f32 {
+        65. + if self.stack { 36. } else { 0. }
+    }
+
+    /// The width a closed row's line of help has: what the gutter, the
+    /// control column and the meta leave it (under 640, the body's).
+    fn lead(self) -> f32 {
         let beside = if self.meta { 140. + 24. } else { 0. };
-        let lead = if self.stack { self.col - self.gutter } else { self.col - self.gutter - self.control - 24. - beside };
-        48. + 21_500. / lead.max(200.) + if self.stack { 44. } else { 0. }
+        if self.stack { self.col - self.gutter } else { self.col - self.gutter - self.control - 24. - beside }
+    }
+
+    /// How many characters of help one line shows at least: at the mono
+    /// advance, wider than the sans help's on average.
+    fn fit_chars(self) -> usize {
+        (self.lead() / MONO_13).floor().max(8.) as usize
+    }
+
+    /// The scope bar fitted to the block (PLAN §1.3), its tabs' counts
+    /// `counts` (each tab its label, a 6 px gap and its count, mono 13):
+    /// at their 16 px gaps with the crumb menu (narrow) beside them, at its
+    /// least; else (narrow) the crumb menu on a row of its own and the
+    /// tabs' gaps down to what fits, 8 at the least; past that the tabs
+    /// scroll sideways. Every tab and the menu's button stay in the pane
+    /// down to its legal minimum (`split::PANE_MIN_W`, Shady #122 P2-1).
+    fn fit(mut self, counts: [u16; 4]) -> Geo {
+        let tabs: f32 = ScopeTab::ALL
+            .iter()
+            .zip(counts)
+            .map(|(t, n)| ((t.label().len() + n.to_string().len()) as f32 * MONO_13 + 6.).ceil() + 1.)
+            .sum();
+        let room = self.block.1;
+        if self.tree.is_some() || tabs + 3. * 16. + 16. + CRUMB_MIN <= room {
+            self.tab_gap = if self.tree.is_some() { 24. } else { 16. };
+            return self;
+        }
+        self.crumb_row = true;
+        self.tab_gap = ((room - tabs) / 3.).floor().clamp(8., 16.);
+        self.tabs_scroll = tabs + 3. * self.tab_gap > room;
+        self
     }
 
     fn of(pane: f32, height: f32) -> Geo {
@@ -665,7 +854,10 @@ impl Geo {
                 meta: true,
                 stack: false,
                 compact,
-                height,
+                tab_gap: 24.,
+                crumb_row: false,
+                tabs_scroll: false,
+                title: true,
             }
         } else if pane >= 880. {
             let col = pane - 2. * m - 224.;
@@ -679,10 +871,15 @@ impl Geo {
                 meta: false,
                 stack: false,
                 compact,
-                height,
+                tab_gap: 24.,
+                crumb_row: false,
+                tabs_scroll: false,
+                title: true,
             }
         } else {
-            let col = (pane - 2. * m).max(280.);
+            // Down to the legal minimum (320): the block is what the
+            // margins leave.
+            let col = pane - 2. * m;
             Geo {
                 block: (m, col),
                 tree: None,
@@ -693,7 +890,10 @@ impl Geo {
                 meta: false,
                 stack: pane < 640.,
                 compact,
-                height,
+                tab_gap: 16.,
+                crumb_row: false,
+                tabs_scroll: false,
+                title: !compact || col >= 400.,
             }
         }
     }
@@ -848,11 +1048,32 @@ impl AppView {
         self.views_changed(cx);
     }
 
-    /// The narrow crumb menu opened, or closed.
+    /// The narrow crumb menu opened, or closed (its button).
     pub(crate) fn settings_menu(&mut self, cx: &mut Context<Self>) {
         let v = self.settings.view();
         v.menu = !v.menu;
         self.views_changed(cx);
+    }
+
+    /// The crumb menu open: a press outside it, anywhere in the window (a
+    /// neighbouring pane's too, which still takes it), closes it; one on
+    /// its button is the button's, which closes it itself. Shady #122 P2-3.
+    fn settings_menu_out(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.settings.view.get_mut() else { return };
+        if v.menu && !v.menu_at.get().is_some_and(|b| b.contains(&at)) {
+            v.menu = false;
+            self.views_changed(cx);
+        }
+    }
+
+    /// Escape, the crumb menu open: it closes, before anything under it
+    /// (an open row, a field being edited) hears the key. `false`: it
+    /// wasn't open.
+    pub(crate) fn settings_menu_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(v) = self.settings.view.get_mut().as_mut().filter(|v| v.menu) else { return false };
+        v.menu = false;
+        self.views_changed(cx);
+        true
     }
 
     /// A tree entry (or the crumb menu's) picked: the list to its head, the
@@ -870,6 +1091,10 @@ impl AppView {
         let full = self.fx.level() == crate::motion::Level::Full;
         if let (Some(to), Some(v)) = (to, self.settings.view.get_mut()) {
             let at = ListOffset { item_ix: to, offset_in_item: px(0.) };
+            // Room for it at the top, whatever follows it: a view's height
+            // at first, then what it needs ([`SettingsView::room`]).
+            v.landing = Some(to);
+            v.set_room(f32::from(v.list.viewport_bounds().size.height).max(1.));
             if full {
                 let (from, target) = Self::glide_ends(&v.list, at);
                 self.fx.spring_jump(GLIDE, from, target, crate::motion::GLIDE_RESPONSE);
@@ -900,6 +1125,13 @@ impl AppView {
     fn glide_step(&self) {
         let mut b = self.settings.view.borrow_mut();
         let Some(v) = b.as_mut() else { return };
+        // A landing held until the list is moved off it (the wheel, the
+        // bar, a keyboard's scroll): its room then only shrinks.
+        if let (Some(t), None) = (v.landing, v.glide)
+            && v.list.logical_scroll_top() != (ListOffset { item_ix: t, offset_in_item: px(0.) })
+        {
+            v.landing = None;
+        }
         let Some((to, set)) = v.glide else { return };
         if v.list.logical_scroll_top() != set || to >= v.list.item_count() {
             v.glide = None;
@@ -1315,11 +1547,13 @@ impl AppView {
         });
         let n = results.items.len();
         v.hint.set((mean(results, v.row.get()), v.hint.get().1));
-        // A new query or a new scope: from the top.
-        if *search.query() != *query || *scope != *listed || list.item_count() != n_old {
+        // A new query or a new scope: from the top. The list holds the
+        // items and, last, the room after them ([`SettingsView::room`]).
+        if *search.query() != *query || *scope != *listed || list.item_count() != n_old + 1 {
             (*query, *listed) = (*search.query(), *scope);
-            list.reset(n);
-            v.glide = None;
+            list.reset(n + 1);
+            (v.glide, v.landing) = (None, None);
+            v.room.set(0.);
             return v.hint(None);
         }
         let pre = old[..n_old].iter().zip(&results.items).take_while(|(o, e)| **o == e.item).count();
@@ -1343,6 +1577,7 @@ impl AppView {
             v.row.set(g.row_guess());
         }
         self.settings_sync(cx);
+        let g = g.fit(self.settings.view.borrow().as_ref().map_or([0; 4], |v| v.results.scopes));
         self.glide_step();
         let list_state = self.settings.view.borrow().as_ref().map(|v| v.list.clone()).expect("the view, synced");
         let weak = cx.weak();
@@ -1381,14 +1616,20 @@ impl AppView {
             })
         };
         // After the list's layout, before the bar reads its length: a new
-        // width's items hinted again ([`SettingsView::hint`]).
+        // width's items hinted again ([`SettingsView::hint`]); the room
+        // after its end as this layout needs it, laid out in the next frame
+        // ([`SettingsView::room`]: `request_animation_frame` notifies the
+        // pane drawing).
         let hints = {
             let weak = weak.clone();
             canvas(
-                move |_, _, cx| {
+                move |_, window, cx| {
                     let Some(app) = weak.upgrade() else { return };
                     if let Some(v) = app.read(cx).settings.view.borrow().as_ref() {
                         v.hint(Some(f32::from(v.list.viewport_bounds().size.width)));
+                        if v.room_after_layout() {
+                            window.request_animation_frame();
+                        }
                     }
                 },
                 |_, _, _, _| {},
@@ -1397,6 +1638,18 @@ impl AppView {
             .size_0()
         };
         let bar = crate::scrollbar::rows(&list_state, 0., &self.bars.settings);
+        // The crumb menu over the list, drawn last: nothing under it takes
+        // the pointer. At most as tall as the list's view (8 px short of
+        // its foot), in the block's right edge, as wide as the block lets.
+        let menu = self.settings.view.borrow().as_ref().is_some_and(|v| v.menu && g.tree.is_none()).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom(px(8.))
+                .right(px(pane - g.block.0 - g.block.1))
+                .w(px(MENU_W.min(g.block.1)))
+                .child(self.crumb_list(p, cx))
+        });
         let body = div()
             .relative()
             .flex_1()
@@ -1406,13 +1659,8 @@ impl AppView {
             .child(hints)
             .child(crumb)
             .child(bar)
-            .children(self.settings_tree(g, p, cx));
-        // The crumb menu over the list, drawn last: nothing under it takes
-        // the pointer.
-        let menu =
-            self.settings.view.borrow().as_ref().is_some_and(|v| v.menu && g.tree.is_none()).then(|| {
-                div().absolute().top(px(Self::head_h(g))).right(px(pane - g.block.0 - g.block.1)).child(self.crumb_list(g, p, cx))
-            });
+            .children(self.settings_tree(g, p, cx))
+            .children(menu);
         v_flex()
             .relative()
             .size_full()
@@ -1421,14 +1669,13 @@ impl AppView {
             .child(self.settings_head(g, p, cx))
             .child(body)
             .child(self.settings_foot(g, p))
-            .children(menu)
             .into_any_element()
     }
 
     /// The head's height: title, find and scope bar; compact, the title
     /// and the find on one row (PLAN §1.2, §1.3).
     fn head_h(g: Geo) -> f32 {
-        if g.compact { 84. } else { 152. }
+        (if g.compact { 84. } else { 152. }) + if g.crumb_row { 36. } else { 0. }
     }
 
     /// The head (PLAN §1.3), over the block: the title and how many
@@ -1489,7 +1736,9 @@ impl AppView {
             h_flex().flex_1().min_w_0().h(px(36.)).gap(px(12.)).items_center().child(mono("/", 13., p.dim).flex_none()).child(field);
         let title = display("Settings", fonts::size::D_L, p.header).flex_none().debug_selector(|| "settings-title".into());
         let rows = if g.compact {
-            v_flex().pt(px(12.)).child(h_flex().h(px(36.)).gap(px(24.)).items_center().child(title).child(search))
+            // A block under 400: the find takes the title's room.
+            let row = h_flex().h(px(36.)).gap(px(24.)).items_center();
+            v_flex().pt(px(12.)).child(if g.title { row.child(title) } else { row }.child(search))
         } else {
             let summary: SharedString = format!("{total} settings").into();
             let s = summary.clone();
@@ -1550,9 +1799,7 @@ impl AppView {
         }
         drop(places);
         let sink = self.seg_places.clone();
-        // Narrow, closer: the crumb menu shares the bar.
-        let gap = if g.tree.is_some() { 24. } else { 16. };
-        let mut tabs = h_flex().relative().flex_none().h_full().gap(px(gap)).items_stretch().child({
+        let mut tabs = h_flex().relative().flex_none().h_full().gap(px(g.tab_gap)).items_stretch().child({
             let sink = sink.clone();
             canvas(move |b, _, _| _ = sink.borrow_mut().insert(origin, (f32::from(b.origin.x), f32::from(b.size.width))), |_, _, _, _| {})
                 .absolute()
@@ -1601,13 +1848,18 @@ impl AppView {
         let menu = (g.tree.is_none()).then(|| {
             let words: SharedString = crumb.unwrap_or_default().into();
             let said = words.clone();
+            // Where its button is: a press on it is its own (it toggles),
+            // not the open menu's outside ([`Self::crumb_list`]).
+            let at = self.settings.view.borrow().as_ref().map(|v| v.menu_at.clone());
             h_flex()
                 .id("settings-crumb-menu")
                 .debug_selector(|| "settings-crumb-menu".into())
+                .relative()
                 .h(px(28.))
                 .min_w_0()
-                .max_w(px(280.))
-                .ml(px(16.))
+                .max_w(px(MENU_W))
+                .when(!g.crumb_row, |d| d.ml(px(16.)))
+                .when(g.crumb_row, |d| d.flex_1())
                 .px(px(10.))
                 .gap(px(8.))
                 .items_center()
@@ -1623,20 +1875,25 @@ impl AppView {
                         .debug_selector(move || format!("settings-crumb-menu-words = {said}")),
                 )
                 .child(mono("▾", 13., p.ctl_dim).flex_none())
+                .children(at.map(|at| canvas(move |b, _, _| at.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()))
+                // A press on it takes no focus from a field being edited
+                // (it would close it): the menu opens over the field.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|this, _, _, cx| this.settings_menu(cx)))
         });
-        h_flex()
-            .w_full()
-            .h(px(36.))
-            .flex_none()
-            .items_center()
-            .border_b_1()
-            .border_color(p.hair)
-            .debug_selector(|| "settings-scopes".into())
-            .child(tabs)
-            .child(div().flex_1().min_w_0())
-            .children(menu)
-            .into_any_element()
+        // Past their least gap, the tabs scroll sideways in the block.
+        let tabs = match g.tabs_scroll {
+            true => div().id("settings-scope-tabs").flex_1().min_w_0().h_full().overflow_x_scroll().child(tabs).into_any_element(),
+            false => tabs.into_any_element(),
+        };
+        let bar = h_flex().w_full().h(px(36.)).flex_none().items_center().border_b_1().border_color(p.hair).child(tabs);
+        // Narrow and tight, the menu's row under the tabs'.
+        let bar = match (menu, g.crumb_row) {
+            (Some(m), true) => v_flex().w_full().child(bar).child(h_flex().w_full().h(px(36.)).items_center().justify_end().child(m)),
+            (Some(m), false) => v_flex().w_full().child(bar.child(div().flex_1().min_w_0()).child(m)),
+            (None, _) => v_flex().w_full().child(bar),
+        };
+        bar.flex_none().debug_selector(|| "settings-scopes".into()).into_any_element()
     }
 
     /// The foot (PLAN §1.2), under the block: what failed to save (PR 5's
@@ -1800,8 +2057,9 @@ impl AppView {
 
     /// The narrow crumb menu, open (PLAN §1.2): the tree's entries, as
     /// tall as the list's view at most (taller, it scrolls); one picked
-    /// jumps there and closes it, and its button closes it too.
-    fn crumb_list(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
+    /// jumps there and closes it, and its button closes it too, as a press
+    /// outside it does ([`AppView::settings_menu_out`]) and Escape.
+    fn crumb_list(&self, p: &Palette, cx: &ViewCx) -> AnyElement {
         let (tree, top, searching) = {
             let b = self.settings.view.borrow();
             let Some(v) = b.as_ref() else { return div().into_any_element() };
@@ -1814,13 +2072,14 @@ impl AppView {
         div()
             .id("settings-crumb-list")
             .debug_selector(|| "settings-crumb-list".into())
-            .w(px(280.))
-            .max_h(px((g.height - Self::head_h(g) - 28. - 8.).max(ENTRY * 4.)))
+            .w_full()
+            .max_h_full()
             .overflow_y_scroll()
             .bg(p.raised)
             .border_1()
             .border_color(p.hair)
             .occlude()
+            .on_mouse_down_out(cx.listener(|this, e: &MouseDownEvent, _, cx| this.settings_menu_out(e.position, cx)))
             .child(list)
             .into_any_element()
     }
@@ -1847,7 +2106,7 @@ impl AppView {
             // It hides live rows: nothing under it is clicked or hovered.
             .block_mouse_except_scroll()
             .debug_selector(move || format!("settings-crumb {said}"))
-            .child(display(crumb, 15., p.header).flex_none())
+            .child(display(crumb, 15., p.header).flex_shrink(1.).min_w_0().overflow_hidden().text_ellipsis())
             .child(mono(line, 12., p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis());
         let cover = Bounds::from_corners(
             point(b.left() + px(g.left), b.top() + px(y.max(0.))),
@@ -1888,6 +2147,10 @@ impl AppView {
         let (entry, drawn, line, said) = {
             let view = self.settings.view.borrow();
             let Some(v) = view.as_ref() else { return div().into_any_element() };
+            if ix == v.results.items.len() {
+                let h = v.room.get();
+                return div().w_full().h(px(h)).debug_selector(move || format!("settings-room {h}")).into_any_element();
+            }
             let Some(&e) = v.results.items.get(ix) else { return div().into_any_element() };
             let first = ix == 0 || matches!(v.results.items[ix - 1].item, Item::Head(_) | Item::Cat(..) | Item::Sub(..));
             let drawn = match e.item {
@@ -1991,32 +2254,34 @@ impl AppView {
         let r = &d.row;
         let hits = &d.hits[..d.n];
         if r.id.scope == Scope::Info {
-            return self.fact_row(r, hits, d.first, d.open, g.gutter, p, cx);
+            // Under 640, its label takes at most 2/5 of the body.
+            let label = if g.stack { ((g.col - g.gutter) * 0.4).floor().min(180.) } else { 180. };
+            return self.fact_row(r, hits, d.first, d.open, (g.gutter, label), p, cx);
         }
-        let (control, under, open, at) = match r.id.scope {
+        let d_open = d.open;
+        let (control_el, under, open, at) = match r.id.scope {
             Scope::App => self.app_row(r, d.open, p, cx),
             Scope::Session => self.session_row(r, p),
             _ if r.section == Section::More => (self.reference_control(r, p), Vec::new(), Vec::new(), None),
             _ => self.config_row(r, d.open, p, cx),
         };
         let key = r.key;
-        // Its help: all of it when open; else the first sentence, or the
-        // sentence that holds the find's first hit past it (with `…`).
-        let lead = settings::first_sentence(r.help);
-        let past = hits.iter().filter(|h| h.field == find::HELP).map(|h| usize::from(h.start)).min().filter(|&at| at >= lead.len());
-        let (help, help_runs): (SharedString, Runs) = match past {
-            _ if d.open => (r.help.into(), Runs::of(hits, find::HELP, 0, r.help.len(), 0)),
-            Some(at) => {
-                let s = settings::sentence_at(r.help, at);
-                (format!("… {}", &r.help[s.clone()]).into(), Runs::of(hits, find::HELP, s.start, s.end, "… ".len()))
+        // Its help: all of it when open, wrapping; closed, one line of it
+        // ([`closed_help`]), and what that line shows of it ([`cut_line`]).
+        // Its selector says the text it was handed (`said`, tests).
+        let (said, help, help_runs): (SharedString, SharedString, Runs) = match d.open {
+            true => (r.help.into(), r.help.into(), Runs::of(hits, find::HELP, 0, r.help.len(), 0)),
+            false => {
+                let (said, runs) = closed_help(r.help, hits, g.fit_chars());
+                let (line, runs) = cut_line(said.clone(), runs, g.lead(), cx);
+                (said, line, runs)
             }
-            None => (lead.into(), Runs::of(hits, find::HELP, 0, lead.len(), 0)),
         };
         #[cfg(test)]
         if let Some(v) = self.settings.view.borrow().as_ref()
             && let Some(h) = v.helps.borrow_mut().as_mut()
         {
-            h.insert(key, (help.to_string(), help.to_string(), help_runs.iter().collect()));
+            h.insert(key, (said.to_string(), help.to_string(), help_runs.iter().collect()));
         }
         let (label_runs, key_runs) = (Runs::of(hits, find::LABEL, 0, r.label.len(), 0), Runs::of(hits, find::KEY, 0, r.key.len(), 0));
         let id = row_name(r);
@@ -2047,17 +2312,27 @@ impl AppView {
                         let name = name.clone();
                         d.debug_selector(move || format!("hit-{name}"))
                     })
-                    .child(lit(sans_in(14., 22., p.ink), r.label.into(), label_runs, p.you, Some((name.clone(), "label"))))
-                    .when(!key.is_empty(), |d| d.child(lit(mono_in(12., p.dim), key.into(), key_runs, p.you, Some((name.clone(), "key"))))),
+                    .min_w_0()
+                    .child(
+                        lit(sans_in(14., 22., p.ink), r.label.into(), label_runs, p.you, Some((name.clone(), "label")))
+                            .flex_none()
+                            .whitespace_nowrap(),
+                    )
+                    .when(!key.is_empty(), |d| {
+                        d.child(
+                            lit(mono_in(12., p.dim), key.into(), key_runs, p.you, Some((name.clone(), "key"))).min_w_0().text_ellipsis(),
+                        )
+                    }),
             )
             .when(!r.help.is_empty(), |d| {
-                // Its selector says the text it was handed (tests).
-                let said = help.clone();
-                d.child(
-                    lit(sans_in(13., 20., p.dim), help, help_runs, p.you, None)
-                        .whitespace_normal()
-                        .debug_selector(move || format!("help-text {key} = {said}")),
-                )
+                // Closed, one line, cut to it already ([`cut_line`]); the
+                // text system's `…` only should the line be narrower.
+                let text = lit(sans_in(13., 20., p.dim), help, help_runs, p.you, None);
+                let text = match d_open {
+                    true => text.whitespace_normal(),
+                    false => text.whitespace_nowrap().text_ellipsis(),
+                };
+                d.child(text.debug_selector(move || format!("help-text {key} = {said}")))
             });
         // Its meta (PLAN §1.6.1): when a change takes effect, or on a
         // read-only row its short reason. Wide, a column right of the
@@ -2068,10 +2343,18 @@ impl AppView {
             _ => None,
         };
         let meta = meta.map(|(said, el)| div().flex().whitespace_normal().debug_selector(move || format!("meta {key} = {said}")).child(el));
-        let control = div().flex_none().min_w(px(g.control)).flex().flex_col().gap(px(4.)).child(control);
+        // The control column (PLAN §1.2): its width, what's in it wrapping
+        // or cut there; under 640, the body's.
+        let control = match g.stack {
+            true => div().w_full().min_w_0(),
+            false => div().flex_none().w(px(g.control)),
+        };
+        let control = control.flex().flex_col().gap(px(4.)).child(control_el);
         let (control, beside) = match (meta, g.meta) {
             (Some(m), true) => (control.items_end(), Some(m.w(px(140.)).flex_none().pt(px(4.)))),
-            (Some(m), false) => (control.items_end().child(m), None),
+            // Under the control, on the help's line: 28 and 16, the label's
+            // and the help's 44 (a closed row's two lines, PLAN §1.6.1).
+            (Some(m), false) => (control.items_end().gap(px(0.)).child(m.line_height(px(16.))), None),
             (None, true) => (control.items_end(), Some(div().w(px(140.)).flex_none())),
             (None, false) => (control.items_end(), None),
         };
@@ -2114,7 +2397,16 @@ impl AppView {
     /// A fact (Connection, a provider, a plugin): its label and value. A
     /// click opens it: its name and value whole, where its row cut them.
     #[allow(clippy::too_many_arguments)]
-    fn fact_row(&self, r: &RowState, hits: &[Hit], first: bool, open: bool, gutter: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
+    fn fact_row(
+        &self,
+        r: &RowState,
+        hits: &[Hit],
+        first: bool,
+        open: bool,
+        (gutter, label_w): (f32, f32),
+        p: &Palette,
+        cx: &ViewCx,
+    ) -> AnyElement {
         let label: SharedString = r.name.as_ref().map_or_else(|| r.label.into(), |n| SharedString::from(n.to_string()));
         let value = r.shown.clone();
         let (lr, vr) = (Runs::of(hits, find::LABEL, 0, label.len(), 0), Runs::of(hits, find::VALUE, 0, value.len(), 0));
@@ -2129,7 +2421,7 @@ impl AppView {
             .child(mono(Scope::Info.word(), 12., p.dim).w(px(gutter)).flex_none())
             .child(
                 lit(sans_in(14., 22., p.ink), label.clone(), lr, p.you, Some((label.clone(), "label")))
-                    .w(px(180.))
+                    .w(px(label_w))
                     .mr(px(24.))
                     .flex_none()
                     .overflow_hidden()
@@ -2226,8 +2518,8 @@ impl AppView {
             .gap(px(10.))
             .items_center()
             .justify_end()
-            .max_w(px(CONTROL + 120.))
-            .child(mono(value, 13., p.dim).overflow_hidden().text_ellipsis())
+            .max_w_full()
+            .child(mono(value, 13., p.dim).min_w_0().overflow_hidden().text_ellipsis())
             .child(crate::glyph::session_mark(State::Locked, crate::glyph::Ground::Canvas, p))
     }
 
@@ -2289,10 +2581,18 @@ impl AppView {
                 // Its value, and the door to the picker beside it, as today.
                 let (what, pick) = if k == AppKey::Theme { ("theme", "app-theme-pick") } else { ("accent", "app-accent-pick") };
                 let said = shown.clone();
+                // Its column's width at most: the name cut with `…`.
                 h_flex()
+                    .max_w_full()
                     .gap(px(10.))
                     .items_center()
-                    .child(mono(shown.clone(), 13., p.prose).debug_selector(move || format!("value {what} = {said}")))
+                    .child(
+                        mono(shown.clone(), 13., p.prose)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .debug_selector(move || format!("value {what} = {said}")),
+                    )
                     .child(self.door(pick, p, cx))
                     .into_any_element()
             }
@@ -2343,7 +2643,10 @@ impl AppView {
                         .debug_selector(|| "recall-failed".into())
                         .into_any_element()
                 }));
+                // Wider than its column: the segments wrap under Forget.
                 h_flex()
+                    .flex_wrap()
+                    .justify_end()
                     .gap(px(12.))
                     .items_center()
                     .child(forget)
@@ -2353,7 +2656,7 @@ impl AppView {
             (AppKey::Rail | AppKey::Right, None) => {
                 let rail = k == AppKey::Rail;
                 let width = if rail { self.panels.rail_width } else { self.panels.right_width };
-                let mut control = h_flex().gap(px(12.)).items_center();
+                let mut control = h_flex().flex_wrap().justify_end().gap(px(12.)).items_center();
                 if width.is_some() {
                     control = control.child(
                         div()

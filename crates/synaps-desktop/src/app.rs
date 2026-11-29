@@ -11043,6 +11043,10 @@ impl Render for AppView {
                 if this.picker_open && ev.keystroke.key == "escape" {
                     this.close_picker(window, cx);
                     cx.stop_propagation();
+                } else if ev.keystroke.key == "escape" && this.settings_menu_close(cx) {
+                    // Settings' crumb menu, over an open row or a field
+                    // being edited: the menu alone (Shady #122 P2-3).
+                    cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"
                     && (this.gear_menu || this.settings.editing.is_some() || this.settings_opened().is_some())
                 {
