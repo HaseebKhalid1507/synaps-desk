@@ -120,7 +120,7 @@ pub(crate) const PIN: &str = "set by $SYNAPS_DESK_SPINNER";
 
 /// The run's [`ENV`] chose the style.
 pub(crate) fn pinned() -> bool {
-    false
+    PINNED.with(Cell::get)
 }
 
 pub(crate) fn set_pinned(on: bool) {
@@ -639,6 +639,7 @@ impl Px<'_> {
     }
 
     /// A `t` px frame round (`x`, `y`, `w`, `h`): four quads.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn frame(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, level: f32, c: Hsla) {
         if level <= 0.004 {
             return;
@@ -705,9 +706,7 @@ impl Lap {
             let last = id[len - 1];
             id.iter_mut().filter(|x| **x == last).for_each(|x| *x = 0);
         }
-        let next = (0..len)
-            .map(|t| (1..=len).find(|d| poses[(t + d) % len] != poses[t]).map_or(0, |d| d as u32))
-            .collect();
+        let next = (0..len).map(|t| (1..=len).find(|d| poses[(t + d) % len] != poses[t]).map_or(0, |d| d as u32)).collect();
         Lap { id, next }
     }
 

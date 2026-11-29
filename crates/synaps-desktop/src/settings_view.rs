@@ -570,7 +570,17 @@ impl AppView {
                     cx.notify();
                 }
             }
-            Pick::Spinner => {}
+            Pick::Spinner => {
+                if let Some(s) = crate::spinner::SpinnerStyle::parse(value)
+                    && !crate::spinner::pinned()
+                {
+                    crate::spinner::set_style(s);
+                    self.save_app(AppKey::Spinner, AppValue::Str(s.key().into()), cx);
+                    // Every window's indicators drawn again in it, those in
+                    // cached panes too (a refresh reuses no cached view).
+                    cx.refresh_windows();
+                }
+            }
             Pick::Rail | Pick::Right => {
                 let rail = what == Pick::Rail;
                 let folded = if rail { self.panels.rail_collapsed } else { self.panels.right_collapsed };

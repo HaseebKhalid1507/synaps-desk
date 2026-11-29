@@ -1020,7 +1020,7 @@ pub(crate) const LIFE_RING: &str = "life/ring.svg";
 /// ⌈p · [`LIFE_CUTS`]⌉, as [`mark10`]: its first cut as soon as it starts,
 /// as the mock strokes it; none at 0).
 pub(crate) fn life_mark(o: crate::spinner::Outcome, p: f32) -> Option<SharedString> {
-    mark_path(Mark::of(o), ((p.clamp(0., 1.) * LIFE_CUTS as f32).floor() as u32).min(LIFE_CUTS))
+    mark_path(Mark::of(o), ((p.clamp(0., 1.) * LIFE_CUTS as f32).ceil() as u32).min(LIFE_CUTS))
 }
 
 /// A 10 px outcome's glyph drawn to `p` ([`draw_at`]): its strokes cut at

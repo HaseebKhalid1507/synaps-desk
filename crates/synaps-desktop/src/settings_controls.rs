@@ -194,8 +194,35 @@ impl AppView {
     /// The spinner style's choices, its row open: each family's running
     /// form at rest (16 px, a still: the page asks for no frames) and its
     /// name, wrapping as [`Self::wrapping`]'s (`option spinner <name>`).
-    pub(crate) fn spinner_options(&self, _current: &str, _p: &Palette, _cx: &ViewCx) -> AnyElement {
-        div().into_any_element()
+    pub(crate) fn spinner_options(&self, current: &str, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let mut wrap = h_flex().flex_wrap().gap(px(4.)).justify_end().max_w(px(CONTROL + 120.));
+        for (i, s) in crate::spinner::SpinnerStyle::ALL.into_iter().enumerate() {
+            let on = current == s.key();
+            let ground = if on { p.raised } else { p.code };
+            wrap = wrap.child(
+                div()
+                    .id(("spinner", 100 + i))
+                    .debug_selector(move || format!("option spinner {}", s.key()))
+                    .relative()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .flex()
+                    .items_center()
+                    .bg(ground)
+                    .when(on, |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(p.you_bar)))
+                    .cursor_pointer()
+                    .when(!on, |d| d.hover(|d| d.bg(p.raised)))
+                    .active(|d| d.bg(p.press_ch))
+                    .child(crate::spinner::preview_el(s, crate::spinner::LIFE, p.acc, ground))
+                    .child(mono(s.key(), 13., if on { p.ink } else { p.prose }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_close();
+                        this.settings_pick(Pick::Spinner, s.key(), cx);
+                    })),
+            );
+        }
+        wrap.into_any_element()
     }
 
     /// A number or text field on `code`, no border: its value; click to

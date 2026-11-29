@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::{Hsla, Rgba, rgb};
 
-use crate::spinner::{Change, Family, Ink, Outcome, Pat, Prim, Recorder, Show, SpinnerStyle, Tones, TICK, breath_of, set_style};
+use crate::spinner::{Change, Family, Ink, Outcome, Pat, Prim, Recorder, Show, SpinnerStyle, TICK, Tones, breath_of, set_style};
 
 const MOCK: &str = include_str!("spinners_mock.txt");
 
