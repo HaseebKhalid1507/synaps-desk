@@ -292,6 +292,9 @@ pub(crate) struct SettingsView {
     /// and the jump it is held for: the item it landed at the top.
     pub(crate) room: Cell<f32>,
     landing: Option<usize>,
+    /// The room's item while a jump holds it (`usize::MAX`: none), as the
+    /// list's readiness asks ([`SettingsView::hold_room`]).
+    held: Rc<Cell<usize>>,
     /// The height the list gives an item it hasn't drawn (px), and the
     /// width it last gave it at ([`guess`]).
     hint: Cell<(f32, f32)>,
@@ -352,10 +355,14 @@ fn mean(r: &Results, row: f32) -> f32 {
 
 impl SettingsView {
     fn new() -> SettingsView {
+        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
+        let held = Rc::new(Cell::new(usize::MAX));
+        let room = held.clone();
+        list.set_item_measurement_readiness(move |ix, _| ix != room.get());
         SettingsView {
             inv: Inventory::default(),
             results: Results::default(),
-            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            list,
             search: Search::default(),
             open: None,
             writes: Writes::default(),
@@ -369,6 +376,7 @@ impl SettingsView {
             glide: None,
             room: Cell::new(0.),
             landing: None,
+            held,
             hint: Cell::new((0., f32::NAN)),
             row: Cell::new(88.),
             #[cfg(test)]
@@ -418,29 +426,53 @@ impl SettingsView {
         self.list.splice(n..n + 1, 1);
     }
 
+    /// While a jump holds its landing (gliding there, or landed), the room
+    /// is never a measurement the list may act on (Shady #122 R2-P2-1): it
+    /// is the list's one item not "ready" (gpui-pre 0.3.12 `list.rs:650`,
+    /// `:951`), and a layout with an item not ready never walks the list's
+    /// top back up (`:1136`, its test `:2249`). So what changes the list's
+    /// layout and isn't the user moving it (a new width, which drops every
+    /// measure, `:1562–1583`; a taller view; a row opened or closed) keeps
+    /// the head at the top, the room what the last layout made it until
+    /// [`SettingsView::room_after_layout`] makes it what this one needs.
+    /// The wheel, the bar or a key moving the list ends the landing
+    /// ([`AppView::glide_step`]) before the next layout, and the room is a
+    /// measurement again. Set as the pane draws, before its list's layout.
+    fn hold_room(&self) {
+        let n = self.results.items.len();
+        self.held.set(if self.landing.is_some() { n } else { usize::MAX });
+    }
+
     /// The room after a layout ([`SettingsView::set_room`]): `true` when
-    /// it changed, for a frame that lays it out again.
+    /// it changed, for a frame that lays it out again. Read before
+    /// [`SettingsView::hint`] drops this layout's measures (a new width).
     fn room_after_layout(&self) -> bool {
         let n = self.results.items.len();
         let was = self.room.get();
         let view = self.list.viewport_bounds();
-        let end = self.list.bounds_for_item(n);
-        let want = match (self.landing, end) {
-            // Landed (no glide on its way): what its head at the top needs,
-            // a quarter pixel spare (a layout's rounding never walks it).
-            (Some(t), Some(e)) if self.glide.is_none() => match self.list.bounds_for_item(t) {
-                Some(top) => {
-                    let need = f32::from(view.size.height - (e.top() - top.top()));
+        let want = match self.landing {
+            // On its way: a view's height, as the jump set it.
+            Some(_) if self.glide.is_some() => was,
+            // Landed: what its head at the top needs, a quarter pixel spare
+            // (a layout's rounding never walks it). The room held isn't
+            // measured ([`SettingsView::hold_room`]): where the list's
+            // items end is its last one's bottom.
+            Some(t) => match (self.list.bounds_for_item(t), n.checked_sub(1).and_then(|l| self.list.bounds_for_item(l))) {
+                (Some(top), Some(last)) => {
+                    let need = f32::from(view.size.height - (last.bottom() - top.top()));
                     if need > 0. { need + 0.25 } else { 0. }
                 }
-                None => was,
+                // The list laid out from its head, its last item past the
+                // view and the overdraw: what follows the head fills it.
+                (Some(_), None) => 0.,
+                // The head not laid out: the list was moved off it (the
+                // landing ends as the pane draws next).
+                (None, _) => was,
             },
-            // Landed, the end not laid out: the head's category and the
-            // rest fill the view.
-            (Some(_), None) if self.glide.is_none() => 0.,
-            (Some(_), _) => was,
-            (None, Some(e)) => was.min(f32::from(view.bottom() - e.top()).max(0.)),
-            (None, None) => 0.,
+            None => match self.list.bounds_for_item(n) {
+                Some(e) => was.min(f32::from(view.bottom() - e.top()).max(0.)),
+                None => 0.,
+            },
         };
         let changed = (want - was).abs() >= 0.01;
         self.set_room(want);
@@ -484,11 +516,17 @@ impl SettingsView {
             glide: _,
             room: _,
             landing: _,
+            held: _,
             hint: _,
             row: _,
             helps: _,
         } = self;
         size_of::<Self>() - size_of::<Inventory>() - size_of::<Results>() - size_of::<Search>() - size_of::<Writes>()
+            // `held`'s cell and its two counts, and the readiness closure
+            // that holds the other `Rc` (the list's).
+            + size_of::<[usize; 2]>()
+            + size_of::<Cell<usize>>()
+            + size_of::<Rc<Cell<usize>>>()
             + inv.retained()
             + results.retained()
             + search.retained()
@@ -704,8 +742,11 @@ fn hash_of(value: &str) -> u64 {
 /// (with `…`, today's), when what the line shows (`fit` characters, at
 /// least) reaches the hit's end; else the line from a few words before the
 /// hit (`…` before it), so what it was found by is on the line, lit;
-/// [`cut_line`] cuts the rest at the line's width, `…` after it. Its hit
-/// runs, moved as the text is.
+/// [`cut_line`] cuts the rest at the line's width, `…` after it. A hit
+/// that runs on past its sentence's end (the find reads over a full stop
+/// and a space: `fromit`, "from. It"), the text runs to the end of the
+/// sentence its last character is in (Shady #122 R2-P3-1). Its hit runs,
+/// moved as the text is.
 fn closed_help(help: &str, hits: &[Hit], fit: usize) -> (SharedString, Runs) {
     let lead = settings::first_sentence(help);
     let Some(hit) = hits.iter().filter(|h| h.field == find::HELP).min_by_key(|h| h.start) else {
@@ -719,6 +760,7 @@ fn closed_help(help: &str, hits: &[Hit], fit: usize) -> (SharedString, Runs) {
         }
         false => (0, lead.len(), ""),
     };
+    let to = to.max(settings::sentence_at(help, end.saturating_sub(1)).end);
     let chars = |s: &str| s.chars().count();
     // The line's last character may be its cut's `…`.
     let fit = fit.saturating_sub(1);
@@ -1587,7 +1629,11 @@ impl AppView {
         self.settings_sync(cx);
         let g = g.fit(self.settings.view.borrow().as_ref().map_or([0; 4], |v| v.results.scopes));
         self.glide_step();
-        let list_state = self.settings.view.borrow().as_ref().map(|v| v.list.clone()).expect("the view, synced");
+        let list_state = self.settings.view.borrow().as_ref().map(|v| {
+            v.hold_room();
+            v.list.clone()
+        });
+        let list_state = list_state.expect("the view, synced");
         let weak = cx.weak();
         let palette = *p;
         let items = {
@@ -1623,19 +1669,20 @@ impl AppView {
                 pinned
             })
         };
-        // After the list's layout, before the bar reads its length: a new
-        // width's items hinted again ([`SettingsView::hint`]); the room
+        // After the list's layout, before the bar reads its length: the room
         // after its end as this layout needs it, laid out in the next frame
         // ([`SettingsView::room`]: `request_animation_frame` notifies the
-        // pane drawing).
+        // pane drawing); then a new width's items hinted again
+        // ([`SettingsView::hint`], which drops this layout's measures).
         let hints = {
             let weak = weak.clone();
             canvas(
                 move |_, window, cx| {
                     let Some(app) = weak.upgrade() else { return };
                     if let Some(v) = app.read(cx).settings.view.borrow().as_ref() {
+                        let changed = v.room_after_layout();
                         v.hint(Some(f32::from(v.list.viewport_bounds().size.width)));
-                        if v.room_after_layout() {
+                        if changed {
                             window.request_animation_frame();
                         }
                     }

@@ -2668,6 +2668,12 @@ pub struct AppView {
     /// Every key's presses: an entered card's keys act on new ones only
     /// ([`crate::ask_keys::Presses`]).
     pub(crate) ask_presses: crate::ask_keys::Presses,
+    /// The key on its way is an Esc that came in while a text field
+    /// composed (an IME's marked text, [`AppView::composing_now`]): read as
+    /// it came in, before any binding ran ([`AppView::intercept_keys`]),
+    /// so before the kit's `Escape` ends the composition, and on the path
+    /// where no binding runs. The IME's key (Shady #122 R2-P2-2).
+    pub(crate) esc_ime: bool,
     /// The blocks taken and held on this desk, by session (D8,
     /// [`crate::drafts`]): shared by the panes showing a session.
     pub(crate) block_drafts: crate::drafts::Drafts,
@@ -3312,6 +3318,7 @@ impl AppView {
             #[cfg(test)]
             edit_sends: Vec::new(),
             ask_presses: Default::default(),
+            esc_ime: false,
             block_drafts: Default::default(),
             #[cfg(test)]
             desires: None,
@@ -11043,11 +11050,16 @@ impl Render for AppView {
                 if this.picker_open && ev.keystroke.key == "escape" {
                     this.close_picker(window, cx);
                     cx.stop_propagation();
-                } else if ev.keystroke.key == "escape" && this.settings_menu_close(cx) {
+                } else if ev.keystroke.key == "escape" && !this.esc_ime && this.settings_menu_close(cx) {
                     // Settings' crumb menu, over an open row or a field
-                    // being edited: the menu alone (Shady #122 P2-3).
+                    // being edited: the menu alone (Shady #122 P2-3). Not
+                    // an Esc that came in mid composition, in any text field
+                    // ([`AppView::esc_ime`]): the IME's. Neither the menu
+                    // nor what is under it hears that one; the next Esc, the
+                    // composition over, is theirs, in this order (R2-P2-2).
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"
+                    && !this.esc_ime
                     && (this.gear_menu || this.settings.editing.is_some() || this.settings_opened().is_some())
                 {
                     // The gear's menu, a settings field (left as it was) or an open row.
