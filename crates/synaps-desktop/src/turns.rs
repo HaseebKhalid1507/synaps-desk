@@ -256,6 +256,8 @@ pub(crate) fn mean_height(disp: &[Disp], rows: &[RowCache], m: &Metrics, cpl: f3
         .map(|d| {
             let lines = match d.kind {
                 Kind::User | Kind::Prose | Kind::Note => rows.get(d.item).map_or(1., |r| text_lines(&r.text, cpl)),
+                // Not a row of the transcript's: no lines, no gap.
+                Kind::Head => return 0.,
                 // Folded (its first lines) under its head line.
                 Kind::Event => rows.get(d.item).map_or(1., |r| {
                     let data = r.event.as_ref().is_some_and(|e| e.data.is_some());
@@ -344,10 +346,26 @@ pub(crate) enum Kind {
     Block {
         at: u16,
     },
+    /// The list's head room under the top strip (D9): its first row while
+    /// the strip draws, as tall as the strip ([`AppView::sync_inset`]). The
+    /// list's own, not the transcript's: no item, no label.
+    Head,
 }
 
 /// A day line's row id: its item's, with this bit (item ids count up from 1).
 pub(crate) const DAY_ID: u64 = 1 << 63;
+/// The list's head room's row id ([`Kind::Head`]): no item's, no block's
+/// (row ids keep 59 bits), no day's, no summary's key.
+pub(crate) const HEAD_ID: u64 = 1 << 61;
+
+/// The list's head room row ([`Kind::Head`]).
+pub(crate) const HEAD: Disp = Disp { item: 0, id: HEAD_ID, rev: 0, kind: Kind::Head, gap: Gap::None, who: Who::None };
+
+/// How many of `disp`'s rows lead the transcript's: its head room (D9), if
+/// it has one. The transcript's rows are `disp[head_rows(disp)..]`.
+pub(crate) fn head_rows(disp: &[Disp]) -> usize {
+    usize::from(disp.first().is_some_and(|d| d.kind == Kind::Head))
+}
 
 /// One row of the virtual list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,6 +395,9 @@ impl Disp {
     /// Its item `n` places earlier: the transcript dropped its `n` oldest
     /// (a worker's bound), and this row shows one after them.
     pub(crate) fn shift(&mut self, n: usize) {
+        if self.kind == Kind::Head {
+            return;
+        }
         self.item -= n;
         if let Kind::Summary { end, .. } = &mut self.kind {
             *end -= n;
@@ -1741,6 +1762,8 @@ impl AppView {
             Kind::Answer => self.render_answer(item, d.id, &p, &m),
             Kind::HandBack => self.render_hand_back(item, d.id, &p, &m),
             Kind::Block { at } => self.render_block(item, at, d.id, &p, &m, cx),
+            // The list's own ([`AppView::pane_row`] draws it).
+            Kind::Head => return RowParts::empty(),
         };
         // A run is one card (cards4/proposal.md §3): each of its rows draws
         // its slice, the first and last its edges. The slice (fill,
@@ -1872,7 +1895,7 @@ impl AppView {
             let at = |i: usize| {
                 let (d, row) = (self.panes.cur.disp.get(i)?, self.panes.cur.list.bounds_for_item(i)?);
                 let top = kh * who_of(d, &p, &m).map_or(0., |w| w.2);
-                Some(f32::from(row.top() - b.top()) + self.head_room(i) + gap_of(d.gap, &m) + top)
+                Some(f32::from(row.top() - b.top()) + gap_of(d.gap, &m) + top)
             };
             // Inline, under the top strip if one draws (D9); hanging, in
             // the gutter beside it.
@@ -3115,6 +3138,7 @@ mod tests {
                 Kind::Answer => "answer",
                 Kind::HandBack => "hand-back",
                 Kind::Block { .. } => "block",
+                Kind::Head => "head",
             })
             .collect()
     }

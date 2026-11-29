@@ -2062,6 +2062,14 @@ impl Transcript {
         self.items.get(ix).filter(|i| i.tool.as_ref().is_some_and(|t| t.tool_id == tool_id)).and_then(|i| i.at.as_ref())
     }
 
+    /// The row of call `tool_id` (its tool row's id: the row a block
+    /// anchored at that call draws at), found by its call, never by an
+    /// index of the history (a reattach numbers rows anew).
+    pub fn call_row(&self, tool_id: &str) -> Option<u64> {
+        let ix = self.tools.get(tool_id).copied()?;
+        self.items.get(ix).filter(|i| i.tool.as_ref().is_some_and(|t| t.tool_id == tool_id)).map(|i| i.id)
+    }
+
     /// The conversation it holds (its journal): a compaction, a clear or a
     /// resume moves it on.
     pub fn journal(&self) -> &str {

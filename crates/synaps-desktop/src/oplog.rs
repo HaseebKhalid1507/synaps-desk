@@ -506,11 +506,27 @@ impl AppView {
         }
     }
 
-    /// A line's click: its block, walked to in the focused pane.
+    /// A line's click: its block, walked to in the focused pane, where this
+    /// desk draws it: in the rail if its presentation places it there (an
+    /// agent's section, or one the user pinned there, whatever the agent
+    /// did since), else in the transcript (a row, its tombstone, the top
+    /// strip: D9), as the walk has it here.
     fn oplog_jump(&mut self, id: &Ref, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::walk::At;
         self.oplog_close(window, cx);
         let row = crate::blocks::row_id(id);
-        let at = if self.panes.cur.disp.iter().any(|d| d.id == row) { crate::walk::At::Block(row) } else { crate::walk::At::Rail(row) };
+        let live = self.panes.cur.live;
+        let conv = self.conversation(live);
+        let rail = self.model.lives[live]
+            .transcript
+            .drawn()
+            .and_then(|d| {
+                d.rows.values().flat_map(|r| r.blocks.iter()).chain(d.rail.iter().flatten()).chain(&d.top).find(|s| &s.block.id == id)
+            })
+            .is_some_and(|s| matches!(self.block_desires().placed(&conv, &s.block), cards_spec::board::Place::Rail(_)));
+        let (first, then) = if rail { (At::Rail(row), At::Block(row)) } else { (At::Block(row), At::Rail(row)) };
+        let order = self.walk_order();
+        let at = [first, then].into_iter().find(|a| order.contains(a)).unwrap_or(first);
         if !self.walk_to(at, window, cx) {
             log::info!(target: "synaps_desktop::oplog", "op log: {id} is not in the walk here");
         }
@@ -522,8 +538,9 @@ impl AppView {
     pub(crate) fn oplog_lines(&self) -> Vec<Line> {
         let l = &self.model.lives[self.panes.cur.live];
         let Some(d) = l.transcript.drawn() else { return Vec::new() };
+        // The block on top too (D9), wherever it draws.
         let live: std::collections::HashSet<&Ref> =
-            d.rows.values().flat_map(|r| r.blocks.iter()).chain(d.rail.iter().flatten()).map(|s| &s.block.id).collect();
+            d.rows.values().flat_map(|r| r.blocks.iter()).chain(d.rail.iter().flatten()).chain(&d.top).map(|s| &s.block.id).collect();
         d.log
             .iter()
             .rev()

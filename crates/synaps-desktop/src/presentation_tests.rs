@@ -242,6 +242,7 @@ fn the_files_caps_drop_the_oldest() {
                     to: UserPlace::Transcript,
                     pinned: true,
                     agent: Some(Place::Transcript(usize::MAX)),
+                    call: None,
                 },
                 seq: i as u64,
             });
@@ -289,6 +290,7 @@ fn putting_back_keeps_what_it_puts_back_or_changes_nothing() {
                     to: UserPlace::Transcript,
                     pinned: true,
                     agent: Some(Place::Transcript(usize::MAX)),
+                    call: None,
                 },
                 seq: i as u64,
             })

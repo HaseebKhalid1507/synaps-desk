@@ -5801,7 +5801,7 @@ impl AppView {
         let head = match (summary.and_then(|ix| self.panes.cur.disp.get(ix)), self.panes.cur.metrics_last.get()) {
             (Some(d), Some(m)) => {
                 let g = crate::cards::Geo::of(&m);
-                self.head_room(summary.unwrap_or(1)) + turns::gap_of(d.gap, &m) + g.edge + g.inset + g.row
+                turns::gap_of(d.gap, &m) + g.edge + g.inset + g.row
             }
             _ => 41.,
         };
@@ -7168,9 +7168,11 @@ impl AppView {
                 // scroll on it; the rest syncs as any change does.
                 let trimmed = if sp.start == 0 { front_trimmed(&self.panes.cur.rows, items) } else { 0 };
                 if trimmed > 0 {
-                    let k = self.panes.cur.disp.partition_point(|d| d.item < trimmed);
-                    self.panes.cur.list.splice(0..k, 0);
-                    self.panes.cur.disp.drain(..k);
+                    // Under the list's head room (D9), if it has one.
+                    let lead = turns::head_rows(&self.panes.cur.disp);
+                    let k = lead + self.panes.cur.disp[lead..].partition_point(|d| d.item < trimmed);
+                    self.panes.cur.list.splice(lead..k, 0);
+                    self.panes.cur.disp.drain(lead..k);
                     self.panes.cur.disp.iter_mut().for_each(|d| d.shift(trimmed));
                     self.panes.cur.rows.drain(..trimmed);
                     // The cut runs' summaries and folds go with them.
@@ -7571,7 +7573,9 @@ impl AppView {
         );
         let new = crate::cards::mark_edges(crate::authorize::with_prompts(new, &prompts, start));
         self.panes.cur.summaries.update(&new, items, &self.panes.cur.rows);
-        let at = self.panes.cur.disp.partition_point(|d| d.item < start);
+        // The transcript's rows, under the list's head room (D9).
+        let lead = turns::head_rows(&self.panes.cur.disp);
+        let at = lead + self.panes.cur.disp[lead..].partition_point(|d| d.item < start);
         let mut folded = None;
         if let Some((range, count)) = turns::diff(&self.panes.cur.disp[at..], &new) {
             let (old, fresh) = (&self.panes.cur.disp[at + range.start..at + range.end], &new[range.start..range.start + count]);
@@ -7625,7 +7629,7 @@ impl AppView {
         // A full build per sync: bounded, so long sessions stay usable in dev builds.
         debug_assert!(
             items.len() > 2_000
-                || self.panes.cur.disp
+                || self.panes.cur.disp[turns::head_rows(&self.panes.cur.disp)..]
                     == crate::cards::mark_edges(crate::authorize::with_prompts(
                         turns::build_with(
                             items,
@@ -9460,12 +9464,8 @@ impl AppView {
         let slack = self.tail_slack(self.over_held_row(window));
         let geo = crate::cards::Geo::of(&m);
         self.panes.cur.metrics_last.set(Some(m));
-        // The first row's head room under the top strip (D9), measured
-        // again as it changes, before the list's layout.
-        let head = self.strip_shown().map_or(0., |_| crate::top_strip::strip_h(&m) + 1.);
-        if self.panes.cur.head.replace(head) != head {
-            self.panes.cur.list.remeasure_items(0..1);
-        }
+        // The list's head room under the top strip (D9), before its layout.
+        self.sync_inset(&m);
         let id = self.panes.cur.id;
         // The bar held (S3, S6, a divider: below), or the rows the list
         // draws this frame, on one that re-wraps them (`rehint`, below).
@@ -9732,6 +9732,10 @@ impl AppView {
     /// Row `ix` of the pane acted on's list, with a folding run's room under
     /// its summary and the room an answered card gave up under the last.
     fn pane_row(&mut self, ix: usize, gaps: &[(FoldGap, f32)], slack: f32, geo: crate::cards::Geo, cx: &mut Context<Self>) -> AnyElement {
+        // The list's head room under the top strip (D9): its height alone.
+        if self.panes.cur.disp.get(ix).is_some_and(|d| d.kind == Kind::Head) {
+            return div().w_full().h(px(self.panes.cur.inset.h)).debug_selector(|| "list-head".into()).into_any_element();
+        }
         let this = self;
         let row = this.render_disp(ix, cx);
         let mut el = this.arrive(ix, row);
@@ -9749,23 +9753,11 @@ impl AppView {
             el = div().w_full().child(el).child(room).into_any_element();
         }
         // The room an answered card gave up, under the last row.
-        let el = match Some(slack).filter(|s| *s > 0. && ix + 1 == this.panes.cur.disp.len()) {
+        match Some(slack).filter(|s| *s > 0. && ix + 1 == this.panes.cur.disp.len()) {
             // Whole pixels: the slack is a row's height too.
             Some(s) => div().w_full().child(el).child(div().h(px(s.round())).debug_selector(|| "fold-slack".into())).into_any_element(),
             None => el,
-        };
-        match this.head_room(ix) {
-            0. => el,
-            h => div().w_full().pt(px(h)).child(el).into_any_element(),
         }
-    }
-
-    /// The head room over display row `ix` (D9): over the first, while the
-    /// top strip draws, its height and its rule, so the transcript's start
-    /// reads clear of it at the list's top. Rows past it never move: the
-    /// strip is a layer over them ([`crate::top_strip`]).
-    pub(crate) fn head_room(&self, ix: usize) -> f32 {
-        if ix == 0 { self.panes.cur.head.get() } else { 0. }
     }
 
     /// One pane's state brought to this frame (split panes step 3), before

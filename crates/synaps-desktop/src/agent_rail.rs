@@ -363,9 +363,10 @@ impl Layout {
 }
 
 /// A block the board holds as a live top-level block, wherever it is
-/// (the rail's slots, the transcript's rows): a user placement's.
+/// (the rail's slots, the transcript's rows, on top: D9): a user
+/// placement's.
 fn top_level<'a>(d: &'a Drawn, id: &Ref) -> Option<&'a Shown> {
-    d.rail.iter().flatten().chain(d.rows.values().flat_map(|r| r.blocks.iter())).find(|s| &s.block.id == id)
+    d.rail.iter().flatten().chain(d.rows.values().flat_map(|r| r.blocks.iter())).chain(&d.top).find(|s| &s.block.id == id)
 }
 
 /// What the rail draws of board `d` (§4): the slots' sections in drawing

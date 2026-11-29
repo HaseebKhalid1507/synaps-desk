@@ -8,9 +8,14 @@
 //! - **Where.** Across the column, from the list's top. The labels pinned
 //!   inline (F8) pin under it; hanging ones keep the gutter beside it.
 //!   [`AppView::sticky_inset`] counts it, so a row brought into view (the
-//!   walk, a card, a prompt) clears it. The first row has head room under
-//!   it ([`AppView::head_room`]), so the transcript's start reads clear of
-//!   it at the list's top; rows past the first never move for it.
+//!   walk, a card, a prompt) clears it. The list has head room under it
+//!   while it draws, a row of the list's own over the transcript's first
+//!   ([`AppView::sync_inset`]), so the transcript's start reads clear of it
+//!   at the list's top. No row of the transcript's changes height for it.
+//!   Scrolled into the transcript, its coming and going moves nothing on
+//!   screen (the list's scroll anchor keeps the rows still). At the very
+//!   top, the transcript slides clear of it over ~150 ms on the app's
+//!   easing, and back as it goes; at once in Reduced and Off.
 //! - **What.** Two lines, each one line high whatever its content
 //!   ([`strip_h`]). Line 1 has the life glyph, the title, the kind and
 //!   `rN`, and a status's state word. Line 2 has a status's text, its
@@ -34,7 +39,8 @@
 //!   for it: unpinning is presentation, never a move.
 //! - **The cap of 1** is the board's (B7): a second put on top draws at its
 //!   call, marked `op skipped`, and a move there is skipped and logged.
-//! - **Motion.** Placement, not motion: it asks for no frame. Its values
+//! - **Motion.** Placement: at rest it asks for no frame (its head room's
+//!   slide, at the very top, ends). Its values
 //!   glow once when bound, as the row's do (the same keys). Its glyph beats
 //!   on the beat layer, which the band's cover leaves it
 //!   ([`crate::sticky::Layer`]).
@@ -67,10 +73,106 @@ pub(crate) fn strip_h(m: &Metrics) -> f32 {
     Geo::of(m).line * STRIP_LINES as f32 + 2. * pad_y(m)
 }
 
+/// The list's head room under the strip (module docs): a row of the
+/// list's own at its top while the strip draws ([`crate::turns::HEAD`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Inset {
+    /// The list it is of ([`crate::pane::Pane::list_gen`]): on another
+    /// (a tab, a pane, a reset), what it is there, placed at once.
+    pub list: u64,
+    /// Its height this frame.
+    pub h: f32,
+    /// Its slide at the very top: from, to, since.
+    pub slide: Option<(f32, f32, std::time::Instant)>,
+}
+
 /// The hover actions it offers (module docs).
 pub(crate) const STRIP_ACTS: [(Hover, &str); 2] = [(Hover::Pin, "unpin"), (Hover::Dismiss, "×")];
 
 impl AppView {
+    /// The list's head room under the strip, before the list's layout
+    /// (module docs): the strip's height and its rule while one draws, a
+    /// row of the list's own over the transcript's first. It comes and goes
+    /// with the strip: scrolled into the transcript, at once, under the
+    /// scroll anchor (GPUI's splice keeps the rows under the view still);
+    /// at the very top, sliding the transcript ([`motion::RAPID`] on
+    /// [`motion::ease::OUT`], spatial: at once in Reduced and Off), its row
+    /// gone at its slide's end.
+    pub(crate) fn sync_inset(&mut self, m: &Metrics) {
+        use crate::turns::{HEAD, head_rows};
+        use gpui_kit::ListOffset;
+        let want = self.strip_shown().map(|_| strip_h(m) + 1.);
+        let now = self.fx.now();
+        let fx = &self.fx;
+        let k = |since| fx.shot(Some(since), std::time::Duration::ZERO, motion::RAPID, &motion::ease::OUT, motion::Kind::Spatial);
+        let pane = &mut self.panes.cur;
+        let list = pane.list_gen;
+        let has = head_rows(&pane.disp) == 1;
+        let was = pane.inset.h;
+        // Another list (a tab, a pane, a reset): as it is there, at once.
+        let fresh = pane.inset.list != list;
+        let mut i = if fresh { Inset { list, h: if has { want.unwrap_or(0.) } else { 0. }, slide: None } } else { pane.inset };
+        let step = |i: &mut Inset| {
+            if let Some((from, to, since)) = i.slide {
+                let k = k(since);
+                i.h = if k >= 1. { to } else { from + (to - from) * k };
+                if k >= 1. {
+                    i.slide = None;
+                }
+            }
+        };
+        step(&mut i);
+        let following = pane.list.is_following_tail();
+        // The view's top, px into the list; at the very top, or following a
+        // tail that fits (drawn from the list's top: a long one's top is
+        // out of view, where its slide shows nothing).
+        let at = -f32::from(pane.list.scroll_px_offset_for_scrollbar().y);
+        let top = !fresh && (following || at <= 0.5);
+        match (has, want) {
+            (false, Some(to)) => {
+                pane.disp.insert(0, HEAD);
+                pane.list.splice(0..0, 1);
+                if top && !following {
+                    // GPUI's splice moved the view's anchor past it: on it,
+                    // so the transcript slides under it as it opens.
+                    pane.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                }
+                i.h = if top { 0. } else { to };
+                i.slide = top.then_some((0., to, now));
+            }
+            (true, None) if !i.slide.is_some_and(|s| s.1 == 0.) => {
+                // What of it shows, from the view's top: it closes from
+                // there, the view on its top (where it is on screen).
+                let shows = if following { i.h } else { (i.h - at).max(0.) };
+                if !fresh && shows > 0.5 {
+                    if !following && at > 0. {
+                        pane.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                    }
+                    (i.h, i.slide) = (shows, Some((shows, 0., now)));
+                } else {
+                    (i.h, i.slide) = (0., None);
+                }
+            }
+            // Back mid-slide: on from where it is; a new text size: at once.
+            (true, Some(to)) if i.slide.map_or(i.h, |s| s.1) != to => match i.slide {
+                Some(_) => i.slide = Some((i.h, to, now)),
+                None => i.h = to,
+            },
+            _ => {}
+        }
+        step(&mut i);
+        if head_rows(&pane.disp) == 1 && want.is_none() && i.slide.is_none() {
+            // Closed: its row goes (the view, on it, comes to the
+            // transcript's first row: where it already is).
+            pane.disp.remove(0);
+            pane.list.splice(0..1, 0);
+            i.h = 0.;
+        } else if has && i.h != was {
+            pane.list.remeasure_items(0..1);
+        }
+        pane.inset = i;
+    }
+
     /// The block on top of board `d` if it draws as store `live`'s strip:
     /// it isn't unpinned on this desk (`p`), nor dismissed (then it draws
     /// at its anchor, its tombstone).
@@ -100,28 +202,42 @@ impl AppView {
     /// box: its element, and how much of the list it covers (its height and
     /// its rule). `None`: no strip draws.
     pub(crate) fn top_strip(&self, cx: &mut Context<Self>) -> Option<(AnyElement, f32)> {
-        let s = self.strip_shown()?;
+        let live = self.strip_shown()?;
         let (p, m, lay) = (theme::palette(cx), theme::metrics(cx), self.panes.cur.layout);
         let g = Geo::of(&m);
         let h = strip_h(&m);
-        let (id, tag) = (row_id(&s.block.id), s.block.tag);
+        let (id, tag) = (row_id(&live.block.id), live.block.tag);
         let pane = self.panes.cur.id;
-        let streaming = self.model.lives[self.panes.cur.live].shown().busy();
+        // A past revision in the walk's view (D7, §3.6) draws here, as in its
+        // row: its body from the re-fold scratch once there, its label in
+        // place of `rN`; until then (or if it can't be had) line 1 says so
+        // and line 2 is empty. Never the live block under a past label, and
+        // `R` restores what this draws ([`AppView::restore`] reads the same).
+        let past = self.walk_past(id);
+        let wait = past.as_ref().and_then(|v| v.wait());
+        let s = past.as_ref().and_then(|v| v.ready().cloned()).unwrap_or_else(|| live.clone());
+        let streaming = past.is_none() && self.model.lives[self.panes.cur.live].shown().busy();
         let b0 = &s.block;
         let (life, word) = life_of(&b0.body, streaming);
-        // The row's glow keys: unpinned, it glows on as its row.
-        let glow = |field: u64, v: u64, c: Hsla| self.fx.glow(motion::key(GLOW_KEYS, id ^ field.rotate_left(13)), v, c);
+        // The row's glow keys: unpinned, it glows on as its row; a past
+        // revision has its own (stepping never glows).
+        let gid = id ^ self.past_salt(id);
+        let glow = |field: u64, v: u64, c: Hsla| self.fx.glow(motion::key(GLOW_KEYS, gid ^ field.rotate_left(13)), v, c);
         let title_c = glow(1, bound_value(&s, |_| s.bound.as_ref().map(|b| b.title.clone())), p.prose_t);
         let word_c = glow(2, bound_value(&s, |b| life_of(b, true).1), word_color(life, &p));
         let fit = crate::blocks::Fit::of(lay.column);
-        let rev = if b0.pending { "pending".to_string() } else { format!("{} · r{}", b0.body.kind().as_str(), b0.rev) };
+        let rev = match &past {
+            Some(v) => v.head(),
+            None if b0.pending => "pending".to_string(),
+            None => format!("{} · r{}", b0.body.kind().as_str(), b0.rev),
+        };
         let line = |d: Div| d.h(px(g.line)).w_full().gap(px(g.gap)).items_center().whitespace_nowrap().overflow_hidden();
         let cut = |d: Div| d.min_w_0().flex_shrink(1.).overflow_hidden().text_ellipsis();
         // Its hover actions, over line 1's end; the lease's note there
         // instead while it says something (as a header's).
         let says = self.block_says(id, &g, p.card_d, &p, &m);
         let hovered = self.panes.cur.lease.head.filter(|h| h.0 == id).map(|h| h.1);
-        let acts = hovered.filter(|_| says.is_none() && self.block_desires().wired()).map(|since| {
+        let acts = hovered.filter(|_| says.is_none() && past.is_none() && self.block_desires().wired()).map(|since| {
             self.hover_actions(id, since, &STRIP_ACTS, p.card_d, &p, |act, el| {
                 let press =
                     crate::lease::Press { at: crate::lease::Target { row: id, tag }, act: crate::lease::Act::Hover(act), group: None };
@@ -146,23 +262,31 @@ impl AppView {
             .font_family(fonts::SANS)
             .text_px(m.label)
             .debug_selector(move || format!("top-strip-head {id}"))
-            .child(div().flex_none().child(glyph::indicator(
-                &self.fx,
-                life,
-                p.card_d,
-                &p,
-                self.fx.col(pane).change(motion::Tag::Outcome, id, life.code(), None),
-                None,
-            )))
-            .child(
-                cut(div())
+            .when(wait.is_none(), |d| {
+                d.child(div().flex_none().child(glyph::indicator(
+                    &self.fx,
+                    life,
+                    p.card_d,
+                    &p,
+                    self.fx.col(pane).change(motion::Tag::Outcome, gid, life.code(), None),
+                    None,
+                )))
+            })
+            .child(match &wait {
+                // `loading r1…`, `r1 unavailable · why`: in its title's place.
+                Some(w) => {
+                    let t = format!("top-strip-past-wait {id} {w}");
+                    cut(div()).text_color(p.dim_t).debug_selector(move || t.clone()).child(w.clone())
+                }
+                None => cut(div())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(title_c)
                     .debug_selector(move || format!("top-strip-title {id}"))
                     .child(title_of(&s)),
-            )
+            })
             .child(div().flex_1().min_w(px(8.)))
-            .when(fit.rev, |d| {
+            // A past revision's label always: it says what the strip draws.
+            .when(fit.rev || past.is_some(), |d| {
                 let t = format!("top-strip-rev {id} {rev}");
                 d.child(
                     div()
@@ -174,10 +298,14 @@ impl AppView {
                         .child(rev.clone()),
                 )
             })
-            .when_some(word.filter(|_| fit.word), |d, w| d.child(div().flex_none().text_px(m.meta).text_color(word_c).child(w)))
+            .when_some(word.filter(|_| fit.word && wait.is_none()), |d, w| {
+                d.child(div().flex_none().text_px(m.meta).text_color(word_c).child(w))
+            })
             .children(says)
             .children(acts);
         let second = match &b0.body {
+            // Waiting for its past revision: nothing of the live one.
+            _ if wait.is_some() => line(h_flex()),
             Body::Status(st) => {
                 let text_c = glow(3, bound_value(&s, |b| if let Body::Status(x) = b { Some(x.text.clone()) } else { None }), p.prose_t);
                 let detail_c = glow(4, bound_value(&s, |b| if let Body::Status(x) = b { Some(x.detail.clone()) } else { None }), p.dim_t);

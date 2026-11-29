@@ -165,6 +165,8 @@ fn the_transcripts_start_reads_clear_of_the_strip(cx: &mut TestAppContext) {
     let (w, view) = blocks_at(cx, 1280.);
     round(cx, w, &view, &[("toolu_top1", goal(), true)]);
     scroll_to(cx, w, &view, 0);
+    // Its head room's slide (at the very top) ended.
+    wait(cx, w, &view, 300);
     let s = strip(cx, w, "goal");
     assert!(s.is_some(), "the strip drawn");
     let s = s.unwrap();
@@ -178,6 +180,7 @@ fn the_transcripts_start_reads_clear_of_the_strip(cx: &mut TestAppContext) {
     act(cx, w, "goal", "unpin");
     away(cx, w, &view);
     scroll_to(cx, w, &view, 0);
+    wait(cx, w, &view, 300);
     let label = drawn(cx, w, format!("label {first}"));
     assert_eq!(room - (label.top() - list.top()), s.size.height, "unpinned: the room gone, {room:?}");
 }
@@ -521,6 +524,9 @@ fn an_agent_move_keeps_an_unpinned_block_where_the_user_put_it(cx: &mut TestAppC
     assert_eq!(in_list(cx, &view, "goal").map(|x| x.1), Some(a), "a restart keeps A");
     enter(cx, w, &view);
     walk_up(cx, w, &view, At::Block(g));
+    // Its ring's fade begun: a frame of the motion clock.
+    wait(cx, w, &view, 200);
+    assert!(painted(cx, &view).is_some(), "its ring painted at A");
     press(cx, w, "p");
     landed(cx, w, &view);
     assert!(strip(cx, w, "goal").is_some(), "p again: the agent's placement, on top");

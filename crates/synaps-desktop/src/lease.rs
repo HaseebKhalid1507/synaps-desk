@@ -256,15 +256,19 @@ fn find(d: &Drawn, row: u64) -> Option<(u64, usize, &Shown)> {
     })
 }
 
-/// [`find`], or among the rail's sections `pinned` puts into the
+/// [`find`] as the rows draw it (a block of a row's own drawn elsewhere
+/// isn't there: D9), or among the blocks `pinned` puts into the
 /// transcript (after their row's own blocks).
 fn find_in<'a>(d: &'a Drawn, pinned: &'a crate::blocks::Pinned, row: u64) -> Option<(u64, usize, &'a Shown)> {
-    find(d, row).or_else(|| {
-        pinned.iter().find_map(|(item, list)| {
-            let j = list.iter().position(|s| crate::blocks::row_id(&s.block.id) == row)?;
-            Some((*item, d.rows.get(item).map_or(0, |r| r.blocks.len()) + j, &list[j]))
+    let own = |item: u64| pinned.own(item, d.rows.get(&item).map_or(&[][..], |r| &r.blocks[..]));
+    find(d, row)
+        .and_then(|(item, _, _)| own(item).enumerate().find(|(_, s)| crate::blocks::row_id(&s.block.id) == row).map(|(j, s)| (item, j, s)))
+        .or_else(|| {
+            pinned.iter().find_map(|(item, list)| {
+                let j = list.iter().position(|s| crate::blocks::row_id(&s.block.id) == row)?;
+                Some((*item, own(*item).count() + j, &list[j]))
+            })
         })
-    })
 }
 
 /// Block row `row` on board `d`, a top-level block or a group's member,
@@ -360,9 +364,9 @@ impl AppView {
             // A row's blocks as drawn: their shapes and looks, its own then
             // the sections put there, the first `n`.
             let drawn = |d: &Drawn, pinned: &crate::blocks::Pinned, n: usize, look: &dyn Fn(&Shown) -> u64| {
-                let own = d.rows.get(&id).map_or(&[][..], |r| &r.blocks[..]);
+                let own = pinned.own(id, d.rows.get(&id).map_or(&[][..], |r| &r.blocks[..]));
                 let theirs = pinned.get(&id).map_or(&[][..], Vec::as_slice);
-                hash(own.iter().chain(theirs).take(n).map(|s| (shape(s, &g), look(s))).collect::<Vec<_>>())
+                hash(own.chain(theirs).take(n).map(|s| (shape(s, &g), look(s))).collect::<Vec<_>>())
             };
             if id == oi {
                 // Its own anchor: the blocks before it there.
