@@ -290,6 +290,23 @@ pub(crate) struct SettingsView {
     hint: Cell<(f32, f32)>,
     /// A row's guess in the form last drawn ([`Geo::row_guess`]).
     row: Cell<f32>,
+    /// Tests: each row's help as it was last drawn, its text and its hit
+    /// runs, by key; kept once a test asks (`Some`).
+    #[cfg(test)]
+    pub(crate) helps: RefCell<Option<std::collections::HashMap<&'static str, DrawnHelp>>>,
+}
+
+/// Tests: a row's help as drawn: the text it was handed (its selector's),
+/// what its line shows of that, and that's hit runs.
+#[cfg(test)]
+pub(crate) type DrawnHelp = (String, String, Vec<std::ops::Range<usize>>);
+
+#[cfg(test)]
+impl SettingsView {
+    /// Tests: the height the list gives a row it hasn't drawn.
+    pub(crate) fn row_guess(&self) -> f32 {
+        self.row.get()
+    }
 }
 
 /// An item's height before the list draws it (Shady #118 A2): the list's
@@ -336,6 +353,8 @@ impl SettingsView {
             glide: None,
             hint: Cell::new((0., f32::NAN)),
             row: Cell::new(88.),
+            #[cfg(test)]
+            helps: RefCell::default(),
         }
     }
 
@@ -395,6 +414,7 @@ impl SettingsView {
             glide: _,
             hint: _,
             row: _,
+            helps: _,
         } = self;
         size_of::<Self>() - size_of::<Inventory>() - size_of::<Results>() - size_of::<Search>() - size_of::<Writes>()
             + inv.retained()
@@ -1992,6 +2012,12 @@ impl AppView {
             }
             None => (lead.into(), Runs::of(hits, find::HELP, 0, lead.len(), 0)),
         };
+        #[cfg(test)]
+        if let Some(v) = self.settings.view.borrow().as_ref()
+            && let Some(h) = v.helps.borrow_mut().as_mut()
+        {
+            h.insert(key, (help.to_string(), help.to_string(), help_runs.iter().collect()));
+        }
         let (label_runs, key_runs) = (Runs::of(hits, find::LABEL, 0, r.label.len(), 0), Runs::of(hits, find::KEY, 0, r.key.len(), 0));
         let id = row_name(r);
         let name: SharedString = key.into();

@@ -507,3 +507,624 @@ fn settings_churn_holds_no_growth(cx: &mut TestAppContext) {
         assert_eq!(pg.view.read_with(cx, |v, _| v.settings.retained_view()), 0, "round {round}: closed, nothing held");
     }
 }
+
+// ── Round 2 (Shady #122): the legal minimum, a short last category, the
+// crumb menu's dismissal, the closed row's one line ──────────────────────
+
+/// Where the Settings pane is drawn.
+fn pane_box(cx: &mut TestAppContext, w: AnyWindowHandle) -> Bounds<Pixels> {
+    at(cx, w, "settings-pane")
+}
+
+/// `b` inside `outer` (to half a pixel), and not empty.
+fn inside(b: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+    let e = px(0.5);
+    b.size.width > px(0.)
+        && b.size.height > px(0.)
+        && b.left() >= outer.left() - e
+        && b.right() <= outer.right() + e
+        && b.top() >= outer.top() - e
+        && b.bottom() <= outer.bottom() + e
+}
+
+/// `a` and `b` share no area (to half a pixel).
+fn apart(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    let e = px(0.5);
+    a.right() <= b.left() + e || b.right() <= a.left() + e || a.bottom() <= b.top() + e || b.bottom() <= a.top() + e
+}
+
+/// Two split panes in a `size` window, Settings in the left one: its
+/// neighbour, a session, is right of it (what overflows Settings would
+/// overflow into it).
+fn split_page(cx: &mut TestAppContext, name: &str, size: (f32, f32)) -> Page {
+    let pg = window(cx, name, size);
+    let w = pg.w;
+    changed(cx, &pg, |v| v.app_settings.split = true);
+    press(cx, w, "ctrl-\\");
+    land(cx, &pg);
+    assert_eq!(pg.view.read_with(cx, |v, _| v.reading_order().len()), 2, "two panes");
+    press(cx, w, "alt-1");
+    settle(cx, w, 8);
+    open_settings(cx, &pg);
+    let (b, centre) = (pane_box(cx, w), pg.view.read_with(cx, |v, _| v.reading_order()[0]));
+    assert_eq!(pg.view.read_with(cx, |v, _| v.panes.focused), centre, "Settings in the left pane");
+    assert!(f32::from(b.left()) < size.0 / 2., "the left pane: {b:?}");
+    pg
+}
+
+/// The split's Settings pane (the left) `target` px wide: the root split's
+/// shares set so, the layout landed.
+fn split_to(cx: &mut TestAppContext, pg: &Page, target: f32) {
+    for _ in 0..6 {
+        let p = f32::from(pane_box(cx, pg.w).size.width);
+        if (p - target).abs() < 0.5 {
+            assert_eq!(pane(cx, pg).0, p, "P: the pane drawn");
+            return;
+        }
+        changed(cx, pg, |v| {
+            let fit = |n: &mut crate::split::Node| {
+                if let crate::split::Node::Split { ratios, .. } = n {
+                    let total: f32 = ratios.iter().sum();
+                    ratios[0] *= target / p;
+                    ratios[1] = total - ratios[0];
+                }
+            };
+            fit(&mut v.panes.tree);
+            fit(&mut v.panes.drawn);
+        });
+        land(cx, pg);
+    }
+    panic!("the pane never {target} px: {:?}", pane_box(cx, pg.w));
+}
+
+/// The window resized to `size`, drawn.
+fn resize(cx: &mut TestAppContext, pg: &Page, size: (f32, f32)) {
+    gpui_kit::VisualTestContext::from_window(pg.w, cx).simulate_resize(gpui_kit::size(px(size.0), px(size.1)));
+    settle(cx, pg.w, 8);
+    land(cx, pg);
+}
+
+/// What a user clicks in the head and the tree or crumb: each inside the
+/// pane, none over another. Searching, the result count is in its field.
+fn head_fits(cx: &mut TestAppContext, pg: &Page, what: &str) {
+    let w = pg.w;
+    let pb = pane_box(cx, w);
+    let mut boxes: Vec<(String, Bounds<Pixels>)> =
+        ["All", "App", "Session", "Daemon"].iter().map(|t| format!("settings-scope {t}")).map(|s| (s.clone(), at(cx, w, &s))).collect();
+    boxes.push(("settings-find".into(), at(cx, w, "settings-find")));
+    let tree = drawn(cx, w, "settings-tree");
+    let nav = if tree { "settings-tree" } else { "settings-crumb-menu" };
+    boxes.push((nav.into(), at(cx, w, nav)));
+    for (s, b) in &boxes {
+        assert!(inside(*b, pb), "{what}: {s} inside the pane: {b:?} in {pb:?}");
+    }
+    for (i, (s, a)) in boxes.iter().enumerate() {
+        for (t, b) in &boxes[i + 1..] {
+            assert!(apart(*a, *b), "{what}: {s} and {t} apart: {a:?} {b:?}");
+        }
+    }
+    let q = pg.view.read_with(cx, |v, _| v.settings_query());
+    if !q.is_empty() {
+        let n = listed(cx, pg).0.len();
+        let said = if n == 1 { "1 result".to_string() } else { format!("{n} results") };
+        let (count, field) = (at(cx, w, &format!("settings-results = {said}")), at(cx, w, "settings-find"));
+        assert!(inside(count, field), "{what}: the result count in its field: {count:?} {field:?}");
+        assert!(f32::from(field.size.width - count.size.width) >= 120., "{what}: room to type beside the count: {field:?} {count:?}");
+    }
+    if !tree {
+        let menu = at(cx, w, "settings-crumb-menu");
+        assert!(f32::from(menu.size.width) >= 80., "{what}: the crumb menu's button usable: {menu:?}");
+    }
+}
+
+/// A real split dragged through the plan's breakpoints, from the legal
+/// minimum (`PANE_MIN_W`, 320) up: at each, empty and searching, every
+/// scope, the find, the tree or the crumb menu inside the pane and none
+/// over another; the form each width is (no tree under 880, the tree 200
+/// then 240 from 1180, the control on its own line under 640); and a row's
+/// control inside its row and the pane. At 320, tall and short (the
+/// compact head's threshold, 760): the same.
+#[gpui_kit::test]
+fn settings_fits_its_pane_through_the_breakpoints(cx: &mut TestAppContext) {
+    // Wide enough for an 1180 px Settings pane beside a session's.
+    let tall = (2560., 1080.);
+    let pg = split_page(cx, "fit-split", tall);
+    let w = pg.w;
+    assert_eq!(crate::split::PANE_MIN_W, 320., "the legal minimum");
+    for target in [320., 639., 640., 879., 880., 1179., 1180.] {
+        split_to(cx, &pg, target);
+        for q in ["", "bash"] {
+            find(cx, w, q);
+            head_fits(cx, &pg, &format!("{target}, “{q}”"));
+        }
+        let tree = painted(cx, w, "settings-tree");
+        assert_eq!(tree.is_some(), target >= 880., "{target}: the tree from 880");
+        if let Some(t) = tree {
+            assert_eq!(f32::from(t.size.width), if target >= 1180. { 240. } else { 200. }, "{target}: the tree's width");
+        }
+        find(cx, w, "motion");
+        let (row, help, control) = (at(cx, w, "row app-motion"), at(cx, w, "help motion"), at(cx, w, "choice motion = reduced"));
+        assert_eq!(control.top() >= help.bottom(), target < 640., "{target}: the control on its own line under 640");
+        assert!(inside(control, row) && inside(row, pane_box(cx, w)), "{target}: the control in its row, in the pane: {control:?} {row:?}");
+    }
+    // The compact head's threshold at 320: a pane 760 tall, then 759.
+    split_to(cx, &pg, 320.);
+    for h in [760., 759.] {
+        resize(cx, &pg, (tall.0, h + crate::chrome::TOP));
+        split_to(cx, &pg, 320.);
+        assert_eq!(pg.view.read_with(cx, |v, _| v.view_height[0]), h, "the pane {h} tall");
+        for q in ["", "bash"] {
+            find(cx, w, q);
+            head_fits(cx, &pg, &format!("320 × {h}, “{q}”"));
+        }
+        let (field, scopes) = (at(cx, w, "settings-find"), at(cx, w, "settings-scopes"));
+        assert!(field.bottom() <= scopes.top(), "320 × {h}: the find over the scope bar");
+    }
+}
+
+/// At the legal minimum, 320 px: each scope clicked is chosen; the crumb
+/// menu opens inside the pane and its pick jumps; a choice, a text field
+/// and an open row's wrapping options stay in their row and the pane; a
+/// help hit past the one line stays in view. A click in the neighbour
+/// beside it is the neighbour's: Settings sees none of it. At the shortest
+/// legal pane (a 420 px window), the menu fits the pane and scrolls to its
+/// last entry.
+#[gpui_kit::test]
+fn the_legal_minimum_keeps_every_control_usable(cx: &mut TestAppContext) {
+    let pg = split_page(cx, "min-320", WIDE);
+    let w = pg.w;
+    record_helps(cx, &pg);
+    split_to(cx, &pg, 320.);
+    let pb = pane_box(cx, w);
+    // The block keeps its margins, 24 px a side.
+    let bar = at(cx, w, "settings-scopes");
+    assert!(bar.left() - pb.left() >= px(23.5) && pb.right() - bar.right() >= px(23.5), "the block's margins: {bar:?} in {pb:?}");
+    for tab in ["App", "Session", "Daemon", "All"] {
+        let b = at(cx, w, &format!("settings-scope {tab}"));
+        assert!(inside(b, pb), "{tab} inside: {b:?}");
+        click(cx, w, &format!("settings-scope {tab}"));
+        assert_eq!(chosen(cx, w), [tab], "{tab} chosen");
+    }
+    let menu = at(cx, w, "settings-crumb-menu");
+    assert!(inside(menu, pb), "the crumb menu's button inside: {menu:?}");
+    click(cx, w, "settings-crumb-menu");
+    let list = at(cx, w, "settings-crumb-list");
+    assert!(inside(list, pb), "the menu inside the pane: {list:?} in {pb:?}");
+    let pick = "settings-tree This session › Limits";
+    reach_in(cx, w, "settings-crumb-list", pick);
+    assert!(inside(at(cx, w, pick), list), "its entry inside it");
+    click(cx, w, pick);
+    assert!(!drawn(cx, w, "settings-crumb-list"), "picked: closed");
+    assert!(drawn(cx, w, "settings-crumb-menu-words = Session › Limits"), "jumped there");
+    // Controls in their rows: a choice, a text field (open, editing), an
+    // open row's wrapping options.
+    find(cx, w, "motion");
+    let row = at(cx, w, "row app-motion");
+    for o in ["full", "reduced", "off"] {
+        let b = at(cx, w, &format!("choice motion {o}"));
+        assert!(inside(b, row) && inside(b, pb), "motion's {o} in its row: {b:?} {row:?}");
+    }
+    find(cx, w, "dash url");
+    click(cx, w, "field-dash-url");
+    assert!(pg.view.read_with(cx, |v, _| v.settings.editing.is_some()), "the dash URL being edited");
+    let (row, field) = (at(cx, w, "row app-dash"), at(cx, w, "field-dash-url"));
+    assert!(inside(field, row) && inside(field, pb), "the field in its row: {field:?} {row:?}");
+    press(cx, w, "escape");
+    find(cx, w, "text size");
+    click(cx, w, "dropdown text-size");
+    let row = at(cx, w, "row app-text");
+    let steps: Vec<String> = crate::theme::TEXT_STEPS.iter().map(|s| format!("option text-size {s}")).collect();
+    for s in &steps {
+        let b = at(cx, w, s);
+        assert!(inside(b, row) && inside(b, pb), "{s} in its row: {b:?} {row:?}");
+    }
+    click(cx, w, "help text_size");
+    // A help hit past what one line shows: in view.
+    find(cx, w, "highlighted");
+    hit_in_view(cx, &pg, crate::recall::SETTING, "highlighted");
+    // The neighbour's: a click just right of the pane, level with the
+    // scope bar and with a row.
+    find(cx, w, "");
+    click(cx, w, "settings-scope App");
+    let (bar, centre) = (at(cx, w, "settings-scopes"), pg.view.read_with(cx, |v, _| v.panes.focused));
+    for y in [bar.center().y, pb.center().y] {
+        let at = point(pb.right() + px(24.), y);
+        mouse(cx, w, at, false);
+        input(
+            cx,
+            w,
+            PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+        );
+        input(
+            cx,
+            w,
+            PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+        );
+        settle(cx, w, 8);
+    }
+    assert_ne!(pg.view.read_with(cx, |v, _| v.panes.focused), centre, "the neighbour focused");
+    assert_eq!(chosen(cx, w), ["App"], "Settings' scope untouched");
+    assert!(
+        pg.view.read_with(cx, |v, _| !v.settings.view.borrow().as_ref().is_some_and(|s| s.menu) && v.settings_opened().is_none()),
+        "no menu, no row opened"
+    );
+    // The shortest legal pane: the menu in it, scrolling to its end.
+    press(cx, w, "alt-1");
+    resize(cx, &pg, (1920., 420.));
+    split_to(cx, &pg, 320.);
+    let pb = pane_box(cx, w);
+    click(cx, w, "settings-scope All");
+    click(cx, w, "settings-crumb-menu");
+    let list = at(cx, w, "settings-crumb-list");
+    assert!(inside(list, pb), "short: the menu inside the pane: {list:?} in {pb:?}");
+    let last = "settings-tree Connection › Plugins";
+    reach_in(cx, w, "settings-crumb-list", last);
+    assert!(inside(at(cx, w, last), list), "short: its last entry reached, inside it");
+}
+
+/// A short last category's head lands where the band goes, its first row
+/// under it: App › Advanced (one row), Session › Cache (one row), and a
+/// query's last category. At Full a glide that lands and then asks for
+/// nothing; at Reduced and Off at once. Cold (the list as it opened), and
+/// after the whole list was measured. The tree's bar on its entry. At the
+/// end, the wheel down moves nothing past it; from the top again the
+/// wheel's end is the list's own (its last row on the view's bottom, the
+/// bar's thumb at its end).
+#[gpui_kit::test]
+fn a_jump_lands_a_short_last_category(cx: &mut TestAppContext) {
+    for level in [Level::Full, Level::Reduced, Level::Off] {
+        for warm in [false, true] {
+            tail_jumps(cx, level, warm);
+        }
+    }
+}
+
+fn tail_jumps(cx: &mut TestAppContext, level: Level, warm: bool) {
+    let what = format!("{level:?}{}", if warm { ", measured" } else { ", cold" });
+    let pg = page(cx, &format!("tail-{level:?}-{warm}"), WIDE);
+    let w = pg.w;
+    motion_level(cx, &pg.view, level);
+    settle(cx, w, 4);
+    let vp = viewport(cx, &pg);
+    if warm {
+        for _ in 0..80 {
+            let was = scrolled(cx, &pg);
+            wheel(cx, w, vp.center(), f32::from(vp.size.height));
+            if (scrolled(cx, &pg) - was).abs() < 1. {
+                break;
+            }
+        }
+        wheel(cx, w, vp.center(), -1_000_000.);
+    }
+    // A query whose last category holds one row: keep warm's (This
+    // session › Cache's one, or More's Context & cache; which is last
+    // goes by the groups' best rows, §1.7).
+    find(cx, w, "keep warm");
+    let (rows, _) = listed(cx, &pg);
+    let q_case = match rows.last().map(String::as_str) {
+        Some("session-keepwarm") => ("All", "keep warm", "This session › Cache", "cat Cache", "row session-keepwarm"),
+        _ => ("All", "keep warm", "Daemon config › Context & cache", "cat Context & cache", "row reference-cache_keepwarm"),
+    };
+    find(cx, w, "");
+    let cases = [
+        ("App", "", "This app › Advanced", "cat Advanced", "row app-pickers"),
+        ("Session", "", "This session › Cache", "cat Cache", "row session-keepwarm"),
+        q_case,
+    ];
+    for (scope, q, entry, head, first) in cases {
+        let what = format!("{what}, {scope} “{q}” › {entry}");
+        if !q.is_empty() {
+            find(cx, w, q);
+        }
+        click(cx, w, &format!("settings-scope {scope}"));
+        let (rows, _) = listed(cx, &pg);
+        assert_eq!(rows.last().map(|r| format!("row {r}")).as_deref(), Some(first), "{what}: the list's last row is the category's one");
+        assert!(drawn(cx, w, &format!("settings-tree {entry}")), "{what}: its entry");
+        let from = scrolled(cx, &pg);
+        click(cx, w, &format!("settings-tree {entry}"));
+        let landed = |cx: &mut TestAppContext, how: &str| {
+            let (h, r) = (at(cx, w, head), at(cx, w, first));
+            assert!(
+                (h.top() - vp.top()).abs() < px(1.) && (f32::from(h.size.height) - BAND).abs() < 1.,
+                "{what}, {how}: its head at the top: {h:?} in {vp:?}"
+            );
+            assert!((r.top() - vp.top() - px(BAND)).abs() < px(1.), "{what}, {how}: its row under the band: {r:?}");
+            assert!(
+                drawn(cx, w, &format!("settings-tree-bar {entry}")) && !drawn(cx, w, "settings-tree-bar"),
+                "{what}, {how}: the bar at rest on it"
+            );
+        };
+        if level == Level::Full {
+            assert!((scrolled(cx, &pg) - from).abs() < 1., "{what}: the motion clock still, not moved yet");
+            hold_at(cx, &pg, 60);
+            let mid = scrolled(cx, &pg);
+            assert!(mid > from + 1., "{what}: gliding down: {from} → {mid}");
+        } else {
+            landed(cx, "at once");
+        }
+        rest(cx, &pg);
+        landed(cx, "landed");
+        assert!(!pg.view.read_with(cx, |v, _| v.fx.pending().0), "{what}: at rest, no frame asked for");
+        // It holds still, frame after frame.
+        let was = scrolled(cx, &pg);
+        for _ in 0..3 {
+            hold_at(cx, &pg, 16);
+        }
+        assert!((scrolled(cx, &pg) - was).abs() < 0.5, "{what}: it holds still: {was} → {}", scrolled(cx, &pg));
+        landed(cx, "frames on");
+        // The wheel down: nothing past it.
+        wheel(cx, w, vp.center(), 200.);
+        landed(cx, "the wheel down");
+        // From the top, the wheel's end is the list's own.
+        wheel(cx, w, vp.center(), -1_000_000.);
+        wheel(cx, w, vp.center(), 1_000_000.);
+        let r = at(cx, w, first);
+        let (y, max) = pg.view.read_with(cx, |v, _| {
+            let b = v.settings.view.borrow();
+            let l = &b.as_ref().expect("the list").list;
+            (-f32::from(l.scroll_px_offset_for_scrollbar().y), f32::from(l.max_offset_for_scrollbar().y))
+        });
+        assert!((y - max).abs() < 1., "{what}: the bar's thumb at its end: {y} of {max}");
+        // A list shorter than its view doesn't scroll: its last row above
+        // the bottom. Else its last row on the bottom.
+        let end = if max < 1. { r.bottom() <= vp.bottom() + px(1.) } else { (r.bottom() - vp.bottom()).abs() < px(1.) };
+        assert!(end, "{what}: the wheel's end, the list's own ({max} px to scroll): its last row {r:?} in {vp:?}");
+        wheel(cx, w, vp.center(), -1_000_000.);
+        if !q.is_empty() {
+            find(cx, w, "");
+        }
+    }
+}
+
+/// The crumb menu's button, then what closes the menu: a click on the
+/// page's blank, in the neighbouring pane (which takes it and its focus),
+/// on its button (closed, not opened again by the same click) and Escape.
+/// With a field being edited the first Escape closes the menu alone, the
+/// draft kept; the next one the field. A click in the menu's blank is the
+/// menu's: what is under it takes none. After the pane's cached draw is
+/// replayed (the app drew, the pane didn't), a click outside still closes
+/// it.
+#[gpui_kit::test]
+fn the_crumb_menu_dismisses(cx: &mut TestAppContext) {
+    let pg = window(cx, "menu-dismiss", SMALL);
+    let w = pg.w;
+    changed(cx, &pg, |v| v.app_settings.split = true);
+    press(cx, w, "ctrl-\\");
+    land(cx, &pg);
+    open_settings(cx, &pg);
+    let menu_open = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.settings.view.borrow().as_ref().is_some_and(|s| s.menu));
+    let open = |cx: &mut TestAppContext| {
+        click(cx, w, "settings-crumb-menu");
+        assert!(menu_open(cx) && drawn(cx, w, "settings-crumb-list"), "open");
+    };
+    let shut = |cx: &mut TestAppContext, how: &str| {
+        settle(cx, w, 8);
+        assert!(!menu_open(cx) && !drawn(cx, w, "settings-crumb-list"), "{how}: closed");
+    };
+    let pb = pane_box(cx, w);
+    let settings_pane = pg.view.read_with(cx, |v, _| v.panes.focused);
+    // The page's blank: the title row's right end, outside the menu.
+    open(cx);
+    let (title, list) = (at(cx, w, "settings-title"), at(cx, w, "settings-crumb-list"));
+    let blank = point(pb.right() - px(30.), title.center().y);
+    assert!(!list.contains(&blank) && blank.x > title.right(), "a blank point: {blank:?}");
+    click_at(cx, w, blank);
+    shut(cx, "a click on the page's blank");
+    // The neighbour: it takes the click, and the focus.
+    open(cx);
+    click_at(cx, w, point(pb.left() - px(120.), pb.center().y));
+    shut(cx, "a click in the neighbour");
+    assert_ne!(pg.view.read_with(cx, |v, _| v.panes.focused), settings_pane, "the neighbour focused");
+    press(cx, w, "alt-2");
+    settle(cx, w, 8);
+    // Its button: closed, and it stays closed.
+    open(cx);
+    click(cx, w, "settings-crumb-menu");
+    shut(cx, "its button");
+    hold_at(cx, &pg, 16);
+    shut(cx, "its button, a frame on");
+    // Escape.
+    open(cx);
+    press(cx, w, "escape");
+    shut(cx, "Escape");
+    // A field being edited: the first Escape is the menu's alone.
+    find(cx, w, "dash url");
+    click(cx, w, "field-dash-url");
+    type_over(cx, w, "http://draft.example");
+    assert!(pg.view.read_with(cx, |v, _| v.settings.editing.is_some()), "editing");
+    open(cx);
+    assert!(pg.view.read_with(cx, |v, _| v.settings.editing.is_some()), "editing, the menu open");
+    press(cx, w, "escape");
+    shut(cx, "Escape over a field");
+    let draft = pg.view.read_with(cx, |v, cx| v.field_input(crate::settings_editor::Field::Value).read(cx).value().to_string());
+    assert!(pg.view.read_with(cx, |v, _| v.settings.editing.is_some()) && draft == "http://draft.example", "the draft kept: {draft}");
+    press(cx, w, "escape");
+    assert!(pg.view.read_with(cx, |v, _| v.settings.editing.is_none()), "the next Escape: the field's");
+    // The menu's own blank: under it, nothing is clicked.
+    find(cx, w, "");
+    open(cx);
+    let list = at(cx, w, "settings-crumb-list");
+    let inner = point(list.left() + px(4.), list.top() + px(2.));
+    click_at(cx, w, inner);
+    assert!(menu_open(cx), "a click in the menu: it stays open");
+    assert!(pg.view.read_with(cx, |v, _| v.settings_opened().is_none() && v.settings.editing.is_none()), "nothing under it clicked");
+    // A replay of the pane's cached draw, then a click outside.
+    let renders = pg.view.read_with(cx, |v, _| v.fx.pane_renders.get());
+    pg.view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 8);
+    assert_eq!(pg.view.read_with(cx, |v, _| v.fx.pane_renders.get()), renders, "the app drew; the pane replayed");
+    click_at(cx, w, blank);
+    shut(cx, "after a replay, a click on the page's blank");
+}
+
+/// A click at `at`, drawn.
+fn click_at(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>) {
+    mouse(cx, w, at, false);
+    let ev = gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    input(cx, w, PlatformInput::MouseDown(ev));
+    let ev = gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1 };
+    input(cx, w, PlatformInput::MouseUp(ev));
+    settle(cx, w, 8);
+}
+
+/// Each row's help kept as it is drawn from here ([`help_drawn`]).
+fn record_helps(cx: &mut TestAppContext, pg: &Page) {
+    changed(cx, pg, |v| _ = v.settings.view().helps.replace(Some(Default::default())));
+}
+
+/// Row `key`'s help as it was last drawn: the text it was handed (its
+/// selector's), what its line shows of that, and that's hit runs.
+fn help_drawn(cx: &mut TestAppContext, pg: &Page, key: &str) -> (String, String, Vec<std::ops::Range<usize>>) {
+    pg.view
+        .read_with(cx, |v, _| v.settings.view.borrow().as_ref().and_then(|s| s.helps.borrow().as_ref()?.get(key).cloned()))
+        .unwrap_or_else(|| panic!("{key}'s help drawn"))
+}
+
+/// Row `key`'s help hit on `word` drawn on its one line, in view: lit
+/// whole in what the line shows, and that, shaped as the window shapes it,
+/// no wider than the line (so nothing of it is cut there).
+fn hit_in_view(cx: &mut TestAppContext, pg: &Page, key: &str, word: &str) {
+    let w = pg.w;
+    let (said, shown, runs) = help_drawn(cx, pg, key);
+    let line = at(cx, w, &format!("help-text {key} = {said}"));
+    assert!(f32::from(line.size.height) <= 20.5, "{key}: one line: {line:?}");
+    assert!(runs.iter().any(|r| shown[r.clone()].eq_ignore_ascii_case(word)), "{key}: {word} lit in “{shown}”: {runs:?}");
+    let width = cx
+        .update_window(w, |_, window, _| {
+            let run = gpui_kit::TextRun {
+                len: shown.len(),
+                font: gpui_kit::font(crate::fonts::SANS),
+                color: gpui_kit::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(window.text_system().shape_line(shown.clone().into(), px(13.), &[run], None).width)
+        })
+        .expect("the window");
+    assert!(width <= f32::from(line.size.width) + 0.5, "{key}: “{word}” in view: “{shown}” is {width} px of the line's {line:?}");
+}
+
+/// A closed row is its label line and one line of help, at wide and
+/// medium widths, short help or long, with a meta or none: 64 px (65 under
+/// a row's rule), the plan's 56 set in the type it names (§1.6.1: sans 14
+/// on 22, sans 13 on 20, 10 px pads). Its help's line is as wide in every
+/// row, and the list guesses that height for a row it hasn't drawn. A
+/// list from This app › Look shows its rows at that density. Opened, a row
+/// shows its whole help, wrapping, and closes back to its one line.
+#[gpui_kit::test]
+fn closed_rows_hold_one_line(cx: &mut TestAppContext) {
+    for (size, at_least) in [(WIDE, 10), (SMALL, 7)] {
+        let pg = page(cx, &format!("one-line-{}", size.0), size);
+        let w = pg.w;
+        record_helps(cx, &pg);
+        let what = format!("{} × {}", size.0, size.1);
+        let (mut heights, mut lines) = (Vec::new(), Vec::new());
+        for (r, key, long) in [
+            ("row app-theme", "theme", false),
+            ("row app-recall", crate::recall::SETTING, true),
+            ("row app-motion", "motion", false),
+            ("row app-spinner", crate::spinner::SETTING, true),
+            ("row app-dash", "dash_url", true),
+        ] {
+            wheel_to(cx, w, r);
+            let h = f32::from(at(cx, w, r).size.height);
+            assert!(h <= 65.5, "{what}: {r} closed, one line of help ({}): {h} px", if long { "long" } else { "short" });
+            heights.push(h);
+            lines.push(f32::from(at(cx, w, &format!("help {key}")).size.width));
+        }
+        let (lo, hi) = heights.iter().fold((f32::MAX, 0f32), |(l, h), &x| (l.min(x), h.max(x)));
+        assert!(hi - lo <= 1., "{what}: short help or long, one height (its rule aside): {heights:?}");
+        // The help's line as wide in each: the control's column is its
+        // width, whatever is in it.
+        assert!(lines.iter().all(|&l| (l - lines[0]).abs() < 0.5), "{what}: one line width: {lines:?}");
+        // Rows with a meta, beside their control (wide) or under it: a
+        // read-only daemon row's reason, a daemon row's (its values not
+        // known yet) under its 28 px control. The same height.
+        let (control, meta) = reference_row(cx, &pg);
+        let h = f32::from(at(cx, w, "row reference-process_scopes").size.height);
+        assert!((h - hi).abs() <= 1., "{what}: a row with its reason, one height: {h} ({control:?}, {meta:?})");
+        find(cx, w, "cache_ttl");
+        let meta = at(cx, w, "meta cache_ttl = values unknown");
+        let h = f32::from(at(cx, w, "row config-cache_ttl").size.height);
+        assert!((h - hi).abs() <= 1., "{what}: a daemon row, its meta, one height: {h} ({meta:?})");
+        find(cx, w, "");
+        // A row not drawn yet: the list guesses a closed one's height.
+        let guess = pg.view.read_with(cx, |v, _| v.settings.view.borrow().as_ref().map(|s| s.row_guess())).expect("the view");
+        assert!((guess - hi).abs() <= 1., "{what}: the guess for an undrawn row, a closed one's: {guess} for {heights:?}");
+        // The density: rows wholly in view under This app › Look's head.
+        click(cx, w, "settings-tree This app › Look");
+        let vp = viewport(cx, &pg);
+        let (rows, _) = listed(cx, &pg);
+        let whole = rows
+            .iter()
+            .filter(|r| {
+                painted(cx, w, &format!("row {r}"))
+                    .is_some_and(|b| b.top() >= vp.top() + px(BAND) - px(1.) && b.bottom() <= vp.bottom() + px(1.))
+            })
+            .count();
+        assert!(whole >= at_least, "{what}: at least {at_least} closed rows in view: {whole}");
+        // Opened: all of it, wrapping; closed: one line again.
+        let key = crate::recall::SETTING;
+        wheel_to(cx, w, "row app-recall");
+        let closed = at(cx, w, "row app-recall");
+        click(cx, w, &format!("help {key}"));
+        let (text, shown, _) = help_drawn(cx, &pg, key);
+        assert!(text.len() > 300 && !text.starts_with('…') && shown == text, "{what}: opened, its whole help: {shown}");
+        let opened = at(cx, w, "row app-recall");
+        assert!(opened.size.height > closed.size.height + px(20.), "{what}: opened, it wraps: {opened:?}");
+        assert!(drawn(cx, w, &format!("help-text {key} = {text}")), "{what}: drawn as handed");
+        click(cx, w, &format!("help {key}"));
+        assert!((at(cx, w, "row app-recall").size.height - closed.size.height).abs() < px(0.5), "{what}: closed again: one line");
+    }
+    // A daemon row's effect word under its 28 px control (a medium pane):
+    // the same two lines.
+    let (pg, dash) = super::settings_continuity_tests::daemon_page(cx, "one-line-tagged", serde_json::json!({"cache_ttl": "1h"}));
+    changed(cx, &pg, |v| {
+        v.model.daemon.as_mut().expect("connected").version = "0.13.0".into();
+        v.dash.config = Some(dash.snapshot());
+    });
+    find(cx, pg.w, "cache_ttl");
+    let tag = at(cx, pg.w, "tag cache_ttl = new sessions");
+    let (row, pb) = (at(cx, pg.w, "row config-cache_ttl"), pane_box(cx, pg.w));
+    assert!(f32::from(pb.size.width) < 1180. && tag.top() > row.top() + px(28.), "medium: the word under the control: {tag:?} {pb:?}");
+    assert!(f32::from(row.size.height) <= 65.5, "a daemon row, its effect word under its control: {row:?}");
+}
+
+/// A help hit late in a long sentence (past what the line shows): the
+/// closed row's one line starts near it, `…` before, a word of what leads
+/// to it kept, the hit lit and in view; opened, the whole help.
+#[gpui_kit::test]
+fn a_late_help_hit_shows_on_the_line(cx: &mut TestAppContext) {
+    let pg = page(cx, "late-hit", NARROW);
+    let w = pg.w;
+    record_helps(cx, &pg);
+    let key = crate::recall::SETTING;
+    find(cx, w, "highlighted");
+    wheel_to(cx, w, "row app-recall");
+    let (_, shown, _) = help_drawn(cx, &pg, key);
+    assert!(shown.starts_with("… ") && shown.contains("last choice highlighted"), "the line from near the hit: “{shown}”");
+    hit_in_view(cx, &pg, key, "highlighted");
+    assert!(f32::from(at(cx, w, "row app-recall").size.height) <= 65.5, "closed: one line");
+    click(cx, w, &format!("help {key}"));
+    let (_, text, runs) = help_drawn(cx, &pg, key);
+    assert!(text.starts_with("When an agent asks") && text.len() > 300, "opened: the whole help: {text}");
+    assert!(runs.iter().filter(|r| text[(*r).clone()].eq_ignore_ascii_case("highlighted")).count() >= 2, "opened: each hit lit: {runs:?}");
+}
