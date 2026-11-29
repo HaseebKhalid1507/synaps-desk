@@ -887,6 +887,339 @@ fn tail_jumps(cx: &mut TestAppContext, level: Level, warm: bool) {
     }
 }
 
+// ── a landing held through resize and reflow (Shady #122 R2-P2-1) ─────
+
+/// A tail jump's landing, as each frame must show it: `entry`'s head at
+/// the list's top, `first` (its one row) under the band, the tree's bar
+/// on its entry (no tree: the crumb menu says it).
+struct Landing<'a> {
+    what: String,
+    entry: &'a str,
+    head: &'a str,
+    first: &'a str,
+    key: &'a str,
+    crumb: &'a str,
+}
+
+/// [`Landing`] as this frame drew it. `rest`: the tree's bar at rest on
+/// its entry, not on its way; and the room what the head at the top
+/// needs, exactly (the view's bottom less where its row ends, a quarter
+/// pixel spare; none when the row fills it): the bar's thumb at its end.
+fn on_landing(cx: &mut TestAppContext, pg: &Page, l: &Landing, how: &str, rest: bool) {
+    let w = pg.w;
+    let vp = viewport(cx, pg);
+    let (h, r) = (at(cx, w, l.head), at(cx, w, l.first));
+    let what = &l.what;
+    assert!((h.top() - vp.top()).abs() < px(1.), "{what}, {how}: its head at the top: {h:?} in {vp:?}");
+    assert!((r.top() - vp.top() - px(BAND)).abs() < px(1.), "{what}, {how}: its row under the band: {r:?} in {vp:?}");
+    let entry = l.entry;
+    if drawn(cx, w, "settings-tree") {
+        let (on, moving) = (drawn(cx, w, &format!("settings-tree-bar {entry}")), drawn(cx, w, "settings-tree-bar"));
+        let ok = if rest { on && !moving } else { on || moving };
+        assert!(ok, "{what}, {how}: the tree's bar on {entry} (on it {on}, on its way {moving})");
+    } else {
+        let words = format!("settings-crumb-menu-words = {}", l.crumb);
+        assert!(drawn(cx, w, &words), "{what}, {how}: no tree, the crumb says {}", l.crumb);
+    }
+    if rest {
+        let (held, need) = (room(cx, pg).0, f32::from(vp.bottom() - r.bottom()));
+        let exact = if need > 0. { (held - need - 0.25).abs() < 0.5 } else { held < 0.5 };
+        assert!(exact, "{what}, {how}: the room what the head at the top needs: {held} for {need}");
+        let (y, max) = bar_at(cx, pg);
+        assert!(need <= 0. || (y - max).abs() < 1., "{what}, {how}: the bar's thumb at its end: {y} of {max}");
+    }
+}
+
+/// `change` made, then frame by frame (7 ms on both clocks) until the
+/// window asks for none and the panes' layout landed: the landing on
+/// every frame drawn, and at rest after.
+fn through(cx: &mut TestAppContext, pg: &Page, l: &Landing, how: &str, change: impl FnOnce(&mut TestAppContext)) {
+    change(cx);
+    cx.run_until_parked();
+    on_landing(cx, pg, l, &format!("{how}, its first frame"), false);
+    for k in 1..400 {
+        let d = Duration::from_millis(7);
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        let ran = cx.update_window(pg.w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+        cx.run_until_parked();
+        on_landing(cx, pg, l, &format!("{how}, frame {k}"), false);
+        if ran == 0 && pg.view.read_with(cx, |v, _| v.panes.flight.is_none() && !v.fx.pending().0) {
+            on_landing(cx, pg, l, &format!("{how}, at rest"), true);
+            return;
+        }
+    }
+    panic!("{}, {how}: it never came to rest", l.what);
+}
+
+/// The split's Settings pane `target` px wide ([`split_to`]), each step
+/// [`through`].
+fn split_through(cx: &mut TestAppContext, pg: &Page, l: &Landing, how: &str, target: f32) {
+    for _ in 0..12 {
+        let p = f32::from(pane_box(cx, pg.w).size.width);
+        if (p - target).abs() < 0.5 {
+            return;
+        }
+        through(cx, pg, l, &format!("{how} ({p} → {target} px)"), |cx| split_step(cx, pg, p, target));
+    }
+    panic!("{}, {how}: the pane never {target} px: {:?}", l.what, pane_box(cx, pg.w));
+}
+
+/// The split's shares set for its Settings pane, `p` px wide now, to be
+/// `target` ([`split_to`]); no frame drawn.
+fn split_step(cx: &mut TestAppContext, pg: &Page, p: f32, target: f32) {
+    pg.view.update(cx, |v, cx| {
+        let fit = |n: &mut crate::split::Node| {
+            if let crate::split::Node::Split { ratios, .. } = n {
+                let total: f32 = ratios.iter().sum();
+                ratios[0] *= target / p;
+                ratios[1] = total - ratios[0];
+            }
+        };
+        fit(&mut v.panes.tree);
+        fit(&mut v.panes.drawn);
+        v.views_changed(cx);
+    })
+}
+
+/// The left button down and up at `sel`'s middle, no frame drawn after.
+fn press_on(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
+    let at = at(cx, w, sel).center();
+    mouse(cx, w, at, false);
+    let ev = gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    input(cx, w, PlatformInput::MouseDown(ev));
+    let ev = gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1 };
+    input(cx, w, PlatformInput::MouseUp(ev));
+}
+
+/// The room after the list's end (px), and where it is drawn (`None`:
+/// not laid out).
+fn room(cx: &mut TestAppContext, pg: &Page) -> (f32, Option<Bounds<Pixels>>) {
+    pg.view.read_with(cx, |v, _| {
+        let b = v.settings.view.borrow();
+        let s = b.as_ref().expect("the list");
+        (s.room.get(), s.list.bounds_for_item(s.results.items.len()))
+    })
+}
+
+/// The bar's offset and its end (px).
+fn bar_at(cx: &mut TestAppContext, pg: &Page) -> (f32, f32) {
+    pg.view.read_with(cx, |v, _| {
+        let b = v.settings.view.borrow();
+        let l = &b.as_ref().expect("the list").list;
+        (-f32::from(l.scroll_px_offset_for_scrollbar().y), f32::from(l.max_offset_for_scrollbar().y))
+    })
+}
+
+/// The list's own end: its last row on the view's bottom (a list shorter
+/// than its view: above it), the bar's thumb at its end, the room none,
+/// nothing asked for.
+fn at_own_end(cx: &mut TestAppContext, pg: &Page, l: &Landing, how: &str) {
+    let what = &l.what;
+    let (vp, r) = (viewport(cx, pg), at(cx, pg.w, l.first));
+    let (y, max) = bar_at(cx, pg);
+    assert!((y - max).abs() < 1., "{what}, {how}: the bar's thumb at its end: {y} of {max}");
+    let end = if max < 1. { r.bottom() <= vp.bottom() + px(1.) } else { (r.bottom() - vp.bottom()).abs() < px(1.) };
+    assert!(end, "{what}, {how}: the list's own end ({max} px to scroll): its last row {r:?} in {vp:?}");
+    assert!(room(cx, pg).0 < 0.5, "{what}, {how}: no room after it: {:?}", room(cx, pg));
+    assert!(!pg.view.read_with(cx, |v, _| v.fx.pending().0), "{what}, {how}: nothing asked for");
+}
+
+/// The bar's thumb taken at its middle and let go `dy` px lower (the
+/// pointer over the list first, so the bar shows).
+#[cfg(unix)]
+fn drag_bar(cx: &mut TestAppContext, pg: &Page, dy: f32) {
+    let w = pg.w;
+    let mid = viewport(cx, pg).center();
+    mouse(cx, w, mid, false);
+    pg.view.update(cx, |v, cx| v.settings_redraw(cx));
+    settle(cx, w, 8);
+    let [x, y, tw, th] = pg.view.read_with(cx, |v, _| v.bars.settings.thumbs().last().and_then(|t| t.2)).expect("a thumb painted");
+    let from = point(px(x + tw / 2.), px(y + th / 2.));
+    mouse(cx, w, from, false);
+    let ev = gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: from,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    input(cx, w, PlatformInput::MouseDown(ev));
+    settle(cx, w, 8);
+    for k in 1..=4 {
+        mouse(cx, w, point(from.x, from.y + px(dy * k as f32 / 4.)), true);
+        settle(cx, w, 8);
+    }
+    let to = point(from.x, from.y + px(dy));
+    let ev = gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: to, modifiers: Modifiers::default(), click_count: 1 };
+    input(cx, w, PlatformInput::MouseUp(ev));
+    settle(cx, w, 8);
+}
+
+/// A tail jump's landing held through what changes the list's layout
+/// and isn't the user moving it (Shady #122 R2-P2-1): the pane a few px
+/// narrower, across the tree's breakpoints (1180, 880) and the control's
+/// own line (640) and back, the window taller and shorter (under the
+/// compact head's 760), its last row opened and closed. On every frame
+/// of each, its head at the top, its row under the band, the tree's bar
+/// (or the crumb) on it; at rest, the wheel down moves nothing past it.
+/// Then moved off it, by the wheel or by the bar's thumb: the room only
+/// shrinks, none once off the view, and the list's own end is back. At
+/// Full, Reduced and Off; cold and measured; App › Advanced and Session ›
+/// Cache.
+#[gpui_kit::test]
+fn a_landing_holds_through_resize_and_reflow(cx: &mut TestAppContext) {
+    for level in [Level::Full, Level::Reduced, Level::Off] {
+        for warm in [false, true] {
+            for case in [
+                ("App", "This app › Advanced", "cat Advanced", "row app-pickers", crate::model_list::SETTING, "App › Advanced"),
+                ("Session", "This session › Cache", "cat Cache", "row session-keepwarm", "keepwarm", "Session › Cache"),
+            ] {
+                landing_holds(cx, level, warm, case);
+            }
+        }
+    }
+}
+
+fn landing_holds(
+    cx: &mut TestAppContext,
+    level: Level,
+    warm: bool,
+    (scope, entry, head, first, key, crumb): (&str, &str, &str, &str, &str, &str),
+) {
+    let what = format!("{level:?}{}, {scope} › {entry}", if warm { ", measured" } else { ", cold" });
+    // Wide enough for a 1250 px Settings pane beside a session's.
+    let size = (2560., 1080.);
+    let pg = split_page(cx, &format!("hold-{level:?}-{warm}-{scope}"), size);
+    let w = pg.w;
+    for _ in 0..12 {
+        let p = f32::from(pane_box(cx, w).size.width);
+        if (p - 1250.).abs() < 0.5 {
+            break;
+        }
+        split_step(cx, &pg, p, 1250.);
+        land(cx, &pg);
+    }
+    motion_level(cx, &pg.view, level);
+    settle(cx, w, 4);
+    // A jump to a category that what follows fills, past the view and
+    // its overdraw: no room held, the bar's extent the list's own.
+    click(cx, w, "settings-tree This app › Look");
+    rest(cx, &pg);
+    assert!(room(cx, &pg).0 < 0.5, "{what}: All › This app › Look landed: no room: {:?}", room(cx, &pg));
+    click(cx, w, &format!("settings-scope {scope}"));
+    let vp = viewport(cx, &pg);
+    if warm {
+        for _ in 0..80 {
+            let was = scrolled(cx, &pg);
+            wheel(cx, w, vp.center(), f32::from(vp.size.height));
+            if (scrolled(cx, &pg) - was).abs() < 1. {
+                break;
+            }
+        }
+        wheel(cx, w, vp.center(), -1_000_000.);
+    }
+    let l = Landing { what, entry, head, first, key, crumb };
+    click(cx, w, &format!("settings-tree {entry}"));
+    rest(cx, &pg);
+    on_landing(cx, &pg, &l, "landed", true);
+    // The pane's width, its height, a row's: none of them the user's
+    // move.
+    let form = |cx: &mut TestAppContext, tree: Option<f32>, own_line: bool, how: &str| {
+        let t = painted(cx, w, "settings-tree").map(|b| f32::from(b.size.width));
+        assert_eq!(t, tree, "{}, {how}: the tree's width", l.what);
+        // A closed row is one line beside its control, 64–65 px; under 640
+        // its control has a line of its own under it.
+        let r = at(cx, w, l.first);
+        assert_eq!(f32::from(r.size.height) > 66., own_line, "{}, {how}: the control on its own line: {r:?}", l.what);
+    };
+    form(cx, Some(240.), false, "landed");
+    split_through(cx, &pg, &l, "a few px narrower", 1240.);
+    form(cx, Some(240.), false, "a few px narrower");
+    split_through(cx, &pg, &l, "the tree narrower, under 1180", 1100.);
+    form(cx, Some(200.), false, "under 1180");
+    split_through(cx, &pg, &l, "no tree, under 880", 800.);
+    form(cx, None, false, "under 880");
+    split_through(cx, &pg, &l, "the control on its own line, under 640", 600.);
+    form(cx, None, true, "under 640");
+    split_through(cx, &pg, &l, "back over 640", 700.);
+    form(cx, None, false, "back over 640");
+    split_through(cx, &pg, &l, "the tree again", 1250.);
+    form(cx, Some(240.), false, "the tree again");
+    for (how, size) in [
+        ("taller", (size.0, 1300.)),
+        ("shorter, the compact head", (size.0, 700.)),
+        ("back", size),
+        ("the window narrower", (size.0 - 16., size.1)),
+    ] {
+        let was = viewport(cx, &pg).size.height;
+        through(cx, &pg, &l, how, |cx| {
+            gpui_kit::VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(size.0), px(size.1)));
+        });
+        let (now, h) = (viewport(cx, &pg).size.height, pg.view.read_with(cx, |v, _| v.view_height[0]));
+        assert!(now != was || how.contains("narrower"), "{}, {how}: the list's view {was:?} → {now:?}", l.what);
+        assert_eq!(h < 760., size.1 < 1000., "{}, {how}: the pane {h} tall: the compact head under 760", l.what);
+    }
+    let help = format!("help {}", l.key);
+    through(cx, &pg, &l, "its row opened", |cx| press_on(cx, w, &help));
+    assert!(pg.view.read_with(cx, |v, _| v.settings_opened().is_some()), "{}: opened", l.what);
+    through(cx, &pg, &l, "its row closed", |cx| press_on(cx, w, &help));
+    assert!(pg.view.read_with(cx, |v, _| v.settings_opened().is_none()), "{}: closed", l.what);
+    // Landed, the room exactly what it needs: the wheel down, nothing.
+    let vp = viewport(cx, &pg);
+    wheel(cx, w, vp.center(), 200.);
+    on_landing(cx, &pg, &l, "the wheel down", true);
+    // Moved off by the wheel: the room only shrinks, to what of it shows;
+    // none off the view; the list's own end back.
+    let (held, _) = room(cx, &pg);
+    wheel(cx, w, vp.center(), -120.);
+    rest(cx, &pg);
+    let (left, b) = room(cx, &pg);
+    let shown = b.map_or(0., |b| f32::from(vp.bottom() - b.top()).max(0.));
+    assert!(
+        left <= held + 0.01 && left <= shown + 0.5,
+        "{}, the wheel up: the room shrinks to what shows: {held} → {left} ({shown} shown)",
+        l.what
+    );
+    wheel(cx, w, vp.center(), -1_000_000.);
+    rest(cx, &pg);
+    assert!(room(cx, &pg).0 < 0.5, "{}, off the view: no room: {:?}", l.what, room(cx, &pg));
+    wheel(cx, w, vp.center(), 1_000_000.);
+    rest(cx, &pg);
+    at_own_end(cx, &pg, &l, "the wheel's end");
+    // Landed again; moved off by the bar's thumb: the same.
+    #[cfg(unix)]
+    {
+        wheel(cx, w, vp.center(), -1_000_000.);
+        click(cx, w, &format!("settings-tree {entry}"));
+        rest(cx, &pg);
+        on_landing(cx, &pg, &l, "landed again", true);
+        let (held, was) = (room(cx, &pg).0, scrolled(cx, &pg));
+        drag_bar(cx, &pg, -40.);
+        rest(cx, &pg);
+        let (left, b) = room(cx, &pg);
+        let shown = b.map_or(0., |b| f32::from(vp.bottom() - b.top()).max(0.));
+        assert!(scrolled(cx, &pg) < was - 1., "{}, the thumb up: moved up: {was} → {}", l.what, scrolled(cx, &pg));
+        assert!(
+            left <= held + 0.01 && left <= shown + 0.5,
+            "{}, the thumb up: the room shrinks to what shows: {held} → {left} ({shown} shown)",
+            l.what
+        );
+        drag_bar(cx, &pg, -10_000.);
+        rest(cx, &pg);
+        assert!(room(cx, &pg).0 < 0.5, "{}, the thumb at the top: no room: {:?}", l.what, room(cx, &pg));
+        drag_bar(cx, &pg, 10_000.);
+        rest(cx, &pg);
+        at_own_end(cx, &pg, &l, "the thumb's end");
+    }
+}
+
 /// The crumb menu's button, then what closes the menu: a click on the
 /// page's blank, in the neighbouring pane (which takes it and its focus),
 /// on its button (closed, not opened again by the same click) and Escape.
@@ -966,6 +1299,206 @@ fn the_crumb_menu_dismisses(cx: &mut TestAppContext) {
     assert_eq!(pg.view.read_with(cx, |v, _| v.fx.pane_renders.get()), renders, "the app drew; the pane replayed");
     click_at(cx, w, blank);
     shut(cx, "after a replay, a click on the page's blank");
+}
+
+/// An IME's preedit of `text` in Settings' field `f` (the value field or
+/// the find), through the input handler the platform calls.
+fn ime_mark(cx: &mut TestAppContext, pg: &Page, f: crate::settings_editor::Field, text: &str) {
+    let i = pg.view.read_with(cx, |v, _| v.field_input(f).clone());
+    cx.update_window(pg.w, |_, window, cx| {
+        i.update(cx, |s, cx| gpui_kit::EntityInputHandler::replace_and_mark_text_in_range(s, None, text, None, window, cx))
+    })
+    .expect("the window");
+    settle(cx, pg.w, 4);
+}
+
+/// The IME's composition in field `f` committed as `text`.
+fn ime_commit(cx: &mut TestAppContext, pg: &Page, f: crate::settings_editor::Field, text: &str) {
+    let i = pg.view.read_with(cx, |v, _| v.field_input(f).clone());
+    cx.update_window(pg.w, |_, window, cx| {
+        i.update(cx, |s, cx| gpui_kit::EntityInputHandler::replace_text_in_range(s, None, text, window, cx))
+    })
+    .expect("the window");
+    settle(cx, pg.w, 4);
+}
+
+/// Field `f` is composing (marked text).
+fn composing(cx: &mut TestAppContext, pg: &Page, f: crate::settings_editor::Field) -> bool {
+    let i = pg.view.read_with(cx, |v, _| v.field_input(f).clone());
+    cx.update_window(pg.w, |_, window, cx| i.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)))
+        .expect("the window")
+        .is_some()
+}
+
+/// Field `f`'s text.
+fn field_text(cx: &mut TestAppContext, pg: &Page, f: crate::settings_editor::Field) -> String {
+    pg.view.read_with(cx, |v, cx| v.field_input(f).read(cx).value().to_string())
+}
+
+/// A new press of Esc as a key that prefers character input (a platform
+/// with an IME up): no binding runs for it (gpui-pre 0.3.12
+/// `window.rs:6437`), its key listeners do.
+fn esc_as_text(cx: &mut TestAppContext, w: AnyWindowHandle) {
+    let keystroke = gpui_kit::Keystroke::parse("escape").expect("a keystroke");
+    let down = gpui_kit::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: true };
+    input(cx, w, PlatformInput::KeyDown(down));
+    input(cx, w, PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke }));
+    settle(cx, w, 8);
+    crate::app::next_press();
+}
+
+/// An Esc that comes in while a field composes (an IME's marked text) is
+/// the IME's (Shady #122 R2-P2-2). The value field being edited, or the
+/// find with a row open, and the crumb menu open over it or not: it closes
+/// nothing, cancels nothing, applies nothing, through the kit's `Escape`
+/// (which ends the composition) and as a key that prefers character input
+/// (no binding runs: the composition is still the IME's). The composition
+/// over, a fresh Esc closes the menu alone, the next the field (its draft
+/// not saved) or the row.
+#[gpui_kit::test]
+fn escape_mid_composition_is_the_imes(cx: &mut TestAppContext) {
+    use crate::settings_editor::Field;
+    let pg = window(cx, "menu-ime", SMALL);
+    let w = pg.w;
+    changed(cx, &pg, |v| v.app_settings.split = true);
+    press(cx, w, "ctrl-\\");
+    land(cx, &pg);
+    open_settings(cx, &pg);
+    let menu_open = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.settings.view.borrow().as_ref().is_some_and(|s| s.menu));
+    let editing = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.settings.editing.is_some());
+    let row_open = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.settings_opened().is_some());
+    let open_menu = |cx: &mut TestAppContext, what: &str| {
+        click(cx, w, "settings-crumb-menu");
+        assert!(menu_open(cx) && drawn(cx, w, "settings-crumb-list"), "{what}: the menu open");
+    };
+    for (as_text, menu) in [(false, true), (true, true), (false, false), (true, false)] {
+        let how = format!(
+            "{}, {}",
+            if as_text { "an Esc preferring character input" } else { "an Esc through the kit's binding" },
+            if menu { "the menu open" } else { "no menu" }
+        );
+        let esc = |cx: &mut TestAppContext| if as_text { esc_as_text(cx, w) } else { press(cx, w, "escape") };
+        // The value field, being edited, composing.
+        let what = format!("the value field, {how}");
+        find(cx, w, "dash url");
+        click(cx, w, "field-dash-url");
+        type_over(cx, w, "http://draft.example");
+        ime_mark(cx, &pg, Field::Value, "か");
+        if menu {
+            open_menu(cx, &what);
+        }
+        assert!(editing(cx) && composing(cx, &pg, Field::Value), "{what}: the field still composing");
+        esc(cx);
+        assert_eq!(menu_open(cx), menu, "{what}: the IME's Esc: the menu as it was");
+        assert!(editing(cx), "{what}: the IME's Esc: the field still edited");
+        assert_eq!(field_text(cx, &pg, Field::Value), "http://draft.exampleか", "{what}: the draft as the IME left it");
+        // As text, no binding ran: the composition is the IME's still.
+        assert_eq!(composing(cx, &pg, Field::Value), as_text, "{what}: composing after it");
+        if as_text {
+            ime_commit(cx, &pg, Field::Value, "か");
+        }
+        if menu {
+            press(cx, w, "escape");
+            assert!(!menu_open(cx) && editing(cx), "{what}: the composition over, the next Esc: the menu alone");
+            assert_eq!(field_text(cx, &pg, Field::Value), "http://draft.exampleか", "{what}: the draft kept");
+        }
+        press(cx, w, "escape");
+        assert!(!editing(cx), "{what}: the next: the field's");
+        super::settings_continuity_tests::saved(cx, &pg);
+        assert_eq!(crate::theme::load_str(&pg.home.0, "dash_url"), None, "{what}: nothing saved");
+        // The find, a row open, composing.
+        let what = format!("the find, {how}");
+        find(cx, w, "dash");
+        click(cx, w, "help dash_url");
+        assert!(row_open(cx), "{what}: the row open");
+        click(cx, w, "settings-find");
+        ime_mark(cx, &pg, Field::Find, " ur");
+        assert!(drawn(cx, w, "row app-dash"), "{what}: the row found still");
+        if menu {
+            open_menu(cx, &what);
+        }
+        assert!(composing(cx, &pg, Field::Find), "{what}: the find still composing");
+        esc(cx);
+        assert_eq!(menu_open(cx), menu, "{what}: the IME's Esc: the menu as it was");
+        assert!(row_open(cx), "{what}: the IME's Esc: the row still open");
+        assert_eq!(field_text(cx, &pg, Field::Find), "dash ur", "{what}: the query as the IME left it");
+        assert_eq!(composing(cx, &pg, Field::Find), as_text, "{what}: composing after it");
+        if as_text {
+            // Committed, the query is edited: the menu closes, as an edit
+            // of the query closes it; opened again.
+            ime_commit(cx, &pg, Field::Find, " ur");
+            assert!(!menu_open(cx) && row_open(cx), "{what}: committed, the query edited: no menu");
+            if menu {
+                open_menu(cx, &what);
+            }
+        }
+        if menu {
+            press(cx, w, "escape");
+            assert!(!menu_open(cx) && row_open(cx), "{what}: the composition over, the next Esc: the menu alone");
+        }
+        press(cx, w, "escape");
+        assert!(!row_open(cx), "{what}: the next: the row's");
+        assert_eq!(field_text(cx, &pg, Field::Find), "dash ur", "{what}: the query kept");
+        find(cx, w, "");
+    }
+}
+
+/// A help hit that runs on past its sentence's end (the find reads over a
+/// full stop and a space: `fromit` finds the Model picker source's “…
+/// come from. It can name a command …”): the closed row's line holds all
+/// of it, lit, in a wide pane and at the legal minimum, 320 px (Shady #122
+/// R2-P3-1). Opened, the whole help, the hit lit whole.
+#[gpui_kit::test]
+fn a_hit_across_a_sentence_shows_on_the_line(cx: &mut TestAppContext) {
+    let key = crate::model_list::SETTING;
+    for narrow in [false, true] {
+        let pg = if narrow {
+            let pg = split_page(cx, "fromit-320", (2560., 1080.));
+            split_to(cx, &pg, 320.);
+            pg
+        } else {
+            page(cx, "fromit-wide", WIDE)
+        };
+        let (w, what) = (pg.w, if narrow { "320 px" } else { "wide" });
+        record_helps(cx, &pg);
+        find(cx, w, "fromit");
+        wheel_to(cx, w, "row app-pickers");
+        let (said, shown, _) = help_drawn(cx, &pg, key);
+        assert!(said.contains("from. It"), "{what}: the line's text holds the hit: “{said}”");
+        hit_in_view(cx, &pg, key, "from. It");
+        click(cx, w, &format!("help {key}"));
+        let (_, text, runs) = help_drawn(cx, &pg, key);
+        assert!(text.starts_with("Where the model picker") && text.ends_with("settings.json."), "{what}: opened, the whole help: {text}");
+        assert!(
+            runs.iter().any(|r| &text[r.clone()] == "from. It"),
+            "{what}: opened, the hit lit whole: {runs:?} in “{text}” (closed: “{shown}”)"
+        );
+    }
+}
+
+/// [`crate::settings_view::closed_help_runs`]: a hit across a sentence's
+/// end is on the line and lit whole, from the first sentence and from a
+/// later one, ASCII and not (é, Ê are two bytes), the line as long as a
+/// wide pane's and down to a few words.
+#[test]
+fn an_excerpt_holds_a_hit_across_sentences() {
+    use crate::settings_find::{HELP, Hit};
+    let cases = [
+        (crate::settings_rows::APP_ROWS.iter().find(|r| r.1 == crate::model_list::SETTING).expect("the row").2, "from. It"),
+        ("One line. Two ends here. Three starts there. Four.", "here. Three"),
+        ("Le thé du café. Être là, c'est tout. Fin.", "café. Être"),
+        ("Un. Deux est déjà là. Ève vient après. Fin.", "là. Ève"),
+    ];
+    for (help, word) in cases {
+        let start = help.find(word).expect("the hit");
+        let hit = Hit { row: 0, field: HELP, start: start as u16, end: (start + word.len()) as u16 };
+        for fit in [120, 60, 30, 16] {
+            let (text, runs) = crate::settings_view::closed_help_runs(help, &[hit], fit);
+            assert!(runs.iter().any(|r| &text[r.clone()] == word), "fit {fit}: “{word}” lit in “{text}”: {runs:?}");
+            let at = text.find(word).expect("on the line");
+            assert!(text[..at + word.len()].chars().count() < fit, "fit {fit}: “{word}” in the first {fit} characters of “{text}”");
+        }
+    }
 }
 
 /// A click at `at`, drawn.

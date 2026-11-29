@@ -308,6 +308,14 @@ pub(crate) struct SettingsView {
 #[cfg(test)]
 pub(crate) type DrawnHelp = (String, String, Vec<std::ops::Range<usize>>);
 
+/// Tests: a closed row's line of `help` for `hits` (a line of `fit`
+/// characters, before its cut at the line's width), and its hit runs.
+#[cfg(test)]
+pub(crate) fn closed_help_runs(help: &str, hits: &[Hit], fit: usize) -> (String, Vec<std::ops::Range<usize>>) {
+    let (text, runs) = closed_help(help, hits, fit);
+    (text.to_string(), runs.iter().collect())
+}
+
 #[cfg(test)]
 impl SettingsView {
     /// Tests: the height the list gives a row it hasn't drawn.
