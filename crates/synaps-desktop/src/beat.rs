@@ -106,3 +106,68 @@ pub(crate) fn open_window(
     })?;
     Ok((window, built.expect("open_window ran its build closure")))
 }
+
+/// Tests: the quads of a window's last frame, as GPUI composites them
+/// (`Window::painted_quads`): what is drawn over what, not only where.
+#[cfg(test)]
+pub(crate) mod scene {
+    use gpui_kit::*;
+
+    /// `[left, top, right, bottom]`, in logical px.
+    pub(crate) type Rect = [f32; 4];
+
+    /// One quad of the last frame: its draw order (of two that overlap,
+    /// GPUI draws the higher over the lower), its bounds, what of them its
+    /// clip shows, and its fill when solid.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Painted {
+        pub(crate) order: u32,
+        pub(crate) bounds: Rect,
+        pub(crate) shown: Option<Rect>,
+        pub(crate) solid: Option<Hsla>,
+    }
+
+    pub(crate) fn quads(cx: &mut TestAppContext, w: AnyWindowHandle) -> Vec<Painted> {
+        cx.update_window(w, |_, window, _| {
+            let s = window.scale_factor();
+            let r = |b: Bounds<ScaledPixels>| {
+                let (x, y) = (b.origin.x.as_f32() / s, b.origin.y.as_f32() / s);
+                [x, y, x + b.size.width.as_f32() / s, y + b.size.height.as_f32() / s]
+            };
+            window
+                .painted_quads()
+                .into_iter()
+                .map(|q| {
+                    let bounds = r(q.bounds);
+                    Painted { order: q.order, bounds, shown: meet(bounds, r(q.content_mask.bounds)), solid: q.background.as_solid() }
+                })
+                .collect()
+        })
+        .expect("the window")
+    }
+
+    /// Where `a` and `b` overlap, if they do.
+    pub(crate) fn meet(a: Rect, b: Rect) -> Option<Rect> {
+        let m = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+        (m[2] - m[0] > 0.01 && m[3] - m[1] > 0.01).then_some(m)
+    }
+
+    pub(crate) fn area(r: Rect) -> f32 {
+        (r[2] - r[0]) * (r[3] - r[1])
+    }
+
+    /// `[x, y, w, h]` (a debug selector's bounds) as a [`Rect`].
+    pub(crate) fn rect(b: [f32; 4]) -> Rect {
+        [b[0], b[1], b[0] + b[2], b[1] + b[3]]
+    }
+
+    /// `a` lies in `b`, `slack` px around it allowed.
+    pub(crate) fn within(a: Rect, b: Rect, slack: f32) -> bool {
+        a[0] >= b[0] - slack && a[1] >= b[1] - slack && a[2] <= b[2] + slack && a[3] <= b[3] + slack
+    }
+
+    /// The same rect, to a hair.
+    pub(crate) fn same(a: Rect, b: Rect) -> bool {
+        (0..4).all(|i| (a[i] - b[i]).abs() < 0.5)
+    }
+}

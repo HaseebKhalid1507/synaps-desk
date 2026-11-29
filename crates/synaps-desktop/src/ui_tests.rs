@@ -6131,6 +6131,157 @@ fn rail_reorder_flips_moved_rows_only(cx: &mut TestAppContext) {
     assert!(view.read_with(cx, |v, _| v.rail_fx.offsets.is_empty()), "settled");
 }
 
+/// Shady #120 R3-P2-1: a rail row that leads (pinned, it slides up over
+/// the rows it passes, drawn over them) is on its own opaque ground. The
+/// running rows it passes show none of their glyphs over that ground,
+/// though the beat layer paints those glyphs after the rows: in GPUI's
+/// composite, no quad of a passed row's glyph is drawn over the lead's
+/// ground where they meet. A running lead's own glyph is drawn over its
+/// ground, where its row is, every frame it slides. Lock and Phosphor.
+fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle, lead_runs: bool) {
+    use crate::beat::scene::{self, Rect, meet, rect, same, within};
+    crate::spinner::set_style(style);
+    let (w, view, _events) = open(cx);
+    set_motion(cx, &view, crate::motion::Level::Full);
+    settle(cx, w, 4);
+    // The lowest open row on screen is pinned: it moves up into PINNED,
+    // over the rows it passes. Every other session runs (and it, if
+    // `lead_runs`).
+    let view_h = view.read_with(cx, |v, _| f32::from(v.rail_list.viewport_bounds().size.height));
+    let lead = view
+        .read_with(cx, |v, _| {
+            let rail = &v.rail.rail;
+            v.model
+                .sessions
+                .iter()
+                .filter(|s| !s.pinned && s.lifecycle != "ending")
+                .filter_map(|s| {
+                    let k = crate::rail::key_of(&s.id);
+                    let ix = rail.items.iter().position(|it| crate::chrome::row_key(rail, it) == Some(k))?;
+                    let y = crate::chrome::item_y(&v.rail_list, ix)?.0;
+                    (y + 40. < view_h).then(|| (y, s.id.clone()))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, id)| id)
+        })
+        .expect("an open row on screen");
+    let lk = crate::rail::key_of(&lead);
+    let others: Vec<u64> = view.update(cx, |v, cx| {
+        for s in v.model.sessions.iter_mut() {
+            (s.busy, s.subagents_running) = (s.id != lead || lead_runs, 0);
+        }
+        v.model.rail_gen += 1;
+        cx.notify();
+        v.model.sessions.iter().filter(|s| s.id != lead).map(|s| crate::rail::key_of(&s.id)).collect()
+    });
+    wait(cx, w, &view, 300);
+    let row = |cx: &mut TestAppContext, k: u64| drawn(cx, w, format!("rail-row {k}")).map(rect);
+    // Where a row's glyph is in it (a running row's site, as the layer has it).
+    let (k0, r0) = others.iter().find_map(|&k| Some((k, row(cx, k)?))).expect("a running row drawn");
+    let site = view
+        .read_with(cx, |v, _| {
+            v.fx.sites().into_iter().find(|s| {
+                let o = [f32::from(s.origin.x), f32::from(s.origin.y), f32::from(s.origin.x), f32::from(s.origin.y)];
+                matches!(s.beat, crate::motion::Beat::Spin(_)) && within(o, r0, 0.)
+            })
+        })
+        .unwrap_or_else(|| panic!("{style:?}: row {k0:x}'s glyph on the layer"));
+    let off = (f32::from(site.origin.x) - r0[0], f32::from(site.origin.y) - r0[1]);
+    let glyph_box = |r: Rect| [r[0] + off.0, r[1] + off.1, r[0] + off.0 + 10., r[1] + off.1 + 10.];
+    // A glyph's quads (the layer paints its whole pose), with what shows.
+    let glyph = |quads: &[scene::Painted], r: Rect| {
+        quads.iter().filter(|q| within(q.bounds, glyph_box(r), 3.)).filter_map(|q| q.shown.map(|s| (q.order, s))).collect::<Vec<_>>()
+    };
+    assert!(!glyph(&scene::quads(cx, w), r0).is_empty(), "{style:?}: a running row's glyph drawn before the slide");
+    view.update(cx, |v, cx| {
+        let s = v.model.sessions.iter_mut().find(|s| s.id == lead).expect("its session");
+        s.pinned = true;
+        v.model.rail_gen += 1;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (mut met, mut led) = (0, 0);
+    for step in 0..80 {
+        let leads = view.read_with(cx, |v, _| v.rail_fx.leads.keys().copied().collect::<Vec<_>>());
+        if leads != [lk] {
+            if led > 0 {
+                break;
+            }
+            wait(cx, w, &view, 8);
+            continue;
+        }
+        led += 1;
+        let lr = row(cx, lk).unwrap_or_else(|| panic!("{style:?}, step {step}: the lead drawn"));
+        let quads = scene::quads(cx, w);
+        let ground = quads
+            .iter()
+            .filter(|q| same(q.bounds, lr) && q.solid.is_some_and(|c| c.a > 0.999))
+            .max_by_key(|q| q.order)
+            .unwrap_or_else(|| panic!("{style:?}, step {step}: the lead's ground at {lr:?}"));
+        let over = ground.shown.expect("the lead's ground shows");
+        // The lead's own glyph is drawn over its ground: a passed row's is
+        // told from it only where the two are apart.
+        let own_box = glyph_box(lr);
+        let apart = |r: Rect| meet([r[0] - 4., r[1] - 4., r[2] + 4., r[3] + 4.], own_box).is_none();
+        for &k in &others {
+            let Some(r) = row(cx, k) else { continue };
+            if !meet(glyph_box(r), over).is_some_and(|m| scene::area(m) >= 9.) || !apart(glyph_box(r)) {
+                continue;
+            }
+            met += 1;
+            for (o, shown) in glyph(&quads, r) {
+                if meet(shown, over).is_some() {
+                    assert!(
+                        o < ground.order,
+                        "{style:?}, step {step}: row {k:x}'s glyph drawn over the lead's ground: a quad at {shown:?} (order {o}) over {over:?} (order {})",
+                        ground.order
+                    );
+                }
+            }
+        }
+        if lead_runs {
+            let own: Vec<_> = glyph(&quads, lr).into_iter().filter(|(o, s)| *o > ground.order && meet(*s, over).is_some()).collect();
+            assert!(!own.is_empty(), "{style:?}, step {step}: the lead's own glyph drawn over its ground ({lr:?}, order {})", ground.order);
+            let at = view.read_with(cx, |v, _| {
+                v.fx.sites()
+                    .iter()
+                    .filter(|s| matches!(s.beat, crate::motion::Beat::Spin(_)))
+                    .map(|s| (f32::from(s.origin.x), f32::from(s.origin.y)))
+                    .collect::<Vec<_>>()
+            });
+            let want = (lr[0] + off.0, lr[1] + off.1);
+            assert!(
+                at.iter().any(|a| (a.0 - want.0).abs() < 0.5 && (a.1 - want.1).abs() < 0.5),
+                "{style:?}, step {step}: the lead's glyph moves with its row: {want:?} in {at:?}"
+            );
+        }
+        wait(cx, w, &view, 8);
+    }
+    assert!(led >= 3, "{style:?}: the pinned row led ({led} frames)");
+    assert!(met >= 3, "{style:?}: the lead passed over running rows' glyphs ({met} times in {led} frames)");
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+}
+
+#[gpui_kit::test]
+fn an_idle_lead_covers_locks_glyphs_it_passes(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Lock, false);
+}
+
+#[gpui_kit::test]
+fn an_idle_lead_covers_phosphors_glyphs_it_passes(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Phosphor, false);
+}
+
+#[gpui_kit::test]
+fn a_running_lead_covers_locks_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Lock, true);
+}
+
+#[gpui_kit::test]
+fn a_running_lead_covers_phosphors_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Phosphor, true);
+}
+
 /// motion.md §6.8: a theme change cross-fades the palette over `slow`
 /// under Full (its first frame the old colours, then between, then the
 /// new); Reduced and Off change it at once.
