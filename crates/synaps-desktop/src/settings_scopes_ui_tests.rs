@@ -1220,6 +1220,556 @@ fn landing_holds(
     }
 }
 
+// ── a jump stopped before it lands (Shady #122 R3-P2-1) ───────────────
+
+/// What stops a gliding jump: Shift+click at the foot of the bar's track
+/// (straight to its end), the bar's thumb dragged past the track's end,
+/// the wheel down, the wheel up. (No key scrolls Settings' list.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    BarEnd,
+    ThumbEnd,
+    WheelDown,
+    WheelUp,
+}
+
+impl Cut {
+    /// It asks for the list's end.
+    fn to_end(self) -> bool {
+        matches!(self, Cut::BarEnd | Cut::ThumbEnd)
+    }
+}
+
+/// When a jump is stopped: before it draws (the wheel down in the frame of
+/// its click), after its first step (none of its room on the view), or
+/// once some of its room is on the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum When {
+    AtOnce,
+    Early,
+    Late,
+}
+
+/// Where `sel` is drawn, when the list's view shows any of it.
+fn seen_at(cx: &mut TestAppContext, pg: &Page, sel: &str) -> Option<Bounds<Pixels>> {
+    let vp = viewport(cx, pg);
+    let b = painted(cx, pg.w, sel)?;
+    (b.bottom() > vp.top() + px(0.5) && b.top() < vp.bottom() - px(0.5)).then_some(b)
+}
+
+/// The rows any part of which the list's view shows, by selector, and
+/// where each is drawn.
+fn rows_seen(cx: &mut TestAppContext, pg: &Page) -> Vec<(String, Bounds<Pixels>)> {
+    let (rows, _) = listed(cx, pg);
+    rows.into_iter()
+        .filter_map(|r| {
+            let sel = format!("row {r}");
+            seen_at(cx, pg, &sel).map(|b| (sel, b))
+        })
+        .collect()
+}
+
+/// The jump as the list last laid out: gliding, its landing held, the
+/// room held (not "ready").
+fn jump_state(cx: &mut TestAppContext, pg: &Page) -> (bool, bool, bool) {
+    pg.view.read_with(cx, |v, _| v.settings.view.borrow().as_ref().expect("the list").jump_state())
+}
+
+/// What of the room the list's view shows (px): the view under the list's
+/// last row, as much as the room is; none when that row isn't laid out.
+/// Held, the room is never measured: its own bounds are never there.
+fn room_shown(cx: &mut TestAppContext, pg: &Page) -> f32 {
+    pg.view.read_with(cx, |v, _| {
+        let b = v.settings.view.borrow();
+        let s = b.as_ref().expect("the list");
+        let (vp, n) = (s.list.viewport_bounds(), s.results.items.len());
+        let shown = s.list.bounds_for_item(n - 1).map_or(0., |last| f32::from(vp.bottom() - last.bottom()).max(0.));
+        shown.min(s.room.get())
+    })
+}
+
+/// One frame drawn, neither clock moved: how many views drew.
+fn frame(cx: &mut TestAppContext, pg: &Page) -> usize {
+    let ran = cx.update_window(pg.w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    cx.run_until_parked();
+    ran
+}
+
+/// The left button down at `at`, Shift held or not; no frame drawn.
+fn down_at(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, shift: bool) {
+    let ev = gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        modifiers: Modifiers { shift, ..Modifiers::default() },
+        click_count: 1,
+        first_mouse: false,
+    };
+    input(cx, w, PlatformInput::MouseDown(ev));
+}
+
+/// A Full jump to a tail category (App › Advanced, from App's top) stopped
+/// before it lands (Shady #122 R3-P2-1), by each [`Cut`], at each [`When`]
+/// (at once: the wheel down alone). The jump ends
+/// in the frame that draws the stop: no glide, no landing, the room not
+/// held, and no more room than the frame before showed (none, if none):
+/// the view's height a jump starts it at is never the list's. On every
+/// frame then (the stop's, the button let go, on to rest): rows on the
+/// view, the room never more, the rows still (nothing pulls the list on
+/// toward the jump's head). Asked for its end, the list is at it, its
+/// last row over the room: where it was when room showed, else the list's
+/// own end; let go, the bar's thumb at its end. The wheel moves the rows
+/// its way, never back. At rest nothing asks for a frame; from the top
+/// the wheel's end is the list's own. With the tree and without it (its
+/// crumb's menu); cold and measured.
+#[gpui_kit::test]
+fn a_stopped_jump_leaves_rows_on_the_view(cx: &mut TestAppContext) {
+    for tree in [true, false] {
+        let pg = if tree { page(cx, "cut-tree", WIDE) } else { split_page(cx, "cut-crumb", SMALL) };
+        motion_level(cx, &pg.view, Level::Full);
+        settle(cx, pg.w, 4);
+        assert_eq!(drawn(cx, pg.w, "settings-tree"), tree, "the tree drawn");
+        for warm in [false, true] {
+            for cut in [Cut::BarEnd, Cut::ThumbEnd, Cut::WheelDown, Cut::WheelUp] {
+                if cut == Cut::ThumbEnd && !cfg!(unix) {
+                    continue;
+                }
+                for when in [When::AtOnce, When::Early, When::Late] {
+                    // At once, the wheel down alone: the bar isn't over the
+                    // pane yet, and at the list's top the wheel up moves
+                    // nothing (nothing stops).
+                    if when == When::AtOnce && cut != Cut::WheelDown {
+                        continue;
+                    }
+                    stopped_jump(cx, &pg, tree, warm, cut, when);
+                }
+            }
+        }
+    }
+}
+
+fn stopped_jump(cx: &mut TestAppContext, pg: &Page, tree: bool, warm: bool, cut: Cut, when: When) {
+    let w = pg.w;
+    let what = format!("{}, {}, {cut:?}, {when:?}", if tree { "the tree" } else { "the crumb" }, if warm { "measured" } else { "cold" });
+    let late = when == When::Late;
+    // App's list anew (a scope's list starts unmeasured), from its top.
+    click(cx, w, "settings-scope All");
+    click(cx, w, "settings-scope App");
+    rest(cx, pg);
+    let vp = viewport(cx, pg);
+    if warm {
+        for _ in 0..80 {
+            let was = scrolled(cx, pg);
+            wheel(cx, w, vp.center(), f32::from(vp.size.height));
+            if (scrolled(cx, pg) - was).abs() < 1. {
+                break;
+            }
+        }
+        wheel(cx, w, vp.center(), -1_000_000.);
+        rest(cx, pg);
+    }
+    assert!(scrolled(cx, pg) < 0.5 && room(cx, pg).0 < 0.5, "{what}: at the top, no room: {} {:?}", scrolled(cx, pg), room(cx, pg));
+    let l = Landing {
+        what,
+        entry: "This app › Advanced",
+        head: "cat Advanced",
+        first: "row app-pickers",
+        key: crate::model_list::SETTING,
+        crumb: "App › Advanced",
+    };
+    let what = l.what.as_str();
+    let entry = format!("settings-tree {}", l.entry);
+    if !tree {
+        click(cx, w, "settings-crumb-menu");
+        reach_in(cx, w, "settings-crumb-list", &entry);
+    }
+    let (foot, far) = (point(vp.right() - px(6.), vp.bottom() - px(4.)), point(vp.right() - px(6.), vp.bottom() + px(10_000.)));
+    let dy = if cut == Cut::WheelUp { -120. } else { 120. };
+    let scroll = PlatformInput::Scroll(ScrollEvent {
+        position: vp.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    let (shown, before, last) = if when == When::AtOnce {
+        // What the frame before the click showed; then the click and the
+        // wheel in one go: the frame that draws the jump draws its stop.
+        let was = (room_shown(cx, pg), rows_seen(cx, pg), painted(cx, w, l.first));
+        let on = at(cx, w, &entry).center();
+        mouse(cx, w, on, false);
+        let press = gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: on,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let lift =
+            gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: on, modifiers: Modifiers::default(), click_count: 1 };
+        let over = gpui_kit::MouseMoveEvent { position: vp.center(), pressed_button: None, modifiers: Modifiers::default() };
+        cx.update_window(w, |_, window, cx| {
+            for ev in [PlatformInput::MouseDown(press), PlatformInput::MouseUp(lift), PlatformInput::MouseMove(over), scroll] {
+                window.dispatch_event(ev, cx);
+            }
+        })
+        .expect("the window");
+        cx.run_until_parked();
+        was
+    } else {
+        click(cx, w, &entry);
+        // On its way: one step (early), or until some of its room shows (late).
+        for _ in 0..100 {
+            hold_at(cx, pg, 16);
+            if scrolled(cx, pg) > 1. && (!late || room_shown(cx, pg) > 24.) {
+                break;
+            }
+        }
+        // Where the stop is made, the pointer there first.
+        mouse(cx, w, vp.center(), false);
+        match cut {
+            Cut::BarEnd => mouse(cx, w, foot, false),
+            Cut::ThumbEnd => {
+                #[cfg(unix)]
+                {
+                    pg.view.update(cx, |v, cx| v.settings_redraw(cx));
+                    frame(cx, pg);
+                    let [x, y, tw, th] =
+                        pg.view.read_with(cx, |v, _| v.bars.settings.thumbs().last().and_then(|t| t.2)).expect("a thumb painted");
+                    let mid = point(px(x + tw / 2.), px(y + th / 2.));
+                    mouse(cx, w, mid, false);
+                    down_at(cx, w, mid, false);
+                }
+            }
+            Cut::WheelDown | Cut::WheelUp => {}
+        }
+        frame(cx, pg);
+        let was = (room_shown(cx, pg), rows_seen(cx, pg), painted(cx, w, l.first));
+        assert_eq!(jump_state(cx, pg), (true, true, true), "{what}: on its way, its landing and room held");
+        match cut {
+            Cut::BarEnd => down_at(cx, w, foot, true),
+            Cut::ThumbEnd => mouse(cx, w, far, true),
+            Cut::WheelDown | Cut::WheelUp => input(cx, w, scroll),
+        }
+        was
+    };
+    assert!(if late { shown > 24. } else { shown < 0.5 }, "{what}: the room on the view before the stop: {shown}");
+    // The frame that draws the stop (the event's own, if it drew one).
+    if jump_state(cx, pg).0 {
+        frame(cx, pg);
+    }
+    let mut held = stopped(cx, pg, &l, cut, shown, "the stop's frame");
+    let mut seen = rows_seen(cx, pg);
+    if cut.to_end() {
+        let r = at(cx, w, l.first);
+        assert!(
+            late || held < 0.5,
+            "{what}, the stop's frame: none of the room showed: the list's own end: room {held}, its last row {r:?} in {vp:?}"
+        );
+        if let Some(r0) = last.filter(|_| late) {
+            assert!((r.bottom() - r0.bottom()).abs() < px(1.), "{what}, the stop's frame: where it was: its last row {r0:?} → {r:?}");
+        }
+    } else {
+        let moved: Vec<f32> =
+            before.iter().filter_map(|(s, b)| seen.iter().find(|(t, _)| t == s).map(|(_, c)| f32::from(c.top() - b.top()))).collect();
+        let ok = |m: &f32| if dy > 0. { (-dy - 1. ..=1.).contains(m) } else { (-1. ..=-dy + 1.).contains(m) };
+        assert!(
+            !moved.is_empty() && moved.iter().all(ok),
+            "{what}, the stop's frame: the rows moved the wheel's way, at most {dy}: {moved:?}"
+        );
+    }
+    if cut.to_end() {
+        input(
+            cx,
+            w,
+            PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: if cut == Cut::ThumbEnd { far } else { foot },
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+        );
+        frame(cx, pg);
+        let now = stopped(cx, pg, &l, cut, shown, "let go");
+        assert!(now <= held + 0.01, "{what}, let go: the room never more: {held} → {now}");
+        let (y, max) = bar_at(cx, pg);
+        assert!((y - max).abs() < 1., "{what}, let go: the bar's thumb at its end: {y} of {max}");
+        held = now;
+        still(what, "let go", &seen, &rows_seen(cx, pg));
+        seen = rows_seen(cx, pg);
+    }
+    for k in 1..400 {
+        let d = Duration::from_millis(7);
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        let ran = frame(cx, pg);
+        let how = format!("frame {k}");
+        let now = stopped(cx, pg, &l, cut, shown, &how);
+        assert!(now <= held + 0.01, "{what}, {how}: the room never more: {held} → {now}");
+        still(what, &how, &seen, &rows_seen(cx, pg));
+        (held, seen) = (now, rows_seen(cx, pg));
+        if ran == 0 && pg.view.read_with(cx, |v, _| v.panes.flight.is_none() && !v.fx.pending().0) {
+            if cut.to_end() {
+                let (y, max) = bar_at(cx, pg);
+                assert!((y - max).abs() < 1., "{what}, at rest: the bar's thumb at its end: {y} of {max}");
+            }
+            // From the top, the wheel's end is the list's own. Twice: the
+            // wheel stops where the list's heights say its end is, and they
+            // guess the rows it hasn't laid out (gpui-pre 0.3.12
+            // `list.rs:884–888`): a cold list's end, rows guessed short, is
+            // a few px on, the last rows laid out at last.
+            wheel(cx, w, vp.center(), -1_000_000.);
+            rest(cx, pg);
+            assert!(room(cx, pg).0 < 0.5, "{what}, the wheel to the top: no room: {:?}", room(cx, pg));
+            for _ in 0..2 {
+                wheel(cx, w, vp.center(), 1_000_000.);
+                rest(cx, pg);
+            }
+            at_own_end(cx, pg, &l, "from the top, the wheel's end");
+            return;
+        }
+    }
+    panic!("{what}: stopped, it never came to rest");
+}
+
+/// A stopped jump's list, as this frame drew it ([`stopped_jump`]): rows
+/// on the view; no more room than `shown`, what the frame before the stop
+/// showed; the jump ended (no glide, no landing, the room not held); asked
+/// for its end, at it, its last row over the room. The room (px).
+fn stopped(cx: &mut TestAppContext, pg: &Page, l: &Landing, cut: Cut, shown: f32, how: &str) -> f32 {
+    let (what, vp) = (&l.what, viewport(cx, pg));
+    let held = room(cx, pg).0;
+    assert!(
+        !rows_seen(cx, pg).is_empty(),
+        "{what}, {how}: rows on the view: none (the room {:?}, its last row {:?}, the view {vp:?})",
+        room(cx, pg),
+        painted(cx, pg.w, l.first)
+    );
+    assert!(held <= shown + 0.5, "{what}, {how}: no more room than showed before the stop: {held} for {shown}");
+    assert_eq!(jump_state(cx, pg), (false, false, false), "{what}, {how}: the jump ended: no glide, no landing, the room not held");
+    if cut.to_end() {
+        let r = at(cx, pg.w, l.first);
+        assert!(
+            (r.bottom() - (vp.bottom() - px(held))).abs() < px(1.),
+            "{what}, {how}: at the list's end, its last row over the room: {r:?}, the room {held}, in {vp:?}"
+        );
+    }
+    held
+}
+
+/// Items changed above a landing (Shady #122 R3's follow-up): More daemon
+/// config unfolded, then folded, above Connection › Plugins, as a daemon's
+/// inventory changes. Landed (Reduced, Full): the same landing, its item
+/// moved with the items: still held, its head where it was, to a pixel,
+/// in the frame of the change and every one after; at rest the room what
+/// its head at the top needs. On its way (Full): a stop, as
+/// [`stopped_jump`]'s: no glide, no landing, the room no more than the
+/// frame before showed (none) and not held. On every frame to rest:
+/// something of the list on the view, the rows still, the room never
+/// more; at rest nothing asks for a frame, and from the top the wheel's
+/// end is the list's own. And at once (Full): a jump from a landing whose
+/// room shows (made at Reduced, so no glide frame has read the room yet),
+/// the items changed in its click's frame: a stop before the jump draws,
+/// the room what the view showed of it as the jump started, nothing on
+/// the view moved.
+#[gpui_kit::test]
+fn items_changed_above_a_landing(cx: &mut TestAppContext) {
+    for (level, gliding) in [(Level::Reduced, false), (Level::Full, false), (Level::Full, true)] {
+        let what = format!("{level:?}{}", if gliding { ", on its way" } else { ", landed" });
+        let pg = page(cx, &format!("above-{level:?}-{gliding}"), WIDE);
+        let w = pg.w;
+        motion_level(cx, &pg.view, level);
+        settle(cx, w, 4);
+        click(cx, w, "settings-scope All");
+        rest(cx, &pg);
+        // Plugins' head (its line under the item's 32 px pad), and what the
+        // view shows: the rows, and that head.
+        let head = format!("group {}", crate::settings_rows::Section::Plugins.ix());
+        let marks = |cx: &mut TestAppContext| {
+            let mut m = rows_seen(cx, &pg);
+            m.extend(seen_at(cx, &pg, &head).map(|b| (head.clone(), b)));
+            m
+        };
+        for unfold in [true, false] {
+            let how = if unfold { "More unfolded above it" } else { "More folded above it" };
+            let mid = viewport(cx, &pg).center();
+            wheel(cx, w, mid, -1_000_000.);
+            rest(cx, &pg);
+            click(cx, w, "settings-tree Connection › Plugins");
+            let shown = if gliding {
+                for _ in 0..100 {
+                    hold_at(cx, &pg, 16);
+                    if scrolled(cx, &pg) > 1. {
+                        break;
+                    }
+                }
+                assert_eq!(jump_state(cx, &pg), (true, true, true), "{what}, {how}: on its way");
+                room_shown(cx, &pg)
+            } else {
+                rest(cx, &pg);
+                let (h, vp) = (at(cx, w, &head), viewport(cx, &pg));
+                assert!((h.top() - vp.top() - px(32.)).abs() < px(1.), "{what}, {how}: landed, its head at the top: {h:?} in {vp:?}");
+                let (r, _) = room(cx, &pg);
+                assert!(r > 24., "{what}, {how}: Plugins at the top asks for room: {r}");
+                r
+            };
+            let (seen, rows) = (marks(cx), listed(cx, &pg).0.len());
+            pg.view.update(cx, |v, cx| {
+                v.settings.more_open = unfold;
+                v.views_changed(cx);
+            });
+            cx.run_until_parked();
+            frame(cx, &pg);
+            let now = listed(cx, &pg).0.len();
+            assert!(if unfold { now > rows } else { now < rows }, "{what}, {how}: its rows listed: {rows} → {now}");
+            let mut held = room(cx, &pg).0;
+            let now = marks(cx);
+            assert!(!now.is_empty(), "{what}, {how}: rows on the view: none ({:?})", room(cx, &pg));
+            assert!(held <= shown + 0.5, "{what}, {how}: no more room than {shown}: {held}");
+            let state = if gliding { (false, false, false) } else { (false, true, true) };
+            assert_eq!(jump_state(cx, &pg), state, "{what}, {how}: stopped on its way; landed, still held");
+            if !gliding {
+                assert!(now.iter().any(|(s, _)| *s == head), "{what}, {how}: its head on the view");
+                still(&what, how, &seen, &now);
+            }
+            let mut seen = now;
+            let mut rested = false;
+            for f in 1..400 {
+                let d = Duration::from_millis(7);
+                pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+                cx.executor().advance_clock(d);
+                let ran = frame(cx, &pg);
+                let at = format!("{how}, frame {f}");
+                let (now, room_now) = (marks(cx), room(cx, &pg).0);
+                assert!(!now.is_empty(), "{what}, {at}: rows on the view");
+                assert!(room_now <= held + 0.01, "{what}, {at}: the room never more: {held} → {room_now}");
+                assert_eq!(jump_state(cx, &pg), state, "{what}, {at}: stopped on its way; landed, still held");
+                still(&what, &at, &seen, &now);
+                (held, seen) = (room_now, now);
+                if ran == 0 && pg.view.read_with(cx, |v, _| v.panes.flight.is_none() && !v.fx.pending().0) {
+                    rested = true;
+                    break;
+                }
+            }
+            assert!(rested, "{what}, {how}: it never came to rest");
+            if !gliding {
+                let (vp, h) = (viewport(cx, &pg), at(cx, w, &head));
+                assert!((h.top() - vp.top() - px(32.)).abs() < px(1.), "{what}, {how}, at rest: its head at the top: {h:?} in {vp:?}");
+                let last = pg.view.read_with(cx, |v, _| {
+                    let b = v.settings.view.borrow();
+                    let s = b.as_ref().expect("the list");
+                    s.list.bounds_for_item(s.results.items.len() - 1)
+                });
+                let need = last.map(|b| f32::from(vp.bottom() - b.bottom())).expect("its last item laid out");
+                let ok = if need > 0. { (held - need - 0.25).abs() < 0.5 } else { held < 0.5 };
+                assert!(ok, "{what}, {how}, at rest: the room what its head at the top needs: {held} for {need}");
+            }
+            // From the top, the wheel's end is the list's own: the room
+            // none, its top (the list's end) on the view's foot, the bar's
+            // thumb at its end ([`stopped_jump`]: twice).
+            let vp = viewport(cx, &pg);
+            wheel(cx, w, vp.center(), -1_000_000.);
+            rest(cx, &pg);
+            assert!(room(cx, &pg).0 < 0.5, "{what}, {how}, the wheel to the top: no room: {:?}", room(cx, &pg));
+            for _ in 0..2 {
+                wheel(cx, w, vp.center(), 1_000_000.);
+                rest(cx, &pg);
+            }
+            let (r, (y, max)) = (room(cx, &pg), bar_at(cx, &pg));
+            assert!(
+                r.0 < 0.5 && r.1.is_some_and(|b| (b.top() - vp.bottom()).abs() < px(1.)) && (y - max).abs() < 1.,
+                "{what}, {how}, the wheel's end: the list's own: the room {r:?} in {vp:?}, the bar {y} of {max}"
+            );
+            assert!(!pg.view.read_with(cx, |v, _| v.fx.pending().0), "{what}, {how}, the wheel's end: nothing asked for");
+        }
+    }
+    // At once: landed at Reduced, its room on the view; at Full, a jump to
+    // Look and More unfolded, in one go (no frame between).
+    let what = "Full, at once, from a landing made at Reduced, More unfolded in the click's frame";
+    let pg = page(cx, "above-at-once", WIDE);
+    let w = pg.w;
+    motion_level(cx, &pg.view, Level::Reduced);
+    settle(cx, w, 4);
+    click(cx, w, "settings-scope All");
+    rest(cx, &pg);
+    click(cx, w, "settings-tree Connection › Plugins");
+    rest(cx, &pg);
+    motion_level(cx, &pg.view, Level::Full);
+    settle(cx, w, 4);
+    let head = format!("group {}", crate::settings_rows::Section::Plugins.ix());
+    let marks = |cx: &mut TestAppContext| {
+        let mut m = rows_seen(cx, &pg);
+        m.extend(seen_at(cx, &pg, &head).map(|b| (head.clone(), b)));
+        m
+    };
+    let shown = room_shown(cx, &pg);
+    assert!(shown > 24., "{what}: its room on the view: {shown} ({:?})", room(cx, &pg));
+    let on = at(cx, w, "settings-tree This app › Look").center();
+    mouse(cx, w, on, false);
+    let (seen, rows) = (marks(cx), listed(cx, &pg).0.len());
+    let press = gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: on,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    let lift =
+        gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: on, modifiers: Modifiers::default(), click_count: 1 };
+    cx.update_window(w, |_, window, cx| {
+        window.dispatch_event(PlatformInput::MouseDown(press), cx);
+        window.dispatch_event(PlatformInput::MouseUp(lift), cx);
+        pg.view.update(cx, |v, cx| {
+            v.settings.more_open = true;
+            v.views_changed(cx);
+        });
+    })
+    .expect("the window");
+    cx.run_until_parked();
+    if jump_state(cx, &pg).0 {
+        frame(cx, &pg);
+    }
+    assert!(listed(cx, &pg).0.len() > rows, "{what}: More's rows listed");
+    assert_eq!(jump_state(cx, &pg), (false, false, false), "{what}: stopped before it drew");
+    let mut held = room(cx, &pg).0;
+    assert!((held - shown).abs() < 0.5, "{what}: the room what showed of it: {held} for {shown}");
+    let mut seen = {
+        let now = marks(cx);
+        assert!(now.iter().any(|(s, _)| *s == head), "{what}: Plugins' head on the view");
+        still(what, "the stop's frame", &seen, &now);
+        now
+    };
+    let mut rested = false;
+    for f in 1..400 {
+        let d = Duration::from_millis(7);
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        let ran = frame(cx, &pg);
+        let at = format!("frame {f}");
+        let (now, room_now) = (marks(cx), room(cx, &pg).0);
+        assert!(room_now <= held + 0.01, "{what}, {at}: the room never more: {held} → {room_now}");
+        assert_eq!(jump_state(cx, &pg), (false, false, false), "{what}, {at}: no jump");
+        still(what, &at, &seen, &now);
+        (held, seen) = (room_now, now);
+        if ran == 0 && pg.view.read_with(cx, |v, _| v.panes.flight.is_none() && !v.fx.pending().0) {
+            rested = true;
+            break;
+        }
+    }
+    assert!(rested, "{what}: it never came to rest");
+    assert!((held - shown).abs() < 0.5, "{what}, at rest: the room what showed of it: {held} for {shown}");
+}
+
+/// What `seen` drew (the frame before) drawn where it was (`now`), to a
+/// pixel.
+fn still(what: &str, how: &str, seen: &[(String, Bounds<Pixels>)], now: &[(String, Bounds<Pixels>)]) {
+    let moved: Vec<(&str, f32)> = seen
+        .iter()
+        .filter_map(|(s, b)| now.iter().find(|(t, _)| t == s).map(|(_, c)| (s.as_str(), f32::from(c.top() - b.top()))))
+        .filter(|(_, m)| m.abs() >= 1.)
+        .collect();
+    assert!(moved.is_empty(), "{what}, {how}: the rows still: {moved:?}");
+}
+
 /// The crumb menu's button, then what closes the menu: a click on the
 /// page's blank, in the neighbouring pane (which takes it and its focus),
 /// on its button (closed, not opened again by the same click) and Escape.

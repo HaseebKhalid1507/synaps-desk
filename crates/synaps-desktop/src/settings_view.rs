@@ -325,6 +325,12 @@ impl SettingsView {
     pub(crate) fn row_guess(&self) -> f32 {
         self.row.get()
     }
+
+    /// Tests: a jump's state as the list last laid out: gliding, its
+    /// landing held, and the room held (not "ready", [`SettingsView::hold_room`]).
+    pub(crate) fn jump_state(&self) -> (bool, bool, bool) {
+        (self.glide.is_some(), self.landing.is_some(), self.held.get() != usize::MAX)
+    }
 }
 
 /// An item's height before the list draws it (Shady #118 A2): the list's
