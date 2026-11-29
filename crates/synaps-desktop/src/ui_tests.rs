@@ -4607,6 +4607,146 @@ fn a_started_call_never_reads_queued_again(cx: &mut TestAppContext) {
     assert!(has(cx, "life-Run") && !has(cx, "life-Queued"), "never Queued again");
 }
 
+/// A call's events, applied as the client hands them over, and a frame.
+fn call_events(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, evs: Vec<synaps_client::protocol::LlmEvent>) {
+    use synaps_client::protocol::StreamEvent;
+    view.update(cx, |v, cx| {
+        for e in evs {
+            v.model.transcript.apply(&SessionEvent::Stream { event: StreamEvent::Llm(e) });
+        }
+        v.sync_list();
+        v.list.scroll_to_end();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    fluid_frame(cx, w, view);
+}
+
+/// A call queued, watched, in the other demo session (no worker, so no
+/// clock), at Full in spinner style `style`.
+fn a_queued_call(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) -> (AnyWindowHandle, Entity<AppView>) {
+    use synaps_client::protocol::LlmEvent;
+    let (w, view, _events) = open(cx);
+    crate::spinner::set_style(style);
+    view.update(cx, |v, _| v.client = None);
+    open_idle_cpu(cx, &view, crate::tabs::Place::Current);
+    set_motion(cx, &view, crate::motion::Level::Full);
+    let id = || "ui-run-0".to_string();
+    call_events(
+        cx,
+        w,
+        &view,
+        vec![
+            LlmEvent::ResponseStart,
+            LlmEvent::ToolUseStart { tool_name: "bash".into(), tool_id: id() },
+            LlmEvent::ToolUse { tool_name: "bash".into(), tool_id: id(), input: serde_json::json!({"command": "cargo build"}) },
+            LlmEvent::ToolQueued { tool_id: id() },
+        ],
+    );
+    for _ in 0..4 {
+        beat(cx, w, &view);
+    }
+    assert!(VisualTestContext::from_window(w, cx).debug_bounds("life-Queued").is_some(), "{style:?}: queued, watched");
+    (w, view)
+}
+
+/// Shady #120 P1-1: a call that starts while watched plays its family's
+/// start; once that is over the running form's cadence is the beat
+/// layer's again. Two seconds of pose changes after it: not one app
+/// frame, the layer painting each, and the one timer the layer's.
+fn a_watched_start_hands_the_cadence_back(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) {
+    use synaps_client::protocol::LlmEvent;
+    let (w, view) = a_queued_call(cx, style);
+    call_events(cx, w, &view, vec![LlmEvent::ToolStarted { tool_id: "ui-run-0".into() }]);
+    let key = style.key();
+    let own = format!("spin-{key}-own Pat(Queued) Pat(Run)");
+    assert!(VisualTestContext::from_window(w, cx).debug_bounds(own.clone().leak()).is_some(), "{style:?}: its start plays");
+    // Past the start (Lock's 260 ms, Phosphor's 250).
+    for _ in 0..4 {
+        beat(cx, w, &view);
+    }
+    assert!(VisualTestContext::from_window(w, cx).debug_bounds(own.leak()).is_none(), "{style:?}: the start is over");
+    assert!(VisualTestContext::from_window(w, cx).debug_bounds("life-Run").is_some(), "{style:?}: running");
+    let (f0, l0) = frames(cx, &view);
+    for k in 0..16 {
+        assert_eq!(
+            view.read_with(cx, |v, _| v.fx.wakes()),
+            Some(crate::motion::Wake::Beat),
+            "{style:?}, beat {k}: the timer wakes the layer"
+        );
+        beat(cx, w, &view);
+    }
+    let (f1, l1) = frames(cx, &view);
+    assert_eq!(f1, f0, "{style:?}: 16 beats after the start drew the app's view {} times", f1 - f0);
+    assert!(l1 - l0 >= 12, "{style:?}: the layer paints each pose change: {}", l1 - l0);
+    assert!(
+        view.read_with(cx, |v, _| v.fx.sites().iter().any(|s| s.beat == crate::motion::Beat::Life(crate::spinner::Pat::Run))),
+        "{style:?}: the running form is the layer's"
+    );
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+}
+
+#[gpui_kit::test]
+fn a_watched_start_hands_locks_cadence_back_to_the_layer(cx: &mut TestAppContext) {
+    a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Lock);
+}
+
+#[gpui_kit::test]
+fn a_watched_start_hands_phosphors_cadence_back_to_the_layer(cx: &mut TestAppContext) {
+    a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Phosphor);
+}
+
+/// Shady #120 P2-1 (NOTES' change policy: "Off and low power: the new
+/// still at once; no frames"): at Full in low power, a watched call's
+/// start and its finish draw the new state at rest on the frame they
+/// arrive in, nothing on the beat layer, and ask for no frame and no
+/// timer; in either style.
+fn low_power_changes(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) {
+    use synaps_client::protocol::LlmEvent;
+    let (w, view) = a_queued_call(cx, style);
+    view.read_with(cx, |v, _| v.fx.force_low_power.set(true));
+    frame(cx, &view);
+    let has = |cx: &mut TestAppContext, sel: &str| VisualTestContext::from_window(w, cx).debug_bounds(sel.to_string().leak()).is_some();
+    let key = style.key();
+    let still = |cx: &mut TestAppContext, what: &str, life: &str, change: &str| {
+        assert!(has(cx, life), "{style:?} {what}: {life} at rest at once");
+        for kind in ["own", "settle", "fade"] {
+            assert!(!has(cx, &format!("spin-{key}-{kind} {change}")), "{style:?} {what}: no {kind} change drawn");
+        }
+        assert!(view.read_with(cx, |v, _| v.fx.sites().is_empty()), "{style:?} {what}: nothing on the layer");
+        assert_eq!(motion_pending(cx, &view), (false, None), "{style:?} {what}: no frame, no timer");
+    };
+    view.update(cx, |v, cx| {
+        v.model.transcript.apply(&SessionEvent::Stream {
+            event: synaps_client::protocol::StreamEvent::Llm(LlmEvent::ToolStarted { tool_id: "ui-run-0".into() }),
+        });
+        v.sync_list();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    still(cx, "started", "life-Run", "Pat(Queued) Pat(Run)");
+    view.update(cx, |v, cx| {
+        v.model.transcript.apply(&SessionEvent::Stream {
+            event: synaps_client::protocol::StreamEvent::Llm(LlmEvent::ToolResult { tool_id: "ui-run-0".into(), result: "ok".into() }),
+        });
+        v.sync_list();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    still(cx, "finished", "life-Done", "Pat(Run) Mark(Done)");
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+}
+
+#[gpui_kit::test]
+fn low_power_draws_locks_changes_still(cx: &mut TestAppContext) {
+    low_power_changes(cx, crate::spinner::SpinnerStyle::Lock);
+}
+
+#[gpui_kit::test]
+fn low_power_draws_phosphors_changes_still(cx: &mut TestAppContext) {
+    low_power_changes(cx, crate::spinner::SpinnerStyle::Phosphor);
+}
+
 /// Shady #17 M1 (motion.md §5.3): the link lost mid-turn, the window is
 /// visibly stale and nothing in it is live. Past the grace and the drain,
 /// no orbit and no spinner is on the layer, and the one timer left is the

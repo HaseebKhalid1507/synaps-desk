@@ -2322,14 +2322,10 @@ pub(super) fn walk_on(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity
 /// just reached, its ring not painted on it yet, gets nothing; a
 /// replacement waiting under the lease refuses them, an open view's `]`
 /// too, with why, before the lease releases; painted again, they act.
-///
-/// Pinned to seed 1 (spinners PR A): the replacement's events draw a frame
-/// with `b` head-only before its board lands (a pre-existing race: on
-/// f9ad20e this fails for seeds 1, 2, 4, 5, 6 and 7, and passes for 0 and
-/// 3), and the pointer leaves it for that frame. Which seeds hit it is the
-/// executor's order of the board's task against that frame; the spinner
-/// grid's timers reorder it. Unpin with the race's fix.
-#[gpui_kit::test(seed = 1)]
+/// Every schedule of the executor's, seeds 0 to 7 (Shady #120 P2-2: the
+/// board's task against the frames the replacement's events draw; the
+/// race they had is [`a_replacement_under_the_pointer_waits_whatever_frame_comes_first`]'s).
+#[gpui_kit::test(iterations = 8)]
 fn revision_keys_act_on_the_painted_target_checked_before_the_lease_releases(cx: &mut TestAppContext) {
     let (w, view) = walked(cx);
     ops(cx, w, &view, "toolu_r2", json!([{"op":"patch","id":"b","set":{"text":"B second"}}]));
@@ -2378,6 +2374,73 @@ fn revision_keys_act_on_the_painted_target_checked_before_the_lease_releases(cx:
     press(cx, w, "[");
     assert!(!rev_open(cx, &view) && started(cx, &view) == n2, "no revision asked of a block replaced");
     assert_eq!(note(cx, &view), Some((row("b"), crate::lease::CHANGED)));
+}
+
+/// Shady #120 P2-2: a replacement's events draw a frame before its board
+/// lands (here the frame drawn as their update flushes, before any task
+/// has run: the order the executor's seeds 1, 2, 4-7 took on f9ad20e).
+/// The past revision in view keeps its body while its re-fold runs again
+/// for the input moved on: the block under the pointer keeps its place
+/// and its height, the pointer stays on it, and the board waits under it.
+#[gpui_kit::test(iterations = 8)]
+fn a_replacement_under_the_pointer_waits_whatever_frame_comes_first(cx: &mut TestAppContext) {
+    use synaps_client::synthetic::{block_input, block_receipt};
+    let (w, view) = walked(cx);
+    ops(cx, w, &view, "toolu_r2", json!([{"op":"patch","id":"b","set":{"text":"B second"}}]));
+    tail(cx, w, &view);
+    enter(cx, w, &view);
+    press(cx, w, "k");
+    wait(cx, w, &view, 300);
+    press(cx, w, "[");
+    wait(cx, w, &view, 300);
+    assert!(rev_open(cx, &view), "r1 in view");
+    let b = row("b");
+    let at_ = head(cx, w, "b");
+    mouse(cx, w, at_, "move");
+    let before = drawn(cx, w, format!("block {b}"));
+    let hover = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panes.cur.lease.hover.map(|h| h.row));
+    assert_eq!(hover(cx), Some(b), "the pointer on b");
+    let n0 = started(cx, &view);
+    // The replacement's round, and the frame it draws, before its board's
+    // task (or the re-fold's) has run.
+    let ops_ = json!([{"op":"replace","id":"b","kind":"note","body":{"text":"B again"}}]);
+    let tool = "toolu_rr";
+    let evs = vec![
+        llm(json!({"kind": "llm", "llm": "response_start"})),
+        llm(json!({"kind": "llm", "llm": "tool_use_start", "tool_name": "cards_block", "tool_id": tool})),
+        llm(json!({"kind": "llm", "llm": "tool_use", "tool_name": "cards_block", "tool_id": tool, "input": block_input(ops_.clone())})),
+        llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": tool, "result": block_receipt(&ops_)})),
+    ];
+    let (seq, sid) = attachment(cx, &view);
+    let batch: Vec<_> = evs
+        .into_iter()
+        .map(|e| {
+            let ev = synaps_client::protocol::decode_event(&e).expect("an event");
+            synaps_client::Event::session(seq, sid.clone(), 0, ev, std::sync::Arc::new(e))
+        })
+        .collect();
+    cx.update_window(w, |_, window, cx| {
+        view.update(cx, |v, cx| v.apply_batch(batch, cx));
+        window.refresh();
+    })
+    .expect("the window");
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    // The hand still there (as the window's hit test has it after a frame).
+    cx.update_window(w, |_, window, cx| {
+        let ev = gpui_kit::MouseMoveEvent { position: at_, pressed_button: None, modifiers: gpui_kit::Modifiers::default() };
+        window.dispatch_event(gpui_kit::PlatformInput::MouseMove(ev), cx);
+    })
+    .expect("the window");
+    assert!(started(cx, &view) > n0 || view.read_with(cx, |v, _| v.refolds.busy()), "its re-fold asked again");
+    assert_eq!(drawn(cx, w, format!("block {b}")), before, "the frame between: b keeps its place and height");
+    assert!(!has(cx, w, format!("block-past-wait {b} loading r1…")), "r1's body kept while it re-folds");
+    assert_eq!(hover(cx), Some(b), "the pointer still on b");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    super::blocks_ui_tests::board(cx, w, &view);
+    assert!(waiting(cx, &view), "the board waits under the pointer");
+    assert_eq!(drawn(cx, w, format!("block {b}")), before, "b as it was");
+    assert!(rev_open(cx, &view), "r1 still in view");
 }
 
 /// P2-2: a past label never wears the live body (§3.6): until the scratch

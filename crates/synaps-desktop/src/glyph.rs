@@ -1567,4 +1567,116 @@ mod tests {
             }
         }
     }
+
+    /// A test window's motion with a beat layer, `t0` its epoch, and a
+    /// palette.
+    fn layered_fx() -> (std::rc::Rc<crate::motion::Motion>, std::time::Instant, crate::theme::Palette) {
+        let t0 = std::time::Instant::now();
+        let fx = std::rc::Rc::new(crate::motion::Motion::new(t0));
+        fx.set_layer();
+        (fx, t0, crate::theme::Palette::of(&crate::theme::resolve(&crate::palettes::THEMES[0].1, None).0))
+    }
+
+    /// Shady #120 P1-1: a change into a running or streaming form asks for
+    /// what moves it while it plays; once it is over the adapter that drew
+    /// it leaves no demand of its own (the destination's cadence is the
+    /// beat layer's, or the fallback's): never an app timer at the next
+    /// pose. In either style, at 10 px (the chip's adapter: a start the
+    /// family owns, and changes into a live glyph it doesn't) and at 16 px
+    /// (a start, running onto streaming).
+    #[test]
+    fn an_expired_change_into_a_live_state_asks_nothing() {
+        use super::{Life, indicator};
+        use crate::motion::Level;
+        use crate::spinner::{SpinnerStyle, set_style};
+        use crate::turns::{glyph_code, live_glyph};
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        for style in [SpinnerStyle::Lock, SpinnerStyle::Phosphor] {
+            set_style(style);
+            let (fx, t0, p) = layered_fx();
+            let at = t0 + ms(1000);
+            for (from, to) in
+                [(Glyph::Queued, Glyph::Run), (Glyph::Ok, Glyph::Run), (Glyph::Needs, Glyph::Run), (Glyph::Queued, Glyph::Workers)]
+            {
+                for later in [ms(1200), ms(1500), ms(2400)] {
+                    fx.begin_frame(Level::Full, false, at + later);
+                    let _ = live_glyph(&fx, to, p.acc, p.card, Some((at, glyph_code(from))), None, false);
+                    assert_eq!(fx.demand(), (false, None), "{style:?} 10 px {from:?} → {to:?}, {later:?} on: nothing asked");
+                }
+            }
+            fx.begin_frame(Level::Full, false, at + ms(50));
+            let _ = live_glyph(&fx, Glyph::Run, p.acc, p.card, Some((at, glyph_code(Glyph::Queued))), None, false);
+            assert!(fx.demand().0, "{style:?} 10 px: the start, playing, asks for its frames");
+            for (from, to) in [(Life::Queued, Life::Run), (Life::Run, Life::Stream), (Life::Stream, Life::Run)] {
+                for later in [ms(1200), ms(1500), ms(2400)] {
+                    fx.begin_frame(Level::Full, false, at + later);
+                    let _ = indicator(&fx, to, p.card_d, &p, Some((at, from.code())), None);
+                    assert_eq!(fx.demand(), (false, None), "{style:?} 16 px {from:?} → {to:?}, {later:?} on: nothing asked");
+                }
+                fx.begin_frame(Level::Full, false, at + ms(50));
+                let _ = indicator(&fx, to, p.card_d, &p, Some((at, from.code())), None);
+                assert!(fx.demand().0, "{style:?} 16 px {from:?} → {to:?}, playing, asks for its frames");
+            }
+        }
+        set_style(SpinnerStyle::Lock);
+    }
+
+    /// Shady #120 P2-1 (NOTES' change policy: "Off and low power: the new
+    /// still at once; no frames"): in low power at the Full setting, a
+    /// spinner's start, its finish and failure, and needs you's ping ask
+    /// for no frame and no timer at 10 px or 16 px, in either style, from
+    /// the change's first frame on; a change already playing when low
+    /// power comes stops on the next frame.
+    #[test]
+    fn low_power_draws_a_spinners_change_still_and_asks_nothing() {
+        use super::{Life, indicator};
+        use crate::motion::Level;
+        use crate::spinner::{SpinnerStyle, set_style};
+        use crate::turns::{glyph_code, live_glyph};
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        for style in [SpinnerStyle::Lock, SpinnerStyle::Phosphor] {
+            set_style(style);
+            let (fx, t0, p) = layered_fx();
+            let at = t0 + ms(1000);
+            for (from, to) in
+                [(Glyph::Queued, Glyph::Run), (Glyph::Run, Glyph::Ok), (Glyph::Run, Glyph::Failed), (Glyph::Run, Glyph::Needs)]
+            {
+                for t in [0, 16, 50, 120, 300] {
+                    fx.begin_frame(Level::Full, true, at + ms(t));
+                    let _ = live_glyph(&fx, to, p.acc, p.card, Some((at, glyph_code(from))), Some(at), false);
+                    assert_eq!(fx.demand(), (false, None), "{style:?} 10 px {from:?} → {to:?}, {t} ms in, low power");
+                }
+            }
+            for (from, to) in [(Life::Queued, Life::Run), (Life::Run, Life::Done), (Life::Run, Life::Failed), (Life::Run, Life::Wait)] {
+                for t in [0, 16, 50, 120, 300, 700] {
+                    fx.begin_frame(Level::Full, true, at + ms(t));
+                    let _ = indicator(&fx, to, p.card_d, &p, Some((at, from.code())), Some(at));
+                    assert_eq!(fx.demand(), (false, None), "{style:?} 16 px {from:?} → {to:?}, {t} ms in, low power");
+                }
+            }
+            // Needs you's one ping, the change long over: none either.
+            fx.begin_frame(Level::Full, true, at + ms(20));
+            let _ = indicator(&fx, Life::Wait, p.card_d, &p, None, Some(at));
+            assert_eq!(fx.demand(), (false, None), "{style:?}: needs you's ping, low power");
+            fx.begin_frame(Level::Full, false, at + ms(20));
+            let _ = indicator(&fx, Life::Wait, p.card_d, &p, None, Some(at));
+            assert!(fx.demand().0, "{style:?}: needs you's ping plays out of low power");
+            // Low power coming halfway through a start.
+            fx.begin_frame(Level::Full, false, at + ms(100));
+            let _ = indicator(&fx, Life::Run, p.card_d, &p, Some((at, Life::Queued.code())), None);
+            assert!(fx.demand().0, "{style:?}: the start plays");
+            fx.begin_frame(Level::Full, true, at + ms(120));
+            let _ = indicator(&fx, Life::Run, p.card_d, &p, Some((at, Life::Queued.code())), None);
+            assert_eq!(fx.demand(), (false, None), "{style:?}: low power halfway: stopped");
+            fx.begin_frame(Level::Full, false, at + ms(100));
+            let _ = live_glyph(&fx, Glyph::Run, p.acc, p.card, Some((at, glyph_code(Glyph::Queued))), None, false);
+            assert!(fx.demand().0, "{style:?} 10 px: the start plays");
+            fx.begin_frame(Level::Full, true, at + ms(120));
+            let _ = live_glyph(&fx, Glyph::Run, p.acc, p.card, Some((at, glyph_code(Glyph::Queued))), None, false);
+            assert_eq!(fx.demand(), (false, None), "{style:?} 10 px: low power halfway: stopped");
+        }
+        set_style(SpinnerStyle::Lock);
+    }
 }
