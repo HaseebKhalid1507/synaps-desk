@@ -2494,7 +2494,9 @@ pub struct AppView {
     /// in front (the dash poll waits while it is not).
     pub(crate) settings_pane: Entity<crate::views::ViewPane>,
     pub(crate) usage_pane: Entity<crate::views::ViewPane>,
-    pub(crate) view_width: f32,
+    /// Each view pane's width, as its pane's draw laid it out
+    /// ([`crate::views::pane_slot`]).
+    pub(crate) view_width: [f32; 2],
     /// Where each segmented control's segments were laid out last frame
     /// (their bar springs between them).
     pub(crate) seg_places: std::rc::Rc<RefCell<HashMap<u64, (f32, f32)>>>,
@@ -2512,7 +2514,9 @@ pub struct AppView {
     /// Each worker chip's bounds as last laid out (the tracer starts from
     /// the source chip's bar).
     pub(crate) chip_bounds: Rc<RefCell<ChipBounds>>,
-    view_seen: Option<(u64, theme::Choice)>,
+    /// What each view pane read of the rest of the app, last frame it was
+    /// on screen ([`AppView::view_inputs`]).
+    view_seen: [Option<(u64, theme::Choice)>; 2],
     pub(crate) window_active: bool,
     /// Open agent cards across sessions (D3): a jump's landing, the OS told.
     pub(crate) lookout: crate::presence::Lookout,
@@ -3232,7 +3236,7 @@ impl AppView {
             shown: Default::default(),
             settings_pane: i.settings_pane,
             usage_pane: i.usage_pane,
-            view_width: 0.,
+            view_width: [0.; 2],
             seg_places: Default::default(),
             link: Default::default(),
             conn_dy: 0.,
@@ -3242,7 +3246,7 @@ impl AppView {
             #[cfg(test)]
             scan_line: None,
             chip_bounds: Default::default(),
-            view_seen: None,
+            view_seen: [None, None],
             window_active: true,
             lookout: Default::default(),
             watch_poll: None,
@@ -9630,7 +9634,7 @@ impl AppView {
         // cover (no pointer gets to it).
         let closing = self.panes.flight.as_ref().is_some_and(|f| f.ghosts.contains(&self.panes.cur.id));
         let shown_view = view.filter(|k| *k != crate::tabs::Kind::Session).map(|k| {
-            self.view_width = view_pane;
+            self.view_width[crate::views::pane_slot(k)] = view_pane;
             let pane = AnyView::from(self.pane(k).clone()).cached(StyleRefinement::default().size_full());
             if closing { pane.into_any_element() } else { crate::views::apart(pane).into_any_element() }
         });
@@ -10434,12 +10438,15 @@ impl Render for AppView {
             }
         }
         // What moves in Settings or Usage (a segment's bar, a chart's
-        // reveal) draws their pane again.
-        if self.fx.pane_wants()
-            && let Some(k) = self.model.tabs.view()
-        {
-            let pane = self.pane(k).clone();
-            cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
+        // reveal) asks for its pane's next frame itself, as it paints
+        // (`ViewPane`); a change it asked for that came due (an
+        // afterglow's step) draws it, the timer's or this frame's
+        // (Shady #118 R2-A2).
+        for (due, k) in self.fx.panes_due().into_iter().zip([crate::tabs::Kind::Settings, crate::tabs::Kind::Usage]) {
+            if due {
+                let pane = self.pane(k).clone();
+                cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
+            }
         }
         // The link (motion.md §5.1, §5.3; never offline): up, it scans;
         // dropped, it tears and the palette drains, held while down; back,
@@ -10498,15 +10505,20 @@ impl Render for AppView {
         let m = theme::metrics(cx);
         self.fx.set_ink(p.ink);
         let view = self.model.tabs.view();
-        // What the view on screen reads of the rest of the app changed (the
-        // daemon, the session, the panels, the theme): its cached pane draws
-        // again, next frame.
-        if let Some(k) = view {
+        // What a view on screen reads of the rest of the app changed (the
+        // daemon, its session, the panels, the theme): its cached pane
+        // draws again, next frame. Each view on screen, in any pane, the
+        // focus where it may be (Shady #118 round 2).
+        for k in [crate::tabs::Kind::Settings, crate::tabs::Kind::Usage] {
+            if !self.visible_on_screen(k) {
+                continue;
+            }
             let key = self.view_inputs(k);
             let scheme = &cx.global::<theme::Scheme>().choice;
-            if self.view_seen.as_ref().is_none_or(|(seen, c)| *seen != key || c != scheme) {
-                let first = self.view_seen.is_none();
-                self.view_seen = Some((key, scheme.clone()));
+            let seen = &mut self.view_seen[crate::views::pane_slot(k)];
+            if seen.as_ref().is_none_or(|(s, c)| *s != key || c != scheme) {
+                let first = seen.is_none();
+                *seen = Some((key, scheme.clone()));
                 if !first {
                     self.settings.touch();
                     let pane = self.pane(k).clone();

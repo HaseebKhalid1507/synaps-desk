@@ -1007,9 +1007,16 @@ pub(crate) struct Motion {
     springs: RefCell<HashMap<u64, Sprung>>,
     /// Each [`Motion::cell_slide`]'s cell, and the frame that drew it.
     cells: RefCell<HashMap<u64, (u64, u64)>>,
-    /// A view pane is drawing, and something in it asked for a frame.
-    pane: Cell<bool>,
-    pane_wants: Cell<bool>,
+    /// The view pane drawing (Settings 0, Usage 1: cached views of their
+    /// own, drawn apart from the app's frame), if one is: what moves in it
+    /// asked for its next frame ([`Motion::pane_frame`]), and the earliest
+    /// change it asked for, kept from its last draw until it comes due
+    /// (its cache reused meanwhile: [`Motion::begin_frame`]). Its entity,
+    /// for the timer to draw it ([`Motion::arm`]); Shady #118 R2-A2.
+    pane: Cell<Option<usize>>,
+    pane_wants: Cell<[bool; 2]>,
+    pane_due: Rc<Cell<[Option<Instant>; 2]>>,
+    pane_ids: Rc<Cell<[Option<EntityId>; 2]>>,
     /// Hover fills on their way in or out ([`Motion::hover`]).
     hovers: RefCell<HashMap<u64, (Tween, u64)>>,
     /// The control held down (or pressed from the keyboard): its key, and
@@ -1388,8 +1395,10 @@ impl Motion {
             springs: RefCell::default(),
             cells: RefCell::default(),
             hovers: RefCell::default(),
-            pane: Cell::new(false),
-            pane_wants: Cell::new(false),
+            pane: Cell::new(None),
+            pane_wants: Cell::new([false; 2]),
+            pane_due: Rc::default(),
+            pane_ids: Rc::default(),
             press: Cell::new(None),
             glows: RefCell::default(),
             timer: RefCell::default(),
@@ -1556,6 +1565,14 @@ impl Motion {
         self.in_frame.set(true);
         self.display.set(false);
         self.next.set(None);
+        // The view panes' changes still to come: asked for when each last
+        // drew, its cache reused since (Shady #118 R2-A2). Off, none.
+        if self.on() {
+            let soonest = self.pane_due.get().into_iter().flatten().filter(|&t| t > now).min();
+            self.next.set(soonest);
+        } else {
+            self.pane_due.set([None; 2]);
+        }
         self.sites.borrow_mut().clear();
         let alive = |f: u64| f + 1 >= frame;
         self.springs.borrow_mut().retain(|_, s| alive(s.frame));
@@ -1646,42 +1663,90 @@ impl Motion {
     pub(crate) fn want_frame(&self) {
         if self.on() {
             self.display.set(true);
-            if self.pane.get() {
-                self.pane_wants.set(true);
+            if let Some(s) = self.pane.get() {
+                let mut w = self.pane_wants.get();
+                w[s] = true;
+                self.pane_wants.set(w);
             }
         }
     }
 
-    /// A view pane (Settings, Usage: cached views of their own) draws: what
-    /// moves in it asks the app to draw it again ([`Motion::pane_wants`]).
-    pub(crate) fn in_pane(&self, on: bool) {
-        self.pane.set(on);
+    /// View pane `slot` (its entity `id`) begins to draw: what it asked for
+    /// when it last drew is drawn now; what moves or comes due in it from
+    /// here is its own ([`Motion::in_pane`]).
+    pub(crate) fn pane_begins(&self, slot: usize, id: EntityId) {
+        let mut ids = self.pane_ids.get();
+        ids[slot] = Some(id);
+        self.pane_ids.set(ids);
+        let mut due = self.pane_due.get();
+        due[slot] = None;
+        self.pane_due.set(due);
+        self.in_pane(Some(slot));
     }
 
-    /// Something in the view pane moved last frame: draw it again.
-    pub(crate) fn pane_wants(&self) -> bool {
-        self.pane_wants.replace(false)
+    /// What draws from here is view pane `slot`'s (its render, its list's
+    /// items), or (`None`) the app's.
+    pub(crate) fn in_pane(&self, slot: Option<usize>) {
+        self.pane.set(slot);
+    }
+
+    /// Something in view pane `slot` moved as it drew: its next frame (it
+    /// asks for it itself, as it paints).
+    pub(crate) fn pane_frame(&self, slot: usize) -> bool {
+        let mut w = self.pane_wants.get();
+        let wanted = std::mem::take(&mut w[slot]);
+        self.pane_wants.set(w);
+        wanted
+    }
+
+    /// The view panes whose change has come due by the frame's time: drawn
+    /// again (the timer draws them as it fires; this is for a frame drawn
+    /// first). Forgotten here.
+    pub(crate) fn panes_due(&self) -> [bool; 2] {
+        let (now, mut due) = (self.now(), self.pane_due.get());
+        let out = due.map(|d| d.is_some_and(|t| t <= now));
+        for (d, o) in due.iter_mut().zip(out) {
+            if o {
+                *d = None;
+            }
+        }
+        self.pane_due.set(due);
+        out
     }
 
     /// What this frame has asked for so far (a frame, a timer), to take
     /// back what a step asked after it ([`Motion::ask_back`]).
-    fn asks(&self) -> (bool, bool, Option<Instant>) {
-        (self.display.get(), self.pane_wants.get(), self.next.get())
+    #[allow(clippy::type_complexity)]
+    fn asks(&self) -> (bool, [bool; 2], Option<Instant>, [Option<Instant>; 2]) {
+        (self.display.get(), self.pane_wants.get(), self.next.get(), self.pane_due.get())
     }
 
     /// The asks as [`Motion::asks`] read them: a spring landed on arrival
     /// asks for no frame and no timer of its own
     /// ([`Motion::spring_px_land`]).
-    fn ask_back(&self, (display, pane, next): (bool, bool, Option<Instant>)) {
+    #[allow(clippy::type_complexity)]
+    fn ask_back(&self, (display, pane, next, due): (bool, [bool; 2], Option<Instant>, [Option<Instant>; 2])) {
         self.display.set(display);
         self.pane_wants.set(pane);
         self.next.set(next);
+        self.pane_due.set(due);
     }
 
-    /// A change due at `at` (a timer, unless a frame comes first).
+    /// A change due at `at` (a timer, unless a frame comes first). In a
+    /// view pane, it is that pane's too: the timer draws it.
     pub(crate) fn want_at(&self, at: Instant) {
-        if self.on() && self.next.get().is_none_or(|n| at < n) {
+        if !self.on() {
+            return;
+        }
+        if self.next.get().is_none_or(|n| at < n) {
             self.next.set(Some(at));
+        }
+        if let Some(s) = self.pane.get() {
+            let mut due = self.pane_due.get();
+            if due[s].is_none_or(|n| at < n) {
+                due[s] = Some(at);
+                self.pane_due.set(due);
+            }
         }
     }
 
@@ -2051,7 +2116,7 @@ impl Motion {
     /// the last pixel in the landing frame; that is the stall, not this.
     /// Its value, and whether it moves.
     pub(crate) fn spring_px(&self, key: u64, target: f32, response: f32) -> (f32, bool) {
-        let asked = (self.display.get(), self.pane_wants.get());
+        let asked = (self.display.get(), self.pane_wants.get(), self.pane_due.get());
         let (v, moving) = self.spring_held(key, target, response);
         let drawn = |v: f32| if (v - target).abs() < 1. { self.snap(target) } else { self.snap(v) };
         let shown = drawn(v);
@@ -2060,6 +2125,7 @@ impl Motion {
         }
         self.display.set(asked.0);
         self.pane_wants.set(asked.1);
+        self.pane_due.set(asked.2);
         let now = self.now();
         let Some(s) = self.springs.borrow().get(&key).copied() else { return (shown, true) };
         let next = (1..=1000u64)
@@ -2509,6 +2575,7 @@ impl Motion {
         self.arms.set(self.arms.get() + 1);
         self.armed.set(Some((at, wake)));
         let (armed, woke, who) = (self.armed.clone(), self.woke.clone(), if wake == Wake::App { app } else { layer });
+        let (due, panes) = (self.pane_due.clone(), self.pane_ids.clone());
         let wait = at.saturating_duration_since(self.clock());
         let clock = self.clock_fn();
         let task = cx.spawn(async move |cx| {
@@ -2524,7 +2591,21 @@ impl Motion {
             }
             armed.set(None);
             woke.set(Some((at, wake)));
-            cx.update(|cx| cx.notify(who));
+            cx.update(|cx| {
+                cx.notify(who);
+                // A view pane's change due by now draws that pane, in the
+                // same frame (its cache would be reused: Shady #118 R2-A2).
+                let mut d = due.get();
+                for (slot, id) in panes.get().into_iter().enumerate() {
+                    if let Some(id) = id
+                        && d[slot].is_some_and(|t| t <= at)
+                    {
+                        d[slot] = None;
+                        cx.notify(id);
+                    }
+                }
+                due.set(d);
+            });
         });
         *self.timer.borrow_mut() = Some(task);
     }

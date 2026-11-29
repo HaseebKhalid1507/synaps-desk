@@ -922,9 +922,23 @@ impl AppView {
     }
 
     /// The session on screen's values, if a session is.
+    /// Settings' own pane's session: its current session tab (the one
+    /// behind Settings) and its live store. Settings is drawn apart, after
+    /// every pane's draw, the focused pane current then: it reads its own
+    /// pane's, whichever has the focus (Shady #118 round 2). The focused
+    /// pane's when no pane has it open.
+    pub(crate) fn settings_session(&self) -> (Option<&crate::tabs::Tab>, crate::live::LiveId) {
+        let own = self.panes.rest.iter().find(|p| p.parked.tabs.iter().any(|t| t.kind == crate::tabs::Kind::Settings));
+        match own {
+            Some(p) => (p.parked.tabs.current(), p.live),
+            None => (self.model.tabs.current(), self.panes.cur.live),
+        }
+    }
+
     fn session_source(&self) -> Option<SessionSource> {
-        self.model.tabs.current()?;
-        let live = &self.model.lives[self.panes.cur.live];
+        let (tab, live) = self.settings_session();
+        tab?;
+        let live = &self.model.lives[live];
         live.active.as_ref()?;
         let mut s = SessionSource::default();
         for (i, key) in settings::SESSION_KEYS.iter().enumerate() {
@@ -938,7 +952,7 @@ impl AppView {
 
     /// The session rows' current value, from its `RuntimeView`.
     fn session_value(&self, key: &str) -> String {
-        let Some(v) = self.model.lives[self.panes.cur.live].stats.view.as_ref() else { return crate::usage::NONE.into() };
+        let Some(v) = self.model.lives[self.settings_session().1].stats.view.as_ref() else { return crate::usage::NONE.into() };
         let n = |x: Option<u64>, unit: &str| {
             x.map(|x| if unit.is_empty() { x.to_string() } else { format!("{x} {unit}") }).unwrap_or_else(|| crate::usage::NONE.into())
         };
@@ -961,19 +975,16 @@ impl AppView {
     fn lines(&self, connection: String, reference: Option<&Reference>) -> [String; 7] {
         let path =
             theme::settings_path().map(|p| crate::named::home_short(&p.display().to_string())).unwrap_or_else(|| "no config folder".into());
-        let session = match self.model.tabs.current().filter(|_| self.model.lives[self.panes.cur.live].active.is_some()) {
+        let (tab, live) = self.settings_session();
+        let session = match tab.filter(|_| self.model.lives[live].active.is_some()) {
             None => "no session open".to_string(),
             Some(tab) => {
-                let title = [
-                    self.model.lives[self.panes.cur.live].transcript.title(),
-                    self.model.active_name(self.panes.cur.live),
-                    Some(tab.label.as_str()),
-                ]
-                .into_iter()
-                .flatten()
-                .find(|t| !t.trim().is_empty())
-                .unwrap_or("New session")
-                .to_string();
+                let title = [self.model.lives[live].transcript.title(), self.model.active_name(live), Some(tab.label.as_str())]
+                    .into_iter()
+                    .flatten()
+                    .find(|t| !t.trim().is_empty())
+                    .unwrap_or("New session")
+                    .to_string();
                 format!(
                     "“{}” · live values · its model and thinking change from the composer, this session only; the rest is read-only here",
                     crate::app::one_line(&title, 60)
@@ -1095,9 +1106,9 @@ impl AppView {
                 a.fx.item_builds.set(a.fx.item_builds.get() + 1);
                 #[cfg(test)]
                 let at = std::time::Instant::now();
-                a.fx.in_pane(true);
+                a.fx.in_pane(Some(crate::views::pane_slot(crate::tabs::Kind::Settings)));
                 let el = a.settings_item(ix, g, &palette, &vc);
-                a.fx.in_pane(false);
+                a.fx.in_pane(None);
                 #[cfg(test)]
                 a.fx.build_ns.set(a.fx.build_ns.get() + at.elapsed().as_nanos() as u64);
                 el
@@ -1111,9 +1122,9 @@ impl AppView {
                 let a = app.read(cx);
                 #[cfg(test)]
                 let at = std::time::Instant::now();
-                a.fx.in_pane(true);
+                a.fx.in_pane(Some(crate::views::pane_slot(crate::tabs::Kind::Settings)));
                 let pinned = a.settings_crumb(b, g, &palette);
-                a.fx.in_pane(false);
+                a.fx.in_pane(None);
                 #[cfg(test)]
                 a.fx.build_ns.set(a.fx.build_ns.get() + at.elapsed().as_nanos() as u64);
                 pinned
@@ -1462,8 +1473,12 @@ impl AppView {
         let line =
             h_flex().w_full().gap(px(24.)).items_start().child(lead_line).child(div().flex_none().flex().justify_end().child(control));
         // Read-only: its full reasons, open.
+        // The gate's whole sentence from its source ([`Self::config_gate`]),
+        // for this draw: the inventory keeps a preview cut at 256 B
+        // (Shady #118 R2-B2b).
         let reasons = lock.filter(|_| d.open).map(|l| {
-            let full = l.full(key, self.settings.view.borrow().as_ref().and_then(|v| v.inv.gate.as_deref()));
+            let gate = matches!(l, Lock::Gate).then(|| self.config_gate().err()).flatten();
+            let full = l.full(key, gate.as_deref().or(self.settings.view.borrow().as_ref().and_then(|v| v.inv.gate.as_deref())));
             let said = full.clone();
             h_flex()
                 .gap(px(8.))
@@ -1529,8 +1544,8 @@ impl AppView {
             .into_any_element()
     }
 
-    /// An open row's name and value whole, where its row's preview cut
-    /// them (Shady #118 B2): at `whole-name <id> = …` and `whole <id> = …`.
+    /// An open row's name and value whole, wrapping, where its row can cut
+    /// them ([`Self::whole`]): at `whole-name <id> = …` and `whole <id> = …`.
     fn whole_of(&self, r: &RowState, id: &str, p: &Palette, cx: &ViewCx) -> Option<AnyElement> {
         let (name, value) = self.whole(r, cx);
         if name.is_none() && value.is_none() {
@@ -1551,11 +1566,15 @@ impl AppView {
         )
     }
 
-    /// Row `r`'s name and value whole, where its preview cut them (`None`:
-    /// nothing cut): read from where they live (the connection, the app,
-    /// the session, the dash's snapshot), for the open row's draw, never
-    /// kept (PLAN §3.6: "The open row reads the full value from the
-    /// snapshot"). A local REFERENCE value keeps its start and length, by
+    /// Row `r`'s name and value whole, where its row can cut them (`None`:
+    /// it can't): read from where they live (the connection, the app, the
+    /// session, the dash's snapshot), for the open row's draw, never kept
+    /// (PLAN §3.6: "The open row reads the full value from the snapshot").
+    /// A value's preview is cut at 256 B and a name's at 64 B, but a control
+    /// cuts either at its width, under those too (a locked value's, a
+    /// field's, a provider's 180 px label): every name, and every value but
+    /// a fact's, which wraps in its row, is given whole (Shady #118 B2,
+    /// R2-B2a). A local REFERENCE value keeps its start and length, by
     /// design. Nothing runs to make one (a model list's command is named).
     pub(crate) fn whole(&self, r: &RowState, cx: &App) -> (Option<String>, Option<String>) {
         use crate::settings_rows::{MAX_PROVIDERS, plugin_detail, provider_detail};
@@ -1581,7 +1600,9 @@ impl AppView {
             }
             Scope::Daemon => (None, None),
         };
-        (name.filter(|n| r.name.as_deref() != Some(n.as_str())), value.filter(|v| v.as_str() != r.shown.as_ref()))
+        // A fact's value wraps in its row: only its bytes cut it.
+        let wraps = r.id.scope == Scope::Info;
+        (name, value.filter(|v| !wraps || v.as_str() != r.shown.as_ref()))
     }
 
     /// A read-only value: dim text, no border, then the rail's LOCKED glyph
@@ -1840,7 +1861,7 @@ impl AppView {
             let control = Self::locked(key, r.shown.clone(), p);
             let mut extras = Vec::new();
             {
-                let prompt = self.model.lives[self.panes.cur.live].stats.view.as_ref().and_then(|v| v.system_prompt.clone());
+                let prompt = self.model.lives[self.settings_session().1].stats.view.as_ref().and_then(|v| v.system_prompt.clone());
                 extras.push(match prompt {
                     Some(text) => {
                         // Its selector says the body it was handed (tests).

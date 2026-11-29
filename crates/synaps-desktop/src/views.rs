@@ -12,9 +12,11 @@
 //! dash says it serves that daemon (`/api/info`'s pid and profile are the
 //! `Welcome`'s). Anything unproven is read-only, with the reason shown.
 
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -598,29 +600,60 @@ impl ViewPane {
     }
 }
 
+/// A view pane's slot in what is kept per view pane (its width, its
+/// motion's asks): Settings 0, Usage 1.
+pub(crate) const fn pane_slot(kind: Kind) -> usize {
+    if matches!(kind, Kind::Usage) { 1 } else { 0 }
+}
+
 impl Render for ViewPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.app.upgrade() else { return div().into_any_element() };
+        let slot = pane_slot(self.kind);
+        let me = cx.entity_id();
         let cx: &App = cx;
         let p = crate::theme::palette(cx);
         let vc = ViewCx { view: self.app.clone(), cx };
         let a = app.read(cx);
         #[cfg(test)]
         let at = std::time::Instant::now();
+        // Its own pane's width (each view pane is laid out after every
+        // pane's draw, Shady #118 round 2).
+        let width = a.view_width[slot];
         #[cfg(test)]
         {
-            self.drew = a.view_width;
+            self.drew = width;
         }
-        a.fx.in_pane(true);
+        a.fx.pane_begins(slot, me);
         let el = match self.kind {
-            Kind::Settings => a.render_settings(a.view_width, &p, &vc),
-            Kind::Usage => a.render_usage(a.view_width, &p, &vc),
+            Kind::Settings => a.render_settings(width, &p, &vc),
+            Kind::Usage => a.render_usage(width, &p, &vc),
             Kind::Session | Kind::Worker => div().into_any_element(),
         };
-        a.fx.in_pane(false);
+        a.fx.in_pane(None);
         #[cfg(test)]
         a.fx.pane_ns.set(a.fx.pane_ns.get() + at.elapsed().as_nanos() as u64);
-        el
+        // Painted after all of it (its list's items are built as it lays
+        // out): what moved in it asks for its next frame, the pane's own
+        // (`request_animation_frame` notifies the view drawing), with the
+        // app's (Shady #118 R2-A2).
+        let fx = a.fx.clone();
+        div()
+            .size_full()
+            .child(el)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        if fx.pane_frame(slot) {
+                            window.request_animation_frame();
+                        }
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+            .into_any_element()
     }
 }
 
@@ -643,13 +676,89 @@ impl Render for ViewPane {
 /// (every menu, the picker and the palette are 1 or more). What the AppView
 /// draws over a pane (the side panels' and dividers' grabs, the drop layer)
 /// is deferred after it ([`over_panes`]), so it stays on top.
+///
+/// Clipped where it stands for the pointer too ([`Masked`]): a split's
+/// growing pane is laid out at its landed size, its share clipping it, and
+/// what the share hides takes no click, hover or wheel (Shady #118 R2-A1).
 pub(crate) struct Apart {
     child: Option<AnyElement>,
+    mask: Rc<Cell<Option<ContentMask<Pixels>>>>,
 }
 
 /// `child` drawn apart ([`Apart`]).
 pub(crate) fn apart(child: impl IntoElement) -> Apart {
-    Apart { child: Some(child.into_any_element()) }
+    let mask = Rc::new(Cell::new(None));
+    Apart { child: Some(Masked { child: child.into_any_element(), mask: mask.clone() }.into_any_element()), mask }
+}
+
+/// A deferred draw under the clip it was deferred from, in its prepaint as
+/// in its paint. GPUI restores a deferred draw's content mask only to paint
+/// it (gpui-pre 0.3.12 `window.rs:4184–4217`), not to prepaint it
+/// (`:4104–4177`: offsets, rem size and text style only), and a hitbox
+/// keeps the mask it was inserted under (`insert_hitbox`, `:5545–5557`;
+/// `hit_test` intersects with it, `:1169–1184`). Under the mask, the
+/// pane's cached view also takes it into its cache key (`view.rs:546–554`):
+/// a clip that moves draws it again, one that holds reuses it.
+struct Masked {
+    child: AnyElement,
+    /// The content mask where the [`Apart`] stood, set as it defers this.
+    mask: Rc<Cell<Option<ContentMask<Pixels>>>>,
+}
+
+impl IntoElement for Masked {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Masked {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(self.mask.get(), |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(self.mask.get(), |window| self.child.paint(window, cx));
+    }
 }
 
 /// What the AppView draws over the panes, deferred after a pane drawn
@@ -699,6 +808,7 @@ impl Element for Apart {
     ) {
         let child = self.child.take().expect("an element is prepainted once");
         let (at, mask) = (window.element_offset(), window.content_mask());
+        self.mask.set(Some(mask));
         window.defer_draw(child, at, 0, Some(mask));
     }
 
@@ -866,13 +976,15 @@ impl AppView {
         self.model.daemon.as_ref().map(|d| (&d.version, &d.profile, d.pid)).hash(&mut h);
         match kind {
             Kind::Settings => {
+                // Its own pane's session ([`AppView::settings_session`]).
+                let (tab, live) = self.settings_session();
                 std::mem::discriminant(&self.model.conn).hash(&mut h);
-                self.model.lives[self.panes.cur.live].active.as_ref().map(|a| &a.session_id).hash(&mut h);
-                self.model.tabs.current().map(|t| (t.id, &t.label)).hash(&mut h);
-                (self.model.lives[self.panes.cur.live].transcript.title(), self.model.active_name(self.panes.cur.live)).hash(&mut h);
+                self.model.lives[live].active.as_ref().map(|a| &a.session_id).hash(&mut h);
+                tab.map(|t| (t.id, &t.label)).hash(&mut h);
+                (self.model.lives[live].transcript.title(), self.model.active_name(live)).hash(&mut h);
                 // The system prompt by its allocation, not its text (nit 7:
                 // never hashed whole each frame); a new view is a new one.
-                self.model.lives[self.panes.cur.live]
+                self.model.lives[live]
                     .stats
                     .view
                     .as_ref()
@@ -888,7 +1000,7 @@ impl AppView {
                         )
                     })
                     .hash(&mut h);
-                self.model.lives[self.panes.cur.live].stats.warm.as_ref().map(|w| &w.mode).hash(&mut h);
+                self.model.lives[live].stats.warm.as_ref().map(|w| &w.mode).hash(&mut h);
                 (self.panels, self.theme_source, self.accent_source, self.theme_follows_config).hash(&mut h);
             }
             Kind::Usage => self.model.sessions.iter().for_each(|s| s.id.hash(&mut h)),
@@ -1650,7 +1762,7 @@ impl AppView {
 
     /// `kind` is a pane's visible tab, that pane on screen. Open behind
     /// another tab, it isn't.
-    fn visible_on_screen(&self, kind: Kind) -> bool {
+    pub(crate) fn visible_on_screen(&self, kind: Kind) -> bool {
         self.tabs_on_screen().any(|t| t.view() == Some(kind))
     }
 
