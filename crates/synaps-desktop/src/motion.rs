@@ -998,6 +998,8 @@ pub(crate) struct Motion {
     /// The palette's ink, as of the frame (afterglows).
     ink: Cell<Hsla>,
     ambient: Cell<bool>,
+    /// The OS is in low power, as of the frame ([`Self::spinner_level`]).
+    low_power: Cell<bool>,
     /// The window's scale, as of the frame ([`Self::snap`]).
     scale: Cell<f32>,
     /// Ambient as the level and power have it, held still or not
@@ -1377,6 +1379,7 @@ impl Motion {
             level: Cell::new(Level::Full),
             ink: Cell::new(Hsla::default()),
             ambient: Cell::new(true),
+            low_power: Cell::new(false),
             scale: Cell::new(1.),
             lively: Cell::new(true),
             stale: Cell::new(None),
@@ -1450,6 +1453,14 @@ impl Motion {
 
     pub(crate) fn level(&self) -> Level {
         self.level.get()
+    }
+
+    /// The level a spinner's changes and needs you's ping play at
+    /// (spinners/NOTES.md's change policy, Shady #120 P2-1): the setting's,
+    /// but Off in low power (the new state still at once, no frames).
+    /// The rest of the window's motion keeps the setting's.
+    pub(crate) fn spinner_level(&self) -> Level {
+        if self.low_power.get() { Level::Off } else { self.level.get() }
     }
 
     /// The palette's ink, set as a frame begins (afterglows).
@@ -1548,6 +1559,7 @@ impl Motion {
     /// was not drawn last frame is forgotten (it comes back at rest).
     pub(crate) fn begin_frame(&self, level: Level, low_power: bool, now: Instant) {
         self.level.set(level);
+        self.low_power.set(low_power);
         self.ambient.set(level == Level::Full && !low_power);
         self.lively.set(self.ambient.get());
         self.stale.set(None);
@@ -1845,14 +1857,24 @@ impl Motion {
     /// style in force (none for one that holds). `None` when ambient is
     /// off (Reduced, Off, low power): its still pose.
     pub(crate) fn live_tick(&self, pat: crate::spinner::Pat) -> Option<u32> {
-        if !self.ambient.get() {
-            return None;
-        }
-        let tick = self.tick_of(self.now());
+        let tick = self.grid_now()?;
+        self.want_pose(pat, tick);
+        Some(tick)
+    }
+
+    /// The shared grid's tick now, asking for nothing (a change reads the
+    /// pose it goes to; [`Self::want_pose`] once it knows it plays, Shady
+    /// #120 P1-1). `None` when ambient is off.
+    pub(crate) fn grid_now(&self) -> Option<u32> {
+        self.ambient.get().then(|| self.tick_of(self.now()))
+    }
+
+    /// A frame where `pat`'s pose next changes after `tick` (none for one
+    /// that holds).
+    pub(crate) fn want_pose(&self, pat: crate::spinner::Pat, tick: u32) {
         if let Some(next) = crate::spinner::family().next_change(pat, tick) {
             self.want_at(self.epoch + crate::spinner::TICK * next);
         }
-        Some(tick)
     }
 
     /// A text slot rolling from one value to the next (cards4/proposal.md
@@ -1882,9 +1904,10 @@ impl Motion {
     /// while it runs, `None` before and after (and under Reduced and Off,
     /// where it never plays). Never a loop: a held wait is still.
     /// [`Motion::ping`] at an even pace (0..1 of `sig`, linear): needs
-    /// you's one-shot, which each spinner family eases its own way.
+    /// you's one-shot, which each spinner family eases its own way; at
+    /// the [`Motion::spinner_level`] (none in low power).
     pub(crate) fn ping_linear(&self, since: Option<Instant>) -> Option<f32> {
-        let since = since.filter(|_| self.level.get() == Level::Full)?;
+        let since = since.filter(|_| self.spinner_level() == Level::Full)?;
         let p = self.shot(Some(since), Duration::ZERO, SIG, &ease::LINEAR, Kind::Spatial);
         (p < 1.).then_some(p)
     }
@@ -3292,6 +3315,35 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// The frame's instant around [`super::EARLY`] (Shady #120's
+    /// hardening of departure 7): a beat layer's wake at most `EARLY`
+    /// ahead of the clock is the instant drawn, one further ahead is not
+    /// (the clock is); a late wake, none, and the app's own wake as before.
+    #[test]
+    fn a_frames_instant_takes_a_beat_wake_only_within_early() {
+        use super::{EARLY, Wake};
+        let t0 = Instant::now();
+        let m = Motion::new(t0);
+        let now = t0 + ms(1000);
+        m.pin_clock();
+        m.set_clock(now);
+        let ns = Duration::from_nanos(1);
+        let at = |due: Option<(Instant, Wake)>| {
+            m.woke.set(due);
+            m.tick()
+        };
+        assert_eq!(at(Some((now + EARLY - ns, Wake::Beat))), now + EARLY - ns, "EARLY − 1 ns: the beat's");
+        assert_eq!(at(Some((now + EARLY, Wake::Beat))), now + EARLY, "EARLY: the beat's");
+        assert_eq!(at(Some((now + EARLY + ns, Wake::Beat))), now, "EARLY + 1 ns: the clock");
+        assert_eq!(at(Some((now - ms(3), Wake::Beat))), now, "late: the clock");
+        assert_eq!(at(None), now, "none: the clock");
+        assert_eq!(at(Some((now + EARLY + ms(80), Wake::App))), now + EARLY + ms(80), "the app's own wake, as before");
+        assert_eq!(at(Some((now - ms(3), Wake::App))), now);
+        // The layer's paint samples the same instant: its tick is the grid's there.
+        m.woke.set(Some((now + EARLY + ns, Wake::Beat)));
+        assert_eq!(m.tick_of(m.tick()), m.tick_of(now));
     }
 
     /// A live indicator asks for a frame only where its pose next changes

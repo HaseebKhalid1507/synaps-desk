@@ -2947,7 +2947,8 @@ pub(crate) fn glyph_code(g: Glyph) -> u64 {
 /// changed (`change`: when, and from what) plays the style's own change
 /// where it has one (a start, a live glyph onto its mark:
 /// [`glyph::own_change`]), else writes on, draws its quads or (`fade`)
-/// cross-fades. Off: still.
+/// cross-fades. Off and low power: still (spinners/NOTES.md: the new
+/// state at once, no frames).
 pub(crate) fn live_glyph(
     fx: &std::rc::Rc<Motion>,
     g: Glyph,
@@ -2957,6 +2958,7 @@ pub(crate) fn live_glyph(
     breath: Option<Instant>,
     fade: bool,
 ) -> AnyElement {
+    let change = change.filter(|_| fx.spinner_level() != motion::Level::Off);
     if let Some((at, prev)) = change.filter(|c| !fade && (c.1 as usize) < Glyph::ALL.len())
         && let Some(el) = glyph::own_change(fx, Glyph::ALL[prev as usize], g, mark, ground, at)
     {

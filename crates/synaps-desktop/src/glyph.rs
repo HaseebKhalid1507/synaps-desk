@@ -679,11 +679,14 @@ pub(crate) fn spinning(fx: &std::rc::Rc<crate::motion::Motion>, g: Glyph, mark: 
 }
 
 /// A 10 px glyph's change as the spinner style draws it itself (Full,
-/// watched): a worker's start (queued → running) and a live glyph onto its
-/// mark (done, failed, cancelled, timed out). `at`: when it changed;
-/// `None`: not the family's, or over (the caller's write-on or rest). One
-/// colour, the site's: the old form goes in the new state's, as the
-/// write-on has it.
+/// watched; not in low power): a worker's start (queued → running) and a
+/// live glyph onto its mark (done, failed, cancelled, timed out). `at`:
+/// when it changed; `None`: not the family's, or over (the caller's
+/// write-on or rest). One colour, the site's: the old form goes in the
+/// new state's, as the write-on has it. Only a change that plays asks for
+/// frames: the pose it goes to is read without asking for one, so one
+/// over leaves the destination's cadence to the beat layer (Shady #120
+/// P1-1).
 pub(crate) fn own_change(
     fx: &std::rc::Rc<crate::motion::Motion>,
     from: Glyph,
@@ -692,10 +695,11 @@ pub(crate) fn own_change(
     ground: Hsla,
     at: std::time::Instant,
 ) -> Option<AnyElement> {
-    use crate::spinner::{Change, Moving, Tones};
-    if !fx.turn_on_change.get() || fx.level() != crate::motion::Level::Full {
+    use crate::spinner::{Change, Tones};
+    if !fx.turn_on_change.get() || fx.spinner_level() != crate::motion::Level::Full {
         return None;
     }
+    let dest = to.styled().filter(|p| p.ambient());
     let ch = Change {
         from: from.show()?,
         to: to.show()?,
@@ -704,16 +708,26 @@ pub(crate) fn own_change(
         ground,
         tones: Tones::one(mark),
         old_tick: fx.grid_at(at),
-        new_tick: to.styled().filter(|p| p.ambient()).and_then(|p| fx.live_tick(p)),
+        new_tick: dest.and_then(|_| fx.grid_now()),
     };
     crate::spinner::family().owns(&ch)?;
     let t = fx.now().saturating_duration_since(at);
+    let new_tick = ch.new_tick;
     let (el, moving) = crate::spinner::change_el(10., ch, t, crate::motion::Level::Full, true)?;
-    match moving {
-        Moving::Frame => fx.want_frame(),
-        Moving::Decay => fx.want_decay(),
-    }
+    wants(fx, moving, dest.zip(new_tick));
     Some(el.into_any_element())
+}
+
+/// What a change that plays asks for: its frames (or its decay's tick),
+/// and the next pose of the live form it goes to, if any.
+fn wants(fx: &crate::motion::Motion, moving: crate::spinner::Moving, dest: Option<(crate::spinner::Pat, u32)>) {
+    match moving {
+        crate::spinner::Moving::Frame => fx.want_frame(),
+        crate::spinner::Moving::Decay => fx.want_decay(),
+    }
+    if let Some((pat, tick)) = dest {
+        fx.want_pose(pat, tick);
+    }
 }
 
 impl Ground {
@@ -1166,9 +1180,11 @@ pub(crate) fn ping(p: f32, color: Hsla, ground: Hsla) -> Svg {
 /// grid. A change while watched (`change`: when, and from what,
 /// [`Life::code`]) is the family's own where it has one (a start, a live
 /// state onto its mark), else the shared settle onto a mark or the
-/// `quick` cross-fade; Reduced: the cross-fade; Off and history: at rest
-/// ([`crate::spinner::change`]). `wait`: when a prompt came to wait on it
-/// (needs you's one ping).
+/// `quick` cross-fade; Reduced: the cross-fade; Off, low power and
+/// history: at rest ([`crate::spinner::change`],
+/// [`crate::motion::Motion::spinner_level`]). Only a change that plays
+/// asks for frames (one over leaves no demand: Shady #120 P1-1). `wait`:
+/// when a prompt came to wait on it (needs you's one ping).
 pub(crate) fn indicator(
     fx: &std::rc::Rc<crate::motion::Motion>,
     l: Life,
@@ -1177,10 +1193,11 @@ pub(crate) fn indicator(
     change: Option<(std::time::Instant, u64)>,
     wait: Option<std::time::Instant>,
 ) -> AnyElement {
-    use crate::spinner::{Change, Moving, Pat};
+    use crate::spinner::{Change, Pat};
     let ink = life_ink(l, ground, p);
     let from = change.and_then(|c| Life::of_code(c.1)).filter(|f| *f != l);
     if let (Some(from), Some((at, _))) = (from, change) {
+        let dest = l.pat().filter(|p| p.ambient() && l != Life::Seen);
         let ch = Change {
             from: from.show(),
             to: l.show(),
@@ -1189,14 +1206,12 @@ pub(crate) fn indicator(
             ground,
             tones: life_tones(p),
             old_tick: from.pat().filter(|p| p.ambient() && from != Life::Seen).and_then(|_| fx.grid_at(at)),
-            new_tick: l.pat().filter(|p| p.ambient() && l != Life::Seen).and_then(|p| fx.live_tick(p)),
+            new_tick: dest.and_then(|_| fx.grid_now()),
         };
         let t = fx.now().saturating_duration_since(at);
-        if let Some((el, moving)) = crate::spinner::change_el(LIFE, ch, t, fx.level(), fx.turn_on_change.get()) {
-            match moving {
-                Moving::Frame => fx.want_frame(),
-                Moving::Decay => fx.want_decay(),
-            }
+        let new_tick = ch.new_tick;
+        if let Some((el, moving)) = crate::spinner::change_el(LIFE, ch, t, fx.spinner_level(), fx.turn_on_change.get()) {
+            wants(fx, moving, dest.zip(new_tick));
             return el.into_any_element();
         }
     }
