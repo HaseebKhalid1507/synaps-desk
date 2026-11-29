@@ -740,41 +740,426 @@ fn at_the_very_top_the_transcript_slides_clear_of_the_strip(cx: &mut TestAppCont
     }
 }
 
-/// Idle with the strip up (a status and a note, the pointer away or
-/// resting on it, the walk's ring on it, after a patch, an unpin and a
-/// re-pin): once its finite effects end the window asks for no frame, at
-/// every motion level (its glyph's beat is the beat layer's, not a frame).
-#[gpui_kit::test]
-fn the_strip_at_rest_asks_for_no_frame(cx: &mut TestAppContext) {
-    let (w, view) = blocks_at(cx, 1280.);
-    let at_rest = |cx: &mut TestAppContext, view: &Entity<AppView>, what: &str| {
-        wait(cx, w, view, crate::motion::GLOW.as_millis() as u64 + 200);
-        wait(cx, w, view, 600);
-        assert!(!view.read_with(cx, |v, _| v.fx.pending().0), "{what}: a display frame asked for");
-    };
-    for (k, level) in [Level::Full, Level::Reduced, Level::Off].into_iter().enumerate() {
-        motion_level(cx, &view, level);
-        round(cx, w, &view, &[(&*format!("toolu_i{k}"), goal(), true)]);
-        assert!(strip(cx, w, "goal").is_some());
-        at_rest(cx, &view, &format!("{level:?}: a status on top"));
-        let over = drawn(cx, w, format!("top-strip-head {}", row("goal"))).center();
-        mouse(cx, w, over, "move");
-        at_rest(cx, &view, &format!("{level:?}: hovered"));
-        mouse(cx, w, gpui_kit::point(px(4.), px(990.)), "move");
-        round(cx, w, &view, &[(&*format!("toolu_p{k}"), json!([{"op":"patch","id":"goal","set":{"text":"patched"}}]), true)]);
-        at_rest(cx, &view, &format!("{level:?}: patched"));
-        super::keys_tests::at_rest(cx, w, &view);
-        enter(cx, w, &view);
-        walk_up(cx, w, &view, At::Block(row("goal")));
-        at_rest(cx, &view, &format!("{level:?}: walked"));
-        press(cx, w, "p");
+// ── Shady #119 round 2 ───────────────────────────────────────────────
+
+/// Block `name`'s row on screen, whole, in the list's view.
+fn in_view(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str) -> bool {
+    let (top, bottom) = list_view(cx, view);
+    in_list(cx, view, name)
+        .and_then(|(ix, _)| view.read_with(cx, |v, _| v.panes.cur.list.bounds_for_item(ix)))
+        .is_some_and(|b| f32::from(b.top()) >= top && f32::from(b.bottom()) <= bottom)
+}
+
+/// The walk's keys are the walk's.
+fn holds(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> bool {
+    cx.update_window(w, |_, window, cx| view.read(cx).panes.cur.walk.holds(window)).expect("the window")
+}
+
+/// Block `name`'s rail sections' slots, as laid out.
+fn slots_of(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str) -> Vec<cards_spec::block::Slot> {
+    let id = Ref::parse(name).unwrap();
+    view.read_with(cx, |v, _| v.rail_layout().map(|(_, l)| l.sections().filter(|s| s.s.block.id == id).map(|s| s.slot).collect()))
+        .unwrap_or_default()
+}
+
+/// The op log's newest line of block `name`, clicked (the log opened).
+fn log_to(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, name: &str) {
+    let k = oplog_line(cx, view, name);
+    press(cx, w, "ctrl-o");
+    oplog_click(cx, w, view, k);
+}
+
+/// R2.1: `p` on a section the user pinned to the rail, of the block the
+/// agent has since put on top, releases it to the strip, and the walk goes
+/// with it: on the strip, its ring painted there, the keys the walk's,
+/// motion off and nothing else asking for frames. A fresh `p` then takes
+/// it to its anchor's row, in view; `x` and `u` act on it too.
+fn a_rail_release_hands_the_walk_to_the_strip(cx: &mut TestAppContext, end: bool) {
+    use cards_spec::block::Slot;
+    let (w, view) = settled_with(
+        cx,
+        call("toolu_n", json!([{"op":"put","id":"n","kind":"note","title":"Root cause","body":{"text":"It is the retry loop"}}])).into(),
+    );
+    motion_level(cx, &view, Level::Off);
+    let n = row("n");
+    enter(cx, w, &view);
+    walk_up(cx, w, &view, At::Block(n));
+    press(cx, w, "p");
+    landed(cx, w, &view);
+    assert_eq!(slots_of(cx, &view, "n"), [Slot::Upper], "pinned to the rail");
+    press(cx, w, "escape");
+    if end {
+        log_to(cx, w, &view, "n");
+        assert_eq!(walk_at(cx, &view), Some(At::Rail(n)));
+        settle(cx, w, 8);
+        press(cx, w, "m");
         landed(cx, w, &view);
-        at_rest(cx, &view, &format!("{level:?}: unpinned"));
-        press(cx, w, "p");
-        landed(cx, w, &view);
-        at_rest(cx, &view, &format!("{level:?}: pinned back"));
+        assert_eq!(slots_of(cx, &view, "n"), [Slot::End], "m: to the end slot");
         press(cx, w, "escape");
-        round(cx, w, &view, &[(&*format!("toolu_x{k}"), json!([{"op":"remove","id":"goal"}]), true)]);
-        at_rest(cx, &view, &format!("{level:?}: gone"));
+    }
+    lands(cx, w, &view, agent("toolu_t", json!([{"op":"move","id":"n","at":"top"}])));
+    assert!(strip(cx, w, "n").is_none(), "the user's pin outranks the agent's top");
+    log_to(cx, w, &view, "n");
+    assert_eq!(walk_at(cx, &view), Some(At::Rail(n)), "on its section");
+    settle(cx, w, 8);
+    let tag = painted(cx, &view).expect("its ring painted on its section").tag;
+    press(cx, w, "p");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_some(), "released: the agent's placement, on top");
+    assert!(sections_of(cx, &view, "n").is_empty(), "out of the rail");
+    assert_eq!(walk_at(cx, &view), Some(At::Block(n)), "the walk handed to the strip");
+    assert!(has(cx, w, format!("walk-ring {n}")), "its ring drawn on the strip");
+    assert_eq!(painted(cx, &view), Some(Painted { tag, tomb: None }), "and painted there");
+    assert!(holds(cx, w, &view), "the keys still the walk's");
+    press(cx, w, "p");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_none(), "a fresh p: unpinned");
+    assert!(in_view(cx, &view, "n"), "its anchor's row brought into view");
+    assert_eq!(painted(cx, &view), Some(Painted { tag, tomb: None }), "painted there");
+    press(cx, w, "p");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_some(), "back on top");
+    press(cx, w, "x");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_none(), "dismissed");
+    assert!(in_view(cx, &view, "n"), "its tombstone brought into view");
+    assert!(painted(cx, &view).is_some_and(|p| p.tomb.is_some()), "painted as its tombstone");
+    press(cx, w, "u");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_some(), "u: back on top");
+    assert_eq!(walk_at(cx, &view), Some(At::Block(n)), "the walk with it");
+    assert!(holds(cx, w, &view));
+}
+
+#[gpui_kit::test]
+fn releasing_an_upper_rail_pin_hands_the_walk_to_the_strip(cx: &mut TestAppContext) {
+    a_rail_release_hands_the_walk_to_the_strip(cx, false);
+}
+
+#[gpui_kit::test]
+fn releasing_an_end_rail_pin_hands_the_walk_to_the_strip(cx: &mut TestAppContext) {
+    a_rail_release_hands_the_walk_to_the_strip(cx, true);
+}
+
+/// Block `n` put as `first` in the transcript, replaced by a note, the
+/// note then moved on top.
+fn replaced_on_top(first: Value) -> Vec<Value> {
+    let mut h: Vec<Value> = call("toolu_p", json!([first])).into();
+    h.extend(call("toolu_r", json!([{"op":"replace","id":"n","kind":"note","title":"Root cause","body":{"text":"It is the cache"}}])));
+    h.extend(call("toolu_t", json!([{"op":"move","id":"n","at":"top"}])));
+    h
+}
+
+/// `[` on the strip of [`replaced_on_top`]'s note: its earlier
+/// incarnation's revision, `loading r1…` until the scratch has it (never
+/// the live note), then drawn as its kind, its label and its one-line
+/// summary, with `open`. The label.
+fn back_to_the_earlier(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, kind: &str, summary: &str) -> String {
+    let n = row("n");
+    assert!(strip_says(cx, w, "n", "It is the cache"), "the note on top");
+    enter(cx, w, view);
+    walk_up(cx, w, view, At::Block(n));
+    wait(cx, w, view, 200);
+    // `[`, the frame drawn as the key's update flushes: the scratch hasn't
+    // folded it yet.
+    let ks = super::keys_tests::keystroke(cx, "[");
+    cx.update_window(w, |_, window, cx| window.dispatch_keystroke(ks, cx)).expect("the window");
+    assert!(has(cx, w, format!("top-strip-past-wait {n} loading r1…")), "loading");
+    assert!(!strip_says(cx, w, "n", "It is the cache"), "nothing of the live note while loading");
+    super::keys_tests::up(cx, w, "[");
+    crate::app::next_press();
+    past_ready(cx, w, view, n, 1);
+    let label = view.read_with(cx, |v, _| v.walk_past(n).map(|p| p.head())).expect("the earlier revision in view");
+    assert!(label.starts_with("— replaced — r1"), "{label}");
+    assert!(has(cx, w, format!("top-strip-rev {n} {kind} · {label}")), "its kind and its label");
+    assert!(has(cx, w, format!("top-strip-summary {n} {summary}")), "its one-line summary");
+    assert!(!strip_says(cx, w, "n", "It is the cache"), "never the live note");
+    assert!(has(cx, w, format!("top-strip-open {n}")), "open offered");
+    label
+}
+
+/// R2.2: an earlier plan of the note on top draws in the strip as its
+/// kind and summary; `o` opens it in full at its anchor's row (the walk
+/// with it, in view); `R` restores nothing of another incarnation; `]`
+/// and Esc bring the note back on top, the walk on it.
+#[gpui_kit::test]
+fn an_earlier_plan_draws_on_the_strip_as_its_kind_and_summary_and_opens_in_place(cx: &mut TestAppContext) {
+    let plan = json!({"op":"put","id":"n","kind":"plan","title":"Steps","body":{"steps":[
+        {"id":"a","label":"Find it","state":"done"},{"id":"b","label":"Fix it","state":"doing"},{"id":"c","label":"Ship it","state":"todo"}]}});
+    let (w, view) = settled_with(cx, replaced_on_top(plan));
+    let n = row("n");
+    let label = back_to_the_earlier(cx, w, &view, "plan", "1/3 done");
+    press(cx, w, "o");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_none(), "open: off the strip");
+    assert!(in_view(cx, &view, "n"), "at its anchor's row, in view");
+    assert!(has(cx, w, format!("block-steps {n}")), "the plan in full");
+    assert!(has(cx, w, format!("block-rev {n} {label}")), "its revision's label");
+    assert_eq!(walk_at(cx, &view), Some(At::Block(n)));
+    assert!(has(cx, w, format!("walk-ring {n}")) && painted(cx, &view).is_some(), "its ring there");
+    press(cx, w, "shift-r");
+    wait(cx, w, &view, 300);
+    assert!(sends(cx, &view).is_empty(), "R: another incarnation, nothing sent");
+    press(cx, w, "]");
+    landed(cx, w, &view);
+    assert!(view.read_with(cx, |v, _| v.walk_past(n).is_none()), "]: the latest");
+    assert!(strip_says(cx, w, "n", "It is the cache"), "the note back on top");
+    assert_eq!(walk_at(cx, &view), Some(At::Block(n)));
+    assert!(has(cx, w, format!("walk-ring {n}")) && painted(cx, &view).is_some(), "the walk with it, painted");
+    press(cx, w, "[");
+    past_ready(cx, w, &view, n, 1);
+    press(cx, w, "o");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_none() && has(cx, w, format!("block-steps {n}")), "open again");
+    press(cx, w, "escape");
+    landed(cx, w, &view);
+    assert!(strip_says(cx, w, "n", "It is the cache"), "esc: the note back on top");
+    assert!(has(cx, w, format!("walk-ring {n}")) && holds(cx, w, &view), "the walk on it");
+}
+
+/// R2.2, another kind: an earlier file draws as its kind and its path.
+#[gpui_kit::test]
+fn an_earlier_file_draws_on_the_strip_as_its_kind_and_path(cx: &mut TestAppContext) {
+    let file = json!({"op":"put","id":"n","kind":"file","title":"The lock","body":{"path":"crates/relay/src/lock.rs","line":42,"state":"editing"}});
+    let (w, view) = settled_with(cx, replaced_on_top(file));
+    let n = row("n");
+    let label = back_to_the_earlier(cx, w, &view, "file", "crates/relay/src/lock.rs:42");
+    press(cx, w, "o");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_none() && in_view(cx, &view, "n"), "open at its row");
+    assert!(has(cx, w, format!("block-rev {n} {label}")), "its revision there");
+    press(cx, w, "escape");
+    landed(cx, w, &view);
+    assert!(strip_says(cx, w, "n", "It is the cache"), "esc: the note back on top");
+}
+
+/// The transcript's rows on screen (not the head room's): by identity,
+/// their tops below the list's top and their heights.
+fn on_screen(cx: &mut TestAppContext, view: &Entity<AppView>) -> Vec<((u64, bool), f32, f32)> {
+    view.read_with(cx, |v, _| {
+        let p = &v.panes.cur;
+        let vb = p.list.viewport_bounds();
+        p.disp
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.kind != Kind::Head)
+            .filter_map(|(ix, d)| {
+                let b = p.list.bounds_for_item(ix)?;
+                (b.bottom() > vb.top() && b.top() < vb.bottom())
+                    .then(|| ((d.id, matches!(d.kind, Kind::Summary { .. })), f32::from(b.top() - vb.top()), f32::from(b.size.height)))
+            })
+            .collect()
+    })
+}
+
+/// How far the rows on screen `now` moved from `then`: one move, all of
+/// them (rigid), no row's height changed.
+fn moved_by(then: &[((u64, bool), f32, f32)], now: &[((u64, bool), f32, f32)], what: &str) -> f32 {
+    let mut by: Option<f32> = None;
+    for (id, y, h) in now {
+        if let Some((_, y0, h0)) = then.iter().find(|r| r.0 == *id) {
+            assert_eq!(h, h0, "{what}: row {id:?}'s height");
+            let d = y - y0;
+            if let Some(b) = by {
+                assert!((d - b).abs() < 0.01, "{what}: rows moved apart, {b} and {d}");
+            }
+            by = Some(d);
+        }
+    }
+    by.unwrap_or_else(|| panic!("{what}: no row on screen then and now"))
+}
+
+/// The view's top, px into the list.
+fn view_top(cx: &mut TestAppContext, view: &Entity<AppView>) -> f32 {
+    view.read_with(cx, |v, _| -f32::from(v.panes.cur.list.scroll_px_offset_for_scrollbar().y))
+}
+
+/// The rows' moves from `then`, frame by frame, as the strip's change
+/// plays out (the one drawn already first; 144 Hz frames, while asked).
+fn moves(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, then: &[((u64, bool), f32, f32)], what: &str) -> Vec<f32> {
+    let mut ds = vec![moved_by(then, &on_screen(cx, view), what)];
+    for _ in 0..80 {
+        if !view.read_with(cx, |v, _| v.fx.pending().0) {
+            break;
+        }
+        fluid_frame(cx, w, view);
+        ds.push(moved_by(then, &on_screen(cx, view), what));
+    }
+    ds
+}
+
+/// The strip put on top at the very top, its slide ended, and the view's
+/// top then `off` px into the list.
+fn on_top_then_at(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, tool: &str, inset: f32, off: f32) {
+    scroll_at(cx, w, view, 0, 0.);
+    round(cx, w, view, &[(tool, goal(), true)]);
+    wait(cx, w, view, 400);
+    let head = view.read_with(cx, |v, _| (crate::turns::head_rows(&v.panes.cur.disp), v.panes.cur.inset.h));
+    assert_eq!(head, (1, inset), "its head room, whole");
+    if off < inset {
+        scroll_at(cx, w, view, 0, off);
+    } else {
+        scroll_at(cx, w, view, 1, off - inset);
+    }
+    assert!((view_top(cx, view) - off).abs() < 0.01, "the view's top {off} px in: {}", view_top(cx, view));
+}
+
+/// R2.3, the head-room ruling extended: the strip going while the view's
+/// top is anywhere inside its head room counts as the very top: the rows
+/// slide up to the list's top over ~150 ms at Full (never one frame's
+/// jump, monotonic, rigid, no height changing), at once in Reduced and
+/// Off. At its bottom edge or below it, no row on screen moves, at any
+/// level: frame by frame.
+#[gpui_kit::test]
+fn the_strip_going_inside_its_head_room_slides_and_below_it_moves_nothing(cx: &mut TestAppContext) {
+    let (w, view) = blocks_at(cx, 1280.);
+    let inset = view.read_with(cx, |_, cx| strip_h(&crate::theme::metrics(cx)) + 1.);
+    let mut n = 0;
+    for level in [Level::Full, Level::Reduced, Level::Off] {
+        motion_level(cx, &view, level);
+        for off in [12., inset - 1., inset - 0.25, inset, inset + 12.] {
+            n += 1;
+            let what = format!("{level:?}, {off} px in");
+            on_top_then_at(cx, w, &view, &format!("toolu_h{n}"), inset, off);
+            let before = on_screen(cx, &view);
+            assert!(before.len() > 4, "{what}: rows on screen");
+            round(cx, w, &view, &[(&*format!("toolu_g{n}"), json!([{"op":"remove","id":"goal"}]), true)]);
+            assert!(strip(cx, w, "goal").is_none(), "{what}: gone");
+            let ds = moves(cx, w, &view, &before, &what);
+            if off < inset {
+                let to = -(inset - off);
+                assert!((ds.last().unwrap() - to).abs() < 0.01, "{what}: up to the list's top: {ds:?}");
+                assert!(view_top(cx, &view).abs() < 0.01, "{what}: the view at the very top");
+                if level == Level::Full {
+                    assert!(ds.len() >= 8 && ds.len() <= 40, "{what}: over ~150 ms of frames: {ds:?}");
+                    assert!(ds[0] > to + 0.001, "{what}: never one frame's jump: {ds:?}");
+                    assert!(ds.windows(2).all(|p| p[1] <= p[0] && p[0] - p[1] <= (inset - off) / 2.), "{what}: monotonic, eased: {ds:?}");
+                } else {
+                    assert!(ds.iter().all(|d| (d - to).abs() < 0.01), "{what}: at once: {ds:?}");
+                }
+            } else {
+                assert!(ds.iter().all(|d| d.abs() < 0.01), "{what}: no row moved: {ds:?}");
+            }
+            assert_eq!(view.read_with(cx, |v, _| crate::turns::head_rows(&v.panes.cur.disp)), 0, "{what}: its head room gone");
+        }
+    }
+}
+
+/// R2.3: the strip back mid-slide (Full, from 12 px inside its head room)
+/// takes the rows back down from where they are, never a jump, to its
+/// head room whole at the very top; and the user scrolling away mid-slide
+/// leaves the rest of it out of view: no row on screen moves after.
+#[gpui_kit::test]
+fn a_slide_reverses_from_where_it_is_and_a_scroll_away_leaves_it(cx: &mut TestAppContext) {
+    let (w, view) = blocks_at(cx, 1280.);
+    motion_level(cx, &view, Level::Full);
+    let inset = view.read_with(cx, |_, cx| strip_h(&crate::theme::metrics(cx)) + 1.);
+    on_top_then_at(cx, w, &view, "toolu_v1", inset, 12.);
+    let before = on_screen(cx, &view);
+    round(cx, w, &view, &[("toolu_v2", json!([{"op":"remove","id":"goal"}]), true)]);
+    let mut mid = 0.;
+    for _ in 0..5 {
+        fluid_frame(cx, w, &view);
+        mid = moved_by(&before, &on_screen(cx, &view), "going");
+    }
+    assert!(mid < 0. && mid > -(inset - 12.), "mid-slide: {mid}");
+    round(cx, w, &view, &[("toolu_v3", goal(), true)]);
+    let ds = moves(cx, w, &view, &before, "back");
+    assert!((ds[0] - mid).abs() <= (inset - 12.) / 2., "on from where it was ({mid}): {ds:?}");
+    assert!(ds.windows(2).all(|p| p[1] >= p[0]), "monotonic: {ds:?}");
+    assert!((ds.last().unwrap() - 12.).abs() < 0.01, "its head room whole, at the very top: {ds:?}");
+    // At the very top, the strip going, the user scrolls away mid-slide.
+    round(cx, w, &view, &[("toolu_v4", json!([{"op":"remove","id":"goal"}]), true)]);
+    wait(cx, w, &view, 400);
+    scroll_at(cx, w, &view, 0, 0.);
+    round(cx, w, &view, &[("toolu_v5", goal(), true)]);
+    for _ in 0..4 {
+        fluid_frame(cx, w, &view);
+    }
+    view.update(cx, |v, cx| {
+        v.panes.cur.list.scroll_by(px(300.));
+        cx.notify();
+    });
+    settle(cx, w, 2);
+    let away = on_screen(cx, &view);
+    assert!(view_top(cx, &view) > inset + 100., "scrolled away: {}", view_top(cx, &view));
+    let ds = moves(cx, w, &view, &away, "scrolled away");
+    assert!(ds.iter().all(|d| d.abs() < 0.01), "no row on screen moved: {ds:?}");
+}
+
+/// R2.4: at rest with the strip up, no app frame. Once its finite effects
+/// end (the motion's pending bit off, as before), a second of idle 144 Hz
+/// frames (eight of the glyph's beats) draws no app frame and queues none
+/// ([`super::cards_d_tests::idle_frame`], which sees a timer's draw:
+/// `an_idle_frame_sees_a_timer_s_draw`); the beat layer's paints are its
+/// own, counted apart. The beats it painted.
+fn no_app_frame(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, what: &str) -> u64 {
+    wait(cx, w, view, crate::motion::GLOW.as_millis() as u64 + 200);
+    wait(cx, w, view, 600);
+    assert!(!view.read_with(cx, |v, _| v.fx.pending().0), "{what}: a display frame asked for");
+    let (f0, l0) = view.read_with(cx, |v, _| (v.fx.frames(), v.fx.layer_paints.get()));
+    for i in 0..144 {
+        assert_eq!(super::cards_d_tests::idle_frame(cx, w, view), (0, 0), "{what}, idle frame {i}: app frames drawn, frames queued");
+    }
+    let (f1, l1) = view.read_with(cx, |v, _| (v.fx.frames(), v.fx.layer_paints.get()));
+    assert_eq!(f1 - f0, 0, "{what}: app frames in a second at rest");
+    l1 - l0
+}
+
+/// The keys off the composer (its caret blinks a frame every 500 ms), to
+/// the app's own focus.
+fn composer_off(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
+    cx.run_until_parked();
+}
+
+/// R2.4: a working status and a note on top, at Full, Reduced and Off:
+/// put, hovered and then the pointer away, patched, walked to (its ring
+/// settled), unpinned and pinned back, dismissed and shown, and gone. At
+/// rest in each, no app frame; the working glyph beats on the layer.
+#[gpui_kit::test]
+fn the_strip_at_rest_draws_no_app_frame(cx: &mut TestAppContext) {
+    let (w, view) = settled_with(cx, Vec::new());
+    let note = json!([{"op":"put","id":"goal","kind":"note","title":"Mission","at":"top","body":{"text":"ship it"}}]);
+    let mut n = 0;
+    for level in [Level::Full, Level::Reduced, Level::Off] {
+        for (kind, put) in [("status", goal()), ("note", note.clone())] {
+            let what = |s: &str| format!("{level:?}, a {kind} on top: {s}");
+            let mut tool = || {
+                n += 1;
+                format!("toolu_i{n}")
+            };
+            motion_level(cx, &view, level);
+            lands(cx, w, &view, agent(&tool(), put));
+            assert!(strip(cx, w, "goal").is_some());
+            composer_off(cx, w, &view);
+            let beats = no_app_frame(cx, w, &view, &what("put"));
+            if level == Level::Full && kind == "status" {
+                assert!(beats > 0, "{}: its glyph beats on the layer", what("put"));
+            }
+            let over = drawn(cx, w, format!("top-strip-head {}", row("goal"))).center();
+            mouse(cx, w, over, "move");
+            no_app_frame(cx, w, &view, &what("hovered"));
+            mouse(cx, w, gpui_kit::point(px(4.), px(990.)), "move");
+            no_app_frame(cx, w, &view, &what("the pointer away"));
+            lands(cx, w, &view, agent(&tool(), json!([{"op":"patch","id":"goal","set":{"text":"patched"}}])));
+            composer_off(cx, w, &view);
+            no_app_frame(cx, w, &view, &what("patched"));
+            super::keys_tests::at_rest(cx, w, &view);
+            enter(cx, w, &view);
+            walk_up(cx, w, &view, At::Block(row("goal")));
+            no_app_frame(cx, w, &view, &what("walked to"));
+            for (key, s) in [("p", "unpinned"), ("p", "pinned back"), ("x", "dismissed"), ("u", "shown")] {
+                press(cx, w, key);
+                landed(cx, w, &view);
+                no_app_frame(cx, w, &view, &what(s));
+            }
+            assert!(holds(cx, w, &view), "{}", what("the walk on it"));
+            press(cx, w, "escape");
+            lands(cx, w, &view, agent(&tool(), json!([{"op":"remove","id":"goal"}])));
+            assert!(strip(cx, w, "goal").is_none());
+            composer_off(cx, w, &view);
+            no_app_frame(cx, w, &view, &what("gone"));
+        }
     }
 }
