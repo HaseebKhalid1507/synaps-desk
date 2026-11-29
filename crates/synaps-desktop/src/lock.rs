@@ -12,11 +12,12 @@
 //! same ticks app-wide, and never while it holds.
 //!
 //! The 16 px turn is five pre-cut sprites (`lock/turn16~k.svg`, written
-//! here as `glyph.rs` writes its cuts). At 10 px a turned 2 px arm reads
-//! soft as a sprite at 1× (the evidence: `spinners/port-evidence`), so the
+//! here as `glyph.rs` writes its cuts). At 10 px and 1× a turned 2 px arm
+//! reads soft as a sprite: on bella every in-between pose had 36 to 52 of
+//! its 196 pixels anti-aliased, between the ground and the mark. So the
 //! 10 px turn, and every free rotation of a change, is the shape on whole
-//! device pixels ([`raster`]); `SYNAPS_DESK_LOCK10=sprite` shows the
-//! sprites instead.
+//! device pixels ([`raster`]: no pixel between the two, the same 6 wakes
+//! a step); `SYNAPS_DESK_LOCK10=sprite` shows the sprites instead.
 
 use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
