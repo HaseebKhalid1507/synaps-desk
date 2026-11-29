@@ -24,7 +24,7 @@
 //!   is listed, and left out of the patch and of line 1; with nothing
 //!   left, nothing is handed back. The message for what is left is
 //!   `cards_spec::block::message::build`'s, so line 1 and line 2 are the
-//!   grammar's (D8b sends it).
+//!   grammar's ([`crate::handback`] sends it).
 //! - **Stale and orphaned** ([`Draft::fate`]): the incarnation ended while
 //!   held (a `replace`, a `remove`, a rollback that took its creation
 //!   back) and the draft is stale for good: `the agent rewrote this block
@@ -55,9 +55,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cards_spec::block::message::{Edit, Summary, build};
-use cards_spec::block::{DiffState, Generation, HunkState, ItemId, Kind, PLAN_STEPS_MAX, Ref, Step, StepState, Tag};
-use cards_spec::board::{BLOCK_MAX_OWNED, Block, Code, EditResult, Key, State, keys};
+use cards_spec::block::message::{Edit, build};
+
+use crate::handback::Line1;
+use cards_spec::block::{Author, DiffState, Generation, HunkState, ItemId, Kind, PLAN_STEPS_MAX, Ref, Step, StepState, Tag};
+use cards_spec::board::{BLOCK_MAX_OWNED, Block, Code, EditOutcome, EditResult, Key, OUTCOMES_MAX, Pos, State, keys};
 use serde_json::{Map, Value, json};
 use synaps_client::blocks::{Body, Drawn};
 
@@ -239,6 +241,37 @@ pub(crate) struct Draft {
     pub ended: Option<Fate>,
     /// Bumped by every change (a view's key).
     pub serial: u64,
+    /// A restore (§3.6): line 1 says `back to r<M>: `.
+    pub back_to: Option<u32>,
+    /// Handed back (D8b): the edit's body. It draws, marked with its
+    /// delivery, over the board until the board holds it (§3.7), and
+    /// takes no key and no new hold.
+    pub sent: Option<String>,
+    /// Its hand-back's memo entry, once it is on the wire: what alone
+    /// settles it and says its delivery, never another entry of its text
+    /// (a follow may bring a twin, retired or anywhere else).
+    pub entry: Option<crate::handback::EntryId>,
+    /// Its hand-back waits for its notices' marks, on this ticket: not on
+    /// the wire, and no memo entry owns it yet, so nothing settles or drops
+    /// it, and only that wait lets go of it ([`Drafts::unwait`]). An end (a
+    /// replace, a compaction) leaves it as any draft's, its text
+    /// recoverable; its wait then sends nothing.
+    pub waiting: Option<u64>,
+    /// The board input revision its row first showed at, in the chat: a
+    /// board at or past it has read it (`Drawn::rev`), whatever outcomes
+    /// that board still keeps.
+    pub shown_at: Option<u64>,
+    /// The revisions after `B` read for [`Draft::other`], through this
+    /// one: a watermark, so what the board's caches let go after is never
+    /// read as nothing.
+    pub checked: u32,
+    /// The history's events the board had read when [`Draft::checked`] was
+    /// (its `Drawn::history`): a hand-back's outcome at or past it came
+    /// after (what a revision whose record was let go of is read by).
+    pub seen_at: usize,
+    /// Another hand-back of its incarnation landed since `B` (§5.4): kept
+    /// once seen, until the history rolls back below it.
+    pub other: bool,
     /// Its key on this desk, unique ([`Drafts::take`]): a draft doubled by a
     /// follow has its block's id and tag, never its key.
     pub key: u64,
@@ -267,10 +300,23 @@ impl Draft {
             intents,
             ended: None,
             serial: 0,
+            back_to: None,
+            sent: None,
+            entry: None,
+            waiting: None,
+            shown_at: None,
+            checked: 0,
+            seen_at: 0,
+            other: false,
             key: 0,
             place: None,
             foot: None,
         })
+    }
+
+    /// Its hand-back is on the wire: the memo owns its delivery.
+    pub(crate) fn on_wire(&self) -> bool {
+        self.sent.is_some() && self.waiting.is_none()
     }
 
     /// Its base body's steps, if it is a plan's.
@@ -534,9 +580,14 @@ impl Draft {
     }
 
     /// What it keeps in all: its own, the base block at B2's ceiling, and
-    /// its place (at most a board's live blocks before it).
+    /// its place (at most a board's live blocks before it) and the body it
+    /// sent (≤ 200 characters and 8 KiB: §3.3's caps).
     pub(crate) fn bytes(&self) -> usize {
-        self.own_bytes() + BLOCK_MAX_OWNED + 2 * std::mem::size_of::<usize>() + self.place.as_ref().map_or(0, Place::heap)
+        self.own_bytes()
+            + BLOCK_MAX_OWNED
+            + 2 * std::mem::size_of::<usize>()
+            + self.place.as_ref().map_or(0, Place::heap)
+            + self.sent.as_ref().map_or(0, String::capacity)
     }
 
     // ── the patch, line 1, the pre-check ──────────────────────────────
@@ -681,12 +732,29 @@ impl Draft {
     /// The edit of the intents `keep` says, and its message (`Err`: why
     /// there is none, as `Edit::new` and `build` say).
     fn edit_of(&self, keep: &dyn Fn(&Key) -> bool) -> Result<(Edit, String), String> {
-        let edit = Edit::new(self.id.clone(), self.base, self.tag, &self.parts(keep)).map_err(|e| e.to_string())?;
-        let pieces = self.pieces(keep);
-        let summary =
-            Summary { title: self.base_block.title.as_deref(), back_to: None, pieces: pieces.iter().map(String::as_str).collect() };
-        let text = build(&edit, &summary).map_err(|e| e.to_string())?;
+        let (edit, l1) = self.edit_line1(keep)?;
+        let text = build(&edit, &l1.summary()).map_err(|e| e.to_string())?;
         Ok((edit, text))
+    }
+
+    /// The edit of the intents `keep` says, and its line 1's parts.
+    fn edit_line1(&self, keep: &dyn Fn(&Key) -> bool) -> Result<(Edit, Line1), String> {
+        let edit = Edit::new(self.id.clone(), self.base, self.tag, &self.parts(keep)).map_err(|e| e.to_string())?;
+        let l1 = Line1 { title: self.base_block.title.clone(), back_to: self.back_to, pieces: self.pieces(keep) };
+        Ok((edit, l1))
+    }
+
+    /// The hand-back (D8b, §3.2): the pre-check on `board`, then the edit
+    /// of what is left and its line 1; `Err`, why nothing goes.
+    pub(crate) fn handing(&self, board: &State) -> Result<(Edit, Line1), String> {
+        if let Some(off) = self.check(board).off {
+            return Err(off);
+        }
+        let (edit, _) = self.edit_of(&|_: &Key| true)?;
+        let o = board.precheck(&edit).ok_or("not an edit of this block")?;
+        let ks = keys(&edit);
+        let applies: Vec<&Key> = ks.iter().zip(&o.codes).filter(|(_, c)| **c == Code::Applied).map(|(k, _)| k).collect();
+        self.edit_line1(&|k: &Key| applies.contains(&k))
     }
 
     /// The pre-check at hand-back (§3.2) on `board`, the current bound
@@ -769,6 +837,116 @@ impl Draft {
             }
         };
         if tag == self.tag { Fate::Held } else { Fate::Rewritten(rev) }
+    }
+
+    /// Another hand-back landed on its incarnation since `B` (§5.4): the
+    /// revision it is at now (`another edit arrived · r7`). A hold is this
+    /// desk's, so one landing while it is held is another's.
+    pub(crate) fn other_edit(&self, st: &State) -> Option<u32> {
+        let b = st.block(&self.id).filter(|b| b.tag == self.tag)?;
+        self.other.then_some(b.rev)
+    }
+
+    /// What the bound board `st` says of other edits since `B` (§5.4),
+    /// kept once seen ([`Draft::other`]): a revision of this incarnation
+    /// after `B` that a user wrote (a hand-back admitted on this tag; one
+    /// naming another incarnation of the id changes nothing here). Each
+    /// revision is read once, past [`Draft::checked`], off its record. One
+    /// whose record the board let go before it was read is unknown, never
+    /// a user's for that: the hand-back outcomes the board `d` keeps say
+    /// whether a user's edit of the block made a revision since
+    /// [`Draft::seen_at`]; when they don't reach back that far, nothing is
+    /// said (a cache forgetting is no witness). A history rolled back
+    /// below what was read reads again from `B`. Whether it changed.
+    pub(crate) fn note_other(&mut self, st: &State, d: Option<&Drawn>) -> bool {
+        let Some(b) = st.block(&self.id).filter(|b| b.tag == self.tag) else { return false };
+        let was = self.other;
+        let history = d.map_or(self.seen_at, |d| d.history);
+        if self.checked < self.base || b.rev < self.checked {
+            if self.checked < self.base {
+                self.seen_at = history;
+            }
+            self.seen_at = self.seen_at.min(history);
+            self.checked = self.base;
+            self.other = false;
+        }
+        let mut unknown = false;
+        for rev in self.checked + 1..=b.rev {
+            if self.other {
+                break;
+            }
+            match st.records_of(self.tag).find(|r| r.rev == rev) {
+                Some(r) => self.other = r.author == Author::User,
+                None => unknown = true,
+            }
+        }
+        if !self.other && unknown {
+            let said = d.and_then(|d| user_revised_since(d, &self.id, b.created, self.seen_at));
+            log::debug!(target: "synaps_desktop::drafts", "{}: revisions past the records; the outcomes say {said:?}", self.id);
+            self.other = said == Some(true);
+        }
+        if b.rev > self.checked {
+            self.checked = b.rev;
+            self.seen_at = history;
+        }
+        if self.other != was {
+            self.serial += 1;
+        }
+        self.other != was
+    }
+
+    /// A restore (§3.6) of `now` (the current incarnation, bound) back to
+    /// `then`, one of its past revisions: a draft over `now` whose intents
+    /// are the user paths of `then` that differ now. Execution state and
+    /// notes don't come back, nor items removed since (their ids are
+    /// spent); the steps added since keep their order after `then`'s.
+    pub(crate) fn restore(now: Arc<Block>, then: &Block, generation: Generation) -> Option<Self> {
+        let mut d = Draft::of(now, generation)?;
+        d.back_to = Some(then.rev);
+        match (&mut d.intents, &d.base_block.body, &then.body) {
+            (Intents::Plan(p), Body::Plan(cur), Body::Plan(old)) => {
+                let live = |id: &ItemId| cur.steps.iter().any(|s| &s.id == id);
+                let mut order: Vec<ItemId> = old.steps.iter().map(|s| s.id.clone()).filter(live).collect();
+                let added: Vec<ItemId> = cur.steps.iter().map(|s| s.id.clone()).filter(|id| !order.contains(id)).collect();
+                order.extend(added);
+                p.order = order;
+                for s in &cur.steps {
+                    let Some(o) = old.steps.iter().find(|o| o.id == s.id) else { continue };
+                    if o.label != s.label {
+                        p.label.insert(s.id.clone(), o.label.clone());
+                    }
+                    match (s.state, o.state) {
+                        (StepState::Todo, StepState::Skipped) => {
+                            p.skip.insert(s.id.clone(), true);
+                        }
+                        (StepState::Skipped, StepState::Todo) => {
+                            p.skip.insert(s.id.clone(), false);
+                        }
+                        _ => {}
+                    }
+                    if o.stop != s.stop {
+                        p.stop.insert(s.id.clone(), o.stop);
+                    }
+                }
+            }
+            (Intents::Note { text, title }, Body::Note(cur), Body::Note(old)) => {
+                *text = (old.text != cur.text).then(|| old.text.clone());
+                let (t0, t1) = (then.title.clone().unwrap_or_default(), d.base_block.title.clone().unwrap_or_default());
+                *title = (t0 != t1).then_some(t0);
+            }
+            (Intents::Diff(h), Body::Diff(cur), Body::Diff(old)) => {
+                for k in &cur.hunks {
+                    if let Some(o) = old.hunks.iter().find(|o| o.id == k.id)
+                        && o.state != k.state
+                        && matches!(o.state, HunkState::Kept | HunkState::Dropped)
+                    {
+                        h.insert(k.id.clone(), o.state);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(d)
     }
 
     /// The agent's changes to its incarnation since `B` (§3.2's `· 2 agent
@@ -887,6 +1065,26 @@ impl Place {
 /// back (so not in the order the drafts were made); a held block's place
 /// is checked as the others', never taken as kept because it is in its
 /// list.
+/// Whether a user's edit of block `id` made a revision of its incarnation
+/// (begun at `created`) at or past history event `from`, as board `d`'s
+/// hand-back outcomes say (a key applied, or applied and overwritten
+/// since); `None` when they don't reach back that far (§1.8: the board
+/// let older ones go).
+pub(crate) fn user_revised_since(d: &Drawn, id: &Ref, created: Pos, from: usize) -> Option<bool> {
+    let wrote = |o: &EditOutcome| o.result == EditResult::Applied && o.codes.iter().any(|c| matches!(c, Code::Applied | Code::Overwritten));
+    if d.outcomes.iter().map(|h| &h.outcome).any(|o| &o.id == id && o.at > created && o.at.event >= from && wrote(o)) {
+        return Some(true);
+    }
+    outcomes_reach(d, from).then_some(false)
+}
+
+/// Whether board `d` keeps every hand-back's outcome at or past history
+/// event `from` (the oldest goes first: one kept from before it says
+/// none after it went).
+pub(crate) fn outcomes_reach(d: &Drawn, from: usize) -> bool {
+    d.outcomes.len() < OUTCOMES_MAX || d.outcomes.iter().any(|h| h.outcome.at.event < from)
+}
+
 pub(crate) fn hold_places(d: &Drawn, holds: &[(Ref, Place)]) -> Option<Drawn> {
     let drawn = |id: &Ref| Place::of(d, id).is_some() || member(d, id);
     if !holds.iter().any(|(id, _)| drawn(id)) {
@@ -1089,6 +1287,9 @@ impl Drafts {
     /// unless the caps refuse it (why).
     pub(crate) fn take(&mut self, session: &str, b: &Arc<Block>, generation: Generation) -> Result<&mut Draft, &'static str> {
         if let Some(i) = self.all.iter().position(|(s, d)| s == session && d.id == b.id && d.tag == b.tag && d.ended.is_none()) {
+            if self.all[i].1.sent.is_some() {
+                return Err(crate::handback::SENDING);
+            }
             return Ok(&mut self.all[i].1);
         }
         if self.count(session) >= DRAFTS_MAX {
@@ -1129,7 +1330,19 @@ impl Drafts {
     /// in place (none is dropped). Whether any changed.
     pub(crate) fn judge(&mut self, session: &str, d: &Drawn) -> bool {
         let mut moved = false;
+        // One sent whose block ended: the board draws what it is now (its
+        // delivery carries on, §3.7).
+        // One waiting for its notices' marks isn't on its way: it ends as
+        // any draft does, its text kept.
+        let n = self.all.len();
+        self.all.retain(|(s, x)| !(s == session && x.on_wire() && x.ended.is_none() && x.fate(d) != Fate::Held));
+        moved |= self.all.len() < n;
         for (_, x) in self.all.iter_mut().filter(|(s, _)| s == session) {
+            if x.ended.is_none()
+                && let Some(st) = d.board.as_deref()
+            {
+                moved |= x.note_other(st, Some(d));
+            }
             if x.ended.is_none() {
                 let f = x.fate(d);
                 if f != Fate::Held {
@@ -1156,7 +1369,9 @@ impl Drafts {
     }
 
     fn end(&mut self, session: &str, f: Fate) -> bool {
-        let mut any = false;
+        let n = self.all.len();
+        self.all.retain(|(s, x)| !(s == session && x.on_wire()));
+        let mut any = self.all.len() < n;
         for (_, x) in self.all.iter_mut().filter(|(s, x)| s == session && x.ended.is_none()) {
             log::info!(target: "synaps_desktop::drafts", "draft of {} ended: {f:?}", x.id);
             x.ended = Some(f);
@@ -1164,6 +1379,64 @@ impl Drafts {
             any = true;
         }
         any
+    }
+
+    /// Draft `key` was handed back as `body`, on the wire, its memo entry
+    /// the one given (`None`: it wasn't, after all: held again, or ended as
+    /// it was).
+    pub(crate) fn sent(&mut self, key: u64, sent: Option<(String, crate::handback::EntryId)>) {
+        if let Some(d) = self.by_key_mut(key) {
+            (d.sent, d.entry) = sent.unzip();
+            d.waiting = None;
+            d.shown_at = None;
+            d.serial += 1;
+        }
+    }
+
+    /// Draft `key` is handed back as `body` once its notices' marks are
+    /// written, on `ticket` ([`Draft::waiting`]).
+    pub(crate) fn wait(&mut self, key: u64, ticket: u64, body: String) {
+        if let Some(d) = self.by_key_mut(key) {
+            d.sent = Some(body);
+            d.entry = None;
+            d.waiting = Some(ticket);
+            d.serial += 1;
+        }
+    }
+
+    /// Draft `key`'s wait on `ticket` sent nothing: held again, or ended as
+    /// it was, its text kept. Only that wait's draft: a draft with the same
+    /// incarnation and body (a copied history's, a twin a follow doubled)
+    /// is another's.
+    pub(crate) fn unwait(&mut self, key: u64, ticket: u64) {
+        if let Some(d) = self.by_key_mut(key).filter(|d| d.waiting == Some(ticket)) {
+            d.sent = None;
+            d.entry = None;
+            d.waiting = None;
+            d.serial += 1;
+        }
+    }
+
+    /// The entries the drafts on the wire own, every session's: kept while
+    /// they draw ([`crate::handback::HandBacks::pinned`]).
+    pub(crate) fn owned(&self) -> Vec<crate::handback::EntryId> {
+        self.all.iter().filter(|(_, d)| d.on_wire()).filter_map(|(_, d)| d.entry).collect()
+    }
+
+    /// Session `session`'s handed-back drafts on the wire that `done` says
+    /// are done with (their edit not in flight, and the board holding the
+    /// history it is in): they go, and the board draws the block. One
+    /// waiting for its notices' marks is never done. Their rows.
+    pub(crate) fn settle_sent(&mut self, session: &str, done: &mut dyn FnMut(&mut Draft) -> bool) -> Vec<u64> {
+        let mut rows = Vec::new();
+        self.all.retain_mut(|(s, d)| {
+            let go = s == session && d.on_wire() && done(d);
+            if go {
+                rows.push(crate::blocks::row_id(&d.id));
+            }
+            !go
+        });
+        rows
     }
 
     /// Session `from` followed to a new id `to`, the same conversation

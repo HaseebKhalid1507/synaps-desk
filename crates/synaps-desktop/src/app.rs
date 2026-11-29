@@ -2639,6 +2639,25 @@ pub struct AppView {
     pub(crate) card_tick: Option<Task<()>>,
     /// The memos' change count the cards were last measured at.
     pub(crate) memo_seen: u64,
+    /// Hand-backs waiting for their notices' marks, by ticket (D8b,
+    /// [`crate::handback_view`]; ≤ `desires::QUEUE_MAX`, as every message
+    /// that waits).
+    pub(crate) edit_waits: std::collections::HashMap<u64, crate::handback_view::EditSend>,
+    /// The `changed your edit` overwrites seen ([`crate::handback_view::SEEN_MAX`]).
+    pub(crate) changed_seen: Vec<crate::handback_view::Seen>,
+    /// A restore waiting for its pane's bound board (`R`, §3.6): what it
+    /// was pressed on.
+    pub(crate) restore_wanted: Option<crate::handback_view::RestoreWanted>,
+    /// Evicted hand-back outcomes re-folded ([`crate::handback_view::OUTCOMES_KEPT`]).
+    pub(crate) outcomes_kept: Vec<crate::handback_view::KeptOutcome>,
+    /// An evicted outcome a row drew this frame: its store, row and place
+    /// (`None`: no mark the board keeps says; the history's journal does).
+    pub(crate) outcome_wanted: std::cell::Cell<Option<(crate::live::LiveId, u64, Option<cards_spec::board::Pos>)>>,
+    /// The evicted outcome re-folding: its store, row, place and history.
+    pub(crate) outcome_asked: Option<(crate::live::LiveId, u64, cards_spec::board::Pos, u64)>,
+    /// What hand-backs would have gone to the daemon (tests).
+    #[cfg(test)]
+    pub(crate) edit_sends: Vec<crate::handback::EditOut>,
     /// Every key's presses: an entered card's keys act on new ones only
     /// ([`crate::ask_keys::Presses`]).
     pub(crate) ask_presses: crate::ask_keys::Presses,
@@ -3276,6 +3295,14 @@ impl AppView {
             recall: crate::recall::Recall::new(true, None),
             card_tick: None,
             memo_seen: 0,
+            edit_waits: std::collections::HashMap::new(),
+            changed_seen: Vec::new(),
+            restore_wanted: None,
+            outcomes_kept: Vec::new(),
+            outcome_wanted: std::cell::Cell::new(None),
+            outcome_asked: None,
+            #[cfg(test)]
+            edit_sends: Vec::new(),
             ask_presses: Default::default(),
             block_drafts: Default::default(),
             #[cfg(test)]

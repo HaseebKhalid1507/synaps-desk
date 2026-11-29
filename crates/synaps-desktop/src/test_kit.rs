@@ -24,6 +24,8 @@ mod blocks_ui_tests;
 mod card_sync_tab_tests;
 #[path = "cards_d_tests.rs"]
 mod cards_d_tests;
+#[path = "caret_rest_ui_tests.rs"]
+mod caret_rest_ui_tests;
 #[path = "change_tests.rs"]
 mod change_tests;
 #[path = "drafts_edge_ui_tests.rs"]
@@ -36,6 +38,14 @@ mod effect_tests;
 mod entry_tests;
 #[path = "gate_clock_tests.rs"]
 mod gate_clock_tests;
+#[path = "handback_edge_ui_tests.rs"]
+mod handback_edge_ui_tests;
+#[path = "handback_memo_ui_tests.rs"]
+mod handback_memo_ui_tests;
+#[path = "handback_settle_ui_tests.rs"]
+mod handback_settle_ui_tests;
+#[path = "handback_ui_tests.rs"]
+mod handback_ui_tests;
 #[path = "hang_tests.rs"]
 mod hang_tests;
 #[path = "held_tests.rs"]

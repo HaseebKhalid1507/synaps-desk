@@ -66,6 +66,8 @@ mod files;
 mod fit;
 mod fonts;
 mod glyph;
+mod handback;
+mod handback_view;
 #[cfg(test)]
 #[path = "../../synaps-client/tests/heap/mod.rs"]
 mod heap;
