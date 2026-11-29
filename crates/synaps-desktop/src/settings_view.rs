@@ -1,6 +1,7 @@
 //! The Settings view (settings-overhaul PLAN v3.2 §1.5, §1.6, §3.1, §3.5,
-//! §3.6; PR 6): a head, then a `list` of today's seven groups as sections,
-//! each row in it built only while the list shows it. APP rows save to this
+//! §3.6; PRs 6 and 7): a head (the title, the find, the scope bar), the
+//! tree, then a `list` of today's seven groups as sections, each row in it
+//! built only while the list shows it. APP rows save to this
 //! machine's `settings.json`; DAEMON CONFIG rows go through synaps-dash's
 //! `POST /api/config` only when [`crate::views::DashUi::config_gate`] proves
 //! the daemon and its dash are this machine's; everything else is shown
@@ -13,8 +14,13 @@
 //!   and accent door, full read-only reasons, the system prompt's body.
 //! - **The sticky crumb** pins the section and category at the list's top
 //!   over it, placed after the list's layout ([`crate::sticky::layer`]).
-//! - **The index** from 1000 px: a jump to a section, a bar on the section
-//!   at the top, both on [`ListState`].
+//! - **The scope bar** narrows the list to a scope's rows (typing widens it
+//!   to All again); its underline springs to the tab chosen.
+//! - **The tree** (a pane of 880 px and more; narrower, the scope bar's
+//!   crumb menu): each group and category with its count, a jump to it,
+//!   and a bar on the category at the list's top, all on [`ListState`].
+//! - **Three forms** by the pane's width (PLAN §1.2), and a compact head
+//!   under 760 px of height.
 //!
 //! It draws in a cached pane ([`crate::views::ViewPane`]). Its state is
 //! [`SettingsView`], dropped when the tab closes.
@@ -37,24 +43,21 @@ use crate::settings;
 use crate::settings_editor::Field;
 use crate::settings_find::{self as find, Hit, Query, Search};
 use crate::settings_rows::{
-    Inventory, Item, Lock, MAX_ITEMS, Pin, Reference, Results, RowId, RowState, Scope, Section, SessionSource, Slot, Sources,
+    Inventory, Item, Lock, MAX_ITEMS, Node, Pin, Reference, Results, RowId, RowState, Scope, ScopeTab, Section, SessionSource, Slot,
+    Sources, Tree,
 };
 use crate::settings_saved::{AppKey, AppValue, SettingsWriter};
 use crate::theme::{self, Palette};
 use crate::usage::Range;
 use crate::views::{Answer, ViewCx};
 
-/// The column's widest (its gutter included), the index's width, and the
-/// pane from which the index shows.
-const COLUMN: f32 = 832.;
-const INDEX: f32 = 176.;
-const INDEX_FROM: f32 = 1000.;
-/// A row's gutter: where it writes, and when this app last saved it.
-const GUTTER: f32 = 72.;
-/// A row's control.
+/// A field's width, and a row's control's column at its narrowest.
 pub(crate) const CONTROL: f32 = 240.;
-/// The sticky crumb's band.
+/// The sticky crumb's band, and a category's head (a tree jump puts the
+/// head where the band goes, its rows under it).
 const BAND: f32 = 36.;
+/// A tree entry's height.
+const ENTRY: f32 = 28.;
 /// What the list lays out past its viewport, each way.
 const OVERDRAW: f32 = 120.;
 
@@ -63,6 +66,18 @@ const OVERDRAW: f32 = 120.;
 pub(crate) const SEG_X: u64 = 0x7AE0 << 48;
 pub(crate) const SEG_W: u64 = 0x7AE1 << 48;
 pub(crate) const SEG_AT: u64 = 0x7AE2 << 48;
+/// The scope tabs' underline: its x and width springs, and where each tab
+/// was laid out (PLAN §3.5: the segmented recipe, in key spaces of its
+/// own).
+const SCOPE_X: u64 = 0x7AE3 << 48;
+const SCOPE_W: u64 = 0x7AE4 << 48;
+const SCOPE_AT: u64 = 0x7AE5 << 48;
+/// The tree's in-view bar: its y and height springs, and where each entry
+/// was laid out; and the list's glide to a category (its offset).
+const TREE_Y: u64 = 0x7AE6 << 48;
+const TREE_H: u64 = 0x7AE7 << 48;
+const TREE_AT: u64 = 0x7AE8 << 48;
+const GLIDE: u64 = 0x7AE9 << 48;
 
 /// A write's words (a value on its way, or the refusal) are cut past this.
 pub(crate) const WRITE_MAX: usize = 256;
@@ -260,11 +275,21 @@ pub(crate) struct SettingsView {
     /// What the rows were built at: the stamp ([`SettingsUi::stamp`]),
     /// More's fold and what they read of the rest of the app
     /// ([`AppView::view_inputs`]); and the query the list's items are for.
-    built: Option<(u64, bool, u64)>,
+    built: Option<(u64, bool, u64, ScopeTab)>,
     query: Query,
+    /// The scope chosen (PLAN §1.3), and the one the list's items are for.
+    pub(crate) scope: ScopeTab,
+    listed: ScopeTab,
+    /// The narrow crumb menu is open.
+    pub(crate) menu: bool,
+    /// A tree jump gliding (Full): the item it lands on, and the list's
+    /// top as this glide last set it (the wheel moved it since: it stops).
+    glide: Option<(usize, ListOffset)>,
     /// The height the list gives an item it hasn't drawn (px), and the
     /// width it last gave it at ([`guess`]).
     hint: Cell<(f32, f32)>,
+    /// A row's guess in the form last drawn ([`Geo::row_guess`]).
+    row: Cell<f32>,
 }
 
 /// An item's height before the list draws it (Shady #118 A2): the list's
@@ -277,14 +302,20 @@ pub(crate) struct SettingsView {
 /// measures them, no `measure_all`) is this page's mean, so the length is
 /// about right before the rows are seen and exact as they are. A guess
 /// leans long: a drag to the end lands past it and the list draws its end.
-fn guess(item: Item) -> f32 {
+/// A row's is its form's ([`Geo::row_guess`]).
+fn guess(item: Item, row: f32) -> f32 {
     match item {
-        Item::Head(_) => 84.,
-        Item::Cat(..) => 40.,
-        Item::Row(_) => 72.,
+        Item::Head(_) => 96.,
+        Item::Cat(..) | Item::Sub(..) => BAND,
+        Item::Row(_) => row,
         Item::Empty(_) | Item::Over(_) => 36.,
         Item::Nothing => 60.,
     }
+}
+
+/// `r`'s items' mean [`guess`], a row's `row`.
+fn mean(r: &Results, row: f32) -> f32 {
+    r.items.iter().map(|e| guess(e.item, row)).sum::<f32>() / r.items.len().max(1) as f32
 }
 
 impl SettingsView {
@@ -299,7 +330,12 @@ impl SettingsView {
             reference: None,
             built: None,
             query: Query::EMPTY,
+            scope: ScopeTab::All,
+            listed: ScopeTab::All,
+            menu: false,
+            glide: None,
             hint: Cell::new((0., f32::NAN)),
+            row: Cell::new(88.),
         }
     }
 
@@ -309,16 +345,23 @@ impl SettingsView {
     /// layout). `width`: the list's, as laid out (`None`: as the items
     /// changed).
     fn hint(&self, width: Option<f32>) {
-        let (h, at) = self.hint.get();
+        let (mut h, at) = self.hint.get();
         if let Some(w) = width {
             if w == at {
                 return;
             }
+            // A new width: a new form, maybe, and its rows' guess.
+            h = self.mean();
             self.hint.set((h, w));
         }
         if h > 0. {
             self.list.clone().with_uniform_item_height(px(h));
         }
+    }
+
+    /// The items' mean [`guess`], rows at their form's.
+    fn mean(&self) -> f32 {
+        mean(&self.results, self.row.get())
     }
 
     /// Tests: every container's reserved capacity (the churn's gate, PLAN
@@ -336,7 +379,23 @@ impl SettingsView {
     /// (Part 4), measured by `retained_view_misses_no_heap_owner`.
     #[cfg(test)]
     pub(crate) fn retained(&self) -> usize {
-        let SettingsView { inv, results, list: _, search, open: _, writes, reference, built: _, query: _, hint: _ } = self;
+        let SettingsView {
+            inv,
+            results,
+            list: _,
+            search,
+            open: _,
+            writes,
+            reference,
+            built: _,
+            query: _,
+            scope: _,
+            listed: _,
+            menu: _,
+            glide: _,
+            hint: _,
+            row: _,
+        } = self;
         size_of::<Self>() - size_of::<Inventory>() - size_of::<Results>() - size_of::<Search>() - size_of::<Writes>()
             + inv.retained()
             + results.retained()
@@ -534,19 +593,89 @@ fn hash_of(value: &str) -> u64 {
     h.finish()
 }
 
-/// Where the column sits in the pane: its left edge and width.
-#[derive(Clone, Copy)]
+/// Where things sit in a pane `P` wide (PLAN §1.2), in px from its left:
+/// the block (the tree, its gap and the list), the tree, and the list's
+/// column; a row's gutter and control column, its meta beside the control
+/// (wide) or under it, its control on a line of its own (under 640); the
+/// head compact (a pane under 760 tall). Settings' chrome is fixed px.
+#[derive(Clone, Copy, Debug)]
 struct Geo {
+    block: (f32, f32),
+    tree: Option<(f32, f32)>,
     left: f32,
     col: f32,
+    gutter: f32,
+    control: f32,
+    meta: bool,
+    stack: bool,
+    compact: bool,
+    /// The pane's height.
+    height: f32,
 }
 
 impl Geo {
-    /// In a pane `pane` px wide: the column, centred, clear of the index.
-    fn of(pane: f32) -> Geo {
-        let col = (pane - 48.).clamp(320., COLUMN);
-        let left = if pane >= INDEX_FROM { ((pane - col) / 2.).max(INDEX + 48.) } else { ((pane - col) / 2.).max(24.) };
-        Geo { left, col }
+    /// A margin at least this each side.
+    const MARGIN: f32 = 24.;
+
+    /// A closed row's height before it is drawn: its help wraps in what
+    /// the gutter, the control and the meta leave it (its line count about
+    /// the help's length over that width), under its label; under 640 its
+    /// control's line too. Fitted to the page's rows as drawn at 588 to
+    /// 1608 px panes (within 3 px a row).
+    fn row_guess(self) -> f32 {
+        let beside = if self.meta { 140. + 24. } else { 0. };
+        let lead = if self.stack { self.col - self.gutter } else { self.col - self.gutter - self.control - 24. - beside };
+        48. + 21_500. / lead.max(200.) + if self.stack { 44. } else { 0. }
+    }
+
+    fn of(pane: f32, height: f32) -> Geo {
+        let m = Self::MARGIN;
+        let compact = height < 760.;
+        if pane >= 1180. {
+            // The tree 240, a 32 gap, the list at most 1120: centred together.
+            let col = (pane - 2. * m - 272.).min(1120.);
+            let left = ((pane - 272. - col) / 2.).max(m);
+            Geo {
+                block: (left, 272. + col),
+                tree: Some((left, 240.)),
+                left: left + 272.,
+                col,
+                gutter: 72.,
+                control: 280.,
+                meta: true,
+                stack: false,
+                compact,
+                height,
+            }
+        } else if pane >= 880. {
+            let col = pane - 2. * m - 224.;
+            Geo {
+                block: (m, 224. + col),
+                tree: Some((m, 200.)),
+                left: m + 224.,
+                col,
+                gutter: 64.,
+                control: CONTROL,
+                meta: false,
+                stack: false,
+                compact,
+                height,
+            }
+        } else {
+            let col = (pane - 2. * m).max(280.);
+            Geo {
+                block: (m, col),
+                tree: None,
+                left: m,
+                col,
+                gutter: 56.,
+                control: CONTROL,
+                meta: false,
+                stack: pane < 640.,
+                compact,
+                height,
+            }
+        }
     }
 }
 
@@ -682,9 +811,89 @@ impl AppView {
     }
 
     /// The find field changed: its query (at most 16 words in 256 bytes).
+    /// Editing it widens the list to All (PLAN §1.7).
     pub(crate) fn settings_find(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.settings.view().search.set(Query::parse(&text)) {
+        let v = self.settings.view();
+        if v.search.set(Query::parse(&text)) {
+            (v.scope, v.menu) = (ScopeTab::All, false);
             self.views_changed(cx);
+        }
+    }
+
+    /// A scope chosen on the scope bar: the list narrowed to it, a query's
+    /// too (PLAN §1.7), from its top.
+    pub(crate) fn settings_scope(&mut self, tab: ScopeTab, cx: &mut Context<Self>) {
+        let v = self.settings.view();
+        (v.scope, v.menu) = (tab, false);
+        self.views_changed(cx);
+    }
+
+    /// The narrow crumb menu opened, or closed.
+    pub(crate) fn settings_menu(&mut self, cx: &mut Context<Self>) {
+        let v = self.settings.view();
+        v.menu = !v.menu;
+        self.views_changed(cx);
+    }
+
+    /// A tree entry (or the crumb menu's) picked: the list to its head, the
+    /// head where the band goes (PLAN §1.9), gliding at Full, at once under
+    /// Reduced and Off. A category More daemon config alone holds unfolds
+    /// it. A click jumps; it never narrows.
+    pub(crate) fn settings_tree_jump(&mut self, n: Node, cx: &mut Context<Self>) {
+        self.settings.view().menu = false;
+        let mut to = self.settings.view().results.target(n);
+        if to.is_none() && matches!(n, Node::Cat(_)) && !self.settings.more_open {
+            self.settings.more_open = true;
+            self.settings_sync(cx);
+            to = self.settings.view().results.target(n);
+        }
+        let full = self.fx.level() == crate::motion::Level::Full;
+        if let (Some(to), Some(v)) = (to, self.settings.view.get_mut()) {
+            let at = ListOffset { item_ix: to, offset_in_item: px(0.) };
+            if full {
+                let (from, target) = Self::glide_ends(&v.list, at);
+                self.fx.spring_jump(GLIDE, from, target, crate::motion::GLIDE_RESPONSE);
+                v.glide = Some((to, v.list.logical_scroll_top()));
+            } else {
+                v.glide = None;
+                v.list.scroll_to(at);
+            }
+        }
+        self.views_changed(cx);
+    }
+
+    /// A glide's ends, in px down the list as it holds its items (each one
+    /// measured, or at the list's guess): where the list is, and where it
+    /// is with `at` at its top. Moves nothing.
+    fn glide_ends(list: &ListState, at: ListOffset) -> (f32, f32) {
+        let now = list.logical_scroll_top();
+        let from = -f32::from(list.scroll_px_offset_for_scrollbar().y);
+        list.scroll_to(at);
+        let to = -f32::from(list.scroll_px_offset_for_scrollbar().y);
+        list.scroll_to(now);
+        (from, to)
+    }
+
+    /// A gliding jump's step, as the pane draws: the list's offset sprung
+    /// toward its head (`GLIDE_RESPONSE`), landed on the head itself. The
+    /// wheel since its last step stops it where it is.
+    fn glide_step(&self) {
+        let mut b = self.settings.view.borrow_mut();
+        let Some(v) = b.as_mut() else { return };
+        let Some((to, set)) = v.glide else { return };
+        if v.list.logical_scroll_top() != set || to >= v.list.item_count() {
+            v.glide = None;
+            return;
+        }
+        let at = ListOffset { item_ix: to, offset_in_item: px(0.) };
+        let (from, target) = Self::glide_ends(&v.list, at);
+        let (y, moving) = self.fx.spring_held(GLIDE, target, crate::motion::GLIDE_RESPONSE);
+        if moving {
+            v.list.scroll_by(px(y - from));
+            v.glide = Some((to, v.list.logical_scroll_top()));
+        } else {
+            v.list.scroll_to(at);
+            v.glide = None;
         }
     }
 
@@ -707,7 +916,8 @@ impl AppView {
         self.settings.view.borrow().as_ref().and_then(|v| v.open)
     }
 
-    /// The list jumps to section `s`'s head.
+    /// Tests: the list jumps to section `s`'s head.
+    #[cfg(test)]
     pub(crate) fn settings_jump(&mut self, s: Section, cx: &mut Context<Self>) {
         if let Some(v) = self.settings.view.get_mut()
             && let Some(ix) = v.results.head(s)
@@ -715,13 +925,6 @@ impl AppView {
             v.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
         }
         self.views_changed(cx);
-    }
-
-    /// The section at the list's top.
-    pub(crate) fn settings_top(&self) -> Option<Section> {
-        let b = self.settings.view.borrow();
-        let v = b.as_ref()?;
-        v.results.section_at(&v.inv, v.list.logical_scroll_top().item_ix)
     }
 
     /// Tests: the section whose head is the list's top item, at its top.
@@ -754,13 +957,6 @@ impl AppView {
             y += v.list.bounds_for_item(ix).map_or(guess, |b| f32::from(b.size.height));
         }
         Some(y)
-    }
-
-    /// The sections the list shows, in order.
-    pub(crate) fn settings_sections(&self) -> Vec<Section> {
-        let b = self.settings.view.borrow();
-        let Some(v) = b.as_ref() else { return Vec::new() };
-        v.results.items.iter().filter_map(|e| if let Item::Head(s) = e.item { Some(s) } else { None }).collect()
     }
 
     /// A shown value's afterglow once saved (motion.md §6.8: the
@@ -1065,12 +1261,12 @@ impl AppView {
         let v = b.get_or_insert_with(SettingsView::new);
         // A few fields hashed, no text made: any route that draws the pane
         // again sees what changed.
-        let at = (self.settings.stamp.get(), self.settings.more_open, self.view_inputs(crate::tabs::Kind::Settings));
+        let at = (self.settings.stamp.get(), self.settings.more_open, self.view_inputs(crate::tabs::Kind::Settings), v.scope);
         if v.built == Some(at) {
             return;
         }
         v.built = Some(at);
-        let SettingsView { inv, results, list, search, writes, reference, query, .. } = v;
+        let SettingsView { inv, results, list, search, writes, reference, query, scope, listed, .. } = v;
         let (facts, connection) = self.connection_facts();
         let session = self.session_source();
         let gate = self.config_gate();
@@ -1093,16 +1289,17 @@ impl AppView {
             *o = e.item;
         }
         let config = self.shown_config();
-        results.of(inv, search, self.settings.more_open, |r| {
+        results.of_in(inv, search, self.settings.more_open, *scope, |r| {
             let i = usize::from(r.id.ix).checked_sub(9 + crate::settings_rows::MAX_PROVIDERS)?;
             config.filter(|_| r.section == Section::Plugins).and_then(|c| c.plugins.get(i)).map(|p| p.description.as_str())
         });
         let n = results.items.len();
-        let mean = results.items.iter().map(|e| guess(e.item)).sum::<f32>() / n.max(1) as f32;
-        v.hint.set((mean, v.hint.get().1));
-        if *search.query() != *query || list.item_count() != n_old {
-            *query = *search.query();
+        v.hint.set((mean(results, v.row.get()), v.hint.get().1));
+        // A new query or a new scope: from the top.
+        if *search.query() != *query || *scope != *listed || list.item_count() != n_old {
+            (*query, *listed) = (*search.query(), *scope);
             list.reset(n);
+            v.glide = None;
             return v.hint(None);
         }
         let pre = old[..n_old].iter().zip(&results.items).take_while(|(o, e)| **o == e.item).count();
@@ -1116,13 +1313,17 @@ impl AppView {
 
     // ── the page ───────────────────────────────────────────────────────
 
-    /// The Settings view, `pane` px wide. Reads, never changes, the app
-    /// (but for the rows it builds when their sources changed).
-    pub(crate) fn render_settings(&self, pane: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
+    /// The Settings view, `pane` px wide and `height` tall. Reads, never
+    /// changes, the app (but for the rows it builds when their sources
+    /// changed, and a gliding jump's step).
+    pub(crate) fn render_settings(&self, pane: f32, height: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
         self.fx.pane_renders.set(self.fx.pane_renders.get() + 1);
+        let g = Geo::of(pane, height);
+        if let Some(v) = self.settings.view.borrow().as_ref() {
+            v.row.set(g.row_guess());
+        }
         self.settings_sync(cx);
-        let index = pane >= INDEX_FROM;
-        let g = Geo::of(pane);
+        self.glide_step();
         let list_state = self.settings.view.borrow().as_ref().map(|v| v.list.clone()).expect("the view, synced");
         let weak = cx.weak();
         let palette = *p;
@@ -1176,22 +1377,61 @@ impl AppView {
             .size_0()
         };
         let bar = crate::scrollbar::rows(&list_state, 0., &self.bars.settings);
-        let mut body = div().relative().flex_1().min_h_0().w_full().child(items).child(hints).child(crumb).child(bar);
-        if index {
-            body = body.child(self.settings_index(g, p, cx));
-        }
-        v_flex().size_full().bg(p.canvas).child(self.settings_head(g, p, cx)).child(body).child(self.settings_foot(g, p)).into_any_element()
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(items)
+            .child(hints)
+            .child(crumb)
+            .child(bar)
+            .children(self.settings_tree(g, p, cx));
+        // The crumb menu over the list, drawn last: nothing under it takes
+        // the pointer.
+        let menu =
+            self.settings.view.borrow().as_ref().is_some_and(|v| v.menu && g.tree.is_none()).then(|| {
+                div().absolute().top(px(Self::head_h(g))).right(px(pane - g.block.0 - g.block.1)).child(self.crumb_list(g, p, cx))
+            });
+        v_flex()
+            .relative()
+            .size_full()
+            .bg(p.canvas)
+            .debug_selector(|| "settings-pane".into())
+            .child(self.settings_head(g, p, cx))
+            .child(body)
+            .child(self.settings_foot(g, p))
+            .children(menu)
+            .into_any_element()
     }
 
-    /// Title and find.
+    /// The head's height: title, find and scope bar; compact, the title
+    /// and the find on one row (PLAN §1.2, §1.3).
+    fn head_h(g: Geo) -> f32 {
+        if g.compact { 84. } else { 152. }
+    }
+
+    /// The head (PLAN §1.3), over the block: the title and how many
+    /// settings there are; the find, a `/` before it and its result count
+    /// after; the scope bar. Compact (a pane under 760 tall): the title and
+    /// the find on one row.
     fn settings_head(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
-        let note = self.settings.view.borrow().as_ref().and_then(|v| v.search.query().note());
+        let (note, results, total) = {
+            let b = self.settings.view.borrow();
+            let v = b.as_ref();
+            let q = v.map(|v| v.search.query());
+            let found = v.map_or(0, |v| v.results.items.iter().filter(|e| matches!(e.item, Item::Row(_))).count());
+            let total = v.map_or(0, |v| v.inv.rows.iter().filter(|r| r.id.scope != Scope::Info).count());
+            (q.and_then(|q| q.note()), q.is_some_and(|q| !q.is_empty()).then_some(found), total)
+        };
         let field = div()
             .relative()
+            .flex_1()
+            .min_w_0()
             .child(
                 h_flex()
                     .relative()
-                    .w(px(CONTROL))
+                    .w_full()
                     .h(px(32.))
                     .px(px(10.))
                     .items_center()
@@ -1206,7 +1446,12 @@ impl AppView {
                                 this.field_paste(Field::Find, window, cx)
                             }))
                             .child(gpui_kit::component::input::Input::new(&self.settings_find).appearance(false)),
-                    ),
+                    )
+                    .children(results.map(|n| {
+                        let said: SharedString = if n == 1 { "1 result".into() } else { format!("{n} results").into() };
+                        let s = said.clone();
+                        mono(said, 12., p.dim).flex_none().debug_selector(move || format!("settings-results = {s}"))
+                    })),
             )
             // A query cut to its first 16 words or 256 bytes says so, under
             // the field (taking no room from the page); so does a paste
@@ -1220,65 +1465,344 @@ impl AppView {
                         .debug_selector(move || format!("settings-find-note {n}")),
                 )
             });
+        let search =
+            h_flex().flex_1().min_w_0().h(px(36.)).gap(px(12.)).items_center().child(mono("/", 13., p.dim).flex_none()).child(field);
+        let title = display("Settings", fonts::size::D_L, p.header).flex_none().debug_selector(|| "settings-title".into());
+        let rows = if g.compact {
+            v_flex().pt(px(12.)).child(h_flex().h(px(36.)).gap(px(24.)).items_center().child(title).child(search))
+        } else {
+            let summary: SharedString = format!("{total} settings").into();
+            let s = summary.clone();
+            v_flex()
+                .pt(px(20.))
+                .gap(px(4.))
+                .child(
+                    h_flex()
+                        .h(px(36.))
+                        .gap(px(16.))
+                        .items_baseline()
+                        .child(title)
+                        .child(mono(summary, 12., p.dim).debug_selector(move || format!("settings-summary = {s}"))),
+                )
+                .child(search)
+                .child(div().h(px(4.)))
+        };
         h_flex()
             .w_full()
+            .h(px(Self::head_h(g)))
             .flex_none()
-            .pl(px(g.left))
-            .child(
-                h_flex()
-                    .w(px(g.col))
-                    .pt(px(28.))
-                    .pb(px(20.))
-                    .gap(px(24.))
-                    .items_center()
-                    .child(display("Settings", fonts::size::D_L, p.header))
-                    .child(div().flex_1())
-                    .child(field),
-            )
+            .pl(px(g.block.0))
+            .child(v_flex().w(px(g.block.1)).child(rows).child(self.scope_bar(g, p, cx)))
             .into_any_element()
     }
 
-    /// The foot: what failed to save (PR 5's notes), else all saved.
+    /// The scope bar (PLAN §1.3): `All 115 · App 15 · Session 11 · Daemon
+    /// 89`, each count its settings' (searching, what it found), the one
+    /// chosen in ink over its 2 px `you_bar`. The bar springs to a newly
+    /// chosen tab (the segmented recipe, §3.5: each tab's place last frame,
+    /// `SNAP_RESPONSE`); at rest, and under Reduced and Off, the tab draws
+    /// its own. Narrow, the crumb menu at its right end.
+    fn scope_bar(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let (chosen, counts, crumb) = {
+            let b = self.settings.view.borrow();
+            let v = b.as_ref();
+            let crumb = v.and_then(|v| v.results.node_at(v.list.logical_scroll_top().item_ix)).map(Node::crumb);
+            (v.map_or(ScopeTab::All, |v| v.scope), v.map_or([0; 4], |v| v.results.scopes), crumb)
+        };
+        let fx = &self.fx;
+        let sel = ScopeTab::ALL.iter().position(|&t| t == chosen).unwrap_or(0);
+        let (bar_x, bar_w, origin) = (SCOPE_X, SCOPE_W, crate::motion::key(SCOPE_AT, 99));
+        let places = self.seg_places.borrow();
+        let place =
+            |i: usize| places.get(&crate::motion::key(SCOPE_AT, i as u64)).zip(places.get(&origin)).map(|(&(x, w), &(o, _))| (x - o, w));
+        let moved = fx.changed(SCOPE_AT, sel as u64).is_some_and(|(_, at)| at == fx.now());
+        let mut moving = None;
+        if let Some((x, w)) = place(sel) {
+            if moved && let (Some(x0), Some(w0)) = (fx.spring_at(bar_x), fx.spring_at(bar_w)) {
+                fx.spring_jump(bar_x, x0, x, crate::motion::SNAP_RESPONSE);
+                fx.spring_jump(bar_w, w0, w, crate::motion::SNAP_RESPONSE);
+            }
+            let ((bx, mx), (bw, mw)) =
+                (fx.spring_held(bar_x, x, crate::motion::SNAP_RESPONSE), fx.spring_held(bar_w, w, crate::motion::SNAP_RESPONSE));
+            if mx || mw {
+                moving = Some((bx, bw));
+            }
+        }
+        drop(places);
+        let sink = self.seg_places.clone();
+        // Narrow, closer: the crumb menu shares the bar.
+        let gap = if g.tree.is_some() { 24. } else { 16. };
+        let mut tabs = h_flex().relative().flex_none().h_full().gap(px(gap)).items_stretch().child({
+            let sink = sink.clone();
+            canvas(move |b, _, _| _ = sink.borrow_mut().insert(origin, (f32::from(b.origin.x), f32::from(b.size.width))), |_, _, _, _| {})
+                .absolute()
+                .inset_0()
+        });
+        for (i, (tab, n)) in ScopeTab::ALL.into_iter().zip(counts).enumerate() {
+            let on = tab == chosen;
+            let label = tab.label();
+            let key = crate::motion::key(SCOPE_AT, i as u64);
+            let sink = sink.clone();
+            let place =
+                canvas(move |b, _, _| _ = sink.borrow_mut().insert(key, (f32::from(b.origin.x), f32::from(b.size.width))), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0();
+            tabs = tabs.child(
+                h_flex()
+                    .id(("settings-scope", i))
+                    .debug_selector(move || format!("settings-scope {label}"))
+                    .relative()
+                    .gap(px(6.))
+                    .items_center()
+                    .cursor_pointer()
+                    .child(place)
+                    .child(mono(label, 13., if on { p.ink } else { p.prose }))
+                    .child(mono(n.to_string(), 13., p.dim).debug_selector(move || format!("settings-scope-count {label} = {n}")))
+                    .when(on && moving.is_none(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(p.you_bar)
+                                .debug_selector(move || format!("settings-scope-bar {label}")),
+                        )
+                    })
+                    .hover(|d| d.text_color(p.ink))
+                    .on_click(cx.listener(move |this, _, _, cx| this.settings_scope(tab, cx))),
+            );
+        }
+        // Over the tabs on its way.
+        let tabs = tabs.children(moving.map(|(x, w)| {
+            div().absolute().bottom_0().left(px(x)).w(px(w)).h(px(2.)).bg(p.you_bar).debug_selector(|| "settings-scope-bar".into())
+        }));
+        let menu = (g.tree.is_none()).then(|| {
+            let words: SharedString = crumb.unwrap_or_default().into();
+            let said = words.clone();
+            h_flex()
+                .id("settings-crumb-menu")
+                .debug_selector(|| "settings-crumb-menu".into())
+                .h(px(28.))
+                .min_w_0()
+                .max_w(px(280.))
+                .ml(px(16.))
+                .px(px(10.))
+                .gap(px(8.))
+                .items_center()
+                .bg(crate::settings_controls::ground(p, false, crate::settings_controls::Under::Rest))
+                .cursor_pointer()
+                .hover(|d| d.bg(crate::settings_controls::ground(p, false, crate::settings_controls::Under::Hover)))
+                .child(
+                    sans(words, 13., 20., p.ctl_fg)
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .debug_selector(move || format!("settings-crumb-menu-words = {said}")),
+                )
+                .child(mono("▾", 13., p.ctl_dim).flex_none())
+                .on_click(cx.listener(|this, _, _, cx| this.settings_menu(cx)))
+        });
+        h_flex()
+            .w_full()
+            .h(px(36.))
+            .flex_none()
+            .items_center()
+            .border_b_1()
+            .border_color(p.hair)
+            .debug_selector(|| "settings-scopes".into())
+            .child(tabs)
+            .child(div().flex_1().min_w_0())
+            .children(menu)
+            .into_any_element()
+    }
+
+    /// The foot (PLAN §1.2), under the block: what failed to save (PR 5's
+    /// notes), else all saved; and the keys a field takes while one is
+    /// open (the list's own keys come with them, PR 9).
     fn settings_foot(&self, g: Geo, p: &Palette) -> AnyElement {
         let keys = [&self.settings.app_note, &self.settings.panels_note].into_iter().flatten().fold(0u16, |k, n| k | n.keys);
         let n = keys.count_ones();
         let text: SharedString = if n == 0 { "all saved".into() } else { format!("{n} not saved").into() };
         let said = text.clone();
+        let hints = self.settings.editing.is_some().then(|| mono("Enter apply · Esc cancel", 12., p.dim));
         h_flex()
             .w_full()
             .flex_none()
             .h(px(28.))
-            .pl(px(g.left))
-            .items_center()
-            .border_t_1()
-            .border_color(p.hair)
-            .child(mono(text, 12., if n == 0 { p.dim } else { p.err }).debug_selector(move || format!("settings-foot = {said}")))
+            .pl(px(g.block.0))
+            .child(
+                h_flex()
+                    .w(px(g.block.1))
+                    .h_full()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(p.hair)
+                    .child(mono(text, 12., if n == 0 { p.dim } else { p.err }).debug_selector(move || format!("settings-foot = {said}")))
+                    .child(div().flex_1())
+                    .children(hints),
+            )
             .into_any_element()
     }
 
-    /// The index: a jump to each section shown, a bar on the one at the
-    /// list's top.
-    fn settings_index(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
-        let in_view = self.settings_top();
-        let mut list = v_flex().absolute().top(px(16.)).left(px(g.left - INDEX - 24.)).w(px(INDEX)).gap(px(2.));
-        for s in self.settings_sections() {
-            let (ix, on) = (s.ix(), in_view == Some(s));
-            list = list.child(
-                // The section in view: a you bar on its left (design.md §5).
-                div()
-                    .id(("settings-index", ix))
-                    .debug_selector(move || format!("settings-index {ix}"))
-                    .relative()
-                    .py(px(5.))
-                    .pl(px(10.))
-                    .cursor_pointer()
-                    .when(on, |d| d.child(crate::glyph::bar(p.you_mark).debug_selector(move || format!("settings-index-bar {ix}"))))
-                    .child(sans(s.label(), 13., 20., if on { p.ink } else { p.dim }))
-                    .hover(|d| d.text_color(p.ink))
-                    .on_click(cx.listener(move |this, _, _, cx| this.settings_jump(s, cx))),
-            );
+    /// The tree (PLAN §1.4), left of the list in a pane of 880 px and
+    /// more: each group the scope lists and its categories, with counts
+    /// (searching, what each found; none, dim); a click jumps the list
+    /// there. The 2 px `you_mark` bar on the category at the list's top
+    /// springs in y to a new one (`SNAP_RESPONSE`; at once under Reduced
+    /// and Off). It scrolls on its own when it is taller than the pane.
+    fn settings_tree(&self, g: Geo, p: &Palette, cx: &ViewCx) -> Option<AnyElement> {
+        let (x, w) = g.tree?;
+        let (tree, top, searching) = {
+            let b = self.settings.view.borrow();
+            let v = b.as_ref()?;
+            let top = v.results.node_at(v.list.logical_scroll_top().item_ix);
+            (Tree::of(&v.results, v.scope), top, !v.search.query().is_empty())
+        };
+        let on = top.and_then(|t| tree.entries().iter().position(|(n, ..)| *n == t));
+        let fx = &self.fx;
+        let origin = crate::motion::key(TREE_AT, 999);
+        let places = self.seg_places.borrow();
+        let place =
+            |i: usize| places.get(&crate::motion::key(TREE_AT, i as u64)).zip(places.get(&origin)).map(|(&(y, h), &(o, _))| (y - o, h));
+        let moved = on.and_then(|i| fx.changed(TREE_AT, i as u64)).is_some_and(|(_, at)| at == fx.now());
+        let mut moving = None;
+        if let Some((y, h)) = on.and_then(place) {
+            if moved && let (Some(y0), Some(h0)) = (fx.spring_at(TREE_Y), fx.spring_at(TREE_H)) {
+                fx.spring_jump(TREE_Y, y0, y, crate::motion::SNAP_RESPONSE);
+                fx.spring_jump(TREE_H, h0, h, crate::motion::SNAP_RESPONSE);
+            }
+            let ((by, my), (bh, mh)) =
+                (fx.spring_held(TREE_Y, y, crate::motion::SNAP_RESPONSE), fx.spring_held(TREE_H, h, crate::motion::SNAP_RESPONSE));
+            if my || mh {
+                moving = Some((by, bh));
+            }
         }
-        list.into_any_element()
+        drop(places);
+        let sink = self.seg_places.clone();
+        let mut list = v_flex().relative().w_full().pt(px(16.)).pb(px(16.)).child({
+            let sink = sink.clone();
+            canvas(move |b, _, _| _ = sink.borrow_mut().insert(origin, (f32::from(b.origin.y), f32::from(b.size.height))), |_, _, _, _| {})
+                .absolute()
+                .inset_0()
+        });
+        for (i, &(node, count, depth)) in tree.entries().iter().enumerate() {
+            let sink = sink.clone();
+            let key = crate::motion::key(TREE_AT, i as u64);
+            let place = canvas(
+                move |b, _, _| _ = sink.borrow_mut().insert(key, (f32::from(b.origin.y), f32::from(b.size.height))),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+            list =
+                list.child(self.tree_entry(node, count, depth, (on == Some(i)).then_some(moving.is_none()), searching, p, cx).child(place));
+        }
+        let list = list.children(moving.map(|(y, h)| {
+            div().absolute().left_0().top(px(y)).w(px(2.)).h(px(h)).bg(p.you_mark).debug_selector(|| "settings-tree-bar".into())
+        }));
+        Some(
+            div()
+                .id("settings-tree")
+                .debug_selector(|| "settings-tree".into())
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(x))
+                .w(px(w))
+                .overflow_y_scroll()
+                .child(list)
+                .into_any_element(),
+        )
+    }
+
+    /// A tree entry (the tree's, or the crumb menu's): its words and count,
+    /// a jump on its click. `bar`: the list's top is in it (`true`: its bar
+    /// drawn here, at rest). Its selectors: `settings-tree <words>`, and
+    /// for a section's the index's (`settings-index <section>`) it took the
+    /// place of.
+    #[allow(clippy::too_many_arguments)]
+    fn tree_entry(&self, node: Node, count: u16, depth: u8, bar: Option<bool>, searching: bool, p: &Palette, cx: &ViewCx) -> Div {
+        let words = node.words();
+        let (said, bar_said) = (words.clone(), words.clone());
+        let label: SharedString = match node {
+            Node::Section(s) => s.label().into(),
+            Node::Sub(x) => x.label().into(),
+            Node::Cat(c) => c.label().into(),
+        };
+        let index = match node {
+            Node::Section(s) => Some(s.ix()),
+            _ => None,
+        };
+        let dim = searching && count == 0;
+        let color = match (bar.is_some(), dim) {
+            (_, true) => p.dim,
+            (true, false) => p.ink,
+            (false, false) => {
+                if depth == 0 {
+                    p.prose
+                } else {
+                    p.dim
+                }
+            }
+        };
+        let count = (node != Node::Section(Section::Connection)).then(|| mono(count.to_string(), 12., p.dim).flex_none());
+        let rest_bar = bar.filter(|&b| b).map(|_| {
+            let bar = crate::glyph::bar(p.you_mark).debug_selector(move || format!("settings-tree-bar {bar_said}"));
+            match index {
+                Some(ix) => div().absolute().inset_0().debug_selector(move || format!("settings-index-bar {ix}")).child(bar),
+                None => div().absolute().inset_0().child(bar),
+            }
+        });
+        let entry = h_flex()
+            .id(SharedString::from(format!("settings-tree-{words}")))
+            .debug_selector(move || format!("settings-tree {said}"))
+            .relative()
+            .w_full()
+            .h(px(ENTRY))
+            .pl(px(12. + 14. * f32::from(depth)))
+            .pr(px(8.))
+            .gap(px(8.))
+            .items_center()
+            .cursor_pointer()
+            .children(rest_bar)
+            .child(sans(label, 13., 20., color).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(count)
+            .hover(|d| d.bg(p.raised))
+            .on_click(cx.listener(move |this, _, _, cx| this.settings_tree_jump(node, cx)));
+        match index {
+            Some(ix) => div().relative().w_full().debug_selector(move || format!("settings-index {ix}")).child(entry),
+            None => div().relative().w_full().child(entry),
+        }
+    }
+
+    /// The narrow crumb menu, open (PLAN §1.2): the tree's entries, as
+    /// tall as the list's view at most (taller, it scrolls); one picked
+    /// jumps there and closes it, and its button closes it too.
+    fn crumb_list(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let (tree, top, searching) = {
+            let b = self.settings.view.borrow();
+            let Some(v) = b.as_ref() else { return div().into_any_element() };
+            (Tree::of(&v.results, v.scope), v.results.node_at(v.list.logical_scroll_top().item_ix), !v.search.query().is_empty())
+        };
+        let mut list = v_flex().py(px(6.));
+        for &(node, count, depth) in tree.entries() {
+            list = list.child(self.tree_entry(node, count, depth, (top == Some(node)).then_some(true), searching, p, cx));
+        }
+        div()
+            .id("settings-crumb-list")
+            .debug_selector(|| "settings-crumb-list".into())
+            .w(px(280.))
+            .max_h(px((g.height - Self::head_h(g) - 28. - 8.).max(ENTRY * 4.)))
+            .overflow_y_scroll()
+            .bg(p.raised)
+            .border_1()
+            .border_color(p.hair)
+            .occlude()
+            .child(list)
+            .into_any_element()
     }
 
     /// The crumb pinned over the list (PLAN §3.5): the section, and the
@@ -1317,7 +1841,7 @@ impl AppView {
     fn crumb_at(&self, top: Pixels) -> Option<(SharedString, Section, f32)> {
         let view = self.settings.view.borrow();
         let v = view.as_ref()?;
-        let mut heads = [0usize; 32];
+        let mut heads = [0usize; 48];
         let mut n = 0;
         for h in v.results.heads().take(heads.len()) {
             heads[n] = h;
@@ -1328,11 +1852,12 @@ impl AppView {
         let Pin { item, y } = crate::settings_rows::place_head(&heads[..n], first, at, 0., BAND)?;
         let (section, cat) = match v.results.items.get(item)?.item {
             Item::Head(s) => (s, None),
-            Item::Cat(s, c) => (s, Some(c)),
+            Item::Cat(s, c) => (s, Some(c.label())),
+            Item::Sub(s, x) => (s, Some(x.label())),
             _ => return None,
         };
         let crumb: SharedString = match cat {
-            Some(c) => format!("{} › {}", section.label(), c.label()).into(),
+            Some(c) => format!("{} › {c}", section.label()).into(),
             None => section.label().into(),
         };
         Some((crumb, section, y))
@@ -1344,7 +1869,7 @@ impl AppView {
             let view = self.settings.view.borrow();
             let Some(v) = view.as_ref() else { return div().into_any_element() };
             let Some(&e) = v.results.items.get(ix) else { return div().into_any_element() };
-            let first = ix == 0 || matches!(v.results.items[ix - 1].item, Item::Head(_) | Item::Cat(..));
+            let first = ix == 0 || matches!(v.results.items[ix - 1].item, Item::Head(_) | Item::Cat(..) | Item::Sub(..));
             let drawn = match e.item {
                 Item::Row(i) => {
                     let row = v.inv.rows[usize::from(i)].clone();
@@ -1365,12 +1890,8 @@ impl AppView {
         };
         let inner = match (entry.item, drawn) {
             (Item::Head(s), _) => self.section_head(s, line.unwrap_or_default(), p, cx),
-            (Item::Cat(_, c), _) => div()
-                .pt(px(16.))
-                .pb(px(4.))
-                .debug_selector(move || format!("cat {}", c.label()))
-                .child(display(c.label(), 13., p.dim))
-                .into_any_element(),
+            (Item::Cat(_, c), _) => Self::cat_head(c.label(), p),
+            (Item::Sub(_, x), _) => Self::cat_head(x.label(), p),
             (Item::Empty(s), _) => {
                 let text = match (s, self.shown_config()) {
                     (Section::Providers, Some(_)) => "No providers configured.",
@@ -1394,10 +1915,24 @@ impl AppView {
                 .pt(px(40.))
                 .debug_selector(move || format!("settings-nothing {said}"))
                 .into_any_element(),
-            (Item::Row(_), Some(d)) => self.row_item(d, p, cx),
+            (Item::Row(_), Some(d)) => self.row_item(d, g, p, cx),
             (Item::Row(_), None) => div().into_any_element(),
         };
         h_flex().w_full().pl(px(g.left)).child(div().w(px(g.col)).flex_none().child(inner)).into_any_element()
+    }
+
+    /// A category's head: 36 tall (the band's height: a tree jump puts it
+    /// where the band goes), its label over a hairline.
+    fn cat_head(label: &'static str, p: &Palette) -> AnyElement {
+        h_flex()
+            .h(px(BAND))
+            .items_end()
+            .pb(px(6.))
+            .border_b_1()
+            .border_color(p.hair)
+            .debug_selector(move || format!("cat {label}"))
+            .child(display(label, 15., p.header))
+            .into_any_element()
     }
 
     fn section_head(&self, s: Section, line: SharedString, p: &Palette, cx: &ViewCx) -> AnyElement {
@@ -1432,11 +1967,11 @@ impl AppView {
 
     /// A row, closed or open: the gutter (where it writes, when this app
     /// saved it), its label, key and help, its control and what is under it.
-    fn row_item(&self, d: Drawn, p: &Palette, cx: &ViewCx) -> AnyElement {
+    fn row_item(&self, d: Drawn, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
         let r = &d.row;
         let hits = &d.hits[..d.n];
         if r.id.scope == Scope::Info {
-            return self.fact_row(r, hits, d.first, d.open, p, cx);
+            return self.fact_row(r, hits, d.first, d.open, g.gutter, p, cx);
         }
         let (control, under, open, at) = match r.id.scope {
             Scope::App => self.app_row(r, d.open, p, cx),
@@ -1460,13 +1995,13 @@ impl AppView {
         let (label_runs, key_runs) = (Runs::of(hits, find::LABEL, 0, r.label.len(), 0), Runs::of(hits, find::KEY, 0, r.key.len(), 0));
         let id = row_name(r);
         let name: SharedString = key.into();
-        let tag = r.effect.filter(|_| r.id.scope == Scope::Daemon).map(crate::settings_effect::Effect::word);
+        let tag = r.effect.filter(|_| r.id.scope == Scope::Daemon && r.lock.is_none()).map(crate::settings_effect::Effect::word);
         let slot = r.slot();
         let lock = r.lock;
         // The gutter: where it writes, and when this app saved it (`13:58`;
         // its selector in the receipt's words, `saved 13:58`, as PR 5's).
         let gutter =
-            v_flex().w(px(GUTTER)).flex_none().pt(px(3.)).gap(px(2.)).child(mono(r.id.scope.word(), 12., p.dim)).children(at.map(|at| {
+            v_flex().w(px(g.gutter)).flex_none().pt(px(3.)).gap(px(2.)).child(mono(r.id.scope.word(), 12., p.dim)).children(at.map(|at| {
                 let said = at.clone();
                 mono(at, 12., p.dim).debug_selector(move || format!("saved-at {key} = saved {said}"))
             }));
@@ -1497,10 +2032,28 @@ impl AppView {
                         .whitespace_normal()
                         .debug_selector(move || format!("help-text {key} = {said}")),
                 )
-            })
-            .when_some(tag, |d, t| d.child(mono(t, 12., p.dim).mt(px(2.)).debug_selector(move || format!("tag {key} = {t}"))));
-        let line =
-            h_flex().w_full().gap(px(24.)).items_start().child(lead_line).child(div().flex_none().flex().justify_end().child(control));
+            });
+        // Its meta (PLAN §1.6.1): when a change takes effect, or on a
+        // read-only row its short reason. Wide, a column right of the
+        // control; else under it.
+        let meta: Option<(SharedString, AnyElement)> = match (lock, tag) {
+            (Some(l), _) => Some((l.short().into(), mono(l.short(), 12., p.dim).into_any_element())),
+            (None, Some(t)) => Some((t.into(), mono(t, 12., p.dim).debug_selector(move || format!("tag {key} = {t}")).into_any_element())),
+            _ => None,
+        };
+        let meta = meta.map(|(said, el)| div().flex().whitespace_normal().debug_selector(move || format!("meta {key} = {said}")).child(el));
+        let control = div().flex_none().min_w(px(g.control)).flex().flex_col().gap(px(4.)).child(control);
+        let (control, beside) = match (meta, g.meta) {
+            (Some(m), true) => (control.items_end(), Some(m.w(px(140.)).flex_none().pt(px(4.)))),
+            (Some(m), false) => (control.items_end().child(m), None),
+            (None, true) => (control.items_end(), Some(div().w(px(140.)).flex_none())),
+            (None, false) => (control.items_end(), None),
+        };
+        let line = if g.stack {
+            v_flex().w_full().gap(px(8.)).child(lead_line).child(control.items_start())
+        } else {
+            h_flex().w_full().gap(px(24.)).items_start().child(lead_line).child(control).children(beside)
+        };
         // Read-only: its full reasons, open.
         // The gate's whole sentence from its source ([`Self::config_gate`]),
         // for this draw: the inventory keeps a preview cut at 256 B
@@ -1534,7 +2087,8 @@ impl AppView {
 
     /// A fact (Connection, a provider, a plugin): its label and value. A
     /// click opens it: its name and value whole, where its row cut them.
-    fn fact_row(&self, r: &RowState, hits: &[Hit], first: bool, open: bool, p: &Palette, cx: &ViewCx) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn fact_row(&self, r: &RowState, hits: &[Hit], first: bool, open: bool, gutter: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
         let label: SharedString = r.name.as_ref().map_or_else(|| r.label.into(), |n| SharedString::from(n.to_string()));
         let value = r.shown.clone();
         let (lr, vr) = (Runs::of(hits, find::LABEL, 0, label.len(), 0), Runs::of(hits, find::VALUE, 0, value.len(), 0));
@@ -1546,7 +2100,7 @@ impl AppView {
             .w_full()
             .gap(px(0.))
             .items_center()
-            .child(mono(Scope::Info.word(), 12., p.dim).w(px(GUTTER)).flex_none())
+            .child(mono(Scope::Info.word(), 12., p.dim).w(px(gutter)).flex_none())
             .child(
                 lit(sans_in(14., 22., p.ink), label.clone(), lr, p.you, Some((label.clone(), "label")))
                     .w(px(180.))
@@ -1569,7 +2123,7 @@ impl AppView {
             .when(!first, |d| d.border_t_1().border_color(p.hair))
             .when(open, |d| d.bg(p.raised))
             .child(line)
-            .children(whole.map(|w| div().pl(px(GUTTER)).child(w)))
+            .children(whole.map(|w| div().pl(px(gutter)).child(w)))
             .into_any_element()
     }
 
@@ -1638,10 +2192,10 @@ impl AppView {
     /// (at `locked <key> = <value>`).
     fn locked(key: &str, value: impl Into<SharedString>, p: &Palette) -> AnyElement {
         let value = value.into();
-        Self::locked_div(value.clone(), None, p).debug_selector(move || format!("locked {key} = {value}")).into_any_element()
+        Self::locked_div(value.clone(), p).debug_selector(move || format!("locked {key} = {value}")).into_any_element()
     }
 
-    fn locked_div(value: SharedString, why: Option<&'static str>, p: &Palette) -> Div {
+    fn locked_div(value: SharedString, p: &Palette) -> Div {
         h_flex()
             .gap(px(10.))
             .items_center()
@@ -1649,16 +2203,13 @@ impl AppView {
             .max_w(px(CONTROL + 120.))
             .child(mono(value, 13., p.dim).overflow_hidden().text_ellipsis())
             .child(crate::glyph::session_mark(State::Locked, crate::glyph::Ground::Canvas, p))
-            .children(why.map(|w| mono(w, 12., p.dim).flex_none()))
     }
 
     /// A read-only daemon row's control: its value, the lock and its short
     /// reason (at `reference <key> = <value>`).
     fn reference_control(&self, r: &RowState, p: &Palette) -> AnyElement {
         let (key, value) = (r.key, r.shown.clone());
-        Self::locked_div(value.clone(), r.lock.map(Lock::short), p)
-            .debug_selector(move || format!("reference {key} = {value}"))
-            .into_any_element()
+        Self::locked_div(value.clone(), p).debug_selector(move || format!("reference {key} = {value}")).into_any_element()
     }
 
     /// A THIS APP row's failed save: the app values' write's note, or the
@@ -1935,7 +2486,7 @@ impl AppView {
         }
         let value = r.shown.clone();
         let selector = format!("session-{key}-value {value}");
-        let control = Self::locked_div(value, None, p).debug_selector(move || selector).into_any_element();
+        let control = Self::locked_div(value, p).debug_selector(move || selector).into_any_element();
         (control, Vec::new(), Vec::new(), None)
     }
 

@@ -2497,6 +2497,9 @@ pub struct AppView {
     /// Each view pane's width, as its pane's draw laid it out
     /// ([`crate::views::pane_slot`]).
     pub(crate) view_width: [f32; 2],
+    /// Each view pane's height, as its pane's draw laid it out: under the
+    /// top bar (Settings' head goes compact under 760, PLAN §1.2).
+    pub(crate) view_height: [f32; 2],
     /// Where each segmented control's segments were laid out last frame
     /// (their bar springs between them).
     pub(crate) seg_places: std::rc::Rc<RefCell<HashMap<u64, (f32, f32)>>>,
@@ -3237,6 +3240,7 @@ impl AppView {
             settings_pane: i.settings_pane,
             usage_pane: i.usage_pane,
             view_width: [0.; 2],
+            view_height: [0.; 2],
             seg_places: Default::default(),
             link: Default::default(),
             conn_dy: 0.,
@@ -9635,6 +9639,7 @@ impl AppView {
         let closing = self.panes.flight.as_ref().is_some_and(|f| f.ghosts.contains(&self.panes.cur.id));
         let shown_view = view.filter(|k| *k != crate::tabs::Kind::Session).map(|k| {
             self.view_width[crate::views::pane_slot(k)] = view_pane;
+            self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;
             let pane = AnyView::from(self.pane(k).clone()).cached(StyleRefinement::default().size_full());
             if closing { pane.into_any_element() } else { crate::views::apart(pane).into_any_element() }
         });

@@ -619,14 +619,14 @@ impl Render for ViewPane {
         let at = std::time::Instant::now();
         // Its own pane's width (each view pane is laid out after every
         // pane's draw, Shady #118 round 2).
-        let width = a.view_width[slot];
+        let (width, height) = (a.view_width[slot], a.view_height[slot]);
         #[cfg(test)]
         {
             self.drew = width;
         }
         a.fx.pane_begins(slot, me);
         let el = match self.kind {
-            Kind::Settings => a.render_settings(width, &p, &vc),
+            Kind::Settings => a.render_settings(width, height, &p, &vc),
             Kind::Usage => a.render_usage(width, &p, &vc),
             Kind::Session | Kind::Worker => div().into_any_element(),
         };
