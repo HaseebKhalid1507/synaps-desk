@@ -961,7 +961,7 @@ fn moved_by(then: &[((u64, bool), f32, f32)], now: &[((u64, bool), f32, f32)], w
     let mut by: Option<f32> = None;
     for (id, y, h) in now {
         if let Some((_, y0, h0)) = then.iter().find(|r| r.0 == *id) {
-            assert_eq!(h, h0, "{what}: row {id:?}'s height");
+            assert!((h - h0).abs() < 0.01, "{what}: row {id:?}'s height, {h0} then {h}");
             let d = y - y0;
             if let Some(b) = by {
                 assert!((d - b).abs() < 0.01, "{what}: rows moved apart, {b} and {d}");
@@ -991,6 +991,80 @@ fn moves(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, th
     ds
 }
 
+/// Why the rows' moves `ds` aren't a slide from `from` toward `to` so far,
+/// if they aren't (R2.3's ruling; Shady #119 R3.3): `from` is their move
+/// before the change, so its first frame is a step too. Each step goes
+/// toward `to` and never past it, and none is over half of what was left
+/// before it or a device pixel (`dpx`), whichever is more.
+fn slide_fault(from: f32, ds: &[f32], to: f32, dpx: f32) -> Option<String> {
+    let mut at = from;
+    for (k, &d) in ds.iter().enumerate() {
+        let (left, step) = (to - at, d - at);
+        if step * left < -1e-3 {
+            return Some(format!("frame {k}: {at} to {d}, away from {to}"));
+        }
+        if (d - to) * (from - to) < -1e-3 {
+            return Some(format!("frame {k}: {d}, past {to}"));
+        }
+        if step.abs() > (left.abs() / 2.).max(dpx) + 1e-3 {
+            return Some(format!("frame {k}: a jump of {} px with {} px left", step.abs(), left.abs()));
+        }
+        at = d;
+    }
+    None
+}
+
+/// [`slide_fault`], or the slide ended short of `to`.
+fn not_slid(from: f32, ds: &[f32], to: f32, dpx: f32) -> Option<String> {
+    let end = ds.last().copied().unwrap_or(from);
+    slide_fault(from, ds, to, dpx).or_else(|| ((end - to).abs() > 0.01).then(|| format!("ends at {end}, not {to}")))
+}
+
+/// R3.3: the ruler itself. It takes the app's own easing at 144 Hz, at
+/// 1x, 2x and 3x, and a last step under a device pixel; it refuses Shady's
+/// two trajectories (a 10 px snap with 10 px left; almost all of it before
+/// the first frame), a last step over the device pixel, a step back and
+/// one past the end.
+#[test]
+fn the_slide_ruler_takes_an_ease_and_refuses_a_snap() {
+    use gpui_kit::base::motion::Easing;
+    let eased = |d: f32| -> Vec<f32> {
+        let ease: Easing = crate::motion::ease::OUT;
+        (1..=22).map(|k| -d * ease.sample((k as f32 / 144. / 0.150).min(1.))).collect()
+    };
+    for dpx in [1., 0.5, 1. / 3.] {
+        for d in [41., 51.75, 52.5, 0.75, 0.5] {
+            assert_eq!(not_slid(0., &eased(d), -d, dpx), None, "the app's ease, {d} px at {dpx}");
+        }
+        assert_eq!(not_slid(0., &[-0.25], -0.25, dpx), None, "under a device pixel: at once");
+    }
+    let snap = [-5., -10., -15., -20., -25., -30., -31., -41.];
+    assert!(not_slid(0., &snap, -41., 0.5).is_some_and(|w| w.starts_with("frame 7")), "a 10 px snap with 10 left");
+    let late: Vec<f32> = (0..22).map(|k| -40.9 - 0.1 * k as f32 / 21.).collect();
+    assert!(not_slid(0., &late, -41., 0.5).is_some_and(|w| w.starts_with("frame 0")), "almost all of it before the first frame");
+    let mut tail = eased(41.);
+    let k = tail.iter().position(|d| *d < -40.).expect("its tail");
+    tail.truncate(k);
+    tail.push(-41.);
+    assert!(not_slid(0., &tail, -41., 0.5).is_some(), "a last step over a device pixel: {tail:?}");
+    assert!(not_slid(0., &[-0.9], -0.9, 0.5).is_some(), "at once, over a device pixel");
+    assert_eq!(not_slid(0., &[-0.9], -0.9, 1.), None, "at once, under one at 1x");
+    assert!(not_slid(0., &[-10., -8., -41.], -41., 0.5).is_some_and(|w| w.contains("away")), "a step back");
+    let mut over = eased(41.);
+    over.insert(over.len() - 1, -41.3);
+    assert!(not_slid(0., &over, -41., 0.5).is_some_and(|w| w.contains("past")), "past the end, under a device pixel: {over:?}");
+    assert!(not_slid(0., &[-10., -20.], -41., 0.5).is_some_and(|w| w.starts_with("ends")), "short of the end");
+    assert_eq!(slide_fault(0., &[-10., -20.], -41., 0.5), None, "so far, a slide");
+}
+
+/// The window's scale, set; one device pixel, in px.
+fn scale_at(cx: &mut TestAppContext, w: AnyWindowHandle, scale: f32) -> f32 {
+    gpui_kit::VisualTestContext::from_window(w, cx).simulate_scale_factor_change(scale);
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    1. / cx.update_window(w, |_, window, _| window.scale_factor()).expect("the window")
+}
+
 /// The strip put on top at the very top, its slide ended, and the view's
 /// top then `off` px into the list.
 fn on_top_then_at(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, tool: &str, inset: f32, off: f32) {
@@ -1010,21 +1084,23 @@ fn on_top_then_at(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<App
 /// R2.3, the head-room ruling extended: the strip going while the view's
 /// top is anywhere inside its head room counts as the very top: the rows
 /// slide up to the list's top over ~150 ms at Full (never one frame's
-/// jump: no step over half the way or a device pixel, whichever is more;
-/// monotonic, rigid, no height changing), at once in Reduced and Off. A
-/// remainder under a device pixel has no slide to draw. At its bottom
-/// edge or below it, no row on screen moves, at any level: frame by frame.
+/// jump: [`not_slid`], from the frame before; rigid, no height changing),
+/// at once in Reduced and Off. A remainder of a device pixel or less has
+/// no slide to draw. At its bottom edge or below it, no row on screen
+/// moves, at any level: frame by frame. At 2x, every level; at 1x and 3x
+/// (R3.3: a device pixel isn't half a px there), Full.
 #[gpui_kit::test]
 fn the_strip_going_inside_its_head_room_slides_and_below_it_moves_nothing(cx: &mut TestAppContext) {
     let (w, view) = blocks_at(cx, 1280.);
     let inset = view.read_with(cx, |_, cx| strip_h(&crate::theme::metrics(cx)) + 1.);
-    let dpx = 1. / cx.update_window(w, |_, window, _| window.scale_factor()).expect("the window");
     let mut n = 0;
-    for level in [Level::Full, Level::Reduced, Level::Off] {
+    let runs = [(2., Level::Full), (2., Level::Reduced), (2., Level::Off), (1., Level::Full), (3., Level::Full)];
+    for (scale, level) in runs {
+        let dpx = scale_at(cx, w, scale);
         motion_level(cx, &view, level);
-        for off in [12., inset - 1., inset - 0.25, inset, inset + 12.] {
+        for off in [12., inset - 1., inset - 0.25, inset - 1.5 * dpx, inset, inset + 12.] {
             n += 1;
-            let what = format!("{level:?}, {off} px in");
+            let what = format!("{scale}x, {level:?}, {off} px in");
             on_top_then_at(cx, w, &view, &format!("toolu_h{n}"), inset, off);
             let before = on_screen(cx, &view);
             assert!(before.len() > 4, "{what}: rows on screen");
@@ -1036,13 +1112,11 @@ fn the_strip_going_inside_its_head_room_slides_and_below_it_moves_nothing(cx: &m
                 assert!((ds.last().unwrap() - to).abs() < 0.01, "{what}: up to the list's top: {ds:?}");
                 assert!(view_top(cx, &view).abs() < 0.01, "{what}: the view at the very top");
                 if level == Level::Full {
-                    let step = ((inset - off) / 2.).max(dpx);
-                    assert!(ds.windows(2).all(|p| p[1] <= p[0] && p[0] - p[1] <= step), "{what}: monotonic, eased: {ds:?}");
+                    if let Some(why) = not_slid(0., &ds, to, dpx) {
+                        panic!("{what}: not a slide: {why}: {ds:?}");
+                    }
                     if -to > dpx {
                         assert!(ds.len() >= 8 && ds.len() <= 40, "{what}: over ~150 ms of frames: {ds:?}");
-                        assert!(ds[0] > to + 0.001, "{what}: never one frame's jump: {ds:?}");
-                    } else {
-                        assert!(ds[0] - to <= step, "{what}: under a device pixel: {ds:?}");
                     }
                 } else {
                     assert!(ds.iter().all(|d| (d - to).abs() < 0.01), "{what}: at once: {ds:?}");
@@ -1067,17 +1141,25 @@ fn a_slide_reverses_from_where_it_is_and_a_scroll_away_leaves_it(cx: &mut TestAp
     on_top_then_at(cx, w, &view, "toolu_v1", inset, 12.);
     let before = on_screen(cx, &view);
     round(cx, w, &view, &[("toolu_v2", json!([{"op":"remove","id":"goal"}]), true)]);
-    let mut mid = 0.;
+    let dpx = 1. / cx.update_window(w, |_, window, _| window.scale_factor()).expect("the window");
+    let mut going = vec![moved_by(&before, &on_screen(cx, &view), "going")];
     for _ in 0..5 {
         fluid_frame(cx, w, &view);
-        mid = moved_by(&before, &on_screen(cx, &view), "going");
+        going.push(moved_by(&before, &on_screen(cx, &view), "going"));
     }
+    let mid = *going.last().unwrap();
     assert!(mid < 0. && mid > -(inset - 12.), "mid-slide: {mid}");
+    if let Some(why) = slide_fault(0., &going, -(inset - 12.), dpx) {
+        panic!("going: not a slide: {why}: {going:?}");
+    }
     round(cx, w, &view, &[("toolu_v3", goal(), true)]);
     let ds = moves(cx, w, &view, &before, "back");
-    assert!((ds[0] - mid).abs() <= (inset - 12.) / 2., "on from where it was ({mid}): {ds:?}");
-    assert!(ds.windows(2).all(|p| p[1] >= p[0]), "monotonic: {ds:?}");
-    assert!((ds.last().unwrap() - 12.).abs() < 0.01, "its head room whole, at the very top: {ds:?}");
+    // Its head room whole at the very top: the rows 12 px under where
+    // they were, from where the slide was.
+    if let Some(why) = not_slid(mid, &ds, 12., dpx) {
+        panic!("back, from {mid}: not a slide: {why}: {ds:?}");
+    }
+    assert!(ds.len() >= 8, "back: over ~150 ms of frames: {ds:?}");
     // At the very top, the strip going, the user scrolls away mid-slide.
     round(cx, w, &view, &[("toolu_v4", json!([{"op":"remove","id":"goal"}]), true)]);
     wait(cx, w, &view, 400);
@@ -1172,4 +1254,208 @@ fn the_strip_at_rest_draws_no_app_frame(cx: &mut TestAppContext) {
             no_app_frame(cx, w, &view, &what("gone"));
         }
     }
+}
+
+// ── Shady #119 round 3 ───────────────────────────────────────────────
+
+/// A three-step plan `n`, one done.
+fn three_steps() -> Value {
+    json!({"op":"put","id":"n","kind":"plan","title":"Steps","body":{"steps":[
+        {"id":"a","label":"Find it","state":"done"},{"id":"b","label":"Fix it","state":"doing"},{"id":"c","label":"Ship it","state":"todo"}]}})
+}
+
+fn waiting(cx: &mut TestAppContext, view: &Entity<AppView>) -> bool {
+    view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].board.waiting.is_some())
+}
+
+/// The lease's note, and on which row.
+fn lease_note(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<(u64, &'static str)> {
+    view.read_with(cx, |v, _| v.panes.cur.lease.note)
+}
+
+/// Block `n`'s earlier plan open at its anchor's row, whole.
+fn open_whole(cx: &mut TestAppContext, w: AnyWindowHandle) -> bool {
+    let n = row("n");
+    strip(cx, w, "n").is_none() && has(cx, w, format!("block-steps {n}"))
+}
+
+/// Whether block `row` folds on this desk, as its own fold (the agent's
+/// or the user's, §3.5), wherever it draws: on top, or a transcript row.
+fn live_folded(cx: &mut TestAppContext, view: &Entity<AppView>, row: u64) -> bool {
+    view.read_with(cx, |v, _| {
+        let top = v.model.lives[v.panes.cur.live].transcript.drawn().and_then(|d| d.top.clone());
+        let s = top.filter(|s| crate::blocks::row_id(&s.block.id) == row).or_else(|| v.block_shown(row).map(|(_, s)| s));
+        v.panes.cur.block_folds.folded(row, &s.expect("the block drawn"))
+    })
+}
+
+/// Shady #119 R3.1: `o` acts on the painted target, checked as D7's keys
+/// are (§6.2) before the lease releases: the note on top replaced again,
+/// waiting under the pointer over its earlier plan open at its row,
+/// refuses it: the view as it was, and why; the key releases the board.
+/// The new incarnation's ring painted, a fresh `o` acts. Motion off.
+#[gpui_kit::test]
+fn o_checks_its_painted_target_before_the_lease_releases(cx: &mut TestAppContext) {
+    let (w, view) = settled_with(cx, replaced_on_top(three_steps()));
+    motion_level(cx, &view, Level::Off);
+    let n = row("n");
+    back_to_the_earlier(cx, w, &view, "plan", "1/3 done");
+    press(cx, w, "o");
+    landed(cx, w, &view);
+    assert!(open_whole(cx, w), "o: open at its row");
+    let tag = painted(cx, &view).expect("its ring painted there").tag;
+    // The pointer over it holds the lease; the agent replaces the note.
+    let over = drawn(cx, w, format!("block-head {n}")).center();
+    mouse(cx, w, over, "move");
+    super::answer_tests::land(
+        cx,
+        w,
+        &view,
+        agent("toolu_r2", json!([{"op":"replace","id":"n","kind":"note","title":"Root cause","body":{"text":"It is the lock"}}])),
+    );
+    super::blocks_ui_tests::board(cx, w, &view);
+    assert!(waiting(cx, &view), "the replacement waits under the pointer");
+    press(cx, w, "o");
+    assert!(open_whole(cx, w), "o: the view as it was");
+    assert_eq!(lease_note(cx, &view), Some((n, crate::lease::CHANGED)), "and why");
+    assert!(!waiting(cx, &view), "the key released the board");
+    // Painted again, the new incarnation's ring: `o` acts.
+    away(cx, w, &view);
+    assert!(painted(cx, &view).is_some_and(|p| p.tag != tag), "painted again, as the replacement: {:?}", painted(cx, &view));
+    press(cx, w, "o");
+    landed(cx, w, &view);
+    assert!(strip_says(cx, w, "n", "It is the lock"), "a fresh o: back on top, the replacement");
+}
+
+/// R3.1: `o` on the target just reached does nothing: the walk moved to
+/// the anchor's row by the `o` before, its ring fading in there afresh
+/// (motion Full, the clock still), not painted yet. Nothing is typed and
+/// the walk keeps the keys; painted, a fresh `o` acts.
+#[gpui_kit::test]
+fn o_on_its_target_just_reached_waits_for_its_ring(cx: &mut TestAppContext) {
+    let (w, view) = settled_with(cx, replaced_on_top(three_steps()));
+    motion_level(cx, &view, Level::Full);
+    let n = row("n");
+    back_to_the_earlier(cx, w, &view, "plan", "1/3 done");
+    press(cx, w, "o");
+    assert!(open_whole(cx, w), "o: open at its row");
+    assert_eq!(walk_at(cx, &view), Some(At::Block(n)));
+    assert!(has(cx, w, format!("walk-ring {n}")), "its ring drawn there");
+    assert_eq!(painted(cx, &view), None, "not painted there yet: fading in afresh");
+    press(cx, w, "o");
+    assert!(open_whole(cx, w), "nothing acted on a target not painted");
+    assert_eq!(super::keys_tests::composer_text(cx, &view), "", "nothing typed");
+    assert!(holds(cx, w, &view), "the keys still the walk's");
+    wait(cx, w, &view, 300);
+    assert!(painted(cx, &view).is_some(), "painted");
+    press(cx, w, "o");
+    landed(cx, w, &view);
+    assert!(strip_says(cx, w, "n", "It is the cache"), "a fresh o: back on top");
+}
+
+/// [`replaced_on_top`], the plan collapsed by the agent first (B7 keeps
+/// the fold across the replace and the move).
+fn collapsed_on_top() -> Vec<Value> {
+    let mut h: Vec<Value> = call("toolu_p", json!([three_steps()])).into();
+    h.extend(call("toolu_c", json!([{"op":"collapse","id":"n"}])));
+    h.extend(call("toolu_r", json!([{"op":"replace","id":"n","kind":"note","title":"Root cause","body":{"text":"It is the cache"}}])));
+    h.extend(call("toolu_t", json!([{"op":"move","id":"n","at":"top"}])));
+    h
+}
+
+/// `open` on the strip: `o`, or its click.
+fn open_by(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, click_it: bool) {
+    if click_it {
+        let at = drawn(cx, w, format!("top-strip-open {}", row("n"))).center();
+        click(cx, w, at);
+    } else {
+        press(cx, w, "o");
+    }
+    landed(cx, w, view);
+}
+
+/// Shady #119 R3.2: `open` draws the earlier plan whole the first time,
+/// though the agent folded the block (`collapse`); `R` sends nothing.
+/// Its fold is the view's own: `z` folds the view, and the block's fold
+/// stays the agent's. Closed (`o`), the block's fold is as it was; opened
+/// again (the other way), whole again; Esc closes it. Unpinned, the note
+/// draws at its row folded, as the agent left it.
+fn open_draws_it_whole_over_the_agents_fold(cx: &mut TestAppContext, click_first: bool) {
+    let (w, view) = settled_with(cx, collapsed_on_top());
+    motion_level(cx, &view, Level::Off);
+    let n = row("n");
+    assert!(live_folded(cx, &view, n), "the agent's fold, kept on top");
+    back_to_the_earlier(cx, w, &view, "plan", "1/3 done");
+    open_by(cx, w, &view, click_first);
+    assert!(open_whole(cx, w), "open: the plan whole, the first time");
+    press(cx, w, "shift-r");
+    wait(cx, w, &view, 300);
+    assert!(sends(cx, &view).is_empty(), "R: another incarnation, nothing sent");
+    press(cx, w, "z");
+    landed(cx, w, &view);
+    assert!(in_view(cx, &view, "n") && !has(cx, w, format!("block-steps {n}")), "z: the view folded");
+    assert!(live_folded(cx, &view, n), "the block's fold still the agent's");
+    press(cx, w, "o");
+    landed(cx, w, &view);
+    assert!(has(cx, w, format!("top-strip-open {n}")), "o: closed, back on top");
+    assert!(live_folded(cx, &view, n), "closed: the block's fold as it was");
+    open_by(cx, w, &view, !click_first);
+    assert!(open_whole(cx, w), "opened again: whole again");
+    press(cx, w, "escape");
+    landed(cx, w, &view);
+    assert!(strip_says(cx, w, "n", "It is the cache"), "esc: the note back on top");
+    assert!(live_folded(cx, &view, n), "the agent's fold as it was");
+    press(cx, w, "p");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_none() && in_view(cx, &view, "n"), "unpinned: at its row");
+    assert!(!has(cx, w, format!("block-note {n}")), "folded there, as the agent left it");
+}
+
+#[gpui_kit::test]
+fn o_opens_it_whole_over_the_agents_fold(cx: &mut TestAppContext) {
+    open_draws_it_whole_over_the_agents_fold(cx, false);
+}
+
+#[gpui_kit::test]
+fn a_click_opens_it_whole_over_the_agents_fold(cx: &mut TestAppContext) {
+    open_draws_it_whole_over_the_agents_fold(cx, true);
+}
+
+/// R3.2: the user's own fold of the block (`z` on the plan) is kept as
+/// the agent replaces it with a note and moves it on top; `open` draws
+/// the earlier plan whole over it, and closed, the fold is as it was:
+/// unpinned, the note draws at its row folded.
+#[gpui_kit::test]
+fn open_draws_it_whole_over_the_users_fold_and_keeps_it(cx: &mut TestAppContext) {
+    let (w, view) = settled_with(cx, call("toolu_p", json!([three_steps()])).into());
+    motion_level(cx, &view, Level::Off);
+    let n = row("n");
+    enter(cx, w, &view);
+    walk_up(cx, w, &view, At::Block(n));
+    wait(cx, w, &view, 200);
+    press(cx, w, "z");
+    landed(cx, w, &view);
+    assert!(live_folded(cx, &view, n) && !has(cx, w, format!("block-steps {n}")), "z: the user's fold");
+    press(cx, w, "escape");
+    lands(
+        cx,
+        w,
+        &view,
+        agent("toolu_r", json!([{"op":"replace","id":"n","kind":"note","title":"Root cause","body":{"text":"It is the cache"}}])),
+    );
+    lands(cx, w, &view, agent("toolu_t", json!([{"op":"move","id":"n","at":"top"}])));
+    assert!(strip(cx, w, "n").is_some(), "on top");
+    assert!(live_folded(cx, &view, n), "the user's fold, kept on top");
+    back_to_the_earlier(cx, w, &view, "plan", "1/3 done");
+    press(cx, w, "o");
+    landed(cx, w, &view);
+    assert!(open_whole(cx, w), "o: the plan whole over the user's fold");
+    press(cx, w, "o");
+    landed(cx, w, &view);
+    assert!(live_folded(cx, &view, n), "closed: the user's fold as it was");
+    press(cx, w, "escape");
+    press(cx, w, "p");
+    landed(cx, w, &view);
+    assert!(strip(cx, w, "n").is_none() && in_view(cx, &view, "n"), "unpinned: at its row");
+    assert!(!has(cx, w, format!("block-note {n}")), "folded there, as the user left it");
 }
