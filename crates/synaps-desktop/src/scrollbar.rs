@@ -406,6 +406,12 @@ impl BarState {
         std::mem::take(&mut self.0.borrow_mut().paints)
     }
 
+    /// Tests: the pointer is over the bar's pane, as its hitbox last said.
+    #[cfg(test)]
+    pub(crate) fn over(&self) -> bool {
+        self.0.borrow().over
+    }
+
     /// Tests: what the bar's test logs hold (every paint, every frame's
     /// thumb), dropped with their room: a heap measurement excludes them.
     #[cfg(test)]

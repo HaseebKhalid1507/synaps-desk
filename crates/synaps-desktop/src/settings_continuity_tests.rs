@@ -946,9 +946,11 @@ fn pinned_theme_is_read_only_with_its_reason(cx: &mut TestAppContext) {
     wheel_to(cx, w, &format!("locked theme = {theme} · set by --theme for this run"));
     assert!(drawn(cx, w, &format!("locked theme = {theme} · set by --theme for this run")), "the theme, by its flag");
     assert!(drawn(cx, w, &format!("locked accent = none (the theme's) · set by ${}", crate::theme::ENV_ACCENT)), "the accent");
+    // Their doors looked for with their rows in view (Shady #118 R2-B4).
+    assert!(drawn(cx, w, "row app-theme") && drawn(cx, w, "row app-accent"), "Theme's and Accent's rows in view");
+    assert!(!drawn(cx, w, "app-theme-pick") && !drawn(cx, w, "app-accent-pick"), "no door");
     wheel_to(cx, w, "locked motion = reduced · set by --motion for this run");
     assert!(drawn(cx, w, "locked motion = reduced · set by --motion for this run"), "motion");
-    assert!(!drawn(cx, w, "app-theme-pick") && !drawn(cx, w, "app-accent-pick"), "no door");
     assert!(!drawn(cx, w, "choice motion full"), "no choice");
     assert!(pg.view.read_with(cx, |v, _| !v.picker_open), "no picker");
     let r = relaunch(&pg);

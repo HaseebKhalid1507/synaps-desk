@@ -1044,6 +1044,11 @@ pub(crate) struct Motion {
     pub(crate) pane_ns: Cell<u64>,
     #[cfg(test)]
     pub(crate) build_ns: Cell<u64>,
+    /// Tests: each Settings value's afterglow as its control was built
+    /// (its selector's id, `k`): what the pane painted, frame by frame.
+    /// Kept only once a test asks (`Some`): a heap account sees no log.
+    #[cfg(test)]
+    pub(crate) glow_log: RefCell<Option<Vec<(SharedString, f32)>>>,
     /// Timers armed so far (tests: one per change of deadline).
     pub(crate) arms: Cell<u64>,
     /// Tests move the clock with the executor's ([`Motion::clock`]): the
@@ -1401,6 +1406,8 @@ impl Motion {
             pane_ns: Cell::new(0),
             #[cfg(test)]
             build_ns: Cell::new(0),
+            #[cfg(test)]
+            glow_log: Default::default(),
             arms: Cell::new(0),
             #[cfg(test)]
             skew: Rc::default(),

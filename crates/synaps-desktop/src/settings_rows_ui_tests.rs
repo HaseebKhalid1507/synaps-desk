@@ -932,6 +932,98 @@ fn a_cut_value_opens_whole(cx: &mut TestAppContext) {
     assert_eq!(held_after, held_before, "opened and closed: the inventory holds no whole value");
 }
 
+/// `sel` brought into view by the wheel, and wholly in the list's view:
+/// where it is.
+fn whole_in_view(cx: &mut TestAppContext, pg: &Page, sel: &str) -> Bounds<Pixels> {
+    super::settings_continuity_tests::wheel_to(cx, pg.w, sel);
+    let (b, vp) = (painted(cx, pg.w, sel).expect("painted"), viewport(cx, pg));
+    assert!(
+        b.left() >= vp.left() && b.right() <= vp.right() && b.top() >= vp.top() && b.bottom() <= vp.bottom(),
+        "{sel}: {b:?}, all in {vp:?}"
+    );
+    b
+}
+
+/// Shady #118 R2-B2a: under both byte caps, so nothing is cut by its bytes,
+/// but wider than its closed control: Model picker source's value (a
+/// read-only app row: its locked control cuts it at its width) and a
+/// provider's name (its label cut at 180 px). Opened by a click, the row
+/// shows each whole, wrapping in the row, all of it in view; closed, it
+/// doesn't.
+#[gpui_kit::test]
+fn an_open_row_shows_what_its_control_cuts(cx: &mut TestAppContext) {
+    let (pg, _dash) = daemon_page(cx, "whole-wide", json!({}));
+    let favs = format!("/{}SENTINEL-FAVS", "wide/".repeat(30));
+    let name = format!("{}SENTINEL", "W".repeat(50));
+    changed(cx, &pg, |v| {
+        let mut snap = v.dash.config.clone().expect("the config");
+        snap.providers = vec![crate::dash::Provider { name: name.clone(), kind: "openai".into(), source: "env".into(), note: None }];
+        v.dash.config = Some(snap);
+        v.app_settings.pickers = crate::model_list::Source {
+            favorites: crate::model_list::Where::File(favs.clone().into()),
+            logins: crate::model_list::Where::Command("SENTINEL-LOGINS".into()),
+            warning: None,
+        };
+    });
+    let pickers = format!("favorites file {favs} · logins command SENTINEL-LOGINS");
+    assert!(pickers.len() < 256 && name.len() < 64, "under the caps: {} B, {} B", pickers.len(), name.len());
+    // (find, the row, what opens it, the whole line, kept whole in the row)
+    let cases: [(&str, &str, &str, String); 2] = [
+        ("pickers", "app-pickers", "help pickers.source", format!("whole app-pickers = {pickers}")),
+        ("openai", "fact-9", "row fact-9", format!("whole-name fact-9 = {name}")),
+    ];
+    for (q, id, opener, whole) in cases {
+        find(cx, pg.w, q);
+        super::settings_continuity_tests::wheel_to(cx, pg.w, &format!("row {id}"));
+        let kept = pg.view.read_with(cx, |v, _| {
+            let b = v.settings.view.borrow();
+            let s = b.as_ref().expect("the view");
+            s.inv
+                .rows
+                .iter()
+                .find(|r| crate::settings_view::row_name(r) == id)
+                .map(|r| (r.shown.to_string(), r.name.as_deref().map(str::to_string)))
+        });
+        let kept = kept.expect("the row");
+        assert!(kept.0 == pickers || kept.1.as_deref() == Some(name.as_str()), "{id}: held whole, not cut by its bytes: {kept:?}");
+        assert!(!drawn(cx, pg.w, &whole), "{id}: closed, no whole line");
+        click(cx, pg.w, opener);
+        let b = whole_in_view(cx, &pg, &whole);
+        if id == "app-pickers" {
+            assert!(f32::from(b.size.height) >= 30., "{id}: it wraps: {b:?}");
+        } else {
+            assert!(f32::from(b.size.width) > 180., "{id}: wider than its label: {b:?}");
+        }
+        super::settings_continuity_tests::wheel_to(cx, pg.w, &format!("row {id}"));
+        click(cx, pg.w, opener);
+        assert!(!drawn(cx, pg.w, &whole), "{id}: closed again");
+    }
+}
+
+/// Shady #118 R2-B2b: the config gate closed for a reason past 512 B with a
+/// tail of its own. A locked daemon row, opened, says the whole reason (the
+/// gate's sentence as `config_gate()` says it, then where to change it),
+/// all of it in view; the inventory holds its capped preview only.
+#[gpui_kit::test]
+fn an_open_locked_row_says_the_whole_gate(cx: &mut TestAppContext) {
+    let (pg, _dash) = daemon_page(cx, "gate-whole", json!({"bash_timeout": "120"}));
+    let why = format!("{}SENTINEL-GATE-TAIL", "its socket answers from another profile, ".repeat(16));
+    changed(cx, &pg, |v| v.dash.local = Some(Err(why.clone())));
+    let gate = pg.view.read_with(cx, |v, _| v.config_gate()).expect_err("the gate closed");
+    assert!(gate.len() > 600 && gate.ends_with("SENTINEL-GATE-TAIL"), "the gate's sentence: {} B", gate.len());
+    find(cx, pg.w, "bash_timeout");
+    super::settings_continuity_tests::wheel_to(cx, pg.w, "row config-bash_timeout");
+    click(cx, pg.w, "help bash_timeout");
+    let reason = format!("reason bash_timeout = {gate}: change it there with /settings, or forward its dash");
+    whole_in_view(cx, &pg, &reason);
+    let kept = pg.view.read_with(cx, |v, _| v.settings.view.borrow().as_ref().and_then(|s| s.inv.gate.as_ref().map(|g| g.len())));
+    assert!(
+        kept.is_some_and(|n| n <= crate::settings_rows::GATE_MAX),
+        "the inventory's gate ≤ {} B: {kept:?}",
+        crate::settings_rows::GATE_MAX
+    );
+}
+
 /// Where a row is off screen at the window's size, nothing sees it, and
 /// looking moves nothing; the wheel reaches it and then it takes clicks:
 /// its help opens, its choices show. The index's jump puts its head at

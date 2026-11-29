@@ -231,6 +231,10 @@ impl AppView {
                 .into_any_element()
         } else {
             let k = self.saved_glow(row, &value, sending);
+            #[cfg(test)]
+            if let Some(log) = self.fx.glow_log.borrow_mut().as_mut() {
+                log.push((id.clone(), k));
+            }
             let color = if sending { p.dim } else { crate::motion::mix(p.prose, p.ink, k) };
             let said = (id.clone(), value.clone());
             mono(value, 13., color)

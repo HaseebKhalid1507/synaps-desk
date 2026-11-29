@@ -70,6 +70,8 @@ mod settings_continuity_tests;
 mod settings_editor_tests;
 #[path = "settings_find_tests.rs"]
 mod settings_find_tests;
+#[path = "settings_pane_ui_tests.rs"]
+mod settings_pane_ui_tests;
 #[path = "settings_rows_ui_tests.rs"]
 mod settings_rows_ui_tests;
 #[path = "settings_saved_tests.rs"]

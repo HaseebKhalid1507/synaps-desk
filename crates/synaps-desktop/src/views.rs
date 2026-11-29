@@ -582,11 +582,19 @@ pub(crate) fn now_ms() -> i64 {
 pub(crate) struct ViewPane {
     app: WeakEntity<AppView>,
     kind: Kind,
+    /// Tests: the width its last render laid it out for.
+    #[cfg(test)]
+    pub(crate) drew: f32,
 }
 
 impl ViewPane {
     pub fn new(app: WeakEntity<AppView>, kind: Kind) -> Self {
-        ViewPane { app, kind }
+        ViewPane {
+            app,
+            kind,
+            #[cfg(test)]
+            drew: 0.,
+        }
     }
 }
 
@@ -599,6 +607,10 @@ impl Render for ViewPane {
         let a = app.read(cx);
         #[cfg(test)]
         let at = std::time::Instant::now();
+        #[cfg(test)]
+        {
+            self.drew = a.view_width;
+        }
         a.fx.in_pane(true);
         let el = match self.kind {
             Kind::Settings => a.render_settings(a.view_width, &p, &vc),
