@@ -432,15 +432,17 @@ impl AppView {
         // What it settled or carried, written (D6b: not only a click's).
         self.pump_wishes(cx);
         // The panes' caches keep only the blocks this board draws (§1.8:
-        // renderer caches are bounded, per pane): its rows' own, and the
+        // renderer caches are bounded, per pane): its rows' own, the
         // rail's sections the user put into the transcript (D6b), as the
-        // rows are built ([`AppView::pinned_in`], once it landed).
+        // rows are built ([`AppView::pinned_in`], once it landed), and the
+        // block on top (D9: one; its fold kept while it draws there).
         let pinned = self.pinned_in(live, &drawn);
         let rows: std::collections::HashSet<u64> = drawn
             .rows
             .values()
             .flat_map(|r| r.blocks.iter())
             .chain(pinned.values().flatten())
+            .chain(&drawn.top)
             .flat_map(|s| std::iter::once(s).chain(&s.members))
             .map(|s| crate::blocks::row_id(&s.block.id))
             .collect();
@@ -622,6 +624,8 @@ impl AppView {
             match shown {
                 Some((ix, s)) if held => {
                     match act {
+                        // An open view's fold is its own (D9's `o`).
+                        Act::Fold if this.fold_open_view(row, ix) => {}
                         Act::Fold => {
                             let (before, after) = this.panes.cur.block_folds.toggle(row, &s);
                             // A top-level block's fold: its undo (D7), what

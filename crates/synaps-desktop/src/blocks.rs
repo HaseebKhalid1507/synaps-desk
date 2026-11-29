@@ -487,7 +487,8 @@ impl AppView {
             return line;
         }
         let fit = Fit::of(self.panes.cur.layout.column);
-        let folded = self.panes.cur.block_folds.folded(id, s);
+        // An open view's fold is its own (D9's `o`: it opens whole).
+        let folded = self.open_fold(id).unwrap_or_else(|| self.panes.cur.block_folds.folded(id, s));
         let streaming = self.model.lives[self.panes.cur.live].shown().busy();
         let pane = self.panes.cur.id;
         let tag = s.block.tag;

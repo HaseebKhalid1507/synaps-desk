@@ -18,8 +18,9 @@
 //!   easing, and back as it goes; at once in Reduced and Off. As it goes,
 //!   the view's top anywhere inside its head room is the very top: the
 //!   rows slide up to the list's top (never a frame's jump: no step over
-//!   a device pixel's); at its bottom edge or below it, no row on screen
-//!   moves.
+//!   half of what is left or a device pixel, whichever is more; a device
+//!   pixel or less left, at any scale, is nothing to slide); at its
+//!   bottom edge or below it, no row on screen moves.
 //! - **What.** Two lines, each one line high whatever its content
 //!   ([`strip_h`]). Line 1 has the life glyph, the title, the kind and
 //!   `rN`, and a status's state word. Line 2 has a status's text, its
@@ -31,9 +32,10 @@
 //!   `— replaced —`) draws as its kind and label on line 1 and its
 //!   one-line summary on line 2, as a folded rail section does
 //!   ([`crate::agent_rail::summary`]), with `open`: `o` draws it whole at
-//!   its anchor's row, view only, until the view closes (`o` again, `]`
-//!   to the latest, Esc), and it is back on top. `R` restores none of
-//!   another incarnation.
+//!   its anchor's row, whatever folds the block, view only, until the
+//!   view closes (`o` again, `]` to the latest, Esc), and it is back on
+//!   top. Its fold there is the view's own ([`AppView::open_fold`]); the
+//!   block's is as it was. `R` restores none of another incarnation.
 //! - **Look.** The cards-D language (§6.1): square, borderless, read by
 //!   its `card_d` fill. The accent spine marks it as living, and a 1 px
 //!   `hair` rule sits under it, as under the band, so a block scrolled up
@@ -88,9 +90,11 @@ pub(crate) fn strip_h(m: &Metrics) -> f32 {
 }
 
 /// Under this, px, the view is at an edge, and a remainder of the head
-/// room is nothing to slide: half a pixel, under a device pixel at 2x (the
-/// layout draws on device pixels).
-const EDGE: f32 = 0.5;
+/// room is nothing to slide: a device pixel at the window's `scale` (the
+/// layout draws on device pixels), at any scale.
+fn edge(scale: f32) -> f32 {
+    1. / scale.max(0.5)
+}
 
 /// The list's head room under the strip (module docs): a row of the
 /// list's own at its top while the strip draws ([`crate::turns::HEAD`]).
@@ -129,6 +133,7 @@ impl AppView {
         use crate::turns::{HEAD, head_rows};
         use gpui_kit::ListOffset;
         let want = self.strip_shown().map(|_| strip_h(m) + 1.);
+        let edge = edge(self.scale);
         let now = self.fx.now();
         let fx = &self.fx;
         let k = |since| fx.shot(Some(since), std::time::Duration::ZERO, motion::RAPID, &motion::ease::OUT, motion::Kind::Spatial);
@@ -154,7 +159,7 @@ impl AppView {
         // tail that fits (drawn from the list's top: a long one's top is
         // out of view, where its slide shows nothing).
         let at = -f32::from(pane.list.scroll_px_offset_for_scrollbar().y);
-        let top = !fresh && (following || at <= EDGE);
+        let top = !fresh && (following || at <= edge);
         match (has, want) {
             (false, Some(to)) => {
                 pane.disp.insert(0, HEAD);
@@ -170,12 +175,12 @@ impl AppView {
             (true, None) if !i.slide.is_some_and(|s| s.1 == 0.) => {
                 // What of it shows, from the view's top: the view's top
                 // inside it is the very top, however little shows (the
-                // ruling, Shady #119 R2.3; under [`EDGE`] there's nothing
+                // ruling, Shady #119 R2.3; under [`edge`] there's nothing
                 // to draw of a slide); it closes from there, the view on
                 // its top (where it is on screen). At its bottom edge or
                 // below, it goes at once under the anchor: no row moves.
                 let shows = if following { i.h } else { (i.h - at).max(0.) };
-                if !fresh && shows > EDGE {
+                if !fresh && shows > edge {
                     if !following && at > 0. {
                         pane.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
                     }

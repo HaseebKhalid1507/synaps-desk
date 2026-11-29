@@ -66,7 +66,10 @@
 //!   `— replaced —`) draws there as its kind, its label and its one-line
 //!   summary; `o` (the strip's `open`) draws it in full at its anchor's
 //!   row, view only, for as long as the view is on it: `o` again, `]` to
-//!   the latest or Esc, and it is back on top.
+//!   the latest or Esc, and it is back on top. It opens whole whatever
+//!   folds the block (the agent's `collapse`, the user's); `z`, `c` and
+//!   its header's click fold the view, never the block. `o` is a key as
+//!   the others: on the painted target, checked.
 //! - **Undo** (§3.5): Ctrl+Z (Cmd+Z) in the walk undoes the last local
 //!   action, one level per block: a fold (a key's or a click's, in the
 //!   transcript or the rail), and through [`BlockDesires::undo`] a pin, a
@@ -205,6 +208,10 @@ pub(crate) struct Walk {
     /// the strip doesn't draw, drawn in full at its anchor's row instead,
     /// while the view is on it ([`AppView::walk_open`]).
     pub open: bool,
+    /// That view's own fold (`z`, `c`, its header's click): it opens
+    /// whole, whatever folds the block (the agent's `collapse`, the
+    /// user's), and the block's fold is never touched ([`AppView::open_fold`]).
+    pub open_fold: bool,
 }
 
 /// Where the walked block on top draws (D9): the strip, a row of the list
@@ -477,6 +484,7 @@ impl AppView {
             reveal: 0,
             follow: None,
             open: false,
+            open_fold: false,
         });
         window.focus(&focus, cx);
         self.walk_reveal(false, cx);
@@ -587,7 +595,8 @@ impl AppView {
     /// once its presentation lands and it draws elsewhere, the walk is
     /// there (a section's `At::Rail`, else the block's `At::Block`), its
     /// old paint stale (no key acts until the ring paints it there, with
-    /// its new token: a tombstone's), and it is brought into view there.
+    /// its new token: a tombstone's; it fades in there afresh, as on a
+    /// block walked to), and it is brought into view there.
     /// Frames come from its own work (its write landing, its rows
     /// rebuilt), never one of the walk's.
     fn walk_follow(&mut self, cx: &mut Context<Self>) {
@@ -605,8 +614,9 @@ impl AppView {
             Spot::Strip | Spot::Row => At::Block(at.row()),
         };
         let ix = (to != at).then(|| self.walk_order().iter().position(|a| *a == to)).flatten();
+        let now = self.fx.now();
         if let Some(w) = self.panes.cur.walk.walk.as_mut() {
-            w.at = to;
+            (w.at, w.since) = (to, now);
             if let Some(ix) = ix {
                 w.ix = ix;
             }
@@ -636,10 +646,30 @@ impl AppView {
         }
         let until = self.fx.now() + FOLLOW;
         if let Some(w) = self.panes.cur.walk.walk.as_mut() {
-            w.open = !open;
+            (w.open, w.open_fold) = (!open, false);
             w.follow = Some((if open { Spot::Row } else { Spot::Strip }, until));
         }
         cx.notify();
+    }
+
+    /// The fold of block row `row`'s open view (D9's `o`), if it draws
+    /// there: the view's own, never the block's (it opens whole).
+    pub(crate) fn open_fold(&self, row: u64) -> Option<bool> {
+        self.panes.cur.walk.walk.as_ref().filter(|w| w.open && w.rev.is_some() && w.at == At::Block(row)).map(|w| w.open_fold)
+    }
+
+    /// Block row `row`'s open view folded or unfolded, if it draws there
+    /// (`z`, `c`, its header's click): the view's own fold, kept no
+    /// longer than the view, no undo (a view's, as its revisions).
+    pub(crate) fn fold_open_view(&mut self, row: u64, ix: usize) -> bool {
+        if self.open_fold(row).is_none() {
+            return false;
+        }
+        if let Some(w) = self.panes.cur.walk.walk.as_mut() {
+            w.open_fold = !w.open_fold;
+        }
+        self.panes.cur.list.remeasure_items(ix..ix + 1);
+        true
     }
 
     /// The walked block brought into view: its list row, or its rail
@@ -882,6 +912,10 @@ impl AppView {
         let act = match at {
             At::Block(row) => {
                 let Some((ix, drawn)) = self.block_shown(row) else { return false };
+                if self.fold_open_view(row, ix) {
+                    cx.notify();
+                    return true;
+                }
                 let (before, after) = self.panes.cur.block_folds.toggle(row, &drawn);
                 self.panes.cur.list.remeasure_items(ix..ix + 1);
                 Undid::Fold { before, after }
@@ -1102,6 +1136,19 @@ impl AppView {
         }
     }
 
+    /// `o` on the walked block's painted target (D9): checked as every key
+    /// is (§6.2), before the lease releases; a tombstone has none.
+    fn walk_open_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.walk_painted_at() else { return };
+        let Some((_, f)) = self.walk_target() else {
+            self.walk_says(at, CHANGED, window, cx);
+            return;
+        };
+        if f.tomb.is_none() {
+            self.walk_open(at.row(), cx);
+        }
+    }
+
     /// `[` (`back`) and `]` on block `s` (at `at`) of the bound board `d`,
     /// its target checked: its revisions, newest first; `]` from the
     /// newest past one, the latest (the view closes). An open view steps
@@ -1233,11 +1280,7 @@ impl AppView {
             "u" => self.walk_wish(Wish::Show, window, cx),
             "p" => self.walk_wish(Wish::Pin, window, cx),
             "m" => self.walk_wish(Wish::Slot, window, cx),
-            "o" => {
-                if let Some(at) = self.walk_painted_at() {
-                    self.walk_open(at.row(), cx);
-                }
-            }
+            "o" => self.walk_open_key(window, cx),
             "r" if restore => self.walk_restore(cx),
             "e" => self.walk_take(window, cx),
             _ => {}

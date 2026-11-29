@@ -1324,7 +1324,10 @@ fn o_checks_its_painted_target_before_the_lease_releases(cx: &mut TestAppContext
     assert!(painted(cx, &view).is_some_and(|p| p.tag != tag), "painted again, as the replacement: {:?}", painted(cx, &view));
     press(cx, w, "o");
     landed(cx, w, &view);
-    assert!(strip_says(cx, w, "n", "It is the lock"), "a fresh o: back on top, the replacement");
+    assert!(has(cx, w, format!("top-strip-open {n}")), "a fresh o: back on top, the earlier plan in view");
+    press(cx, w, "escape");
+    landed(cx, w, &view);
+    assert!(strip_says(cx, w, "n", "It is the lock"), "esc: the replacement on top");
 }
 
 /// R3.1: `o` on the target just reached does nothing: the walk moved to
@@ -1350,7 +1353,7 @@ fn o_on_its_target_just_reached_waits_for_its_ring(cx: &mut TestAppContext) {
     assert!(painted(cx, &view).is_some(), "painted");
     press(cx, w, "o");
     landed(cx, w, &view);
-    assert!(strip_says(cx, w, "n", "It is the cache"), "a fresh o: back on top");
+    assert!(has(cx, w, format!("top-strip-open {n}")), "a fresh o: back on top");
 }
 
 /// [`replaced_on_top`], the plan collapsed by the agent first (B7 keeps
