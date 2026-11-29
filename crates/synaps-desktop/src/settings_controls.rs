@@ -31,12 +31,15 @@ impl Under {
 }
 
 /// A control's ground: `raised` selected (`on`) or hovered, `press_ch`
-/// pressed, else today's `code`.
+/// pressed, else `well`: `code`, or `tool_out` where the ink does not
+/// read on `code` (paper's dark island, where these were its prose on
+/// near-black, Shady #121 P2). What is drawn on them (`ink` selected,
+/// `ctl_fg`, `ctl_dim`, the accent's `ctl_mark`) reads on all three.
 pub(crate) fn ground(p: &Palette, on: bool, u: Under) -> Hsla {
     match (on, u) {
         (_, Under::Press) => p.press_ch,
         (true, _) | (false, Under::Hover) => p.raised,
-        (false, Under::Rest) => p.code,
+        (false, Under::Rest) => p.well,
     }
 }
 
@@ -230,6 +233,10 @@ impl AppView {
     /// The spinner style's choices, its row open: each family's running
     /// form at rest (16 px, a still: the page asks for no frames) and its
     /// name, wrapping as [`Self::wrapping`]'s (`option spinner <name>`).
+    /// A preview's faint strokes are mixed on the ground it is painted on,
+    /// read at paint from the choice's text colour, which each state sets
+    /// to its fill (the style that paints the fill says it, hovered and
+    /// pressed too: no frame of its own).
     pub(crate) fn spinner_options(&self, current: &str, p: &Palette, cx: &ViewCx) -> AnyElement {
         let mut wrap = h_flex().flex_wrap().gap(px(4.)).justify_end().max_w(px(CONTROL + 120.));
         for (i, s) in crate::spinner::SpinnerStyle::ALL.into_iter().enumerate() {
@@ -246,11 +253,12 @@ impl AppView {
                     .flex()
                     .items_center()
                     .bg(ground(p, on, Under::Rest))
+                    .text_color(ground(p, on, Under::Rest))
                     .when(on, |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(p.you_bar)))
                     .cursor_pointer()
-                    .when(!on, |d| d.hover(|d| d.bg(ground(p, false, Under::Hover))))
-                    .active(|d| d.bg(ground(p, on, Under::Press)))
-                    .child(crate::spinner::preview_el(s, crate::spinner::LIFE, p.ctl_mark, ground(p, on, Under::Rest)))
+                    .when(!on, |d| d.hover(|d| d.bg(ground(p, false, Under::Hover)).text_color(ground(p, false, Under::Hover))))
+                    .active(|d| d.bg(ground(p, on, Under::Press)).text_color(ground(p, on, Under::Press)))
+                    .child(crate::spinner::preview_el(s, crate::spinner::LIFE, p.ctl_mark))
                     .child(mono(s.key(), 13., fg).debug_selector(move || format!("label spinner {} {}", s.key(), hex(fg))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_close();

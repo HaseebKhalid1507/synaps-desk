@@ -1122,8 +1122,16 @@ pub fn resolve(t: &Raw, accent: Option<u32>) -> (Roles, Vec<Check>) {
     ] {
         f.log.push(Check { role, from: card_d, color: c, grounds: texts[on].clone(), floor: TEXT });
     }
-    // Settings' controls: today's colours (tests first: not yet floored).
-    (r.ctl_fg, r.ctl_dim, r.ctl_mark) = (r.prose, r.dim, r.acc);
+    // Settings' controls (Shady #121 P2): on `well` (`code`, or paper's
+    // `tool_out`: its prose read 1.18:1 on its dark code island), `raised`
+    // and `press_ch`, one colour each, floored on all three: a label keeps
+    // its colour as the ground under it changes. The ink reads on all
+    // three already (`well` is where it does; `raised` and `press_ch`
+    // floor it), so each lifts toward it and gets there.
+    let ctl = [well, raised, r.press_ch];
+    r.ctl_fg = f.text("ctl_fg", t.claude_text, &ctl);
+    r.ctl_dim = f.text("ctl_dim", t.muted, &ctl);
+    r.ctl_mark = f.mark("ctl_mark", you, &ctl);
     (r, f.log)
 }
 

@@ -845,14 +845,23 @@ pub(crate) fn pose_el(n: f32, pat: Pat, tick: Option<u32>, mark: Hsla, ground: H
 }
 
 /// `style`'s running form at rest, as an element (Settings' choices: a
-/// still, so the page asks for no frames).
-pub(crate) fn preview_el(style: SpinnerStyle, n: f32, mark: Hsla, ground: Hsla) -> Div {
+/// still, so the page asks for no frames), mixed on the ground it is
+/// painted on: the text colour it inherits, which its choice sets to its
+/// fill at rest, hovered and pressed (Shady #121 P2), read at paint.
+pub(crate) fn preview_el(style: SpinnerStyle, n: f32, mark: Hsla) -> Div {
     let fam = style.family();
-    let ink = Ink { mark, ground };
     boxed(n, move || format!("spin-{}-preview", style.key())).child(
-        canvas(|_, _, _| {}, move |b, _, window, cx| fam.pose(&mut WindowPen::new(window, cx, b.origin), n, Pat::Run, None, ink))
-            .absolute()
-            .inset_0(),
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, cx| {
+                // A read of the colour (`style_tests` keeps `.text_style()`,
+                // the setter, to `fonts`).
+                let ink = Ink { mark, ground: Window::text_style(window).color };
+                fam.pose(&mut WindowPen::new(window, cx, b.origin), n, Pat::Run, None, ink)
+            },
+        )
+        .absolute()
+        .inset_0(),
     )
 }
 

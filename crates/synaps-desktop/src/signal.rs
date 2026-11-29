@@ -197,9 +197,11 @@ impl Family for Signal {
                     })
                     .collect();
                 if o == Outcome::Cancelled {
-                    // The level drops to the floor, and the floor is the dash.
+                    // The level drops to the floor, and the floor is the dash:
+                    // drawn through 150 ms itself, where the dash's first
+                    // stroke is still nothing (Shady #121 P3).
                     let k = shot(t, Duration::ZERO, ms(150), &ease::OUT);
-                    if t < ms(150) {
+                    if t <= ms(150) {
                         let hs: Vec<f32> = h0.iter().map(|h| round(lerp(*h, 2., k) as f64)).collect();
                         bars(px, &g, &hs, Some(&vec![1. - 0.5 * k; nb]), ink.mark);
                     }
