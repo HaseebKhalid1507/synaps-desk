@@ -433,6 +433,11 @@ impl AppView {
         }
     }
 
+    /// What a view of store `live`'s `target` draws ([`Refolds::shown`]).
+    pub(crate) fn refold_shown(&self, live: LiveId, target: Target) -> Option<&Refolded> {
+        self.refolds.shown(live, target)
+    }
+
     /// The re-fold's request withdrawn (its view closed): stopped, and
     /// nothing kept.
     pub(crate) fn refold_cancel(&mut self) {

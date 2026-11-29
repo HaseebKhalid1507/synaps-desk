@@ -1204,7 +1204,7 @@ impl AppView {
         let now = l.transcript.drawn().and_then(|d| self.find_on(d, w.at)).map(|f| (f.s.block.tag, f.s.block.rev));
         // No yanking: a later revision landed meanwhile says so.
         let newer = now.filter(|(tag, rev)| *tag != v.tag || *rev > v.latest).map(|(_, rev)| rev);
-        let done = self.refolds.shown(live, Refold::Revision(v.rev.at));
+        let done = self.refold_shown(live, Refold::Revision(v.rev.at));
         let body = match done.map(|d| &d.state) {
             Some(Ok(Some(st))) => past_shown(st, &v.id, v.rev.tag).map_or(PastBody::Unavailable("not on its board"), PastBody::Ready),
             Some(Ok(None)) => PastBody::Unavailable("not shown"),

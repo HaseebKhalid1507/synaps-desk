@@ -2443,6 +2443,89 @@ fn a_replacement_under_the_pointer_waits_whatever_frame_comes_first(cx: &mut Tes
     assert!(rev_open(cx, &view), "r1 still in view");
 }
 
+/// Shady #120 R2-P2-1: r1 of b in view, its re-fold running again for an
+/// input moved on (the same history: r1's body kept meanwhile), and the
+/// history replaced before that one finishes (b's first text another), a
+/// frame drawn before any task has run: the new history's r1 isn't had
+/// yet, so the block says `loading r1…`, never the old history's body
+/// under its label; then the new history's answer lands (its position
+/// there is no revision of b: `not shown`).
+#[gpui_kit::test]
+fn a_past_revision_never_draws_another_historys_body(cx: &mut TestAppContext) {
+    use crate::walk::PastBody;
+    use synaps_client::synthetic::{block_input, block_receipt, blocks_history};
+    let (w, view) = walked(cx);
+    away(cx, w);
+    ops(cx, w, &view, "toolu_r2", json!([{"op":"patch","id":"b","set":{"text":"B second"}}]));
+    tail(cx, w, &view);
+    enter(cx, w, &view);
+    press(cx, w, "k");
+    wait(cx, w, &view, 300);
+    press(cx, w, "[");
+    wait(cx, w, &view, 300);
+    assert!(rev_open(cx, &view), "r1 in view");
+    let b = row("b");
+    let body = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            v.walk_past(b).map(|p| match p.body {
+                PastBody::Ready(_) => "ready",
+                PastBody::Loading => "loading",
+                PastBody::Unavailable(why) => why,
+            })
+        })
+    };
+    assert_eq!(body(cx), Some("ready"), "r1's body");
+    let (seq, sid) = attachment(cx, &view);
+    // `batch` applied, and the frame it draws, before any task has run.
+    let frame = |cx: &mut TestAppContext, batch: Vec<synaps_client::Event>| {
+        cx.update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| v.apply_batch(batch, cx));
+            window.refresh();
+        })
+        .expect("the window");
+        cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    };
+    let ops_c = json!([{"op":"patch","id":"c","set":{"text":"C second"}}]);
+    let evs = [
+        llm(json!({"kind": "llm", "llm": "tool_use_start", "tool_name": "cards_block", "tool_id": "toolu_rc"})),
+        llm(
+            json!({"kind": "llm", "llm": "tool_use", "tool_name": "cards_block", "tool_id": "toolu_rc", "input": block_input(ops_c.clone())}),
+        ),
+        llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": "toolu_rc", "result": block_receipt(&ops_c)})),
+    ];
+    let batch = evs
+        .into_iter()
+        .map(|e| {
+            let ev = synaps_client::protocol::decode_event(&e).expect("an event");
+            synaps_client::Event::session(seq, sid.clone(), 0, ev, std::sync::Arc::new(e))
+        })
+        .collect();
+    let n0 = started(cx, &view);
+    frame(cx, batch);
+    assert!(started(cx, &view) > n0, "its re-fold runs again for the input moved on");
+    assert_eq!(body(cx), Some("ready"), "the same history: r1's body kept while it re-folds");
+    // The history replaced (a resync), b put first as another text.
+    let put = json!([
+        {"op":"put","id":"a","kind":"note","body":{"text":"A first"}},
+        {"op":"put","id":"b","kind":"note","body":{"text":"B rewritten"}},
+        {"op":"put","id":"c","kind":"note","body":{"text":"C first"}}
+    ]);
+    let mut messages = blocks_history();
+    messages.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_w0", "name": "cards_block", "input": block_input(put.clone())}]}));
+    messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_w0", "content": block_receipt(&put)}]}));
+    let epoch = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].transcript.blocks_epoch());
+    let update = synaps_client::HistoryUpdate::Replace { messages };
+    frame(cx, vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }]);
+    assert_ne!(view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].transcript.blocks_epoch()), epoch, "another history");
+    assert!(rev_open(cx, &view), "r1 still in view");
+    assert_eq!(body(cx), Some("loading"), "another history: never the old one's r1");
+    assert!(has(cx, w, format!("block-past-wait {b} loading r1…")), "the block says so");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert!(rev_open(cx, &view), "r1 still in view");
+    assert_eq!(body(cx), Some("not shown"), "the new history's answer landed");
+}
+
 /// P2-2: a past label never wears the live body (§3.6): until the scratch
 /// has r2 the block says `loading r2…`, its live title and body not
 /// drawn; one that can't be had says `r2 unavailable`; a folded rail
