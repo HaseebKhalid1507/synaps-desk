@@ -609,9 +609,13 @@ fn keys_reach_the_app_from_the_pane(cx: &mut TestAppContext) {
 }
 
 // ── the list's length, cold (Shady #118 A2) ──────────────────────────
+//
+// Unix only: they read the bar's thumb log, which is unix-only
+// (`scrollbar.rs`' `thumbs`, as the split suites read it).
 
 /// The list's length as its bar reads it (px: its scroll's end plus its
 /// viewport), and its item count.
+#[cfg(unix)]
 fn length(cx: &mut TestAppContext, pg: &Page) -> (f32, usize) {
     pg.view.read_with(cx, |v, _| {
         let view = v.settings.view.borrow();
@@ -637,6 +641,7 @@ fn last_in_view(cx: &mut TestAppContext, pg: &Page) -> bool {
 
 /// The bar's thumb, as a frame of the pane painted it, the pointer over
 /// the pane (the bar shows): [x, y, w, h].
+#[cfg(unix)]
 fn thumb(cx: &mut TestAppContext, pg: &Page) -> [f32; 4] {
     let mid = viewport(cx, pg).center();
     mouse(cx, pg.w, mid, false);
@@ -646,6 +651,7 @@ fn thumb(cx: &mut TestAppContext, pg: &Page) -> [f32; 4] {
 }
 
 /// The left button down or up at `at`.
+#[cfg(unix)]
 fn button(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, down: bool) {
     let ev = if down {
         PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
@@ -671,6 +677,7 @@ fn button(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixel
 /// the window), by the pointer.
 /// The thumb dragged to `y`, in four moves: the most items one of its
 /// frames built, and the most that frame's list held in reach.
+#[cfg(unix)]
 fn drag_thumb(cx: &mut TestAppContext, pg: &Page, y: f32) -> (u64, u64) {
     let [x, y0, w, h] = thumb(cx, pg);
     let from = point(px(x + w / 2.), px(y0 + h / 2.));
@@ -687,12 +694,14 @@ fn drag_thumb(cx: &mut TestAppContext, pg: &Page, y: f32) -> (u64, u64) {
 }
 
 /// Items built since `m0`.
+#[cfg(unix)]
 fn built(cx: &mut TestAppContext, pg: &Page, m0: [u64; 5]) -> u64 {
     delta(m0, meters(cx, &pg.view))[4]
 }
 
 /// The whole list walked by the wheel, a page at a time, to its end: its
 /// length, every item measured, and each item kind's mean height.
+#[cfg(unix)]
 fn walked(cx: &mut TestAppContext, pg: &Page) -> (f32, String) {
     let vp = viewport(cx, pg);
     let page_h = f32::from(vp.size.height);
@@ -729,6 +738,7 @@ fn walked(cx: &mut TestAppContext, pg: &Page) -> (f32, String) {
 /// after a find and its clearing, a row opened and a resize. Every step
 /// builds only what is in reach, never the list.
 #[gpui_kit::test]
+#[cfg(unix)]
 fn the_bar_knows_the_whole_list_cold(cx: &mut TestAppContext) {
     let pg = page(cx, "cold-bar", NARROW);
     changed(cx, &pg, |v| v.settings.more_open = true);
