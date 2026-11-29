@@ -70,7 +70,7 @@ fn find(cx: &mut TestAppContext, pg: &Page, text: &str) {
     vcx.simulate_keystrokes(&format!("end {}", ["backspace"; 64].join(" ")));
     vcx.simulate_input(text);
     settle(cx, pg.w, 8);
-    assert_eq!(pg.view.read_with(cx, |v, _| v.settings.search.borrow().query().text().to_string()), text, "the find box");
+    assert_eq!(pg.view.read_with(cx, |v, _| v.settings_query()), text, "the find box");
 }
 
 /// `key`'s row shown alone (the find box), and its tag.
@@ -82,13 +82,19 @@ fn tagged(cx: &mut TestAppContext, pg: &Page, key: &str, word: &str) -> bool {
 /// The words under `key`'s row, all of them, as drawn (` | `-joined).
 fn under(cx: &mut TestAppContext, pg: &Page, key: &str, lines: &[&str]) -> bool {
     find(cx, pg, key);
-    drawn(cx, pg.w, &format!("effect {key} = {}", lines.join(" | ")))
+    seen_by_wheel(cx, pg, &format!("effect {key} = {}", lines.join(" | ")))
+}
+
+/// Found, then reached by the wheel at the window's size (`settings_continuity_tests::reach`), and
+/// seen there.
+fn seen_by_wheel(cx: &mut TestAppContext, pg: &Page, sel: &str) -> bool {
+    super::settings_continuity_tests::reach(cx, pg.w, sel) && drawn(cx, pg.w, sel)
 }
 
 /// A line under `key`'s row is in warn (a wait).
 fn warned(cx: &mut TestAppContext, pg: &Page, key: &str) -> bool {
     find(cx, pg, key);
-    drawn(cx, pg.w, &format!("warn {key}"))
+    seen_by_wheel(cx, pg, &format!("warn {key}"))
 }
 
 fn running(n: u64) -> String {
@@ -640,13 +646,13 @@ fn folded(cx: &mut TestAppContext, pg: &Page) -> bool {
 /// What Settings holds that goes with it: the config, what the dash
 /// serves, the reference, the writes; [`hold_settings`] gives it each.
 fn settings_held(v: &crate::app::AppView) -> [bool; 4] {
-    [v.dash.config.is_some(), v.dash.serves.is_some(), v.settings.reference.is_some(), !v.settings.writes.is_empty()]
+    [v.dash.config.is_some(), v.dash.serves.is_some(), v.settings.has_reference(), v.settings.has_writes()]
 }
 
 fn hold_settings(v: &mut crate::app::AppView) {
     v.dash.serves = Some(Err("held".into()));
-    v.settings.reference = Some(crate::settings::Reference { path: "held".into(), values: Ok(Default::default()) });
-    v.settings.writes.insert(IDLE, crate::settings_view::Write::Refused("held".into()));
+    v.settings.set_reference(Some(crate::settings_rows::Reference::of("held", Ok(&Default::default()))));
+    v.settings.write(IDLE, crate::settings_view::Write::refused("held"));
 }
 
 /// What Usage holds that goes with it: the board, its error, when it was
@@ -942,7 +948,7 @@ fn settings_shown_again_by_an_unfold_reads_its_reference(cx: &mut TestAppContext
     // As its opening's find read them.
     changed(cx, &pg, |v| {
         v.dash.base = Some(base.0.clone());
-        v.settings.reference = Some(crate::settings::read_reference(&base.0, None));
+        v.settings.set_reference(Some(crate::settings::read_reference(&base.0, None)));
     });
     find(cx, &pg, "process_scopes");
     let (row, none) = ("reference process_scopes = off", "reference process_scopes = —");
@@ -957,9 +963,7 @@ fn settings_shown_again_by_an_unfold_reads_its_reference(cx: &mut TestAppContext
     resize(cx, &pg, 1440.);
     assert!(!folded(cx, &pg), "unfolded");
     assert_eq!(pg.view.read_with(cx, |v, _| (v.panes.focused, v.model.tabs.view())), (right, None), "the session's pane, still focused");
-    let value = pg.view.read_with(cx, |v, _| {
-        v.settings.reference.as_ref().and_then(|r| r.values.as_ref().ok()).and_then(|m| m.get("process_scopes").cloned())
-    });
+    let value = pg.view.read_with(cx, |v, _| v.settings.reference_value("process_scopes"));
     assert_eq!(value, Some("off".to_string()), "shown again: its REFERENCE values read again");
     assert!(drawn(cx, pg.w, row) && !drawn(cx, pg.w, none), "and drawn, in the pane not focused");
     assert_eq!(dash.reads(), reads + 1, "its config read, once");
@@ -1055,11 +1059,7 @@ fn replies_asked_before_a_fold_drop_though_settings_is_back(cx: &mut TestAppCont
     let base = Base::new("late-back", "process_scopes = off\n");
     let _ = split_beside(cx, &pg, Kind::Settings);
     let idle = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.dash.config.as_ref().and_then(|c| c.value(IDLE)).map(String::from));
-    let scopes = |cx: &mut TestAppContext| {
-        pg.view.read_with(cx, |v, _| {
-            v.settings.reference.as_ref().and_then(|r| r.values.as_ref().ok()).and_then(|m| m.get("process_scopes").cloned())
-        })
-    };
+    let scopes = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.settings.reference_value("process_scopes"));
     let refold = |cx: &mut TestAppContext| {
         resize_frame(cx, &pg, FOLDS);
         assert!(folded(cx, &pg), "folded");
@@ -1237,9 +1237,7 @@ fn usage_loads_landing_after_a_fold_or_a_close_bring_nothing_back(cx: &mut TestA
 
 /// Settings' REFERENCE value for `process_scopes`, as read.
 fn scopes(cx: &mut TestAppContext, pg: &Page) -> Option<String> {
-    pg.view.read_with(cx, |v, _| {
-        v.settings.reference.as_ref().and_then(|r| r.values.as_ref().ok()).and_then(|m| m.get("process_scopes").cloned())
-    })
+    pg.view.read_with(cx, |v, _| v.settings.reference_value("process_scopes"))
 }
 
 /// As at launch: where the daemon runs not known (its first find to
@@ -1249,7 +1247,7 @@ fn unknown(cx: &mut TestAppContext, pg: &Page) {
         v.dash.local = None;
         v.dash.config = None;
         v.dash.serves = None;
-        v.settings.reference = None;
+        v.settings.set_reference(None);
     });
 }
 
@@ -1409,7 +1407,7 @@ fn two_writes(cx: &mut TestAppContext, name: &str, refused: bool, close: bool) -
 
 /// B's row: sending, refused, or neither.
 fn row(cx: &mut TestAppContext, pg: &Page) -> Option<crate::settings_view::Write> {
-    pg.view.read_with(cx, |v, _| v.settings.writes.get("bash_timeout").cloned())
+    pg.view.read_with(cx, |v, _| v.settings_write("bash_timeout"))
 }
 
 /// Nothing out, nothing waiting: no write, no read asked for.

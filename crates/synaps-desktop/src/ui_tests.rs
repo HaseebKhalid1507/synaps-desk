@@ -6105,8 +6105,8 @@ fn saved_value_afterglows(cx: &mut TestAppContext) {
     let (w, view, _events) = open(cx);
     set_motion(cx, &view, crate::motion::Level::Full);
     settle(cx, w, 4);
-    let id: gpui_kit::SharedString = "field-dash-url".into();
-    let k = |cx: &mut TestAppContext, value: &str, sending: bool| view.read_with(cx, |v, _| v.saved_glow(&id, value, sending));
+    let id = crate::settings_rows::RowId::app(crate::settings_saved::AppKey::DashUrl);
+    let k = |cx: &mut TestAppContext, value: &str, sending: bool| view.read_with(cx, |v, cx| v.settings_glow(id, value, sending, cx));
     // A THIS APP key waiting for its write (`save_app` put it there).
     view.update(cx, |v, _| {
         v.settings.app_dirty.insert("dash_url", None);
@@ -6132,14 +6132,14 @@ fn saved_value_afterglows(cx: &mut TestAppContext) {
     // daemon value another client set) glows as it lands, not on this
     // app's next unrelated write.
     view.update(cx, |v, _| v.settings.app_dirty.clear());
-    let other: gpui_kit::SharedString = "field-model".into();
-    let k2 = |cx: &mut TestAppContext, value: &str| view.read_with(cx, |v, _| v.saved_glow(&other, value, false));
+    let other = crate::settings_rows::RowId::daemon("model").expect("a daemon row");
+    let k2 = |cx: &mut TestAppContext, value: &str| view.read_with(cx, |v, cx| v.settings_glow(other, value, false, cx));
     assert_eq!(k2(cx, "x"), 0., "first sight");
     assert_eq!(k2(cx, "y"), 1., "another client's change: lit at once");
     // Settings not shown (this test's window shows a session): what it
     // showed is forgotten, so a value changed meanwhile is first sight.
     frame(cx, &view);
-    assert!(view.read_with(cx, |v, _| v.settings.saved.borrow().is_empty()), "hidden: forgotten");
+    assert!(view.read_with(cx, |v, _| v.settings.retained_view() == 0), "hidden: forgotten");
     assert_eq!(k(cx, "e", false), 0., "reopened: first sight, not a save");
     set_motion(cx, &view, crate::motion::Level::Off);
     settle(cx, w, 4);

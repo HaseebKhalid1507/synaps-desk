@@ -2194,6 +2194,19 @@ pub(crate) type ChipBounds = Vec<(u64, Bounds<Pixels>)>;
 #[cfg(test)]
 pub(crate) type Probed = (&'static str, [f32; 4]);
 
+/// The panels' save out: its keys and its stop.
+type PanelsOut = (theme::PanelKeys, Arc<std::sync::atomic::AtomicBool>);
+
+/// PLAN §3.6 Part 2, the panels writer: what changed, the save out, one
+/// asked for meanwhile and the job's copy of the panels, fixed, ≤ 128 B.
+const _: () = assert!(
+    std::mem::size_of::<theme::PanelKeys>()
+        + std::mem::size_of::<Option<PanelsOut>>()
+        + std::mem::size_of::<bool>()
+        + std::mem::size_of::<theme::Panels>()
+        <= 128
+);
+
 pub struct AppView {
     pub client: Option<Client>,
     /// Connection, sessions, attachment and transcript. Events are applied
@@ -2276,7 +2289,7 @@ pub struct AppView {
     /// whether a save was asked for while it was out (it goes as that one
     /// ends). Shady #116 A2.
     panels_dirty: theme::PanelKeys,
-    panels_out: Option<(theme::PanelKeys, Arc<std::sync::atomic::AtomicBool>)>,
+    panels_out: Option<PanelsOut>,
     panels_again: bool,
     /// The delayed save ([`SAVE_DELAY`]); a newer fold replaces it.
     pub(crate) panels_save: Option<Task<()>>,
@@ -2481,7 +2494,9 @@ pub struct AppView {
     /// in front (the dash poll waits while it is not).
     pub(crate) settings_pane: Entity<crate::views::ViewPane>,
     pub(crate) usage_pane: Entity<crate::views::ViewPane>,
-    pub(crate) view_width: f32,
+    /// Each view pane's width, as its pane's draw laid it out
+    /// ([`crate::views::pane_slot`]).
+    pub(crate) view_width: [f32; 2],
     /// Where each segmented control's segments were laid out last frame
     /// (their bar springs between them).
     pub(crate) seg_places: std::rc::Rc<RefCell<HashMap<u64, (f32, f32)>>>,
@@ -2499,7 +2514,9 @@ pub struct AppView {
     /// Each worker chip's bounds as last laid out (the tracer starts from
     /// the source chip's bar).
     pub(crate) chip_bounds: Rc<RefCell<ChipBounds>>,
-    view_seen: Option<(u64, theme::Choice)>,
+    /// What each view pane read of the rest of the app, last frame it was
+    /// on screen ([`AppView::view_inputs`]).
+    view_seen: [Option<(u64, theme::Choice)>; 2],
     pub(crate) window_active: bool,
     /// Open agent cards across sessions (D3): a jump's landing, the OS told.
     pub(crate) lookout: crate::presence::Lookout,
@@ -3219,7 +3236,7 @@ impl AppView {
             shown: Default::default(),
             settings_pane: i.settings_pane,
             usage_pane: i.usage_pane,
-            view_width: 0.,
+            view_width: [0.; 2],
             seg_places: Default::default(),
             link: Default::default(),
             conn_dy: 0.,
@@ -3229,7 +3246,7 @@ impl AppView {
             #[cfg(test)]
             scan_line: None,
             chip_bounds: Default::default(),
-            view_seen: None,
+            view_seen: [None, None],
             window_active: true,
             lookout: Default::default(),
             watch_poll: None,
@@ -9610,11 +9627,16 @@ impl AppView {
             .absolute()
             .size_0()
         });
-        // A view draws in its own cached pane: this frame (a session
-        // streaming behind it) reuses its last paint.
+        // A view draws in its own cached pane, apart from this frame
+        // ([`crate::views::Apart`]): this frame (a session streaming behind
+        // it, the rail) reuses its last paint. A closing pane's share draws
+        // it in place, as it was: clipped as it goes, under the share's
+        // cover (no pointer gets to it).
+        let closing = self.panes.flight.as_ref().is_some_and(|f| f.ghosts.contains(&self.panes.cur.id));
         let shown_view = view.filter(|k| *k != crate::tabs::Kind::Session).map(|k| {
-            self.view_width = view_pane;
-            AnyView::from(self.pane(k).clone()).cached(StyleRefinement::default().size_full())
+            self.view_width[crate::views::pane_slot(k)] = view_pane;
+            let pane = AnyView::from(self.pane(k).clone()).cached(StyleRefinement::default().size_full());
+            if closing { pane.into_any_element() } else { crate::views::apart(pane).into_any_element() }
         });
         let session = shown_view.is_none();
         // As elements now (they borrow nothing after this).
@@ -10407,16 +10429,24 @@ impl Render for AppView {
         // Settings hidden: what it showed is forgotten, so a value changed
         // meanwhile (Ctrl+=, the top bar's THEME) is history when it opens
         // again, not a save to glow for.
+        // No Settings tab open: its whole view goes (PLAN §3.6).
         if self.model.tabs.view() != Some(crate::tabs::Kind::Settings) {
-            self.settings.saved.get_mut().clear();
+            if !self.open_in_a_pane(crate::tabs::Kind::Settings) {
+                self.settings.drop_view();
+            } else if let Some(v) = self.settings.view.get_mut() {
+                v.inv.forget_glows();
+            }
         }
         // What moves in Settings or Usage (a segment's bar, a chart's
-        // reveal) draws their pane again.
-        if self.fx.pane_wants()
-            && let Some(k) = self.model.tabs.view()
-        {
-            let pane = self.pane(k).clone();
-            cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
+        // reveal) asks for its pane's next frame itself, as it paints
+        // (`ViewPane`); a change it asked for that came due (an
+        // afterglow's step) draws it, the timer's or this frame's
+        // (Shady #118 R2-A2).
+        for (due, k) in self.fx.panes_due().into_iter().zip([crate::tabs::Kind::Settings, crate::tabs::Kind::Usage]) {
+            if due {
+                let pane = self.pane(k).clone();
+                cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
+            }
         }
         // The link (motion.md §5.1, §5.3; never offline): up, it scans;
         // dropped, it tears and the palette drains, held while down; back,
@@ -10475,16 +10505,22 @@ impl Render for AppView {
         let m = theme::metrics(cx);
         self.fx.set_ink(p.ink);
         let view = self.model.tabs.view();
-        // What the view on screen reads of the rest of the app changed (the
-        // daemon, the session, the panels, the theme): its cached pane draws
-        // again, next frame.
-        if let Some(k) = view {
+        // What a view on screen reads of the rest of the app changed (the
+        // daemon, its session, the panels, the theme): its cached pane
+        // draws again, next frame. Each view on screen, in any pane, the
+        // focus where it may be (Shady #118 round 2).
+        for k in [crate::tabs::Kind::Settings, crate::tabs::Kind::Usage] {
+            if !self.visible_on_screen(k) {
+                continue;
+            }
             let key = self.view_inputs(k);
             let scheme = &cx.global::<theme::Scheme>().choice;
-            if self.view_seen.as_ref().is_none_or(|(seen, c)| *seen != key || c != scheme) {
-                let first = self.view_seen.is_none();
-                self.view_seen = Some((key, scheme.clone()));
+            let seen = &mut self.view_seen[crate::views::pane_slot(k)];
+            if seen.as_ref().is_none_or(|(s, c)| *s != key || c != scheme) {
+                let first = seen.is_none();
+                *seen = Some((key, scheme.clone()));
                 if !first {
+                    self.settings.touch();
                     let pane = self.pane(k).clone();
                     cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
                 }
@@ -10754,7 +10790,8 @@ impl Render for AppView {
                 .min_w_0()
                 .relative()
                 .child(self.lay_panes(&drawn, &rects, &mut mains, &p, cx))
-                .children(handles)
+                // Over a view's pane, drawn apart: deferred after it.
+                .children(handles.into_iter().map(crate::views::over_panes))
                 .debug_selector(|| "pane-centre".into())
                 .into_any_element()
         } else {
@@ -11002,11 +11039,11 @@ impl Render for AppView {
                     this.close_picker(window, cx);
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"
-                    && (this.gear_menu || this.settings.editing.is_some() || this.settings.dropdown.is_some())
+                    && (this.gear_menu || this.settings.editing.is_some() || this.settings_opened().is_some())
                 {
-                    // The gear's menu, a settings field (left as it was) or a dropdown.
+                    // The gear's menu, a settings field (left as it was) or an open row.
                     this.gear_menu = false;
-                    this.settings.dropdown = None;
+                    this.settings_close();
                     if this.settings.editing.take().is_some() {
                         window.focus(&this.focus, cx);
                     }
@@ -11181,10 +11218,18 @@ impl Render for AppView {
                         .when(view.is_none() || self.panes.split(), |d| d.child(self.render_side(false, right, &p, cx))),
                 ),
             )
-            .children(self.render_edge(true, rail, rail_w, &p, cx))
-            .children((view.is_none() || self.panes.split()).then(|| self.render_edge(false, right, right_w, &p, cx)).flatten())
+            // The side panels' grabs reach into the centre, and the drop
+            // layer is over it: deferred after a view's pane, drawn apart
+            // ([`crate::views::Apart`]).
+            .children(self.render_edge(true, rail, rail_w, &p, cx).map(crate::views::over_panes))
+            .children(
+                (view.is_none() || self.panes.split())
+                    .then(|| self.render_edge(false, right, right_w, &p, cx))
+                    .flatten()
+                    .map(crate::views::over_panes),
+            )
             // Drag and drop's targets and preview (split panes step 4).
-            .children(drop_layer)
+            .children(drop_layer.into_iter().map(crate::views::over_panes))
             .children(retired)
             .when(self.picker_open, |d| {
                 d.child(deferred(self.render_picker(&p, if view.is_some() { Side::Open(0.) } else { right }, cx)).with_priority(1))

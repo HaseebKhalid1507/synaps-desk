@@ -169,10 +169,6 @@ impl AppBatch {
         self.0[k as usize].as_ref()
     }
 
-    pub(crate) fn contains_key(&self, key: &str) -> bool {
-        AppKey::of(key).is_some_and(|k| self.get(k).is_some())
-    }
-
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         *self = AppBatch::default();
@@ -592,6 +588,10 @@ pub(crate) struct Note {
     pub(crate) why: Box<str>,
 }
 
+/// PLAN §3.6 Part 2, failure notes: 280 B each, this fixed record and its
+/// words' [`Note::MAX`] bytes.
+const _: () = assert!(std::mem::size_of::<Note>() == 24 && 24 + Note::MAX == 280);
+
 impl Note {
     pub(crate) const MAX: usize = 256;
 
@@ -734,6 +734,10 @@ impl AppView {
         let theme_too = [AppKey::Theme, AppKey::Accent].into_iter().any(|k| batch.get(k).is_some());
         match saved {
             Ok(written) => {
+                // What the file holds now: the next launch's split panes.
+                if let Some(AppValue::Bool(on)) = batch.get(AppKey::Split) {
+                    self.app_settings.split_file = *on;
+                }
                 self.settings.wrote.written(&written);
                 for r in written.iter().filter(|r| r.scope == Scope::App) {
                     self.settings.wrote.put(*r);
@@ -820,7 +824,8 @@ impl AppView {
             AppKey::DashUrl => AppValue::of(s.dash_url.as_deref().map(crate::dash::strip_token)),
             AppKey::UsageRange => AppValue::Str(s.usage_range.key().into()),
             AppKey::UsageHost => str_or_null(s.usage_host.as_deref()),
-            AppKey::Split | AppKey::PickersSource => return None,
+            AppKey::Split => AppValue::Bool(s.split_chosen),
+            AppKey::PickersSource => return None,
         })
     }
 

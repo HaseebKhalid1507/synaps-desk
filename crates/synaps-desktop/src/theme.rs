@@ -36,6 +36,9 @@ use crate::rail::Bucket;
 pub const ENV_ACCENT: &str = "SYNAPS_DESKTOP_ACCENT";
 /// The TUI's own per-process theme variable.
 pub const ENV_THEME: &str = "SYNAPS_THEME";
+/// A Settings row's reason, pinned by [`ENV_THEME`] or [`ENV_ACCENT`].
+pub(crate) const PIN_THEME_ENV: &str = "set by $SYNAPS_THEME";
+pub(crate) const PIN_ACCENT_ENV: &str = "set by $SYNAPS_DESKTOP_ACCENT";
 pub const DEFAULT_THEME: &str = "nord";
 
 /// The accent picker's presets: (tracked label, colour).

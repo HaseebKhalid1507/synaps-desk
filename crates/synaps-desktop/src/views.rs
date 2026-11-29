@@ -12,9 +12,11 @@
 //! dash says it serves that daemon (`/api/info`'s pid and profile are the
 //! `Welcome`'s). Anything unproven is read-only, with the reason shown.
 
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -143,8 +145,14 @@ pub(crate) struct ConfigOrder {
     writing: Option<&'static str>,
     /// The latest value per key, reserved once to [`ConfigOrder::QUEUE`]
     /// (the writable keys).
-    queued: Vec<(&'static str, Option<Box<str>>)>,
+    queued: Vec<Queued>,
 }
+
+/// A queued daemon write: its key and the latest value (`None` unsets).
+type Queued = (&'static str, Option<Box<str>>);
+
+/// PLAN §3.6 Part 2, the daemon write queue: 32 B an entry, plus its value.
+const _: () = assert!(std::mem::size_of::<Queued>() == 32);
 
 /// A write to send: its stamp, key and value (`None` unsets).
 pub(crate) type Send = (u64, &'static str, Option<String>);
@@ -195,7 +203,7 @@ impl ConfigOrder {
     /// The bytes it holds: its queue's reserve and values.
     #[cfg(test)]
     pub(crate) fn retained(&self) -> usize {
-        self.queued.capacity() * std::mem::size_of::<(&'static str, Option<Box<str>>)>()
+        self.queued.capacity() * std::mem::size_of::<Queued>()
             + self.queued.iter().map(|q| q.1.as_ref().map_or(0, |v| v.len())).sum::<usize>()
     }
 
@@ -474,7 +482,7 @@ pub(crate) struct Probe {
     socket: Option<PathBuf>,
     local: Option<Result<(), String>>,
     found: Option<Result<(Target, Source), String>>,
-    reference: Option<crate::settings::Reference>,
+    reference: Option<crate::settings_rows::Reference>,
 }
 
 /// [`Probe`] for the daemon `daemon` (its `Welcome`).
@@ -567,37 +575,253 @@ pub(crate) fn now_ms() -> i64 {
 // ── the panes ─────────────────────────────────────────────────────────────
 
 /// Settings or Usage, drawn from the AppView's state in a view of its own
-/// that GPUI caches: an AppView frame (a session streaming behind it, the
-/// rail's poll, the clock) reuses its last paint. It draws again when
+/// that GPUI caches, drawn [`apart`] from the AppView's frame: an AppView
+/// frame (a session streaming behind it, the rail's poll, the clock)
+/// reuses its last paint. It draws again when
 /// notified ([`AppView::views_changed`], and [`AppView::view_inputs`] for
 /// what it reads of the rest of the app), on a scroll inside it, or when
 /// its bounds change.
 pub(crate) struct ViewPane {
     app: WeakEntity<AppView>,
     kind: Kind,
+    /// Tests: the width its last render laid it out for.
+    #[cfg(test)]
+    pub(crate) drew: f32,
 }
 
 impl ViewPane {
     pub fn new(app: WeakEntity<AppView>, kind: Kind) -> Self {
-        ViewPane { app, kind }
+        ViewPane {
+            app,
+            kind,
+            #[cfg(test)]
+            drew: 0.,
+        }
     }
+}
+
+/// A view pane's slot in what is kept per view pane (its width, its
+/// motion's asks): Settings 0, Usage 1.
+pub(crate) const fn pane_slot(kind: Kind) -> usize {
+    if matches!(kind, Kind::Usage) { 1 } else { 0 }
 }
 
 impl Render for ViewPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.app.upgrade() else { return div().into_any_element() };
+        let slot = pane_slot(self.kind);
+        let me = cx.entity_id();
         let cx: &App = cx;
         let p = crate::theme::palette(cx);
         let vc = ViewCx { view: self.app.clone(), cx };
         let a = app.read(cx);
-        a.fx.in_pane(true);
+        #[cfg(test)]
+        let at = std::time::Instant::now();
+        // Its own pane's width (each view pane is laid out after every
+        // pane's draw, Shady #118 round 2).
+        let width = a.view_width[slot];
+        #[cfg(test)]
+        {
+            self.drew = width;
+        }
+        a.fx.pane_begins(slot, me);
         let el = match self.kind {
-            Kind::Settings => a.render_settings(a.view_width, &p, &vc),
-            Kind::Usage => a.render_usage(a.view_width, &p, &vc),
+            Kind::Settings => a.render_settings(width, &p, &vc),
+            Kind::Usage => a.render_usage(width, &p, &vc),
             Kind::Session | Kind::Worker => div().into_any_element(),
         };
-        a.fx.in_pane(false);
-        el
+        a.fx.in_pane(None);
+        #[cfg(test)]
+        a.fx.pane_ns.set(a.fx.pane_ns.get() + at.elapsed().as_nanos() as u64);
+        // Painted after all of it (its list's items are built as it lays
+        // out): what moved in it asks for its next frame, the pane's own
+        // (`request_animation_frame` notifies the view drawing), with the
+        // app's (Shady #118 R2-A2).
+        let fx = a.fx.clone();
+        div()
+            .size_full()
+            .child(el)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        if fx.pane_frame(slot) {
+                            window.request_animation_frame();
+                        }
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+            .into_any_element()
+    }
+}
+
+/// A view's pane, drawn apart from the AppView's own draw (PLAN §3.6, the
+/// stream gate): laid out in its place in the AppView's tree, its prepaint
+/// and paint deferred to the window's root, clipped where it stands.
+///
+/// A cached view that draws afresh draws every cached view inside it
+/// afresh too: GPUI sets `window.refreshing` while it does (gpui-pre
+/// 0.3.12 `view.rs:570`, read by the cache check at `:558`). So the pane
+/// can't be a cached view inside the AppView's frame: each AppView frame
+/// (the rail's, a session streaming behind the view) would draw it again.
+/// A deferred draw is prepainted from the root (`window.rs:4104`, out of
+/// every view's draw), so the pane's cache holds unless the pane itself
+/// was notified, and it keeps its place in the AppView's dispatch tree
+/// (`defer_draw` records the parent node, `window.rs:4753`): focus, keys
+/// and actions go through the AppView as before.
+///
+/// Deferred, it paints after the whole tree, as a menu does, at priority 0
+/// (every menu, the picker and the palette are 1 or more). What the AppView
+/// draws over a pane (the side panels' and dividers' grabs, the drop layer)
+/// is deferred after it ([`over_panes`]), so it stays on top.
+///
+/// Clipped where it stands for the pointer too ([`Masked`]): a split's
+/// growing pane is laid out at its landed size, its share clipping it, and
+/// what the share hides takes no click, hover or wheel (Shady #118 R2-A1).
+pub(crate) struct Apart {
+    child: Option<AnyElement>,
+    mask: Rc<Cell<Option<ContentMask<Pixels>>>>,
+}
+
+/// `child` drawn apart ([`Apart`]).
+pub(crate) fn apart(child: impl IntoElement) -> Apart {
+    let mask = Rc::new(Cell::new(None));
+    Apart { child: Some(Masked { child: child.into_any_element(), mask: mask.clone() }.into_any_element()), mask }
+}
+
+/// A deferred draw under the clip it was deferred from, in its prepaint as
+/// in its paint. GPUI restores a deferred draw's content mask only to paint
+/// it (gpui-pre 0.3.12 `window.rs:4184–4217`), not to prepaint it
+/// (`:4104–4177`: offsets, rem size and text style only), and a hitbox
+/// keeps the mask it was inserted under (`insert_hitbox`, `:5545–5557`;
+/// `hit_test` intersects with it, `:1169–1184`). Under the mask, the
+/// pane's cached view also takes it into its cache key (`view.rs:546–554`):
+/// a clip that moves draws it again, one that holds reuses it.
+struct Masked {
+    child: AnyElement,
+    /// The content mask where the [`Apart`] stood, set as it defers this.
+    mask: Rc<Cell<Option<ContentMask<Pixels>>>>,
+}
+
+impl IntoElement for Masked {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Masked {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(self.mask.get(), |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(self.mask.get(), |window| self.child.paint(window, cx));
+    }
+}
+
+/// What the AppView draws over the panes, deferred after a pane drawn
+/// [`apart`], as it was drawn after it in the tree.
+pub(crate) fn over_panes(el: impl IntoElement) -> AnyElement {
+    deferred(el).into_any_element()
+}
+
+impl IntoElement for Apart {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Apart {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.as_mut().expect("an element is laid out once").request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let child = self.child.take().expect("an element is prepainted once");
+        let (at, mask) = (window.element_offset(), window.content_mask());
+        self.mask.set(Some(mask));
+        window.defer_draw(child, at, 0, Some(mask));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
     }
 }
 
@@ -608,11 +832,16 @@ pub(crate) struct ViewCx<'a> {
     cx: &'a App,
 }
 
-#[cfg(test)]
 impl<'a> ViewCx<'a> {
-    /// The pane's context, for a bench that draws the page by itself.
-    pub(crate) fn of(view: WeakEntity<AppView>, cx: &'a App) -> Self {
+    /// The pane's context where its render isn't: a list's item, built in
+    /// its layout.
+    pub(crate) fn new(view: WeakEntity<AppView>, cx: &'a App) -> Self {
         ViewCx { view, cx }
+    }
+
+    /// The app, for a closure that outlives the render.
+    pub(crate) fn weak(&self) -> WeakEntity<AppView> {
+        self.view.clone()
     }
 }
 
@@ -730,6 +959,7 @@ impl AppView {
     /// What Settings or Usage shows changed: its pane draws again (and the
     /// AppView, for the rail's foot and the tab strip).
     pub(crate) fn views_changed(&mut self, cx: &mut Context<Self>) {
+        self.settings.touch();
         for p in [self.settings_pane.clone(), self.usage_pane.clone()] {
             p.update(cx, |_, cx| cx.notify());
         }
@@ -746,13 +976,15 @@ impl AppView {
         self.model.daemon.as_ref().map(|d| (&d.version, &d.profile, d.pid)).hash(&mut h);
         match kind {
             Kind::Settings => {
+                // Its own pane's session ([`AppView::settings_session`]).
+                let (tab, live) = self.settings_session();
                 std::mem::discriminant(&self.model.conn).hash(&mut h);
-                self.model.lives[self.panes.cur.live].active.as_ref().map(|a| &a.session_id).hash(&mut h);
-                self.model.tabs.current().map(|t| (t.id, &t.label)).hash(&mut h);
-                (self.model.lives[self.panes.cur.live].transcript.title(), self.model.active_name(self.panes.cur.live)).hash(&mut h);
+                self.model.lives[live].active.as_ref().map(|a| &a.session_id).hash(&mut h);
+                tab.map(|t| (t.id, &t.label)).hash(&mut h);
+                (self.model.lives[live].transcript.title(), self.model.active_name(live)).hash(&mut h);
                 // The system prompt by its allocation, not its text (nit 7:
                 // never hashed whole each frame); a new view is a new one.
-                self.model.lives[self.panes.cur.live]
+                self.model.lives[live]
                     .stats
                     .view
                     .as_ref()
@@ -763,11 +995,12 @@ impl AppView {
                             &v.effort,
                             v.context_window,
                             &v.compaction_model,
-                            (v.api_retries, v.subagent_timeout, v.max_tool_output, v.bash_timeout),
+                            (v.api_retries, v.subagent_timeout, v.max_tool_output, v.bash_timeout, v.bash_max_timeout),
                             prompt,
                         )
                     })
                     .hash(&mut h);
+                self.model.lives[live].stats.warm.as_ref().map(|w| &w.mode).hash(&mut h);
                 (self.panels, self.theme_source, self.accent_source, self.theme_follows_config).hash(&mut h);
             }
             Kind::Usage => self.model.sessions.iter().for_each(|s| s.id.hash(&mut h)),
@@ -801,8 +1034,12 @@ impl AppView {
             self.dash.release(Kind::Usage);
         }
         if !self.open_on_screen(Kind::Settings) {
-            self.settings.reference = None;
-            self.settings.writes.clear();
+            // Out of sight, what it read goes, as before; the tab closed,
+            // its whole view (its rows, list, find and open row) with it.
+            self.settings.release_reads();
+            if !self.open_in_a_pane(Kind::Settings) {
+                self.settings.drop_view();
+            }
             self.dash.config = None;
             self.dash.serves = None;
             self.dash.release(Kind::Settings);
@@ -820,7 +1057,7 @@ impl AppView {
             if self.dash.config.is_none() {
                 self.reread_config(cx);
             }
-            if self.settings.reference.is_none() {
+            if !self.settings.has_reference() {
                 self.read_reference(cx);
             }
         }
@@ -983,7 +1220,7 @@ impl AppView {
             self.dash.serves = None;
             self.dash.answer = Answer::Unknown;
             self.dash.order.reset();
-            self.settings.writes.clear();
+            self.settings.clear_writes();
         }
         if moved {
             // Another store's numbers never stand under this one's header.
@@ -998,7 +1235,7 @@ impl AppView {
         }
         (self.dash.found, self.dash.local) = (p.found, p.local);
         if self.holds(Kind::Settings, ticket) {
-            self.settings.reference = p.reference;
+            self.settings.set_reference(p.reference);
         }
         if p.socket.is_some() {
             self.dash.socket = p.socket;
@@ -1006,7 +1243,7 @@ impl AppView {
         // Settings' REFERENCE values, asked for before this find proved the
         // daemon here, and not brought by it (asked for under a hold
         // Settings let go of since).
-        if std::mem::take(&mut self.dash.want_reference) && self.settings.reference.is_none() {
+        if std::mem::take(&mut self.dash.want_reference) && !self.settings.has_reference() {
             self.read_reference(cx);
         }
         let view = self.model.tabs.view();
@@ -1133,7 +1370,7 @@ impl AppView {
         if self.config_gate().is_err() {
             return;
         }
-        self.settings.writes.insert(key, Write::Sending(crate::settings::shown(key, value.as_deref())));
+        self.settings.write(key, Write::sending(&crate::settings::shown(key, value.as_deref())));
         if let Some(send) = self.dash.order.write(key, value) {
             self.send_write(send, cx);
         }
@@ -1198,7 +1435,7 @@ impl AppView {
                                         v.dash.config = Some(c);
                                     }
                                     if !newer {
-                                        v.settings.writes.remove(key);
+                                        v.settings.unwrite(key);
                                     }
                                 }
                                 Err(e) => {
@@ -1206,7 +1443,8 @@ impl AppView {
                                         v.dash_said(Err(&e), cx);
                                     }
                                     if held && !newer {
-                                        v.settings.writes.insert(key, Write::Refused(v.fail_text(&e)));
+                                        let why = v.fail_text(&e);
+                                        v.settings.write(key, Write::refused(&why));
                                     }
                                 }
                             }
@@ -1256,7 +1494,7 @@ impl AppView {
                 if held {
                     let rows: Vec<_> = self.dash.order.waiting().map(|(k, v)| (k, crate::settings::shown(k, v))).collect();
                     for (k, shown) in rows {
-                        self.settings.writes.insert(k, Write::Sending(shown));
+                        self.settings.write(k, Write::sending(&shown));
                     }
                 }
                 if let Some(n) = self.dash.order.resume() {
@@ -1266,7 +1504,7 @@ impl AppView {
             Err(why) if held => {
                 let why = format!("not sent: {why}");
                 for k in self.dash.order.abandon() {
-                    self.settings.writes.insert(k, Write::Refused(why.clone()));
+                    self.settings.write(k, Write::refused(&why));
                 }
             }
             Err(_) => {}
@@ -1490,7 +1728,7 @@ impl AppView {
                 v.lands(
                     move |v, cx| {
                         if v.holds(Kind::Settings, ticket) {
-                            v.settings.reference = Some(r);
+                            v.settings.set_reference(Some(r));
                             v.views_changed(cx);
                         }
                     },
@@ -1524,7 +1762,7 @@ impl AppView {
 
     /// `kind` is a pane's visible tab, that pane on screen. Open behind
     /// another tab, it isn't.
-    fn visible_on_screen(&self, kind: Kind) -> bool {
+    pub(crate) fn visible_on_screen(&self, kind: Kind) -> bool {
         self.tabs_on_screen().any(|t| t.view() == Some(kind))
     }
 

@@ -96,6 +96,22 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// As Settings shows it: one place for both lists, or each.
+    pub(crate) fn describe(&self) -> String {
+        let at = |w: &Where| match w {
+            Where::DaemonHost => "daemon-host".to_string(),
+            Where::Local => "local".to_string(),
+            Where::Off => "off".to_string(),
+            Where::File(p) => format!("file {}", p.display()),
+            Where::Command(c) => format!("command {c}"),
+        };
+        if self.favorites == self.logins {
+            at(&self.favorites)
+        } else {
+            format!("favorites {} · logins {}", at(&self.favorites), at(&self.logins))
+        }
+    }
+
     pub fn parse(v: Option<&Value>) -> Source {
         let Some(v) = v.filter(|v| !v.is_null()) else { return Source::default() };
         let bad = |why: &str| Source { warning: Some(format!("{SETTING}: {why}; using daemon-host")), ..Source::default() };
