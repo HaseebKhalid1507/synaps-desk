@@ -5161,9 +5161,10 @@ fn the_drop_preview_is_over_a_running_phosphor(cx: &mut TestAppContext) {
 }
 
 /// Shady #120 R3 (the merge's crash, kept fixed): Settings drawn apart in
-/// its own cached pane while the rail's sessions run. The beat-only frames
-/// paint poses of differing lengths (the layer's quads change in number)
-/// and never draw the pane. Then a redraw of the app's view for something
+/// its own cached pane while the rail's sessions run. The beats' frames
+/// (only those the app asks for: no app frame among them) paint poses of
+/// differing lengths (the layer's quads change in number) and never draw
+/// the pane. Then a redraw of the app's view for something
 /// else reuses the pane's cached paint (the pane isn't drawn): the scene
 /// range it recorded is still its own, so its quads are where they were,
 /// the same ones. Twice over. Lock and Phosphor.
@@ -5210,13 +5211,15 @@ fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, styl
         let drawn_before = own(cx);
         assert!(!drawn_before.is_empty(), "{style:?}, round {round}: Settings drew quads");
         let mut lens = std::collections::HashSet::new();
-        for _ in 0..24 {
+        // A second of 144 Hz frames: Phosphor's 8 poses, Lock's 10.
+        for _ in 0..48 {
             for _ in 0..3 {
-                frame_144(cx, window, &view);
+                asked_frame(cx, window, &view);
             }
             lens.insert(cx.update_window(window, |_, w, _| w.painted_quads().len()).expect("the window"));
         }
         let (f1, l1, r1) = meters(cx);
+        assert_eq!(f1, f0, "{style:?}, round {round}: the beats drew app frames");
         assert!(l1 - l0 >= 6, "{style:?}, round {round}: the layer painted the poses ({})", l1 - l0);
         // Lock's turns paint more quads than its holds (Phosphor's poses
         // are the same cells in other colours).
@@ -5232,7 +5235,6 @@ fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, styl
         assert!(f2 > f1, "{style:?}, round {round}: the app's view drawn");
         assert_eq!(r2, r1, "{style:?}, round {round}: Settings' pane reused, not drawn");
         assert_eq!(own(cx), drawn_before, "{style:?}, round {round}: Settings' quads where they were, its paint replayed");
-        let _ = f0;
     }
     crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
 }
