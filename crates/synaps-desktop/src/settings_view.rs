@@ -94,9 +94,9 @@ impl Write {
     }
 }
 
-/// The writes' slots: the 22 daemon keys synaps-dash writes, then the 14
+/// The writes' slots: the 22 daemon keys synaps-dash writes, then the
 /// app keys.
-pub(crate) const WRITES: usize = 36;
+pub(crate) const WRITES: usize = 22 + crate::settings_saved::APP_KEYS;
 
 /// Sends in flight and refusals, a slot per writable key.
 #[derive(Debug)]
@@ -230,6 +230,8 @@ pub(crate) enum Pick {
     Notify,
     /// The cards' remembered choices: on or off (D4, [`crate::recall`]).
     Remember,
+    /// The spinner style ([`crate::spinner`]): applied to every window at once.
+    Spinner,
     Range,
     Host,
 }
@@ -568,6 +570,7 @@ impl AppView {
                     cx.notify();
                 }
             }
+            Pick::Spinner => {}
             Pick::Rail | Pick::Right => {
                 let rail = what == Pick::Rail;
                 let folded = if rail { self.panels.rail_collapsed } else { self.panels.right_collapsed };
@@ -894,6 +897,11 @@ impl AppView {
             }
             None => (level.key().to_string(), None),
         };
+        let style = crate::spinner::style().key();
+        let spinner = match crate::spinner::pinned() {
+            true => (format!("{style} · {} for this run", crate::spinner::PIN), Some(Lock::Pinned(crate::spinner::PIN))),
+            false => (style.to_string(), None),
+        };
         let on = |b: bool| if b { "on" } else { "off" }.to_string();
         let s = &self.app_settings;
         let split_pin = split_env().map(|_| Lock::Pinned("set by $SYNAPS_DESK_SPLIT"));
@@ -908,6 +916,7 @@ impl AppView {
             ),
             (self.panels.text_size.to_string(), None),
             motion,
+            spinner,
             (on(!s.quiet), None),
             (on(self.recall.on()), None),
             (if self.panels.rail_collapsed { "folded" } else { "shown" }.into(), None),
@@ -1702,6 +1711,14 @@ impl AppView {
                 let levels: Vec<SharedString> = crate::motion::Level::ALL.iter().map(|l| SharedString::from(l.key())).collect();
                 self.segmented("motion", Pick::Motion, &levels, Some(&shown), None, p, cx)
             }
+            (AppKey::Spinner, None) => {
+                // Five: closed, its value; open, each family at rest.
+                if open {
+                    extras.push(self.spinner_options(&shown, p, cx));
+                }
+                let k = self.saved_glow(r.id, &shown, false);
+                self.value_button(crate::spinner::SETTING, r.slot(), shown.clone(), k, false, p, cx)
+            }
             (AppKey::Notify, None) => self.segmented(NOTIFY, Pick::Notify, &on_off, Some(&shown), None, p, cx),
             (AppKey::Split, None) => self.segmented("panes.split", Pick::Split, &on_off, Some(&shown), None, p, cx),
             (AppKey::Remember, None) => {
@@ -2116,6 +2133,7 @@ pub(crate) fn row_name(r: &RowState) -> String {
             Some(AppKey::Accent) => "app-accent".into(),
             Some(AppKey::TextSize) => "app-text".into(),
             Some(AppKey::Motion) => "app-motion".into(),
+            Some(AppKey::Spinner) => "app-spinner".into(),
             Some(AppKey::Notify) => "app-notify".into(),
             Some(AppKey::Remember) => "app-recall".into(),
             Some(AppKey::Rail) => "app-rail".into(),

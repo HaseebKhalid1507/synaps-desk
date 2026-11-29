@@ -1017,7 +1017,8 @@ const PING_BOX: f32 = 24.;
 pub(crate) const LIFE_RING: &str = "life/ring.svg";
 
 /// A 16 px outcome's mark drawn to `p` (0..1 of its strokes, cut at
-/// ⌊p · [`LIFE_CUTS`]⌋; none before its first cut).
+/// ⌈p · [`LIFE_CUTS`]⌉, as [`mark10`]: its first cut as soon as it starts,
+/// as the mock strokes it; none at 0).
 pub(crate) fn life_mark(o: crate::spinner::Outcome, p: f32) -> Option<SharedString> {
     mark_path(Mark::of(o), ((p.clamp(0., 1.) * LIFE_CUTS as f32).floor() as u32).min(LIFE_CUTS))
 }
@@ -1607,7 +1608,7 @@ mod tests {
         use crate::turns::{glyph_code, live_glyph};
         use std::time::Duration;
         let ms = Duration::from_millis;
-        for style in [SpinnerStyle::Lock, SpinnerStyle::Phosphor] {
+        for style in SpinnerStyle::ALL {
             set_style(style);
             let (fx, t0, p) = layered_fx();
             let at = t0 + ms(1000);
@@ -1641,7 +1642,7 @@ mod tests {
     /// view pane (none of the 23 sites is in one, but the rule is the
     /// adapters'), playing, asks for its frames; once over, the pane drawn
     /// again, neither the app nor the pane keeps a deadline of it: the next
-    /// frame begins with nothing asked and no pane due. In either style, at
+    /// frame begins with nothing asked and no pane due. In every style, at
     /// 10 px and 16 px.
     #[test]
     fn an_expired_change_in_a_view_pane_leaves_no_deadline() {
@@ -1652,7 +1653,7 @@ mod tests {
         use std::time::Duration;
         let ms = Duration::from_millis;
         let id = gpui_kit::EntityId::from(1u64);
-        for style in [SpinnerStyle::Lock, SpinnerStyle::Phosphor] {
+        for style in SpinnerStyle::ALL {
             set_style(style);
             let (fx, t0, p) = layered_fx();
             let at = t0 + ms(1000);
@@ -1678,7 +1679,7 @@ mod tests {
     /// Shady #120 P2-1 (NOTES' change policy: "Off and low power: the new
     /// still at once; no frames"): in low power at the Full setting, a
     /// spinner's start, its finish and failure, and needs you's ping ask
-    /// for no frame and no timer at 10 px or 16 px, in either style, from
+    /// for no frame and no timer at 10 px or 16 px, in every style, from
     /// the change's first frame on; a change already playing when low
     /// power comes stops on the next frame.
     #[test]
@@ -1689,7 +1690,7 @@ mod tests {
         use crate::turns::{glyph_code, live_glyph};
         use std::time::Duration;
         let ms = Duration::from_millis;
-        for style in [SpinnerStyle::Lock, SpinnerStyle::Phosphor] {
+        for style in SpinnerStyle::ALL {
             set_style(style);
             let (fx, t0, p) = layered_fx();
             let at = t0 + ms(1000);

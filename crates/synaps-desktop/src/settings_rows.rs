@@ -22,7 +22,7 @@ use crate::settings::{self, Cat};
 use crate::settings_effect::{Effect, Evidence};
 use crate::settings_find::{Fields, Found, Rank, Search};
 
-/// The rows' cap: 14 app, 11 session, 89 daemon, 9 facts, 64 providers
+/// The rows' cap: 15 app, 11 session, 89 daemon, 9 facts, 64 providers
 /// and 128 plugins ([`crate::settings_find::MAX_ROWS`]).
 pub(crate) const MAX_ROWS: usize = crate::settings_find::MAX_ROWS;
 pub(crate) const MAX_PROVIDERS: usize = 64;
@@ -42,7 +42,7 @@ pub(crate) const GATE_MAX: usize = 256;
 /// The list's items: every row, 41 heads, the providers' and plugins'
 /// overflow lines, and Often changed's 12 slots and head (PR 11):
 /// reserved once, never more.
-pub(crate) const MAX_ITEMS: usize = 371;
+pub(crate) const MAX_ITEMS: usize = 372;
 const FACTS: usize = 9;
 
 /// Today's seven groups, in their order: the list's sections.
@@ -440,6 +440,11 @@ pub(crate) const APP_ROWS: [(&str, &str, &str); crate::settings_saved::APP_KEYS]
     ("Accent", "accent", "Replaces the theme's “you” and focus colours; never a state."),
     ("Text size", "text_size", "The centre pane's text, in px (Ctrl+= and Ctrl+- step it)."),
     ("Motion", "motion", "Full, reduced (no movement, short fades) or off (nothing animates). Follows the system until you choose."),
+    (
+        "Spinner",
+        crate::spinner::SETTING,
+        "How every running, queued and waiting indicator draws: lock (a reticle), phosphor (the lattice), trace (a comet round the square), shift (a block walking its quarters) or signal (a level meter).",
+    ),
     (
         "Card notifications",
         crate::settings_view::NOTIFY,

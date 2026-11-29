@@ -3559,13 +3559,21 @@ mod tests {
 
     /// A live indicator asks for a frame only where its pose next changes
     /// in the style in force, on the shared quarter-beat grid: Lock running
-    /// 6 times a 5-beat step (9.6 a second), Phosphor every beat (8);
-    /// streaming every beat. Phase-locked: two drawn in a frame read the
-    /// same tick. A frame that draws none asks for nothing.
+    /// 6 times a 5-beat step (9.6 a second), Phosphor every beat (8), Trace
+    /// on 45 of its lap's 48 ticks (30), Shift on 9 of each side's 16 (10),
+    /// Signal every half beat (16); streaming every beat, but Shift's caret
+    /// (15 a second). Phase-locked: two drawn in a frame read the same
+    /// tick. A frame that draws none asks for nothing.
     #[test]
     fn a_live_indicator_wakes_only_on_pose_changes() {
         use crate::spinner::{Pat, SpinnerStyle, TICK, family, set_style};
-        for (style, per_2s) in [(SpinnerStyle::Lock, 22), (SpinnerStyle::Phosphor, 16)] {
+        for (style, per_2s) in [
+            (SpinnerStyle::Lock, 22),
+            (SpinnerStyle::Phosphor, 16),
+            (SpinnerStyle::Trace, 60),
+            (SpinnerStyle::Shift, 21),
+            (SpinnerStyle::Signal, 32),
+        ] {
             set_style(style);
             let t0 = Instant::now();
             let m = Motion::new(t0);
@@ -3589,7 +3597,11 @@ mod tests {
             assert_eq!(wakes.len(), per_2s, "{style:?}: {wakes:?}");
             m.begin_frame(Level::Full, false, at);
             let t = m.live_tick(Pat::Stream).unwrap();
-            assert_eq!(m.demand().1, Some(t0 + TICK * ((t / 4 + 1) * 4)), "{style:?} streaming: every beat");
+            let next = family().next_change(Pat::Stream, t).unwrap();
+            assert_eq!(m.demand().1, Some(t0 + TICK * next), "{style:?} streaming: at its next pose");
+            if style != SpinnerStyle::Shift {
+                assert_eq!(next, (t / 4 + 1) * 4, "{style:?} streaming: every beat");
+            }
             m.begin_frame(Level::Full, false, at + ms(1));
             assert_eq!(m.demand(), (false, None), "nothing running drawn: nothing asked");
         }

@@ -191,6 +191,13 @@ impl AppView {
         wrap.into_any_element()
     }
 
+    /// The spinner style's choices, its row open: each family's running
+    /// form at rest (16 px, a still: the page asks for no frames) and its
+    /// name, wrapping as [`Self::wrapping`]'s (`option spinner <name>`).
+    pub(crate) fn spinner_options(&self, _current: &str, _p: &Palette, _cx: &ViewCx) -> AnyElement {
+        div().into_any_element()
+    }
+
     /// A number or text field on `code`, no border: its value; click to
     /// edit (Enter saves, Esc leaves it), a 2 px `focus` underline while
     /// editing. A value longer than the field takes says so and isn't

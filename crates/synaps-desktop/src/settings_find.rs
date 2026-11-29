@@ -33,9 +33,9 @@ use std::mem::size_of;
 /// The query's bytes and words searched (PLAN §1.7).
 pub(crate) const MAX_BYTES: usize = 256;
 pub(crate) const MAX_WORDS: usize = 16;
-/// The largest legitimate inventory (PLAN §3.6): 14 app, 11 session, 89
+/// The largest legitimate inventory (PLAN §3.6): 15 app, 11 session, 89
 /// config and 9 connection rows, 64 providers and 128 plugins.
-pub(crate) const MAX_ROWS: usize = 315;
+pub(crate) const MAX_ROWS: usize = 316;
 /// A row's hits drawn, at most.
 pub(crate) const HITS_PER_ROW: usize = 8;
 pub(crate) const MAX_HITS: usize = MAX_ROWS * HITS_PER_ROW;
@@ -795,12 +795,18 @@ mod tests {
         rows.iter().map(|r| Fields { label: &r.label, key: &r.key, help: &r.help, value: &r.value, label_cut: false }).collect()
     }
 
-    /// THIS APP's rows, as today's page (and PR 6's three more) words them.
-    const APP: [(&str, &str, &str); 14] = [
+    /// THIS APP's rows, as today's page (and PR 6's three more, and the
+    /// spinner's) words them.
+    const APP: [(&str, &str, &str); 15] = [
         ("Theme", "theme", "One of the Synaps TUI's themes. Following the Synaps config shows the theme its `theme =` names."),
         ("Accent", "accent", "Replaces the theme's “you” and focus colours; never a state."),
         ("Text size", "text_size", "The centre pane's text, in px (Ctrl+= and Ctrl+- step it)."),
         ("Motion", "motion", "Full, reduced (no movement, short fades) or off (nothing animates). Follows the system until you choose."),
+        (
+            "Spinner",
+            "spinner",
+            "How every running, queued and waiting indicator draws: lock (a reticle), phosphor (the lattice), trace (a comet round the square), shift (a block walking its quarters) or signal (a level meter).",
+        ),
         (
             "Card notifications",
             "notify.cards",
@@ -821,8 +827,8 @@ mod tests {
         ("Often changed", "often", "The rows you change most, at the top of All."),
     ];
 
-    /// The largest legitimate inventory (PLAN §3.6), 315 rows: THIS APP's
-    /// 14, the session's 11, the config's 89 (#107's `ALL`), Connection's
+    /// The largest legitimate inventory (PLAN §3.6), 316 rows: THIS APP's
+    /// 15, the session's 11, the config's 89 (#107's `ALL`), Connection's
     /// 9 facts, 64 providers and 128 plugins, their names at 64 bytes.
     fn inventory() -> Vec<Owned> {
         let mut rows: Vec<Owned> = APP.iter().map(|(l, k, h)| row(l, k, h, "")).collect();
