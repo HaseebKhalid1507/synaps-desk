@@ -1503,7 +1503,7 @@ impl AppView {
                     .always()
                     .instant(),
             );
-        Some(deferred(anchored().position(point(px(x), px(top))).child(body)).with_priority(4))
+        Some(deferred(anchored().position(point(px(x), px(top))).child(body)).with_priority(crate::beat::z::PALETTE))
     }
 }
 

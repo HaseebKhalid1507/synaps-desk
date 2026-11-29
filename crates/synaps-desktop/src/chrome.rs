@@ -293,6 +293,21 @@ fn flip_key(rail: &Rail, ix: usize) -> Option<u64> {
     rail.items.get(ix).map(|it| row_key(rail, it).unwrap_or_else(|| rail::flip_id(rail, it)))
 }
 
+/// A rail item on its own `ground` while it slides (over the items it
+/// passes, the lead over all of them): painted first in it, the ground
+/// covers what was drawn before it on the beat layer too, as it does in the
+/// frame ([`crate::motion::Motion::cover`]). Its own glyph, drawn after, is
+/// over it.
+fn covers(fx: &std::rc::Rc<crate::motion::Motion>, ground: Option<Hsla>) -> Option<AnyElement> {
+    let fx = fx.clone();
+    ground.filter(|c| c.a >= 1.).map(move |_| {
+        canvas(|_, _, _| {}, move |b, _, window, _| fx.cover(b.intersect(&window.content_mask().bounds)))
+            .absolute()
+            .inset_0()
+            .into_any_element()
+    })
+}
+
 /// A row's key, if the item is a row.
 pub(crate) fn row_key(rail: &Rail, item: &Item) -> Option<u64> {
     match item {
@@ -732,7 +747,7 @@ impl AppView {
                 let y = ((seed >> (i * 16)) & 0xFFFF) as f32 / 65535. * (h - 3.);
                 out = out.child(div().absolute().left_0().right_0().top(px(y.floor())).h(px(thick)).bg(p.err_mark_ch));
             }
-            return Some(deferred(out).with_priority(5));
+            return Some(deferred(out).with_priority(crate::beat::z::TOP));
         }
         let t = self.link.scan(&self.fx)?;
         let y = (t * (h + 48.)).floor();
@@ -745,7 +760,7 @@ impl AppView {
             self.scan_line = Some(live.run_mark_ch);
         }
         out = out.child(div().absolute().left_0().right_0().top(px(y)).h(px(1.)).bg(live.run_mark_ch));
-        Some(deferred(out).with_priority(5))
+        Some(deferred(out).with_priority(crate::beat::z::TOP))
     }
 
     /// The tracer's line on its way (motion.md §6.2): its head `base` `out`
@@ -784,7 +799,7 @@ impl AppView {
                 .absolute()
                 .size_0(),
             )
-            .with_priority(5),
+            .with_priority(crate::beat::z::TOP),
         )
     }
 
@@ -1741,7 +1756,17 @@ impl AppView {
         let key = flip_key(rail, ix);
         let el = match key.and_then(|k| self.rail_fx.offsets.get(&k)).filter(|_| head) {
             // On its own ground, as a sliding row is: items that cross don't mix.
-            Some(&dy) => div().w_full().relative().top(px(dy)).bg(theme::palette(cx).chrome).child(el).into_any_element(),
+            Some(&dy) => {
+                let ground = theme::palette(cx).chrome;
+                div()
+                    .w_full()
+                    .relative()
+                    .top(px(dy))
+                    .bg(ground)
+                    .children(covers(&self.fx, (dy != 0.).then_some(ground)))
+                    .child(el)
+                    .into_any_element()
+            }
             None => el,
         };
         // A section folding: what follows it rides the fold; its body
@@ -1773,7 +1798,7 @@ impl AppView {
                     .h(vp.height)
                     .overflow_hidden()
                     .child(div().absolute().left_0().top(px(top)).w(vp.width).child(el));
-                div().w_full().h(px(h)).child(deferred(over).with_priority(0)).into_any_element()
+                div().w_full().h(px(h)).child(deferred(over).with_priority(crate::beat::z::APART)).into_any_element()
             }
             None => el,
         }
@@ -2007,6 +2032,7 @@ impl AppView {
             .py(px(8.))
             .cursor_pointer()
             .when_some(fill, |d, c| d.bg(c))
+            .children(covers(&self.fx, fill.filter(|_| flip != 0.)))
             .when_some(bar, |d, (c, f)| d.child(div().absolute().left_0().top_0().h(relative(f)).w(px(if in_tab { 1. } else { 2. })).bg(c)))
             .child(
                 h_flex().relative().top(px(dy)).gap(px(10.)).items_start().child(lead.mt(px(5.))).child(
@@ -2142,6 +2168,7 @@ impl AppView {
             .items_center()
             .cursor_pointer()
             .when_some(fill, |d, c| d.bg(c))
+            .children(covers(&self.fx, fill.filter(|_| flip != 0.)))
             .child(div().flex().flex_none().relative().top(px(dy)).child(glyph::session_live(
                 row.state,
                 Ground::Chrome,
@@ -2332,7 +2359,7 @@ impl AppView {
                         .offset(point(px(self.panel_fx.sides[0].shown + 12. + dx), px(2. + dy)))
                         .child(crate::motion::appear(body, strength)),
                 )
-                .with_priority(2),
+                .with_priority(crate::beat::z::GEAR),
             )
             .into_any_element()
     }

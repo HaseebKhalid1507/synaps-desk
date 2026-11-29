@@ -538,7 +538,7 @@ impl AppView {
         };
         let crate::menu::At::Point(pt) = m.at else { return None };
         let body = crate::menu::render("workers-menu", m, p, AppView::workers_menu_pick, |this, _| this.close_menu(), phase, &self.fx, cx);
-        Some(deferred(anchored().position(pt).snap_to_window_with_margin(px(8.)).child(body)).with_priority(3))
+        Some(deferred(anchored().position(pt).snap_to_window_with_margin(px(8.)).child(body)).with_priority(crate::beat::z::MENU))
     }
 
     /// A menu opened from the keyboard over a tray row whose row is not
@@ -1023,7 +1023,7 @@ mod tests {
     #[test]
     fn a_started_worker_is_not_drawn_running() {
         let r = TrayRow::of(live(Status::Started, ""), false);
-        assert_eq!((r.live, shown(&r)), (Liveness::Started, (Glyph::Idle, "started", "")));
+        assert_eq!((r.live, shown(&r)), (Liveness::Started, (Glyph::Queued, "started", "")));
         let block = glyph::worker(Liveness::of(Some(Status::Started), true, true));
         assert_eq!(glyph::worker(r.live), block, "the tray row and the block agree");
     }

@@ -11,8 +11,17 @@
 //! ([`crate::motion::Site`]); a beat wakes only the [`BeatLayer`], which
 //! paints their rows over the replayed frame and arms the next beat.
 //!
-//! Painted in the root's tree, the layer lies under every deferred element
-//! (menus, the picker, the gear menu), tooltips and drags, as the glyphs do.
+//! The layer is a deferred draw, in its place among the app's ([`z`]):
+//! after the view panes drawn apart, which are cached views inside deferred
+//! draws (the app's cache replays them on a beat, and the range a nested
+//! view recorded holds only while nothing painted before it changes length,
+//! as the layer does from one pose to the next: GPUI keeps that range as it
+//! was, and merging #118 its view panes' replays ran past the scene); and
+//! under what is drawn over the panes, every menu, the picker, the palette,
+//! tooltips and drags, as the glyphs are. A rail row sliding over the rail
+//! is drawn under it too, so the lead's own glyph is over its row; what the
+//! row passes over is cut from the layer's sites as its ground is painted
+//! ([`crate::motion::Motion::cover`]).
 
 use std::rc::Rc;
 
@@ -53,8 +62,33 @@ impl Render for Shell {
             .size_full()
             .child(meter)
             .child(self.app.clone().cached(StyleRefinement::default().size_full()))
-            .child(self.beat.clone())
+            .child(deferred(self.beat.clone()).with_priority(z::BEAT))
     }
+}
+
+/// The window's deferred draws, bottom to top (GPUI paints a lower priority
+/// first, and equal ones in the order they were deferred).
+pub(crate) mod z {
+    /// What the app draws apart from its frame: a view pane ([`crate::views::apart`]),
+    /// a rail row sliding over the rail (a lead).
+    pub(crate) const APART: usize = 0;
+    /// The beat layer ([`super::BeatLayer`]): after the view panes, whose
+    /// cached paint keeps its place in the scene.
+    pub(crate) const BEAT: usize = 1;
+    /// What the app draws over the panes and the glyphs: the drop preview,
+    /// the side panels' and dividers' grabs ([`crate::views::over_panes`]),
+    /// the settle pass on the composer's edge.
+    pub(crate) const OVER: usize = 2;
+    /// The model picker and its scrollbar.
+    pub(crate) const PICKER: usize = 3;
+    /// The gear menu; the rail's readout card.
+    pub(crate) const GEAR: usize = 4;
+    /// Context menus and hover cards.
+    pub(crate) const MENU: usize = 5;
+    /// The command palette, the op log.
+    pub(crate) const PALETTE: usize = 6;
+    /// The window's own: the link lost, its tracer.
+    pub(crate) const TOP: usize = 7;
 }
 
 /// Paints what changes on the beat alone, over the app's cached frame.
@@ -98,4 +132,69 @@ pub(crate) fn open_window(
         cx.new(|_| Shell { app, beat, fx })
     })?;
     Ok((window, built.expect("open_window ran its build closure")))
+}
+
+/// Tests: the quads of a window's last frame, as GPUI composites them
+/// (`Window::painted_quads`): what is drawn over what, not only where.
+#[cfg(test)]
+pub(crate) mod scene {
+    use gpui_kit::*;
+
+    /// `[left, top, right, bottom]`, in logical px.
+    pub(crate) type Rect = [f32; 4];
+
+    /// One quad of the last frame: its draw order (of two that overlap,
+    /// GPUI draws the higher over the lower), its bounds, what of them its
+    /// clip shows, and its fill when solid.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Painted {
+        pub(crate) order: u32,
+        pub(crate) bounds: Rect,
+        pub(crate) shown: Option<Rect>,
+        pub(crate) solid: Option<Hsla>,
+    }
+
+    pub(crate) fn quads(cx: &mut TestAppContext, w: AnyWindowHandle) -> Vec<Painted> {
+        cx.update_window(w, |_, window, _| {
+            let s = window.scale_factor();
+            let r = |b: Bounds<ScaledPixels>| {
+                let (x, y) = (b.origin.x.as_f32() / s, b.origin.y.as_f32() / s);
+                [x, y, x + b.size.width.as_f32() / s, y + b.size.height.as_f32() / s]
+            };
+            window
+                .painted_quads()
+                .into_iter()
+                .map(|q| {
+                    let bounds = r(q.bounds);
+                    Painted { order: q.order, bounds, shown: meet(bounds, r(q.content_mask.bounds)), solid: q.background.as_solid() }
+                })
+                .collect()
+        })
+        .expect("the window")
+    }
+
+    /// Where `a` and `b` overlap, if they do.
+    pub(crate) fn meet(a: Rect, b: Rect) -> Option<Rect> {
+        let m = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+        (m[2] - m[0] > 0.01 && m[3] - m[1] > 0.01).then_some(m)
+    }
+
+    pub(crate) fn area(r: Rect) -> f32 {
+        (r[2] - r[0]) * (r[3] - r[1])
+    }
+
+    /// `[x, y, w, h]` (a debug selector's bounds) as a [`Rect`].
+    pub(crate) fn rect(b: [f32; 4]) -> Rect {
+        [b[0], b[1], b[0] + b[2], b[1] + b[3]]
+    }
+
+    /// `a` lies in `b`, `slack` px around it allowed.
+    pub(crate) fn within(a: Rect, b: Rect, slack: f32) -> bool {
+        a[0] >= b[0] - slack && a[1] >= b[1] - slack && a[2] <= b[2] + slack && a[3] <= b[3] + slack
+    }
+
+    /// The same rect, to a hair.
+    pub(crate) fn same(a: Rect, b: Rect) -> bool {
+        (0..4).all(|i| (a[i] - b[i]).abs() < 0.5)
+    }
 }

@@ -721,9 +721,9 @@ fn a_glow_asks_for_frames_only_while_it_runs(cx: &mut TestAppContext) {
 /// and a plan step's state, sampled on the frames after it publishes: the
 /// text's afterglow is lit at Full through 400 ms and out by 600 (GLOW,
 /// 480 ms), at Reduced lit for its flash only (QUICK, 120 ms: out by 200),
-/// at Off never; the step's glyph turns (`life-turn`, inside its row) at
-/// Full in its first 132 ms (two TURNs) and is over by 200, and at Reduced
-/// and Off never turns at all.
+/// at Off never; the step's glyph plays its spinner family's own change
+/// (`spin-lock-own`, inside its row: Lock's release, the tick written and
+/// cooling over its first 1020 ms) at Full, and at Reduced and Off never.
 #[gpui_kit::test]
 fn a_glow_and_a_glyph_turn_keep_to_their_level_from_the_first_frame(cx: &mut TestAppContext) {
     use crate::motion::Level;
@@ -747,7 +747,7 @@ fn a_glow_and_a_glyph_turn_keep_to_their_level_from_the_first_frame(cx: &mut Tes
         let sample = |cx: &mut TestAppContext| {
             let lit = has(cx, w, format!("block-text {g} lit"));
             let step = bounds(cx, w, format!("block-step {q} s")).expect("the step drawn");
-            let turning = (0..3).filter_map(|n| bounds(cx, w, format!("life-turn {n}"))).any(|b| step.contains(&b.center()));
+            let turning = bounds(cx, w, "spin-lock-own Pat(Run) Mark(Done)".into()).is_some_and(|b| step.contains(&b.center()));
             (lit, turning)
         };
         let mut seen = vec![sample(cx)];
@@ -758,7 +758,7 @@ fn a_glow_and_a_glyph_turn_keep_to_their_level_from_the_first_frame(cx: &mut Tes
         let (lit, turn): (Vec<bool>, Vec<bool>) = seen.into_iter().unzip();
         // At 0, 60, 200, 400 and 600 ms.
         let (want_lit, want_turn) = match level {
-            Level::Full => ([true, true, true, true, false], [true, true, false, false, false]),
+            Level::Full => ([true, true, true, true, false], [true; 5]),
             Level::Reduced => ([true, true, false, false, false], [false; 5]),
             Level::Off => ([false; 5], [false; 5]),
         };
@@ -1109,6 +1109,142 @@ fn a_refold_holds_for_the_input_it_read(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.refold(live, at, cx));
     cx.run_until_parked();
     assert_eq!((started(cx), state(cx)), (n, kept), "kept: nothing ran");
+}
+
+/// Shady #120 R2-P2-1: a re-fold kept for its view while it runs again
+/// (the same history, the input moved on) is of that history only.
+/// Another history: the lookup never shows it, before the board syncs or
+/// after; it is let go of at once (a request asked before the board syncs
+/// too); the old job's stopped end brings nothing back; the new history's
+/// lands. And it goes with another target or store, the view withdrawn,
+/// the store let go of, or its re-fold landing again; the history the
+/// same, its view draws it until then.
+#[gpui_kit::test]
+fn a_kept_refold_goes_with_its_history(cx: &mut TestAppContext) {
+    use cards_spec::board::{Pos, State, Target};
+    use gpui_kit::AppContext as _;
+    use std::cell::Cell;
+    use std::sync::{Arc, Weak};
+    let (w, view) = blocks(cx, 1500.);
+    let live = view.read_with(cx, |v, _| v.panes.cur.live);
+    let (seq, sid) = attachment(cx, &view);
+    // Another store: a second pane on another session.
+    super::blocks_ui_tests::split(cx, w, &view);
+    super::blocks_ui_tests::open_session(cx, w, &view, crate::demo::RAIL, crate::tabs::Place::Current);
+    let other = view.read_with(cx, |v, _| v.panes.cur.live);
+    assert_ne!(other, live, "two stores");
+    // The first pane's session: its events, and a live round of a call.
+    let batch = |evs: Vec<Value>| -> Vec<synaps_client::Event> {
+        evs.into_iter()
+            .map(|e| {
+                let ev = synaps_client::protocol::decode_event(&e).expect("an event");
+                synaps_client::Event::session(seq, sid.clone(), 0, ev, Arc::new(e))
+            })
+            .collect()
+    };
+    let n = Cell::new(0);
+    let call = || {
+        n.set(n.get() + 1);
+        let (tool, ops) =
+            (format!("toolu_k{}", n.get()), json!([{"op":"patch","id":"now","set":{"detail": format!("moved on {}", n.get())}}]));
+        vec![
+            llm(json!({"kind": "llm", "llm": "tool_use_start", "tool_name": "cards_block", "tool_id": tool})),
+            llm(json!({"kind": "llm", "llm": "tool_use", "tool_name": "cards_block", "tool_id": tool, "input": block_input(ops.clone())})),
+            llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": tool, "result": block_receipt(&ops)})),
+        ]
+    };
+    // A live turn (its history `messages`): its last call, a revision that
+    // reads the whole input, the one asked.
+    let at = Cell::new(Target::Outcome(Pos::event(0)));
+    let live_turn = |cx: &mut TestAppContext, messages: Option<Vec<Value>>| {
+        let mut evs = vec![json!({"ev": "turn_started", "turn_baseline": 13, "trigger": "user", "user_text": "go on"})];
+        evs.extend(call());
+        view.update(cx, |v, cx| {
+            if let Some(m) = &messages {
+                v.model.lives[live].transcript.apply_history(m);
+            }
+            v.apply_batch(batch(evs), cx);
+        });
+        cx.run_until_parked();
+        settle(cx, w, 8);
+        at.set(view.read_with(cx, |v, _| {
+            let i = v.model.lives[live].transcript.blocks_input().expect("blocks");
+            assert!(i.live_len() > 0, "a live turn");
+            Target::Revision(Pos::event(i.history_len + i.live_len() - 1))
+        }));
+    };
+    let shown = |v: &AppView| v.refold_shown(live, at.get()).and_then(|d| d.state.as_ref().ok()?.as_ref().map(Arc::downgrade));
+    let shows = |cx: &mut TestAppContext, old: &Weak<State>| view.read_with(cx, |v, _| shown(v).is_some_and(|s| s.ptr_eq(old)));
+    // Finished, then the input moved on (the same history), asked again
+    // as its view's frame does: kept, and shown while it runs again.
+    let kept = |cx: &mut TestAppContext| -> Weak<State> {
+        view.update(cx, |v, cx| v.refold(live, at.get(), cx));
+        cx.run_until_parked();
+        let old = view.read_with(cx, |v, _| shown(v)).expect("finished");
+        let evs = batch(call());
+        view.update(cx, |v, cx| {
+            v.apply_batch(evs, cx);
+            v.sync_board(live, cx);
+            v.refold(live, at.get(), cx);
+        });
+        assert!(shows(cx, &old), "the same history: its view draws the last one while it runs again");
+        old
+    };
+    let gone = |old: &Weak<State>| old.strong_count() == 0;
+    live_turn(cx, None);
+    // Another target.
+    let old = kept(cx);
+    view.update(cx, |v, cx| v.refold(live, Target::Outcome(Pos::event(0)), cx));
+    assert!(gone(&old), "another target: let go of");
+    cx.run_until_parked();
+    // Another store's.
+    let old = kept(cx);
+    view.update(cx, |v, cx| v.refold(other, Target::Outcome(Pos::event(0)), cx));
+    assert!(gone(&old), "another store's: let go of");
+    cx.run_until_parked();
+    // The view withdrawn.
+    let old = kept(cx);
+    view.update(cx, |v, _| v.refold_cancel());
+    assert!(gone(&old), "withdrawn: let go of");
+    cx.run_until_parked();
+    // Its re-fold landing again.
+    let old = kept(cx);
+    cx.run_until_parked();
+    assert!(gone(&old) && view.read_with(cx, |v, _| shown(v)).is_some(), "landed again: the new one, the last let go of");
+    // The store let go of.
+    let old = kept(cx);
+    view.update(cx, |v, _| v.board_out(live));
+    assert!(gone(&old), "the store let go of: so is it");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    // Another history, a request asked before the board syncs.
+    let history = synaps_client::synthetic::blocks_history();
+    let old = kept(cx);
+    view.update(cx, |v, cx| {
+        v.model.lives[live].transcript.apply_history(&history[..4]);
+        v.refold(live, at.get(), cx);
+    });
+    assert!(gone(&old), "another history, asked again before the board syncs: let go of");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    // Another history: the lookup, before the board syncs and after.
+    live_turn(cx, Some(history.clone()));
+    let old = kept(cx);
+    let epoch = view.read_with(cx, |v, _| v.model.lives[live].transcript.blocks_epoch());
+    view.update(cx, |v, _| v.model.lives[live].transcript.apply_history(&history[..4]));
+    assert_ne!(view.read_with(cx, |v, _| v.model.lives[live].transcript.blocks_epoch()), epoch, "another history");
+    assert!(!shows(cx, &old), "another history, its board not synced yet: the old one's never shown");
+    view.update(cx, |v, cx| v.sync_board(live, cx));
+    assert!(gone(&old), "another history: let go of at once");
+    // The frame drawn before any task has run, its view asking again.
+    view.update(cx, |v, cx| v.refold(live, at.get(), cx));
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    assert!(gone(&old) && !shows(cx, &old), "the frame between: nothing of the old history");
+    // The old job's stopped end, then the new history's re-fold.
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert!(gone(&old), "the old job's stopped end brings nothing back");
+    assert!(view.read_with(cx, |v, _| v.refolds.done.as_ref().is_some_and(|d| d.target == at.get())), "the new history's landed");
 }
 
 /// An edit preview is built as its file's calls commit, never as rows

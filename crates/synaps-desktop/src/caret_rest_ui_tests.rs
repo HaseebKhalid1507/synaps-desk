@@ -137,6 +137,15 @@ fn runs(seen: &[bool]) -> String {
     out.join(", ")
 }
 
+/// A Settings field's extra frames as the focus comes (the row's hover
+/// fading in under the click): 4. On main it counted 6 because the
+/// lattice's beat timer, a beat ahead, fired early in the test's executor
+/// during the page's setup, and every app frame until the clock passed it
+/// was drawn at its instant (`Motion::tick`), 123 ms late for the fade;
+/// the spinners' grid has no wake there (and a beat wake that far ahead is
+/// no longer a frame's instant), so the fade is drawn on the clock.
+const SETTINGS_EXTRA: u64 = 4;
+
 /// From `wake`, just now: the caret blinks a half on and a half off, its
 /// first phase the kit's for `wake`, and rests on 10 s after it. The app
 /// draws a frame for each change of it (20) and `extra` of the route's own
@@ -185,7 +194,7 @@ fn settings_find_caret_rests_then_wakes(cx: &mut TestAppContext) {
     click(cx, w, "settings-find");
     let find_box = view.read_with(cx, |v, _| v.settings_find.clone());
     assert!(keys(cx, w, &find_box), "the find box has the keys");
-    blinks_then_rests(cx, w, view, Wake::Focus, 6, "Settings' find, clicked");
+    blinks_then_rests(cx, w, view, Wake::Focus, SETTINGS_EXTRA, "Settings' find, clicked");
     type_in(cx, w, "dash");
     blinks_then_rests(cx, w, view, Wake::Edit, 0, "Settings' find, a key");
     click(cx, w, "settings-find");
@@ -205,7 +214,7 @@ fn settings_value_caret_rests_then_wakes(cx: &mut TestAppContext) {
     let value = view.read_with(cx, |v, _| v.settings_input.clone());
     assert_ne!(value.entity_id(), before, "opened: a field made for it (`new_field`)");
     assert!(keys(cx, w, &value), "the value field has the keys");
-    blinks_then_rests(cx, w, view, Wake::Focus, 6, "a value field, the focus come to it");
+    blinks_then_rests(cx, w, view, Wake::Focus, SETTINGS_EXTRA, "a value field, the focus come to it");
     type_in(cx, w, "/x");
     blinks_then_rests(cx, w, view, Wake::Edit, 0, "a value field, a key");
     click(cx, w, "field-dash-url");
@@ -223,7 +232,7 @@ fn settings_hex_caret_rests_then_wakes(cx: &mut TestAppContext) {
     click(cx, w, "picker-hex");
     let hex = view.read_with(cx, |v, _| v.hex_input.clone());
     assert!(keys(cx, w, &hex), "the hex field has the keys");
-    blinks_then_rests(cx, w, view, Wake::Focus, 6, "the accent's hex field, clicked");
+    blinks_then_rests(cx, w, view, Wake::Focus, SETTINGS_EXTRA, "the accent's hex field, clicked");
     type_in(cx, w, "#35");
     blinks_then_rests(cx, w, view, Wake::Edit, 0, "the accent's hex field, a key");
 }

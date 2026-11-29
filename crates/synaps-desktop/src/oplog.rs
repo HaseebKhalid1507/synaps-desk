@@ -757,7 +757,7 @@ impl AppView {
             .child(div().h(px(1.)).bg(p.frame))
             .child(list)
             .child(div().h(px(8.)));
-        Some(deferred(anchored().position(point(px(x), px(TOP))).child(body)).with_priority(4).into_any_element())
+        Some(deferred(anchored().position(point(px(x), px(TOP))).child(body)).with_priority(crate::beat::z::PALETTE).into_any_element())
     }
 }
 

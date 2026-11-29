@@ -4975,6 +4975,280 @@ fn the_drop_preview_glides_at_full_and_jumps_at_reduced_and_off(cx: &mut TestApp
     let _ = client.shutdown();
 }
 
+/// Shady #120 R3-P2-1: a tab dragged over a pane draws its drop preview
+/// over the pane, a see-through veil (the accent at 16 %) and its label on
+/// an opaque backing. A running indicator under them, painted by the beat
+/// layer, is drawn under both in GPUI's composite: tinted by the veil, hidden
+/// where the backing is. In app frames and in beat-only frames (the app's
+/// frame and the preview replayed, the layer painting the next pose), over
+/// a second of poses. Lock and Phosphor.
+fn the_drop_preview_is_over_a_running_indicator(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) {
+    use crate::beat::scene::{self, meet, rect, same, within};
+    crate::spinner::set_style(style);
+    let (window, view, client, _a, _attaches, _events) = on_a_in(cx, &format!("dnd-over-{}", style.key()), attached(A, None), (760., 800.));
+    // One pane about 420 px wide (the rail at its widest): a row dropped on its edge
+    // is refused (no room to split it), so the preview is the centre's
+    // with the reason on its label, whose backing then reaches over the
+    // column's left.
+    view.update(cx, |v, cx| {
+        v.panels.rail_width = Some(312);
+        cx.notify();
+    });
+    frame(cx, window);
+    let p0 = view.read_with(cx, |v, _| v.panes.cur.id);
+    level(cx, crate::motion::Level::Full);
+    // 30 calls running in A's transcript.
+    view.update(cx, |v, cx| {
+        let t = &mut v.model.transcript;
+        t.apply(&SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ResponseStart) });
+        for k in 0..30 {
+            let id = format!("over-run-{k}");
+            t.apply(&SessionEvent::Stream {
+                event: StreamEvent::Llm(LlmEvent::ToolUseStart { tool_name: "bash".into(), tool_id: id.clone() }),
+            });
+            t.apply(&SessionEvent::Stream {
+                event: StreamEvent::Llm(LlmEvent::ToolUse {
+                    tool_name: "bash".into(),
+                    tool_id: id.clone(),
+                    input: json!({"command": format!("cargo test -p crate{k}")}),
+                }),
+            });
+            t.apply(&SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolStarted { tool_id: id }) });
+        }
+        v.sync_list();
+        v.list.scroll_to_end();
+        cx.notify();
+    });
+    for _ in 0..40 {
+        frame_144(cx, window, &view);
+    }
+    let runs = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            v.fx.sites()
+                .iter()
+                .filter(|s| s.beat == crate::motion::Beat::Life(crate::spinner::Pat::Run))
+                .map(|s| (f32::from(s.origin.x), f32::from(s.origin.y)))
+                .collect::<Vec<_>>()
+        })
+    };
+    // The label's backing is 15 px into the preview, 4 px into the body:
+    // one call's indicator scrolled to its middle.
+    let want = f32::from(in_body(cx, window, p0, 0., 0.).y) + 4. + 15. + 4.;
+    for _ in 0..4 {
+        let near =
+            runs(cx).into_iter().map(|o| o.1).min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs())).expect("a running call drawn");
+        if (near - want).abs() < 0.5 {
+            break;
+        }
+        view.update(cx, |v, cx| {
+            v.list.scroll_by(px(near - want));
+            cx.notify();
+        });
+        for _ in 0..10 {
+            frame_144(cx, window, &view);
+        }
+    }
+    let row = view.read_with(cx, |v, _| {
+        v.rail.rail.rows.iter().find(|r| r.action == crate::named::RowAction::Attach(B.into())).map(|r| r.key).expect("B's row")
+    });
+    let from = mid(cx, window, format!("rail-row {row}"));
+    let at = in_body(cx, window, p0, 0.03, 0.5);
+    drag_to(cx, window, from, at, gpui_kit::Modifiers::default(), false);
+    for _ in 0..80 {
+        frame_144(cx, window, &view);
+    }
+    assert_eq!(
+        view.read_with(cx, |v, _| v.dnd.hint.map(|h| (h.pane, h.zone))),
+        Some((p0, Some(crate::dnd::Zone::Center))),
+        "the edge refused: the centre"
+    );
+    assert!(drawn(cx, window, "drop-label-note".into()).is_some(), "the reason on the label");
+    // What of the running indicators' quads meet the veil, and the backing.
+    let check = |cx: &mut TestAppContext, what: &str| -> (usize, usize) {
+        let preview = rect(drawn(cx, window, "drop-preview".into()).expect("the preview"));
+        let label = rect(drawn(cx, window, "drop-label".into()).expect("its label"));
+        let quads = scene::quads(cx, window);
+        let veil = quads
+            .iter()
+            .filter(|q| same(q.bounds, preview) && q.solid.is_some_and(|c| c.a > 0. && c.a < 0.5))
+            .max_by_key(|q| q.order)
+            .unwrap_or_else(|| panic!("{style:?} {what}: the veil at {preview:?}"));
+        let chip = quads
+            .iter()
+            .filter(|q| {
+                within(q.bounds, label, 0.5) && (q.bounds[3] - q.bounds[1] - 24.).abs() < 0.5 && q.solid.is_some_and(|c| c.a > 0.999)
+            })
+            .max_by_key(|q| q.order)
+            .unwrap_or_else(|| panic!("{style:?} {what}: the label's backing in {label:?}"));
+        let (over, back) = (veil.shown.expect("the veil shows"), chip.shown.expect("the backing shows"));
+        let boxes: Vec<_> = runs(cx).into_iter().map(|o| [o.0, o.1, o.0 + crate::glyph::LIFE, o.1 + crate::glyph::LIFE]).collect();
+        assert!(
+            boxes.iter().any(|b| meet(*b, back).is_some()),
+            "{style:?} {what}: a running indicator under the label ({back:?}): {boxes:?}"
+        );
+        let (mut veiled, mut backed) = (0, 0);
+        for b in boxes.iter().filter(|b| meet(**b, over).is_some()) {
+            for q in quads.iter().filter(|q| within(q.bounds, *b, 4.)) {
+                let Some(shown) = q.shown else { continue };
+                if meet(shown, over).is_some() {
+                    veiled += 1;
+                    assert!(
+                        q.order < veil.order,
+                        "{style:?} {what}: an indicator's quad at {shown:?} (order {}) over the veil (order {})",
+                        q.order,
+                        veil.order
+                    );
+                }
+                if meet(shown, back).is_some() {
+                    backed += 1;
+                    assert!(
+                        q.order < chip.order,
+                        "{style:?} {what}: an indicator's quad at {shown:?} (order {}) over the label's backing (order {})",
+                        q.order,
+                        chip.order
+                    );
+                }
+            }
+        }
+        (veiled, backed)
+    };
+    let (mut app, mut beat) = ([0, 0], [0, 0]);
+    let meters = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.fx.frames(), v.fx.layer_paints.get()));
+    let mut was = meters(cx);
+    for k in 0..24 {
+        // Only what is asked for draws (the layer's beats); every other
+        // step ends on a frame of the app's view too.
+        for _ in 0..6 {
+            asked_frame(cx, window, &view);
+        }
+        if k % 2 == 1 {
+            frame_144(cx, window, &view);
+        } else {
+            asked_frame(cx, window, &view);
+        }
+        let now = meters(cx);
+        let kind = if now.0 != was.0 {
+            Some(&mut app)
+        } else if now.1 != was.1 {
+            Some(&mut beat)
+        } else {
+            None
+        };
+        was = now;
+        if let Some(n) = kind {
+            let (v, b) = check(cx, &format!("{k}"));
+            n[0] += v;
+            n[1] += b;
+        }
+    }
+    assert!(app[0] > 0 && app[1] > 0, "{style:?}: app frames with an indicator's quads under the veil and the backing: {app:?}");
+    assert!(beat[0] > 0 && beat[1] > 0, "{style:?}: beat-only frames with an indicator's quads under the veil and the backing: {beat:?}");
+    key(cx, window, "escape");
+    mouse_m(cx, window, at, "up", gpui_kit::Modifiers::default());
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+#[gpui_kit::test]
+fn the_drop_preview_is_over_a_running_lock(cx: &mut TestAppContext) {
+    the_drop_preview_is_over_a_running_indicator(cx, crate::spinner::SpinnerStyle::Lock);
+}
+
+#[gpui_kit::test]
+fn the_drop_preview_is_over_a_running_phosphor(cx: &mut TestAppContext) {
+    the_drop_preview_is_over_a_running_indicator(cx, crate::spinner::SpinnerStyle::Phosphor);
+}
+
+/// Shady #120 R3 (the merge's crash, kept fixed): Settings drawn apart in
+/// its own cached pane while the rail's sessions run. The beats' frames
+/// (only those the app asks for: no app frame among them) paint poses of
+/// differing lengths (the layer's quads change in number) and never draw
+/// the pane. Then a redraw of the app's view for something
+/// else reuses the pane's cached paint (the pane isn't drawn): the scene
+/// range it recorded is still its own, so its quads are where they were,
+/// the same ones. Twice over. Lock and Phosphor.
+fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) {
+    use crate::beat::scene::{self, rect, within};
+    crate::spinner::set_style(style);
+    let (window, view) = demo_split(cx, 1440., 900.);
+    level(cx, crate::motion::Level::Full);
+    key(cx, window, "ctrl-\\");
+    land(cx, window, &view);
+    let kept = view.read_with(cx, |v, _| v.reading_order()[0]);
+    view.update(cx, |v, cx| {
+        v.focus_pane(kept, crate::pane::KeysTo::Pane, cx);
+        v.model.tabs.open_view(crate::tabs::Kind::Settings);
+        v.reconcile(None);
+        for s in v.model.sessions.iter_mut() {
+            (s.busy, s.subagents_running) = (true, 0);
+        }
+        v.model.rail_gen += 1;
+        cx.notify();
+    });
+    for _ in 0..120 {
+        frame_144(cx, window, &view);
+    }
+    assert!(view.read_with(cx, |v, _| v.model.tabs.view().is_some()), "Settings on screen");
+    assert!(
+        view.read_with(cx, |v, _| v.fx.sites().iter().any(|s| matches!(s.beat, crate::motion::Beat::Spin(_)))),
+        "{style:?}: the rail's sessions spin"
+    );
+    let pane = rect(drawn(cx, window, format!("pane {}", kept.index())).expect("Settings' pane drawn"));
+    // Settings' quads, in order of where they are.
+    let own = |cx: &mut TestAppContext| {
+        let mut q: Vec<[i32; 4]> = scene::quads(cx, window)
+            .iter()
+            .filter(|q| within(q.bounds, pane, 0.) && q.shown.is_some())
+            .map(|q| q.bounds.map(|v| (v * 4.).round() as i32))
+            .collect();
+        q.sort();
+        q
+    };
+    let meters = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.fx.frames(), v.fx.layer_paints.get(), v.fx.pane_renders.get()));
+    for round in 0..2 {
+        let (f0, l0, r0) = meters(cx);
+        let drawn_before = own(cx);
+        assert!(!drawn_before.is_empty(), "{style:?}, round {round}: Settings drew quads");
+        let mut lens = std::collections::HashSet::new();
+        // A second of 144 Hz frames: Phosphor's 8 poses, Lock's 10.
+        for _ in 0..48 {
+            for _ in 0..3 {
+                asked_frame(cx, window, &view);
+            }
+            lens.insert(cx.update_window(window, |_, w, _| w.painted_quads().len()).expect("the window"));
+        }
+        let (f1, l1, r1) = meters(cx);
+        assert_eq!(f1, f0, "{style:?}, round {round}: the beats drew app frames");
+        assert!(l1 - l0 >= 6, "{style:?}, round {round}: the layer painted the poses ({})", l1 - l0);
+        // Lock's turns paint more quads than its holds (Phosphor's poses
+        // are the same cells in other colours).
+        if style == crate::spinner::SpinnerStyle::Lock {
+            assert!(lens.len() >= 2, "{style:?}, round {round}: the poses differ in length: {lens:?}");
+        }
+        assert_eq!(r1, r0, "{style:?}, round {round}: the beats drew Settings' pane");
+        assert_eq!(own(cx), drawn_before, "{style:?}, round {round}: Settings' quads as they were, after the beats");
+        // Something else redraws the app's view.
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let (f2, _, r2) = meters(cx);
+        assert!(f2 > f1, "{style:?}, round {round}: the app's view drawn");
+        assert_eq!(r2, r1, "{style:?}, round {round}: Settings' pane reused, not drawn");
+        assert_eq!(own(cx), drawn_before, "{style:?}, round {round}: Settings' quads where they were, its paint replayed");
+    }
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+}
+
+#[gpui_kit::test]
+fn a_cached_view_pane_keeps_its_paint_across_locks_poses(cx: &mut TestAppContext) {
+    a_cached_view_pane_keeps_its_paint_across_poses(cx, crate::spinner::SpinnerStyle::Lock);
+}
+
+#[gpui_kit::test]
+fn a_cached_view_pane_keeps_its_paint_across_phosphors_poses(cx: &mut TestAppContext) {
+    a_cached_view_pane_keeps_its_paint_across_poses(cx, crate::spinner::SpinnerStyle::Phosphor);
+}
+
 /// Shady #48 r2 L1 and L2, finish gate #48 r2 N1 and N2: a rail row
 /// dropped on an edge at Full, frame by frame at 144 Hz, its session's
 /// prompt up as it attaches early in the flight.
