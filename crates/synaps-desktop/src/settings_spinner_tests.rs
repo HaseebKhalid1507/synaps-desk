@@ -3,10 +3,11 @@
 //! past four choices, its row's options; the find; the saved file and its
 //! receipt; a run's pin read-only).
 
-use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Hsla, Pixels, ScaledPixels, TestAppContext};
 
-use super::settings_continuity_tests::{NARROW, Page, click, drawn, find, page, painted, saved};
+use super::settings_continuity_tests::{NARROW, Page, click, drawn, find, mouse, page, painted, saved};
 use super::{open_at, settle};
+use crate::settings_controls::hex;
 use crate::spinner::{SpinnerStyle, set_pinned, set_style, style};
 
 /// The saved file's spinner, as the next launch reads it (`main.rs`).
@@ -135,4 +136,214 @@ fn the_spinner_choices_ask_for_no_frames(cx: &mut TestAppContext) {
     click(cx, w, "dropdown spinner");
     assert!(drawn(cx, w, "spin-signal-preview"), "open");
     assert_eq!(quiet(cx), (0, sites), "open: no app frame, no site of its own");
+}
+
+// ── what the row is drawn in (Shady #121 P2) ──────────────────────────
+
+/// The fill painted last whose bounds are `b`'s: what `b` is drawn on.
+fn fill(cx: &mut TestAppContext, w: AnyWindowHandle, b: Bounds<Pixels>) -> Hsla {
+    cx.update_window(w, |_, window, _| {
+        let k = window.scale_factor();
+        let same = |q: &Bounds<ScaledPixels>| {
+            (q.origin.x.0 - f32::from(b.origin.x) * k).abs() < 0.5
+                && (q.origin.y.0 - f32::from(b.origin.y) * k).abs() < 0.5
+                && (q.size.width.0 - f32::from(b.size.width) * k).abs() < 0.5
+                && (q.size.height.0 - f32::from(b.size.height) * k).abs() < 0.5
+        };
+        window.painted_quads().iter().rev().filter(|q| same(&q.bounds)).find_map(|q| q.background.as_solid())
+    })
+    .expect("the window")
+    .unwrap_or_else(|| panic!("nothing painted at {b:?}"))
+}
+
+/// The colours painted inside `b` (a preview's quads).
+fn inside(cx: &mut TestAppContext, w: AnyWindowHandle, b: Bounds<Pixels>) -> Vec<Hsla> {
+    cx.update_window(w, |_, window, _| {
+        let k = window.scale_factor();
+        let (x0, y0) = (f32::from(b.origin.x) * k - 0.5, f32::from(b.origin.y) * k - 0.5);
+        let (x1, y1) = (f32::from(b.right()) * k + 0.5, f32::from(b.bottom()) * k + 0.5);
+        window
+            .painted_quads()
+            .iter()
+            .filter(|q| {
+                let q = q.bounds;
+                q.origin.x.0 >= x0 && q.origin.y.0 >= y0 && (q.origin.x + q.size.width).0 <= x1 && (q.origin.y + q.size.height).0 <= y1
+            })
+            .filter_map(|q| q.background.as_solid())
+            .collect()
+    })
+    .expect("the window")
+}
+
+/// Every colour of `a` is near one of `b`'s, and back.
+fn alike(a: &[Hsla], b: &[Hsla]) -> bool {
+    use crate::spinner::near;
+    a.iter().all(|x| b.iter().any(|y| near(*x, *y))) && b.iter().all(|y| a.iter().any(|x| near(*x, *y)))
+}
+
+fn rgb(c: Hsla) -> u32 {
+    let c = gpui_kit::Rgba::from(c);
+    let b = |v: f32| (v * 255.).round() as u32;
+    (b(c.r) << 16) | (b(c.g) << 8) | b(c.b)
+}
+
+/// `c` reads on `g` at `floor`.
+fn reads(c: Hsla, g: Hsla, floor: f64, what: &str) {
+    let r = crate::theme::contrast(rgb(c), rgb(g));
+    assert!(r >= floor, "{what}: {} on {} is {r:.2}:1, under {floor}", hex(c), hex(g));
+}
+
+/// `sel`'s place, painted this frame.
+fn at(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Bounds<Pixels> {
+    painted(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not painted"))
+}
+
+/// The page in `theme` with `accent` (as its picker applies one).
+fn themed(cx: &mut TestAppContext, w: AnyWindowHandle, theme: &str, accent: Option<u32>) -> crate::theme::Palette {
+    let raw = crate::theme::builtin(theme).expect("a built-in").1;
+    cx.update(|cx| {
+        let text = cx.global::<crate::theme::Scheme>().choice.text;
+        crate::theme::apply(crate::theme::Choice { theme: theme.into(), raw, accent, text }, cx);
+    });
+    settle(cx, w, 8);
+    cx.update(|cx| crate::theme::palette(cx))
+}
+
+/// A spinner choice's preview as painted (`spin-<style>-preview`) is the
+/// family's pose mixed on the ground it is painted on now (at rest,
+/// hovered or pressed), and its strokes read there.
+fn preview_on(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle, g: Hsla, p: &crate::theme::Palette, what: &str) {
+    let sel = format!("spin-{}-preview", s.key());
+    let b = at(cx, w, &sel);
+    let painted = inside(cx, w, b);
+    let (strokes, all) = crate::settings_controls::tests::preview(s, p.ctl_mark, g);
+    let quads: Vec<Hsla> = {
+        let mut rec = crate::spinner::Recorder::new(1.);
+        s.family().pose(
+            &mut rec,
+            crate::spinner::LIFE,
+            crate::spinner::Pat::Run,
+            None,
+            crate::spinner::Ink { mark: p.ctl_mark, ground: g },
+        );
+        rec.prims.iter().filter(|x| matches!(x, crate::spinner::Prim::Quad(..))).map(|x| x.color()).collect()
+    };
+    assert!(alike(&painted, &quads), "{what}: {sel} is not mixed on {}: painted {painted:?}, on its ground {quads:?}", hex(g));
+    assert!(!all.is_empty() && !strokes.is_empty(), "{what}: {sel} draws its strokes");
+    for c in strokes {
+        reads(c, g, crate::theme::MARK, &format!("{what}: {sel}'s stroke"));
+    }
+}
+
+/// The Spinner row in `theme` with `accent` reads (Shady #121 P2): its
+/// value (and `▾`) on the button's ground, at rest and hovered; open, each
+/// choice's name on its ground (the current one's ink on `raised`, the
+/// others' at rest, the hovered one's, the pressed one's) and its preview
+/// mixed on the ground it is painted on, its strokes at `MARK`. And the
+/// row the button and the choices came from (Text size) reads as well.
+fn the_row_reads(cx: &mut TestAppContext, theme: &str, accent: Option<u32>) {
+    use crate::settings_controls::{Under, ground};
+    use crate::theme::TEXT;
+    set_style(SpinnerStyle::Lock);
+    let pg = page(cx, &format!("spinner-reads-{theme}"), NARROW);
+    let w = pg.w;
+    let p = themed(cx, w, theme, accent);
+    find(cx, w, "spinner");
+    // Closed: the value, in `ctl_fg` (its afterglow over), `▾` dim.
+    let b = at(cx, w, "dropdown spinner");
+    assert!(drawn(cx, w, &format!("fg spinner {} {}", hex(p.ctl_fg), hex(p.ctl_dim))), "{theme}: the value in ctl_fg, ▾ in ctl_dim");
+    for (u, how) in [(Under::Rest, "at rest"), (Under::Hover, "hovered")] {
+        if u == Under::Hover {
+            mouse(cx, w, b.center(), false);
+            settle(cx, w, 8);
+        }
+        let g = fill(cx, w, b);
+        assert!(
+            crate::spinner::near(g, ground(&p, false, u)),
+            "{theme}: the button {how} on {}, not {}",
+            hex(g),
+            hex(ground(&p, false, u))
+        );
+        reads(p.ctl_fg, g, TEXT, &format!("{theme}: the value {how}"));
+        reads(p.ctl_dim, g, TEXT, &format!("{theme}: ▾ {how}"));
+    }
+    click(cx, w, "dropdown spinner");
+    mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), false);
+    settle(cx, w, 8);
+    // Open, at rest: Lock the current one.
+    for s in SpinnerStyle::ALL {
+        let on = s == SpinnerStyle::Lock;
+        let fg = if on { p.ink } else { p.ctl_fg };
+        let b = at(cx, w, &format!("option spinner {}", s.key()));
+        let g = fill(cx, w, b);
+        let want = ground(&p, on, Under::Rest);
+        assert!(crate::spinner::near(g, want), "{theme}: {s:?} on {}, not {}", hex(g), hex(want));
+        assert!(drawn(cx, w, &format!("label spinner {} {}", s.key(), hex(fg))), "{theme}: {s:?}'s name in {}", hex(fg));
+        reads(fg, g, TEXT, &format!("{theme}: {s:?}'s name"));
+        preview_on(cx, w, s, g, &p, &format!("{theme}: {s:?} at rest"));
+    }
+    // Hovered, then pressed (held: not picked): Trace, whose track is its
+    // faintest stroke (26 %), the one its ground shows through most.
+    let tr = at(cx, w, "option spinner trace");
+    mouse(cx, w, tr.center(), false);
+    settle(cx, w, 8);
+    let g = fill(cx, w, tr);
+    assert!(crate::spinner::near(g, ground(&p, false, Under::Hover)), "{theme}: hovered on {}", hex(g));
+    reads(p.ctl_fg, g, TEXT, &format!("{theme}: a hovered name"));
+    preview_on(cx, w, SpinnerStyle::Trace, g, &p, &format!("{theme}: hovered"));
+    let ev = gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: tr.center(),
+        modifiers: gpui_kit::Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseDown(ev));
+    settle(cx, w, 8);
+    let g = fill(cx, w, tr);
+    assert!(crate::spinner::near(g, ground(&p, false, Under::Press)), "{theme}: pressed on {}", hex(g));
+    reads(p.ctl_fg, g, TEXT, &format!("{theme}: a pressed name"));
+    preview_on(cx, w, SpinnerStyle::Trace, g, &p, &format!("{theme}: pressed"));
+    // Let go off it: nothing picked.
+    mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), true);
+    let ev = gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)),
+        modifiers: gpui_kit::Modifiers::default(),
+        click_count: 1,
+    };
+    super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseUp(ev));
+    settle(cx, w, 8);
+    assert_eq!(style(), SpinnerStyle::Lock, "{theme}: let go elsewhere, not picked");
+    // The row whose button and choices these are: Text size.
+    find(cx, w, "text size");
+    let b = at(cx, w, "dropdown text-size");
+    reads(p.ctl_fg, fill(cx, w, b), TEXT, &format!("{theme}: text size's value"));
+    click(cx, w, "dropdown text-size");
+    let now = cx.update(|cx| cx.global::<crate::theme::Scheme>().choice.text).to_string();
+    for t in crate::theme::TEXT_STEPS {
+        let (t, on) = (t.to_string(), t.to_string() == now);
+        let fg = if on { p.ink } else { p.ctl_fg };
+        let b = at(cx, w, &format!("option text-size {t}"));
+        let g = fill(cx, w, b);
+        assert!(drawn(cx, w, &format!("label text-size {t} {}", hex(fg))), "{theme}: text size {t} in {}", hex(fg));
+        reads(fg, g, TEXT, &format!("{theme}: text size {t}"));
+    }
+}
+
+#[gpui_kit::test]
+fn the_spinner_row_reads_in_paper(cx: &mut TestAppContext) {
+    the_row_reads(cx, "paper", None);
+}
+
+/// Gruvbox: its code surface is lighter than the selected row; MILITECH's
+/// gold, the accent's mark there.
+#[gpui_kit::test]
+fn the_spinner_row_reads_in_gruvbox_with_an_accent(cx: &mut TestAppContext) {
+    the_row_reads(cx, "gruvbox", Some(0xf4b400));
+}
+
+#[gpui_kit::test]
+fn the_spinner_row_reads_in_night_city(cx: &mut TestAppContext) {
+    the_row_reads(cx, "night-city", None);
 }

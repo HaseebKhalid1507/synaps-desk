@@ -654,6 +654,11 @@ roles! {
     // on the chrome (`raised`), the card (`card_hi`), and the two filled
     // buttons. (A run row's press waits for its row roles, Q1.)
     press_ch, press_k, btn_press, warn_press,
+    // Settings' controls (a choice, an open row's choices, the value button,
+    // a field), on `well` at rest, `raised` selected or hovered, `press_ch`
+    // pressed: a label, a dim one, and the accent as a mark (a spinner
+    // style's preview), each reading on all three.
+    ctl_fg, ctl_dim, ctl_mark,
     // The chrome, on `bg` and the raised row: text, then marks.
     prose_ch, dim_ch, header, warn_ch, run_ch, unread_ch, open_ch, ready_ch, err_ch, cost_ch, ok_ch, edit_ch, write_ch, bash_ch,
     sub_name, sub_status, sub_done, sub_time,
@@ -1117,6 +1122,8 @@ pub fn resolve(t: &Raw, accent: Option<u32>) -> (Roles, Vec<Check>) {
     ] {
         f.log.push(Check { role, from: card_d, color: c, grounds: texts[on].clone(), floor: TEXT });
     }
+    // Settings' controls: today's colours (tests first: not yet floored).
+    (r.ctl_fg, r.ctl_dim, r.ctl_mark) = (r.prose, r.dim, r.acc);
     (r, f.log)
 }
 
@@ -3496,6 +3503,8 @@ mod tests {
             "wash_wait_pk",
             "ask_flush",
             "out_press",
+            // Settings' controls: the accent as a mark (a spinner's preview).
+            "ctl_mark",
         ];
         for (name, raw) in palettes::THEMES {
             let (a, base) = resolve(&raw, None);

@@ -1185,7 +1185,7 @@ impl AppView {
                     .h(px(32.))
                     .px(px(10.))
                     .items_center()
-                    .bg(p.code)
+                    .bg(crate::settings_controls::ground(p, false, crate::settings_controls::Under::Rest))
                     .debug_selector(|| "settings-find".into())
                     .child(
                         div()
@@ -1869,10 +1869,10 @@ impl AppView {
                     .px(px(16.))
                     .flex()
                     .items_center()
-                    .bg(p.code)
+                    .bg(crate::settings_controls::ground(p, false, crate::settings_controls::Under::Rest))
                     .cursor_pointer()
-                    .hover(|d| d.bg(p.raised))
-                    .child(mono("Choose…", 13., p.prose))
+                    .hover(|d| d.bg(crate::settings_controls::ground(p, false, crate::settings_controls::Under::Hover)))
+                    .child(mono("Choose…", 13., p.ctl_fg))
                     .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
             )
             .into_any_element()

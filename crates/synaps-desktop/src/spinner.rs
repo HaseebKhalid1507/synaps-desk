@@ -534,8 +534,21 @@ pub(crate) trait Family: Sync {
 
 // ── shared drawing ────────────────────────────────────────────────────
 
+#[cfg(test)]
+thread_local! {
+    /// While a test listens: where each [`shot`] asked of a change starts
+    /// and ends (where its drawing may turn on or off).
+    pub(crate) static SEAMS: std::cell::RefCell<Option<Vec<Duration>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// `ease` at `(t - delay) / dur`, clamped: 0 before, 1 after.
 pub(crate) fn shot(t: Duration, delay: Duration, dur: Duration, e: &gpui_kit::base::motion::Easing) -> f32 {
+    #[cfg(test)]
+    SEAMS.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            v.extend([delay, delay + dur]);
+        }
+    });
     if t <= delay {
         return 0.;
     }
@@ -1077,6 +1090,89 @@ mod tests {
             }
         }
         set_style(SpinnerStyle::Lock);
+    }
+
+    /// Signal's cancellation hands its floor to the dash at 150 ms (Shady
+    /// #121 P3: neither drew at exactly 150 ms, and the 4 ms sweep steps
+    /// over it): drawn at it, and a microsecond either side, from both
+    /// live sources at both sizes.
+    #[test]
+    fn signal_cancelled_is_drawn_at_its_handoff() {
+        let (ink, tones) = ink();
+        set_style(SpinnerStyle::Signal);
+        for n in [16., 10.] {
+            for from in [Pat::Run, Pat::Stream] {
+                let ch = Change {
+                    from: Show::Pat(from),
+                    to: Show::Mark(Outcome::Cancelled),
+                    old: ink.mark,
+                    new: ink.mark,
+                    ground: ink.ground,
+                    tones,
+                    old_tick: Some(5),
+                    new_tick: Some(9),
+                };
+                for t in [ms(150) - Duration::from_micros(1), ms(150), ms(150) + Duration::from_micros(1)] {
+                    let mut p = Probe::new(ink.ground);
+                    let moving = change(&mut p, n, &ch, t, Level::Full, true);
+                    assert!(moving.is_some() && p.lit > 0, "{n} {from:?} → cancelled: blank at {t:?}");
+                }
+            }
+        }
+        set_style(SpinnerStyle::Lock);
+    }
+
+    /// A change is never a blank box at its seams either: where each ease
+    /// it asks starts and ends (every [`shot`], read off the 4 ms sweep),
+    /// at it and a microsecond either side; every family, both sizes,
+    /// every change the app makes, every level.
+    #[test]
+    fn a_box_is_never_blank_at_a_changes_seams() {
+        let (ink, tones) = ink();
+        let pats = [Pat::Run, Pat::Stream, Pat::Queued, Pat::Needs, Pat::Reconnect].map(Show::Pat);
+        let marks = [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Cancelled, Outcome::Limit].map(Show::Mark);
+        let us = Duration::from_micros(1);
+        let mut blank = Vec::new();
+        for s in SpinnerStyle::ALL {
+            set_style(s);
+            for n in [16., 10.] {
+                for from in pats.iter().chain(&marks) {
+                    for to in pats.iter().chain(&marks) {
+                        let ch = Change {
+                            from: *from,
+                            to: *to,
+                            old: ink.mark,
+                            new: ink.mark,
+                            ground: ink.ground,
+                            tones,
+                            old_tick: Some(5),
+                            new_tick: Some(9),
+                        };
+                        for level in Level::ALL {
+                            let len = change_len(&ch, level, true);
+                            SEAMS.with(|s| *s.borrow_mut() = Some(Vec::new()));
+                            let mut t = Duration::ZERO;
+                            while t < len {
+                                let _ = change(&mut Probe::new(ink.ground), n, &ch, t, level, true);
+                                t += ms(4);
+                            }
+                            let mut seams = SEAMS.with(|s| s.borrow_mut().take()).unwrap_or_default();
+                            seams.sort();
+                            seams.dedup();
+                            for at in seams.iter().flat_map(|&x| [x.checked_sub(us), Some(x), Some(x + us)]).flatten().filter(|&x| x < len)
+                            {
+                                let mut p = Probe::new(ink.ground);
+                                if change(&mut p, n, &ch, at, level, true).is_some() && p.lit == 0 {
+                                    blank.push(format!("{s:?} {n} {from:?} → {to:?} {level:?}: blank at {at:?}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set_style(SpinnerStyle::Lock);
+        assert!(blank.is_empty(), "{} blank:\n{}", blank.len(), blank.join("\n"));
     }
 
     /// What a pose lights: the cells off the ground (beyond 2/255 of it),
