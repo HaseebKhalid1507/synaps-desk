@@ -700,7 +700,10 @@ impl AppView {
             .absolute()
             .inset_0(),
         );
-        Some(deferred(anchored().anchor(Anchor::BottomLeft).position(pt).snap_to_window_with_margin(px(8.)).child(body)).with_priority(3))
+        Some(
+            deferred(anchored().anchor(Anchor::BottomLeft).position(pt).snap_to_window_with_margin(px(8.)).child(body))
+                .with_priority(crate::beat::z::MENU),
+        )
     }
 }
 

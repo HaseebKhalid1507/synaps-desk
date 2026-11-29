@@ -852,6 +852,30 @@ pub(crate) struct Site {
     pub(crate) beat: Beat,
 }
 
+impl Site {
+    /// Where its glyph can paint: its box, and half again around it (a
+    /// turn's corners, a breath).
+    fn reach(&self) -> Bounds<Pixels> {
+        let n = px(if matches!(self.beat, Beat::Life(_)) { crate::glyph::LIFE } else { 10. });
+        Bounds::new(self.origin - point(n / 2., n / 2.), size(n * 2., n * 2.))
+    }
+}
+
+/// What of `m` is left beside `cover`: up to four rects (above it, below
+/// it, and left and right of it between).
+fn beside(m: Bounds<Pixels>, cover: Bounds<Pixels>) -> impl Iterator<Item = Bounds<Pixels>> {
+    let c = m.intersect(&cover);
+    let (t, b) = (c.top(), c.bottom());
+    [
+        Bounds::from_corners(m.origin, point(m.right(), t)),
+        Bounds::from_corners(point(m.left(), b), m.bottom_right()),
+        Bounds::from_corners(point(m.left(), t), point(c.left(), b)),
+        Bounds::from_corners(point(c.right(), t), point(m.right(), b)),
+    ]
+    .into_iter()
+    .filter(|r| r.size.width > px(0.) && r.size.height > px(0.))
+}
+
 /// Who the one timer wakes: the app's view (a frame of its own) or only
 /// the beat layer (the beat, over the cached frame).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1163,6 +1187,7 @@ pub(crate) fn pass(fx: &Rc<Motion>, p: f32, mark: Hsla, ground: Hsla) -> AnyElem
     // ancestors (GPUI's `deferred` draws with no content mask): none clips
     // the composer's edge (Shady #17 R3-L1).
     deferred(div().absolute().left_0().right_0().bottom_0().h(px(1.)).debug_selector(|| "settle-pass".into()).child(line))
+        .with_priority(crate::beat::z::OVER)
         .into_any_element()
 }
 
@@ -1671,6 +1696,31 @@ impl Motion {
                 m.origin.y = cover.bottom().min(bottom);
                 m.size.height = bottom - m.origin.y;
             }
+        }
+    }
+
+    /// An opaque ground painted over what was drawn so far (a rail row on
+    /// its own ground while it slides, over the rows it passes): the beat
+    /// layer, painted after it ([`crate::beat::z`]), paints none of the
+    /// glyphs recorded so far under it (Shady #120 R3-P2-1). Each site
+    /// whose clip meets `cover` keeps what of its clip is beside it, the
+    /// pieces its glyph can reach; one wholly under it goes. The glyphs
+    /// recorded after (the row's own) are drawn over it. [`Self::cover_top`]
+    /// is the sticky band's exact case.
+    pub(crate) fn cover(&self, cover: Bounds<Pixels>) {
+        let mut sites = self.sites.borrow_mut();
+        if !sites.iter().any(|s| s.mask.bounds.intersects(&cover)) {
+            return;
+        }
+        for s in std::mem::take(&mut *sites) {
+            if !s.mask.bounds.intersects(&cover) {
+                sites.push(s);
+                continue;
+            }
+            let reach = s.reach();
+            sites.extend(
+                beside(s.mask.bounds, cover).filter(|r| r.intersects(&reach)).map(|bounds| Site { mask: ContentMask { bounds }, ..s }),
+            );
         }
     }
 
@@ -3423,6 +3473,64 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// Shady #120 R3-P2-1: an opaque ground painted over what was drawn
+    /// cuts itself out of every site recorded so far. A site's clip keeps
+    /// what is beside the ground (above, below, left, right), the pieces
+    /// its glyph can reach; a glyph wholly under it goes; one in another
+    /// clip, or recorded after it (the row's own), is untouched.
+    #[test]
+    fn a_cover_cuts_itself_out_of_the_sites_drawn_before_it() {
+        use super::{Beat, Site};
+        use gpui_kit::{Bounds, ContentMask, Hsla, Pixels};
+        let m = Motion::new(Instant::now());
+        let r = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let site = |x: f32, y: f32, mask: Bounds<Pixels>, beat: Beat| Site {
+            origin: point(px(x), px(y)),
+            mask: ContentMask { bounds: mask },
+            mark: Hsla::default(),
+            ground: Hsla::default(),
+            beat,
+        };
+        let rail = r(0., 0., 300., 800.);
+        let spin = Beat::Spin(crate::glyph::Glyph::Run);
+        // Above the ground, under it, across its top edge; in another clip.
+        m.site(site(22., 100., rail, spin));
+        m.site(site(22., 410., rail, spin));
+        m.site(site(22., 396., rail, spin));
+        m.site(site(400., 410., r(320., 0., 600., 800.), Beat::Life(crate::spinner::Pat::Run)));
+        m.cover(r(0., 400., 300., 52.));
+        // The row's own glyph, recorded after its ground.
+        m.site(site(22., 413., rail, spin));
+        let got: Vec<(f32, f32, Bounds<Pixels>)> =
+            m.sites().iter().map(|s| (f32::from(s.origin.x), f32::from(s.origin.y), s.mask.bounds)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (22., 100., r(0., 0., 300., 400.)),
+                (22., 396., r(0., 0., 300., 400.)),
+                (400., 410., r(320., 0., 600., 800.)),
+                (22., 413., rail),
+            ],
+            "above: what is above the ground; under it: gone; across its edge: above it; another clip, the row's own: untouched"
+        );
+        // A ground narrower than the clip, in its middle: what is left
+        // around it, in reach of the glyph.
+        let m = Motion::new(Instant::now());
+        m.site(site(100., 100., r(0., 0., 300., 300.), Beat::Life(crate::spinner::Pat::Run)));
+        m.cover(r(95., 95., 20., 20.));
+        let pieces: Vec<Bounds<Pixels>> = m.sites().iter().map(|s| s.mask.bounds).collect();
+        assert_eq!(
+            pieces,
+            vec![r(0., 0., 300., 95.), r(0., 115., 300., 185.), r(0., 95., 95., 20.), r(115., 95., 185., 20.)],
+            "above, below, left and right of it"
+        );
+        let m = Motion::new(Instant::now());
+        m.site(site(10., 10., r(0., 0., 300., 300.), spin));
+        m.cover(r(100., 100., 20., 20.));
+        let pieces: Vec<Bounds<Pixels>> = m.sites().iter().map(|s| s.mask.bounds).collect();
+        assert_eq!(pieces, vec![r(0., 0., 300., 100.)], "only the pieces its glyph can reach: above it");
     }
 
     /// The frame's instant around [`super::EARLY`] (Shady #120's

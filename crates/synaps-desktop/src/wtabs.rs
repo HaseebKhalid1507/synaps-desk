@@ -942,7 +942,7 @@ impl AppView {
         };
         let At::Point(pt) = m.at else { return None };
         let body = crate::menu::render("worker-menu", m, p, AppView::menu_pick, |this, _| this.close_menu(), phase, &self.fx, cx);
-        Some(deferred(anchored().position(pt).snap_to_window_with_margin(px(8.)).child(body)).with_priority(3))
+        Some(deferred(anchored().position(pt).snap_to_window_with_margin(px(8.)).child(body)).with_priority(crate::beat::z::MENU))
     }
 
     /// The menu, if opened from the keyboard over tray row `id`: drawn by
@@ -959,7 +959,10 @@ impl AppView {
                 .absolute()
                 .left(px(24.))
                 .top_0()
-                .child(deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(body)).with_priority(3))
+                .child(
+                    deferred(anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(body))
+                        .with_priority(crate::beat::z::MENU),
+                )
                 .into_any_element(),
         )
     }

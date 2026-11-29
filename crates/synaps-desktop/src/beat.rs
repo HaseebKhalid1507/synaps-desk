@@ -11,15 +11,17 @@
 //! ([`crate::motion::Site`]); a beat wakes only the [`BeatLayer`], which
 //! paints their rows over the replayed frame and arms the next beat.
 //!
-//! Deferred at priority 0, it paints after the app's own priority-0
-//! deferred draws (a view pane drawn apart, what is drawn over the panes,
-//! a rail row sliding over the rail): a view pane is a cached view inside
-//! a deferred draw, which the app's cache replays on a beat, and the range
-//! it recorded holds only while nothing painted before it changes length,
-//! as the layer does from one pose to the next (GPUI keeps a nested view's
-//! range as it was; merging #118, its view panes' replays ran past the
-//! scene). Under every menu, the picker and the palette (priority 1 and
-//! up), tooltips and drags, as the glyphs are.
+//! The layer is a deferred draw, in its place among the app's ([`z`]):
+//! after the view panes drawn apart, which are cached views inside deferred
+//! draws (the app's cache replays them on a beat, and the range a nested
+//! view recorded holds only while nothing painted before it changes length,
+//! as the layer does from one pose to the next: GPUI keeps that range as it
+//! was, and merging #118 its view panes' replays ran past the scene); and
+//! under what is drawn over the panes, every menu, the picker, the palette,
+//! tooltips and drags, as the glyphs are. A rail row sliding over the rail
+//! is drawn under it too, so the lead's own glyph is over its row; what the
+//! row passes over is cut from the layer's sites as its ground is painted
+//! ([`crate::motion::Motion::cover`]).
 
 use std::rc::Rc;
 
@@ -60,8 +62,33 @@ impl Render for Shell {
             .size_full()
             .child(meter)
             .child(self.app.clone().cached(StyleRefinement::default().size_full()))
-            .child(deferred(self.beat.clone()).with_priority(0))
+            .child(deferred(self.beat.clone()).with_priority(z::BEAT))
     }
+}
+
+/// The window's deferred draws, bottom to top (GPUI paints a lower priority
+/// first, and equal ones in the order they were deferred).
+pub(crate) mod z {
+    /// What the app draws apart from its frame: a view pane ([`crate::views::apart`]),
+    /// a rail row sliding over the rail (a lead).
+    pub(crate) const APART: usize = 0;
+    /// The beat layer ([`super::BeatLayer`]): after the view panes, whose
+    /// cached paint keeps its place in the scene.
+    pub(crate) const BEAT: usize = 1;
+    /// What the app draws over the panes and the glyphs: the drop preview,
+    /// the side panels' and dividers' grabs ([`crate::views::over_panes`]),
+    /// the settle pass on the composer's edge.
+    pub(crate) const OVER: usize = 2;
+    /// The model picker and its scrollbar.
+    pub(crate) const PICKER: usize = 3;
+    /// The gear menu; the rail's readout card.
+    pub(crate) const GEAR: usize = 4;
+    /// Context menus and hover cards.
+    pub(crate) const MENU: usize = 5;
+    /// The command palette, the op log.
+    pub(crate) const PALETTE: usize = 6;
+    /// The window's own: the link lost, its tracer.
+    pub(crate) const TOP: usize = 7;
 }
 
 /// Paints what changes on the beat alone, over the app's cached frame.

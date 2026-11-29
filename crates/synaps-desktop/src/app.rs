@@ -8178,7 +8178,7 @@ impl AppView {
         };
         let crate::menu::At::Point(pt) = m.at else { return None };
         let body = crate::menu::render("session-menu", m, p, AppView::session_menu_pick, |this, _| this.close_menu(), phase, &self.fx, cx);
-        Some(deferred(anchored().position(pt).snap_to_window_with_margin(px(8.)).child(body)).with_priority(3))
+        Some(deferred(anchored().position(pt).snap_to_window_with_margin(px(8.)).child(body)).with_priority(crate::beat::z::MENU))
     }
 
     /// The worker on screen as the composer foot says it: its state as its
@@ -11232,11 +11232,14 @@ impl Render for AppView {
             .children(drop_layer.into_iter().map(crate::views::over_panes))
             .children(retired)
             .when(self.picker_open, |d| {
-                d.child(deferred(self.render_picker(&p, if view.is_some() { Side::Open(0.) } else { right }, cx)).with_priority(1))
-                    .child(deferred(self.bars.picker.bar(crate::scrollbar::Ground::Chrome)).with_priority(1))
+                d.child(
+                    deferred(self.render_picker(&p, if view.is_some() { Side::Open(0.) } else { right }, cx))
+                        .with_priority(crate::beat::z::PICKER),
+                )
+                .child(deferred(self.bars.picker.bar(crate::scrollbar::Ground::Chrome)).with_priority(crate::beat::z::PICKER))
             })
             .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
-                d.child(deferred(self.render_gear_menu(rail == Side::Strip, &p, cx)).with_priority(2))
+                d.child(deferred(self.render_gear_menu(rail == Side::Strip, &p, cx)).with_priority(crate::beat::z::GEAR))
             })
             .children(self.render_menu_at_point(&p, cx))
             .children(self.render_session_menu(&p, cx))

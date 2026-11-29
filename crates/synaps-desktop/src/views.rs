@@ -672,10 +672,11 @@ impl Render for ViewPane {
 /// (`defer_draw` records the parent node, `window.rs:4753`): focus, keys
 /// and actions go through the AppView as before.
 ///
-/// Deferred, it paints after the whole tree, as a menu does, at priority 0
-/// (every menu, the picker and the palette are 1 or more). What the AppView
-/// draws over a pane (the side panels' and dividers' grabs, the drop layer)
-/// is deferred after it ([`over_panes`]), so it stays on top.
+/// Deferred, it paints after the whole tree, as a menu does, first of all
+/// ([`crate::beat::z::APART`]): under the beat layer, every menu, the picker
+/// and the palette. What the AppView draws over a pane (the side panels'
+/// and dividers' grabs, the drop layer) is deferred over the beat layer
+/// ([`over_panes`]), so it stays on top of the pane and the glyphs.
 ///
 /// Clipped where it stands for the pointer too ([`Masked`]): a split's
 /// growing pane is laid out at its landed size, its share clipping it, and
@@ -761,10 +762,12 @@ impl Element for Masked {
     }
 }
 
-/// What the AppView draws over the panes, deferred after a pane drawn
-/// [`apart`], as it was drawn after it in the tree.
+/// What the AppView draws over the panes, deferred over a pane drawn
+/// [`apart`] (as it was drawn after it in the tree) and over the beat
+/// layer: a glyph under the drop preview is tinted by its veil and hidden
+/// by its label's backing (Shady #120 R3-P2-1).
 pub(crate) fn over_panes(el: impl IntoElement) -> AnyElement {
-    deferred(el).into_any_element()
+    deferred(el).with_priority(crate::beat::z::OVER).into_any_element()
 }
 
 impl IntoElement for Apart {
@@ -809,7 +812,7 @@ impl Element for Apart {
         let child = self.child.take().expect("an element is prepainted once");
         let (at, mask) = (window.element_offset(), window.content_mask());
         self.mask.set(Some(mask));
-        window.defer_draw(child, at, 0, Some(mask));
+        window.defer_draw(child, at, crate::beat::z::APART, Some(mask));
     }
 
     fn paint(
