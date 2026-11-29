@@ -43,6 +43,7 @@ fn find_highlights_the_hit(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "hit-cache_keepwarm"), "a hit run in its row");
     assert!(drawn(cx, w, "hits cache_keepwarm label = keep|warm"), "the label's words lit");
     assert!(drawn(cx, w, "hits cache_keepwarm key = keep|warm"), "the key's");
+    super::settings_continuity_tests::wheel_to(cx, w, "row session-keepwarm");
     assert!(drawn(cx, w, "hit-keepwarm") && drawn(cx, w, "hits keepwarm label = keep|warm"), "the session's row too");
     settings(cx, w, &view, "");
     view.update(cx, |v, cx| {

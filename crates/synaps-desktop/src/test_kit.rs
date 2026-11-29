@@ -76,6 +76,8 @@ mod settings_pane_ui_tests;
 mod settings_rows_ui_tests;
 #[path = "settings_saved_tests.rs"]
 mod settings_saved_tests;
+#[path = "settings_scopes_ui_tests.rs"]
+mod settings_scopes_ui_tests;
 #[path = "settings_spinner_tests.rs"]
 mod settings_spinner_tests;
 #[path = "settings_tests.rs"]

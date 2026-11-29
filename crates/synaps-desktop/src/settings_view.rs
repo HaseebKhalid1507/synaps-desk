@@ -321,6 +321,16 @@ impl SettingsView {
         }
     }
 
+    /// Tests: every container's reserved capacity (the churn's gate, PLAN
+    /// §4): the rows, the list's items, the find's walk and hits, the local
+    /// config's values.
+    #[cfg(test)]
+    pub(crate) fn capacities(&self) -> Vec<usize> {
+        let (walk, hits) = self.search.capacities();
+        let reference = self.reference.as_ref().and_then(|r| r.values.as_ref().ok()).map_or(0, Vec::capacity);
+        vec![self.inv.rows.capacity(), self.results.items.capacity(), walk, hits, reference]
+    }
+
     /// Bytes held (PLAN §3.6 Part 1), field by field: a field added later
     /// doesn't compile until it is counted. The list's own tree is GPUI's
     /// (Part 4), measured by `retained_view_misses_no_heap_owner`.
