@@ -48,6 +48,14 @@ pub(crate) enum SpinnerStyle {
     /// The lattice, evolved: a diagonal front of light crosses the 3×3
     /// grid and decays behind it ([`crate::lattice`]).
     Phosphor,
+    /// A comet runs the edge of the idle square, stretching round the
+    /// corners and closing up ([`crate::trace`]).
+    Trace,
+    /// One solid block walks the four quarters of its box, its leading
+    /// edge reaching, the trailing edge following ([`crate::shift`]).
+    Shift,
+    /// A level meter: a wave runs through capped bars ([`crate::signal`]).
+    Signal,
 }
 
 /// The settings file's key (`settings.json`).
@@ -56,12 +64,17 @@ pub(crate) const SETTING: &str = "spinner";
 pub(crate) const ENV: &str = "SYNAPS_DESK_SPINNER";
 
 impl SpinnerStyle {
-    pub(crate) const ALL: [SpinnerStyle; 2] = [SpinnerStyle::Lock, SpinnerStyle::Phosphor];
+    /// The mock's order: the default first, then the page's.
+    pub(crate) const ALL: [SpinnerStyle; 5] =
+        [SpinnerStyle::Lock, SpinnerStyle::Phosphor, SpinnerStyle::Trace, SpinnerStyle::Shift, SpinnerStyle::Signal];
 
     pub(crate) fn key(self) -> &'static str {
         match self {
             SpinnerStyle::Lock => "lock",
             SpinnerStyle::Phosphor => "phosphor",
+            SpinnerStyle::Trace => "trace",
+            SpinnerStyle::Shift => "shift",
+            SpinnerStyle::Signal => "signal",
         }
     }
 
@@ -73,6 +86,9 @@ impl SpinnerStyle {
         match self {
             SpinnerStyle::Lock => &crate::lock::Lock,
             SpinnerStyle::Phosphor => &crate::lattice::Phosphor,
+            SpinnerStyle::Trace => &crate::trace::Trace,
+            SpinnerStyle::Shift => &crate::shift::Shift,
+            SpinnerStyle::Signal => &crate::signal::Signal,
         }
     }
 
@@ -95,6 +111,20 @@ thread_local! {
     /// The style in force on the UI thread (every paint is on it; a test's
     /// window is its test's thread, so each test has its own).
     static STYLE: Cell<SpinnerStyle> = const { Cell::new(SpinnerStyle::Lock) };
+    /// The style is the run's ([`ENV`]): Settings shows it, read-only.
+    static PINNED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What pinned it, in Settings' words (its locked row).
+pub(crate) const PIN: &str = "set by $SYNAPS_DESK_SPINNER";
+
+/// The run's [`ENV`] chose the style.
+pub(crate) fn pinned() -> bool {
+    PINNED.with(Cell::get)
+}
+
+pub(crate) fn set_pinned(on: bool) {
+    PINNED.with(|c| c.set(on));
 }
 
 /// The style in force.
@@ -231,6 +261,9 @@ pub(crate) trait Pen {
     fn sprite(&mut self, path: SharedString, x: f32, y: f32, s: f32, c: Hsla);
     /// Device pixels a px.
     fn scale(&self) -> f32;
+    /// `f` drawn clipped to the rect (`x`, `y`, `w`, `h`) of the box (Shift's
+    /// stamp wiping its mark across).
+    fn clip(&mut self, x: f32, y: f32, w: f32, h: f32, f: &mut dyn FnMut(&mut dyn Pen));
 }
 
 /// A pen on the window: `paint_quad` and `paint_svg`, at `origin`.
@@ -275,14 +308,24 @@ impl Pen for WindowPen<'_> {
     fn scale(&self) -> f32 {
         self.s
     }
+
+    fn clip(&mut self, x: f32, y: f32, w: f32, h: f32, f: &mut dyn FnMut(&mut dyn Pen)) {
+        let (x0, y0) = (self.snap(self.x + x), self.snap(self.y + y));
+        let (x1, y1) = (self.snap(self.x + x + w).max(x0), self.snap(self.y + y + h).max(y0));
+        let bounds = Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0)));
+        let (cx, ox, oy, s) = (self.cx, self.x, self.y, self.s);
+        self.window.with_content_mask(Some(ContentMask { bounds }), |window| f(&mut WindowPen { window, cx, x: ox, y: oy, s }));
+    }
 }
 
-/// A drawn primitive (tests: what a pose draws).
-#[cfg(test)]
+/// A drawn primitive: what a pose draws (tests, and a [`Lap`]'s poses).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Prim {
     Quad(f32, f32, f32, f32, Hsla),
     Sprite(SharedString, f32, f32, f32, Hsla),
+    /// What follows, to [`Prim::Unclip`], clipped to this rect.
+    Clip(f32, f32, f32, f32),
+    Unclip,
 }
 
 #[cfg(test)]
@@ -290,25 +333,24 @@ impl Prim {
     pub(crate) fn color(&self) -> Hsla {
         match self {
             Prim::Quad(.., c) | Prim::Sprite(.., c) => *c,
+            Prim::Clip(..) | Prim::Unclip => Hsla::default(),
         }
     }
 }
 
-/// A pen that keeps what it is given (tests: what a pose draws).
-#[cfg(test)]
+/// A pen that keeps what it is given (tests: what a pose draws; a
+/// [`Lap`]'s poses).
 pub(crate) struct Recorder {
     pub(crate) prims: Vec<Prim>,
     pub(crate) s: f32,
 }
 
-#[cfg(test)]
 impl Recorder {
     pub(crate) fn new(s: f32) -> Recorder {
         Recorder { prims: Vec::new(), s }
     }
 }
 
-#[cfg(test)]
 impl Pen for Recorder {
     fn quad(&mut self, x: f32, y: f32, w: f32, h: f32, c: Hsla) {
         self.prims.push(Prim::Quad(x, y, w, h, c));
@@ -324,6 +366,12 @@ impl Pen for Recorder {
 
     fn scale(&self) -> f32 {
         self.s
+    }
+
+    fn clip(&mut self, x: f32, y: f32, w: f32, h: f32, f: &mut dyn FnMut(&mut dyn Pen)) {
+        self.prims.push(Prim::Clip(x, y, w, h));
+        f(self);
+        self.prims.push(Prim::Unclip);
     }
 }
 
@@ -372,6 +420,13 @@ impl Pen for Probe {
     fn scale(&self) -> f32 {
         1.
     }
+
+    /// What an empty clip holds never shows.
+    fn clip(&mut self, _: f32, _: f32, w: f32, h: f32, f: &mut dyn FnMut(&mut dyn Pen)) {
+        if w > 0. && h > 0. {
+            f(self);
+        }
+    }
 }
 
 /// A pen drawing `k` (0..1) of everything toward the ground: one side of
@@ -403,6 +458,11 @@ impl Pen for Faded<'_> {
 
     fn scale(&self) -> f32 {
         self.pen.scale()
+    }
+
+    fn clip(&mut self, x: f32, y: f32, w: f32, h: f32, f: &mut dyn FnMut(&mut dyn Pen)) {
+        let (ground, k) = (self.ground, self.k);
+        self.pen.clip(x, y, w, h, &mut |pen| f(&mut Faded { pen, ground, k }));
     }
 }
 
@@ -474,8 +534,21 @@ pub(crate) trait Family: Sync {
 
 // ── shared drawing ────────────────────────────────────────────────────
 
+#[cfg(test)]
+thread_local! {
+    /// While a test listens: where each [`shot`] asked of a change starts
+    /// and ends (where its drawing may turn on or off).
+    pub(crate) static SEAMS: std::cell::RefCell<Option<Vec<Duration>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// `ease` at `(t - delay) / dur`, clamped: 0 before, 1 after.
 pub(crate) fn shot(t: Duration, delay: Duration, dur: Duration, e: &gpui_kit::base::motion::Easing) -> f32 {
+    #[cfg(test)]
+    SEAMS.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            v.extend([delay, delay + dur]);
+        }
+    });
     if t <= delay {
         return 0.;
     }
@@ -530,11 +603,13 @@ pub(crate) fn still(pen: &mut dyn Pen, n: f32, s: Show, tick: Option<u32>, ink: 
 pub(crate) fn settle(pen: &mut dyn Pen, n: f32, o: Outcome, t: Duration, lead: Duration, frame: Option<Hsla>, tones: Tones) {
     let hot = if o == Outcome::Done { 1. - shot(t, lead + ms(400), GLOW, &ease::OUT) } else { 0. };
     let c = tones.of(o, hot);
+    // Nothing at 0.4 % or less (as the mock's ring): a frame quad in the
+    // ground's colour would show on a hovered row.
     if let Some(ground) = frame
         && n >= LIFE
-        && let Some(l) = o.frame()
+        && let Some(l) = o.frame().map(|l| l * shot(t, lead, QUICK, &ease::OUT)).filter(|l| *l > 0.004)
     {
-        family().frame16(pen, mix(ground, c, l * shot(t, lead, QUICK, &ease::OUT)));
+        family().frame16(pen, mix(ground, c, l));
     }
     mark(pen, n, o, shot(t, lead, BASE, &ease::LINEAR), c);
 }
@@ -549,6 +624,113 @@ pub(crate) fn settle_len(o: Outcome, lead: Duration, tones: Tones) -> Duration {
 /// only a done tick cooling (the 30 Hz tick).
 pub(crate) fn settle_moving(t: Duration, lead: Duration) -> Moving {
     if t >= lead + BASE { Moving::Decay } else { Moving::Frame }
+}
+
+/// The mock's painter at 1× (`G.q`, `G.frame`), for the families drawn in
+/// whole px (Trace, Shift, Signal): a quad's edges rounded to the px (it
+/// is at least 1), `level` of its colour over the ground, nothing at
+/// 0.4 % or less (nor where it has no size).
+pub(crate) struct Px<'a> {
+    pub(crate) pen: &'a mut dyn Pen,
+    pub(crate) ink: Ink,
+}
+
+impl Px<'_> {
+    /// `level` of the mark.
+    pub(crate) fn q(&mut self, x: f32, y: f32, w: f32, h: f32, level: f32) {
+        self.qc(x, y, w, h, level, self.ink.mark);
+    }
+
+    /// `level` of `c`.
+    pub(crate) fn qc(&mut self, x: f32, y: f32, w: f32, h: f32, level: f32, c: Hsla) {
+        if level <= 0.004 || w <= 0. || h <= 0. {
+            return;
+        }
+        let (x0, y0) = (round(x as f64) as f32, round(y as f64) as f32);
+        let r = |v: f32| round(v as f64) as f32;
+        self.pen.quad(x0, y0, (r(x + w) - x0).max(1.), (r(y + h) - y0).max(1.), mix(self.ink.ground, c, level));
+    }
+
+    /// A `t` px frame round (`x`, `y`, `w`, `h`): four quads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn frame(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, level: f32, c: Hsla) {
+        if level <= 0.004 {
+            return;
+        }
+        self.qc(x, y, w, t, level, c);
+        self.qc(x, y + h - t, w, t, level, c);
+        self.qc(x, y + t, t, h - 2. * t, level, c);
+        self.qc(x + w - t, y + t, t, h - 2. * t, level, c);
+    }
+}
+
+/// The nearest whole number, a half up (the mock's `Math.round`; not
+/// `(v + 0.5).floor()`, which rounds 0.49999999999999994 up).
+pub(crate) fn round(v: f64) -> f64 {
+    let f = v.floor();
+    if v - f >= 0.5 { f + 1. } else { f }
+}
+
+/// A tick's time on the grid, in ms (what the mock's clock reads).
+pub(crate) fn tick_ms(tick: u32) -> f64 {
+    tick as f64 * TICK.as_secs_f64() * 1e3
+}
+
+/// `e` at `x`, clamped to 0..1 first (the mock's `bez` reads 0 below and
+/// 1 above).
+pub(crate) fn ease_at(e: &gpui_kit::base::motion::Easing, x: f64) -> f64 {
+    if x <= 0. {
+        0.
+    } else if x >= 1. {
+        1.
+    } else {
+        e.sample(x as f32) as f64
+    }
+}
+
+/// A looping form's poses on the grid, read once from its family: for
+/// each tick of its lap, which pose it shows (an id: equal ids draw alike,
+/// at both sizes) and how many ticks until that changes (`0`: never).
+pub(crate) struct Lap {
+    id: Vec<u32>,
+    next: Vec<u32>,
+}
+
+impl Lap {
+    /// `pat`'s `len`-tick lap in `fam`, at 16 and 10 px.
+    pub(crate) fn of(fam: &dyn Family, pat: Pat, len: u32) -> Lap {
+        let ink = Ink { mark: hsla(0., 0., 1., 1.), ground: hsla(0., 0., 0., 1.) };
+        let poses: Vec<[Vec<Prim>; 2]> = (0..len)
+            .map(|t| {
+                [LIFE, 10.].map(|n| {
+                    let mut r = Recorder::new(1.);
+                    fam.pose(&mut r, n, pat, Some(t), ink);
+                    r.prims
+                })
+            })
+            .collect();
+        let len = len as usize;
+        let mut id = vec![0; len];
+        for t in 1..len {
+            id[t] = id[t - 1] + u32::from(poses[t] != poses[t - 1]);
+        }
+        // The lap's last pose is its first again: one pose across the seam.
+        if len > 1 && poses[len - 1] == poses[0] {
+            let last = id[len - 1];
+            id.iter_mut().filter(|x| **x == last).for_each(|x| *x = 0);
+        }
+        let next = (0..len).map(|t| (1..=len).find(|d| poses[(t + d) % len] != poses[t]).map_or(0, |d| d as u32)).collect();
+        Lap { id, next }
+    }
+
+    pub(crate) fn key(&self, tick: u32) -> u32 {
+        self.id[tick as usize % self.id.len()]
+    }
+
+    pub(crate) fn next_change(&self, tick: u32) -> Option<u32> {
+        let d = self.next[tick as usize % self.next.len()];
+        (d > 0).then(|| tick + d)
+    }
 }
 
 /// The shared settle's lead (a change onto a mark no family draws itself).
@@ -662,6 +844,27 @@ pub(crate) fn pose_el(n: f32, pat: Pat, tick: Option<u32>, mark: Hsla, ground: H
     )
 }
 
+/// `style`'s running form at rest, as an element (Settings' choices: a
+/// still, so the page asks for no frames), mixed on the ground it is
+/// painted on: the text colour it inherits, which its choice sets to its
+/// fill at rest, hovered and pressed (Shady #121 P2), read at paint.
+pub(crate) fn preview_el(style: SpinnerStyle, n: f32, mark: Hsla) -> Div {
+    let fam = style.family();
+    boxed(n, move || format!("spin-{}-preview", style.key())).child(
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, cx| {
+                // A read of the colour (`style_tests` keeps `.text_style()`,
+                // the setter, to `fonts`).
+                let ink = Ink { mark, ground: Window::text_style(window).color };
+                fam.pose(&mut WindowPen::new(window, cx, b.origin), n, Pat::Run, None, ink)
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
 /// Needs you as an element: its ping `ping` in (linear), its breath `step`
 /// beats in (`None`: neither: still).
 pub(crate) fn needs_el(n: f32, ping: Option<f32>, step: Option<u32>, mark: Hsla, ground: Hsla) -> Div {
@@ -735,9 +938,12 @@ mod tests {
         assert_eq!(SpinnerStyle::resolve(None, None), (SpinnerStyle::Lock, vec![]));
         assert_eq!(SpinnerStyle::resolve(None, Some("phosphor")).0, SpinnerStyle::Phosphor);
         assert_eq!(SpinnerStyle::resolve(Some(" Lock "), Some("phosphor")).0, SpinnerStyle::Lock, "the run's wins");
-        let (s, said) = SpinnerStyle::resolve(Some("trace"), Some("phosphor"));
-        assert_eq!(s, SpinnerStyle::Phosphor, "PR B's names are not known yet: the file's");
-        assert_eq!(said, vec![format!("{ENV} takes lock, phosphor: trace")]);
+        assert_eq!(SpinnerStyle::resolve(Some("trace"), Some("phosphor")).0, SpinnerStyle::Trace);
+        assert_eq!(SpinnerStyle::resolve(None, Some("Shift")).0, SpinnerStyle::Shift);
+        assert_eq!(SpinnerStyle::resolve(None, Some("signal")).0, SpinnerStyle::Signal);
+        let (s, said) = SpinnerStyle::resolve(Some("comet"), Some("trace"));
+        assert_eq!(s, SpinnerStyle::Trace, "a name it doesn't know: the file's");
+        assert_eq!(said, vec![format!("{ENV} takes lock, phosphor, trace, shift, signal: comet")]);
         let (s, said) = SpinnerStyle::resolve(None, Some("comet"));
         assert_eq!((s, said.len()), (SpinnerStyle::Lock, 1));
         for s in SpinnerStyle::ALL {
@@ -787,6 +993,72 @@ mod tests {
         }
     }
 
+    /// What prims show: their quads filled in order on a quarter-px grid
+    /// (8 px round the box, clips cutting them), then their sprites in
+    /// order. Two poses that draw the same pixels in another order show
+    /// alike.
+    fn shown(prims: &[Prim], n: f32) -> (Vec<Option<[u32; 4]>>, Vec<Prim>) {
+        let side = ((n + 16.) * 4.) as i32;
+        let cell = |v: f32| (((v + 8.) * 4.).round() as i32).clamp(0, side);
+        let mut grid = vec![None; (side * side) as usize];
+        let (mut clips, mut sprites) = (Vec::<[i32; 4]>::new(), Vec::new());
+        for p in prims {
+            match p {
+                Prim::Quad(x, y, w, h, c) => {
+                    let (mut x0, mut y0, mut x1, mut y1) = (cell(*x), cell(*y), cell(x + w), cell(y + h));
+                    for r in &clips {
+                        (x0, y0, x1, y1) = (x0.max(r[0]), y0.max(r[1]), x1.min(r[2]), y1.min(r[3]));
+                    }
+                    for yy in y0..y1 {
+                        for xx in x0..x1 {
+                            grid[(yy * side + xx) as usize] = Some([c.h, c.s, c.l, c.a].map(f32::to_bits));
+                        }
+                    }
+                }
+                Prim::Clip(x, y, w, h) => clips.push([cell(*x), cell(*y), cell(x + w), cell(y + h)]),
+                Prim::Unclip => {
+                    clips.pop();
+                }
+                Prim::Sprite(..) => sprites.push(p.clone()),
+            }
+        }
+        (grid, sprites)
+    }
+
+    /// Equal keys draw alike, and a key changes wherever the pose does (at
+    /// 16 or 10 px, in its own colours), over two laps of every family's
+    /// ambient forms: the layer's one timer and its repaints are the
+    /// poses'.
+    #[test]
+    fn equal_keys_draw_alike() {
+        let (ink, _) = ink();
+        let pose = |f: &dyn Family, pat, t| {
+            [LIFE, 10.].map(|n| {
+                let mut r = Recorder::new(1.);
+                f.pose(&mut r, n, pat, Some(t), ink);
+                shown(&r.prims, n)
+            })
+        };
+        for s in SpinnerStyle::ALL {
+            let f = s.family();
+            for pat in [Pat::Run, Pat::Stream, Pat::Reconnect] {
+                let (mut keys, mut poses) = (Vec::new(), Vec::new());
+                for t in 0..640 {
+                    keys.push(f.key(pat, Some(t)));
+                    poses.push(pose(f, pat, t));
+                }
+                for t in 1..640 {
+                    assert_eq!(keys[t] == keys[t - 1], poses[t] == poses[t - 1], "{s:?} {pat:?}: tick {t}");
+                }
+                // Across the run: any two ticks of a key draw alike.
+                for t in 0..640 {
+                    let first = keys.iter().position(|k| *k == keys[t]).unwrap();
+                    assert_eq!(poses[first], poses[t], "{s:?} {pat:?}: key {} at {first} and {t}", keys[t]);
+                }
+            }
+        }
+    }
+
     /// A change is never a blank box (checked every 4 ms, every family,
     /// both sizes, every change the app makes, every level), and ends.
     #[test]
@@ -821,6 +1093,165 @@ mod tests {
                                 }
                                 t += ms(4);
                             }
+                        }
+                    }
+                }
+            }
+        }
+        set_style(SpinnerStyle::Lock);
+    }
+
+    /// Signal's cancellation hands its floor to the dash at 150 ms (Shady
+    /// #121 P3: neither drew at exactly 150 ms, and the 4 ms sweep steps
+    /// over it): drawn at it, and a microsecond either side, from both
+    /// live sources at both sizes.
+    #[test]
+    fn signal_cancelled_is_drawn_at_its_handoff() {
+        let (ink, tones) = ink();
+        set_style(SpinnerStyle::Signal);
+        for n in [16., 10.] {
+            for from in [Pat::Run, Pat::Stream] {
+                let ch = Change {
+                    from: Show::Pat(from),
+                    to: Show::Mark(Outcome::Cancelled),
+                    old: ink.mark,
+                    new: ink.mark,
+                    ground: ink.ground,
+                    tones,
+                    old_tick: Some(5),
+                    new_tick: Some(9),
+                };
+                for t in [ms(150) - Duration::from_micros(1), ms(150), ms(150) + Duration::from_micros(1)] {
+                    let mut p = Probe::new(ink.ground);
+                    let moving = change(&mut p, n, &ch, t, Level::Full, true);
+                    assert!(moving.is_some() && p.lit > 0, "{n} {from:?} → cancelled: blank at {t:?}");
+                }
+            }
+        }
+        set_style(SpinnerStyle::Lock);
+    }
+
+    /// A change is never a blank box at its seams either: where each ease
+    /// it asks starts and ends (every [`shot`], read off the 4 ms sweep),
+    /// at it and a microsecond either side; every family, both sizes,
+    /// every change the app makes, every level.
+    #[test]
+    fn a_box_is_never_blank_at_a_changes_seams() {
+        let (ink, tones) = ink();
+        let pats = [Pat::Run, Pat::Stream, Pat::Queued, Pat::Needs, Pat::Reconnect].map(Show::Pat);
+        let marks = [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Cancelled, Outcome::Limit].map(Show::Mark);
+        let us = Duration::from_micros(1);
+        let mut blank = Vec::new();
+        for s in SpinnerStyle::ALL {
+            set_style(s);
+            for n in [16., 10.] {
+                for from in pats.iter().chain(&marks) {
+                    for to in pats.iter().chain(&marks) {
+                        let ch = Change {
+                            from: *from,
+                            to: *to,
+                            old: ink.mark,
+                            new: ink.mark,
+                            ground: ink.ground,
+                            tones,
+                            old_tick: Some(5),
+                            new_tick: Some(9),
+                        };
+                        for level in Level::ALL {
+                            let len = change_len(&ch, level, true);
+                            SEAMS.with(|s| *s.borrow_mut() = Some(Vec::new()));
+                            let mut t = Duration::ZERO;
+                            while t < len {
+                                let _ = change(&mut Probe::new(ink.ground), n, &ch, t, level, true);
+                                t += ms(4);
+                            }
+                            let mut seams = SEAMS.with(|s| s.borrow_mut().take()).unwrap_or_default();
+                            seams.sort();
+                            seams.dedup();
+                            for at in seams.iter().flat_map(|&x| [x.checked_sub(us), Some(x), Some(x + us)]).flatten().filter(|&x| x < len)
+                            {
+                                let mut p = Probe::new(ink.ground);
+                                if change(&mut p, n, &ch, at, level, true).is_some() && p.lit == 0 {
+                                    blank.push(format!("{s:?} {n} {from:?} → {to:?} {level:?}: blank at {at:?}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set_style(SpinnerStyle::Lock);
+        assert!(blank.is_empty(), "{} blank:\n{}", blank.len(), blank.join("\n"));
+    }
+
+    /// What a pose lights: the cells off the ground (beyond 2/255 of it),
+    /// and its sprites (path, place, size and the clips round them).
+    fn lit(prims: &[Prim], n: f32, ground: Hsla) -> (Vec<bool>, Vec<String>) {
+        let (grid, _) = shown(prims, n);
+        let g = Rgba::from(ground);
+        let off = |c: &[u32; 4]| {
+            let c = Rgba::from(Hsla { h: f32::from_bits(c[0]), s: f32::from_bits(c[1]), l: f32::from_bits(c[2]), a: f32::from_bits(c[3]) });
+            [(c.r, g.r), (c.g, g.g), (c.b, g.b)].iter().any(|(a, b)| (a - b).abs() > 2. / 255.)
+        };
+        let mut clips = Vec::new();
+        let mut sprites = Vec::new();
+        for p in prims {
+            match p {
+                Prim::Clip(..) => clips.push(format!("{p:?}")),
+                Prim::Unclip => {
+                    clips.pop();
+                }
+                Prim::Sprite(path, x, y, s, _) => sprites.push(format!("{path} {x} {y} {s} {clips:?}")),
+                Prim::Quad(..) => {}
+            }
+        }
+        (grid.iter().map(|c| c.as_ref().is_some_and(off)).collect(), sprites)
+    }
+
+    /// Once a family's own change says only a colour is left to cool
+    /// ([`Moving::Decay`], the 30 Hz tick), nothing more is drawn in or
+    /// moves: what it lights only fades (checked every 4 ms to its end,
+    /// every family, both sizes, each change it owns). A shape still moving
+    /// on the tick would step at 30 Hz.
+    #[test]
+    fn a_change_on_the_tick_only_fades() {
+        let (ink, tones) = ink();
+        let pats = [Pat::Run, Pat::Stream, Pat::Queued, Pat::Needs, Pat::Reconnect].map(Show::Pat);
+        let marks = [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Cancelled, Outcome::Limit].map(Show::Mark);
+        for s in SpinnerStyle::ALL {
+            set_style(s);
+            for n in [16., 10.] {
+                for from in &pats {
+                    for to in pats.iter().chain(&marks) {
+                        let ch = Change {
+                            from: *from,
+                            to: *to,
+                            old: ink.mark,
+                            new: ink.mark,
+                            ground: ink.ground,
+                            tones,
+                            old_tick: Some(5),
+                            new_tick: Some(9),
+                        };
+                        let Some(len) = s.family().owns(&ch) else { continue };
+                        let mut was: Option<(Vec<bool>, Vec<String>)> = None;
+                        let mut t = Duration::ZERO;
+                        while t < len {
+                            let mut r = Recorder::new(1.);
+                            let moving = s.family().change(&mut r, n, &ch, t);
+                            let now = lit(&r.prims, n, ink.ground);
+                            if let Some((cells, sprites)) = &was {
+                                let grew = now.0.iter().zip(cells).filter(|(a, b)| **a && !**b).count();
+                                assert_eq!(grew, 0, "{s:?} {n} {from:?} → {to:?}: {grew} cells lit after the tick took over, at {t:?}");
+                                assert!(
+                                    now.1.iter().all(|x| sprites.contains(x)),
+                                    "{s:?} {n} {from:?} → {to:?}: a sprite moved or came at {t:?}"
+                                );
+                            }
+                            if moving == Moving::Decay || was.is_some() {
+                                was = Some(now);
+                            }
+                            t += ms(4);
                         }
                     }
                 }

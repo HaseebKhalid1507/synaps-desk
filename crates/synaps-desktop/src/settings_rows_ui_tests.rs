@@ -1178,8 +1178,8 @@ fn settings_view_state_holds_its_ceiling(cx: &mut TestAppContext) {
             "every reference value ≤ 256 B"
         );
         let writes = s.writes.retained();
-        assert_eq!(writes, 36 * 24 + 36 * 256, "the writes: 36 slots and their 256 B payloads");
-        assert_eq!(writes, 10_080);
+        assert_eq!(writes, 37 * 24 + 37 * 256, "the writes: 37 slots (the spinner's the 37th) and their 256 B payloads");
+        assert_eq!(writes, 10_360);
         let held = s.retained();
         eprintln!(
             "RETAINED-VIEW {held} B (writes {writes}, rows {}, items {}; RowState {} B, Inventory {} B, SettingsView {} B)",

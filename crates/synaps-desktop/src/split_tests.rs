@@ -5160,6 +5160,21 @@ fn the_drop_preview_is_over_a_running_phosphor(cx: &mut TestAppContext) {
     the_drop_preview_is_over_a_running_indicator(cx, crate::spinner::SpinnerStyle::Phosphor);
 }
 
+#[gpui_kit::test]
+fn the_drop_preview_is_over_a_running_trace(cx: &mut TestAppContext) {
+    the_drop_preview_is_over_a_running_indicator(cx, crate::spinner::SpinnerStyle::Trace);
+}
+
+#[gpui_kit::test]
+fn the_drop_preview_is_over_a_running_shift(cx: &mut TestAppContext) {
+    the_drop_preview_is_over_a_running_indicator(cx, crate::spinner::SpinnerStyle::Shift);
+}
+
+#[gpui_kit::test]
+fn the_drop_preview_is_over_a_running_signal(cx: &mut TestAppContext) {
+    the_drop_preview_is_over_a_running_indicator(cx, crate::spinner::SpinnerStyle::Signal);
+}
+
 /// Shady #120 R3 (the merge's crash, kept fixed): Settings drawn apart in
 /// its own cached pane while the rail's sessions run. The beats' frames
 /// (only those the app asks for: no app frame among them) paint poses of
@@ -5247,6 +5262,21 @@ fn a_cached_view_pane_keeps_its_paint_across_locks_poses(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn a_cached_view_pane_keeps_its_paint_across_phosphors_poses(cx: &mut TestAppContext) {
     a_cached_view_pane_keeps_its_paint_across_poses(cx, crate::spinner::SpinnerStyle::Phosphor);
+}
+
+#[gpui_kit::test]
+fn a_cached_view_pane_keeps_its_paint_across_traces_poses(cx: &mut TestAppContext) {
+    a_cached_view_pane_keeps_its_paint_across_poses(cx, crate::spinner::SpinnerStyle::Trace);
+}
+
+#[gpui_kit::test]
+fn a_cached_view_pane_keeps_its_paint_across_shifts_poses(cx: &mut TestAppContext) {
+    a_cached_view_pane_keeps_its_paint_across_poses(cx, crate::spinner::SpinnerStyle::Shift);
+}
+
+#[gpui_kit::test]
+fn a_cached_view_pane_keeps_its_paint_across_signals_poses(cx: &mut TestAppContext) {
+    a_cached_view_pane_keeps_its_paint_across_poses(cx, crate::spinner::SpinnerStyle::Signal);
 }
 
 /// Shady #48 r2 L1 and L2, finish gate #48 r2 N1 and N2: a rail row

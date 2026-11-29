@@ -108,7 +108,11 @@ mod settings_rows;
 mod settings_saved;
 mod settings_view;
 mod shell;
+mod shift;
+mod signal;
 mod spinner;
+#[cfg(test)]
+mod spinner_mock_tests;
 mod split;
 #[cfg(all(test, unix))]
 mod split_motion_tests;
@@ -127,6 +131,7 @@ mod test_kit;
 mod test_waits;
 mod theme;
 mod times;
+mod trace;
 mod tray;
 mod turns;
 #[cfg(test)]
@@ -294,8 +299,11 @@ fn main() {
     // choice, else Lock (spinners/NOTES.md). The UI thread's, set before
     // the app runs on it; a bench measures the default unless the run says.
     let saved_spinner = if bench { None } else { settings.as_deref().and_then(|p| theme::load_str(p, spinner::SETTING)) };
-    let (style, spinner_warnings) = spinner::SpinnerStyle::resolve(std::env::var(spinner::ENV).ok().as_deref(), saved_spinner.as_deref());
+    let spinner_env = std::env::var(spinner::ENV).ok();
+    let (style, spinner_warnings) = spinner::SpinnerStyle::resolve(spinner_env.as_deref(), saved_spinner.as_deref());
     spinner::set_style(style);
+    // The run's own (Settings shows it read-only, as `--motion`'s).
+    spinner::set_pinned(spinner_env.as_deref().and_then(spinner::SpinnerStyle::parse).is_some());
     warnings.extend(spinner_warnings);
     for w in warnings {
         eprintln!("synaps-desktop: {w}");

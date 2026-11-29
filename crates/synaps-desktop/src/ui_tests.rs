@@ -4661,7 +4661,7 @@ fn a_watched_start_hands_the_cadence_back(cx: &mut TestAppContext, style: crate:
     let key = style.key();
     let own = format!("spin-{key}-own Pat(Queued) Pat(Run)");
     assert!(VisualTestContext::from_window(w, cx).debug_bounds(own.clone().leak()).is_some(), "{style:?}: its start plays");
-    // Past the start (Lock's 260 ms, Phosphor's 250).
+    // Past the start (Lock's 260 ms, Phosphor's 250, Trace's 220, Signal's 200, Shift's 160).
     for _ in 0..4 {
         beat(cx, w, &view);
     }
@@ -4696,11 +4696,26 @@ fn a_watched_start_hands_phosphors_cadence_back_to_the_layer(cx: &mut TestAppCon
     a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Phosphor);
 }
 
+#[gpui_kit::test]
+fn a_watched_start_hands_traces_cadence_back_to_the_layer(cx: &mut TestAppContext) {
+    a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Trace);
+}
+
+#[gpui_kit::test]
+fn a_watched_start_hands_shifts_cadence_back_to_the_layer(cx: &mut TestAppContext) {
+    a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Shift);
+}
+
+#[gpui_kit::test]
+fn a_watched_start_hands_signals_cadence_back_to_the_layer(cx: &mut TestAppContext) {
+    a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Signal);
+}
+
 /// Shady #120 P2-1 (NOTES' change policy: "Off and low power: the new
 /// still at once; no frames"): at Full in low power, a watched call's
 /// start and its finish draw the new state at rest on the frame they
 /// arrive in, nothing on the beat layer, and ask for no frame and no
-/// timer; in either style.
+/// timer; in every style.
 fn low_power_changes(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) {
     use synaps_client::protocol::LlmEvent;
     let (w, view) = a_queued_call(cx, style);
@@ -4745,6 +4760,21 @@ fn low_power_draws_locks_changes_still(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn low_power_draws_phosphors_changes_still(cx: &mut TestAppContext) {
     low_power_changes(cx, crate::spinner::SpinnerStyle::Phosphor);
+}
+
+#[gpui_kit::test]
+fn low_power_draws_traces_changes_still(cx: &mut TestAppContext) {
+    low_power_changes(cx, crate::spinner::SpinnerStyle::Trace);
+}
+
+#[gpui_kit::test]
+fn low_power_draws_shifts_changes_still(cx: &mut TestAppContext) {
+    low_power_changes(cx, crate::spinner::SpinnerStyle::Shift);
+}
+
+#[gpui_kit::test]
+fn low_power_draws_signals_changes_still(cx: &mut TestAppContext) {
+    low_power_changes(cx, crate::spinner::SpinnerStyle::Signal);
 }
 
 /// Shady #17 M1 (motion.md §5.3): the link lost mid-turn, the window is
@@ -6273,6 +6303,21 @@ fn an_idle_lead_covers_phosphors_glyphs_it_passes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_idle_lead_covers_traces_glyphs_it_passes(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Trace, false);
+}
+
+#[gpui_kit::test]
+fn an_idle_lead_covers_shifts_glyphs_it_passes(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Shift, false);
+}
+
+#[gpui_kit::test]
+fn an_idle_lead_covers_signals_glyphs_it_passes(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Signal, false);
+}
+
+#[gpui_kit::test]
 fn a_running_lead_covers_locks_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
     a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Lock, true);
 }
@@ -6280,6 +6325,21 @@ fn a_running_lead_covers_locks_glyphs_and_keeps_its_own(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn a_running_lead_covers_phosphors_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
     a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Phosphor, true);
+}
+
+#[gpui_kit::test]
+fn a_running_lead_covers_traces_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Trace, true);
+}
+
+#[gpui_kit::test]
+fn a_running_lead_covers_shifts_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Shift, true);
+}
+
+#[gpui_kit::test]
+fn a_running_lead_covers_signals_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
+    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Signal, true);
 }
 
 /// motion.md §6.8: a theme change cross-fades the palette over `slow`

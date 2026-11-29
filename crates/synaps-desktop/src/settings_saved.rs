@@ -30,6 +30,7 @@ pub(crate) enum AppKey {
     Accent,
     TextSize,
     Motion,
+    Spinner,
     Notify,
     Remember,
     Rail,
@@ -42,7 +43,7 @@ pub(crate) enum AppKey {
     PickersSource,
 }
 
-pub(crate) const APP_KEYS: usize = 14;
+pub(crate) const APP_KEYS: usize = 15;
 
 impl AppKey {
     pub(crate) const ALL: [AppKey; APP_KEYS] = [
@@ -50,6 +51,7 @@ impl AppKey {
         AppKey::Accent,
         AppKey::TextSize,
         AppKey::Motion,
+        AppKey::Spinner,
         AppKey::Notify,
         AppKey::Remember,
         AppKey::Rail,
@@ -69,6 +71,7 @@ impl AppKey {
             AppKey::Accent => "accent",
             AppKey::TextSize => theme::Panels::TEXT_SIZE,
             AppKey::Motion => "motion",
+            AppKey::Spinner => crate::spinner::SETTING,
             AppKey::Notify => crate::settings_view::NOTIFY,
             AppKey::Remember => crate::recall::SETTING,
             AppKey::Rail => theme::Panels::RAIL,
@@ -816,6 +819,7 @@ impl AppView {
             AppKey::Accent => AppValue::of(cx.global::<theme::Scheme>().choice.accent.map(theme::to_hex)),
             AppKey::TextSize => AppValue::Num(self.panels.text_size.into()),
             AppKey::Motion => AppValue::of(cx.try_global::<crate::motion::Setting>().and_then(|s| s.level).map(|l| l.key().to_string())),
+            AppKey::Spinner => AppValue::Str(crate::spinner::style().key().into()),
             AppKey::Notify => AppValue::Str(if s.quiet { "off" } else { "on" }.into()),
             AppKey::Remember => AppValue::Str(if self.recall.on() { "on" } else { "off" }.into()),
             AppKey::Rail => AppValue::Bool(self.panels.rail_collapsed),

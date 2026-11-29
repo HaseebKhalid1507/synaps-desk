@@ -2,6 +2,7 @@
 //! the segmented choice, the wrapping segments an open row offers in place
 //! of today's dropdown, the value button that opens a row, and the
 //! borderless field. GPUI; [`crate::settings_view`] places them in rows.
+//! Each is drawn on [`ground`] in the theme's control roles (`ctl_*`).
 
 use gpui_kit::component::input::{Input, Paste};
 use gpui_kit::component::{h_flex, v_flex};
@@ -15,6 +16,40 @@ use crate::settings_rows::{RowId, Slot};
 use crate::settings_view::{CONTROL, Edit, Pick, SEG_AT, SEG_W, SEG_X};
 use crate::theme::Palette;
 use crate::views::ViewCx;
+
+/// Where the pointer is on a control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Under {
+    Rest,
+    Hover,
+    Press,
+}
+
+impl Under {
+    #[cfg(test)]
+    pub(crate) const ALL: [Under; 3] = [Under::Rest, Under::Hover, Under::Press];
+}
+
+/// A control's ground: `raised` selected (`on`) or hovered, `press_ch`
+/// pressed, else `well`: `code`, or `tool_out` where the ink does not
+/// read on `code` (paper's dark island, where these were its prose on
+/// near-black, Shady #121 P2). What is drawn on them (`ink` selected,
+/// `ctl_fg`, `ctl_dim`, the accent's `ctl_mark`) reads on all three.
+pub(crate) fn ground(p: &Palette, on: bool, u: Under) -> Hsla {
+    match (on, u) {
+        (_, Under::Press) => p.press_ch,
+        (true, _) | (false, Under::Hover) => p.raised,
+        (false, Under::Rest) => p.well,
+    }
+}
+
+/// `c` as `#rrggbb`: a label's selector says what it is drawn in (the
+/// tests read it there).
+pub(crate) fn hex(c: Hsla) -> String {
+    let c = Rgba::from(c);
+    let b = |v: f32| (v * 255.).round() as u32;
+    crate::theme::to_hex((b(c.r) << 16) | (b(c.g) << 8) | b(c.b))
+}
 
 impl AppView {
     /// A choice of up to four, as segments on `code` (no outline): the
@@ -56,8 +91,12 @@ impl AppView {
         }
         drop(places);
         let sink = self.seg_places.clone();
-        let mut seg =
-            h_flex().relative().h(px(28.)).bg(p.code).debug_selector(|| format!("choice {id} = {}", current.unwrap_or("none"))).child({
+        let mut seg = h_flex()
+            .relative()
+            .h(px(28.))
+            .bg(ground(p, false, Under::Rest))
+            .debug_selector(|| format!("choice {id} = {}", current.unwrap_or("none")))
+            .child({
                 let sink = sink.clone();
                 canvas(
                     move |b, _, _| {
@@ -82,9 +121,9 @@ impl AppView {
             .absolute()
             .inset_0();
             let color = match (on, sending.is_some()) {
-                (true, true) => p.dim,
+                (true, true) => p.ctl_dim,
                 (true, false) => p.ink,
-                _ => p.dim,
+                _ => p.ctl_dim,
             };
             let v = o.clone();
             seg = seg.child(
@@ -99,14 +138,15 @@ impl AppView {
                     .child(place)
                     // Selected (design.md §5): `raised` and a 2 px you bar on top.
                     .when(on, |d| {
-                        d.bg(p.raised).when(bar.is_none(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(p.you_bar)))
+                        d.bg(ground(p, true, Under::Rest))
+                            .when(bar.is_none(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(p.you_bar)))
                     })
                     .cursor_pointer()
-                    .when(!on, |d| d.hover(|d| d.bg(p.raised)))
+                    .when(!on, |d| d.hover(|d| d.bg(ground(p, false, Under::Hover))))
                     // Pressed (fluid.md §3.9): state, in the frame the
                     // pointer goes down.
-                    .active(|d| d.bg(p.press_ch))
-                    .child(mono(o.clone(), 13., color))
+                    .active(|d| d.bg(ground(p, on, Under::Press)))
+                    .child(mono(o.clone(), 13., color).debug_selector(|| format!("label {id} {o} {}", hex(color))))
                     .on_click(cx.listener(move |this, _, _, cx| this.settings_pick(what, &v, cx))),
             );
         }
@@ -130,6 +170,7 @@ impl AppView {
         cx: &ViewCx,
     ) -> AnyElement {
         let said = shown.clone();
+        let fg = if sending { p.ctl_dim } else { crate::motion::mix(p.ctl_fg, p.ink, k) };
         h_flex()
             .id(("value-button", slot.row.ix as usize + 256 * slot.row.scope as usize))
             // The dropdown's replacement, under its name: it opens the row's
@@ -138,15 +179,12 @@ impl AppView {
             .h(px(28.))
             .px(px(10.))
             .gap(px(8.))
-            .bg(p.code)
+            .bg(ground(p, false, Under::Rest))
             .items_center()
             .cursor_pointer()
-            .hover(|d| d.bg(p.raised))
-            .child(
-                mono(shown, 13., if sending { p.dim } else { crate::motion::mix(p.prose, p.ink, k) })
-                    .debug_selector(move || format!("choice {id} = {said}")),
-            )
-            .child(mono("▾", 12., p.dim))
+            .hover(|d| d.bg(ground(p, false, Under::Hover)))
+            .child(mono(shown, 13., fg).debug_selector(move || format!("choice {id} = {said}")))
+            .child(mono("▾", 12., p.ctl_dim).debug_selector(move || format!("fg {id} {} {}", hex(fg), hex(p.ctl_dim))))
             .on_click(cx.listener(move |this, _, _, cx| this.settings_open(slot, cx)))
             .into_any_element()
     }
@@ -167,6 +205,7 @@ impl AppView {
         for (i, o) in opts.iter().enumerate() {
             let on = current == Some(o.as_ref());
             let v = o.clone();
+            let fg = if on { p.ink } else { p.ctl_fg };
             wrap = wrap.child(
                 div()
                     .id((id, 100 + i))
@@ -176,15 +215,54 @@ impl AppView {
                     .px(px(12.))
                     .flex()
                     .items_center()
-                    .bg(if on { p.raised } else { p.code })
+                    .bg(ground(p, on, Under::Rest))
                     .when(on, |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(p.you_bar)))
                     .cursor_pointer()
-                    .when(!on, |d| d.hover(|d| d.bg(p.raised)))
-                    .active(|d| d.bg(p.press_ch))
-                    .child(mono(o.clone(), 13., if on { p.ink } else { p.prose }))
+                    .when(!on, |d| d.hover(|d| d.bg(ground(p, false, Under::Hover))))
+                    .active(|d| d.bg(ground(p, on, Under::Press)))
+                    .child(mono(o.clone(), 13., fg).debug_selector(|| format!("label {id} {o} {}", hex(fg))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_close();
                         this.settings_pick(what, &v, cx);
+                    })),
+            );
+        }
+        wrap.into_any_element()
+    }
+
+    /// The spinner style's choices, its row open: each family's running
+    /// form at rest (16 px, a still: the page asks for no frames) and its
+    /// name, wrapping as [`Self::wrapping`]'s (`option spinner <name>`).
+    /// A preview's faint strokes are mixed on the ground it is painted on,
+    /// read at paint from the choice's text colour, which each state sets
+    /// to its fill (the style that paints the fill says it, hovered and
+    /// pressed too: no frame of its own).
+    pub(crate) fn spinner_options(&self, current: &str, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let mut wrap = h_flex().flex_wrap().gap(px(4.)).justify_end().max_w(px(CONTROL + 120.));
+        for (i, s) in crate::spinner::SpinnerStyle::ALL.into_iter().enumerate() {
+            let on = current == s.key();
+            let fg = if on { p.ink } else { p.ctl_fg };
+            wrap = wrap.child(
+                div()
+                    .id(("spinner", 100 + i))
+                    .debug_selector(move || format!("option spinner {}", s.key()))
+                    .relative()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .flex()
+                    .items_center()
+                    .bg(ground(p, on, Under::Rest))
+                    .text_color(ground(p, on, Under::Rest))
+                    .when(on, |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(p.you_bar)))
+                    .cursor_pointer()
+                    .when(!on, |d| d.hover(|d| d.bg(ground(p, false, Under::Hover)).text_color(ground(p, false, Under::Hover))))
+                    .active(|d| d.bg(ground(p, on, Under::Press)).text_color(ground(p, on, Under::Press)))
+                    .child(crate::spinner::preview_el(s, crate::spinner::LIFE, p.ctl_mark))
+                    .child(mono(s.key(), 13., fg).debug_selector(move || format!("label spinner {} {}", s.key(), hex(fg))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_close();
+                        this.settings_pick(Pick::Spinner, s.key(), cx);
                     })),
             );
         }
@@ -235,7 +313,7 @@ impl AppView {
             if let Some(log) = self.fx.glow_log.borrow_mut().as_mut() {
                 log.push((id.clone(), k));
             }
-            let color = if sending { p.dim } else { crate::motion::mix(p.prose, p.ink, k) };
+            let color = if sending { p.ctl_dim } else { crate::motion::mix(p.ctl_fg, p.ink, k) };
             let said = (id.clone(), value.clone());
             mono(value, 13., color)
                 .flex_1()
@@ -254,11 +332,11 @@ impl AppView {
             .px(px(10.))
             .gap(px(8.))
             .items_center()
-            .bg(p.code)
+            .bg(ground(p, false, Under::Rest))
             .when(editing, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(p.focus)))
             .when(!editing && !long, |d| d.cursor_text())
             .child(body)
-            .when(!unit.is_empty(), |d| d.child(mono(unit, 12., p.dim)))
+            .when(!unit.is_empty(), |d| d.child(mono(unit, 12., p.ctl_dim)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.settings.editing != Some(e) {
                     this.settings_edit(e, window, cx);
@@ -274,5 +352,119 @@ impl AppView {
                 .into_any_element(),
             None => boxed.into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::spinner::{Ink, LIFE, Pat, Prim, Recorder, SpinnerStyle, near};
+    use crate::theme::{MARK, PRESETS, TEXT, contrast, resolve};
+    use std::prelude::v1::test;
+
+    fn rgb(c: Hsla) -> u32 {
+        let c = Rgba::from(c);
+        let b = |v: f32| (v * 255.).round() as u32;
+        (b(c.r) << 16) | (b(c.g) << 8) | b(c.b)
+    }
+
+    /// No accent, the presets, and a few at the edges: black, white, a
+    /// mid grey, a dark blue.
+    pub(crate) fn accents() -> Vec<Option<u32>> {
+        std::iter::once(None).chain(PRESETS.iter().map(|p| Some(p.1))).chain([0x000000, 0xffffff, 0x777777, 0x1a2a6c].map(Some)).collect()
+    }
+
+    /// A spinner style's preview on `g`: the strokes it draws at full
+    /// strength (its mark's colour), and every colour it draws.
+    pub(crate) fn preview(s: SpinnerStyle, mark: Hsla, g: Hsla) -> (Vec<Hsla>, Vec<Hsla>) {
+        let mut rec = Recorder::new(1.);
+        s.family().pose(&mut rec, LIFE, Pat::Run, None, Ink { mark, ground: g });
+        let all: Vec<Hsla> = rec.prims.iter().filter(|x| matches!(x, Prim::Quad(..) | Prim::Sprite(..))).map(Prim::color).collect();
+        (all.iter().copied().filter(|c| near(*c, mark)).collect(), all)
+    }
+
+    /// A theme file (`parse_theme_file`, over the default) whose prose
+    /// reads on its canvas but not on its code, nor its muted text: what
+    /// tells a control's own roles from the canvas's (in every built-in
+    /// theme the prose reads on the controls' grounds already, and
+    /// `ctl_fg` is the prose).
+    pub(crate) fn user_theme() -> crate::palettes::Raw {
+        crate::theme::parse_theme_file("message_bg = #0b0d14\ncode_bg = #3a3f4b\nclaude_text = #7d8290\nmuted = #6a7080\n")
+    }
+
+    /// What of Settings' controls does not read in `name` with `accent`
+    /// ([`the_settings_controls_read_in_every_theme`]).
+    fn unreadable(name: &str, raw: &crate::palettes::Raw, accent: Option<u32>, bad: &mut Vec<String>) {
+        let p = Palette::of(&resolve(raw, accent).0);
+        let texts = [
+            ("ink", p.ink),
+            ("ctl_fg", p.ctl_fg),
+            ("ctl_dim", p.ctl_dim),
+            ("glow 1/4", crate::motion::mix(p.ctl_fg, p.ink, 0.25)),
+            ("glow 1/2", crate::motion::mix(p.ctl_fg, p.ink, 0.5)),
+            ("glow 3/4", crate::motion::mix(p.ctl_fg, p.ink, 0.75)),
+        ];
+        for on in [false, true] {
+            for u in Under::ALL {
+                let g = ground(&p, on, u);
+                let mut check = |what: String, c: Hsla, floor: f64| {
+                    let r = contrast(rgb(c), rgb(g));
+                    if r < floor {
+                        bad.push(format!("{name} {accent:06x?} on {on} {u:?}: {what} {r:.2}:1 on {}", hex(g)));
+                    }
+                };
+                for (what, c) in texts {
+                    check(what.into(), c, TEXT);
+                }
+                if on {
+                    check("you_bar".into(), p.you_bar, MARK);
+                }
+                for s in SpinnerStyle::ALL {
+                    let (strokes, _) = preview(s, p.ctl_mark, g);
+                    if strokes.is_empty() {
+                        check(format!("{s:?}: no stroke in the mark"), g, MARK);
+                    }
+                    for c in strokes {
+                        check(format!("{s:?}'s stroke"), c, MARK);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Settings' controls read on each ground they are drawn on (Shady
+    /// #121 P2: paper's choices were its prose on its dark code island,
+    /// 1.18:1), in every built-in theme with every preset accent and a few
+    /// at the edges: a label (the selected one's ink, the others',
+    /// a value's afterglow on its way to the ink, the dim one) at
+    /// `TEXT`, the selected one's bar and each spinner style's preview
+    /// (its strokes at full strength, in the accent's mark) at `MARK`;
+    /// at rest, hovered and pressed, selected or not.
+    #[test]
+    fn the_settings_controls_read_in_every_theme() {
+        let mut bad = Vec::new();
+        for (name, raw) in crate::palettes::THEMES.iter() {
+            for accent in accents() {
+                unreadable(name, raw, accent, &mut bad);
+            }
+        }
+        assert!(bad.is_empty(), "{} unreadable:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+    }
+
+    /// And in a theme of the user's: one whose prose and muted text read
+    /// on its canvas, not on its code ([`user_theme`]). Round 2's
+    /// mutations: the controls' labels in `prose`, or `ctl_fg` floored on
+    /// the canvas alone, passed every built-in theme.
+    #[test]
+    fn a_user_themes_controls_read_too() {
+        let raw = user_theme();
+        let r = resolve(&raw, None).0;
+        assert!(contrast(r.prose, r.code) < TEXT && contrast(r.prose, r.canvas) >= TEXT, "its prose reads on its canvas, not on its code");
+        assert_eq!(r.well, r.code, "its ink reads on its code: the controls are on it");
+        let mut bad = Vec::new();
+        for accent in accents() {
+            unreadable("a theme file", &raw, accent, &mut bad);
+        }
+        assert!(bad.is_empty(), "{} unreadable:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
     }
 }
