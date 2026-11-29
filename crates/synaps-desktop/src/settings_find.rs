@@ -177,11 +177,15 @@ pub(crate) struct Fields<'a> {
     pub key: &'a str,
     pub help: &'a str,
     pub value: &'a str,
+    /// The label goes on past its end, inside a word (a name cut before
+    /// the find saw it): its last word is no word to a typo, as at the
+    /// find's own cut.
+    pub label_cut: bool,
 }
 
 impl<'a> Fields<'a> {
     pub(crate) fn new(label: &'a str, key: &'a str, help: &'a str) -> Self {
-        Fields { label, key, help, value: "" }
+        Fields { label, key, help, value: "", label_cut: false }
     }
 
     /// A fact: its label and its value.
@@ -231,7 +235,7 @@ fn is_sep(b: u8) -> bool {
 }
 
 /// A letter or a digit: what a word is made of.
-fn is_word(c: char) -> bool {
+pub(crate) fn is_word(c: char) -> bool {
     c.is_alphanumeric()
 }
 
@@ -344,10 +348,11 @@ fn one_edit(w: &str, t: &str) -> bool {
 }
 
 /// The first word of `field` (as searched, [`hay`]) one edit from `t`
-/// (separators already out). A word the cut ends inside is no word.
-fn typo_in(field: &str, t: &str) -> Option<(usize, usize)> {
+/// (separators already out). A word the cut ends inside is no word: the
+/// find's cut, or one before it (`cut`).
+fn typo_in(field: &str, t: &str, cut: bool) -> Option<(usize, usize)> {
     let h = hay(field);
-    let cut = field[h.len()..].chars().next().is_some_and(is_word);
+    let cut = (cut && h.len() == field.len()) || field[h.len()..].chars().next().is_some_and(is_word);
     let mut start = None;
     for (i, c) in h.char_indices().chain([(h.len(), ' ')]) {
         match (is_word(c), start) {
@@ -428,10 +433,10 @@ fn word_place(t: &[u8], f: &Fields, typo: bool) -> Option<(u16, [Spot; 4])> {
         }
         // A word less its separators (ASCII) is still whole characters.
         let t = std::str::from_utf8(&packed[..n]).unwrap_or_default();
-        if let Some((s, e)) = typo_in(f.label, t) {
+        if let Some((s, e)) = typo_in(f.label, t, f.label_cut) {
             at[usize::from(LABEL)] = spot(Some((s, e)));
             best = (if s == 0 { AT_LABEL_PREFIX } else { AT_LABEL_WORD }) + 1;
-        } else if let Some(r) = typo_in(f.key, t) {
+        } else if let Some(r) = typo_in(f.key, t, false) {
             at[usize::from(KEY)] = spot(Some(r));
             best = AT_KEY + 1;
         }
@@ -787,7 +792,7 @@ mod tests {
     }
 
     fn fields(rows: &[Owned]) -> Vec<Fields<'_>> {
-        rows.iter().map(|r| Fields { label: &r.label, key: &r.key, help: &r.help, value: &r.value }).collect()
+        rows.iter().map(|r| Fields { label: &r.label, key: &r.key, help: &r.help, value: &r.value, label_cut: false }).collect()
     }
 
     /// THIS APP's rows, as today's page (and PR 6's three more) words them.

@@ -19,7 +19,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 
 /// The TUI's categories (REFERENCE rows are sub-headed by them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,21 +34,23 @@ pub enum Cat {
 }
 
 impl Cat {
-    /// The sub-header, tracked caps.
-    pub fn title(self) -> &'static str {
+    /// Its head, sentence case; the TUI's Appearance rows are the
+    /// terminal's.
+    pub fn label(self) -> &'static str {
         match self {
-            Cat::Model => "M O D E L",
-            Cat::Agent => "A G E N T",
-            Cat::Context => "C O N T E X T   &   C A C H E",
-            Cat::Budgets => "T U R N   B U D G E T S",
-            Cat::Tools => "T O O L   L I M I T S",
-            Cat::Startup => "S T A R T U P",
-            Cat::Daemon => "D A E M O N",
-            Cat::Appearance => "A P P E A R A N C E",
+            Cat::Model => "Model",
+            Cat::Agent => "Agent",
+            Cat::Context => "Context & cache",
+            Cat::Budgets => "Turn budgets",
+            Cat::Tools => "Tool limits",
+            Cat::Startup => "Startup",
+            Cat::Daemon => "Daemon",
+            Cat::Appearance => "Terminal",
         }
     }
 
     /// The order REFERENCE lists them in.
+    #[cfg(test)]
     pub const ORDER: [Cat; 7] = [Cat::Model, Cat::Agent, Cat::Context, Cat::Budgets, Cat::Tools, Cat::Startup, Cat::Daemon];
 }
 
@@ -212,6 +213,7 @@ pub fn is_config(key: &str) -> bool {
 }
 
 /// The REFERENCE rows of `cat`: shown, not the theme, not in CONFIG.
+#[cfg(test)]
 pub fn reference(cat: Cat) -> impl Iterator<Item = &'static Def> {
     ALL.iter().filter(move |d| d.cat == cat && d.key != "theme" && d.key != DERIVED && !TERMINAL_ONLY.contains(&d.key) && !is_config(d.key))
 }
@@ -331,22 +333,16 @@ pub fn read_config(text: &str) -> HashMap<String, String> {
 
 /// A local daemon's config for REFERENCE: no file is all defaults; a file
 /// that cannot be read is `Err` (its rows show `—`).
-pub fn read_reference(base: &Path, profile: Option<&str>) -> Reference {
+/// Its values each cut to 256 B, their lengths kept
+/// ([`crate::settings_rows::Reference`]).
+pub(crate) fn read_reference(base: &Path, profile: Option<&str>) -> crate::settings_rows::Reference {
     let path = crate::theme::read_path(base, profile, "config");
-    let values = match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(Arc::new(read_config(&text))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Arc::default()),
-        Err(e) => Err(e.to_string()),
-    };
-    Reference { path: crate::named::home_short(&path.display().to_string()), values }
-}
-
-/// A local daemon's config as read: the file (the profile's, else the
-/// base one, as Synaps finds it; `~`-shortened) and its values.
-#[derive(Clone, Debug)]
-pub struct Reference {
-    pub path: String,
-    pub values: Result<Arc<HashMap<String, String>>, String>,
+    let shown = crate::named::home_short(&path.display().to_string());
+    match std::fs::read_to_string(&path) {
+        Ok(text) => crate::settings_rows::Reference::of(&shown, Ok(&read_config(&text))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::settings_rows::Reference::of(&shown, Ok(&HashMap::new())),
+        Err(e) => crate::settings_rows::Reference::of(&shown, Err(&e.to_string())),
+    }
 }
 
 /// A CONFIG number's range, as synaps-dash's `CONFIG_KEYS` takes it
@@ -577,9 +573,9 @@ mod tests {
         std::fs::create_dir_all(base.join("p")).unwrap();
         std::fs::write(base.join("p/config"), "api_retries = 4\n").unwrap();
         let r = read_reference(&base, Some("p"));
-        assert!(Path::new(&r.path).ends_with("p/config"), "{}", r.path);
-        assert_eq!(r.values.unwrap().get("api_retries").map(String::as_str), Some("4"));
-        assert!(Path::new(&read_reference(&base, Some("q")).path).ends_with(format!("sd-ref-{}/config", std::process::id())));
+        assert!(Path::new(&*r.path).ends_with("p/config"), "{}", r.path);
+        assert_eq!(r.get("api_retries").map(|(v, _)| v), Some("4"));
+        assert!(Path::new(&*read_reference(&base, Some("q")).path).ends_with(format!("sd-ref-{}/config", std::process::id())));
         // A directory where the file should be: unreadable, not "default".
         std::fs::remove_file(base.join("config")).unwrap();
         std::fs::create_dir_all(base.join("config")).unwrap();

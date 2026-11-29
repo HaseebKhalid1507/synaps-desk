@@ -1,17 +1,28 @@
-//! The Settings view: one scrolling column of groups, each saying where it
-//! writes (`usage-design/spec.md` section 2). APP rows save to this
-//! machine's `settings.json`; CONFIG rows go through synaps-dash's `POST
-//! /api/config` only when [`crate::views::DashUi::config_gate`] proves the
-//! daemon and its dash are this machine's; everything else is shown
+//! The Settings view (settings-overhaul PLAN v3.2 §1.5, §1.6, §3.1, §3.5,
+//! §3.6; PR 6): a head, then a `list` of today's seven groups as sections,
+//! each row in it built only while the list shows it. APP rows save to this
+//! machine's `settings.json`; DAEMON CONFIG rows go through synaps-dash's
+//! `POST /api/config` only when [`crate::views::DashUi::config_gate`] proves
+//! the daemon and its dash are this machine's; everything else is shown
 //! read-only with its value and the reason, never as a disabled control.
-//! It draws in a cached pane ([`crate::views::ViewPane`]).
+//!
+//! - **Rows** are plain data ([`crate::settings_rows`]), built when a value
+//!   changes, never because the page draws (a scroll, a glow, a resize).
+//! - **The open row** (a click on a row's label or help, or a value
+//!   button): its full help, its choices as wrapping segments, the theme
+//!   and accent door, full read-only reasons, the system prompt's body.
+//! - **The sticky crumb** pins the section and category at the list's top
+//!   over it, placed after the list's layout ([`crate::sticky::layer`]).
+//! - **The index** from 1000 px: a jump to a section, a bar on the section
+//!   at the top, both on [`ListState`].
+//!
+//! It draws in a cached pane ([`crate::views::ViewPane`]). Its state is
+//! [`SettingsView`], dropped when the tab closes.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::mem::size_of;
 use std::path::Path;
-use std::time::Instant;
 
-use gpui_kit::component::input::{Input, Paste};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -22,30 +33,116 @@ use crate::fonts;
 use crate::fonts::TextPx as _;
 use crate::model::ConnState;
 use crate::rail::State;
-use crate::settings::{self, Cat};
+use crate::settings;
 use crate::settings_editor::Field;
-use crate::settings_find::{self as find, Fields, Found, Hit};
+use crate::settings_find::{self as find, Hit, Query, Search};
+use crate::settings_rows::{
+    Inventory, Item, Lock, MAX_ITEMS, Pin, Reference, Results, RowId, RowState, Scope, Section, SessionSource, Slot, Sources,
+};
 use crate::settings_saved::{AppKey, AppValue, SettingsWriter};
 use crate::theme::{self, Palette};
 use crate::usage::Range;
 use crate::views::{Answer, ViewCx};
 
-/// The column's widest, the index's width, and the pane from which the
-/// index shows.
-const COLUMN: f32 = 760.;
+/// The column's widest (its gutter included), the index's width, and the
+/// pane from which the index shows.
+const COLUMN: f32 = 832.;
 const INDEX: f32 = 176.;
 const INDEX_FROM: f32 = 1000.;
+/// A row's gutter: where it writes, and when this app last saved it.
+const GUTTER: f32 = 72.;
 /// A row's control.
-const CONTROL: f32 = 240.;
+pub(crate) const CONTROL: f32 = 240.;
+/// The sticky crumb's band.
+const BAND: f32 = 36.;
+/// What the list lays out past its viewport, each way.
+const OVERDRAW: f32 = 120.;
 
-/// The Usage row's keys: its range's and its host's.
-const USAGE_KEYS: [&str; 2] = ["usage_range", "usage_host"];
+/// The segmented control's bar: its x and width springs, and where the
+/// control was laid out (each a key space of its own).
+pub(crate) const SEG_X: u64 = 0x7AE0 << 48;
+pub(crate) const SEG_W: u64 = 0x7AE1 << 48;
+pub(crate) const SEG_AT: u64 = 0x7AE2 << 48;
 
-/// A config write on its way, or refused (the dash's message).
+/// A write's words (a value on its way, or the refusal) are cut past this.
+pub(crate) const WRITE_MAX: usize = 256;
+
+/// A config write on its way, or refused (the dash's message): at most
+/// 256 B each ([`WRITE_MAX`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Write {
-    Sending(String),
-    Refused(String),
+    Sending(Box<str>),
+    Refused(Box<str>),
+}
+
+const _: () = assert!(size_of::<Option<Write>>() == 24);
+
+impl Write {
+    pub(crate) fn sending(v: &str) -> Write {
+        Write::Sending(crate::settings_rows::capped(v, WRITE_MAX).as_ref().into())
+    }
+
+    pub(crate) fn refused(why: &str) -> Write {
+        Write::Refused(crate::settings_rows::capped(why, WRITE_MAX).as_ref().into())
+    }
+
+    #[cfg(test)]
+    fn text(&self) -> &str {
+        match self {
+            Write::Sending(s) | Write::Refused(s) => s,
+        }
+    }
+}
+
+/// The writes' slots: the 22 daemon keys synaps-dash writes, then the 14
+/// app keys.
+pub(crate) const WRITES: usize = 36;
+
+/// Sends in flight and refusals, a slot per writable key.
+#[derive(Debug)]
+pub(crate) struct Writes([Option<Write>; WRITES]);
+
+impl Default for Writes {
+    fn default() -> Self {
+        Writes(std::array::from_fn(|_| None))
+    }
+}
+
+impl Writes {
+    fn slot(key: &str) -> Option<usize> {
+        let daemon = settings::CONFIG_GROUPS.iter().flat_map(|(_, k)| k.iter()).position(|k| *k == key);
+        daemon.or_else(|| AppKey::ALL.iter().position(|k| k.key() == key).map(|i| 22 + i))
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&Write> {
+        self.0[Self::slot(key)?].as_ref()
+    }
+
+    pub(crate) fn insert(&mut self, key: &str, w: Write) {
+        if let Some(i) = Self::slot(key) {
+            self.0[i] = Some(w);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) {
+        if let Some(i) = Self::slot(key) {
+            self.0[i] = None;
+        }
+    }
+
+    /// The value on its way for `key`.
+    pub(crate) fn sending(&self, key: &str) -> Option<&str> {
+        match self.get(key)? {
+            Write::Sending(v) => Some(v),
+            Write::Refused(_) => None,
+        }
+    }
+
+    /// Bytes held: the slots and each payload (PLAN §3.6 Part 1).
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        size_of::<Self>() + self.0.iter().flatten().map(|w| w.text().len()).sum::<usize>()
+    }
 }
 
 /// The new keys of `settings.json` (THIS APP).
@@ -58,12 +155,20 @@ pub(crate) struct AppSettings {
     pub dash_url: Option<String>,
     pub usage_range: Range,
     pub usage_host: Option<String>,
-    /// Split panes (`panes.split`): on by default since split panes step
-    /// 6; `"panes.split": false` in the file turns them off, and
-    /// `SYNAPS_DESK_SPLIT=0` (or `=1`) for a run. Off, the window is one
-    /// pane, as before them. (The tests' views start off, `Default`, or
-    /// on with the `split-on-tests` feature: Shady #59 M1.)
+    /// Split panes (`panes.split`), as this run launched with them: on by
+    /// default since split panes step 6; `"panes.split": false` in the file
+    /// turns them off, and `SYNAPS_DESK_SPLIT=0` (or `=1`) for a run. Off,
+    /// the window is one pane, as before them. (The tests' views start off,
+    /// `Default`, or on with the `split-on-tests` feature: Shady #59 M1.)
     pub split: bool,
+    /// Split panes as chosen here: what the writer saves to `panes.split`
+    /// (a save not landed yet, or one that failed, included).
+    pub split_chosen: bool,
+    /// What `panes.split` says in the file (on when unset), as read at
+    /// launch or written by a save that landed: the next launch's, unless
+    /// the variable is set (PLAN §2.1). Only this is evidence of the next
+    /// launch (Shady #118 B1): a choice isn't, until it's saved.
+    pub split_file: bool,
     /// Where the model picker's favourites and logins come from
     /// (`pickers.source`, [`crate::model_list::Source`]).
     pub pickers: crate::model_list::Source,
@@ -75,12 +180,15 @@ pub(crate) struct AppSettings {
 impl AppSettings {
     pub fn load(path: Option<&Path>) -> Self {
         let get = |k: &str| path.and_then(|p| theme::load_str(p, k));
+        let split_file = path.is_none_or(theme::load_split);
         AppSettings {
             daemon_label: get("daemon_label"),
             dash_url: get("dash_url"),
             usage_range: get("usage_range").and_then(|r| Range::parse(&r)).unwrap_or_default(),
             usage_host: get("usage_host").filter(|h| h != "all"),
-            split: split_env().unwrap_or_else(|| path.is_none_or(theme::load_split)),
+            split: split_env().unwrap_or(split_file),
+            split_chosen: split_file,
+            split_file,
             pickers: crate::model_list::Source::parse(path.and_then(|p| theme::load_value(p, crate::model_list::SETTING)).as_ref()),
             quiet: crate::presence::quiet(path.and_then(|p| theme::load_value(p, NOTIFY)).as_ref()),
         }
@@ -116,6 +224,8 @@ pub(crate) enum Pick {
     Motion,
     Rail,
     Right,
+    /// Split panes (`panes.split`), for the next launch.
+    Split,
     /// The cards' OS notifications: on or off (D3).
     Notify,
     /// The cards' remembered choices: on or off (D4, [`crate::recall`]).
@@ -128,51 +238,114 @@ pub(crate) enum Pick {
 /// §3.6 Part 2).
 pub(crate) const HOST_MAX: usize = 256;
 
-/// The groups, in order (the index's entries; each is one child of the
-/// scrolling column, after the title).
-const GROUPS: [&str; 7] = [
-    "C O N N E C T I O N",
-    "T H I S   A P P",
-    "T H I S   S E S S I O N",
-    "D A E M O N   C O N F I G",
-    "M O R E   D A E M O N   C O N F I G",
-    "P R O V I D E R S",
-    "P L U G I N S",
-];
+/// Settings' state while its tab is open (PLAN §3.6 Part 1): the rows, the
+/// list's items and the list, the find, the open row, the writes and the
+/// local config. Dropped when the tab closes, so it holds nothing then.
+pub(crate) struct SettingsView {
+    pub(crate) inv: Inventory,
+    pub(crate) results: Results,
+    pub(crate) list: ListState,
+    /// The find: its query, and what each row was found as, with its hits
+    /// (settings_find.rs). A row is matched when the query or its strings
+    /// change; a draw reads what was found.
+    pub(crate) search: Search,
+    /// The open row.
+    pub(crate) open: Option<Slot>,
+    pub(crate) writes: Writes,
+    /// A local daemon's config (REFERENCE values), read off the UI thread
+    /// when Settings opens (`Err`: it could not be read; its rows show `—`).
+    pub(crate) reference: Option<Reference>,
+    /// What the rows were built at: the stamp ([`SettingsUi::stamp`]),
+    /// More's fold and what they read of the rest of the app
+    /// ([`AppView::view_inputs`]); and the query the list's items are for.
+    built: Option<(u64, bool, u64)>,
+    query: Query,
+    /// The height the list gives an item it hasn't drawn (px), and the
+    /// width it last gave it at ([`guess`]).
+    hint: Cell<(f32, f32)>,
+}
 
-/// A shown value's hash, whether it was being sent, and when its save's
-/// afterglow begins.
-/// The segmented control's bar: its x and width springs, and where the
-/// control was laid out (each a key space of its own).
-const SEG_X: u64 = 0x7AE0 << 48;
-const SEG_W: u64 = 0x7AE1 << 48;
-const SEG_AT: u64 = 0x7AE2 << 48;
+/// An item's height before the list draws it (Shady #118 A2): the list's
+/// length, so the scrollbar's extent and the wheel's reach, is the whole
+/// page's from its first frame, never the part drawn so far. GPUI's list
+/// counts an item it hasn't measured at its hint, or 0 without one
+/// (gpui-pre 0.3.12 `list.rs:1680–1693`); its scroll's end and the bar's
+/// drag read that length (`:1390–1403`, `:848–854`). Its one hint for all
+/// the items it hasn't drawn (`with_uniform_item_height`, `:347`; nothing
+/// measures them, no `measure_all`) is this page's mean, so the length is
+/// about right before the rows are seen and exact as they are. A guess
+/// leans long: a drag to the end lands past it and the list draws its end.
+fn guess(item: Item) -> f32 {
+    match item {
+        Item::Head(_) => 84.,
+        Item::Cat(..) => 40.,
+        Item::Row(_) => 72.,
+        Item::Empty(_) | Item::Over(_) => 36.,
+        Item::Nothing => 60.,
+    }
+}
 
-/// A shown value: its hash, whether it was being sent, when its afterglow
-/// begins, and the THIS APP write it waits for (its generation).
-type Saved = (u64, bool, Option<Instant>, Option<u64>);
+impl SettingsView {
+    fn new() -> SettingsView {
+        SettingsView {
+            inv: Inventory::default(),
+            results: Results::default(),
+            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            search: Search::default(),
+            open: None,
+            writes: Writes::default(),
+            reference: None,
+            built: None,
+            query: Query::EMPTY,
+            hint: Cell::new((0., f32::NAN)),
+        }
+    }
+
+    /// Every item the list hasn't measured gets the page's [`guess`]: as
+    /// the items change, and when the list's width changed (GPUI drops
+    /// every measure and hint then, `list.rs:1571–1582`, as at its first
+    /// layout). `width`: the list's, as laid out (`None`: as the items
+    /// changed).
+    fn hint(&self, width: Option<f32>) {
+        let (h, at) = self.hint.get();
+        if let Some(w) = width {
+            if w == at {
+                return;
+            }
+            self.hint.set((h, w));
+        }
+        if h > 0. {
+            self.list.clone().with_uniform_item_height(px(h));
+        }
+    }
+
+    /// Bytes held (PLAN §3.6 Part 1), field by field: a field added later
+    /// doesn't compile until it is counted. The list's own tree is GPUI's
+    /// (Part 4), measured by `retained_view_misses_no_heap_owner`.
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        let SettingsView { inv, results, list: _, search, open: _, writes, reference, built: _, query: _, hint: _ } = self;
+        size_of::<Self>() - size_of::<Inventory>() - size_of::<Results>() - size_of::<Search>() - size_of::<Writes>()
+            + inv.retained()
+            + results.retained()
+            + search.retained()
+            + writes.retained()
+            + reference.as_ref().map_or(0, Reference::retained)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct SettingsUi {
-    /// The find: its query, and what each row of the page was found as,
-    /// with its hits (settings_find.rs). A row is matched when the query or
-    /// its strings change; a draw reads what was found.
-    pub search: RefCell<find::Search>,
-    /// Each value shown (by its control): what it was, whether it was being
-    /// sent, and when its save's afterglow begins (motion.md §6.8).
-    pub saved: RefCell<HashMap<SharedString, Saved>>,
-    pub scroll: ScrollHandle,
+    /// While the tab is open ([`SettingsView`]).
+    pub(crate) view: RefCell<Option<SettingsView>>,
+    /// Bumped when what the rows read may have changed
+    /// ([`AppView::views_changed`], and what the pane reads of the rest of
+    /// the app): the rows are built again at the next draw.
+    pub(crate) stamp: Cell<u64>,
     pub editing: Option<Edit>,
-    /// The row whose whole help shows (by key).
-    pub open_help: Option<&'static str>,
-    /// The open dropdown (by its control id).
-    pub dropdown: Option<&'static str>,
+    /// More daemon config unfolded (a query unfolds it too). Kept from
+    /// today's page: the continuity suite's cases 23 and 24 fold it.
     pub more_open: bool,
-    pub writes: HashMap<&'static str, Write>,
-    /// A local daemon's config as `key = value` (REFERENCE values), read
-    /// off the UI thread when Settings opens (`Err`: it could not be read;
-    /// its rows show `—`).
-    pub reference: Option<settings::Reference>,
     /// The window's writer: what waits to be saved, what failed, and the
     /// receipts ([`crate::settings_saved`]). Its fields read as this one's.
     pub(crate) writer: SettingsWriter,
@@ -191,25 +364,69 @@ impl std::ops::DerefMut for SettingsUi {
     }
 }
 
-/// THIS SESSION's Cache keep-warm row: its mode, read-only until the
-/// client has a keep-warm call of its own (`/keepwarm` is an engine command).
-/// THIS SESSION's System prompt row.
-const SYSTEM_PROMPT_HELP: &str =
-    "This session's system prompt (/prompt in the TUI). Applying and reloading from disk wait for the client's Set.";
+impl SettingsUi {
+    /// A daemon value is on its way for `key`.
+    pub(crate) fn is_sending(&self, key: &str) -> bool {
+        self.view.borrow().as_ref().is_some_and(|v| v.writes.sending(key).is_some())
+    }
 
-const KEEPWARM_HELP: &str = "This session's keep-warm, as its status says: off, auto, or stop after <N>h. Change it with /keepwarm in the TUI. — until the daemon answers: SynapsCLI 0.13.0 and later are asked. The pin is another setting.";
+    /// The rows are to be built again.
+    pub(crate) fn touch(&self) {
+        self.stamp.set(self.stamp.get().wrapping_add(1));
+    }
 
-/// One row's parts.
-struct Row {
-    id: SharedString,
-    label: SharedString,
-    key: &'static str,
-    help: &'static str,
-    control: AnyElement,
-    tag: Option<&'static str>,
-    under: Vec<AnyElement>,
-    /// As the find took it (its hits by its number).
-    found: Option<Found>,
+    /// The view, made when Settings first needs it.
+    pub(crate) fn view(&mut self) -> &mut SettingsView {
+        self.view.get_mut().get_or_insert_with(SettingsView::new)
+    }
+
+    /// A write's state, while the tab is open.
+    pub(crate) fn write(&mut self, key: &str, w: Write) {
+        if let Some(v) = self.view.get_mut() {
+            v.writes.insert(key, w);
+        }
+    }
+
+    /// Every write's state forgotten (the dash moved).
+    pub(crate) fn clear_writes(&mut self) {
+        if let Some(v) = self.view.get_mut() {
+            v.writes = Writes::default();
+        }
+    }
+
+    pub(crate) fn unwrite(&mut self, key: &str) {
+        if let Some(v) = self.view.get_mut() {
+            v.writes.remove(key);
+        }
+    }
+
+    pub(crate) fn has_reference(&self) -> bool {
+        self.view.borrow().as_ref().is_some_and(|v| v.reference.is_some())
+    }
+
+    pub(crate) fn set_reference(&mut self, r: Option<Reference>) {
+        self.view().reference = r;
+    }
+
+    /// Out of sight: the local config's values and the writes' states go
+    /// (read again, and sent again, when it shows).
+    pub(crate) fn release_reads(&mut self) {
+        if let Some(v) = self.view.get_mut() {
+            v.reference = None;
+            v.writes = Writes::default();
+        }
+    }
+
+    /// The tab closed: its view state goes, all of it.
+    pub(crate) fn drop_view(&mut self) {
+        *self.view.get_mut() = None;
+    }
+
+    /// Bytes the view state holds (0 once the tab closed).
+    #[cfg(test)]
+    pub(crate) fn retained_view(&self) -> usize {
+        self.view.borrow().as_ref().map_or(0, SettingsView::retained)
+    }
 }
 
 fn sans(text: impl Into<SharedString>, size: f32, line: f32, color: Hsla) -> Div {
@@ -297,10 +514,42 @@ fn ctx_window(n: u64) -> String {
     }
 }
 
+/// A shown value's hash.
+fn hash_of(value: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+/// Where the column sits in the pane: its left edge and width.
+#[derive(Clone, Copy)]
+struct Geo {
+    left: f32,
+    col: f32,
+}
+
+impl Geo {
+    /// In a pane `pane` px wide: the column, centred, clear of the index.
+    fn of(pane: f32) -> Geo {
+        let col = (pane - 48.).clamp(320., COLUMN);
+        let left = if pane >= INDEX_FROM { ((pane - col) / 2.).max(INDEX + 48.) } else { ((pane - col) / 2.).max(24.) };
+        Geo { left, col }
+    }
+}
+
+/// A row's place in the list's items, as its item builder reads it.
+struct Drawn {
+    row: RowState,
+    hits: [Hit; find::HITS_PER_ROW],
+    n: usize,
+    open: bool,
+    first: bool,
+}
+
 impl AppView {
     /// The section a pick or a typed value lands in.
     pub(crate) fn settings_pick(&mut self, what: Pick, value: &str, cx: &mut Context<Self>) {
-        self.settings.dropdown = None;
         match what {
             Pick::Config(key) => self.config_write(key, settings::to_dash(key, value), cx),
             Pick::TextSize => {
@@ -325,6 +574,12 @@ impl AppView {
                 if (value == "folded") != folded {
                     self.toggle_panel(rail, cx);
                 }
+            }
+            Pick::Split => {
+                // The next launch's: this run keeps the panes it has.
+                let on = value == "on";
+                self.app_settings.split_chosen = on;
+                self.save_app(AppKey::Split, AppValue::Bool(on), cx);
             }
             Pick::Notify => {
                 self.app_settings.quiet = value == "off";
@@ -374,9 +629,7 @@ impl AppView {
         let typed = self.settings_input.read(cx).value().trim().to_string();
         match e {
             Edit::Config(k) => match settings::check(k, &typed) {
-                Some(why) => {
-                    self.settings.writes.insert(k, Write::Refused(why));
-                }
+                Some(why) => self.settings.write(k, Write::refused(&why)),
                 None => self.config_write(k, settings::to_dash(k, &typed), cx),
             },
             Edit::DaemonLabel => {
@@ -407,476 +660,135 @@ impl AppView {
 
     /// The find field changed: its query (at most 16 words in 256 bytes).
     pub(crate) fn settings_find(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.settings.search.get_mut().set(find::Query::parse(&text)) {
+        if self.settings.view().search.set(Query::parse(&text)) {
             self.views_changed(cx);
         }
     }
 
-    /// A row of the page's own strings, to the find: found or not, with
-    /// its rank and hits. With no query, every row.
-    fn take(&self, f: &Fields<'static>) -> Option<Found> {
-        self.settings.search.borrow_mut().take(f)
+    /// A row opened, or closed when it was the open one.
+    pub(crate) fn settings_open(&mut self, slot: Slot, cx: &mut Context<Self>) {
+        let v = self.settings.view();
+        v.open = if v.open == Some(slot) { None } else { Some(slot) };
+        self.views_changed(cx);
     }
 
-    /// [`Self::take`] for a row of strings made for this draw (a fact, a
-    /// provider, a plugin).
-    fn take_made(&self, f: &Fields) -> Option<Found> {
-        self.settings.search.borrow_mut().take_made(f)
-    }
-
-    /// THIS APP's row `id`, its control and what is under it built only
-    /// when the find takes it.
-    fn app_row(
-        &self,
-        rows: &mut Vec<Row>,
-        id: &'static str,
-        label: &'static str,
-        key: &'static str,
-        help: &'static str,
-        build: impl FnOnce() -> (AnyElement, Vec<AnyElement>),
-    ) {
-        if let Some(found) = self.take(&Fields::new(label, key, help)) {
-            let (control, under) = build();
-            rows.push(Row { id: id.into(), label: label.into(), key, help, control, tag: None, under, found: Some(found) });
+    /// The open row closed (its caller draws).
+    pub(crate) fn settings_close(&mut self) {
+        if let Some(v) = self.settings.view.get_mut() {
+            v.open = None;
         }
     }
 
-    /// A REFERENCE value as shown: the local config's (`default` unset),
-    /// `—` for a remote daemon or a config that could not be read.
-    fn reference_shown(&self, key: &str) -> String {
-        match self.settings.reference.as_ref() {
-            Some(settings::Reference { values: Ok(r), .. }) => settings::shown(key, r.get(key).map(String::as_str)),
-            _ => crate::usage::NONE.into(),
+    /// The open row, if any.
+    pub(crate) fn settings_opened(&self) -> Option<Slot> {
+        self.settings.view.borrow().as_ref().and_then(|v| v.open)
+    }
+
+    /// The list jumps to section `s`'s head.
+    pub(crate) fn settings_jump(&mut self, s: Section, cx: &mut Context<Self>) {
+        if let Some(v) = self.settings.view.get_mut()
+            && let Some(ix) = v.results.head(s)
+        {
+            v.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+        }
+        self.views_changed(cx);
+    }
+
+    /// The section at the list's top.
+    pub(crate) fn settings_top(&self) -> Option<Section> {
+        let b = self.settings.view.borrow();
+        let v = b.as_ref()?;
+        v.results.section_at(&v.inv, v.list.logical_scroll_top().item_ix)
+    }
+
+    /// Tests: the section whose head is the list's top item, at its top.
+    #[cfg(test)]
+    pub(crate) fn settings_top_head(&self) -> Option<Section> {
+        let b = self.settings.view.borrow();
+        let v = b.as_ref()?;
+        let top = v.list.logical_scroll_top();
+        match v.results.items.get(top.item_ix)?.item {
+            Item::Head(s) if top.offset_in_item.abs() < px(1.) => Some(s),
+            _ => None,
         }
     }
 
-    // ── controls ───────────────────────────────────────────────────────
-
-    /// A choice of up to four: a segmented control; more: a dropdown.
-    #[allow(clippy::too_many_arguments)]
-    fn choice(
-        &self,
-        id: &'static str,
-        what: Pick,
-        opts: Vec<SharedString>,
-        selected: Option<&str>,
-        sending: Option<&str>,
-        p: &Palette,
-        cx: &ViewCx,
-    ) -> AnyElement {
-        let current = sending.or(selected);
-        if opts.len() <= 4 {
-            // The selected bar springs to a newly selected segment (`snap`,
-            // motion.md §6.8) from the segments' places last frame; the
-            // `raised` fill moves at once.
-            let sel = opts.iter().position(|o| current == Some(o.as_ref()));
-            let fx = &self.fx;
-            // Each in a key space of its own (motion.md §2.2).
-            let h = crate::app::tkey(id, 900);
-            let (base, bar_x, bar_w, at) = (h, crate::motion::key(SEG_X, h), crate::motion::key(SEG_W, h), crate::motion::key(SEG_AT, h));
-            let places = self.seg_places.borrow();
-            let origin = places.get(&at).map(|p| p.0);
-            let place = |i: usize| places.get(&crate::app::tkey(id, i)).zip(origin).map(|(&(x, w), o)| (x - o, w));
-            let moved = sel.and_then(|s| fx.changed(base, s as u64)).is_some_and(|(_, at)| at == fx.now());
-            let mut bar = None;
-            if let Some((x, w)) = sel.and_then(place) {
-                if moved && let (Some(x0), Some(w0)) = (fx.spring_at(bar_x), fx.spring_at(bar_w)) {
-                    fx.spring_jump(bar_x, x0, x, crate::motion::SNAP_RESPONSE);
-                    fx.spring_jump(bar_w, w0, w, crate::motion::SNAP_RESPONSE);
-                }
-                let ((bx, mx), (bw, mw)) =
-                    (fx.spring_held(bar_x, x, crate::motion::SNAP_RESPONSE), fx.spring_held(bar_w, w, crate::motion::SNAP_RESPONSE));
-                if mx || mw {
-                    bar = Some((bx, bw));
-                }
-            }
-            drop(places);
-            let sink = self.seg_places.clone();
-            let mut seg = h_flex()
-                .relative()
-                .h(px(28.))
-                .border_1()
-                .border_color(p.edge)
-                .debug_selector(|| format!("choice {id} = {}", current.unwrap_or("none")))
-                .child({
-                    let sink = sink.clone();
-                    canvas(
-                        move |b, _, _| {
-                            sink.borrow_mut().insert(at, (f32::from(b.origin.x), f32::from(b.size.width)));
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0()
-                });
-            for (i, o) in opts.into_iter().enumerate() {
-                let on = current == Some(o.as_ref());
-                let sink = sink.clone();
-                let key = crate::app::tkey(id, i);
-                // Where it is, for the bar's next move.
-                let place = canvas(
-                    move |b, _, _| {
-                        sink.borrow_mut().insert(key, (f32::from(b.origin.x), f32::from(b.size.width)));
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0();
-                let color = match (on, sending.is_some()) {
-                    (true, true) => p.dim,
-                    (true, false) => p.ink,
-                    _ => p.dim,
-                };
-                let v = o.clone();
-                seg = seg.child(
-                    div()
-                        .id((id, i))
-                        .debug_selector(|| format!("choice {id} {o}"))
-                        .relative()
-                        .h_full()
-                        .px(px(12.))
-                        .flex()
-                        .items_center()
-                        .when(i > 0, |d| d.border_l_1().border_color(p.edge))
-                        .child(place)
-                        // Selected (design.md §5): `raised` and a 2 px you bar on top.
-                        .when(on, |d| {
-                            d.bg(p.raised)
-                                .when(bar.is_none(), |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(p.you_bar)))
-                        })
-                        .cursor_pointer()
-                        .when(!on, |d| d.hover(|d| d.bg(p.raised)))
-                        // Pressed (fluid.md §3.9): state, in the frame the
-                        // pointer goes down.
-                        .active(|d| d.bg(p.press_ch))
-                        .child(mono(o, 13., color))
-                        .on_click(cx.listener(move |this, _, _, cx| this.settings_pick(what, &v, cx))),
-                );
-            }
-            // Over the segments: their fills (the new one's `raised`, a
-            // hover's) never cover it on its way.
-            return seg
-                .children(bar.map(|(x, w)| div().absolute().top_0().left(px(x)).w(px(w)).h(px(2.)).bg(p.you_bar)))
-                .into_any_element();
+    /// Tests: section `s`'s head's top in the window (px), drawn or not:
+    /// each item above it as the list holds it, measured, else at the
+    /// list's guess. Moves and measures nothing.
+    #[cfg(test)]
+    pub(crate) fn settings_head_top(&self, s: Section) -> Option<f32> {
+        let b = self.settings.view.borrow();
+        let v = b.as_ref()?;
+        let at = v.results.head(s)?;
+        let top = v.list.logical_scroll_top();
+        if at < top.item_ix {
+            return None;
         }
-        let open = self.settings.dropdown == Some(id);
-        let shown: SharedString = current.map(|s| SharedString::from(s.to_string())).unwrap_or_else(|| "default".into());
-        let mut list = v_flex().w(px(CONTROL)).border_1().border_color(p.edge).bg(p.canvas);
-        if open {
-            for (i, o) in opts.into_iter().enumerate() {
-                let on = current == Some(o.as_ref());
-                let v = o.clone();
-                list = list.child(
-                    h_flex()
-                        .id((id, 100 + i))
-                        .debug_selector(|| format!("option {id} {o}"))
-                        .h(px(26.))
-                        .px(px(10.))
-                        .items_center()
-                        .cursor_pointer()
-                        .when(on, |d| d.bg(p.raised))
-                        .hover(|d| d.bg(p.raised))
-                        .child(mono(o, 13., if on { p.ink } else { p.prose }))
-                        .on_click(cx.listener(move |this, _, _, cx| this.settings_pick(what, &v, cx))),
-                );
-            }
+        let guess = v.hint.get().0;
+        let mut y = f32::from(v.list.viewport_bounds().top() - top.offset_in_item);
+        for ix in top.item_ix..at {
+            y += v.list.bounds_for_item(ix).map_or(guess, |b| f32::from(b.size.height));
         }
-        v_flex()
-            .items_end()
-            .child(
-                h_flex()
-                    .id(id)
-                    .debug_selector(move || format!("dropdown {id}"))
-                    .w(px(CONTROL))
-                    .h(px(28.))
-                    .px(px(10.))
-                    .items_center()
-                    .border_1()
-                    .border_color(if open { p.focus } else { p.edge })
-                    .cursor_pointer()
-                    .child({
-                        let k = self.saved_glow(&SharedString::from(id), &shown, sending.is_some());
-                        let said = shown.clone();
-                        mono(shown, 13., if sending.is_some() { p.dim } else { crate::motion::mix(p.prose, p.ink, k) })
-                            .flex_1()
-                            .debug_selector(move || format!("choice {id} = {said}"))
-                    })
-                    .child(mono(if open { "↑" } else { "↓" }, 12., p.dim))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.dropdown = if this.settings.dropdown == Some(id) { None } else { Some(id) };
-                        this.views_changed(cx);
-                    })),
-            )
-            .when(open, |d| d.child(list))
-            .into_any_element()
+        Some(y)
     }
 
-    /// A number or text field: its value in a box; click to edit (Enter
-    /// saves, Esc leaves it).
+    /// The sections the list shows, in order.
+    pub(crate) fn settings_sections(&self) -> Vec<Section> {
+        let b = self.settings.view.borrow();
+        let Some(v) = b.as_ref() else { return Vec::new() };
+        v.results.items.iter().filter_map(|e| if let Item::Head(s) = e.item { Some(s) } else { None }).collect()
+    }
+
     /// A shown value's afterglow once saved (motion.md §6.8: the
     /// confirmation, no toast): a THIS APP value when the write that saved
     /// it finished (none if it failed), a daemon one when its write is
     /// answered. Never on first sight: what changed while Settings was not
-    /// shown is history (the map is cleared when it hides). Its `k`.
-    /// The THIS APP key of control `id` ("usage-range", "field-dash-url")
-    /// is waiting to be written, or being written.
-    fn app_pending(&self, id: &SharedString) -> bool {
-        let key = id.strip_prefix("field-").unwrap_or(id).replace('-', "_");
-        let key = key.as_str();
-        self.settings.app_dirty.contains_key(key) || self.settings.app_writing.as_ref().is_some_and(|(batch, _)| batch.contains_key(key))
-    }
-
-    pub(crate) fn saved_glow(&self, id: &SharedString, value: &str, sending: bool) -> f32 {
-        let hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            value.hash(&mut h);
-            h.finish()
-        };
+    /// shown is history (the glows are forgotten when it hides). Its `k`.
+    pub(crate) fn saved_glow(&self, row: RowId, value: &str, sending: bool) -> f32 {
+        let hash = hash_of(value);
         let now = self.fx.now();
-        let mut saved = self.settings.saved.borrow_mut();
         let wrote = self.settings.app_wrote;
-        let since = match saved.get(id).copied() {
-            Some((was, was_sending, _, _)) if (was, was_sending) != (hash, sending) => {
-                let (since, wait) = match (sending, was_sending) {
-                    (true, _) => (None, None),
-                    (false, true) => (Some(now), None),
-                    // Changed, not by a send: this app's own key waits for
-                    // its write; anything else (another client, the
-                    // daemon) glows as it lands.
-                    (false, false) if self.app_pending(id) => (None, Some(self.settings.app_gen)),
-                    (false, false) => (Some(now), None),
-                };
-                saved.insert(id.clone(), (hash, sending, since, wait));
-                since
-            }
-            Some((h, s, None, Some(g))) => match wrote.filter(|&(w, _)| w >= g) {
-                Some((_, at)) => {
-                    saved.insert(id.clone(), (h, s, Some(at), None));
-                    Some(at)
+        let pending = row.scope == Scope::App && self.app_pending(row);
+        let since = {
+            let mut b = self.settings.view.borrow_mut();
+            let Some(g) = b.as_mut().and_then(|v| v.inv.row_mut(row)).map(|r| &mut r.glow) else { return 0. };
+            match *g {
+                g0 if !g0.seen => {
+                    *g = crate::settings_rows::Glow { hash, sending, seen: true, ..Default::default() };
+                    None
                 }
-                None => None,
-            },
-            Some((_, _, since, _)) => since,
-            None => {
-                saved.insert(id.clone(), (hash, sending, None, None));
-                None
+                g0 if (g0.hash, g0.sending) != (hash, sending) => {
+                    let (since, wait) = match (sending, g0.sending) {
+                        (true, _) => (None, 0),
+                        (false, true) => (Some(now), 0),
+                        // Changed, not by a send: this app's own key waits for
+                        // its write; anything else (another client, the
+                        // daemon) glows as it lands.
+                        (false, false) if pending => (None, self.settings.app_gen + 1),
+                        (false, false) => (Some(now), 0),
+                    };
+                    *g = crate::settings_rows::Glow { hash, sending, since, wait, seen: true };
+                    since
+                }
+                g0 if g0.since.is_none() && g0.wait > 0 => match wrote.filter(|&(w, _)| w >= g0.wait - 1) {
+                    Some((_, at)) => {
+                        g.since = Some(at);
+                        g.wait = 0;
+                        Some(at)
+                    }
+                    None => None,
+                },
+                g0 => g0.since,
             }
         };
-        drop(saved);
         self.fx.afterglow(since)
     }
 
-    fn field(&self, e: Edit, value: SharedString, unit: &'static str, sending: bool, p: &Palette, cx: &ViewCx) -> AnyElement {
-        let editing = self.settings.editing == Some(e);
-        let id: SharedString = match e {
-            Edit::Config(k) => format!("field-{k}").into(),
-            Edit::DaemonLabel => "field-daemon-label".into(),
-            Edit::DashUrl => "field-dash-url".into(),
-        };
-        // Longer than the field takes: its length, and where to edit it.
-        let long = !editing && value.len() > crate::settings_editor::VALUE_CAP;
-        let value: SharedString = match long {
-            true => format!("{} bytes: longer than this app edits; use /settings in the TUI", crate::usage::thousands(value.len() as u64))
-                .into(),
-            false => value,
-        };
-        let body = if editing {
-            div()
-                .flex_1()
-                .min_w_0()
-                .font_family(crate::fonts::MONO)
-                .text_px(13.)
-                .capture_action(cx.listener(|this, _: &Paste, window, cx| this.field_paste(Field::Value, window, cx)))
-                .child(Input::new(&self.settings_input).appearance(false))
-                .into_any_element()
-        } else {
-            let k = self.saved_glow(&id, &value, sending);
-            let color = if sending { p.dim } else { crate::motion::mix(p.prose, p.ink, k) };
-            let said = (id.clone(), value.clone());
-            mono(value, 13., color)
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .debug_selector(move || format!("{} = {}", said.0, said.1))
-                .into_any_element()
-        };
-        let boxed = h_flex()
-            .debug_selector(|| id.to_string())
-            .id(id)
-            .w(px(CONTROL))
-            .h(px(28.))
-            .px(px(10.))
-            .gap(px(8.))
-            .items_center()
-            .border_1()
-            .border_color(if editing { p.focus } else { p.edge })
-            .when(!editing && !long, |d| d.cursor_text())
-            .child(body)
-            .when(!unit.is_empty(), |d| d.child(mono(unit, 12., p.dim)))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.settings.editing != Some(e) {
-                    this.settings_edit(e, window, cx);
-                }
-            }));
-        // Under the open field: a paste refused, or its history cleared.
-        match self.field_note(Field::Value).filter(|_| editing) {
-            Some(n) => v_flex()
-                .items_end()
-                .gap(px(4.))
-                .child(h_flex().child(boxed))
-                .child(mono(n.clone(), 12., p.dim).debug_selector(move || format!("field-note {n}")))
-                .into_any_element(),
-            None => boxed.into_any_element(),
-        }
-    }
-
-    /// A read-only value: dim text, no border, then the rail's LOCKED glyph
-    /// (at `locked <key> = <value>`).
-    fn locked(key: &str, value: impl Into<SharedString>, p: &Palette) -> AnyElement {
-        let value = value.into();
-        Self::locked_div(value.clone(), p).debug_selector(move || format!("locked {key} = {value}")).into_any_element()
-    }
-
-    fn locked_div(value: SharedString, p: &Palette) -> Div {
-        h_flex()
-            .gap(px(10.))
-            .items_center()
-            .justify_end()
-            .max_w(px(CONTROL + 120.))
-            .child(mono(value, 13., p.dim).overflow_hidden().text_ellipsis())
-            .child(crate::glyph::session_mark(State::Locked, crate::glyph::Ground::Canvas, p))
-    }
-
-    /// A THIS SESSION row's value, read-only, at `session-<key>-value
-    /// <value>` (the right panel's cells are named the same way).
-    fn session_locked(key: &'static str, value: String, p: &Palette) -> AnyElement {
-        let selector = format!("session-{key}-value {value}");
-        Self::locked_div(value.into(), p).debug_selector(move || selector).into_any_element()
-    }
-
-    /// The control for a CONFIG key: editable through the dash, else its
-    /// value read-only (`—` when it cannot be read).
-    fn config_control(&self, key: &'static str, writable: bool, p: &Palette, cx: &ViewCx) -> AnyElement {
-        let snap = self.shown_config().filter(|c| c.exposes(key));
-        let raw = snap.and_then(|c| c.value(key));
-        let sending = match self.settings.writes.get(key) {
-            Some(Write::Sending(v)) => Some(v.as_str()),
-            _ => None,
-        };
-        if snap.is_none() {
-            return Self::locked(key, self.reference_shown(key), p);
-        }
-        let shown = settings::shown(key, raw);
-        if !writable {
-            return Self::locked(key, shown, p);
-        }
-        let id: &'static str = settings::def(key).map_or("config", |d| d.key);
-        let control = match settings::config_choices(key) {
-            Some(opts) => {
-                self.choice(id, Pick::Config(key), opts.iter().map(|o| SharedString::from(*o)).collect(), Some(&shown), sending, p, cx)
-            }
-            None => {
-                self.field(Edit::Config(key), sending.unwrap_or(&shown).to_string().into(), settings::unit(key), sending.is_some(), p, cx)
-            }
-        };
-        let at = sending.is_none().then(|| self.daemon_saved_at(key, raw)).flatten();
-        let at = at.map(|r| format!("saved {}", crate::settings_saved::when(r.at_ms, crate::settings_saved::now_ms())));
-        Self::saved_beside(control, key, at, p)
-    }
-
-    /// Lines under a CONFIG row: what its editor takes when the row's help
-    /// names more ([`settings::editor_note`], at `config-note-<key>`), the
-    /// refusal, and when its change takes effect ([`crate::settings_effect::lines`], at
-    /// `effect <key> = <lines>`; a wait in warn, at `warn <key>`).
-    fn config_under(&self, key: &'static str, writable: bool, p: &Palette) -> Vec<AnyElement> {
-        let mut out = Vec::new();
-        let editor = writable && self.shown_config().is_some_and(|c| c.exposes(key));
-        if let Some(note) = settings::editor_note(key).filter(|_| editor) {
-            let selector = format!("config-note-{key}");
-            out.push(mono(note, 12., p.dim).whitespace_normal().debug_selector(move || selector).into_any_element());
-        }
-        if let Some(Write::Refused(m)) = self.settings.writes.get(key) {
-            out.push(mono(m.clone(), 12., p.err).whitespace_normal().debug_selector(|| format!("refused {key} = {m}")).into_any_element());
-        }
-        if let Some(c) = self.shown_config().filter(|c| c.exposes(key)) {
-            let wrote = self.daemon_saved_at(key, c.value(key)).is_some();
-            let seen = crate::settings_effect::Observed { idle_exit_running: c.idle_exit_running };
-            let lines =
-                crate::settings_effect::lines(key, self.daemon_version(), c.value(key), &seen, wrote, self.settings.open_help == Some(key));
-            if !lines.is_empty() {
-                let said = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join(" | ");
-                let lines = lines.into_iter().map(|(text, warn)| {
-                    let line = mono(text, 12., if warn { p.warn } else { p.dim }).whitespace_normal();
-                    if warn { line.debug_selector(move || format!("warn {key}")) } else { line }
-                });
-                out.push(v_flex().gap(px(2.)).debug_selector(move || format!("effect {key} = {said}")).children(lines).into_any_element());
-            }
-            // Its save's time is this run's only: its write failed.
-            if let Some(n) =
-                self.settings.receipts_note.as_ref().filter(|_| self.daemon_saved_at(key, c.value(key)).is_some_and(|r| r.failed()))
-            {
-                let why = n.why.clone();
-                out.push(
-                    mono(n.why.to_string(), 12., p.err)
-                        .whitespace_normal()
-                        .debug_selector(move || format!("not-kept {key} = {why}"))
-                        .into_any_element(),
-                );
-            }
-        }
-        out
-    }
-
-    /// A THIS APP key's failed save: the app values' write's note, or the
-    /// panels', if it names the key.
-    fn note_of(&self, key: &'static str) -> Option<&crate::settings_saved::Note> {
-        let bit = crate::settings_saved::AppKeySet::default().with(AppKey::of(key)?).0;
-        [&self.settings.app_note, &self.settings.panels_note].into_iter().flatten().find(|n| n.keys & bit != 0)
-    }
-
-    /// Under a THIS APP row: its key's failed save `n` ([`Self::note_of`]),
-    /// `not saved: … · Retry`.
-    fn not_saved(&self, key: &'static str, n: &crate::settings_saved::Note, p: &Palette, cx: &ViewCx) -> AnyElement {
-        let why = n.why.clone();
-        let retry = div()
-            .id(SharedString::from(format!("retry-{key}")))
-            .debug_selector(move || format!("retry {key}"))
-            .cursor_pointer()
-            .child(mono("Retry", 12., p.you))
-            .on_click(cx.listener(|this, _, _, cx| this.retry_saves(cx)));
-        // The words wrap beside Retry: a long one (a path) never pushes it
-        // past the row.
-        let line = h_flex()
-            .w_full()
-            .gap(px(6.))
-            .items_start()
-            .debug_selector(move || format!("not-saved {key} = {why}"))
-            .child(mono(n.why.to_string(), 12., p.err).whitespace_normal().flex_1().min_w_0())
-            .child(mono("·", 12., p.dim).flex_none())
-            .child(retry.flex_none());
-        line.into_any_element()
-    }
-
-    /// `control` with `saved 13:58` before it (at `saved-at <key> = …`),
-    /// while the value it shows is the one this app saved.
-    fn saved_beside(control: AnyElement, key: &'static str, at: Option<String>, p: &Palette) -> AnyElement {
-        let Some(at) = at else { return control };
-        let said = at.clone();
-        h_flex()
-            .gap(px(10.))
-            .items_center()
-            .child(mono(at, 12., p.dim).debug_selector(move || format!("saved-at {key} = {said}")))
-            .child(control)
-            .into_any_element()
-    }
-
-    /// A daemon row's tag: when its change takes effect, once the dash's
-    /// config is read.
-    fn applies(&self, key: &str) -> Option<&'static str> {
-        self.shown_config().filter(|c| c.exposes(key))?;
-        crate::settings_effect::effect_of(key, self.daemon_version()).map(crate::settings_effect::Effect::word)
+    /// THIS APP's key of `row` is waiting to be written, or being written.
+    fn app_pending(&self, row: RowId) -> bool {
+        let Some(k) = AppKey::ALL.get(usize::from(row.ix)).copied() else { return false };
+        self.settings.app_dirty.get(k).is_some() || self.settings.app_writing.as_ref().is_some_and(|(batch, _)| batch.get(k).is_some())
     }
 
     /// The connected daemon's `Welcome.daemon_version` (empty: none).
@@ -884,267 +796,10 @@ impl AppView {
         self.model.daemon.as_ref().map_or("", |d| d.version.as_str())
     }
 
-    // ── layout ─────────────────────────────────────────────────────────
+    // ── the rows' sources ──────────────────────────────────────────────
 
-    fn render_row(&self, r: Row, first: bool, p: &Palette, cx: &ViewCx) -> AnyElement {
-        let open = self.settings.open_help == Some(r.key);
-        let search = self.settings.search.borrow();
-        let hits = r.found.map_or(&[][..], |f| search.hits_of(f.row));
-        // Its help: all of it when open; else the first sentence, or the
-        // sentence that holds the find's first hit past it (with `…`).
-        let lead = settings::first_sentence(r.help);
-        let past = hits.iter().filter(|h| h.field == find::HELP).map(|h| usize::from(h.start)).min().filter(|&at| at >= lead.len());
-        let (help, help_runs): (SharedString, Runs) = match past {
-            _ if open => (r.help.into(), Runs::of(hits, find::HELP, 0, r.help.len(), 0)),
-            Some(at) => {
-                let s = settings::sentence_at(r.help, at);
-                (format!("… {}", &r.help[s.clone()]).into(), Runs::of(hits, find::HELP, s.start, s.end, "… ".len()))
-            }
-            None => (lead.into(), Runs::of(hits, find::HELP, 0, lead.len(), 0)),
-        };
-        let (label_runs, key_runs) = (Runs::of(hits, find::LABEL, 0, r.label.len(), 0), Runs::of(hits, find::KEY, 0, r.key.len(), 0));
-        drop(search);
-        let name: SharedString = if r.key.is_empty() { r.id.clone() } else { r.key.into() };
-        let key = r.key;
-        let more = r.help.len() > settings::first_sentence(r.help).len();
-        let line = h_flex()
-            .w_full()
-            .gap(px(24.))
-            .items_start()
-            .child(
-                v_flex()
-                    .id("help")
-                    .debug_selector(move || format!("help {key}"))
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .when(more, |d| d.cursor_pointer())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.open_help = if this.settings.open_help == Some(key) { None } else { Some(key) };
-                        this.views_changed(cx);
-                    }))
-                    .child(
-                        h_flex()
-                            .gap(px(10.))
-                            .items_baseline()
-                            .when(!label_runs.is_empty() || !key_runs.is_empty(), |d| {
-                                let name = name.clone();
-                                d.debug_selector(move || format!("hit-{name}"))
-                            })
-                            .child(lit(sans_in(14., 22., p.ink), r.label, label_runs, p.you, Some((name.clone(), "label"))))
-                            .when(!key.is_empty(), |d| d.child(lit(mono_in(12., p.dim), key.into(), key_runs, p.you, Some((name, "key"))))),
-                    )
-                    .when(!r.help.is_empty(), |d| {
-                        // Its selector says the text it was handed (tests).
-                        let said = help.clone();
-                        d.child(
-                            lit(sans_in(13., 20., p.dim), help, help_runs, p.you, None)
-                                .whitespace_normal()
-                                .debug_selector(move || format!("help-text {key} = {said}")),
-                        )
-                    })
-                    .when_some(r.tag, |d, t| d.child(mono(t, 12., p.dim).mt(px(2.)).debug_selector(move || format!("tag {key} = {t}")))),
-            )
-            .child(div().flex_none().flex().justify_end().child(r.control));
-        // Under it, full width: a session row's default, a refusal, when it
-        // takes effect.
-        v_flex()
-            .debug_selector(|| format!("row {}", r.id))
-            .id(r.id)
-            .w_full()
-            .min_h(px(44.))
-            .py(px(12.))
-            .gap(px(2.))
-            .when(!first, |d| d.border_t_1().border_color(p.hair))
-            .child(line)
-            .children(r.under)
-            .into_any_element()
-    }
-
-    fn group_head(&self, ix: usize, title: SharedString, line: SharedString, p: &Palette, cx: &ViewCx) -> Div {
-        let more = ix == 4;
-        let open = self.settings.more_open || !self.settings.search.borrow().query().is_empty();
-        v_flex()
-            .pt(px(40.))
-            .pb(px(8.))
-            .gap(px(4.))
-            .child(
-                h_flex()
-                    .id(("group-head", ix))
-                    .debug_selector(move || format!("group {ix}"))
-                    .gap(px(10.))
-                    .items_baseline()
-                    .when(more, |d| {
-                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.more_open = !this.settings.more_open;
-                            this.views_changed(cx);
-                        }))
-                    })
-                    .when(more, |d| d.child(mono(if open { "−" } else { "+" }, 13., p.dim)))
-                    .child(display(title, fonts::size::D_M, p.header)),
-            )
-            .child({
-                let said = line.clone();
-                mono(line, 12., p.dim).whitespace_normal().debug_selector(move || format!("group-line {ix} = {said}"))
-            })
-    }
-
-    fn sub_head(title: &'static str, p: &Palette) -> AnyElement {
-        div().pt(px(16.)).pb(px(4.)).child(display(title, 12., p.dim)).into_any_element()
-    }
-
-    /// The Settings view, `pane` px wide. Reads, never changes, the app.
-    pub(crate) fn render_settings(&self, pane: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
-        let col = (pane - 48.).clamp(320., COLUMN);
-        let index = pane >= INDEX_FROM;
-        let left = if index { ((pane - col) / 2.).max(INDEX + 48.) } else { ((pane - col) / 2.).max(24.) };
-        let (on, said, note) = {
-            let s = self.settings.search.borrow();
-            (!s.query().is_empty(), s.query().text().to_string(), s.query().note())
-        };
-        let wrap = |inner: AnyElement| h_flex().w_full().pl(px(left)).child(div().w(px(col)).flex_none().child(inner)).into_any_element();
-        let mut blocks: Vec<AnyElement> = Vec::with_capacity(8);
-        // Title and find.
-        blocks.push(wrap(
-            h_flex()
-                .pt(px(28.))
-                .gap(px(24.))
-                .items_center()
-                .child(display("S E T T I N G S", fonts::size::D_L, p.header))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .relative()
-                        .child(
-                            h_flex()
-                                .w(px(CONTROL))
-                                .h(px(28.))
-                                .px(px(10.))
-                                .items_center()
-                                .border_1()
-                                .border_color(p.edge)
-                                .debug_selector(|| "settings-find".into())
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .font_family(crate::fonts::MONO)
-                                        .text_px(13.)
-                                        .capture_action(
-                                            cx.listener(|this, _: &Paste, window, cx| this.field_paste(Field::Find, window, cx)),
-                                        )
-                                        .child(Input::new(&self.settings_find).appearance(false)),
-                                ),
-                        )
-                        // A query cut to its first 16 words or 256 bytes says
-                        // so, under the field (taking no room from the page);
-                        // so does a paste refused, or its history cleared.
-                        .when_some(self.field_note(Field::Find).map(SharedString::from).or(note.map(SharedString::from)), |d, n| {
-                            d.child(
-                                mono(n.clone(), 12., p.dim)
-                                    .absolute()
-                                    .top(px(32.))
-                                    .right(px(0.))
-                                    .debug_selector(move || format!("settings-find-note {n}")),
-                            )
-                        }),
-                )
-                .into_any_element(),
-        ));
-        let gate = self.config_gate();
-        let walk = || {
-            [
-                self.group_connection(p),
-                self.group_app(p, cx),
-                self.group_session(p, cx, gate.is_ok()),
-                self.group_config(p, cx, &gate),
-                self.group_more(p),
-                self.group_providers(p),
-                self.group_plugins(p),
-            ]
-        };
-        // The find's walk over the rows (settings_find.rs): a row is matched
-        // only when the query or its strings changed. When the walk finds
-        // the other way right (rows as typed came or went), the page walks
-        // again, from what was found.
-        self.settings.search.borrow_mut().begin();
-        let mut groups = walk();
-        if self.settings.search.borrow_mut().end() {
-            self.settings.search.borrow_mut().begin();
-            groups = walk();
-            self.settings.search.borrow_mut().end();
-        }
-        let mut shown_groups = Vec::new();
-        for (ix, (line, rows)) in groups.into_iter().enumerate() {
-            if on && rows.is_empty() {
-                continue;
-            }
-            shown_groups.push(ix);
-            let mut g = self.group_head(ix, GROUPS[ix].into(), line, p, cx);
-            let folded = ix == 4 && !self.settings.more_open && !on;
-            if !folded {
-                g = g.children(rows);
-            }
-            blocks.push(wrap(g.into_any_element()));
-        }
-        if on && shown_groups.is_empty() {
-            let nothing = sans(format!("Nothing matches “{said}”."), 13., 20., p.dim).pt(px(40.));
-            blocks.push(wrap(nothing.debug_selector(|| format!("settings-nothing {said}")).into_any_element()));
-        }
-        blocks.push(div().h(px(64.)).into_any_element());
-        // The group at the top of the view (child 0 is the title). A scroll
-        // draws the pane again by itself (GPUI notifies the scrolled view).
-        let top = self.settings.scroll.top_item().saturating_sub(1);
-        let in_view = shown_groups.get(top.min(shown_groups.len().saturating_sub(1))).copied();
-        let column = v_flex().id("settings-scroll").size_full().overflow_y_scroll().track_scroll(&self.settings.scroll).children(blocks);
-        let bar = crate::scrollbar::Bar::new(self.settings.scroll.clone(), &self.bars.settings);
-        let mut root = div().relative().size_full().bg(p.canvas).child(column).child(bar);
-        if index {
-            let mut list = v_flex().absolute().top(px(84.)).left(px(left - INDEX - 24.)).w(px(INDEX)).gap(px(2.));
-            for (pos, &ix) in shown_groups.iter().enumerate() {
-                let on = in_view == Some(ix);
-                list = list.child(
-                    // The group in view: a you bar on its left (design.md §5).
-                    div()
-                        .id(("settings-index", ix))
-                        .debug_selector(move || format!("settings-index {ix}"))
-                        .relative()
-                        .py(px(5.))
-                        .pl(px(10.))
-                        .cursor_pointer()
-                        .when(on, |d| d.child(crate::glyph::bar(p.you_mark).debug_selector(move || format!("settings-index-bar {ix}"))))
-                        .child(display(GROUPS[ix], 12., if on { p.ink } else { p.dim }))
-                        .hover(|d| d.text_color(p.ink))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.scroll.scroll_to_top_of_item(pos + 1);
-                            this.views_changed(cx);
-                        })),
-                );
-            }
-            root = root.child(list);
-        }
-        root.into_any_element()
-    }
-
-    // ── the groups: (header line, rows) ────────────────────────────────
-
-    /// A fact: its label and value, the find's hits in them (`hits`).
-    fn info_row(label: &'static str, value: impl Into<SharedString>, first: bool, hits: &[Hit], p: &Palette) -> AnyElement {
-        let value = value.into();
-        let (lr, vr) = (Runs::of(hits, find::LABEL, 0, label.len(), 0), Runs::of(hits, find::VALUE, 0, value.len(), 0));
-        h_flex()
-            .debug_selector(|| format!("fact {label} = {value}"))
-            .w_full()
-            .min_h(px(36.))
-            .py(px(8.))
-            .gap(px(24.))
-            .items_center()
-            .when(!first, |d| d.border_t_1().border_color(p.hair))
-            .child(lit(sans_in(14., 22., p.ink), label.into(), lr, p.you, Some((label.into(), "label"))).w(px(180.)).flex_none())
-            .child(lit(mono_in(13., p.prose), value, vr, p.you, Some((label.into(), "value"))).flex_1().min_w_0().whitespace_normal())
-            .into_any_element()
-    }
-
-    fn group_connection(&self, p: &Palette) -> (SharedString, Vec<AnyElement>) {
+    /// Connection's 9 facts, and its line.
+    fn connection_facts(&self) -> ([(&'static str, String); 9], String) {
         let d = self.model.daemon.as_ref();
         let socket = self.dash.socket.as_ref().map(|s| s.display().to_string()).unwrap_or_else(|| crate::usage::NONE.into());
         let kind = match (&self.dash.local, d) {
@@ -1197,340 +852,107 @@ impl AppView {
             .map(|b| b.sources.iter().map(|s| s.text.clone()).collect::<Vec<_>>().join(" · "))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "open Usage to read them".into());
-        let rows: Vec<(&'static str, String)> = vec![
+        let none = || crate::usage::NONE.to_string();
+        let facts = [
             ("Daemon", kind),
             ("Where", place),
-            ("Version", d.map(|d| d.version.clone()).unwrap_or_else(|| crate::usage::NONE.into())),
-            ("Process", d.map(|d| d.pid.to_string()).unwrap_or_else(|| crate::usage::NONE.into())),
-            ("Profile", d.map(|d| d.profile.clone().unwrap_or_else(|| "default".into())).unwrap_or_else(|| crate::usage::NONE.into())),
+            ("Version", d.map(|d| d.version.clone()).unwrap_or_else(none)),
+            ("Process", d.map(|d| d.pid.to_string()).unwrap_or_else(none)),
+            ("Profile", d.map(|d| d.profile.clone().unwrap_or_else(|| "default".into())).unwrap_or_else(none)),
             ("Protocol", synaps_client::protocol::PROTOCOL_VERSION.to_string()),
             ("Socket", socket),
             ("synaps-dash", dash),
             ("Telemetry sources", sources),
         ];
-        let mut rows: Vec<(Found, &'static str, String)> =
-            rows.into_iter().filter_map(|(l, v)| self.take_made(&Fields::fact(l, &v)).map(|f| (f, l, v))).collect();
-        rows.sort_by_key(|(f, ..)| f.rank);
-        let search = self.settings.search.borrow();
-        let rows = rows.into_iter().enumerate().map(|(i, (f, l, v))| Self::info_row(l, v, i == 0, search.hits_of(f.row), p)).collect();
-        (line.into(), rows)
+        (facts, line)
     }
 
-    fn group_app(&self, p: &Palette, cx: &ViewCx) -> (SharedString, Vec<AnyElement>) {
-        let path =
-            theme::settings_path().map(|p| crate::named::home_short(&p.display().to_string())).unwrap_or_else(|| "no config folder".into());
+    /// The app rows' values, in `AppKey::ALL`'s order, and their locks.
+    fn app_values(&self, cx: &App) -> [(String, Option<Lock>); crate::settings_saved::APP_KEYS] {
         let scheme = cx.global::<theme::Scheme>();
-        let mut rows: Vec<Row> = Vec::new();
-        let pinned = |src: theme::Source, flag: &str, env: &str| match src {
-            theme::Source::Flag => Some(format!("set by {flag} for this run")),
-            theme::Source::Env => Some(format!("set by ${env}")),
+        let pin = |src: theme::Source, flag: &'static str, env: &'static str| match src {
+            theme::Source::Flag => Some(flag),
+            theme::Source::Env => Some(env),
             _ => None,
         };
-        let open_picker = |id: &'static str| {
-            // The outlined button (design.md §8.12).
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .h(px(28.))
-                .px(px(16.))
-                .flex()
-                .items_center()
-                .border_1()
-                .border_color(p.edge)
-                .cursor_pointer()
-                .hover(|d| d.bg(p.raised))
-                .child(display("C H O O S E", fonts::size::D_S, p.prose))
-                .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)))
-        };
-        let theme_value = if self.theme_follows_config {
-            format!("{} · follows the Synaps config", scheme.choice.theme)
-        } else {
-            scheme.choice.theme.clone()
-        };
-        self.app_row(
-            &mut rows,
-            "app-theme",
-            "Theme",
-            "theme",
-            "One of the Synaps TUI's themes. Following the Synaps config shows the theme its `theme =` names.",
-            || {
-                let control = match pinned(self.theme_source, "--theme", theme::ENV_THEME) {
-                    Some(why) => Self::locked("theme", format!("{} · {why}", scheme.choice.theme), p),
-                    None => h_flex()
-                        .gap(px(12.))
-                        .items_center()
-                        .child({
-                            let shown = SharedString::from(theme_value);
-                            let said = shown.clone();
-                            mono(shown, 13., p.prose).debug_selector(move || format!("value theme = {said}"))
-                        })
-                        .child(open_picker("app-theme-pick"))
-                        .into_any_element(),
-                };
-                (control, Vec::new())
-            },
-        );
+        let theme_pin = pin(self.theme_source, "set by --theme for this run", theme::PIN_THEME_ENV);
+        let accent_pin = pin(self.accent_source, "set by --accent for this run", theme::PIN_ACCENT_ENV);
         let accent = scheme.choice.accent.map(theme::to_hex).unwrap_or_else(|| "none (the theme's)".into());
-        self.app_row(
-            &mut rows,
-            "app-accent",
-            "Accent",
-            "accent",
-            "Replaces the theme's “you” and focus colours; never a state.",
-            || {
-                let control = match pinned(self.accent_source, "--accent", theme::ENV_ACCENT) {
-                    Some(why) => Self::locked("accent", format!("{accent} · {why}"), p),
-                    None => h_flex()
-                        .gap(px(12.))
-                        .items_center()
-                        .child({
-                            let shown = SharedString::from(accent);
-                            let said = shown.clone();
-                            mono(shown, 13., p.prose).debug_selector(move || format!("value accent = {said}"))
-                        })
-                        .child(open_picker("app-accent-pick"))
-                        .into_any_element(),
-                };
-                (control, Vec::new())
-            },
-        );
-        let size = self.panels.text_size.to_string();
-        self.app_row(&mut rows, "app-text", "Text size", "text_size", "The centre pane's text, in px (Ctrl+= and Ctrl+- step it).", || {
-            let control = self.choice(
-                "text-size",
-                Pick::TextSize,
-                theme::TEXT_STEPS.iter().map(|s| SharedString::from(s.to_string())).collect(),
-                Some(&size),
-                None,
-                p,
-                cx,
-            );
-            (control, Vec::new())
-        });
+        let theme = match (theme_pin, self.theme_follows_config) {
+            (Some(why), _) => format!("{} · {why}", scheme.choice.theme),
+            (None, true) => format!("{} · follows the Synaps config", scheme.choice.theme),
+            (None, false) => scheme.choice.theme.clone(),
+        };
         let motion = cx.try_global::<crate::motion::Setting>().copied().unwrap_or_default();
         let level = crate::motion::Level::current(cx);
-        self.app_row(
-            &mut rows,
-            "app-motion",
-            "Motion",
-            "motion",
-            "Full, reduced (no movement, short fades) or off (nothing animates). Follows the system until you choose.",
-            || {
-                let control = match motion.lock {
-                    Some(crate::motion::Lock::Flag) => Self::locked("motion", format!("{} · set by --motion for this run", level.key()), p),
-                    Some(crate::motion::Lock::NoBootFx) => {
-                        Self::locked("motion", format!("off · set by ${}", crate::motion::ENV_NO_BOOT_FX), p)
-                    }
-                    None => self.choice(
-                        "motion",
-                        Pick::Motion,
-                        crate::motion::Level::ALL.iter().map(|l| SharedString::from(l.key())).collect(),
-                        Some(level.key()),
-                        None,
-                        p,
-                        cx,
-                    ),
-                };
-                (control, Vec::new())
-            },
-        );
-        self.app_row(
-            &mut rows,
-            "app-notify",
-            "Card notifications",
-            NOTIFY,
-            "An OS notification when an agent waits on a card while the window, or its session, is not in front.",
-            || {
-                let control = self.choice(
-                    NOTIFY,
-                    Pick::Notify,
-                    vec!["on".into(), "off".into()],
-                    Some(if self.app_settings.quiet { "off" } else { "on" }),
-                    None,
-                    p,
-                    cx,
-                );
-                (control, Vec::new())
-            },
-        );
-        self.app_row(&mut rows, "app-recall", "Remember card choices", crate::recall::SETTING, "When an agent asks the same card question again in the same folder, the card starts with your last choice highlighted, marked “last time”. The highlight is only a starting point: nothing is ticked or sent for you, and Enter sends what's ticked (on a one-choice card, the option highlighted). Only which option you picked is kept, on this machine, never a note or a field's text.", || {
-            // Forget while anything may be there: off (the file unread), a
-            // choice remembered, the file there (an unreadable one too), or a
-            // removal or a sweep that failed, said under the row.
-            let forget: AnyElement = if !self.recall.offers_forget() {
-                mono("nothing remembered", 12., p.dim).debug_selector(|| "recall-none".into()).into_any_element()
-            } else {
-                div()
-                    .id("recall-forget")
-                    .debug_selector(|| "recall-forget".into())
-                    .cursor_pointer()
-                    .child(mono("forget remembered choices", 12., p.dim))
-                    .hover(|d| d.text_color(p.ink))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.forget_card_choices(cx);
-                        this.views_changed(cx);
-                    }))
-                    .into_any_element()
-            };
-            let control = h_flex()
-                .gap(px(12.))
-                .items_center()
-                .child(forget)
-                .child(self.choice(
-                    crate::recall::SETTING,
-                    Pick::Remember,
-                    vec!["on".into(), "off".into()],
-                    Some(if self.recall.on() { "on" } else { "off" }),
-                    None,
-                    p,
-                    cx,
-                ))
-                .into_any_element();
-            (control, self
-                .recall
-                .not_removed()
-                .map(|why| {
-                    mono(format!("couldn't remove {why}"), 12., p.err)
-                        .whitespace_normal()
-                        .debug_selector(|| "recall-failed".into())
-                        .into_any_element()
-                })
-                .into_iter()
-                .collect())
-        });
-        for (rail, label, key, id) in
-            [(true, "Sessions rail", "rail_collapsed", "app-rail"), (false, "Right panel", "right_collapsed", "app-right")]
-        {
-            let help = if rail {
-                "Shown or folded to its strip (Ctrl+B); its dragged width."
-            } else {
-                "Shown or folded to its strip (Ctrl+Alt+B); its dragged width."
-            };
-            self.app_row(&mut rows, id, label, key, help, || {
-                let folded = if rail { self.panels.rail_collapsed } else { self.panels.right_collapsed };
-                let width = if rail { self.panels.rail_width } else { self.panels.right_width };
-                let mut control = h_flex().gap(px(12.)).items_center();
-                if width.is_some() {
-                    control = control.child(
-                        div()
-                            .id(if rail { "rail-reset" } else { "right-reset" })
-                            .debug_selector(move || if rail { "rail-reset" } else { "right-reset" }.into())
-                            .cursor_pointer()
-                            .child(mono("reset width", 12., p.dim))
-                            .hover(|d| d.text_color(p.ink))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut pn = this.panels;
-                                if rail {
-                                    pn.rail_width = None;
-                                } else {
-                                    pn.right_width = None;
-                                }
-                                this.set_panels_pub(pn, cx);
-                            })),
-                    );
-                }
-                let what = if rail { Pick::Rail } else { Pick::Right };
-                control = control.child(self.choice(
-                    id,
-                    what,
-                    vec!["shown".into(), "folded".into()],
-                    Some(if folded { "folded" } else { "shown" }),
-                    None,
-                    p,
-                    cx,
-                ));
-                (control.into_any_element(), Vec::new())
-            });
+        let motion = match motion.lock {
+            Some(crate::motion::Lock::Flag) => {
+                (format!("{} · set by --motion for this run", level.key()), Some(Lock::Pinned("set by --motion")))
+            }
+            Some(crate::motion::Lock::NoBootFx) => {
+                (format!("off · set by ${}", crate::motion::ENV_NO_BOOT_FX), Some(Lock::Pinned(crate::motion::PIN_NO_BOOT_FX)))
+            }
+            None => (level.key().to_string(), None),
+        };
+        let on = |b: bool| if b { "on" } else { "off" }.to_string();
+        let s = &self.app_settings;
+        let split_pin = split_env().map(|_| Lock::Pinned("set by $SYNAPS_DESK_SPLIT"));
+        [
+            (theme, theme_pin.map(Lock::Pinned)),
+            (
+                match accent_pin {
+                    Some(why) => format!("{accent} · {why}"),
+                    None => accent,
+                },
+                accent_pin.map(Lock::Pinned),
+            ),
+            (self.panels.text_size.to_string(), None),
+            motion,
+            (on(!s.quiet), None),
+            (on(self.recall.on()), None),
+            (if self.panels.rail_collapsed { "folded" } else { "shown" }.into(), None),
+            (if self.panels.right_collapsed { "folded" } else { "shown" }.into(), None),
+            (on(s.split_chosen), split_pin),
+            (s.daemon_label.clone().unwrap_or_else(|| "none".into()), None),
+            (s.dash_url.as_deref().map(crate::dash::strip_token).unwrap_or_else(|| "discover".into()), None),
+            (s.usage_range.label().to_string(), None),
+            (s.usage_host.clone().unwrap_or_else(|| "all".into()), None),
+            (s.pickers.describe(), Some(Lock::FileOnly)),
+        ]
+    }
+
+    /// The session on screen's values, if a session is.
+    /// Settings' own pane's session: its current session tab (the one
+    /// behind Settings) and its live store. Settings is drawn apart, after
+    /// every pane's draw, the focused pane current then: it reads its own
+    /// pane's, whichever has the focus (Shady #118 round 2). The focused
+    /// pane's when no pane has it open.
+    pub(crate) fn settings_session(&self) -> (Option<&crate::tabs::Tab>, crate::live::LiveId) {
+        let own = self.panes.rest.iter().find(|p| p.parked.tabs.iter().any(|t| t.kind == crate::tabs::Kind::Settings));
+        match own {
+            Some(p) => (p.parked.tabs.current(), p.live),
+            None => (self.model.tabs.current(), self.panes.cur.live),
         }
-        self.app_row(
-            &mut rows,
-            "app-label",
-            "Daemon label",
-            "daemon_label",
-            "Names a remote daemon in headers, since its Welcome carries no host name.",
-            || {
-                let control = self.field(
-                    Edit::DaemonLabel,
-                    self.app_settings.daemon_label.clone().unwrap_or_else(|| "none".into()).into(),
-                    "",
-                    false,
-                    p,
-                    cx,
-                );
-                (control, Vec::new())
-            },
-        );
-        self.app_row(&mut rows, "app-dash", "Dash URL", "dash_url", "A remote daemon's synaps-dash, through a forwarded port on 127.0.0.1 (other hosts are refused). Empty: a local daemon's own URL file, --dash, or $SYNAPS_DASH_URL. A token pasted with it is kept for this run only, never saved. Never writes config.", || {
-            let control = self.field(
-                Edit::DashUrl,
-                self.app_settings.dash_url.as_deref().map(crate::dash::strip_token).unwrap_or_else(|| "discover".into()).into(),
-                "",
-                false,
-                p,
-                cx,
-            );
-            (control, Vec::new())
-        });
-        let mut hosts: Vec<SharedString> = vec!["all".into()];
-        // A host is offered only up to the writer's bound for it.
-        hosts.extend(self.usage.chips.iter().filter(|h| h.len() <= HOST_MAX).map(|h| SharedString::from(h.clone())));
-        let host = self.app_settings.usage_host.clone().unwrap_or_else(|| "all".into());
-        self.app_row(&mut rows, "app-usage", "Usage opens on", "usage_range", "The range and host Usage shows when it opens.", || {
-            let control = v_flex()
-                .gap(px(8.))
-                .items_end()
-                .child(Self::saved_beside(
-                    self.choice(
-                        "usage-range",
-                        Pick::Range,
-                        Range::ALL.iter().map(|r| SharedString::from(r.label())).collect(),
-                        Some(self.app_settings.usage_range.label()),
-                        None,
-                        p,
-                        cx,
-                    ),
-                    "usage_range",
-                    self.app_saved_at(AppKey::UsageRange, cx),
-                    p,
-                ))
-                .child(Self::saved_beside(
-                    self.choice("usage-host", Pick::Host, hosts, Some(&host), None, p, cx),
-                    "usage_host",
-                    self.app_saved_at(AppKey::UsageHost, cx),
-                    p,
-                ))
-                .into_any_element();
-            (control, Vec::new())
-        });
-        rows.sort_by_key(|r| r.found.map_or(0, |f| f.rank));
-        let rows: Vec<AnyElement> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut r)| {
-                // The Usage row's two controls each save their own key: each
-                // shows its own failure and time (Shady #116 A4).
-                let key = r.key;
-                let keys: &[&'static str] = if key == "usage_range" { &USAGE_KEYS } else { std::slice::from_ref(&key) };
-                let mut said: Vec<*const crate::settings_saved::Note> = Vec::new();
-                for &k in keys {
-                    if let Some(n) = self.note_of(k).filter(|n| !said.contains(&std::ptr::from_ref(*n))) {
-                        said.push(std::ptr::from_ref(n));
-                        r.under.push(self.not_saved(k, n, p, cx));
-                    }
-                }
-                if let Some(k) = AppKey::of(key).filter(|_| keys.len() == 1) {
-                    let at = self.app_saved_at(k, cx);
-                    r.control = Self::saved_beside(r.control, key, at, p);
-                }
-                self.render_row(r, i == 0, p, cx)
-            })
-            .collect();
-        (format!("saved on this machine · {path}").into(), rows)
+    }
+
+    fn session_source(&self) -> Option<SessionSource> {
+        let (tab, live) = self.settings_session();
+        tab?;
+        let live = &self.model.lives[live];
+        live.active.as_ref()?;
+        let mut s = SessionSource::default();
+        for (i, key) in settings::SESSION_KEYS.iter().enumerate() {
+            s.values[i] = self.session_value(key);
+        }
+        s.prompt = live.stats.view.as_ref().and_then(|v| v.system_prompt.as_ref()).map(|p| p.chars().count());
+        s.keepwarm =
+            live.stats.warm.as_ref().map(|w| w.mode.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| crate::usage::NONE.into());
+        Some(s)
     }
 
     /// The session rows' current value, from its `RuntimeView`.
     fn session_value(&self, key: &str) -> String {
-        let Some(v) = self.model.lives[self.panes.cur.live].stats.view.as_ref() else { return crate::usage::NONE.into() };
+        let Some(v) = self.model.lives[self.settings_session().1].stats.view.as_ref() else { return crate::usage::NONE.into() };
         let n = |x: Option<u64>, unit: &str| {
             x.map(|x| if unit.is_empty() { x.to_string() } else { format!("{x} {unit}") }).unwrap_or_else(|| crate::usage::NONE.into())
         };
@@ -1549,340 +971,1166 @@ impl AppView {
         }
     }
 
-    /// The session's keep-warm mode, as its last `Status` said
-    /// (`keepwarm.mode`, the effective one; [`crate::warm`]): `—` until it
-    /// answers. Only a daemon with `cache_expiry` (0.13.0+) is asked.
-    fn session_keepwarm(&self) -> String {
-        let warm = self.model.lives[self.panes.cur.live].stats.warm.as_ref();
-        warm.map(|w| w.mode.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| crate::usage::NONE.into())
-    }
-
-    fn group_session(&self, p: &Palette, cx: &ViewCx, writable: bool) -> (SharedString, Vec<AnyElement>) {
-        let target = self.model.tabs.current().filter(|_| self.model.lives[self.panes.cur.live].active.is_some());
-        let Some(tab) = target else {
-            let rows = if self.take(&Fields::new("open a session to change these", "", "")).is_some() {
-                vec![sans("Open a session to see these.", 13., 20., p.dim).py(px(12.)).into_any_element()]
-            } else {
-                Vec::new()
-            };
-            return ("no session open".into(), rows);
-        };
-        let title = [
-            self.model.lives[self.panes.cur.live].transcript.title(),
-            self.model.active_name(self.panes.cur.live),
-            Some(tab.label.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|t| !t.trim().is_empty())
-        .unwrap_or("New session")
-        .to_string();
-        let line = format!(
-            "“{}” · live values · its model and thinking change from the composer, this session only; the rest is read-only here",
-            crate::app::one_line(&title, 60)
-        );
-        let mut rows = Vec::new();
-        for key in settings::SESSION_KEYS {
-            let Some(d) = settings::def(key) else { continue };
-            let Some(found) = self.take(&Fields::new(d.label, key, d.help)) else { continue };
-            let mut under = Vec::new();
-            if self.shown_config().is_some_and(|c| c.exposes(key)) {
-                under.push(
-                    h_flex()
-                        .mt(px(8.))
-                        .gap(px(12.))
-                        .items_center()
-                        .child(mono("default for new sessions", 12., p.dim))
-                        .child(div().flex_1())
-                        .child(self.config_control(key, writable, p, cx))
-                        .into_any_element(),
-                );
-                if let Some(t) = self.applies(key) {
-                    under.push(mono(t, 12., p.dim).debug_selector(move || format!("tag {key} = {t}")).into_any_element());
-                }
-                under.extend(self.config_under(key, writable, p));
+    /// The sections' lines, under their heads.
+    fn lines(&self, connection: String, reference: Option<&Reference>) -> [String; 7] {
+        let path =
+            theme::settings_path().map(|p| crate::named::home_short(&p.display().to_string())).unwrap_or_else(|| "no config folder".into());
+        let (tab, live) = self.settings_session();
+        let session = match tab.filter(|_| self.model.lives[live].active.is_some()) {
+            None => "no session open".to_string(),
+            Some(tab) => {
+                let title = [self.model.lives[live].transcript.title(), self.model.active_name(live), Some(tab.label.as_str())]
+                    .into_iter()
+                    .flatten()
+                    .find(|t| !t.trim().is_empty())
+                    .unwrap_or("New session")
+                    .to_string();
+                format!(
+                    "“{}” · live values · its model and thinking change from the composer, this session only; the rest is read-only here",
+                    crate::app::one_line(&title, 60)
+                )
             }
-            rows.push(Row {
-                id: format!("session-{key}").into(),
-                label: d.label.into(),
-                key,
-                help: d.help,
-                control: Self::session_locked(key, self.session_value(key), p),
-                tag: None,
-                under,
-                found: Some(found),
-            });
-        }
-        if let Some(found) = self.take(&Fields::new("System prompt", "system_prompt", SYSTEM_PROMPT_HELP)) {
-            let prompt = self.model.lives[self.panes.cur.live].stats.view.as_ref().and_then(|v| v.system_prompt.clone());
-            let well = match prompt {
-                Some(text) => {
-                    // Its selector says the body it was handed (tests).
-                    let body = SharedString::from(text);
-                    let said = body.clone();
-                    v_flex()
-                        .child(
-                            div()
-                                .id("system-prompt")
-                                .debug_selector(move || format!("system-prompt = {said}"))
-                                .mt(px(8.))
-                                .max_h(px(12. * 20.))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.bars.prompt.scroll)
-                                .p(px(10.))
-                                .bg(p.code)
-                                .font_family(crate::fonts::MONO)
-                                .text_px(13.)
-                                .line_height(px(20.))
-                                .text_color(p.code_fg)
-                                .whitespace_normal()
-                                .child(body),
-                        )
-                        .child(self.bars.prompt.bar(crate::scrollbar::Ground::Canvas))
-                        .into_any_element()
-                }
-                None => mono("the daemon's default prompt", 13., p.dim)
-                    .mt(px(4.))
-                    .debug_selector(|| "system-prompt-none".into())
-                    .into_any_element(),
-            };
-            rows.push(Row {
-                id: "session-system".into(),
-                label: "System prompt".into(),
-                key: "system_prompt",
-                help: SYSTEM_PROMPT_HELP,
-                control: Self::locked(
-                    "system_prompt",
-                    if self.model.lives[self.panes.cur.live].stats.view.as_ref().is_some_and(|v| v.system_prompt.is_some()) {
-                        "custom"
-                    } else {
-                        "default"
-                    },
-                    p,
-                ),
-                tag: None,
-                under: vec![well],
-                found: Some(found),
-            });
-        }
-        // Found by its own words, else (unlit) by the config key's it shows.
-        // Both are taken, whatever is found: a walk takes the same rows.
-        let own = self.take(&Fields::new("Cache keep-warm", "keepwarm", KEEPWARM_HELP));
-        let by_key = settings::def("cache_keepwarm")
-            .and_then(|d| self.settings.search.borrow_mut().take_unlit(&Fields::new(d.label, d.key, d.help)));
-        let keepwarm = own.or(by_key);
-        if let Some(found) = keepwarm {
-            rows.push(Row {
-                id: "session-keepwarm".into(),
-                label: "Cache keep-warm".into(),
-                key: "keepwarm",
-                help: KEEPWARM_HELP,
-                control: Self::session_locked("keepwarm", self.session_keepwarm(), p),
-                tag: None,
-                under: Vec::new(),
-                found: Some(found),
-            });
-        }
-        rows.sort_by_key(|r| r.found.map_or(0, |f| f.rank));
-        let rows = rows.into_iter().enumerate().map(|(i, r)| self.render_row(r, i == 0, p, cx)).collect();
-        (line.into(), rows)
-    }
-
-    /// DAEMON CONFIG; its header says where the values come from and, when
-    /// they cannot be written, why (the gate's first unproven link).
-    fn group_config(&self, p: &Palette, cx: &ViewCx, gate: &Result<(), String>) -> (SharedString, Vec<AnyElement>) {
+        };
         // The file the dash wrote, else the one read here.
-        let path = self
+        let gate = self.config_gate();
+        let file = self
             .shown_config()
             .map(|c| c.path.clone())
             .filter(|s| !s.is_empty())
-            .or_else(|| self.settings.reference.as_ref().map(|r| r.path.clone()))
+            .or_else(|| reference.map(|r| r.path.to_string()))
             .unwrap_or_else(|| "the local config".into());
         let local = self.dash.is_local();
         let foreign = self.config_foreign();
-        let line = match (gate, &self.dash.answer, self.shown_config()) {
-            (Ok(()), _, _) => format!("{path} · saved through synaps-dash"),
-            (Err(why), Answer::Up, Some(_)) => format!("{path} · CONFIG read-only: {why}"),
+        let config = match (&gate, &self.dash.answer, self.shown_config()) {
+            (Ok(()), _, _) => format!("{file} · saved through synaps-dash"),
+            (Err(why), Answer::Up, Some(_)) => format!("{file} · CONFIG read-only: {why}"),
             (_, Answer::Down(Fail::Token), _) => "synaps-dash token changed: reading its URL file again · CONFIG read-only".into(),
             (_, Answer::Down(e), _) if !local => format!("{} · values unknown", self.fail_text(e)),
             // N-M1: the dash answers for another daemon (avante's dash read
             // for a forwarded jade): its values are not this daemon's.
             (_, _, None) if !local && foreign.is_some() => format!("values unknown · {}", foreign.unwrap_or_default()),
-            (Err(why), _, _) if local => format!("read from {path} · CONFIG read-only: {why}"),
+            (Err(why), _, _) if local => format!("read from {file} · CONFIG read-only: {why}"),
             (Err(why), _, _) => format!("values unknown · CONFIG read-only: {why}"),
         };
-        // The session rows' defaults show under them while a session is
-        // open and the dash has them; else here.
-        let session_open = self.model.tabs.current().is_some() && self.model.lives[self.panes.cur.live].active.is_some();
-        let under_session = |key: &str| session_open && self.shown_config().is_some_and(|c| c.exposes(key));
-        let writable = gate.is_ok();
-        let mut out = Vec::new();
-        for (cat, keys) in settings::CONFIG_GROUPS {
-            let mut rows = Vec::new();
-            for &key in keys {
-                if settings::SESSION_KEYS.contains(&key) && under_session(key) {
-                    continue;
-                }
-                let Some(d) = settings::def(key) else { continue };
-                let Some(found) = self.take(&Fields::new(d.label, key, d.help)) else { continue };
-                rows.push(Row {
-                    id: format!("config-{key}").into(),
-                    label: d.label.into(),
-                    key,
-                    help: d.help,
-                    control: self.config_control(key, writable, p, cx),
-                    tag: self.applies(key),
-                    under: self.config_under(key, writable, p),
-                    found: Some(found),
-                });
-            }
-            rows.sort_by_key(|r| r.found.map_or(0, |f| f.rank));
-            if !rows.is_empty() {
-                out.push(Self::sub_head(cat.title(), p));
-                out.extend(rows.into_iter().enumerate().map(|(i, r)| self.render_row(r, i == 0, p, cx)));
-            }
-        }
-        (line.into(), out)
-    }
-
-    fn group_more(&self, p: &Palette) -> (SharedString, Vec<AnyElement>) {
-        let mut out = Vec::new();
-        for cat in Cat::ORDER {
-            let mut found: Vec<(Found, &settings::Def)> =
-                settings::reference(cat).filter_map(|d| self.take(&Fields::new(d.label, d.key, d.help)).map(|f| (f, d))).collect();
-            found.sort_by_key(|(f, _)| f.rank);
-            let search = self.settings.search.borrow();
-            let mut lines = Vec::new();
-            for (f, d) in found {
-                let value = self.reference_shown(d.key);
-                let first = lines.is_empty();
-                let hits = search.hits_of(f.row);
-                let (lr, kr) = (Runs::of(hits, find::LABEL, 0, d.label.len(), 0), Runs::of(hits, find::KEY, 0, d.key.len(), 0));
-                lines.push(
-                    h_flex()
-                        .debug_selector(|| format!("reference {} = {value}", d.key))
-                        .w_full()
-                        .min_h(px(32.))
-                        .gap(px(12.))
-                        .items_center()
-                        .when(!first, |d| d.border_t_1().border_color(p.hair))
-                        .child(lit(sans_in(14., 22., p.ink), d.label.into(), lr, p.you, Some((d.key.into(), "label"))).flex_none())
-                        .child(
-                            lit(mono_in(12., p.dim), d.key.into(), kr, p.you, Some((d.key.into(), "key")))
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis(),
-                        )
-                        .child(mono(value, 13., p.dim).flex_none().max_w(px(220.)).overflow_hidden().text_ellipsis())
-                        .child(crate::glyph::session_mark(State::Locked, crate::glyph::Ground::Canvas, p))
-                        // Its line has a selector of its own: the hit mark is
-                        // a child out of the flow (no room, no gap).
-                        .when(!lr.is_empty() || !kr.is_empty(), |l| {
-                            let key = d.key;
-                            l.child(div().absolute().debug_selector(move || format!("hit-{key}")))
-                        })
-                        .into_any_element(),
-                );
-            }
-            if !lines.is_empty() {
-                out.push(Self::sub_head(cat.title(), p));
-                out.extend(lines);
-            }
-        }
-        let n: usize = Cat::ORDER.iter().map(|&c| settings::reference(c).count()).sum();
-        let source = match &self.settings.reference {
-            Some(settings::Reference { path, values: Ok(_) }) => format!("values from {path}"),
-            Some(settings::Reference { path, values: Err(e) }) => format!("{path} could not be read ({e}): —"),
+        let source = match reference {
+            Some(Reference { path, values: Ok(_) }) => format!("values from {path}"),
+            Some(Reference { path, values: Err(e) }) => format!("{path} could not be read ({e}): —"),
             None if self.dash.is_local() => "reading the local config".to_string(),
             None => "a remote daemon's values: —".to_string(),
         };
-        (format!("{n} keys · edit with /settings in the TUI on the daemon's machine · {source}").into(), out)
+        [
+            connection,
+            format!("saved on this machine · {path}"),
+            session,
+            config,
+            format!("67 keys · edit with /settings in the TUI on the daemon's machine · {source}"),
+            "read-only · keys and installs are managed in the TUI · never a key".into(),
+            "read-only · keys and installs are managed in the TUI".into(),
+        ]
     }
 
-    fn group_providers(&self, p: &Palette) -> (SharedString, Vec<AnyElement>) {
-        let on = !self.settings.search.borrow().query().is_empty();
-        let rows: Vec<AnyElement> = match self.shown_config() {
-            Some(c) if !c.providers.is_empty() => {
-                let mut found: Vec<(Found, String, String)> = c
-                    .providers
-                    .iter()
-                    .filter_map(|v| {
-                        let mut s = format!("{} · from {}", v.kind, v.source);
-                        if let Some(n) = &v.note {
-                            s.push_str(&format!(" · {n}"));
-                        }
-                        self.take_made(&Fields::fact(&v.name, &s)).map(|f| (f, v.name.clone(), s))
-                    })
-                    .collect();
-                found.sort_by_key(|(f, ..)| f.rank);
-                let search = self.settings.search.borrow();
-                found
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (f, name, s))| Self::info_row_owned(name, s, i == 0, search.hits_of(f.row), p))
-                    .collect()
-            }
-            Some(_) if !on => vec![sans("No providers configured.", 13., 20., p.dim).py(px(8.)).into_any_element()],
-            None if !on => vec![sans(crate::usage::NONE, 13., 20., p.dim).py(px(8.)).into_any_element()],
-            _ => Vec::new(),
+    /// The rows built again if what they read may have changed, then the
+    /// list's items, the list told what changed (a new query: from the top).
+    fn settings_sync(&self, cx: &App) {
+        let mut b = self.settings.view.borrow_mut();
+        let v = b.get_or_insert_with(SettingsView::new);
+        // A few fields hashed, no text made: any route that draws the pane
+        // again sees what changed.
+        let at = (self.settings.stamp.get(), self.settings.more_open, self.view_inputs(crate::tabs::Kind::Settings));
+        if v.built == Some(at) {
+            return;
+        }
+        v.built = Some(at);
+        let SettingsView { inv, results, list, search, writes, reference, query, .. } = v;
+        let (facts, connection) = self.connection_facts();
+        let session = self.session_source();
+        let gate = self.config_gate();
+        let sending = |k: &str| writes.sending(k);
+        let src = Sources {
+            facts,
+            app: self.app_values(cx),
+            session: session.as_ref(),
+            config: self.shown_config(),
+            gate: gate.as_ref().map(|_| ()).map_err(String::as_str),
+            version: self.daemon_version(),
+            reference: reference.as_ref(),
+            sending: &sending,
+            lines: self.lines(connection, reference.as_ref()),
         };
-        ("read-only · keys and installs are managed in the TUI · never a key".into(), rows)
+        inv.build(&src);
+        let mut old = [Item::Nothing; MAX_ITEMS];
+        let n_old = results.items.len();
+        for (o, e) in old.iter_mut().zip(&results.items) {
+            *o = e.item;
+        }
+        let config = self.shown_config();
+        results.of(inv, search, self.settings.more_open, |r| {
+            let i = usize::from(r.id.ix).checked_sub(9 + crate::settings_rows::MAX_PROVIDERS)?;
+            config.filter(|_| r.section == Section::Plugins).and_then(|c| c.plugins.get(i)).map(|p| p.description.as_str())
+        });
+        let n = results.items.len();
+        let mean = results.items.iter().map(|e| guess(e.item)).sum::<f32>() / n.max(1) as f32;
+        v.hint.set((mean, v.hint.get().1));
+        if *search.query() != *query || list.item_count() != n_old {
+            *query = *search.query();
+            list.reset(n);
+            return v.hint(None);
+        }
+        let pre = old[..n_old].iter().zip(&results.items).take_while(|(o, e)| **o == e.item).count();
+        let room = n_old.min(n) - pre;
+        let suf = old[..n_old].iter().rev().zip(results.items.iter().rev()).take(room).take_while(|(o, e)| **o == e.item).count();
+        if pre + suf < n_old.max(n) {
+            list.splice(pre..n_old - suf, n - pre - suf);
+            v.hint(None);
+        }
     }
 
-    fn group_plugins(&self, p: &Palette) -> (SharedString, Vec<AnyElement>) {
-        let on = !self.settings.search.borrow().query().is_empty();
-        let rows: Vec<AnyElement> = match self.shown_config() {
-            Some(c) if !c.plugins.is_empty() => {
-                // Its description isn't drawn: found by it, never lit in it.
-                let mut found: Vec<(Found, String, String)> = c
-                    .plugins
-                    .iter()
-                    .filter_map(|v| {
-                        let s = format!(
-                            "{}{} · {}",
-                            if v.enabled { "enabled" } else { "disabled" },
-                            v.version.as_deref().map(|x| format!(" · v{x}")).unwrap_or_default(),
-                            v.scope
-                        );
-                        let f = Fields { help: &v.description, ..Fields::fact(&v.name, &s) };
-                        self.take_made(&f).map(|f| (f, v.name.clone(), s))
-                    })
-                    .collect();
-                found.sort_by_key(|(f, ..)| f.rank);
-                let search = self.settings.search.borrow();
-                found
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (f, name, s))| Self::info_row_owned(name, s, i == 0, search.hits_of(f.row), p))
-                    .collect()
-            }
-            Some(_) if !on => vec![sans("No plugins installed.", 13., 20., p.dim).py(px(8.)).into_any_element()],
-            None if !on => vec![sans(crate::usage::NONE, 13., 20., p.dim).py(px(8.)).into_any_element()],
-            _ => Vec::new(),
+    // ── the page ───────────────────────────────────────────────────────
+
+    /// The Settings view, `pane` px wide. Reads, never changes, the app
+    /// (but for the rows it builds when their sources changed).
+    pub(crate) fn render_settings(&self, pane: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
+        self.fx.pane_renders.set(self.fx.pane_renders.get() + 1);
+        self.settings_sync(cx);
+        let index = pane >= INDEX_FROM;
+        let g = Geo::of(pane);
+        let list_state = self.settings.view.borrow().as_ref().map(|v| v.list.clone()).expect("the view, synced");
+        let weak = cx.weak();
+        let palette = *p;
+        let items = {
+            let weak = weak.clone();
+            list(list_state.clone(), move |ix, _window, cx| {
+                let Some(app) = weak.upgrade() else { return div().into_any_element() };
+                let vc = ViewCx::new(weak.clone(), cx);
+                let a = app.read(cx);
+                a.fx.item_builds.set(a.fx.item_builds.get() + 1);
+                #[cfg(test)]
+                let at = std::time::Instant::now();
+                a.fx.in_pane(Some(crate::views::pane_slot(crate::tabs::Kind::Settings)));
+                let el = a.settings_item(ix, g, &palette, &vc);
+                a.fx.in_pane(None);
+                #[cfg(test)]
+                a.fx.build_ns.set(a.fx.build_ns.get() + at.elapsed().as_nanos() as u64);
+                el
+            })
+            .size_full()
         };
-        ("read-only · keys and installs are managed in the TUI".into(), rows)
+        let crumb = {
+            let weak = weak.clone();
+            crate::sticky::layer(self.fx.clone(), move |b, _window, cx| {
+                let app = weak.upgrade()?;
+                let a = app.read(cx);
+                #[cfg(test)]
+                let at = std::time::Instant::now();
+                a.fx.in_pane(Some(crate::views::pane_slot(crate::tabs::Kind::Settings)));
+                let pinned = a.settings_crumb(b, g, &palette);
+                a.fx.in_pane(None);
+                #[cfg(test)]
+                a.fx.build_ns.set(a.fx.build_ns.get() + at.elapsed().as_nanos() as u64);
+                pinned
+            })
+        };
+        // After the list's layout, before the bar reads its length: a new
+        // width's items hinted again ([`SettingsView::hint`]).
+        let hints = {
+            let weak = weak.clone();
+            canvas(
+                move |_, _, cx| {
+                    let Some(app) = weak.upgrade() else { return };
+                    if let Some(v) = app.read(cx).settings.view.borrow().as_ref() {
+                        v.hint(Some(f32::from(v.list.viewport_bounds().size.width)));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0()
+        };
+        let bar = crate::scrollbar::rows(&list_state, 0., &self.bars.settings);
+        let mut body = div().relative().flex_1().min_h_0().w_full().child(items).child(hints).child(crumb).child(bar);
+        if index {
+            body = body.child(self.settings_index(g, p, cx));
+        }
+        v_flex().size_full().bg(p.canvas).child(self.settings_head(g, p, cx)).child(body).child(self.settings_foot(g, p)).into_any_element()
     }
 
-    fn info_row_owned(label: String, value: String, first: bool, hits: &[Hit], p: &Palette) -> AnyElement {
-        let (lr, vr) = (Runs::of(hits, find::LABEL, 0, label.len(), 0), Runs::of(hits, find::VALUE, 0, value.len(), 0));
-        let name = SharedString::from(label.clone());
-        h_flex()
-            .debug_selector(|| format!("fact {label} = {value}"))
-            .w_full()
-            .min_h(px(36.))
-            .py(px(8.))
-            .gap(px(24.))
-            .items_center()
-            .when(!first, |d| d.border_t_1().border_color(p.hair))
+    /// Title and find.
+    fn settings_head(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let note = self.settings.view.borrow().as_ref().and_then(|v| v.search.query().note());
+        let field = div()
+            .relative()
             .child(
-                lit(sans_in(14., 22., p.ink), name.clone(), lr, p.you, Some((name.clone(), "label")))
+                h_flex()
+                    .relative()
+                    .w(px(CONTROL))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .items_center()
+                    .bg(p.code)
+                    .debug_selector(|| "settings-find".into())
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_family(crate::fonts::MONO)
+                            .text_px(13.)
+                            .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Paste, window, cx| {
+                                this.field_paste(Field::Find, window, cx)
+                            }))
+                            .child(gpui_kit::component::input::Input::new(&self.settings_find).appearance(false)),
+                    ),
+            )
+            // A query cut to its first 16 words or 256 bytes says so, under
+            // the field (taking no room from the page); so does a paste
+            // refused, or its history cleared.
+            .when_some(self.field_note(Field::Find).map(SharedString::from).or(note.map(SharedString::from)), |d, n| {
+                d.child(
+                    mono(n.clone(), 12., p.dim)
+                        .absolute()
+                        .top(px(36.))
+                        .right(px(0.))
+                        .debug_selector(move || format!("settings-find-note {n}")),
+                )
+            });
+        h_flex()
+            .w_full()
+            .flex_none()
+            .pl(px(g.left))
+            .child(
+                h_flex()
+                    .w(px(g.col))
+                    .pt(px(28.))
+                    .pb(px(20.))
+                    .gap(px(24.))
+                    .items_center()
+                    .child(display("Settings", fonts::size::D_L, p.header))
+                    .child(div().flex_1())
+                    .child(field),
+            )
+            .into_any_element()
+    }
+
+    /// The foot: what failed to save (PR 5's notes), else all saved.
+    fn settings_foot(&self, g: Geo, p: &Palette) -> AnyElement {
+        let keys = [&self.settings.app_note, &self.settings.panels_note].into_iter().flatten().fold(0u16, |k, n| k | n.keys);
+        let n = keys.count_ones();
+        let text: SharedString = if n == 0 { "all saved".into() } else { format!("{n} not saved").into() };
+        let said = text.clone();
+        h_flex()
+            .w_full()
+            .flex_none()
+            .h(px(28.))
+            .pl(px(g.left))
+            .items_center()
+            .border_t_1()
+            .border_color(p.hair)
+            .child(mono(text, 12., if n == 0 { p.dim } else { p.err }).debug_selector(move || format!("settings-foot = {said}")))
+            .into_any_element()
+    }
+
+    /// The index: a jump to each section shown, a bar on the one at the
+    /// list's top.
+    fn settings_index(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let in_view = self.settings_top();
+        let mut list = v_flex().absolute().top(px(16.)).left(px(g.left - INDEX - 24.)).w(px(INDEX)).gap(px(2.));
+        for s in self.settings_sections() {
+            let (ix, on) = (s.ix(), in_view == Some(s));
+            list = list.child(
+                // The section in view: a you bar on its left (design.md §5).
+                div()
+                    .id(("settings-index", ix))
+                    .debug_selector(move || format!("settings-index {ix}"))
+                    .relative()
+                    .py(px(5.))
+                    .pl(px(10.))
+                    .cursor_pointer()
+                    .when(on, |d| d.child(crate::glyph::bar(p.you_mark).debug_selector(move || format!("settings-index-bar {ix}"))))
+                    .child(sans(s.label(), 13., 20., if on { p.ink } else { p.dim }))
+                    .hover(|d| d.text_color(p.ink))
+                    .on_click(cx.listener(move |this, _, _, cx| this.settings_jump(s, cx))),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// The crumb pinned over the list (PLAN §3.5): the section, and the
+    /// category, of the list's top, on an opaque band that takes the
+    /// pointer but not the wheel. Placed after the list's layout, in the
+    /// same frame: placement, not motion.
+    fn settings_crumb(&self, b: Bounds<Pixels>, g: Geo, p: &Palette) -> Option<crate::sticky::Pinned> {
+        let (crumb, section, y) = self.crumb_at(b.top())?;
+        let line = self.settings.view.borrow().as_ref()?.inv.lines[section.ix()].clone();
+        let said = crumb.clone();
+        let band = h_flex()
+            .absolute()
+            .left(px(g.left))
+            .top(px(y))
+            .w(px(g.col))
+            .h(px(BAND))
+            .gap(px(16.))
+            .items_center()
+            .bg(p.canvas)
+            .border_b_1()
+            .border_color(p.hair)
+            // It hides live rows: nothing under it is clicked or hovered.
+            .block_mouse_except_scroll()
+            .debug_selector(move || format!("settings-crumb {said}"))
+            .child(display(crumb, 15., p.header).flex_none())
+            .child(mono(line, 12., p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis());
+        let cover = Bounds::from_corners(
+            point(b.left() + px(g.left), b.top() + px(y.max(0.))),
+            point(b.left() + px(g.left + g.col), b.top() + px(y + BAND)),
+        );
+        Some(crate::sticky::Pinned { el: div().size_full().child(band).into_any_element(), cover: Some(cover) })
+    }
+
+    /// The crumb as the list was last laid out (its top at window `top`):
+    /// its words, its section, and its y from the list's top.
+    fn crumb_at(&self, top: Pixels) -> Option<(SharedString, Section, f32)> {
+        let view = self.settings.view.borrow();
+        let v = view.as_ref()?;
+        let mut heads = [0usize; 32];
+        let mut n = 0;
+        for h in v.results.heads().take(heads.len()) {
+            heads[n] = h;
+            n += 1;
+        }
+        let first = v.list.logical_scroll_top().item_ix;
+        let at = |i: usize| v.list.bounds_for_item(i).map(|r| f32::from(r.top() - top));
+        let Pin { item, y } = crate::settings_rows::place_head(&heads[..n], first, at, 0., BAND)?;
+        let (section, cat) = match v.results.items.get(item)?.item {
+            Item::Head(s) => (s, None),
+            Item::Cat(s, c) => (s, Some(c)),
+            _ => return None,
+        };
+        let crumb: SharedString = match cat {
+            Some(c) => format!("{} › {}", section.label(), c.label()).into(),
+            None => section.label().into(),
+        };
+        Some((crumb, section, y))
+    }
+
+    /// The list's item `ix`, in the column.
+    fn settings_item(&self, ix: usize, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let (entry, drawn, line, said) = {
+            let view = self.settings.view.borrow();
+            let Some(v) = view.as_ref() else { return div().into_any_element() };
+            let Some(&e) = v.results.items.get(ix) else { return div().into_any_element() };
+            let first = ix == 0 || matches!(v.results.items[ix - 1].item, Item::Head(_) | Item::Cat(..));
+            let drawn = match e.item {
+                Item::Row(i) => {
+                    let row = v.inv.rows[usize::from(i)].clone();
+                    let mut hits = [Hit::default(); find::HITS_PER_ROW];
+                    let found = v.search.hits_of(e.found);
+                    let n = found.len().min(hits.len());
+                    hits[..n].copy_from_slice(&found[..n]);
+                    let open = v.open == Some(row.slot());
+                    Some(Drawn { row, hits, n, open, first })
+                }
+                _ => None,
+            };
+            let line = match e.item {
+                Item::Head(s) => Some(v.inv.lines[s.ix()].clone()),
+                _ => None,
+            };
+            (e, drawn, line, v.search.query().text().to_string())
+        };
+        let inner = match (entry.item, drawn) {
+            (Item::Head(s), _) => self.section_head(s, line.unwrap_or_default(), p, cx),
+            (Item::Cat(_, c), _) => div()
+                .pt(px(16.))
+                .pb(px(4.))
+                .debug_selector(move || format!("cat {}", c.label()))
+                .child(display(c.label(), 13., p.dim))
+                .into_any_element(),
+            (Item::Empty(s), _) => {
+                let text = match (s, self.shown_config()) {
+                    (Section::Providers, Some(_)) => "No providers configured.",
+                    (Section::Plugins, Some(_)) => "No plugins installed.",
+                    _ => crate::usage::NONE,
+                };
+                sans(text, 13., 20., p.dim).py(px(8.)).into_any_element()
+            }
+            (Item::Over(s), _) => {
+                let n = self.settings.view.borrow().as_ref().map_or(0, |v| v.inv.over_in(s));
+                let (cap, what) = match s {
+                    Section::Providers => (crate::settings_rows::MAX_PROVIDERS, if n == 1 { "provider" } else { "providers" }),
+                    _ => (crate::settings_rows::MAX_PLUGINS, if n == 1 { "plugin" } else { "plugins" }),
+                };
+                let text = format!("and {n} more {what}, past the list's {cap}: not listed, not searched");
+                let ix = s.ix();
+                let said = text.clone();
+                sans(text, 13., 20., p.dim).py(px(8.)).debug_selector(move || format!("over {ix} = {said}")).into_any_element()
+            }
+            (Item::Nothing, _) => sans(format!("Nothing matches “{said}”."), 13., 20., p.dim)
+                .pt(px(40.))
+                .debug_selector(move || format!("settings-nothing {said}"))
+                .into_any_element(),
+            (Item::Row(_), Some(d)) => self.row_item(d, p, cx),
+            (Item::Row(_), None) => div().into_any_element(),
+        };
+        h_flex().w_full().pl(px(g.left)).child(div().w(px(g.col)).flex_none().child(inner)).into_any_element()
+    }
+
+    fn section_head(&self, s: Section, line: SharedString, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let ix = s.ix();
+        let said = line.clone();
+        let more = s == Section::More;
+        let open = self.settings.more_open || self.settings.view.borrow().as_ref().is_some_and(|v| !v.search.query().is_empty());
+        let head = h_flex()
+            .id(("group-head", ix))
+            .debug_selector(move || format!("group {ix}"))
+            .gap(px(10.))
+            .items_baseline()
+            .when(more, |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.more_open = !this.settings.more_open;
+                        this.views_changed(cx);
+                    }))
+                    .child(mono(if open { "−" } else { "+" }, 13., p.dim))
+            })
+            .child(display(s.label(), 17., p.header));
+        v_flex()
+            .pt(px(32.))
+            .pb(px(8.))
+            .gap(px(4.))
+            .child(head)
+            .child(mono(line, 12., p.dim).whitespace_normal().debug_selector(move || format!("group-line {ix} = {said}")))
+            .into_any_element()
+    }
+
+    // ── rows ───────────────────────────────────────────────────────────
+
+    /// A row, closed or open: the gutter (where it writes, when this app
+    /// saved it), its label, key and help, its control and what is under it.
+    fn row_item(&self, d: Drawn, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let r = &d.row;
+        let hits = &d.hits[..d.n];
+        if r.id.scope == Scope::Info {
+            return self.fact_row(r, hits, d.first, d.open, p, cx);
+        }
+        let (control, under, open, at) = match r.id.scope {
+            Scope::App => self.app_row(r, d.open, p, cx),
+            Scope::Session => self.session_row(r, p),
+            _ if r.section == Section::More => (self.reference_control(r, p), Vec::new(), Vec::new(), None),
+            _ => self.config_row(r, d.open, p, cx),
+        };
+        let key = r.key;
+        // Its help: all of it when open; else the first sentence, or the
+        // sentence that holds the find's first hit past it (with `…`).
+        let lead = settings::first_sentence(r.help);
+        let past = hits.iter().filter(|h| h.field == find::HELP).map(|h| usize::from(h.start)).min().filter(|&at| at >= lead.len());
+        let (help, help_runs): (SharedString, Runs) = match past {
+            _ if d.open => (r.help.into(), Runs::of(hits, find::HELP, 0, r.help.len(), 0)),
+            Some(at) => {
+                let s = settings::sentence_at(r.help, at);
+                (format!("… {}", &r.help[s.clone()]).into(), Runs::of(hits, find::HELP, s.start, s.end, "… ".len()))
+            }
+            None => (lead.into(), Runs::of(hits, find::HELP, 0, lead.len(), 0)),
+        };
+        let (label_runs, key_runs) = (Runs::of(hits, find::LABEL, 0, r.label.len(), 0), Runs::of(hits, find::KEY, 0, r.key.len(), 0));
+        let id = row_name(r);
+        let name: SharedString = key.into();
+        let tag = r.effect.filter(|_| r.id.scope == Scope::Daemon).map(crate::settings_effect::Effect::word);
+        let slot = r.slot();
+        let lock = r.lock;
+        // The gutter: where it writes, and when this app saved it (`13:58`;
+        // its selector in the receipt's words, `saved 13:58`, as PR 5's).
+        let gutter =
+            v_flex().w(px(GUTTER)).flex_none().pt(px(3.)).gap(px(2.)).child(mono(r.id.scope.word(), 12., p.dim)).children(at.map(|at| {
+                let said = at.clone();
+                mono(at, 12., p.dim).debug_selector(move || format!("saved-at {key} = saved {said}"))
+            }));
+        let lead_line = v_flex()
+            .id("help")
+            .debug_selector(move || format!("help {key}"))
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.settings_open(slot, cx)))
+            .child(
+                h_flex()
+                    .gap(px(10.))
+                    .items_baseline()
+                    .when(!label_runs.is_empty() || !key_runs.is_empty(), |d| {
+                        let name = name.clone();
+                        d.debug_selector(move || format!("hit-{name}"))
+                    })
+                    .child(lit(sans_in(14., 22., p.ink), r.label.into(), label_runs, p.you, Some((name.clone(), "label"))))
+                    .when(!key.is_empty(), |d| d.child(lit(mono_in(12., p.dim), key.into(), key_runs, p.you, Some((name.clone(), "key"))))),
+            )
+            .when(!r.help.is_empty(), |d| {
+                // Its selector says the text it was handed (tests).
+                let said = help.clone();
+                d.child(
+                    lit(sans_in(13., 20., p.dim), help, help_runs, p.you, None)
+                        .whitespace_normal()
+                        .debug_selector(move || format!("help-text {key} = {said}")),
+                )
+            })
+            .when_some(tag, |d, t| d.child(mono(t, 12., p.dim).mt(px(2.)).debug_selector(move || format!("tag {key} = {t}"))));
+        let line =
+            h_flex().w_full().gap(px(24.)).items_start().child(lead_line).child(div().flex_none().flex().justify_end().child(control));
+        // Read-only: its full reasons, open.
+        // The gate's whole sentence from its source ([`Self::config_gate`]),
+        // for this draw: the inventory keeps a preview cut at 256 B
+        // (Shady #118 R2-B2b).
+        let reasons = lock.filter(|_| d.open).map(|l| {
+            let gate = matches!(l, Lock::Gate).then(|| self.config_gate().err()).flatten();
+            let full = l.full(key, gate.as_deref().or(self.settings.view.borrow().as_ref().and_then(|v| v.inv.gate.as_deref())));
+            let said = full.clone();
+            h_flex()
+                .gap(px(8.))
+                .items_start()
+                .child(crate::glyph::session_mark(State::Locked, crate::glyph::Ground::Canvas, p))
+                .child(mono(full, 12., p.dim).whitespace_normal().flex_1().min_w_0())
+                .debug_selector(move || format!("reason {key} = {said}"))
+        });
+        let whole = d.open.then(|| self.whole_of(r, &id, p, cx)).flatten();
+        let body = v_flex().flex_1().min_w_0().gap(px(2.)).child(line).children(under).children(reasons).children(whole).children(open);
+        h_flex()
+            .debug_selector(move || format!("row {id}"))
+            .id(SharedString::from(format!("settings-row-{}-{}", r.id.scope.word(), r.id.ix)))
+            .w_full()
+            .min_h(px(56.))
+            .py(px(10.))
+            .items_start()
+            .when(!d.first, |d| d.border_t_1().border_color(p.hair))
+            .when(d.open, |d| d.bg(p.raised))
+            .child(gutter)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// A fact (Connection, a provider, a plugin): its label and value. A
+    /// click opens it: its name and value whole, where its row cut them.
+    fn fact_row(&self, r: &RowState, hits: &[Hit], first: bool, open: bool, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let label: SharedString = r.name.as_ref().map_or_else(|| r.label.into(), |n| SharedString::from(n.to_string()));
+        let value = r.shown.clone();
+        let (lr, vr) = (Runs::of(hits, find::LABEL, 0, label.len(), 0), Runs::of(hits, find::VALUE, 0, value.len(), 0));
+        let said = (label.clone(), value.clone());
+        let id = row_name(r);
+        let slot = r.slot();
+        let line = h_flex()
+            .debug_selector(move || format!("fact {} = {}", said.0, said.1))
+            .w_full()
+            .gap(px(0.))
+            .items_center()
+            .child(mono(Scope::Info.word(), 12., p.dim).w(px(GUTTER)).flex_none())
+            .child(
+                lit(sans_in(14., 22., p.ink), label.clone(), lr, p.you, Some((label.clone(), "label")))
                     .w(px(180.))
+                    .mr(px(24.))
                     .flex_none()
                     .overflow_hidden()
                     .text_ellipsis(),
             )
-            .child(lit(mono_in(13., p.dim), value.into(), vr, p.you, Some((name, "value"))).flex_1().min_w_0().whitespace_normal())
+            .child(lit(mono_in(13., p.prose), value, vr, p.you, Some((label, "value"))).flex_1().min_w_0().whitespace_normal());
+        let whole = open.then(|| self.whole_of(r, &id, p, cx)).flatten();
+        v_flex()
+            .id(SharedString::from(format!("settings-row-{id}")))
+            .debug_selector(move || format!("row {id}"))
+            .w_full()
+            .min_h(px(36.))
+            .py(px(8.))
+            .gap(px(4.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.settings_open(slot, cx)))
+            .when(!first, |d| d.border_t_1().border_color(p.hair))
+            .when(open, |d| d.bg(p.raised))
+            .child(line)
+            .children(whole.map(|w| div().pl(px(GUTTER)).child(w)))
             .into_any_element()
+    }
+
+    /// An open row's name and value whole, wrapping, where its row can cut
+    /// them ([`Self::whole`]): at `whole-name <id> = …` and `whole <id> = …`.
+    fn whole_of(&self, r: &RowState, id: &str, p: &Palette, cx: &ViewCx) -> Option<AnyElement> {
+        let (name, value) = self.whole(r, cx);
+        if name.is_none() && value.is_none() {
+            return None;
+        }
+        let line = |text: String, what: &'static str| {
+            let (id, said) = (id.to_string(), text.clone());
+            mono(text, 12., p.prose).whitespace_normal().debug_selector(move || format!("{what} {id} = {said}"))
+        };
+        Some(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(2.))
+                .children(name.map(|n| line(n, "whole-name")))
+                .children(value.map(|v| line(v, "whole")))
+                .into_any_element(),
+        )
+    }
+
+    /// Row `r`'s name and value whole, where its row can cut them (`None`:
+    /// it can't): read from where they live (the connection, the app, the
+    /// session, the dash's snapshot), for the open row's draw, never kept
+    /// (PLAN §3.6: "The open row reads the full value from the snapshot").
+    /// A value's preview is cut at 256 B and a name's at 64 B, but a control
+    /// cuts either at its width, under those too (a locked value's, a
+    /// field's, a provider's 180 px label): every name, and every value but
+    /// a fact's, which wraps in its row, is given whole (Shady #118 B2,
+    /// R2-B2a). A local REFERENCE value keeps its start and length, by
+    /// design. Nothing runs to make one (a model list's command is named).
+    pub(crate) fn whole(&self, r: &RowState, cx: &App) -> (Option<String>, Option<String>) {
+        use crate::settings_rows::{MAX_PROVIDERS, plugin_detail, provider_detail};
+        let ix = usize::from(r.id.ix);
+        let (name, value) = match r.id.scope {
+            Scope::Info if r.section == Section::Connection => (None, self.connection_facts().0.get(ix).map(|f| f.1.clone())),
+            Scope::Info if r.section == Section::Providers => {
+                let v = self.shown_config().and_then(|c| c.providers.get(ix.saturating_sub(9)));
+                (v.map(|v| v.name.clone()), v.map(provider_detail))
+            }
+            Scope::Info => {
+                let v = self.shown_config().and_then(|c| c.plugins.get(ix.saturating_sub(9 + MAX_PROVIDERS)));
+                (v.map(|v| v.name.clone()), v.map(plugin_detail))
+            }
+            Scope::App => (None, self.app_values(cx).into_iter().nth(ix).map(|(v, _)| v)),
+            Scope::Session => {
+                let s = self.session_source();
+                (None, s.and_then(|s| if r.key == "keepwarm" { Some(s.keepwarm) } else { s.values.get(ix).cloned() }))
+            }
+            // A value on its way shows as sent, not as the snapshot's.
+            Scope::Daemon if r.section == Section::Config && !self.settings.is_sending(r.key) => {
+                (None, self.shown_config().filter(|c| c.exposes(r.key)).map(|c| settings::shown(r.key, c.value(r.key))))
+            }
+            Scope::Daemon => (None, None),
+        };
+        // A fact's value wraps in its row: only its bytes cut it.
+        let wraps = r.id.scope == Scope::Info;
+        (name, value.filter(|v| !wraps || v.as_str() != r.shown.as_ref()))
+    }
+
+    /// A read-only value: dim text, no border, then the rail's LOCKED glyph
+    /// (at `locked <key> = <value>`).
+    fn locked(key: &str, value: impl Into<SharedString>, p: &Palette) -> AnyElement {
+        let value = value.into();
+        Self::locked_div(value.clone(), None, p).debug_selector(move || format!("locked {key} = {value}")).into_any_element()
+    }
+
+    fn locked_div(value: SharedString, why: Option<&'static str>, p: &Palette) -> Div {
+        h_flex()
+            .gap(px(10.))
+            .items_center()
+            .justify_end()
+            .max_w(px(CONTROL + 120.))
+            .child(mono(value, 13., p.dim).overflow_hidden().text_ellipsis())
+            .child(crate::glyph::session_mark(State::Locked, crate::glyph::Ground::Canvas, p))
+            .children(why.map(|w| mono(w, 12., p.dim).flex_none()))
+    }
+
+    /// A read-only daemon row's control: its value, the lock and its short
+    /// reason (at `reference <key> = <value>`).
+    fn reference_control(&self, r: &RowState, p: &Palette) -> AnyElement {
+        let (key, value) = (r.key, r.shown.clone());
+        Self::locked_div(value.clone(), r.lock.map(Lock::short), p)
+            .debug_selector(move || format!("reference {key} = {value}"))
+            .into_any_element()
+    }
+
+    /// A THIS APP row's failed save: the app values' write's note, or the
+    /// panels', if it names the key.
+    fn note_of(&self, key: &'static str) -> Option<&crate::settings_saved::Note> {
+        let bit = crate::settings_saved::AppKeySet::default().with(AppKey::of(key)?).0;
+        [&self.settings.app_note, &self.settings.panels_note].into_iter().flatten().find(|n| n.keys & bit != 0)
+    }
+
+    /// Under a THIS APP row: its key's failed save `n` ([`Self::note_of`]),
+    /// `not saved: … · Retry`.
+    fn not_saved(&self, key: &'static str, n: &crate::settings_saved::Note, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let why = n.why.clone();
+        let retry = div()
+            .id(SharedString::from(format!("retry-{key}")))
+            .debug_selector(move || format!("retry {key}"))
+            .cursor_pointer()
+            .child(mono("Retry", 12., p.you))
+            .on_click(cx.listener(|this, _, _, cx| this.retry_saves(cx)));
+        // The words wrap beside Retry: a long one (a path) never pushes it
+        // past the row.
+        h_flex()
+            .w_full()
+            .gap(px(6.))
+            .items_start()
+            .debug_selector(move || format!("not-saved {key} = {why}"))
+            .child(mono(n.why.to_string(), 12., p.err).whitespace_normal().flex_1().min_w_0())
+            .child(mono("·", 12., p.dim).flex_none())
+            .child(retry.flex_none())
+            .into_any_element()
+    }
+
+    /// A THIS APP row: its control, the lines under it, the open row's
+    /// extras, and when this app saved it.
+    #[allow(clippy::type_complexity)]
+    fn app_row(
+        &self,
+        r: &RowState,
+        open: bool,
+        p: &Palette,
+        cx: &ViewCx,
+    ) -> (AnyElement, Vec<AnyElement>, Vec<AnyElement>, Option<SharedString>) {
+        let Some(k) = AppKey::ALL.get(usize::from(r.id.ix)).copied() else { return (div().into_any_element(), vec![], vec![], None) };
+        let key = r.key;
+        let shown = r.shown.clone();
+        let (mut under, mut extras) = (Vec::new(), Vec::new());
+        let on_off: [SharedString; 2] = ["on".into(), "off".into()];
+        let control = match (k, r.lock) {
+            (_, Some(_)) => Self::locked(key, shown.clone(), p),
+            (AppKey::Theme | AppKey::Accent, None) => {
+                // Its value, and the door to the picker beside it, as today.
+                let (what, pick) = if k == AppKey::Theme { ("theme", "app-theme-pick") } else { ("accent", "app-accent-pick") };
+                let said = shown.clone();
+                h_flex()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(mono(shown.clone(), 13., p.prose).debug_selector(move || format!("value {what} = {said}")))
+                    .child(self.door(pick, p, cx))
+                    .into_any_element()
+            }
+            (AppKey::TextSize, None) => {
+                let steps: Vec<SharedString> = theme::TEXT_STEPS.iter().map(|s| SharedString::from(s.to_string())).collect();
+                if open {
+                    extras.push(self.wrapping("text-size", Pick::TextSize, &steps, Some(&shown), p, cx));
+                }
+                let k = self.saved_glow(r.id, &shown, false);
+                self.value_button("text-size", r.slot(), shown.clone(), k, false, p, cx)
+            }
+            (AppKey::Motion, None) => {
+                let levels: Vec<SharedString> = crate::motion::Level::ALL.iter().map(|l| SharedString::from(l.key())).collect();
+                self.segmented("motion", Pick::Motion, &levels, Some(&shown), None, p, cx)
+            }
+            (AppKey::Notify, None) => self.segmented(NOTIFY, Pick::Notify, &on_off, Some(&shown), None, p, cx),
+            (AppKey::Split, None) => self.segmented("panes.split", Pick::Split, &on_off, Some(&shown), None, p, cx),
+            (AppKey::Remember, None) => {
+                // Forget while anything may be there: off (the file unread),
+                // a choice remembered, the file there (an unreadable one
+                // too), or a removal or a sweep that failed, said under it.
+                let forget: AnyElement = if !self.recall.offers_forget() {
+                    mono("nothing remembered", 12., p.dim).debug_selector(|| "recall-none".into()).into_any_element()
+                } else {
+                    div()
+                        .id("recall-forget")
+                        .debug_selector(|| "recall-forget".into())
+                        .cursor_pointer()
+                        .child(mono("Forget remembered choices", 12., p.dim))
+                        .hover(|d| d.text_color(p.ink))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.forget_card_choices(cx);
+                            this.views_changed(cx);
+                        }))
+                        .into_any_element()
+                };
+                under.extend(self.recall.not_removed().map(|why| {
+                    mono(format!("couldn't remove {why}"), 12., p.err)
+                        .whitespace_normal()
+                        .debug_selector(|| "recall-failed".into())
+                        .into_any_element()
+                }));
+                h_flex()
+                    .gap(px(12.))
+                    .items_center()
+                    .child(forget)
+                    .child(self.segmented(crate::recall::SETTING, Pick::Remember, &on_off, Some(&shown), None, p, cx))
+                    .into_any_element()
+            }
+            (AppKey::Rail | AppKey::Right, None) => {
+                let rail = k == AppKey::Rail;
+                let width = if rail { self.panels.rail_width } else { self.panels.right_width };
+                let mut control = h_flex().gap(px(12.)).items_center();
+                if width.is_some() {
+                    control = control.child(
+                        div()
+                            .id(if rail { "rail-reset" } else { "right-reset" })
+                            .debug_selector(move || if rail { "rail-reset" } else { "right-reset" }.into())
+                            .cursor_pointer()
+                            .child(mono("Reset width", 12., p.dim))
+                            .hover(|d| d.text_color(p.ink))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut pn = this.panels;
+                                if rail {
+                                    pn.rail_width = None;
+                                } else {
+                                    pn.right_width = None;
+                                }
+                                this.set_panels_pub(pn, cx);
+                            })),
+                    );
+                }
+                let opts: [SharedString; 2] = ["shown".into(), "folded".into()];
+                let (id, what) = if rail { ("app-rail", Pick::Rail) } else { ("app-right", Pick::Right) };
+                control.child(self.segmented(id, what, &opts, Some(&shown), None, p, cx)).into_any_element()
+            }
+            (AppKey::DaemonLabel, None) => {
+                let len = self.app_settings.daemon_label.as_deref().map_or(0, str::len);
+                self.field(Edit::DaemonLabel, r.id, shown.clone(), len, "", false, p, cx)
+            }
+            (AppKey::DashUrl, None) => {
+                let len = self.app_settings.dash_url.as_deref().map_or(0, |u| crate::dash::strip_token(u).len());
+                self.field(Edit::DashUrl, r.id, shown.clone(), len, "", false, p, cx)
+            }
+            (AppKey::UsageRange, None) => {
+                let ranges: Vec<SharedString> = Range::ALL.iter().map(|r| SharedString::from(r.label())).collect();
+                self.segmented("usage-range", Pick::Range, &ranges, Some(&shown), None, p, cx)
+            }
+            (AppKey::UsageHost, None) => {
+                let mut hosts: Vec<SharedString> = vec!["all".into()];
+                // A host is offered only up to the writer's bound for it.
+                hosts.extend(self.usage.chips.iter().filter(|h| h.len() <= HOST_MAX).map(|h| SharedString::from(h.clone())));
+                if hosts.len() <= 4 {
+                    self.segmented("usage-host", Pick::Host, &hosts, Some(&shown), None, p, cx)
+                } else {
+                    if open {
+                        extras.push(self.wrapping("usage-host", Pick::Host, &hosts, Some(&shown), p, cx));
+                    }
+                    let k = self.saved_glow(r.id, &shown, false);
+                    self.value_button("usage-host", r.slot(), shown.clone(), k, false, p, cx)
+                }
+            }
+            (AppKey::PickersSource, None) => Self::locked(key, shown.clone(), p),
+        };
+        if k == AppKey::Split {
+            under.extend(self.split_under(p));
+        }
+        if let Some(n) = self.note_of(key) {
+            under.push(self.not_saved(key, n, p, cx));
+        }
+        let at = self.app_saved_at(k, cx).map(|s| SharedString::from(s.trim_start_matches("saved ").to_string()));
+        (control, under, extras, at)
+    }
+
+    /// Split panes' line: when its change takes effect, and whether it
+    /// waits: the file's value against this run's (PLAN §2.1), never the
+    /// choice before it's saved (Shady #118 B1). A choice the file doesn't
+    /// hold yet says so: on its way, or (its save failed) the row's
+    /// `not saved` line says why.
+    fn split_under(&self, p: &Palette) -> Option<AnyElement> {
+        let s = &self.app_settings;
+        let (text, warn) = match crate::settings_effect::split_evidence(s.split_file, s.split) {
+            crate::settings_effect::Evidence::InForce => ("next launch · in force".to_string(), false),
+            _ => ("waits for next launch".to_string(), true),
+        };
+        let said = text.clone();
+        let line = mono(text, 12., if warn { p.warn } else { p.dim }).debug_selector(move || format!("effect panes.split = {said}"));
+        let line =
+            if warn { div().debug_selector(|| "warn panes.split".into()).child(line).into_any_element() } else { line.into_any_element() };
+        let failed = self.settings.app_note.as_ref().is_some_and(|n| crate::settings_saved::AppKeySet(n.keys).has(AppKey::Split));
+        // A save on the way: the choice differs from the file, or a write
+        // of it is out or queued (an older one may land first).
+        let st = &self.settings;
+        let on_the_way =
+            st.app_dirty.keys().has(AppKey::Split) || st.app_writing.as_ref().is_some_and(|(b, _)| b.keys().has(AppKey::Split));
+        if failed || (s.split_chosen == s.split_file && !on_the_way) {
+            return Some(line);
+        }
+        let said = format!("{} · saving", if s.split_chosen { "on" } else { "off" });
+        let pending = mono(said.clone(), 12., p.dim).debug_selector(move || format!("pending panes.split = {said}"));
+        Some(v_flex().child(line).child(pending).into_any_element())
+    }
+
+    /// The theme picker's door, in an open row (today's, kept until PR 11).
+    fn door(&self, id: &'static str, p: &Palette, cx: &ViewCx) -> AnyElement {
+        h_flex()
+            .justify_end()
+            .child(
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .h(px(28.))
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .bg(p.code)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.raised))
+                    .child(mono("Choose…", 13., p.prose))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// A THIS SESSION row: its value, read-only; the system prompt's body
+    /// in its well.
+    #[allow(clippy::type_complexity)]
+    fn session_row(&self, r: &RowState, p: &Palette) -> (AnyElement, Vec<AnyElement>, Vec<AnyElement>, Option<SharedString>) {
+        let key = r.key;
+        if key == "system_prompt" {
+            // The prompt's body in its well, open or not, as today.
+            let control = Self::locked(key, r.shown.clone(), p);
+            let mut extras = Vec::new();
+            {
+                let prompt = self.model.lives[self.settings_session().1].stats.view.as_ref().and_then(|v| v.system_prompt.clone());
+                extras.push(match prompt {
+                    Some(text) => {
+                        // Its selector says the body it was handed (tests).
+                        let body = SharedString::from(text);
+                        let said = body.clone();
+                        v_flex()
+                            .child(
+                                div()
+                                    .id("system-prompt")
+                                    .debug_selector(move || format!("system-prompt = {said}"))
+                                    .mt(px(8.))
+                                    .max_h(px(12. * 20.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.bars.prompt.scroll)
+                                    .p(px(10.))
+                                    .bg(p.code)
+                                    .font_family(crate::fonts::MONO)
+                                    .text_px(13.)
+                                    .line_height(px(20.))
+                                    .text_color(p.code_fg)
+                                    .whitespace_normal()
+                                    .child(body),
+                            )
+                            .child(self.bars.prompt.bar(crate::scrollbar::Ground::Canvas))
+                            .into_any_element()
+                    }
+                    None => mono("the daemon's default prompt", 13., p.dim)
+                        .mt(px(4.))
+                        .debug_selector(|| "system-prompt-none".into())
+                        .into_any_element(),
+                });
+            }
+            return (control, Vec::new(), extras, None);
+        }
+        let value = r.shown.clone();
+        let selector = format!("session-{key}-value {value}");
+        let control = Self::locked_div(value, None, p).debug_selector(move || selector).into_any_element();
+        (control, Vec::new(), Vec::new(), None)
+    }
+
+    /// A DAEMON CONFIG row: its control (editable through the dash, else
+    /// its value read-only), what is under it, and when this app saved it.
+    #[allow(clippy::type_complexity)]
+    fn config_row(
+        &self,
+        r: &RowState,
+        open: bool,
+        p: &Palette,
+        cx: &ViewCx,
+    ) -> (AnyElement, Vec<AnyElement>, Vec<AnyElement>, Option<SharedString>) {
+        let key = r.key;
+        let writable = r.lock.is_none();
+        let mut extras = Vec::new();
+        let (sending, raw) = {
+            let b = self.settings.view.borrow();
+            let sending = b.as_ref().and_then(|v| v.writes.sending(key)).map(str::to_string);
+            (sending, self.shown_config().and_then(|c| c.value(key)).map(str::to_string))
+        };
+        let shown = r.shown.clone();
+        let control = if !writable {
+            Self::locked(key, shown.clone(), p)
+        } else {
+            match settings::config_choices(key) {
+                Some(opts) if opts.len() <= 4 => {
+                    let opts: Vec<SharedString> = opts.iter().map(|o| SharedString::from(*o)).collect();
+                    let selected = settings::shown(key, raw.as_deref());
+                    self.segmented(key, Pick::Config(key), &opts, Some(&selected), sending.as_deref(), p, cx)
+                }
+                Some(opts) => {
+                    let opts: Vec<SharedString> = opts.iter().map(|o| SharedString::from(*o)).collect();
+                    if open {
+                        extras.push(self.wrapping(key, Pick::Config(key), &opts, Some(&shown), p, cx));
+                    }
+                    let k = self.saved_glow(r.id, &shown, sending.is_some());
+                    self.value_button(key, r.slot(), shown.clone(), k, sending.is_some(), p, cx)
+                }
+                None => {
+                    let len = raw.as_deref().map_or(0, str::len);
+                    self.field(Edit::Config(key), r.id, shown.clone(), len, settings::unit(key), sending.is_some(), p, cx)
+                }
+            }
+        };
+        let at = sending.is_none().then(|| self.daemon_saved_at(key, raw.as_deref())).flatten();
+        let at = at.map(|r| SharedString::from(crate::settings_saved::when(r.at_ms, crate::settings_saved::now_ms())));
+        (control, self.config_under(key, writable, open, p), extras, at)
+    }
+
+    /// Lines under a CONFIG row: what its editor takes when the row's help
+    /// names more ([`settings::editor_note`], at `config-note-<key>`), the
+    /// refusal, and when its change takes effect ([`crate::settings_effect::lines`], at
+    /// `effect <key> = <lines>`; a wait in warn, at `warn <key>`).
+    fn config_under(&self, key: &'static str, writable: bool, open: bool, p: &Palette) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let editor = writable && self.shown_config().is_some_and(|c| c.exposes(key));
+        if let Some(note) = settings::editor_note(key).filter(|_| editor) {
+            let selector = format!("config-note-{key}");
+            out.push(mono(note, 12., p.dim).whitespace_normal().debug_selector(move || selector).into_any_element());
+        }
+        let refused = self.settings.view.borrow().as_ref().and_then(|v| match v.writes.get(key) {
+            Some(Write::Refused(m)) => Some(m.to_string()),
+            _ => None,
+        });
+        if let Some(m) = refused {
+            let said = m.clone();
+            out.push(mono(m, 12., p.err).whitespace_normal().debug_selector(move || format!("refused {key} = {said}")).into_any_element());
+        }
+        if let Some(c) = self.shown_config().filter(|c| c.exposes(key)) {
+            let wrote = self.daemon_saved_at(key, c.value(key)).is_some();
+            let seen = crate::settings_effect::Observed { idle_exit_running: c.idle_exit_running };
+            let lines = crate::settings_effect::lines(key, self.daemon_version(), c.value(key), &seen, wrote, open);
+            if !lines.is_empty() {
+                let said = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join(" | ");
+                let lines = lines.into_iter().map(|(text, warn)| {
+                    let line = mono(text, 12., if warn { p.warn } else { p.dim }).whitespace_normal();
+                    if warn { line.debug_selector(move || format!("warn {key}")) } else { line }
+                });
+                out.push(v_flex().gap(px(2.)).debug_selector(move || format!("effect {key} = {said}")).children(lines).into_any_element());
+            }
+            // Its save's time is this run's only: its write failed.
+            if let Some(n) =
+                self.settings.receipts_note.as_ref().filter(|_| self.daemon_saved_at(key, c.value(key)).is_some_and(|r| r.failed()))
+            {
+                let why = n.why.clone();
+                out.push(
+                    mono(n.why.to_string(), 12., p.err)
+                        .whitespace_normal()
+                        .debug_selector(move || format!("not-kept {key} = {why}"))
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
+    // ── tests' reads ───────────────────────────────────────────────────
+
+    /// A key's write, while the tab is open (tests).
+    #[cfg(test)]
+    pub(crate) fn settings_write(&self, key: &str) -> Option<Write> {
+        self.settings.view.borrow().as_ref().and_then(|v| v.writes.get(key).cloned())
+    }
+
+    /// How far the list is scrolled, as a scroll handle's offset (≤ 0).
+    #[cfg(test)]
+    pub(crate) fn settings_scroll_y(&self) -> f32 {
+        self.settings.view.borrow().as_ref().map_or(0., |v| f32::from(v.list.scroll_px_offset_for_scrollbar().y))
+    }
+
+    /// The first row of `key` opened (tests: today's `open_help = key`).
+    #[cfg(test)]
+    pub(crate) fn settings_open_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let slot = self.settings.view().inv.rows.iter().find(|r| r.key == key).map(RowState::slot);
+        if let Some(s) = slot {
+            self.settings.view().open = Some(s);
+        }
+        self.views_changed(cx);
+    }
+
+    /// The open row's key.
+    #[cfg(test)]
+    pub(crate) fn settings_open_row_key(&self) -> Option<&'static str> {
+        let b = self.settings.view.borrow();
+        let v = b.as_ref()?;
+        let open = v.open?;
+        v.inv.row(open.row).map(|r| r.key)
+    }
+
+    /// [`AppView::saved_glow`] of `row`, its rows built first, as a
+    /// Settings render builds them (tests: the window may show a session).
+    #[cfg(test)]
+    pub(crate) fn settings_glow(&self, row: RowId, value: &str, sending: bool, cx: &App) -> f32 {
+        self.settings_sync(cx);
+        self.saved_glow(row, value, sending)
+    }
+
+    /// The crumb's words, as the list was last laid out (tests).
+    #[cfg(test)]
+    pub(crate) fn settings_crumb_words(&self) -> Option<String> {
+        let top = self.settings.view.borrow().as_ref()?.list.viewport_bounds().top();
+        self.crumb_at(top).map(|(c, ..)| c.to_string())
+    }
+
+    /// The list's items a frame may lay out: in view, or within the
+    /// overdraw past either edge (tests).
+    #[cfg(test)]
+    pub(crate) fn settings_items_in_reach(&self) -> u64 {
+        let b = self.settings.view.borrow();
+        let Some(v) = b.as_ref() else { return 0 };
+        let view = v.list.viewport_bounds();
+        let (from, to) = (view.top() - px(OVERDRAW), view.bottom() + px(OVERDRAW));
+        (0..v.list.item_count()).filter_map(|i| v.list.bounds_for_item(i)).filter(|r| r.bottom() > from && r.top() < to).count() as u64
+    }
+
+    /// The Settings pane told to draw again (tests: one frame of it).
+    #[cfg(test)]
+    pub(crate) fn settings_redraw(&mut self, cx: &mut Context<Self>) {
+        let pane = self.pane(crate::tabs::Kind::Settings).clone();
+        cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
+    }
+
+    /// The query set as `settings_find` sets it, the rows to be built
+    /// again, no frame asked for (the bench).
+    #[cfg(test)]
+    pub(crate) fn settings_query_set(&mut self, q: crate::settings_find::Query) {
+        self.settings.view().search.set(q);
+        self.settings.touch();
+    }
+
+    /// Tests' inventory, drawn or not: the rows the list holds, by name
+    /// ([`row_name`]), and the sections whose heads it holds.
+    #[cfg(test)]
+    pub(crate) fn settings_listed(&self) -> (Vec<String>, Vec<usize>) {
+        let b = self.settings.view.borrow();
+        let Some(v) = b.as_ref() else { return Default::default() };
+        let rows = v.results.items.iter().filter_map(|e| match e.item {
+            Item::Row(ix) => v.inv.rows.get(usize::from(ix)).map(row_name),
+            _ => None,
+        });
+        let heads = v.results.items.iter().filter_map(|e| match e.item {
+            Item::Head(s) => Some(s.ix()),
+            _ => None,
+        });
+        (rows.collect(), heads.collect())
+    }
+
+    /// The find's query, as parsed.
+    #[cfg(test)]
+    pub(crate) fn settings_query(&self) -> String {
+        self.settings.view.borrow().as_ref().map(|v| v.search.query().text().to_string()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl SettingsUi {
+    /// A local config value, as read for the read-only rows.
+    pub(crate) fn reference_value(&self, key: &str) -> Option<String> {
+        self.view.borrow().as_ref()?.reference.as_ref()?.get(key).map(|(v, _)| v.to_string())
+    }
+
+    /// Any write held (a send or a refusal).
+    pub(crate) fn has_writes(&self) -> bool {
+        self.view.borrow().as_ref().is_some_and(|v| v.writes.0.iter().any(Option::is_some))
+    }
+}
+
+/// A row's name in `row <name>`: `app-…`, `session-…`, `config-…`, as
+/// today's page named them.
+pub(crate) fn row_name(r: &RowState) -> String {
+    match r.id.scope {
+        Scope::App => match AppKey::ALL.get(usize::from(r.id.ix)) {
+            Some(AppKey::Theme) => "app-theme".into(),
+            Some(AppKey::Accent) => "app-accent".into(),
+            Some(AppKey::TextSize) => "app-text".into(),
+            Some(AppKey::Motion) => "app-motion".into(),
+            Some(AppKey::Notify) => "app-notify".into(),
+            Some(AppKey::Remember) => "app-recall".into(),
+            Some(AppKey::Rail) => "app-rail".into(),
+            Some(AppKey::Right) => "app-right".into(),
+            Some(AppKey::Split) => "app-split".into(),
+            Some(AppKey::DaemonLabel) => "app-label".into(),
+            Some(AppKey::DashUrl) => "app-dash".into(),
+            Some(AppKey::UsageRange) => "app-usage".into(),
+            Some(AppKey::UsageHost) => "app-host".into(),
+            Some(AppKey::PickersSource) | None => "app-pickers".into(),
+        },
+        Scope::Session if r.key == "system_prompt" => "session-system".into(),
+        Scope::Session => format!("session-{}", r.key),
+        Scope::Daemon if r.section == Section::More => format!("reference-{}", r.key),
+        Scope::Daemon => format!("config-{}", r.key),
+        Scope::Info => format!("fact-{}", r.id.ix),
     }
 }

@@ -140,6 +140,12 @@ pub(crate) struct Observed {
     pub idle_exit_running: Option<u64>,
 }
 
+/// Split panes' evidence: this run launched with `launch`, the file says
+/// `saved` (PLAN §2.1). It waits for the next launch while they differ.
+pub(crate) fn split_evidence(saved: bool, launch: bool) -> Evidence {
+    if saved == launch { Evidence::InForce } else { Evidence::Waits { running: u64::from(launch) } }
+}
+
 /// `key`'s evidence, the file holding `saved` (`None`: unset).
 pub(crate) fn evidence(key: &str, saved: Option<&str>, seen: &Observed) -> Evidence {
     let file = saved.map_or(Some(IDLE_EXIT_DEFAULT), |v| v.parse::<u64>().ok());

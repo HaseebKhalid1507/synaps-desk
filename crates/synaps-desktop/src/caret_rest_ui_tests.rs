@@ -589,8 +589,8 @@ const FIELDS: &[(&str, &str, &str, usize, Shown)] = &[
         1,
         Shown::Not("a field replaced, drawn hidden (size 0) for one last frame, unfocused, then dropped"),
     ),
-    ("settings_view.rs", "field", "Input::new(", 1, Shown::By(&["settings_value_caret_rests_then_wakes"])),
-    ("settings_view.rs", "render_settings", "Input::new(", 1, Shown::By(&["settings_find_caret_rests_then_wakes"])),
+    ("settings_controls.rs", "field", "Input::new(", 1, Shown::By(&["settings_value_caret_rests_then_wakes"])),
+    ("settings_view.rs", "settings_head", "Input::new(", 1, Shown::By(&["settings_find_caret_rests_then_wakes"])),
 ];
 
 /// The kit's modules and items the desk names (`gpui_kit::component::…`,
