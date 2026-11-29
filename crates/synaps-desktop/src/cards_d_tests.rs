@@ -95,7 +95,7 @@ fn frame_every(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppVie
 /// renders, `fx.frames()`), and the animation frames it had queued.
 /// Nothing forces a draw, so what it counts is demand. A timer's
 /// `cx.notify` draws a frame with none queued: it counts (Shady #73 R2-M1).
-fn idle_frame(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> (u64, usize) {
+pub(super) fn idle_frame(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> (u64, usize) {
     let dt = Duration::from_micros(6944);
     let f0 = view.read_with(cx, |v, _| v.fx.frames());
     let (t0, at) = (cx.executor().now(), view.read_with(cx, |v, _| v.fx.clock()));

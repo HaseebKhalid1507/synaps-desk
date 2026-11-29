@@ -57,6 +57,19 @@
 //!   palette's block commands (`x`, `u`, `p`) act on the block walked
 //!   when it opened, as painted ([`AppView::wish_at`]). `e` (take) and
 //!   `R` (restore) are D8's: nothing yet.
+//! - **The block on top** (D9, [`crate::top_strip`]) is walked first.
+//!   Its keys follow it where they move it, between the strip, its
+//!   anchor's row and a rail section the user pinned it to (`p`, `x`,
+//!   `u`, `o`): the walk goes there, its ring painted there afresh
+//!   ([`AppView::walk_follow`]). A past revision of a kind the strip
+//!   doesn't draw (an earlier incarnation's plan, file or diff, behind
+//!   `— replaced —`) draws there as its kind, its label and its one-line
+//!   summary; `o` (the strip's `open`) draws it in full at its anchor's
+//!   row, view only, for as long as the view is on it: `o` again, `]` to
+//!   the latest or Esc, and it is back on top. It opens whole whatever
+//!   folds the block (the agent's `collapse`, the user's); `z`, `c` and
+//!   its header's click fold the view, never the block. `o` is a key as
+//!   the others: on the painted target, checked.
 //! - **Undo** (§3.5): Ctrl+Z (Cmd+Z) in the walk undoes the last local
 //!   action, one level per block: a fold (a key's or a click's, in the
 //!   transcript or the rail), and through [`BlockDesires::undo`] a pin, a
@@ -186,7 +199,34 @@ pub(crate) struct Walk {
     /// section not painted yet, a panel opening): tried again as the next
     /// frames begin, this many more times.
     pub reveal: u8,
+    /// A key moved the block on top between the strip, its anchor's row
+    /// and the rail (D9: `p`, `x`, `u`, `o`): where it drew then, and until
+    /// when the walk waits for it to draw elsewhere
+    /// ([`AppView::walk_follow`]).
+    pub follow: Option<(Spot, Instant)>,
+    /// D9's `o`: the past revision in view of the block on top, of a kind
+    /// the strip doesn't draw, drawn in full at its anchor's row instead,
+    /// while the view is on it ([`AppView::walk_open`]).
+    pub open: bool,
+    /// That view's own fold (`z`, `c`, its header's click): it opens
+    /// whole, whatever folds the block (the agent's `collapse`, the
+    /// user's), and the block's fold is never touched ([`AppView::open_fold`]).
+    pub open_fold: bool,
 }
+
+/// Where the walked block on top draws (D9): the strip, a row of the list
+/// (its anchor's: unpinned, opened or its tombstone), or a rail section
+/// (the user's pin).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spot {
+    Strip,
+    Row,
+    Rail,
+}
+
+/// How long a key's move of the block on top is followed: its write lands
+/// in well under this (a local file).
+const FOLLOW: Duration = Duration::from_secs(2);
 
 /// What a local action set, for its undo (§3.5): enough to put back what
 /// was there, and to know it still holds.
@@ -268,6 +308,9 @@ pub(crate) struct Aim<'a> {
     pub block: &'a Shown,
     pub place: Place,
     pub tomb: Option<u64>,
+    /// The block on top's anchor call (D9: its unpin keeps it, and draws
+    /// at its row whatever the agent moves since).
+    pub anchor: Option<&'a str>,
 }
 
 /// How D6b answered.
@@ -308,6 +351,12 @@ pub(crate) trait BlockDesires {
     /// `RailVisibility`, which D6b answers from the same store.
     fn placed(&self, _conv: &str, b: &Block) -> Place {
         b.place
+    }
+    /// The call where block `b` draws, if the user unpinned it from the
+    /// top (D9): its anchor's then. None: where [`BlockDesires::placed`]
+    /// puts it, by the agent's rows.
+    fn anchor(&self, _conv: &str, _b: &Block) -> Option<std::sync::Arc<str>> {
+        None
     }
     fn dismiss(&mut self, _: &Aim) -> Asked {
         Asked::Off
@@ -357,13 +406,18 @@ impl AppView {
         &mut self.wishes
     }
 
-    /// The walk's order in the pane acted on (module docs): its block rows
-    /// in reading order, then the rail's sections as drawn, upper first
+    /// The walk's order in the pane acted on (module docs): the top strip
+    /// (D9), its block rows in reading order, then the rail's sections as
+    /// drawn, upper first
     /// (a tombstone too: `u` shows it again), if the rail is this pane's
     /// and can be drawn.
     pub(crate) fn walk_order(&self) -> Vec<At> {
-        let mut out: Vec<At> =
-            self.panes.cur.disp.iter().filter(|d| matches!(d.kind, Kind::Block { .. })).map(|d| At::Block(d.id)).collect();
+        // The top strip first (D9): it is over the list.
+        let strip = self.strip_shown().map(|s| At::Block(crate::blocks::row_id(&s.block.id)));
+        let mut out: Vec<At> = strip
+            .into_iter()
+            .chain(self.panes.cur.disp.iter().filter(|d| matches!(d.kind, Kind::Block { .. })).map(|d| At::Block(d.id)))
+            .collect();
         if self.walk_rail_reachable()
             && let Some((_, lay)) = self.rail_layout()
         {
@@ -401,7 +455,12 @@ impl AppView {
         }
         // The newest block in view: the last block row laid out in it.
         let (top, bottom) = self.list_view();
+        // The strip is in view while it draws (D9).
+        let strip = self.strip_shown().map(|s| crate::blocks::row_id(&s.block.id));
         let in_view = |row: u64| {
+            if strip == Some(row) {
+                return Some(());
+            }
             let ix = self.panes.cur.disp.iter().position(|d| d.id == row)?;
             let b = self.panes.cur.list.bounds_for_item(ix)?;
             (f32::from(b.bottom()) > top && f32::from(b.top()) < bottom).then_some(())
@@ -423,6 +482,9 @@ impl AppView {
             since: self.fx.now(),
             rev: None,
             reveal: 0,
+            follow: None,
+            open: false,
+            open_fold: false,
         });
         window.focus(&focus, cx);
         self.walk_reveal(false, cx);
@@ -480,12 +542,26 @@ impl AppView {
             self.walk_leave(holds && !here, window, cx);
             return;
         }
+        // `o` ends with its view (`]`, Esc): back on top, the walk with it.
+        let until = self.fx.now() + FOLLOW;
+        if let Some(w) = self.panes.cur.walk.walk.as_mut().filter(|w| w.open && w.rev.is_none()) {
+            w.open = false;
+            w.follow = Some((Spot::Row, until));
+        }
+        self.walk_follow(cx);
+        let Some(w) = self.panes.cur.walk.walk.as_ref() else { return };
         // Its bringing into view, finished as the rows are laid out.
         if w.reveal > 0 {
             if let Some(w) = self.panes.cur.walk.walk.as_mut() {
                 w.reveal -= 1;
             }
             self.walk_reveal(true, cx);
+        }
+        // Still to finish: the next frame, asked for (a notify in a frame's
+        // own sync asks for none, and motion Off asks for no frame of its
+        // own). [`REVEAL_TRIES`] at most.
+        if self.panes.cur.walk.walk.as_ref().is_some_and(|w| w.reveal > 0) {
+            window.request_animation_frame();
         }
         let Some(w) = self.panes.cur.walk.walk.as_ref() else { return };
         match w.rev.as_ref().map(|rv| rv.rev.at) {
@@ -498,6 +574,104 @@ impl AppView {
         }
     }
 
+    /// Where the walked block on top draws now (D9), if it does: its rail
+    /// section while `at` is one and it's there, else the strip or a row
+    /// of the list.
+    fn walk_spot(&self, at: At) -> Option<Spot> {
+        let row = at.row();
+        if matches!(at, At::Rail(_))
+            && self.rail_layout().is_some_and(|(_, l)| l.sections().any(|s| crate::blocks::row_id(&s.s.block.id) == row))
+        {
+            Some(Spot::Rail)
+        } else if self.strip_at(row).is_some() {
+            Some(Spot::Strip)
+        } else {
+            self.panes.cur.disp.iter().any(|d| d.id == row && matches!(d.kind, Kind::Block { .. })).then_some(Spot::Row)
+        }
+    }
+
+    /// A key's move of the walked block on top (D9: `p`, `x`, `u`, `o`
+    /// between the strip, its anchor's row and a rail section), followed:
+    /// once its presentation lands and it draws elsewhere, the walk is
+    /// there (a section's `At::Rail`, else the block's `At::Block`), its
+    /// old paint stale (no key acts until the ring paints it there, with
+    /// its new token: a tombstone's; it fades in there afresh, as on a
+    /// block walked to), and it is brought into view there.
+    /// Frames come from its own work (its write landing, its rows
+    /// rebuilt), never one of the walk's.
+    fn walk_follow(&mut self, cx: &mut Context<Self>) {
+        let Some((at, (from, until))) = self.panes.cur.walk.walk.as_ref().and_then(|w| Some((w.at, w.follow?))) else { return };
+        let now = self.walk_spot(at);
+        let moved = now.filter(|n| *n != from);
+        if (moved.is_some() || self.fx.now() >= until)
+            && let Some(w) = self.panes.cur.walk.walk.as_mut()
+        {
+            w.follow = None;
+        }
+        let Some(spot) = moved else { return };
+        let to = match spot {
+            Spot::Rail => At::Rail(at.row()),
+            Spot::Strip | Spot::Row => At::Block(at.row()),
+        };
+        let ix = (to != at).then(|| self.walk_order().iter().position(|a| *a == to)).flatten();
+        let now = self.fx.now();
+        if let Some(w) = self.panes.cur.walk.walk.as_mut() {
+            (w.at, w.since) = (to, now);
+            if let Some(ix) = ix {
+                w.ix = ix;
+            }
+            w.painted.set(None);
+        }
+        self.walk_reveal(false, cx);
+    }
+
+    /// The strip draws block `row`'s past revision in view as its kind and
+    /// summary (D9: an earlier incarnation's kind it doesn't draw), so `o`
+    /// opens it.
+    pub(crate) fn strip_opens(&self, row: u64) -> bool {
+        self.strip_at(row).is_some()
+            && self.walk_past(row).is_some_and(|p| p.ready().is_some_and(|s| !crate::top_strip::draws(&s.block.body)))
+    }
+
+    /// `o` on block `row` (D9, and the strip's `open`): the past revision
+    /// in view the strip draws as its kind and summary, drawn in full at
+    /// its anchor's row (view only: no presentation written); opened, back
+    /// on top. The walk follows it.
+    pub(crate) fn walk_open(&mut self, row: u64, cx: &mut Context<Self>) {
+        let Some(open) = self.panes.cur.walk.walk.as_ref().filter(|w| w.at == At::Block(row) && w.rev.is_some()).map(|w| w.open) else {
+            return;
+        };
+        if !open && !self.strip_opens(row) {
+            return;
+        }
+        let until = self.fx.now() + FOLLOW;
+        if let Some(w) = self.panes.cur.walk.walk.as_mut() {
+            (w.open, w.open_fold) = (!open, false);
+            w.follow = Some((if open { Spot::Row } else { Spot::Strip }, until));
+        }
+        cx.notify();
+    }
+
+    /// The fold of block row `row`'s open view (D9's `o`), if it draws
+    /// there: the view's own, never the block's (it opens whole).
+    pub(crate) fn open_fold(&self, row: u64) -> Option<bool> {
+        self.panes.cur.walk.walk.as_ref().filter(|w| w.open && w.rev.is_some() && w.at == At::Block(row)).map(|w| w.open_fold)
+    }
+
+    /// Block row `row`'s open view folded or unfolded, if it draws there
+    /// (`z`, `c`, its header's click): the view's own fold, kept no
+    /// longer than the view, no undo (a view's, as its revisions).
+    pub(crate) fn fold_open_view(&mut self, row: u64, ix: usize) -> bool {
+        if self.open_fold(row).is_none() {
+            return false;
+        }
+        if let Some(w) = self.panes.cur.walk.walk.as_mut() {
+            w.open_fold = !w.open_fold;
+        }
+        self.panes.cur.list.remeasure_items(ix..ix + 1);
+        true
+    }
+
     /// The walked block brought into view: its list row, or its rail
     /// section (the panel opened if folded, scrolled to it). What can't be
     /// placed yet (a row not laid out, which GPUI's reveal only anchors at
@@ -507,8 +681,13 @@ impl AppView {
     fn walk_reveal(&mut self, retry: bool, cx: &mut Context<Self>) {
         let Some(at) = self.panes.cur.walk.walk.as_ref().map(|w| w.at) else { return };
         let placed = match at {
-            At::Block(row) => {
-                let Some(ix) = self.panes.cur.disp.iter().position(|d| d.id == row) else { return };
+            // The strip (D9) is in view while it draws: nothing to scroll,
+            // its ring painted next frame.
+            At::Block(row) if self.strip_at(row).is_some() => true,
+            At::Block(row) => 'row: {
+                // Not drawn here (yet: a move of the block on top lands as
+                // its presentation's next frame).
+                let Some(ix) = self.panes.cur.disp.iter().position(|d| d.id == row) else { break 'row false };
                 // Clear of the sticky band and the status line, with room
                 // to see it is the one.
                 let (top, bottom) = self.list_view();
@@ -601,7 +780,7 @@ impl AppView {
         let had_rev = w.rev.is_some();
         let now = self.fx.now();
         if let Some(w) = self.panes.cur.walk.walk.as_mut() {
-            (w.at, w.ix, w.since, w.rev) = (order[next], next, now, None);
+            (w.at, w.ix, w.since, w.rev, w.follow, w.open) = (order[next], next, now, None, None, false);
             w.painted.set(None);
         }
         if had_rev {
@@ -716,6 +895,8 @@ impl AppView {
             return;
         };
         match at {
+            // The strip is edited in the transcript, once `p` puts it there (D9).
+            At::Block(_) if matches!(f.place, Place::Top(_)) => self.walk_says(at, RAIL_TAKE, window, cx),
             At::Block(row) if f.tomb.is_none() && self.drawn_look(&f.s) == crate::rail_wishes::Look::Full => {
                 self.take_block(row, f.s.block.tag, crate::draft_view::Part::Take, window, cx);
             }
@@ -731,6 +912,10 @@ impl AppView {
         let act = match at {
             At::Block(row) => {
                 let Some((ix, drawn)) = self.block_shown(row) else { return false };
+                if self.fold_open_view(row, ix) {
+                    cx.notify();
+                    return true;
+                }
                 let (before, after) = self.panes.cur.block_folds.toggle(row, &drawn);
                 self.panes.cur.list.remeasure_items(ix..ix + 1);
                 Undid::Fold { before, after }
@@ -792,7 +977,12 @@ impl AppView {
     ) -> Option<u64> {
         let session = self.model.lives[self.panes.cur.live].active.as_ref().map(|a| a.session_id.clone())?;
         let conv = self.conversation(self.panes.cur.live);
-        let aim = Aim { session: &session, conv: &conv, drawn: board, block: &f.s, place: f.place, tomb: f.tomb };
+        // On top (D9): its anchor's call, what an unpin keeps, and where it
+        // draws before the wish (its presentation changes as it's taken).
+        let anchor = self.top_call(board, &f.s);
+        let from = matches!(f.s.block.place, Place::Top(_)).then(|| self.walk_spot(at)).flatten();
+        let aim =
+            Aim { session: &session, conv: &conv, drawn: board, block: &f.s, place: f.place, tomb: f.tomb, anchor: anchor.as_deref() };
         let d = self.block_desires_mut();
         let asked = match wish {
             Wish::Dismiss => d.dismiss(&aim),
@@ -803,6 +993,14 @@ impl AppView {
         log::info!(target: "synaps_desktop::walk", "walk: {wish:?} {}: {asked:?}", f.s.block.id);
         match asked {
             Asked::Done(token) => {
+                // The block on top moves between the strip and its anchor's
+                // row (D9): the walk on it follows it there.
+                if let Some(from) = from {
+                    let until = self.fx.now() + FOLLOW;
+                    if let Some(w) = self.panes.cur.walk.walk.as_mut().filter(|w| w.at == at) {
+                        w.follow = Some((from, until));
+                    }
+                }
                 // D6b's stores: what changed written (a dismissal draws
                 // once it is).
                 self.pump_wishes(cx);
@@ -816,6 +1014,14 @@ impl AppView {
                 None
             }
         }
+    }
+
+    /// Block `s`'s anchor call on board `d`, if it is the block on top
+    /// (D9): the call of its anchor's row, in the pane's transcript.
+    fn top_call(&self, d: &Drawn, s: &Shown) -> Option<String> {
+        let row = d.top.as_ref().filter(|t| t.block.id == s.block.id).and(d.top_row)?;
+        let items = self.model.lives[self.panes.cur.live].transcript.items();
+        items.iter().find(|i| i.id == row).and_then(|i| i.tool.as_ref()).map(|t| t.tool_id.clone())
     }
 
     /// Ctrl+Z (Cmd+Z) in the walk: the last local action undone, one level
@@ -842,7 +1048,7 @@ impl AppView {
             let now = self.fx.now();
             let had_rev = self.panes.cur.walk.walk.as_ref().is_some_and(|w| w.at != u.at && w.rev.is_some());
             if let Some(w) = self.panes.cur.walk.walk.as_mut().filter(|w| w.at != u.at) {
-                (w.at, w.ix, w.since, w.rev) = (u.at, k, now, None);
+                (w.at, w.ix, w.since, w.rev, w.follow, w.open) = (u.at, k, now, None, None, false);
                 w.painted.set(None);
             }
             if had_rev {
@@ -883,7 +1089,16 @@ impl AppView {
             Undid::Wish(wish, token) => {
                 let Some(session) = self.model.lives[self.panes.cur.live].active.as_ref().map(|a| a.session_id.clone()) else { return };
                 let conv = self.conversation(self.panes.cur.live);
-                let aim = Aim { session: &session, conv: &conv, drawn: &board, block: &f.s, place: f.place, tomb: f.tomb };
+                let anchor = self.top_call(&board, &f.s);
+                let aim = Aim {
+                    session: &session,
+                    conv: &conv,
+                    drawn: &board,
+                    block: &f.s,
+                    place: f.place,
+                    tomb: f.tomb,
+                    anchor: anchor.as_deref(),
+                };
                 match self.block_desires_mut().undo(&aim, *wish, *token) {
                     Asked::Refused(why) => {
                         log::info!(target: "synaps_desktop::walk", "walk: undo {wish:?} {} refused: {why}", f.s.block.id);
@@ -918,6 +1133,19 @@ impl AppView {
         };
         if f.tomb.is_none() {
             self.walk_rev(at, &board, &f.s, back, cx);
+        }
+    }
+
+    /// `o` on the walked block's painted target (D9): checked as every key
+    /// is (§6.2), before the lease releases; a tombstone has none.
+    fn walk_open_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.walk_painted_at() else { return };
+        let Some((_, f)) = self.walk_target() else {
+            self.walk_says(at, CHANGED, window, cx);
+            return;
+        };
+        if f.tomb.is_none() {
+            self.walk_open(at.row(), cx);
         }
     }
 
@@ -992,8 +1220,12 @@ impl AppView {
         let text = ks.key_char.clone().filter(|c| !c.is_empty() && !c.chars().any(char::is_control));
         // `R` (Shift+R) restores a past revision (§3.8, D8b).
         let restore = m.shift && key == "r";
-        let ours =
-            undo || restore || matches!(key, "j" | "k" | "down" | "up" | "z" | "c" | "x" | "u" | "p" | "m" | "[" | "]" | "e" | "escape");
+        let ours = undo
+            || restore
+            || matches!(key, "j" | "k" | "down" | "up" | "z" | "c" | "x" | "u" | "p" | "m" | "[" | "]" | "e" | "escape")
+            // `o` is the walk's only where it opens (D9): else a letter, typed.
+            || key == "o"
+                && self.panes.cur.walk.walk.as_ref().is_some_and(|w| w.rev.is_some() && (w.open || self.strip_opens(w.at.row())));
         cx.stop_propagation();
         if !shown {
             // Not painted yet: Esc and a printable key leave, the key
@@ -1048,6 +1280,7 @@ impl AppView {
             "u" => self.walk_wish(Wish::Show, window, cx),
             "p" => self.walk_wish(Wish::Pin, window, cx),
             "m" => self.walk_wish(Wish::Slot, window, cx),
+            "o" => self.walk_open_key(window, cx),
             "r" if restore => self.walk_restore(cx),
             "e" => self.walk_take(window, cx),
             _ => {}
@@ -1165,7 +1398,15 @@ impl AppView {
         let text = match &w.rev {
             Some(_) => {
                 let label = self.walk_past(w.at.row()).map(|pv| pv.label).unwrap_or_default();
-                format!("{label} · [ older · ] newer · esc latest")
+                // D9: the strip's past revision of another kind, opened.
+                let open = if w.open {
+                    " · o back on top"
+                } else if self.strip_opens(w.at.row()) {
+                    " · o open"
+                } else {
+                    ""
+                };
+                format!("{label} · [ older · ] newer · esc latest{open}")
             }
             None => status_keys(self.block_desires().wired(), cfg!(target_os = "macos")),
         };
@@ -1294,8 +1535,16 @@ impl AppView {
         if d.offers(Wish::Pin, &s.block, rail) {
             // An agent's section goes into the transcript; anything else
             // into the rail, or back out of it.
+            // The top strip's block, unpinned, back on top (D9).
             let into = rail && matches!(s.block.place, Place::Rail(_));
-            v.push((Hover::Pin, if into { "transcript" } else { "rail" }));
+            let label = if into {
+                "transcript"
+            } else if matches!(s.block.place, Place::Top(_)) {
+                "top"
+            } else {
+                "rail"
+            };
+            v.push((Hover::Pin, label));
         }
         if rail && d.offers(Wish::Slot, &s.block, rail) {
             v.push((Hover::Slot, "⇅"));
@@ -1321,6 +1570,11 @@ impl AppView {
             Hover::Edit => {
                 if let At::Block(row) = at {
                     self.take_block(row, s.block.tag, crate::draft_view::Part::Take, window, cx);
+                }
+            }
+            Hover::Open => {
+                if self.walk_to(at, window, cx) {
+                    self.walk_open(at.row(), cx);
                 }
             }
             Hover::Rev => {
@@ -1368,8 +1622,9 @@ impl AppView {
             .as_deref()
             .and_then(|d| crate::lease::find_any(d, row))
             .is_some_and(|(s, g)| g.is_none() && s.bound.as_ref().is_some_and(|b| b.tag == down.at.tag));
-        match self.block_shown(row) {
-            Some((_, s)) if held => self.hover_act(At::Block(row), act, &s, window, cx),
+        // A transcript row's, or the top strip's (D9).
+        match self.block_shown(row).map(|(_, s)| s).or_else(|| self.strip_at(row)) {
+            Some(s) if held => self.hover_act(At::Block(row), act, &s, window, cx),
             _ => self.panes.cur.lease.note = Some((row, CHANGED)),
         }
         if self.model.lives.ids().into_iter().any(|l| self.model.lives[l].board.waiting.is_some()) {
@@ -1459,7 +1714,7 @@ impl AppView {
         let now = self.fx.now();
         let had_rev = self.panes.cur.walk.walk.as_ref().is_some_and(|w| w.rev.is_some() && w.at != at);
         if let Some(w) = self.panes.cur.walk.walk.as_mut().filter(|w| w.at != at) {
-            (w.at, w.ix, w.since, w.rev) = (at, k, now, None);
+            (w.at, w.ix, w.since, w.rev, w.follow, w.open) = (at, k, now, None, None, false);
             w.painted.set(None);
         }
         if had_rev {
@@ -1513,6 +1768,9 @@ pub(crate) enum Hover {
     Show(u64),
     /// Take it (D8, §3.2): an editable block's `e`.
     Edit,
+    /// The strip's past revision of another kind opened at its row (D9's
+    /// `o`).
+    Open,
 }
 
 /// A past revision as drawn (§3.6): its label, a later revision landed
@@ -1587,8 +1845,13 @@ pub(crate) struct Found {
 /// Top-level block row `row` wherever board `d` has it (a rail slot, a
 /// transcript row), drawn or not: the agent's placement, no tombstone.
 fn on_board(d: &Drawn, row: u64) -> Option<Found> {
-    let s =
-        d.rail.iter().flatten().chain(d.rows.values().flat_map(|r| r.blocks.iter())).find(|s| crate::blocks::row_id(&s.block.id) == row)?;
+    let s = d
+        .rail
+        .iter()
+        .flatten()
+        .chain(d.rows.values().flat_map(|r| r.blocks.iter()))
+        .chain(&d.top)
+        .find(|s| crate::blocks::row_id(&s.block.id) == row)?;
     Some(Found { s: s.clone(), place: s.block.place, tomb: None })
 }
 

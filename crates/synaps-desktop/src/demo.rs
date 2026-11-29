@@ -45,6 +45,10 @@ pub(crate) const BLOCKS: &str = "20261126-093000-bk01";
 /// group ([`synaps_client::synthetic::rail_history`]): `--offline
 /// --session 20261127-090000-rl01`; listed with `SYNAPS_DEMO_BLOCKS=1`.
 pub(crate) const RAIL: &str = "20261127-090000-rl01";
+/// [`BLOCKS`] with a mission pinned on top (D9, `blocks/2`'s top strip,
+/// [`synaps_client::synthetic::top_history`]): `--offline --session
+/// 20261128-090000-tp01`; listed with `SYNAPS_DEMO_BLOCKS=1` (stills).
+pub(crate) const TOP: &str = "20261128-090000-tp01";
 /// Tests: another session of [`BLOCKS`]' shape, its block ids and files the
 /// same, its edit's text not (what one session's pane state must never
 /// show for another's).
@@ -153,6 +157,8 @@ fn sessions(now: i64, settled: bool) -> Vec<SessionMeta> {
             "lifecycle": "live", "messages": 13, "cost_usd": 2.31, "state_since": ago(3), "created_at": ago(25)}));
         rows.push(json!({"id": RAIL, "name": "relay-rail", "title": "Keep the plan in the rail", "model": opus, "cwd": CWD,
             "lifecycle": "live", "messages": 6, "cost_usd": 0.84, "state_since": ago(2), "created_at": ago(12)}));
+        rows.push(json!({"id": TOP, "name": "relay-mission", "title": "Close the refresh race, pinned", "model": opus, "cwd": CWD,
+            "lifecycle": "live", "messages": 15, "cost_usd": 2.47, "state_since": ago(1), "created_at": ago(26)}));
     }
     rows.into_iter().filter_map(|r| serde_json::from_value(r).ok()).collect()
 }
@@ -586,6 +592,9 @@ pub fn attach(id: &str, attach_seq: u64) -> Vec<Event> {
     }
     if id == RAIL {
         return attach_asks(attach_seq, RAIL, synaps_client::synthetic::rail_history(), "Keep the plan in the rail");
+    }
+    if id == TOP {
+        return attach_asks(attach_seq, TOP, synaps_client::synthetic::top_history(), "Close the refresh race, pinned");
     }
     #[cfg(test)]
     if id == BLOCKS_TWIN {

@@ -242,6 +242,7 @@ fn the_files_caps_drop_the_oldest() {
                     to: UserPlace::Transcript,
                     pinned: true,
                     agent: Some(Place::Transcript(usize::MAX)),
+                    call: None,
                 },
                 seq: i as u64,
             });
@@ -289,6 +290,7 @@ fn putting_back_keeps_what_it_puts_back_or_changes_nothing() {
                     to: UserPlace::Transcript,
                     pinned: true,
                     agent: Some(Place::Transcript(usize::MAX)),
+                    call: None,
                 },
                 seq: i as u64,
             })
@@ -415,6 +417,79 @@ fn a_transcript_placement_stays_where_the_user_put_it() {
     assert_eq!(at(&reread(&d), &h, "r").place, Place::Transcript(a0), "a restart keeps it");
     assert!(p.reset(J, &r("r")));
     assert_eq!(at(&p, &h, "r"), Placed { place: moved, by_user: false, agent_moved: false }, "reset: the agent's");
+}
+
+/// D9 (§6.4): `p` on the top strip's block unpins it, locally: it draws
+/// at its `Place::Top` anchor, the call that put it on top (not the one
+/// that created it), and stays there whatever the agent moves since; `p`
+/// again pins it back on top. A restart reads the unpin back.
+#[test]
+fn p_unpins_the_top_block_to_its_anchor_and_back() {
+    let d = dir("p-top");
+    let mut h = H::default();
+    let made = h.ops(json!([note("goal", "ship it")]));
+    let anchor = h.ops(json!([{"op":"move","id":"goal","at":"top"}]));
+    assert_ne!(made, anchor);
+    let mut p = presentation(&d);
+    assert_eq!(at(&p, &h, "goal"), Placed { place: Place::Top(anchor), by_user: false, agent_moved: false }, "the agent's: on top");
+    let unpinned = pin(&mut p, &h, "goal").unwrap();
+    assert_eq!(unpinned, Placed { place: Place::Transcript(anchor), by_user: true, agent_moved: false }, "at its anchor");
+    assert_eq!(at(&reread(&d), &h, "goal").place, Place::Transcript(anchor), "a restart keeps it");
+    // The agent patches it: still where the user put it.
+    h.ops(json!([{"op":"patch","id":"goal","set":{"text":"ship it now"}}]));
+    assert_eq!(at(&p, &h, "goal").place, Place::Transcript(anchor));
+    assert_eq!(
+        pin(&mut p, &h, "goal").unwrap(),
+        Placed { place: Place::Top(anchor), by_user: false, agent_moved: false },
+        "p again: on top"
+    );
+}
+
+/// Shady #119 P2 (D9): unpinned from the top, the entry keeps its anchor's
+/// call (what the desk draws it at, whatever the agent moves since: the
+/// call's row, found in the transcript), in memory and in the file; `p`
+/// again lets it go with the entry. A pin of a block not on top keeps none.
+#[test]
+fn an_unpin_from_the_top_keeps_its_anchors_call() {
+    let d = dir("p-top-call");
+    let mut h = H::default();
+    h.ops(json!([note("goal", "ship it")]));
+    h.ops(json!([{"op":"move","id":"goal","at":"top"}]));
+    h.ops(json!([note("plan", "x")]));
+    let mut p = presentation(&d);
+    let s = h.state();
+    let goal = s.block(&r("goal")).expect("live");
+    p.pin_at(J, goal, Some("toolu_top_a")).unwrap();
+    flush(&mut p);
+    assert_eq!(p.anchor(J, goal).as_deref(), Some("toolu_top_a"));
+    assert_eq!(reread(&d).anchor(J, goal).as_deref(), Some("toolu_top_a"), "a restart keeps it");
+    h.ops(json!([{"op":"move","id":"goal","at":"top"}]));
+    let s = h.state();
+    let goal = s.block(&r("goal")).expect("live");
+    assert_eq!(p.anchor(J, goal).as_deref(), Some("toolu_top_a"), "the agent's move since: the same");
+    p.pin_at(J, goal, Some("toolu_top_b")).unwrap();
+    flush(&mut p);
+    assert_eq!(p.anchor(J, goal), None, "p again: on top, no entry");
+    let plan = s.block(&r("plan")).expect("live");
+    p.pin_at(J, plan, Some("toolu_x")).unwrap();
+    assert_eq!(p.anchor(J, plan), None, "into the rail: no anchor");
+    // A long call isn't kept.
+    let mut q = presentation(&dir("p-top-call-long"));
+    q.pin_at(J, goal, Some(&"t".repeat(200))).unwrap();
+    assert_eq!(q.anchor(J, goal), None);
+    assert!(q.placed(J, goal).by_user);
+}
+
+/// `blocks.json` keeps a top placement as `top<anchor>`; an older desk's
+/// file (`t<n>`, a slot) reads as before.
+#[test]
+fn a_top_placement_round_trips_in_the_file() {
+    for p in [Place::Top(7), Place::Top(0), Place::Transcript(7), Place::Rail(Slot::End)] {
+        assert_eq!(place_of(&place_str(p)), Some(p), "{p:?}");
+    }
+    assert_eq!(place_str(Place::Top(12)), "top12");
+    assert_eq!(place_of("top"), None);
+    assert_eq!(place_of("topx"), None);
 }
 
 /// Writes that keep failing keep nothing but memory: no backlog (one

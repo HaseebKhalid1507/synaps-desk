@@ -74,6 +74,8 @@ mod settings_find_tests;
 mod settings_saved_tests;
 #[path = "settings_tests.rs"]
 mod settings_tests;
+#[path = "top_strip_ui_tests.rs"]
+mod top_strip_ui_tests;
 #[path = "walk_tests.rs"]
 mod walk_tests;
 

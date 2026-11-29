@@ -6,7 +6,9 @@
 //! - **Pin** (`p`, [`Presentation::pin`]) moves a transcript block to the
 //!   rail's upper slot, and `p` again brings it back; on a rail section it
 //!   brings it into the transcript, at the call that created it, and
-//!   there it stays, whatever the agent moves it to since.
+//!   there it stays, whatever the agent moves it to since. On the top
+//!   strip's block (D9, §6.4) it unpins it: it draws at its `Place::Top`
+//!   anchor, the call that put it on top, and `p` again pins it back.
 //! - **Slot** (`m`, [`Presentation::slot`]) moves a rail section between
 //!   `upper` and `end`. On a section the user moved, `m` again takes the
 //!   agent's placement; on a pinned one it moves the pin between slots.
@@ -89,8 +91,10 @@ pub(crate) enum UserPlace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Entry {
     /// A pin (`p`) or a slot move (`m`): where the user put it, and where
-    /// the agent had it then (none: carried across a compaction).
-    Placed { r: Ref, to: UserPlace, pinned: bool, agent: Option<Place> },
+    /// the agent had it then (none: carried across a compaction); unpinned
+    /// from the top (D9), the call its anchor was then: where it draws,
+    /// that call's row, whatever the agent moves since.
+    Placed { r: Ref, to: UserPlace, pinned: bool, agent: Option<Place>, call: Option<Arc<str>> },
     /// A dismissal carried across a compaction.
     Soft(BlockId),
 }
@@ -142,13 +146,21 @@ impl Conversation {
             .entries
             .iter()
             .map(|k| match &k.entry {
-                Entry::Placed { r, to, pinned, agent } => json!({
-                    "ref": r.to_string(),
-                    "to": user_place_str(*to),
-                    "pin": u8::from(*pinned),
-                    "agent": agent.map(place_str),
-                    "seq": k.seq,
-                }),
+                Entry::Placed { r, to, pinned, agent, call } => {
+                    let mut v = json!({
+                        "ref": r.to_string(),
+                        "to": user_place_str(*to),
+                        "pin": u8::from(*pinned),
+                        "agent": agent.map(place_str),
+                        "seq": k.seq,
+                    });
+                    // Only an unpin from the top keeps one (an older desk's
+                    // file has none, and reads the same).
+                    if let Some(c) = call {
+                        v["call"] = json!(&**c);
+                    }
+                    v
+                }
                 Entry::Soft(id) => json!({"soft": id.to_string(), "seq": k.seq}),
             })
             .collect();
@@ -171,6 +183,7 @@ fn place_str(p: Place) -> String {
     match p {
         Place::Rail(s) => s.as_str().to_string(),
         Place::Transcript(at) => format!("t{at}"),
+        Place::Top(at) => format!("top{at}"),
     }
 }
 
@@ -183,6 +196,9 @@ fn slot_of(s: &str) -> Option<Slot> {
 }
 
 fn place_of(s: &str) -> Option<Place> {
+    if let Some(at) = s.strip_prefix("top") {
+        return at.parse().ok().map(Place::Top);
+    }
     slot_of(s).map(Place::Rail).or_else(|| s.strip_prefix('t')?.parse().ok().map(Place::Transcript))
 }
 
@@ -201,7 +217,11 @@ fn entry_of(v: &Value) -> Option<Kept> {
         Value::Null => None,
         a => Some(place_of(a.as_str()?)?),
     };
-    Some(Kept { entry: Entry::Placed { r, to, pinned, agent }, seq })
+    let call = match &v["call"] {
+        Value::Null => None,
+        c => Some(c.as_str().filter(|c| call_ok(c))?.into()),
+    };
+    Some(Kept { entry: Entry::Placed { r, to, pinned, agent, call }, seq })
 }
 
 /// Every conversation's presentation: the file's content, and memory's.
@@ -309,6 +329,12 @@ impl Book {
         self.fit();
         had - entries(self)
     }
+}
+
+/// A call id an unpin keeps: a model's tool id, as the board's marks keep
+/// one ([`synaps_client::blocks::CALL_ID_MAX`]).
+fn call_ok(c: &str) -> bool {
+    !c.is_empty() && c.len() <= synaps_client::blocks::CALL_ID_MAX && !c.chars().any(char::is_control)
 }
 
 fn key_ok(conv: &str) -> bool {
@@ -608,8 +634,13 @@ impl Presentation {
         };
         let place = match to {
             UserPlace::Rail(s) => Place::Rail(*s),
-            // Where the user put it, whatever the agent's `move` since.
-            UserPlace::Transcript => Place::Transcript(b.created.event),
+            // Where the user put it, whatever the agent's `move` since: at
+            // the call that created it, or, unpinned from the top strip,
+            // at its anchor then (D9).
+            UserPlace::Transcript => Place::Transcript(match agent {
+                Some(Place::Top(at)) => *at,
+                _ => b.created.event,
+            }),
         };
         Placed { place, by_user: true, agent_moved: agent.is_some_and(|a| a != b.place) }
     }
@@ -697,9 +728,26 @@ impl Presentation {
     }
 
     /// `p` on `b` (module docs): what it does now.
+    #[cfg(test)]
     pub(crate) fn pin(&mut self, conv: &str, b: &Block) -> Result<Placed, String> {
+        self.pin_at(conv, b, None)
+    }
+
+    /// The call `b`'s unpin from the top keeps (D9): where it draws, that
+    /// call's row ([`Presentation::pin_at`]).
+    pub(crate) fn anchor(&self, conv: &str, b: &Block) -> Option<Arc<str>> {
+        match self.book.conversations.get(conv).and_then(|c| c.placed(&b.id)) {
+            Some(Kept { entry: Entry::Placed { to: UserPlace::Transcript, call, .. }, .. }) => call.clone(),
+            _ => None,
+        }
+    }
+
+    /// [`Presentation::pin`]; on the block on top (D9), its unpin keeps
+    /// `call`, its anchor's (a tool id; one too long isn't kept).
+    pub(crate) fn pin_at(&mut self, conv: &str, b: &Block, call: Option<&str>) -> Result<Placed, String> {
         Self::movable(conv, b)?;
-        let on_rail = matches!(self.placed(conv, b).place, Place::Rail(_));
+        // From the rail, or the top strip (D9): into the transcript.
+        let on_rail = matches!(self.placed(conv, b).place, Place::Rail(_) | Place::Top(_));
         let c = self.book.conversations.entry(conv.to_string()).or_default();
         let had = c.placed(&b.id).cloned();
         c.entries.retain(|k| !matches!(&k.entry, Entry::Placed { r, .. } if *r == b.id));
@@ -707,9 +755,10 @@ impl Presentation {
             Some(Kept { entry: Entry::Placed { pinned: true, .. }, .. }) => {}
             _ => {
                 let to = if on_rail { UserPlace::Transcript } else { UserPlace::Rail(Slot::Upper) };
+                let call = call.filter(|c| matches!(b.place, Place::Top(_)) && to == UserPlace::Transcript && call_ok(c)).map(Arc::from);
                 c.seq += 1;
                 let seq = c.seq;
-                c.entries.push(Kept { entry: Entry::Placed { r: b.id.clone(), to, pinned: true, agent: Some(b.place) }, seq });
+                c.entries.push(Kept { entry: Entry::Placed { r: b.id.clone(), to, pinned: true, agent: Some(b.place), call }, seq });
             }
         }
         self.touch(conv);
@@ -732,13 +781,16 @@ impl Presentation {
         match had {
             // A pin moves between the slots, still a pin.
             Some(Kept { entry: Entry::Placed { pinned: true, agent, .. }, .. }) => {
-                c.entries.push(Kept { entry: Entry::Placed { r: b.id.clone(), to: UserPlace::Rail(other), pinned: true, agent }, seq });
+                c.entries.push(Kept {
+                    entry: Entry::Placed { r: b.id.clone(), to: UserPlace::Rail(other), pinned: true, agent, call: None },
+                    seq,
+                });
             }
             // `m` again: the agent's placement.
             Some(_) => {}
             None => {
                 c.entries.push(Kept {
-                    entry: Entry::Placed { r: b.id.clone(), to: UserPlace::Rail(other), pinned: false, agent: Some(b.place) },
+                    entry: Entry::Placed { r: b.id.clone(), to: UserPlace::Rail(other), pinned: false, agent: Some(b.place), call: None },
                     seq,
                 });
             }
@@ -806,7 +858,9 @@ impl Presentation {
                 e.sort_by_key(|k| k.seq);
                 e.into_iter()
                     .map(|k| match &k.entry {
-                        Entry::Placed { r, to, pinned, .. } => Entry::Placed { r: r.clone(), to: *to, pinned: *pinned, agent: None },
+                        Entry::Placed { r, to, pinned, .. } => {
+                            Entry::Placed { r: r.clone(), to: *to, pinned: *pinned, agent: None, call: None }
+                        }
                         soft => soft.clone(),
                     })
                     .collect()

@@ -256,22 +256,27 @@ fn find(d: &Drawn, row: u64) -> Option<(u64, usize, &Shown)> {
     })
 }
 
-/// [`find`], or among the rail's sections `pinned` puts into the
+/// [`find`] as the rows draw it (a block of a row's own drawn elsewhere
+/// isn't there: D9), or among the blocks `pinned` puts into the
 /// transcript (after their row's own blocks).
 fn find_in<'a>(d: &'a Drawn, pinned: &'a crate::blocks::Pinned, row: u64) -> Option<(u64, usize, &'a Shown)> {
-    find(d, row).or_else(|| {
-        pinned.iter().find_map(|(item, list)| {
-            let j = list.iter().position(|s| crate::blocks::row_id(&s.block.id) == row)?;
-            Some((*item, d.rows.get(item).map_or(0, |r| r.blocks.len()) + j, &list[j]))
+    let own = |item: u64| pinned.own(item, d.rows.get(&item).map_or(&[][..], |r| &r.blocks[..]));
+    find(d, row)
+        .and_then(|(item, _, _)| own(item).enumerate().find(|(_, s)| crate::blocks::row_id(&s.block.id) == row).map(|(j, s)| (item, j, s)))
+        .or_else(|| {
+            pinned.iter().find_map(|(item, list)| {
+                let j = list.iter().position(|s| crate::blocks::row_id(&s.block.id) == row)?;
+                Some((*item, own(*item).count() + j, &list[j]))
+            })
         })
-    })
 }
 
 /// Block row `row` on board `d`, a top-level block or a group's member,
-/// and for a member its group: a transcript row's, or a rail section's
-/// (one the user put into the transcript draws a row there).
+/// and for a member its group: a transcript row's, a rail section's (one
+/// the user put into the transcript draws a row there), or the block on
+/// top (D9: the strip's, or one the user unpinned).
 pub(crate) fn find_any(d: &Drawn, row: u64) -> Option<(&Shown, Option<&Shown>)> {
-    d.rows.values().flat_map(|rb| rb.blocks.iter()).chain(d.rail.iter().flatten()).find_map(|s| {
+    d.rows.values().flat_map(|rb| rb.blocks.iter()).chain(d.rail.iter().flatten()).chain(&d.top).find_map(|s| {
         if crate::blocks::row_id(&s.block.id) == row {
             return Some((s, None));
         }
@@ -359,9 +364,9 @@ impl AppView {
             // A row's blocks as drawn: their shapes and looks, its own then
             // the sections put there, the first `n`.
             let drawn = |d: &Drawn, pinned: &crate::blocks::Pinned, n: usize, look: &dyn Fn(&Shown) -> u64| {
-                let own = d.rows.get(&id).map_or(&[][..], |r| &r.blocks[..]);
+                let own = pinned.own(id, d.rows.get(&id).map_or(&[][..], |r| &r.blocks[..]));
                 let theirs = pinned.get(&id).map_or(&[][..], Vec::as_slice);
-                hash(own.iter().chain(theirs).take(n).map(|s| (shape(s, &g), look(s))).collect::<Vec<_>>())
+                hash(own.chain(theirs).take(n).map(|s| (shape(s, &g), look(s))).collect::<Vec<_>>())
             };
             if id == oi {
                 // Its own anchor: the blocks before it there.
@@ -427,15 +432,17 @@ impl AppView {
         // What it settled or carried, written (D6b: not only a click's).
         self.pump_wishes(cx);
         // The panes' caches keep only the blocks this board draws (§1.8:
-        // renderer caches are bounded, per pane): its rows' own, and the
+        // renderer caches are bounded, per pane): its rows' own, the
         // rail's sections the user put into the transcript (D6b), as the
-        // rows are built ([`AppView::pinned_in`], once it landed).
+        // rows are built ([`AppView::pinned_in`], once it landed), and the
+        // block on top (D9: one; its fold kept while it draws there).
         let pinned = self.pinned_in(live, &drawn);
         let rows: std::collections::HashSet<u64> = drawn
             .rows
             .values()
             .flat_map(|r| r.blocks.iter())
             .chain(pinned.values().flatten())
+            .chain(&drawn.top)
             .flat_map(|s| std::iter::once(s).chain(&s.members))
             .map(|s| crate::blocks::row_id(&s.block.id))
             .collect();
@@ -617,6 +624,8 @@ impl AppView {
             match shown {
                 Some((ix, s)) if held => {
                     match act {
+                        // An open view's fold is its own (D9's `o`).
+                        Act::Fold if this.fold_open_view(row, ix) => {}
                         Act::Fold => {
                             let (before, after) = this.panes.cur.block_folds.toggle(row, &s);
                             // A top-level block's fold: its undo (D7), what

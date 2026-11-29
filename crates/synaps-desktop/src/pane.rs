@@ -194,6 +194,9 @@ pub struct Pane {
     /// The metrics the last frame drew with (a fold's header height:
     /// [`AppView::start_gap`]).
     pub(crate) metrics_last: Cell<Option<Metrics>>,
+    /// The list's head room under the top strip (D9:
+    /// [`AppView::sync_inset`]).
+    pub(crate) inset: crate::top_strip::Inset,
     /// The transcript's body line this frame (`theme::metrics`), for the rows.
     pub(crate) body_line: f32,
     /// The column on screen (the session its rows are, the worker view)
@@ -541,6 +544,7 @@ impl Pane {
             reveal: None,
             drawn_box: None,
             metrics_last: Cell::new(None),
+            inset: Default::default(),
             body_line: 0.,
             column_key: (None, 0, None),
             column_at: None,

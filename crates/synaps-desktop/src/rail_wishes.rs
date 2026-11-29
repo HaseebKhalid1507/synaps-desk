@@ -409,7 +409,9 @@ impl Stores {
             let here = !matches!(self.pres.placed(conv, &s.block).place, Place::Transcript(_));
             std::iter::once(s).chain(&s.members).map(move |m| (true, here, m))
         });
-        let rows = d.rows.values().flat_map(|r| r.blocks.iter()).flat_map(|s| std::iter::once(s).chain(&s.members));
+        // The block on top (D9) is the transcript's: drawn as the strip or
+        // at its anchor, or in the rail where the user pinned it.
+        let rows = d.rows.values().flat_map(|r| r.blocks.iter()).chain(&d.top).flat_map(|s| std::iter::once(s).chain(&s.members));
         for (in_rail, here, s) in rail.chain(rows.map(|s| (false, false, s))) {
             let Ref::Block(id) = &s.block.id else { continue };
             if out.seen.contains_key(id) {
@@ -574,6 +576,10 @@ impl BlockDesires for Stores {
         self.pres.placed(conv, b).place
     }
 
+    fn anchor(&self, conv: &str, b: &Block) -> Option<std::sync::Arc<str>> {
+        self.pres.anchor(conv, b)
+    }
+
     fn dismiss(&mut self, aim: &Aim) -> Asked {
         self.want(aim, true)
     }
@@ -587,7 +593,7 @@ impl BlockDesires for Stores {
             return Asked::Off;
         }
         self.said = None;
-        self.keep(aim, None, |s| s.pres.pin(aim.conv, &aim.block.block).map(|_| false))
+        self.keep(aim, None, |s| s.pres.pin_at(aim.conv, &aim.block.block, aim.anchor).map(|_| false))
     }
 
     fn slot(&mut self, aim: &Aim) -> Asked {
@@ -757,6 +763,15 @@ impl AppView {
         self.wishes.look(&self.conversation(self.panes.cur.live), d, s)
     }
 
+    /// [`AppView::look_on`] in store `live`'s transcript.
+    pub(crate) fn look_in(&self, live: LiveId, d: &Drawn, s: &Shown) -> Look {
+        #[cfg(test)]
+        if self.desires.is_some() {
+            return Look::Full;
+        }
+        self.wishes.look(&self.conversation(live), d, s)
+    }
+
     /// [`AppView::look_on`] once board `d` landed ([`Stores::look_landed`]).
     pub(crate) fn look_landed(&self, d: &Drawn, s: &Shown) -> Look {
         #[cfg(test)]
@@ -775,19 +790,42 @@ impl AppView {
         }
     }
 
-    /// The agent's rail sections the user put into store `live`'s
-    /// transcript (§3.5's `p`), on board `d`, by their creating call's row
-    /// ([`crate::blocks::Pinned`]).
+    /// The blocks store `live`'s transcript draws at a row the agent didn't
+    /// put them at, on board `d` ([`crate::blocks::Pinned`]): the agent's
+    /// rail sections the user put into it (§3.5's `p`), by their creating
+    /// call's row; the block on top where it doesn't draw as the strip (D9):
+    /// dismissed, its tombstone at its anchor's row, or pinned into the
+    /// rail, its stub there; and a block the user unpinned from the top, at
+    /// its anchor's row then (the call its unpin keeps), whatever the agent
+    /// moved it to since (on top again, the rail, the transcript: not drawn
+    /// at the agent's row then).
     pub(crate) fn pinned_in(&self, live: LiveId, d: &Drawn) -> crate::blocks::Pinned {
         let mut out = crate::blocks::Pinned::new();
         let conv = self.conversation(live);
         let desk = self.block_desires();
+        let t = &self.model.lives[live].transcript;
+        // Where the user's unpin from the top draws it, if it was one.
+        let unpinned = |s: &Shown| desk.anchor(&conv, &s.block).and_then(|c| t.call_row(&c));
         for (list, rows) in d.rail.iter().zip(&d.rail_rows) {
             for (s, row) in list.iter().zip(rows) {
-                if let Some(row) = row
-                    && matches!(desk.placed(&conv, &s.block), Place::Transcript(_))
+                if matches!(desk.placed(&conv, &s.block), Place::Transcript(_))
+                    && let Some(row) = unpinned(s).or(*row)
                 {
-                    out.entry(*row).or_default().push(s.clone());
+                    out.add(row, s.clone());
+                }
+            }
+        }
+        if let Some(s) = &d.top
+            && self.strip_of(live, d).is_none()
+            && let Some(row) = unpinned(s).or(d.top_row)
+        {
+            out.add(row, s.clone());
+        }
+        for (row, rb) in &d.rows {
+            for s in &rb.blocks {
+                if let Some(at) = unpinned(s).filter(|at| at != row) {
+                    out.away(*row, s);
+                    out.add(at, s.clone());
                 }
             }
         }

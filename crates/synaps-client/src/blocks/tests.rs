@@ -697,3 +697,77 @@ fn a_hand_backs_outcome_is_published_with_its_row_and_its_body() {
     assert_eq!(o.outcome.codes, [cards_spec::board::Code::Applied]);
     assert!(d.bytes > before.bytes + std::mem::size_of::<Handed>(), "charged: {} vs {}", d.bytes, before.bytes);
 }
+
+// ── D9: `blocks/2`'s top strip (synaps-cards docs/blocks.md §6.4, B7) ──
+
+/// A status put `at:"top"` as the extension at `blocks/2` returns it.
+fn on_top(id: &str, text: &str) -> Value {
+    json!([{"op":"put","id":id,"kind":"status","at":"top","body":{"text":text,"state":"working"}}])
+}
+
+fn ids(blocks: &[Shown]) -> Vec<String> {
+    blocks.iter().map(|s| s.block.id.to_string()).collect()
+}
+
+/// The board reads `blocks/2`: a top call's receipt (`blocks/2`) binds it,
+/// so it draws no plain row, and the block it put on top is drawn apart
+/// (`Drawn::top`), bound, with its anchor's row, the call that put it
+/// there; no transcript row and no rail slot draws it. A `blocks/1` call
+/// beside it binds as `blocks/1`.
+#[test]
+fn the_block_on_top_is_drawn_apart_with_its_anchors_row() {
+    let note = json!([{"op":"put","id":"n","kind":"note","body":{"text":"x"}}]);
+    assert!(block_receipt(&on_top("goal", "Ship it")).contains("(blocks/2 #"), "{}", block_receipt(&on_top("goal", "Ship it")));
+    assert!(block_receipt(&note).contains("(blocks/1 #"));
+    let mut h = vec![json!({"role": "user", "content": "go"})];
+    h.extend(call_of("t1", note));
+    h.extend(call_of("t2", on_top("goal", "Ship it")));
+    let d = drawn_with_rows(&h);
+    let top = d.top.as_ref().expect("a block on top");
+    assert_eq!(top.block.id.to_string(), "goal");
+    assert!(matches!(top.block.place, Place::Top(_)), "{:?}", top.block.place);
+    assert!(top.bound.as_ref().is_some_and(|b| b.tag == top.block.tag), "bound");
+    assert_eq!(d.top_row, Some(2), "its call's row");
+    // The history's calls' fates, as committed: both bind.
+    assert!(d.committed.contains(&(2, Fate::Bound)), "the top call binds, no plain row: {:?}", d.committed);
+    assert!(d.committed.contains(&(1, Fate::Bound)));
+    assert!(d.rows.values().all(|r| !ids(&r.blocks).contains(&"goal".to_string())), "no row draws it");
+    assert!(d.rail.iter().all(|l| l.is_empty()));
+    assert_eq!(ids(&d.rows[&1].blocks), ["n"]);
+    // Without one on top, none.
+    let mut h = vec![json!({"role": "user", "content": "go"})];
+    h.extend(call_of("t1", json!([{"op":"put","id":"n","kind":"note","body":{"text":"x"}}])));
+    let d = drawn_with_rows(&h);
+    assert!(d.top.is_none() && d.top_row.is_none());
+}
+
+/// The cap of 1 (§6.4): a second put on top while one holds it goes at
+/// its call, marked (`op skipped`), and the strip keeps the first; a move
+/// there is skipped, logged `TopTaken`. Removing the first frees it.
+#[test]
+fn the_top_holds_one_block() {
+    let mut h = vec![json!({"role": "user", "content": "go"})];
+    h.extend(call_of("t1", on_top("goal", "Ship it")));
+    h.extend(call_of("t2", on_top("again", "Another")));
+    h.extend(call_of("t3", json!([{"op":"put","id":"n","kind":"note","body":{"text":"x"}}])));
+    h.extend(call_of("t4", json!([{"op":"move","id":"n","at":"top"}])));
+    let d = drawn_with_rows(&h);
+    assert_eq!(d.top.as_ref().map(|s| s.block.id.to_string()).as_deref(), Some("goal"), "the first keeps it");
+    assert_eq!(d.top_row, Some(1));
+    let second = d.rows.get(&2).map(|r| ids(&r.blocks)).unwrap_or_default();
+    assert_eq!(second, ["again"], "the second at its call");
+    let again = &d.rows[&2].blocks[0].block;
+    assert!(again.skipped.is_some(), "marked");
+    assert!(matches!(again.place, Place::Transcript(_)));
+    assert!(
+        d.log.iter().any(|(l, _)| l.outcome == cards_spec::board::Outcome::Skipped(cards_spec::board::Why::TopTaken)),
+        "the move skipped: {:?}",
+        d.log.iter().map(|(l, _)| l.outcome.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(ids(&d.rows[&3].blocks), ["n"], "the moved block stays");
+    h.extend(call_of("t5", json!([{"op":"remove","id":"goal"}])));
+    h.extend(call_of("t6", json!([{"op":"move","id":"n","at":"top"}])));
+    let d = drawn_with_rows(&h);
+    assert_eq!(d.top.as_ref().map(|s| s.block.id.to_string()).as_deref(), Some("n"), "freed, it takes the next");
+    assert_eq!(d.top_row, Some(6), "anchored at the move");
+}

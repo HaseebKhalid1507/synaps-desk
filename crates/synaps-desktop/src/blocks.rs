@@ -99,10 +99,59 @@ pub(crate) fn silent(it: &Item, board: bool) -> bool {
     }
 }
 
-/// The agent's rail sections the user put into the transcript (§3.5's
-/// `p`), by their creating call's row: they draw after its own blocks
-/// ([`row_block`]).
-pub(crate) type Pinned = HashMap<u64, Vec<Shown>>;
+/// The blocks this desk draws in the transcript at a row the agent didn't
+/// put them at: the agent's rail sections the user put into it (§3.5's
+/// `p`), by their creating call's row, and the block on top unpinned or
+/// dismissed (D9), at its anchor's (the user's, for an unpin); they draw
+/// after the row's own blocks ([`row_block`]). And the agent's transcript
+/// blocks that draw elsewhere so (an unpin's, the agent's move since): not
+/// at their own row.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Pinned {
+    at: HashMap<u64, Vec<Shown>>,
+    /// (row, block row id): a block of the row's own drawn elsewhere.
+    away: Vec<(u64, u64)>,
+}
+
+impl Pinned {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Block `s` drawn at row `row`, after its own (and those before it).
+    pub(crate) fn add(&mut self, row: u64, s: Shown) {
+        self.at.entry(row).or_default().push(s);
+    }
+
+    /// Block `s` of row `row`'s own drawn elsewhere, not there.
+    pub(crate) fn away(&mut self, row: u64, s: &Shown) {
+        self.away.push((row, row_id(&s.block.id)));
+    }
+
+    /// The blocks drawn at row `row` besides its own.
+    pub(crate) fn get(&self, row: &u64) -> Option<&Vec<Shown>> {
+        self.at.get(row)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&u64, &Vec<Shown>)> {
+        self.at.iter()
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Vec<Shown>> {
+        self.at.values()
+    }
+
+    /// The rows it changes: those it adds blocks to, or takes one from.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &u64> {
+        self.at.keys().chain(self.away.iter().map(|(r, _)| r))
+    }
+
+    /// Row `row`'s own blocks, `own`, as drawn there: those drawn elsewhere
+    /// left out.
+    pub(crate) fn own<'a>(&self, row: u64, own: &'a [Shown]) -> impl Iterator<Item = &'a Shown> {
+        own.iter().filter(move |s| !self.away.contains(&(row, row_id(&s.block.id))))
+    }
+}
 
 /// A pinned-in section's content as its row's rev sees it: a change the
 /// agent makes to it remeasures its row, as its own row's rev does.
@@ -123,9 +172,9 @@ fn pinned_rev(s: &Shown) -> u64 {
 /// `joined`: under a converted card's receipt (no gap).
 pub(crate) fn rows(items: &[Item], range: Range<usize>, out: &mut Vec<Disp>, agent: &mut bool, joined: bool, pinned: &Pinned) {
     for k in range {
-        let own = items[k].blocks.as_deref().map_or(&[][..], |b| &b.blocks[..]);
+        let own: Vec<&Shown> = pinned.own(items[k].id, items[k].blocks.as_deref().map_or(&[][..], |b| &b.blocks[..])).collect();
         let theirs = pinned.get(&items[k].id).map_or(&[][..], Vec::as_slice);
-        for (j, s) in own.iter().chain(theirs).enumerate() {
+        for (j, s) in own.iter().copied().chain(theirs).enumerate() {
             let rev = if j < own.len() { items[k].rev } else { pinned_rev(s) };
             out.push(Disp {
                 item: k,
@@ -145,7 +194,8 @@ pub(crate) fn rows(items: &[Item], range: Range<usize>, out: &mut Vec<Disp>, age
 pub(crate) fn row_block<'a>(item: &'a Item, at: u16, pinned: &'a Pinned) -> Option<&'a Shown> {
     let own = item.blocks.as_deref().map_or(&[][..], |b| &b.blocks[..]);
     let at = at as usize;
-    own.get(at).or_else(|| pinned.get(&item.id)?.get(at - own.len()))
+    let n = pinned.own(item.id, own).count();
+    pinned.own(item.id, own).nth(at).or_else(|| pinned.get(&item.id)?.get(at.checked_sub(n)?))
 }
 
 /// A block's sizes at the text step (§6.2).
@@ -437,7 +487,8 @@ impl AppView {
             return line;
         }
         let fit = Fit::of(self.panes.cur.layout.column);
-        let folded = self.panes.cur.block_folds.folded(id, s);
+        // An open view's fold is its own (D9's `o`: it opens whole).
+        let folded = self.open_fold(id).unwrap_or_else(|| self.panes.cur.block_folds.folded(id, s));
         let streaming = self.model.lives[self.panes.cur.live].shown().busy();
         let pane = self.panes.cur.id;
         let tag = s.block.tag;
@@ -672,7 +723,7 @@ impl AppView {
     /// at the next input), on the header's own ground, wrapped to two
     /// lines at most. Nothing moves when it comes or goes, and the title
     /// keeps its room (decision #5 of #101).
-    fn block_says(&self, id: u64, g: &Geo, ground: Hsla, p: &Palette, m: &Metrics) -> Option<Div> {
+    pub(crate) fn block_says(&self, id: u64, g: &Geo, ground: Hsla, p: &Palette, m: &Metrics) -> Option<Div> {
         // The lease's note, else a take's or a draft key's (D8).
         let n: String = match self.panes.cur.lease.note.filter(|n| n.0 == id) {
             Some(n) => n.1.to_string(),

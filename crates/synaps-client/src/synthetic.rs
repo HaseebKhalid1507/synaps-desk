@@ -180,9 +180,10 @@ pub fn block_input(ops: Value) -> Value {
 }
 
 /// The extension's result for a block call of `ops`: its receipt
-/// (blocks.md §1.6), which binds it.
+/// (blocks.md §1.6), which binds it, as the extension at `blocks/2` gives
+/// it (`blocks/1` for a call without a top op).
 pub fn block_receipt(ops: &Value) -> String {
-    match cards_spec::block::parse_call(&block_input(ops.clone())) {
+    match cards_spec::block::parse_call_in(&block_input(ops.clone()), crate::blocks::CATALOG) {
         Ok(b) => b.receipt().to_string(),
         Err(e) => format!("cards_block: {e}"),
     }
@@ -310,6 +311,23 @@ pub fn blocks_history() -> Vec<Value> {
         ]),
         said(vec![text("The lock is in and the band-aid is gone. One refresh in 32 still rotated twice: looking at the cutoff next.")]),
     ]
+}
+
+/// [`blocks_history`] with a mission on top (D9, `blocks/2`'s `at:"top"`):
+/// the agent pins the goal as its first call, then works as there.
+pub fn top_history() -> Vec<Value> {
+    let top = json!([{"op":"put","id":"mission","kind":"status","title":"Mission","at":"top","body":{
+        "text":"Close the refresh race without the retry band-aid","detail":"one lock per session id · staging next",
+        "progress":{"n":3,"of":5},"state":"working"}}]);
+    let mut h = blocks_history();
+    h.splice(
+        1..1,
+        [
+            said(vec![text("Pinning the goal over the transcript."), ops("toolu_t01", top.clone())]),
+            results(vec![("toolu_t01", block_receipt(&top))]),
+        ],
+    );
+    h
 }
 
 /// The plan [`rail_history`] keeps: 20 steps, the first 6 done, the 7th

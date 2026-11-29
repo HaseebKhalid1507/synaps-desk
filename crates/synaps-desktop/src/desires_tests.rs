@@ -176,12 +176,14 @@ impl H {
     }
 
     /// One assistant message of one block call, bound, its results ended:
-    /// its call's position (a transcript anchor).
+    /// its call's position (a transcript anchor). Its receipt is the
+    /// extension's at `blocks/2` (a top op's too, D9); the desk's board
+    /// reads it ([`H::state`]).
     pub(crate) fn ops(&mut self, ops: Value) -> usize {
         let at = self.events.len();
         self.tools += 1;
         let t = format!("toolu_{:03}", self.tools);
-        let receipt = cards_spec::block::parse_call(&json!({ "ops": ops })).unwrap().receipt();
+        let receipt = cards_spec::block::parse_call_in(&json!({ "ops": ops }), cards_spec::block::CATALOG_TOP).unwrap().receipt();
         self.events.push(Event::Call { tool_id: t.clone(), name: "cards_block".into(), input: json!({ "ops": ops }) });
         self.events.push(Event::Result { tool_id: t, text: receipt.to_string() });
         self.events.push(Event::ResultsEnd);
@@ -193,7 +195,9 @@ impl H {
     }
 
     pub(crate) fn state(&self) -> State {
-        Board::fold(generation(), &self.events).view(&self.events)
+        let mut b = synaps_client::blocks::board(generation());
+        b.read(&self.events);
+        b.view(&self.events)
     }
 
     pub(crate) fn vis(&self) -> Visibility {
