@@ -1637,6 +1637,44 @@ mod tests {
         set_style(SpinnerStyle::Lock);
     }
 
+    /// Round 3, #118's view-pane deadlines (merged): a change drawn in a
+    /// view pane (none of the 23 sites is in one, but the rule is the
+    /// adapters'), playing, asks for its frames; once over, the pane drawn
+    /// again, neither the app nor the pane keeps a deadline of it: the next
+    /// frame begins with nothing asked and no pane due. In either style, at
+    /// 10 px and 16 px.
+    #[test]
+    fn an_expired_change_in_a_view_pane_leaves_no_deadline() {
+        use super::{Life, indicator};
+        use crate::motion::Level;
+        use crate::spinner::{SpinnerStyle, set_style};
+        use crate::turns::{glyph_code, live_glyph};
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let id = gpui_kit::EntityId::from(1u64);
+        for style in [SpinnerStyle::Lock, SpinnerStyle::Phosphor] {
+            set_style(style);
+            let (fx, t0, p) = layered_fx();
+            let at = t0 + ms(1000);
+            let draw = |now: Duration| {
+                fx.begin_frame(Level::Full, false, at + now);
+                fx.pane_begins(0, id);
+                let _ = live_glyph(&fx, Glyph::Run, p.acc, p.card, Some((at, glyph_code(Glyph::Queued))), None, false);
+                let _ = indicator(&fx, Life::Run, p.card_d, &p, Some((at, Life::Queued.code())), None);
+                fx.in_pane(None);
+                fx.demand()
+            };
+            assert!(draw(ms(50)).0, "{style:?}: playing in the pane, it asks for its frames");
+            for later in [ms(1200), ms(1500), ms(2400)] {
+                assert_eq!(draw(later), (false, None), "{style:?}, {later:?} on: over, nothing asked");
+                fx.begin_frame(Level::Full, false, at + later + ms(1));
+                assert_eq!(fx.demand(), (false, None), "{style:?}, {later:?} on: the next frame begins with no deadline of it");
+                assert_eq!(fx.panes_due(), [false, false], "{style:?}, {later:?} on: no pane due");
+            }
+        }
+        set_style(SpinnerStyle::Lock);
+    }
+
     /// Shady #120 P2-1 (NOTES' change policy: "Off and low power: the new
     /// still at once; no frames"): in low power at the Full setting, a
     /// spinner's start, its finish and failure, and needs you's ping ask

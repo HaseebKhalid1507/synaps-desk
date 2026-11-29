@@ -11,8 +11,15 @@
 //! ([`crate::motion::Site`]); a beat wakes only the [`BeatLayer`], which
 //! paints their rows over the replayed frame and arms the next beat.
 //!
-//! Painted in the root's tree, the layer lies under every deferred element
-//! (menus, the picker, the gear menu), tooltips and drags, as the glyphs do.
+//! Deferred at priority 0, it paints after the app's own priority-0
+//! deferred draws (a view pane drawn apart, what is drawn over the panes,
+//! a rail row sliding over the rail): a view pane is a cached view inside
+//! a deferred draw, which the app's cache replays on a beat, and the range
+//! it recorded holds only while nothing painted before it changes length,
+//! as the layer does from one pose to the next (GPUI keeps a nested view's
+//! range as it was; merging #118, its view panes' replays ran past the
+//! scene). Under every menu, the picker and the palette (priority 1 and
+//! up), tooltips and drags, as the glyphs are.
 
 use std::rc::Rc;
 
@@ -53,7 +60,7 @@ impl Render for Shell {
             .size_full()
             .child(meter)
             .child(self.app.clone().cached(StyleRefinement::default().size_full()))
-            .child(self.beat.clone())
+            .child(deferred(self.beat.clone()).with_priority(0))
     }
 }
 
