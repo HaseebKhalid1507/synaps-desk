@@ -1586,6 +1586,65 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                 let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
                 sleep(4.0).await;
                 out["beat_motion_off"] = stats(cx, t0, Instant::now(), c0, f0);
+                // Shady #120 R3: the final arrangement, measured. Low power at
+                // Full, the same 25: still poses, no sites, no timer.
+                level(cx, crate::motion::Level::Full);
+                let _ = upd(cx, &|v, _| v.fx.force_low_power.set(true));
+                sleep(0.5).await;
+                let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
+                sleep(4.0).await;
+                out["beat_25_low_power"] = stats(cx, t0, Instant::now(), c0, f0);
+                let _ = upd(cx, &|v, _| v.fx.force_low_power.set(false));
+                sleep(1.0).await;
+                // A watched start: one more call queued, then started. Its
+                // start plays (the app's frames), then 4 s settled: its
+                // running form the layer's again, no app frame.
+                let _ = upd(cx, &|v, _| {
+                    let t = &mut v.model.lives[v.panes.cur.live].transcript;
+                    let id = || "bench-start".to_string();
+                    for ev in [
+                        LlmEvent::ToolUseStart { tool_name: "bash".into(), tool_id: id() },
+                        LlmEvent::ToolUse { tool_name: "bash".into(), tool_id: id(), input: json!({"command": "cargo build"}) },
+                        LlmEvent::ToolQueued { tool_id: id() },
+                    ] {
+                        t.apply(&SessionEvent::Stream { event: StreamEvent::Llm(ev) });
+                    }
+                    v.sync_list();
+                    v.panes.cur.list.scroll_to_end();
+                });
+                sleep(1.5).await;
+                let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
+                let _ = upd(cx, &|v, _| {
+                    let t = &mut v.model.lives[v.panes.cur.live].transcript;
+                    t.apply(&SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolStarted { tool_id: "bench-start".into() }) });
+                    v.sync_list();
+                });
+                sleep(1.0).await;
+                out["start_watched_1s"] = stats(cx, t0, Instant::now(), c0, f0);
+                let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
+                sleep(4.0).await;
+                out["start_settled_4s"] = stats(cx, t0, Instant::now(), c0, f0);
+                // Settings in the pane (a view pane, cached, drawn apart)
+                // beside the running session's tab and rail row: 3 s of beats
+                // (Lock's poses differ in length), a redraw of the app's view
+                // for something else, 3 s more. The pane isn't drawn again.
+                let _ = upd(cx, &|v, cx| v.open_view(crate::tabs::Kind::Settings, cx));
+                sleep(2.0).await;
+                let r0 = view.update(cx, |v, _| v.fx.pane_renders.get()).unwrap_or(0);
+                let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
+                sleep(3.0).await;
+                let _ = upd(cx, &|_, cx| cx.notify());
+                sleep(3.0).await;
+                out["settings_beside_running_6s"] = stats(cx, t0, Instant::now(), c0, f0);
+                out["settings_beside_running_6s"]["pane_renders"] = json!(view.update(cx, |v, _| v.fx.pane_renders.get()).unwrap_or(0) - r0);
+                out["settings_beside_running_6s"]["sites"] = json!(view.update(cx, |v, _| v.fx.site_count()).unwrap_or(0));
+                let _ = upd(cx, &|v, _| {
+                    let ix = v.model.tabs.iter().position(|t| t.kind == crate::tabs::Kind::Settings);
+                    if let Some(ix) = ix {
+                        v.close_tab(ix);
+                    }
+                });
+                sleep(0.5).await;
                 // Q4's cases after the beat's (those as main runs them): a
                 // fresh transcript, motion Full again, nothing running.
                 level(cx, crate::motion::Level::Full);

@@ -1116,8 +1116,8 @@ pub(crate) struct Motion {
     /// H2's turn on a change ([`TURN_ON_CHANGE`]), or H1 (`false`):
     /// `SYNAPS_DESK_TURN=0` for the fallback, and tests of both.
     pub(crate) turn_on_change: Cell<bool>,
-    /// Tests: the OS in low power ([`Motion::low_power`]).
-    #[cfg(test)]
+    /// The OS in low power, as tests and the bench say
+    /// ([`Motion::low_power`]).
     pub(crate) force_low_power: Cell<bool>,
     /// Tests: the beat each layer paint with sites drew, in order.
     #[cfg(test)]
@@ -1473,7 +1473,6 @@ impl Motion {
             skew: Rc::default(),
             #[cfg(test)]
             pin: Rc::default(),
-            #[cfg(test)]
             force_low_power: Cell::new(false),
             turn_on_change: Cell::new(turn_on_change()),
             #[cfg(test)]
@@ -1557,11 +1556,7 @@ impl Motion {
 
     /// The OS is in low power: no ambient (§7).
     pub(crate) fn low_power(&self, cx: &App) -> bool {
-        #[cfg(test)]
-        if self.force_low_power.get() {
-            return true;
-        }
-        cx.power_mode() == gpui_kit::PowerMode::LowPower
+        self.force_low_power.get() || cx.power_mode() == gpui_kit::PowerMode::LowPower
     }
 
     /// The time (tests: moved on with the test executor's clock).
