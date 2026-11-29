@@ -39,13 +39,14 @@
 //! - **An input it no longer holds for** stops it, and runs the request
 //!   again on the new one (it stands), or, done, drops what it found:
 //!   nothing is reused over another input. Until the new one lands, a
-//!   revision view draws the last it had of the same target
+//!   revision view draws the last it had of the same target and history
 //!   ([`Refolds::kept`]): it never shrinks to its loading line for the
 //!   input moving on under it (a block under the pointer would leave the
 //!   pointer, and a replacement would land without waiting: Shady #120
-//!   P2-2). Another history (an epoch)
-//!   drops it, never finished, and its request with it; so does a request
-//!   that changed (another target, the view closed).
+//!   P2-2). Another history (an epoch) drops it, never finished, and its
+//!   request with it, and lets go of that last one at once, never drawn
+//!   (Shady #120 R2-P2-1); so does a request that changed (another
+//!   target, the view closed).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -164,7 +165,8 @@ pub(crate) struct Refolds {
     pub(crate) done: Option<Refolded>,
     /// The last one finished for the request running again on an input
     /// it no longer held for: what its view draws meanwhile (never a
-    /// result: [`Refolds::shown`]).
+    /// result: [`Refolds::shown`]). Of its store's history only: another
+    /// one lets go of it at once (Shady #120 R2-P2-1).
     kept: Option<Refolded>,
     /// Re-folds started (tests).
     pub(crate) started: u64,
@@ -189,11 +191,11 @@ impl Refolds {
         }
     }
 
-    /// What a view of store `live`'s `target` draws: the re-fold finished
-    /// for it, or, while it runs again for an input moved on, the last
-    /// one it had.
-    pub(crate) fn shown(&self, live: LiveId, target: Target) -> Option<&Refolded> {
-        let of = |d: &&Refolded| (d.live, d.target) == (live, target);
+    /// What a view of store `live`'s `target` draws, its history `epoch`:
+    /// the re-fold finished for it, or, while it runs again for an input
+    /// moved on, the last one it had; of another history, never.
+    pub(crate) fn shown(&self, live: LiveId, target: Target, epoch: u64) -> Option<&Refolded> {
+        let of = |d: &&Refolded| (d.live, d.target, d.epoch) == (live, target, epoch);
         self.done.as_ref().filter(of).or_else(|| self.kept.as_ref().filter(of))
     }
 
@@ -368,6 +370,7 @@ impl AppView {
         if r.done.as_ref().is_some_and(|d| d.live == live && !d.read.holds(epoch, len, rev)) {
             r.keep(epoch);
         }
+        r.kept = r.kept.take().filter(|d| d.live != live || d.epoch == epoch);
         let l = &mut self.model.lives[live];
         let Some(input) = l.transcript.blocks_input() else {
             l.board.waiting = None;
@@ -416,9 +419,10 @@ impl AppView {
         if r.done.as_ref().is_some_and(|d| (d.live, d.target) == (live, target) && holds(d.read)) {
             return;
         }
-        // Its view draws the last one meanwhile; another request's goes.
+        // Its view draws the last one meanwhile; another request's goes,
+        // and so does another history's.
         r.keep(now.0);
-        if r.kept.as_ref().is_some_and(|d| (d.live, d.target) != (live, target)) {
+        if r.kept.as_ref().is_some_and(|d| (d.live, d.target, d.epoch) != (live, target, now.0)) {
             r.kept = None;
         }
         match &r.running {
@@ -433,9 +437,10 @@ impl AppView {
         }
     }
 
-    /// What a view of store `live`'s `target` draws ([`Refolds::shown`]).
+    /// What a view of store `live`'s `target` draws ([`Refolds::shown`]),
+    /// of the history it has now.
     pub(crate) fn refold_shown(&self, live: LiveId, target: Target) -> Option<&Refolded> {
-        self.refolds.shown(live, target)
+        self.refolds.shown(live, target, self.model.lives.get(live)?.transcript.blocks_epoch())
     }
 
     /// The re-fold's request withdrawn (its view closed): stopped, and
