@@ -68,14 +68,145 @@ impl Level {
     }
 
     /// The kit's own motion follows (`cx.set_reduce_motion`): a pinned
-    /// level wins over the OS; unset, the OS's stays.
+    /// level wins over the OS; unset, the OS's stays. The first pin keeps
+    /// what the flag said before it ([`Os::before_pin`]).
     pub(crate) fn apply(cx: &mut App) {
         if let Some(l) = cx.try_global::<Setting>().and_then(|s| s.level) {
+            let mut os = cx.try_global::<Os>().copied().unwrap_or_default();
+            if os.before_pin.is_none() {
+                os.before_pin = Some(cx.reduce_motion());
+                cx.set_global(os);
+            }
             cx.set_reduce_motion(l != Level::Full);
         }
         // A global: cached views don't see it change (the app's view is one).
         cx.refresh_windows();
     }
+
+    /// Nothing pinned any more (Motion's reset, PLAN §2.3): the level is the
+    /// OS's again, as last read ([`Os::heard`], Linux's portal through the
+    /// app's own reading), else the flag from before the first pin. That
+    /// flag back, gpui-base reads the OS again (macOS, Windows): it writes
+    /// only a flag that holds what it last wrote ("an application owns the
+    /// flag once it sets it"), and on Linux it never reads a portal it
+    /// already follows, nor keeps a reading a pin refused (Shady #124
+    /// P2-3), so the app's own is the OS's word there.
+    pub(crate) fn follow_os(cx: &mut App) {
+        let mut st = cx.try_global::<Setting>().copied().unwrap_or_default();
+        st.level = None;
+        cx.set_global(st);
+        let mut os = cx.try_global::<Os>().copied().unwrap_or_default();
+        if let Some(r) = os.heard.or(os.before_pin) {
+            cx.set_reduce_motion(r);
+        }
+        os.before_pin = None;
+        cx.set_global(os);
+        gpui_kit::base::apply_system_reduce_motion(cx);
+        cx.refresh_windows();
+    }
+}
+
+/// The OS's reduced-motion word, as the app knows it: as last read by the
+/// app itself (every reading, a pin or not), and the kit's flag as it was
+/// before the app first pinned a level over it (gpui-base's reading).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Os {
+    pub(crate) heard: Option<bool>,
+    pub(crate) before_pin: Option<bool>,
+}
+
+impl Global for Os {}
+
+/// A reading of the OS's reduced-motion preference (Linux: the portal's
+/// first answer, or a change it signals, `motion_portal.rs`): kept,
+/// whatever is pinned; nothing pinned, the kit's flag follows it, pinned,
+/// it keeps the pin's (Shady #124 P2-3). Elsewhere the app reads no
+/// platform itself (gpui-base reads it again on a reset): the tests' alone.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn os_reading(reduce: bool, cx: &mut App) {
+    let mut os = cx.try_global::<Os>().copied().unwrap_or_default();
+    os.heard = Some(reduce);
+    cx.set_global(os);
+    let pin = cx.try_global::<Setting>().and_then(|s| s.level);
+    cx.set_reduce_motion(pin.map_or(reduce, |l| l != Level::Full));
+    cx.refresh_windows();
+}
+
+/// The kit's flag held to a pinned level's, whoever wrote it last (Shady
+/// #124 R2-P2-1). On Linux gpui-base follows the portal too, and writes
+/// the flag on each reading while it holds what Base last wrote
+/// (gpui-base 0.9.1 `reduce_motion.rs:89–101`): a pin equal to that is no
+/// pin to it, and its write and the app's own reading ([`os_reading`])
+/// come in the bus's order. 0.9.1 can't stop that follower (it is
+/// private, started by `gpui_kit::init`; gpui-base 0.12's
+/// `set_reduce_motion_preference` is the way, on gpui-pre 0.3.15), so the
+/// app holds the flag where it is read: first in each frame
+/// ([`crate::beat::Shell`]), and first for each mouse event
+/// ([`hold_on_input`]); a key's dispatch draws a window that needs it
+/// before anything handles the key (gpui-pre 0.3.12 `window.rs:6293–6296`),
+/// and Base's write asks for that frame. So Base's write, one at most a
+/// pin (after it the flag no longer holds what Base wrote), is set back
+/// before anything draws or handles input. Nothing pinned, the flag is
+/// the OS's, whichever reader wrote it.
+pub(crate) fn hold(cx: &mut App) {
+    if let Some(l) = cx.try_global::<Setting>().and_then(|s| s.level) {
+        cx.set_reduce_motion(l != Level::Full);
+    }
+}
+
+/// In a window's first paint: each mouse event's first listener (the
+/// capture phase, ahead of every element's handler) holds the kit's flag
+/// ([`hold`]): the platform may send one before it asks for the frame.
+pub(crate) fn hold_on_input(window: &mut Window) {
+    fn first<E: MouseEvent>(window: &mut Window) {
+        window.on_mouse_event(|_: &E, phase, _, cx| {
+            if phase.capture() {
+                hold(cx);
+            }
+        });
+    }
+    first::<MouseDownEvent>(window);
+    first::<MouseUpEvent>(window);
+    first::<MouseMoveEvent>(window);
+    first::<MousePressureEvent>(window);
+    first::<MouseExitEvent>(window);
+    first::<ScrollEvent>(window);
+    first::<PinchEvent>(window);
+    first::<FileDropEvent>(window);
+}
+
+/// Tests: the kit's flag as an element's handler met the last mouse
+/// event ([`probe_input`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Met(pub(crate) Option<bool>);
+
+#[cfg(test)]
+impl Global for Met {}
+
+/// Tests: an element's handler for a press, a move and a scroll, painted
+/// after [`hold_on_input`]'s listeners, as the app's elements are: in the
+/// bubble phase, where elements' handlers run, it runs before a listener
+/// painted earlier, and records the flag it meets ([`Met`]).
+#[cfg(test)]
+pub(crate) fn probe_input(window: &mut Window) {
+    fn met<E: MouseEvent>(window: &mut Window) {
+        window.on_mouse_event(|_: &E, phase, _, cx| {
+            if phase.bubble() {
+                cx.set_global(Met(Some(cx.reduce_motion())));
+            }
+        });
+    }
+    met::<MouseDownEvent>(window);
+    met::<MouseMoveEvent>(window);
+    met::<ScrollEvent>(window);
+}
+
+/// The OS asks for reduced motion, as far as the app knows: its last
+/// reading, else the flag from before the first pin, else the flag.
+pub(crate) fn os_reduces(cx: &App) -> bool {
+    let os = cx.try_global::<Os>().copied().unwrap_or_default();
+    os.heard.or(os.before_pin).unwrap_or_else(|| cx.reduce_motion())
 }
 
 /// Why the level cannot be chosen in Settings this run.

@@ -2894,9 +2894,12 @@ impl AppView {
         // (`settings_editor.rs`).
         let find_cap = crate::settings_editor::FIND_CAP;
         let value_cap = crate::settings_editor::VALUE_CAP;
+        // The find's 256 bytes are its words'; the filter words have their
+        // own room (`settings_find::words_len`).
+        let (find_len, value_len) = (crate::settings_editor::Field::Find.measure(), crate::settings_editor::Field::Value.measure());
         let settings_find =
-            cx.new(|cx| InputState::new(window, cx).placeholder("find a setting").validate(move |t, _| t.len() <= find_cap));
-        let settings_input = cx.new(|cx| InputState::new(window, cx).validate(move |t, _| t.len() <= value_cap));
+            cx.new(|cx| InputState::new(window, cx).placeholder("find a setting").validate(move |t, _| find_len(t) <= find_cap));
+        let settings_input = cx.new(|cx| InputState::new(window, cx).validate(move |t, _| value_len(t) <= value_cap));
         let settings_find_subs = Self::field_subs(crate::settings_editor::Field::Find, &settings_find, window, cx);
         let settings_input_subs = Self::field_subs(crate::settings_editor::Field::Value, &settings_input, window, cx);
         let mut subs = vec![
@@ -6966,6 +6969,14 @@ impl AppView {
         self.set_panels(p, cx);
     }
 
+    /// Settings row `k`'s panel key (text size, a fold) written `null`
+    /// with the next panels save (a reset, PLAN §2.3); its value is the
+    /// caller's to set back to the default first.
+    pub(crate) fn panels_reset(&mut self, k: crate::settings_saved::AppKey, cx: &mut Context<Self>) {
+        self.panels_changed(self.panels, cx);
+        self.panels_dirty = self.panels_dirty.then(theme::PanelKeys::reset_of(k));
+    }
+
     /// New panel states, saved [`SAVE_DELAY`] after the last change.
     fn set_panels(&mut self, p: theme::Panels, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.panels, p);
@@ -6976,7 +6987,7 @@ impl AppView {
     /// The panels changed from `before`: the keys that differ are saved
     /// [`SAVE_DELAY`] later.
     fn panels_changed(&mut self, before: theme::Panels, cx: &mut Context<Self>) {
-        self.panels_dirty = self.panels_dirty.or(theme::PanelKeys::changed(before, self.panels));
+        self.panels_dirty = self.panels_dirty.then(theme::PanelKeys::changed(before, self.panels));
         if self.bench.is_none() {
             self.panels_save = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SAVE_DELAY).await;
@@ -7106,6 +7117,22 @@ impl AppView {
                 for r in written.into_iter().flatten() {
                     self.settings.wrote.put(r);
                 }
+                // What the file sets now (PLAN §2.3): a reset's key unset.
+                // A row waiting for this write glows as it lands.
+                use crate::settings_saved::AppKey;
+                let now = self.fx.now();
+                for (on, k) in [(keys.text_size, AppKey::TextSize), (keys.rail, AppKey::Rail), (keys.right, AppKey::Right)] {
+                    if on {
+                        self.settings.bound.set(k, !keys.resets(k));
+                        self.settings.touched.set(k, true);
+                        let id = crate::settings_rows::RowId::app(k);
+                        if let Some(g) = self.settings.view.get_mut().as_mut().and_then(|v| v.inv.row_mut(id)).map(|r| &mut r.glow)
+                            && g.wait == crate::settings_rows::Glow::PANELS
+                        {
+                            (g.since, g.wait) = (Some(now), 0);
+                        }
+                    }
+                }
                 if let Some(n) = self.settings.panels_note.as_mut() {
                     n.keys &= !keys.rows();
                     if n.keys == 0 {
@@ -7114,7 +7141,8 @@ impl AppView {
                 }
             }
             Err(e) => {
-                self.panels_dirty = self.panels_dirty.or(keys);
+                // Older than what came since: under it.
+                self.panels_dirty = keys.then(self.panels_dirty);
                 let rows = self.panels_dirty.rows() | self.settings.panels_note.as_ref().map_or(0, |n| n.keys);
                 self.settings.panels_note = Some(crate::settings_saved::Note::new(rows, &format!("not saved: {e}")));
                 self.model.lives[self.panes.cur.live].last_error = Some(format!("panel layout not saved: {e}"));
@@ -7126,10 +7154,9 @@ impl AppView {
         self.views_changed(cx);
     }
 
-    /// Tests: the panel keys still to be written, waiting or out.
-    #[cfg(test)]
+    /// The panel keys still to be written, waiting or out.
     pub(crate) fn panels_pending(&self) -> theme::PanelKeys {
-        self.panels_dirty.or(self.panels_out.as_ref().map_or_else(Default::default, |o| o.0))
+        self.panels_out.as_ref().map_or_else(theme::PanelKeys::default, |o| o.0).then(self.panels_dirty)
     }
 
     /// The panels' failed write, tried again now (Retry, the window's
@@ -7149,7 +7176,7 @@ impl AppView {
         let mut keys = std::mem::take(&mut self.panels_dirty);
         if let Some((out, stop)) = self.panels_out.take() {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            keys = keys.or(out);
+            keys = out.then(keys);
         }
         if self.bench.is_none()
             && !keys.is_empty()

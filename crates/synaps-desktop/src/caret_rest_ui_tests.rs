@@ -615,6 +615,9 @@ const KIT: &[&str] = &[
     "TextViewMotion",
     "TextViewState",
     "TextViewStyle",
+    // Settings' Motion reset hands the reduced-motion flag back to the OS
+    // (PR 8): no field.
+    "apply_system_reduce_motion",
 ];
 
 /// What the desk names from the kit's `input`: the two fields above, and

@@ -1006,7 +1006,10 @@ impl AppView {
     /// The section a pick or a typed value lands in.
     pub(crate) fn settings_pick(&mut self, what: Pick, value: &str, cx: &mut Context<Self>) {
         match what {
-            Pick::Config(key) => self.config_write(key, settings::to_dash(key, value), cx),
+            Pick::Config(key) => match crate::settings_value::daemon(key, value, self.daemon_version()) {
+                Ok(v) => self.config_write(key, v, cx),
+                Err(why) => self.settings.write(key, Write::refused(&why)),
+            },
             Pick::TextSize => {
                 if let Ok(n) = value.parse::<u8>() {
                     self.set_text_size(n, cx);
@@ -1094,9 +1097,9 @@ impl AppView {
         let Some(e) = self.settings.editing.take() else { return };
         let typed = self.settings_input.read(cx).value().trim().to_string();
         match e {
-            Edit::Config(k) => match settings::check(k, &typed) {
-                Some(why) => self.settings.write(k, Write::refused(&why)),
-                None => self.config_write(k, settings::to_dash(k, &typed), cx),
+            Edit::Config(k) => match crate::settings_value::daemon(k, &typed, self.daemon_version()) {
+                Err(why) => self.settings.write(k, Write::refused(&why)),
+                Ok(v) => self.config_write(k, v, cx),
             },
             Edit::DaemonLabel => {
                 let v = (!typed.is_empty()).then_some(typed);
@@ -1113,7 +1116,7 @@ impl AppView {
         self.views_changed(cx);
     }
 
-    fn set_text_size(&mut self, n: u8, cx: &mut Context<Self>) {
+    pub(crate) fn set_text_size(&mut self, n: u8, cx: &mut Context<Self>) {
         if !theme::TEXT_STEPS.contains(&n) || n == self.panels.text_size {
             return;
         }
@@ -1330,6 +1333,7 @@ impl AppView {
                         // Changed, not by a send: this app's own key waits for
                         // its write; anything else (another client, the
                         // daemon) glows as it lands.
+                        (false, false) if pending && Self::panel_key(row) => (None, crate::settings_rows::Glow::PANELS),
                         (false, false) if pending => (None, self.settings.app_gen + 1),
                         (false, false) => (Some(now), 0),
                     };
@@ -1350,14 +1354,29 @@ impl AppView {
         self.fx.afterglow(since)
     }
 
-    /// THIS APP's key of `row` is waiting to be written, or being written.
+    /// THIS APP's key of `row` is waiting to be written, or being written:
+    /// with the app's batch, or (text size, the folds) the panels'.
     fn app_pending(&self, row: RowId) -> bool {
         let Some(k) = AppKey::ALL.get(usize::from(row.ix)).copied() else { return false };
-        self.settings.app_dirty.get(k).is_some() || self.settings.app_writing.as_ref().is_some_and(|(batch, _)| batch.get(k).is_some())
+        let panels = self.panels_pending();
+        let panel = match k {
+            AppKey::TextSize => panels.text_size,
+            AppKey::Rail => panels.rail,
+            AppKey::Right => panels.right,
+            _ => false,
+        };
+        panel
+            || self.settings.app_dirty.get(k).is_some()
+            || self.settings.app_writing.as_ref().is_some_and(|(batch, _)| batch.get(k).is_some())
+    }
+
+    /// `row` is a panel key's (text size, a fold): the panels' write saves it.
+    fn panel_key(row: RowId) -> bool {
+        row.scope == Scope::App && matches!(AppKey::ALL.get(usize::from(row.ix)), Some(AppKey::TextSize | AppKey::Rail | AppKey::Right))
     }
 
     /// The connected daemon's `Welcome.daemon_version` (empty: none).
-    fn daemon_version(&self) -> &str {
+    pub(crate) fn daemon_version(&self) -> &str {
         self.model.daemon.as_ref().map_or("", |d| d.version.as_str())
     }
 
@@ -1629,6 +1648,7 @@ impl AppView {
             lines: self.lines(connection, reference.as_ref()),
         };
         inv.build(&src);
+        inv.bind(self.settings.bound, crate::settings_effect::split_evidence(self.app_settings.split_file, self.app_settings.split));
         let mut old = [Item::Nothing; MAX_ITEMS];
         let n_old = results.items.len();
         for (o, e) in old.iter_mut().zip(&results.items) {
@@ -1654,16 +1674,40 @@ impl AppView {
         let room = n_old.min(n) - pre;
         let suf = old[..n_old].iter().rev().zip(results.items.iter().rev()).take(room).take_while(|(o, e)| **o == e.item).count();
         if pre + suf < n_old.max(n) {
-            list.splice(pre..n_old - suf, n - pre - suf);
-            // A jump and the items that changed (Shady #122 R3's follow-up):
-            // on its way, it stops ([`SettingsView::stop`]). Landed on an
-            // item past them: the same item, moved with them, as the list's
-            // top moved (gpui-pre 0.3.12 `list.rs:529–537`), still held.
-            // Landed in them: its item is gone, and the landing with it.
-            if v.glide.is_some() {
-                v.stop();
-            } else if let Some(t) = v.landing {
-                v.landing = if t < pre { Some(t) } else { (t >= n_old - suf).then(|| t + n - n_old) };
+            // A landing on a head inside what changed, the head still there
+            // (Shady #122 R4-P3-1): an item's identity is its head's, not its
+            // place (a provider added renumbers the plugins' rows after it,
+            // so one splice of what changed holds Plugins' head). The head
+            // re-found, the change is two splices round it, the later first:
+            // the head keeps its height, the list's top on it keeps its
+            // offset (gpui-pre 0.3.12 `list.rs:525–538`: a splice wholly
+            // before the top moves it with the items; one holding it would
+            // put it at the splice's start), and the landing stays held.
+            let kept = v.landing.filter(|&t| v.glide.is_none() && (pre..n_old - suf).contains(&t)).and_then(|t| {
+                let item = old[t];
+                let at =
+                    (!matches!(item, Item::Row(_) | Item::Nothing)).then(|| results.items.iter().position(|e| e.item == item)).flatten()?;
+                (pre..n - suf).contains(&at).then_some((t, at))
+            });
+            match kept {
+                Some((t, at)) => {
+                    list.splice(t + 1..n_old - suf, n - suf - (at + 1));
+                    list.splice(pre..t, at - pre);
+                    v.landing = Some(at);
+                }
+                None => {
+                    list.splice(pre..n_old - suf, n - pre - suf);
+                    // A jump and the items that changed (Shady #122 R3's
+                    // follow-up): on its way, it stops ([`SettingsView::stop`]).
+                    // Landed on an item past them: the same item, moved with
+                    // them, as the list's top moved, still held. Landed in
+                    // them, its item gone: the landing with it.
+                    if v.glide.is_some() {
+                        v.stop();
+                    } else if let Some(t) = v.landing {
+                        v.landing = if t < pre { Some(t) } else { (t >= n_old - suf).then(|| t + n - n_old) };
+                    }
+                }
             }
             v.hint(None);
         }
@@ -1798,7 +1842,7 @@ impl AppView {
             let q = v.map(|v| v.search.query());
             let found = v.map_or(0, |v| v.results.items.iter().filter(|e| matches!(e.item, Item::Row(_))).count());
             let total = v.map_or(0, |v| v.inv.rows.iter().filter(|r| r.id.scope != Scope::Info).count());
-            (q.and_then(|q| q.note()), q.is_some_and(|q| !q.is_empty()).then_some(found), total)
+            (q.and_then(|q| q.note()), q.is_some_and(|q| !q.is_blank()).then_some(found), total)
         };
         let field = div()
             .relative()
@@ -1841,8 +1885,15 @@ impl AppView {
                         .debug_selector(move || format!("settings-find-note {n}")),
                 )
             });
-        let search =
-            h_flex().flex_1().min_w_0().h(px(36.)).gap(px(12.)).items_center().child(mono("/", 13., p.dim).flex_none()).child(field);
+        let search = h_flex()
+            .flex_1()
+            .min_w_0()
+            .h(px(36.))
+            .gap(px(12.))
+            .items_center()
+            .child(mono("/", 13., p.dim).flex_none())
+            .child(field)
+            .child(self.changed_chip(g.block.1 < 480., p, cx));
         let title = display("Settings", fonts::size::D_L, p.header).flex_none().debug_selector(|| "settings-title".into());
         let rows = if g.compact {
             // A block under 400: the find takes the title's room.
@@ -1855,12 +1906,14 @@ impl AppView {
                 .pt(px(20.))
                 .gap(px(4.))
                 .child(
-                    h_flex()
-                        .h(px(36.))
-                        .gap(px(16.))
-                        .items_baseline()
-                        .child(title)
-                        .child(mono(summary, 12., p.dim).debug_selector(move || format!("settings-summary = {s}"))),
+                    h_flex().h(px(36.)).gap(px(16.)).items_baseline().child(title).child(
+                        h_flex()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .items_baseline()
+                            .child(mono(summary, 12., p.dim).flex_none().debug_selector(move || format!("settings-summary = {s}")))
+                            .children(self.summary_links(p, cx)),
+                    ),
                 )
                 .child(search)
                 .child(div().h(px(4.)))
@@ -1887,6 +1940,7 @@ impl AppView {
             let crumb = v.and_then(|v| v.results.node_at(v.list.logical_scroll_top().item_ix)).map(Node::crumb);
             (v.map_or(ScopeTab::All, |v| v.scope), v.map_or([0; 4], |v| v.results.scopes), crumb)
         };
+        let changes = self.settings_changes();
         let fx = &self.fx;
         let sel = ScopeTab::ALL.iter().position(|&t| t == chosen).unwrap_or(0);
         let (bar_x, bar_w, origin) = (SCOPE_X, SCOPE_W, crate::motion::key(SCOPE_AT, 99));
@@ -1934,6 +1988,7 @@ impl AppView {
                     .child(place)
                     .child(mono(label, 13., if on { p.ink } else { p.prose }))
                     .child(mono(n.to_string(), 13., p.dim).debug_selector(move || format!("settings-scope-count {label} = {n}")))
+                    .when(changes.in_scope(tab), |d| d.child(Self::changed_mark(format!("settings-scope-mark {label}"), p)))
                     .when(on && moving.is_none(), |d| {
                         d.child(
                             div()
@@ -2045,7 +2100,7 @@ impl AppView {
             let b = self.settings.view.borrow();
             let v = b.as_ref()?;
             let top = v.results.node_at(v.list.logical_scroll_top().item_ix);
-            (Tree::of(&v.results, v.scope), top, !v.search.query().is_empty())
+            (Tree::of(&v.results, v.scope), top, !v.search.query().is_blank())
         };
         let on = top.and_then(|t| tree.entries().iter().position(|(n, ..)| *n == t));
         let fx = &self.fx;
@@ -2112,7 +2167,7 @@ impl AppView {
     #[allow(clippy::too_many_arguments)]
     fn tree_entry(&self, node: Node, count: u16, depth: u8, bar: Option<bool>, searching: bool, p: &Palette, cx: &ViewCx) -> Div {
         let words = node.words();
-        let (said, bar_said) = (words.clone(), words.clone());
+        let (said, bar_said, mark_said) = (words.clone(), words.clone(), words.clone());
         let label: SharedString = match node {
             Node::Section(s) => s.label().into(),
             Node::Sub(x) => x.label().into(),
@@ -2156,6 +2211,7 @@ impl AppView {
             .children(rest_bar)
             .child(sans(label, 13., 20., color).flex_1().min_w_0().overflow_hidden().text_ellipsis())
             .children(count)
+            .when(self.settings_changes().in_node(node), |d| d.child(Self::changed_mark(format!("settings-tree-mark {mark_said}"), p)))
             .hover(|d| d.bg(p.raised))
             .on_click(cx.listener(move |this, _, _, cx| this.settings_tree_jump(node, cx)));
         match index {
@@ -2172,7 +2228,7 @@ impl AppView {
         let (tree, top, searching) = {
             let b = self.settings.view.borrow();
             let Some(v) = b.as_ref() else { return div().into_any_element() };
-            (Tree::of(&v.results, v.scope), v.results.node_at(v.list.logical_scroll_top().item_ix), !v.search.query().is_empty())
+            (Tree::of(&v.results, v.scope), v.results.node_at(v.list.logical_scroll_top().item_ix), !v.search.query().is_blank())
         };
         let mut list = v_flex().py(px(6.));
         for &(node, count, depth) in tree.entries() {
@@ -2331,7 +2387,7 @@ impl AppView {
         let ix = s.ix();
         let said = line.clone();
         let more = s == Section::More;
-        let open = self.settings.more_open || self.settings.view.borrow().as_ref().is_some_and(|v| !v.search.query().is_empty());
+        let open = self.settings.more_open || self.settings.view.borrow().as_ref().is_some_and(|v| !v.search.query().is_blank());
         let head = h_flex()
             .id(("group-head", ix))
             .debug_selector(move || format!("group {ix}"))
@@ -2452,6 +2508,13 @@ impl AppView {
             _ => None,
         };
         let meta = meta.map(|(said, el)| div().flex().whitespace_normal().debug_selector(move || format!("meta {key} = {said}")).child(el));
+        // Its default (PLAN §1.6.1, §2.3), and its ↺ (PR 8). Under 640 a
+        // closed row has no room for it: its open row says it.
+        let def = self.default_said(r, cx).filter(|_| !g.stack || d.open).map(|d| {
+            let said = d.clone();
+            mono(d, 12., p.dim).min_w_0().overflow_hidden().text_ellipsis().debug_selector(move || format!("default {key} = {said}"))
+        });
+        let reset = self.reset_el(r, d.open, p, cx);
         // The control column (PLAN §1.2): its width, what's in it wrapping
         // or cut there; under 640, the body's.
         let control = match g.stack {
@@ -2459,13 +2522,30 @@ impl AppView {
             false => div().flex_none().w(px(g.control)),
         };
         let control = control.flex().flex_col().gap(px(4.)).child(control_el);
-        let (control, beside) = match (meta, g.meta) {
-            (Some(m), true) => (control.items_end(), Some(m.w(px(140.)).flex_none().pt(px(4.)))),
+        let (control, beside) = match (meta.is_some() || def.is_some() || reset.is_some(), g.meta) {
+            // Wide: the meta column, its effect (or reason) over its default
+            // (that alone, two lines at most), the ↺ at its right.
+            (true, true) => {
+                let lone = meta.is_none();
+                let def = def.map(|d| if lone { d.whitespace_normal().line_clamp(2) } else { d.whitespace_nowrap() }.line_height(px(16.)));
+                let words = v_flex().flex_1().min_w_0().children(meta).children(def);
+                (
+                    control.items_end(),
+                    Some(h_flex().w(px(140.)).flex_none().pt(px(4.)).gap(px(6.)).items_start().child(words).children(reset)),
+                )
+            }
             // Under the control, on the help's line: 28 and 16, the label's
-            // and the help's 44 (a closed row's two lines, PLAN §1.6.1).
-            (Some(m), false) => (control.items_end().gap(px(0.)).child(m.line_height(px(16.))), None),
-            (None, true) => (control.items_end(), Some(div().w(px(140.)).flex_none())),
-            (None, false) => (control.items_end(), None),
+            // and the help's 44 (a closed row's two lines, PLAN §1.6.1). The
+            // effect (or reason) at the column's right, as before; the ↺
+            // and the default before it.
+            (true, false) => {
+                let def = def.map(|d| d.whitespace_nowrap().flex_shrink(1.).line_height(px(16.)));
+                let line = h_flex().max_w_full().min_w_0().h(px(16.)).gap(px(6.)).items_center().children(reset).children(def);
+                let line = line.children(meta.map(|m| m.flex_none().line_height(px(16.))));
+                (control.items_end().gap(px(0.)).child(line), None)
+            }
+            (false, true) => (control.items_end(), Some(div().w(px(140.)).flex_none())),
+            (false, false) => (control.items_end(), None),
         };
         let line = if g.stack {
             v_flex().w_full().gap(px(8.)).child(lead_line).child(control.items_start())
@@ -2488,16 +2568,41 @@ impl AppView {
                 .debug_selector(move || format!("reason {key} = {said}"))
         });
         let whole = d.open.then(|| self.whole_of(r, &id, p, cx)).flatten();
-        let body = v_flex().flex_1().min_w_0().gap(px(2.)).child(line).children(under).children(reasons).children(whole).children(open);
+        let writes = d.open.then(|| self.write_block(r, p, cx)).flatten();
+        let body = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(line)
+            .children(under)
+            .children(reasons)
+            .children(whole)
+            .children(writes)
+            .children(open);
+        // Set explicitly (PLAN §1.6.1, §2.3): a 2 px `you_bar` at the
+        // gutter's right edge, the row's full height. The only mark.
+        let bar = r.changed().then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(g.gutter - 8.))
+                .w(px(2.))
+                .bg(p.you_bar)
+                .debug_selector(move || format!("changed {key}"))
+        });
         h_flex()
             .debug_selector(move || format!("row {id}"))
             .id(SharedString::from(format!("settings-row-{}-{}", r.id.scope.word(), r.id.ix)))
+            .group(crate::settings_changed::ROW_GROUP)
+            .relative()
             .w_full()
             .min_h(px(56.))
             .py(px(10.))
             .items_start()
             .when(!d.first, |d| d.border_t_1().border_color(p.hair))
             .when(d.open, |d| d.bg(p.raised))
+            .children(bar)
             .child(gutter)
             .child(body)
             .into_any_element()
@@ -2982,9 +3087,15 @@ impl AppView {
     fn config_under(&self, key: &'static str, writable: bool, open: bool, p: &Palette) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let editor = writable && self.shown_config().is_some_and(|c| c.exposes(key));
-        if let Some(note) = settings::editor_note(key).filter(|_| editor) {
+        if let Some(note) = settings::editor_note(key, self.daemon_version()).filter(|_| editor) {
             let selector = format!("config-note-{key}");
-            out.push(mono(note, 12., p.dim).whitespace_normal().debug_selector(move || selector).into_any_element());
+            let said = format!("config-note {key} = {note}");
+            out.push(
+                div()
+                    .debug_selector(move || said)
+                    .child(mono(note, 12., p.dim).whitespace_normal().debug_selector(move || selector))
+                    .into_any_element(),
+            );
         }
         let refused = self.settings.view.borrow().as_ref().and_then(|v| match v.writes.get(key) {
             Some(Write::Refused(m)) => Some(m.to_string()),

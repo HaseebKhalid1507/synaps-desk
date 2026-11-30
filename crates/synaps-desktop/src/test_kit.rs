@@ -54,6 +54,10 @@ mod held_tests;
 mod key_clock_tests;
 #[path = "keys_tests.rs"]
 mod keys_tests;
+// The two readers of the OS's motion word: Linux's portal alone.
+#[cfg(target_os = "linux")]
+#[path = "motion_owner_tests.rs"]
+mod motion_owner_tests;
 #[path = "narrow_tests.rs"]
 mod narrow_tests;
 #[path = "rail_wishes_ui_tests.rs"]
@@ -64,6 +68,8 @@ mod remember_tests;
 mod reveal_tests;
 #[path = "send_tests.rs"]
 mod send_tests;
+#[path = "settings_changed_ui_tests.rs"]
+mod settings_changed_ui_tests;
 #[path = "settings_continuity_tests.rs"]
 mod settings_continuity_tests;
 #[path = "settings_editor_tests.rs"]

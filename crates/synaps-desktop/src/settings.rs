@@ -395,17 +395,92 @@ pub fn check(key: &str, typed: &str) -> Option<String> {
 }
 
 /// What the dash-backed editor of `key` takes where the row's help (the
-/// CLI's, kept as it is) names more, shown beside the editor: synaps-dash's
-/// validator and [`check`] take provider/model or empty (unset) for
-/// `compaction_model`, not its policy words (Shady #107 P3-1).
-pub fn editor_note(key: &str) -> Option<&'static str> {
+/// CLI's, kept as it is) names more, shown beside the editor (Shady #107
+/// P3-1). `compaction_model` (PLAN §2.6): synaps-dash's validator takes
+/// provider/model; on 0.13.0 and later `match` is the key unset, before it
+/// `default` is.
+pub fn editor_note(key: &str, version: &str) -> Option<&'static str> {
     match key {
-        "compaction_model" => Some(
-            "This editor takes provider/model, or empty to unset. match, provider-small, auto and default can be set only in the config file or the TUI for now.",
+        "compaction_model" if crate::settings_effect::from_0_13(version) == Some(true) => Some(
+            "This editor takes match (unset) or provider/model. provider-small and bare model ids can be set only in the config file or the TUI.",
         ),
+        "compaction_model" => {
+            Some("This editor takes provider/model, or default to unset. match and provider-small need SynapsCLI 0.13.0.")
+        }
         _ => None,
     }
 }
+
+// ── defaults (PLAN §2.3) ──────────────────────────────────────────────
+
+/// SynapsCLI's defaults for the keys synaps-dash writes, pinned at
+/// `013d1c4` (0.13.0), as the TUI labels them, each with where it is set
+/// (`crates/agent-core/src/core/…`). A key that's unset means its default.
+/// Not here: `model` and `thinking` (their defaults follow the login and
+/// the model: `default unknown`), and the keys whose unset is a word of
+/// their own ([`baseline`]).
+#[rustfmt::skip]
+pub static DEFAULTS: [(&str, &str, &str); 19] = [
+    ("api_retries", "3", "config.rs:1563"),
+    ("refusal_retries", "2", "config.rs:1564"),
+    ("subagent_timeout", "300", "config.rs:1556"),
+    ("max_tool_output", "30000", "config.rs:1549"),
+    ("bash_timeout", "30", "config.rs:1554"),
+    ("bash_max_timeout", "300", "config.rs:1555"),
+    ("events.auto_turn", "on", "config.rs:1023"),
+    ("events.auto_turn_cap", "5", "config.rs:1018 (DEFAULT_AUTO_TURN_CAP)"),
+    ("context_management.mode", "off", "config.rs:192"),
+    ("compaction_mode", "remote", "compaction.rs:85"),
+    ("progressive_tool_disclosure", "off", "config.rs:1592"),
+    ("tools.activation_confirm", "auto", "config.rs:922"),
+    ("startup.quick_start", "on", "config.rs:361"),
+    ("startup.extensions_ready_timeout_secs", "30", "config.rs:362"),
+    ("daemon.idle_exit_secs", "10", "config.rs:387"),
+    ("daemon.prompt_abandon_secs", "3600", "config.rs:388"),
+    ("daemon.parked_evict_secs", "3600", "config.rs:389"),
+    // Unset is the default: `auto` (config.rs:798, CacheTtlSetting::Auto;
+    // config.rs:1541, `context_window: None`).
+    ("cache_ttl", "auto", "config.rs:798"),
+    ("context_window", "auto", "config.rs:1541"),
+];
+
+/// What a reset of daemon key `key` returns to (PLAN §2.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Baseline {
+    /// A value: `3`, `on`.
+    Is(&'static str),
+    /// The key unset, which reads as this word: `auto`, `match`.
+    Unset(&'static str),
+    /// Not known here.
+    Unknown,
+}
+
+/// Daemon key `key`'s baseline for a daemon of `version`: [`DEFAULTS`];
+/// `compaction_model` unset is `match` on 0.13.0 and later (config.rs:1546,
+/// `compaction_model: None`), unknown before.
+pub fn baseline(key: &str, version: &str) -> Baseline {
+    match key {
+        "cache_ttl" | "context_window" => Baseline::Unset("auto"),
+        "compaction_model" if crate::settings_effect::from_0_13(version) == Some(true) => Baseline::Unset("match"),
+        _ => DEFAULTS.iter().find(|(k, ..)| *k == key).map_or(Baseline::Unknown, |&(_, v, _)| Baseline::Is(v)),
+    }
+}
+
+/// A row's default, as its meta says it: `default 30 s`, `default auto
+/// (unset)`, `default unknown`. It never pretends.
+pub fn default_words(key: &str, b: Baseline) -> String {
+    match b {
+        Baseline::Is(v) => match unit(key) {
+            "" => format!("default {v}"),
+            u => format!("default {v} {u}"),
+        },
+        Baseline::Unset(w) => format!("default {w} (unset)"),
+        Baseline::Unknown => "default unknown".into(),
+    }
+}
+
+/// The meta of a row set explicitly to what its default is.
+pub const SAME_AS_DEFAULT: &str = "set · same as the default";
 
 /// A model setting's value checked as the dash does (`provider/model`).
 pub fn model_ok(v: &str) -> bool {

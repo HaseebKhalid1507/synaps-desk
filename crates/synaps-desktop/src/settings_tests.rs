@@ -97,9 +97,10 @@ fn commit_compaction(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<
 
 /// Compaction model's help is the CLI's: `match`, `provider-small`, `auto`
 /// and `default` mean something to SynapsCLI. The dash-backed editor beside
-/// it takes provider/model or empty (unset) only, as the dash's validator
-/// does, so the row says where those words can be set: the config file or
-/// the TUI (Shady #107 P3-1).
+/// it takes provider/model or empty (unset), as the dash's validator does,
+/// and on 0.13.0 `match`, the key unset (PLAN §2.6, PR 8), so the row says
+/// where the other words can be set: the config file or the TUI (Shady
+/// #107 P3-1).
 #[gpui_kit::test]
 fn compaction_editor_says_which_values_it_takes(cx: &mut TestAppContext) {
     let (w, view, _events) = open_at(cx, (1440., 900.), crate::theme::Panels::default().text_size);
@@ -110,15 +111,17 @@ fn compaction_editor_says_which_values_it_takes(cx: &mut TestAppContext) {
     assert!(help.contains("match") && help.contains("provider-small"), "the catalog is the CLI's");
     assert!(drawn(cx, w, "config-note-compaction_model"), "the editor says what it takes, and where the rest is set");
     let write = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.settings_write("compaction_model"));
-    for word in ["match", "provider-small", "auto", "default"] {
+    for word in ["provider-small", "auto", "default"] {
         commit_compaction(cx, w, &view, word);
         let refused = format!("compaction_model: expected provider/model, got \"{word}\"");
         assert_eq!(write(cx), Some(crate::settings_view::Write::Refused(refused.into())), "{word}: refused here, not sent");
         assert!(drawn(cx, w, "config-note-compaction_model"), "{word}: the note stays beside the refusal");
     }
-    // Empty unsets. Another write is out, so this one waits its turn (no
-    // request leaves the test).
+    // Empty unsets, and on 0.13.0 so does `match`. Another write is out, so
+    // each waits its turn (no request leaves the test).
     view.update(cx, |v, _| assert!(v.dash.order.write("api_retries", None).is_some()));
+    commit_compaction(cx, w, &view, "match");
+    assert_eq!(write(cx), Some(crate::settings_view::Write::Sending("default".into())), "match: an unset, on its way");
     commit_compaction(cx, w, &view, "");
     assert_eq!(crate::settings::to_dash("compaction_model", ""), None);
     assert_eq!(write(cx), Some(crate::settings_view::Write::Sending("default".into())), "empty: an unset, on its way");

@@ -168,10 +168,11 @@ impl EditGuard {
         self.charge > self.budget
     }
 
-    /// A paste of `text` over `selected` bytes of `len`: within the cap,
-    /// and within the budget.
-    pub(crate) fn paste(&self, len: usize, selected: usize, text: usize) -> Pasted {
-        if len - selected.min(len) + text > self.cap() {
+    /// A paste of `text` bytes over `selected` bytes, the field `after` it
+    /// as its cap counts it: within the cap, and within the budget, which
+    /// counts the bytes.
+    pub(crate) fn paste(&self, after: usize, selected: usize, text: usize) -> Pasted {
+        if after > self.cap() {
             Pasted::Refuse
         } else if self.charge.saturating_add(Self::charge_of(selected, text, false)) > self.budget {
             Pasted::RebuildFirst
@@ -234,6 +235,33 @@ pub(crate) enum Field {
     Find,
 }
 
+impl Field {
+    /// How the field's cap counts its text, its validator's and a paste's
+    /// alike: the find, its words' bytes (the filter words have a room of
+    /// their own, `settings_find::words_len`); the value, its bytes.
+    pub(crate) fn measure(self) -> fn(&str) -> usize {
+        match self {
+            Field::Find => crate::settings_find::words_len,
+            Field::Value => str::len,
+        }
+    }
+
+    /// `text` pasted over `selected` of `value`: the field after it, as
+    /// its cap counts it (Shady #124 R2-P3-1). The find's text is built
+    /// to be measured unless its bytes pass the cap and the filter words'
+    /// whole room, which no measure brings back.
+    pub(crate) fn pasted(self, value: &str, selected: std::ops::Range<usize>, text: &str) -> usize {
+        let bytes = value.len() - selected.len().min(value.len()) + text.len();
+        if self == Field::Value || bytes > FIND_CAP + crate::settings_find::FILTER_ROOM {
+            return bytes;
+        }
+        match (value.get(..selected.start), value.get(selected.end..)) {
+            (Some(before), Some(after)) => self.measure()(&[before, text, after].concat()),
+            _ => bytes,
+        }
+    }
+}
+
 /// The fields' inputs just replaced, drawn once more, hidden and unfocused,
 /// then dropped with the frame. The kit's window state keeps the input
 /// that last drew focused until that input draws unfocused
@@ -274,8 +302,10 @@ impl AppView {
         let old = self.field_input(f).clone();
         let focused = old.read(cx).focus_handle(cx).is_focused(window);
         let placeholder = (f == Field::Find).then_some("find a setting");
+        // The find counts its words' bytes, the filter words aside.
+        let len = f.measure();
         let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).validate(move |t, _| t.len() <= cap);
+            let mut s = InputState::new(window, cx).validate(move |t, _| len(t) <= cap);
             if let Some(p) = placeholder {
                 s = s.placeholder(p);
             }
@@ -529,11 +559,13 @@ impl AppView {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
         // A single-line input drops the newlines.
         let text: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
-        let (len, sel) = {
+        // Its cap as its validator counts it (the find's filter words have
+        // their own room); its budget, the bytes.
+        let (after, sel) = {
             let s = self.field_input(f).read(cx);
-            (s.value().len(), s.selected_range().len())
+            (f.pasted(&s.value(), s.selected_range(), &text), s.selected_range().len())
         };
-        match self.field_guard(f).paste(len, sel, text.len()) {
+        match self.field_guard(f).paste(after, sel, text.len()) {
             Pasted::Go => {}
             Pasted::Refuse => {
                 self.field_guard(f).refused = true;
@@ -584,8 +616,8 @@ mod tests {
             assert!((fits + 1) * at_cap > budget, "one more passes");
             let full = g.cap();
             assert_eq!(g.paste(full, full, full), Pasted::Go, "a whole replacement");
-            assert_eq!(g.paste(full, 0, 1), Pasted::Refuse, "one byte past the cap");
-            assert_eq!(g.paste(full - 1, 0, 1), Pasted::Go, "at the cap");
+            assert_eq!(g.paste(full + 1, 0, 1), Pasted::Refuse, "one byte past the cap");
+            assert_eq!(g.paste(full, 0, 1), Pasted::Go, "at the cap");
             for _ in 0..fits {
                 g.charge += at_cap;
             }

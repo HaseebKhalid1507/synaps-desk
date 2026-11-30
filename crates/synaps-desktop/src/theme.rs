@@ -1855,6 +1855,9 @@ pub struct PanelKeys {
     pub history: bool,
     pub favs: bool,
     pub text_size: bool,
+    /// Of the Settings rows' keys written, those written `null` (a reset,
+    /// PLAN §2.3): [`crate::settings_saved::AppKeySet`]'s bits.
+    pub reset: u16,
 }
 
 impl PanelKeys {
@@ -1868,7 +1871,27 @@ impl PanelKeys {
             history: a.history_open != b.history_open,
             favs: a.favs_closed != b.favs_closed,
             text_size: a.text_size != b.text_size,
+            reset: 0,
         }
+    }
+
+    /// Settings row `k`'s key (text size, a fold) written `null`.
+    pub fn reset_of(k: crate::settings_saved::AppKey) -> Self {
+        use crate::settings_saved::{AppKey, AppKeySet};
+        let mut keys = PanelKeys::default();
+        match k {
+            AppKey::TextSize => keys.text_size = true,
+            AppKey::Rail => keys.rail = true,
+            AppKey::Right => keys.right = true,
+            _ => return keys,
+        }
+        keys.reset = AppKeySet::default().with(k).0;
+        keys
+    }
+
+    /// Row `k`'s key is written `null`.
+    pub fn resets(self, k: crate::settings_saved::AppKey) -> bool {
+        crate::settings_saved::AppKeySet(self.reset).has(k)
     }
 
     pub fn is_empty(self) -> bool {
@@ -1904,15 +1927,20 @@ impl PanelKeys {
         .collect()
     }
 
-    pub fn or(self, o: Self) -> Self {
+    /// These keys, then `later`'s: both written, and on a key the two
+    /// share, what `later` writes wins (a value after a reset is a value, a
+    /// reset after a value `null`). Not a union: the older keys always go
+    /// first (Shady #124 P2-1).
+    pub fn then(self, later: Self) -> Self {
         PanelKeys {
-            rail: self.rail || o.rail,
-            right: self.right || o.right,
-            rail_width: self.rail_width || o.rail_width,
-            right_width: self.right_width || o.right_width,
-            history: self.history || o.history,
-            favs: self.favs || o.favs,
-            text_size: self.text_size || o.text_size,
+            reset: self.reset & !later.rows() | later.reset,
+            rail: self.rail || later.rail,
+            right: self.right || later.right,
+            rail_width: self.rail_width || later.rail_width,
+            right_width: self.right_width || later.right_width,
+            history: self.history || later.history,
+            favs: self.favs || later.favs,
+            text_size: self.text_size || later.text_size,
         }
     }
 }
@@ -1962,11 +1990,13 @@ pub fn save_panels_if(
 ) -> std::io::Result<Option<Vec<crate::settings_saved::Receipt>>> {
     use crate::settings_saved::{AppKey, AppValue, Receipt};
     let mut kv = Vec::with_capacity(2);
+    // A reset's key is written `null` (PLAN §2.3): unset, its default.
+    let or_null = |k: AppKey, v: serde_json::Value| if keys.resets(k) { serde_json::Value::Null } else { v };
     if keys.rail {
-        kv.push((Panels::RAIL, p.rail_collapsed.into()));
+        kv.push((Panels::RAIL, or_null(AppKey::Rail, p.rail_collapsed.into())));
     }
     if keys.right {
-        kv.push((Panels::RIGHT, p.right_collapsed.into()));
+        kv.push((Panels::RIGHT, or_null(AppKey::Right, p.right_collapsed.into())));
     }
     if keys.rail_width {
         kv.push((Panels::RAIL_WIDTH, p.rail_width.into()));
@@ -1982,15 +2012,16 @@ pub fn save_panels_if(
         kv.push((Panels::FAVS, p.favs_closed.into()));
     }
     if keys.text_size {
-        kv.push((Panels::TEXT_SIZE, p.text_size.into()));
+        kv.push((Panels::TEXT_SIZE, or_null(AppKey::TextSize, p.text_size.into())));
     }
     if kv.is_empty() {
         return Ok(Some(Vec::new()));
     }
+    let val = |k: AppKey, v: AppValue| if keys.resets(k) { AppValue::Null } else { v };
     let rows = [
-        (keys.text_size, AppKey::TextSize, AppValue::Num(p.text_size.into())),
-        (keys.rail, AppKey::Rail, AppValue::Bool(p.rail_collapsed)),
-        (keys.right, AppKey::Right, AppValue::Bool(p.right_collapsed)),
+        (keys.text_size, AppKey::TextSize, val(AppKey::TextSize, AppValue::Num(p.text_size.into()))),
+        (keys.rail, AppKey::Rail, val(AppKey::Rail, AppValue::Bool(p.rail_collapsed))),
+        (keys.right, AppKey::Right, val(AppKey::Right, AppValue::Bool(p.right_collapsed))),
     ];
     let mut written = None;
     update_settings_if(path, |v| {

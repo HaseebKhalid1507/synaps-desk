@@ -145,6 +145,24 @@ impl AppKeySet {
         self.0 & 1 << k as u16 != 0
     }
 
+    /// `k` in (`on`) or out.
+    pub(crate) fn set(&mut self, k: AppKey, on: bool) {
+        if on {
+            self.0 |= 1 << k as u16;
+        } else {
+            self.0 &= !(1 << k as u16);
+        }
+    }
+
+    /// The keys set in settings file `v` (PLAN §2.3: present, not null).
+    pub(crate) fn of_file(v: &Value) -> AppKeySet {
+        let mut s = AppKeySet::default();
+        for k in AppKey::ALL {
+            s.set(k, v.get(k.key()).is_some_and(|x| !x.is_null()));
+        }
+        s
+    }
+
     pub(crate) fn names(self) -> impl Iterator<Item = &'static str> {
         AppKey::ALL.into_iter().filter(move |&k| self.has(k)).map(AppKey::key)
     }
@@ -368,6 +386,11 @@ impl Receipts {
         self.0.len()
     }
 
+    /// When the newest was saved.
+    pub(crate) fn newest(&self) -> Option<i64> {
+        self.0.iter().map(|r| r.at_ms).max()
+    }
+
     /// Those no write has carried yet (and those whose write failed).
     pub(crate) fn due(&self) -> Vec<Receipt> {
         self.0.iter().filter(|r| r.due()).copied().collect()
@@ -538,9 +561,11 @@ fn read_entry(v: &Value, r: &Receipt) -> Option<Receipt> {
     Some(Receipt { at_ms, digest: u64::from_str_radix(d, 16).ok()?, flags: 0, ..*r })
 }
 
-/// The file's receipts at `path` (none: no file, or none in it).
-pub(crate) fn load(path: &Path) -> Vec<Receipt> {
-    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map_or_else(Vec::new, |v| read_from(&v))
+/// The file's receipts at `path`, and the app keys it sets (PLAN §2.3's
+/// raw binding), in one read.
+pub(crate) fn load_all(path: &Path) -> (Vec<Receipt>, AppKeySet) {
+    let v = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    v.map_or_else(Default::default, |v| (read_from(&v), AppKeySet::of_file(&v)))
 }
 
 // ── time ──────────────────────────────────────────────────────────────
@@ -641,6 +666,16 @@ pub(crate) struct SettingsWriter {
     pub(crate) receipts_save: Option<Task<()>>,
     /// The receipts.
     pub(crate) wrote: Receipts,
+    /// THIS APP's keys the settings file sets (PLAN §2.3, the raw
+    /// binding): read with the receipts as Settings opens, then what each
+    /// write that lands leaves there. `touched`: the keys a write landed
+    /// since that read began (the read's word for them is older).
+    pub(crate) bound: AppKeySet,
+    pub(crate) touched: AppKeySet,
+    /// The latest read's number: a read begun before it is older than its,
+    /// and lands as nothing (its fence was cleared as the latest began;
+    /// Shady #124 P2-2).
+    pub(crate) read_gen: u32,
 }
 
 impl AppView {
@@ -741,6 +776,13 @@ impl AppView {
                 if let Some(AppValue::Bool(on)) = batch.get(AppKey::Split) {
                     self.app_settings.split_file = *on;
                 }
+                if let Some(AppValue::Null) = batch.get(AppKey::Split) {
+                    self.app_settings.split_file = true;
+                }
+                for (k, val) in batch.iter() {
+                    self.settings.bound.set(k, *val != AppValue::Null);
+                    self.settings.touched.set(k, true);
+                }
                 self.settings.wrote.written(&written);
                 for r in written.iter().filter(|r| r.scope == Scope::App) {
                     self.settings.wrote.put(*r);
@@ -804,8 +846,20 @@ impl AppView {
     }
 
     /// The value an app key holds in this window, as its write would
-    /// carry it (its receipt's time shows while the two agree).
+    /// carry it (its receipt's time shows while the two agree): `null`
+    /// while the file doesn't set it (PLAN §2.3: its default, unset).
     pub(crate) fn app_value(&self, k: AppKey, cx: &gpui_kit::App) -> Option<AppValue> {
+        if let Some(v) = self.settings.app_dirty.get(k) {
+            return Some(v.clone());
+        }
+        if !self.settings.bound.has(k) {
+            return (k != AppKey::PickersSource).then_some(AppValue::Null);
+        }
+        self.app_held(k, cx)
+    }
+
+    /// The value app key `k` holds in this window, set or not.
+    pub(crate) fn app_held(&self, k: AppKey, cx: &gpui_kit::App) -> Option<AppValue> {
         if let Some(v) = self.settings.app_dirty.get(k) {
             return Some(v.clone());
         }
@@ -849,16 +903,38 @@ impl AppView {
 
     /// The receipts in the file, read again off the UI thread as Settings
     /// opens; this window's due and failed ones are kept over them.
+    /// The keys the file sets come with them: the file's word for each,
+    /// but those a write landed since the read began (PLAN §2.3). Only the
+    /// latest read lands: one begun before it read an older file.
     pub(crate) fn read_receipts(&mut self, cx: &mut Context<Self>) {
         let Some(path) = theme::settings_path() else { return };
+        self.settings.touched = AppKeySet::default();
+        self.settings.read_gen = self.settings.read_gen.wrapping_add(1);
+        let read = self.settings.read_gen;
+        #[cfg(test)]
+        let gate = gate::read_taken();
         cx.spawn(async move |this, cx| {
-            let file = cx.background_spawn(async move { load(&path) }).await;
+            let (file, bound) = cx.background_spawn(async move { load_all(&path) }).await;
+            #[cfg(test)]
+            if let Some(g) = gate {
+                let _ = g.recv().await;
+            }
             let _ = this.update(cx, |v, cx| {
+                if v.settings.read_gen != read {
+                    return;
+                }
                 v.settings.wrote.merge_file(file);
+                let s = &mut v.settings;
+                s.bound = AppKeySet(bound.0 & !s.touched.0 | s.bound.0 & s.touched.0);
                 v.views_changed(cx);
             });
         })
         .detach();
+    }
+
+    /// The newest of this app's save receipts (the summary's `last saved`).
+    pub(crate) fn last_saved_ms(&self) -> Option<i64> {
+        self.settings.wrote.newest()
     }
 
     /// The bytes the writer holds, its parts each counted (PLAN §3.6 Part
@@ -877,8 +953,11 @@ impl AppView {
             receipts_note,
             receipts_save,
             wrote,
+            bound,
+            touched,
+            read_gen,
         } = &self.settings.writer;
-        let _ = (app_save, app_gen, app_wrote, receipts_save);
+        let _ = (app_save, app_gen, app_wrote, receipts_save, bound, touched, read_gen);
         let arc = 2 * std::mem::size_of::<usize>();
         let in_flight = app_writing
             .as_ref()
@@ -899,6 +978,7 @@ pub(crate) mod gate {
         static NEXT: Next = const { std::cell::RefCell::new(None) };
         static PANELS: Next = const { std::cell::RefCell::new(None) };
         static POST: Next = const { std::cell::RefCell::new(None) };
+        static READ: Next = const { std::cell::RefCell::new(None) };
     }
 
     fn held(next: &'static std::thread::LocalKey<Next>) -> async_channel::Sender<()> {
@@ -914,6 +994,17 @@ pub(crate) mod gate {
 
     pub(crate) fn taken() -> Option<async_channel::Receiver<()>> {
         NEXT.with(|n| n.borrow_mut().take())
+    }
+
+    /// The next read of the file's receipts and bindings, the file read,
+    /// waits to apply what it read until the sender sends or goes: a read
+    /// older than a write that lands meanwhile.
+    pub(crate) fn hold_read() -> async_channel::Sender<()> {
+        held(&READ)
+    }
+
+    pub(crate) fn read_taken() -> Option<async_channel::Receiver<()>> {
+        READ.with(|n| n.borrow_mut().take())
     }
 
     /// The next panels' write waits, before its locked update, until the

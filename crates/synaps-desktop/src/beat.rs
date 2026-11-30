@@ -51,18 +51,30 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The kit's flag held to a pinned level's before anything of this
+        // frame reads it: gpui-base's own reader may have written it.
+        crate::motion::hold(cx);
         // The window-paint meter (PLAN §3.6): the root isn't cached, so its
         // paint is every window draw: a frame that renders the app, one that
-        // reuses its cache, and a beat's.
+        // reuses its cache, and a beat's. Painted first, it holds the flag
+        // for each mouse event first too.
         let fx = self.fx.clone();
-        let meter = canvas(|_, _, _| {}, move |_, _, _, _| fx.window_paints.set(fx.window_paints.get() + 1)).absolute().size_0();
-        div()
-            .relative()
-            .size_full()
-            .child(meter)
-            .child(self.app.clone().cached(StyleRefinement::default().size_full()))
-            .child(deferred(self.beat.clone()).with_priority(z::BEAT))
+        let meter = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                fx.window_paints.set(fx.window_paints.get() + 1);
+                crate::motion::hold_on_input(window);
+            },
+        )
+        .absolute()
+        .size_0();
+        let shell = div().relative().size_full().child(meter).child(self.app.clone().cached(StyleRefinement::default().size_full()));
+        // Tests: an element's handler, painted after the meter's
+        // (`motion::probe_input`).
+        #[cfg(test)]
+        let shell = shell.child(canvas(|_, _, _| {}, |_, _, window, _| crate::motion::probe_input(window)).absolute().size_0());
+        shell.child(deferred(self.beat.clone()).with_priority(z::BEAT))
     }
 }
 
