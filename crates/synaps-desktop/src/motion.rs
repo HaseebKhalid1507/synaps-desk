@@ -118,9 +118,11 @@ pub(crate) struct Os {
 impl Global for Os {}
 
 /// A reading of the OS's reduced-motion preference (Linux: the portal's
-/// first answer, or a change it signals, [`crate::motion_portal`]): kept,
+/// first answer, or a change it signals, `motion_portal.rs`): kept,
 /// whatever is pinned; nothing pinned, the kit's flag follows it, pinned,
-/// it keeps the pin's (Shady #124 P2-3).
+/// it keeps the pin's (Shady #124 P2-3). Elsewhere the app reads no
+/// platform itself (gpui-base reads it again on a reset): the tests' alone.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn os_reading(reduce: bool, cx: &mut App) {
     let mut os = cx.try_global::<Os>().copied().unwrap_or_default();
     os.heard = Some(reduce);
