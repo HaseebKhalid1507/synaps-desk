@@ -443,12 +443,14 @@ fn groups_follow_their_best_row(cx: &mut TestAppContext) {
     assert_eq!(listed(cx, &pg).1, (0..7).collect::<Vec<_>>(), "no query: the page's order");
 }
 
-// ── the budget gates' churn (§4, "From PR 6", "From PR 7") ────────────
+// ── the budget gates' churn (§4, "From PR 6", "From PR 7", "From PR 8") ─
 
-/// PR 6's churn, and PR 7's: Settings opened and closed 20 times in a
-/// narrow pane, each time with queries (a 4 KB paste among them, refused
+/// PR 6's churn, PR 7's and PR 8's: Settings opened and closed 20 times in
+/// a narrow pane, each time with queries (a 4 KB paste among them, refused
 /// whole), the list scrolled through its groups, a row opened and closed,
-/// each scope chosen, and the crumb menu opened, picked from and closed.
+/// each scope chosen, the crumb menu opened, picked from and closed, and
+/// the filters: the Changed chip on and off, the summary's link,
+/// `@changed`, `@waiting`, and `@changed` with words.
 /// Every reserved capacity after a round is what it was once the round's
 /// first queries had reserved the find's (the containers reserve on first
 /// use), and what it was after the first round.
@@ -492,6 +494,18 @@ fn settings_churn_holds_no_growth(cx: &mut TestAppContext) {
         click(cx, w, "settings-tree This session › Limits");
         click(cx, w, "settings-crumb-menu");
         click(cx, w, "settings-crumb-menu");
+        // The filters: the chip on and off, the summary's link, and each
+        // filter word, alone and with words.
+        assert!(drawn(cx, w, "settings-changed-chip"), "round {round}: the Changed chip");
+        click(cx, w, "settings-changed-chip");
+        assert_eq!(pg.view.read_with(cx, |v, _| v.settings_query()), "@changed", "round {round}: the chip's filter");
+        click(cx, w, "settings-changed-chip");
+        assert_eq!(pg.view.read_with(cx, |v, _| v.settings_query()), "", "round {round}: and off");
+        assert!(drawn(cx, w, "settings-changed-link = 0 changed"), "round {round}: the summary's link");
+        click(cx, w, "settings-changed-link = 0 changed");
+        for q in ["@waiting", "@changed bash", "@waiting @changed keep warm", "@changed", ""] {
+            find(cx, w, q);
+        }
         let c = caps(cx).expect("the view, open");
         assert_eq!(c, reserved, "round {round}: every reserved capacity as its queries left it");
         match &first {
@@ -2210,4 +2224,264 @@ fn a_late_help_hit_shows_on_the_line(cx: &mut TestAppContext) {
     let (_, text, runs) = help_drawn(cx, &pg, key);
     assert!(text.starts_with("When an agent asks") && text.len() > 300, "opened: the whole help: {text}");
     assert!(runs.iter().filter(|r| text[(*r).clone()].eq_ignore_ascii_case("highlighted")).count() >= 2, "opened: each hit lit: {runs:?}");
+}
+
+// ── an inventory's update around a landing (Shady #122 R4-P3-1) ───────
+
+/// The dash's providers and plugins, as its answer carries them.
+fn providers_json(names: &[&str]) -> serde_json::Value {
+    names.iter().map(|n| serde_json::json!({"name": n, "kind": "api", "source": "config"})).collect()
+}
+
+fn plugins_json(names: &[&str]) -> serde_json::Value {
+    names
+        .iter()
+        .map(|n| serde_json::json!({"name": n, "scope": "user", "description": format!("{n}, a plugin"), "enabled": true}))
+        .collect()
+}
+
+/// The daemon's inventory changed (a provider added or removed, a plugin
+/// kept): the dash answers it, and the snapshot shown is the new one, as
+/// a read of it would make it. No frame drawn.
+fn inventory_to(cx: &mut TestAppContext, pg: &Page, dash: &super::settings_continuity_tests::Dash, providers: &[&str], plugins: &[&str]) {
+    let (p, g) = (providers_json(providers), plugins_json(plugins));
+    dash.answer("providers", p.clone());
+    dash.answer("plugins", g.clone());
+    pg.view.update(cx, |v, cx| {
+        let c = v.dash.config.as_mut().expect("a snapshot");
+        c.providers = serde_json::from_value(p).expect("providers");
+        c.plugins = serde_json::from_value(g).expect("plugins");
+        v.views_changed(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// A local daemon's Settings at `size`, its dash serving `providers` and
+/// `plugins`, at `level`.
+fn inventory_page(
+    cx: &mut TestAppContext,
+    name: &str,
+    level: Level,
+    providers: &[&str],
+    plugins: &[&str],
+) -> (Page, super::settings_continuity_tests::Dash) {
+    let pg = page(cx, name, WIDE);
+    let dash = super::settings_continuity_tests::Dash::new(serde_json::json!({"cache_ttl": null}));
+    dash.answer("providers", providers_json(providers));
+    dash.answer("plugins", plugins_json(plugins));
+    super::settings_continuity_tests::local(cx, &pg, &dash);
+    motion_level(cx, &pg.view, level);
+    settle(cx, pg.w, 4);
+    click(cx, pg.w, "settings-scope All");
+    rest(cx, &pg);
+    (pg, dash)
+}
+
+/// What a frame shows: each mark's selector and where it is drawn.
+type Marks = Vec<(String, Bounds<Pixels>)>;
+
+/// Frame by frame (7 ms on both clocks) to rest: on each, rows on the
+/// view, the room never more, the jump's state `state`, the rows still.
+/// The room at rest.
+fn to_rest(cx: &mut TestAppContext, pg: &Page, what: &str, state: (bool, bool, bool), marks: &dyn Fn(&mut TestAppContext) -> Marks) -> f32 {
+    let (mut held, mut seen) = (room(cx, pg).0, marks(cx));
+    for f in 1..400 {
+        let d = Duration::from_millis(7);
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        let ran = frame(cx, pg);
+        let at = format!("frame {f}");
+        let (now, room_now) = (marks(cx), room(cx, pg).0);
+        assert!(!now.is_empty(), "{what}, {at}: rows on the view");
+        assert!(room_now <= held + 0.01, "{what}, {at}: the room never more: {held} → {room_now}");
+        assert_eq!(jump_state(cx, pg), state, "{what}, {at}: the jump's state");
+        still(what, &at, &seen, &now);
+        (held, seen) = (room_now, now);
+        if ran == 0 && pg.view.read_with(cx, |v, _| v.panes.flight.is_none() && !v.fx.pending().0) {
+            return held;
+        }
+    }
+    panic!("{what}: it never came to rest");
+}
+
+/// From the top, the wheel's end is the list's own (twice down): no room,
+/// the room's top on the view's foot, the bar's thumb at its end, nothing
+/// asked for.
+fn wheel_end_is_the_lists(cx: &mut TestAppContext, pg: &Page, what: &str) {
+    let w = pg.w;
+    let vp = viewport(cx, pg);
+    wheel(cx, w, vp.center(), -1_000_000.);
+    rest(cx, pg);
+    assert!(room(cx, pg).0 < 0.5, "{what}, the wheel to the top: no room: {:?}", room(cx, pg));
+    for _ in 0..2 {
+        wheel(cx, w, vp.center(), 1_000_000.);
+        rest(cx, pg);
+    }
+    let (r, (y, max)) = (room(cx, pg), bar_at(cx, pg));
+    assert!(
+        r.0 < 0.5 && r.1.is_some_and(|b| (b.top() - vp.bottom()).abs() < px(1.)) && (y - max).abs() < 1.,
+        "{what}, the wheel's end: the list's own: the room {r:?} in {vp:?}, the bar {y} of {max}"
+    );
+    assert_eq!(jump_state(cx, pg), (false, false, false), "{what}, the wheel's end: no landing held again");
+    assert!(!pg.view.read_with(cx, |v, _| v.fx.pending().0), "{what}, the wheel's end: nothing asked for");
+}
+
+/// Providers added and removed above a Plugins landing (Shady #122
+/// R4-P3-1): a provider's row is an inventory place, so the rows after it
+/// (the plugins') are other items, and one splice of what changed holds
+/// Plugins' head, which is still there. The landing re-found by its head:
+/// landed (Reduced, Full), the same landing still held, its head where it
+/// was to a pixel in the frame of the change and every one after, the
+/// room at rest what its head at the top needs; then the window taller
+/// and back (still landed), and left by the wheel and (Unix) by the bar's
+/// thumb: the room only shrinks, none off the view, the list's own end
+/// back, the landing never held again, nothing asked for. On its way
+/// (Full), the update stops it, as items changed under a glide do.
+#[gpui_kit::test]
+fn providers_change_above_a_plugins_landing(cx: &mut TestAppContext) {
+    let head = format!("group {}", crate::settings_rows::Section::Plugins.ix());
+    for level in [Level::Reduced, Level::Full] {
+        for (how, from, to) in
+            [("a provider added", &["alpha"][..], &["alpha", "beta"][..]), ("a provider removed", &["alpha", "beta"][..], &["alpha"][..])]
+        {
+            let what = format!("{level:?}, landed, {how}");
+            let (pg, dash) = inventory_page(cx, &format!("prov-{level:?}-{}", from.len()), level, from, &["gamma"]);
+            let w = pg.w;
+            let marks = |cx: &mut TestAppContext| {
+                let mut m = rows_seen(cx, &pg);
+                m.extend(seen_at(cx, &pg, &head).map(|b| (head.clone(), b)));
+                m
+            };
+            assert!(listed(cx, &pg).0.iter().any(|r| r.starts_with("fact-")), "{what}: the providers' and plugins' rows");
+            click(cx, w, "settings-tree Connection › Plugins");
+            rest(cx, &pg);
+            let (h, vp) = (at(cx, w, &head), viewport(cx, &pg));
+            assert!((h.top() - vp.top() - px(32.)).abs() < px(1.), "{what}: landed, its head at the top: {h:?} in {vp:?}");
+            assert_eq!(jump_state(cx, &pg), (false, true, true), "{what}: landed, held");
+            let seen = marks(cx);
+            inventory_to(cx, &pg, &dash, to, &["gamma"]);
+            frame(cx, &pg);
+            let now = marks(cx);
+            assert!(now.iter().any(|(s, _)| *s == head), "{what}, the change's frame: its head on the view");
+            assert_eq!(jump_state(cx, &pg), (false, true, true), "{what}, the change's frame: still landed, held");
+            still(&what, "the change's frame", &seen, &now);
+            let held = to_rest(cx, &pg, &what, (false, true, true), &marks);
+            let (h, vp) = (at(cx, w, &head), viewport(cx, &pg));
+            assert!((h.top() - vp.top() - px(32.)).abs() < px(1.), "{what}, at rest: its head at the top: {h:?} in {vp:?}");
+            let last = pg.view.read_with(cx, |v, _| {
+                let b = v.settings.view.borrow();
+                let s = b.as_ref().expect("the list");
+                s.list.bounds_for_item(s.results.items.len() - 1)
+            });
+            let need = last.map(|b| f32::from(vp.bottom() - b.bottom())).expect("its last item laid out");
+            let ok = if need > 0. { (held - need - 0.25).abs() < 0.5 } else { held < 0.5 };
+            assert!(ok, "{what}, at rest: the room what its head at the top needs: {held} for {need}");
+            // The window taller, then back: still landed, its head at the top.
+            for (resized, size) in [("taller", (WIDE.0, WIDE.1 + 200.)), ("back", WIDE)] {
+                gpui_kit::VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(size.0), px(size.1)));
+                rest(cx, &pg);
+                let (h, vp) = (at(cx, w, &head), viewport(cx, &pg));
+                let at_top = (h.top() - vp.top() - px(32.)).abs() < px(1.);
+                assert!(at_top, "{what}, the window {resized}: its head at the top: {h:?} in {vp:?}");
+                assert_eq!(jump_state(cx, &pg), (false, true, true), "{what}, the window {resized}: still landed");
+            }
+            // Left by the wheel: the room shrinks to what shows, none off the
+            // view; the list's own end back.
+            let vp = viewport(cx, &pg);
+            let held = room(cx, &pg).0;
+            wheel(cx, w, vp.center(), -120.);
+            rest(cx, &pg);
+            let (left, b) = room(cx, &pg);
+            let shown = b.map_or(0., |b| f32::from(vp.bottom() - b.top()).max(0.));
+            assert!(left <= held + 0.01 && left <= shown + 0.5, "{what}, the wheel up: the room shrinks: {held} → {left} ({shown} shown)");
+            assert_eq!(jump_state(cx, &pg), (false, false, false), "{what}, the wheel up: left, the room let go");
+            wheel_end_is_the_lists(cx, &pg, &what);
+            // Landed again, left by the bar's thumb.
+            #[cfg(unix)]
+            {
+                wheel(cx, w, vp.center(), -1_000_000.);
+                click(cx, w, "settings-tree Connection › Plugins");
+                rest(cx, &pg);
+                assert_eq!(jump_state(cx, &pg), (false, true, true), "{what}: landed again");
+                drag_bar(cx, &pg, -40.);
+                rest(cx, &pg);
+                assert_eq!(jump_state(cx, &pg), (false, false, false), "{what}, the thumb up: left, the room let go");
+                drag_bar(cx, &pg, -10_000.);
+                rest(cx, &pg);
+                assert!(room(cx, &pg).0 < 0.5, "{what}, the thumb at the top: no room: {:?}", room(cx, &pg));
+                wheel_end_is_the_lists(cx, &pg, &format!("{what}, after the thumb"));
+            }
+        }
+    }
+    // On its way (Full): the update stops it, the rows where they were.
+    let what = "Full, on its way, a provider added";
+    let (pg, dash) = inventory_page(cx, "prov-gliding", Level::Full, &["alpha"], &["gamma"]);
+    let w = pg.w;
+    let marks = |cx: &mut TestAppContext| {
+        let mut m = rows_seen(cx, &pg);
+        m.extend(seen_at(cx, &pg, &head).map(|b| (head.clone(), b)));
+        m
+    };
+    click(cx, w, "settings-tree Connection › Plugins");
+    for _ in 0..100 {
+        hold_at(cx, &pg, 16);
+        if scrolled(cx, &pg) > 1. {
+            break;
+        }
+    }
+    assert_eq!(jump_state(cx, &pg), (true, true, true), "{what}: on its way");
+    let (shown, seen) = (room_shown(cx, &pg), marks(cx));
+    inventory_to(cx, &pg, &dash, &["alpha", "beta"], &["gamma"]);
+    frame(cx, &pg);
+    let now = marks(cx);
+    assert!(!now.is_empty(), "{what}: rows on the view");
+    assert_eq!(jump_state(cx, &pg), (false, false, false), "{what}: stopped, not on to a stale place");
+    assert!(room(cx, &pg).0 <= shown + 0.5, "{what}: no more room than showed: {:?} for {shown}", room(cx, &pg));
+    still(what, "the stop's frame", &seen, &now);
+    to_rest(cx, &pg, what, (false, false, false), &marks);
+    wheel_end_is_the_lists(cx, &pg, what);
+}
+
+/// A landing whose own head goes (Shady #122 R4-P3-1's untested branch):
+/// searching `alpha`, landed on Connection › Providers, its one provider
+/// then removed, so the search finds nothing there and the head is gone.
+/// The landing ends with it, the room let go: on every frame to rest
+/// something on the view, the room never more, no landing held; then from
+/// the top the wheel's end is the list's own. At Reduced and Full.
+#[gpui_kit::test]
+fn a_landing_whose_head_goes_ends(cx: &mut TestAppContext) {
+    for level in [Level::Reduced, Level::Full] {
+        let what = format!("{level:?}, its head removed");
+        let (pg, dash) = inventory_page(cx, &format!("gone-{level:?}"), level, &["alpha-one"], &["gamma"]);
+        let w = pg.w;
+        find(cx, w, "alpha");
+        rest(cx, &pg);
+        let head = format!("group {}", crate::settings_rows::Section::Providers.ix());
+        click(cx, w, "settings-tree Connection › Providers");
+        rest(cx, &pg);
+        let (h, vp) = (at(cx, w, &head), viewport(cx, &pg));
+        assert!((h.top() - vp.top() - px(32.)).abs() < px(1.), "{what}: landed, its head at the top: {h:?} in {vp:?}");
+        assert_eq!(jump_state(cx, &pg), (false, true, true), "{what}: landed, held");
+        inventory_to(cx, &pg, &dash, &[], &["gamma"]);
+        frame(cx, &pg);
+        assert!(painted(cx, w, &head).is_none(), "{what}: its head gone");
+        assert_eq!(jump_state(cx, &pg), (false, false, false), "{what}: the landing ended, its room let go");
+        let mut held = room(cx, &pg).0;
+        for f in 1..400 {
+            let d = Duration::from_millis(7);
+            pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+            cx.executor().advance_clock(d);
+            let ran = frame(cx, &pg);
+            let now = room(cx, &pg).0;
+            assert!(now <= held + 0.01, "{what}, frame {f}: the room never more: {held} → {now}");
+            assert_eq!(jump_state(cx, &pg), (false, false, false), "{what}, frame {f}: no landing held");
+            held = now;
+            if ran == 0 && pg.view.read_with(cx, |v, _| v.panes.flight.is_none() && !v.fx.pending().0) {
+                break;
+            }
+        }
+        find(cx, w, "");
+        rest(cx, &pg);
+        wheel_end_is_the_lists(cx, &pg, &what);
+    }
 }
