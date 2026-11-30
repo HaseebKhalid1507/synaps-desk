@@ -168,10 +168,11 @@ impl EditGuard {
         self.charge > self.budget
     }
 
-    /// A paste of `text` over `selected` bytes of `len`: within the cap,
-    /// and within the budget.
-    pub(crate) fn paste(&self, len: usize, selected: usize, text: usize) -> Pasted {
-        if len - selected.min(len) + text > self.cap() {
+    /// A paste of `text` bytes over `selected` bytes, the field `after` it
+    /// as its cap counts it: within the cap, and within the budget, which
+    /// counts the bytes.
+    pub(crate) fn paste(&self, after: usize, selected: usize, text: usize) -> Pasted {
+        if after > self.cap() {
             Pasted::Refuse
         } else if self.charge.saturating_add(Self::charge_of(selected, text, false)) > self.budget {
             Pasted::RebuildFirst
@@ -535,7 +536,7 @@ impl AppView {
             let s = self.field_input(f).read(cx);
             (s.value().len(), s.selected_range().len())
         };
-        match self.field_guard(f).paste(len, sel, text.len()) {
+        match self.field_guard(f).paste(len - sel.min(len) + text.len(), sel, text.len()) {
             Pasted::Go => {}
             Pasted::Refuse => {
                 self.field_guard(f).refused = true;
@@ -586,8 +587,8 @@ mod tests {
             assert!((fits + 1) * at_cap > budget, "one more passes");
             let full = g.cap();
             assert_eq!(g.paste(full, full, full), Pasted::Go, "a whole replacement");
-            assert_eq!(g.paste(full, 0, 1), Pasted::Refuse, "one byte past the cap");
-            assert_eq!(g.paste(full - 1, 0, 1), Pasted::Go, "at the cap");
+            assert_eq!(g.paste(full + 1, 0, 1), Pasted::Refuse, "one byte past the cap");
+            assert_eq!(g.paste(full, 0, 1), Pasted::Go, "at the cap");
             for _ in 0..fits {
                 g.charge += at_cap;
             }

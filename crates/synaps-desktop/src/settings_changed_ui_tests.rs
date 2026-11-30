@@ -7,7 +7,7 @@
 //!
 //! Each case's doc says what turns it red on the parent (`d547c50`).
 
-use gpui_kit::{AnyWindowHandle, Bounds, Pixels, TestAppContext, px};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Pixels, TestAppContext, px};
 use serde_json::{Value, json};
 
 use super::settings_continuity_tests::{
@@ -943,4 +943,141 @@ fn the_changed_chip_holds_at_the_cap_in_a_rebuilt_find(cx: &mut TestAppContext) 
     click(cx, w, "settings-changed-chip");
     assert!(drawn(cx, w, "settings-changed-chip on"), "the chip turns the filter on");
     assert_eq!(field_text(cx, &pg), format!("{text} @changed"), "the user's text whole, the filter's word after it");
+}
+
+/// The find's refusal, under it.
+const FIND_REFUSED: &str = "settings-find-note Not pasted: this field takes at most 256 bytes.";
+
+/// A kit action on the input focused, then frames.
+fn kit(cx: &mut TestAppContext, w: AnyWindowHandle, a: impl gpui_kit::Action) {
+    cx.update_window(w, |_, window, cx| window.dispatch_action(Box::new(a), cx)).expect("the window");
+    cx.run_until_parked();
+    settle(cx, w, 4);
+}
+
+/// `text` on the clipboard, pasted into the find over its selection.
+fn paste_find(cx: &mut TestAppContext, w: AnyWindowHandle, text: &str) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.to_string()));
+    kit(cx, w, gpui_kit::component::input::Paste);
+}
+
+/// The find's first character selected: its caret home, then one right,
+/// Shift held.
+fn select_first(cx: &mut TestAppContext, w: AnyWindowHandle) {
+    let mut vcx = gpui_kit::VisualTestContext::from_window(w, cx);
+    vcx.simulate_keystrokes("home shift-right");
+    settle(cx, w, 4);
+}
+
+fn find_charge(cx: &mut TestAppContext, pg: &Page) -> u32 {
+    pg.view.update(cx, |v, _| v.field_guard(crate::settings_editor::Field::Find).charge())
+}
+
+fn find_resets(cx: &mut TestAppContext, pg: &Page) -> u32 {
+    pg.view.update(cx, |v, _| v.field_guard(crate::settings_editor::Field::Find).resets)
+}
+
+/// Shady #124 R2-P3-1: the find takes by paste what it takes typed, on
+/// the input `case`. Its 256 bytes are its words' (the filter words have
+/// a room of their own), and the paste's cap counts them as its
+/// validator does: the field with the chip's word (257 bytes, 248 of
+/// words) copied whole and pasted into the empty find; one `a` of it
+/// replaced; both filters, a two-byte character replaced by a three-byte
+/// one (256 bytes of words, 274 in all). Refused: one byte of words more,
+/// and 257 bytes of words pasted whole. Charged: the bytes, the filter
+/// words' too. At the history's budget the find is reset first, on the
+/// same input, and the paste (both filters) made on it. Red on `63f4f4f`:
+/// every paste past 256 bytes in all is refused.
+fn the_find_pastes_as_it_types(cx: &mut TestAppContext, pg: &Page, case: &str) {
+    use crate::settings_editor::{EditGuard, FIND_BUDGET, FIND_CAP};
+    let w = pg.w;
+    let words = "a".repeat(248);
+    let whole = format!("{words} @changed");
+    type_find(cx, w, &words);
+    click(cx, w, "settings-changed-chip");
+    assert_eq!(field_text(cx, pg), whole, "{case}: the chip's word after the words");
+    // The chip took the focus: the find's back.
+    click(cx, w, "settings-find");
+    kit(cx, w, gpui_kit::component::input::SelectAll);
+    kit(cx, w, gpui_kit::component::input::Copy);
+    assert_eq!(clipboard(cx).as_deref(), Some(whole.as_str()), "{case}: copied whole");
+    type_find(cx, w, "");
+    let charged = find_charge(cx, pg);
+    kit(cx, w, gpui_kit::component::input::Paste);
+    assert_eq!(field_text(cx, pg), whole, "{case}: pasted whole");
+    assert!(drawn(cx, w, "settings-changed-chip on"), "{case}: the filter on");
+    assert!(!drawn(cx, w, FIND_REFUSED), "{case}: no note");
+    assert_eq!(
+        find_charge(cx, pg) - charged,
+        EditGuard::charge_of(0, whole.len(), false),
+        "{case}: its bytes charged, the filter word's too"
+    );
+    select_first(cx, w);
+    paste_find(cx, w, "b");
+    assert_eq!(field_text(cx, pg), format!("b{} @changed", "a".repeat(247)), "{case}: one `a` replaced");
+    // Both filters typed first (a filter word half typed is a word of
+    // the 256), then a space before them, then the words before that (a
+    // word typed against `@changed` would be one word with it).
+    type_find(cx, w, "@changed @waiting");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(w, cx);
+    vcx.simulate_keystrokes("home space home");
+    vcx.simulate_input(&format!("é{}", "a".repeat(253)));
+    settle(cx, w, 4);
+    assert_eq!(field_text(cx, pg), format!("é{} @changed @waiting", "a".repeat(253)), "{case}: typed, 255 bytes of words");
+    select_first(cx, w);
+    paste_find(cx, w, "日");
+    let at_cap = format!("日{} @changed @waiting", "a".repeat(253));
+    assert_eq!(field_text(cx, pg), at_cap, "{case}: 256 bytes of words, both filters");
+    assert!(!drawn(cx, w, FIND_REFUSED), "{case}: nothing refused");
+    paste_find(cx, w, "x");
+    assert_eq!(field_text(cx, pg), at_cap, "{case}: 257 bytes of words refused whole");
+    assert!(drawn(cx, w, FIND_REFUSED), "{case}: the note");
+    type_find(cx, w, "");
+    paste_find(cx, w, &"q".repeat(FIND_CAP + 1));
+    assert_eq!(field_text(cx, pg), "", "{case}: a query of 257 bytes refused whole");
+    // The history's budget: distinct whole replacements until the next
+    // one (both filters, over 256 bytes) passes it.
+    let both = format!("{} @changed @waiting", "a".repeat(FIND_CAP));
+    let input = pg.view.read_with(cx, |v, _| v.settings_find.entity_id());
+    let was = find_resets(cx, pg);
+    for i in 0.. {
+        assert!(i < 20, "{case}: the budget reached");
+        kit(cx, w, gpui_kit::component::input::SelectAll);
+        paste_find(cx, w, &format!("{i:03}{}", "n".repeat(FIND_CAP - 3)));
+        if find_charge(cx, pg) + EditGuard::charge_of(FIND_CAP, both.len(), false) > FIND_BUDGET {
+            break;
+        }
+    }
+    assert_eq!(find_resets(cx, pg), was, "{case}: no reset yet");
+    kit(cx, w, gpui_kit::component::input::SelectAll);
+    paste_find(cx, w, &both);
+    assert_eq!(find_resets(cx, pg), was + 1, "{case}: reset first");
+    assert_eq!(pg.view.read_with(cx, |v, _| v.settings_find.entity_id()), input, "{case}: on the same input");
+    assert_eq!(field_text(cx, pg), both, "{case}: then pasted");
+}
+
+/// [`the_find_pastes_as_it_types`] on the find's first input.
+#[gpui_kit::test]
+fn the_find_pastes_as_it_types_in_its_first_input(cx: &mut TestAppContext) {
+    let pg = page(cx, "find-paste", NARROW);
+    the_find_pastes_as_it_types(cx, &pg, "the first input");
+}
+
+/// [`the_find_pastes_as_it_types`] on the input made anew as the Settings
+/// tab closes (its validator built in `new_field`, not at the launch).
+#[gpui_kit::test]
+fn the_find_pastes_as_it_types_in_a_rebuilt_input(cx: &mut TestAppContext) {
+    let pg = page(cx, "find-paste-rebuilt", NARROW);
+    let w = pg.w;
+    type_find(cx, w, "bash");
+    let first = pg.view.read_with(cx, |v, _| v.settings_find.entity_id());
+    pg.view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == crate::tabs::Kind::Settings).expect("the Settings tab");
+        v.close_tab(ix);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    open_settings(cx, &pg);
+    assert_ne!(pg.view.read_with(cx, |v, _| v.settings_find.entity_id()), first, "the find's input made anew");
+    the_find_pastes_as_it_types(cx, &pg, "a rebuilt input");
 }

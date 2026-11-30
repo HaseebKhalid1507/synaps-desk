@@ -9,14 +9,45 @@
 //! P2-3). No portal (no session bus, a desktop without one): nothing is
 //! read, and gpui-base's word stays.
 
-use futures_lite::StreamExt as _;
-use gpui_kit::App;
+use std::pin::Pin;
+
+use futures_lite::{Stream, StreamExt as _};
+use gpui_kit::{App, AsyncApp};
 
 const DEST: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const IFACE: &str = "org.freedesktop.portal.Settings";
-const NAMESPACE: &str = "org.freedesktop.appearance";
-const KEY: &str = "reduced-motion";
+pub(crate) const NAMESPACE: &str = "org.freedesktop.appearance";
+pub(crate) const KEY: &str = "reduced-motion";
+
+/// A `SettingChanged` signal's body: its namespace, key and value, or
+/// none for a body of another shape.
+pub(crate) type Changed = Option<(String, String, zbus::OwnedVariant)>;
+
+/// The portal's Settings interface as the follower asks it: the session
+/// bus's ([`Bus`]), or the tests' own.
+pub(crate) trait Portal {
+    /// `SettingChanged`'s signals from now on (none: no subscription).
+    async fn listen(&self) -> Option<Pin<Box<dyn Stream<Item = Changed>>>>;
+    /// `method` (`ReadOne`, `Read`) asked for the motion key: its reply,
+    /// none for an error.
+    async fn ask(&self, method: &'static str) -> Option<zbus::OwnedVariant>;
+}
+
+/// The portal on the session bus.
+#[cfg_attr(test, allow(dead_code))]
+struct Bus(zbus::Proxy<'static>);
+
+impl Portal for Bus {
+    async fn listen(&self) -> Option<Pin<Box<dyn Stream<Item = Changed>>>> {
+        let signals = self.0.receive_signal("SettingChanged").await.ok()?;
+        Some(Box::pin(signals.map(|m| m.body().deserialize::<(String, String, zbus::OwnedVariant)>().ok())))
+    }
+
+    async fn ask(&self, method: &'static str) -> Option<zbus::OwnedVariant> {
+        self.0.call(method, &(NAMESPACE, KEY)).await.ok()
+    }
+}
 
 /// The preference read now and its changes followed (once, at the launch;
 /// never under the tests' scheduler, which no platform may wake).
@@ -25,33 +56,39 @@ pub(crate) fn follow(cx: &mut App) {
     cx.spawn(async move |cx| {
         let conn = zbus::Connection::session().await.ok()?;
         let proxy = zbus::Proxy::new(&conn, DEST, PATH, IFACE).await.ok()?;
-        // Listening before the first read: a change between the two is
-        // not lost.
-        let mut changes = proxy.receive_signal("SettingChanged").await.ok()?;
-        if let Some(r) = read(&proxy).await {
-            cx.update(|cx| crate::motion::os_reading(r, cx));
-        }
-        while let Some(m) = changes.next().await {
-            let Ok((ns, key, value)) = m.body().deserialize::<(String, String, zbus::OwnedVariant)>() else { continue };
-            if ns == NAMESPACE
-                && key == KEY
-                && let Some(r) = reduces(&value)
-            {
-                cx.update(|cx| crate::motion::os_reading(r, cx));
-            }
-        }
-        Some(())
+        run(&Bus(proxy), cx).await
     })
     .detach();
 }
 
+/// The follower on `portal`: listening first, so a change between the
+/// two is not lost; then the preference as it is now; then each change of
+/// the motion key, for as long as the portal signals. Every reading goes
+/// to [`crate::motion::os_reading`]; a reply or a signal that says
+/// nothing of it changes nothing.
+pub(crate) async fn run(portal: &impl Portal, cx: &mut AsyncApp) -> Option<()> {
+    let mut changes = portal.listen().await?;
+    if let Some(r) = read(portal).await {
+        cx.update(|cx| crate::motion::os_reading(r, cx));
+    }
+    while let Some(body) = changes.next().await {
+        if let Some((ns, key, value)) = body
+            && ns == NAMESPACE
+            && key == KEY
+            && let Some(r) = reduces(&value)
+        {
+            cx.update(|cx| crate::motion::os_reading(r, cx));
+        }
+    }
+    Some(())
+}
+
 /// The preference as the portal answers it now: `ReadOne` (its version
 /// 2), else the older `Read`, whose value is a variant in a variant.
-#[cfg_attr(test, allow(dead_code))]
-async fn read(proxy: &zbus::Proxy<'_>) -> Option<bool> {
-    let v: zbus::OwnedVariant = match proxy.call("ReadOne", &(NAMESPACE, KEY)).await {
-        Ok(v) => v,
-        Err(_) => proxy.call("Read", &(NAMESPACE, KEY)).await.ok()?,
+async fn read(portal: &impl Portal) -> Option<bool> {
+    let v = match portal.ask("ReadOne").await {
+        Some(v) => v,
+        None => portal.ask("Read").await?,
     };
     reduces(&v)
 }
