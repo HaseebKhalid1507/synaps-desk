@@ -368,6 +368,9 @@ fn fresh() -> std::io::Result<PathBuf> {
     let mut n = 0u32;
     loop {
         let d = base.join(format!("synaps-b5-desk-{}-{n}", std::process::id()));
+        // 0700 where the mode is the OS's; elsewhere the folder is the
+        // temp folder's, this user's.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
