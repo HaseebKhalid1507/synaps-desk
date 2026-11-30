@@ -917,3 +917,30 @@ fn the_changed_chip_holds_at_the_finds_caps(cx: &mut TestAppContext) {
         assert_eq!(field_text(cx, &pg), text, "{case}: the user's text again");
     }
 }
+
+/// Shady #124 P3-1, the rebuilt field: the find's input is made anew as
+/// its Settings tab closes (its text and history go); that input's cap
+/// counts the words' bytes too, so the chip's word fits at 248 bytes there
+/// as in the first. Red without it (mutant R16): the chip's word refused,
+/// the field left at 248 bytes.
+#[gpui_kit::test]
+fn the_changed_chip_holds_at_the_cap_in_a_rebuilt_find(cx: &mut TestAppContext) {
+    let pg = page(cx, "chip-rebuilt", NARROW);
+    let w = pg.w;
+    type_find(cx, w, "bash");
+    let first = pg.view.read_with(cx, |v, _| v.settings_find.entity_id());
+    pg.view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == crate::tabs::Kind::Settings).expect("the Settings tab");
+        v.close_tab(ix);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    open_settings(cx, &pg);
+    assert_ne!(pg.view.read_with(cx, |v, _| v.settings_find.entity_id()), first, "the find's input made anew");
+    let text = "a".repeat(248);
+    type_find(cx, w, &text);
+    assert_eq!(field_text(cx, &pg), text, "typed");
+    click(cx, w, "settings-changed-chip");
+    assert!(drawn(cx, w, "settings-changed-chip on"), "the chip turns the filter on");
+    assert_eq!(field_text(cx, &pg), format!("{text} @changed"), "the user's text whole, the filter's word after it");
+}

@@ -1121,6 +1121,21 @@ mod tests {
         assert_eq!(one(f, "ÉTé").map(|(_, h)| said(&f, &h, LABEL)), Some(vec!["Été".to_string()]));
     }
 
+    /// Shady #124 P3-1: a filter word the byte cut goes through is a filter,
+    /// never a word cut short (`@chan`). The find field's validator keeps
+    /// its words to 256 bytes, so only `Query::parse`'s own cut reaches
+    /// this: a second `@changed` (only the first has the filters' room)
+    /// past 250 bytes of words. Red without it (mutant R18): `@chan`
+    /// searched for.
+    #[test]
+    fn a_filter_word_the_cut_goes_through_is_no_word() {
+        let p = q(&format!("@changed {} @changed b", "a".repeat(250)));
+        assert_eq!(p.words().collect::<Vec<_>>(), vec!["a".repeat(250)], "the words kept: no `@chan`");
+        assert!(p.filter().changed, "the filter on");
+        assert_eq!(p.note(), Some(BYTES_NOTE), "the cut said");
+        assert_eq!(words_len(&format!("{} @changed @waiting", "a".repeat(256))), 256, "both filter words in their room");
+    }
+
     #[test]
     fn query_caps_hold() {
         let paste: String = (0..1000).map(|i| format!("w{i} ")).collect();
