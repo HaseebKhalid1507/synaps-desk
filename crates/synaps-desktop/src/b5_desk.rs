@@ -31,12 +31,32 @@
 //!   ([`Drafts::take`]), makes the task's one edit on the draft
 //!   (`append_step`: a step after the last; `append_text`: the note's text
 //!   with it appended; `keep: "all"`: every hunk kept), runs the
-//!   pre-check ([`Draft::handing`]) and builds §3.3's message, which
-//!   carries the notices that ride ([`Carry::HandBack`]). **`say` isn't
-//!   carried** ([`SAY`]): an edit is admitted only if all of the message is
-//!   its two lines and its notices (§3.3), so any other text would make it
-//!   ordinary text. Delivery isn't tracked here (D8b's memo): the eval
-//!   reads what reached the agent from the history.
+//!   pre-check ([`Draft::handing`]) and builds §3.3's message with `say`
+//!   in its line 1 (below), which carries the notices that ride
+//!   ([`Carry::HandBack`]). The reply is a `send`'s. Delivery isn't tracked
+//!   here (D8b's memo): the eval reads what reached the agent from the
+//!   history.
+//!
+//! **The say.** The protocol hands the edit back *with* `say` ("Go ahead
+//! with the plan as I left it."), in the one message: an edit is admitted
+//! only if all of the message is its two lines and its notices (§3.3), so
+//! the say can't be a line of its own, before or after. It goes in line 1,
+//! the line for people, as the first piece of its summary, before the
+//! pieces of what changed:
+//!
+//! ```text
+//! [block reserve edited r1] Reservations → Go ahead with the plan as I left it. · add “Also add `Loans.queue(isbn)`: the …
+//! ```
+//!
+//! **Never cut.** Line 1 cuts each piece at 40 characters and itself at 200
+//! (§3.3, [`message::build`]), so a say is at most one piece,
+//! [`SAY_MAX`]; and it leads the pieces, so the line's cut can only fall in
+//! what changed after it, never in the say (line 1 to the say's end is at
+//! most 171 characters: checked as the code is built). A say is taken
+//! trimmed, and refused, with why, if it is past [`SAY_MAX`], blank, or
+//! not one line of plain text (one [`ui_sanitize`] would change: a line
+//! break, a tab, a control or invisible character), before anything
+//! rides. Line 2, the edit itself, is as the desk builds it.
 //!
 //! **The file** is `block-desires.json` in `--state DIR` (kept), else in a
 //! folder of this process's own, removed at its end; owned (its lock) as
@@ -51,6 +71,7 @@ use std::sync::Arc;
 use cards_spec::block::message;
 use cards_spec::block::{Generation, ItemId, Ref};
 use cards_spec::board::{Board, State};
+use cards_spec::{Lines, ui_sanitize};
 use serde_json::{Value, json};
 use synaps_client::blocks::Body;
 
@@ -65,9 +86,24 @@ pub(crate) const PROTOCOL: &str = "b5-desk/1";
 pub(crate) const IMPL: &str = "synaps-desk D6b+D8 (desires::Desires; drafts::Draft: take, edit, pre-check, message)";
 /// The commit it was built from, if the build said (`SYNAPS_DESK_COMMIT`).
 pub(crate) const COMMIT: Option<&str> = option_env!("SYNAPS_DESK_COMMIT");
-/// Why a hand-back's `say` isn't in its message.
-pub(crate) const SAY: &str =
-    "not carried: an edit is admitted only if all of the message is its two lines and its notices (§3.3), so a hand-back is the edit alone";
+/// A hand-back's `say`, at most (module docs, "The say"): one piece of
+/// line 1's summary, which §3.3 cuts at this.
+pub(crate) const SAY_MAX: usize = cards_spec::SUMMARY_PIECE_MAX;
+// Line 1 up to the say's end, at its longest, fits the line: the cut at
+// 200 never reaches the say. The name is the title, or the id with none; a
+// card's ref (`card:` and 7) is shorter than a block's id; " → " counted
+// in bytes, more than its characters.
+const _: () = assert!(
+    "[block ".len()
+        + cards_spec::block::BLOCK_ID_MAX
+        + " edited r".len()
+        + (cards_spec::block::REVISIONS_MAX.ilog10() + 1) as usize
+        + "] ".len()
+        + cards_spec::block::TITLE_MAX
+        + " → ".len()
+        + SAY_MAX
+        <= message::EDIT_LINE_MAX
+);
 /// Carriers remembered as sent, at most (the desk's `SENT_MAX`).
 const SENT_MAX: usize = crate::rail_wishes::SENT_MAX;
 
@@ -296,12 +332,29 @@ impl Adapter {
         let mut drafts = Drafts::default();
         let draft = drafts.take(conv, &Arc::new(b.clone()), d.generation).map_err(refused)?;
         make_edit(draft, req.get("edit")).map_err(refused)?;
-        let (edit, l1) = draft.handing(&d.bound).map_err(refused)?;
+        let say = say_of(req).map_err(refused)?;
+        let (edit, mut l1) = draft.handing(&d.bound).map_err(refused)?;
+        l1.pieces.insert(0, say);
         let body = message::build(&edit, &l1.summary()).map_err(|e| refused(e.to_string()))?;
-        let mut out = self.ride(conv, history, &body, Carry::HandBack)?;
-        out["say"] = json!({"carried": false, "why": SAY});
-        Ok(out)
+        self.ride(conv, history, &body, Carry::HandBack)
     }
+}
+
+/// A hand-back's `say`, as line 1 carries it (module docs, "The say"), or
+/// why it can't.
+fn say_of(req: &Value) -> Result<String, String> {
+    let say = req.get("say").and_then(Value::as_str).ok_or("no say: a hand-back goes with what the user says")?.trim();
+    if say.is_empty() {
+        return Err("say is blank: a hand-back goes with what the user says".into());
+    }
+    if ui_sanitize(say, Lines::Single) != say {
+        return Err(format!("say {say:?} isn't one line of plain text: line 1 carries it as typed"));
+    }
+    let n = say.chars().count();
+    if n > SAY_MAX {
+        return Err(format!("say is {n} characters: line 1 carries one of at most {SAY_MAX} whole (§3.3 cuts a summary piece there)"));
+    }
+    Ok(say.to_string())
 }
 
 /// The task's one edit (`desk.py`'s `hand_back`) made on `d`.
