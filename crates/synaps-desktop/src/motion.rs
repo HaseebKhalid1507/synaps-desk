@@ -68,15 +68,44 @@ impl Level {
     }
 
     /// The kit's own motion follows (`cx.set_reduce_motion`): a pinned
-    /// level wins over the OS; unset, the OS's stays.
+    /// level wins over the OS; unset, the OS's stays. The first pin keeps
+    /// what the flag said before it, the OS's word ([`Os`]).
     pub(crate) fn apply(cx: &mut App) {
         if let Some(l) = cx.try_global::<Setting>().and_then(|s| s.level) {
+            if cx.try_global::<Os>().is_none() {
+                let os = cx.reduce_motion();
+                cx.set_global(Os(os));
+            }
             cx.set_reduce_motion(l != Level::Full);
         }
         // A global: cached views don't see it change (the app's view is one).
         cx.refresh_windows();
     }
+
+    /// Nothing pinned any more (Motion's reset, PLAN §2.3): the level is the
+    /// OS's again. The kit follows the OS only while its flag holds what it
+    /// last wrote there (gpui-base `reduce_motion.rs`: "an application owns
+    /// the flag once it sets it"), so the flag goes back to the OS's word
+    /// from before the first pin, and the OS is read again.
+    pub(crate) fn follow_os(cx: &mut App) {
+        let mut st = cx.try_global::<Setting>().copied().unwrap_or_default();
+        st.level = None;
+        cx.set_global(st);
+        if let Some(Os(os)) = cx.try_global::<Os>().copied() {
+            cx.set_reduce_motion(os);
+            cx.remove_global::<Os>();
+        }
+        gpui_kit::base::apply_system_reduce_motion(cx);
+        cx.refresh_windows();
+    }
 }
+
+/// What the kit's reduced-motion flag said (the OS's word, as gpui-base
+/// wrote it) before the app first pinned a level over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Os(pub(crate) bool);
+
+impl Global for Os {}
 
 /// Why the level cannot be chosen in Settings this run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -246,7 +246,6 @@ impl RowId {
         settings::ALL.iter().position(|d| d.key == key).map(|i| RowId::new(Scope::Daemon, i as u8))
     }
 
-    #[cfg(test)]
     pub(crate) fn app(k: crate::settings_saved::AppKey) -> RowId {
         RowId::new(Scope::App, k as u8)
     }
@@ -317,9 +316,21 @@ impl Lock {
     }
 }
 
+/// What the file says of a row's key (PLAN §2.3, the raw binding): set
+/// explicitly (changed, whatever its value), unset (its default), or not
+/// known here (a remote daemon's, a dash that's down). Unknown is not unset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Bound {
+    #[default]
+    Unset,
+    Set,
+    Unknown,
+}
+
 /// A value's afterglow (motion.md §6.8), as `saved_glow` keeps it: the
 /// value's hash, whether it was being sent, when its glow begins, and the
-/// app write it waits for (its generation + 1; 0: none).
+/// app write it waits for (its generation + 1; 0: none; [`Glow::PANELS`]:
+/// the panels' write, which starts it as it lands).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Glow {
     pub hash: u64,
@@ -331,6 +342,11 @@ pub(crate) struct Glow {
 }
 
 const _: () = assert!(size_of::<Glow>() == 40);
+
+impl Glow {
+    /// Waiting for the panels' write (text size, a fold), not an app batch.
+    pub(crate) const PANELS: u64 = u64::MAX;
+}
 
 /// A row as the list shows it. Its strings are `&'static` but for a
 /// provider's or a plugin's name and the shown value.
@@ -355,6 +371,8 @@ pub(crate) struct RowState {
     pub shown: SharedString,
     pub evidence: Evidence,
     pub glow: Glow,
+    /// Its key's binding (App and Daemon rows; Session and Info: unset).
+    pub bound: Bound,
 }
 
 const _: () = assert!(size_of::<RowState>() <= 264);
@@ -376,7 +394,18 @@ impl RowState {
             shown: SharedString::default(),
             evidence: Evidence::Unobserved,
             glow: Glow::default(),
+            bound: Bound::Unset,
         }
+    }
+
+    /// Set explicitly: changed (PLAN §2.3). Session rows never claim it.
+    pub(crate) fn changed(&self) -> bool {
+        self.bound == Bound::Set && matches!(self.id.scope, Scope::App | Scope::Daemon)
+    }
+
+    /// An observed wait (PLAN §2.1): only Split panes and idle exit have one.
+    pub(crate) fn waits(&self) -> bool {
+        matches!(self.evidence, Evidence::Waits { .. })
     }
 
     pub(crate) fn label(&self) -> &str {
@@ -526,11 +555,75 @@ pub(crate) struct Inventory {
     pub lines: [SharedString; 7],
     /// The snapshot's providers and plugins past their caps, not rows.
     pub over: [u16; 2],
+    /// What is changed, what can't be read, what waits (PLAN §1.3, §1.4).
+    pub changes: Changes,
 }
 
 impl Default for Inventory {
     fn default() -> Self {
-        Inventory { rows: Vec::with_capacity(MAX_ROWS), gate: None, lines: Default::default(), over: [0, 0] }
+        Inventory { rows: Vec::with_capacity(MAX_ROWS), gate: None, lines: Default::default(), over: [0, 0], changes: Changes::default() }
+    }
+}
+
+/// The rows changed (set explicitly, PLAN §2.3), those whose binding can't
+/// be read here, and those with an observed wait; and where the changed
+/// ones are, as bits: each section ([`Section::ix`]), each TUI category
+/// ([`CATS`]' order, Daemon config's and More's together) and each
+/// [`Sub`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    pub changed: u16,
+    pub unread: u16,
+    pub waiting: u16,
+    pub sections: u8,
+    pub cats: u8,
+    pub subs: u16,
+}
+
+impl Changes {
+    fn of(rows: &[RowState]) -> Changes {
+        let mut c = Changes::default();
+        for r in rows {
+            if r.waits() {
+                c.waiting += 1;
+            }
+            if r.bound == Bound::Unknown && r.id.scope == Scope::Daemon {
+                c.unread += 1;
+            }
+            if !r.changed() {
+                continue;
+            }
+            c.changed += 1;
+            c.sections |= 1 << r.section.ix();
+            if let Some(k) = r.cat {
+                c.cats |= 1 << cat_ix(k);
+            }
+            if let Some(x) = r.sub {
+                c.subs |= 1 << x as u16;
+            }
+        }
+        c
+    }
+
+    /// Section `s` has changed rows.
+    pub(crate) fn in_section(&self, s: Section) -> bool {
+        self.sections & 1 << s.ix() != 0
+    }
+
+    /// The tree's entry `n` holds changed rows (Daemon config's group:
+    /// Config's and More's).
+    pub(crate) fn in_node(&self, n: Node) -> bool {
+        match n {
+            Node::Section(Section::Config) => self.in_section(Section::Config) || self.in_section(Section::More),
+            Node::Section(s) => self.in_section(s),
+            Node::Cat(k) => self.cats & 1 << cat_ix(k) != 0,
+            Node::Sub(x) => self.subs & 1 << x as u16 != 0,
+        }
+    }
+
+    /// Scope tab `t` lists changed rows.
+    pub(crate) fn in_scope(&self, t: ScopeTab) -> bool {
+        t.sections().iter().any(|&s| self.in_section(s))
     }
 }
 
@@ -692,6 +785,11 @@ impl Inventory {
                     r.effect = crate::settings_effect::effect_of(key, src.version);
                     r.evidence = crate::settings_effect::evidence(key, raw, &seen);
                 }
+                // The dash's value, else the file as read here, else unknown.
+                r.bound = match snap {
+                    Some(_) => bound_of(raw.is_some()),
+                    None => reference_bound(src.reference, key),
+                };
                 rows.push(r);
             }
         }
@@ -707,6 +805,7 @@ impl Inventory {
                     Lock::TuiOnly
                 });
                 r.shown = reference_shown(src.reference, d.key);
+                r.bound = reference_bound(src.reference, d.key);
                 rows.push(r);
             }
         }
@@ -745,7 +844,23 @@ impl Inventory {
                 r.glow = glows[i];
             }
         }
+        self.changes = Changes::of(&self.rows);
         debug_assert!(self.rows.len() <= MAX_ROWS);
+    }
+
+    /// The app rows' bindings, the keys the settings file sets (PLAN §2.3),
+    /// and Split panes' evidence (the file's next launch against this
+    /// one's; none while a variable pins it): after [`Inventory::build`].
+    pub(crate) fn bind(&mut self, bound: crate::settings_saved::AppKeySet, split: Evidence) {
+        use crate::settings_saved::AppKey;
+        for r in self.rows.iter_mut().filter(|r| r.id.scope == Scope::App) {
+            let Some(&k) = AppKey::ALL.get(usize::from(r.id.ix)) else { continue };
+            r.bound = bound_of(bound.has(k));
+            if k == AppKey::Split && r.lock.is_none() {
+                r.evidence = split;
+            }
+        }
+        self.changes = Changes::of(&self.rows);
     }
 
     /// Section `s`'s entries past its cap (Providers, Plugins).
@@ -758,7 +873,6 @@ impl Inventory {
     }
 
     /// Row `id`, if it is in the list.
-    #[cfg(test)]
     pub(crate) fn row(&self, id: RowId) -> Option<&RowState> {
         self.rows.iter().find(|r| r.id == id)
     }
@@ -779,12 +893,25 @@ impl Inventory {
     /// owned string once, with its header).
     #[cfg(test)]
     pub(crate) fn retained(&self) -> usize {
-        let Inventory { rows, gate, lines, over: _ } = self;
+        let Inventory { rows, gate, lines, over: _, changes: _ } = self;
         size_of::<Self>()
             + rows.capacity() * size_of::<RowState>()
             + rows.iter().map(RowState::heap).sum::<usize>()
             + gate.as_ref().map_or(0, |g| g.len() + 16)
             + lines.iter().map(|l| l.len() + 16).sum::<usize>()
+    }
+}
+
+fn bound_of(set: bool) -> Bound {
+    if set { Bound::Set } else { Bound::Unset }
+}
+
+/// A daemon key's binding as a local config read here says it: unknown
+/// when it wasn't read (a remote daemon, a file that can't be read).
+fn reference_bound(r: Option<&Reference>, key: &str) -> Bound {
+    match r.map(|r| &r.values) {
+        Some(Ok(_)) => bound_of(r.and_then(|r| r.get(key)).is_some()),
+        _ => Bound::Unknown,
     }
 }
 
@@ -938,7 +1065,14 @@ impl Results {
         if walk(search) {
             walk(search);
         }
-        let on = !search.query().is_empty();
+        // The filters (PLAN §1.7, PR 8), and the words: and.
+        let f = search.query().filter();
+        for (r, found) in inv.rows.iter().zip(found.iter_mut()) {
+            if (f.changed && !r.changed()) || (f.waiting && !r.waits()) {
+                *found = None;
+            }
+        }
+        let on = !search.query().is_blank();
         self.items.clear();
         (self.counts, self.scopes, self.cats, self.subs) = ([0; 7], [0; 4], [0; 8], [0; 10]);
         let mut best = Best { sections: [Rank::MAX; 7], cats: [[Rank::MAX; 8]; 2], subs: [Rank::MAX; 10] };

@@ -26,7 +26,9 @@
 //!   typo.
 //! - **Once a query.** A row is matched when the query changes or its
 //!   strings do, never because the page draws again ([`Search`]).
-//! - Until PR 8 an `@word` is an ordinary word.
+//! - **Filters** (PR 8): `@changed` and `@waiting`, as whole words (ASCII
+//!   case-insensitive), are the Changed and the Waiting filters, never
+//!   searched as words ([`Filter`]); any other `@word` is an ordinary word.
 
 use std::mem::size_of;
 
@@ -72,8 +74,38 @@ pub(crate) enum Cut {
     Words,
 }
 
+/// The filters a query holds (PLAN §1.7, PR 8): `@changed`, the rows set
+/// explicitly; `@waiting`, the rows with an observed wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Filter {
+    pub changed: bool,
+    pub waiting: bool,
+}
+
+impl Filter {
+    pub(crate) fn any(self) -> bool {
+        self.changed || self.waiting
+    }
+}
+
+/// The Changed filter's word.
+pub(crate) const CHANGED: &str = "@changed";
+/// The Waiting filter's word.
+pub(crate) const WAITING: &str = "@waiting";
+
+/// `text` with filter word `word` on or off: every token of it (ASCII
+/// case-insensitive) taken out, then, on, put at the end. The other words
+/// keep their order, one space apart.
+pub(crate) fn with_word(text: &str, word: &str, on: bool) -> String {
+    let mut out: Vec<&str> = text.split_whitespace().filter(|w| !w.eq_ignore_ascii_case(word)).collect();
+    if on {
+        out.push(word);
+    }
+    out.join(" ")
+}
+
 /// A query: its first 256 bytes (trimmed) and its first 16 words, as spans
-/// of them.
+/// of them, and its filters.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Query {
     text: [u8; MAX_BYTES],
@@ -81,14 +113,22 @@ pub(crate) struct Query {
     spans: [(u16, u16); MAX_WORDS],
     n: u8,
     cut: Cut,
+    filter: Filter,
 }
 
-// PLAN §3.6's 256 B and 16 spans of 4 B, plus the length, the count and
-// the cut.
-const _: () = assert!(size_of::<Query>() == MAX_BYTES + MAX_WORDS * 4 + 4);
+// PLAN §3.6's 256 B and 16 spans of 4 B, plus the length, the count, the
+// cut and the two filters.
+const _: () = assert!(size_of::<Query>() == MAX_BYTES + MAX_WORDS * 4 + 6);
 
 impl Query {
-    pub(crate) const EMPTY: Query = Query { text: [0; MAX_BYTES], len: 0, spans: [(0, 0); MAX_WORDS], n: 0, cut: Cut::None };
+    pub(crate) const EMPTY: Query = Query {
+        text: [0; MAX_BYTES],
+        len: 0,
+        spans: [(0, 0); MAX_WORDS],
+        n: 0,
+        cut: Cut::None,
+        filter: Filter { changed: false, waiting: false },
+    };
 
     /// `typed`, trimmed, its first 256 bytes (to a character) and their
     /// first 16 words. A word of separators alone is no word.
@@ -109,6 +149,14 @@ impl Query {
             if word.bytes().all(is_sep) {
                 continue;
             }
+            if word.eq_ignore_ascii_case(CHANGED) {
+                q.filter.changed = true;
+                continue;
+            }
+            if word.eq_ignore_ascii_case(WAITING) {
+                q.filter.waiting = true;
+                continue;
+            }
             if usize::from(q.n) == MAX_WORDS {
                 q.cut = Cut::Words;
                 break;
@@ -120,8 +168,18 @@ impl Query {
         q
     }
 
+    /// No word to search (a filter may be on: [`Query::is_blank`]).
     pub(crate) fn is_empty(&self) -> bool {
         self.n == 0
+    }
+
+    /// Nothing asked: no word and no filter.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.n == 0 && !self.filter.any()
+    }
+
+    pub(crate) fn filter(&self) -> Filter {
+        self.filter
     }
 
     /// The text kept, as typed.
@@ -165,6 +223,7 @@ impl std::fmt::Debug for Query {
             .field("text", &self.text())
             .field("words", &self.words().collect::<Vec<_>>())
             .field("cut", &self.cut)
+            .field("filter", &self.filter)
             .finish()
     }
 }

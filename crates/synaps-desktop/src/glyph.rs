@@ -511,12 +511,26 @@ impl AssetSource for Sprites {
         if path.starts_with("lock/") {
             return Ok(crate::lock::svg(path).map(|s| Cow::Owned(s.into_bytes())));
         }
+        if path == RESET {
+            return Ok(Some(Cow::Borrowed(RESET_SVG.as_bytes())));
+        }
         Ok(parse_cut(path).map(|(g, k)| Cow::Owned(svg_cut(g, k).into_bytes())))
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
         Ok(Glyph::ALL.into_iter().filter_map(Glyph::sprite).filter(|p| p.starts_with(path)).map(SharedString::from).collect())
     }
+}
+
+/// Settings' reset mark, ↺ (PLAN §1.6.1: the fonts carry none): an
+/// anticlockwise open circle and its arrowhead, 12 px, stroked as the
+/// glyphs are (1.25 px at 12), tinted by its text colour.
+pub(crate) const RESET: &str = "mark/reset.svg";
+const RESET_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24"><path d="M1 4v6h6M3.51 15a9 9 0 1 0 2.13-9.36L1 10" fill="none" stroke="#000" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+
+/// [`RESET`] in `color`.
+pub(crate) fn reset_mark(color: Hsla) -> Svg {
+    svg().path(RESET).flex_none().size(px(12.)).text_color(color)
 }
 
 /// A row's lead column (design.md §3): `m.lead` wide (12·r and the gap of

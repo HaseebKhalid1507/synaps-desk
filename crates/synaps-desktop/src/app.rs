@@ -6966,6 +6966,14 @@ impl AppView {
         self.set_panels(p, cx);
     }
 
+    /// Settings row `k`'s panel key (text size, a fold) written `null`
+    /// with the next panels save (a reset, PLAN §2.3); its value is the
+    /// caller's to set back to the default first.
+    pub(crate) fn panels_reset(&mut self, k: crate::settings_saved::AppKey, cx: &mut Context<Self>) {
+        self.panels_changed(self.panels, cx);
+        self.panels_dirty = self.panels_dirty.or(theme::PanelKeys::reset_of(k));
+    }
+
     /// New panel states, saved [`SAVE_DELAY`] after the last change.
     fn set_panels(&mut self, p: theme::Panels, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.panels, p);
@@ -7106,6 +7114,22 @@ impl AppView {
                 for r in written.into_iter().flatten() {
                     self.settings.wrote.put(r);
                 }
+                // What the file sets now (PLAN §2.3): a reset's key unset.
+                // A row waiting for this write glows as it lands.
+                use crate::settings_saved::AppKey;
+                let now = self.fx.now();
+                for (on, k) in [(keys.text_size, AppKey::TextSize), (keys.rail, AppKey::Rail), (keys.right, AppKey::Right)] {
+                    if on {
+                        self.settings.bound.set(k, !keys.resets(k));
+                        self.settings.touched.set(k, true);
+                        let id = crate::settings_rows::RowId::app(k);
+                        if let Some(g) = self.settings.view.get_mut().as_mut().and_then(|v| v.inv.row_mut(id)).map(|r| &mut r.glow)
+                            && g.wait == crate::settings_rows::Glow::PANELS
+                        {
+                            (g.since, g.wait) = (Some(now), 0);
+                        }
+                    }
+                }
                 if let Some(n) = self.settings.panels_note.as_mut() {
                     n.keys &= !keys.rows();
                     if n.keys == 0 {
@@ -7126,8 +7150,7 @@ impl AppView {
         self.views_changed(cx);
     }
 
-    /// Tests: the panel keys still to be written, waiting or out.
-    #[cfg(test)]
+    /// The panel keys still to be written, waiting or out.
     pub(crate) fn panels_pending(&self) -> theme::PanelKeys {
         self.panels_dirty.or(self.panels_out.as_ref().map_or_else(Default::default, |o| o.0))
     }
