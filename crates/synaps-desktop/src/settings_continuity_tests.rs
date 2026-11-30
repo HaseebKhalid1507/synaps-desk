@@ -1153,6 +1153,7 @@ fn full_help_and_the_prompt_body_are_readable(cx: &mut TestAppContext) {
     heard(cx, w, &pg.view, vec![session_view(Some(&prompt))]);
     find(cx, w, "prompt");
     let body = format!("system-prompt = {prompt}");
+    wheel_to(cx, w, "row session-system");
     assert!(drawn(cx, w, "locked system_prompt = custom") && drawn(cx, w, &body), "this session's prompt, every word, in the well");
     let well = bounds(cx, w, &body);
     let (shown, max) = (f32::from(well.size.height), pg.view.read_with(cx, |v, _| -f32::from(v.bars.prompt.scroll.max_offset().y)));

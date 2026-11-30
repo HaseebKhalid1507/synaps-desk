@@ -2497,6 +2497,9 @@ pub struct AppView {
     /// Each view pane's width, as its pane's draw laid it out
     /// ([`crate::views::pane_slot`]).
     pub(crate) view_width: [f32; 2],
+    /// Each view pane's height, as its pane's draw laid it out: under the
+    /// top bar (Settings' head goes compact under 760, PLAN §1.2).
+    pub(crate) view_height: [f32; 2],
     /// Where each segmented control's segments were laid out last frame
     /// (their bar springs between them).
     pub(crate) seg_places: std::rc::Rc<RefCell<HashMap<u64, (f32, f32)>>>,
@@ -2665,6 +2668,12 @@ pub struct AppView {
     /// Every key's presses: an entered card's keys act on new ones only
     /// ([`crate::ask_keys::Presses`]).
     pub(crate) ask_presses: crate::ask_keys::Presses,
+    /// The key on its way is an Esc that came in while a text field
+    /// composed (an IME's marked text, [`AppView::composing_now`]): read as
+    /// it came in, before any binding ran ([`AppView::intercept_keys`]),
+    /// so before the kit's `Escape` ends the composition, and on the path
+    /// where no binding runs. The IME's key (Shady #122 R2-P2-2).
+    pub(crate) esc_ime: bool,
     /// The blocks taken and held on this desk, by session (D8,
     /// [`crate::drafts`]): shared by the panes showing a session.
     pub(crate) block_drafts: crate::drafts::Drafts,
@@ -3237,6 +3246,7 @@ impl AppView {
             settings_pane: i.settings_pane,
             usage_pane: i.usage_pane,
             view_width: [0.; 2],
+            view_height: [0.; 2],
             seg_places: Default::default(),
             link: Default::default(),
             conn_dy: 0.,
@@ -3308,6 +3318,7 @@ impl AppView {
             #[cfg(test)]
             edit_sends: Vec::new(),
             ask_presses: Default::default(),
+            esc_ime: false,
             block_drafts: Default::default(),
             #[cfg(test)]
             desires: None,
@@ -9635,6 +9646,7 @@ impl AppView {
         let closing = self.panes.flight.as_ref().is_some_and(|f| f.ghosts.contains(&self.panes.cur.id));
         let shown_view = view.filter(|k| *k != crate::tabs::Kind::Session).map(|k| {
             self.view_width[crate::views::pane_slot(k)] = view_pane;
+            self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;
             let pane = AnyView::from(self.pane(k).clone()).cached(StyleRefinement::default().size_full());
             if closing { pane.into_any_element() } else { crate::views::apart(pane).into_any_element() }
         });
@@ -11038,7 +11050,16 @@ impl Render for AppView {
                 if this.picker_open && ev.keystroke.key == "escape" {
                     this.close_picker(window, cx);
                     cx.stop_propagation();
+                } else if ev.keystroke.key == "escape" && !this.esc_ime && this.settings_menu_close(cx) {
+                    // Settings' crumb menu, over an open row or a field
+                    // being edited: the menu alone (Shady #122 P2-3). Not
+                    // an Esc that came in mid composition, in any text field
+                    // ([`AppView::esc_ime`]): the IME's. Neither the menu
+                    // nor what is under it hears that one; the next Esc, the
+                    // composition over, is theirs, in this order (R2-P2-2).
+                    cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"
+                    && !this.esc_ime
                     && (this.gear_menu || this.settings.editing.is_some() || this.settings_opened().is_some())
                 {
                     // The gear's menu, a settings field (left as it was) or an open row.

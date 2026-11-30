@@ -91,8 +91,11 @@ impl AppView {
         }
         drop(places);
         let sink = self.seg_places.clone();
+        // In its column, or its row's body under 640: a segment that
+        // doesn't fit is cut, its label with `…`.
         let mut seg = h_flex()
             .relative()
+            .max_w_full()
             .h(px(28.))
             .bg(ground(p, false, Under::Rest))
             .debug_selector(|| format!("choice {id} = {}", current.unwrap_or("none")))
@@ -131,6 +134,7 @@ impl AppView {
                     .id((id, i))
                     .debug_selector(|| format!("choice {id} {o}"))
                     .relative()
+                    .min_w_0()
                     .h_full()
                     .px(px(12.))
                     .flex()
@@ -146,7 +150,13 @@ impl AppView {
                     // Pressed (fluid.md §3.9): state, in the frame the
                     // pointer goes down.
                     .active(|d| d.bg(ground(p, on, Under::Press)))
-                    .child(mono(o.clone(), 13., color).debug_selector(|| format!("label {id} {o} {}", hex(color))))
+                    .child(
+                        mono(o.clone(), 13., color)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .debug_selector(|| format!("label {id} {o} {}", hex(color))),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| this.settings_pick(what, &v, cx))),
             );
         }
@@ -176,6 +186,7 @@ impl AppView {
             // The dropdown's replacement, under its name: it opens the row's
             // wrapping segments.
             .debug_selector(move || format!("dropdown {id}"))
+            .max_w_full()
             .h(px(28.))
             .px(px(10.))
             .gap(px(8.))
@@ -183,8 +194,8 @@ impl AppView {
             .items_center()
             .cursor_pointer()
             .hover(|d| d.bg(ground(p, false, Under::Hover)))
-            .child(mono(shown, 13., fg).debug_selector(move || format!("choice {id} = {said}")))
-            .child(mono("▾", 12., p.ctl_dim).debug_selector(move || format!("fg {id} {} {}", hex(fg), hex(p.ctl_dim))))
+            .child(mono(shown, 13., fg).min_w_0().overflow_hidden().text_ellipsis().debug_selector(move || format!("choice {id} = {said}")))
+            .child(mono("▾", 12., p.ctl_dim).flex_none().debug_selector(move || format!("fg {id} {} {}", hex(fg), hex(p.ctl_dim))))
             .on_click(cx.listener(move |this, _, _, cx| this.settings_open(slot, cx)))
             .into_any_element()
     }
@@ -201,7 +212,7 @@ impl AppView {
         p: &Palette,
         cx: &ViewCx,
     ) -> AnyElement {
-        let mut wrap = h_flex().flex_wrap().gap(px(4.)).justify_end().max_w(px(CONTROL + 120.));
+        let mut wrap = h_flex().flex_wrap().gap(px(4.)).justify_end().max_w(px(CONTROL + 120.)).min_w_0();
         for (i, o) in opts.iter().enumerate() {
             let on = current == Some(o.as_ref());
             let v = o.clone();
@@ -328,6 +339,7 @@ impl AppView {
             .id(id)
             .relative()
             .w(px(CONTROL))
+            .max_w_full()
             .h(px(28.))
             .px(px(10.))
             .gap(px(8.))

@@ -1,14 +1,17 @@
-//! Settings' rows, as plain data (settings-overhaul PLAN v3.2 §1.1, §1.5,
-//! §3.3, §3.5, §3.6; PR 6).
+//! Settings' rows, as plain data (settings-overhaul PLAN v3.2 §1.1, §1.4,
+//! §1.5, §1.7, §3.3, §3.5, §3.6; PRs 6 and 7).
 //!
 //! [`Inventory::build`] reads what each row shows from the app's state
 //! ([`Sources`]) into [`RowState`]s, once each time a value changes (a dash
 //! reply, a session's view, an app write), never because the page draws.
-//! [`Results::of`] walks them through the find, in the page's order, into
-//! the list's items: today's seven groups as sections ([`Section`]), the
-//! daemon's rows under their TUI categories, each found row once. The page
-//! builds only the items the list shows. [`place_head`] places the sticky
-//! crumb over the list (sticky.rs's `place`, for heads).
+//! [`Results::of_in`] walks them through the find, in the chosen scope's
+//! order ([`ScopeTab`]), into the list's items: today's seven groups as
+//! sections ([`Section`]), each under its categories (the daemon's TUI
+//! ones, [`Cat`]; this app's and this session's own, [`Sub`]), each found
+//! row once; searching, the groups by their best row. It counts what each
+//! scope and each category found, for the scope bar and the [`Tree`]. The
+//! page builds only the items the list shows. [`place_head`] places the
+//! sticky crumb over the list (sticky.rs's `place`, for heads).
 //!
 //! Every container is reserved once to its cap (§3.6 Part 1), and
 //! [`Inventory::retained`] and [`Results::retained`] count what each holds.
@@ -76,6 +79,119 @@ impl Section {
             Section::More => "More daemon config",
             Section::Providers => "Providers",
             Section::Plugins => "Plugins",
+        }
+    }
+}
+
+/// This app's and this session's own categories (PLAN §1.4), each a head
+/// in the list and an entry in the tree. The daemon's are its TUI's
+/// ([`Cat`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum Sub {
+    Look,
+    Cards,
+    Layout,
+    Remote,
+    Usage,
+    Advanced,
+    Model,
+    Limits,
+    Prompt,
+    Cache,
+}
+
+impl Sub {
+    pub(crate) const APP: [Sub; 6] = [Sub::Look, Sub::Cards, Sub::Layout, Sub::Remote, Sub::Usage, Sub::Advanced];
+    pub(crate) const SESSION: [Sub; 4] = [Sub::Model, Sub::Limits, Sub::Prompt, Sub::Cache];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Sub::Look => "Look",
+            Sub::Cards => "Cards",
+            Sub::Layout => "Layout",
+            Sub::Remote => "Remote daemon",
+            Sub::Usage => "Usage",
+            Sub::Advanced => "Advanced",
+            Sub::Model => "Model",
+            Sub::Limits => "Limits",
+            Sub::Prompt => "Prompt",
+            Sub::Cache => "Cache",
+        }
+    }
+
+    /// An app row's, by its key.
+    fn of_app(k: crate::settings_saved::AppKey) -> Sub {
+        use crate::settings_saved::AppKey as K;
+        match k {
+            K::Theme | K::Accent | K::TextSize | K::Motion | K::Spinner => Sub::Look,
+            K::Notify | K::Remember => Sub::Cards,
+            K::Rail | K::Right | K::Split => Sub::Layout,
+            K::DaemonLabel | K::DashUrl => Sub::Remote,
+            K::UsageRange | K::UsageHost => Sub::Usage,
+            K::PickersSource => Sub::Advanced,
+        }
+    }
+
+    /// A session row's, by its place ([`RowId`]'s): model and thinking,
+    /// the seven limits, the prompt, keep-warm.
+    fn of_session(ix: u8) -> Sub {
+        match ix {
+            0 | 1 => Sub::Model,
+            2..=8 => Sub::Limits,
+            9 => Sub::Prompt,
+            _ => Sub::Cache,
+        }
+    }
+}
+
+/// The daemon's categories' places in [`CATS`] (a count's slot).
+fn cat_ix(c: Cat) -> usize {
+    CATS.iter().position(|&x| x == c).unwrap_or(0)
+}
+
+/// The scope bar's choice (PLAN §1.3, §1.7): every scope, or one. A scope
+/// lists its own section (Daemon: its config, then the connection it is
+/// reached by, §1.4); its count is its settings' (a fact is no setting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum ScopeTab {
+    #[default]
+    All,
+    App,
+    Session,
+    Daemon,
+}
+
+impl ScopeTab {
+    pub(crate) const ALL: [ScopeTab; 4] = [ScopeTab::All, ScopeTab::App, ScopeTab::Session, ScopeTab::Daemon];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            ScopeTab::All => "All",
+            ScopeTab::App => "App",
+            ScopeTab::Session => "Session",
+            ScopeTab::Daemon => "Daemon",
+        }
+    }
+
+    /// The sections it lists, in its order: All, the page's.
+    pub(crate) fn sections(self) -> &'static [Section] {
+        match self {
+            ScopeTab::All => &Section::ALL,
+            ScopeTab::App => &[Section::App],
+            ScopeTab::Session => &[Section::Session],
+            ScopeTab::Daemon => &[Section::Config, Section::More, Section::Connection, Section::Providers, Section::Plugins],
+        }
+    }
+
+    /// Row `r` is one of its settings (counted).
+    pub(crate) fn counts(self, r: &RowState) -> bool {
+        match self {
+            ScopeTab::All => r.id.scope != Scope::Info,
+            ScopeTab::App => r.id.scope == Scope::App,
+            ScopeTab::Session => r.id.scope == Scope::Session,
+            ScopeTab::Daemon => r.id.scope == Scope::Daemon,
         }
     }
 }
@@ -224,6 +340,8 @@ pub(crate) struct RowState {
     pub section: Section,
     /// Its TUI category (the daemon's rows).
     pub cat: Option<Cat>,
+    /// Its own category (this app's and this session's rows).
+    pub sub: Option<Sub>,
     pub effect: Option<Effect>,
     pub lock: Option<Lock>,
     pub label: &'static str,
@@ -247,6 +365,7 @@ impl RowState {
             id,
             section,
             cat: None,
+            sub: None,
             effect: None,
             lock: None,
             label,
@@ -519,6 +638,7 @@ impl Inventory {
         // This app's rows.
         for (i, ((label, key, help), (value, lock))) in APP_ROWS.iter().zip(&src.app).enumerate() {
             let mut r = RowState::new(RowId::new(Scope::App, i as u8), Section::App, label, key, help);
+            r.sub = crate::settings_saved::AppKey::ALL.get(i).copied().map(Sub::of_app);
             r.shown = capped(value, SHOWN_MAX);
             r.lock = *lock;
             r.effect = None;
@@ -528,6 +648,7 @@ impl Inventory {
         for (i, key) in settings::SESSION_KEYS.iter().enumerate() {
             let d = settings::def(key).expect("a session key is a row");
             let mut r = RowState::new(RowId::new(Scope::Session, i as u8), Section::Session, d.label, d.key, d.help);
+            r.sub = Some(Sub::of_session(i as u8));
             r.shown = match src.session {
                 Some(s) => capped(&s.values[i], SHOWN_MAX),
                 None => crate::usage::NONE.into(),
@@ -537,10 +658,12 @@ impl Inventory {
         }
         let mut prompt =
             RowState::new(RowId::new(Scope::Session, 9), Section::Session, "System prompt", "system_prompt", SYSTEM_PROMPT_HELP);
+        prompt.sub = Some(Sub::Prompt);
         prompt.shown = prompt_label(src.session.and_then(|s| s.prompt)).into();
         prompt.lock = Some(if src.session.is_some() { Lock::Session } else { Lock::NoSession });
         rows.push(prompt);
         let mut warm = RowState::new(RowId::new(Scope::Session, 10), Section::Session, "Cache keep-warm", "keepwarm", KEEPWARM_HELP);
+        warm.sub = Some(Sub::Cache);
         warm.shown = src.session.map_or_else(|| crate::usage::NONE.into(), |s| capped(&s.keepwarm, SHOWN_MAX));
         warm.lock = Some(if src.session.is_some() { Lock::Session } else { Lock::NoSession });
         rows.push(warm);
@@ -672,6 +795,8 @@ impl Inventory {
 pub(crate) enum Item {
     Head(Section),
     Cat(Section, Cat),
+    /// This app's or this session's own category.
+    Sub(Section, Sub),
     Row(u16),
     Empty(Section),
     /// Providers or Plugins past their cap: how many, not listed and not
@@ -710,28 +835,98 @@ fn reference_shown(r: Option<&Reference>, key: &str) -> SharedString {
     }
 }
 
+/// A group of rows under one head: a section's own (no categories), a
+/// TUI category's, or one of this app's or this session's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Whole,
+    Cat(Cat),
+    Sub(Sub),
+}
+
+impl Part {
+    fn holds(self, r: &RowState) -> bool {
+        match self {
+            Part::Whole => true,
+            Part::Cat(c) => r.cat == Some(c),
+            Part::Sub(s) => r.sub == Some(s),
+        }
+    }
+
+    fn head(self, s: Section) -> Option<Item> {
+        match self {
+            Part::Whole => None,
+            Part::Cat(c) => Some(Item::Cat(s, c)),
+            Part::Sub(x) => Some(Item::Sub(s, x)),
+        }
+    }
+}
+
+/// The best rank found, so far, of each thing a search orders by: each
+/// section, each TUI category in each of the two daemon sections, each
+/// [`Sub`]. `Rank::MAX`: nothing found.
+struct Best {
+    sections: [Rank; 7],
+    cats: [[Rank; 8]; 2],
+    subs: [Rank; 10],
+}
+
+impl Best {
+    fn part(&self, s: Section, p: Part) -> Rank {
+        match p {
+            Part::Whole => self.sections[s.ix()],
+            Part::Cat(c) => self.cats[usize::from(s == Section::More)][cat_ix(c)],
+            Part::Sub(x) => self.subs[x as usize],
+        }
+    }
+}
+
 /// The list's items, for the inventory and the query: each section with
-/// found rows (every section, with no query) under its head, the daemon's
-/// rows under their categories, each group's rows by rank.
+/// found rows (every section, with no query) under its head, its rows
+/// under their categories, each group's rows by rank; and what each scope
+/// and each category found.
 pub(crate) struct Results {
     pub items: Vec<Entry>,
-    /// Rows found, per section.
+    /// Rows found, per section, listed or not (a scope or More's fold
+    /// leaves some out).
     pub counts: [u16; 7],
+    /// Settings found per scope tab ([`ScopeTab::ALL`]'s order), whichever
+    /// is chosen: the scope bar's counts.
+    pub scopes: [u16; 4],
+    /// Rows found per TUI category ([`CATS`]' order), Daemon config's and
+    /// More's together, and per [`Sub`]: the tree's counts.
+    pub cats: [u16; 8],
+    pub subs: [u16; 10],
 }
 
 impl Default for Results {
     fn default() -> Self {
-        Results { items: Vec::with_capacity(MAX_ITEMS), counts: [0; 7] }
+        Results { items: Vec::with_capacity(MAX_ITEMS), counts: [0; 7], scopes: [0; 4], cats: [0; 8], subs: [0; 10] }
     }
 }
 
 impl Results {
-    /// The inventory walked through `search` (again when its end says so),
-    /// into the list's items, in place. `help(i)`: row `i`'s help when it
-    /// isn't its own (a plugin's description, read where it is). More's
-    /// rows are folded under its head unless `more_open` or a query is on,
-    /// as today's page folds them.
+    /// [`Results::of_in`] for every scope.
+    #[cfg(test)]
     pub(crate) fn of<'h>(&mut self, inv: &Inventory, search: &mut Search, more_open: bool, help: impl Fn(&RowState) -> Option<&'h str>) {
+        self.of_in(inv, search, more_open, ScopeTab::All, help)
+    }
+
+    /// The inventory walked through `search` (again when its end says so),
+    /// into the list's items for `scope`, in place. `help(i)`: row `i`'s
+    /// help when it isn't its own (a plugin's description, read where it
+    /// is). More's rows are folded under its head unless `more_open` or a
+    /// query is on, as today's page folds them. Searching, the sections go
+    /// by their best row, and so do the categories in each (a tie keeps the
+    /// page's order).
+    pub(crate) fn of_in<'h>(
+        &mut self,
+        inv: &Inventory,
+        search: &mut Search,
+        more_open: bool,
+        scope: ScopeTab,
+        help: impl Fn(&RowState) -> Option<&'h str>,
+    ) {
         let mut found: [Option<Found>; MAX_ROWS] = [None; MAX_ROWS];
         let mut walk = |search: &mut Search| {
             search.begin();
@@ -745,45 +940,87 @@ impl Results {
         }
         let on = !search.query().is_empty();
         self.items.clear();
-        self.counts = [0; 7];
-        for s in Section::ALL {
+        (self.counts, self.scopes, self.cats, self.subs) = ([0; 7], [0; 4], [0; 8], [0; 10]);
+        let mut best = Best { sections: [Rank::MAX; 7], cats: [[Rank::MAX; 8]; 2], subs: [Rank::MAX; 10] };
+        for (r, f) in inv.rows.iter().zip(&found).filter_map(|(r, f)| f.map(|f| (r, f))) {
+            let s = r.section.ix();
+            self.counts[s] += 1;
+            best.sections[s] = best.sections[s].min(f.rank);
+            for (n, t) in self.scopes.iter_mut().zip(ScopeTab::ALL) {
+                *n += u16::from(t.counts(r));
+            }
+            if let Some(c) = r.cat {
+                self.cats[cat_ix(c)] += 1;
+                let b = &mut best.cats[usize::from(r.section == Section::More)][cat_ix(c)];
+                *b = (*b).min(f.rank);
+            }
+            if let Some(x) = r.sub {
+                self.subs[x as usize] += 1;
+                best.subs[x as usize] = best.subs[x as usize].min(f.rank);
+            }
+        }
+        let mut order = [Section::Connection; 7];
+        let n = scope.sections().len();
+        order[..n].copy_from_slice(scope.sections());
+        if on {
+            order[..n].sort_by_key(|s| best.sections[s.ix()]);
+        }
+        for &s in &order[..n] {
             let start = self.items.len();
             self.items.push(Entry { item: Item::Head(s), rank: 0, found: 0 });
-            let mut any = false;
-            let group = |items: &mut Vec<Entry>, cat: Option<Cat>| {
-                let from = items.len();
-                if let Some(c) = cat {
-                    items.push(Entry { item: Item::Cat(s, c), rank: 0, found: 0 });
-                }
-                let first = items.len();
-                for (i, _) in inv.rows.iter().enumerate().filter(|(_, r)| r.section == s && r.cat == cat) {
-                    if let Some(f) = found[i] {
-                        items.push(Entry { item: Item::Row(i as u16), rank: f.rank, found: f.row });
-                    }
-                }
-                items[first..].sort_by_key(|e| e.rank);
-                if items.len() == first {
-                    items.truncate(from);
-                    0
-                } else {
-                    items.len() - first
-                }
-            };
             if s == Section::More && !on && !more_open {
                 continue;
             }
-            let n = match s {
-                Section::Config | Section::More => CATS.iter().map(|&c| group(&mut self.items, Some(c))).sum(),
-                _ => group(&mut self.items, None),
+            let mut parts = [Part::Whole; 10];
+            let k = match s {
+                Section::Config | Section::More => {
+                    for (p, c) in parts.iter_mut().zip(CATS) {
+                        *p = Part::Cat(c);
+                    }
+                    CATS.len()
+                }
+                Section::App => {
+                    for (p, x) in parts.iter_mut().zip(Sub::APP) {
+                        *p = Part::Sub(x);
+                    }
+                    Sub::APP.len()
+                }
+                Section::Session => {
+                    for (p, x) in parts.iter_mut().zip(Sub::SESSION) {
+                        *p = Part::Sub(x);
+                    }
+                    Sub::SESSION.len()
+                }
+                _ => 1,
             };
-            any |= n > 0;
-            self.counts[s.ix()] = n as u16;
+            if on {
+                parts[..k].sort_by_key(|&p| best.part(s, p));
+            }
+            let mut any = 0;
+            for &part in &parts[..k] {
+                let from = self.items.len();
+                if let Some(h) = part.head(s) {
+                    self.items.push(Entry { item: h, rank: 0, found: 0 });
+                }
+                let first = self.items.len();
+                for (i, _) in inv.rows.iter().enumerate().filter(|(_, r)| r.section == s && part.holds(r)) {
+                    if let Some(f) = found[i] {
+                        self.items.push(Entry { item: Item::Row(i as u16), rank: f.rank, found: f.row });
+                    }
+                }
+                self.items[first..].sort_by_key(|e| e.rank);
+                if self.items.len() == first {
+                    self.items.truncate(from);
+                } else {
+                    any += self.items.len() - first;
+                }
+            }
             // Past the cap, said under a query too: a find covers the rows,
             // never what isn't one.
             let over = inv.over_in(s) > 0;
-            if !any && on && !over {
+            if any == 0 && on && !over {
                 self.items.truncate(start);
-            } else if !any && !on {
+            } else if any == 0 && !on {
                 self.items.push(Entry { item: Item::Empty(s), rank: 0, found: 0 });
             }
             if over {
@@ -797,28 +1034,146 @@ impl Results {
     }
 
     /// The head item of section `s`.
+    #[cfg(test)]
     pub(crate) fn head(&self, s: Section) -> Option<usize> {
         self.items.iter().position(|e| e.item == Item::Head(s))
     }
 
-    /// The section item `ix` is in.
-    pub(crate) fn section_at(&self, inv: &Inventory, ix: usize) -> Option<Section> {
+    /// Where the tree's entry `n` jumps the list: its first head (a
+    /// category's first: Daemon config's, else More's). None: not listed
+    /// (More folded holds it, or the scope or the query left it out).
+    pub(crate) fn target(&self, n: Node) -> Option<usize> {
+        self.items.iter().position(|e| match (n, e.item) {
+            (Node::Section(s), Item::Head(h)) => s == h,
+            (Node::Cat(c), Item::Cat(_, x)) => c == x,
+            (Node::Sub(x), Item::Sub(_, y)) => x == y,
+            _ => false,
+        })
+    }
+
+    /// The tree's entry for item `ix`: the last head at or above it.
+    pub(crate) fn node_at(&self, ix: usize) -> Option<Node> {
         self.items.get(..=ix.min(self.items.len().checked_sub(1)?))?.iter().rev().find_map(|e| match e.item {
-            Item::Head(s) | Item::Empty(s) | Item::Over(s) | Item::Cat(s, _) => Some(s),
-            Item::Row(i) => Some(inv.rows[usize::from(i)].section),
-            Item::Nothing => None,
+            Item::Head(Section::More) => Some(Node::Section(Section::Config)),
+            Item::Head(s) => Some(Node::Section(s)),
+            Item::Cat(_, c) => Some(Node::Cat(c)),
+            Item::Sub(_, x) => Some(Node::Sub(x)),
+            _ => None,
         })
     }
 
     /// The heads' items (sections' and categories'), in order.
     pub(crate) fn heads(&self) -> impl Iterator<Item = usize> + '_ {
-        self.items.iter().enumerate().filter(|(_, e)| matches!(e.item, Item::Head(_) | Item::Cat(..))).map(|(i, _)| i)
+        self.items.iter().enumerate().filter(|(_, e)| matches!(e.item, Item::Head(_) | Item::Cat(..) | Item::Sub(..))).map(|(i, _)| i)
     }
 
     #[cfg(test)]
     pub(crate) fn retained(&self) -> usize {
-        let Results { items, counts: _ } = self;
+        let Results { items, counts: _, scopes: _, cats: _, subs: _ } = self;
         size_of::<Self>() + items.capacity() * size_of::<Entry>()
+    }
+}
+
+/// An entry of the tree (PLAN §1.4): a section's group (Daemon config is
+/// Config's and More's), or a category in one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Node {
+    Section(Section),
+    Sub(Sub),
+    Cat(Cat),
+}
+
+impl Node {
+    /// Its group's section.
+    pub(crate) fn group(self) -> Section {
+        match self {
+            Node::Section(s) => s,
+            Node::Sub(x) if Sub::SESSION.contains(&x) => Section::Session,
+            Node::Sub(_) => Section::App,
+            Node::Cat(_) => Section::Config,
+        }
+    }
+
+    /// What it says: `This app`, `This app › Look`, `Daemon config ›
+    /// Context & cache`, `Connection › Providers` (the Connection group's
+    /// own sections, PLAN §1.4).
+    pub(crate) fn words(self) -> String {
+        match self {
+            Node::Section(s @ (Section::Providers | Section::Plugins)) => format!("{} › {}", Section::Connection.label(), s.label()),
+            Node::Section(s) => s.label().to_string(),
+            Node::Sub(x) => format!("{} › {}", self.group().label(), x.label()),
+            Node::Cat(c) => format!("{} › {}", Section::Config.label(), c.label()),
+        }
+    }
+
+    /// The narrow crumb menu's words (PLAN §1.2): its scope's, then its
+    /// category's (`Daemon › Context & cache`).
+    pub(crate) fn crumb(self) -> String {
+        let scope = match self.group() {
+            Section::App => "App",
+            Section::Session => "Session",
+            Section::Config | Section::More => "Daemon",
+            s => s.label(),
+        };
+        match self {
+            Node::Section(_) => scope.to_string(),
+            Node::Sub(x) => format!("{scope} › {}", x.label()),
+            Node::Cat(c) => format!("{scope} › {}", c.label()),
+        }
+    }
+}
+
+/// The tree's entries (PLAN §1.4): each group the scope lists, where its
+/// first section is in the list (More's rows are Daemon config's), and
+/// under each its categories: This app's and This session's, Daemon
+/// config's TUI categories, and under Connection Providers and Plugins.
+/// Each with what it holds (searching: what it found) and its depth.
+pub(crate) const TREE_MAX: usize = 6 + 6 + 4 + 8;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tree {
+    pub entries: [(Node, u16, u8); TREE_MAX],
+    pub n: usize,
+}
+
+impl Tree {
+    pub(crate) fn of(r: &Results, scope: ScopeTab) -> Tree {
+        let mut t = Tree { entries: [(Node::Section(Section::Connection), 0, 0); TREE_MAX], n: 0 };
+        let mut push = |node: Node, count: u16, depth: u8| {
+            t.entries[t.n] = (node, count, depth);
+            t.n += 1;
+        };
+        for &s in scope.sections() {
+            match s {
+                Section::More => {}
+                Section::Config => {
+                    push(Node::Section(s), r.counts[s.ix()] + r.counts[Section::More.ix()], 0);
+                    for c in CATS {
+                        push(Node::Cat(c), r.cats[cat_ix(c)], 1);
+                    }
+                }
+                Section::App | Section::Session => {
+                    push(Node::Section(s), r.counts[s.ix()], 0);
+                    for &x in if s == Section::App { &Sub::APP[..] } else { &Sub::SESSION[..] } {
+                        push(Node::Sub(x), r.subs[x as usize], 1);
+                    }
+                }
+                Section::Connection => {
+                    push(Node::Section(s), r.counts[s.ix()], 0);
+                    for c in [Section::Providers, Section::Plugins] {
+                        if scope.sections().contains(&c) {
+                            push(Node::Section(c), r.counts[c.ix()], 1);
+                        }
+                    }
+                }
+                Section::Providers | Section::Plugins => {}
+            }
+        }
+        t
+    }
+
+    pub(crate) fn entries(&self) -> &[(Node, u16, u8)] {
+        &self.entries[..self.n]
     }
 }
 

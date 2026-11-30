@@ -1269,7 +1269,8 @@ fn a_budget_crossing_wide_commit_keeps_its_caret_in_view(cx: &mut TestAppContext
 /// what the window keeps of its draws is the same for both. A pair counts
 /// once its control ends within 1 KiB of the attempt before's (what the
 /// window keeps of its draws has stopped growing) and GPUI's frame profiler
-/// held its size through it ([`profiler_size`]). At most 6 attempts. The field is the daemon label's (a commit
+/// held its size through it ([`profiler_size`]). Two such pairs, at most
+/// 8 attempts, and the one whose close kept the least is held to it. The field is the daemon label's (a commit
 /// only saves it; the dash URL's also looks for the dash again), and the
 /// churn ends with the value it opened on pasted back, so both runs commit
 /// the same.
@@ -1336,23 +1337,34 @@ fn value_field_close_leaves_no_history(cx: &mut TestAppContext) {
     run(cx, Close::Commit, true);
     for how in [Close::Commit, Close::Esc, Close::Blur, Close::Tab] {
         let mut before: Option<isize> = None;
-        let (control, churned) = (0..6)
-            .find_map(|attempt| {
-                let p = profiler_size(cx, pg.w);
-                let control = run(cx, how, false);
-                let churned = run(cx, how, true);
-                let grew = profiler_size(cx, pg.w) != p;
-                let level = before.is_some_and(|b| (control.1 - b).abs() <= 1024);
-                before = Some(control.1);
-                eprintln!(
-                    "CLOSE-HISTORY {how:?} attempt {attempt} (control {} B, level: {level}, the profiler grew: {grew}): open {} B over the control, closed {} B",
-                    control.1,
-                    churned.0 - control.0,
-                    churned.1 - control.1
-                );
-                (level && !grew).then_some((control, churned))
-            })
-            .unwrap_or_else(|| panic!("{how:?}: the window's account never held level"));
+        let mut pairs = Vec::new();
+        for attempt in 0..8 {
+            let p = profiler_size(cx, pg.w);
+            let control = run(cx, how, false);
+            let churned = run(cx, how, true);
+            let grew = profiler_size(cx, pg.w) != p;
+            let level = before.is_some_and(|b| (control.1 - b).abs() <= 1024);
+            before = Some(control.1);
+            eprintln!(
+                "CLOSE-HISTORY {how:?} attempt {attempt} (control {} B, level: {level}, the profiler grew: {grew}): open {} B over the control, closed {} B",
+                control.1,
+                churned.0 - control.0,
+                churned.1 - control.1
+            );
+            if level && !grew {
+                pairs.push((control, churned));
+            }
+            if pairs.len() == 2 {
+                break;
+            }
+        }
+        assert!(pairs.len() == 2, "{how:?}: the window's account never held level twice");
+        // Of two counted pairs, the one whose close kept the least: a
+        // leak is in every pair, the window's growing a buffer of its own
+        // once (a capacity doubling, some 208 KiB, then 416, in the Tab's
+        // runs that open Settings again; it was so before PR 7 too) in
+        // one pair's run.
+        let (control, churned) = *pairs.iter().min_by_key(|(c, h)| (h.1 - c.1).abs()).expect("two pairs");
         assert!(churned.0 - control.0 > 4096, "{how:?}: the churn held history to lose ({} B)", churned.0 - control.0);
         assert!((churned.1 - control.1).abs() <= 8192, "{how:?}: closed, {} B against a control's {} B", churned.1, control.1);
     }

@@ -336,6 +336,15 @@ fn sticky_placement_is_the_same_at_every_level_and_asks_no_frame(cx: &mut TestAp
         let mid = viewport(cx, &pg).center();
         wheel(cx, pg.w, mid, 150.);
         let c = crumb(cx, &pg).expect("a crumb");
+        // PR 7: at Full the tree's in-view bar springs to the new category
+        // (PLAN §1.11). It lands; the crumb never moved.
+        for _ in 0..100 {
+            if !pg.view.read_with(cx, |v, _| v.fx.pending().0) {
+                break;
+            }
+            super::wait(cx, pg.w, &pg.view, 16);
+        }
+        assert_eq!(crumb(cx, &pg), Some(c.clone()), "{level:?}: the crumb where it was");
         assert!(!pg.view.read_with(cx, |v, _| v.fx.pending().0), "{level:?}: no frame asked for");
         seen.push((c, scrolled(cx, &pg)));
     }

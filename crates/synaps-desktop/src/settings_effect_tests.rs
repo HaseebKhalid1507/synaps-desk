@@ -1472,6 +1472,7 @@ fn a_write_queued_across_a_fold_says_why_on_its_row_when_its_gate_stays_shut(cx:
     assert_eq!(drain(cx, &pg), 2, "A's reply, then the unfold's read");
     let why = "not sent: synaps-dash cannot lock the file";
     assert_eq!(row(cx, &pg), Some(crate::settings_view::Write::Refused(why.into())), "B's row says why");
+    super::settings_continuity_tests::wheel_to(cx, pg.w, "row config-bash_timeout");
     assert!(drawn(cx, pg.w, &format!("refused bash_timeout = {why}")), "drawn, under it");
     assert_eq!((dash.posts().len(), dash.holds("bash_timeout")), (1, json!("120")), "B never sent");
     assert!(pg.view.read_with(cx, |v, _| v.dash.config.as_ref().is_some_and(|c| !c.writable)), "the config, back, read-only");
