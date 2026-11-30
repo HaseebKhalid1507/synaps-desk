@@ -10,7 +10,9 @@
 use gpui_kit::{AnyWindowHandle, Bounds, Pixels, TestAppContext, px};
 use serde_json::{Value, json};
 
-use super::settings_continuity_tests::{Dash, NARROW, Page, changed, click, daemon_page, drawn, edit, find, local, page, painted, saved};
+use super::settings_continuity_tests::{
+    Dash, NARROW, Page, changed, click, daemon_page, drawn, edit, find, local, open_settings, page, painted, saved, window,
+};
 use super::{motion_level, settle};
 use crate::motion::Level;
 use crate::settings_rows::RowId;
@@ -195,6 +197,30 @@ fn after_reset_motion_follows_the_os(cx: &mut TestAppContext) {
         assert_eq!(cx.update(|cx| Level::current(cx)), want, "the OS says reduced: {os}");
     }
     assert!(!drawn(cx, w, "changed motion"), "not changed");
+}
+
+/// The bindings read as Settings opens never undo a write that landed
+/// while the read was out: the file read before Theme was saved, its word
+/// applied after the save. Theme stays changed. Red on the parent: no
+/// changed bar; with the read's word taking over (mutant M20): not changed.
+#[gpui_kit::test]
+fn a_binding_read_older_than_a_write_keeps_the_write(cx: &mut TestAppContext) {
+    let pg = window(cx, "read-race", NARROW);
+    let w = pg.w;
+    let held = crate::settings_saved::gate::hold_read();
+    open_settings(cx, &pg);
+    app_theme(cx, w);
+    click(cx, w, "app-theme-pick");
+    click(cx, w, "picker-theme paper");
+    saved(cx, &pg);
+    press_escape(cx, w);
+    assert!(set_in_file(&pg, "theme"), "saved: {}", file(&pg));
+    app_theme(cx, w);
+    assert!(drawn(cx, w, "changed theme"), "the write landed: changed");
+    drop(held);
+    settle(cx, w, 8);
+    app_theme(cx, w);
+    assert!(drawn(cx, w, "changed theme"), "the older read applied: still changed");
 }
 
 // ── Daemon: changed is the dash's value ───────────────────────────────

@@ -904,8 +904,14 @@ impl AppView {
     pub(crate) fn read_receipts(&mut self, cx: &mut Context<Self>) {
         let Some(path) = theme::settings_path() else { return };
         self.settings.touched = AppKeySet::default();
+        #[cfg(test)]
+        let gate = gate::read_taken();
         cx.spawn(async move |this, cx| {
             let (file, bound) = cx.background_spawn(async move { load_all(&path) }).await;
+            #[cfg(test)]
+            if let Some(g) = gate {
+                let _ = g.recv().await;
+            }
             let _ = this.update(cx, |v, cx| {
                 v.settings.wrote.merge_file(file);
                 let s = &mut v.settings;
@@ -961,6 +967,7 @@ pub(crate) mod gate {
         static NEXT: Next = const { std::cell::RefCell::new(None) };
         static PANELS: Next = const { std::cell::RefCell::new(None) };
         static POST: Next = const { std::cell::RefCell::new(None) };
+        static READ: Next = const { std::cell::RefCell::new(None) };
     }
 
     fn held(next: &'static std::thread::LocalKey<Next>) -> async_channel::Sender<()> {
@@ -976,6 +983,17 @@ pub(crate) mod gate {
 
     pub(crate) fn taken() -> Option<async_channel::Receiver<()>> {
         NEXT.with(|n| n.borrow_mut().take())
+    }
+
+    /// The next read of the file's receipts and bindings, the file read,
+    /// waits to apply what it read until the sender sends or goes: a read
+    /// older than a write that lands meanwhile.
+    pub(crate) fn hold_read() -> async_channel::Sender<()> {
+        held(&READ)
+    }
+
+    pub(crate) fn read_taken() -> Option<async_channel::Receiver<()>> {
+        READ.with(|n| n.borrow_mut().take())
     }
 
     /// The next panels' write waits, before its locked update, until the
