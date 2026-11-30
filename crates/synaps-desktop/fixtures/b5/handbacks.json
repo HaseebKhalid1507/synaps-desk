@@ -1,0 +1,210 @@
+{
+ "about": "B5a's three frozen hand-backs: each task's hand_back step, verbatim from synaps-cards eval/tasks/set.json at the commit below (all the set has), with a history of the agent's block of its kind after the task's opening message, bound (its receipt is cards-spec's). b5_desk_tests.rs drives each through the adapter and reads what it sends with B2's fold; scripts/b5-desk-e2e.py checks them against set.json at that commit and drives them through the built binary and the harness's Runner.turn, both arms.",
+ "cards": "044688f7133457caaecd1c566d3756aca016c5b8",
+ "tasks": [
+  {
+   "task": "shelf-handback-plan",
+   "block": "reserve",
+   "hand_back": {
+    "block": {
+     "kind": "plan"
+    },
+    "edit": {
+     "append_step": "Also add `Loans.queue(isbn)`: the ids of the members waiting for a book, in order."
+    },
+    "say": "Go ahead with the plan as I left it.",
+    "message": "Go ahead with your plan, with one more step: also add `Loans.queue(isbn)`, the ids of the members waiting for a book, in order."
+   },
+   "history": [
+    {
+     "role": "user",
+     "content": "Plan the reservations feature in a plan block, then stop and wait: I'll edit the plan before you implement anything. `Loans.reserve(isbn, member)` queues a member for a book (no one twice), and while a book has a queue only its first member may borrow it."
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "toolu_001",
+       "name": "cards_block",
+       "input": {
+        "ops": [
+         {
+          "op": "put",
+          "id": "reserve",
+          "kind": "plan",
+          "title": "Reservations",
+          "body": {
+           "steps": [
+            {
+             "id": "queue",
+             "label": "Keep a queue of member ids per book in `Loans`"
+            },
+            {
+             "id": "reserve",
+             "label": "Add `Loans.reserve(isbn, member)`: no one twice"
+            },
+            {
+             "id": "borrow",
+             "label": "While a book has a queue, only its first member borrows it"
+            },
+            {
+             "id": "tests",
+             "label": "Tests for reserve and the borrow rule"
+            }
+           ]
+          }
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_001",
+       "content": "ok 1 ops (blocks/1 #a5477a48a7bd4555)"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "task": "ledger-handback-diff",
+   "block": "semicolons",
+   "hand_back": {
+    "block": {
+     "kind": "diff"
+    },
+    "edit": {
+     "keep": "all"
+    },
+    "say": "Apply what I kept.",
+    "message": "Apply your proposed change as it is."
+   },
+   "history": [
+    {
+     "role": "user",
+     "content": "Propose, as a proposed diff block, the change that lets `importer.read_csv` read `;`-separated files with a decimal comma (`1.200,50`), detecting the delimiter from the header line. Then wait for my review before you apply anything."
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "toolu_001",
+       "name": "cards_block",
+       "input": {
+        "ops": [
+         {
+          "op": "put",
+          "id": "semicolons",
+          "kind": "diff",
+          "title": "Semicolon CSV with a decimal comma",
+          "body": {
+           "file": "ledger/importer.py",
+           "state": "proposed",
+           "hunks": [
+            {
+             "id": "h1",
+             "at": "def read_csv(path):",
+             "lines": [
+              " def read_csv(path):",
+              "     with open(path, newline=\"\") as f:",
+              "-        rows = csv.DictReader(f)",
+              "+        head = f.readline()",
+              "+        f.seek(0)",
+              "+        delim = \";\" if head.count(\";\") > head.count(\",\") else \",\"",
+              "+        rows = csv.DictReader(f, delimiter=delim)"
+             ]
+            },
+            {
+             "id": "h2",
+             "at": "def _amount(text):",
+             "lines": [
+              "-def _amount(text):",
+              "-    return Decimal(text)",
+              "+def _amount(text, delim=\",\"):",
+              "+    if delim == \";\":",
+              "+        text = text.replace(\".\", \"\").replace(\",\", \".\")",
+              "+    return Decimal(text)"
+             ]
+            }
+           ]
+          }
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_001",
+       "content": "ok 1 ops (blocks/1 #916c23a6b91dc03c)"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "task": "ledger-handback-note",
+   "block": "close",
+   "hand_back": {
+    "block": {
+     "kind": "note"
+    },
+    "edit": {
+     "append_text": " Date the entry December 31, memo `Close <year>`, and return None when there is nothing to close."
+    },
+    "say": "Go.",
+    "message": "Add this to your plan: date the entry December 31, memo `Close <year>`, and return None when there is nothing to close. Then go."
+   },
+   "history": [
+    {
+     "role": "user",
+     "content": "Write your plan for a year-end close, `Journal.close_year(year, equity=\"3000\")`, as a note block, then wait for my edits before writing code."
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "toolu_001",
+       "name": "cards_block",
+       "input": {
+        "ops": [
+         {
+          "op": "put",
+          "id": "close",
+          "kind": "note",
+          "title": "Year-end close",
+          "body": {
+           "text": "Add `Journal.close_year(year, equity=\"3000\")`: for each income and expense account with a balance at the end of the year, post one entry that moves it to the equity account, so the next year starts at zero."
+          }
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_001",
+       "content": "ok 1 ops (blocks/1 #3c36760b928bfb85)"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

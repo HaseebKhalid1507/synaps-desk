@@ -6,12 +6,16 @@
 //! (`eval/tests/test_harness.py`'s `Seam`: notices ride as D6b sends them,
 //! once each, never on a card answer or an empty body), a lost message's
 //! notices riding again, one in flight, one delivered, a later notice's
-//! feedback, and D8's hand-backs, read as edits and applied by the fold.
+//! feedback, and D8's hand-backs, read as edits and applied by the fold:
+//! B5a's three frozen ones (`fixtures/b5/handbacks.json`), each with its
+//! `say` leading line 1's summary, whole, and the say's policy (module
+//! docs, "The say"): at its longest it survives line 1's cut, and one line
+//! 1 can't carry whole and as typed is refused.
 
 use std::path::PathBuf;
 
 use cards_spec::block::message::{self, NoticeLine};
-use cards_spec::block::{BlockId, Ref};
+use cards_spec::block::{BLOCK_ID_MAX, BlockId, HUNKS_MAX, Ref, TITLE_MAX};
 use cards_spec::board::{Board, State};
 use serde_json::{Value, json};
 use synaps_client::blocks::Body;
@@ -101,7 +105,11 @@ fn settle(a: &mut Adapter, h: &[Value], lost: &[&Value]) -> Value {
 }
 
 fn hand_back(a: &mut Adapter, id: &str, edit: Value, h: &[Value]) -> Value {
-    ask(a, json!({"op": "hand_back", "conversation": J, "block": {"id": id}, "edit": edit, "say": "Go ahead.", "history": h}))
+    hand_back_saying(a, id, edit, json!("Go ahead."), h)
+}
+
+fn hand_back_saying(a: &mut Adapter, id: &str, edit: Value, say: Value, h: &[Value]) -> Value {
+    ask(a, json!({"op": "hand_back", "conversation": J, "block": {"id": id}, "edit": edit, "say": say, "history": h}))
 }
 
 fn refusal(r: &Value) -> &str {
@@ -348,8 +356,8 @@ fn edit_of(text: &str, id: &str) {
 }
 
 /// A plan's new last step (the shelf task's edit): D8's message, lines 1
-/// and 2 alone, the fold applying it at the end; `say` not in it, and said
-/// so.
+/// and 2 alone, the say leading line 1's summary, the fold applying the
+/// step at the end. The reply is a send's.
 #[test]
 fn a_plan_handed_back_with_a_new_last_step() {
     let mut a = desk("plan");
@@ -358,10 +366,9 @@ fn a_plan_handed_back_with_a_new_last_step() {
     let text = out["text"].as_str().unwrap_or_default();
     edit_of(text, "plan");
     assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.lines().next(), Some("[block plan edited r1] Reservations → Go ahead. · add “Also add Loans.queue(isbn)” after …"));
     assert!(text.lines().nth(1).unwrap_or_default().contains("\"label\":\"Also add Loans.queue(isbn)\""), "{text}");
-    assert_eq!((&out["notices"], &out["ticket"]), (&json!([]), &json!(null)));
-    assert_eq!(out["say"], json!({"carried": false, "why": SAY}));
-    assert!(!text.contains("Go ahead."), "{text}");
+    assert_eq!(out, json!({"text": text, "notices": [], "ticket": null}));
     let st = board_of(&user(&h, text));
     let Body::Plan(p) = &st.block(&Ref::parse("plan").unwrap()).unwrap().body else { panic!("a plan") };
     let labels: Vec<&str> = p.steps.iter().map(|s| s.label.as_str()).collect();
@@ -398,6 +405,7 @@ fn a_hand_back_carries_what_rides() {
     let out = hand_back(&mut a, "plan", json!({"append_step": "Queue"}), &h);
     let text = out["text"].as_str().unwrap_or_default();
     edit_of(text, "plan");
+    assert!(text.starts_with("[block plan edited r1] Reservations → Go ahead. · add “Queue” after test\n"), "{text}");
     assert!(text.ends_with("\n[block notes v1 dismissed]"), "{text}");
     assert_eq!(out["notices"], json!([["notes", "dismissed", 1]]));
     assert!(out["ticket"].is_u64());
@@ -405,6 +413,120 @@ fn a_hand_back_carries_what_rides() {
     assert!(st.visibility().dismissed(&bid("notes")));
     let Body::Plan(p) = &st.block(&Ref::parse("plan").unwrap()).unwrap().body else { panic!("a plan") };
     assert_eq!(p.steps.len(), 3);
+}
+
+/// B5a's three frozen hand-backs (`fixtures/b5/handbacks.json`: each
+/// task's step as `eval/tasks/set.json` has it at the fixture's commit,
+/// which the e2e checks) on a history of the agent's block of its kind.
+fn frozen() -> Vec<Value> {
+    let f: Value = serde_json::from_str(include_str!("../fixtures/b5/handbacks.json")).expect("the fixture");
+    f["tasks"].as_array().cloned().unwrap_or_default()
+}
+
+/// B5a's three frozen hand-backs, each on its block as the agent put it
+/// (bound: its receipt is cards-spec's): one message, §3.3's two lines,
+/// the task's `say` leading line 1's summary, whole, and B2's fold reading
+/// the whole of it as the edit and applying it.
+#[test]
+fn the_frozen_hand_backs_each_carry_their_say_in_one_edit() {
+    let tasks = frozen();
+    let names: Vec<&str> = tasks.iter().filter_map(|t| t["task"].as_str()).collect();
+    assert_eq!(names, ["shelf-handback-plan", "ledger-handback-diff", "ledger-handback-note"]);
+    for t in &tasks {
+        let (task, id, hb) = (t["task"].as_str().unwrap_or_default(), t["block"].as_str().unwrap_or_default(), &t["hand_back"]);
+        let h = t["history"].as_array().cloned().unwrap_or_default();
+        let ops = h[1]["content"][0]["input"]["ops"].clone();
+        assert_eq!(h, history(h[0]["content"].as_str().unwrap_or_default(), ops), "{task}: bound as the agent put it");
+        let say = hb["say"].as_str().unwrap_or_default();
+        let mut a = desk(task);
+        let out = hand_back_saying(&mut a, id, hb["edit"].clone(), json!(say), &h);
+        let text = out["text"].as_str().unwrap_or_default();
+        let want = match task {
+            "shelf-handback-plan" => {
+                "[block reserve edited r1] Reservations → Go ahead with the plan as I left it. · add “Also add `Loans.queue(isbn)`: the …"
+            }
+            "ledger-handback-diff" => "[block semicolons edited r1] Semicolon CSV with a decimal comma → Apply what I kept. · keep h1, h2",
+            _ => "[block close edited r1] Year-end close → Go. · text “Add `Journal.close_year(year, equ…",
+        };
+        assert_eq!(text.lines().next(), Some(want), "{task}: {text}");
+        assert!(want.contains(&format!(" → {say} · ")), "{task}");
+        assert_eq!(text.lines().count(), 2, "{task}: {text}");
+        let read = message::read(text);
+        assert_eq!((read.body, read.edit.map(|e| e.id)), (text, Ref::parse(id)), "{task}: all of it the edit");
+        let r = Ref::parse(id).unwrap_or_else(|| panic!("{id}"));
+        let (was, got) = (board_of(&h), board_of(&user(&h, text)));
+        match (&was.block(&r).map(|b| &b.body), &got.block(&r).map(|b| &b.body)) {
+            (Some(Body::Plan(was)), Some(Body::Plan(got))) => {
+                let mut want: Vec<&str> = was.steps.iter().map(|s| s.label.as_str()).collect();
+                want.push(hb["edit"]["append_step"].as_str().unwrap_or_default());
+                assert_eq!(got.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), want, "{task}");
+            }
+            (Some(Body::Diff(was)), Some(Body::Diff(got))) => {
+                assert_eq!(got.hunks.len(), was.hunks.len(), "{task}");
+                assert!(got.hunks.iter().all(|h| h.state == cards_spec::block::HunkState::Kept), "{task}: {:?}", got.hunks);
+            }
+            (Some(Body::Note(was)), Some(Body::Note(got))) => {
+                assert_eq!(got.text, format!("{}{}", was.text, hb["edit"]["append_text"].as_str().unwrap_or_default()), "{task}");
+            }
+            other => panic!("{task}: {other:?}"),
+        }
+    }
+}
+
+/// The say survives line 1's cut at 200 characters (§3.3): a block id and
+/// a title at their longest, a say at its longest, and a diff of six
+/// hunks, more keeps than the line has room for. The cut takes the end of
+/// the keeps, never the say.
+#[test]
+fn a_say_at_its_longest_survives_line_1s_cut() {
+    let id = "semicolon-import-change1";
+    let title = "Read semicolon-separated bank exports with a decimal comma and the German header";
+    let say = "Apply what I kept and run all the tests.";
+    assert_eq!((id.len(), title.chars().count(), say.chars().count()), (BLOCK_ID_MAX, TITLE_MAX, cards_spec::SUMMARY_PIECE_MAX));
+    let hunks: Vec<Value> = (1..=HUNKS_MAX).map(|i| json!({"id": format!("delimiter-{i}"), "lines": [format!("+line {i}")]})).collect();
+    let put = json!({"op":"put","id":id,"kind":"diff","title":title,"body":{"file":"importer.py","state":"proposed","hunks":hunks}});
+    let h = history("Propose it.", json!([put]));
+    let mut a = desk("cut");
+    let out = hand_back_saying(&mut a, id, json!({"keep": "all"}), json!(say), &h);
+    let text = out["text"].as_str().unwrap_or_default();
+    edit_of(text, id);
+    let line1 = text.lines().next().unwrap_or_default();
+    assert_eq!(line1.chars().count(), message::EDIT_LINE_MAX, "{line1}");
+    assert!(line1.starts_with(&format!("[block {id} edited r1] {title} → {say} · keep delimiter-1, ")), "{line1}");
+    assert!(line1.ends_with('…'), "{line1}");
+    let st = board_of(&user(&h, text));
+    let Some(Body::Diff(d)) = st.block(&Ref::parse(id).unwrap()).map(|b| &b.body) else { panic!("a diff") };
+    assert_eq!(d.hunks.iter().filter(|h| h.state == cards_spec::block::HunkState::Kept).count(), HUNKS_MAX);
+}
+
+/// A say line 1 can't carry whole and as typed is refused, why said, and
+/// before anything rides: past 40 characters (where §3.3 cuts a summary
+/// piece), more than one line or a character sanitizing changes or drops,
+/// blank, or none. The spaces around one are trimmed.
+#[test]
+fn a_say_line_1_cant_carry_whole_is_refused() {
+    let mut a = desk("say-refused");
+    let h = history("Plan it.", json!([plan("plan"), note("notes", "x")]));
+    dismiss(&mut a, "notes", &h);
+    let step = json!({"append_step": "Queue"});
+    for (say, why) in [
+        (json!("Apply what I kept, then run all the tests"), "41 characters"),
+        (json!("Go.\nNow."), "one line"),
+        (json!("Go.\tNow."), "one line"),
+        (json!("Go\u{200B}."), "one line"),
+        (json!("   "), "blank"),
+        (json!(""), "blank"),
+        (json!(3), "no say"),
+    ] {
+        let r = refusal(&hand_back_saying(&mut a, "plan", step.clone(), say.clone(), &h)).to_string();
+        assert!(r.contains(why), "{say}: {r}");
+    }
+    let none = ask(&mut a, json!({"op": "hand_back", "conversation": J, "block": {"id": "plan"}, "edit": step, "history": h}));
+    assert!(refusal(&none).contains("no say"), "{none}");
+    assert_eq!(send(&mut a, "submit", "Next.", &h)["notices"], json!([["notes", "dismissed", 1]]), "nothing rode a refusal");
+    let out = hand_back_saying(&mut a, "plan", step, json!("  Go.  "), &h);
+    let text = out["text"].as_str().unwrap_or_default();
+    assert_eq!(text.lines().next(), Some("[block plan edited r1] Reservations → Go. · add “Queue” after test"), "{out}");
 }
 
 /// A hand-back the desk can't make, refused, why said: no such block, an
