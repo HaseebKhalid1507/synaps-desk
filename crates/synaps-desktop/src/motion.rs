@@ -107,6 +107,23 @@ pub(crate) struct Os(pub(crate) bool);
 
 impl Global for Os {}
 
+/// Tests (Shady #124 P2-3, the tests first): a reading of the OS's
+/// preference, applied as this commit's app applies one: by gpui-base's
+/// rule (`reduce_motion.rs:89-101`, its portal's readings on Linux), the
+/// kit's flag written only while it holds what the last reading wrote.
+#[cfg(test)]
+pub(crate) fn os_reading(reduce: bool, cx: &mut App) {
+    struct Applied(Option<bool>);
+    impl Global for Applied {}
+    let applied = cx.try_global::<Applied>().and_then(|a| a.0);
+    if cx.reduce_motion() != applied.unwrap_or(false) {
+        return;
+    }
+    cx.set_reduce_motion(reduce);
+    cx.set_global(Applied(Some(reduce)));
+    cx.refresh_windows();
+}
+
 /// Why the level cannot be chosen in Settings this run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lock {

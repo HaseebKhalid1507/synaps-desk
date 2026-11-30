@@ -620,3 +620,300 @@ fn open_row_at_1280_wraps_without_clipping(cx: &mut TestAppContext) {
     assert!(to.size.height > px(20.), "the path wraps: {to:?}");
     assert!(to.bottom() <= row.bottom() + px(0.5), "nothing below the row: {to:?} in {row:?}");
 }
+
+// ── Round 2 (Shady #124): overlaps and incomplete sources ─────────────
+
+/// Settings left: Usage's key.
+fn leave_settings(cx: &mut TestAppContext, pg: &Page) {
+    let usage = crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1;
+    super::keys_tests::press(cx, pg.w, usage);
+    settle(cx, pg.w, 8);
+    assert_eq!(pg.view.read_with(cx, |v, _| v.model.tabs.view()), Some(crate::tabs::Kind::Usage), "Usage's key leaves Settings");
+}
+
+/// Settings left and opened again (its key): a second opening, which
+/// reads the file's bindings again.
+fn reopen_settings(cx: &mut TestAppContext, pg: &Page) {
+    leave_settings(cx, pg);
+    open_settings(cx, pg);
+}
+
+/// Theme picked `paper` in its picker, and saved.
+fn theme_paper(cx: &mut TestAppContext, pg: &Page) {
+    app_theme(cx, pg.w);
+    click(cx, pg.w, "app-theme-pick");
+    click(cx, pg.w, "picker-theme paper");
+    saved(cx, pg);
+    press_escape(cx, pg.w);
+}
+
+/// Shady #124 P2-2: two openings of Settings. The first one's read of the
+/// file's bindings is held after it read the file; a write lands, and a
+/// second opening reads and applies the file; the first one's, let go
+/// last, is older than the second's and changes nothing. Set: Theme saved
+/// `paper`. Reset: Theme set before, then its ↺. The binding, the ↺, the
+/// count, `@changed` and the file all say the write. Red on `5226bc0`:
+/// one fence for every read, cleared as the second begins: the first
+/// one's word comes back.
+#[gpui_kit::test]
+fn a_superseded_binding_read_changes_nothing(cx: &mut TestAppContext) {
+    for (case, set) in [("set", true), ("reset", false)] {
+        let pg = window(cx, &format!("read-race-two-{case}"), NARROW);
+        let w = pg.w;
+        if !set {
+            open_settings(cx, &pg);
+            theme_paper(cx, &pg);
+            assert!(set_in_file(&pg, "theme"), "{case}: Theme set first: {}", file(&pg));
+            leave_settings(cx, &pg);
+        }
+        let held = crate::settings_saved::gate::hold_read();
+        open_settings(cx, &pg);
+        if set {
+            theme_paper(cx, &pg);
+        } else {
+            app_theme(cx, w);
+            reset(cx, w, "theme");
+            saved(cx, &pg);
+        }
+        assert_eq!(set_in_file(&pg, "theme"), set, "{case}: the write landed: {}", file(&pg));
+        reopen_settings(cx, &pg);
+        drop(held);
+        settle(cx, w, 8);
+        app_theme(cx, w);
+        assert_eq!(drawn(cx, w, "changed theme"), set, "{case}: the binding is the write's");
+        assert_eq!(drawn(cx, w, "reset theme"), set, "{case}: its ↺ too");
+        find(cx, w, "");
+        let n = usize::from(set);
+        assert!(drawn(cx, w, &format!("settings-changed-link = {n} changed")), "{case}: counted {n}");
+        find(cx, w, "@changed");
+        assert_eq!(listed(cx, &pg).iter().any(|r| r == "app-theme"), set, "{case}: @changed: {:?}", listed(cx, &pg));
+        assert_eq!(set_in_file(&pg, "theme"), set, "{case}: the file: {}", file(&pg));
+    }
+}
+
+/// The OS's reduced-motion word, read through the app's adapter (what the
+/// platform's readings call), never the kit's flag set by hand.
+fn os_says(cx: &mut TestAppContext, w: AnyWindowHandle, reduced: bool) {
+    cx.update(|cx| crate::motion::os_reading(reduced, cx));
+    settle(cx, w, 8);
+}
+
+fn level_now(cx: &mut TestAppContext) -> Level {
+    cx.update(|cx| Level::current(cx))
+}
+
+fn kit_reduces(cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| cx.reduce_motion())
+}
+
+/// Shady #124 P2-3: Motion's reset adopts the OS's word as last read,
+/// though a pin kept that reading from the kit's flag; both directions.
+/// Followed, then pinned; the OS changes to the pin's level while pinned:
+/// the pin holds, and its meta says it is the default's value now; reset,
+/// the level is the OS's now with no new reading, and the next reading is
+/// followed. Red on `5226bc0`: the meta and the reset use the flag as it
+/// was before the pin.
+#[gpui_kit::test]
+fn motion_reset_adopts_the_os_as_last_read(cx: &mut TestAppContext) {
+    let os_level = |r: bool| if r { Level::Reduced } else { Level::Full };
+    for (case, first, pin) in [("reduced, pinned full", true, Level::Full), ("full, pinned reduced", false, Level::Reduced)] {
+        let pg = page(cx, &format!("motion-heard-{}", pin.key()), NARROW);
+        let w = pg.w;
+        // Nothing pinned: as a launch with no choice saved.
+        cx.update(Level::follow_os);
+        os_says(cx, w, first);
+        assert_eq!(level_now(cx), os_level(first), "{case}: following the OS");
+        find(cx, w, "motion");
+        click(cx, w, &format!("choice motion {}", pin.key()));
+        saved(cx, &pg);
+        assert_eq!(file(&pg)["motion"], json!(pin.key()), "{case}: pinned");
+        os_says(cx, w, !first);
+        assert_eq!(level_now(cx), pin, "{case}: the pin holds");
+        assert_eq!(kit_reduces(cx), pin != Level::Full, "{case}: the kit's flag the pin's");
+        assert!(drawn(cx, w, "default motion = set · same as the default"), "{case}: the OS says the pin's level now");
+        reset(cx, w, "motion");
+        saved(cx, &pg);
+        assert!(!set_in_file(&pg, "motion"), "{case}: null: {}", file(&pg));
+        assert_eq!(level_now(cx), os_level(!first), "{case}: the OS's word now, with no new reading");
+        assert_eq!(kit_reduces(cx), !first, "{case}: the kit's flag the OS's");
+        os_says(cx, w, first);
+        assert_eq!(level_now(cx), os_level(first), "{case}: the next reading followed");
+        assert!(!drawn(cx, w, "changed motion"), "{case}: not changed");
+    }
+}
+
+/// Shady #124 P2-3: a level pinned before the OS's first reading (the
+/// portal answers a moment after the launch). The reading, while pinned,
+/// moves nothing, and the meta says the pin is not the default's value;
+/// reset, the level is that reading's. Red on `5226bc0`: the reading
+/// takes the kit's flag over the pin, and the reset restores the flag
+/// from before the pin, which no reading had reached.
+#[gpui_kit::test]
+fn motion_pinned_before_the_first_reading_resets_to_it(cx: &mut TestAppContext) {
+    let pg = page(cx, "motion-first-reading", NARROW);
+    let w = pg.w;
+    find(cx, w, "motion");
+    click(cx, w, "choice motion full");
+    saved(cx, &pg);
+    os_says(cx, w, true);
+    assert_eq!(level_now(cx), Level::Full, "the pin holds");
+    assert!(!kit_reduces(cx), "the kit's flag the pin's");
+    assert!(drawn(cx, w, "default motion = default follows the OS"), "the OS says reduced: not the default's value");
+    reset(cx, w, "motion");
+    saved(cx, &pg);
+    assert_eq!(level_now(cx), Level::Reduced, "the first reading's level");
+    assert!(kit_reduces(cx), "the kit's flag too");
+}
+
+/// A local daemon's config folder (its `config` holding `text`), gone
+/// with the case.
+struct Config(std::path::PathBuf);
+
+impl Config {
+    fn new(name: &str, text: &str) -> Config {
+        let dir = std::env::temp_dir().join(format!("synaps-desk-config-{name}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the folder");
+        std::fs::write(dir.join("config"), text).expect("its config");
+        Config(dir)
+    }
+
+    /// Its config as this app reads a local daemon's (`read_reference`).
+    fn read(&self) -> crate::settings_rows::Reference {
+        crate::settings::read_reference(&self.0, None)
+    }
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|c| c.text())
+}
+
+/// Shady #124 P2-4: a CONFIG row whose value is the local file's (no dash,
+/// or a dash that doesn't expose the key): the row, its binding, the open
+/// row's read line, Copy line and its ↺'s reason all say the file's `1h`.
+/// Red on `5226bc0`: the read line made up from nothing, `cache_ttl =
+/// auto`.
+#[gpui_kit::test]
+fn a_config_row_read_from_the_local_file_reads_its_line(cx: &mut TestAppContext) {
+    for (case, values) in [("no dash", None), ("a dash without the key", Some(json!({"api_retries": "3"})))] {
+        let name = format!("local-line-{}", values.is_some());
+        let pg = page(cx, &name, NARROW);
+        let w = pg.w;
+        let config = Config::new(&name, "cache_ttl = 1h\n");
+        let _dash = values.map(|values| {
+            let dash = Dash::new(values);
+            local(cx, &pg, &dash);
+            dash
+        });
+        changed(cx, &pg, |v| {
+            v.model.daemon = Some(crate::model::Daemon { version: "0.13.0".into(), profile: None, pid: 7 });
+            v.model.conn = crate::model::ConnState::Connected("0.13.0".into());
+            v.dash.local = Some(Ok(()));
+            v.settings.set_reference(Some(config.read()));
+        });
+        find(cx, w, "cache_ttl");
+        assert!(drawn(cx, w, "locked cache_ttl = 1h"), "{case}: the file's value");
+        assert!(drawn(cx, w, "changed cache_ttl"), "{case}: set in the file: changed");
+        open_row(cx, w, "cache_ttl");
+        assert!(drawn(cx, w, "read-line cache_ttl = cache_ttl = 1h"), "{case}: the line as the file has it");
+        assert!(!drawn(cx, w, "read-line cache_ttl = cache_ttl = auto"), "{case}: never made up");
+        let why = "the daemon's values are unknown here";
+        assert!(drawn(cx, w, &format!("write-why cache_ttl = {why}")), "{case}: why it can't be changed here");
+        assert!(drawn(cx, w, &format!("reset-off cache_ttl = {why}")), "{case}: its ↺ off, for the same reason");
+        click(cx, w, "copy-line cache_ttl");
+        assert_eq!(clipboard(cx).as_deref(), Some("cache_ttl = 1h"), "{case}: copied as read");
+    }
+}
+
+/// Shady #124 P2-5: a More row's value past 256 B, a two-byte character
+/// across the cut: its read line is a preview and says so, its whole
+/// length with it, and has no Copy line (the app holds 256 B a value,
+/// PLAN §3.6 Part 1, and nothing more); a short value's line copies whole.
+/// Red on `5226bc0`: Copy line copies the start and an `…` as the line.
+#[gpui_kit::test]
+fn a_reference_line_past_256_bytes_is_a_preview(cx: &mut TestAppContext) {
+    // 252 bytes, then `é` across byte 256's cut, then 80 more.
+    let long = format!("{}é{}", "a,".repeat(126), ",b".repeat(40));
+    let pg = page(cx, "reference-preview", NARROW);
+    let w = pg.w;
+    let config = Config::new("reference-preview", &format!("tools.always_loaded = {long}\nprocess_scopes = off\n"));
+    changed(cx, &pg, |v| v.settings.set_reference(Some(config.read())));
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+    find(cx, w, "tools.always_loaded");
+    open_row(cx, w, "tools.always_loaded");
+    let kept = &long[..252];
+    assert!(drawn(cx, w, &format!("read-line tools.always_loaded = tools.always_loaded = {kept}…")), "its start, as read");
+    let said = format!("read-cut tools.always_loaded = a preview: the first 252 of {} bytes", long.len());
+    assert!(drawn(cx, w, &said), "a preview, and its whole length");
+    assert!(!drawn(cx, w, "copy-line tools.always_loaded"), "no Copy line: not all of it is held");
+    assert_eq!(clipboard(cx).as_deref(), Some("before"), "nothing copied");
+    let held = pg.view.read_with(cx, |v, _| v.settings.reference_value("tools.always_loaded")).expect("read");
+    assert!(held.len() <= crate::settings_rows::REFERENCE_MAX, "held: {} B", held.len());
+    find(cx, w, "process_scopes");
+    open_row(cx, w, "process_scopes");
+    assert!(drawn(cx, w, "read-line process_scopes = process_scopes = off"), "a short one's line");
+    click(cx, w, "copy-line process_scopes");
+    assert_eq!(clipboard(cx).as_deref(), Some("process_scopes = off"), "copied whole");
+}
+
+/// The find's text, as its field holds it.
+fn field_text(cx: &mut TestAppContext, pg: &Page) -> String {
+    pg.view.read_with(cx, |v, cx| v.settings_find.read(cx).value().to_string())
+}
+
+/// The words the find searches for.
+fn searched(cx: &mut TestAppContext, pg: &Page) -> Vec<String> {
+    pg.view.read_with(cx, |v, _| {
+        v.settings.view.borrow().as_ref().map(|s| s.search.query().words().map(String::from).collect()).unwrap_or_default()
+    })
+}
+
+/// `text` typed over all the find holds.
+fn type_find(cx: &mut TestAppContext, w: AnyWindowHandle, text: &str) {
+    click(cx, w, "settings-find");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(w, cx);
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a backspace" } else { "ctrl-a backspace" });
+    if !text.is_empty() {
+        vcx.simulate_input(text);
+    }
+    settle(cx, w, 8);
+}
+
+/// Shady #124 P3-1: the Changed chip at the find's caps: 247, 248 and 256
+/// bytes of words, 256 ending in a two-byte character, and 17 words. On,
+/// the filter is on, the field holds the user's text whole and the
+/// filter's word after it, and no `@` word is searched for; off, the field
+/// holds the user's text again. Red on `5226bc0`: past 247 bytes the
+/// chip's word is cut to `@change` (a word searched for) or lost, and
+/// after 16 words it is never read.
+#[gpui_kit::test]
+fn the_changed_chip_holds_at_the_finds_caps(cx: &mut TestAppContext) {
+    let (pg, _dash) = daemon_page(cx, "chip-caps", json!({"cache_ttl": "1h"}));
+    let w = pg.w;
+    let words = (0..17).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+    for (case, text) in [
+        ("247 bytes", "a".repeat(247)),
+        ("248 bytes", "a".repeat(248)),
+        ("256 bytes", "a".repeat(256)),
+        ("256 bytes, a two-byte character last", format!("{}é", "a".repeat(254))),
+        ("17 words", words),
+    ] {
+        type_find(cx, w, &text);
+        assert_eq!(field_text(cx, &pg), text, "{case}: typed");
+        assert!(!drawn(cx, w, "settings-changed-chip on"), "{case}: the chip off");
+        click(cx, w, "settings-changed-chip = Changed 1");
+        assert!(drawn(cx, w, "settings-changed-chip on"), "{case}: the chip turns the filter on");
+        assert_eq!(field_text(cx, &pg), format!("{text} @changed"), "{case}: the user's text whole, the filter's word after it");
+        let words = searched(cx, &pg);
+        assert!(words.iter().all(|w| !w.starts_with('@')), "{case}: no @ word searched for: {words:?}");
+        click(cx, w, "settings-changed-chip = Changed 1");
+        assert!(!drawn(cx, w, "settings-changed-chip on"), "{case}: and off");
+        assert_eq!(field_text(cx, &pg), text, "{case}: the user's text again");
+    }
+}

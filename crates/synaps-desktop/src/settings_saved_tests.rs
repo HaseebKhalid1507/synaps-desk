@@ -882,6 +882,109 @@ fn panel_saves_keep_each_others_keys_and_failures(cx: &mut TestAppContext) {
     });
 }
 
+/// The text size's ↺ (`reset`), else 20 picked: one of the two orders'
+/// steps on one panel key.
+fn text_size_step(cx: &mut TestAppContext, pg: &Page, reset: bool) {
+    if reset {
+        find(cx, pg.w, "text_size");
+        click(cx, pg.w, "reset text_size");
+    } else {
+        pick(cx, pg, Pick::TextSize, "20");
+    }
+}
+
+/// What the later of the two steps leaves (Shady #124 P2-1): the file's
+/// `text_size`, its receipt's value, and the text size a launch reads.
+fn text_size_after(reset_last: bool) -> (Value, AppValue, u8) {
+    if reset_last { (Value::Null, AppValue::Null, crate::theme::DEFAULT_TEXT) } else { (json!(20), AppValue::Num(20), 20) }
+}
+
+/// Shady #124 P2-1: a reset and a value on one panel key, in both orders,
+/// the window closing while the first one's save is held before its locked
+/// update: the close writes the later one, its receipt with it, and the
+/// next launch reads it; the held save, let go, writes nothing. Red on
+/// `5226bc0`: the close puts the older keys over the newer (reset, then 20
+/// writes null; 20, then reset writes 15).
+#[gpui_kit::test]
+fn a_reset_and_a_value_on_one_panel_key_close_with_the_later(cx: &mut TestAppContext) {
+    for (case, reset_first) in [("reset, then 20", true), ("20, then reset", false)] {
+        at_1358();
+        let pg = page(cx, &format!("panels-order-close-{reset_first}"), NARROW);
+        pick(cx, &pg, Pick::TextSize, "18");
+        saved(cx, &pg);
+        assert_eq!(file(&pg)["text_size"], json!(18), "{case}: 18 saved");
+        let gate = s::gate::hold_panels();
+        text_size_step(cx, &pg, reset_first);
+        saved(cx, &pg);
+        assert!(pg.view.read_with(cx, |v, _| v.panels_pending().text_size), "{case}: the first one's save out, held");
+        let t1359 = t1358() + 60_000;
+        s::set_clock(Some(t1359));
+        text_size_step(cx, &pg, !reset_first);
+        saved(cx, &pg);
+        let pg = restart(cx, pg);
+        let after_close = std::fs::read(path(&pg)).expect("the close wrote");
+        let _ = gate.try_send(());
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(path(&pg)).expect("the file"), after_close, "{case}: the held save wrote nothing");
+        let (want, value, size) = text_size_after(!reset_first);
+        let v = file(&pg);
+        assert_eq!(v["text_size"], want, "{case}: the later one written: {v}");
+        let r = Receipt::app(AppKey::TextSize, &value, t1359);
+        assert_eq!(v[STORE]["e"]["app#text_size"], json!([t1359, format!("{:016x}", r.digest)]), "{case}: and its receipt");
+        assert_eq!(pg.view.read_with(cx, |v, _| v.panels.text_size), size, "{case}: the next launch reads it");
+        let Page { w, view, .. } = pg;
+        close(cx, w, view);
+    }
+}
+
+/// Shady #124 P2-1: the same two orders through a failed save. The first
+/// one's save is held, the other comes while it is out, the lock can't be
+/// taken: the held save fails and waits under the later one, which wins
+/// when the lock comes back (its value and receipt, the note gone, nothing
+/// pending, the next launch reading it). Red on `5226bc0`: the failed keys
+/// go over the newer ones.
+#[gpui_kit::test]
+fn a_reset_and_a_value_on_one_panel_key_retry_with_the_later(cx: &mut TestAppContext) {
+    for (case, reset_first) in [("reset, then 20", true), ("20, then reset", false)] {
+        at_1358();
+        let pg = page(cx, &format!("panels-order-retry-{reset_first}"), NARROW);
+        pick(cx, &pg, Pick::TextSize, "18");
+        saved(cx, &pg);
+        let first = s::gate::hold_panels();
+        text_size_step(cx, &pg, reset_first);
+        saved(cx, &pg);
+        let next = s::gate::hold_panels();
+        let t1359 = t1358() + 60_000;
+        s::set_clock(Some(t1359));
+        text_size_step(cx, &pg, !reset_first);
+        saved(cx, &pg);
+        let lock = unlockable(&pg);
+        let _ = first.try_send(());
+        cx.run_until_parked();
+        let text_size = s::AppKeySet::default().with(AppKey::TextSize).0;
+        pg.view.read_with(cx, |v, _| {
+            assert!(v.panels_pending().text_size, "{case}: still to be written");
+            assert!(v.settings.panels_note.as_ref().is_some_and(|n| n.keys & text_size != 0), "{case}: the failure said");
+        });
+        std::fs::remove_dir(&lock).expect("the lock free");
+        let _ = next.try_send(());
+        saved(cx, &pg);
+        let (want, value, size) = text_size_after(!reset_first);
+        let v = file(&pg);
+        assert_eq!(v["text_size"], want, "{case}: the later one written: {v}");
+        let r = Receipt::app(AppKey::TextSize, &value, t1359);
+        assert_eq!(v[STORE]["e"]["app#text_size"], json!([t1359, format!("{:016x}", r.digest)]), "{case}: and its receipt");
+        pg.view.read_with(cx, |v, _| {
+            assert!(v.settings.panels_note.is_none(), "{case}: the note goes");
+            assert!(v.panels_pending().is_empty(), "{case}: nothing waits");
+        });
+        let pg = restart(cx, pg);
+        assert_eq!(pg.view.read_with(cx, |v, _| v.panels.text_size), size, "{case}: the next launch reads it");
+        let Page { w, view, .. } = pg;
+        close(cx, w, view);
+    }
+}
+
 /// A4: Usage's host is its own key under its row. A host-only save that
 /// fails shows there with its Retry; Retry lands it and its receipt, and
 /// the note goes. Each of the row's controls shows its own time.
