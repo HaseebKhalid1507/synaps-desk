@@ -274,8 +274,10 @@ impl AppView {
         let old = self.field_input(f).clone();
         let focused = old.read(cx).focus_handle(cx).is_focused(window);
         let placeholder = (f == Field::Find).then_some("find a setting");
+        // The find counts its words' bytes, the filter words aside.
+        let len: fn(&str) -> usize = if f == Field::Find { crate::settings_find::words_len } else { str::len };
         let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).validate(move |t, _| t.len() <= cap);
+            let mut s = InputState::new(window, cx).validate(move |t, _| len(t) <= cap);
             if let Some(p) = placeholder {
                 s = s.placeholder(p);
             }

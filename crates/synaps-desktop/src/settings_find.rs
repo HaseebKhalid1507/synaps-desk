@@ -104,11 +104,43 @@ pub(crate) fn with_word(text: &str, word: &str, on: bool) -> String {
     out.join(" ")
 }
 
-/// A query: its first 256 bytes (trimmed) and its first 16 words, as spans
-/// of them, and its filters.
+/// The room the filter words have on top of the words' 256 bytes: each
+/// once, a space beside it. The Changed chip's word always fits, whatever
+/// the words take (Shady #124 P3-1).
+pub(crate) const FILTER_ROOM: usize = CHANGED.len() + WAITING.len() + 2;
+
+/// A filter word: `@changed` or `@waiting` (ASCII case-insensitive).
+fn is_filter(word: &str) -> bool {
+    word.eq_ignore_ascii_case(CHANGED) || word.eq_ignore_ascii_case(WAITING)
+}
+
+/// `text`'s bytes as the find's 256 count them: all but each filter
+/// word's first token and one space beside it ([`FILTER_ROOM`]). The find
+/// field holds 256 of them.
+pub(crate) fn words_len(text: &str) -> usize {
+    let mut free = 0;
+    // The space the first filter word took: `@changed @waiting` has one.
+    let mut taken = None;
+    for word in [CHANGED, WAITING] {
+        let Some(w) = text.split_whitespace().find(|w| w.eq_ignore_ascii_case(word)) else { continue };
+        let at = w.as_ptr() as usize - text.as_ptr() as usize;
+        let before = text[..at].chars().next_back().filter(|c| c.is_whitespace()).map(|c| at - c.len_utf8());
+        let after = text[at + w.len()..].chars().next().filter(|c| c.is_whitespace()).map(|_| at + w.len());
+        if let Some(s) = [before, after].into_iter().flatten().find(|&s| Some(s) != taken) {
+            taken = Some(s);
+            free += 1;
+        }
+        free += w.len();
+    }
+    text.len() - free
+}
+
+/// A query: its first 256 bytes of words (trimmed) and the filter words
+/// ([`FILTER_ROOM`]), its first 16 words as spans of them, and its
+/// filters, wherever their words are in what was typed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Query {
-    text: [u8; MAX_BYTES],
+    text: [u8; MAX_BYTES + FILTER_ROOM],
     len: u16,
     spans: [(u16, u16); MAX_WORDS],
     n: u8,
@@ -116,13 +148,13 @@ pub(crate) struct Query {
     filter: Filter,
 }
 
-// PLAN §3.6's 256 B and 16 spans of 4 B, plus the length, the count, the
-// cut and the two filters.
-const _: () = assert!(size_of::<Query>() == MAX_BYTES + MAX_WORDS * 4 + 6);
+// PLAN §3.6's 256 B and 16 spans of 4 B, plus the filter words' room, the
+// length, the count, the cut and the two filters.
+const _: () = assert!(size_of::<Query>() == MAX_BYTES + FILTER_ROOM + MAX_WORDS * 4 + 6);
 
 impl Query {
     pub(crate) const EMPTY: Query = Query {
-        text: [0; MAX_BYTES],
+        text: [0; MAX_BYTES + FILTER_ROOM],
         len: 0,
         spans: [(0, 0); MAX_WORDS],
         n: 0,
@@ -130,31 +162,42 @@ impl Query {
         filter: Filter { changed: false, waiting: false },
     };
 
-    /// `typed`, trimmed, its first 256 bytes (to a character) and their
-    /// first 16 words. A word of separators alone is no word.
+    /// `typed`, trimmed: its first 256 bytes of words (to a character,
+    /// the filter words on top, [`words_len`]) and their first 16 words. A
+    /// word of separators alone is no word. A filter word anywhere in it
+    /// is on, never searched for, and never cut into a word.
     pub(crate) fn parse(typed: &str) -> Query {
         let typed = typed.trim();
-        let mut end = typed.len().min(MAX_BYTES);
-        while !typed.is_char_boundary(end) {
-            end -= 1;
+        let boundary = |mut e: usize| {
+            while !typed.is_char_boundary(e) {
+                e -= 1;
+            }
+            e
+        };
+        let mut end = boundary(typed.len().min(MAX_BYTES + FILTER_ROOM));
+        while words_len(&typed[..end]) > MAX_BYTES {
+            end = boundary(end - 1);
         }
-        let kept = &typed[..end];
+        // A filter word the cut goes through goes whole, or not at all.
+        let at = |w: &str| w.as_ptr() as usize - typed.as_ptr() as usize;
+        if let Some(w) = typed.split_whitespace().find(|w| at(w) < end && end < at(w) + w.len())
+            && is_filter(w)
+        {
+            end = at(w);
+        }
+        let kept = typed[..end].trim_end();
         let mut q = Query::EMPTY;
-        q.text[..end].copy_from_slice(kept.as_bytes());
-        q.len = end as u16;
-        if end < typed.len() {
+        q.text[..kept.len()].copy_from_slice(kept.as_bytes());
+        q.len = kept.len() as u16;
+        if words_len(typed) > MAX_BYTES {
             q.cut = Cut::Bytes;
         }
+        for word in typed.split_whitespace() {
+            q.filter.changed |= word.eq_ignore_ascii_case(CHANGED);
+            q.filter.waiting |= word.eq_ignore_ascii_case(WAITING);
+        }
         for word in kept.split_whitespace() {
-            if word.bytes().all(is_sep) {
-                continue;
-            }
-            if word.eq_ignore_ascii_case(CHANGED) {
-                q.filter.changed = true;
-                continue;
-            }
-            if word.eq_ignore_ascii_case(WAITING) {
-                q.filter.waiting = true;
+            if word.bytes().all(is_sep) || is_filter(word) {
                 continue;
             }
             if usize::from(q.n) == MAX_WORDS {

@@ -43,11 +43,29 @@ fn app_default(k: AppKey) -> Option<String> {
     })
 }
 
-/// The level the OS asks for: its word as the kit's flag held it before
-/// the app first pinned one ([`crate::motion::Os`]), else the flag's.
+/// A daemon row's raw value as read here ([`AppView::daemon_raw`]): the
+/// value as held, and its whole length.
+struct Raw {
+    value: String,
+    whole: usize,
+}
+
+impl Raw {
+    /// Held to its start (the local file's past 256 B): what the line says
+    /// of it, `a preview: the first 252 of 334 bytes`.
+    fn cut(&self) -> Option<String> {
+        let kept = self.value.strip_suffix('…').map_or(self.value.len(), str::len);
+        (self.whole > self.value.len()).then(|| {
+            let n = |b: usize| crate::usage::thousands(b as u64);
+            format!("a preview: the first {} of {} bytes", n(kept), n(self.whole))
+        })
+    }
+}
+
+/// The level the OS asks for now, as the app knows it
+/// ([`crate::motion::os_reduces`]).
 fn os_level(cx: &App) -> crate::motion::Level {
-    let reduced = cx.try_global::<crate::motion::Os>().map_or_else(|| cx.reduce_motion(), |o| o.0);
-    if reduced { crate::motion::Level::Reduced } else { crate::motion::Level::Full }
+    if crate::motion::os_reduces(cx) { crate::motion::Level::Reduced } else { crate::motion::Level::Full }
 }
 
 impl AppView {
@@ -72,14 +90,20 @@ impl AppView {
         }
     }
 
-    /// A daemon row's raw value as read here: the dash's (its CONFIG rows),
-    /// else the local file's (More's), else none.
-    fn daemon_raw(&self, r: &RowState) -> Option<String> {
-        if r.section == Section::More {
-            let b = self.settings.view.borrow();
-            return b.as_ref()?.reference.as_ref()?.get(r.key).map(|(v, _)| v.to_string());
+    /// A daemon row's raw value as read here, from the source its row was
+    /// built from (Shady #124 P2-4): a CONFIG row's dash, if it exposes the
+    /// key, else the local file's; none, the key unset there. With it, the
+    /// value's whole length: the local file's is held to 256 B (its start
+    /// and `…`), so a longer one is not all here (Shady #124 P2-5).
+    fn daemon_raw(&self, r: &RowState) -> Option<Raw> {
+        if r.section == Section::Config
+            && let Some(c) = self.shown_config().filter(|c| c.exposes(r.key))
+        {
+            return c.value(r.key).map(|v| Raw { value: v.to_string(), whole: v.len() });
         }
-        self.shown_config()?.value(r.key).map(str::to_string)
+        let b = self.settings.view.borrow();
+        let (v, n) = b.as_ref()?.reference.as_ref()?.get(r.key)?;
+        Some(Raw { value: v.to_string(), whole: n as usize })
     }
 
     /// Row `r`'s default, as its meta says it (PLAN §1.6.1, §2.3): `default
@@ -98,7 +122,7 @@ impl AppView {
                 let b = settings::baseline(r.key, self.daemon_version());
                 let same = r.changed() && {
                     let raw = self.daemon_raw(r);
-                    let shown = settings::shown(r.key, raw.as_deref());
+                    let shown = settings::shown(r.key, raw.as_ref().map(|r| r.value.as_str()));
                     matches!(b, Baseline::Is(v) | Baseline::Unset(v) if v == shown)
                 };
                 Some(if same { settings::SAME_AS_DEFAULT.into() } else { settings::default_words(r.key, b) })
@@ -297,7 +321,7 @@ impl AppView {
             }
             Scope::Daemon => {
                 let raw = self.daemon_raw(r);
-                let (line, removal) = daemon_line(key, raw.as_deref());
+                let (line, removal) = daemon_line(key, raw.as_ref().map(|r| r.value.as_str()));
                 match (r.lock, r.section) {
                     (None, Section::Config) => {
                         // Where the dash writes: its `writePath`, else the file it read.
@@ -325,7 +349,17 @@ impl AppView {
                     (lock, _) if r.bound == Bound::Set => {
                         let why = lock.map_or_else(|| Lock::TuiOnly.full(key, None), |l| self.lock_why(key, l));
                         let said = why.clone();
-                        out = out.child(line_row().child(label("reads")).child(code("read-line", line.clone(), false)).child(copy(line)));
+                        let first = line_row().child(label("reads")).child(code("read-line", line.clone(), false));
+                        // Past 256 B only its start is here: a preview, said
+                        // so, never copied as the line.
+                        let first = match raw.as_ref().and_then(Raw::cut) {
+                            Some(cut) => {
+                                let said = cut.clone();
+                                first.child(mono(cut, 12., p.dim).flex_none().debug_selector(move || format!("read-cut {key} = {said}")))
+                            }
+                            None => first.child(copy(line)),
+                        };
+                        out = out.child(first);
                         out = out.child(
                             h_flex().w_full().min_w_0().child(div().w(px(64.)).flex_none()).child(
                                 mono(why, 12., p.dim)
@@ -418,16 +452,15 @@ impl AppView {
             .when(!compact, |d| d.child(mono("Changed", 12., if on { p.ink } else { p.ctl_fg })))
             .child(mono(n.to_string(), 12., p.dim))
             .on_click(cx.listener(move |this, _, window, cx| {
-                let text = find::with_word(&this.settings_query_text(), find::CHANGED, !on);
+                // The field's own text (not the part of it searched), the
+                // filter's word on or off at its end; that word has its own
+                // room past the words' 256 bytes (Shady #124 P3-1).
+                let typed = this.settings_find.read(cx).value().to_string();
+                let text = find::with_word(&typed, find::CHANGED, !on);
                 this.settings_set_find(text, window, cx);
             }));
         let lit = div().when(on, |d| d.debug_selector(|| "settings-changed-chip on".into())).child(chip);
         div().flex_none().debug_selector(|| "settings-changed-chip".into()).child(lit).into_any_element()
-    }
-
-    /// The find's text, as the query holds it.
-    pub(crate) fn settings_query_text(&self) -> String {
-        self.settings.view.borrow().as_ref().map(|v| v.search.query().text().to_string()).unwrap_or_default()
     }
 
     /// A 6 px `you_mark` square, for a scope or a tree entry with changed

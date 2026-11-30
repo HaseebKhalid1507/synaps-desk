@@ -672,6 +672,10 @@ pub(crate) struct SettingsWriter {
     /// since that read began (the read's word for them is older).
     pub(crate) bound: AppKeySet,
     pub(crate) touched: AppKeySet,
+    /// The latest read's number: a read begun before it is older than its,
+    /// and lands as nothing (its fence was cleared as the latest began;
+    /// Shady #124 P2-2).
+    pub(crate) read_gen: u32,
 }
 
 impl AppView {
@@ -900,10 +904,13 @@ impl AppView {
     /// The receipts in the file, read again off the UI thread as Settings
     /// opens; this window's due and failed ones are kept over them.
     /// The keys the file sets come with them: the file's word for each,
-    /// but those a write landed since the read began (PLAN §2.3).
+    /// but those a write landed since the read began (PLAN §2.3). Only the
+    /// latest read lands: one begun before it read an older file.
     pub(crate) fn read_receipts(&mut self, cx: &mut Context<Self>) {
         let Some(path) = theme::settings_path() else { return };
         self.settings.touched = AppKeySet::default();
+        self.settings.read_gen = self.settings.read_gen.wrapping_add(1);
+        let read = self.settings.read_gen;
         #[cfg(test)]
         let gate = gate::read_taken();
         cx.spawn(async move |this, cx| {
@@ -913,6 +920,9 @@ impl AppView {
                 let _ = g.recv().await;
             }
             let _ = this.update(cx, |v, cx| {
+                if v.settings.read_gen != read {
+                    return;
+                }
                 v.settings.wrote.merge_file(file);
                 let s = &mut v.settings;
                 s.bound = AppKeySet(bound.0 & !s.touched.0 | s.bound.0 & s.touched.0);
@@ -945,8 +955,9 @@ impl AppView {
             wrote,
             bound,
             touched,
+            read_gen,
         } = &self.settings.writer;
-        let _ = (app_save, app_gen, app_wrote, receipts_save, bound, touched);
+        let _ = (app_save, app_gen, app_wrote, receipts_save, bound, touched, read_gen);
         let arc = 2 * std::mem::size_of::<usize>();
         let in_flight = app_writing
             .as_ref()

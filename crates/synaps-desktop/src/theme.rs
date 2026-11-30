@@ -1927,18 +1927,20 @@ impl PanelKeys {
         .collect()
     }
 
-    /// Both; `o` the later: what it writes wins (a value after a reset is
-    /// a value, a reset after a value `null`).
-    pub fn or(self, o: Self) -> Self {
+    /// These keys, then `later`'s: both written, and on a key the two
+    /// share, what `later` writes wins (a value after a reset is a value, a
+    /// reset after a value `null`). Not a union: the older keys always go
+    /// first (Shady #124 P2-1).
+    pub fn then(self, later: Self) -> Self {
         PanelKeys {
-            reset: self.reset & !o.rows() | o.reset,
-            rail: self.rail || o.rail,
-            right: self.right || o.right,
-            rail_width: self.rail_width || o.rail_width,
-            right_width: self.right_width || o.right_width,
-            history: self.history || o.history,
-            favs: self.favs || o.favs,
-            text_size: self.text_size || o.text_size,
+            reset: self.reset & !later.rows() | later.reset,
+            rail: self.rail || later.rail,
+            right: self.right || later.right,
+            rail_width: self.rail_width || later.rail_width,
+            right_width: self.right_width || later.right_width,
+            history: self.history || later.history,
+            favs: self.favs || later.favs,
+            text_size: self.text_size || later.text_size,
         }
     }
 }

@@ -82,6 +82,8 @@ mod menu;
 mod model;
 mod model_list;
 mod motion;
+#[cfg(target_os = "linux")]
+mod motion_portal;
 mod named;
 mod notify;
 mod oplog;
@@ -489,6 +491,10 @@ fn house(motion: motion::Setting, choice: theme::Choice, cx: &mut App) {
     // level wins over it (the kit's own motion follows ours).
     cx.set_global(motion);
     motion::Level::apply(cx);
+    // The OS's preference read by the app too (Linux's portal), each
+    // reading kept, pinned or not: a reset goes to the OS's word now.
+    #[cfg(all(target_os = "linux", not(test)))]
+    motion_portal::follow(cx);
     Theme::change(ThemeMode::Dark, None, cx);
     fonts::register(cx);
     theme::apply(choice, cx);
