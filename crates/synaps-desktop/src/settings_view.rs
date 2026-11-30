@@ -292,6 +292,10 @@ pub(crate) struct SettingsView {
     /// and the jump it is held for: the item it landed at the top.
     pub(crate) room: Cell<f32>,
     landing: Option<usize>,
+    /// What of the room the view showed as the list last laid out while a
+    /// jump glides (px, [`SettingsView::room_shown`]): what a jump stopped
+    /// on its way leaves of it ([`AppView::glide_step`]).
+    shown: Cell<f32>,
     /// The room's item while a jump holds it (`usize::MAX`: none), as the
     /// list's readiness asks ([`SettingsView::hold_room`]).
     held: Rc<Cell<usize>>,
@@ -382,6 +386,7 @@ impl SettingsView {
             glide: None,
             room: Cell::new(0.),
             landing: None,
+            shown: Cell::new(0.),
             held,
             hint: Cell::new((0., f32::NAN)),
             row: Cell::new(88.),
@@ -421,8 +426,9 @@ impl SettingsView {
     /// are laid out what the head at the top needs, exactly; the list moved
     /// off the landing, it shrinks to what is on screen of it, never more,
     /// and none once it is off the view: the wheel never uncovers more of
-    /// it, and the list's own end comes back. Its height set anew: the
-    /// item measured again.
+    /// it, and the list's own end comes back. A jump stopped on its way
+    /// leaves no more of it than its last frame showed. Its height set
+    /// anew: the item measured again.
     fn set_room(&self, h: f32) {
         let n = self.results.items.len();
         if (h - self.room.get()).abs() < 0.01 || self.list.item_count() != n + 1 {
@@ -441,9 +447,10 @@ impl SettingsView {
     /// measure, `:1562–1583`; a taller view; a row opened or closed) keeps
     /// the head at the top, the room what the last layout made it until
     /// [`SettingsView::room_after_layout`] makes it what this one needs.
-    /// The wheel, the bar or a key moving the list ends the landing
-    /// ([`AppView::glide_step`]) before the next layout, and the room is a
-    /// measurement again. Set as the pane draws, before its list's layout.
+    /// The wheel or the bar moving the list ends the landing, landed or on
+    /// its way ([`AppView::glide_step`]), and a change of items one on its
+    /// way, before the next layout: the room is a measurement again. Set
+    /// as the pane draws, before its list's layout.
     fn hold_room(&self) {
         let n = self.results.items.len();
         self.held.set(if self.landing.is_some() { n } else { usize::MAX });
@@ -457,8 +464,12 @@ impl SettingsView {
         let was = self.room.get();
         let view = self.list.viewport_bounds();
         let want = match self.landing {
-            // On its way: a view's height, as the jump set it.
-            Some(_) if self.glide.is_some() => was,
+            // On its way: a view's height, as the jump set it; what of it
+            // the view shows kept, for a stop on the way.
+            Some(_) if self.glide.is_some() => {
+                self.shown.set(self.room_shown());
+                was
+            }
             // Landed: what its head at the top needs, a quarter pixel spare
             // (a layout's rounding never walks it). The room held isn't
             // measured ([`SettingsView::hold_room`]): where the list's
@@ -483,6 +494,32 @@ impl SettingsView {
         let changed = (want - was).abs() >= 0.01;
         self.set_room(want);
         changed
+    }
+
+    /// A jump stopped on its way (the wheel, the bar, its items changed):
+    /// it ends there, in the frame that draws the stop, before the list's
+    /// layout (Shady #122 R3-P2-1). Its landing with it, so the room is a
+    /// measurement again ([`SettingsView::hold_room`]); and of the view's
+    /// height the jump gave the room, no more than its last frame showed
+    /// (none, if none): nothing on the view moves, and the list's end,
+    /// asked for, is its rows, never a view of room. From there it only
+    /// shrinks, as after a landing.
+    fn stop(&mut self) {
+        (self.glide, self.landing) = (None, None);
+        self.set_room(self.room.get().min(self.shown.get()));
+    }
+
+    /// What of the room the list's view shows as it last laid out (px):
+    /// the view under its last item, as much as the room is; none when
+    /// that item isn't laid out (past the view's foot, or a view of room:
+    /// stopped there, the list's end is its rows again). Held, the room is
+    /// never a measure the list keeps (`list.rs:243–254`), so its own
+    /// bounds are never there.
+    fn room_shown(&self) -> f32 {
+        let n = self.results.items.len();
+        let view = self.list.viewport_bounds();
+        let last = n.checked_sub(1).and_then(|l| self.list.bounds_for_item(l));
+        last.map_or(0., |b| f32::from(view.bottom() - b.bottom()).max(0.)).min(self.room.get())
     }
 
     /// The items' mean [`guess`], rows at their form's.
@@ -522,6 +559,7 @@ impl SettingsView {
             glide: _,
             room: _,
             landing: _,
+            shown: _,
             held: _,
             hint: _,
             row: _,
@@ -1150,6 +1188,7 @@ impl AppView {
             // Room for it at the top, whatever follows it: a view's height
             // at first, then what it needs ([`SettingsView::room`]).
             v.landing = Some(to);
+            v.shown.set(v.room_shown());
             v.set_room(f32::from(v.list.viewport_bounds().size.height).max(1.));
             if full {
                 let (from, target) = Self::glide_ends(&v.list, at);
@@ -1190,8 +1229,7 @@ impl AppView {
         }
         let Some((to, set)) = v.glide else { return };
         if v.list.logical_scroll_top() != set || to >= v.list.item_count() {
-            v.glide = None;
-            return;
+            return v.stop();
         }
         let at = ListOffset { item_ix: to, offset_in_item: px(0.) };
         let (from, target) = Self::glide_ends(&v.list, at);
@@ -1617,6 +1655,16 @@ impl AppView {
         let suf = old[..n_old].iter().rev().zip(results.items.iter().rev()).take(room).take_while(|(o, e)| **o == e.item).count();
         if pre + suf < n_old.max(n) {
             list.splice(pre..n_old - suf, n - pre - suf);
+            // A jump and the items that changed (Shady #122 R3's follow-up):
+            // on its way, it stops ([`SettingsView::stop`]). Landed on an
+            // item past them: the same item, moved with them, as the list's
+            // top moved (gpui-pre 0.3.12 `list.rs:529–537`), still held.
+            // Landed in them: its item is gone, and the landing with it.
+            if v.glide.is_some() {
+                v.stop();
+            } else if let Some(t) = v.landing {
+                v.landing = if t < pre { Some(t) } else { (t >= n_old - suf).then(|| t + n - n_old) };
+            }
             v.hint(None);
         }
     }
