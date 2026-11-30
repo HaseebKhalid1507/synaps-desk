@@ -106,8 +106,24 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      # The commit `--b5-desk`'s handshake names (src/b5_desk.rs): the one built.
       - name: Build release
         run: cargo build --release --locked -p synaps-desktop -p synaps-client
+        env:
+          SYNAPS_DESK_COMMIT: ${{ github.sha }}
+      # The B5 eval's desk seam end to end (scripts/b5-desk-e2e.py): synaps-cards'
+      # own harness code (B5a's eval/b5/desk.py, pinned) driving this build's
+      # `--b5-desk` over its pipes. No daemon, no provider.
+      - name: The B5 desk seam, end to end
+        if: runner.os == 'Linux'
+        env:
+          B5A: 044688f7133457caaecd1c566d3756aca016c5b8
+        run: |
+          cards="$RUNNER_TEMP/synaps-cards"
+          git init --quiet "$cards"
+          git -C "$cards" fetch --quiet --depth 1 https://github.com/HaseebKhalid1507/synaps-cards "$B5A"
+          git -C "$cards" checkout --quiet FETCH_HEAD
+          python3 scripts/b5-desk-e2e.py --cards "$cards" --desk "target/release/synaps-desktop --b5-desk" --commit "$GITHUB_SHA"
       - name: Binary size
         shell: bash
         run: ls -l target/release/synaps-desktop* target/release/synaps-probe*
