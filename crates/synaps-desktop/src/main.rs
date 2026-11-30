@@ -6,6 +6,7 @@
 //! synaps-desktop --bench-tabs [--bench-history FILE] [--refresh-hz HZ]
 //! synaps-desktop --bench-motion [--refresh-hz HZ]
 //! synaps-desktop --agent-surface FILE [--theme NAME] [--accent #RRGGBB] [--size WxH] [--motion full|reduced|off]
+//! synaps-desktop --b5-desk [--state DIR]
 //! ```
 //! `--bench` connects to a daemon only when `--profile` or `--socket` is
 //! given (never the default daemon), runs the synthetic scenarios, prints
@@ -23,6 +24,8 @@
 //! `--motion` for this run, else the settings file, else the OS's.
 //! The spinner style ([`spinner`]): `$SYNAPS_DESK_SPINNER` for this run,
 //! else the settings file's `spinner`, else Lock.
+//! `--b5-desk` (first): the B5 eval's desk on stdin and stdout, no window
+//! ([`b5_desk`]).
 
 // serde_json's `json!` in the synthetic transport and its tests nests deep.
 #![recursion_limit = "256"]
@@ -44,6 +47,7 @@ mod app;
 mod ask;
 mod ask_keys;
 mod authorize;
+mod b5_desk;
 mod beat;
 mod bench;
 mod blockfiles;
@@ -157,6 +161,9 @@ use gpui_kit::*;
 use synaps_client::{Client, ClientOptions, Endpoint, Identity};
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--b5-desk") {
+        std::process::exit(b5_desk::main(std::env::args().skip(2)));
+    }
     let t_main = Instant::now();
     diag::init(t_main);
     let exec_to_main_ms = mem::process_age_ms();
