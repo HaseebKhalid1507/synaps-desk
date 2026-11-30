@@ -43,49 +43,378 @@
 //! the app owns its own, and written on the blocks' writer, each write
 //! waited for before the reply.
 
+use std::fmt::Write as _;
 use std::io::BufRead;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use cards_spec::block::message;
+use cards_spec::block::{Generation, ItemId, Ref};
+use cards_spec::board::{Board, State};
 use serde_json::{Value, json};
+use synaps_client::blocks::Body;
+
+use crate::blockfiles::{self, Stopped, Writer};
+use crate::desires::{self, Ask, Carry, Desires, Done, Landed, Refused, Ride, Riding};
+use crate::drafts::{Draft, Drafts, Intents};
 
 /// The protocol spoken.
 pub(crate) const PROTOCOL: &str = "b5-desk/1";
-/// What does the work (stub: tests first).
-pub(crate) const IMPL: &str = "synaps-desk (not yet)";
+/// What does the work (a real run takes a desk whose `impl` names D6b,
+/// and D8 for a hand-back).
+pub(crate) const IMPL: &str = "synaps-desk D6b+D8 (desires::Desires; drafts::Draft: take, edit, pre-check, message)";
 /// The commit it was built from, if the build said (`SYNAPS_DESK_COMMIT`).
 pub(crate) const COMMIT: Option<&str> = option_env!("SYNAPS_DESK_COMMIT");
 /// Why a hand-back's `say` isn't in its message.
-pub(crate) const SAY: &str = "";
+pub(crate) const SAY: &str =
+    "not carried: an edit is admitted only if all of the message is its two lines and its notices (§3.3), so a hand-back is the edit alone";
+/// Carriers remembered as sent, at most (the desk's `SENT_MAX`).
+const SENT_MAX: usize = crate::rail_wishes::SENT_MAX;
 
-/// The desk's side of the eval (stub: every message plain, every op `ok`).
-pub(crate) struct Adapter;
+/// A message sent with notices on it: in flight until the history grows
+/// past it, or it is lost.
+struct Sent {
+    carrier: u64,
+    conv: String,
+    /// The history's messages when it went.
+    history: usize,
+}
+
+/// A history's board: its generation, as drawn, and bound.
+struct Drawn {
+    generation: Generation,
+    view: State,
+    bound: State,
+}
+
+/// The board of `history` (module docs); none for an empty one.
+fn board(history: &[Value]) -> Option<Drawn> {
+    if history.is_empty() {
+        return None;
+    }
+    let (b, events) = Board::of_history(history);
+    Some(Drawn { generation: b.generation(), view: b.view(&events), bound: b.bound(&events) })
+}
+
+fn refused(why: impl Into<String>) -> Value {
+    json!({"ok": false, "refused": why.into()})
+}
+
+/// A request's conversation and history.
+fn args(req: &Value) -> Result<(&str, &[Value]), Value> {
+    let conv = req.get("conversation").and_then(Value::as_str).ok_or_else(|| refused("no conversation"))?;
+    let history = req.get("history").and_then(Value::as_array).ok_or_else(|| refused("no history"))?;
+    Ok((conv, history))
+}
+
+fn notices(ride: &Ride) -> Value {
+    ride.notices.iter().map(|(id, seen, v)| json!([id.to_string(), seen.as_str(), v])).collect()
+}
+
+/// The desk's side of the eval (module docs).
+pub(crate) struct Adapter {
+    desires: Desires,
+    writer: Arc<Writer>,
+    sent: Vec<Sent>,
+    greeted: bool,
+}
 
 impl Adapter {
-    pub(crate) fn open(_dir: &Path) -> Self {
-        Adapter
+    /// The desk on `dir`'s `block-desires.json`, its lock taken now and its
+    /// sweep run.
+    pub(crate) fn open(dir: &Path) -> Self {
+        let path = dir.join(desires::FILE);
+        let owner = blockfiles::own(&path);
+        let mut a = Adapter { desires: Desires::open(Some((path, owner))), writer: Writer::start(), sent: Vec::new(), greeted: false };
+        a.pump();
+        a
     }
 
-    pub(crate) fn close(&mut self) {}
-
-    pub(crate) fn line(&mut self, line: &str) -> Value {
-        let req: Value = serde_json::from_str(line).unwrap_or_default();
-        match req["op"].as_str() {
-            Some("send") => json!({"text": req["body"], "notices": [], "ticket": null}),
-            _ => json!({"ok": true}),
+    /// Every write memory asks for, run on the writer and waited for, as
+    /// the app's `pump_wishes` hands them over: what landed.
+    fn pump(&mut self) -> Vec<Landed> {
+        let mut out = Vec::new();
+        while let Some(w) = self.desires.next_write() {
+            let landed = match self.writer.run(move || w.run()) {
+                Ok(done) => match done.recv_blocking() {
+                    Ok(l) => self.desires.landed(l),
+                    Err(_) => self.desires.writer_lost("its writer stopped"),
+                },
+                Err(Stopped(why)) => self.desires.writer_lost(&why),
+            };
+            out.extend(landed);
         }
+        out
+    }
+
+    /// The writer's last writes, waited for.
+    pub(crate) fn close(&mut self) {
+        self.pump();
+        self.writer.shutdown();
+    }
+
+    /// One request line: its reply.
+    pub(crate) fn line(&mut self, line: &str) -> Value {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return refused(format!("not a {PROTOCOL} request: {e}")),
+        };
+        let Some(op) = req.get("op").and_then(Value::as_str) else { return refused(format!("not a {PROTOCOL} request: no op")) };
+        if op == "hello" {
+            return self.hello(&req);
+        }
+        if !self.greeted {
+            return refused(format!("hello first: {PROTOCOL}"));
+        }
+        let reply = match op {
+            "dismiss" => self.wish(&req, true),
+            "show" => self.wish(&req, false),
+            "send" => self.send(&req),
+            "settle" => self.settle(&req),
+            "hand_back" => self.hand_back(&req),
+            other => Err(refused(format!("no op {other:?} in {PROTOCOL}"))),
+        };
+        reply.unwrap_or_else(|r| r)
+    }
+
+    fn hello(&mut self, req: &Value) -> Value {
+        match req.get("protocol").and_then(Value::as_str) {
+            Some(PROTOCOL) => {
+                self.greeted = true;
+                json!({"ok": true, "protocol": PROTOCOL, "impl": IMPL, "commit": COMMIT})
+            }
+            other => {
+                let asked = other.map_or_else(|| "no protocol".to_string(), |p| format!("{p:?}"));
+                json!({"ok": false, "protocol": PROTOCOL, "refused": format!("{asked} isn't spoken here: {PROTOCOL} is")})
+            }
+        }
+    }
+
+    /// A click on block `id`: dismiss it, or show it again.
+    fn wish(&mut self, req: &Value, dismiss: bool) -> Result<Value, Value> {
+        let (conv, history) = args(req)?;
+        let id = req.get("id").and_then(Value::as_str).ok_or_else(|| refused("no id"))?;
+        let d = board(history).ok_or_else(|| refused(format!("no block {id} on the board: the history is empty")))?;
+        let r = Ref::parse(id).ok_or_else(|| refused(format!("{id:?} isn't a block's id")))?;
+        if d.view.block(&r).is_none() {
+            return Err(refused(format!("no block {id} on the board")));
+        }
+        let Ref::Block(id) = r else { return Err(refused(format!("{id}: a card's block is no desire's"))) };
+        let shared = d.view.visibility();
+        let asked = if dismiss {
+            self.desires.dismiss(conv, &d.generation, &id, shared)
+        } else {
+            self.desires.show(conv, &d.generation, &id, shared)
+        };
+        match asked.map_err(|Refused(why)| refused(why))? {
+            Ask::Unchanged => Ok(json!({"ok": true, "unchanged": true})),
+            Ask::Saving => {
+                let ticket = self.desires.queued(conv, &d.generation, &id);
+                let done = self.pump().into_iter().find_map(|l| match l {
+                    Landed::Wish { ticket: t, done, .. } if Some(t) == ticket => Some(done),
+                    _ => None,
+                });
+                match done {
+                    Some(Ok(Done::Wished(v))) => Ok(json!({"ok": true, "version": v})),
+                    Some(Ok(Done::Cancelled)) => Ok(json!({"ok": true, "cancelled": true})),
+                    Some(Err(Refused(why))) => Err(refused(why)),
+                    None => Err(refused("its write never landed")),
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, req: &Value) -> Result<Value, Value> {
+        let (conv, history) = args(req)?;
+        let body = req.get("body").and_then(Value::as_str).ok_or_else(|| refused("no body"))?;
+        let how = match req.get("carry").and_then(Value::as_str) {
+            Some("submit") => Carry::Submit,
+            Some("steer") => Carry::Steer,
+            Some("answer") => Carry::Answer,
+            other => return Err(refused(format!("no carry {other:?}: submit, steer or answer"))),
+        };
+        self.ride(conv, history, body, how)
+    }
+
+    /// `body` as it goes `how`, with what rides it; its carrier kept as
+    /// sent.
+    fn ride(&mut self, conv: &str, history: &[Value], body: &str, how: Carry) -> Result<Value, Value> {
+        let ride = match board(history) {
+            None => Ride { text: body.to_string(), carrier: None, notices: Vec::new() },
+            Some(d) => match self.desires.ride(conv, &d.generation, d.view.visibility(), body, how).map_err(|Refused(why)| refused(why))? {
+                Riding::Go(r) => r,
+                Riding::Wait(t) => self
+                    .pump()
+                    .into_iter()
+                    .find_map(|l| match l {
+                        Landed::Send { ticket, ride } if ticket == t => Some(ride),
+                        _ => None,
+                    })
+                    .ok_or_else(|| refused("its notices' write never landed"))?,
+            },
+        };
+        if let Some(carrier) = ride.carrier {
+            self.sent.push(Sent { carrier, conv: conv.to_string(), history: history.len() });
+            if self.sent.len() > SENT_MAX {
+                self.sent.remove(0);
+            }
+        }
+        Ok(json!({"text": ride.text, "notices": notices(&ride), "ticket": ride.carrier}))
+    }
+
+    fn settle(&mut self, req: &Value) -> Result<Value, Value> {
+        let (conv, history) = args(req)?;
+        let lost: Vec<u64> = match req.get("lost") {
+            None => Vec::new(),
+            Some(Value::Array(l)) => l.iter().map(Value::as_u64).collect::<Option<_>>().ok_or_else(|| refused("lost: tickets, as sent"))?,
+            Some(_) => return Err(refused("lost: a list of tickets")),
+        };
+        for carrier in lost {
+            self.desires.lost(carrier);
+        }
+        let mut feedback = Vec::new();
+        if let Some(d) = board(history) {
+            // In flight: sent here, and the history not grown since (the
+            // turn is over: the eval settles at its end).
+            let in_flight: Vec<u64> =
+                self.sent.iter().filter(|s| s.conv == conv && history.len() <= s.history).map(|s| s.carrier).collect();
+            self.sent.retain(|s| s.conv != conv || in_flight.contains(&s.carrier));
+            feedback = self.desires.settle(conv, &d.generation, d.view.visibility(), &in_flight);
+        }
+        self.pump();
+        let feedback: Vec<Value> = feedback.iter().map(|(id, f)| json!([id.to_string(), f.text()])).collect();
+        Ok(json!({"ok": true, "feedback": feedback}))
+    }
+
+    /// D8: block `id` taken, edited as `edit` says, handed back.
+    fn hand_back(&mut self, req: &Value) -> Result<Value, Value> {
+        let (conv, history) = args(req)?;
+        let id = req.pointer("/block/id").and_then(Value::as_str).ok_or_else(|| refused("no block id"))?;
+        let d = board(history).ok_or_else(|| refused(format!("no block {id} on the board: the history is empty")))?;
+        let r = Ref::parse(id).ok_or_else(|| refused(format!("{id:?} isn't a block's id")))?;
+        let b = d.bound.block(&r).ok_or_else(|| refused(format!("no block {id} on the bound board")))?;
+        let mut drafts = Drafts::default();
+        let draft = drafts.take(conv, &Arc::new(b.clone()), d.generation).map_err(refused)?;
+        make_edit(draft, req.get("edit")).map_err(refused)?;
+        let (edit, l1) = draft.handing(&d.bound).map_err(refused)?;
+        let body = message::build(&edit, &l1.summary()).map_err(|e| refused(e.to_string()))?;
+        let mut out = self.ride(conv, history, &body, Carry::HandBack)?;
+        out["say"] = json!({"carried": false, "why": SAY});
+        Ok(out)
     }
 }
 
+/// The task's one edit (`desk.py`'s `hand_back`) made on `d`.
+fn make_edit(d: &mut Draft, edit: Option<&Value>) -> Result<(), String> {
+    let one = edit.and_then(Value::as_object).filter(|e| e.len() == 1).and_then(|e| e.iter().next());
+    let Some((what, v)) = one else { return Err("one edit: append_step, append_text or keep".into()) };
+    let not = |kind: &str| format!("block {} is a {}, not a {kind}", d.id, d.base_block.kind.as_str());
+    match (what.as_str(), v.as_str()) {
+        ("append_step", Some(label)) => {
+            let Intents::Plan(p) = &d.intents else { return Err(not("plan")) };
+            let last: Option<ItemId> = p.order.last().cloned();
+            let id = crate::draft_view::mint(d);
+            d.add(last.as_ref(), id, label).map_err(str::to_string)
+        }
+        ("append_text", Some(more)) => {
+            let Body::Note(n) = &d.base_block.body else { return Err(not("note")) };
+            let text = format!("{}{more}", n.text);
+            d.note(false, &text).map_err(str::to_string)
+        }
+        ("keep", Some("all")) => {
+            let Body::Diff(diff) = &d.base_block.body else { return Err(not("diff")) };
+            let hunks: Vec<ItemId> = diff.hunks.iter().map(|h| h.id.clone()).collect();
+            hunks.iter().try_for_each(|h| d.hunk(h, true)).map_err(str::to_string)
+        }
+        _ => Err(format!("no edit {what:?} {v}: append_step, append_text or keep \"all\"")),
+    }
+}
+
+/// `json` with every character past ASCII escaped (`\uXXXX`): the same
+/// JSON, readable whatever the reader's encoding.
+fn ascii(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                let _ = write!(out, "\\u{u:04x}");
+            }
+        }
+    }
+    out
+}
+
+/// Each line of `input` a request, its reply a line of `out`, in order,
+/// until `input` ends.
 pub(crate) fn serve(a: &mut Adapter, input: impl BufRead, mut out: impl std::io::Write) -> std::io::Result<()> {
     for line in input.split(b'\n') {
         let line = line?;
-        writeln!(out, "{}", a.line(&String::from_utf8_lossy(&line)))?;
+        let reply = match std::str::from_utf8(&line) {
+            Ok(text) => a.line(text),
+            Err(e) => refused(format!("not a {PROTOCOL} request: {e}")),
+        };
+        writeln!(out, "{}", ascii(&reply.to_string()))?;
+        out.flush()?;
     }
     Ok(())
 }
 
-pub(crate) fn main(_args: impl Iterator<Item = String>) -> i32 {
-    0
+/// A folder of this process's own, this user's only.
+fn fresh() -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let mut n = 0u32;
+    loop {
+        let d = base.join(format!("synaps-b5-desk-{}-{n}", std::process::id()));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        match b.create(&d) {
+            Ok(()) => return Ok(d),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `synaps-desktop --b5-desk [--state DIR]`: the exit code.
+pub(crate) fn main(mut args: impl Iterator<Item = String>) -> i32 {
+    let mut state = None;
+    while let Some(a) = args.next() {
+        match (a.as_str(), args.next()) {
+            ("--state", Some(d)) => state = Some(PathBuf::from(d)),
+            _ => {
+                eprintln!("usage: synaps-desktop --b5-desk [--state DIR]");
+                return 2;
+            }
+        }
+    }
+    let (dir, own) = match state {
+        Some(d) => (d, false),
+        None => match fresh() {
+            Ok(d) => (d, true),
+            Err(e) => {
+                eprintln!("b5-desk: no folder for its file ({e})");
+                return 1;
+            }
+        },
+    };
+    let mut a = Adapter::open(&dir);
+    let served = serve(&mut a, std::io::stdin().lock(), std::io::stdout().lock());
+    a.close();
+    drop(a);
+    if own {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    match served {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("b5-desk: {e}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]

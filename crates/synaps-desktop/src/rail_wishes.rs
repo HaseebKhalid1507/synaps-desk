@@ -116,7 +116,7 @@ pub(crate) enum Look {
 /// Carriers remembered as sent, at most: the oldest is forgotten first
 /// (its notices then ride again at the same version; a second copy is
 /// stale).
-const SENT_MAX: usize = 256;
+pub(crate) const SENT_MAX: usize = 256;
 
 /// The footer's word while this desk doesn't own its files.
 pub(crate) const MEMORY_ONLY: &str = "this desk keeps rail changes in memory only";

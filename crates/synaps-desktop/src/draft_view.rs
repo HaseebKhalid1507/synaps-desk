@@ -312,7 +312,7 @@ impl EditMode {
 
 /// A `u-` id for a step the user adds: 30 bits of the OS's randomness
 /// (the standard library's hash seeds), one `B` never named.
-fn mint(d: &Draft) -> ItemId {
+pub(crate) fn mint(d: &Draft) -> ItemId {
     loop {
         let r = std::collections::hash_map::RandomState::new().build_hasher().finish() as u32;
         let id = ItemId::mint(r);
