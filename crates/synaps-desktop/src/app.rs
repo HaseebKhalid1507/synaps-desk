@@ -2896,10 +2896,10 @@ impl AppView {
         let value_cap = crate::settings_editor::VALUE_CAP;
         // The find's 256 bytes are its words'; the filter words have their
         // own room (`settings_find::words_len`).
-        let settings_find = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("find a setting").validate(move |t, _| crate::settings_find::words_len(t) <= find_cap)
-        });
-        let settings_input = cx.new(|cx| InputState::new(window, cx).validate(move |t, _| t.len() <= value_cap));
+        let (find_len, value_len) = (crate::settings_editor::Field::Find.measure(), crate::settings_editor::Field::Value.measure());
+        let settings_find =
+            cx.new(|cx| InputState::new(window, cx).placeholder("find a setting").validate(move |t, _| find_len(t) <= find_cap));
+        let settings_input = cx.new(|cx| InputState::new(window, cx).validate(move |t, _| value_len(t) <= value_cap));
         let settings_find_subs = Self::field_subs(crate::settings_editor::Field::Find, &settings_find, window, cx);
         let settings_input_subs = Self::field_subs(crate::settings_editor::Field::Value, &settings_input, window, cx);
         let mut subs = vec![

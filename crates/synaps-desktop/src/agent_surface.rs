@@ -187,6 +187,9 @@ pub(crate) fn launch(surface: Surface, motion: crate::motion::Setting, choice: c
 pub(crate) struct Preview(pub Surface);
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // As the app's window: the kit's flag a pinned level's, in the
+        // frame and for each mouse event ([`crate::motion::hold`]).
+        crate::motion::hold(cx);
         let (p, m) = (crate::theme::palette(cx), crate::theme::metrics(cx));
         div()
             .debug_selector(|| "agent-surface".into())
@@ -197,6 +200,7 @@ impl Render for Preview {
             .text_color(p.prose)
             .text_px(m.body)
             .line_height(px(m.body_line))
+            .child(canvas(|_, _, _| {}, |_, _, window, _| crate::motion::hold_on_input(window)).absolute().size_0())
             .child(div().mb_4().text_color(p.dim).child(format!("Agent UI preview · {} · read only", self.0.surface_id)))
             .child(self.0.element("root"))
     }

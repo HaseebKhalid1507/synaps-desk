@@ -132,6 +132,49 @@ pub(crate) fn os_reading(reduce: bool, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// The kit's flag held to a pinned level's, whoever wrote it last (Shady
+/// #124 R2-P2-1). On Linux gpui-base follows the portal too, and writes
+/// the flag on each reading while it holds what Base last wrote
+/// (gpui-base 0.9.1 `reduce_motion.rs:89–101`): a pin equal to that is no
+/// pin to it, and its write and the app's own reading ([`os_reading`])
+/// come in the bus's order. 0.9.1 can't stop that follower (it is
+/// private, started by `gpui_kit::init`; gpui-base 0.12's
+/// `set_reduce_motion_preference` is the way, on gpui-pre 0.3.15), so the
+/// app holds the flag where it is read: first in each frame
+/// ([`crate::beat::Shell`]), and first for each mouse event
+/// ([`hold_on_input`]); a key's dispatch draws a window that needs it
+/// before anything handles the key (gpui-pre 0.3.12 `window.rs:6293–6296`),
+/// and Base's write asks for that frame. So Base's write, one at most a
+/// pin (after it the flag no longer holds what Base wrote), is set back
+/// before anything draws or handles input. Nothing pinned, the flag is
+/// the OS's, whichever reader wrote it.
+pub(crate) fn hold(cx: &mut App) {
+    if let Some(l) = cx.try_global::<Setting>().and_then(|s| s.level) {
+        cx.set_reduce_motion(l != Level::Full);
+    }
+}
+
+/// In a window's first paint: each mouse event's first listener (the
+/// capture phase, ahead of every element's handler) holds the kit's flag
+/// ([`hold`]): the platform may send one before it asks for the frame.
+pub(crate) fn hold_on_input(window: &mut Window) {
+    fn first<E: MouseEvent>(window: &mut Window) {
+        window.on_mouse_event(|_: &E, phase, _, cx| {
+            if phase.capture() {
+                hold(cx);
+            }
+        });
+    }
+    first::<MouseDownEvent>(window);
+    first::<MouseUpEvent>(window);
+    first::<MouseMoveEvent>(window);
+    first::<MousePressureEvent>(window);
+    first::<MouseExitEvent>(window);
+    first::<ScrollEvent>(window);
+    first::<PinchEvent>(window);
+    first::<FileDropEvent>(window);
+}
+
 /// The OS asks for reduced motion, as far as the app knows: its last
 /// reading, else the flag from before the first pin, else the flag.
 pub(crate) fn os_reduces(cx: &App) -> bool {
