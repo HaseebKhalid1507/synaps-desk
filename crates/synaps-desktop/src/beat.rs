@@ -69,12 +69,12 @@ impl Render for Shell {
         )
         .absolute()
         .size_0();
-        div()
-            .relative()
-            .size_full()
-            .child(meter)
-            .child(self.app.clone().cached(StyleRefinement::default().size_full()))
-            .child(deferred(self.beat.clone()).with_priority(z::BEAT))
+        let shell = div().relative().size_full().child(meter).child(self.app.clone().cached(StyleRefinement::default().size_full()));
+        // Tests: an element's handler, painted after the meter's
+        // (`motion::probe_input`).
+        #[cfg(test)]
+        let shell = shell.child(canvas(|_, _, _| {}, |_, _, window, _| crate::motion::probe_input(window)).absolute().size_0());
+        shell.child(deferred(self.beat.clone()).with_priority(z::BEAT))
     }
 }
 

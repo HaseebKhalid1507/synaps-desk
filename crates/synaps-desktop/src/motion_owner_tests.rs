@@ -303,7 +303,11 @@ fn a_level_pinned_before_the_first_reading_holds_the_kits_flag(cx: &mut TestAppC
 /// pin's flag, and so does what it reaches: a mouse move, a press, a
 /// scroll (the kit's scroll bounce reads the flag in its handler), and a
 /// key (GPUI draws a window that needs it before a key, gpui-pre 0.3.12
-/// `window.rs:6293–6296`). Red on `63f4f4f`: Base's flag in each.
+/// `window.rs:6293–6296`). A mouse event's element handler (the tests'
+/// probe, painted after the hold's listener, as the app's elements are)
+/// meets the pin's flag too: the hold is the capture phase's, ahead of
+/// every element's. Red on `63f4f4f`: Base's flag in each; the element's
+/// handler, with the hold in the bubble phase (mutant T4).
 #[gpui_kit::test]
 fn an_input_before_the_frame_finds_the_pins_flag(cx: &mut TestAppContext) {
     let (pg, portal) = launch(cx, "motion-owner-input");
@@ -329,17 +333,24 @@ fn an_input_before_the_frame_finds_the_pins_flag(cx: &mut TestAppContext) {
         ("a key", PlatformInput::KeyDown(KeyDownEvent { keystroke: key, is_held: false, prefer_character_input: false })),
     ];
     for (case, input) in inputs {
-        cx.update(|cx| cx.set_global(Base { applied: Some(true) }));
-        let seen = cx
+        cx.update(|cx| {
+            cx.set_global(Base { applied: Some(true) });
+            cx.set_global(crate::motion::Met::default());
+        });
+        let mouse = !matches!(input, PlatformInput::KeyDown(_));
+        let (seen, met) = cx
             .update_window(w, |_, window, cx| {
                 base_hears(false, cx);
                 assert!(!cx.reduce_motion(), "{case}: Base wrote");
                 window.refresh();
                 window.dispatch_event(input, cx);
-                cx.reduce_motion()
+                (cx.reduce_motion(), cx.global::<crate::motion::Met>().0)
             })
             .expect("the window");
         assert!(seen, "{case}: the pin's flag, the input handled");
+        if mouse {
+            assert_eq!(met, Some(true), "{case}: an element's handler met the pin's flag");
+        }
         settle(cx, w, 4);
         assert_eq!((level_now(cx), kit_reduces(cx)), (Level::Reduced, true), "{case}: and after");
     }

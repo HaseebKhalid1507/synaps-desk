@@ -175,6 +175,33 @@ pub(crate) fn hold_on_input(window: &mut Window) {
     first::<FileDropEvent>(window);
 }
 
+/// Tests: the kit's flag as an element's handler met the last mouse
+/// event ([`probe_input`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Met(pub(crate) Option<bool>);
+
+#[cfg(test)]
+impl Global for Met {}
+
+/// Tests: an element's handler for a press, a move and a scroll, painted
+/// after [`hold_on_input`]'s listeners, as the app's elements are: in the
+/// bubble phase, where elements' handlers run, it runs before a listener
+/// painted earlier, and records the flag it meets ([`Met`]).
+#[cfg(test)]
+pub(crate) fn probe_input(window: &mut Window) {
+    fn met<E: MouseEvent>(window: &mut Window) {
+        window.on_mouse_event(|_: &E, phase, _, cx| {
+            if phase.bubble() {
+                cx.set_global(Met(Some(cx.reduce_motion())));
+            }
+        });
+    }
+    met::<MouseDownEvent>(window);
+    met::<MouseMoveEvent>(window);
+    met::<ScrollEvent>(window);
+}
+
 /// The OS asks for reduced motion, as far as the app knows: its last
 /// reading, else the flag from before the first pin, else the flag.
 pub(crate) fn os_reduces(cx: &App) -> bool {

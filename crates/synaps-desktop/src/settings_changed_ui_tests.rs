@@ -1081,3 +1081,50 @@ fn the_find_pastes_as_it_types_in_a_rebuilt_input(cx: &mut TestAppContext) {
     assert_ne!(pg.view.read_with(cx, |v, _| v.settings_find.entity_id()), first, "the find's input made anew");
     the_find_pastes_as_it_types(cx, &pg, "a rebuilt input");
 }
+
+/// Shady #124 R2-P3-1: the find's history budget counts a paste's bytes,
+/// its filter words' too, though its cap counts its words alone. The
+/// find's charge is brought to where replacing its text with both
+/// filters and 256 bytes of words (274 bytes) passes the budget in bytes
+/// but would not in words: the find is reset first and the paste made on
+/// it, so one undo gives the text back. Red with the budget counting the
+/// words (mutant Q7): the paste made, then the history reset at the
+/// budget, nothing to undo.
+#[gpui_kit::test]
+fn the_finds_budget_counts_a_pastes_bytes(cx: &mut TestAppContext) {
+    use crate::settings_editor::{EditGuard, FIND_BUDGET};
+    let pg = page(cx, "find-paste-budget", NARROW);
+    let w = pg.w;
+    let both = format!("{} @changed @waiting", "a".repeat(256));
+    // The charge `c`, `typed` bytes typed into the empty find (2 each), and
+    // the paste of `len` bytes over them predicted.
+    let after = |c: u32, typed: usize, len: usize| c + 2 * typed as u32 + EditGuard::charge_of(typed, len, false);
+    let block = |i: usize| format!("{i:03}{}", "m".repeat(125));
+    type_find(cx, w, "");
+    paste_find(cx, w, &block(0));
+    for i in 1.. {
+        assert!(i < 40, "the budget reached");
+        // Cleared from its 128 bytes, could 256 bytes typed reach the edge?
+        if after(find_charge(cx, &pg) + EditGuard::charge_of(128, 0, false), 256, both.len()) > FIND_BUDGET {
+            break;
+        }
+        kit(cx, w, gpui_kit::component::input::SelectAll);
+        paste_find(cx, w, &block(i));
+    }
+    type_find(cx, w, "");
+    let c = find_charge(cx, &pg);
+    let m = (1..=256).find(|&m| after(c, m, both.len()) > FIND_BUDGET).expect("within the find's cap");
+    assert!(after(c, m, 256) <= FIND_BUDGET, "in words it would not pass: {c}, {m} typed");
+    let typed = "a".repeat(m);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(w, cx);
+    vcx.simulate_input(&typed);
+    settle(cx, w, 4);
+    assert_eq!(find_charge(cx, &pg), c + 2 * m as u32, "each byte typed charged 2");
+    let was = find_resets(cx, &pg);
+    kit(cx, w, gpui_kit::component::input::SelectAll);
+    paste_find(cx, w, &both);
+    assert_eq!(field_text(cx, &pg), both, "pasted");
+    assert_eq!(find_resets(cx, &pg), was + 1, "reset");
+    kit(cx, w, gpui_kit::component::input::Undo);
+    assert_eq!(field_text(cx, &pg), typed, "reset first: one undo gives the text back");
+}
