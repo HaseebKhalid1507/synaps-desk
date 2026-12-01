@@ -41,9 +41,10 @@ pub(crate) const LIFE: f32 = 16.;
 pub(crate) enum SpinnerStyle {
     /// A reticle: its brackets turn, hunt, frame and close to a crosshair
     /// ([`crate::lock`]).
-    #[default]
     Lock,
     /// An LED matrix: nine cells that fade, never step ([`crate::phosphor`]).
+    /// The default: an unset setting's (a saved one stays the user's).
+    #[default]
     Phosphor,
     /// Light on a square track ([`crate::trace`]).
     Trace,
@@ -55,8 +56,8 @@ pub(crate) const SETTING: &str = "spinner";
 pub(crate) const ENV: &str = "SYNAPS_DESK_SPINNER";
 
 impl SpinnerStyle {
-    /// The mock's order: the default first, then the page's.
-    pub(crate) const ALL: [SpinnerStyle; 3] = [SpinnerStyle::Lock, SpinnerStyle::Phosphor, SpinnerStyle::Trace];
+    /// The default first, then the mock's order.
+    pub(crate) const ALL: [SpinnerStyle; 3] = [SpinnerStyle::Phosphor, SpinnerStyle::Lock, SpinnerStyle::Trace];
 
     /// The families round 2 retired (NOTES v2: one motion each, no way to
     /// say seven states apart): a saved one is Lock.
@@ -87,9 +88,10 @@ impl SpinnerStyle {
         }
     }
 
-    /// [`ENV`] for a run, else the saved choice, else Lock. A name it does
-    /// not know is said (and the next source taken); a retired one is Lock,
-    /// unsaid (it was a choice, not a typo).
+    /// [`ENV`] for a run, else the saved choice, else the default, Phosphor
+    /// (nothing saved: no key, as a reset leaves it, `null` or `""`). A name
+    /// it does not know is said (and the next source taken); a retired one
+    /// is Lock, unsaid (it was a choice, not a typo).
     pub(crate) fn resolve(env: Option<&str>, saved: Option<&str>) -> (SpinnerStyle, Vec<String>) {
         let mut said = Vec::new();
         for (from, v) in [(ENV, env), ("settings.json's spinner", saved)] {
@@ -106,7 +108,7 @@ impl SpinnerStyle {
 thread_local! {
     /// The style in force on the UI thread (every paint is on it; a test's
     /// window is its test's thread, so each test has its own).
-    static STYLE: Cell<SpinnerStyle> = const { Cell::new(SpinnerStyle::Lock) };
+    static STYLE: Cell<SpinnerStyle> = const { Cell::new(SpinnerStyle::Phosphor) };
     /// The style is the run's ([`ENV`]): Settings shows it, read-only.
     static PINNED: Cell<bool> = const { Cell::new(false) };
 }
