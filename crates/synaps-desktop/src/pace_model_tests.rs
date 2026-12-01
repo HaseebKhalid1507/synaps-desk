@@ -26,6 +26,13 @@
 //! under what streamed (a clean EOF's residual, no failure after it) is
 //! not its call's total; a call no `ResponseStart` opened (the Gemini and
 //! cloud transports) has no call's numbers, and its turn no count of calls.
+//!
+//! Round 6 (Shady #129 R5-A, R5-B): nothing measured is not zero. A
+//! response that began (`ResponseStart`) and said nothing is a call
+//! without its `Usage`, never no call. A turn is whole only if its start
+//! was heard live, every event since with it: never from a replay (a round
+//! checkpoint drops the replay's output and keeps the turn's start), nor
+//! across a lagged stream or a change of model.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -267,7 +274,8 @@ fn a_usage_mid_stream_is_not_the_calls_end() {
 /// Attached in the middle of a call: the replay has its turn's start and
 /// its first output on the daemon's clock, so the call's `Usage` is timed
 /// over its whole stream (1,000 tokens over 9 s), not the tail this desk
-/// heard live; the turn's first token is the replay's.
+/// heard live. The turn is not whole (round 6): a replay can't prove it
+/// holds the turn's first output, so no first token time, count or tokens.
 #[test]
 fn a_mid_call_attach_times_the_call_from_the_replay() {
     let mut replay = vec![env(1, 0, started()), env(2, 900, response_start())];
@@ -276,12 +284,12 @@ fn a_mid_call_attach_times_the_call_from_the_replay() {
     assert_eq!(r.shown(8950).state, State::Running, "nothing heard live yet");
     r.deltas(9000, 10, 100);
     let s = r.shown(9950);
-    assert_eq!((s.state, s.ttft.as_str()), (State::Streaming, "1.00 s"), "{s:?}");
+    assert_eq!((s.state, s.ttft.as_str()), (State::Streaming, "—"), "{s:?}");
     r.live(10_000, usage(1000));
     r.live(10_001, idle());
     let s = r.shown(10_100);
     assert_eq!(speed(&s), ("111.1", "last call"), "{s:?}");
-    assert_eq!((s.ttft.as_str(), s.calls.as_str(), s.turn[1].as_str(), s.avg.as_str()), ("1.00 s", "1", "1.0k", "111.1 tok/s"), "{s:?}");
+    assert_eq!((s.ttft.as_str(), s.calls.as_str(), s.turn[1].as_str(), s.avg.as_str()), ("—", "—", "—", "—"), "{s:?}");
 }
 
 /// A replay that lost the turn's start (the daemon's cap) is a call seen
@@ -305,25 +313,34 @@ fn a_replay_without_its_start_times_nothing() {
 }
 
 /// Attached after the turn's first round was committed (its output gone
-/// from the replay, its `Usage` kept): the turn's tokens and calls can't
-/// be told, and its first token is not known; the next call, seen whole,
-/// has its rate.
+/// from the replay, its `Usage` kept; or none to keep, round 6: Gemini
+/// sends none, cloud may not): the turn's tokens and calls can't be told,
+/// and its first token is not known, never the next call's (5 s from the
+/// start); the next call, seen whole, has its rate.
 #[test]
 fn an_attach_after_a_round_times_the_next_call_only() {
-    let mut r = Rig::new(true, &[], vec![env(1, 0, started()), env(40, 3000, usage(300))]);
-    r.live(4900, response_start());
-    r.deltas(5000, 11, 100);
-    r.live(6000, usage(250));
-    r.live(6001, tool_result());
-    let s = r.shown(6100);
-    assert_eq!(speed(&s), ("250.0", "last call"), "{s:?}");
-    assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "{s:?}");
-    assert_eq!(s.turn[1], "—", "{s:?}");
+    for kept in [true, false] {
+        let mut replay = vec![env(1, 0, started())];
+        if kept {
+            replay.push(env(40, 3000, usage(300)));
+        }
+        let mut r = Rig::new(true, &[], replay);
+        r.live(4900, response_start());
+        r.deltas(5000, 11, 100);
+        assert_eq!(r.shown(5550).ttft, "—", "A's Usage kept: {kept}");
+        r.live(6000, usage(250));
+        r.live(6001, tool_result());
+        let s = r.shown(6100);
+        assert_eq!(speed(&s), ("250.0", "last call"), "kept: {kept}: {s:?}");
+        assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "kept: {kept}: {s:?}");
+        assert_eq!(s.turn, ["—", "—", "—", "—"].map(String::from), "kept: {kept}: {s:?}");
+    }
 }
 
 /// The link dropped while a turn waited for its first token, and the turn
 /// ended unseen: the re-attach's snapshot is idle, so the section is; its
-/// replay is that turn's, on the daemon's clock.
+/// replay is that turn's, on the daemon's clock: its call timed, the turn
+/// not whole (round 6).
 #[test]
 fn a_reconnect_after_a_missed_idle_is_idle() {
     let mut r = Rig::idle();
@@ -335,7 +352,7 @@ fn a_reconnect_after_a_missed_idle_is_idle() {
     r.reattach(false, replay, None);
     let s = r.shown(10_000);
     assert_eq!((s.state, s.turn_label), (State::Idle, crate::fonts::label::LAST_TURN), "{s:?}");
-    assert_eq!((s.ttft.as_str(), s.calls.as_str(), s.turn[1].as_str()), ("1.20 s", "1", "300"), "{s:?}");
+    assert_eq!((s.ttft.as_str(), s.calls.as_str(), s.turn[1].as_str()), ("—", "—", "—"), "{s:?}");
     assert_eq!(speed(&s), ("166.7", "last call"), "300 over 1.8 s: {s:?}");
 }
 
@@ -354,8 +371,9 @@ fn a_new_daemon_carries_no_running_turn() {
     assert_eq!(s.turn, ["—", "—", "—", "—"].map(String::from), "{s:?}");
 }
 
-/// Re-attached into another turn than the one this desk saw start: its
-/// first token is timed from its own start, not the old one's.
+/// Re-attached into another turn than the one this desk saw start: none
+/// of the old one's numbers, and none timed from the replayed start
+/// (round 6): it runs, not waits.
 #[test]
 fn a_reconnect_into_another_turn_is_that_turns() {
     let mut r = Rig::idle();
@@ -364,12 +382,12 @@ fn a_reconnect_into_another_turn_is_that_turns() {
     r.live(1000, text(40));
     assert_eq!(r.shown(1100).ttft, "1.00 s");
     r.reattach(true, vec![env(50, 60_000, started())], None);
-    assert_eq!(r.shown(60_500).state, State::Waiting, "the new turn waits");
+    assert_eq!(r.shown(60_500).state, State::Running, "the new turn runs");
     r.live(61_400, response_start());
     r.live(61_500, text(40));
     let s = r.shown(61_600);
     // No call of it ended yet: none told (round 5), not `0`.
-    assert_eq!((s.ttft.as_str(), s.calls.as_str()), ("1.50 s", "—"), "{s:?}");
+    assert_eq!((s.ttft.as_str(), s.calls.as_str()), ("—", "—"), "{s:?}");
 }
 
 /// A call that ends without its `Usage` (the turn aborted) is not a known
@@ -521,7 +539,9 @@ fn unmeasured(r: &Rig, what: &str) {
 /// One call ended inexact (ambiguous, or cut short): counted once; its
 /// output the estimate, its prompt and cache unknown, untimed; the turn
 /// has no average; the next turn's estimate calibrated as before (× 2).
-fn inexact(r: &mut Rig, at: u64, out: &str, what: &str) {
+/// Once the turn ends it counts `then` calls (a response begun since and
+/// silent is one, round 6).
+fn inexact(r: &mut Rig, at: u64, out: &str, then: &str, what: &str) {
     let s = r.shown(at);
     assert_eq!((s.calls.as_str(), s.avg.as_str()), ("1", "—"), "{what}: {s:?}");
     assert_eq!(s.turn, ["—", out, "—", "—"].map(String::from), "{what}: {s:?}");
@@ -529,7 +549,8 @@ fn inexact(r: &mut Rig, at: u64, out: &str, what: &str) {
     unmeasured(r, what);
     r.live(at + 100, idle());
     let s = r.shown(at + 200);
-    assert_eq!((s.turn_label, s.calls.as_str()), (crate::fonts::label::LAST_TURN, "1"), "{what}: a response with nothing is no call");
+    assert_eq!((s.turn_label, s.calls.as_str()), (crate::fonts::label::LAST_TURN, then), "{what}");
+    assert_eq!(s.turn, ["—", out, "—", "—"].map(String::from), "{what}: {s:?}");
     r.live(20_000, started());
     r.deltas(21_000, 11, 100);
     assert_eq!(r.shown(22_050).turn[1], "≈220", "{what}: the next call calibrated by the first turn alone");
@@ -568,7 +589,7 @@ fn a_side_usage_then_a_pause_is_one_ambiguous_call() {
                 r.deltas(4950 + gap, 11, 100);
                 r.live(7000, usage_of(None, 3010, 600));
                 r.live(7001, tool_result());
-                inexact(&mut r, 7100, "≈420", &what);
+                inexact(&mut r, 7100, "≈420", "1", &what);
             }
         }
     }
@@ -594,7 +615,9 @@ fn two_usages_before_a_boundary_are_one_ambiguous_call() {
                 r.live(5100, a);
                 r.live(5150, z);
                 r.live(5200, boundary);
-                inexact(&mut r, 5300, "≈220", &what);
+                // The next response began and said nothing before the
+                // turn's end: a call all the same (round 6).
+                inexact(&mut r, 5300, "≈220", if b == "the next response" { "2" } else { "1" }, &what);
             }
         }
     }
@@ -834,7 +857,7 @@ fn a_call_cut_short_is_never_exact() {
                 for (i, e) in end.iter().enumerate() {
                     r.live(5200 + i as u64, e.clone());
                 }
-                inexact(&mut r, 5300, if streamed { "≈220" } else { "—" }, &what);
+                inexact(&mut r, 5300, if streamed { "≈220" } else { "—" }, "1", &what);
             }
         }
     }
@@ -940,7 +963,7 @@ fn a_clean_eofs_residual_usage_is_not_the_calls_total() {
         r.deltas(4000, 11, 100);
         r.live(5100, residual(placeholder));
         r.live(5101, idle());
-        inexact(&mut r, 5200, "≈220", &what);
+        inexact(&mut r, 5200, "≈220", "1", &what);
     }
 }
 
@@ -976,7 +999,7 @@ fn a_usage_no_lower_than_what_streamed_stays_exact() {
         r.live(5100, usage_of(None, 3010, out));
         r.live(5101, idle());
         if !exact {
-            inexact(&mut r, 5200, "≈220", &what);
+            inexact(&mut r, 5200, "≈220", "1", &what);
             continue;
         }
         let s = r.shown(5200);
@@ -1143,21 +1166,329 @@ fn no_response_start_no_calls_numbers() {
     }
 }
 
-/// A turn whose one request said nothing (no `ResponseStart`, no output):
-/// no call was seen, and none can be said not to have been: `—`, not `0`.
-/// With its `ResponseStart` (the control), one.
+/// How much a turn's one request said.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Said {
+    /// No `ResponseStart`, no output, no `Usage`.
+    Nothing,
+    /// Its `ResponseStart` alone.
+    Started,
+    /// Its `ResponseStart` and a `Usage` billing no output (the control).
+    Billed,
+}
+
+/// A turn whose one request said nothing. Without its `ResponseStart` no
+/// call was seen (this model's transport sends its starts, the first
+/// turn's did: no response began), and none can be said not to have
+/// been: every figure of the turn `—`, never `0`; the last call still the
+/// first turn's. With it and no `Usage` (round 6): one call, nothing of it
+/// known; the last call it, untimed. With a `Usage` billing a real zero
+/// (the control): one call, exact, a zero said is a zero. None measures or
+/// calibrates anything but the control's prompt.
 #[test]
 fn a_turn_of_one_silent_request_is_not_no_calls() {
-    for start in [false, true] {
+    for said in [Said::Nothing, Said::Started, Said::Billed] {
+        let what = format!("{said:?}");
         let mut r = rig();
         first_turn(&mut r);
         r.live(3000, started());
-        if start {
+        if said != Said::Nothing {
             r.live(3500, response_start());
+        }
+        if said == Said::Billed {
             r.live(4000, usage_of(None, 3010, 0));
         }
         r.live(4001, idle());
         let s = r.shown(4100);
-        assert_eq!(s.calls, if start { "1" } else { "—" }, "ResponseStart: {start}: {s:?}");
+        let (calls, turn, hero, ctx) = match said {
+            Said::Nothing => ("—", ["—", "—", "—", "—"], ("220.0", "last call"), 2000),
+            Said::Started => ("1", ["—", "—", "—", "—"], ("—", "last call"), 2000),
+            Said::Billed => ("1", ["3.0k", "0", "900", "90"], ("—", "last call"), 4000),
+        };
+        assert_eq!((s.calls.as_str(), s.avg.as_str()), (calls, "—"), "{what}: {s:?}");
+        assert_eq!(s.turn, turn.map(String::from), "{what}: {s:?}");
+        assert_eq!(speed(&s), hero, "{what}: {s:?}");
+        assert_eq!(r.m.lives[L].stats.context, Some(ctx), "{what}");
+        r.live(20_000, started());
+        r.deltas(21_000, 11, 100);
+        assert_eq!(r.shown(22_050).turn[1], "≈220", "{what}: calibrated by the first turn alone");
+    }
+}
+
+// ── Round 6 (R5-A): a response begun and silent ────────────────────────
+
+/// Shady's R5-A: a response begins (`ResponseStart`: the API took the
+/// request and its stream opened) and says nothing, no output and no
+/// `Usage`: cancelled or failed before its first event, reset for a retry
+/// refused before its stream, the session gone, or ended whole with no
+/// `Usage` (an empty reply after a tool). Alone, or after A (whole) and
+/// A's tool. It is a call whose numbers are unknown: counted; the turn's
+/// output `≈` (A's, nothing estimated of it), its prompt and cache `—`, no
+/// average; the last call it, untimed, never A labelled as it. A's own
+/// stand: its prompt the context, its calibration the next call's,
+/// (2 + 330 / 110) / 2 = 2.5.
+#[test]
+fn a_response_begun_and_silent_is_a_call() {
+    let ends = [
+        ("aborted", vec![aborted(), idle()]),
+        ("failed", vec![failed(), idle()]),
+        ("reset, its retry refused", vec![retrying(), response_reset(), failed(), idle()]),
+        ("the session ended", vec![json!({"ev": "ended", "reason": "killed"})]),
+        ("ended whole, no Usage", vec![idle()]),
+    ];
+    for after_a in [false, true] {
+        for (how, end) in &ends {
+            let what = format!("{how}, after A: {after_a}");
+            let mut r = rig();
+            first_turn(&mut r);
+            r.live(3000, started());
+            if after_a {
+                r.live(3500, response_start());
+                r.deltas(4000, 11, 100);
+                r.live(5100, usage_of(None, 3010, 330));
+                r.live(5101, tool_started());
+                r.live(8000, tool_result());
+            }
+            r.live(8100, response_start());
+            for (i, e) in end.iter().enumerate() {
+                r.live(8200 + i as u64, e.clone());
+            }
+            let s = r.shown(8300);
+            let (calls, out, ctx, next) = if after_a { ("2", "≈330", 4000, "≈275") } else { ("1", "—", 2000, "≈220") };
+            assert_eq!((s.calls.as_str(), s.avg.as_str()), (calls, "—"), "{what}: {s:?}");
+            assert_eq!(s.turn, ["—", out, "—", "—"].map(String::from), "{what}: {s:?}");
+            assert_eq!(speed(&s), ("—", "last call"), "{what}: the last call is the silent one: {s:?}");
+            assert_eq!(r.m.lives[L].stats.context, Some(ctx), "{what}: nothing of the silent one's measured");
+            r.live(20_000, started());
+            r.deltas(21_000, 11, 100);
+            assert_eq!(r.shown(22_050).turn[1], next, "{what}: calibrated as before it");
+        }
+    }
+}
+
+/// Its control: the silent response says its `Usage`, a real zero output.
+/// Two calls, exact: the turn's tokens both's, its average A's (B streamed
+/// nothing, for no time), the last call B's (no output, no rate), the
+/// context B's prompt. (An abort while A's tool runs, no response begun
+/// after it, takes nothing of A: [`an_abort_after_a_whole_call_keeps_it`].)
+#[test]
+fn a_silent_response_with_its_usage_is_exact() {
+    let mut r = rig();
+    first_turn(&mut r);
+    r.live(3000, started());
+    r.live(3500, response_start());
+    r.deltas(4000, 11, 100);
+    r.live(5100, usage_of(None, 3010, 330));
+    r.live(5101, tool_started());
+    r.live(8000, tool_result());
+    r.live(8100, response_start());
+    r.live(8200, usage_of(None, 5010, 0));
+    r.live(8201, idle());
+    let s = r.shown(8300);
+    assert_eq!((s.calls.as_str(), s.avg.as_str(), s.ttft.as_str()), ("2", "300.0 tok/s", "1.00 s"), "{s:?}");
+    assert_eq!(s.turn, ["8.0k", "330", "1.8k", "180"].map(String::from), "{s:?}");
+    assert_eq!(speed(&s), ("—", "last call"), "{s:?}");
+    assert_eq!(r.m.lives[L].stats.context, Some(6000));
+}
+
+// ── Round 6 (R5-B): a turn is whole only if heard from its start ───────
+
+/// The history of a turn whose first round (A, its tool, its result) a
+/// checkpoint committed.
+fn round_a() -> Vec<Value> {
+    vec![
+        json!({"role": "user", "content": "u".repeat(400)}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "a".repeat(440)},
+            {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "a.rs"}}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "r".repeat(400)}]}),
+    ]
+}
+
+/// Shady's R5-B: a round checkpoint drops the replay's output and keeps
+/// the turn's start (and any `Usage`: A's none here, Gemini sends none,
+/// cloud may not). Attached after A's round (A in the history, the replay
+/// the turn's start alone), then B streams from 5 s, bounded (its
+/// `ResponseStart`) or not. Fresh, or a reconnect after this desk heard A
+/// (its first token 1 s in). The turn runs (not waits: its first output
+/// may be gone), and its first token time is never start-to-B: `—`, nor
+/// the 1 s heard before the attach (an attach keeps nothing of a turn);
+/// its count, tokens and average `—`. B's own figures stand, a bounded B
+/// seen whole timed (220 over 1.1 s).
+#[test]
+fn a_checkpointed_replay_times_no_first_token() {
+    for reconnect in [false, true] {
+        for bounded in [false, true] {
+            let what = format!("reconnect: {reconnect}, B bounded: {bounded}");
+            let mut r = if reconnect {
+                let mut r = Rig::new(false, &round_a()[..1], vec![]);
+                r.live(0, started());
+                if bounded {
+                    r.live(900, response_start());
+                }
+                r.deltas(1000, 11, 100);
+                assert_eq!(r.shown(1100).ttft, "1.00 s", "{what}: heard live");
+                r.live(2100, tool_started());
+                r.live(3000, tool_result());
+                r.reattach(true, vec![env(1, 0, started())], None);
+                r
+            } else {
+                Rig::new(true, &round_a(), vec![env(1, 0, started())])
+            };
+            assert_eq!(r.shown(4000).state, State::Running, "{what}: not waiting");
+            if bounded {
+                r.live(4900, response_start());
+            }
+            r.deltas(5000, 11, 100);
+            let s = r.shown(5550);
+            assert_eq!((s.state, s.ttft.as_str()), (State::Streaming, "—"), "{what}: never start-to-B: {s:?}");
+            if bounded {
+                r.live(6100, usage_of(None, 5010, 220));
+            }
+            r.live(6101, idle());
+            let s = r.shown(6200);
+            assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "{what}: {s:?}");
+            assert_eq!(s.turn, ["—", "—", "—", "—"].map(String::from), "{what}: {s:?}");
+            let hero = if bounded { ("200.0", "last call") } else { ("—", "no call boundaries") };
+            assert_eq!(speed(&s), hero, "{what}: B's own: {s:?}");
+        }
+    }
+}
+
+/// Its control: the replay whole, A's start and first output in it (no
+/// checkpoint yet). Nothing in a replay tells it from a trimmed one, so
+/// the simple rule holds: a turn's start from a replay times no first
+/// token (`—`, where the turn heard live reads 1.00 s, as in
+/// [`a_response_begun_and_silent_is_a_call`]'s first turn). A's own call,
+/// seen whole in it, is timed (220 over 1.1 s).
+#[test]
+fn a_whole_replay_times_no_first_token_either() {
+    let mut replay = vec![env(1, 0, started()), env(2, 900, response_start())];
+    replay.extend((0..11).map(|i| env(3 + i, 1000 + i * 100, text(40))));
+    replay.push(env(20, 2100, usage(220)));
+    let mut r = Rig::new(true, &[], replay);
+    r.live(2101, tool_started());
+    let s = r.shown(2200);
+    assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "{s:?}");
+    assert_eq!(speed(&s), ("200.0", "last call"), "{s:?}");
+}
+
+// ── Round 6: what else breaks a turn's wholeness ──────────────────────
+
+/// The daemon's word that it dropped events of this stream and carried on
+/// (a client that couldn't keep up; `protocol::stream_lagged`).
+fn lagged() -> Value {
+    json!({"ev": "system_notice", "text": "event stream lagged; 3 dropped"})
+}
+
+/// The daemon dropped events of this stream: what can't be told (a
+/// call's output, its `Usage`, a whole response). The turn is not whole
+/// from then: its first token time (even the one heard before the gap),
+/// count, tokens and average `—`. The call open across the gap is a call
+/// without its `Usage` (untimed, measuring and calibrating nothing); the
+/// next response begun after it is seen whole: its rate, its prompt. A gap
+/// while no call is open may hold a whole response: the last call is not
+/// known. The next turn heard from its start is whole again.
+#[test]
+fn a_lagged_stream_is_not_whole() {
+    let mut r = rig();
+    first_turn(&mut r);
+    r.live(3000, started());
+    r.live(3500, response_start());
+    r.deltas(4000, 6, 100);
+    assert_eq!(r.shown(4550).ttft, "1.00 s");
+    r.live(4600, lagged());
+    r.deltas(4700, 5, 100);
+    r.live(5100, usage_of(None, 3010, 330));
+    r.live(5101, tool_started());
+    let s = r.shown(5200);
+    assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "{s:?}");
+    assert_eq!(s.turn, ["—", "—", "—", "—"].map(String::from), "{s:?}");
+    assert_eq!(speed(&s), ("—", "last call"), "the call across the gap: {s:?}");
+    assert_eq!(r.m.lives[L].stats.context, Some(2000), "it measured nothing");
+    r.live(8000, tool_result());
+    r.live(8100, response_start());
+    r.deltas(8200, 11, 100);
+    r.live(9300, usage_of(None, 5010, 220));
+    r.live(9301, tool_started());
+    let s = r.shown(9400);
+    assert_eq!(speed(&s), ("200.0", "last call"), "B, begun after the gap: {s:?}");
+    assert_eq!([s.ttft.as_str(), s.calls.as_str()], ["—", "—"], "{s:?}");
+    assert_eq!(r.m.lives[L].stats.context, Some(6000), "B's prompt");
+    r.live(9500, lagged());
+    assert_eq!(speed(&r.shown(9600)), ("—", "last call"), "a response may have ended in the gap");
+    r.live(9700, tool_result());
+    r.live(9800, idle());
+    r.live(20_000, started());
+    r.live(20_500, response_start());
+    r.deltas(21_000, 11, 100);
+    r.live(22_100, usage_of(None, 7010, 220));
+    r.live(22_101, idle());
+    let s = r.shown(22_200);
+    assert_eq!([s.ttft.as_str(), s.calls.as_str()], ["1.00 s", "1"], "the next turn, heard whole: {s:?}");
+    assert_eq!(s.turn[0], "7.0k", "{s:?}");
+}
+
+/// The session's model set to `model` (`setting_changed`).
+fn model_set(model: &str) -> Value {
+    json!({"ev": "setting_changed", "applied": {"setting": "model", "ok": true,
+        "view": {"model": model, "thinking_level": "off", "reasoning_level": "off", "context_window": 1_000_000}}})
+}
+
+/// A change of model may change the transport (Gemini's and cloud's send
+/// no `ResponseStart`): a request after it may go unseen. The last call
+/// is then not known to be the last (`—`), and a turn it changes in is not
+/// whole. The same model set again (the control) changes nothing.
+#[test]
+fn a_change_of_model_is_another_transport() {
+    let mut r = rig();
+    first_turn(&mut r);
+    r.live(2500, model_set(MODEL));
+    assert_eq!(speed(&r.shown(2600)), ("220.0", "last call"), "the same model");
+    r.live(2700, model_set("google/gemini-3-pro"));
+    assert_eq!(speed(&r.shown(2800)), ("—", "no call timed yet"), "another");
+
+    let mut r = rig();
+    first_turn(&mut r);
+    r.live(3000, started());
+    r.live(3500, response_start());
+    r.deltas(4000, 11, 100);
+    r.live(5100, usage_of(None, 3010, 330));
+    r.live(5101, tool_started());
+    r.live(6000, model_set("google/gemini-3-pro"));
+    r.live(8000, tool_result());
+    r.live(9000, idle());
+    let s = r.shown(9100);
+    assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "{s:?}");
+    assert_eq!(s.turn, ["—", "—", "—", "—"].map(String::from), "{s:?}");
+    assert_eq!(speed(&s), ("—", "no call timed yet"), "{s:?}");
+}
+
+// ── Round 6: the bound is a threshold, not a tokenizer ─────────────────
+
+fn say(t: &str) -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "text", "text": t}})
+}
+
+/// The 16-bytes-a-token bound is a conservative threshold, not a
+/// tokenizer's law: valid output can run denser (Shady's `tiktoken`
+/// checks: 32 spaces are one token, `.translatesAutoresizingMaskIntoConstraints`,
+/// 42 bytes, one). Such a response billed its true total (here, one token
+/// a delta: synthetic, as every fixture's billing) is downgraded on
+/// purpose: counted, its output the estimate, untimed, measuring and
+/// calibrating nothing. A loss of precision, never a wrong number.
+#[test]
+fn a_dense_valid_response_is_downgraded_on_purpose() {
+    for (piece, est) in [(" ".repeat(32), "≈176"), (".translatesAutoresizingMaskIntoConstraints".to_string(), "≈231")] {
+        let what = format!("11 × {:?}, billed 11", piece);
+        let mut r = rig();
+        first_turn(&mut r);
+        r.live(3000, started());
+        r.live(3500, response_start());
+        for i in 0..11 {
+            r.live(4000 + i * 100, say(&piece));
+        }
+        r.live(5100, usage_of(None, 3010, 11));
+        r.live(5101, idle());
+        inexact(&mut r, 5200, est, "1", &what);
     }
 }
