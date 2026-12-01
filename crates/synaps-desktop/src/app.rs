@@ -8759,6 +8759,12 @@ impl AppView {
         let fx = &self.fx;
         // The scope is the session's ([`AppView::motion_session`]).
         let foot_key = worker.map_or(0, |w| (1 << 62) | w.subagent_id);
+        // Its indicator's clock (spinners v2 §1): its session's, as the
+        // rail row's and the tab's; a worker's view, its worker's.
+        let clock_key = match worker {
+            Some(w) => glyph::worker_key(&format!("sa_{}", w.subagent_id)),
+            None => self.model.lives[self.panes.cur.live].active.as_ref().map_or(0, |a| crate::rail::key_of(&a.session_id)),
+        };
         let foot_ch = steady
             .or(g)
             .and_then(|g| fx.col(self.panes.cur.id).change(crate::motion::Tag::Foot, foot_key, crate::turns::glyph_code(g), None));
@@ -8786,10 +8792,10 @@ impl AppView {
                 let pat = if writing { crate::spinner::Pat::Stream } else { crate::spinner::Pat::Run };
                 div()
                     .debug_selector(|| "foot-lattice".into())
-                    .child(div().debug_selector(move || format!("foot-{pat:?}")).child(glyph::live16(fx, pat, p.acc, p.user)))
+                    .child(div().debug_selector(move || format!("foot-{pat:?}")).child(glyph::live16(fx, pat, p.acc, p.user, clock_key)))
                     .into_any_element()
             } else {
-                crate::turns::live_glyph(fx, g, mark, p.user, foot_ch, breath_at, true)
+                crate::turns::live_glyph(fx, g, mark, p.user, foot_ch, breath_at, true, crate::forms::Surface::Card, clock_key)
             };
             div().flex().debug_selector(|| "foot-glyph".into()).child(el).into_any_element()
         });
@@ -10420,7 +10426,7 @@ impl Render for AppView {
         // The frame's clock and level: every animated element samples them.
         let low_power = self.fx.low_power(cx);
         self.fx.set_visible(self.visible);
-        self.fx.begin_frame(crate::motion::Level::current(cx), low_power, self.fx.tick());
+        self.fx.begin_frame(crate::motion::Level::current(cx), low_power, self.fx.app_tick());
         self.fx.set_scale(window.scale_factor());
         // The rail lays its notes out as the window's text system does.
         if self.agent_rail.text.as_ref().is_none_or(|t| !Rc::ptr_eq(t, window.text_system())) {

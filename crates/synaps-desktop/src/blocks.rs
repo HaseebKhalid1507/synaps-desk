@@ -70,6 +70,16 @@ pub(crate) const GLOW_KEYS: u64 = 0x7B10 << 48;
 pub(crate) const DIFF_LINES: usize = 12;
 pub(crate) const NOTE_LINES: usize = 6;
 
+/// A block's (or its step's) indicator clock key (spinners/NOTES.md "Port
+/// spec v2" §1): its row and its step's id, never its place, so the block
+/// in the transcript and in the agent rail move alike.
+pub(crate) fn life_key(row: u64, step: Option<&str>) -> u64 {
+    crate::motion::key(LIFE_KEYS, row ^ step.map_or(0, |s| hash(s).rotate_left(17)))
+}
+
+/// The space of [`life_key`].
+const LIFE_KEYS: u64 = 0x11FE; // TESTS-FIRST STUB
+
 /// A string's hash, as a painted item carries it (D8's editable parts).
 pub(crate) fn hash_of(s: &str) -> u64 {
     hash(s)
@@ -775,6 +785,7 @@ impl AppView {
                 p,
                 self.fx.col(self.panes.cur.id).change(motion::Tag::Outcome, gid, life.code(), None),
                 None,
+                life_key(id, None),
             )))
             .when_some(title, |d, title| {
                 // A file's or a diff's title gives way first: its path is
@@ -1054,6 +1065,7 @@ impl AppView {
                                         None,
                                     ),
                                     None,
+                                    life_key(id, Some(st.id.as_str())),
                                 )),
                                 crate::draft_view::Part::Strike(sid),
                             ))

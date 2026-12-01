@@ -145,11 +145,18 @@ pub(crate) fn family() -> &'static dyn Family {
 
 // ── what an indicator shows ───────────────────────────────────────────
 
-/// A state a family draws as its own form (the rest are the app's marks).
+/// A state a family draws as its own form (the rest are the app's marks):
+/// round 2's seven (NOTES "Port spec v2" §3), each a different kind of
+/// motion and a different still.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Pat {
-    /// Work going on (a call, a worker, a busy session).
+    /// Work going on: a tool (a call, a busy session; where the app can't
+    /// say what it is doing, this).
     Run,
+    /// Thinking (a turn's reasoning, before its first call or word).
+    Think,
+    /// Workers running under it (a spawn call, a session with workers).
+    Workers,
     /// A call's output (or the answer) being written: 16 px only (a
     /// streaming session on the rail shows running).
     Stream,
@@ -162,9 +169,26 @@ pub(crate) enum Pat {
 }
 
 impl Pat {
-    /// It moves on the grid (the beat layer paints it).
+    /// Every form, in the spec's order.
+    pub(crate) const ALL: [Pat; 7] = [Pat::Queued, Pat::Think, Pat::Stream, Pat::Run, Pat::Workers, Pat::Needs, Pat::Reconnect];
+
+    /// It moves on the grid (the beat layer paints it) in a round 1 family.
     pub(crate) fn ambient(self) -> bool {
-        matches!(self, Pat::Run | Pat::Stream | Pat::Reconnect)
+        matches!(self, Pat::Run | Pat::Think | Pat::Workers | Pat::Stream | Pat::Reconnect)
+    }
+
+    /// Round 1's form for it: thinking and workers were running.
+    pub(crate) fn legacy(self) -> Pat {
+        match self {
+            Pat::Think | Pat::Workers => Pat::Run,
+            p => p,
+        }
+    }
+
+    /// Work going on (a v2 form that goes out through the work's own
+    /// changes: resolve, break, wind).
+    pub(crate) fn work(self) -> bool {
+        matches!(self, Pat::Run | Pat::Think | Pat::Stream | Pat::Workers)
     }
 }
 
@@ -201,7 +225,7 @@ pub(crate) enum Show {
 impl Show {
     /// Running or streaming: work going on.
     pub(crate) fn live(self) -> bool {
-        matches!(self, Show::Pat(Pat::Run | Pat::Stream))
+        matches!(self, Show::Pat(Pat::Run | Pat::Think | Pat::Workers | Pat::Stream))
     }
 }
 
@@ -259,11 +283,27 @@ pub(crate) trait Pen {
     /// A sprite (an asset path) filling the `s` px square at (`x`, `y`),
     /// tinted `c`.
     fn sprite(&mut self, path: SharedString, x: f32, y: f32, s: f32, c: Hsla);
+    /// A sprite (an asset path) drawn in the `s` px square centred on
+    /// `at`, turned and scaled about that centre by the matrix: it is
+    /// rasterized once at `s` (one atlas tile, whatever the turn, the
+    /// scale or the place), tinted `c`, its alpha `c`'s (round 2's pen,
+    /// NOTES v2 §2).
+    fn sprite_at(&mut self, path: SharedString, s: f32, at: Place, c: Hsla);
     /// Device pixels a px.
     fn scale(&self) -> f32;
     /// `f` drawn clipped to the rect (`x`, `y`, `w`, `h`) of the box (Shift's
     /// stamp wiping its mark across).
     fn clip(&mut self, x: f32, y: f32, w: f32, h: f32, f: &mut dyn FnMut(&mut dyn Pen));
+}
+
+/// Where [`Pen::sprite_at`] puts a sprite: its centre (px from the box,
+/// any fraction), its turn (radians, clockwise) and its scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Place {
+    pub(crate) cx: f32,
+    pub(crate) cy: f32,
+    pub(crate) rot: f32,
+    pub(crate) sc: f32,
 }
 
 /// A pen on the window: `paint_quad` and `paint_svg`, at `origin`.
@@ -286,6 +326,30 @@ impl<'a> WindowPen<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: GPUI shows a test only its frame's quads, so with the probe on
+/// ([`probe_sprites`]) each sprite also paints its tile's bounds as a quad
+/// of its colour, just before it: the scene then says where it went, under
+/// what clip, and over or under what (a round 2 form is mostly sprites).
+#[cfg(test)]
+pub(crate) fn probe_sprites(on: bool) {
+    PROBE.with(|p| p.set(on));
+}
+
+#[cfg(test)]
+fn probe_sprite(window: &mut Window, b: Bounds<Pixels>, c: Hsla) {
+    if PROBE.with(std::cell::Cell::get) {
+        window.paint_quad(fill(b, c));
+    }
+}
+
+#[cfg(not(test))]
+fn probe_sprite(_: &mut Window, _: Bounds<Pixels>, _: Hsla) {}
+
 impl Pen for WindowPen<'_> {
     fn quad(&mut self, x: f32, y: f32, w: f32, h: f32, c: Hsla) {
         let (x0, y0) = (self.snap(self.x + x), self.snap(self.y + y));
@@ -302,7 +366,28 @@ impl Pen for WindowPen<'_> {
 
     fn sprite(&mut self, path: SharedString, x: f32, y: f32, s: f32, c: Hsla) {
         let b = Bounds::new(point(px(self.x + x), px(self.y + y)), size(px(s), px(s)));
+        probe_sprite(self.window, b, c);
         let _ = self.window.paint_svg(b, path, None, TransformationMatrix::unit(), c, self.cx);
+    }
+
+    /// The tile at `s` px, its bounds on device pixels round the centre's
+    /// pixel; the matrix (about that centre, in device pixels) turns and
+    /// scales it and moves it the rest of the way, so it lands at any
+    /// fraction of a pixel.
+    fn sprite_at(&mut self, path: SharedString, s: f32, at: Place, c: Hsla) {
+        let k = self.s;
+        let (cx, cy) = (self.x + at.cx, self.y + at.cy);
+        let (sx, sy) = (self.snap(cx - s / 2.), self.snap(cy - s / 2.));
+        let b = Bounds::new(point(px(sx), px(sy)), size(px(s), px(s)));
+        let centre = point(ScaledPixels((sx + s / 2.) * k), ScaledPixels((sy + s / 2.) * k));
+        let rest = point(ScaledPixels((cx - sx - s / 2.) * k), ScaledPixels((cy - sy - s / 2.) * k));
+        let m = TransformationMatrix::unit()
+            .translate(point(centre.x + rest.x, centre.y + rest.y))
+            .rotate(radians(at.rot))
+            .scale(size(at.sc, at.sc))
+            .translate(point(ScaledPixels(-centre.x.0), ScaledPixels(-centre.y.0)));
+        probe_sprite(self.window, b, c);
+        let _ = self.window.paint_svg(b, path, None, m, c, self.cx);
     }
 
     fn scale(&self) -> f32 {
@@ -323,6 +408,8 @@ impl Pen for WindowPen<'_> {
 pub(crate) enum Prim {
     Quad(f32, f32, f32, f32, Hsla),
     Sprite(SharedString, f32, f32, f32, Hsla),
+    /// A sprite at a place ([`Pen::sprite_at`]): its path, its square.
+    At(SharedString, f32, Place, Hsla),
     /// What follows, to [`Prim::Unclip`], clipped to this rect.
     Clip(f32, f32, f32, f32),
     Unclip,
@@ -332,7 +419,7 @@ pub(crate) enum Prim {
 impl Prim {
     pub(crate) fn color(&self) -> Hsla {
         match self {
-            Prim::Quad(.., c) | Prim::Sprite(.., c) => *c,
+            Prim::Quad(.., c) | Prim::Sprite(.., c) | Prim::At(.., c) => *c,
             Prim::Clip(..) | Prim::Unclip => Hsla::default(),
         }
     }
@@ -364,6 +451,10 @@ impl Pen for Recorder {
         self.prims.push(Prim::Sprite(path, x, y, s, c));
     }
 
+    fn sprite_at(&mut self, path: SharedString, s: f32, at: Place, c: Hsla) {
+        self.prims.push(Prim::At(path, s, at, c));
+    }
+
     fn scale(&self) -> f32 {
         self.s
     }
@@ -387,8 +478,10 @@ impl Probe {
         Probe { ground, lit: 0 }
     }
 
+    /// Seen: off the ground and not see-through (round 2 draws with
+    /// alpha; the pen's floor is 1.2 %).
     fn see(&mut self, c: Hsla) {
-        if !near(c, self.ground) {
+        if c.a >= 0.012 && !near(Hsla { a: 1., ..c }, self.ground) {
             self.lit += 1;
         }
     }
@@ -415,6 +508,12 @@ impl Pen for Probe {
 
     fn sprite(&mut self, _: SharedString, _: f32, _: f32, _: f32, c: Hsla) {
         self.see(c);
+    }
+
+    fn sprite_at(&mut self, _: SharedString, _: f32, at: Place, c: Hsla) {
+        if at.sc > 0. {
+            self.see(c);
+        }
     }
 
     fn scale(&self) -> f32 {
@@ -453,6 +552,12 @@ impl Pen for Faded<'_> {
     fn sprite(&mut self, path: SharedString, x: f32, y: f32, s: f32, c: Hsla) {
         if self.k > 0.004 {
             self.pen.sprite(path, x, y, s, mix(self.ground, c, self.k));
+        }
+    }
+
+    fn sprite_at(&mut self, path: SharedString, s: f32, at: Place, c: Hsla) {
+        if self.k > 0.004 {
+            self.pen.sprite_at(path, s, at, Hsla { a: c.a * self.k, ..c });
         }
     }
 
@@ -503,33 +608,56 @@ impl Change {
 }
 
 /// A spinner family: its forms, its timing and its own changes.
+///
+/// Two shapes while round 2 lands (NOTES "Port spec v2" §9): a round 2
+/// family ([`Family::v2`]) draws each form as a pure function of its
+/// state and its own clock ([`Family::draw`]) and leaves its changes to
+/// the shared choreography ([`crate::forms`]); a round 1 family says its
+/// poses on the shared grid ([`Family::key`] … [`Family::change`]).
 pub(crate) trait Family: Sync {
     fn style(&self) -> SpinnerStyle;
 
+    /// Round 2: forms on each indicator's own clock.
+    fn v2(&self) -> bool {
+        false
+    }
+
+    /// Round 2: `pat`'s form at `at` (its clock's τ; none: its still) in
+    /// the `n` px box, through the choreography's pen.
+    fn draw(&self, _fx: &mut crate::forms::Fx<'_>, _pat: Pat, _at: &crate::forms::At, _ink: Ink) {}
+
     /// Which pose `pat` shows at `tick` (`None`: its still pose): equal
     /// keys draw alike.
-    fn key(&self, pat: Pat, tick: Option<u32>) -> u32;
+    fn key(&self, _pat: Pat, _tick: Option<u32>) -> u32 {
+        0
+    }
 
     /// The tick after `tick` on which `pat`'s pose next changes (`None`:
     /// it holds): the one timer goes there.
-    fn next_change(&self, pat: Pat, tick: u32) -> Option<u32>;
+    fn next_change(&self, _pat: Pat, _tick: u32) -> Option<u32> {
+        None
+    }
 
     /// `pat`'s pose at `tick` (`None`: its still) in the `n` px box.
-    fn pose(&self, pen: &mut dyn Pen, n: f32, pat: Pat, tick: Option<u32>, ink: Ink);
+    fn pose(&self, _pen: &mut dyn Pen, _n: f32, _pat: Pat, _tick: Option<u32>, _ink: Ink) {}
 
     /// Needs you: `ping` (0..1 of its one-shot over `sig`, linear; `None`:
     /// done), and its centre's breath (0: lit … 1: at 40 %).
-    fn needs(&self, pen: &mut dyn Pen, n: f32, ping: Option<f32>, breath: f32, ink: Ink);
+    fn needs(&self, _pen: &mut dyn Pen, _n: f32, _ping: Option<f32>, _breath: f32, _ink: Ink) {}
 
     /// A 16 px mark's frame (failed, cancelled, denied, limit) in `c`.
     fn frame16(&self, pen: &mut dyn Pen, c: Hsla);
 
     /// How long its own drawing of a change runs; `None`: not its own
     /// (the shared settle or cross-fade draws it).
-    fn owns(&self, ch: &Change) -> Option<Duration>;
+    fn owns(&self, _ch: &Change) -> Option<Duration> {
+        None
+    }
 
     /// Draws its own change `t` in (`t` < [`Family::owns`]).
-    fn change(&self, pen: &mut dyn Pen, n: f32, ch: &Change, t: Duration) -> Moving;
+    fn change(&self, _pen: &mut dyn Pen, _n: f32, _ch: &Change, _t: Duration) -> Moving {
+        Moving::Frame
+    }
 }
 
 // ── shared drawing ────────────────────────────────────────────────────
@@ -586,9 +714,22 @@ pub(crate) fn mark_still(pen: &mut dyn Pen, n: f32, o: Outcome, tones: Tones, gr
     mark(pen, n, o, 1., c);
 }
 
+/// `pat`'s form in `fam` at `tick` of the grid (`None`: its still) in the
+/// `n` px box: a round 2 family's on the grid's own clock (lockstep), a
+/// round 1 family's pose.
+pub(crate) fn pose_of(fam: &dyn Family, pen: &mut dyn Pen, n: f32, pat: Pat, tick: Option<u32>, ink: Ink) {
+    if !fam.v2() {
+        return fam.pose(pen, n, pat, tick, ink);
+    }
+    let clock = crate::forms::Clock::LOCKSTEP;
+    let t = tick.map(|t| clock.tau(f64::from(t) * crate::forms::TICK_MS));
+    fam.draw(&mut crate::forms::Fx::new(pen, n, 1.), pat, &crate::forms::At::at(clock, t, None), ink);
+}
+
 /// A state at rest: a pattern's still pose (its pose at `tick`), or a mark.
 pub(crate) fn still(pen: &mut dyn Pen, n: f32, s: Show, tick: Option<u32>, ink: Ink, tones: Tones) {
     match s {
+        Show::Pat(p) if family().v2() => pose_of(family(), pen, n, p, None, ink),
         Show::Pat(Pat::Needs) => family().needs(pen, n, None, 0., ink),
         Show::Pat(p) => family().pose(pen, n, p, tick.filter(|_| p.ambient()), ink),
         Show::Mark(o) => mark_still(pen, n, o, tones, ink.ground),
@@ -838,7 +979,7 @@ pub(crate) fn pose_el(n: f32, pat: Pat, tick: Option<u32>, mark: Hsla, ground: H
     let fam = family();
     let ink = Ink { mark, ground };
     boxed(n, move || format!("spin-{}-{pat:?}-{}", fam.style().key(), fam.key(pat, tick))).child(
-        canvas(|_, _, _| {}, move |b, _, window, cx| fam.pose(&mut WindowPen::new(window, cx, b.origin), n, pat, tick, ink))
+        canvas(|_, _, _| {}, move |b, _, window, cx| pose_of(fam, &mut WindowPen::new(window, cx, b.origin), n, pat, tick, ink))
             .absolute()
             .inset_0(),
     )
@@ -857,7 +998,7 @@ pub(crate) fn preview_el(style: SpinnerStyle, n: f32, mark: Hsla) -> Div {
                 // A read of the colour (`style_tests` keeps `.text_style()`,
                 // the setter, to `fonts`).
                 let ink = Ink { mark, ground: Window::text_style(window).color };
-                fam.pose(&mut WindowPen::new(window, cx, b.origin), n, Pat::Run, None, ink)
+                pose_of(fam, &mut WindowPen::new(window, cx, b.origin), n, Pat::Run, None, ink)
             },
         )
         .absolute()
@@ -922,6 +1063,9 @@ mod tests {
     // gpui_kit's glob brings its own `test`; the builtin one here.
     use std::prelude::v1::test;
 
+    /// The round 1 families (round 2's are `forms_tests`).
+    const LEGACY: [SpinnerStyle; 4] = [SpinnerStyle::Phosphor, SpinnerStyle::Trace, SpinnerStyle::Shift, SpinnerStyle::Signal];
+
     fn ink() -> (Ink, Tones) {
         let (ground, mark) = (hsla(0.6, 0.2, 0.12, 1.), hsla(0.9, 0.8, 0.6, 1.));
         (
@@ -970,7 +1114,7 @@ mod tests {
     /// pattern that is not ambient never changes.
     #[test]
     fn a_pose_changes_only_where_its_family_says() {
-        for s in SpinnerStyle::ALL {
+        for s in LEGACY {
             let f = s.family();
             for pat in [Pat::Run, Pat::Stream, Pat::Reconnect, Pat::Queued, Pat::Needs] {
                 if !pat.ambient() {
@@ -1019,7 +1163,7 @@ mod tests {
                 Prim::Unclip => {
                     clips.pop();
                 }
-                Prim::Sprite(..) => sprites.push(p.clone()),
+                Prim::Sprite(..) | Prim::At(..) => sprites.push(p.clone()),
             }
         }
         (grid, sprites)
@@ -1039,7 +1183,7 @@ mod tests {
                 shown(&r.prims, n)
             })
         };
-        for s in SpinnerStyle::ALL {
+        for s in LEGACY {
             let f = s.family();
             for pat in [Pat::Run, Pat::Stream, Pat::Reconnect] {
                 let (mut keys, mut poses) = (Vec::new(), Vec::new());
@@ -1066,7 +1210,7 @@ mod tests {
         let (ink, tones) = ink();
         let pats = [Pat::Run, Pat::Stream, Pat::Queued, Pat::Needs, Pat::Reconnect].map(Show::Pat);
         let marks = [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Cancelled, Outcome::Limit].map(Show::Mark);
-        for s in SpinnerStyle::ALL {
+        for s in LEGACY {
             set_style(s);
             for n in [16., 10.] {
                 for from in pats.iter().chain(&marks) {
@@ -1142,7 +1286,7 @@ mod tests {
         let marks = [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Cancelled, Outcome::Limit].map(Show::Mark);
         let us = Duration::from_micros(1);
         let mut blank = Vec::new();
-        for s in SpinnerStyle::ALL {
+        for s in LEGACY {
             set_style(s);
             for n in [16., 10.] {
                 for from in pats.iter().chain(&marks) {
@@ -1202,6 +1346,7 @@ mod tests {
                     clips.pop();
                 }
                 Prim::Sprite(path, x, y, s, _) => sprites.push(format!("{path} {x} {y} {s} {clips:?}")),
+                Prim::At(path, s, at, _) => sprites.push(format!("{path} {s} {at:?} {clips:?}")),
                 Prim::Quad(..) => {}
             }
         }
@@ -1218,7 +1363,7 @@ mod tests {
         let (ink, tones) = ink();
         let pats = [Pat::Run, Pat::Stream, Pat::Queued, Pat::Needs, Pat::Reconnect].map(Show::Pat);
         let marks = [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Cancelled, Outcome::Limit].map(Show::Mark);
-        for s in SpinnerStyle::ALL {
+        for s in LEGACY {
             set_style(s);
             for n in [16., 10.] {
                 for from in &pats {
@@ -1268,10 +1413,10 @@ mod tests {
         let (ink, tones) = ink();
         let ch = |from, to| Change { from, to, old: ink.mark, new: ink.mark, ground: ink.ground, tones, old_tick: None, new_tick: None };
         let (run, stream, done) = (Show::Pat(Pat::Run), Show::Pat(Pat::Stream), Show::Mark(Outcome::Done));
-        set_style(SpinnerStyle::Lock);
+        set_style(SpinnerStyle::Trace);
         assert_eq!(kind(&ch(run, done), Level::Full, true), "own");
         assert_eq!(kind(&ch(run, done), Level::Full, false), "settle", "the switch off");
-        assert_eq!(kind(&ch(run, stream), Level::Full, true), "fade", "Lock owns no turn between its forms");
+        assert_eq!(kind(&ch(run, stream), Level::Full, true), "fade", "Trace owns no turn between its forms");
         assert_eq!(kind(&ch(run, done), Level::Reduced, true), "fade");
         set_style(SpinnerStyle::Phosphor);
         assert_eq!(kind(&ch(run, stream), Level::Full, true), "own", "Phosphor's turn");
@@ -1290,7 +1435,7 @@ mod tests {
         let q = Show::Pat(Pat::Queued);
         let needs = Show::Pat(Pat::Needs);
         let done = Show::Mark(Outcome::Done);
-        for s in SpinnerStyle::ALL {
+        for s in LEGACY {
             let f = s.family();
             assert!(
                 f.owns(&ch(run, done)).is_some() && f.owns(&ch(Show::Pat(Pat::Stream), Show::Mark(Outcome::Failed))).is_some(),
@@ -1299,11 +1444,9 @@ mod tests {
             assert!(f.owns(&ch(q, run)).is_some(), "{s:?}: the start");
             assert!(f.owns(&ch(done, run)).is_none() && f.owns(&ch(q, done)).is_none(), "{s:?}");
         }
-        assert_eq!(SpinnerStyle::Lock.family().owns(&ch(run, needs)), None, "Lock cross-fades the rest");
+        assert_eq!(SpinnerStyle::Trace.family().owns(&ch(run, needs)), None, "Trace cross-fades the rest");
         assert_eq!(SpinnerStyle::Phosphor.family().owns(&ch(run, needs)), Some(ms(132)), "H2's turn, kept");
-        assert_eq!(SpinnerStyle::Lock.family().owns(&ch(q, run)), Some(ms(260)));
-        assert_eq!(SpinnerStyle::Lock.family().owns(&ch(run, Show::Mark(Outcome::Failed))), Some(ms(310)));
-        assert_eq!(SpinnerStyle::Lock.family().owns(&ch(run, done)), Some(ms(140 + 400 + 480)));
+        assert_eq!(SpinnerStyle::Trace.family().owns(&ch(q, run)), Some(ms(220)));
         assert_eq!(SpinnerStyle::Phosphor.family().owns(&ch(q, run)), Some(ms(250)));
         assert_eq!(SpinnerStyle::Phosphor.family().owns(&ch(run, Show::Mark(Outcome::Cancelled))), Some(ms(40 + 200)));
         let d = ch(run, done);
@@ -1315,7 +1458,7 @@ mod tests {
             ms(40 + 200),
             "a tick that rests lit: no cooling"
         );
-        assert_eq!(SpinnerStyle::Lock.family().owns(&Change { tones: Tones::one(ink.mark), ..d }), Some(ms(140 + 200)));
+        assert_eq!(SpinnerStyle::Lock.family().owns(&d), None, "round 2: the shared choreography draws every change");
     }
 
     /// A done tick cools on the 30 Hz tick once it is written: no

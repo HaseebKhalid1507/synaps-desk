@@ -92,6 +92,8 @@ pub(crate) const FOOTER_ROW: u64 = MORE_ROW | 2;
 const ARRIVE: u64 = 0x7B20 << 48;
 const BODY: u64 = 0x7B21 << 48;
 const TURN: u64 = 0x7B22 << 48;
+/// The NOW line's indicator clock (one a rail).
+const NOW_KEY: u64 = 0x7B23; // TESTS-FIRST STUB
 /// Sessions whose rail state this desk keeps (the least recently drawn
 /// goes past them).
 const KEPT: usize = 32;
@@ -976,7 +978,9 @@ impl AppView {
     fn now_line(&self, now: &Now, streaming: bool, p: &Palette) -> Div {
         let life = match now {
             Now::Prompt(_) | Now::Card => Life::Wait,
-            Now::Running { .. } | Now::Thinking if streaming => Life::Run,
+            Now::Running { .. } if streaming => Life::Run,
+            // Round 2 has a form of its own for it (round 1 draws it running).
+            Now::Thinking if streaming => Life::Think,
             Now::Writing if streaming => Life::Stream,
             Now::Idle => Life::Done,
             _ => Life::Seen,
@@ -1002,7 +1006,7 @@ impl AppView {
                 div()
                     .flex_none()
                     .debug_selector(move || format!("agent-now-life {life:?}"))
-                    .child(glyph::indicator(&self.fx, life, p.chrome, p, None, None)),
+                    .child(glyph::indicator(&self.fx, life, p.chrome, p, None, None, motion::key(NOW_KEY, 0))),
             )
             .child(mono(text, size::META, ink).min_w_0().overflow_hidden().text_ellipsis())
     }
@@ -1223,7 +1227,7 @@ impl AppView {
             .text_px(size::TITLE)
             .cursor_pointer()
             .debug_selector(move || format!("agent-head {row}"))
-            .child(div().flex_none().child(glyph::indicator(&self.fx, life, p.card_d, p, None, None)))
+            .child(div().flex_none().child(glyph::indicator(&self.fx, life, p.card_d, p, None, None, crate::blocks::life_key(row, None))))
             .child(
                 div()
                     .min_w_0()
@@ -1335,6 +1339,7 @@ impl AppView {
                                 p,
                                 None,
                                 None,
+                                crate::blocks::life_key(row, Some(st.id.as_str())),
                             )))
                             .child(
                                 div()
@@ -1531,7 +1536,15 @@ impl AppView {
                     col = col.child(
                         line()
                             .debug_selector(move || format!("agent-member {row} {mrow}"))
-                            .child(div().flex_none().child(glyph::indicator(&self.fx, life, p.card_d, p, None, None)))
+                            .child(div().flex_none().child(glyph::indicator(
+                                &self.fx,
+                                life,
+                                p.card_d,
+                                p,
+                                None,
+                                None,
+                                crate::blocks::life_key(mrow, None),
+                            )))
                             .child(
                                 div()
                                     .flex_shrink(1.)

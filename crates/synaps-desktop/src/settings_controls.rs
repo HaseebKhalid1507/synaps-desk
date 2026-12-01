@@ -390,7 +390,7 @@ pub(crate) mod tests {
     /// strength (its mark's colour), and every colour it draws.
     pub(crate) fn preview(s: SpinnerStyle, mark: Hsla, g: Hsla) -> (Vec<Hsla>, Vec<Hsla>) {
         let mut rec = Recorder::new(1.);
-        s.family().pose(&mut rec, LIFE, Pat::Run, None, Ink { mark, ground: g });
+        crate::spinner::pose_of(s.family(), &mut rec, LIFE, Pat::Run, None, Ink { mark, ground: g });
         let all: Vec<Hsla> = rec.prims.iter().filter(|x| matches!(x, Prim::Quad(..) | Prim::Sprite(..))).map(Prim::color).collect();
         (all.iter().copied().filter(|c| near(*c, mark)).collect(), all)
     }

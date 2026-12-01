@@ -2309,7 +2309,7 @@ impl AppView {
             glyph::call(st, waiting, self.model.lives[self.panes.cur.live].active.is_none())
         };
         let life = if think {
-            if running_think { glyph::Life::Run } else { glyph::Life::Done }
+            if running_think { glyph::Life::Think } else { glyph::Life::Done }
         } else {
             glyph::life_of_call(st, waiting, self.model.lives[self.panes.cur.live].active.is_none())
         };
@@ -2336,7 +2336,7 @@ impl AppView {
             _ => None,
         };
         let ground = wash.unwrap_or(p.card_d);
-        let status_glyph = glyph::indicator(fx, life, ground, p, change, wait);
+        let status_glyph = glyph::indicator(fx, life, ground, p, change, wait, self.life_key(id));
         // Thinking done says nothing: only its running mark.
         let status_glyph = (!think || running_think).then_some(status_glyph);
         let running = life.live() && !think;
@@ -2548,10 +2548,20 @@ impl AppView {
         let who = open.map(|id| crate::wtabs::Who::new(id, v.name.clone(), v.call.clone()));
         let _ = (g, mark);
         let d = crate::cards::Geo::of(m);
-        let life = glyph::life_of_worker(live);
-        let steady = glyph::life_of_worker(glyph::steady(live, v.demoted));
-        let status =
-            glyph::indicator(fx, life, p.card_d, p, fx.col(self.panes.cur.id).change(Tag::BlockGlyph, key, steady.code(), None), None);
+        // A spawn call whose worker runs: workers under it (spinners v2 §3).
+        let workers = |l: glyph::Life| if l == glyph::Life::Run { glyph::Life::Workers } else { l };
+        let life = workers(glyph::life_of_worker(live));
+        let steady = workers(glyph::life_of_worker(glyph::steady(live, v.demoted)));
+        let clock = v.id.map_or(self.life_key(key), |id| glyph::worker_key(&format!("sa_{id}")));
+        let status = glyph::indicator(
+            fx,
+            life,
+            p.card_d,
+            p,
+            fx.col(self.panes.cur.id).change(Tag::BlockGlyph, key, steady.code(), None),
+            None,
+            clock,
+        );
         // Its task: the call's argument after the worker's label.
         let task = row.arg.split_once(" · ").map_or_else(|| row.arg.clone(), |(_, t)| SharedString::from(tilde(t, true)));
         let target = h_flex()
@@ -2933,6 +2943,18 @@ fn spawn_facts(fx: &std::rc::Rc<Motion>, facts: &SharedString, tick: &Option<(Sh
     div().text_color(p.dim_t).child(crate::tray::ticked(fx, facts, tick)).into_any_element()
 }
 
+impl AppView {
+    /// A call's indicator clock key (spinners v2 §1): its item in its
+    /// session, never its place (a card that scrolls keeps its phase).
+    pub(crate) fn life_key(&self, id: u64) -> u64 {
+        let session = self.model.lives[self.panes.cur.live].active.as_ref().map_or(0, |a| crate::rail::key_of(&a.session_id));
+        motion::key(CALL_KEYS, id ^ session.rotate_left(29))
+    }
+}
+
+/// The space of [`AppView::life_key`].
+const CALL_KEYS: u64 = 0x11FF; // TESTS-FIRST STUB
+
 /// A summary's chevron is keyed apart from its first row's own.
 const RUN_KEY: u64 = 1 << 63;
 
@@ -2957,8 +2979,23 @@ pub(crate) fn live_glyph(
     change: Option<(Instant, u64)>,
     breath: Option<Instant>,
     fade: bool,
+    surface: crate::forms::Surface,
+    key: u64,
 ) -> AnyElement {
     let change = change.filter(|_| fx.spinner_level() != motion::Level::Off);
+    // Round 2: a spinner state is its form on its own clock, its change
+    // the shared choreography on the layer (spinners v2 §5); a change from
+    // or to a glyph no family draws keeps the app's write-on below.
+    if crate::spinner::family().v2() && g.show().is_some() {
+        let prev = change.filter(|c| (c.1 as usize) < Glyph::ALL.len()).map(|(at, c)| (at, Glyph::ALL[c as usize]));
+        if prev.is_none_or(|(_, from)| from == g || from.show().is_some()) {
+            let turn = prev.filter(|(_, from)| *from != g).and_then(|(at, from)| Some(crate::forms::Turn { from: from.show()?, old: mark, at }));
+            let since = breath.filter(|_| g == Glyph::Needs);
+            if let Some(el) = glyph::form10(fx, g, mark, ground, surface, since, turn, key) {
+                return el;
+            }
+        }
+    }
     if let Some((at, prev)) = change.filter(|c| !fade && (c.1 as usize) < Glyph::ALL.len())
         && let Some(el) = glyph::own_change(fx, Glyph::ALL[prev as usize], g, mark, ground, at)
     {
@@ -2966,7 +3003,7 @@ pub(crate) fn live_glyph(
     }
     match g {
         // The live set moves (the beat layer paints it over the cached frame).
-        Glyph::Run | Glyph::Workers | Glyph::Opening => glyph::spinning(fx, g, mark, ground),
+        Glyph::Run | Glyph::Workers | Glyph::Opening => glyph::spinning_on(fx, g, mark, ground, surface, key),
         Glyph::Needs => {
             let step = breath.map(|t| fx.beats_since(t)).filter(|s| *s < motion::BREATH_BEATS * motion::BREATHS);
             if let (Some(t), Some(_), true) = (breath, step, fx.layered()) {

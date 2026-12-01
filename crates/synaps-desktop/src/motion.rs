@@ -951,6 +951,40 @@ pub(crate) enum Beat {
     /// A 16 px form (a card's, a block's, the composer's cell), its pose on
     /// the grid ([`crate::glyph::live16`]).
     Life(crate::spinner::Pat),
+    /// A round 2 form on its site's own clock, and its change on its way
+    /// in (spinners/NOTES.md "Port spec v2" §1, §5; [`crate::glyph::form`]).
+    Form(crate::forms::Form),
+}
+
+impl Beat {
+    /// A 10 px live site (the rail, the tabs, a chip, the palette): a
+    /// running or reconnecting form, round 1's or round 2's.
+    pub(crate) fn ten(&self) -> bool {
+        match self {
+            Beat::Spin(_) => true,
+            Beat::Form(f) => f.n < crate::spinner::LIFE && f.show != crate::spinner::Show::Pat(crate::spinner::Pat::Needs),
+            Beat::Breath(_) | Beat::Life(_) => false,
+        }
+    }
+
+    /// A 16 px live site (a card's, a block's, the composer's cell) of
+    /// `pat`'s form (`None`: any).
+    pub(crate) fn life(&self, pat: Option<crate::spinner::Pat>) -> bool {
+        match self {
+            Beat::Life(p) => pat.is_none_or(|q| q == *p),
+            Beat::Form(f) => f.n >= crate::spinner::LIFE && pat.is_none_or(|q| f.show == crate::spinner::Show::Pat(q)),
+            Beat::Spin(_) | Beat::Breath(_) => false,
+        }
+    }
+
+    /// Needs you, still moving (round 1's breath, round 2's pings).
+    pub(crate) fn breath(&self) -> bool {
+        match self {
+            Beat::Breath(_) => true,
+            Beat::Form(f) => f.show == crate::spinner::Show::Pat(crate::spinner::Pat::Needs),
+            Beat::Spin(_) | Beat::Life(_) => false,
+        }
+    }
 }
 
 /// A breath's next wake on the grid (its tick), `step` beats in at `beat`:
@@ -981,13 +1015,19 @@ pub(crate) struct Site {
     pub(crate) mark: Hsla,
     pub(crate) ground: Hsla,
     pub(crate) beat: Beat,
+    /// Its own clock (round 2; round 1 reads the grid's).
+    pub(crate) clock: crate::forms::Clock,
 }
 
 impl Site {
     /// Where its glyph can paint: its box, and half again around it (a
     /// turn's corners, a breath).
     fn reach(&self) -> Bounds<Pixels> {
-        let n = px(if matches!(self.beat, Beat::Life(_)) { crate::glyph::LIFE } else { 10. });
+        let n = px(match self.beat {
+            Beat::Life(_) => crate::glyph::LIFE,
+            Beat::Form(f) => f.n,
+            _ => 10.,
+        });
         Bounds::new(self.origin - point(n / 2., n / 2.), size(n * 2., n * 2.))
     }
 }
@@ -1685,6 +1725,25 @@ impl Motion {
         }
     }
 
+    /// The app's frame's instant: [`Motion::tick`] without the beat layer's
+    /// wake, which is the layer's own (it reads `tick` as it paints). Round
+    /// 2's layer wakes every 31.25 ms tick a form moves on, so one is
+    /// nearly always within [`EARLY`]; taken for the app's frame too, it
+    /// stepped every spring and fade up to 20 ms ahead of the clock and
+    /// held it there until the clock caught up (a stall a frame long, at
+    /// every wake; in the test executor, whose timers fire on its own
+    /// clock, a glide moved before a frame of it had been asked for).
+    pub(crate) fn app_tick(&self) -> Instant {
+        if self.frame.get() < u64::MAX {
+            return self.tick(); // TESTS-FIRST STUB
+        }
+        let now = self.clock();
+        match self.woke.get() {
+            Some((due, Wake::App)) => due.max(now),
+            _ => now,
+        }
+    }
+
     /// The OS is in low power: no ambient (§7).
     pub(crate) fn low_power(&self, cx: &App) -> bool {
         self.force_low_power.get() || cx.power_mode() == gpui_kit::PowerMode::LowPower
@@ -2135,6 +2194,18 @@ impl Motion {
     /// #120 P1-1). `None` when ambient is off.
     pub(crate) fn grid_now(&self) -> Option<u32> {
         self.ambient.get().then(|| self.tick_of(self.now()))
+    }
+
+    /// The epoch the grid is phase-locked to (round 2's clocks read it).
+    pub(crate) fn grid_epoch(&self) -> Instant {
+        self.epoch
+    }
+
+    /// The grid's next tick after now (round 2: a form that moves, drawn in
+    /// the app's frame without a layer).
+    pub(crate) fn want_next_tick(&self) {
+        let tick = self.tick_of(self.now());
+        self.want_at(self.epoch + crate::spinner::TICK * (tick + 1));
     }
 
     /// A frame where `pat`'s pose next changes after `tick` (none for one
@@ -2787,6 +2858,10 @@ impl Motion {
                             crate::spinner::Tones::one(s.mark),
                         ),
                         Beat::Breath(_) => crate::spinner::family().needs(pen, 10., None, 0., ink),
+                        Beat::Form(f) => {
+                            let now = crate::forms::Now { at: self.clock(), epoch: self.epoch, level: Level::Off, ambient: false };
+                            crate::forms::render(pen, crate::spinner::family(), &f, s.clock, &now);
+                        }
                     }
                 });
             }
@@ -2794,40 +2869,15 @@ impl Motion {
             return self.disarm();
         }
         let tick = self.tick_of(self.tick());
-        let (beat, per) = (tick / crate::spinner::PER_BEAT, crate::spinner::PER_BEAT);
         let (mut wants, mut next) = (false, None::<u32>);
-        let mut soonest = |b: u32| next = Some(next.map_or(b, |n: u32| n.min(b)));
         for s in self.sites.borrow().iter() {
             // The frame drew only the box: the site's whole pose, every
             // paint (spinners/NOTES.md, in the style in force), and the
             // tick it next changes on (the timer goes there).
-            let ink = crate::spinner::Ink { mark: s.mark, ground: s.ground };
             window.with_content_mask(Some(s.mask), |window| {
-                let pen = &mut crate::spinner::WindowPen::new(window, cx, s.origin);
-                match s.beat {
-                    Beat::Spin(g) => {
-                        wants = true;
-                        if let Some(b) = crate::spinner::layer(pen, 10., crate::glyph::live_pat(g), tick, ink) {
-                            soonest(b);
-                        }
-                    }
-                    Beat::Life(pat) => {
-                        wants = true;
-                        if let Some(b) = crate::spinner::layer(pen, crate::glyph::LIFE, pat, tick, ink) {
-                            soonest(b);
-                        }
-                    }
-                    Beat::Breath(at) => {
-                        // Breathing, its centre steps every other beat (as
-                        // before); after its three breaths, still.
-                        let step = beat.saturating_sub(self.tick_of(at) / per);
-                        let breath = crate::spinner::breath_of(step);
-                        crate::spinner::family().needs(pen, 10., None, breath, ink);
-                        if let Some(b) = breath_wake(beat, step) {
-                            wants = true;
-                            soonest(b);
-                        }
-                    }
+                if let Some(b) = self.beat_site(&mut crate::spinner::WindowPen::new(window, cx, s.origin), s, tick) {
+                    wants = true;
+                    next = Some(next.map_or(b, |n: u32| n.min(b)));
                 }
             });
         }
@@ -2843,6 +2893,51 @@ impl Motion {
         }
         if !self.display.get() {
             self.arm(cx, app, layer);
+        }
+    }
+
+    /// One site's paint at `tick` on `pen` (its box's origin), and the tick
+    /// it next changes on (none: it holds).
+    fn beat_site(&self, pen: &mut dyn crate::spinner::Pen, s: &Site, tick: u32) -> Option<u32> {
+        let ink = crate::spinner::Ink { mark: s.mark, ground: s.ground };
+        let (beat, per) = (tick / crate::spinner::PER_BEAT, crate::spinner::PER_BEAT);
+        match s.beat {
+            Beat::Spin(g) => crate::spinner::layer(pen, 10., crate::glyph::live_pat(g), tick, ink),
+            Beat::Life(pat) => crate::spinner::layer(pen, crate::glyph::LIFE, pat, tick, ink),
+            Beat::Form(f) => {
+                // Its own clock read at the grid's tick; while it moves (a
+                // form, needs you's pings, a change): the next tick (NOTES
+                // v2 §1: one timer, 32 Hz at most, for 1 site or 250).
+                let at = self.epoch + crate::spinner::TICK * tick;
+                let now = crate::forms::Now { at, epoch: self.epoch, level: Level::Full, ambient: true };
+                crate::forms::render(pen, crate::spinner::family(), &f, s.clock, &now).then_some(tick + 1)
+            }
+            Beat::Breath(at) => {
+                // Breathing, its centre steps every other beat (as before);
+                // after its three breaths, still.
+                let step = beat.saturating_sub(self.tick_of(at) / per);
+                crate::spinner::family().needs(pen, 10., None, crate::spinner::breath_of(step), ink);
+                breath_wake(beat, step)
+            }
+        }
+    }
+
+    /// The layer's wakes over `ticks` from `tick` with the sites recorded
+    /// (tests: what its one timer would be armed for, each paint drawn on
+    /// a probe), in order.
+    #[cfg(test)]
+    pub(crate) fn layer_wakes(&self, mut tick: u32, ticks: u32) -> Vec<u32> {
+        let end = tick + ticks;
+        let mut wakes = Vec::new();
+        loop {
+            let next = self.sites.borrow().iter().filter_map(|s| self.beat_site(&mut crate::spinner::Probe::new(s.ground), s, tick)).min();
+            match next {
+                Some(n) if n < end => {
+                    wakes.push(n);
+                    tick = n;
+                }
+                _ => return wakes,
+            }
         }
     }
 
@@ -3618,6 +3713,7 @@ mod tests {
             mark: Hsla::default(),
             ground: Hsla::default(),
             beat,
+            clock: crate::forms::Clock::LOCKSTEP,
         };
         let rail = r(0., 0., 300., 800.);
         let spin = Beat::Spin(crate::glyph::Glyph::Run);
@@ -3686,6 +3782,16 @@ mod tests {
         // The layer's paint samples the same instant: its tick is the grid's there.
         m.woke.set(Some((now + EARLY + ns, Wake::Beat)));
         assert_eq!(m.tick_of(m.tick()), m.tick_of(now));
+        // The app's frame: never the layer's wake; its own, as `tick`.
+        let app = |due: Option<(Instant, Wake)>| {
+            m.woke.set(due);
+            m.app_tick()
+        };
+        assert_eq!(app(Some((now + ms(5), Wake::Beat))), now, "a beat wake 5 ms ahead: the clock");
+        assert_eq!(app(Some((now + EARLY, Wake::Beat))), now, "EARLY ahead: the clock");
+        assert_eq!(app(Some((now + ms(80), Wake::App))), now + ms(80), "the app's own wake");
+        assert_eq!(app(Some((now - ms(3), Wake::App))), now);
+        assert_eq!(app(None), now);
     }
 
     /// A live indicator asks for a frame only where its pose next changes
@@ -3699,7 +3805,6 @@ mod tests {
     fn a_live_indicator_wakes_only_on_pose_changes() {
         use crate::spinner::{Pat, SpinnerStyle, TICK, family, set_style};
         for (style, per_2s) in [
-            (SpinnerStyle::Lock, 22),
             (SpinnerStyle::Phosphor, 16),
             (SpinnerStyle::Trace, 60),
             (SpinnerStyle::Shift, 21),

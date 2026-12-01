@@ -68,7 +68,7 @@ static RECONNECT: LazyLock<Lap> = LazyLock::new(|| Lap::of(&Shift, Pat::Reconnec
 
 fn lap(pat: Pat) -> Option<&'static Lap> {
     match pat {
-        Pat::Run => Some(&RUN),
+        Pat::Run | Pat::Think | Pat::Workers => Some(&RUN),
         Pat::Stream => Some(&STREAM),
         Pat::Reconnect => Some(&RECONNECT),
         Pat::Queued | Pat::Needs => None,
@@ -85,6 +85,7 @@ impl Family for Shift {
     }
 
     fn key(&self, pat: Pat, tick: Option<u32>) -> u32 {
+        let pat = pat.legacy();
         match (lap(pat), tick) {
             (Some(l), Some(t)) => l.key(t),
             (Some(_), None) => u32::MAX,
@@ -93,14 +94,16 @@ impl Family for Shift {
     }
 
     fn next_change(&self, pat: Pat, tick: u32) -> Option<u32> {
+        let pat = pat.legacy();
         lap(pat)?.next_change(tick)
     }
 
     fn pose(&self, pen: &mut dyn Pen, n: f32, pat: Pat, tick: Option<u32>, ink: Ink) {
+        let pat = pat.legacy();
         let (o, c) = geo(n);
         let px = &mut Px { pen, ink };
         match pat {
-            Pat::Run => {
+            Pat::Run | Pat::Think | Pat::Workers => {
                 px.q(o, o, 2. * c, 2. * c, GHOST);
                 let [x, y, w, h] = block_at(n, tick);
                 px.q(x, y, w, h, 1.);

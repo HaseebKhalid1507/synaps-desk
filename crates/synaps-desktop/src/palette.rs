@@ -1359,11 +1359,14 @@ impl AppView {
                     let marks = pal.marks.get(k).unwrap_or(&none);
                     let bg = if k == pal.sel { p.card_hi } else { p.card };
                     let lead = match e.lead {
-                        Lead::Session(st) => crate::glyph::session_live(st, crate::glyph::Ground::Card, bg, p, fx).into_any_element(),
+                        Lead::Session(st) => {
+                            crate::glyph::session_live(st, crate::glyph::Ground::Card, bg, p, fx, crate::rail::key_of(&e.title)).into_any_element()
+                        }
                         Lead::Worker(l) => {
                             let (g, _, _, f) = crate::glyph::worker(l);
                             let (_, mark) = crate::glyph::ink(f, crate::glyph::Ground::Card, p);
-                            div().flex().flex_none().size(px(10.)).child(crate::glyph::spinning(fx, g, mark, bg)).into_any_element()
+                            let key = crate::rail::key_of(&e.title);
+                            div().flex().flex_none().size(px(10.)).child(crate::glyph::spinning(fx, g, mark, bg, key)).into_any_element()
                         }
                         Lead::None => div().flex_none().size(px(10.)).into_any_element(),
                     };

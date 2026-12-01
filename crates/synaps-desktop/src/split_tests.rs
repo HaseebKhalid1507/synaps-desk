@@ -576,7 +576,7 @@ fn four_panes_at_rest_draw_nothing(cx: &mut TestAppContext) {
         assert_eq!(view.read_with(cx, |v, _| v.fx.frames()), f0, "at rest, {} ms on: a render", (i + 1) * 50);
     }
     let (sites, rail) = view.read_with(cx, |v, _| (v.fx.sites(), v.rail_width));
-    assert!(sites.iter().all(|s| matches!(s.beat, crate::motion::Beat::Spin(_)) && f32::from(s.origin.x) < rail), "{sites:?}");
+    assert!(sites.iter().all(|s| s.beat.ten() && f32::from(s.origin.x) < rail), "{sites:?}");
     // Each pane drew its own column, every one IDLE_CPU's list.
     view.read_with(cx, |v, _| {
         let n = v.panes.cur.disp.len();
@@ -4985,6 +4985,8 @@ fn the_drop_preview_glides_at_full_and_jumps_at_reduced_and_off(cx: &mut TestApp
 fn the_drop_preview_is_over_a_running_indicator(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) {
     use crate::beat::scene::{self, meet, rect, same, within};
     crate::spinner::set_style(style);
+    // Round 2 draws sprites: the scene shows them as quads (spinner::probe_sprites).
+    crate::spinner::probe_sprites(style.family().v2());
     let (window, view, client, _a, _attaches, _events) = on_a_in(cx, &format!("dnd-over-{}", style.key()), attached(A, None), (760., 800.));
     // One pane about 420 px wide (the rail at its widest): a row dropped on its edge
     // is refused (no room to split it), so the preview is the centre's
@@ -5026,7 +5028,7 @@ fn the_drop_preview_is_over_a_running_indicator(cx: &mut TestAppContext, style: 
         view.read_with(cx, |v, _| {
             v.fx.sites()
                 .iter()
-                .filter(|s| s.beat == crate::motion::Beat::Life(crate::spinner::Pat::Run))
+                .filter(|s| s.beat.life(Some(crate::spinner::Pat::Run)))
                 .map(|s| (f32::from(s.origin.x), f32::from(s.origin.y)))
                 .collect::<Vec<_>>()
         })
@@ -5145,6 +5147,7 @@ fn the_drop_preview_is_over_a_running_indicator(cx: &mut TestAppContext, style: 
     assert!(beat[0] > 0 && beat[1] > 0, "{style:?}: beat-only frames with an indicator's quads under the veil and the backing: {beat:?}");
     key(cx, window, "escape");
     mouse_m(cx, window, at, "up", gpui_kit::Modifiers::default());
+    crate::spinner::probe_sprites(false);
     crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
     view.update(cx, |v, _| v.client = None);
     let _ = client.shutdown();
@@ -5206,7 +5209,7 @@ fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, styl
     }
     assert!(view.read_with(cx, |v, _| v.model.tabs.view().is_some()), "Settings on screen");
     assert!(
-        view.read_with(cx, |v, _| v.fx.sites().iter().any(|s| matches!(s.beat, crate::motion::Beat::Spin(_)))),
+        view.read_with(cx, |v, _| v.fx.sites().iter().any(|s| s.beat.ten())),
         "{style:?}: the rail's sessions spin"
     );
     let pane = rect(drawn(cx, window, format!("pane {}", kept.index())).expect("Settings' pane drawn"));
@@ -5225,22 +5228,26 @@ fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, styl
         let (f0, l0, r0) = meters(cx);
         let drawn_before = own(cx);
         assert!(!drawn_before.is_empty(), "{style:?}, round {round}: Settings drew quads");
-        let mut lens = std::collections::HashSet::new();
-        // A second of 144 Hz frames: Phosphor's 8 poses, Lock's 10.
+        let (mut lens, mut poses) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        // A second of 144 Hz frames: Phosphor's 8 poses; Lock's (round 2)
+        // a tick's, turns and all (what its sites draw, as the layer has
+        // them: GPUI shows a test only quads, and Lock's are sprites).
         for _ in 0..48 {
             for _ in 0..3 {
                 asked_frame(cx, window, &view);
             }
             lens.insert(cx.update_window(window, |_, w, _| w.painted_quads().len()).expect("the window"));
+            poses.insert(view.read_with(cx, |v, _| {
+                v.fx.sites().iter().filter_map(|s| crate::glyph::site_now(&v.fx, s)).map(|n| format!("{:?}", n.1)).collect::<Vec<_>>()
+            }));
         }
         let (f1, l1, r1) = meters(cx);
         assert_eq!(f1, f0, "{style:?}, round {round}: the beats drew app frames");
         assert!(l1 - l0 >= 6, "{style:?}, round {round}: the layer painted the poses ({})", l1 - l0);
-        // Lock's turns paint more quads than its holds (Phosphor's poses
-        // are the same cells in other colours).
-        if style == crate::spinner::SpinnerStyle::Lock {
-            assert!(lens.len() >= 2, "{style:?}, round {round}: the poses differ in length: {lens:?}");
+        if style.family().v2() {
+            assert!(poses.len() >= 6, "{style:?}, round {round}: the layer's sites, {} poses in a second", poses.len());
         }
+        let _ = lens;
         assert_eq!(r1, r0, "{style:?}, round {round}: the beats drew Settings' pane");
         assert_eq!(own(cx), drawn_before, "{style:?}, round {round}: Settings' quads as they were, after the beats");
         // Something else redraws the app's view.
@@ -7598,7 +7605,7 @@ fn nine_panes_at_rest_draw_nothing(cx: &mut TestAppContext) {
         assert_eq!(view.read_with(cx, |v, _| v.fx.frames()), f0, "at rest, {} ms on: a render", (i + 1) * 50);
     }
     let (sites, rail) = view.read_with(cx, |v, _| (v.fx.sites(), v.rail_width));
-    assert!(sites.iter().all(|s| matches!(s.beat, crate::motion::Beat::Spin(_)) && f32::from(s.origin.x) < rail), "{sites:?}");
+    assert!(sites.iter().all(|s| s.beat.ten() && f32::from(s.origin.x) < rail), "{sites:?}");
     view.read_with(cx, |v, _| {
         assert_eq!(v.panes.len(), 9);
         assert!(v.panes.iter().all(|p| !p.disp.is_empty()), "every pane's list built");

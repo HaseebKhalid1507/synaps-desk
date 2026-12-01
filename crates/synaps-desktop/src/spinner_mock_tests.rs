@@ -64,7 +64,7 @@ fn items(prims: &[Prim]) -> Vec<Item> {
                 let byte = |v: f32| (v * 255.).round().clamp(0., 255.) as u8;
                 Some(Item::Quad([x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32], [byte(c.r), byte(c.g), byte(c.b)]))
             }
-            Prim::Sprite(..) => None,
+            Prim::Sprite(..) | Prim::At(..) => None,
             Prim::Clip(x, y, w, h) => Some(Item::Clip([*x, *y, *w, *h])),
             Prim::Unclip => Some(Item::End),
         })
