@@ -526,7 +526,8 @@ pub(crate) fn site_now(fx: &crate::motion::Motion, s: &crate::motion::Site) -> O
 }
 
 /// [`form`] goes to the beat layer: it moves, and the window has a layer
-/// at Full (its frame records the site as it paints).
+/// at Full (its frame records the site as it paints). Tests.
+#[cfg(test)]
 pub(crate) fn form_layered(fx: &crate::motion::Motion, f: &crate::forms::Form, key: u64) -> bool {
     form_now(fx, f, key).2 && fx.layered()
 }

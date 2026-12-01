@@ -528,7 +528,7 @@ fn still_reduced_off_and_low_power_arm_nothing() {
                 for (k, pat) in Pat::ALL.into_iter().enumerate() {
                     let turn = Turn { from: Show::Pat(Pat::Queued), old: hex(0xc0c0c0), at: t0 - Duration::from_millis(1) };
                     put(&fx, Form { since: Some(t0), ..form(pat) }, 10 + k as u64);
-                    put(&fx, Form { since: Some(t0), turn: Some(turn).filter(|_| level != Level::Reduced), ..form(pat) }, 20 + k as u64);
+                    put(&fx, Form { since: Some(t0), turn: (level != Level::Reduced).then_some(turn), ..form(pat) }, 20 + k as u64);
                 }
             }
             put(&fx, Form { show: Show::Mark(Outcome::Done), ..form(Pat::Run) }, 5);

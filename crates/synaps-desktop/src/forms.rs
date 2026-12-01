@@ -117,7 +117,7 @@ impl At {
         At { t: None, since: None, seed: clock.seed, s1: clock.s1(), s2: clock.s2() }
     }
 
-    pub(crate) fn at(clock: Clock, t: Option<f64>, since: Option<f64>) -> At {
+    pub(crate) fn of(clock: Clock, t: Option<f64>, since: Option<f64>) -> At {
         At { t, since, ..At::still(clock) }
     }
 }
@@ -344,9 +344,12 @@ impl Pen for Fx<'_> {
 /// (1/32), the device scale and the centre's quarter of a device pixel.
 type RasterKey = (&'static str, i32, i32, u32, u8, u8);
 
+/// A pose on whole pixels: its runs, `(x, y, width)` in device pixels.
+type Runs = Rc<[(i32, i32, i32)]>;
+
 thread_local! {
     /// The turned shapes on whole pixels (about 300 poses a shape at 1×).
-    static RASTERS: RefCell<HashMap<RasterKey, Rc<[(i32, i32, i32)]>>> = RefCell::new(HashMap::new());
+    static RASTERS: RefCell<HashMap<RasterKey, Runs>> = RefCell::new(HashMap::new());
 }
 
 /// `shape` turned `rot` and scaled `sc` about (`x`, `y`) (px in the `n` px
@@ -748,6 +751,6 @@ pub(crate) fn render(pen: &mut dyn Pen, fam: &dyn Family, f: &Form, clock: Clock
 pub(crate) fn state(fx: &mut Fx<'_>, fam: &dyn Family, s: Show, t: Option<f64>, since: Option<f64>, ink: Ink, tones: Tones, clock: Clock) {
     match s {
         Show::Mark(o) => mark(fx, fam, o, 1., tones, 0., 1.),
-        Show::Pat(p) => fam.draw(fx, p, &At::at(clock, t, since.filter(|_| p == Pat::Needs)), ink),
+        Show::Pat(p) => fam.draw(fx, p, &At::of(clock, t, since.filter(|_| p == Pat::Needs)), ink),
     }
 }

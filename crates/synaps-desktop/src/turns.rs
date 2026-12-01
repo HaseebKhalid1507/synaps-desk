@@ -2971,6 +2971,7 @@ pub(crate) fn glyph_code(g: Glyph) -> u64 {
 /// [`glyph::own_change`]), else writes on, draws its quads or (`fade`)
 /// cross-fades. Off and low power: still (spinners/NOTES.md: the new
 /// state at once, no frames).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn live_glyph(
     fx: &std::rc::Rc<Motion>,
     g: Glyph,

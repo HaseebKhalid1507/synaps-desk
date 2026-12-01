@@ -956,6 +956,8 @@ pub(crate) enum Beat {
     Form(crate::forms::Form),
 }
 
+/// Tests: what kind of site a beat is, round 1's or round 2's.
+#[cfg(test)]
 impl Beat {
     /// A 10 px live site (the rail, the tabs, a chip, the palette): a
     /// running or reconnecting form, round 1's or round 2's.

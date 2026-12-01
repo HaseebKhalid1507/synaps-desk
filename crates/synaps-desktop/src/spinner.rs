@@ -170,6 +170,7 @@ pub(crate) enum Pat {
 
 impl Pat {
     /// Every form, in the spec's order.
+    #[cfg(test)]
     pub(crate) const ALL: [Pat; 7] = [Pat::Queued, Pat::Think, Pat::Stream, Pat::Run, Pat::Workers, Pat::Needs, Pat::Reconnect];
 
     /// It moves on the grid (the beat layer paints it) in a round 1 family.
@@ -723,7 +724,7 @@ pub(crate) fn pose_of(fam: &dyn Family, pen: &mut dyn Pen, n: f32, pat: Pat, tic
     }
     let clock = crate::forms::Clock::LOCKSTEP;
     let t = tick.map(|t| clock.tau(f64::from(t) * crate::forms::TICK_MS));
-    fam.draw(&mut crate::forms::Fx::new(pen, n, 1.), pat, &crate::forms::At::at(clock, t, None), ink);
+    fam.draw(&mut crate::forms::Fx::new(pen, n, 1.), pat, &crate::forms::At::of(clock, t, None), ink);
 }
 
 /// A state at rest: a pattern's still pose (its pose at `tick`), or a mark.

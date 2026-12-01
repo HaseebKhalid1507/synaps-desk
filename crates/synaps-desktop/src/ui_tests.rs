@@ -1841,7 +1841,6 @@ fn idle_requests_no_frames(cx: &mut TestAppContext) {
 /// Unfolded, their lattices are back on the beat.
 #[gpui_kit::test]
 fn the_rails_lattices_and_its_fold_never_fight(cx: &mut TestAppContext) {
-    use crate::motion::Beat;
     let (w, view, _events) = open(cx);
     set_motion(cx, &view, crate::motion::Level::Full);
     view.update(cx, |v, _| v.client = None);
@@ -3797,7 +3796,7 @@ fn beats_repaint_only_the_layer(cx: &mut TestAppContext) {
     }
     assert!(!motion_pending(cx, &view).0, "settled: no display frames");
     let sites = view.read_with(cx, |v, _| v.fx.sites());
-    let scans = sites.iter().filter(|s| (s.beat.ten() || s.beat.life(None))).count();
+    let scans = sites.iter().filter(|s| s.beat.ten() || s.beat.life(None)).count();
     assert!(scans >= 25, "the running glyphs on screen are the layer's: {scans}");
     // Round 2: each its own clock (its key's, not its place's).
     if crate::spinner::family().v2() {
@@ -4151,7 +4150,7 @@ fn running_without_a_clock(cx: &mut TestAppContext, w: AnyWindowHandle, view: &E
     for _ in 0..12 {
         beat(cx, w, view);
     }
-    let scans = view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| (s.beat.ten() || s.beat.life(None))).count());
+    let scans = view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| s.beat.ten() || s.beat.life(None)).count());
     assert!(scans >= n, "the running glyphs are the layer's: {scans}");
     assert!(view.read_with(cx, |v, _| v.tray.rows.is_empty()), "no worker: no clock");
 }
@@ -4995,7 +4994,7 @@ fn a_change_after_beats_still_draws(cx: &mut TestAppContext) {
     };
     // The rail's spinners and the cards' lattices (indicators/proposal.md §8).
     let spins =
-        |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| (s.beat.ten() || s.beat.life(None))).count());
+        |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| s.beat.ten() || s.beat.life(None)).count());
     let sites = spins(cx);
     // As the pump hands it over (Shady N3): `apply_batch` notifies, not the test.
     drew(cx, "an event", &mut |cx| {
@@ -5036,11 +5035,7 @@ fn a_change_after_beats_still_draws(cx: &mut TestAppContext) {
     let call = call.expect("the new call");
     let row = VisualTestContext::from_window(w, cx).debug_bounds(String::leak(format!("tool-row {call}"))).expect("its row");
     let origins: Vec<(f32, f32)> = view.read_with(cx, |v, _| {
-        v.fx.sites()
-            .iter()
-            .filter(|s| (s.beat.ten() || s.beat.life(None)))
-            .map(|s| (f32::from(s.origin.x), f32::from(s.origin.y)))
-            .collect()
+        v.fx.sites().iter().filter(|s| s.beat.ten() || s.beat.life(None)).map(|s| (f32::from(s.origin.x), f32::from(s.origin.y))).collect()
     });
     let mut seen = origins.clone();
     seen.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -8172,7 +8167,7 @@ fn sticky_band_hides_the_beat(cx: &mut TestAppContext) {
     let cover = Bounds::new(gpui_kit::point(px(band[0]), px(top)), size(px(band[2]), px(line + 1.)));
     assert_eq!(band[1], top, "{band:?}");
     let sites = view.read_with(cx, |v, _| v.fx.sites());
-    let under = sites.iter().filter(|s| (s.beat.ten() || s.beat.life(None)) && s.origin.y < cover.bottom()).count();
+    let under = sites.iter().filter(|s| s.beat.ten() || s.beat.life(None) && s.origin.y < cover.bottom()).count();
     assert!(under >= 1, "a running glyph under the band: {sites:?}");
     for s in &sites {
         assert!(!s.mask.bounds.intersects(&cover), "a beat over the band: {s:?}, band {cover:?}");
