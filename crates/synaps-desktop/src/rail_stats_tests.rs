@@ -36,6 +36,11 @@ fn idle() -> Value {
     json!({"ev": "idle"})
 }
 
+/// A model response starts (the Anthropic and OpenAI transports send it).
+fn response_start() -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_start"}})
+}
+
 /// A tool's result: the call before it ended.
 fn tool_result() -> Value {
     json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_result", "tool_id": "t1", "result": "ok"}})
@@ -260,7 +265,7 @@ fn usage_corrects_the_rate(cx: &mut TestAppContext, level: Level) {
     heard(cx, w, &view, vec![started()]);
     assert!(has(cx, w, "live-state waiting".into()), "{level:?}: waiting for the first token");
     wait(cx, w, &view, 1200);
-    heard(cx, w, &view, vec![text(400)]);
+    heard(cx, w, &view, vec![response_start(), text(400)]);
     assert!(has(cx, w, "live-ttft 1.20 s".into()), "{level:?}: its time to first token");
     assert!(has(cx, w, "live-state streaming".into()));
     for _ in 0..8 {
@@ -332,7 +337,7 @@ fn the_breakdown_adds_up_to_the_real_total(cx: &mut TestAppContext) {
     let b = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
     assert_eq!((b.total, b.unpaired), (Some(2_100 + 86_000 + 4_100), None), "the demo's call after its attach");
     assert!(has(cx, w, "live-note ≈ text ÷ 4 · last measured 92.2k".into()));
-    heard(cx, w, &view, vec![started(), text(400)]);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
     wait(cx, w, &view, 600);
     heard(cx, w, &view, vec![text(400), usage(300), idle()]);
     let b = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
@@ -361,7 +366,7 @@ fn the_breakdown_is_not_made_per_delta(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Off);
     click(cx, w, "live-parts-toggle");
     let b0 = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
-    heard(cx, w, &view, vec![started()]);
+    heard(cx, w, &view, vec![started(), response_start()]);
     for _ in 0..20 {
         heard(cx, w, &view, vec![text(40)]);
         wait(cx, w, &view, 50);
@@ -405,7 +410,7 @@ fn an_unmeasured_context_reads_the_same_in_both_sections(cx: &mut TestAppContext
         assert!(!has(cx, w, "context-scale no model call seen yet".into()), "{what}: a call was seen");
     };
     unmeasured(cx, "a reconnect, no call in its replay");
-    heard(cx, w, &view, vec![started(), text(400)]);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
     wait(cx, w, &view, 600);
     heard(cx, w, &view, vec![text(400), usage(300), usage(20), idle()]);
     assert!(has(cx, w, "live-calls 1".into()), "the call was seen");

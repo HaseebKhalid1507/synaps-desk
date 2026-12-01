@@ -638,6 +638,7 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Pace::default();
         feed(&mut p, started(), "", t0);
+        feed(&mut p, response_start(), "", ms(t0, 900));
         for i in 0..=20 {
             feed(&mut p, text(40), "", ms(t0, 1000 + i * 100));
         }
@@ -651,6 +652,7 @@ mod tests {
         assert_eq!((t.calls, t.used.output, t.used.cache_read), (1, 420, 900));
         assert_eq!(t.avg(), Some(210.));
         // A second call: twice the estimate now (calibrated by 420 / 210).
+        feed(&mut p, response_start(), "", ms(t0, 4900));
         for i in 0..=10 {
             feed(&mut p, text(40), "", ms(t0, 5000 + i * 100));
         }
@@ -672,6 +674,7 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Pace::default();
         feed(&mut p, started(), "2026-11-30T10:00:00.000000000Z", t0);
+        feed(&mut p, response_start(), "2026-11-30T10:00:01.000000000Z", t0);
         feed(&mut p, text(4), "2026-11-30T10:00:01.250000000Z", t0);
         assert_eq!(p.turn().unwrap().ttft, Some(1.25));
         feed(&mut p, usage(50), "2026-11-30T10:00:03.750000000Z", t0);
@@ -685,6 +688,7 @@ mod tests {
     fn a_turn_not_seen_to_start_has_no_first_token_time() {
         let t0 = Instant::now();
         let mut p = Pace::default();
+        feed(&mut p, response_start(), "", t0);
         feed(&mut p, text(40), "", t0);
         feed(&mut p, usage(40), "", ms(t0, 400));
         feed(&mut p, tool(), "", ms(t0, 401));
@@ -703,6 +707,7 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Pace::default();
         feed(&mut p, started(), "", t0);
+        feed(&mut p, response_start(), "", ms(t0, 5));
         let g = p.rev;
         feed(&mut p, text(4), "", ms(t0, 10));
         assert_eq!(p.rev, g + 1, "the first token");
@@ -710,12 +715,14 @@ mod tests {
             feed(&mut p, text(4), "", ms(t0, 20 + i));
         }
         assert_eq!(p.rev, g + 1, "no delta after it");
-        feed(&mut p, usage(10), "", ms(t0, 100));
+        // 51 deltas of 4 bytes: 51 tokens (round 5: a `Usage` far under
+        // what streamed is not the call's total).
+        feed(&mut p, usage(51), "", ms(t0, 100));
         assert_eq!((p.rev, p.latest), (g + 1, Latest::None), "held");
         assert!(!p.live(ms(t0, 69 + 750)), "its call is still");
         assert_eq!((p.rev, p.latest), (g + 1, Latest::None), "still held: a pause is no boundary");
         feed(&mut p, json!({"ev": "idle"}), "", ms(t0, 2000));
-        assert!(matches!(p.latest, Latest::Timed(r) if (r - 10. / 0.09).abs() < 1e-6), "timed to its Usage");
+        assert!(matches!(p.latest, Latest::Timed(r) if (r - 51. / 0.09).abs() < 1e-6), "timed to its Usage");
         assert_eq!(p.rev, g + 3, "the call's end, the turn's");
     }
 
@@ -725,6 +732,7 @@ mod tests {
     fn a_gap_starts_the_window_again() {
         let t0 = Instant::now();
         let mut p = Pace::default();
+        feed(&mut p, response_start(), "", t0);
         for i in 0..10 {
             feed(&mut p, text(400), "", ms(t0, i * 100));
         }
@@ -747,6 +755,7 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Pace::default();
         feed(&mut p, started(), "", t0);
+        feed(&mut p, response_start(), "", ms(t0, 50));
         for i in 0..40 {
             feed(&mut p, text(40), "", ms(t0, 100 + i * 50));
         }

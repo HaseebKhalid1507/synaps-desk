@@ -525,8 +525,9 @@ mod tests {
             "output_tokens": 5, "cache_read_input_tokens": read, "cache_creation_input_tokens": write, "model": model}})
     }
 
-    /// A model call heard: its output, `usages`, the turn's end.
+    /// A model call heard: its start, its output, `usages`, the turn's end.
     fn call(s: &mut Stats, usages: Vec<Value>) {
+        heard(s, json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_start"}}));
         heard(s, json!({"ev": "stream", "event": {"kind": "llm", "llm": "text", "text": "x"}}));
         for u in usages {
             heard(s, u);
