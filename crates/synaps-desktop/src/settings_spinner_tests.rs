@@ -31,14 +31,10 @@ fn running(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<crate::app
 /// A running rail row's glyph in `w`, in the style `s` (Reduced: its still,
 /// drawn in the app's frame and selected by its style's name).
 fn runs_in(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle) -> bool {
-    if s.family().v2() {
-        return painted(cx, w, &format!("spin-{}-Run", s.key())).is_some();
-    }
-    let key = s.family().key(crate::spinner::Pat::Run, None);
-    painted(cx, w, &format!("spin-{}-Run-{key}", s.key())).is_some()
+    painted(cx, w, &format!("spin-{}-Run", s.key())).is_some()
 }
 
-/// Lock until chosen; the row's value button opens its five choices, each
+/// Lock until chosen; the row's value button opens its three choices, each
 /// its family at rest; a pick applies at once to every window (its rail's
 /// running glyphs drawn in it, this window's and another's, nothing
 /// notified but the pick), closes the row, saves `"spinner"` and its
@@ -76,22 +72,29 @@ fn a_spinner_pick_applies_to_every_window_and_saves(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "saved-at spinner = saved 13:58"), "its receipt: when it was saved");
     // And back: each pick its own.
     click(cx, w, "dropdown spinner");
-    click(cx, w, "option spinner signal");
+    click(cx, w, "option spinner phosphor");
     saved(cx, &pg);
-    assert_eq!((style(), relaunch(&pg)), (SpinnerStyle::Signal, SpinnerStyle::Signal));
+    assert_eq!((style(), relaunch(&pg)), (SpinnerStyle::Phosphor, SpinnerStyle::Phosphor));
+    for retired in ["shift", "signal"] {
+        assert!(!drawn(cx, w, &format!("option spinner {retired}")), "{retired}: retired, not offered");
+    }
     crate::settings_saved::set_clock(None);
     set_style(SpinnerStyle::Lock);
 }
 
 /// The find reaches the row by what each family is called and is: its
-/// help names all five.
+/// help names all three (not the two retired).
 #[gpui_kit::test]
 fn the_find_reaches_the_spinner_row_by_a_familys_name(cx: &mut TestAppContext) {
     set_style(SpinnerStyle::Lock);
     let pg = page(cx, "spinner-find", NARROW);
-    for q in ["phosphor", "signal", "comet", "reticle"] {
+    for q in ["phosphor", "trace", "matrix", "reticle"] {
         find(cx, pg.w, q);
         assert!(drawn(cx, pg.w, "row app-spinner"), "{q}");
+    }
+    for q in ["signal", "level meter"] {
+        find(cx, pg.w, q);
+        assert!(!drawn(cx, pg.w, "row app-spinner"), "{q}: retired");
     }
 }
 
@@ -100,22 +103,22 @@ fn the_find_reaches_the_spinner_row_by_a_familys_name(cx: &mut TestAppContext) {
 /// nor saved. Red: `pinned()` is false.
 #[gpui_kit::test]
 fn a_spinner_pinned_by_the_run_is_read_only(cx: &mut TestAppContext) {
-    set_style(SpinnerStyle::Shift);
+    set_style(SpinnerStyle::Trace);
     set_pinned(true);
     let pg = page(cx, "spinner-pin", NARROW);
     let w = pg.w;
     find(cx, w, "spinner");
-    assert!(drawn(cx, w, "locked spinner = shift · set by $SYNAPS_DESK_SPINNER for this run"), "its value, and what set it");
+    assert!(drawn(cx, w, "locked spinner = trace · set by $SYNAPS_DESK_SPINNER for this run"), "its value, and what set it");
     assert!(!drawn(cx, w, "dropdown spinner"), "no button");
-    pg.view.update(cx, |v, cx| v.settings_pick(crate::settings_view::Pick::Spinner, "signal", cx));
+    pg.view.update(cx, |v, cx| v.settings_pick(crate::settings_view::Pick::Spinner, "phosphor", cx));
     saved(cx, &pg);
-    assert_eq!(style(), SpinnerStyle::Shift, "not applied");
+    assert_eq!(style(), SpinnerStyle::Trace, "not applied");
     assert_eq!(crate::theme::load_str(&pg.home.0, crate::spinner::SETTING), None, "nothing saved");
     set_pinned(false);
     set_style(SpinnerStyle::Lock);
 }
 
-/// The open row's five families are stills: at Full, opening them adds
+/// The open row's three families are stills: at Full, opening them adds
 /// no site to the beat layer, and two seconds with them on screen draw no
 /// app frame (0 repaints of their own; the demo's own running glyph is the
 /// layer's, as before).
@@ -137,7 +140,7 @@ fn the_spinner_choices_ask_for_no_frames(cx: &mut TestAppContext) {
     let (frames, sites) = quiet(cx);
     assert_eq!(frames, 0, "closed: no app frame");
     click(cx, w, "dropdown spinner");
-    assert!(drawn(cx, w, "spin-signal-preview"), "open");
+    assert!(drawn(cx, w, "spin-phosphor-preview"), "open");
     assert_eq!(quiet(cx), (0, sites), "open: no app frame, no site of its own");
 }
 
@@ -163,8 +166,9 @@ fn fill(cx: &mut TestAppContext, w: AnyWindowHandle, b: Bounds<Pixels>) -> Hsla 
 fn inside(cx: &mut TestAppContext, w: AnyWindowHandle, b: Bounds<Pixels>) -> Vec<Hsla> {
     cx.update_window(w, |_, window, _| {
         let k = window.scale_factor();
-        let (x0, y0) = (f32::from(b.origin.x) * k - 0.5, f32::from(b.origin.y) * k - 0.5);
-        let (x1, y1) = (f32::from(b.right()) * k + 0.5, f32::from(b.bottom()) * k + 0.5);
+        // A figure leaves its box by 2 px (NOTES v2: 20 px in the 16 px box).
+        let (x0, y0) = ((f32::from(b.origin.x) - 2.) * k - 0.5, (f32::from(b.origin.y) - 2.) * k - 0.5);
+        let (x1, y1) = ((f32::from(b.right()) + 2.) * k + 0.5, (f32::from(b.bottom()) + 2.) * k + 0.5);
         window
             .painted_quads()
             .iter()
@@ -218,8 +222,11 @@ fn themed(
 }
 
 /// A spinner choice's preview as painted (`spin-<style>-preview`) is the
-/// family's pose mixed on the ground it is painted on now (at rest,
-/// hovered or pressed), and its strokes read there.
+/// style's preview (`spinner::preview_pose`) mixed on the ground it is
+/// painted on now (selected or not, at rest, hovered or pressed), and its
+/// brightest stroke reads there as the window painted it: the window's
+/// quads in the mark, each at its own alpha over the ground (Shady #128
+/// P2), worked out here, not by the unit tests' helper.
 fn preview_on(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle, g: Hsla, p: &crate::theme::Palette, what: &str) {
     let sel = format!("spin-{}-preview", s.key());
     let b = at(cx, w, &sel);
@@ -227,21 +234,26 @@ fn preview_on(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle, g: H
     let (strokes, all) = crate::settings_controls::tests::preview(s, p.ctl_mark, g);
     let quads: Vec<Hsla> = {
         let mut rec = crate::spinner::Recorder::new(1.);
-        crate::spinner::pose_of(
-            s.family(),
-            &mut rec,
-            crate::spinner::LIFE,
-            crate::spinner::Pat::Run,
-            None,
-            crate::spinner::Ink { mark: p.ctl_mark, ground: g },
-        );
+        crate::spinner::preview_pose(s, &mut rec, crate::spinner::LIFE, crate::spinner::Ink { mark: p.ctl_mark, ground: g });
         rec.prims.iter().filter(|x| matches!(x, crate::spinner::Prim::Quad(..))).map(|x| x.color()).collect()
     };
-    assert!(alike(&painted, &quads), "{what}: {sel} is not mixed on {}: painted {painted:?}, on its ground {quads:?}", hex(g));
+    assert!(alike(&painted, &quads), "{what}: {sel} is not its preview mixed on {}: painted {painted:?}, its preview {quads:?}", hex(g));
     assert!(!all.is_empty() && !strokes.is_empty(), "{what}: {sel} draws its strokes");
-    for c in strokes {
-        reads(c, g, crate::theme::MARK, &format!("{what}: {sel}'s stroke"));
-    }
+    let (m, f) = (gpui_kit::Rgba::from(p.ctl_mark), gpui_kit::Rgba::from(g));
+    let shown: Vec<(f32, Hsla)> = painted
+        .iter()
+        .map(|c| gpui_kit::Rgba::from(*c))
+        .filter(|c| (c.r - m.r).abs() < 0.01 && (c.g - m.g).abs() < 0.01 && (c.b - m.b).abs() < 0.01)
+        .map(|c| {
+            let o = |v: f32, u: f32| u + (v - u) * c.a;
+            (c.a, Hsla::from(gpui_kit::Rgba { r: o(c.r, f.r), g: o(c.g, f.g), b: o(c.b, f.b), a: 1. }))
+        })
+        .collect();
+    let r = |c: Hsla| crate::theme::contrast(rgb(c), rgb(g));
+    let best = shown.iter().map(|s| s.1).max_by(|a, b| r(*a).total_cmp(&r(*b)));
+    let best = best.unwrap_or_else(|| panic!("{what}: {sel} paints nothing in the mark ({}): {painted:?}", hex(p.ctl_mark)));
+    let all: Vec<(f32, String)> = shown.iter().map(|s| (s.0, hex(s.1))).collect();
+    reads(best, g, crate::theme::MARK, &format!("{what}: {sel}'s brightest stroke as painted (alpha, shows: {all:?})"));
 }
 
 /// The Spinner row in `theme` with `accent` reads (Shady #121 P2): its
@@ -298,38 +310,64 @@ fn the_row_reads_in(cx: &mut TestAppContext, theme: &str, raw: crate::palettes::
         preview_on(cx, w, s, g, &p, &format!("{theme}: {s:?} at rest"));
     }
     // Hovered, then pressed (held: not picked): Trace, whose track is its
-    // faintest stroke (26 %), the one its ground shows through most.
-    let tr = at(cx, w, "option spinner trace");
-    mouse(cx, w, tr.center(), false);
+    // faintest stroke (26 %), the one its ground shows through most; and
+    // Phosphor, whose cells are lit by shares (Shady #128 P2).
+    for s in [SpinnerStyle::Trace, SpinnerStyle::Phosphor] {
+        let opt = format!("option spinner {}", s.key());
+        if !drawn(cx, w, &opt) {
+            click(cx, w, "dropdown spinner");
+            mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), false);
+            settle(cx, w, 8);
+        }
+        let tr = at(cx, w, &opt);
+        mouse(cx, w, tr.center(), false);
+        settle(cx, w, 8);
+        let g = fill(cx, w, tr);
+        assert!(crate::spinner::near(g, ground(&p, false, Under::Hover)), "{theme}: {s:?} hovered on {}", hex(g));
+        reads(p.ctl_fg, g, TEXT, &format!("{theme}: a hovered name"));
+        preview_on(cx, w, s, g, &p, &format!("{theme}: {s:?} hovered"));
+        let ev = gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: tr.center(),
+            modifiers: gpui_kit::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseDown(ev));
+        settle(cx, w, 8);
+        let g = fill(cx, w, tr);
+        assert!(crate::spinner::near(g, ground(&p, false, Under::Press)), "{theme}: {s:?} pressed on {}", hex(g));
+        reads(p.ctl_fg, g, TEXT, &format!("{theme}: a pressed name"));
+        preview_on(cx, w, s, g, &p, &format!("{theme}: {s:?} pressed"));
+        // Let go off it: nothing picked.
+        mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), true);
+        let ev = gpui_kit::MouseUpEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)),
+            modifiers: gpui_kit::Modifiers::default(),
+            click_count: 1,
+        };
+        super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseUp(ev));
+        settle(cx, w, 8);
+        assert_eq!(style(), SpinnerStyle::Lock, "{theme}: let go elsewhere, not picked");
+    }
+    // Phosphor picked, then the choices again: it the current one, on
+    // `raised`.
+    if !drawn(cx, w, "option spinner phosphor") {
+        click(cx, w, "dropdown spinner");
+    }
+    click(cx, w, "option spinner phosphor");
+    saved(cx, &pg);
+    assert_eq!(style(), SpinnerStyle::Phosphor, "{theme}: picked");
+    click(cx, w, "dropdown spinner");
+    mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), false);
     settle(cx, w, 8);
-    let g = fill(cx, w, tr);
-    assert!(crate::spinner::near(g, ground(&p, false, Under::Hover)), "{theme}: hovered on {}", hex(g));
-    reads(p.ctl_fg, g, TEXT, &format!("{theme}: a hovered name"));
-    preview_on(cx, w, SpinnerStyle::Trace, g, &p, &format!("{theme}: hovered"));
-    let ev = gpui_kit::MouseDownEvent {
-        button: gpui_kit::MouseButton::Left,
-        position: tr.center(),
-        modifiers: gpui_kit::Modifiers::default(),
-        click_count: 1,
-        first_mouse: false,
-    };
-    super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseDown(ev));
-    settle(cx, w, 8);
-    let g = fill(cx, w, tr);
-    assert!(crate::spinner::near(g, ground(&p, false, Under::Press)), "{theme}: pressed on {}", hex(g));
-    reads(p.ctl_fg, g, TEXT, &format!("{theme}: a pressed name"));
-    preview_on(cx, w, SpinnerStyle::Trace, g, &p, &format!("{theme}: pressed"));
-    // Let go off it: nothing picked.
-    mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), true);
-    let ev = gpui_kit::MouseUpEvent {
-        button: gpui_kit::MouseButton::Left,
-        position: gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)),
-        modifiers: gpui_kit::Modifiers::default(),
-        click_count: 1,
-    };
-    super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseUp(ev));
-    settle(cx, w, 8);
-    assert_eq!(style(), SpinnerStyle::Lock, "{theme}: let go elsewhere, not picked");
+    let ph = at(cx, w, "option spinner phosphor");
+    let g = fill(cx, w, ph);
+    assert!(crate::spinner::near(g, ground(&p, true, Under::Rest)), "{theme}: Phosphor selected on {}", hex(g));
+    assert!(drawn(cx, w, &format!("label spinner phosphor {}", hex(p.ink))), "{theme}: Phosphor's name in the ink");
+    preview_on(cx, w, SpinnerStyle::Phosphor, g, &p, &format!("{theme}: Phosphor selected"));
+    set_style(SpinnerStyle::Lock);
     // The row whose button and choices these are: Text size.
     find(cx, w, "text size");
     let b = at(cx, w, "dropdown text-size");

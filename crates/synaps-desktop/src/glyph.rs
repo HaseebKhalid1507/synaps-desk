@@ -169,8 +169,13 @@ impl Glyph {
 /// levels mixed over `ground`), else [`draw`].
 pub(crate) fn draw_on(g: Glyph, mark: Hsla, ground: Hsla) -> AnyElement {
     match g.styled() {
-        Some(crate::spinner::Pat::Needs) => needs(None, mark, ground),
-        Some(pat) => crate::spinner::pose_el(10., pat, None, mark, ground).into_any_element(),
+        Some(pat) => crate::spinner::still_el(
+            10.,
+            crate::spinner::Show::Pat(pat),
+            crate::spinner::Ink { mark, ground },
+            crate::spinner::Tones::one(mark),
+        )
+        .into_any_element(),
         None => draw(g, mark),
     }
 }
@@ -341,12 +346,6 @@ pub(crate) fn draw_at(g: Glyph, p: f32, color: Hsla) -> AnyElement {
 }
 
 impl Glyph {
-    /// One of the live set: it moves on the grid (the spinner style's
-    /// running and reconnecting forms).
-    pub(crate) fn spins(self) -> bool {
-        matches!(self, Glyph::Run | Glyph::Workers | Glyph::Opening)
-    }
-
     /// The spinner style draws it ([`crate::spinner`]): its form.
     pub(crate) fn styled(self) -> Option<crate::spinner::Pat> {
         use crate::spinner::Pat;
@@ -376,49 +375,15 @@ impl Glyph {
     }
 }
 
-/// A live glyph's form: `Run` and `Workers` run; `Opening` is on its way.
-pub(crate) fn live_pat(g: Glyph) -> crate::spinner::Pat {
-    match g {
-        Glyph::Opening => crate::spinner::Pat::Reconnect,
-        _ => crate::spinner::Pat::Run,
-    }
-}
-
-/// A live glyph's 10 px pose at `tick` (the shared grid's: every running
-/// thing steps together); `None`: its still pose.
-pub(crate) fn spin(g: Glyph, tick: Option<u32>, mark: Hsla, ground: Hsla) -> Div {
-    crate::spinner::pose_el(10., live_pat(g), tick, mark, ground)
-}
-
-/// `Needs` breathing: `step` beats since the prompt came (motion.md §6.3),
-/// three cycles of its centre to 40 %, then still. `None`: still.
-pub(crate) fn breath(step: Option<u32>, mark: Hsla, ground: Hsla) -> AnyElement {
-    let step = step.filter(|s| *s < crate::motion::BREATH_BEATS * crate::motion::BREATHS);
-    crate::spinner::needs_el(10., None, step, mark, ground).into_any_element()
-}
-
-/// A glyph whose motion the beat layer paints ([`crate::motion::Beat`]):
-/// its box, and where it was painted recorded for the layer, which paints
-/// its whole pose over the app's frame on every paint (the frame draws
-/// nothing there: a form's in-between poses need no erasing, whatever the
-/// row's hover fill under it).
-pub(crate) fn on_beat(beat: crate::motion::Beat, mark: Hsla, ground: Hsla, fx: &std::rc::Rc<crate::motion::Motion>) -> AnyElement {
-    on_beat_at(beat, mark, ground, fx, crate::forms::Clock::LOCKSTEP)
-}
-
-/// [`on_beat`] on a site's own clock (round 2).
-pub(crate) fn on_beat_at(
-    beat: crate::motion::Beat,
-    mark: Hsla,
-    ground: Hsla,
-    fx: &std::rc::Rc<crate::motion::Motion>,
-    clock: crate::forms::Clock,
-) -> AnyElement {
+/// A site whose motion the beat layer paints ([`crate::motion::Beat`]) on
+/// its own clock: its box, and where it was painted recorded for the
+/// layer, which paints its whole drawing over the app's frame on every
+/// paint (the frame draws nothing there: a form's in-between poses need no
+/// erasing, whatever the row's hover fill under it).
+pub(crate) fn on_beat_at(beat: crate::motion::Beat, fx: &std::rc::Rc<crate::motion::Motion>, clock: crate::forms::Clock) -> AnyElement {
     let (n, what) = match beat {
-        crate::motion::Beat::Spin(g) => (10., format!("{:?}", live_pat(g))),
-        crate::motion::Beat::Breath(_) => (10., "Needs".into()),
-        crate::motion::Beat::Life(pat) => (LIFE, format!("{pat:?}")),
         crate::motion::Beat::Form(f) => (f.n, show_name(f.show)),
+        crate::motion::Beat::Lane(l) => (0., format!("lane {:?}", l.show)),
     };
     let key = crate::spinner::style().key();
     let el = div().relative().flex_none().size(px(n)).debug_selector(move || format!("spin-{key}-{what}-beat"));
@@ -426,9 +391,7 @@ pub(crate) fn on_beat_at(
     el.child(
         canvas(
             |_, _, _| {},
-            move |b, _, window, _| {
-                fx.site(crate::motion::Site { origin: b.origin, mask: window.content_mask(), mark, ground, beat, clock })
-            },
+            move |b, _, window, _| fx.site(crate::motion::Site { origin: b.origin, mask: window.content_mask(), beat, clock }),
         )
         .absolute()
         .inset_0(),
@@ -471,8 +434,20 @@ pub(crate) fn form(fx: &std::rc::Rc<crate::motion::Motion>, f: crate::forms::For
     let (clock, now, moving, lit) = form_now(fx, &f, key);
     let level = now.level;
     let fam = crate::spinner::family();
+    #[cfg(test)]
+    BUILT.with(|b| {
+        if let Some(v) = b.borrow_mut().as_mut() {
+            let asks = match (moving, fx.layered(), level) {
+                (false, ..) => "none",
+                (true, true, _) => "site",
+                (true, false, crate::motion::Level::Full) => "tick",
+                (true, false, _) => "frame",
+            };
+            v.push((key, asks));
+        }
+    });
     if moving && fx.layered() {
-        return on_beat_at(crate::motion::Beat::Form(f), f.ink.mark, f.ink.ground, fx, clock);
+        return on_beat_at(crate::motion::Beat::Form(f), fx, clock);
     }
     if moving {
         if level == crate::motion::Level::Full { fx.want_next_tick() } else { fx.want_frame() }
@@ -500,6 +475,22 @@ pub(crate) fn form(fx: &std::rc::Rc<crate::motion::Motion>, f: crate::forms::For
         .child(div().absolute().size_0().debug_selector(move || format!("ink-{}", u8::from(lit))))
         .into_any_element()
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Tests, while one listens: each round 2 form built ([`form`]), by its
+    /// key, and what it asked of the frame: `site` (the layer's), `tick`
+    /// (the grid's next), `frame` (Reduced: display frames) or `none`.
+    pub(crate) static BUILT: std::cell::RefCell<Option<Vec<(u64, &'static str)>>> = const { std::cell::RefCell::new(None) };
+    /// Tests, while one listens: each edge light built ([`lane`]): down a
+    /// row or along a tab, its state, and what it asked: `site` (the
+    /// layer's), `tick` (the grid's next) or `none` (still, the frame's).
+    pub(crate) static LANES: std::cell::RefCell<Option<Vec<LaneAsk>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// An edge light built (tests: [`LANES`]): vertical, its state, its ask.
+#[cfg(test)]
+pub(crate) type LaneAsk = (bool, Option<crate::spinner::Show>, &'static str);
 
 /// A round 2 form as the frame has it now: its clock, the instant and
 /// level, whether it moves (the layer takes it, if the window has one at
@@ -561,6 +552,94 @@ pub(crate) fn form10(
     Some(form(fx, f, key))
 }
 
+/// A rail row's or a tab's edge light (spinners/NOTES.md "Port spec v2"
+/// §7), on the edge of its container (`relative`): the row's left
+/// (`l.vertical`, down it), the tab's top. On the site's own clock (`key`:
+/// its indicator's). While it moves (Full), the beat layer's (the frame
+/// records the site, its length read as it paints); without a layer, the
+/// app's frame, asking for the grid's next tick. Still, the frame's.
+/// None where it draws nothing (a state with no light, or the row's own
+/// bar there already). Selected `lane-{v|h}-{state}` (`-beat`: the
+/// layer's).
+pub(crate) fn lane(fx: &std::rc::Rc<crate::motion::Motion>, l: crate::forms::Lane, key: u64) -> Option<AnyElement> {
+    let clock = crate::forms::Clock::of(key);
+    let now = crate::forms::Now { at: fx.now(), epoch: fx.grid_epoch(), level: fx.spinner_level(), ambient: fx.grid_now().is_some() };
+    let mut probe = crate::spinner::Probe::new(l.ink.ground);
+    let moving = crate::forms::lane(&mut probe, &crate::forms::Lane { len: 100., ..l }, clock, &now);
+    if !moving && probe.lit == 0 {
+        return None;
+    }
+    let layered = moving && fx.layered();
+    if moving && !layered {
+        fx.want_next_tick();
+    }
+    #[cfg(test)]
+    LANES.with(|b| {
+        if let Some(v) = b.borrow_mut().as_mut() {
+            v.push((
+                l.vertical,
+                l.show,
+                if layered {
+                    "site"
+                } else if moving {
+                    "tick"
+                } else {
+                    "none"
+                },
+            ));
+        }
+    });
+    let what = format!(
+        "lane-{}-{}{}",
+        if l.vertical { "v" } else { "h" },
+        l.show.map_or("none".into(), show_name),
+        if layered { "-beat" } else { "" }
+    );
+    let el = if l.vertical {
+        div().absolute().left_0().top_0().bottom_0().w(px(2.))
+    } else {
+        div().absolute().left_0().top_0().right_0().h(px(2.))
+    };
+    let fx = fx.clone();
+    Some(
+        el.debug_selector(move || what.clone())
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |b, _, window, cx| {
+                        let l = crate::forms::Lane { len: f32::from(if l.vertical { b.size.height } else { b.size.width }), ..l };
+                        if layered {
+                            fx.site(crate::motion::Site {
+                                origin: b.origin,
+                                mask: window.content_mask(),
+                                beat: crate::motion::Beat::Lane(l),
+                                clock,
+                            });
+                        } else {
+                            crate::forms::lane(&mut crate::spinner::WindowPen::new(window, cx, b.origin), &l, clock, &now);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element(),
+    )
+}
+
+/// What a session's state lights on its edge (§7): working (the model
+/// can't say thinking from a tool for a row: a tool), workers, needs you;
+/// none for the rest.
+pub(crate) fn lane_show(st: State) -> Option<crate::spinner::Show> {
+    use crate::spinner::{Pat, Show};
+    match st {
+        State::Running => Some(Show::Pat(Pat::Run)),
+        State::Workers => Some(Show::Pat(Pat::Workers)),
+        State::NeedsYou => Some(Show::Pat(Pat::Needs)),
+        _ => None,
+    }
+}
+
 /// A state's glyph changing (motion.md §6.1, §6.2) at `p` (0..1): to `Ok`
 /// or `Failed` its strokes write on; to `Cancelled`, `Limit` or
 /// `Cancelling` (not from `Cancelling`) its quads draw; else (or `fade`)
@@ -597,24 +676,21 @@ fn draws(from: Option<Glyph>, to: Glyph) -> bool {
 
 /// [`change`] without the fade (polish.md P4, finish gate #17): to a mark
 /// that draws, its strokes write on (`p`) over the glyph it replaces, which
-/// goes to the ground meanwhile (`old`, 1 → 0; a spinner in the frame it
-/// showed then, `tick`). The box is never empty. Else [`change`]'s
+/// goes to the ground meanwhile (`old`, 1 → 0; a spinner state as its
+/// still). The box is never empty. Else [`change`]'s
 /// cross-fade, on `p`.
-pub(crate) fn change_over(from: Option<(Glyph, Option<u32>, Hsla)>, to: Glyph, mark: Hsla, ground: Hsla, old: f32, p: f32) -> AnyElement {
+pub(crate) fn change_over(from: Option<(Glyph, Hsla)>, to: Glyph, mark: Hsla, ground: Hsla, old: f32, p: f32) -> AnyElement {
     if !draws(from.map(|f| f.0), to) || (p >= 1. && old <= 0.) {
-        return change(from.map(|(g, _, c)| (g, c)), to, mark, ground, p, false);
+        return change(from, to, mark, ground, p, false);
     }
-    let s = px(to.size().max(from.map_or(0., |(g, ..)| g.size())));
+    let s = px(to.size().max(from.map_or(0., |(g, _)| g.size())));
     let centred = |el: AnyElement| div().absolute().inset_0().flex().items_center().justify_center().child(el);
     div()
         .relative()
         .flex_none()
         .size(s)
         .debug_selector(move || format!("write-on {old:.2} {p:.2}"))
-        .children(from.filter(|(g, ..)| old > 0. && *g != to).map(|(g, tick, c)| {
-            let c = crate::motion::mix(ground, c, old);
-            centred(if g.spins() { spin(g, tick, c, ground).into_any_element() } else { draw_on(g, c, ground) })
-        }))
+        .children(from.filter(|(g, _)| old > 0. && *g != to).map(|(g, c)| centred(draw_on(g, crate::motion::mix(ground, c, old), ground))))
         .children((p > 0.).then(|| centred(draw_at(to, p, mark))))
         .into_any_element()
 }
@@ -826,9 +902,8 @@ pub(crate) fn session_live(st: State, ground: Ground, bg: Hsla, p: &Palette, fx:
     div().flex().flex_none().size(px(10.)).children(g.map(|g| spinning(fx, g, mark, bg, key)))
 }
 
-/// `g` as the grid has it: a live glyph moves (the beat layer paints it;
-/// without one, the app's frame draws its tick's pose); any other is
-/// drawn on `ground`.
+/// `g` as the grid has it: a spinner state is its form on its own clock
+/// ([`form10`]); any other is drawn on `ground`.
 pub(crate) fn spinning(fx: &std::rc::Rc<crate::motion::Motion>, g: Glyph, mark: Hsla, ground: Hsla, key: u64) -> AnyElement {
     spinning_on(fx, g, mark, ground, crate::forms::Surface::Chrome, key)
 }
@@ -842,70 +917,7 @@ pub(crate) fn spinning_on(
     surface: crate::forms::Surface,
     key: u64,
 ) -> AnyElement {
-    if crate::spinner::family().v2()
-        && let Some(el) = form10(fx, g, mark, ground, surface, None, None, key)
-    {
-        return el;
-    }
-    if !g.spins() {
-        return draw_on(g, mark, ground);
-    }
-    if fx.layered() {
-        return on_beat(crate::motion::Beat::Spin(g), mark, ground, fx);
-    }
-    spin(g, fx.live_tick(live_pat(g)), mark, ground).into_any_element()
-}
-
-/// A 10 px glyph's change as the spinner style draws it itself (Full,
-/// watched; not in low power): a worker's start (queued → running) and a
-/// live glyph onto its mark (done, failed, cancelled, timed out). `at`:
-/// when it changed; `None`: not the family's, or over (the caller's
-/// write-on or rest). One colour, the site's: the old form goes in the
-/// new state's, as the write-on has it. Only a change that plays asks for
-/// frames: the pose it goes to is read without asking for one, so one
-/// over leaves the destination's cadence to the beat layer (Shady #120
-/// P1-1).
-pub(crate) fn own_change(
-    fx: &std::rc::Rc<crate::motion::Motion>,
-    from: Glyph,
-    to: Glyph,
-    mark: Hsla,
-    ground: Hsla,
-    at: std::time::Instant,
-) -> Option<AnyElement> {
-    use crate::spinner::{Change, Tones};
-    if !fx.turn_on_change.get() || fx.spinner_level() != crate::motion::Level::Full {
-        return None;
-    }
-    let dest = to.styled().filter(|p| p.ambient());
-    let ch = Change {
-        from: from.show()?,
-        to: to.show()?,
-        old: mark,
-        new: mark,
-        ground,
-        tones: Tones::one(mark),
-        old_tick: fx.grid_at(at),
-        new_tick: dest.and_then(|_| fx.grid_now()),
-    };
-    crate::spinner::owns(&ch)?;
-    let t = fx.now().saturating_duration_since(at);
-    let new_tick = ch.new_tick;
-    let (el, moving) = crate::spinner::change_el(10., ch, t, crate::motion::Level::Full, true)?;
-    wants(fx, moving, dest.zip(new_tick));
-    Some(el.into_any_element())
-}
-
-/// What a change that plays asks for: its frames (or its decay's tick),
-/// and the next pose of the live form it goes to, if any.
-fn wants(fx: &crate::motion::Motion, moving: crate::spinner::Moving, dest: Option<(crate::spinner::Pat, u32)>) {
-    match moving {
-        crate::spinner::Moving::Frame => fx.want_frame(),
-        crate::spinner::Moving::Decay => fx.want_decay(),
-    }
-    if let Some((pat, tick)) = dest {
-        fx.want_pose(pat, tick);
-    }
+    form10(fx, g, mark, ground, surface, None, None, key).unwrap_or_else(|| draw_on(g, mark, ground))
 }
 
 impl Ground {
@@ -1049,11 +1061,11 @@ pub(crate) enum Life {
     Denied,
     /// A dash on a 45 % `dim` ring.
     Cancelled,
-    /// Running, its output being written: the lattice's streaming pose.
+    /// Running, its output being written: the family's streaming form.
     Stream,
-    /// Thinking (round 2's own form; round 1 draws it running).
+    /// Thinking (its own form).
     Think,
-    /// A spawn call whose workers are live (round 2's own form).
+    /// A spawn call whose workers are live (its own form).
     Workers,
 }
 
@@ -1334,28 +1346,20 @@ pub(crate) fn life(l: Life, ink: LifeInk) -> Div {
 }
 
 /// A live 16 px form (a card's running or streaming call, the composer's
-/// cell): the beat layer's (the frame records the site), or without one
-/// the frame's, at its pose's tick. Reduced, Off, low power: the still
-/// pose, no frames.
+/// cell) on its own clock ([`form`]). Reduced, Off, low power: its still,
+/// no frames.
 pub(crate) fn live16(fx: &std::rc::Rc<crate::motion::Motion>, pat: crate::spinner::Pat, mark: Hsla, ground: Hsla, key: u64) -> AnyElement {
-    if crate::spinner::family().v2() {
-        let f = crate::forms::Form {
-            n: LIFE,
-            show: crate::spinner::Show::Pat(pat),
-            ink: crate::spinner::Ink { mark, ground },
-            tones: crate::spinner::Tones::one(mark),
-            gk: crate::forms::Surface::Card.glow(ground),
-            since: None,
-            turn: None,
-            hold: false,
-        };
-        return form(fx, f, key);
-    }
-    if pat.ambient() && fx.layered() {
-        return on_beat(crate::motion::Beat::Life(pat), mark, ground, fx);
-    }
-    let tick = if pat.ambient() { fx.live_tick(pat) } else { None };
-    crate::spinner::pose_el(LIFE, pat, tick, mark, ground).into_any_element()
+    let f = crate::forms::Form {
+        n: LIFE,
+        show: crate::spinner::Show::Pat(pat),
+        ink: crate::spinner::Ink { mark, ground },
+        tones: crate::spinner::Tones::one(mark),
+        gk: crate::forms::Surface::Card.glow(ground),
+        since: None,
+        turn: None,
+        hold: false,
+    };
+    form(fx, f, key)
 }
 
 /// The ping (§8 #7, #8): a ring going out from the glyph's centre, `p`
@@ -1375,16 +1379,13 @@ pub(crate) fn ping(p: f32, color: Hsla, ground: Hsla) -> Svg {
 /// and moves lives in the spinner style ([`crate::spinner`]) alone, so the
 /// family is swapped without touching the cards.
 ///
-/// The live and waiting states are the family's forms (queued, running,
-/// streaming, needs you, as last seen); running and streaming move on the
-/// grid. A change while watched (`change`: when, and from what,
-/// [`Life::code`]) is the family's own where it has one (a start, a live
-/// state onto its mark), else the shared settle onto a mark or the
-/// `quick` cross-fade; Reduced: the cross-fade; Off, low power and
-/// history: at rest ([`crate::spinner::change`],
-/// [`crate::motion::Motion::spinner_level`]). Only a change that plays
-/// asks for frames (one over leaves no demand: Shady #120 P1-1). `wait`:
-/// when a prompt came to wait on it (needs you's one ping).
+/// The live and waiting states are the family's forms on the indicator's
+/// own clock (`key`), moving on the beat layer ([`form`]). A change while
+/// watched (`change`: when, and from what, [`Life::code`]) is the shared
+/// choreography's ([`crate::forms::render`]); Reduced: the cross-fade
+/// between stills; Off, low power and history: at rest. Only a form that
+/// moves or a change that plays asks for anything. `wait`: when a prompt
+/// came to wait on it (needs you's pings).
 pub(crate) fn indicator(
     fx: &std::rc::Rc<crate::motion::Motion>,
     l: Life,
@@ -1394,75 +1395,32 @@ pub(crate) fn indicator(
     wait: Option<std::time::Instant>,
     key: u64,
 ) -> AnyElement {
-    use crate::spinner::{Change, Pat};
     let ink = life_ink(l, ground, p);
     let from = change.and_then(|c| Life::of_code(c.1)).filter(|f| *f != l);
-    if crate::spinner::family().v2() {
-        // Round 2: the form on its own clock, its change on the layer.
-        let hold = l == Life::Seen;
-        let f = crate::forms::Form {
-            n: LIFE,
-            show: l.show(),
-            ink,
-            tones: life_tones(p),
-            gk: if hold { 0. } else { crate::forms::Surface::Card.glow(ground) },
-            since: wait.filter(|_| l == Life::Wait),
-            turn: from.zip(change).map(|(from, (at, _))| crate::forms::Turn { from: from.show(), old: life_ink(from, ground, p).mark, at }),
-            hold,
-        };
-        let el = form(fx, f, key);
-        return div().relative().flex_none().size(px(LIFE)).debug_selector(move || format!("life-{l:?}")).child(el).into_any_element();
-    }
-    if let (Some(from), Some((at, _))) = (from, change) {
-        let dest = l.pat().filter(|p| p.ambient() && l != Life::Seen);
-        let ch = Change {
-            from: from.show(),
-            to: l.show(),
-            old: life_ink(from, ground, p).mark,
-            new: ink.mark,
-            ground,
-            tones: life_tones(p),
-            old_tick: from.pat().filter(|p| p.ambient() && from != Life::Seen).and_then(|_| fx.grid_at(at)),
-            new_tick: dest.and_then(|_| fx.grid_now()),
-        };
-        let t = fx.now().saturating_duration_since(at);
-        let new_tick = ch.new_tick;
-        if let Some((el, moving)) = crate::spinner::change_el(LIFE, ch, t, fx.spinner_level(), fx.turn_on_change.get()) {
-            wants(fx, moving, dest.zip(new_tick));
-            return el.into_any_element();
-        }
-    }
-    let el = match l.pat() {
-        // Needs you: its one ping (the family's), then still.
-        Some(Pat::Needs) => crate::spinner::needs_el(LIFE, fx.ping_linear(wait), None, ink.mark, ground).into_any_element(),
-        Some(pat) if l != Life::Seen => live16(fx, pat, ink.mark, ground, key),
-        _ => return life(l, ink).into_any_element(),
+    // The form on its own clock, its change on the layer.
+    let hold = l == Life::Seen;
+    let f = crate::forms::Form {
+        n: LIFE,
+        show: l.show(),
+        ink,
+        tones: life_tones(p),
+        gk: if hold { 0. } else { crate::forms::Surface::Card.glow(ground) },
+        since: wait.filter(|_| l == Life::Wait),
+        turn: from.zip(change).map(|(from, (at, _))| crate::forms::Turn { from: from.show(), old: life_ink(from, ground, p).mark, at }),
+        hold,
     };
+    let el = form(fx, f, key);
     div().relative().flex_none().size(px(LIFE)).debug_selector(move || format!("life-{l:?}")).child(el).into_any_element()
 }
 
-/// Needs you's 10 px form (the rail, the tray, the tab strip, the top
-/// bar, as the call's), its one ping `k` in (linear, [`needs_ping`];
-/// none: still).
-pub(crate) fn needs(k: Option<f32>, mark: Hsla, ground: Hsla) -> AnyElement {
-    crate::spinner::needs_el(10., k, None, mark, ground).into_any_element()
-}
-
-/// The window's Needs you's ping (S3): the tab strip's attention and the
-/// tray's stub ping once, together, when a prompt comes in while watched.
-/// One record for both, the window chrome's ([`crate::motion::Motion::chrome`]).
-pub(crate) fn needs_ping(fx: &crate::motion::Motion, on: bool) -> Option<f32> {
-    fx.ping_linear(needs_since(fx, on))
-}
-
-/// When the window's Needs you came while watched ([`needs_ping`]'s record).
-fn needs_since(fx: &crate::motion::Motion, on: bool) -> Option<std::time::Instant> {
+/// When the window's Needs you came while watched (its pings' record;
+/// read with `on` false while it is away, so the next one is a change).
+pub(crate) fn needs_since(fx: &crate::motion::Motion, on: bool) -> Option<std::time::Instant> {
     fx.chrome().change(crate::motion::Tag::Waiting, u64::MAX, u64::from(on), None).filter(|w| on && w.1 == 0).map(|w| w.0)
 }
 
-/// The window's Needs you at 10 px (the top bar, the tray's stub): round
-/// 2's crosshair, pinging from when it came (five, then still); round 1's
-/// one ping ([`needs`], [`needs_ping`]).
+/// The window's Needs you at 10 px (the top bar, the tray's stub): the
+/// crosshair, pinging from when it came (five, then still).
 pub(crate) fn needs_live(
     fx: &std::rc::Rc<crate::motion::Motion>,
     mark: Hsla,
@@ -1470,12 +1428,7 @@ pub(crate) fn needs_live(
     surface: crate::forms::Surface,
     key: u64,
 ) -> AnyElement {
-    if crate::spinner::family().v2()
-        && let Some(el) = form10(fx, Glyph::Needs, mark, ground, surface, needs_since(fx, true), None, key)
-    {
-        return el;
-    }
-    needs(needs_ping(fx, true), mark, ground)
+    form10(fx, Glyph::Needs, mark, ground, surface, needs_since(fx, true), None, key).unwrap_or_else(|| draw_on(Glyph::Needs, mark, ground))
 }
 
 /// A call's life glyph (§4) from its status: `waiting` on a prompt, `seen`
@@ -1547,6 +1500,44 @@ mod tests {
         }
     }
 
+    /// The edge light's ask (spinners v2 §7): a working light moves, so
+    /// without the layer it asks for the grid's next tick (the app's
+    /// frame draws its next pose), and on the layer nothing of the frame
+    /// (the layer's paint arms the tick); a still one (needs you from
+    /// before) asks nothing either way.
+    #[test]
+    fn a_moving_edge_light_without_the_layer_asks_the_next_tick() {
+        use crate::forms::Lane;
+        use crate::motion::{Level, Motion};
+        use crate::spinner::{Ink, Pat, Show, TICK, Tones};
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let ink = Ink { mark: gpui_kit::hsla(0.6, 0.5, 0.6, 1.), ground: gpui_kit::hsla(0., 0., 0.1, 1.) };
+        let lane = |show: Pat| Lane {
+            len: 44.,
+            vertical: true,
+            show: Some(Show::Pat(show)),
+            ink,
+            lit: None,
+            tones: Tones::one(ink.mark),
+            since: None,
+            turn: None,
+        };
+        for layer in [false, true] {
+            for (pat, moves) in [(Pat::Run, true), (Pat::Stream, true), (Pat::Needs, false)] {
+                let fx = std::rc::Rc::new(Motion::new(t0));
+                if layer {
+                    fx.set_layer();
+                }
+                let at = t0 + TICK * 40 + Duration::from_millis(3);
+                fx.begin_frame(Level::Full, false, at);
+                assert!(super::lane(&fx, lane(pat), 7).is_some(), "{pat:?}: lit");
+                let want = (moves && !layer).then(|| t0 + TICK * 41);
+                assert_eq!(fx.demand(), (false, want), "layer {layer}, {pat:?}");
+            }
+        }
+    }
+
     /// The live and waiting glyphs are the spinner style's (spinners/NOTES):
     /// `Run` and `Workers` its running form, `Opening` its reconnecting one,
     /// `Needs` its needs-you form, `Queued` (a worker started) its queued
@@ -1555,11 +1546,10 @@ mod tests {
     #[test]
     fn the_live_glyphs_are_the_spinner_styles() {
         use crate::spinner::{Ink, Pat, Recorder, SpinnerStyle};
-        assert_eq!(Glyph::ALL.iter().filter(|g| g.spins()).count(), 3);
         assert_eq!(Glyph::ALL.iter().filter(|g| g.styled().is_some()).count(), 5);
-        assert_eq!(super::live_pat(Glyph::Run), Pat::Run);
-        assert_eq!(super::live_pat(Glyph::Workers), Pat::Run);
-        assert_eq!(super::live_pat(Glyph::Opening), Pat::Reconnect);
+        assert_eq!(Glyph::Run.styled(), Some(Pat::Run));
+        assert_eq!(Glyph::Workers.styled(), Some(Pat::Workers));
+        assert_eq!(Glyph::Opening.styled(), Some(Pat::Reconnect));
         assert_eq!(Glyph::Queued.styled(), Some(Pat::Queued));
         let ink = Ink { mark: gpui_kit::hsla(0., 0., 1., 1.), ground: gpui_kit::hsla(0., 0., 0., 1.) };
         for s in SpinnerStyle::ALL {
@@ -1568,7 +1558,7 @@ mod tests {
             for g in [Glyph::Run, Glyph::Opening, Glyph::Needs, Glyph::Queued] {
                 assert!(g.parts().is_empty(), "{g:?}: the style draws it");
                 let mut r = Recorder::new(1.);
-                crate::spinner::still(&mut r, 10., g.show().unwrap(), None, ink, crate::spinner::Tones::one(ink.mark));
+                crate::spinner::still(&mut r, 10., g.show().unwrap(), ink, crate::spinner::Tones::one(ink.mark));
                 assert!(!r.prims.is_empty(), "{s:?} {g:?}");
                 assert!(!drawn.contains(&r.prims), "{s:?} {g:?}: its own still");
                 drawn.push(r.prims);
@@ -1852,199 +1842,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A test window's motion with a beat layer, `t0` its epoch, and a
-    /// palette.
-    fn layered_fx() -> (std::rc::Rc<crate::motion::Motion>, std::time::Instant, crate::theme::Palette) {
-        let t0 = std::time::Instant::now();
-        let fx = std::rc::Rc::new(crate::motion::Motion::new(t0));
-        fx.set_layer();
-        (fx, t0, crate::theme::Palette::of(&crate::theme::resolve(&crate::palettes::THEMES[0].1, None).0))
-    }
-
-    /// Shady #120 P1-1: a change into a running or streaming form asks for
-    /// what moves it while it plays; once it is over the adapter that drew
-    /// it leaves no demand of its own (the destination's cadence is the
-    /// beat layer's, or the fallback's): never an app timer at the next
-    /// pose. In either style, at 10 px (the chip's adapter: a start the
-    /// family owns, and changes into a live glyph it doesn't) and at 16 px
-    /// (a start, running onto streaming).
-    #[test]
-    fn an_expired_change_into_a_live_state_asks_nothing() {
-        use super::{Life, indicator};
-        use crate::motion::Level;
-        use crate::spinner::{SpinnerStyle, set_style};
-        use crate::turns::{glyph_code, live_glyph};
-        use std::time::Duration;
-        let ms = Duration::from_millis;
-        // Round 1's own changes (round 2's: `forms_tests`).
-        for style in SpinnerStyle::ALL.into_iter().filter(|s| !s.family().v2()) {
-            set_style(style);
-            let (fx, t0, p) = layered_fx();
-            let at = t0 + ms(1000);
-            for (from, to) in
-                [(Glyph::Queued, Glyph::Run), (Glyph::Ok, Glyph::Run), (Glyph::Needs, Glyph::Run), (Glyph::Queued, Glyph::Workers)]
-            {
-                for later in [ms(1200), ms(1500), ms(2400)] {
-                    fx.begin_frame(Level::Full, false, at + later);
-                    let _ = live_glyph(&fx, to, p.acc, p.card, Some((at, glyph_code(from))), None, false, crate::forms::Surface::Chip, 7);
-                    assert_eq!(fx.demand(), (false, None), "{style:?} 10 px {from:?} → {to:?}, {later:?} on: nothing asked");
-                }
-            }
-            fx.begin_frame(Level::Full, false, at + ms(50));
-            let _ = live_glyph(
-                &fx,
-                Glyph::Run,
-                p.acc,
-                p.card,
-                Some((at, glyph_code(Glyph::Queued))),
-                None,
-                false,
-                crate::forms::Surface::Chip,
-                7,
-            );
-            assert!(fx.demand().0, "{style:?} 10 px: the start, playing, asks for its frames");
-            for (from, to) in [(Life::Queued, Life::Run), (Life::Run, Life::Stream), (Life::Stream, Life::Run)] {
-                for later in [ms(1200), ms(1500), ms(2400)] {
-                    fx.begin_frame(Level::Full, false, at + later);
-                    let _ = indicator(&fx, to, p.card_d, &p, Some((at, from.code())), None, 7);
-                    assert_eq!(fx.demand(), (false, None), "{style:?} 16 px {from:?} → {to:?}, {later:?} on: nothing asked");
-                }
-                fx.begin_frame(Level::Full, false, at + ms(50));
-                let _ = indicator(&fx, to, p.card_d, &p, Some((at, from.code())), None, 7);
-                assert!(fx.demand().0, "{style:?} 16 px {from:?} → {to:?}, playing, asks for its frames");
-            }
-        }
-        set_style(SpinnerStyle::Lock);
-    }
-
-    /// Round 3, #118's view-pane deadlines (merged): a change drawn in a
-    /// view pane (none of the 23 sites is in one, but the rule is the
-    /// adapters'), playing, asks for its frames; once over, the pane drawn
-    /// again, neither the app nor the pane keeps a deadline of it: the next
-    /// frame begins with nothing asked and no pane due. In every style, at
-    /// 10 px and 16 px.
-    #[test]
-    fn an_expired_change_in_a_view_pane_leaves_no_deadline() {
-        use super::{Life, indicator};
-        use crate::motion::Level;
-        use crate::spinner::{SpinnerStyle, set_style};
-        use crate::turns::{glyph_code, live_glyph};
-        use std::time::Duration;
-        let ms = Duration::from_millis;
-        let id = gpui_kit::EntityId::from(1u64);
-        // Round 1's own changes (round 2's: `forms_tests`).
-        for style in SpinnerStyle::ALL.into_iter().filter(|s| !s.family().v2()) {
-            set_style(style);
-            let (fx, t0, p) = layered_fx();
-            let at = t0 + ms(1000);
-            let draw = |now: Duration| {
-                fx.begin_frame(Level::Full, false, at + now);
-                fx.pane_begins(0, id);
-                let _ = live_glyph(
-                    &fx,
-                    Glyph::Run,
-                    p.acc,
-                    p.card,
-                    Some((at, glyph_code(Glyph::Queued))),
-                    None,
-                    false,
-                    crate::forms::Surface::Chip,
-                    7,
-                );
-                let _ = indicator(&fx, Life::Run, p.card_d, &p, Some((at, Life::Queued.code())), None, 7);
-                fx.in_pane(None);
-                fx.demand()
-            };
-            assert!(draw(ms(50)).0, "{style:?}: playing in the pane, it asks for its frames");
-            for later in [ms(1200), ms(1500), ms(2400)] {
-                assert_eq!(draw(later), (false, None), "{style:?}, {later:?} on: over, nothing asked");
-                fx.begin_frame(Level::Full, false, at + later + ms(1));
-                assert_eq!(fx.demand(), (false, None), "{style:?}, {later:?} on: the next frame begins with no deadline of it");
-                assert_eq!(fx.panes_due(), [false, false], "{style:?}, {later:?} on: no pane due");
-            }
-        }
-        set_style(SpinnerStyle::Lock);
-    }
-
-    /// Shady #120 P2-1 (NOTES' change policy: "Off and low power: the new
-    /// still at once; no frames"): in low power at the Full setting, a
-    /// spinner's start, its finish and failure, and needs you's ping ask
-    /// for no frame and no timer at 10 px or 16 px, in every style, from
-    /// the change's first frame on; a change already playing when low
-    /// power comes stops on the next frame.
-    #[test]
-    fn low_power_draws_a_spinners_change_still_and_asks_nothing() {
-        use super::{Life, indicator};
-        use crate::motion::Level;
-        use crate::spinner::{SpinnerStyle, set_style};
-        use crate::turns::{glyph_code, live_glyph};
-        use std::time::Duration;
-        let ms = Duration::from_millis;
-        // Round 1's own changes (round 2's: `forms_tests`).
-        for style in SpinnerStyle::ALL.into_iter().filter(|s| !s.family().v2()) {
-            set_style(style);
-            let (fx, t0, p) = layered_fx();
-            let at = t0 + ms(1000);
-            for (from, to) in
-                [(Glyph::Queued, Glyph::Run), (Glyph::Run, Glyph::Ok), (Glyph::Run, Glyph::Failed), (Glyph::Run, Glyph::Needs)]
-            {
-                for t in [0, 16, 50, 120, 300] {
-                    fx.begin_frame(Level::Full, true, at + ms(t));
-                    let _ =
-                        live_glyph(&fx, to, p.acc, p.card, Some((at, glyph_code(from))), Some(at), false, crate::forms::Surface::Chip, 7);
-                    assert_eq!(fx.demand(), (false, None), "{style:?} 10 px {from:?} → {to:?}, {t} ms in, low power");
-                }
-            }
-            for (from, to) in [(Life::Queued, Life::Run), (Life::Run, Life::Done), (Life::Run, Life::Failed), (Life::Run, Life::Wait)] {
-                for t in [0, 16, 50, 120, 300, 700] {
-                    fx.begin_frame(Level::Full, true, at + ms(t));
-                    let _ = indicator(&fx, to, p.card_d, &p, Some((at, from.code())), Some(at), 7);
-                    assert_eq!(fx.demand(), (false, None), "{style:?} 16 px {from:?} → {to:?}, {t} ms in, low power");
-                }
-            }
-            // Needs you's one ping, the change long over: none either.
-            fx.begin_frame(Level::Full, true, at + ms(20));
-            let _ = indicator(&fx, Life::Wait, p.card_d, &p, None, Some(at), 7);
-            assert_eq!(fx.demand(), (false, None), "{style:?}: needs you's ping, low power");
-            fx.begin_frame(Level::Full, false, at + ms(20));
-            let _ = indicator(&fx, Life::Wait, p.card_d, &p, None, Some(at), 7);
-            assert!(fx.demand().0, "{style:?}: needs you's ping plays out of low power");
-            // Low power coming halfway through a start.
-            fx.begin_frame(Level::Full, false, at + ms(100));
-            let _ = indicator(&fx, Life::Run, p.card_d, &p, Some((at, Life::Queued.code())), None, 7);
-            assert!(fx.demand().0, "{style:?}: the start plays");
-            fx.begin_frame(Level::Full, true, at + ms(120));
-            let _ = indicator(&fx, Life::Run, p.card_d, &p, Some((at, Life::Queued.code())), None, 7);
-            assert_eq!(fx.demand(), (false, None), "{style:?}: low power halfway: stopped");
-            fx.begin_frame(Level::Full, false, at + ms(100));
-            let _ = live_glyph(
-                &fx,
-                Glyph::Run,
-                p.acc,
-                p.card,
-                Some((at, glyph_code(Glyph::Queued))),
-                None,
-                false,
-                crate::forms::Surface::Chip,
-                7,
-            );
-            assert!(fx.demand().0, "{style:?} 10 px: the start plays");
-            fx.begin_frame(Level::Full, true, at + ms(120));
-            let _ = live_glyph(
-                &fx,
-                Glyph::Run,
-                p.acc,
-                p.card,
-                Some((at, glyph_code(Glyph::Queued))),
-                None,
-                false,
-                crate::forms::Surface::Chip,
-                7,
-            );
-            assert_eq!(fx.demand(), (false, None), "{style:?} 10 px: low power halfway: stopped");
-        }
-        set_style(SpinnerStyle::Lock);
     }
 }

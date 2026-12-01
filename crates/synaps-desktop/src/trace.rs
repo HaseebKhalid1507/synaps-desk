@@ -1,138 +1,138 @@
-//! Trace (spinners/NOTES.md, family 2): a signal runs the square. The
-//! idle glyph is a hollow square; running, a comet of light runs its edge
-//! on a hairline track, its head easing ahead of its tail so it stretches
-//! round the corners and closes up. Streaming is the square as a page, a
-//! line typing; queued its four corners, not drawn yet; reconnecting two
-//! halves of a broken link chasing each other; needs you the square
-//! closed and lit round a breathing pip, its ping the square going out
-//! once. Its ends close the square (or cut the comet) under the mark, in a
-//! square hairline frame at 16 px.
+//! Trace (spinners/NOTES.md "Port spec v2"; engine2.js `TRACE`): light on
+//! a square track. One comet laps for a tool, slow into each corner and
+//! fast down each side; two tracks counter-rotate for workers; while it
+//! thinks nothing travels, each side comes up and goes down on its own
+//! period; a stream writes three lines; queued, one corner is handed
+//! round; needing you, the whole track is lit and pings; reconnecting, a
+//! light runs the top one way and the bottom the other.
 //!
-//! Every pose is the mock's (`spinners/src/engine.js`, TRACE) at 1×: whole
-//! px, opaque quads. Running moves on every quarter beat (31.25 ms) of its
-//! 12-beat lap, 45 of them pose changes: the layer's dearest family.
+//! Quads only (4 to 14 a figure) and the glow: nothing turns, so nothing
+//! goes soft at 1×. Each form is a pure function of the indicator's own
+//! clock ([`crate::forms::At`]); the changes are the shared choreography.
 
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::f64::consts::TAU;
 
 use gpui_kit::*;
 
-use crate::motion::{BASE, QUICK, ease};
-use crate::spinner::{
-    Change, Family, Ink, LIFE, Lap, Moving, Outcome, PER_BEAT, Pat, Pen, Px, Show, SpinnerStyle, ease_at, ms, round, settle, settle_len,
-    settle_moving, shot, tick_ms,
-};
+use crate::forms::{At, Ez, Fx, cl, frac, lines3, needs_beat, ping, rnd, surge};
+use crate::spinner::{Family, Ink, LIFE, Pat, Pen, SpinnerStyle};
 
 pub(crate) struct Trace;
 
-/// The track's level under the comet.
-const TRACK: f32 = 0.26;
-/// An unlit cell's level (streaming's page).
-const UN: f32 = 0.16;
-/// The comet's lap: 12 beats (1.5 s, 48 ticks).
-const CYCLE: f64 = 1500.;
-/// The bands behind the head (the TUI's ▓▒░): opaque, never a gradient.
-const BANDS: [f32; 3] = [0.2, 0.4, 0.66];
-
-/// The square in an `n` px box: its origin, side and the track's width.
-#[derive(Clone, Copy)]
+/// The figure in an `n` px box: the track's square, its thickness, the
+/// workers' inner track, the pip, the stream's lines (tops, height).
 struct Geo {
-    x: f32,
-    y: f32,
     s: f32,
     th: f32,
+    inner: f32,
+    pip: f32,
+    ys: [f32; 3],
+    lh: f32,
 }
 
-impl Geo {
-    fn of(n: f32) -> Geo {
-        if n >= LIFE { Geo { x: 2., y: 2., s: 12., th: 2. } } else { Geo { x: 1., y: 1., s: 8., th: 2. } }
-    }
-
-    /// A side's run along the centre line.
-    fn l(self) -> f32 {
-        self.s - self.th
-    }
-
-    /// The whole lap round the square.
-    fn p(self) -> f32 {
-        4. * self.l()
+fn geo(n: f32) -> Geo {
+    if n >= LIFE {
+        Geo { s: 20., th: 3., inner: 8., pip: 6., ys: [-1., 6., 13.], lh: 3. }
+    } else {
+        Geo { s: 14., th: 2., inner: 6., pip: 4., ys: [-1., 4., 9.], lh: 2. }
     }
 }
 
-/// Lights the track from `a` to `b` (px along it, clockwise from the
-/// top-left; rounded as the mock rounds them, in f64), side by side.
-fn lit(px: &mut Px, g: Geo, a: f64, b: f64, level: f32, c: Hsla) {
-    let l = g.l();
-    let (mut a, b) = (round(a) as f32, round(b) as f32);
-    if b - a >= 4. * l {
-        px.frame(g.x, g.y, g.s, g.s, g.th, level, c);
-        return;
+/// A square track `s` px across, `th` thick, centred in the box: its four
+/// sides tile it clockwise from the top-left, each `l` long, `p` a lap.
+#[derive(Clone, Copy)]
+struct Track {
+    o: f64,
+    s: f64,
+    th: f64,
+    l: f64,
+    p: f64,
+}
+
+impl Track {
+    fn of(n: f32, s: f32, th: f32) -> Track {
+        let (n, s, th) = (f64::from(n), f64::from(s), f64::from(th));
+        Track { o: n / 2. - s / 2., s, th, l: s - th, p: 4. * (s - th) }
     }
-    while a <= b {
-        let k = (a / l).floor();
-        let end = b.min((k + 1.) * l);
-        let (o1, o2) = (a - k * l, end - k * l);
-        let w = o2 - o1 + g.th;
-        match (k as i32).rem_euclid(4) {
-            0 => px.qc(g.x + o1, g.y, w, g.th, level, c),
-            1 => px.qc(g.x + l, g.y + o1, g.th, w, level, c),
-            2 => px.qc(g.x + l - o2, g.y + l, w, g.th, level, c),
-            _ => px.qc(g.x, g.y + l - o2, g.th, w, level, c),
+
+    /// Where `d` px along it is (its line's centre).
+    fn at(&self, d: f64, dir: f64) -> (f32, f32) {
+        let Track { o, th, l, p, .. } = *self;
+        let m = jmod(if dir < 0. { -d } else { d }, p);
+        let side = (m / l + 1e-9).floor().min(3.);
+        let (r, h) = (m - side * l, th / 2.);
+        let (x, y) = match side as u8 {
+            0 => (o + r, o + h),
+            1 => (o + l + h, o + r),
+            2 => (o + th + l - r, o + l + h),
+            _ => (o + h, o + th + l - r),
+        };
+        (x as f32, y as f32)
+    }
+
+    /// The track lit from `d0` to `d1` px along it (`dir` −1: anticlockwise).
+    #[allow(clippy::too_many_arguments)]
+    fn lit(&self, fx: &mut Fx<'_>, d0: f64, d1: f64, c: Hsla, a: f64, dir: f64) {
+        let Track { o, s, th, l, p } = *self;
+        let (d0, d1) = if dir < 0. { (-d1, -d0) } else { (d0, d1) };
+        if d1 - d0 >= p {
+            fx.frame(o as f32, o as f32, s as f32, s as f32, th as f32, c, a as f32);
+            return;
         }
-        if end >= b {
-            break;
+        let mut at = d0;
+        for _ in 0..9 {
+            if at >= d1 - 1e-6 {
+                break;
+            }
+            let m = jmod(at, p);
+            let side = (m / l + 1e-9).floor().min(3.);
+            let r = m - side * l;
+            let len = (l - r).min(d1 - at);
+            let (x, y, w, h) = match side as u8 {
+                0 => (o + r, o, len, th),
+                1 => (o + l, o + r, th, len),
+                2 => (o + th + l - r - len, o + l, len, th),
+                _ => (o, o + th + l - r - len, th, len),
+            };
+            fx.q(x as f32, y as f32, w as f32, h as f32, c, a as f32);
+            at += len;
         }
-        a = end;
+    }
+
+    /// A comet: its head `hl` px long ending at `head`, four fading bands
+    /// `bl` long behind it.
+    #[allow(clippy::too_many_arguments)]
+    fn comet(&self, fx: &mut Fx<'_>, head: f64, hl: f64, bl: f64, c: Hsla, dir: f64) {
+        for (i, k) in TAIL.into_iter().enumerate() {
+            let i = i as f64;
+            self.lit(fx, head - hl - (i + 1.) * bl, head - hl - i * bl, c, k, dir);
+        }
+        self.lit(fx, head - hl, head, c, 1., dir);
+    }
+
+    fn frame(&self, fx: &mut Fx<'_>, c: Hsla, a: f32) {
+        let (o, s) = (self.o as f32, self.s as f32);
+        fx.frame(o, o, s, s, self.th as f32, c, a);
     }
 }
 
-/// The comet's tail and head at `t` ms (px along the track): both ease
-/// round the lap, the head first, so it stretches and closes.
-fn comet(g: Geo, t: f64) -> (f64, f64) {
-    let p = g.p() as f64;
-    let f = (t % CYCLE) / CYCLE;
-    let tail = p * (0.3 * f + 0.7 * ease_at(&ease::INOUT, (f - 0.36) / 0.64));
-    let head = p * (0.3 * f + 0.7 * ease_at(&ease::INOUT, f / 0.64)) + 0.16 * p;
-    (tail, head)
+/// A comet's tail, band by band.
+const TAIL: [f64; 4] = [0.6, 0.36, 0.19, 0.08];
+
+/// `a` mod `b` as the mock takes it (`((a % b) + b) % b`).
+fn jmod(a: f64, b: f64) -> f64 {
+    ((a % b) + b) % b
 }
 
-/// The comet from `tail` to `head` at `k`: three bands behind its head.
-fn draw_comet(px: &mut Px, g: Geo, tail: f64, head: f64, k: f32, c: Hsla) {
-    let bw = g.th as f64;
-    let room = (((head - tail) / bw).floor() - 1.).clamp(0., BANDS.len() as f64) as usize;
-    for i in 0..room {
-        let a = tail + i as f64 * bw;
-        lit(px, g, a, a + bw - 1., BANDS[BANDS.len() - room + i] * k, c);
+/// The mock's `Math.sign`: 0 at 0.
+fn sign(v: f64) -> f64 {
+    if v > 0. {
+        1.
+    } else if v < 0. {
+        -1.
+    } else {
+        0.
     }
-    lit(px, g, tail + room as f64 * bw, head, k, c);
-}
-
-/// The comet at `tick` (`None`: its still, a side lit).
-fn comet_at(g: Geo, tick: Option<u32>) -> (f64, f64) {
-    tick.map_or((0., g.l() as f64), |t| comet(g, tick_ms(t)))
-}
-
-static RUN: LazyLock<Lap> = LazyLock::new(|| Lap::of(&Trace, Pat::Run, 48));
-static STREAM: LazyLock<Lap> = LazyLock::new(|| Lap::of(&Trace, Pat::Stream, 4 * PER_BEAT));
-/// Both sizes' halves come round in 30 beats (10 at 16 px, 6 at 10).
-static RECONNECT: LazyLock<Lap> = LazyLock::new(|| Lap::of(&Trace, Pat::Reconnect, 30 * PER_BEAT));
-
-fn lap(pat: Pat) -> Option<&'static Lap> {
-    match pat {
-        Pat::Run | Pat::Think | Pat::Workers => Some(&RUN),
-        Pat::Stream => Some(&STREAM),
-        Pat::Reconnect => Some(&RECONNECT),
-        Pat::Queued | Pat::Needs => None,
-    }
-}
-
-/// Where the mark starts writing on (cancelled: at once).
-fn lead(o: Outcome) -> Duration {
-    if o == Outcome::Cancelled { ms(50) } else { ms(170) }
-}
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
 }
 
 impl Family for Trace {
@@ -140,134 +140,110 @@ impl Family for Trace {
         SpinnerStyle::Trace
     }
 
-    fn key(&self, pat: Pat, tick: Option<u32>) -> u32 {
-        let pat = pat.legacy();
-        match (lap(pat), tick) {
-            (Some(l), Some(t)) => l.key(t),
-            (Some(_), None) => u32::MAX,
-            (None, _) => 0,
-        }
-    }
-
-    fn next_change(&self, pat: Pat, tick: u32) -> Option<u32> {
-        let pat = pat.legacy();
-        lap(pat)?.next_change(tick)
-    }
-
-    fn pose(&self, pen: &mut dyn Pen, n: f32, pat: Pat, tick: Option<u32>, ink: Ink) {
-        let pat = pat.legacy();
-        let g = Geo::of(n);
-        let (x, y, s, th, l) = (g.x, g.y, g.s, g.th, g.l());
-        let px = &mut Px { pen, ink };
-        let c = ink.mark;
+    /// Engine2.js `TRACE.draw`.
+    fn draw(&self, fx: &mut Fx<'_>, pat: Pat, at: &At, ink: Ink) {
+        let n = fx.n;
+        let (g, c, col, t) = (geo(n), n / 2., ink.mark, at.t);
+        let tr = Track::of(n, g.s, g.th);
         match pat {
-            Pat::Run | Pat::Think | Pat::Workers => {
-                px.frame(x, y, s, s, 1., TRACK, c);
-                let (tail, head) = comet_at(g, tick);
-                draw_comet(px, g, tail, head, 1., c);
+            // Slow into each corner, fast down each side: four surges a lap.
+            Pat::Run => {
+                let head = tr.p * t.map_or(0.36, |t| surge(frac(t / 1150.), 0.45, 4.));
+                let (gx, gy) = tr.at(head - 2., 1.);
+                tr.frame(fx, col, 0.14);
+                fx.glow(gx, gy, n * 0.75, col, 0.7);
+                tr.comet(fx, head, tr.p * 0.2, tr.p * 0.085, col, 1.);
             }
-            // The square as a page: two lines written, the third typing.
-            Pat::Stream => {
-                px.frame(x, y, s, s, 1., 0.4, c);
-                let typed = tick.map_or(2., |t| ((t / PER_BEAT) % 4) as f32);
-                if n >= LIFE {
-                    px.q(5., 5., 6., 1., 0.5);
-                    px.q(5., 7., 4., 1., 0.5);
-                    px.q(5., 9., 6., 2., UN);
-                    px.q(5., 9., 2. * typed, 2., 1.);
-                } else {
-                    px.q(3., 3., 4., 1., 0.5);
-                    px.q(3., 5., 4., 2., UN);
-                    px.q(3., 5., (typed * 4. / 3.).ceil(), 2., 1.);
+            // Two tracks, counter-rotating.
+            Pat::Workers => {
+                let inner = Track::of(n, g.inner, 2.);
+                let a = t.map_or(0.2, |t| surge(frac(t / 1500.), 0.4, 4.));
+                let b = t.map_or(0.55, |t| frac(t / 1050.));
+                tr.frame(fx, col, 0.13);
+                inner.frame(fx, col, 0.13);
+                let (gx, gy) = tr.at(tr.p * a - 2., 1.);
+                fx.glow(gx, gy, n * 0.7, col, 0.6);
+                tr.comet(fx, tr.p * a, tr.p * 0.16, tr.p * 0.07, col, 1.);
+                inner.comet(fx, inner.p * b, inner.p * 0.2, inner.p * 0.1, col, -1.);
+            }
+            // Nothing travels: each side comes up and goes down on its own
+            // period, the pip with them.
+            Pat::Think => {
+                for i in 0..4u32 {
+                    let fi = f64::from(i);
+                    let a = match t {
+                        None => [1., 0.2, 0.55, 0.2][i as usize],
+                        Some(t) => {
+                            let period = 1150. + 1250. * rnd(at.seed, i);
+                            (TAU * t / period + TAU * rnd(at.seed, i + 4)).sin().max(0.).powf(1.6)
+                        }
+                    };
+                    tr.lit(fx, fi * tr.l, (fi + 1.) * tr.l, col, 0.16 + 0.84 * a, 1.);
+                    if a > 0.5 && t.is_some() {
+                        let (gx, gy) = tr.at((fi + 0.5) * tr.l, 1.);
+                        fx.glow(gx, gy, n * 0.7, col, (0.55 * (a - 0.5) * 2.) as f32);
+                    }
                 }
+                let b = t.map_or(0.6, |t| 0.5 + 0.5 * (TAU * t / 1900. + at.s1).sin());
+                let p = g.pip;
+                fx.q(c - p / 2. + 1., c - p / 2. + 1., p - 2., p - 2., col, (0.25 + 0.6 * b) as f32);
             }
-            // Not drawn yet: its four corners.
+            Pat::Stream => lines3(fx, tr.o as f32, g.ys, g.s, g.lh, t.map(|t| frac(t / 960.)), col, c),
+            // In line: one corner of the track lit, handed round.
             Pat::Queued => {
-                for (cx, cy) in [(x, y), (x + l, y), (x + l, y + l), (x, y + l)] {
-                    px.q(cx, cy, th, th, 0.74);
+                const HAND: f64 = 560.;
+                let (i, k) = match t {
+                    None => (0, 1.),
+                    Some(t) => ((t / HAND).floor().rem_euclid(4.) as u32, Ez::InOut.at(cl(t.rem_euclid(HAND) / 280.))),
+                };
+                let arm = if n >= LIFE { 5. } else { 4. };
+                tr.frame(fx, col, 0.26);
+                for j in 0..4u32 {
+                    let a = if j == i {
+                        k
+                    } else if j == (i + 3) % 4 {
+                        1. - k
+                    } else {
+                        0.
+                    };
+                    if a > 0. {
+                        let fj = f64::from(j);
+                        tr.lit(fx, fj * tr.l - arm, fj * tr.l + tr.th + arm, col, 0.66 * a, 1.);
+                    }
                 }
             }
-            Pat::Needs => self.needs(px.pen, n, None, 0., ink),
-            // Two halves of a broken link, chasing each other a step a beat.
+            // The whole track lit, recoiling with each ping.
+            Pat::Needs => {
+                let b = needs_beat(at.since);
+                let kk = crate::spinner::round(f64::from(b.kick)) as f32;
+                let (o, s) = (tr.o as f32, tr.s as f32);
+                fx.glow(c, c, n, col, if b.live { 0.7 - 0.3 * b.breath } else { 0.4 });
+                ping(fx, b.u, col);
+                fx.frame(o - kk, o - kk, s + 2. * kk, s + 2. * kk, 2., col, 1.);
+                fx.q(c - g.pip / 2., c - g.pip / 2., g.pip, g.pip, col, 1. - 0.4 * b.breath);
+            }
+            // Searching: a light runs the top one way and the bottom the
+            // other, and back.
             Pat::Reconnect => {
-                px.frame(x, y, s, s, 1., TRACK, c);
-                let step = tick.map_or(0., |t| ((t / PER_BEAT) as f32 * th) as f64);
-                let (half, l) = ((g.p() / 2.) as f64, l as f64);
-                lit(px, g, step, step + l / 2. - 1., 0.9, c);
-                lit(px, g, step + half, step + half + l / 2. - 1., 0.9, c);
+                let (w, v) = t.map_or((0.2, 1.), |t| (0.5 - 0.5 * (TAU * t / 1300.).cos(), (TAU * t / 1300.).sin()));
+                let s = f64::from(g.s);
+                let hw = crate::spinner::round(s * 0.36);
+                let x = (s - hw) * w;
+                tr.frame(fx, col, 0.14);
+                for (y, xx, d) in [(tr.o, tr.o + x, v), (tr.o + tr.l, tr.o + s - hw - x, -v)] {
+                    if t.is_some() {
+                        fx.q((xx - sign(d) * 3. * d.abs()) as f32, y as f32, hw as f32, tr.th as f32, col, 0.3);
+                    }
+                    fx.q(xx as f32, y as f32, hw as f32, tr.th as f32, col, 1.);
+                }
             }
         }
     }
 
-    /// Closed and lit round its pip, which breathes; the ping is the
-    /// square going out 3 px, once, as it fades.
-    fn needs(&self, pen: &mut dyn Pen, n: f32, ping: Option<f32>, breath: f32, ink: Ink) {
-        let g = Geo::of(n);
-        let px = &mut Px { pen, ink };
-        if let Some(p) = ping.filter(|p| *p < 1.) {
-            let k = ease_at(&ease::OUT, p.max(0.) as f64) as f32;
-            let r = round(k as f64 * 3.) as f32;
-            px.frame(g.x - r, g.y - r, g.s + 2. * r, g.s + 2. * r, 1., 0.7 * (1. - k), ink.mark);
-        }
-        px.frame(g.x, g.y, g.s, g.s, g.th, 1., ink.mark);
-        let pip = if n >= LIFE { 4. } else { 2. };
-        px.q((n - pip) / 2., (n - pip) / 2., pip, pip, 1. - 0.6 * breath);
-    }
-
-    /// A square hairline (the round ring's place).
+    /// At 16 px a mark's frame is a 1 px square (12 px).
     fn frame16(&self, pen: &mut dyn Pen, c: Hsla) {
-        Px { pen, ink: Ink { mark: c, ground: c } }.frame(2., 2., 12., 12., 1., 1., c);
-    }
-
-    fn owns(&self, ch: &Change) -> Option<Duration> {
-        match (ch.from, ch.to) {
-            (f, Show::Mark(o)) if f.live() => Some(settle_len(o, lead(o), ch.tones)),
-            (Show::Pat(Pat::Queued), t) if t.live() => Some(ms(220)),
-            _ => None,
-        }
-    }
-
-    fn change(&self, pen: &mut dyn Pen, n: f32, ch: &Change, t: Duration) -> Moving {
-        let g = Geo::of(n);
-        let (x, y, s, l, p) = (g.x, g.y, g.s, g.l(), g.p());
-        let dt = t.as_secs_f32() * 1e3;
-        match ch.to {
-            Show::Mark(o) => {
-                let ink = ch.old_ink();
-                let px = &mut Px { pen: &mut *pen, ink };
-                let (tail, head) = comet_at(g, ch.old_tick);
-                if o == Outcome::Cancelled {
-                    // Cut: the comet stops where it was and its light decays.
-                    px.frame(x, y, s, s, 1., TRACK * (1. - shot(t, Duration::ZERO, QUICK, &ease::OUT)), ink.mark);
-                    draw_comet(px, g, tail, head, 1. - shot(t, Duration::ZERO, BASE, &ease::OUT), ink.mark);
-                } else {
-                    // The head runs on and closes the square; closed, it
-                    // flashes its outcome and lets go.
-                    let close = shot(t, Duration::ZERO, ms(150), &ease::OUT);
-                    let gone = shot(t, ms(150), QUICK + ms(40), &ease::IN);
-                    px.frame(x, y, s, s, 1., TRACK * (1. - gone), ink.mark);
-                    let c = if dt > 110. { ch.tones.of(o, 1.) } else { ink.mark };
-                    draw_comet(px, g, tail, head + (tail + p as f64 - head) * close as f64, 1. - gone, c);
-                }
-                settle(pen, n, o, t, lead(o), Some(ch.ground), ch.tones);
-                settle_moving(t, lead(o))
-            }
-            // The corners draw out along their sides and close the track;
-            // the comet leaves the first.
-            Show::Pat(_) => {
-                let ink = ch.new_ink();
-                let px = &mut Px { pen, ink };
-                let k = shot(t, Duration::ZERO, ms(220), &ease::OUT);
-                for side in 0..4 {
-                    let a = (side as f32 * l) as f64;
-                    lit(px, g, a, a + (k * (l - g.th)) as f64, lerp(0.74, TRACK + 0.2, k), ink.mark);
-                }
-                if dt > 90. {
-                    let (tail, head) = comet_at(g, ch.new_tick);
-                    draw_comet(px, g, tail, head, shot(t, ms(90), ms(130), &ease::OUT), ink.mark);
-                }
-                Moving::Frame
-            }
+        for [x, y, w, h] in [[2., 2., 12., 1.], [2., 13., 12., 1.], [2., 3., 1., 10.], [13., 3., 1., 10.]] {
+            pen.quad(x, y, w, h, c);
         }
     }
 }

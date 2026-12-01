@@ -2336,9 +2336,10 @@ impl AppView {
             _ => None,
         };
         let ground = wash.unwrap_or(p.card_d);
-        let status_glyph = glyph::indicator(fx, life, ground, p, change, wait, self.life_key(id));
-        // Thinking done says nothing: only its running mark.
-        let status_glyph = (!think || running_think).then_some(status_glyph);
+        // Thinking done says nothing: only its running mark. Made only when
+        // drawn (an indicator asks for its frames as it is built: Shady
+        // #127 round 2).
+        let status_glyph = (!think || running_think).then(|| glyph::indicator(fx, life, ground, p, change, wait, self.life_key(id)));
         let running = life.live() && !think;
         let receipt = self.row_receipt(call_id).filter(|_| !think);
         // A gated call runs from its answer (the wait is the receipt's).
@@ -2984,35 +2985,25 @@ pub(crate) fn live_glyph(
     key: u64,
 ) -> AnyElement {
     let change = change.filter(|_| fx.spinner_level() != motion::Level::Off);
-    // Round 2: a spinner state is its form on its own clock, its change
-    // the shared choreography on the layer (spinners v2 §5); a change from
-    // or to a glyph no family draws keeps the app's write-on below.
-    if crate::spinner::family().v2() && g.show().is_some() {
+    // A spinner state is its form on its own clock, its change the shared
+    // choreography on the layer (spinners v2 §5); a change from or to a
+    // glyph no family draws keeps the app's write-on below.
+    let since = breath.filter(|_| g == Glyph::Needs);
+    if g.show().is_some() {
         let prev = change.filter(|c| (c.1 as usize) < Glyph::ALL.len()).map(|(at, c)| (at, Glyph::ALL[c as usize]));
         if prev.is_none_or(|(_, from)| from == g || from.show().is_some()) {
             let turn =
                 prev.filter(|(_, from)| *from != g).and_then(|(at, from)| Some(crate::forms::Turn { from: from.show()?, old: mark, at }));
-            let since = breath.filter(|_| g == Glyph::Needs);
             if let Some(el) = glyph::form10(fx, g, mark, ground, surface, since, turn, key) {
                 return el;
             }
         }
     }
-    if let Some((at, prev)) = change.filter(|c| !fade && (c.1 as usize) < Glyph::ALL.len())
-        && let Some(el) = glyph::own_change(fx, Glyph::ALL[prev as usize], g, mark, ground, at)
-    {
-        return el;
-    }
     match g {
-        // The live set moves (the beat layer paints it over the cached frame).
-        Glyph::Run | Glyph::Workers | Glyph::Opening => glyph::spinning_on(fx, g, mark, ground, surface, key),
-        Glyph::Needs => {
-            let step = breath.map(|t| fx.beats_since(t)).filter(|s| *s < motion::BREATH_BEATS * motion::BREATHS);
-            if let (Some(t), Some(_), true) = (breath, step, fx.layered()) {
-                return glyph::on_beat(motion::Beat::Breath(t), mark, ground, fx);
-            }
-            // Only a breath in progress asks for the beat: a held one is still.
-            glyph::breath(step.and_then(|s| fx.beat(1).map(|_| s)), mark, ground)
+        // The live set and needs you: their forms (the beat layer paints
+        // them over the cached frame), arriving from a glyph no family draws.
+        Glyph::Run | Glyph::Workers | Glyph::Opening | Glyph::Needs => {
+            glyph::form10(fx, g, mark, ground, surface, since, None, key).unwrap_or_else(|| glyph::draw_on(g, mark, ground))
         }
         _ => match change.filter(|c| (c.1 as usize) < Glyph::ALL.len()) {
             Some((at, prev)) => {
@@ -3022,7 +3013,7 @@ pub(crate) fn live_glyph(
                     return glyph::change(Some((from, mark)), g, mark, ground, p, true);
                 }
                 let (old, p) = fx.write_on(Some(at));
-                glyph::change_over(Some((from, fx.grid_at(at), mark)), g, mark, ground, old, p)
+                glyph::change_over(Some((from, mark)), g, mark, ground, old, p)
             }
             None => glyph::draw_on(g, mark, ground),
         },
