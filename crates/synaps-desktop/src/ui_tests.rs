@@ -4419,15 +4419,15 @@ fn run_to(cx: &mut TestAppContext, view: &Entity<AppView>, at: std::time::Instan
 /// app frame but a clock's second.
 #[gpui_kit::test]
 fn a_call_finishing_between_ticks_starts_its_change_on_the_layer(cx: &mut TestAppContext) {
-    use synaps_client::protocol::{LlmEvent, StreamEvent};
     use crate::forms::{Form, Now};
     use crate::motion::Beat;
     use crate::spinner::{Outcome, Pat, Recorder, Show, TICK};
+    use synaps_client::protocol::{LlmEvent, StreamEvent};
     let result = |cx: &mut TestAppContext, view: &Entity<AppView>, id: &str, idle: bool| {
         view.update(cx, |v, cx| {
-            v.model.transcript.apply(&SessionEvent::Stream {
-                event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id: id.into(), result: "ok".into() }),
-            });
+            v.model
+                .transcript
+                .apply(&SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id: id.into(), result: "ok".into() }) });
             if idle {
                 v.model.transcript.apply(&SessionEvent::Idle);
             }
@@ -4445,7 +4445,14 @@ fn a_call_finishing_between_ticks_starts_its_change_on_the_layer(cx: &mut TestAp
             rest_the_rail(cx, &view);
             resolve_prompt(cx, &view);
             let open_calls: Vec<String> = view.read_with(cx, |v, _| {
-                v.model.transcript.items().iter().filter_map(|i| i.tool.as_ref()).filter(|t| t.result.is_empty()).map(|t| t.tool_id.clone()).collect()
+                v.model
+                    .transcript
+                    .items()
+                    .iter()
+                    .filter_map(|i| i.tool.as_ref())
+                    .filter(|t| t.result.is_empty())
+                    .map(|t| t.tool_id.clone())
+                    .collect()
             });
             for id in open_calls {
                 result(cx, &view, &id, false);
@@ -4467,7 +4474,9 @@ fn a_call_finishing_between_ticks_starts_its_change_on_the_layer(cx: &mut TestAp
                 let calls = paint
                     .iter()
                     .zip(v.fx.sites())
-                    .filter(|(p, s)| p.1.is_some() && matches!(s.beat, Beat::Form(f) if f.n == crate::glyph::LIFE && f.show == Show::Pat(Pat::Run)))
+                    .filter(|(p, s)| {
+                        p.1.is_some() && matches!(s.beat, Beat::Form(f) if f.n == crate::glyph::LIFE && f.show == Show::Pat(Pat::Run))
+                    })
                     .count();
                 (calls, paint.iter().filter(|p| p.1.is_some()).count())
             });
@@ -4492,14 +4501,21 @@ fn a_call_finishing_between_ticks_starts_its_change_on_the_layer(cx: &mut TestAp
             assert_eq!(f.turn.map(|t| t.at), Some(born), "{what}: born between the ticks");
             let draw = |at: std::time::Instant, f: &Form| {
                 let mut r = Recorder::new(1.);
-                crate::forms::render(&mut r, crate::spinner::family(), f, clock, &Now { at, epoch, level: crate::motion::Level::Full, ambient: true });
+                crate::forms::render(
+                    &mut r,
+                    crate::spinner::family(),
+                    f,
+                    clock,
+                    &Now { at, epoch, level: crate::motion::Level::Full, ambient: true },
+                );
                 r.prims
             };
             let rest = draw(at(j), &Form { turn: None, ..f });
             assert_ne!(prims, rest, "{what}: tick {j}: not the tick at rest");
             assert_eq!(prims, draw(born, &f), "{what}: tick {j}: the resolve's first frame");
             assert_eq!(next, Some(j + 1), "{what}: tick {j}: the next tick wanted");
-            let (_, dur) = crate::forms::kind(Show::Pat(Pat::Run), Show::Mark(Outcome::Done), crate::motion::Level::Full).expect("the resolve");
+            let (_, dur) =
+                crate::forms::kind(Show::Pat(Pat::Run), Show::Mark(Outcome::Done), crate::motion::Level::Full).expect("the resolve");
             let end = ((born - epoch + dur).as_nanos() as f64 / TICK.as_nanos() as f64).ceil() as u32;
             if beside {
                 // A layer paint a tick, and the app draws only on a clock's
@@ -4535,7 +4551,9 @@ fn a_call_finishing_between_ticks_starts_its_change_on_the_layer(cx: &mut TestAp
                         assert_eq!(next, Some(p.tick + 1), "{what}: tick {}: the resolve, the next tick wanted", p.tick);
                         assert_ne!(prims, rest, "{what}: tick {}: the tick at rest in the resolve", p.tick);
                     }
-                    Some((_, _, prims, next)) => assert_eq!((prims, next), (rest.clone(), None), "{what}: tick {}: over, the tick at rest", p.tick),
+                    Some((_, _, prims, next)) => {
+                        assert_eq!((prims, next), (rest.clone(), None), "{what}: tick {}: over, the tick at rest", p.tick)
+                    }
                     // An app frame past its end (its tick the one before).
                     None => assert!(p.at >= born + dur, "{what}: tick {}: off the layer in its resolve", p.tick),
                 }
@@ -5012,8 +5030,10 @@ fn shift_and_signal_finish_workers_as_running(cx: &mut TestAppContext) {
                     fluid_frame(cx, w, &view);
                 }
                 let log = CHANGES.with(|l| l.borrow_mut().take()).unwrap_or_default();
-                let mine: Vec<_> =
-                    log.iter().filter(|p| p.n == crate::glyph::LIFE && p.ch.from == Show::Pat(Pat::Workers) && p.ch.to == Show::Mark(to)).collect();
+                let mine: Vec<_> = log
+                    .iter()
+                    .filter(|p| p.n == crate::glyph::LIFE && p.ch.from == Show::Pat(Pat::Workers) && p.ch.to == Show::Mark(to))
+                    .collect();
                 assert!(mine.len() >= 2, "{what}: the card's change, from workers: {} frames", mine.len());
                 assert!(mine[0].t < std::time::Duration::from_millis(8), "{what}: from its first frame: {:?}", mine[0].t);
                 assert!(mine[0].ch.old_tick.is_some(), "{what}: from where it was");

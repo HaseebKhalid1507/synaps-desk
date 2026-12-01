@@ -641,10 +641,20 @@ fn a_change_born_between_ticks_starts_at_the_tick_before_it() {
                     if beside {
                         put(&fx, form(Pat::Run), 2);
                     }
-                    assert_eq!((fx.site_count(), fx.demand()), (1 + usize::from(beside), (false, None)), "{what}: on the layer, no app frame");
+                    assert_eq!(
+                        (fx.site_count(), fx.demand()),
+                        (1 + usize::from(beside), (false, None)),
+                        "{what}: on the layer, no app frame"
+                    );
                     let draw = |at: Instant, f: &Form| {
                         let mut r = Recorder::new(1.);
-                        render(&mut r, crate::spinner::family(), f, Clock::of(1), &Now { at, epoch: t0, level: Level::Full, ambient: true });
+                        render(
+                            &mut r,
+                            crate::spinner::family(),
+                            f,
+                            Clock::of(1),
+                            &Now { at, epoch: t0, level: Level::Full, ambient: true },
+                        );
                         r.prims
                     };
                     let rest = |j: u32| draw(t0 + TICK * j, &Form { turn: None, ..f });
@@ -672,7 +682,11 @@ fn a_change_born_between_ticks_starts_at_the_tick_before_it() {
                         }
                     }
                     if !beside && !ambient {
-                        assert_eq!(fx.layer_wakes(k, 64), (k + 1..=end).collect::<Vec<u32>>(), "{what}: a wake a tick through it, then none");
+                        assert_eq!(
+                            fx.layer_wakes(k, 64),
+                            (k + 1..=end).collect::<Vec<u32>>(),
+                            "{what}: a wake a tick through it, then none"
+                        );
                     }
                     // A turn that is no change (from as it shows: no kind) is
                     // not pending: its state at the tick, as with none.

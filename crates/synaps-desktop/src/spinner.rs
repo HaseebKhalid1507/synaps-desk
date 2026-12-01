@@ -1181,7 +1181,11 @@ mod tests {
                         for (from, to) in [(a, r), (r, a)] {
                             let c = ch(from, to);
                             let none = change(&mut Recorder::new(1.), n, &c, Duration::ZERO, Level::Full, true);
-                            assert_eq!((none, change_len(&c, Level::Full, true)), (None, Duration::ZERO), "{s:?} {n} {from:?} to {to:?}: no change");
+                            assert_eq!(
+                                (none, change_len(&c, Level::Full, true)),
+                                (None, Duration::ZERO),
+                                "{s:?} {n} {from:?} to {to:?}: no change"
+                            );
                         }
                     }
                 }

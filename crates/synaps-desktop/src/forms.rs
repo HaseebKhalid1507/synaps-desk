@@ -755,7 +755,7 @@ pub(crate) fn render(pen: &mut dyn Pen, fam: &dyn Family, f: &Form, clock: Clock
         return moving;
     };
     let dt = now.ms(now.at) - now.ms(turn.at);
-    if dt >= ms(dur) || dt < 0. {
+    if dt >= ms(dur) {
         state(&mut fx, fam, f.show, t_now, since, f.ink, f.tones, clock);
         return moving;
     }

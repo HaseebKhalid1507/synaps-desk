@@ -2902,7 +2902,11 @@ impl Motion {
         }
         #[cfg(test)]
         if let Some(log) = self.layer_log.borrow_mut().as_mut() {
-            log.push(LayerPaint { tick, at: self.clock(), sites: self.layer_paint(tick).into_iter().zip(self.sites()).map(|(p, s)| (s, p.0, p.1)).collect() });
+            log.push(LayerPaint {
+                tick,
+                at: self.clock(),
+                sites: self.layer_paint(tick).into_iter().zip(self.sites()).map(|(p, s)| (s, p.0, p.1)).collect(),
+            });
         }
         // The one timer to the earliest pose change (Lock running: the 6
         // ticks of each step's turn; Phosphor: every beat; a breath: every
