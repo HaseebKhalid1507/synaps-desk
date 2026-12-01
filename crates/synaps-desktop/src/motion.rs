@@ -998,7 +998,7 @@ pub(crate) struct Site {
     pub(crate) origin: Point<Pixels>,
     pub(crate) mask: ContentMask<Pixels>,
     pub(crate) beat: Beat,
-    /// Its own clock (round 2; round 1 reads the grid's).
+    /// Its own clock (its key's: spinners v2 §1).
     pub(crate) clock: crate::forms::Clock,
 }
 

@@ -1058,11 +1058,11 @@ pub(crate) enum Life {
     Denied,
     /// A dash on a 45 % `dim` ring.
     Cancelled,
-    /// Running, its output being written: the lattice's streaming pose.
+    /// Running, its output being written: the family's streaming form.
     Stream,
-    /// Thinking (round 2's own form; round 1 draws it running).
+    /// Thinking (its own form).
     Think,
-    /// A spawn call whose workers are live (round 2's own form).
+    /// A spawn call whose workers are live (its own form).
     Workers,
 }
 
