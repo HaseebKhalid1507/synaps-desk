@@ -650,6 +650,9 @@ fn a_change_born_between_ticks_starts_at_the_tick_before_it() {
                     let rest = |j: u32| draw(t0 + TICK * j, &Form { turn: None, ..f });
                     let first = draw(born, &f);
                     assert_ne!(first, rest(k), "{what}: its first frame is not the new state at rest");
+                    let kind = crate::forms::kind(Show::Pat(from), to, Level::Full).map(|k| (k.0, Show::Pat(from)));
+                    let tick_k = Now { at: t0 + TICK * k, epoch: t0, level: Level::Full, ambient: true };
+                    assert_eq!(crate::forms::active(&f, &tick_k), kind, "{what}: at the tick before it, the change it is in");
                     // The first tick the change is over at.
                     let (_, dur) = crate::forms::kind(Show::Pat(from), to, Level::Full).unwrap();
                     let over = ((born - t0).as_secs_f64() * 1e3 + dur.as_secs_f64() * 1e3) / tick_ms;
@@ -671,6 +674,10 @@ fn a_change_born_between_ticks_starts_at_the_tick_before_it() {
                     if !beside && !ambient {
                         assert_eq!(fx.layer_wakes(k, 64), (k + 1..=end).collect::<Vec<u32>>(), "{what}: a wake a tick through it, then none");
                     }
+                    // A turn that is no change (from as it shows: no kind) is
+                    // not pending: its state at the tick, as with none.
+                    let same = Form { turn: Some(Turn { from: to, old: hex(0xc0c0c0), at: born }), ..f };
+                    assert_eq!(draw(t0 + TICK * k, &same), rest(k), "{what}: no change, nothing pending");
                 }
             }
         }
