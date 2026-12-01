@@ -2504,10 +2504,15 @@ impl AppView {
             // COST is the daemon's whole spend: the keep-warm pings' in it,
             // said so when they cost anything (their tokens are not in the
             // tokens above).
-            .child(h_flex().items_center().child(section(label::TOKENS, p)).child(div().flex_1()).when(s.keepwarm_cost().is_some(), |d| {
-                let note = crate::rail_stats::COST_NOTE;
-                d.child(mono(note, size::META, p.dim_ch).debug_selector(move || format!("tokens-note {note}")))
-            }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .child(section(label::TOKENS, p).flex_none())
+                    .child(div().flex_1())
+                    .when(s.keepwarm_cost().is_some(), |d| {
+                        d.child(crate::rail_stats::caption(crate::rail_stats::COST_NOTE, "tokens-note", p))
+                    }),
+            )
             .child(
                 h_flex()
                     .mt(px(20.))

@@ -652,6 +652,12 @@ impl Render for RailStats {
     }
 }
 
+/// A section's caption, right of its label: dim, cut short where the
+/// panel is narrow (the label whole).
+pub(crate) fn caption(note: &'static str, sel: &'static str, p: &Palette) -> Div {
+    mono(note, size::META, p.dim_ch).ml(px(12.)).min_w_0().overflow_hidden().text_ellipsis().debug_selector(move || format!("{sel} {note}"))
+}
+
 /// A key and its value, as the panel's other sections draw them.
 fn kv(key: &'static str, value: String, color: Hsla, sel: &'static str, p: &Palette) -> Div {
     v_flex()
@@ -764,11 +770,11 @@ impl RailStats {
                 .child(kv(label::CALLS, sh.calls.clone(), p.ink, "live-calls", p))
                 .into_any_element(),
             Line::TurnHead => row
-                .child(display(sh.turn_label, size::D_S, p.prose_ch))
+                .child(display(sh.turn_label, size::D_S, p.prose_ch).flex_none())
                 .child(div().flex_1())
                 .when(!sh.turn_note.is_empty(), |r| {
                     let note = sh.turn_note;
-                    r.child(mono(note, size::META, p.dim_ch).debug_selector(move || format!("live-turn-note {note}")))
+                    r.child(caption(note, "live-turn-note", p))
                 })
                 .into_any_element(),
             Line::TurnKv => {
@@ -866,11 +872,11 @@ impl RailStats {
                     .into_any_element()
             }
             Line::SessionHead => row
-                .child(display(label::SESSION, size::D_S, p.prose_ch))
+                .child(display(label::SESSION, size::D_S, p.prose_ch).flex_none())
                 .child(div().flex_1())
                 .when(!sh.session_note.is_empty(), |r| {
                     let note = sh.session_note;
-                    r.child(mono(note, size::META, p.dim_ch).debug_selector(move || format!("live-session-note {note}")))
+                    r.child(caption(note, "live-session-note", p))
                 })
                 .into_any_element(),
             Line::SessionKv => {
