@@ -623,6 +623,30 @@ fn a_reset_response_and_its_retry_are_two_calls() {
     assert_eq!(r.m.lives[L].stats.context, Some(4000));
 }
 
+/// A worker's start (`SubagentStart`: only the subagent tools send it, and
+/// tools run once the response is whole) ends the call: a tool that leads
+/// its lane sends no event of its own before its result, and the worker
+/// it runs, under the session's own model, says its `Usage` before that
+/// result. The call's own stands, timed and measured; the worker's is no
+/// call of the turn.
+#[test]
+fn a_workers_start_ends_the_call_before_its_usage() {
+    let mut r = rig();
+    first_turn(&mut r);
+    r.live(3000, started());
+    r.deltas(4000, 11, 100);
+    r.live(5000, usage_of(None, 3010, 330));
+    r.live(5100, json!({"ev": "stream", "event": {"kind": "agent", "agent": "subagent_start", "subagent_id": 1, "agent_name": "scout", "task_preview": "look"}}));
+    r.live(9000, usage_of(Some(MODEL), 40_000, 900));
+    r.live(9001, json!({"ev": "stream", "event": {"kind": "agent", "agent": "subagent_done", "subagent_id": 1, "agent_name": "scout", "result_preview": "done", "duration_secs": 3.9}}));
+    r.live(9100, tool_result());
+    let s = r.shown(9200);
+    assert_eq!((speed(&s), s.calls.as_str()), (("330.0", "last call"), "1"), "{s:?}");
+    assert_eq!(s.turn, ["3.0k", "330", "900", "90"].map(String::from), "{s:?}");
+    assert_eq!(r.m.lives[L].stats.context, Some(4000));
+    assert_eq!(r.breakdown().total, Some(4000));
+}
+
 /// A `Usage` heard while no call streams (a worker's under the session's
 /// model, in a tool's run) moves neither the context nor the breakdown.
 #[test]
