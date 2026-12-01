@@ -714,16 +714,30 @@ impl Now {
 
 /// The change `f` is in now, if one is on its way in.
 pub(crate) fn active(f: &Form, now: &Now) -> Option<(Kind, Show)> {
+    let now = &pending(f, now);
     let t = f.turn?;
     let (kind, dur) = kind(t.from, f.show, now.level)?;
     let dt = now.ms(now.at) - now.ms(t.at);
     (0. ..ms(dur)).contains(&dt).then_some((kind, t.from))
 }
 
+/// `now`, for `f`: a change born after it is drawn at its birth, its
+/// first frame. The app's frame samples the clock as a change arrives,
+/// the layer's paint in that frame floors it to the grid's tick before
+/// (Shady #127 P2-1): there, the old form going out and the next tick
+/// wanted, never the new state at rest first.
+fn pending(f: &Form, now: &Now) -> Now {
+    match f.turn {
+        Some(t) if t.at > now.at && kind(t.from, f.show, now.level).is_some() => Now { at: t.at, ..*now },
+        _ => *now,
+    }
+}
+
 /// `f` drawn now, and whether it still moves on its own: a form that
 /// moves (ambient), needs you while it pings, a change on its way in
 /// (the next tick wanted). Engine2.js `renderSite2`.
 pub(crate) fn render(pen: &mut dyn Pen, fam: &dyn Family, f: &Form, clock: Clock, now: &Now) -> bool {
+    let now = &pending(f, now);
     let mut fx = Fx::new(pen, f.n, f.gk);
     let tau = |t: Instant| now.ambient.then(|| clock.tau(now.ms(t)));
     let t_now = tau(now.at).filter(|_| !f.hold);
