@@ -905,7 +905,7 @@ impl AppView {
             .items_center()
             // The state grammar (design.md §4.1): NEEDS YOU's glyph, or at rest the idle one.
             .child(if on {
-                glyph::needs(glyph::needs_ping(&self.fx, true), p.warn_mark_ch, p.chrome)
+                glyph::needs_live(&self.fx, p.warn_mark_ch, p.chrome, crate::forms::Surface::Chrome, glyph::NEEDS_KEY)
             } else {
                 let _ = glyph::needs_ping(&self.fx, false);
                 glyph::draw(glyph::Glyph::Idle, p.rest_mark)
@@ -2005,7 +2005,7 @@ impl AppView {
             div().flex().flex_none().size(px(10.)).child(glyph::draw(glyph::Glyph::Gone, p.rest_mark))
         } else {
             // A running, workers or opening session spins (polish.md P1).
-            glyph::session_live(st, Ground::Chrome, fill.unwrap_or(p.chrome), p, &self.fx)
+            glyph::session_live(st, Ground::Chrome, fill.unwrap_or(p.chrome), p, &self.fx, key)
         };
         let remove = gone.then(|| {
             let id = row.fav.and_then(|i| self.model.favs.list.get(i)).map(|f| f.id.clone()).unwrap_or_default();
@@ -2175,6 +2175,7 @@ impl AppView {
                 fill.unwrap_or(p.chrome),
                 p,
                 &self.fx,
+                key,
             )))
             .child(
                 div()

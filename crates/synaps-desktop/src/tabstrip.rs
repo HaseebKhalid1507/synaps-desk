@@ -621,6 +621,13 @@ impl AppView {
         let (word_color, mark_color) = glyph::ink(family, Ground::Chrome, p);
         let here = self.panes.cur.id;
         let session = self.model.tabs.iter().nth(ix).filter(|t| t.kind == Kind::Session).and_then(|t| t.session.clone());
+        // Its indicator's clock (spinners v2 §1): its session's (the rail
+        // row's), or its worker's (the chip's).
+        let clock_key = match self.model.tabs.iter().nth(ix) {
+            Some(t) if t.kind == Kind::Worker => t.worker.as_ref().map_or(id, |w| glyph::worker_key(&w.handle)),
+            Some(t) => t.session.as_deref().map_or(id, crate::rail::key_of),
+            None => id,
+        };
         // Its session's open agent cards (D3): a still dot.
         let dot = self.tab_dot(id, session.as_deref(), p, cx);
         let drag = TabDrag { id, ix, from: here, session, label: label.clone(), bg: p.raised, fg: p.ink, edge: p.edge };
@@ -679,7 +686,7 @@ impl AppView {
                         .flex_none()
                         .size(px(10.))
                         .debug_selector(|| format!("tab {id} glyph"))
-                        .children(g.map(|g| glyph::spinning(fx, g, mark_color, fill.unwrap_or(p.chrome)))),
+                        .children(g.map(|g| glyph::spinning(fx, g, mark_color, fill.unwrap_or(p.chrome), clock_key))),
                 }),
             )
             .child(

@@ -31,6 +31,9 @@ fn running(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<crate::app
 /// A running rail row's glyph in `w`, in the style `s` (Reduced: its still,
 /// drawn in the app's frame and selected by its style's name).
 fn runs_in(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle) -> bool {
+    if s.family().v2() {
+        return painted(cx, w, &format!("spin-{}-Run", s.key())).is_some();
+    }
     let key = s.family().key(crate::spinner::Pat::Run, None);
     painted(cx, w, &format!("spin-{}-Run-{key}", s.key())).is_some()
 }
@@ -224,7 +227,8 @@ fn preview_on(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle, g: H
     let (strokes, all) = crate::settings_controls::tests::preview(s, p.ctl_mark, g);
     let quads: Vec<Hsla> = {
         let mut rec = crate::spinner::Recorder::new(1.);
-        s.family().pose(
+        crate::spinner::pose_of(
+            s.family(),
             &mut rec,
             crate::spinner::LIFE,
             crate::spinner::Pat::Run,

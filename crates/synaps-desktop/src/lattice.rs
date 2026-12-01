@@ -44,7 +44,7 @@ fn diag(i: usize) -> u32 {
 fn grid(pat: Pat, beat: Option<u32>) -> Grid {
     let mut d = [(UN, false); 9];
     match pat {
-        Pat::Run => {
+        Pat::Run | Pat::Think | Pat::Workers => {
             let b = beat.unwrap_or(2);
             for (i, dot) in d.iter_mut().enumerate() {
                 *dot = match (b + 4 * LAP - diag(i)) % LAP {
@@ -118,9 +118,10 @@ impl Family for Phosphor {
     }
 
     fn key(&self, pat: Pat, tick: Option<u32>) -> u32 {
+        let pat = pat.legacy();
         let b = beat(tick);
         match pat {
-            Pat::Run => b.map_or(2, |b| b % LAP),
+            Pat::Run | Pat::Think | Pat::Workers => b.map_or(2, |b| b % LAP),
             Pat::Stream => b.map_or(2, |b| b % 4),
             Pat::Reconnect => b.map_or(0, |b| b % 8),
             Pat::Queued | Pat::Needs => 0,
@@ -129,10 +130,12 @@ impl Family for Phosphor {
 
     /// Every beat while it moves.
     fn next_change(&self, pat: Pat, tick: u32) -> Option<u32> {
+        let pat = pat.legacy();
         pat.ambient().then(|| (tick / PER_BEAT + 1) * PER_BEAT)
     }
 
     fn pose(&self, pen: &mut dyn Pen, n: f32, pat: Pat, tick: Option<u32>, ink: Ink) {
+        let pat = pat.legacy();
         if pat == Pat::Needs {
             return self.needs(pen, n, None, 0., ink);
         }

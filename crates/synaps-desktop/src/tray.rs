@@ -762,6 +762,8 @@ impl AppView {
                         ),
                         None,
                         false,
+                        crate::forms::Surface::Chip,
+                        glyph::worker_key(&r.handle),
                     ))
                     // Armed, `Cancel name?` says the name.
                     .when(!armed, |d| {
@@ -889,7 +891,7 @@ impl AppView {
             .border_color(p.warn_mark)
             .cursor_pointer()
             .hover(|d| d.bg(p.card_hi))
-            .child(glyph::lead(Some(glyph::needs(glyph::needs_ping(&self.fx, true), mark, p.card)), m))
+            .child(glyph::lead(Some(glyph::needs_live(&self.fx, mark, p.card, crate::forms::Surface::Card, glyph::NEEDS_KEY)), m))
             .child(display(label::NEEDS_YOU, m.meta, word).flex_none())
             .child(
                 div()

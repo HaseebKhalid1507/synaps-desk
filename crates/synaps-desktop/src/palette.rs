@@ -128,6 +128,9 @@ pub(crate) struct Entry {
     /// The key hint (or `owner` on an engine command).
     pub key: Option<SharedString>,
     pub lead: Lead,
+    /// Its lead's clock (spinners v2 §1): its session's or its worker's,
+    /// as the rail row and the chip have it.
+    pub clock: u64,
     /// Its order when nothing is typed (state rank, recency), and the tie
     /// break when something is.
     pub rank: u32,
@@ -147,6 +150,7 @@ impl Entry {
             meta: SharedString::default(),
             key: None,
             lead: Lead::None,
+            clock: 0,
             rank: 0,
             off: None,
             mono: false,
@@ -796,6 +800,7 @@ impl AppView {
             e.mono = machine;
             e.meta = meta.join(" · ").into();
             e.lead = Lead::Session(st);
+            e.clock = crate::rail::key_of(&s.id);
             e.rank = state_rank(st) * 10_000 + i as u32;
             e.key = tab.filter(|&t| t < 8).map(|t| format!("{}{}", if mac { "⌘" } else { "Ctrl+" }, t + 1).into());
             goto.push(e);
@@ -805,6 +810,7 @@ impl AppView {
             let mut e = Entry::new(Group::Workers, Act::Worker(r.id), r.name.clone());
             e.meta = if r.step.is_empty() { crate::glyph::worker(r.live).2.into() } else { r.step.clone() };
             e.lead = Lead::Worker(r.live);
+            e.clock = crate::glyph::worker_key(&r.handle);
             e.rank = i as u32;
             e.off = (!r.watchable).then(|| r.tip.clone());
             goto.push(e);
@@ -829,6 +835,7 @@ impl AppView {
             e.mono = machine;
             e.meta = meta.join(" · ").into();
             e.lead = Lead::Session(m.saved_state(v));
+            e.clock = crate::rail::key_of(&v.id);
             e.rank = i as u32;
             goto.push(e);
         }
@@ -1359,11 +1366,18 @@ impl AppView {
                     let marks = pal.marks.get(k).unwrap_or(&none);
                     let bg = if k == pal.sel { p.card_hi } else { p.card };
                     let lead = match e.lead {
-                        Lead::Session(st) => crate::glyph::session_live(st, crate::glyph::Ground::Card, bg, p, fx).into_any_element(),
+                        Lead::Session(st) => {
+                            crate::glyph::session_live(st, crate::glyph::Ground::Card, bg, p, fx, e.clock).into_any_element()
+                        }
                         Lead::Worker(l) => {
                             let (g, _, _, f) = crate::glyph::worker(l);
                             let (_, mark) = crate::glyph::ink(f, crate::glyph::Ground::Card, p);
-                            div().flex().flex_none().size(px(10.)).child(crate::glyph::spinning(fx, g, mark, bg)).into_any_element()
+                            div()
+                                .flex()
+                                .flex_none()
+                                .size(px(10.))
+                                .child(crate::glyph::spinning(fx, g, mark, bg, e.clock))
+                                .into_any_element()
                         }
                         Lead::None => div().flex_none().size(px(10.)).into_any_element(),
                     };

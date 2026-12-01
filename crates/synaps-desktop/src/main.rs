@@ -71,6 +71,9 @@ mod favourites;
 mod files;
 mod fit;
 mod fonts;
+mod forms;
+#[cfg(test)]
+mod forms_tests;
 mod glyph;
 mod handback;
 mod handback_view;

@@ -104,11 +104,12 @@ impl Family for Signal {
     }
 
     fn key(&self, pat: Pat, tick: Option<u32>) -> u32 {
+        let pat = pat.legacy();
         match (pat, tick) {
-            (Pat::Run, Some(t)) => RUN.key(t),
+            (Pat::Run | Pat::Think | Pat::Workers, Some(t)) => RUN.key(t),
             (Pat::Reconnect, Some(t)) => RECONNECT.key(t),
             (Pat::Stream, Some(t)) => t / PER_BEAT,
-            (Pat::Run | Pat::Stream | Pat::Reconnect, None) => u32::MAX,
+            (Pat::Run | Pat::Think | Pat::Workers | Pat::Stream | Pat::Reconnect, None) => u32::MAX,
             (Pat::Queued | Pat::Needs, _) => 0,
         }
     }
@@ -116,8 +117,9 @@ impl Family for Signal {
     /// Running: where the wave next moves a bar (on the half beat).
     /// Streaming: every beat. Reconnecting: every other beat.
     fn next_change(&self, pat: Pat, tick: u32) -> Option<u32> {
+        let pat = pat.legacy();
         match pat {
-            Pat::Run => RUN.next_change(tick),
+            Pat::Run | Pat::Think | Pat::Workers => RUN.next_change(tick),
             Pat::Stream => Some((tick / PER_BEAT + 1) * PER_BEAT),
             Pat::Reconnect => RECONNECT.next_change(tick),
             Pat::Queued | Pat::Needs => None,
@@ -125,12 +127,13 @@ impl Family for Signal {
     }
 
     fn pose(&self, pen: &mut dyn Pen, n: f32, pat: Pat, tick: Option<u32>, ink: Ink) {
+        let pat = pat.legacy();
         let g = geo(n);
         let nb = g.xs.len();
         let px = &mut Px { pen, ink };
         let c = ink.mark;
         match pat {
-            Pat::Run => {
+            Pat::Run | Pat::Think | Pat::Workers => {
                 let t = tick.map_or(420., half);
                 let hs: Vec<f32> = (0..nb).map(|i| wave(&g, t, i)).collect();
                 bars(px, &g, &hs, None, c);
