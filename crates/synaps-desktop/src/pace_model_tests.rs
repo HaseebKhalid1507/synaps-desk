@@ -641,6 +641,20 @@ fn a_usage_between_calls_measures_nothing() {
     }
 }
 
+/// The history appended while a call is open (its own reply, committed
+/// before its tools run) is not in the prompt its `Usage` measured.
+#[test]
+fn the_breakdown_is_the_history_its_call_opened_with() {
+    let mut r = rig();
+    r.live(0, started());
+    r.deltas(1000, 11, 100);
+    r.live(2000, usage_of(None, 3010, 300));
+    r.append(vec![json!({"role": "assistant", "content": [{"type": "text", "text": "a".repeat(4000)}]})]);
+    r.live(2100, tool_result());
+    let b = r.breakdown();
+    assert_eq!((b.total, row(&b, Part::User), row(&b, Part::Assistant)), (Some(4000), 100, 0), "{b:?}");
+}
+
 // ── Round 3 (R2-B): the measured prompt's system prompt ────────────────
 
 fn view_with(system: Option<u64>) -> Value {
