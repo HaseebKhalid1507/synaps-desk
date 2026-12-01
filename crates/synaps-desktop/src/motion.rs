@@ -1806,6 +1806,10 @@ impl Motion {
         let frame = self.frame.get() + 1;
         self.frame.set(frame);
         self.in_frame.set(true);
+        // The app's last frame was the window's last draw: nothing replayed
+        // the app's view since ([`Motion::pane_cache_holds`]).
+        let draw = self.window_paints.get();
+        self.pane_cache.set(self.app_drew_at.replace(Some(draw)).is_some_and(|last| last + 1 == draw));
         self.display.set(false);
         self.next.set(None);
         // The view panes' changes still to come: asked for when each last
@@ -1958,10 +1962,20 @@ impl Motion {
         self.pane.set(slot);
     }
 
-    /// Whether a view pane drawn apart may replay its cache this frame
-    /// (TESTS-FIRST STUB: always).
+    /// Whether a view pane drawn apart may replay its cache this frame of
+    /// the app's: only when the window's last draw was the app's last frame.
+    /// GPUI replays a cached view by the ranges it recorded where it last
+    /// drew (gpui-pre 0.3.12 `view.rs:556–561`, `:640–647`), read against
+    /// the window's last frame (`window.rs:4244–4349`). The pane is a cached
+    /// view inside the app's: a draw that replays the app's view (a beat's)
+    /// replays the pane with it and leaves the pane's record as it was. What
+    /// isn't in the app's cache may differ between the two frames (a
+    /// tooltip shapes its text in its first frame only), so the record can
+    /// point past the last frame's (bella, `6b5c34c`: line 6 of 5, an abort
+    /// in `reuse_layouts`). Not holding, the pane draws uncached: its record
+    /// goes, and the next frame records it afresh.
     pub(crate) fn pane_cache_holds(&self) -> bool {
-        true
+        self.pane_cache.get()
     }
 
     /// Something in view pane `slot` moved as it drew: its next frame (it
