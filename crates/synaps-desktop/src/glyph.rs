@@ -419,6 +419,7 @@ pub(crate) fn on_beat_at(
         crate::motion::Beat::Breath(_) => (10., "Needs".into()),
         crate::motion::Beat::Life(pat) => (LIFE, format!("{pat:?}")),
         crate::motion::Beat::Form(f) => (f.n, show_name(f.show)),
+        crate::motion::Beat::Lane(l) => (0., format!("lane {:?}", l.show)),
     };
     let key = crate::spinner::style().key();
     let el = div().relative().flex_none().size(px(n)).debug_selector(move || format!("spin-{key}-{what}-beat"));
@@ -471,6 +472,18 @@ pub(crate) fn form(fx: &std::rc::Rc<crate::motion::Motion>, f: crate::forms::For
     let (clock, now, moving, lit) = form_now(fx, &f, key);
     let level = now.level;
     let fam = crate::spinner::family();
+    #[cfg(test)]
+    BUILT.with(|b| {
+        if let Some(v) = b.borrow_mut().as_mut() {
+            let asks = match (moving, fx.layered(), level) {
+                (false, ..) => "none",
+                (true, true, _) => "site",
+                (true, false, crate::motion::Level::Full) => "tick",
+                (true, false, _) => "frame",
+            };
+            v.push((key, asks));
+        }
+    });
     if moving && fx.layered() {
         return on_beat_at(crate::motion::Beat::Form(f), f.ink.mark, f.ink.ground, fx, clock);
     }
@@ -499,6 +512,14 @@ pub(crate) fn form(fx: &std::rc::Rc<crate::motion::Motion>, f: crate::forms::For
         )
         .child(div().absolute().size_0().debug_selector(move || format!("ink-{}", u8::from(lit))))
         .into_any_element()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests, while one listens: each round 2 form built ([`form`]), by its
+    /// key, and what it asked of the frame: `site` (the layer's), `tick`
+    /// (the grid's next), `frame` (Reduced: display frames) or `none`.
+    pub(crate) static BUILT: std::cell::RefCell<Option<Vec<(u64, &'static str)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A round 2 form as the frame has it now: its clock, the instant and

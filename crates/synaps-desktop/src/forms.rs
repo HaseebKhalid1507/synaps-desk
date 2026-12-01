@@ -857,3 +857,28 @@ pub(crate) fn state(fx: &mut Fx<'_>, fam: &dyn Family, s: Show, t: Option<f64>, 
         Show::Pat(p) => fam.draw(fx, p, &At::of(clock, t, since.filter(|_| p == Pat::Needs)), ink),
     }
 }
+
+// ── the edge light (§7) ───────────────────────────────────────────────
+
+/// A rail row's left edge (`vertical`) or a tab's top: a 2 px bar `len`
+/// px long that the state lights (spinners/NOTES.md "Port spec v2" §7).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Lane {
+    pub(crate) len: f32,
+    pub(crate) vertical: bool,
+    /// The state (none: one with no light).
+    pub(crate) show: Option<Show>,
+    pub(crate) ink: Ink,
+    /// The row already shows a bar (selected, the current tab): only the
+    /// bands, in this colour.
+    pub(crate) lit: Option<Hsla>,
+    pub(crate) tones: Tones,
+    /// When needs you came.
+    pub(crate) since: Option<Instant>,
+    pub(crate) turn: Option<Turn>,
+}
+
+/// `l` drawn now, and whether it still moves.
+pub(crate) fn lane(_pen: &mut dyn Pen, _l: &Lane, _clock: Clock, _now: &Now) -> bool {
+    false
+}

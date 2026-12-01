@@ -954,6 +954,9 @@ pub(crate) enum Beat {
     /// A round 2 form on its site's own clock, and its change on its way
     /// in (spinners/NOTES.md "Port spec v2" §1, §5; [`crate::glyph::form`]).
     Form(crate::forms::Form),
+    /// A rail row's or a tab's edge light on its site's clock (NOTES v2
+    /// §7; [`crate::glyph::lane`]): its origin is the bar's.
+    Lane(crate::forms::Lane),
 }
 
 /// Tests: what kind of site a beat is, round 1's or round 2's.
@@ -965,7 +968,7 @@ impl Beat {
         match self {
             Beat::Spin(_) => true,
             Beat::Form(f) => f.n < crate::spinner::LIFE && f.show != crate::spinner::Show::Pat(crate::spinner::Pat::Needs),
-            Beat::Breath(_) | Beat::Life(_) => false,
+            Beat::Breath(_) | Beat::Life(_) | Beat::Lane(_) => false,
         }
     }
 
@@ -975,7 +978,7 @@ impl Beat {
         match self {
             Beat::Life(p) => pat.is_none_or(|q| q == *p),
             Beat::Form(f) => f.n >= crate::spinner::LIFE && pat.is_none_or(|q| f.show == crate::spinner::Show::Pat(q)),
-            Beat::Spin(_) | Beat::Breath(_) => false,
+            Beat::Spin(_) | Beat::Breath(_) | Beat::Lane(_) => false,
         }
     }
 
@@ -984,7 +987,7 @@ impl Beat {
         match self {
             Beat::Breath(_) => true,
             Beat::Form(f) => f.show == crate::spinner::Show::Pat(crate::spinner::Pat::Needs),
-            Beat::Spin(_) | Beat::Life(_) => false,
+            Beat::Spin(_) | Beat::Life(_) | Beat::Lane(_) => false,
         }
     }
 }
@@ -1038,6 +1041,7 @@ impl Site {
         let n = px(match self.beat {
             Beat::Life(_) => crate::glyph::LIFE,
             Beat::Form(f) => f.n,
+            Beat::Lane(_) => 0.,
             _ => 10.,
         });
         Bounds::new(self.origin - point(n / 2., n / 2.), size(n * 2., n * 2.))
@@ -2877,6 +2881,7 @@ impl Motion {
                             let now = crate::forms::Now { at: self.clock(), epoch: self.epoch, level: Level::Off, ambient: false };
                             crate::forms::render(pen, crate::spinner::family(), &f, s.clock, &now);
                         }
+                        Beat::Lane(_) => {}
                     }
                 });
             }
@@ -2935,6 +2940,7 @@ impl Motion {
                 let now = crate::forms::Now { at, epoch: self.epoch, level: Level::Full, ambient: true };
                 crate::forms::render(pen, crate::spinner::family(), &f, s.clock, &now).then_some(tick + 1)
             }
+            Beat::Lane(_) => None,
             Beat::Breath(at) => {
                 // Breathing, its centre steps every other beat (as before);
                 // after its three breaths, still.

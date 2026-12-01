@@ -10544,3 +10544,138 @@ fn each_timer_ask_gets_its_own_stale_retry(cx: &mut TestAppContext) {
     deliver(cx, window, &view, vec![stale()]);
     assert_eq!(panel_asks(cx, &view), [], "not twice");
 }
+
+/// Spinners PR D (NOTES v2 §7): a running session's rail row and its tab
+/// light their edges, the row's left edge down it and the tab's top, on
+/// the beat layer at Full on the session's clock (the rail row's): the
+/// selected row and the current tab already show a bar, so only the bands,
+/// within the bar, the next tick wanted. Reduced, Off and low power:
+/// nothing on the layer, no beat armed for it.
+#[gpui_kit::test]
+fn a_running_sessions_row_and_tab_light_their_edges(cx: &mut TestAppContext) {
+    use crate::motion::{Beat, Level};
+    use crate::spinner::{Pat, Show, TICK};
+    let (w, view, _events) = open(cx);
+    set_motion(cx, &view, Level::Full);
+    resolve_prompt(cx, &view);
+    running_tools(cx, &view, 1);
+    for _ in 0..6 {
+        beat(cx, w, &view);
+    }
+    let lanes = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            v.fx.sites()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, s)| match s.beat {
+                    Beat::Lane(l) => Some((i, s, l)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let on = lanes(cx);
+    let row = on.iter().find(|(_, _, l)| l.vertical).expect("the rail row's edge light on the layer");
+    let tab = on.iter().find(|(_, _, l)| !l.vertical).expect("the tab's edge light on the layer");
+    let clock = view.read_with(cx, |v, _| {
+        let id = v.model.sessions.iter().find(|s| v.model.is_shown(&s.id)).map(|s| s.id.clone()).expect("the shown session");
+        crate::forms::Clock::of(crate::rail::key_of(&id))
+    });
+    for (what, (_, s, l)) in [("row", row), ("tab", tab)] {
+        assert_eq!(l.show, Some(Show::Pat(Pat::Run)), "{what}: working");
+        assert!(l.lit.is_some(), "{what}: it already shows a bar, so only the bands");
+        assert!(l.len >= 20., "{what}: {} px", l.len);
+        assert_eq!(s.clock, clock, "{what}: the session's clock");
+    }
+    let (epoch, now) = view.read_with(cx, |v, _| (v.fx.grid_epoch(), v.fx.clock()));
+    let t0 = ((now - epoch).as_nanos() / TICK.as_nanos()) as u32;
+    let mut drew = [false; 2];
+    for tick in t0..t0 + 64 {
+        let paint = view.read_with(cx, |v, _| v.fx.layer_paint(tick));
+        for (k, (i, _, l)) in [row, tab].into_iter().enumerate() {
+            let (prims, next) = &paint[*i];
+            assert_eq!(*next, Some(tick + 1), "tick {tick}: the next tick wanted");
+            for p in prims {
+                let crate::spinner::Prim::Quad(x, y, w, h, _) = p else { panic!("tick {tick}: a quad: {p:?}") };
+                let (along, across, len, thick) = if l.vertical { (*y, *x, *h, *w) } else { (*x, *y, *w, *h) };
+                assert!(along >= 0. && along + len <= l.len + 0.01 && across == 0. && thick == 2., "tick {tick}: {p:?} on the {} px bar", l.len);
+            }
+            drew[k] |= !prims.is_empty();
+        }
+    }
+    assert_eq!(drew, [true, true], "the bands run along both");
+    for level in [Level::Reduced, Level::Off] {
+        set_motion(cx, &view, level);
+        frame(cx, &view);
+        assert!(lanes(cx).is_empty(), "{level:?}: nothing on the layer");
+        assert_ne!(view.read_with(cx, |v, _| v.fx.wakes()), Some(crate::motion::Wake::Beat), "{level:?}: no beat armed");
+    }
+    set_motion(cx, &view, Level::Full);
+    view.read_with(cx, |v, _| v.fx.force_low_power.set(true));
+    frame(cx, &view);
+    beat(cx, w, &view);
+    assert!(lanes(cx).is_empty(), "low power: nothing on the layer");
+}
+
+/// Shady #127 round 2, deferred to PR D: a finished thinking card says
+/// nothing, so it builds nothing that would. Its indicator is made only
+/// for a card that still thinks (lazily), so the finish asks for no layer
+/// site, no tick and no frame on the card's behalf (its key), at Full with
+/// and without the layer, Reduced, Off and low power. A card that thinks
+/// still draws (and at Full moves: the layer's, or the grid's next tick).
+#[gpui_kit::test]
+fn a_finished_thinking_card_builds_no_indicator(cx: &mut TestAppContext) {
+    use crate::motion::Level;
+    use synaps_client::protocol::{LlmEvent, StreamEvent};
+    for (layered, level, low, thinking) in [
+        (true, Level::Full, false, "site"),
+        (false, Level::Full, false, "tick"),
+        (true, Level::Reduced, false, "none"),
+        (true, Level::Off, false, "none"),
+        (true, Level::Full, true, "none"),
+    ] {
+        let what = format!("layer {layered}, {level:?}, low power {low}");
+        let (w, view, _events) = open_with(cx, (1440., 900.), crate::theme::Panels::default().text_size, layered);
+        set_motion(cx, &view, level);
+        resolve_prompt(cx, &view);
+        view.read_with(cx, |v, _| v.fx.force_low_power.set(low));
+        view.update(cx, |v, cx| {
+            let t = &mut v.model.transcript;
+            t.apply(&SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ResponseStart) });
+            t.apply(&SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::Thinking { text: "Weighing the seam.".into() }) });
+            v.sync_list();
+            v.list.scroll_to_end();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        beat(cx, w, &view);
+        let (id, key) = view.read_with(cx, |v, _| {
+            let item = v.model.transcript.items().last().expect("the thinking card");
+            assert_eq!(item.kind, synaps_client::transcript::ItemKind::Thinking, "{what}");
+            (item.id, v.life_key(item.id))
+        });
+        let built = |cx: &mut TestAppContext, f: &dyn Fn(&mut TestAppContext)| {
+            crate::glyph::BUILT.with(|b| *b.borrow_mut() = Some(Vec::new()));
+            f(cx);
+            let v = crate::glyph::BUILT.with(|b| b.borrow_mut().take()).unwrap_or_default();
+            v.into_iter().filter(|(k, _)| *k == key).map(|(_, asks)| asks).collect::<Vec<_>>()
+        };
+        let asks = built(cx, &|cx| frame(cx, &view));
+        assert!(!asks.is_empty() && asks.iter().all(|a| *a == thinking), "{what}: a card that thinks draws, asking {thinking}: {asks:?}");
+        assert!(VisualTestContext::from_window(w, cx).debug_bounds("life-Think").is_some(), "{what}: its indicator drawn");
+        // It finishes while watched (the turn ends): its change is recorded,
+        // and nothing is built for it.
+        let asks = built(cx, &|cx| {
+            view.update(cx, |v, cx| {
+                v.model.transcript.apply(&SessionEvent::Idle);
+                v.sync_list();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            frame(cx, &view);
+            beat(cx, w, &view);
+        });
+        assert_eq!(asks, Vec::<&str>::new(), "{what}: the finished card {id} built no indicator, asked nothing");
+        assert!(VisualTestContext::from_window(w, cx).debug_bounds("life-Think").is_none(), "{what}: it thinks no more");
+    }
+}
