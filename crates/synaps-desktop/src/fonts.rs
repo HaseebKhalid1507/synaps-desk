@@ -119,6 +119,8 @@ pub mod label {
     pub const OUTPUT: &str = "O U T P U T";
     pub const TTFT: &str = "T T F T";
     pub const TURN_AVG: &str = "T U R N   A V G";
+    /// A running turn's average: its ended calls'.
+    pub const ENDED_AVG: &str = "E N D E D   A V G";
     pub const CALLS: &str = "C A L L S";
     pub const THIS_TURN: &str = "T H I S   T U R N";
     pub const LAST_TURN: &str = "L A S T   T U R N";

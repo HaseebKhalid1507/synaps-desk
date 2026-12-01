@@ -36,6 +36,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{AppView, display, mono, section};
@@ -176,6 +177,16 @@ pub(crate) fn rate(r: Option<f64>) -> String {
     }
 }
 
+/// A turn's average rate.
+pub(crate) fn avg(a: f64) -> String {
+    format!("{a:.1} tok/s")
+}
+
+/// The context bar's fill: its share.
+pub(crate) fn fill(ratio: Option<f64>) -> f32 {
+    ratio.unwrap_or(0.).clamp(0., 1.) as f32
+}
+
 /// Seconds, as a latency: `0.84 s`, `12.3 s`, `125 s`.
 pub(crate) fn secs(s: f64) -> String {
     if s < 10. {
@@ -198,15 +209,21 @@ pub(crate) struct Shown {
     pub(crate) speed_est: bool,
     pub(crate) ttft: String,
     pub(crate) avg: String,
+    /// The average's key.
+    pub(crate) avg_label: &'static str,
     pub(crate) calls: String,
     /// The turn running (`THIS TURN`) or the last.
     pub(crate) turn_label: &'static str,
+    /// The turn's figures' scope, beside its label.
+    pub(crate) turn_note: &'static str,
     /// In, out, cache read, cache write; out may be `≈` (a call streaming).
     pub(crate) turn: [String; 4],
     /// `88.2k / 200k · 44.1%`, or why not.
     pub(crate) ctx: String,
     pub(crate) ratio: Option<f64>,
     pub(crate) session: [String; 5],
+    /// The session's figures' note, beside its label.
+    pub(crate) session_note: &'static str,
     pub(crate) summary: String,
 }
 
@@ -246,7 +263,9 @@ impl Shown {
             (false, Some(t)) => secs(t),
             (false, None) => DASH.into(),
         };
-        let avg = turn.and_then(|t| t.avg()).map_or_else(|| DASH.into(), |a| format!("{a:.1} tok/s"));
+        let avg = turn.and_then(|t| t.avg()).map_or_else(|| DASH.into(), avg);
+        let avg_label = label::TURN_AVG;
+        let turn_note = "";
         // Told only where every request of the turn was: none unbounded,
         // and one at least (a silent request, unbounded, is no event).
         let calls = turn.filter(|t| !t.unbounded).map(|t| t.calls + t.unreported).filter(|&n| n > 0);
@@ -291,7 +310,25 @@ impl Shown {
         let lead = if speed_est { format!("≈{} tok/s", speed.trim()) } else { format!("{} tok/s", speed.trim()) };
         // The context's share is the panel's CONTEXT figure, just above.
         let summary = format!("{lead} · TTFT {ttft}");
-        Shown { state, speed, speed_note, speed_est, ttft, avg, calls, turn_label, turn, ctx, ratio, session, summary }
+        let session_note = "";
+        Shown {
+            state,
+            speed,
+            speed_note,
+            speed_est,
+            ttft,
+            avg,
+            avg_label,
+            calls,
+            turn_label,
+            turn_note,
+            turn,
+            ctx,
+            ratio,
+            session,
+            session_note,
+            summary,
+        }
     }
 }
 
@@ -594,10 +631,17 @@ impl Render for RailStats {
 
 /// A key and its value, as the panel's other sections draw them.
 fn kv(key: &'static str, value: String, color: Hsla, sel: &'static str, p: &Palette) -> Div {
-    v_flex().flex_1().min_w_0().h(px(KV)).gap(px(KV - 2. * LINE)).overflow_hidden().child(display(key, size::D_S, p.dim_ch)).child({
-        let shown = value.clone();
-        mono(value, 13., color).debug_selector(move || format!("{sel} {shown}"))
-    })
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .h(px(KV))
+        .gap(px(KV - 2. * LINE))
+        .overflow_hidden()
+        .child(display(key, size::D_S, p.dim_ch).debug_selector(move || format!("{sel}-key {key}")))
+        .child({
+            let shown = value.clone();
+            mono(value, 13., color).debug_selector(move || format!("{sel} {shown}"))
+        })
 }
 
 impl RailStats {
@@ -693,10 +737,17 @@ impl RailStats {
             Line::Facts => row
                 .items_start()
                 .child(kv(label::TTFT, sh.ttft.clone(), p.ink, "live-ttft", p))
-                .child(kv(label::TURN_AVG, sh.avg.clone(), p.ink, "live-avg", p))
+                .child(kv(sh.avg_label, sh.avg.clone(), p.ink, "live-avg", p))
                 .child(kv(label::CALLS, sh.calls.clone(), p.ink, "live-calls", p))
                 .into_any_element(),
-            Line::TurnHead => row.child(display(sh.turn_label, size::D_S, p.prose_ch)).into_any_element(),
+            Line::TurnHead => row
+                .child(display(sh.turn_label, size::D_S, p.prose_ch))
+                .child(div().flex_1())
+                .when(!sh.turn_note.is_empty(), |r| {
+                    let note = sh.turn_note;
+                    r.child(mono(note, size::META, p.dim_ch).debug_selector(move || format!("live-turn-note {note}")))
+                })
+                .into_any_element(),
             Line::TurnKv => {
                 let [i, o, r, w] = sh.turn.clone();
                 row.items_start()
@@ -713,10 +764,11 @@ impl RailStats {
                     .child(mono(sh.ctx.clone(), size::META, p.dim_ch).debug_selector(move || format!("live-ctx {t}")))
                     .into_any_element()
             }
-            Line::Bar => {
-                let r = sh.ratio.unwrap_or(0.).clamp(0., 1.) as f32;
-                row.bg(p.edge).child(div().h_full().w(relative(r)).bg(gauge(sh.ratio, p))).into_any_element()
-            }
+            Line::Bar => row
+                .bg(p.edge)
+                .debug_selector(|| "live-bar".into())
+                .child(div().h_full().w(relative(fill(sh.ratio))).bg(gauge(sh.ratio, p)).debug_selector(|| "live-bar-fill".into()))
+                .into_any_element(),
             Line::Toggle => row
                 .id("right-live-parts")
                 .debug_selector(|| "live-parts-toggle".into())
@@ -790,7 +842,14 @@ impl RailStats {
                     .tooltip(move |window, cx| crate::overlay::tip(why.clone(), window, cx))
                     .into_any_element()
             }
-            Line::SessionHead => row.child(display(label::SESSION, size::D_S, p.prose_ch)).into_any_element(),
+            Line::SessionHead => row
+                .child(display(label::SESSION, size::D_S, p.prose_ch))
+                .child(div().flex_1())
+                .when(!sh.session_note.is_empty(), |r| {
+                    let note = sh.session_note;
+                    r.child(mono(note, size::META, p.dim_ch).debug_selector(move || format!("live-session-note {note}")))
+                })
+                .into_any_element(),
             Line::SessionKv => {
                 let [t, c, h, _, _] = sh.session.clone();
                 row.items_start()
@@ -823,7 +882,7 @@ impl RailStats {
 mod tests {
     use serde_json::json;
 
-    use super::{BAR, LINE, Line, PAD_B, PAD_T, ROW, STACK, Ui, height, plan, rate, secs};
+    use super::{BAR, LINE, Line, PAD_B, PAD_T, ROW, STACK, Ui, avg, fill, height, plan, rate, secs};
     use crate::contents::breakdown;
 
     #[test]
@@ -834,6 +893,25 @@ mod tests {
         assert_eq!(rate(None).chars().count(), 5);
         assert_eq!((rate(Some(84.25)), rate(Some(999.96))), (" 84.2".into(), " 1000".into()));
         assert_eq!((secs(0.842), secs(12.34), secs(125.)), ("0.84 s".into(), "12.3 s".into(), "125 s".into()));
+    }
+
+    /// Past its five places a rate says its bound, never a capped figure
+    /// (Shady #129 R6-B): up to 99,999.4 the figure, rounded; from 99,999.5
+    /// (which would round to six places) `>99k`, whatever it is.
+    #[test]
+    fn a_rate_past_its_box_says_its_bound() {
+        assert_eq!((rate(Some(99_998.6)), rate(Some(99_999.4))), ("99999".into(), "99999".into()));
+        for r in [99_999.5, 100_000., 200_000., 5e9] {
+            assert_eq!(rate(Some(r)), " >99k", "{r}");
+        }
+        assert_eq!((avg(99_999.4), avg(200_000.)), ("99999.4 tok/s".into(), ">99k tok/s".into()));
+    }
+
+    /// The bar fills to its share, and no further: a share past the window
+    /// is a full bar (its text says how far past).
+    #[test]
+    fn the_bar_fills_no_further_than_full() {
+        assert_eq!([fill(None), fill(Some(0.25)), fill(Some(1.0)), fill(Some(2.0))], [0., 0.25, 1., 1.]);
     }
 
     /// The height is its lines': the app keeps it, the view fills it.

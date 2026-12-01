@@ -33,6 +33,13 @@
 //! was heard live, every event since with it: never from a replay (a round
 //! checkpoint drops the replay's output and keeps the turn's start), nor
 //! across a lagged stream or a change of model.
+//!
+//! Round 7 (Shady #129 R6-A to R6-D): what a figure counts is what it says.
+//! CALLS is the responses the turn began (each `ResponseStart` heard), the
+//! open one with them; a running turn's prompt figures and average are its
+//! ended calls', and the section says so; a figure past its box says its
+//! bound, a share past the window its own percentage; TURN AVG's rule is
+//! the one its tests hold.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -431,6 +438,8 @@ fn the_turns_numbers_are_its_own() {
     let s = r.shown(5100);
     assert_eq!((s.avg.as_str(), s.calls.as_str()), ("—", "—"), "turn B has no average yet, nor a call: {s:?}");
     assert_eq!(speed(&s), ("100.0", "last call"), "the last call is A's, said so");
+    // Folded, the one line says it too (Shady #129 R6-C): not B's rate.
+    assert_eq!(s.summary, "100.0 tok/s last call · TTFT …", "{s:?}");
     r.live(5900, response_start());
     r.deltas(6000, 4, 100);
     let s = r.shown(6350);
@@ -446,6 +455,9 @@ fn the_turns_numbers_are_its_own() {
     r.live(8031, tool_result());
     let s = r.shown(8100);
     assert_eq!(speed(&s), ("—", "last call"), "the last call untimed: {s:?}");
+    // TURN AVG is the turn's, not its calls' rates averaged: the burst's
+    // 30 tokens and 30 ms count toward it (its own rate, under 50 ms, is
+    // not shown; the floor is on the turn's whole stream time, round 7).
     assert_eq!((s.calls.as_str(), s.avg.as_str()), ("2", "320.4 tok/s"), "330 tokens over 1.03 s: {s:?}");
 }
 
@@ -542,11 +554,11 @@ fn unmeasured(r: &Rig, what: &str) {
 /// One call ended inexact (ambiguous, or cut short): counted once; its
 /// output the estimate, its prompt and cache unknown, untimed; the turn
 /// has no average; the next turn's estimate calibrated as before (× 2).
-/// Once the turn ends it counts `then` calls (a response begun since and
-/// silent is one, round 6).
+/// It counts `then` calls, before the turn's end and after: a response
+/// begun since is one, at its start (round 7), silent or not (round 6).
 fn inexact(r: &mut Rig, at: u64, out: &str, then: &str, what: &str) {
     let s = r.shown(at);
-    assert_eq!((s.calls.as_str(), s.avg.as_str()), ("1", "—"), "{what}: {s:?}");
+    assert_eq!((s.calls.as_str(), s.avg.as_str()), (then, "—"), "{what}: {s:?}");
     assert_eq!(s.turn, ["—", out, "—", "—"].map(String::from), "{what}: {s:?}");
     assert_eq!(speed(&s), ("—", "last call"), "{what}: {s:?}");
     unmeasured(r, what);
@@ -1271,8 +1283,9 @@ fn a_response_begun_and_silent_is_a_call() {
 
 /// Its control: the silent response says its `Usage`, a real zero output.
 /// Two calls, exact: the turn's tokens both's, its average A's (B streamed
-/// nothing, for no time), the last call B's (no output, no rate), the
-/// context B's prompt. (An abort while A's tool runs, no response begun
+/// nothing, for no time: a reported zero adds neither tokens nor time to
+/// TURN AVG, and is no unknown either; round 7's rule), the last call B's
+/// (no output, no rate), the context B's prompt. (An abort while A's tool runs, no response begun
 /// after it, takes nothing of A: [`an_abort_after_a_whole_call_keeps_it`].)
 #[test]
 fn a_silent_response_with_its_usage_is_exact() {
@@ -1507,4 +1520,202 @@ fn a_dense_valid_response_is_downgraded_on_purpose() {
         r.live(5101, idle());
         inexact(&mut r, 5200, est, "1", &what);
     }
+}
+
+// ── Round 7 (Shady #129 R6-A): CALLS counts the responses begun ────────
+
+fn rev(r: &Rig) -> u64 {
+    r.m.lives[L].stats.pace.rev
+}
+
+/// CALLS is the responses the turn began, each told at its
+/// `ResponseStart` (the section draws it then): the open one with those
+/// that ended, waiting, streaming or holding its `Usage`; never told again
+/// at its end, however it ends. None begun is `—`.
+#[test]
+fn calls_count_the_responses_begun() {
+    for end in ["completes", "aborts", "says nothing"] {
+        let what = format!("B {end}");
+        let mut r = Rig::idle();
+        r.live(0, started());
+        assert_eq!(r.shown(100).calls, "—", "{what}: none begun");
+        let g = rev(&r);
+        r.live(900, response_start());
+        assert!(rev(&r) > g, "{what}: the section draws A's start");
+        assert_eq!(r.shown(950).calls, "1", "{what}: A begun, waiting");
+        r.deltas(1000, 11, 100);
+        assert_eq!(r.shown(1500).calls, "1", "{what}: A streams");
+        r.live(2000, usage(300));
+        assert_eq!(r.shown(2050).calls, "1", "{what}: A holds its Usage");
+        r.live(2001, tool_started());
+        assert_eq!(r.shown(2050).calls, "1", "{what}: A ended, counted once");
+        r.live(3000, tool_result());
+        let g = rev(&r);
+        r.live(3100, response_start());
+        assert!(rev(&r) > g, "{what}: the section draws B's start");
+        assert_eq!(r.shown(3150).calls, "2", "{what}: B begun, waiting");
+        if end != "says nothing" {
+            r.deltas(3200, 6, 100);
+            assert_eq!(r.shown(3650).calls, "2", "{what}: B streams");
+        }
+        match end {
+            "completes" => {
+                r.live(3800, usage(150));
+                assert_eq!(r.shown(3850).calls, "2", "{what}: B holds its Usage");
+                r.live(3801, idle());
+            }
+            "aborts" => r.live(3800, json!({"ev": "aborted", "context_saved": true})),
+            _ => r.live(3800, idle()),
+        }
+        let s = r.shown(4000);
+        assert_eq!((s.state, s.calls.as_str()), (State::Idle, "2"), "{what}: B counted once: {s:?}");
+    }
+}
+
+/// Where a response may have begun unheard, the count is not told: a
+/// response with no `ResponseStart` (its requests can't be told apart; not
+/// one more, nor the count before it), a lag, a replay's turn (its starts
+/// heard or not).
+#[test]
+fn calls_are_not_told_where_a_start_may_be_unheard() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 11, 100);
+    r.live(2000, usage(300));
+    r.live(2001, tool_result());
+    assert_eq!(r.shown(2050).calls, "1");
+    r.deltas(3000, 3, 100);
+    let s = r.shown(3250);
+    assert_eq!((s.state, s.calls.as_str()), (State::Streaming, "—"), "output with no start: {s:?}");
+
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    assert_eq!(r.shown(950).calls, "1");
+    r.live(1000, lagged());
+    assert_eq!(r.shown(1100).calls, "—", "a lag");
+
+    let mut r = Rig::new(true, &[], vec![env(1, 0, started()), env(2, 900, response_start()), env(3, 1000, text(40))]);
+    assert_eq!(r.shown(1100).calls, "—", "a replay's turn, its start in it");
+    r.live(2000, usage(300));
+    r.live(2001, tool_result());
+    r.live(2100, response_start());
+    assert_eq!(r.shown(2150).calls, "—", "its next response, heard live: still the replay's turn");
+}
+
+// ── Round 7 (Shady #129 R6-B): no figure saturates ─────────────────────
+
+/// A rate past the hero's five places says its bound, never a capped
+/// figure: 20,000 tokens over 100 ms is `>99k`, not `99999`; the turn's
+/// average the same; folded, the one line too.
+#[test]
+fn a_rate_over_the_cap_says_its_bound() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.live(1000, text(40));
+    r.live(1100, usage(20_000));
+    r.live(1101, idle());
+    let s = r.shown(1200);
+    assert_eq!(speed(&s), (">99k", "last call"), "{s:?}");
+    assert_eq!(s.speed.chars().count(), 5, "its box: {s:?}");
+    assert_eq!(s.avg, ">99k tok/s", "{s:?}");
+    assert_eq!(s.summary, ">99k tok/s last call · TTFT 1.00 s", "{s:?}");
+}
+
+/// A prompt measured past the model's window (the window shrank under it:
+/// the last measured prompt is kept across a change of model, main's
+/// rule): its share is its own, 200%, not 100%; only the bar's fill stops
+/// at the full width.
+#[test]
+fn a_prompt_over_the_window_reads_its_real_share() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 11, 100);
+    r.live(2000, usage_of(None, 99_010, 300));
+    r.live(2001, idle());
+    let s = r.shown(2100);
+    assert_eq!((s.ctx.as_str(), s.ratio), ("100k / 200k · 50.0%", Some(0.5)), "{s:?}");
+    r.live(
+        3000,
+        json!({"ev": "setting_changed", "applied": {"setting": "model", "ok": true,
+        "view": {"model": "anthropic/claude-sonnet-5", "thinking_level": "off", "reasoning_level": "off", "context_window": 50_000}}}),
+    );
+    let s = r.shown(3100);
+    assert_eq!((s.ctx.as_str(), s.ratio), ("100k / 50.0k · 200.0%", Some(2.0)), "{s:?}");
+    assert_eq!((crate::rail_stats::fill(s.ratio), crate::rail_stats::fill(Some(0.5))), (1.0, 0.5), "the bar's fill, bounded");
+    assert_eq!(r.m.lives[L].stats.context_ratio(), Some(2.0), "the main section's and the strip's share");
+}
+
+// ── Round 7 (Shady #129 R6-C, R6-D): scopes said, the average's rule ───
+
+/// While a turn runs, its prompt figures and its average are its ended
+/// calls' (the open call's prompt comes with its `Usage`), and the section
+/// says so: the average's key `ENDED AVG`, the turn's caption `ended
+/// calls`, `ended calls + ≈ open` once OUT holds the open call's estimate.
+/// The turn over, they are the whole turn's: `TURN AVG`, no caption.
+#[test]
+fn a_running_turns_figures_are_its_ended_calls() {
+    use crate::fonts::label;
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 12, 100);
+    r.live(2100, usage_of(None, 3010, 330));
+    r.live(2101, tool_started());
+    r.live(3000, tool_result());
+    r.live(3100, response_start());
+    let s = r.shown(3200);
+    assert_eq!(s.state, State::Running, "B waits for its first token: {s:?}");
+    assert_eq!((s.calls.as_str(), s.avg.as_str(), s.avg_label), ("2", "300.0 tok/s", label::ENDED_AVG), "{s:?}");
+    assert_eq!((s.turn_label, s.turn_note), (label::THIS_TURN, "ended calls"), "{s:?}");
+    assert_eq!(s.turn, ["3.0k", "330", "900", "90"].map(String::from), "A's alone: {s:?}");
+    assert_eq!(s.summary, "300.0 tok/s last call · TTFT 1.00 s", "{s:?}");
+    r.deltas(3300, 6, 100);
+    let s = r.shown(3850);
+    assert_eq!(s.state, State::Streaming, "{s:?}");
+    assert_eq!((s.calls.as_str(), s.avg.as_str(), s.avg_label), ("2", "300.0 tok/s", label::ENDED_AVG), "{s:?}");
+    assert_eq!((s.turn_label, s.turn_note), (label::THIS_TURN, "ended calls + ≈ open"), "{s:?}");
+    let open = r.m.lives[L].stats.pace.call_out().expect("B open");
+    assert_eq!(s.turn, ["3.0k".into(), format!("≈{}", 330 + open), "900".into(), "90".into()], "{s:?}");
+    r.live(4000, usage_of(None, 4010, 60));
+    r.live(4001, idle());
+    let s = r.shown(4100);
+    assert_eq!((s.calls.as_str(), s.avg.as_str(), s.avg_label), ("2", "216.7 tok/s", label::TURN_AVG), "390 over 1.8 s: {s:?}");
+    assert_eq!((s.turn_label, s.turn_note), (label::LAST_TURN, ""), "{s:?}");
+    assert_eq!(s.turn, ["7.0k", "390", "1.8k", "180"].map(String::from), "{s:?}");
+}
+
+/// TURN AVG's rule (round 7): the whole turn's calls that ended with
+/// their own `Usage`, each adding its output and its stream time (its
+/// first output to its `Usage`) whatever its own length; a reported zero
+/// adds nothing. It is `—` if any call ended without its own `Usage`
+/// (its output unknown), any had output but no stream time (a `Usage`
+/// billing output for a response that streamed none), any began with no
+/// `ResponseStart`, or the turn streamed under 50 ms in all.
+#[test]
+fn a_turn_average_withholds_what_it_cannot_time() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 11, 100);
+    r.live(2000, usage(300));
+    r.live(2001, tool_result());
+    assert_eq!(r.shown(2050).avg, "300.0 tok/s");
+    r.live(2100, response_start());
+    r.live(2200, usage(40));
+    r.live(2201, idle());
+    let s = r.shown(2300);
+    assert_eq!((s.calls.as_str(), s.turn[1].as_str(), s.avg.as_str()), ("2", "340", "—"), "40 billed, none streamed: no time: {s:?}");
+
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 3, 10);
+    r.live(1030, usage(30));
+    r.live(1031, idle());
+    let s = r.shown(1100);
+    assert_eq!((s.calls.as_str(), s.turn[1].as_str(), s.avg.as_str()), ("1", "30", "—"), "30 ms in all: {s:?}");
 }

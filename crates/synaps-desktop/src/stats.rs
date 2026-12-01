@@ -443,6 +443,12 @@ impl Stats {
             .and_then(|v| v.prompt_tokens.or_else(|| v.system_prompt.as_ref().map(|s| (s.len() as u64).div_ceil(crate::contents::BYTES))))
     }
 
+    /// What the keep-warm pings cost, when they cost anything (it is in
+    /// [`Stats::cost`]).
+    pub fn keepwarm_cost(&self) -> Option<f64> {
+        self.keepwarm.map(|(_, c)| c).filter(|&c| c > 0.)
+    }
+
     /// Context use, 0..=1, when both the prompt size and the window are known.
     pub fn context_ratio(&self) -> Option<f64> {
         let w = self.view.as_ref().map(|v| v.context_window).filter(|&w| w > 0)?;
@@ -615,6 +621,37 @@ mod tests {
         // A re-attach of the same session is live again.
         s.on_attached(&a);
         assert!(!s.detached);
+    }
+
+    /// COST is the daemon's whole spend for the session, keep-warm pings in
+    /// it (`ConversationSnapshot::keepwarm_cost`: "already in `cost`"), on
+    /// an attach and a digest alike; its tokens are the conversation's, the
+    /// pings' taken off. Known: a positive cost, or any with tokens (a real
+    /// zero); an older daemon's default `0.0` with no tokens is unknown
+    /// (Shady #129 R6-E).
+    #[test]
+    fn cost_is_the_sessions_whole_spend_keep_warm_in_it() {
+        let snap = |conv: Value| attached(json!({"type": "attached", "client": 2, "meta": {"id": "s"}, "conversation": conv}));
+        let mut s = Stats::default();
+        s.on_attached(&snap(json!({"api_messages": [], "cost": 0.35, "keepwarm_cost": 0.25,
+            "tokens": {"input": 100, "output": 50, "cache_read": 1900, "cache_creation": 100},
+            "keepwarm_tokens": {"input": 0, "output": 10, "cache_read": 1800, "cache_creation": 0}})));
+        assert_eq!((s.cost, s.keepwarm_cost()), (Some(0.35), Some(0.25)), "the attach: the whole spend, the pings' in it");
+        assert_eq!(s.tokens, Some(Tokens { input: 100, output: 40, cache_read: 100, cache_creation: 100 }), "the pings' tokens off");
+        let (e, raw) = ev(json!({"ev": "conversation", "digest": {"messages_len": 2, "messages_hash": 1, "cost": 0.5,
+            "tokens": {"input": 200, "output": 50, "cache_read": 1900, "cache_creation": 100}, "keepwarm_cost": 0.3,
+            "keepwarm_tokens": {"input": 0, "output": 10, "cache_read": 1800, "cache_creation": 0}}}));
+        s.on_session(&e, &raw);
+        assert_eq!((s.cost, s.keepwarm_cost()), (Some(0.5), Some(0.3)), "a digest: the same");
+        let mut s = Stats::default();
+        s.on_attached(&snap(json!({"api_messages": [], "cost": 0.5})));
+        assert_eq!((s.cost, s.tokens, s.keepwarm_cost()), (Some(0.5), None, None), "a positive cost, no tokens: known");
+        s.on_attached(&snap(
+            json!({"api_messages": [], "cost": 0.0, "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}}),
+        ));
+        assert_eq!(s.cost, Some(0.0), "a zero with tokens: a real zero");
+        s.on_attached(&snap(json!({"api_messages": []})));
+        assert_eq!((s.cost, s.keepwarm_cost()), (None, None), "an older daemon's defaults: unknown");
     }
 
     /// `RuntimeView` has carried `bash_max_timeout` since 2026-09

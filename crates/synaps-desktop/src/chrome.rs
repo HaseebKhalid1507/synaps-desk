@@ -1509,7 +1509,15 @@ impl AppView {
                 v_flex()
                     .items_center()
                     .gap(px(14.))
-                    .child(v_flex().items_center().child(display(pct, 13., q.prose_ch)).child(mono("%", size::META, q.dim_ch)))
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .child({
+                                let shown = pct.clone();
+                                display(pct, 13., q.prose_ch).debug_selector(move || format!("strip-pct {shown}"))
+                            })
+                            .child(mono("%", size::META, q.dim_ch)),
+                    )
                     .child(gauge)
                     .when(agent > 0, |d| {
                         d.child(mono(format!("◆{agent}"), size::META, q.acc).debug_selector(move || format!("strip-agent {agent}")))
@@ -2461,7 +2469,8 @@ impl AppView {
                             .child({
                                 let v = format!("{:.1}", r * 100.0);
                                 let c = glow(1, &v, if hot { p.err_ch } else { p.ink });
-                                display(v, 46., c).line_height(px(46.))
+                                let shown = v.clone();
+                                display(v, 46., c).line_height(px(46.)).debug_selector(move || format!("context-pct {shown}"))
                             })
                             .child(display("%", 16., p.dim_ch).line_height(px(16.)).pb(px(5.)))
                             .into_any_element(),
@@ -2514,10 +2523,16 @@ impl AppView {
                     })),
             )
             .child(
-                h_flex()
-                    .mt(px(22.))
-                    .child(div().flex_1().child(kv(label::CACHE_HIT, hit.clone(), true, glow(7, &hit, p.ink), p)))
-                    .child(div().flex_1().child(kv(label::COST, cost.clone(), true, glow(8, &cost, p.cost_ch), p))),
+                h_flex().mt(px(22.)).child(div().flex_1().child(kv(label::CACHE_HIT, hit.clone(), true, glow(7, &hit, p.ink), p))).child({
+                    let shown = cost.clone();
+                    div().flex_1().debug_selector(move || format!("tokens-cost {shown}")).child(kv(
+                        label::COST,
+                        cost.clone(),
+                        true,
+                        glow(8, &cost, p.cost_ch),
+                        p,
+                    ))
+                }),
             );
         // The prompt cache's countdown and keep-warm (`crate::warm`): once
         // either answer has come, from a daemon that answers the cache

@@ -731,6 +731,130 @@ fn matched_streams_draw_the_same_app_off(cx: &mut TestAppContext) {
     matched_streams_draw_the_same_app(cx, Level::Off);
 }
 
+// ── Shady #129 round 7: what each figure counts, on screen ─────────────
+
+/// A call of 500 tokens: its start and first output now, 4 more outputs
+/// 250 ms apart, its `Usage` and its tool (500 a second).
+fn call(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    heard(cx, w, view, vec![response_start(), text(400)]);
+    for _ in 0..4 {
+        wait(cx, w, view, 250);
+        heard(cx, w, view, vec![text(400)]);
+    }
+    heard(cx, w, view, vec![usage(500), tool_result()]);
+}
+
+/// While a turn runs LIVE says its figures are its ended calls' (R6-C), and
+/// CALLS counts B at its start (R6-A): A ended, B begun (waiting, then
+/// streaming): `2`, the average's key `ENDED AVG`, the turn's caption.
+/// The turn over: `TURN AVG`, no caption.
+#[gpui_kit::test]
+fn a_running_turn_says_its_figures_are_its_ended_calls(cx: &mut TestAppContext) {
+    use crate::fonts::label;
+    let (w, view) = quiet(cx, Level::Off);
+    heard(cx, w, &view, vec![started()]);
+    wait(cx, w, &view, 1000);
+    call(cx, w, &view);
+    assert!(has(cx, w, "live-calls 1".into()) && has(cx, w, "live-avg 500.0 tok/s".into()), "A");
+    heard(cx, w, &view, vec![response_start()]);
+    assert!(has(cx, w, "live-calls 2".into()), "B begun, waiting");
+    assert!(has(cx, w, format!("live-avg-key {}", label::ENDED_AVG)), "the average: A's, said so");
+    assert!(has(cx, w, "live-avg 500.0 tok/s".into()));
+    assert!(has(cx, w, "live-turn-note ended calls".into()), "the turn's figures: A's, said so");
+    assert!(has(cx, w, "live-turn-in 1.2k".into()) && has(cx, w, "live-turn-out 500".into()));
+    heard(cx, w, &view, vec![text(400)]);
+    wait(cx, w, &view, 250);
+    heard(cx, w, &view, vec![text(400)]);
+    assert!(has(cx, w, "live-state streaming".into()) && has(cx, w, "live-calls 2".into()), "B streams");
+    assert!(has(cx, w, "live-turn-note ended calls + ≈ open".into()), "OUT holds B's estimate");
+    assert!(has(cx, w, format!("live-avg-key {}", label::ENDED_AVG)));
+    heard(cx, w, &view, vec![usage(100), idle()]);
+    assert!(has(cx, w, "live-calls 2".into()), "B counted once");
+    assert!(has(cx, w, format!("live-avg-key {}", label::TURN_AVG)), "the turn's");
+    for note in ["ended calls", "ended calls + ≈ open"] {
+        assert!(!has(cx, w, format!("live-turn-note {note}")), "the turn over: no caption");
+    }
+}
+
+/// Folded, the one line keeps whose rate it is (R6-C): turn A at 250 a
+/// second, then turn B waiting: `250.0 tok/s last call`, not B's.
+#[gpui_kit::test]
+fn folded_the_last_calls_rate_says_so(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Off);
+    click(cx, w, "live-head");
+    heard(cx, w, &view, vec![started()]);
+    wait(cx, w, &view, 1200);
+    heard(cx, w, &view, vec![response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    heard(cx, w, &view, vec![usage(500), tool_result(), idle()]);
+    assert!(has(cx, w, "live-summary 250.0 tok/s last call · TTFT 1.20 s".into()), "A's");
+    heard(cx, w, &view, vec![started()]);
+    assert!(has(cx, w, "live-head".into()) && has(cx, w, "live-state waiting".into()));
+    assert!(has(cx, w, "live-summary 250.0 tok/s last call · TTFT …".into()), "B waits: A's rate, said so");
+}
+
+/// A prompt past the window (the window shrank under the last measured
+/// one) reads its own share in LIVE, the CONTEXT section and the folded
+/// panel's strip (R6-B); LIVE's bar stops full.
+#[gpui_kit::test]
+fn a_prompt_past_the_window_reads_its_share_everywhere(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Off);
+    let (c, model) = view.read_with(cx, |v, _| {
+        let s = &v.model.lives[v.panes.cur.live].stats;
+        (s.context.expect("the demo's call measured it"), s.view.as_ref().expect("a view").model.clone())
+    });
+    heard(
+        cx,
+        w,
+        &view,
+        vec![json!({"ev": "setting_changed", "applied": {"setting": "model", "ok": true,
+        "view": {"model": model, "thinking_level": "off", "reasoning_level": "off", "context_window": 50_000}}})],
+    );
+    let pct = c as f64 / 50_000. * 100.;
+    assert!(pct > 150., "{pct}");
+    let ctx = format!("live-ctx {} / 50.0k · {pct:.1}%", crate::stats::compact(c));
+    assert!(has(cx, w, ctx.clone()), "{ctx}");
+    assert!(has(cx, w, format!("context-pct {pct:.1}")), "the CONTEXT section's");
+    let (bar, fill) = (bounds(cx, w, "live-bar").expect("the bar"), bounds(cx, w, "live-bar-fill").expect("its fill"));
+    assert_eq!((fill.origin, fill.size.width), (bar.origin, bar.size.width), "full, no further");
+    view.update(cx, |v, cx| v.toggle_panel(false, cx));
+    settle(cx, w, 8);
+    assert!(has(cx, w, format!("strip-pct {pct:.0}")), "the folded panel's strip");
+}
+
+/// COST is the daemon's whole spend, the keep-warm pings' in it (R6-E):
+/// LIVE and the TOKENS section draw the same $0.35 of a snapshot whose
+/// pings cost $0.25 of it, and both say so; with no pings' cost, no word.
+#[gpui_kit::test]
+fn cost_says_keep_warm_is_in_it(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Off);
+    for sel in ["live-session-note cost incl. keep-warm", "tokens-note cost incl. keep-warm"] {
+        assert!(!has(cx, w, sel.into()), "the demo's pings cost nothing: {sel}");
+    }
+    let (seq, sid) = attachment(cx, &view);
+    let mut evs = crate::demo::attach(&sid, seq);
+    evs.truncate(1);
+    if let Some(synaps_client::Event::Attached { attached, reconnect, .. }) = evs.first_mut() {
+        attached.conversation.cost = 0.35;
+        attached.conversation.keepwarm_cost = 0.25;
+        attached.conversation.keepwarm_tokens = json!({"input": 0, "output": 10, "cache_read": 1800, "cache_creation": 0});
+        *reconnect = true;
+    }
+    let mut all = vec![synaps_client::Event::Reattaching { attach_seq: seq, session_id: sid, reason: "the link dropped".into() }];
+    all.extend(evs);
+    view.update(cx, |v, cx| v.apply_batch(all, cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    for sel in
+        ["live-session-cost $0.35", "tokens-cost $0.35", "live-session-note cost incl. keep-warm", "tokens-note cost incl. keep-warm"]
+    {
+        assert!(has(cx, w, sel.into()), "{sel}");
+    }
+}
+
 /// The bench: a session streams 50 deltas a second for 10 s at Full, the
 /// section open, then folded, then the panel's place gone (the control);
 /// then 10 s at rest. Each: the section's renders and their time, app
