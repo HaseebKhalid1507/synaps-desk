@@ -10489,6 +10489,9 @@ fn an_edge_light_is_the_layers_only_while_it_moves(cx: &mut TestAppContext) {
 fn a_finished_thinking_card_builds_no_indicator(cx: &mut TestAppContext) {
     use crate::motion::Level;
     use synaps_client::protocol::{LlmEvent, StreamEvent};
+    // Every case is run and said (a guard mutation fails each case whose
+    // finish would ask something: the tick and the frame are its demand).
+    let mut bad = Vec::new();
     for (layered, level, low, thinking) in [
         (true, Level::Full, false, "site"),
         (false, Level::Full, false, "tick"),
@@ -10537,7 +10540,14 @@ fn a_finished_thinking_card_builds_no_indicator(cx: &mut TestAppContext) {
             frame(cx, &view);
             beat(cx, w, &view);
         });
-        assert_eq!(asks, Vec::<&str>::new(), "{what}: the finished card {id} built no indicator, asked nothing");
+        if !asks.is_empty() {
+            bad.push(format!("{what}: the finished card {id} built an indicator, asking {asks:?}"));
+        }
+        let clock = crate::forms::Clock::of(key);
+        if view.read_with(cx, |v, _| v.fx.sites().iter().any(|s| s.clock == clock)) {
+            bad.push(format!("{what}: a layer site on the finished card's clock"));
+        }
         assert!(VisualTestContext::from_window(w, cx).debug_bounds("life-Think").is_none(), "{what}: it thinks no more");
     }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

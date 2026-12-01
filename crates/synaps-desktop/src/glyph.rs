@@ -485,9 +485,12 @@ thread_local! {
     /// Tests, while one listens: each edge light built ([`lane`]): down a
     /// row or along a tab, its state, and what it asked: `site` (the
     /// layer's), `tick` (the grid's next) or `none` (still, the frame's).
-    pub(crate) static LANES: std::cell::RefCell<Option<Vec<(bool, Option<crate::spinner::Show>, &'static str)>>> =
-        const { std::cell::RefCell::new(None) };
+    pub(crate) static LANES: std::cell::RefCell<Option<Vec<LaneAsk>>> = const { std::cell::RefCell::new(None) };
 }
+
+/// An edge light built (tests: [`LANES`]): vertical, its state, its ask.
+#[cfg(test)]
+pub(crate) type LaneAsk = (bool, Option<crate::spinner::Show>, &'static str);
 
 /// A round 2 form as the frame has it now: its clock, the instant and
 /// level, whether it moves (the layer takes it, if the window has one at
