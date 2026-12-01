@@ -654,6 +654,11 @@ mod tests {
         assert_eq!(s.cost, Some(0.0), "a zero with tokens: a real zero");
         s.on_attached(&snap(json!({"api_messages": []})));
         assert_eq!((s.cost, s.keepwarm_cost()), (None, None), "an older daemon's defaults: unknown");
+        s.on_attached(&snap(
+            json!({"api_messages": [], "cost": 0.1, "tokens": {"input": 100, "output": 50, "cache_read": 900, "cache_creation": 0},
+            "keepwarm_tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}}),
+        ));
+        assert_eq!((s.cost, s.keepwarm_cost()), (Some(0.1), None), "pings that cost nothing: no word of them");
     }
 
     /// `RuntimeView` has carried `bash_max_timeout` since 2026-09
