@@ -733,6 +733,22 @@ fn matched_streams_draw_the_same_app_off(cx: &mut TestAppContext) {
 
 // ── Shady #129 round 7: what each figure counts, on screen ─────────────
 
+/// The right panel at its narrowest: each caption `sels` holds inside the
+/// panel's padding (cut short, its label whole).
+fn captions_fit_narrow(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, sels: &[&str]) {
+    view.update(cx, |v, cx| {
+        v.panels.right_width = Some(crate::theme::RIGHT_WIDTHS.0);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let (at, _) = panel(cx, view);
+    assert!((f32::from(at.size.width) - f32::from(crate::theme::RIGHT_WIDTHS.0)).abs() < 2., "the panel at its narrowest: {at:?}");
+    for sel in sels {
+        let b = bounds(cx, w, sel).unwrap_or_else(|| panic!("{sel} drawn"));
+        assert!(f32::from(b.right()) <= f32::from(at.right()) - 24. + 0.5, "{sel}: {b:?} in {at:?}");
+    }
+}
+
 /// A call of 500 tokens: its start and first output now, 4 more outputs
 /// 250 ms apart, its `Usage` and its tool (500 a second).
 fn call(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
@@ -768,6 +784,7 @@ fn a_running_turn_says_its_figures_are_its_ended_calls(cx: &mut TestAppContext) 
     assert!(has(cx, w, "live-state streaming".into()) && has(cx, w, "live-calls 2".into()), "B streams");
     assert!(has(cx, w, "live-turn-note ended calls + ≈ open".into()), "OUT holds B's estimate");
     assert!(has(cx, w, format!("live-avg-key {}", label::ENDED_AVG)));
+    captions_fit_narrow(cx, w, &view, &["live-turn-note ended calls + ≈ open"]);
     heard(cx, w, &view, vec![usage(100), idle()]);
     assert!(has(cx, w, "live-calls 2".into()), "B counted once");
     assert!(has(cx, w, format!("live-avg-key {}", label::TURN_AVG)), "the turn's");
@@ -853,6 +870,7 @@ fn cost_says_keep_warm_is_in_it(cx: &mut TestAppContext) {
     {
         assert!(has(cx, w, sel.into()), "{sel}");
     }
+    captions_fit_narrow(cx, w, &view, &["live-session-note cost incl. keep-warm", "tokens-note cost incl. keep-warm"]);
 }
 
 /// The bench: a session streams 50 deltas a second for 10 s at Full, the
