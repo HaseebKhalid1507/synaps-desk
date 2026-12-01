@@ -31,14 +31,10 @@ fn running(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<crate::app
 /// A running rail row's glyph in `w`, in the style `s` (Reduced: its still,
 /// drawn in the app's frame and selected by its style's name).
 fn runs_in(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle) -> bool {
-    if s.family().v2() {
-        return painted(cx, w, &format!("spin-{}-Run", s.key())).is_some();
-    }
-    let key = s.family().key(crate::spinner::Pat::Run, None);
-    painted(cx, w, &format!("spin-{}-Run-{key}", s.key())).is_some()
+    painted(cx, w, &format!("spin-{}-Run", s.key())).is_some()
 }
 
-/// Lock until chosen; the row's value button opens its five choices, each
+/// Lock until chosen; the row's value button opens its three choices, each
 /// its family at rest; a pick applies at once to every window (its rail's
 /// running glyphs drawn in it, this window's and another's, nothing
 /// notified but the pick), closes the row, saves `"spinner"` and its
@@ -76,22 +72,29 @@ fn a_spinner_pick_applies_to_every_window_and_saves(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "saved-at spinner = saved 13:58"), "its receipt: when it was saved");
     // And back: each pick its own.
     click(cx, w, "dropdown spinner");
-    click(cx, w, "option spinner signal");
+    click(cx, w, "option spinner phosphor");
     saved(cx, &pg);
-    assert_eq!((style(), relaunch(&pg)), (SpinnerStyle::Signal, SpinnerStyle::Signal));
+    assert_eq!((style(), relaunch(&pg)), (SpinnerStyle::Phosphor, SpinnerStyle::Phosphor));
+    for retired in ["shift", "signal"] {
+        assert!(!drawn(cx, w, &format!("option spinner {retired}")), "{retired}: retired, not offered");
+    }
     crate::settings_saved::set_clock(None);
     set_style(SpinnerStyle::Lock);
 }
 
 /// The find reaches the row by what each family is called and is: its
-/// help names all five.
+/// help names all three (not the two retired).
 #[gpui_kit::test]
 fn the_find_reaches_the_spinner_row_by_a_familys_name(cx: &mut TestAppContext) {
     set_style(SpinnerStyle::Lock);
     let pg = page(cx, "spinner-find", NARROW);
-    for q in ["phosphor", "signal", "comet", "reticle"] {
+    for q in ["phosphor", "trace", "matrix", "reticle"] {
         find(cx, pg.w, q);
         assert!(drawn(cx, pg.w, "row app-spinner"), "{q}");
+    }
+    for q in ["signal", "level meter"] {
+        find(cx, pg.w, q);
+        assert!(!drawn(cx, pg.w, "row app-spinner"), "{q}: retired");
     }
 }
 
@@ -100,22 +103,22 @@ fn the_find_reaches_the_spinner_row_by_a_familys_name(cx: &mut TestAppContext) {
 /// nor saved. Red: `pinned()` is false.
 #[gpui_kit::test]
 fn a_spinner_pinned_by_the_run_is_read_only(cx: &mut TestAppContext) {
-    set_style(SpinnerStyle::Shift);
+    set_style(SpinnerStyle::Trace);
     set_pinned(true);
     let pg = page(cx, "spinner-pin", NARROW);
     let w = pg.w;
     find(cx, w, "spinner");
-    assert!(drawn(cx, w, "locked spinner = shift · set by $SYNAPS_DESK_SPINNER for this run"), "its value, and what set it");
+    assert!(drawn(cx, w, "locked spinner = trace · set by $SYNAPS_DESK_SPINNER for this run"), "its value, and what set it");
     assert!(!drawn(cx, w, "dropdown spinner"), "no button");
-    pg.view.update(cx, |v, cx| v.settings_pick(crate::settings_view::Pick::Spinner, "signal", cx));
+    pg.view.update(cx, |v, cx| v.settings_pick(crate::settings_view::Pick::Spinner, "phosphor", cx));
     saved(cx, &pg);
-    assert_eq!(style(), SpinnerStyle::Shift, "not applied");
+    assert_eq!(style(), SpinnerStyle::Trace, "not applied");
     assert_eq!(crate::theme::load_str(&pg.home.0, crate::spinner::SETTING), None, "nothing saved");
     set_pinned(false);
     set_style(SpinnerStyle::Lock);
 }
 
-/// The open row's five families are stills: at Full, opening them adds
+/// The open row's three families are stills: at Full, opening them adds
 /// no site to the beat layer, and two seconds with them on screen draw no
 /// app frame (0 repaints of their own; the demo's own running glyph is the
 /// layer's, as before).
@@ -137,7 +140,7 @@ fn the_spinner_choices_ask_for_no_frames(cx: &mut TestAppContext) {
     let (frames, sites) = quiet(cx);
     assert_eq!(frames, 0, "closed: no app frame");
     click(cx, w, "dropdown spinner");
-    assert!(drawn(cx, w, "spin-signal-preview"), "open");
+    assert!(drawn(cx, w, "spin-phosphor-preview"), "open");
     assert_eq!(quiet(cx), (0, sites), "open: no app frame, no site of its own");
 }
 
@@ -163,8 +166,9 @@ fn fill(cx: &mut TestAppContext, w: AnyWindowHandle, b: Bounds<Pixels>) -> Hsla 
 fn inside(cx: &mut TestAppContext, w: AnyWindowHandle, b: Bounds<Pixels>) -> Vec<Hsla> {
     cx.update_window(w, |_, window, _| {
         let k = window.scale_factor();
-        let (x0, y0) = (f32::from(b.origin.x) * k - 0.5, f32::from(b.origin.y) * k - 0.5);
-        let (x1, y1) = (f32::from(b.right()) * k + 0.5, f32::from(b.bottom()) * k + 0.5);
+        // A figure leaves its box by 2 px (NOTES v2: 20 px in the 16 px box).
+        let (x0, y0) = ((f32::from(b.origin.x) - 2.) * k - 0.5, (f32::from(b.origin.y) - 2.) * k - 0.5);
+        let (x1, y1) = ((f32::from(b.right()) + 2.) * k + 0.5, (f32::from(b.bottom()) + 2.) * k + 0.5);
         window
             .painted_quads()
             .iter()

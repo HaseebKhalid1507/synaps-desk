@@ -576,7 +576,7 @@ fn four_panes_at_rest_draw_nothing(cx: &mut TestAppContext) {
         assert_eq!(view.read_with(cx, |v, _| v.fx.frames()), f0, "at rest, {} ms on: a render", (i + 1) * 50);
     }
     let (sites, rail) = view.read_with(cx, |v, _| (v.fx.sites(), v.rail_width));
-    assert!(sites.iter().all(|s| s.beat.ten() && f32::from(s.origin.x) < rail), "{sites:?}");
+    assert!(sites.iter().all(|s| (s.beat.ten() || s.beat.rail_edge()) && f32::from(s.origin.x) < rail), "{sites:?}");
     // Each pane drew its own column, every one IDLE_CPU's list.
     view.read_with(cx, |v, _| {
         let n = v.panes.cur.disp.len();
@@ -4981,12 +4981,12 @@ fn the_drop_preview_glides_at_full_and_jumps_at_reduced_and_off(cx: &mut TestApp
 /// layer, is drawn under both in GPUI's composite: tinted by the veil, hidden
 /// where the backing is. In app frames and in beat-only frames (the app's
 /// frame and the preview replayed, the layer painting the next pose), over
-/// a second of poses. Lock and Phosphor.
+/// a second of poses. Each family.
 fn the_drop_preview_is_over_a_running_indicator(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) {
     use crate::beat::scene::{self, meet, rect, same, within};
     crate::spinner::set_style(style);
     // Round 2 draws sprites: the scene shows them as quads (spinner::probe_sprites).
-    crate::spinner::probe_sprites(style.family().v2());
+    crate::spinner::probe_sprites(true);
     let (window, view, client, _a, _attaches, _events) = on_a_in(cx, &format!("dnd-over-{}", style.key()), attached(A, None), (760., 800.));
     // One pane about 420 px wide (the rail at its widest): a row dropped on its edge
     // is refused (no room to split it), so the preview is the centre's
@@ -5168,16 +5168,6 @@ fn the_drop_preview_is_over_a_running_trace(cx: &mut TestAppContext) {
     the_drop_preview_is_over_a_running_indicator(cx, crate::spinner::SpinnerStyle::Trace);
 }
 
-#[gpui_kit::test]
-fn the_drop_preview_is_over_a_running_shift(cx: &mut TestAppContext) {
-    the_drop_preview_is_over_a_running_indicator(cx, crate::spinner::SpinnerStyle::Shift);
-}
-
-#[gpui_kit::test]
-fn the_drop_preview_is_over_a_running_signal(cx: &mut TestAppContext) {
-    the_drop_preview_is_over_a_running_indicator(cx, crate::spinner::SpinnerStyle::Signal);
-}
-
 /// Shady #120 R3 (the merge's crash, kept fixed): Settings drawn apart in
 /// its own cached pane while the rail's sessions run. The beats' frames
 /// (only those the app asks for: no app frame among them) paint poses of
@@ -5185,7 +5175,7 @@ fn the_drop_preview_is_over_a_running_signal(cx: &mut TestAppContext) {
 /// the pane. Then a redraw of the app's view for something
 /// else reuses the pane's cached paint (the pane isn't drawn): the scene
 /// range it recorded is still its own, so its quads are where they were,
-/// the same ones. Twice over. Lock and Phosphor.
+/// the same ones. Twice over. Each family.
 fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) {
     use crate::beat::scene::{self, rect, within};
     crate::spinner::set_style(style);
@@ -5241,9 +5231,7 @@ fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, styl
         let (f1, l1, r1) = meters(cx);
         assert_eq!(f1, f0, "{style:?}, round {round}: the beats drew app frames");
         assert!(l1 - l0 >= 6, "{style:?}, round {round}: the layer painted the poses ({})", l1 - l0);
-        if style.family().v2() {
-            assert!(poses.len() >= 6, "{style:?}, round {round}: the layer's sites, {} poses in a second", poses.len());
-        }
+        assert!(poses.len() >= 6, "{style:?}, round {round}: the layer's sites, {} poses in a second", poses.len());
         let _ = lens;
         assert_eq!(r1, r0, "{style:?}, round {round}: the beats drew Settings' pane");
         assert_eq!(own(cx), drawn_before, "{style:?}, round {round}: Settings' quads as they were, after the beats");
@@ -5271,16 +5259,6 @@ fn a_cached_view_pane_keeps_its_paint_across_phosphors_poses(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn a_cached_view_pane_keeps_its_paint_across_traces_poses(cx: &mut TestAppContext) {
     a_cached_view_pane_keeps_its_paint_across_poses(cx, crate::spinner::SpinnerStyle::Trace);
-}
-
-#[gpui_kit::test]
-fn a_cached_view_pane_keeps_its_paint_across_shifts_poses(cx: &mut TestAppContext) {
-    a_cached_view_pane_keeps_its_paint_across_poses(cx, crate::spinner::SpinnerStyle::Shift);
-}
-
-#[gpui_kit::test]
-fn a_cached_view_pane_keeps_its_paint_across_signals_poses(cx: &mut TestAppContext) {
-    a_cached_view_pane_keeps_its_paint_across_poses(cx, crate::spinner::SpinnerStyle::Signal);
 }
 
 /// Shady #48 r2 L1 and L2, finish gate #48 r2 N1 and N2: a rail row
@@ -7602,7 +7580,7 @@ fn nine_panes_at_rest_draw_nothing(cx: &mut TestAppContext) {
         assert_eq!(view.read_with(cx, |v, _| v.fx.frames()), f0, "at rest, {} ms on: a render", (i + 1) * 50);
     }
     let (sites, rail) = view.read_with(cx, |v, _| (v.fx.sites(), v.rail_width));
-    assert!(sites.iter().all(|s| s.beat.ten() && f32::from(s.origin.x) < rail), "{sites:?}");
+    assert!(sites.iter().all(|s| (s.beat.ten() || s.beat.rail_edge()) && f32::from(s.origin.x) < rail), "{sites:?}");
     view.read_with(cx, |v, _| {
         assert_eq!(v.panes.len(), 9);
         assert!(v.panes.iter().all(|p| !p.disp.is_empty()), "every pane's list built");

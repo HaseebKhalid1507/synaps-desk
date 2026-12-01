@@ -583,16 +583,13 @@ impl AppView {
         // its raised ground; its title is the tab default and it has no bar.
         let unfocused = self.panes.split() && self.panes.cur.id != self.panes.focused;
         let title_color = tab_title(st, view || kind == Kind::Worker, unfocused, k, p);
-        // NEEDS YOU first: a worker tab's session's prompt too. Its bar
-        // draws left to right over `base` (motion.md §6.3).
+        // NEEDS YOU first: a worker tab's session's prompt too. Its bar is
+        // the edge light's (spinners v2 §7): lit whole, breathing while its
+        // pings last, from when it came.
         let needs = st == State::NeedsYou;
-        let bar = if needs {
-            let since = fx.col(self.panes.cur.id).change(crate::motion::Tag::TabNeeds, id, 1, None).map(|c| c.0);
-            Some((p.warn_mark_ch, fx.draw(since, std::time::Duration::ZERO, crate::motion::BASE)))
-        } else {
-            fx.col(self.panes.cur.id).change(crate::motion::Tag::TabNeeds, id, 0, None);
-            (on && lit && !unfocused).then_some((p.you_bar, 1.))
-        };
+        let since =
+            fx.col(self.panes.cur.id).change(crate::motion::Tag::TabNeeds, id, u64::from(needs), None).filter(|_| needs).map(|c| c.0);
+        let bar = (!needs && on && lit && !unfocused).then_some(p.you_bar);
         // Hover and press (fluid.md §3.9): the fill on over `hover_in`, off
         // over `hover_out`; held, `press_ch` and the content 1 px down.
         let touch = self.panes.cur.id.salt(crate::motion::key(TOUCH, id));
@@ -627,6 +624,38 @@ impl AppView {
             Some(t) if t.kind == Kind::Worker => t.worker.as_ref().map_or(id, |w| glyph::worker_key(&w.handle)),
             Some(t) => t.session.as_deref().map_or(id, crate::rail::key_of),
             None => id,
+        };
+        // The edge light (spinners v2 §7): the tab's top, on its
+        // indicator's clock. A worker's ends flash it once (its glyph's
+        // change, recorded here); where the tab shows its own bar, only
+        // the bands.
+        let lane = {
+            let code = g.and_then(|g| Glyph::ALL.iter().position(|x| *x == g)).map_or(u64::MAX, |i| i as u64);
+            let turn = fx
+                .col(here)
+                .change(crate::motion::Tag::TabLane, id, code, None)
+                .and_then(|(at, prev)| Some(crate::forms::Turn { from: Glyph::ALL.get(prev as usize)?.show()?, old: mark_color, at }));
+            let show = if needs {
+                Some(crate::spinner::Show::Pat(crate::spinner::Pat::Needs))
+            } else if worker.is_some() {
+                g.and_then(Glyph::show)
+            } else {
+                glyph::lane_show(st)
+            };
+            let mark = if needs { p.warn_mark_ch } else { mark_color };
+            show.and_then(|show| {
+                let l = crate::forms::Lane {
+                    len: 0.,
+                    vertical: false,
+                    show: Some(show),
+                    ink: crate::spinner::Ink { mark, ground: fill.unwrap_or(p.chrome) },
+                    lit: bar.map(|_| crate::motion::mix(p.you_bar, p.ink, 0.6)),
+                    tones: crate::spinner::Tones::one(mark),
+                    since,
+                    turn,
+                };
+                glyph::lane(fx, l, clock_key)
+            })
         };
         // Its session's open agent cards (D3): a still dot.
         let dot = self.tab_dot(id, session.as_deref(), p, cx);
@@ -676,7 +705,8 @@ impl AppView {
             .border_color(p.hair)
             .cursor_pointer()
             .when_some(fill, |d, c| d.bg(c))
-            .when_some(bar, |d, (c, f)| d.child(div().absolute().top_0().left_0().w(px(((width - 1.) * f).max(0.))).h(px(2.)).bg(c)))
+            .when_some(bar, |d, c| d.child(div().absolute().top_0().left_0().w(px((width - 1.).max(0.))).h(px(2.)).bg(c)))
+            .children(lane)
             .child(
                 div().flex().flex_none().relative().top(px(dy)).child(match kind {
                     Kind::Settings => crate::views::gear(if on { p.you_bar } else { p.dim_ch }, None),

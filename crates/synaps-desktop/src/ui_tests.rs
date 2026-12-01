@@ -1902,7 +1902,8 @@ fn the_rails_lattices_and_its_fold_never_fight(cx: &mut TestAppContext) {
 
 /// Nothing runs in the column, the composer or the tray (Shady #17 M3,
 /// pinned): no display frame; no orbit; the only sites are the rail's
-/// running sessions' spinners (polish.md P1); and the only timer, if any,
+/// running sessions' spinners (polish.md P1) and their rows' edge lights
+/// (spinners v2 §7); and the only timer, if any,
 /// is theirs: the beat layer's, on the beat grid. Then, the rail's
 /// sessions at rest too, gate 3 exactly: no frame and no timer.
 fn only_the_rail_spins(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, what: &str) {
@@ -1911,7 +1912,7 @@ fn only_the_rail_spins(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entit
     let (sites, rail) = view.read_with(cx, |v, _| (v.fx.sites(), v.rail_width));
     let cards = sites.iter().filter(|s| s.beat.life(None)).count();
     assert_eq!(cards, 0, "{what}: a card's or the composer's lattice");
-    assert!(sites.iter().all(|s| s.beat.ten() && f32::from(s.origin.x) < rail), "{what}: {sites:?}");
+    assert!(sites.iter().all(|s| (s.beat.ten() || s.beat.rail_edge()) && f32::from(s.origin.x) < rail), "{what}: {sites:?}");
     let at = timer.expect("the demo's rail runs: its spinners' beat");
     assert!(!sites.is_empty(), "{what}: a timer with nothing on the layer");
     assert!(view.read_with(cx, |v, _| v.fx.on_ticks(at)), "{what}: the timer is the grid's, not 30 Hz or a frame's");
@@ -2806,51 +2807,6 @@ fn the_end_and_the_held_room_at_125_percent(cx: &mut TestAppContext) {
             }
         }
     }
-}
-
-/// The design gate of #23, S3: Needs you is the style's needs-you form
-/// everywhere (the tab strip's attention, the tray's stub, the rail), as
-/// the call's; in a round 1 family (Phosphor here) the strip's and the
-/// stub's ping once when the prompt comes in, then hold still (0 frames).
-/// Round 2's: [`needs_you_is_the_crosshair_and_pings_five_times`].
-#[gpui_kit::test]
-fn needs_you_is_the_plus_and_pings_once(cx: &mut TestAppContext) {
-    crate::spinner::set_style(crate::spinner::SpinnerStyle::Phosphor);
-    let (w, view, _events) = open(cx);
-    set_motion(cx, &view, crate::motion::Level::Full);
-    settle(cx, w, 8);
-    assert!(VisualTestContext::from_window(w, cx).debug_bounds("spin-phosphor-Needs-0").is_some(), "a still Needs you");
-    assert!(view.read_with(cx, |v, _| !v.model.transcript.pending_prompts().is_empty()), "a prompt waits");
-    let k = view.read_with(cx, |v, _| crate::glyph::needs_ping(&v.fx, true));
-    assert!(k.is_none(), "the prompt was there before: history never pings");
-    settle(cx, w, 8);
-    assert!(!motion_pending(cx, &view).0, "still: no frame");
-    // Shady #23 r3 L8: a prompt coming in while watched pings, the strip's
-    // attention and the tray's stub on the one instant, then holds still.
-    resolve_prompt(cx, &view);
-    wait(cx, w, &view, 1000);
-    assert!(view.read_with(cx, |v, _| crate::glyph::needs_ping(&v.fx, false)).is_none());
-    raise(cx, &view, 41);
-    fluid_frame(cx, w, &view);
-    fluid_frame(cx, w, &view);
-    let k = view.read_with(cx, |v, _| crate::glyph::needs_ping(&v.fx, true));
-    assert!(k.is_some_and(|k| k > 0. && k < 1.), "a prompt in while watched: a ping ({k:?})");
-    let mut vcx = VisualTestContext::from_window(w, cx);
-    let (strip, stub) = (vcx.debug_bounds("attention"), vcx.debug_bounds("needs-stub"));
-    // Both read the one instant (`needs_ping`'s key): together by construction.
-    assert!(strip.is_some() || stub.is_some(), "the strip's attention or the stub draws it");
-    assert!(motion_pending(cx, &view).0, "pinging: frames");
-    let mut frames = 0;
-    while view.read_with(cx, |v, _| crate::glyph::needs_ping(&v.fx, true)).is_some() {
-        fluid_frame(cx, w, &view);
-        frames += 1;
-        assert!(frames < 200, "the ping ends");
-    }
-    for f in 0..300 {
-        fluid_frame(cx, w, &view);
-        assert!(view.read_with(cx, |v, _| crate::glyph::needs_ping(&v.fx, true)).is_none(), "frame {f}: it pinged once");
-    }
-    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
 }
 
 /// Round 2 (NOTES v2 §3, Lock's crosshair): the window's Needs you (the
@@ -3798,11 +3754,9 @@ fn beats_repaint_only_the_layer(cx: &mut TestAppContext) {
     let sites = view.read_with(cx, |v, _| v.fx.sites());
     let scans = sites.iter().filter(|s| s.beat.ten() || s.beat.life(None)).count();
     assert!(scans >= 25, "the running glyphs on screen are the layer's: {scans}");
-    // Round 2: each its own clock (its key's, not its place's).
-    if crate::spinner::family().v2() {
-        let clocks: std::collections::HashSet<(u32, u64)> = sites.iter().map(|s| (s.clock.phase, s.clock.rate.to_bits())).collect();
-        assert!(clocks.len() >= 20, "{} clocks for {} sites", clocks.len(), sites.len());
-    }
+    // Each its own clock (its key's, not its place's).
+    let clocks: std::collections::HashSet<(u32, u64)> = sites.iter().map(|s| (s.clock.phase, s.clock.rate.to_bits())).collect();
+    assert!(clocks.len() >= 20, "{} clocks for {} sites", clocks.len(), sites.len());
     let (f0, l0) = frames(cx, &view);
     let p0 = view.read_with(cx, |v, _| v.fx.painted.borrow().len());
     // The timers armed (each once, however many ticks it waits): the
@@ -3830,7 +3784,7 @@ fn beats_repaint_only_the_layer(cx: &mut TestAppContext) {
     // ticks of each step, at most 22 in 64 ticks) and an app frame's, and
     // the running calls' clocks still tick on the app's frame, each second.
     // Round 2 (Lock now): every tick, 32 a second at most (NOTES v2 §1).
-    let budget = if crate::spinner::family().v2() { 16 * crate::spinner::PER_BEAT } else { 22 };
+    let budget = 16 * crate::spinner::PER_BEAT;
     assert!(l1 - l0 <= u64::from(budget) + (f1 - f0), "{} layer paints in 16 beats", l1 - l0);
     assert!(f1 > f0, "the clocks' second drew the app");
     assert_eq!(view.read_with(cx, |v, _| v.fx.sites().len()), sites.len(), "the cached frame keeps its sites");
@@ -4223,14 +4177,7 @@ fn the_beat_in_the_frame_spins_without_the_layer(cx: &mut TestAppContext) {
     running_without_a_clock_in_frame(cx, w, &view);
     let at = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.frame_tick());
     // Round 2's form has no pose keys: its tick is the frame's (`at`).
-    let drawn = |cx: &mut TestAppContext, k: Option<u32>| {
-        let sel = if crate::spinner::family().v2() {
-            "spin-lock-Run".to_string()
-        } else {
-            format!("spin-lock-Run-{}", crate::spinner::family().key(crate::spinner::Pat::Run, k))
-        };
-        VisualTestContext::from_window(w, cx).debug_bounds(sel.leak()).is_some()
-    };
+    let drawn = |cx: &mut TestAppContext, _k: Option<u32>| VisualTestContext::from_window(w, cx).debug_bounds("spin-lock-Run").is_some();
     let (f0, k0) = (frames(cx, &view).0, at(cx));
     assert!(drawn(cx, Some(k0)), "the pose of tick {k0} in the frame");
     assert_eq!(view.read_with(cx, |v, _| v.fx.wakes()), Some(crate::motion::Wake::App), "the timer wakes the app");
@@ -4291,74 +4238,50 @@ fn the_composers_lattice_steps_only_while_drawn(cx: &mut TestAppContext) {
     assert!(at.is_none_or(|t| view.read_with(cx, |v, _| v.fx.on_beats(t, 8))), "only a clock's second, or nothing");
 }
 
-/// Spinners (NOTES, Lock's release): a call finishing while watched plays
-/// its family's own change (the brackets turn once more and close, the
-/// tick writes on, lit, and cools); with the switch off (the fallback) the
-/// shared settle (the old form out, the tick on). Both land on the tick at
-/// rest, and the change never draws an empty box. Round 2 (Lock, the
-/// default): one choreography for every family, the resolve, on the
-/// layer (the switch is round 1's).
+/// Spinners (NOTES v2 §5): a call finishing while watched plays the one
+/// choreography every family shares, the resolve, on the beat layer (no
+/// part of it in the app's frame), never a blank site; it lands on the
+/// tick at rest, asking for nothing.
 #[gpui_kit::test]
 fn a_finished_call_plays_its_familys_change_or_not(cx: &mut TestAppContext) {
     use synaps_client::protocol::{LlmEvent, StreamEvent};
-    for turn in [true, false] {
-        let (w, view, _events) = open(cx);
-        set_motion(cx, &view, crate::motion::Level::Full);
-        view.update(cx, |v, _| {
-            v.client = None;
-            v.fx.turn_on_change.set(turn);
-        });
-        running_tools(cx, &view, 1);
-        for _ in 0..4 {
-            beat(cx, w, &view);
-        }
-        let id = view.read_with(cx, |v, _| v.model.transcript.items().last().map(|i| i.id)).expect("the call");
-        let has = |cx: &mut TestAppContext, sel: String| VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel)).is_some();
-        assert!(has(cx, format!("tool-status {id}")), "{turn}: its glyph");
-        view.update(cx, |v, cx| {
-            v.model.transcript.apply(&SessionEvent::Stream {
-                event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id: "ui-run-0".into(), result: "ok".into() }),
-            });
-            v.sync_list();
-            cx.notify();
-        });
-        cx.run_until_parked();
-        let mut seen = Vec::new();
-        let (v2, mut layer) = (crate::spinner::family().v2(), Vec::<String>::new());
-        for _ in 0..40 {
-            fluid_frame(cx, w, &view);
-            if v2 {
-                let now = view.read_with(cx, |v, _| {
-                    v.fx.sites().iter().filter_map(|s| crate::glyph::site_now(&v.fx, s)).map(|(c, p)| (c, p.is_empty())).collect::<Vec<_>>()
-                });
-                assert!(now.iter().all(|n| !n.1), "{turn}: a blank site on the layer");
-                for c in now.into_iter().filter_map(|n| n.0) {
-                    if !layer.contains(&c) {
-                        layer.push(c);
-                    }
-                }
-                continue;
-            }
-            assert!(!has(cx, "ink-0".into()), "{turn}: a blank frame");
-            for sel in ["spin-lock-own Pat(Run) Mark(Done)", "spin-lock-settle Pat(Run) Mark(Done)"] {
-                if !seen.contains(&sel) && has(cx, sel.to_string()) {
-                    seen.push(sel);
-                }
-            }
-        }
-        if v2 {
-            assert!(layer.iter().any(|c| c == "Resolve Pat(Run) Mark(Done)"), "{turn}: the resolve on the layer: {layer:?}");
-            assert!(seen.is_empty(), "{turn}: nothing of it in the app's frame: {seen:?}");
-        } else if turn {
-            assert_eq!(seen, ["spin-lock-own Pat(Run) Mark(Done)"], "Lock's release");
-        } else {
-            assert_eq!(seen, ["spin-lock-settle Pat(Run) Mark(Done)"], "the switch off: the shared settle");
-        }
-        // At rest: the tick, nothing asked for.
-        wait(cx, w, &view, 1200);
-        assert!(has(cx, "life-Done".to_string()), "{turn}: at rest");
-        assert!(!motion_pending(cx, &view).0, "{turn}: no frame at rest");
+    let (w, view, _events) = open(cx);
+    set_motion(cx, &view, crate::motion::Level::Full);
+    view.update(cx, |v, _| v.client = None);
+    running_tools(cx, &view, 1);
+    for _ in 0..4 {
+        beat(cx, w, &view);
     }
+    let id = view.read_with(cx, |v, _| v.model.transcript.items().last().map(|i| i.id)).expect("the call");
+    let has = |cx: &mut TestAppContext, sel: String| VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel)).is_some();
+    assert!(has(cx, format!("tool-status {id}")), "its glyph");
+    view.update(cx, |v, cx| {
+        v.model.transcript.apply(&SessionEvent::Stream {
+            event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id: "ui-run-0".into(), result: "ok".into() }),
+        });
+        v.sync_list();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let mut layer = Vec::<String>::new();
+    for _ in 0..40 {
+        fluid_frame(cx, w, &view);
+        let now = view.read_with(cx, |v, _| {
+            v.fx.sites().iter().filter_map(|s| crate::glyph::site_now(&v.fx, s)).map(|(c, p)| (c, p.is_empty())).collect::<Vec<_>>()
+        });
+        assert!(now.iter().all(|n| !n.1), "a blank site on the layer");
+        for c in now.into_iter().filter_map(|n| n.0) {
+            if !layer.contains(&c) {
+                layer.push(c);
+            }
+        }
+        assert!(!has(cx, "spin-lock-Resolve Pat(Run) Mark(Done)".into()), "nothing of it in the app's frame");
+    }
+    assert!(layer.iter().any(|c| c == "Resolve Pat(Run) Mark(Done)"), "the resolve on the layer: {layer:?}");
+    // At rest: the tick, nothing asked for.
+    wait(cx, w, &view, 1200);
+    assert!(has(cx, "life-Done".to_string()), "at rest");
+    assert!(!motion_pending(cx, &view).0, "no frame at rest");
 }
 
 /// The rail's sessions at rest (none busy, no workers) and the tray's
@@ -4468,7 +4391,8 @@ fn a_call_finishing_between_ticks_starts_its_change_on_the_layer(cx: &mut TestAp
             let (epoch, now) = view.read_with(cx, |v, _| (v.fx.grid_epoch(), v.fx.clock()));
             let at = |t: u32| epoch + TICK * t;
             let j = ((now - epoch).as_nanos() / TICK.as_nanos()) as u32 + 2;
-            // The turn's: its calls, its foot (16 px), its rail row and its tab.
+            // The turn's: its calls, its foot (16 px), its rail row and its
+            // tab, and their two edge lights.
             let moving = view.read_with(cx, |v, _| {
                 let paint = v.fx.layer_paint(j - 2);
                 let calls = paint
@@ -4480,7 +4404,7 @@ fn a_call_finishing_between_ticks_starts_its_change_on_the_layer(cx: &mut TestAp
                     .count();
                 (calls, paint.iter().filter(|p| p.1.is_some()).count())
             });
-            assert_eq!(moving, (2 + usize::from(beside), 4 + usize::from(beside)), "{what}: only the turn moves");
+            assert_eq!(moving, (2 + usize::from(beside), 6 + usize::from(beside)), "{what}: only the turn moves");
             let born = at(j) + std::time::Duration::from_millis(off);
             run_to(cx, &view, born);
             view.read_with(cx, |v, _| *v.fx.layer_log.borrow_mut() = Some(Vec::new()));
@@ -4677,13 +4601,11 @@ fn running_output_grows_a_line_at_a_time(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_failed_glyph_is_never_blank(cx: &mut TestAppContext) {
     use synaps_client::protocol::{LlmEvent, StreamEvent};
-    for turn in [true, false] {
+    {
+        let turn = "the break";
         let (w, view, _events) = open(cx);
         set_motion(cx, &view, crate::motion::Level::Full);
-        view.update(cx, |v, _| {
-            v.client = None;
-            v.fx.turn_on_change.set(turn);
-        });
+        view.update(cx, |v, _| v.client = None);
         running_tools(cx, &view, 1);
         for _ in 0..4 {
             beat(cx, w, &view);
@@ -4933,21 +4855,15 @@ fn a_watched_start_hands_the_cadence_back(cx: &mut TestAppContext, style: crate:
     use synaps_client::protocol::LlmEvent;
     let (w, view) = a_queued_call(cx, style);
     call_events(cx, w, &view, vec![LlmEvent::ToolStarted { tool_id: "ui-run-0".into() }]);
-    let key = style.key();
-    let own = format!("spin-{key}-own Pat(Queued) Pat(Run)");
-    // Round 2's start is the shared ignite, on the layer from its first frame.
+    // The start is the shared ignite, on the layer from its first frame.
     let starting = |cx: &mut TestAppContext| {
-        if style.family().v2() {
-            let ignite = "Ignite Pat(Queued) Pat(Run)";
-            view.read_with(cx, |v, _| {
-                v.fx.sites().iter().any(|s| crate::glyph::site_now(&v.fx, s).and_then(|n| n.0).as_deref() == Some(ignite))
-            })
-        } else {
-            VisualTestContext::from_window(w, cx).debug_bounds(own.clone().leak()).is_some()
-        }
+        let ignite = "Ignite Pat(Queued) Pat(Run)";
+        view.read_with(cx, |v, _| {
+            v.fx.sites().iter().any(|s| crate::glyph::site_now(&v.fx, s).and_then(|n| n.0).as_deref() == Some(ignite))
+        })
     };
     assert!(starting(cx), "{style:?}: its start plays");
-    // Past the start (Lock's 440 ms ignite, Phosphor's 250, Trace's 220, Signal's 200, Shift's 160).
+    // Past the start (the 440 ms ignite).
     for _ in 0..4 {
         beat(cx, w, &view);
     }
@@ -4985,76 +4901,6 @@ fn a_watched_start_hands_phosphors_cadence_back_to_the_layer(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn a_watched_start_hands_traces_cadence_back_to_the_layer(cx: &mut TestAppContext) {
     a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Trace);
-}
-
-#[gpui_kit::test]
-fn a_watched_start_hands_shifts_cadence_back_to_the_layer(cx: &mut TestAppContext) {
-    a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Shift);
-}
-
-#[gpui_kit::test]
-fn a_watched_start_hands_signals_cadence_back_to_the_layer(cx: &mut TestAppContext) {
-    a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Signal);
-}
-
-/// Shady #127 P2-2, in the window: under Shift and Signal (round 1 until
-/// PR D), a spawn card whose worker finishes or is cancelled hands the
-/// spinner its state as it is (workers: the routing), and every frame of
-/// the change, from its first, is the one from running: what it painted
-/// is what the running change paints at that instant, from the same tick.
-/// Each at two points of the grid. (A thinking card that finishes draws no
-/// glyph, "thinking done says nothing": its change is the seam's,
-/// `spinner::tests::a_round_1_change_reads_thinking_and_workers_as_running`.)
-#[gpui_kit::test]
-fn shift_and_signal_finish_workers_as_running(cx: &mut TestAppContext) {
-    use crate::spinner::{CHANGES, Change, Outcome, Pat, Recorder, Show, SpinnerStyle};
-    let rows = |status: &str| {
-        serde_json::json!({"ev": "subagent_rows", "rows": [{"subagent_id": 1, "agent_name": "scout", "status": status,
-            "cancel_requested": false, "elapsed_secs": 2.0, "finished_elapsed": 3.0, "step": "", "tools": 1}]})
-    };
-    let alias = |s: Show| matches!(s, Show::Pat(Pat::Think | Pat::Workers));
-    let run = |s: Show| if alias(s) { Show::Pat(Pat::Run) } else { s };
-    for style in [SpinnerStyle::Shift, SpinnerStyle::Signal] {
-        for (status, to) in [("completed", Outcome::Done), ("cancelled", Outcome::Cancelled)] {
-            for late in [0u64, 170] {
-                let what = format!("{style:?}: workers to {to:?}, {late} ms on");
-                let (w, view, _events) = open(cx);
-                crate::spinner::set_style(style);
-                set_motion(cx, &view, crate::motion::Level::Full);
-                life_worker(cx, w, &view);
-                assert!(VisualTestContext::from_window(w, cx).debug_bounds("life-Workers").is_some(), "{what}: the spawn card, workers");
-                wait(cx, w, &view, late);
-                CHANGES.with(|l| *l.borrow_mut() = Some(Vec::new()));
-                local(cx, &view, vec![rows(status)]);
-                for _ in 0..40 {
-                    fluid_frame(cx, w, &view);
-                }
-                let log = CHANGES.with(|l| l.borrow_mut().take()).unwrap_or_default();
-                let mine: Vec<_> = log
-                    .iter()
-                    .filter(|p| p.n == crate::glyph::LIFE && p.ch.from == Show::Pat(Pat::Workers) && p.ch.to == Show::Mark(to))
-                    .collect();
-                assert!(mine.len() >= 2, "{what}: the card's change, from workers: {} frames", mine.len());
-                assert!(mine[0].t < std::time::Duration::from_millis(8), "{what}: from its first frame: {:?}", mine[0].t);
-                assert!(mine[0].ch.old_tick.is_some(), "{what}: from where it was");
-                for p in log.iter().filter(|p| alias(p.ch.from) || alias(p.ch.to)) {
-                    let ch = Change { from: run(p.ch.from), to: run(p.ch.to), ..p.ch };
-                    let mut r = Recorder::new(1.);
-                    let moving = crate::spinner::change(&mut r, p.n, &ch, p.t, p.level, p.own);
-                    assert_eq!(
-                        (&p.prims, p.moving),
-                        (&r.prims, moving),
-                        "{what}: {} px {:?} to {:?} at {:?}: as from running",
-                        p.n,
-                        p.ch.from,
-                        p.ch.to,
-                        p.t
-                    );
-                }
-            }
-        }
-    }
-    crate::spinner::set_style(SpinnerStyle::Lock);
 }
 
 /// Shady #120 P2-1 (NOTES' change policy: "Off and low power: the new
@@ -5111,16 +4957,6 @@ fn low_power_draws_phosphors_changes_still(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn low_power_draws_traces_changes_still(cx: &mut TestAppContext) {
     low_power_changes(cx, crate::spinner::SpinnerStyle::Trace);
-}
-
-#[gpui_kit::test]
-fn low_power_draws_shifts_changes_still(cx: &mut TestAppContext) {
-    low_power_changes(cx, crate::spinner::SpinnerStyle::Shift);
-}
-
-#[gpui_kit::test]
-fn low_power_draws_signals_changes_still(cx: &mut TestAppContext) {
-    low_power_changes(cx, crate::spinner::SpinnerStyle::Signal);
 }
 
 /// Shady #17 M1 (motion.md §5.3): the link lost mid-turn, the window is
@@ -6508,7 +6344,7 @@ fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate:
     use crate::beat::scene::{self, Rect, meet, rect, same, within};
     crate::spinner::set_style(style);
     // Round 2 draws sprites: the scene shows them as quads (spinner::probe_sprites).
-    crate::spinner::probe_sprites(style.family().v2());
+    crate::spinner::probe_sprites(true);
     let (w, view, _events) = open(cx);
     set_motion(cx, &view, crate::motion::Level::Full);
     settle(cx, w, 4);
@@ -6643,16 +6479,6 @@ fn an_idle_lead_covers_traces_glyphs_it_passes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn an_idle_lead_covers_shifts_glyphs_it_passes(cx: &mut TestAppContext) {
-    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Shift, false);
-}
-
-#[gpui_kit::test]
-fn an_idle_lead_covers_signals_glyphs_it_passes(cx: &mut TestAppContext) {
-    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Signal, false);
-}
-
-#[gpui_kit::test]
 fn a_running_lead_covers_locks_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
     a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Lock, true);
 }
@@ -6665,16 +6491,6 @@ fn a_running_lead_covers_phosphors_glyphs_and_keeps_its_own(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn a_running_lead_covers_traces_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
     a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Trace, true);
-}
-
-#[gpui_kit::test]
-fn a_running_lead_covers_shifts_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
-    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Shift, true);
-}
-
-#[gpui_kit::test]
-fn a_running_lead_covers_signals_glyphs_and_keeps_its_own(cx: &mut TestAppContext) {
-    a_lead_row_covers_the_glyphs_it_passes(cx, crate::spinner::SpinnerStyle::Signal, true);
 }
 
 /// motion.md §6.8: a theme change cross-fades the palette over `slow`
@@ -10574,13 +10390,13 @@ fn a_running_sessions_row_and_tab_light_their_edges(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         })
     };
-    let on = lanes(cx);
-    let row = on.iter().find(|(_, _, l)| l.vertical).expect("the rail row's edge light on the layer");
-    let tab = on.iter().find(|(_, _, l)| !l.vertical).expect("the tab's edge light on the layer");
     let clock = view.read_with(cx, |v, _| {
         let id = v.model.sessions.iter().find(|s| v.model.is_shown(&s.id)).map(|s| s.id.clone()).expect("the shown session");
         crate::forms::Clock::of(crate::rail::key_of(&id))
     });
+    let on = lanes(cx);
+    let row = on.iter().find(|(_, s, l)| l.vertical && s.clock == clock).expect("the rail row's edge light on the layer");
+    let tab = on.iter().find(|(_, s, l)| !l.vertical && s.clock == clock).expect("the tab's edge light on the layer");
     for (what, (_, s, l)) in [("row", row), ("tab", tab)] {
         assert_eq!(l.show, Some(Show::Pat(Pat::Run)), "{what}: working");
         assert!(l.lit.is_some(), "{what}: it already shows a bar, so only the bands");
@@ -10598,7 +10414,11 @@ fn a_running_sessions_row_and_tab_light_their_edges(cx: &mut TestAppContext) {
             for p in prims {
                 let crate::spinner::Prim::Quad(x, y, w, h, _) = p else { panic!("tick {tick}: a quad: {p:?}") };
                 let (along, across, len, thick) = if l.vertical { (*y, *x, *h, *w) } else { (*x, *y, *w, *h) };
-                assert!(along >= 0. && along + len <= l.len + 0.01 && across == 0. && thick == 2., "tick {tick}: {p:?} on the {} px bar", l.len);
+                assert!(
+                    along >= 0. && along + len <= l.len + 0.01 && across == 0. && thick == 2.,
+                    "tick {tick}: {p:?} on the {} px bar",
+                    l.len
+                );
             }
             drew[k] |= !prims.is_empty();
         }

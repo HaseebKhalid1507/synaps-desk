@@ -245,7 +245,13 @@ fn is_the_mocks(fam: &dyn crate::spinner::Family, mock: &str) {
         }
     }
     assert!(lines > 1200, "{lines} lines");
-    assert!(bad.is_empty(), "{:?}: {} of {lines} lines differ:\n{}", fam.style(), bad.len(), bad.iter().take(6).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{:?}: {} of {lines} lines differ:\n{}",
+        fam.style(),
+        bad.len(),
+        bad.iter().take(6).cloned().collect::<Vec<_>>().join("\n")
+    );
 }
 
 /// NOTES v2: three families, not five. Shift and Signal are retired: a
@@ -262,9 +268,14 @@ fn shift_and_signal_are_retired_to_lock() {
     assert_eq!(SpinnerStyle::resolve(None, Some("phosphor")).0, SpinnerStyle::Phosphor);
     assert_eq!(SpinnerStyle::resolve(None, Some("trace")).0, SpinnerStyle::Trace);
     assert_eq!(SpinnerStyle::resolve(None, Some("comet")).1.len(), 1, "a name it never knew is still said");
+    // Round 2's forms (a family is its `draw`): every one draws each.
     for s in SpinnerStyle::ALL {
-        assert!(s.family().v2(), "{s:?} draws round 2's forms");
         assert_eq!(s.family().style(), s);
+        for p in Pat::ALL {
+            let mut r = Recorder::new(1.);
+            crate::spinner::pose_of(s.family(), &mut r, 16., p, Some(40), Ink { mark: hex(0xffffff), ground: ground() });
+            assert!(!r.prims.is_empty(), "{s:?} draws {p:?}");
+        }
     }
 }
 
@@ -646,35 +657,35 @@ fn no_change_has_an_empty_frame() {
     let at = epoch + Duration::from_secs(20);
     let mut blank = Vec::new();
     for fam in families() {
-    for level in [Level::Full, Level::Reduced] {
-        for n in [16., 10.] {
-            for from in states() {
-                for to in states() {
-                    let Some((_, dur)) = crate::forms::kind(from, to, level) else { continue };
-                    let f = Form {
-                        n,
-                        show: to,
-                        ink: Ink { mark: hex(0xf0e0d0), ground: ground() },
-                        tones: tones(),
-                        gk: 0.,
-                        since: Some(at),
-                        turn: Some(Turn { from, old: hex(0xd0f0e0), at }),
-                        hold: false,
-                    };
-                    let mut t = Duration::ZERO;
-                    while t <= dur + Duration::from_millis(5) {
-                        let now = Now { at: at + t, epoch, level, ambient: level == Level::Full };
-                        let mut p = Probe::new(ground());
-                        render(&mut p, fam, &f, clock(), &now);
-                        if p.lit == 0 {
-                            blank.push(format!("{:?} {level:?} {n} {from:?} → {to:?} at {t:?}", fam.style()));
+        for level in [Level::Full, Level::Reduced] {
+            for n in [16., 10.] {
+                for from in states() {
+                    for to in states() {
+                        let Some((_, dur)) = crate::forms::kind(from, to, level) else { continue };
+                        let f = Form {
+                            n,
+                            show: to,
+                            ink: Ink { mark: hex(0xf0e0d0), ground: ground() },
+                            tones: tones(),
+                            gk: 0.,
+                            since: Some(at),
+                            turn: Some(Turn { from, old: hex(0xd0f0e0), at }),
+                            hold: false,
+                        };
+                        let mut t = Duration::ZERO;
+                        while t <= dur + Duration::from_millis(5) {
+                            let now = Now { at: at + t, epoch, level, ambient: level == Level::Full };
+                            let mut p = Probe::new(ground());
+                            render(&mut p, fam, &f, clock(), &now);
+                            if p.lit == 0 {
+                                blank.push(format!("{:?} {level:?} {n} {from:?} → {to:?} at {t:?}", fam.style()));
+                            }
+                            t += Duration::from_millis(5);
                         }
-                        t += Duration::from_millis(5);
                     }
                 }
             }
         }
-    }
     }
     assert!(blank.is_empty(), "{} blank frames: {:?}", blank.len(), &blank[..blank.len().min(8)]);
 }
@@ -707,8 +718,6 @@ fn put(fx: &std::rc::Rc<Motion>, f: Form, key: u64) {
         fx.site(crate::motion::Site {
             origin: gpui_kit::point(gpui_kit::px(40.), gpui_kit::px(key as f32 % 700.)),
             mask: gpui_kit::ContentMask { bounds: b },
-            mark: f.ink.mark,
-            ground: f.ink.ground,
             beat: crate::motion::Beat::Form(f),
             clock: Clock::of(key),
         });

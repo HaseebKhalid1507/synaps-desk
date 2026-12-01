@@ -655,7 +655,7 @@ pub(crate) const APP_ROWS: [(&str, &str, &str); crate::settings_saved::APP_KEYS]
     (
         "Spinner",
         crate::spinner::SETTING,
-        "How every running, queued and waiting indicator draws: lock (a reticle), phosphor (the lattice), trace (a comet round the square), shift (a block walking its quarters) or signal (a level meter).",
+        "How every running, queued and waiting indicator draws: lock (a reticle), phosphor (an LED matrix) or trace (light round a square track).",
     ),
     (
         "Card notifications",

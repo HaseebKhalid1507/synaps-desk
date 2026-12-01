@@ -386,13 +386,16 @@ pub(crate) mod tests {
         std::iter::once(None).chain(PRESETS.iter().map(|p| Some(p.1))).chain([0x000000, 0xffffff, 0x777777, 0x1a2a6c].map(Some)).collect()
     }
 
-    /// A spinner style's preview on `g`: the strokes it draws at full
-    /// strength (its mark's colour), and every colour it draws.
+    /// A spinner style's preview on `g`: its strokes in its mark's
+    /// colour, at full strength (the colour the floor is on: Lock's and
+    /// Trace's still draw it whole; Phosphor's, the mock's, lights no cell
+    /// whole, its brightest at 0.71), and every colour it draws.
     pub(crate) fn preview(s: SpinnerStyle, mark: Hsla, g: Hsla) -> (Vec<Hsla>, Vec<Hsla>) {
         let mut rec = Recorder::new(1.);
         crate::spinner::pose_of(s.family(), &mut rec, LIFE, Pat::Run, None, Ink { mark, ground: g });
         let all: Vec<Hsla> = rec.prims.iter().filter(|x| matches!(x, Prim::Quad(..) | Prim::Sprite(..))).map(Prim::color).collect();
-        (all.iter().copied().filter(|c| near(*c, mark)).collect(), all)
+        let strokes = all.iter().map(|c| Hsla { a: mark.a, ..*c }).filter(|c| near(*c, mark)).collect();
+        (strokes, all)
     }
 
     /// A theme file (`parse_theme_file`, over the default) whose prose
