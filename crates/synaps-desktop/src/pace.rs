@@ -4,6 +4,9 @@
 //! is exact only when every input to it is of the same call or turn and
 //! was seen whole; else it is unknown (`None`), never borrowed.
 //!
+//! - **A call** is one model response: from its start (`ResponseStart`,
+//!   or its first output where the daemon sends none) to the next
+//!   response's start, a tool's event, or the turn's end.
 //! - **While a call streams** the rate is an estimate: the streamed text,
 //!   thinking and tool input in bytes, [`BYTES_PER_TOKEN`] to a token,
 //!   over the last [`WINDOW`] in [`SLOT`] buckets, from the call's first
@@ -12,21 +15,24 @@
 //!   and the call's own rate becomes the real one: its `output_tokens` over
 //!   its stream's time (its first output to its `Usage`, on the daemon's
 //!   clock where both have its time).
-//! - **Whose a `Usage` is.** One naming another model is another call's (a
-//!   worker's, a compaction's); one heard while no call streams is too (a
-//!   keep-warm ping's, a worker's under the session's model). One heard
-//!   while a call streams is taken as its end, *held* until a boundary
-//!   confirms it (a tool, the next response, the turn's end, or output
-//!   again after [`STALE`]); output again sooner says it was another's (a
-//!   keep-warm ping sent while the response streams, forwarded unnamed) and
-//!   the call goes on. A held `Usage` is shown once the call is no longer
-//!   streaming ([`Pace::settled`]).
+//! - **Whose a `Usage` is**, told by the wire alone, never by a pause. One
+//!   naming another model is another call's (a worker's, a compaction's);
+//!   one heard while no call is open is too (a worker's under the session's
+//!   model, in a tool's run). One heard while a call is open is *held* as
+//!   its own, and is its own when the call ends with it alone: at the next
+//!   response's start, a tool's event, the turn's end (the daemon sends a
+//!   response's one `Usage` after its last output, before any of those). A
+//!   call that hears a second, or output after one, can't tell its own from
+//!   another's (a worker's, unnamed or under the session's model): it is
+//!   *ambiguous*, counted once, its output the estimate, its rate, prompt
+//!   and calibration none. Nothing held is shown, or measures the prompt
+//!   ([`Pace::confirmed`]), before its call ends.
 //! - **A turn** runs from `TurnStarted` to `Idle` (or an abort, an end):
 //!   its time to first token, its calls' `Usage` summed, and its average
 //!   rate (its calls' output over their stream time). It is *whole* when
 //!   seen from its start with every call of it told apart; else its
 //!   numbers are unknown. A call that ends without its `Usage` (an abort, a
-//!   retry) is counted, its output only estimated.
+//!   retry) or ambiguous is counted, its output only estimated.
 //! - **An attach** ([`Pace::on_attached`]) keeps nothing of a turn or a
 //!   call: what was running may have ended, or another may run, unseen. It
 //!   reads the snapshot's replay (the turn's events since its last round,
@@ -46,8 +52,8 @@ use synaps_client::protocol::{LlmEvent, SessionEvent, SessionStreamEvent, Stream
 /// The live rate's window.
 pub(crate) const WINDOW: Duration = Duration::from_secs(2);
 /// A call streams while its last output is under this old: past it the
-/// rate stands still (and the section's tick stops) until output again. A
-/// held `Usage` with output again sooner was another call's.
+/// rate stands still (and the section's tick stops) until output again.
+/// The tick's, never whose a `Usage` is.
 pub(crate) const STALE: Duration = Duration::from_millis(750);
 /// Its buckets.
 pub(crate) const SLOT: Duration = Duration::from_millis(250);
@@ -178,16 +184,20 @@ impl Turn {
     }
 }
 
-/// The call streaming now.
+/// The call open now.
 #[derive(Clone, Copy, Debug)]
 struct Call {
-    first: Stamp,
+    /// Its first output (`None`: none yet).
+    first: Option<Stamp>,
     /// Estimated tokens so far (calibrated as they came).
     est: f64,
-    /// Seen from its first output.
+    /// Seen from its start.
     whole: bool,
-    /// The `Usage` taken for its end, until confirmed.
+    /// The one `Usage` heard while it is open: its own if it ends so.
     held: Option<(Used, Stamp)>,
+    /// It heard a second `Usage`, or output after one: its own can't be
+    /// told apart.
+    ambiguous: bool,
 }
 
 /// The last call that ended: its real rate, or none to be had.
@@ -224,6 +234,12 @@ pub struct Pace {
     replaying: bool,
     /// Moves when what the section shows changes, but the live rate.
     pub rev: u64,
+    /// The last call that ended with its own `Usage`: its tokens (its
+    /// prompt's measure), and a count that moves with each.
+    pub confirmed: Option<Used>,
+    pub confirmed_rev: u64,
+    /// Moves with each call opened.
+    pub opened: u64,
 }
 
 /// Whether a `Usage` may be the session's own call's: not when it names
@@ -237,10 +253,9 @@ fn own(e: &Value, model: Option<&str>) -> bool {
 
 impl Pace {
     /// A live session event (never a replay), heard at `now`; `ts` is its
-    /// envelope's, `model` the session's. True when it was a `Usage` taken
-    /// as the streaming call's.
-    pub fn on_event(&mut self, ev: &SessionEvent, raw: &Value, ts: &str, now: Instant, model: Option<&str>) -> bool {
-        self.event(ev, raw, Stamp::new(Some(now), ts), Some(now), model)
+    /// envelope's, `model` the session's.
+    pub fn on_event(&mut self, ev: &SessionEvent, raw: &Value, ts: &str, now: Instant, model: Option<&str>) {
+        self.event(ev, raw, Stamp::new(Some(now), ts), Some(now), model);
     }
 
     /// A (re-)attach: nothing of a turn or a call carries over; the
@@ -248,7 +263,7 @@ impl Pace {
     /// session (its calibration kept).
     pub fn on_attached(&mut self, a: &Attached, same: bool, model: Option<&str>) {
         let calib = if same { self.calib } else { 0. };
-        *self = Pace { calib, rev: self.rev + 1, ..Pace::default() };
+        *self = Pace { calib, rev: self.rev + 1, opened: self.opened, confirmed_rev: self.confirmed_rev, ..Pace::default() };
         let starts = a.replay.first().is_some_and(|e| e.event["ev"] == "turn_started");
         self.lost = !starts && (a.streaming || !a.replay.is_empty());
         self.replaying = true;
@@ -265,7 +280,7 @@ impl Pace {
         }
     }
 
-    fn event(&mut self, ev: &SessionEvent, raw: &Value, at: Stamp, now: Option<Instant>, model: Option<&str>) -> bool {
+    fn event(&mut self, ev: &SessionEvent, raw: &Value, at: Stamp, now: Option<Instant>, model: Option<&str>) {
         match ev {
             SessionEvent::TurnStarted { .. } => {
                 self.finish();
@@ -278,8 +293,12 @@ impl Pace {
                 LlmEvent::ToolUseDelta { delta, .. } => self.delta(delta.len(), at, now),
                 LlmEvent::ToolUseStart { tool_name, .. } => self.delta(tool_name.len(), at, now),
                 LlmEvent::ToolUse { .. } => self.delta(0, at, now),
-                // A new response: the last one ended (with its `Usage` or not).
-                LlmEvent::ResponseStart => self.close(),
+                // A new response: the last one ended (with its `Usage` or
+                // not), this one opens.
+                LlmEvent::ResponseStart => {
+                    self.close();
+                    self.open();
+                }
                 // A retry: the attempt ended; its `Usage`, if it said one,
                 // is billed but times nothing.
                 LlmEvent::ResponseReset => {
@@ -288,41 +307,47 @@ impl Pace {
                     }
                     self.close();
                 }
+                // Tools run once the response is whole.
                 LlmEvent::ToolQueued { .. }
                 | LlmEvent::ToolStarted { .. }
                 | LlmEvent::ToolResult { .. }
-                | LlmEvent::ToolResultDelta { .. } => {
-                    self.confirm();
-                }
+                | LlmEvent::ToolResultDelta { .. } => self.close(),
                 _ => {}
             },
             SessionEvent::Stream { event: StreamEvent::Session(SessionStreamEvent::Usage { .. }) } => {
-                return self.usage(Used::of(&raw["event"]), at, own(&raw["event"], model));
+                self.usage(Used::of(&raw["event"]), at, own(&raw["event"], model));
             }
             SessionEvent::Idle | SessionEvent::Aborted { .. } | SessionEvent::Ended { .. } => self.finish(),
             _ => {}
         }
-        false
     }
 
-    fn delta(&mut self, bytes: usize, at: Stamp, now: Option<Instant>) {
+    /// A call opens (a turn with it, if none was seen to start: one running
+    /// at the attach).
+    fn open(&mut self) {
         if self.turn.is_none() {
-            // Output with no turn seen to start: one running at the attach.
             self.turn = Some(Turn::new(None));
             self.rev += 1;
         }
-        if let Some((_, held)) = self.call.and_then(|c| c.held) {
-            if held.secs_to(at).is_some_and(|s| s >= STALE.as_secs_f64()) {
-                // Output again long after: the next call.
-                self.confirm();
-            } else if let Some(c) = self.call.as_mut() {
-                // Output again at once: the `Usage` was another call's.
-                c.held = None;
-                self.rev += 1;
-            }
-        }
+        self.call = Some(Call { first: None, est: 0., whole: !self.lost, held: None, ambiguous: false });
+        self.opened += 1;
+    }
+
+    fn delta(&mut self, bytes: usize, at: Stamp, now: Option<Instant>) {
         if self.call.is_none() {
-            self.call = Some(Call { first: at, est: 0., whole: !self.lost, held: None });
+            self.open();
+        }
+        let k = self.k();
+        let c = self.call.as_mut().expect("a call");
+        if c.held.take().is_some() {
+            // Output after a `Usage`, and no new response: that `Usage`
+            // was not this one's end, nor can its own be told from it.
+            c.ambiguous = true;
+        }
+        let tok = bytes as f64 / BYTES_PER_TOKEN;
+        c.est += tok * k;
+        if c.first.is_none() {
+            c.first = Some(at);
             // A call's rate is its own: the window starts again (the
             // wait before it, a tool's run, is not its output's pace).
             self.ring = [0.; SLOTS];
@@ -334,11 +359,6 @@ impl Pace {
             }
             self.rev += 1;
         }
-        let tok = bytes as f64 / BYTES_PER_TOKEN;
-        let k = self.k();
-        if let Some(c) = self.call.as_mut() {
-            c.est += tok * k;
-        }
         // The live window, on this desk's clock: never a replay's.
         let Some(now) = now else { return };
         if self.since.is_none() || self.last_delta.is_some_and(|l| now.saturating_duration_since(l) > WINDOW) {
@@ -348,52 +368,46 @@ impl Pace {
         self.add(now, tok as f32);
     }
 
-    /// A `Usage`: held as the streaming call's end, if it may be its; else
-    /// another call's (a replay's with no call: a dropped round's, or
-    /// another's: the turn can't be told whole).
-    fn usage(&mut self, used: Used, at: Stamp, own: bool) -> bool {
+    /// A `Usage`: held by the open call, if it may be its (a second makes
+    /// the call ambiguous); else another call's (a replay's with no call: a
+    /// dropped round's, or another's: the turn can't be told whole).
+    fn usage(&mut self, used: Used, at: Stamp, own: bool) {
         if !own {
-            return false;
+            return;
         }
         match self.call.as_mut() {
-            Some(c) => {
-                // A second one: the first was another call's.
-                c.held = Some((used, at));
-                true
+            Some(c) if c.held.is_some() || c.ambiguous => {
+                c.held = None;
+                c.ambiguous = true;
             }
-            None => {
-                if self.replaying {
-                    let t = self.turn.get_or_insert_with(|| Turn::new(None));
-                    t.whole = false;
-                    t.first_seen = true;
-                    self.rev += 1;
-                }
-                false
+            Some(c) => c.held = Some((used, at)),
+            None if self.replaying => {
+                let t = self.turn.get_or_insert_with(|| Turn::new(None));
+                t.whole = false;
+                t.first_seen = true;
+                self.rev += 1;
             }
+            None => {}
         }
     }
 
-    /// A boundary: the streaming call's held `Usage` is its end.
-    fn confirm(&mut self) {
-        self.lost = false;
-        let Some(c) = self.call.filter(|c| c.held.is_some()) else { return };
-        self.call = None;
-        let (used, at) = c.held.expect("held");
-        self.end(c, Some((used, at)));
-    }
-
-    /// The streaming call ended: with its held `Usage`, or without one.
+    /// The open call ended: with its own `Usage`, or without one.
     fn close(&mut self) {
         self.lost = false;
         if let Some(c) = self.call.take() {
-            self.end(c, c.held);
+            self.end(c);
         }
     }
 
-    fn end(&mut self, c: Call, usage: Option<(Used, Stamp)>) {
+    fn end(&mut self, c: Call) {
+        if c.first.is_none() && c.held.is_none() && !c.ambiguous {
+            // A response that opened and ended with nothing: no call.
+            return;
+        }
         self.rev += 1;
         let Some(t) = self.turn.as_mut() else { return };
-        let Some((used, at)) = usage else {
+        // An ambiguous call holds none.
+        let Some((used, at)) = c.held else {
             t.unreported += 1;
             t.unreported_est += c.est;
             self.latest = Latest::Untimed;
@@ -401,7 +415,9 @@ impl Pace {
         };
         t.used.add(used);
         t.calls += 1;
-        let secs = c.whole.then(|| c.first.secs_to(at)).flatten();
+        self.confirmed = Some(used);
+        self.confirmed_rev += 1;
+        let secs = c.whole.then(|| c.first.and_then(|f| f.secs_to(at))).flatten();
         self.latest = match secs {
             Some(s) if used.output > 0 => {
                 t.streamed += used.output;
@@ -455,9 +471,9 @@ impl Pace {
         if self.calib == 0. { 1. } else { self.calib }
     }
 
-    /// A call streams: its last output, heard live, is under [`STALE`] old.
+    /// A call streams: it has output, its last heard live under [`STALE`] old.
     pub fn streaming(&self, now: Instant) -> bool {
-        self.call.is_some() && self.last_delta.is_some_and(|l| now.saturating_duration_since(l) < STALE)
+        self.call.is_some_and(|c| c.first.is_some()) && self.last_delta.is_some_and(|l| now.saturating_duration_since(l) < STALE)
     }
 
     /// The live rate while a call streams: estimated tokens a second over
@@ -482,16 +498,6 @@ impl Pace {
         Some(sum * self.k() / span.max(SLOT).as_secs_f64())
     }
 
-    /// As shown at `now`: a held `Usage` is the call's end once the call no
-    /// longer streams.
-    pub fn settled(&self, now: Instant) -> Pace {
-        let mut p = self.clone();
-        if !p.streaming(now) {
-            p.confirm();
-        }
-        p
-    }
-
     /// The section's numbers move without an event: the rate, while a
     /// call streams. Nothing else ticks (a turn waiting for its first
     /// output says so and waits still: it may wait minutes).
@@ -514,9 +520,14 @@ impl Pace {
         self.turn.is_some()
     }
 
-    /// The streaming call's output so far, estimated and calibrated.
+    /// The open call's output so far, estimated and calibrated.
     pub fn call_out(&self) -> Option<u64> {
         self.call.map(|c| c.est.round() as u64)
+    }
+
+    /// A call is open.
+    pub fn call_open(&self) -> bool {
+        self.call.is_some()
     }
 
     /// The last turn that ended.

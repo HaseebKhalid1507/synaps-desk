@@ -215,7 +215,7 @@ impl Shown {
     /// call that call's: none is borrowed from one before. A turn not seen
     /// whole ([`crate::pace::Turn::whole`]) has none.
     pub(crate) fn of(s: &Stats, now: Instant, seen: bool) -> Self {
-        let p = &s.pace.settled(now);
+        let p = &s.pace;
         let live = !seen && p.streaming(now);
         let waiting = !seen && p.waiting();
         let state = if seen {
@@ -263,8 +263,8 @@ impl Shown {
         let ctx = match (s.context, window) {
             (Some(c), Some(w)) => format!("{} / {} · {:.1}%", compact(c), compact(w), ratio.unwrap_or(0.) * 100.),
             (Some(c), None) => format!("{} · no window size", compact(c)),
-            (None, Some(w)) => format!("— / {} · no call yet", compact(w)),
-            (None, None) => "no call yet · no window size".into(),
+            (None, Some(w)) => format!("— / {} · not measured", compact(w)),
+            (None, None) => "not measured · no window size".into(),
         };
         let t = s.tokens;
         let session = [
@@ -751,21 +751,23 @@ impl RailStats {
             Line::Note => {
                 let (total, unpaired) = (parts.and_then(|b| b.total), parts.and_then(|b| b.unpaired));
                 let note = match (total, unpaired) {
-                    (Some(t), _) => format!("≈ text ÷ 4 · last call's {}", compact(t)),
+                    (Some(t), _) => format!("≈ text ÷ 4 · last measured {}", compact(t)),
                     (None, Some(_)) => "≈ text ÷ 4 · history now".into(),
-                    (None, None) => "≈ text ÷ 4 · no call yet".into(),
+                    (None, None) => "≈ text ÷ 4 · not measured".into(),
                 };
                 const EST: &str = "Estimated: each part's text in bytes ÷ 4 (the daemon's own estimate), an image by its pixels.";
                 let why = match (total, unpaired) {
                     (Some(t), _) => format!(
-                        "{EST} What the history held when the last model call's prompt ({}) was measured, scaled to it; what they don't cover is its last row: the tool definitions (and the system prompt, if the daemon didn't send it) and the estimates' error.",
+                        "{EST} What the history and the system prompt held when the last measured model call ({}: a call that ended with its own usage) opened, scaled to it; what they don't cover is its last row: the tool definitions (and the system prompt, if the daemon didn't send it) and the estimates' error.",
                         compact(t)
                     ),
                     (None, Some(t)) => format!(
-                        "{EST} The history now, not scaled: the last model call's prompt ({}) was measured before this window had the history it held. The next call's prompt scales them.",
+                        "{EST} The history now, not scaled: the last measured model call's prompt ({}) was measured before this window had the history it held. The next measured call scales them.",
                         compact(t)
                     ),
-                    (None, None) => format!("{EST} No model call yet to scale them to."),
+                    (None, None) => format!(
+                        "{EST} No model call's prompt measured yet to scale them to (a call's own usage, told apart from a worker's)."
+                    ),
                 };
                 let sel = format!("live-note {note}");
                 row.id("live-parts-note")

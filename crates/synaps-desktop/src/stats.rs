@@ -126,6 +126,12 @@ pub(crate) fn same_model_id(a: &str, b: &str) -> bool {
 
 /// The cost unless it is the serde default of a daemon that sent neither
 /// tokens nor a cost (an older one): then it is unknown, not "$0.00".
+/// A call's prompt, as its `Usage` measured it: its input, read from the
+/// cache and written to it.
+fn prompt(u: crate::pace::Used) -> u64 {
+    u.input + u.cache_read + u.cache_write
+}
+
 fn known_cost(cost: f64, tokens: Option<Tokens>) -> Option<f64> {
     (cost > 0.0 || tokens.is_some()).then_some(cost)
 }
@@ -139,8 +145,9 @@ pub struct Stats {
     pub tokens: Option<Tokens>,
     /// The conversation's cost in USD as the daemon reports it.
     pub cost: Option<f64>,
-    /// The last model call's prompt (input + cache read + cache creation):
-    /// what the context window holds now.
+    /// The prompt (input + cache read + cache creation) of the last model
+    /// call that ended with its own `Usage` ([`crate::pace`]): what the
+    /// context window holds, as last measured.
     pub context: Option<u64>,
     /// The attached session's folder (`Attached.meta.cwd`).
     pub cwd: Option<String>,
@@ -175,20 +182,33 @@ pub struct Stats {
     pub pace: crate::pace::Pace,
     /// What its context holds, by kind ([`crate::contents`]).
     pub contents: crate::contents::Contents,
-    /// What the history held when a live call's `Usage` measured its prompt
-    /// (`context`, then): the breakdown's parts are of that moment, never
-    /// of a history newer than the total they are scaled to. `None`: no
-    /// prompt measured since the attach (a replayed `Usage` came after a
-    /// history this desk never had).
-    pub measured: Option<(crate::contents::Contents, u64)>,
+    /// The prompt a live call's own `Usage` measured (`context`, then):
+    /// the history and the system prompt as they were when the call
+    /// opened, and its total. The breakdown's parts are of that moment,
+    /// never of a history or a system prompt newer than the total they are
+    /// scaled to. `None`: no prompt measured since the attach (a replayed
+    /// call opened before this desk had a history).
+    pub measured: Option<Measured>,
     /// Moves with `measured`.
     pub measured_rev: u64,
+    /// The open call's history and system prompt, heard live when it
+    /// opened: `measured` if it ends with its own `Usage`.
+    pub pending: Option<(crate::contents::Contents, Option<u64>)>,
     /// The breakdown last made (the LIVE section's, made only while it is
     /// drawn open): its inputs, and it.
     pub breakdown: std::cell::RefCell<Option<(BreakdownKey, std::sync::Arc<crate::contents::Breakdown>)>>,
     /// Moves on every change but a streamed delta: the LIVE section draws
     /// again for it ([`crate::rail_stats`]).
     pub rev: u64,
+}
+
+/// A measured prompt ([`Stats::measured`]).
+#[derive(Clone, Debug)]
+pub struct Measured {
+    pub contents: crate::contents::Contents,
+    /// The system prompt's estimated tokens, when the daemon sent it.
+    pub system: Option<u64>,
+    pub total: u64,
 }
 
 /// What a breakdown is made from: the measured prompt's revision (paired
@@ -252,11 +272,15 @@ impl Stats {
             contents,
             measured: None,
             measured_rev: self.measured_rev + 1,
+            pending: None,
             breakdown: Default::default(),
             rev: self.rev + 1,
         };
         let model = self.view.as_ref().map(|v| v.model.clone());
         self.pace.on_attached(a, same, model.as_deref());
+        // A call of the replay that ended with its own `Usage`: its prompt
+        // is the gauge's (nothing measured this history).
+        self.context = self.pace.confirmed.map(prompt).filter(|&t| t > 0);
         self.subagents.replaying(true);
         for env in &a.replay {
             if let Ok(ev) = env.decode() {
@@ -266,16 +290,29 @@ impl Stats {
         self.subagents.replaying(false);
     }
 
-    /// A live event's pace ([`crate::pace`]), after [`Stats::on_session`]:
-    /// a `Usage` taken as the streaming call's measured its prompt, so the
-    /// history is kept as it was then, with its total.
+    /// A live event's pace ([`crate::pace`]), after [`Stats::on_session`].
+    /// A call that opens keeps the history and the system prompt as they
+    /// are; one that ends with its own `Usage` measured that prompt: the
+    /// gauge's, and the breakdown's with what was kept. One that ends
+    /// otherwise (without it, ambiguous) measured nothing.
     pub fn pace_event(&mut self, ev: &SessionEvent, raw: &Value, ts: &str, now: std::time::Instant) {
         let model = self.view.as_ref().map(|v| v.model.as_str());
-        if self.pace.on_event(ev, raw, ts, now, model)
-            && let Some(total) = self.context
+        let (opened, confirmed) = (self.pace.opened, self.pace.confirmed_rev);
+        self.pace.on_event(ev, raw, ts, now, model);
+        if self.pace.confirmed_rev != confirmed
+            && let Some(total) = self.pace.confirmed.map(prompt).filter(|&t| t > 0)
         {
-            self.measured = Some((self.contents.clone(), total));
-            self.measured_rev += 1;
+            self.context = Some(total);
+            if let Some((contents, system)) = self.pending.take() {
+                self.measured = Some(Measured { contents, system, total });
+                self.measured_rev += 1;
+            }
+            self.rev += 1;
+        }
+        if self.pace.opened != opened {
+            self.pending = Some((self.contents.clone(), self.system()));
+        } else if !self.pace.call_open() {
+            self.pending = None;
         }
     }
 
@@ -336,22 +373,6 @@ impl Stats {
             SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolUse { tool_name, tool_id, input }) } => {
                 self.files.tool_use(tool_name, tool_id, input);
             }
-            SessionEvent::Stream { event: StreamEvent::Session(_) } => {
-                let e = &raw["event"];
-                // A side call on another model (a compaction model, say) is
-                // not what the session's window holds.
-                let other_model = match (e["model"].as_str(), self.view.as_ref().map(|v| v.model.as_str())) {
-                    (Some(m), Some(v)) if !m.is_empty() && !v.is_empty() => !same_model(m, v),
-                    _ => false,
-                };
-                if e["session"] == "usage" && !other_model {
-                    let n = |k: &str| e.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    let prompt = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-                    if prompt > 0 {
-                        self.context = Some(prompt);
-                    }
-                }
-            }
             SessionEvent::Cleared { .. } | SessionEvent::Resumed { .. } | SessionEvent::CompactionApplied { .. } => {
                 self.context = None;
                 new_cache = true;
@@ -385,19 +406,16 @@ impl Stats {
     }
 
     /// The context's breakdown ([`crate::contents::breakdown`]): the
-    /// history as it was when the last call's prompt was measured, scaled
-    /// to that total; with none measured since the attach, the history now,
-    /// estimated and not scaled. Made again only when what it is made of
+    /// history and the system prompt as they were when the last measured
+    /// call opened, scaled to its total; with none measured since the
+    /// attach, the history and the system prompt now, estimated and not
+    /// scaled. Made again only when what it is made of
     /// changed, never per frame.
     pub fn breakdown(&self) -> std::sync::Arc<crate::contents::Breakdown> {
-        let system = self
-            .view
-            .as_ref()
-            .and_then(|v| v.prompt_tokens.or_else(|| v.system_prompt.as_ref().map(|s| (s.len() as u64).div_ceil(crate::contents::BYTES))));
-        let paired = self.measured.as_ref().filter(|(_, t)| Some(*t) == self.context);
+        let paired = self.measured.as_ref().filter(|m| Some(m.total) == self.context);
         let key = match paired {
-            Some(_) => (true, self.measured_rev, system, self.context),
-            None => (false, self.contents.rev, system, self.context),
+            Some(m) => (true, self.measured_rev, m.system, self.context),
+            None => (false, self.contents.rev, self.system(), self.context),
         };
         if let Some((k, b)) = self.breakdown.borrow().as_ref()
             && *k == key
@@ -405,12 +423,21 @@ impl Stats {
             return b.clone();
         }
         let b = match paired {
-            Some((c, t)) => crate::contents::breakdown(c, system, Some(*t)),
-            None => crate::contents::Breakdown { unpaired: self.context, ..crate::contents::breakdown(&self.contents, system, None) },
+            Some(m) => crate::contents::breakdown(&m.contents, m.system, Some(m.total)),
+            None => {
+                crate::contents::Breakdown { unpaired: self.context, ..crate::contents::breakdown(&self.contents, self.system(), None) }
+            }
         };
         let b = std::sync::Arc::new(b);
         *self.breakdown.borrow_mut() = Some((key, b.clone()));
         b
+    }
+
+    /// The system prompt's estimated tokens now, when the daemon sent it.
+    fn system(&self) -> Option<u64> {
+        self.view
+            .as_ref()
+            .and_then(|v| v.prompt_tokens.or_else(|| v.system_prompt.as_ref().map(|s| (s.len() as u64).div_ceil(crate::contents::BYTES))))
     }
 
     /// Context use, 0..=1, when both the prompt size and the window are known.

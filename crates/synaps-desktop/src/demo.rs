@@ -694,7 +694,10 @@ fn attach_sid(attach_seq: u64) -> Vec<Event> {
         {"subagent_id": 2, "agent_name": "reviewer", "status": "completed", "cancel_requested": false, "elapsed_secs": 95.0,
             "finished_elapsed": {"secs": 12, "nanos": 0}, "step": "", "tools": 9, "handle_id": "sa_2",
             "model": "anthropic/claude-sonnet-4-5"}]});
-    for (seq, raw) in [(1, usage), (2, subagents)] {
+    // The call before the attach's tool: its response, its own `Usage`,
+    // the next response's start.
+    let start = json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_start"}});
+    for (seq, raw) in [(1, start.clone()), (2, usage), (3, start), (4, subagents)] {
         if let Ok(event) = decode_event(&raw) {
             out.push(Event::session(attach_seq, SID, seq, event, Arc::new(raw)));
         }
@@ -704,9 +707,9 @@ fn attach_sid(attach_seq: u64) -> Vec<Event> {
 
 /// `SYNAPS_DEMO_STREAM=1` (stills of the LIVE section): after [`SID`]'s
 /// attach the synthetic daemon streams its reply, 24 deltas a second of
-/// about 2.3 tokens each, a model call `Usage` every 4 s (each a fresh
-/// call: the first token 0.9 s after it), for `secs` seconds; then the
-/// turn ends. On its own thread, to `tx`.
+/// about 2.3 tokens each, a model call every 4 s (its response's start,
+/// its first token 0.9 s after, its `Usage` at its end), for `secs`
+/// seconds; then the turn ends. On its own thread, to `tx`.
 pub(crate) fn stream_feed(tx: async_channel::Sender<Event>, attach_seq: u64, secs: u64) {
     use std::time::{Duration, Instant};
     std::thread::spawn(move || {
@@ -725,6 +728,8 @@ pub(crate) fn stream_feed(tx: async_channel::Sender<Event>, attach_seq: u64, sec
         seq += 2;
         while start.elapsed() < Duration::from_secs(secs) {
             let call = Instant::now();
+            seq += 1;
+            send(seq, json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_start"}}));
             std::thread::sleep(Duration::from_millis(900));
             let mut out = 0;
             while call.elapsed() < Duration::from_secs(4) {
