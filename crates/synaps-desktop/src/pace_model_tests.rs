@@ -16,6 +16,11 @@
 //! after one, is ambiguous: counted once, its figures `≈` or `—`, never
 //! calibrating, its prompt measuring nothing. The measured breakdown keeps
 //! the system prompt of its moment.
+//!
+//! Round 4 (Shady #129 R3-A): a call cut short (an abort, a provider's
+//! failure, a retry's reset) is never exact: the `Usage` it heard may be
+//! the engine's residual one, its output the response start's
+//! placeholder.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -494,10 +499,10 @@ fn unmeasured(r: &Rig, what: &str) {
     assert_eq!((b.total, b.unpaired, row(&b, Part::User)), (Some(2000), None, 100), "{what}: {b:?}");
 }
 
-/// One call ended ambiguous: counted once; its output the estimate, its
-/// prompt and cache unknown, untimed; the turn has no average; the next
-/// turn's estimate calibrated as before (× 2).
-fn ambiguous(r: &mut Rig, at: u64, out: &str, what: &str) {
+/// One call ended inexact (ambiguous, or cut short): counted once; its
+/// output the estimate, its prompt and cache unknown, untimed; the turn
+/// has no average; the next turn's estimate calibrated as before (× 2).
+fn inexact(r: &mut Rig, at: u64, out: &str, what: &str) {
     let s = r.shown(at);
     assert_eq!((s.calls.as_str(), s.avg.as_str()), ("1", "—"), "{what}: {s:?}");
     assert_eq!(s.turn, ["—", out, "—", "—"].map(String::from), "{what}: {s:?}");
@@ -543,7 +548,7 @@ fn a_side_usage_then_a_pause_is_one_ambiguous_call() {
                 r.deltas(4950 + gap, 11, 100);
                 r.live(7000, usage_of(None, 3010, 600));
                 r.live(7001, tool_result());
-                ambiguous(&mut r, 7100, "≈420", &what);
+                inexact(&mut r, 7100, "≈420", &what);
             }
         }
     }
@@ -568,7 +573,7 @@ fn two_usages_before_a_boundary_are_one_ambiguous_call() {
                 r.live(5100, a);
                 r.live(5150, z);
                 r.live(5200, boundary);
-                ambiguous(&mut r, 5300, "≈220", &what);
+                inexact(&mut r, 5300, "≈220", &what);
             }
         }
     }
@@ -742,4 +747,145 @@ fn the_measured_breakdown_keeps_its_system_prompt() {
     assert_eq!(epoch(&r), (false, 0, Some(6000), 100), "the call opened with none");
     measured_call(&mut r, 18_000, 7000);
     assert_eq!(epoch(&r), (true, 500, Some(7000), 100));
+}
+
+// ── Round 4 (R3-A): a call cut short ───────────────────────────────────
+
+/// The engine's residual `Usage` (agent-engine `runtime/api.rs`,
+/// `emit_residual_usage`): a stream that dies before its `message_delta`
+/// (a cancel, a provider's failure, a retry) bills what its
+/// `message_start` said once, after the partial output: the prompt's
+/// tokens and the output's placeholder (`1` in the engine's probed live
+/// shape `PROBED_LIVE_START` and its cancelled-stream test, else `0`),
+/// never the output's total. Unnamed, as the engine sends it.
+fn residual(placeholder: u64) -> Value {
+    usage_of(None, 3010, placeholder)
+}
+
+fn aborted() -> Value {
+    json!({"ev": "aborted", "context_saved": true})
+}
+
+/// The provider's failure, as the actor forwards it before the turn's end
+/// (agent-core `TurnError`).
+fn failed() -> Value {
+    json!({"ev": "stream", "event": {"kind": "session", "session": "error", "message": "provider request failed: overloaded",
+        "outcome": {"kind": "provider_failed", "code": "overloaded_error", "correlation_id": "turn-1-0"}}})
+}
+
+/// The engine's retry notice (`SessionEvent::Retry`), before its reset.
+fn retrying() -> Value {
+    json!({"ev": "stream", "event": {"kind": "session", "session": "notice", "text": "API stream error, retrying (1/10)", "retry": true}})
+}
+
+fn tool_started() -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_started", "tool_id": "t1"}})
+}
+
+/// Shady's R3-A: a response streams (110 estimated, × 2), or nothing yet;
+/// its stream dies before its end, the engine bills its residual `Usage`
+/// (output 0 or 1), and the turn ends aborted or failed. The call is
+/// counted; its output the estimate (`—`, none streamed), its prompt and
+/// cache unknown, its rate and the turn's average none; it calibrates
+/// nothing (the next call's estimate as after the first turn) and
+/// measures no prompt.
+#[test]
+fn a_call_cut_short_is_never_exact() {
+    for (how, end) in [("aborted", aborted()), ("failed", failed())] {
+        for placeholder in [0, 1] {
+            for streamed in [true, false] {
+                let what = format!("{how}, its residual output {placeholder}, streamed: {streamed}");
+                let mut r = rig();
+                first_turn(&mut r);
+                r.live(3000, started());
+                r.live(3500, response_start());
+                if streamed {
+                    r.deltas(4000, 11, 100);
+                }
+                r.live(5100, residual(placeholder));
+                r.live(5200, end.clone());
+                r.live(5201, idle());
+                inexact(&mut r, 5300, if streamed { "≈220" } else { "—" }, &what);
+            }
+        }
+    }
+}
+
+/// Its retry: the attempt streams (60 estimated, × 2) or not, dies, the
+/// engine bills its residual `Usage` (0 or 1), says it retries and resets
+/// the response; the retry streams whole to its own `Usage`. Two calls:
+/// the attempt's output only the estimate, so the turn's is `≈`, its
+/// prompt and cache unknown, its average none; the retry timed (440 over
+/// 1.1 s), measuring its prompt, the calibration its alone:
+/// (2 + 440 / 110) / 2 = 3.
+#[test]
+fn a_reset_attempts_residual_usage_is_not_its_output() {
+    for placeholder in [0, 1] {
+        for streamed in [true, false] {
+            let what = format!("its residual output {placeholder}, streamed: {streamed}");
+            let mut r = rig();
+            first_turn(&mut r);
+            r.live(3000, started());
+            r.live(3500, response_start());
+            if streamed {
+                r.deltas(4000, 6, 100);
+            }
+            r.live(4600, residual(placeholder));
+            r.live(4601, retrying());
+            r.live(4602, response_reset());
+            r.live(5500, response_start());
+            r.deltas(6000, 11, 100);
+            r.live(7100, usage_of(None, 5010, 440));
+            r.live(7101, idle());
+            let s = r.shown(7200);
+            assert_eq!((speed(&s), s.calls.as_str(), s.avg.as_str()), (("400.0", "last call"), "2", "—"), "{what}: {s:?}");
+            let out = if streamed { "≈560" } else { "≈440" };
+            assert_eq!(s.turn, ["—", out, "—", "—"].map(String::from), "{what}: {s:?}");
+            assert_eq!(r.m.lives[L].stats.context, Some(6000), "{what}: the retry measured its prompt");
+            r.live(20_000, started());
+            r.deltas(21_000, 11, 100);
+            assert_eq!(r.shown(22_050).turn[1], "≈330", "{what}: the next call calibrated by the retry alone");
+        }
+    }
+}
+
+/// Controls: a call's own `Usage`, then a tool's start, ends it exact. An
+/// abort in that tool's run, or in the next response (cut short with its
+/// residual `Usage`), takes nothing of it: its tokens, rate, prompt and
+/// calibration stand, (2 + 330 / 110) / 2 = 2.5.
+#[test]
+fn an_abort_after_a_whole_call_keeps_it() {
+    for next in [false, true] {
+        let what = format!("the next response cut short: {next}");
+        let mut r = rig();
+        first_turn(&mut r);
+        r.live(3000, started());
+        r.live(3500, response_start());
+        r.deltas(4000, 11, 100);
+        r.live(5100, usage_of(None, 3010, 330));
+        r.live(5101, tool_started());
+        assert_eq!(r.m.lives[L].stats.context, Some(4000), "{what}: the tool's start ends the call");
+        if next {
+            r.live(8000, tool_result());
+            r.live(8100, response_start());
+            // 50 estimated, × 2.5.
+            r.deltas(8500, 5, 100);
+            r.live(9000, residual(1));
+        }
+        r.live(9100, aborted());
+        r.live(9101, idle());
+        let s = r.shown(9200);
+        if next {
+            assert_eq!((speed(&s), s.calls.as_str(), s.avg.as_str()), (("—", "last call"), "2", "—"), "{what}: {s:?}");
+            assert_eq!(s.turn, ["—", "≈455", "—", "—"].map(String::from), "{what}: {s:?}");
+        } else {
+            assert_eq!((speed(&s), s.calls.as_str(), s.avg.as_str()), (("300.0", "last call"), "1", "300.0 tok/s"), "{what}: {s:?}");
+            assert_eq!(s.turn, ["3.0k", "330", "900", "90"].map(String::from), "{what}: {s:?}");
+        }
+        assert_eq!(r.m.lives[L].stats.context, Some(4000), "{what}");
+        assert_eq!(r.breakdown().total, Some(4000), "{what}");
+        r.live(20_000, started());
+        r.deltas(21_000, 11, 100);
+        assert_eq!(r.shown(22_050).turn[1], "≈275", "{what}: calibrated by the whole call");
+    }
 }

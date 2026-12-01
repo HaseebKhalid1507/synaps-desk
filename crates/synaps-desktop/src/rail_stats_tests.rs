@@ -377,6 +377,41 @@ fn the_breakdown_is_not_made_per_delta(cx: &mut TestAppContext) {
     assert_eq!(b2.total, Some(1200 + 90_000 + 2_100));
 }
 
+/// Shady #129 R3-B: a prompt nobody measured reads the same in the
+/// panel's CONTEXT as in LIVE, and neither says no call was seen: after a
+/// reconnect whose replay has no call (the control), and after a call
+/// seen whole but ambiguous (two `Usage` before its end).
+#[gpui_kit::test]
+fn an_unmeasured_context_reads_the_same_in_both_sections(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Off);
+    assert!(has(cx, w, "context-scale 92.2k of 200k tokens".into()), "the demo's call measured it");
+    let (seq, sid) = attachment(cx, &view);
+    let mut evs = crate::demo::attach(&sid, seq);
+    evs.truncate(1);
+    if let Some(synaps_client::Event::Attached { attached, reconnect, .. }) = evs.first_mut() {
+        attached.streaming = false;
+        attached.replay.clear();
+        *reconnect = true;
+    }
+    let mut all = vec![synaps_client::Event::Reattaching { attach_seq: seq, session_id: sid, reason: "the link dropped".into() }];
+    all.extend(evs);
+    view.update(cx, |v, cx| v.apply_batch(all, cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let unmeasured = |cx: &mut TestAppContext, what: &str| {
+        for sel in ["context-scale — of 200k tokens · not measured", "live-ctx — / 200k · not measured"] {
+            assert!(has(cx, w, sel.into()), "{what}: {sel}");
+        }
+        assert!(!has(cx, w, "context-scale no model call seen yet".into()), "{what}: a call was seen");
+    };
+    unmeasured(cx, "a reconnect, no call in its replay");
+    heard(cx, w, &view, vec![started(), text(400)]);
+    wait(cx, w, &view, 600);
+    heard(cx, w, &view, vec![text(400), usage(300), usage(20), idle()]);
+    assert!(has(cx, w, "live-calls 1".into()), "the call was seen");
+    unmeasured(cx, "a call seen, ambiguous");
+}
+
 // ── Shady #129 round 2: the panel's scrollbar, sight, isolation ────────
 
 /// The right panel's view in the window, and how far it is scrolled.

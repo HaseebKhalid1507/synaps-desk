@@ -2473,7 +2473,12 @@ impl AppView {
                     }),
             )
             .child(segs)
-            .child(mono(scale, size::META, if hot { p.err_ch } else { p.dim_ch }).mt(px(9.)));
+            .child({
+                let shown = scale.clone();
+                mono(scale, size::META, if hot { p.err_ch } else { p.dim_ch })
+                    .mt(px(9.))
+                    .debug_selector(move || format!("context-scale {shown}"))
+            });
         let t = s.tokens;
         let dash = || SharedString::from("—");
         let num = |f: fn(&crate::stats::Tokens) -> u64| t.as_ref().map(|t| SharedString::from(compact(f(t)))).unwrap_or_else(dash);
