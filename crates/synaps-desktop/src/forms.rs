@@ -209,7 +209,8 @@ const GLOW_CUTS: [&str; GLOW_BANDS] = [
     "spin/glow~7.svg",
 ];
 
-/// A glow's sprite: [`GLOW_PATH`] or one of its cuts.
+/// A glow's sprite: [`GLOW_PATH`] or one of its cuts. Tests.
+#[cfg(test)]
 pub(crate) fn is_glow(path: &str) -> bool {
     path == GLOW_PATH || GLOW_CUTS.contains(&path)
 }
