@@ -60,7 +60,8 @@ impl SpinnerStyle {
     pub(crate) const ALL: [SpinnerStyle; 3] = [SpinnerStyle::Phosphor, SpinnerStyle::Lock, SpinnerStyle::Trace];
 
     /// The families round 2 retired (NOTES v2: one motion each, no way to
-    /// say seven states apart): a saved one is Lock.
+    /// say seven states apart): a saved one is the default (not a pick of
+    /// Lock).
     pub(crate) const RETIRED: [&str; 2] = ["shift", "signal"];
 
     pub(crate) fn key(self) -> &'static str {
@@ -71,11 +72,11 @@ impl SpinnerStyle {
         }
     }
 
-    /// Its key's style; a retired one's is Lock.
+    /// Its key's style; a retired one's is the default.
     pub(crate) fn parse(s: &str) -> Option<SpinnerStyle> {
         let s = s.trim();
         if SpinnerStyle::RETIRED.iter().any(|r| r.eq_ignore_ascii_case(s)) {
-            return Some(SpinnerStyle::Lock);
+            return Some(SpinnerStyle::default());
         }
         SpinnerStyle::ALL.into_iter().find(|f| f.key().eq_ignore_ascii_case(s))
     }
@@ -91,7 +92,7 @@ impl SpinnerStyle {
     /// [`ENV`] for a run, else the saved choice, else the default, Phosphor
     /// (nothing saved: no key, as a reset leaves it, `null` or `""`). A name
     /// it does not know is said (and the next source taken); a retired one
-    /// is Lock, unsaid (it was a choice, not a typo).
+    /// is the default, unsaid (it was a choice, not a typo).
     pub(crate) fn resolve(env: Option<&str>, saved: Option<&str>) -> (SpinnerStyle, Vec<String>) {
         let mut said = Vec::new();
         for (from, v) in [(ENV, env), ("settings.json's spinner", saved)] {
