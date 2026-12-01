@@ -354,7 +354,5 @@ pub struct AccountFailure {
 /// error behind "malformed frame: "), and nothing else. The same test as
 /// SynapsCLI's `socket_transport::predates_auth_state`.
 pub fn predates_auth_state(message: &str) -> bool {
-    // TESTS-FIRST STUB
-    let _ = message;
-    false
+    message.starts_with("malformed frame: unknown variant `auth_state`")
 }

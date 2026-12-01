@@ -60,8 +60,10 @@ impl Window {
     /// What is left, 0..=100; `None`: unknown (never capacity). A window
     /// the provider says is used up has nothing left, whatever its percent.
     pub(crate) fn left(&self) -> Option<f64> {
-        // TESTS-FIRST STUB
-        None
+        if self.limit_reached == Some(true) {
+            return Some(0.);
+        }
+        self.used_percent.filter(|u| u.is_finite()).map(|u| (100. - u).clamp(0., 100.))
     }
 }
 
@@ -225,18 +227,71 @@ impl Table {
     /// The block for `report` and what a source read (`readings`);
     /// `rejected`: rows of it that did not decode; `wired`: a source is.
     pub(crate) fn build(report: &AuthStateReport, rejected: usize, readings: &BTreeMap<AccountKey, Reading>, wired: bool) -> Table {
-        // TESTS-FIRST STUB
-        let _ = (
-            report,
-            rejected,
-            readings,
-            wired,
-            pick as fn(&SelectionState, u64) -> Pick,
-            token as fn(&AccountState, u64) -> Cell,
-            cooldown as fn(&AccountState, u64) -> Cell,
-            read as fn(&AccountState, u64) -> Cell,
-        );
-        Table { rows: Vec::new(), windows: Vec::new(), picks: Vec::new(), notes: Vec::new(), left_note: None }
+        let now = report.generated_at_ms;
+        let mut windows: Vec<String> = Vec::new();
+        for a in &report.accounts {
+            if let Some(Reading::Windows(ws)) = readings.get(&AccountKey::of(a)) {
+                for w in ws {
+                    if !windows.contains(&w.label) {
+                        windows.push(w.label.clone());
+                    }
+                }
+            }
+        }
+        let rows = report
+            .accounts
+            .iter()
+            .map(|a| {
+                let left = match readings.get(&AccountKey::of(a)) {
+                    Some(Reading::Windows(ws)) => windows
+                        .iter()
+                        .map(|label| match ws.iter().find(|w| &w.label == label) {
+                            Some(w) => match w.left() {
+                                Some(l) => cell(format!("{l:.0} %"), if l <= 0. { Tone::Err } else { Tone::Plain }),
+                                None => cell(NONE, Tone::Dim),
+                            },
+                            None => cell("", Tone::Dim),
+                        })
+                        .collect(),
+                    _ => (0..windows.len().max(1)).map(|_| cell(NONE, Tone::Dim)).collect(),
+                };
+                Row {
+                    provider: a.provider.clone(),
+                    label: a.label.clone(),
+                    identity: (a.identity != IdentityKind::Stable).then_some(a.identity.as_str()),
+                    token: token(a, now),
+                    cooldown: cooldown(a, now),
+                    read: read(a, now),
+                    left,
+                }
+            })
+            .collect();
+        let mut notes = Vec::new();
+        if !report.live {
+            notes.push("Not the running daemon's broker: nothing it remembers is shown.".to_string());
+        } else if !report.broker_active {
+            notes.push("The daemon's broker has served no request yet: nothing is recorded.".to_string());
+        }
+        if report.schema_version != AUTH_STATE_SCHEMA_VERSION {
+            notes.push(format!(
+                "The daemon's report is version {}; this build reads version {AUTH_STATE_SCHEMA_VERSION}.",
+                report.schema_version
+            ));
+        }
+        if rejected > 0 {
+            notes.push(format!("{rejected} rows of the report did not decode (not shown)."));
+        }
+        if report.accounts.is_empty() {
+            notes.push("No stored accounts.".to_string());
+        }
+        let left_note = windows.is_empty().then(|| {
+            if wired {
+                "No account's usage could be read: LEFT is —, unknown, never capacity.".to_string()
+            } else {
+                "LEFT is — until a usage source is wired (the broker's usage snapshot): unknown, never capacity.".to_string()
+            }
+        });
+        Table { rows, windows, picks: report.selections.iter().map(|s| pick(s, now)).collect(), notes, left_note }
     }
 }
 
@@ -282,44 +337,62 @@ impl Accounts {
 
     /// The page is (`on`) or is not on screen now.
     pub(crate) fn shown(&mut self, on: bool) -> Shown {
-        // TESTS-FIRST STUB
-        let _ = on;
-        Shown::Same
+        match (std::mem::replace(&mut self.on, on), on) {
+            (false, true) => Shown::Opened,
+            (true, false) => Shown::Hidden,
+            _ => Shown::Same,
+        }
     }
 
     /// Ask now? Only on screen, one at a time.
     pub(crate) fn ask(&mut self) -> bool {
-        // TESTS-FIRST STUB
-        false
+        if !self.on || self.asking {
+            return false;
+        }
+        self.asking = true;
+        #[cfg(test)]
+        {
+            self.asks += 1;
+        }
+        true
     }
 
     /// The ask could not be sent.
     pub(crate) fn not_sent(&mut self, why: &str) {
-        // TESTS-FIRST STUB
-        let _ = why;
         self.asking = false;
+        self.error = Some(why.to_string());
     }
 
     /// A report came: the table again. `true`: a source should read it.
     pub(crate) fn landed(&mut self, report: AuthStateReport, rejected: usize) -> bool {
-        // TESTS-FIRST STUB
-        let _ = (report, rejected);
         self.asking = false;
-        false
+        self.error = None;
+        // Accounts gone from the list take their readings with them.
+        self.readings.retain(|k, _| report.accounts.iter().any(|a| AccountKey::of(a) == *k));
+        self.report = Some((Arc::new(report), rejected));
+        self.rebuild();
+        self.source.is_some()
     }
 
     /// No report: why, beside the last table. A daemon that predates the
     /// frame has no accounts to show, so that table goes.
     pub(crate) fn failed(&mut self, e: &AuthStateError) {
-        // TESTS-FIRST STUB
-        let _ = e;
         self.asking = false;
+        self.error = Some(match e {
+            AuthStateError::DaemonPredates { daemon_version } => {
+                self.report = None;
+                self.table = None;
+                self.readings.clear();
+                format!("This daemon ({daemon_version}) predates account state (`synaps auth state`): update Synaps to list accounts here.")
+            }
+            other => format!("Accounts: {other}."),
+        });
     }
 
     /// A source's readings for the report it was given.
     pub(crate) fn readings_landed(&mut self, readings: Vec<(AccountKey, Reading)>) {
-        // TESTS-FIRST STUB
-        let _ = readings;
+        self.readings.extend(readings);
+        self.rebuild();
     }
 
     fn rebuild(&mut self) {

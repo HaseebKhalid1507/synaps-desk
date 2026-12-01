@@ -2,6 +2,17 @@
 
 Commit hashes are this repository's (`synaps-desk`). PR numbers other than synaps-desk#N are those of the archived `synaps-desktop` repository this history was rewritten from.
 
+## Since 9ffcb83
+
+Account state from the daemon's auth broker (`synaps auth state`, SynapsCLI origin/dev `013d1c4`). Additive only.
+
+- New `auth_state` module: serde mirrors of SynapsCLI's `AuthStateQuery`, `AuthStateReport` and everything in it (`AccountState`, `CooldownState`, `CooldownReason`, `ObservedOutcome`, `ObservationFailure`, `RefreshHoldState`, `SelectionState`, `SelectionFailure`, `AccountFailure`, and the `IdentityKind`, `AccountFailureKind` and `SelectionFailureKind` kinds), field for field, with SynapsCLI's unknown-kind fallbacks (`Unknown`; a cooldown reason this build doesn't know is `Other`). `AUTH_STATE_SCHEMA_VERSION` (1). `predates_auth_state(message)`: SynapsCLI's own test for an older daemon's reply.
+- New `ClientFrame::AuthState(AuthStateQuery)`, encoded as SynapsCLI's newtype variant (`{"type":"auth_state","clear":false}`; an absent `provider` or `account` is omitted, `clear` is always sent).
+- New `DaemonFrame::AuthState { report, rejected }`. Account and selection rows decode one by one: a row that doesn't decode is skipped and counted in `rejected`, and the report is kept. Unknown fields are ignored. A report that isn't one is `Malformed { kind: "auth_state" }`.
+- New `Client::auth_state(query)`, sent on the control connection (never an attached one, as `synaps auth state` does), → `Event::AuthState { report, rejected }` or `Event::AuthStateFailed(AuthStateError)`. `AuthStateError::DaemonPredates { daemon_version }` is an older daemon's `Error{"malformed frame: unknown variant `auth_state`, …"}`; the connection stays up. The other variants are `Daemon(message)`, `NotConnected` and `Dropped(why)`. Replies are matched in order (the daemon serves the frame inline). New `Command::AuthState`.
+- Fix: a control `Error` that names the frame it couldn't read (`unknown variant `x``) goes to that frame's request. Before, one whose list of known frames mentioned `catalog_page` failed a page waiting instead (a daemon with pages and without `auth_state` lists `catalog_page`).
+- Tests: `tests/auth_state.rs` (a report captured from a real daemon, scrubbed, decodes whole and encodes back field for field; every nested type; a newer daemon's fields and kinds; rows that don't decode; the query's encoding; an older daemon's reply, made by decoding the frame without the variant as SynapsCLI's test does), and `tests/fake_daemon.rs` (on the control connection only; an older daemon with a page waiting; the daemon's error, a drop, no daemon).
+
 ## Since 108223a
 
 Agent cards, read-only (synaps-cards `docs/design.md` v1.2, the D1 row of §9.3). Additive; one new dependency, `cards-spec` (synaps-cards, a git dependency pinned to `335e456` (synaps-cards #6), cards-spec 0.1.1: 0.1.0 at `62ea8f3` and `Memo::forget`, which this crate doesn't use).

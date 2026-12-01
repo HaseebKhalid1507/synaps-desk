@@ -722,10 +722,9 @@ pub fn decode_frame(line: &str) -> Result<DaemonFrame, String> {
             }
             RawFrame::Renamed { session_id, name, in_memory_only } => DaemonFrame::Renamed { session_id, name, in_memory_only },
             RawFrame::RenameFailed(f) => DaemonFrame::RenameFailed(f),
-            // TESTS-FIRST STUB: not decoded.
             RawFrame::AuthState { report } => {
-                let _ = report.decode();
-                DaemonFrame::Unknown("auth_state".into())
+                let (report, rejected) = report.decode();
+                DaemonFrame::AuthState { report: Box::new(report), rejected }
             }
             RawFrame::Bye { reason } => DaemonFrame::Bye(reason),
         }),
@@ -748,6 +747,7 @@ pub fn decode_frame(line: &str) -> Result<DaemonFrame, String> {
                 "catalog_page",
                 "renamed",
                 "rename_failed",
+                "auth_state",
                 "bye",
             ];
             if KNOWN.contains(&tag.kind.as_str()) {

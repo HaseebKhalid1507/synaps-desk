@@ -34,8 +34,22 @@ impl AppView {
     /// shown or hidden): asked for as it comes, then every [`POLL`] while
     /// it stays; the timer goes as it leaves.
     pub(crate) fn accounts_follow(&mut self, cx: &mut Context<Self>) {
-        // TESTS-FIRST STUB
-        let _ = cx;
+        let on = self.visible && self.visible_on_screen(Kind::Usage);
+        match self.accounts.shown(on) {
+            Shown::Opened => {
+                self.accounts_ask(cx);
+                self.accounts_poll = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(POLL).await;
+                        if this.update(cx, |v, cx| v.accounts_ask(cx)).is_err() {
+                            return;
+                        }
+                    }
+                }));
+            }
+            Shown::Hidden => self.accounts_poll = None,
+            Shown::Same => {}
+        }
     }
 
     /// One ask, if on screen and none is in flight; the daemon (or the

@@ -1556,8 +1556,12 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                     // Every daemon is asked: one that predates the frame
                     // answers `Error{unknown variant}` and keeps the
                     // connection (below).
-                    // TESTS-FIRST STUB: never sent.
-                    Some(Ctl::AuthState(_)) => emit(events, Event::AuthStateFailed(AuthStateError::NotConnected)),
+                    Some(Ctl::AuthState(query)) => {
+                        pending.push_back(Pending::Auth);
+                        if let Err(e) = c.send(&ClientFrame::AuthState(query)).await {
+                            break (e.to_string(), Duration::ZERO);
+                        }
+                    }
                     Some(Ctl::Shutdown) | None => {
                         c.bye().await;
                         return;
@@ -1632,9 +1636,11 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                     Ok(Some(DaemonFrame::Error { session_id: None, message })) if !pending.is_empty() => {
                         let unknown = message.contains("unknown variant");
                         let in_order = pending.iter().any(|p| !matches!(p, Pending::Catalog(_)));
-                        // TESTS-FIRST STUB: the frame named is not looked at.
-                        let named: Option<&str> = None;
-                        let page = message.contains("catalog_page") || (message.starts_with("malformed frame") && !in_order);
+                        let named = unknown_variant(&message);
+                        let page = match named {
+                            Some(v) => v == "catalog_page",
+                            None => message.contains("catalog_page") || (message.starts_with("malformed frame") && !in_order),
+                        };
                         let p = if page {
                             take_pending(&mut pending, |p| matches!(p, Pending::Catalog(_)))
                         } else if named == Some("auth_state") {
