@@ -110,7 +110,7 @@ fn items(n: f32, prims: &[Prim]) -> Vec<Item> {
                 Item::Q([x0, y0, r(x + w).max(x0 + 1) - x0, r(y + h).max(y0 + 1) - y0], bytes(*c), a40(*c))
             }
             Prim::At(path, s, at, c) => match path.as_ref() {
-                crate::forms::GLOW_PATH => Item::G([r(at.cx * 4.), r(at.cy * 4.), r(at.sc * s / 2. * 4.)], bytes(*c), a40(*c)),
+                p if crate::forms::is_glow(p) => Item::G([r(at.cx * 4.), r(at.cy * 4.), r(at.sc * s / 2. * 4.)], bytes(*c), a40(*c)),
                 crate::forms::DOT_PATH => Item::S("d".into(), [r(at.cx * 8.), r(at.cy * 8.), 0, r(at.sc * s * 40.)], bytes(*c), a40(*c)),
                 p if p.starts_with("lock/brackets") => {
                     Item::S("b15".into(), [r(at.cx * 8.), r(at.cy * 8.), r(at.rot * 80.), r(at.sc * 40.)], bytes(*c), a40(*c))
@@ -264,7 +264,7 @@ fn keys_differ_and_a_key_is_the_same_everywhere() {
         };
         let mut r = Recorder::new(1.);
         render(&mut r, &crate::lock::Lock, &f, Clock::of(key), &now);
-        r.prims.into_iter().filter(|p| !matches!(p, Prim::At(path, ..) if path.as_ref() == crate::forms::GLOW_PATH)).collect::<Vec<_>>()
+        r.prims.into_iter().filter(|p| !matches!(p, Prim::At(path, ..) if crate::forms::is_glow(path))).collect::<Vec<_>>()
     };
     for n in [16., 10.] {
         for pat in [Pat::Run, Pat::Think, Pat::Stream, Pat::Workers, Pat::Queued, Pat::Reconnect] {
@@ -316,7 +316,7 @@ fn every_still_is_its_own_shape() {
             .map(|&p| {
                 let mut r = Recorder::new(1.);
                 crate::spinner::pose_of(&crate::lock::Lock, &mut r, n, p, None, Ink { mark: hex(0xffffff), ground: ground() });
-                (p, r.prims.into_iter().filter(|x| !matches!(x, Prim::At(path, ..) if path.as_ref() == crate::forms::GLOW_PATH)).collect())
+                (p, r.prims.into_iter().filter(|x| !matches!(x, Prim::At(path, ..) if crate::forms::is_glow(path))).collect())
             })
             .collect();
         for (i, (p, a)) in stills.iter().enumerate() {
@@ -350,7 +350,7 @@ fn the_glow_is_the_surfaces_share() {
     let mut glows = 0;
     for (a, b) in one.iter().zip(&chip) {
         match (a, b) {
-            (Prim::At(p, _, _, ca), Prim::At(q, _, _, cb)) if p.as_ref() == crate::forms::GLOW_PATH => {
+            (Prim::At(p, _, _, ca), Prim::At(q, _, _, cb)) if crate::forms::is_glow(p) => {
                 assert_eq!(p, q);
                 assert!((cb.a - ca.a * 0.45).abs() < 1e-4, "the glow at 0.45: {} of {}", cb.a, ca.a);
                 glows += 1;
@@ -359,6 +359,71 @@ fn the_glow_is_the_surfaces_share() {
         }
     }
     assert!(glows > 0, "Tool's glow drawn");
+}
+
+/// §2, as GPUI draws it: a mono sprite's mask goes through text's contrast
+/// and gamma correction (gpui-wgpu `fs_mono_sprite`), so on Linux the
+/// glow's tile is cut through its inverse, in eight bands of the mark's
+/// brightness. [`crate::forms::mono`] is the shader's arithmetic: bella's
+/// capture of the card's running Lock (night city's accent, brightness
+/// 0.51, at 0.62) read 0.127, 0.093, 0.066 and 0.035 at 12 to 15 px out,
+/// where the shader gives 0.114, 0.084, 0.063, 0.031 and the stops alone
+/// 0.050, 0.037, 0.025, 0.012. Each cut, drawn, is the stops: within 0.03
+/// anywhere in its band, 0.01 at its middle.
+#[test]
+fn the_glow_is_cut_through_gpuis_sprite_gamma() {
+    use crate::forms::{GLOW_BANDS, glow_at, glow_path, is_glow, mono, mono_inv, svg};
+    let pink = 0.30 * 251. / 255. + 0.59 * 66. / 255. + 0.11 * 148. / 255.;
+    for (u, seen) in [(12. / 16., 0.127), (13. / 16., 0.093), (14. / 16., 0.066), (15. / 16., 0.035)] {
+        let drawn = 0.62 * mono(glow_at(u), pink);
+        assert!((drawn - seen).abs() < 0.015, "{u}: the shader {drawn:.3}, bella {seen}");
+        assert!(0.62 * glow_at(u) < seen * 0.5, "{u}: the stops alone are under half of it");
+    }
+    for k in 0..GLOW_BANDS {
+        let mid = (k as f64 + 0.5) / GLOW_BANDS as f64;
+        for i in 0..=40 {
+            let u = f64::from(i) / 40.;
+            for (b, tol) in [(mid, 0.01), (k as f64 / GLOW_BANDS as f64, 0.03), ((k + 1) as f64 / GLOW_BANDS as f64, 0.03)] {
+                let t = glow_at(u);
+                assert!(
+                    (mono(mono_inv(t, mid), b) - t).abs() <= tol,
+                    "band {k}, b {b:.3}, u {u}: {:.3} for {t:.3}",
+                    mono(mono_inv(t, mid), b)
+                );
+            }
+        }
+    }
+    // The mark's brightness picks its band; every cut is served, a radial
+    // gradient falling from 1 to 0.
+    let cuts: std::collections::HashSet<&str> =
+        [0x000000, 0x404040, 0x808080, 0xc0c0c0, 0xffffff, 0xfb4294, 0x20e040].map(|c| glow_path(hex(c))).into_iter().collect();
+    for p in &cuts {
+        assert!(is_glow(p));
+        let s = svg(p).expect("served");
+        let ops: Vec<f64> = s.split("stop-opacity=\"").skip(1).map(|t| t.split('"').next().unwrap().parse().unwrap()).collect();
+        assert!(ops.first() == Some(&1.) && ops.last() == Some(&0.) && ops.windows(2).all(|w| w[1] <= w[0]), "{p}: {ops:?}");
+    }
+    // Each cut is the stops through the inverse at its band's middle.
+    for k in 0..GLOW_BANDS {
+        let s = svg(&format!("spin/glow~{k}.svg")).expect("every cut is served");
+        let mid = (k as f64 + 0.5) / GLOW_BANDS as f64;
+        let num =
+            |t: &str, key: &str| -> Vec<f64> { t.split(key).skip(1).map(|t| t.split('"').next().unwrap().parse().unwrap()).collect() };
+        let (us, ops) = (num(&s, "offset=\""), num(&s, "stop-opacity=\""));
+        assert_eq!(us.len(), 25, "band {k}");
+        for (u, a) in us.into_iter().zip(ops) {
+            assert!(
+                (mono(a, mid) - glow_at(u)).abs() < 0.002,
+                "band {k}, u {u}: {a} draws {:.4}, the stops {:.4}",
+                mono(a, mid),
+                glow_at(u)
+            );
+        }
+    }
+    if cfg!(target_os = "linux") {
+        assert!(cuts.len() >= 4, "{cuts:?}");
+        assert!(glow_path(hex(0x000000)) != glow_path(hex(0xffffff)));
+    }
 }
 
 // ── §5: the choreography ──────────────────────────────────────────────

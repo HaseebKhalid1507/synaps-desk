@@ -179,6 +179,95 @@ pub(crate) fn sh(dt: f64, delay: f64, dur: f64, e: Ez) -> f64 {
 /// The glow: a radial alpha falloff (stops `0:1, .18:.8, .36:.5, .55:.24,
 /// .75:.08, 1:0`), drawn in a 2n px square and sized by the matrix.
 pub(crate) const GLOW_PATH: &str = "spin/glow.svg";
+
+/// The glow's stops (offset, alpha): spinners/NOTES.md v2 §2.
+const GLOW_STOPS: [(f64, f64); 6] = [(0., 1.), (0.18, 0.8), (0.36, 0.5), (0.55, 0.24), (0.75, 0.08), (1., 0.)];
+
+/// The glow's alpha `u` of the way out (0 centre, 1 edge).
+pub(crate) fn glow_at(u: f64) -> f64 {
+    GLOW_STOPS.windows(2).find(|w| u <= w[1].0).map_or(0., |w| lp(w[0].1, w[1].1, (u - w[0].0) / (w[1].0 - w[0].0)))
+}
+
+/// GPUI draws a monochrome sprite (an SVG's alpha mask) through text's
+/// contrast and gamma correction (gpui-wgpu's `fs_mono_sprite`:
+/// `apply_contrast_and_gamma_correction`, gamma 1.8, grayscale contrast
+/// 1, both on the mask and by the colour's brightness), so a mask's faint
+/// alpha comes out up to three times stronger: on bella the glow's tail
+/// measured 0.13 where the mock (and its stops) have 0.05. Where that
+/// renderer draws (Linux), the glow's tile is cut through the inverse, in
+/// one of [`GLOW_BANDS`] bands of the mark's brightness; elsewhere (not
+/// measured) the plain one.
+pub(crate) const GLOW_BANDS: usize = 8;
+const GLOW_CUTS: [&str; GLOW_BANDS] = [
+    "spin/glow~0.svg",
+    "spin/glow~1.svg",
+    "spin/glow~2.svg",
+    "spin/glow~3.svg",
+    "spin/glow~4.svg",
+    "spin/glow~5.svg",
+    "spin/glow~6.svg",
+    "spin/glow~7.svg",
+];
+
+/// A glow's sprite: [`GLOW_PATH`] or one of its cuts.
+pub(crate) fn is_glow(path: &str) -> bool {
+    path == GLOW_PATH || GLOW_CUTS.contains(&path)
+}
+
+/// What GPUI's mono sprite shader makes of mask sample `s` for a colour of
+/// brightness `b` (REC. 601 of its sRGB): the shader's arithmetic, with
+/// its default gamma (1.8) ratios and grayscale contrast (1).
+pub(crate) fn mono(s: f64, b: f64) -> f64 {
+    const N13: f64 = 65536. / (255. * 255.) * 4.;
+    const N24: f64 = 256. / 255. * 4.;
+    let g = [0.1469 / 4. * N13, -0.8911 / 4. * N24, 1.4644 / 4. * N13, -0.3234 / 4. * N24];
+    let k = (4. * (0.75 - b)).clamp(0., 1.);
+    let c = s * (k + 1.) / (s * k + 1.);
+    let corr = (g[0] * b + g[1]) * c + (g[2] * b + g[3]);
+    c + c * (1. - c) * corr
+}
+
+/// The mask sample [`mono`] turns into `t` (it rises with `s`).
+pub(crate) fn mono_inv(t: f64, b: f64) -> f64 {
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..40 {
+        let m = (lo + hi) / 2.;
+        if mono(m, b) < t { lo = m } else { hi = m }
+    }
+    (lo + hi) / 2.
+}
+
+/// A colour's brightness as the shader reads it.
+fn brightness(c: Hsla) -> f64 {
+    let c = Rgba::from(c);
+    f64::from(0.30 * c.r + 0.59 * c.g + 0.11 * c.b)
+}
+
+/// The glow's sprite for colour `c` on this platform.
+pub(crate) fn glow_path(c: Hsla) -> &'static str {
+    let _ = brightness(c);
+    GLOW_PATH
+}
+
+/// The glow's SVG: its stops as given (`band` none), or cut through
+/// [`mono_inv`] at the middle of brightness band `band`, 25 of them.
+fn glow_svg(band: Option<usize>) -> String {
+    let stops: String = match band {
+        None => GLOW_STOPS.iter().map(|&(o, a)| format!(r##"<stop offset="{o}" stop-color="#000" stop-opacity="{a}"/>"##)).collect(),
+        Some(_) => GLOW_STOPS.iter().map(|&(o, a)| format!(r##"<stop offset="{o}" stop-color="#000" stop-opacity="{a}"/>"##)).collect(),
+        #[allow(unreachable_patterns)]
+        Some(k) => (0..=24)
+            .map(|i| {
+                let u = f64::from(i) / 24.;
+                let a = mono_inv(glow_at(u), (k as f64 + 0.5) / GLOW_BANDS as f64);
+                format!(r##"<stop offset="{u:.4}" stop-color="#000" stop-opacity="{a:.4}"/>"##)
+            })
+            .collect(),
+    };
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><defs><radialGradient id="g" cx="32" cy="32" r="32" gradientUnits="userSpaceOnUse">{stops}</radialGradient></defs><rect width="64" height="64" fill="url(#g)"/></svg>"##
+    )
+}
 /// A solid square (a pip off the pixel grid).
 pub(crate) const DOT_PATH: &str = "spin/dot.svg";
 /// The pen's floor: nothing fainter is drawn.
@@ -187,10 +276,8 @@ const FLOOR: f32 = 0.012;
 /// The sprites this file writes (`glyph::Sprites` serves them).
 pub(crate) fn svg(path: &str) -> Option<String> {
     match path {
-        GLOW_PATH => Some(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><defs><radialGradient id="g" cx="32" cy="32" r="32" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#000" stop-opacity="1"/><stop offset="0.18" stop-color="#000" stop-opacity="0.8"/><stop offset="0.36" stop-color="#000" stop-opacity="0.5"/><stop offset="0.55" stop-color="#000" stop-opacity="0.24"/><stop offset="0.75" stop-color="#000" stop-opacity="0.08"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient></defs><rect width="64" height="64" fill="url(#g)"/></svg>"##
-                .into(),
-        ),
+        GLOW_PATH => Some(glow_svg(None)),
+        p if GLOW_CUTS.contains(&p) => Some(glow_svg(GLOW_CUTS.iter().position(|q| *q == p))),
         DOT_PATH => Some(r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8"><rect width="8" height="8" fill="#000"/></svg>"##.into()),
         _ => None,
     }
@@ -269,7 +356,7 @@ impl<'a> Fx<'a> {
             return;
         }
         let at = Place { cx: self.x(cx), cy: self.y(cy), rot: 0., sc: r * self.sc / self.n };
-        self.pen.sprite_at(SharedString::new_static(GLOW_PATH), 2. * self.n, at, alpha(c, a));
+        self.pen.sprite_at(SharedString::new_static(glow_path(c)), 2. * self.n, at, alpha(c, a));
     }
 
     /// A solid square `size` px centred on (`cx`, `cy`), off the pixel
