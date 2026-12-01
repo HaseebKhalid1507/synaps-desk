@@ -2015,7 +2015,7 @@ pub(crate) fn view_fallbacks(view: WeakEntity<AppView>, window: AnyWindowHandle,
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's `test` attribute would shadow the built-in.
-    use super::{Answer, ConfigOrder, DashUi, Probe, locality, probe_in, view_keys};
+    use super::{Answer, ConfigOrder, DashUi, locality, probe_in, view_keys};
     use crate::dash::{ConfigSnapshot, Fail, Info, Source, Target};
     use crate::model::Daemon;
     use crate::telemetry::{self, Channel, Found, Hello};
@@ -2304,6 +2304,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_find_takes_the_socket_that_answers_else_the_dash() {
+        use super::Probe;
         use crate::telemetry::fake::{self, Server};
         let dash = || Some(Ok((target("http://127.0.0.1:7801/?token=ab"), Source::UrlFile(PathBuf::from("/run/synaps-dash.url")))));
         let probe = |local: bool| Probe {

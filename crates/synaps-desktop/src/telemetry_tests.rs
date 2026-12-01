@@ -4,7 +4,6 @@
 //! built straight from them, and over the HTTP dash.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -72,6 +71,7 @@ fn info_says_what_it_is_and_whom_it_serves() {
 mod wire {
     use std::io::{BufRead as _, Write as _};
     use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::telemetry::fake::{self, Server};

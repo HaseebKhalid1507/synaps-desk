@@ -43,6 +43,7 @@ pub const SERVICE: &str = "synaps-telemetry";
 pub const PROTOCOL: u64 = 1;
 /// A reply line's cap, without its newline (the server's
 /// `max_response_bytes`: it answers `too_large` rather than send more).
+#[cfg(unix)]
 pub const MAX_REPLY: usize = 4 << 20;
 /// A find's `info`: short, a find runs at every `Welcome`.
 pub const HELLO: Duration = Duration::from_secs(3);
@@ -456,6 +457,7 @@ impl Link {
 
 /// An `error` object as a [`Fail`]: `unavailable` (telemetry off or
 /// starting) as [`Fail::Starting`], any other code as [`Fail::Refused`].
+#[cfg(unix)]
 fn refusal(e: &Value) -> Fail {
     let code = e.get("code").and_then(Value::as_str).unwrap_or("error").to_string();
     let message = e.get("message").and_then(Value::as_str).unwrap_or_default().to_string();
