@@ -655,6 +655,43 @@ pub(crate) mod fake {
         }
     }
 
+    /// A fake HTTP dash (synaps-dash's old API) on loopback, over a store
+    /// of its own: every `/api/telemetry/*` answered from jade's demo store
+    /// whatever its host, its summary's spend today `today`. Told apart
+    /// from the socket's (every host's) by both.
+    pub fn http(today: f64) -> crate::dash::Target {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let port = l.local_addr().expect("its port").port();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(conn) = conn else { return };
+                std::thread::spawn(move || http_answer(conn, today));
+            }
+        });
+        crate::dash::Target::parse(&format!("http://127.0.0.1:{port}/?token=ab")).expect("a URL")
+    }
+
+    fn http_answer(conn: std::net::TcpStream, today: f64) -> Option<()> {
+        let mut r = std::io::BufReader::new(conn.try_clone().ok()?);
+        let mut line = String::new();
+        r.read_line(&mut line).ok()?;
+        loop {
+            let mut h = String::new();
+            if r.read_line(&mut h).ok()? == 0 || h.trim().is_empty() {
+                break;
+            }
+        }
+        let path = line.split_whitespace().nth(1)?;
+        let name = path.trim_start_matches("/api/telemetry/").split('?').next()?;
+        let mut body = section(&format!("telemetry.{name}"), &json!({"host": "jade"}));
+        if name == "summary" {
+            body["now"]["spend_today"] = json!(today);
+        }
+        let body = body.to_string();
+        let mut w = conn;
+        write!(w, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).ok()
+    }
+
     /// A path no server listens on (its dir is gone with the guard).
     pub fn nowhere(name: &str) -> (PathBuf, impl Drop) {
         struct Gone(PathBuf);

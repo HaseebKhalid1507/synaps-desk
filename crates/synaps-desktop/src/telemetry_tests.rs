@@ -208,6 +208,73 @@ mod wire {
         assert!(matches!(&e, Fail::Unreachable(m) if m.ends_with(": timed out")), "{e:?}");
     }
 
+    /// A listener whose backlog is full and who never accepts (a wedged
+    /// server): the connect itself ends by the deadline, as one already
+    /// past does, nothing left behind. Red: a blocking connect, which waits
+    /// for room in the backlog for as long as the listener lives.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_full_backlog_ends_by_the_deadline_in_the_connect() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::ffi::OsStrExt as _;
+        let (path, _g) = fake::nowhere("backlog");
+        // SAFETY: plain data; all-zero is a valid sockaddr_un.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (d, s) in addr.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+            *d = *s as libc::c_char;
+        }
+        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        let sock = |flags: libc::c_int| {
+            // SAFETY: socket(2) with constant arguments; the descriptor is
+            // owned at once.
+            let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | flags, 0) };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: a new descriptor no one else owns.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+        let l = sock(0);
+        // SAFETY: `addr` is a sockaddr_un of `len` bytes; `l` is a socket.
+        assert_eq!(unsafe { libc::bind(l.as_raw_fd(), (&raw const addr).cast(), len) }, 0);
+        // SAFETY: a bound socket.
+        assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 1) }, 0);
+        // Filled: nonblocking connects until one finds no room (EAGAIN).
+        let mut queued = Vec::new();
+        loop {
+            let c = sock(libc::SOCK_NONBLOCK);
+            // SAFETY: as for the bind.
+            if unsafe { libc::connect(c.as_raw_fd(), (&raw const addr).cast(), len) } != 0 {
+                assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN), "the backlog full");
+                break;
+            }
+            queued.push(c);
+            assert!(queued.len() < 64, "a backlog of 1 holds a few");
+        }
+        let open = |by: Instant| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = path.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Link::open(&p, by).err());
+            });
+            rx
+        };
+        let t0 = Instant::now();
+        let e = open(Instant::now() + Duration::from_millis(300))
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|_| panic!("still in the connect after 3 s"))
+            .expect("refused");
+        assert!(matches!(&e, Fail::Unreachable(m) if m.ends_with("synaps-telemetry.sock: timed out")), "{e:?}");
+        assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+        // A deadline already past: not even a connect.
+        let e = open(Instant::now())
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_else(|_| panic!("a deadline already past still connects"))
+            .expect("refused");
+        assert!(matches!(&e, Fail::Unreachable(m) if m.ends_with(": timed out")), "{e:?}");
+        // The listener goes: a connect still blocked on it (red) ends.
+        drop(l);
+    }
+
     /// A reply line of 4 MiB is read; one byte more is refused, as it
     /// arrives (never held past the cap plus a `\r`).
     #[test]

@@ -334,6 +334,19 @@ pub(crate) struct DashUi {
     /// is, its config read there.
     #[cfg(test)]
     pub base: Option<PathBuf>,
+    /// Tests: with [`DashUi::base`], what a synthetic view's find sees in
+    /// place of the channel as it is: the dash `discover` finds, and the
+    /// socket a candidate names (asked `info` as a real find asks it).
+    #[cfg(test)]
+    pub sees: Option<Sees>,
+}
+
+/// Tests: what a synthetic view's find sees ([`DashUi::sees`]).
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Sees {
+    pub dash: Option<Result<(Target, Source), String>>,
+    pub socket: Option<(PathBuf, telemetry::Via)>,
 }
 
 /// Settings' or Usage's place in [`DashUi::holds`]. What a view shows is
@@ -590,7 +603,12 @@ impl Probe {
     /// deployed yet, a forward to nothing), the dash as found.
     fn ask_socket(&mut self, run: &Path, profile: Option<&str>, flag: Option<&str>, env: Option<&str>) {
         let here = matches!(self.local, Some(Ok(())));
-        self.telemetry = telemetry::candidate(here, run, profile, flag, env).map(|(path, via)| telemetry::find(&path, via));
+        self.use_socket(telemetry::candidate(here, run, profile, flag, env));
+    }
+
+    /// [`Probe::ask_socket`] for the candidate `at`.
+    fn use_socket(&mut self, at: Option<(PathBuf, telemetry::Via)>) {
+        self.telemetry = at.map(|(path, via)| telemetry::find(&path, via));
         if matches!(self.telemetry, Some(Ok(_))) {
             self.found = None;
         }
@@ -1208,7 +1226,7 @@ impl AppView {
 
     /// The channel must be found (again) first: never yet for this daemon,
     /// or (`retry`) it did not answer last time.
-    fn dash_stale(&self, retry: bool) -> bool {
+    pub(crate) fn dash_stale(&self, retry: bool) -> bool {
         self.dash.finding || self.dash.found_gen != Some(self.model.daemon_gen) || (retry && matches!(self.dash.answer, Answer::Down(_)))
     }
 
@@ -1228,10 +1246,18 @@ impl AppView {
             if let Some(base) = self.dash.base.clone() {
                 let (found, telemetry) = (self.dash.found.clone(), self.dash.telemetry.clone());
                 let profile = self.model.daemon.as_ref().and_then(|d| d.profile.clone());
+                let sees = self.dash.sees.clone();
                 return self.find_with(
                     move || {
                         let reference = Some(crate::settings::read_reference(&base, profile.as_deref()));
-                        Probe { socket: None, local: Some(Ok(())), telemetry, found, reference }
+                        match sees {
+                            Some(s) => {
+                                let mut p = Probe { socket: None, local: Some(Ok(())), telemetry: None, found: s.dash, reference };
+                                p.use_socket(s.socket);
+                                p
+                            }
+                            None => Probe { socket: None, local: Some(Ok(())), telemetry, found, reference },
+                        }
                     },
                     cx,
                 );
@@ -1714,7 +1740,7 @@ impl AppView {
 
     /// The rail's spend today: one small request, and a frame only if what
     /// it shows changed.
-    fn ask_today(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ask_today(&mut self, cx: &mut Context<Self>) {
         let Some(ch) = self.dash.channel() else {
             if self.dash.today.take().is_some() {
                 cx.notify();
@@ -1732,19 +1758,24 @@ impl AppView {
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.dash.today_asking = false;
-                let today = got.as_ref().ok().copied().flatten();
-                let before = v.dash.answer.clone();
-                match &got {
-                    Ok(_) => v.dash_said(Ok(()), cx),
-                    Err(e) => v.dash_said(Err(e), cx),
-                }
-                if v.dash.answer != before {
-                    v.views_changed(cx);
-                } else if today != v.dash.today {
-                    cx.notify();
-                }
-                v.dash.today = today;
+                v.lands(
+                    move |v, cx| {
+                        v.dash.today_asking = false;
+                        let today = got.as_ref().ok().copied().flatten();
+                        let before = v.dash.answer.clone();
+                        match &got {
+                            Ok(_) => v.dash_said(Ok(()), cx),
+                            Err(e) => v.dash_said(Err(e), cx),
+                        }
+                        if v.dash.answer != before {
+                            v.views_changed(cx);
+                        } else if today != v.dash.today {
+                            cx.notify();
+                        }
+                        v.dash.today = today;
+                    },
+                    cx,
+                )
             });
         })
         .detach();
@@ -1767,7 +1798,7 @@ impl AppView {
         }));
     }
 
-    fn dash_tick(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn dash_tick(&mut self, cx: &mut Context<Self>) {
         if !self.window_active {
             self.dash.missed_tick = true;
             return;
