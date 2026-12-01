@@ -390,6 +390,9 @@ impl Stats {
                     // Only an effective change of model: a refused or
                     // same-model `Set`, or a thinking change, keeps it.
                     new_cache = self.view.as_ref().is_some_and(|o| !same_model_id(&o.model, &v.model));
+                    if new_cache {
+                        self.pace.model_changed();
+                    }
                     self.view = Some(v);
                 }
             }

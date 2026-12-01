@@ -43,27 +43,39 @@
 //!   prompt's tokens and the output's placeholder, 0 or 1). Its own, but
 //!   not its output's total: counted, its output the estimate, its rate,
 //!   prompt and calibration none, as an ambiguous call's.
-//! - **A `Usage` under what streamed** is not its call's total either: a
-//!   stream whose body ends cleanly before its last event (no failure, no
-//!   cancel) ends whole to the daemon, and bills the residual placeholder
-//!   all the same. One whose output is under [`CALIB`]'s floor of the
-//!   streamed estimate (more than [`MAX_BYTES_PER_TOKEN`] streamed bytes a
-//!   token) makes its call inexact. Only ever a downgrade: a small whole
-//!   response (`1` after `OK`) stays exact.
+//! - **A `Usage` under what streamed** may not be its call's total
+//!   either: a stream whose body ends cleanly before its last event (no
+//!   failure, no cancel) ends whole to the daemon, and bills the residual
+//!   placeholder all the same. One whose output is under [`CALIB`]'s floor
+//!   of the streamed estimate (more than [`MAX_BYTES_PER_TOKEN`] streamed
+//!   bytes a token) makes its call inexact. A conservative threshold, not
+//!   a tokenizer's law: valid output can run denser (a long identifier, a
+//!   run of spaces), and is downgraded too. Only ever a downgrade: a small
+//!   whole response (`1` after `OK`) stays exact.
+//! - **A response begun is a call.** One that opened (`ResponseStart`) and
+//!   ended with no output and no `Usage` (cancelled or failed before its
+//!   first event, an empty reply) is a call without its `Usage`, never no
+//!   call: the turn's numbers are not complete without it.
 //! - **A turn** runs from `TurnStarted` to `Idle` (or an abort, an end):
 //!   its time to first token, its calls' `Usage` summed, and its average
 //!   rate (its calls' output over their stream time). It is *whole* when
-//!   seen from its start with every call of it told apart; else its
-//!   numbers are unknown. A call that ends without its `Usage`, ambiguous,
+//!   its start was heard live and every event of it since: else its
+//!   numbers are unknown. Never from a replay: a round's checkpoint drops
+//!   the replay's output and keeps the turn's start, so nothing in a
+//!   replay proves it holds the turn's first output or every response.
+//!   Nor across a lagged stream (the daemon dropped events of it), nor a
+//!   change of model (another transport: one that sends no
+//!   `ResponseStart`). A call that ends without its `Usage`, ambiguous,
 //!   cut short or under what streamed is counted, its output only
 //!   estimated; an unbounded one leaves the turn's count of calls unknown.
+//!   Nothing measured is no zero: a turn no call of which said its `Usage`
+//!   has no tokens of its own ([`crate::rail_stats::Shown`]).
 //! - **An attach** ([`Pace::on_attached`]) keeps nothing of a turn or a
 //!   call: what was running may have ended, or another may run, unseen. It
 //!   reads the snapshot's replay (the turn's events since its last round,
-//!   and its `TurnStarted` and `Usage`) on the daemon's clock: a turn whose
-//!   replay starts with its start is seen from it; a call whose first
-//!   output is in it is seen whole. Only the calibration is kept, for the
-//!   same session.
+//!   and its `TurnStarted` and `Usage`) on the daemon's clock: a call whose
+//!   start and first output are in it is seen whole; the turn is not.
+//!   Only the calibration is kept, for the same session.
 //! - Nothing here is per frame: a delta is a bucket's add. [`Pace::rev`]
 //!   moves on what the section shows that is not the live rate.
 
@@ -92,10 +104,13 @@ const MIN_STREAM: f64 = 0.05;
 pub(crate) const MIN_SPAN: Duration = Duration::from_millis(500);
 /// The calibration's bounds (real over estimated tokens).
 const CALIB: (f64, f64) = (0.25, 4.0);
-/// The most streamed bytes a billed output token may stand for: the
-/// calibration's floor, a quarter of the estimate (natural text and code
-/// run 3 to 5 bytes a token, CJK about 3). A `Usage` billing fewer
-/// tokens than its call's bytes over this is not the call's total.
+/// The most streamed bytes a billed output token is taken to stand for:
+/// the calibration's floor, a quarter of the estimate. A conservative
+/// threshold, not a tokenizer's bound: most text and code run 3 to 5 bytes
+/// a token, but a long identifier or a run of spaces can be one token of
+/// 30 or 40. A `Usage` billing fewer tokens than its call's bytes over
+/// this is not taken as the call's total (a whole dense response is
+/// downgraded with the residual it can't be told from).
 pub(crate) const MAX_BYTES_PER_TOKEN: f64 = BYTES_PER_TOKEN / CALIB.0;
 
 /// When something happened: on this desk's clock (an event heard live),
@@ -158,7 +173,7 @@ impl Used {
 /// One turn: from its start to its end.
 #[derive(Clone, Debug)]
 pub struct Turn {
-    /// Its start (`None`: not seen).
+    /// Its start, heard live (`None`: not heard, or from a replay).
     started: Option<Stamp>,
     /// Its first output came (or can no longer be told).
     first_seen: bool,
@@ -175,8 +190,8 @@ pub struct Turn {
     /// A call of it was unbounded (no `ResponseStart`): how many requests
     /// it made can't be told.
     pub unbounded: bool,
-    /// Seen from its start, every call of it told apart: its numbers are
-    /// its own and complete.
+    /// Heard live from its start, every event of it since, every call of
+    /// it told apart: its numbers are its own and complete.
     pub whole: bool,
     /// Output tokens and stream seconds of its timed calls, and how many
     /// had output but no stream time (their start unseen, or no clock in
@@ -202,6 +217,14 @@ impl Turn {
             stream_secs: 0.,
             untimed: 0,
         }
+    }
+
+    /// Not whole from now: what came may not all have been heard (a lagged
+    /// stream, a change of model, a replay's lost round). Nothing of it is
+    /// timed or waited for.
+    fn spoil(&mut self) {
+        self.whole = false;
+        self.first_seen = true;
     }
 
     /// Its average output rate (tokens a second while streaming), when
@@ -283,8 +306,9 @@ pub struct Pace {
     pub opened: u64,
 }
 
-/// Whether a `Usage`'s output may be its call's total: no fewer tokens
-/// than the call's streamed bytes over [`MAX_BYTES_PER_TOKEN`].
+/// Whether a `Usage`'s output is taken as its call's total: no fewer
+/// tokens than the call's streamed bytes over [`MAX_BYTES_PER_TOKEN`] (a
+/// conservative threshold: a dense valid response fails it too).
 fn plausible(output: u64, bytes: u64) -> bool {
     output as f64 * MAX_BYTES_PER_TOKEN >= bytes as f64
 }
@@ -329,9 +353,11 @@ impl Pace {
 
     fn event(&mut self, ev: &SessionEvent, raw: &Value, at: Stamp, now: Option<Instant>, model: Option<&str>) {
         match ev {
+            // A replay's start proves nothing of what came after it: a
+            // round's checkpoint dropped that round's output from it.
             SessionEvent::TurnStarted { .. } => {
                 self.finish();
-                self.turn = Some(Turn::new(Some(at)));
+                self.turn = Some(Turn::new((!self.replaying).then_some(at)));
                 self.lost = false;
                 self.rev += 1;
             }
@@ -370,8 +396,41 @@ impl Pace {
                 self.finish();
             }
             SessionEvent::Idle => self.finish(),
+            // The daemon dropped events of this stream and carried on.
+            SessionEvent::SystemNotice { text } if synaps_client::protocol::stream_lagged(text) => self.gap(),
             _ => {}
         }
+    }
+
+    /// Events were dropped here: a call's output or `Usage`, a whole
+    /// response, a turn's end or start. The open call will end without its
+    /// `Usage` (its own may be gone, or the next response's heard as it);
+    /// with none open, the next output may be a call's middle; the turn is
+    /// not whole; the last call may have ended unheard.
+    fn gap(&mut self) {
+        match self.call.as_mut() {
+            Some(c) => {
+                c.held = None;
+                c.inexact = true;
+            }
+            None => self.lost = true,
+        }
+        if let Some(t) = self.turn.as_mut() {
+            t.spoil();
+        }
+        self.latest = Latest::Untimed;
+        self.rev += 1;
+    }
+
+    /// The session's model changed: maybe its transport, to one that sends
+    /// no `ResponseStart` (a request of it may be unseen). The last call is
+    /// not known to be the last; the turn running is not whole.
+    pub fn model_changed(&mut self) {
+        if let Some(t) = self.turn.as_mut() {
+            t.spoil();
+        }
+        self.latest = Latest::None;
+        self.rev += 1;
     }
 
     /// A call opens (a turn with it, if none was seen to start: one running
@@ -436,9 +495,7 @@ impl Pace {
             }
             Some(c) => c.held = Some((used, at)),
             None if self.replaying => {
-                let t = self.turn.get_or_insert_with(|| Turn::new(None));
-                t.whole = false;
-                t.first_seen = true;
+                self.turn.get_or_insert_with(|| Turn::new(None)).spoil();
                 self.rev += 1;
             }
             None => {}
@@ -465,14 +522,11 @@ impl Pace {
     }
 
     fn end(&mut self, c: Call) {
-        if c.first.is_none() && c.held.is_none() && !c.inexact {
-            // A response that opened and ended with nothing: no call.
-            return;
-        }
         self.rev += 1;
         let Some(t) = self.turn.as_mut() else { return };
         // An inexact call holds none; an unbounded one has none of its own;
-        // one under what streamed is not its total.
+        // one under what streamed is not its total. A response begun that
+        // said nothing (no output, no `Usage`) is a call all the same.
         let Some((used, at)) = c.held.filter(|(u, _)| !c.unbounded && plausible(u.output, c.bytes)) else {
             t.unreported += 1;
             t.unreported_est += c.est;

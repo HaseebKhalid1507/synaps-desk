@@ -257,14 +257,17 @@ impl Shown {
             Some(t) => {
                 // Output not said by a `Usage` (the call streaming, calls that
                 // ended without one) is the estimate; their prompts unknown.
-                // Nothing said and nothing estimated is not a known zero.
+                // Nothing said and nothing estimated is not a known zero, nor
+                // is a turn no call of which said its `Usage` (so far).
                 let est = streaming_out.unwrap_or(0) + t.unreported_out();
+                let said = t.calls > 0;
                 let out = match (est > 0 || t.unreported > 0, t.used.output + est) {
                     (true, 0) => DASH.into(),
                     (true, n) => format!("≈{}", compact(n)),
-                    (false, n) => compact(n),
+                    (false, n) if said => compact(n),
+                    (false, _) => DASH.into(),
                 };
-                let known = |n: u64| if t.unreported > 0 { DASH.into() } else { compact(n) };
+                let known = |n: u64| if t.unreported > 0 || !said { DASH.into() } else { compact(n) };
                 [known(t.used.input), out, known(t.used.cache_read), known(t.used.cache_write)]
             }
             None => std::array::from_fn(|_| DASH.into()),
