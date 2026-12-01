@@ -330,9 +330,10 @@ impl Shown {
         ];
         let lead = if speed_est { format!("≈{} tok/s", speed.trim()) } else { format!("{} tok/s", speed.trim()) };
         // Whose rate, as the hero says it (`live`, `last call`, ...): a
-        // call ended long ago never reads as the current one's. The
-        // context's share is the panel's CONTEXT figure, just above.
-        let summary = format!("{lead} {} · TTFT {ttft}", speed_note.trim_start_matches("≈ "));
+        // call ended long ago never reads as the current one's. Whole in
+        // the panel at its narrowest: the first token's time is the open
+        // section's, the context's share the panel's CONTEXT figure.
+        let summary = format!("{lead} {}", speed_note.trim_start_matches("≈ "));
         let session_note = if s.keepwarm_cost().is_some() { COST_NOTE } else { "" };
         Shown {
             state,
