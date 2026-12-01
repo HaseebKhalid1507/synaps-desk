@@ -276,7 +276,10 @@ fn usage_growing_takes_nothing_past_its_share(cx: &mut TestAppContext) {
 /// streams behind Settings, every 20 ms for 1.2 s. The steps are painted
 /// as they come due (each control the pane built, as it built it): 1, ⅔,
 /// ⅓, 0 at Full; 1, 0 at Reduced; none at Off. The pane draws for those
-/// steps only, never for the stream.
+/// steps, and for the stream only where a beat's draw came between two of
+/// the app's frames (Full: the rail's sessions spin), which breaks its
+/// cache: once uncached, and at most once more to record it (bella
+/// `6b5c34c`, `pane_cache_tests`). Reduced and Off: no beat, never.
 fn glow_steps_through_a_stream(cx: &mut TestAppContext, level: Level) {
     let (pg, dash) = daemon_page(cx, &format!("glow-{level:?}"), json!({"bash_timeout": "120"}));
     motion_level(cx, &pg.view, level);
@@ -290,7 +293,8 @@ fn glow_steps_through_a_stream(cx: &mut TestAppContext, level: Level) {
     pg.view.read_with(cx, |v, _| v.fx.glow_log.replace(Some(Vec::new())));
     changed(cx, &pg, |v| v.dash.config = Some(dash.snapshot()));
     let renders = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.fx.pane_renders.get());
-    let r0 = renders(cx);
+    let uncached = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.fx.pane_uncached.get());
+    let (r0, u0) = (renders(cx), uncached(cx));
     for k in 0..60 {
         // Both clocks on from the frame's (`test_kit`'s `wait`).
         super::wait(cx, pg.w, &pg.view, 20);
@@ -314,8 +318,13 @@ fn glow_steps_through_a_stream(cx: &mut TestAppContext, level: Level) {
     };
     let close = steps.len() == want.len() && steps.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3);
     assert!(close, "{level:?}: the glow as painted, step by step: {steps:?}, not {want:?}");
-    let drew = renders(cx) - r0;
-    assert!(drew < want.len() as u64 + 1, "{level:?}: 60 stream events drew the pane {drew} times ({} steps)", want.len() - 1);
+    let (drew, broke) = (renders(cx) - r0, uncached(cx) - u0);
+    assert!(level == Level::Full || broke == 0, "{level:?}: no beat, the cache never broken ({broke})");
+    assert!(
+        drew < want.len() as u64 + 1 + 2 * broke,
+        "{level:?}: 60 stream events drew the pane {drew} times ({} steps, its cache broken {broke} times)",
+        want.len() - 1
+    );
     assert!(drawn(cx, pg.w, "field-bash_timeout = 300"), "{level:?}: the new value shown");
 }
 

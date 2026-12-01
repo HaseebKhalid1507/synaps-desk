@@ -5172,10 +5172,11 @@ fn the_drop_preview_is_over_a_running_trace(cx: &mut TestAppContext) {
 /// its own cached pane while the rail's sessions run. The beats' frames
 /// (only those the app asks for: no app frame among them) paint poses of
 /// differing lengths (the layer's quads change in number) and never draw
-/// the pane. Then a redraw of the app's view for something
-/// else reuses the pane's cached paint (the pane isn't drawn): the scene
-/// range it recorded is still its own, so its quads are where they were,
-/// the same ones. Twice over. Each family.
+/// the pane. Then a redraw of the app's view for something else draws the
+/// pane afresh, once: its record is from before the beats, and what isn't
+/// in the app's cache may have changed since (bella `6b5c34c`: a tooltip's
+/// first frame; `pane_cache_tests`). Its quads are where they were, the
+/// same ones; the next app frame replays it. Twice over. Each family.
 fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle) {
     use crate::beat::scene::{self, rect, within};
     crate::spinner::set_style(style);
@@ -5240,7 +5241,17 @@ fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, styl
         cx.run_until_parked();
         let (f2, _, r2) = meters(cx);
         assert!(f2 > f1, "{style:?}, round {round}: the app's view drawn");
-        assert_eq!(r2, r1, "{style:?}, round {round}: Settings' pane reused, not drawn");
+        assert_eq!(r2, r1 + 1, "{style:?}, round {round}: Settings' pane drawn afresh once, its cache from before the beats");
+        assert_eq!(own(cx), drawn_before, "{style:?}, round {round}: Settings' quads where they were");
+        // Its cache again: recorded by one app frame, replayed by the next.
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let (_, _, r3) = meters(cx);
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let (f4, _, r4) = meters(cx);
+        assert!(f4 > f2 && r3 <= r2 + 1, "{style:?}, round {round}: the cache back after at most one more draw");
+        assert_eq!(r4, r3, "{style:?}, round {round}: Settings' pane reused, not drawn");
         assert_eq!(own(cx), drawn_before, "{style:?}, round {round}: Settings' quads where they were, its paint replayed");
     }
     crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
