@@ -482,6 +482,11 @@ thread_local! {
     /// key, and what it asked of the frame: `site` (the layer's), `tick`
     /// (the grid's next), `frame` (Reduced: display frames) or `none`.
     pub(crate) static BUILT: std::cell::RefCell<Option<Vec<(u64, &'static str)>>> = const { std::cell::RefCell::new(None) };
+    /// Tests, while one listens: each edge light built ([`lane`]): down a
+    /// row or along a tab, its state, and what it asked: `site` (the
+    /// layer's), `tick` (the grid's next) or `none` (still, the frame's).
+    pub(crate) static LANES: std::cell::RefCell<Option<Vec<(bool, Option<crate::spinner::Show>, &'static str)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A round 2 form as the frame has it now: its clock, the instant and
@@ -565,6 +570,22 @@ pub(crate) fn lane(fx: &std::rc::Rc<crate::motion::Motion>, l: crate::forms::Lan
     if moving && !layered {
         fx.want_next_tick();
     }
+    #[cfg(test)]
+    LANES.with(|b| {
+        if let Some(v) = b.borrow_mut().as_mut() {
+            v.push((
+                l.vertical,
+                l.show,
+                if layered {
+                    "site"
+                } else if moving {
+                    "tick"
+                } else {
+                    "none"
+                },
+            ));
+        }
+    });
     let what = format!(
         "lane-{}-{}{}",
         if l.vertical { "v" } else { "h" },
@@ -1472,6 +1493,44 @@ mod tests {
             let [a, b] = [0x7cff4f, 0xff6b35].map(|c| Palette::of(&resolve(raw, Some(c)).0));
             for g in [Ground::Chrome, Ground::Card, Ground::User] {
                 assert_ne!(ink(Family::Run, g, &a).1, ink(Family::Run, g, &b).1, "{name} {g:?}: the accent moves it");
+            }
+        }
+    }
+
+    /// The edge light's ask (spinners v2 §7): a working light moves, so
+    /// without the layer it asks for the grid's next tick (the app's
+    /// frame draws its next pose), and on the layer nothing of the frame
+    /// (the layer's paint arms the tick); a still one (needs you from
+    /// before) asks nothing either way.
+    #[test]
+    fn a_moving_edge_light_without_the_layer_asks_the_next_tick() {
+        use crate::forms::Lane;
+        use crate::motion::{Level, Motion};
+        use crate::spinner::{Ink, Pat, Show, TICK, Tones};
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let ink = Ink { mark: gpui_kit::hsla(0.6, 0.5, 0.6, 1.), ground: gpui_kit::hsla(0., 0., 0.1, 1.) };
+        let lane = |show: Pat| Lane {
+            len: 44.,
+            vertical: true,
+            show: Some(Show::Pat(show)),
+            ink,
+            lit: None,
+            tones: Tones::one(ink.mark),
+            since: None,
+            turn: None,
+        };
+        for layer in [false, true] {
+            for (pat, moves) in [(Pat::Run, true), (Pat::Stream, true), (Pat::Needs, false)] {
+                let fx = std::rc::Rc::new(Motion::new(t0));
+                if layer {
+                    fx.set_layer();
+                }
+                let at = t0 + TICK * 40 + Duration::from_millis(3);
+                fx.begin_frame(Level::Full, false, at);
+                assert!(super::lane(&fx, lane(pat), 7).is_some(), "{pat:?}: lit");
+                let want = (moves && !layer).then(|| t0 + TICK * 41);
+                assert_eq!(fx.demand(), (false, want), "layer {layer}, {pat:?}");
             }
         }
     }

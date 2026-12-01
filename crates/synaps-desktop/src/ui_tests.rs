@@ -10437,6 +10437,48 @@ fn a_running_sessions_row_and_tab_light_their_edges(cx: &mut TestAppContext) {
     assert!(lanes(cx).is_empty(), "low power: nothing on the layer");
 }
 
+/// Spinners PR D (NOTES v2 §7), the edge light's cadence: a light that
+/// moves (working) is the beat layer's at Full, and without a layer the
+/// app's frame asks for the grid's next tick for it; one that holds still
+/// (needs you from before, which never pings) is drawn in the app's
+/// frame, on no layer and asking nothing.
+#[gpui_kit::test]
+fn an_edge_light_is_the_layers_only_while_it_moves(cx: &mut TestAppContext) {
+    use crate::motion::Level;
+    use crate::spinner::{Pat, Show};
+    for layered in [true, false] {
+        let (w, view, _events) = open_with(cx, (1440., 900.), crate::theme::Panels::default().text_size, layered);
+        set_motion(cx, &view, Level::Full);
+        settle(cx, w, 4);
+        let built = |cx: &mut TestAppContext| {
+            crate::glyph::LANES.with(|b| *b.borrow_mut() = Some(Vec::new()));
+            view.update(cx, |v, cx| {
+                v.model.rail_gen += 1;
+                cx.notify();
+            });
+            frame(cx, &view);
+            crate::glyph::LANES.with(|b| b.borrow_mut().take()).unwrap_or_default()
+        };
+        let lanes = built(cx);
+        let needs: Vec<_> = lanes.iter().filter(|l| l.0 && l.1 == Some(Show::Pat(Pat::Needs))).collect();
+        assert!(!needs.is_empty(), "layer {layered}: the waiting row lights its edge: {lanes:?}");
+        assert!(needs.iter().all(|l| l.2 == "none"), "layer {layered}: needs you from before holds still, the frame's: {needs:?}");
+        resolve_prompt(cx, &view);
+        running_tools(cx, &view, 1);
+        for _ in 0..4 {
+            beat(cx, w, &view);
+        }
+        let lanes = built(cx);
+        let want = if layered { "site" } else { "tick" };
+        let working: Vec<_> = lanes.iter().filter(|l| l.1 == Some(Show::Pat(Pat::Run))).collect();
+        assert!(working.iter().any(|l| l.0) && working.iter().any(|l| !l.0), "layer {layered}: the row and the tab work: {lanes:?}");
+        assert!(working.iter().all(|l| l.2 == want), "layer {layered}: a working light asks {want}: {working:?}");
+        if !layered {
+            assert!(view.read_with(cx, |v, _| v.fx.sites().is_empty()), "no layer: no site");
+        }
+    }
+}
+
 /// Shady #127 round 2, deferred to PR D: a finished thinking card says
 /// nothing, so it builds nothing that would. Its indicator is made only
 /// for a card that still thinks (lazily), so the finish asks for no layer
