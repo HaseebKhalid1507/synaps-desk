@@ -154,8 +154,15 @@ impl Rig {
         Shown::of(&self.m.lives[L].stats, self.at(ms), false)
     }
 
+    /// The breakdown as the section reads it (kept), and the same made
+    /// fresh: the key it is kept by holds all it is made of.
     fn breakdown(&self) -> Arc<crate::contents::Breakdown> {
-        self.m.lives[L].stats.breakdown()
+        let s = &self.m.lives[L].stats;
+        let kept = s.breakdown();
+        *s.breakdown.borrow_mut() = None;
+        let fresh = s.breakdown();
+        assert_eq!(format!("{kept:?}"), format!("{fresh:?}"), "the kept breakdown is the one made fresh");
+        fresh
     }
 }
 
@@ -194,6 +201,13 @@ fn side_usage_neither_ends_nor_counts_the_call() {
     // The next call: 11 deltas, 110 estimated, × 2 (420 / 210).
     r.deltas(5000, 11, 100);
     assert_eq!(r.shown(6000).turn[1], "≈640", "calibrated by the call alone");
+    // Its own `Usage` (330 over 1.1 s), then a worker's before the tool
+    // that ends the call: the call's stands.
+    r.live(6100, usage(330));
+    r.live(6150, usage_of(Some("anthropic/claude-haiku-4-5"), 7, 4000));
+    r.live(6200, tool_result());
+    let s = r.shown(6300);
+    assert_eq!((speed(&s), s.calls.as_str(), s.turn[1].as_str()), (("300.0", "last call"), "2", "750"), "{s:?}");
 }
 
 /// A `Usage` with no model in the middle of the stream (a keep-warm ping

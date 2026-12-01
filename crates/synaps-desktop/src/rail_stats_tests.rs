@@ -588,9 +588,8 @@ fn live_out_of_sight_ticks_nothing(cx: &mut TestAppContext) {
 
 /// One delta, then one tick with nothing else moving: the section draws
 /// (its tick, its render) and the app does not (no frame, no transcript
-/// row), unconditionally, at `level`. (At Full the app's own stream fade
-/// draws frames while text streams, so nothing is still there: Full's is
-/// [`matched_streams_draw_the_same_app_full`], frame for frame.)
+/// row), unconditionally, at `level`. (At Full the app's own stream motion
+/// draws frames while text streams, so nothing is still there.)
 fn a_tick_alone(cx: &mut TestAppContext, level: Level) {
     let (w, view) = quiet(cx, level);
     heard(cx, w, &view, vec![started()]);
@@ -664,8 +663,12 @@ fn matched_streams_draw_the_same_app(cx: &mut TestAppContext, level: Level) {
         cx.run_until_parked();
         d
     };
+    // A first window's run warms what every window shares (text layout,
+    // the font cache): discarded.
+    let _ = run(cx, false);
     let a = run(cx, true);
     let b = run(cx, false);
+    eprintln!("MATCHED {level:?} in {a:?} out {b:?}");
     assert!(a.ticks >= 20 && a.renders >= 20, "{level:?}: in sight: it ticked with the deltas: {a:?}");
     assert_eq!((b.ticks, b.renders), (0, 0), "{level:?}: out of sight: it didn't: {b:?}");
     assert_eq!((a.frames, a.rows), (b.frames, b.rows), "{level:?}: the same app frames and rows: {a:?} {b:?}");
@@ -674,6 +677,11 @@ fn matched_streams_draw_the_same_app(cx: &mut TestAppContext, level: Level) {
 #[gpui_kit::test]
 fn matched_streams_draw_the_same_app_full(cx: &mut TestAppContext) {
     matched_streams_draw_the_same_app(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn matched_streams_draw_the_same_app_reduced(cx: &mut TestAppContext) {
+    matched_streams_draw_the_same_app(cx, Level::Reduced);
 }
 
 #[gpui_kit::test]
