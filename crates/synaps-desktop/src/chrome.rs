@@ -2407,7 +2407,9 @@ impl AppView {
         let glow = |n: u64, v: &str, c: Hsla| fx.glow(GLOW | n, vhash(v), c);
         let scale: SharedString = match (s.context, window) {
             (Some(c), Some(w)) => format!("{} of {} tokens", compact(c), compact(w)).into(),
-            (None, Some(_)) => "no model call seen yet".into(),
+            // As LIVE says it: no call's prompt measured (none seen, or
+            // none told apart), not "no call".
+            (None, Some(w)) => format!("— of {} tokens · not measured", compact(w)).into(),
             _ => "the daemon has not sent a window size".into(),
         };
         let context = v_flex()

@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(s.tokens, Some(Tokens { input: 10, output: 20, cache_read: 70, cache_creation: 20 }));
         assert_eq!(s.tokens.unwrap().cache_hit(), Some(0.7));
         assert_eq!(s.cost, Some(1.25));
-        assert_eq!(s.context, None, "no model call seen yet: the gauge has nothing");
+        assert_eq!(s.context, None, "not measured: the gauge has nothing");
         assert_eq!(s.context_ratio(), None);
         assert_eq!(s.files.files()[0].path, "a.rs");
         assert_eq!(s.files.totals(), (2, 1));

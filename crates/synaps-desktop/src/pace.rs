@@ -21,19 +21,26 @@
 //!   model, in a tool's run). One heard while a call is open is *held* as
 //!   its own, and is its own when the call ends with it alone: at the next
 //!   response's start, a tool's event or a worker's start, the turn's end
-//!   (the daemon sends a response's one `Usage` after its last output,
-//!   before any of those). A call that hears a second, or output after one,
-//!   can't tell its own from another's (a worker's, unnamed or under the
-//!   session's model): it is *ambiguous*, counted once, its output the
-//!   estimate, its rate, prompt and calibration none. Nothing held is
-//!   shown, or measures the prompt ([`Pace::confirmed`]), before its call
-//!   ends.
+//!   (the Anthropic and OpenAI transports send at most one `Usage` a
+//!   request, after its output, before any of those). A call that hears a
+//!   second, or output after one, can't tell its own from another's (a
+//!   worker's, unnamed or under the session's model): it is *ambiguous*,
+//!   counted once, its output the estimate, its rate, prompt and
+//!   calibration none. Nothing held is shown, or measures the prompt
+//!   ([`Pace::confirmed`]), before its call ends.
+//! - **A call cut short** (an abort, a provider's failure, a retry's
+//!   reset, the session's end) is never exact either: a `Usage` it heard
+//!   may be the engine's residual one (`emit_residual_usage`: a stream
+//!   that died before its last event bills what its start said, the
+//!   prompt's tokens and the output's placeholder, 0 or 1). Its own, but
+//!   not its output's total: counted, its output the estimate, its rate,
+//!   prompt and calibration none, as an ambiguous call's.
 //! - **A turn** runs from `TurnStarted` to `Idle` (or an abort, an end):
 //!   its time to first token, its calls' `Usage` summed, and its average
 //!   rate (its calls' output over their stream time). It is *whole* when
 //!   seen from its start with every call of it told apart; else its
-//!   numbers are unknown. A call that ends without its `Usage` (an abort, a
-//!   retry) or ambiguous is counted, its output only estimated.
+//!   numbers are unknown. A call that ends without its `Usage`, ambiguous
+//!   or cut short is counted, its output only estimated.
 //! - **An attach** ([`Pace::on_attached`]) keeps nothing of a turn or a
 //!   call: what was running may have ended, or another may run, unseen. It
 //!   reads the snapshot's replay (the turn's events since its last round,
@@ -196,9 +203,10 @@ struct Call {
     whole: bool,
     /// The one `Usage` heard while it is open: its own if it ends so.
     held: Option<(Used, Stamp)>,
-    /// It heard a second `Usage`, or output after one: its own can't be
-    /// told apart.
-    ambiguous: bool,
+    /// It heard a second `Usage`, or output after one (its own can't be
+    /// told apart), or it was cut short with one (that one may be the
+    /// residual): it ends with none.
+    inexact: bool,
 }
 
 /// The last call that ended: its real rate, or none to be had.
@@ -300,14 +308,8 @@ impl Pace {
                     self.close();
                     self.open();
                 }
-                // A retry: the attempt ended; its `Usage`, if it said one,
-                // is billed but times nothing.
-                LlmEvent::ResponseReset => {
-                    if let Some(c) = self.call.as_mut() {
-                        c.whole = false;
-                    }
-                    self.close();
-                }
+                // A retry: the attempt was cut short.
+                LlmEvent::ResponseReset => self.cut(),
                 // Tools run once the response is whole.
                 LlmEvent::ToolQueued { .. }
                 | LlmEvent::ToolStarted { .. }
@@ -323,7 +325,13 @@ impl Pace {
             SessionEvent::Stream { event: StreamEvent::Session(SessionStreamEvent::Usage { .. }) } => {
                 self.usage(Used::of(&raw["event"]), at, own(&raw["event"], model));
             }
-            SessionEvent::Idle | SessionEvent::Aborted { .. } | SessionEvent::Ended { .. } => self.finish(),
+            // The provider failed: the turn ends after it.
+            SessionEvent::Stream { event: StreamEvent::Session(SessionStreamEvent::Error { .. }) } => self.cut(),
+            SessionEvent::Aborted { .. } | SessionEvent::Ended { .. } => {
+                self.cut();
+                self.finish();
+            }
+            SessionEvent::Idle => self.finish(),
             _ => {}
         }
     }
@@ -335,7 +343,7 @@ impl Pace {
             self.turn = Some(Turn::new(None));
             self.rev += 1;
         }
-        self.call = Some(Call { first: None, est: 0., whole: !self.lost, held: None, ambiguous: false });
+        self.call = Some(Call { first: None, est: 0., whole: !self.lost, held: None, inexact: false });
         self.opened += 1;
     }
 
@@ -348,7 +356,7 @@ impl Pace {
         if c.held.take().is_some() {
             // Output after a `Usage`, and no new response: that `Usage`
             // was not this one's end, nor can its own be told from it.
-            c.ambiguous = true;
+            c.inexact = true;
         }
         let tok = bytes as f64 / BYTES_PER_TOKEN;
         c.est += tok * k;
@@ -382,9 +390,9 @@ impl Pace {
             return;
         }
         match self.call.as_mut() {
-            Some(c) if c.held.is_some() || c.ambiguous => {
+            Some(c) if c.held.is_some() || c.inexact => {
                 c.held = None;
-                c.ambiguous = true;
+                c.inexact = true;
             }
             Some(c) => c.held = Some((used, at)),
             None if self.replaying => {
@@ -397,6 +405,17 @@ impl Pace {
         }
     }
 
+    /// The open call was cut short: a `Usage` it holds may be the
+    /// engine's residual one, its output a placeholder. It ends with none.
+    fn cut(&mut self) {
+        if let Some(c) = self.call.as_mut()
+            && c.held.take().is_some()
+        {
+            c.inexact = true;
+        }
+        self.close();
+    }
+
     /// The open call ended: with its own `Usage`, or without one.
     fn close(&mut self) {
         self.lost = false;
@@ -406,13 +425,13 @@ impl Pace {
     }
 
     fn end(&mut self, c: Call) {
-        if c.first.is_none() && c.held.is_none() && !c.ambiguous {
+        if c.first.is_none() && c.held.is_none() && !c.inexact {
             // A response that opened and ended with nothing: no call.
             return;
         }
         self.rev += 1;
         let Some(t) = self.turn.as_mut() else { return };
-        // An ambiguous call holds none.
+        // An inexact call holds none.
         let Some((used, at)) = c.held else {
             t.unreported += 1;
             t.unreported_est += c.est;

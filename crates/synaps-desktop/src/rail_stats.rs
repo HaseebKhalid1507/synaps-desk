@@ -251,8 +251,13 @@ impl Shown {
             Some(t) => {
                 // Output not said by a `Usage` (the call streaming, calls that
                 // ended without one) is the estimate; their prompts unknown.
+                // Nothing said and nothing estimated is not a known zero.
                 let est = streaming_out.unwrap_or(0) + t.unreported_out();
-                let out = if est > 0 || t.unreported > 0 { format!("≈{}", compact(t.used.output + est)) } else { compact(t.used.output) };
+                let out = match (est > 0 || t.unreported > 0, t.used.output + est) {
+                    (true, 0) => DASH.into(),
+                    (true, n) => format!("≈{}", compact(n)),
+                    (false, n) => compact(n),
+                };
                 let known = |n: u64| if t.unreported > 0 { DASH.into() } else { compact(n) };
                 [known(t.used.input), out, known(t.used.cache_read), known(t.used.cache_write)]
             }
