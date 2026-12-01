@@ -245,8 +245,11 @@ fn brightness(c: Hsla) -> f64 {
 
 /// The glow's sprite for colour `c` on this platform.
 pub(crate) fn glow_path(c: Hsla) -> &'static str {
-    let _ = brightness(c);
-    GLOW_PATH
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        GLOW_CUTS[((brightness(c) * GLOW_BANDS as f64) as usize).min(GLOW_BANDS - 1)]
+    } else {
+        GLOW_PATH
+    }
 }
 
 /// The glow's SVG: its stops as given (`band` none), or cut through
@@ -254,8 +257,6 @@ pub(crate) fn glow_path(c: Hsla) -> &'static str {
 fn glow_svg(band: Option<usize>) -> String {
     let stops: String = match band {
         None => GLOW_STOPS.iter().map(|&(o, a)| format!(r##"<stop offset="{o}" stop-color="#000" stop-opacity="{a}"/>"##)).collect(),
-        Some(_) => GLOW_STOPS.iter().map(|&(o, a)| format!(r##"<stop offset="{o}" stop-color="#000" stop-opacity="{a}"/>"##)).collect(),
-        #[allow(unreachable_patterns)]
         Some(k) => (0..=24)
             .map(|i| {
                 let u = f64::from(i) / 24.;
