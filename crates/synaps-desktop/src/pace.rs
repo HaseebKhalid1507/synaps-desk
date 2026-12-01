@@ -59,8 +59,9 @@
 //!   first event, an empty reply) is a call without its `Usage`, never no
 //!   call: the turn's numbers are not complete without it.
 //! - **A turn** runs from `TurnStarted` to `Idle` (or an abort, an end):
-//!   its time to first token, its calls' `Usage` summed, and its average
-//!   rate (its calls' output over their stream time). It is *whole* when
+//!   its time to first token, the responses it began (each told at its
+//!   `ResponseStart`, the open one with them), its ended calls' `Usage`
+//!   summed, and its average rate ([`Turn::avg`]). It is *whole* when
 //!   its start was heard live and every event of it since: else its
 //!   numbers are unknown. Never from a replay: a round's checkpoint drops
 //!   the replay's output and keeps the turn's start, so nothing in a
@@ -183,6 +184,9 @@ pub struct Turn {
     pub ttft: Option<f64>,
     /// Its calls' `Usage`, summed.
     pub used: Used,
+    /// The responses it began: each `ResponseStart` heard, the open one's
+    /// with them.
+    pub begun: u32,
     /// Its calls that said their `Usage`.
     pub calls: u32,
     /// Its calls that ended without their `Usage` (an abort, a retry), and
@@ -210,6 +214,7 @@ impl Turn {
             first_seen: false,
             ttft: None,
             used: Used::default(),
+            begun: 0,
             calls: 0,
             unreported: 0,
             unreported_est: 0.,
@@ -229,8 +234,15 @@ impl Turn {
         self.first_seen = true;
     }
 
-    /// Its average output rate (tokens a second while streaming), when
-    /// every call of it with output was timed.
+    /// Its average output rate: its ended calls' output over their stream
+    /// time (each call's first output to its `Usage`), summed. Each call
+    /// that ended with its own `Usage` adds both, however short it ran (a
+    /// burst under the hero's 50 ms adds its tokens and its time); one
+    /// that reported no output adds neither, and is no unknown. None when
+    /// the turn is not whole, a call ended without its own `Usage` (its
+    /// output unknown: silent, cut short, ambiguous, unbounded), one had
+    /// output but no stream time (none streamed, or no clock in common),
+    /// or its calls streamed under [`MIN_STREAM`] in all.
     pub fn avg(&self) -> Option<f64> {
         (self.whole && self.unreported == 0 && self.untimed == 0 && self.stream_secs >= MIN_STREAM && self.streamed > 0)
             .then(|| self.streamed as f64 / self.stream_secs)
@@ -439,13 +451,17 @@ impl Pace {
     }
 
     /// A call opens (a turn with it, if none was seen to start: one running
-    /// at the attach): by its `ResponseStart` (`started`), or its output.
+    /// at the attach): by its `ResponseStart` (`started`: the turn began a
+    /// response, told now), or its output (with none lost before it, an
+    /// unbounded call: the turn's responses can't be counted from now).
     fn open(&mut self, started: bool) {
-        if self.turn.is_none() {
-            self.turn = Some(Turn::new(None));
-            self.rev += 1;
-        }
         let whole = !self.lost;
+        let t = self.turn.get_or_insert_with(|| Turn::new(None));
+        if started {
+            t.begun += 1;
+        }
+        t.unbounded |= whole && !started;
+        self.rev += 1;
         self.call = Some(Call { first: None, est: 0., bytes: 0, whole, held: None, inexact: false, unbounded: whole && !started, started });
         self.opened += 1;
     }
@@ -536,7 +552,6 @@ impl Pace {
         let Some((used, at)) = c.held.filter(|(u, _)| c.started && plausible(u.output, c.bytes)) else {
             t.unreported += 1;
             t.unreported_est += c.est;
-            t.unbounded |= c.unbounded;
             self.latest = if c.unbounded { Latest::Unbounded } else { Latest::Untimed };
             return;
         };

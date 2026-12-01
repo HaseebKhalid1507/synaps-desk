@@ -167,22 +167,36 @@ impl State {
 }
 
 const DASH: &str = "—";
+/// A running turn's figures' scope: its ended calls', and the open call's
+/// estimate in OUT.
+const ENDED: &str = "ended calls";
+const ENDED_OPEN: &str = "ended calls + ≈ open";
+/// COST is the daemon's whole spend: the keep-warm pings' in it.
+pub(crate) const COST_NOTE: &str = "cost incl. keep-warm";
 
-/// A rate in a fixed width (five characters: no jitter as it moves).
+/// A rate in a fixed width (five characters: no jitter as it moves). One
+/// that would round past five places says its bound, `>99k`: never a
+/// capped figure.
 pub(crate) fn rate(r: Option<f64>) -> String {
     match r {
-        Some(r) if r >= 999.95 => format!("{:>5.0}", r.min(99_999.)),
+        Some(r) if r >= MAX_RATE => format!("{:>5}", OVER),
+        Some(r) if r >= 999.95 => format!("{r:>5.0}"),
         Some(r) => format!("{r:>5.1}"),
         None => format!("{DASH:>5}"),
     }
 }
 
-/// A turn's average rate.
+/// The first rate past the hero's five places, and what it reads.
+const MAX_RATE: f64 = 99_999.5;
+const OVER: &str = ">99k";
+
+/// A turn's average rate (its bound past the hero's).
 pub(crate) fn avg(a: f64) -> String {
-    format!("{a:.1} tok/s")
+    if a >= MAX_RATE { format!("{OVER} tok/s") } else { format!("{a:.1} tok/s") }
 }
 
-/// The context bar's fill: its share.
+/// The context bar's fill: its share, full at most (a share past the
+/// window says how far in its text).
 pub(crate) fn fill(ratio: Option<f64>) -> f32 {
     ratio.unwrap_or(0.).clamp(0., 1.) as f32
 }
@@ -264,14 +278,21 @@ impl Shown {
             (false, None) => DASH.into(),
         };
         let avg = turn.and_then(|t| t.avg()).map_or_else(|| DASH.into(), avg);
-        let avg_label = label::TURN_AVG;
-        let turn_note = "";
-        // Told only where every request of the turn was: none unbounded,
-        // and one at least (a silent request, unbounded, is no event).
-        let calls = turn.filter(|t| !t.unbounded).map(|t| t.calls + t.unreported).filter(|&n| n > 0);
+        // The responses the turn began, the open one with them: told only
+        // where each began with its `ResponseStart` (none unbounded), and
+        // one at least.
+        let calls = turn.filter(|t| !t.unbounded).map(|t| t.begun).filter(|&n| n > 0);
         let calls = calls.map_or_else(|| DASH.into(), |n| n.to_string());
         let turn_label = if p.running() { label::THIS_TURN } else { label::LAST_TURN };
         let streaming_out = (!seen).then(|| p.call_out()).flatten().filter(|_| p.running());
+        // A running turn's prompt figures and average are its ended calls'
+        // (the open call's come with its `Usage`), said so; OUT holds the
+        // open call's estimate too, when it has one.
+        let (avg_label, turn_note) = match (p.running(), streaming_out.is_some_and(|n| n > 0)) {
+            (false, _) => (label::TURN_AVG, ""),
+            (true, false) => (label::ENDED_AVG, ENDED),
+            (true, true) => (label::ENDED_AVG, ENDED_OPEN),
+        };
         let turn = match turn {
             Some(t) => {
                 // Output not said by a `Usage` (the call streaming, calls that
@@ -308,9 +329,11 @@ impl Shown {
             s.contents.tool_calls.to_string(),
         ];
         let lead = if speed_est { format!("≈{} tok/s", speed.trim()) } else { format!("{} tok/s", speed.trim()) };
-        // The context's share is the panel's CONTEXT figure, just above.
-        let summary = format!("{lead} · TTFT {ttft}");
-        let session_note = "";
+        // Whose rate, as the hero says it (`live`, `last call`, ...): a
+        // call ended long ago never reads as the current one's. The
+        // context's share is the panel's CONTEXT figure, just above.
+        let summary = format!("{lead} {} · TTFT {ttft}", speed_note.trim_start_matches("≈ "));
+        let session_note = if s.keepwarm_cost().is_some() { COST_NOTE } else { "" };
         Shown {
             state,
             speed,

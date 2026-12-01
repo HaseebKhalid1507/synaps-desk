@@ -594,7 +594,8 @@ fn a_side_usage_then_a_pause_is_one_ambiguous_call() {
                 r.live(4950, usage_of(side, 3000, 1));
                 if look {
                     let s = r.shown(4950 + gap - 1);
-                    assert_eq!((s.calls.as_str(), speed(&s).1), ("—", if gap > 750 { "last call" } else { "≈ live" }), "{what}: {s:?}");
+                    // The response begun: counted at its start (round 7).
+                    assert_eq!((s.calls.as_str(), speed(&s).1), ("1", if gap > 750 { "last call" } else { "≈ live" }), "{what}: {s:?}");
                     if gap > 750 {
                         assert_eq!(speed(&s).0, "220.0", "{what}: the first turn's call, said so");
                     }
@@ -652,7 +653,8 @@ fn successive_responses_are_told_apart_by_their_start() {
     unmeasured(&r, "held: not yet the call's");
     r.live(5600, response_start());
     let s = r.shown(5700);
-    assert_eq!((speed(&s), s.calls.as_str(), s.turn[1].as_str()), (("300.0", "last call"), "1", "330"), "{s:?}");
+    // The second begun: counted at its start (round 7).
+    assert_eq!((speed(&s), s.calls.as_str(), s.turn[1].as_str()), (("300.0", "last call"), "2", "330"), "{s:?}");
     assert_eq!(r.m.lives[L].stats.context, Some(4000));
     // Calibrated by both calls: (2 + 330 / 110) / 2.
     r.deltas(6000, 11, 100);

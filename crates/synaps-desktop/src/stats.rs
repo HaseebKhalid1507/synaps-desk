@@ -449,10 +449,12 @@ impl Stats {
         self.keepwarm.map(|(_, c)| c).filter(|&c| c > 0.)
     }
 
-    /// Context use, 0..=1, when both the prompt size and the window are known.
+    /// The last measured prompt over the window, when both are known: past
+    /// 1 when the prompt is (a window shrunk under it). The bars' fills stop
+    /// at full, never the share's text.
     pub fn context_ratio(&self) -> Option<f64> {
         let w = self.view.as_ref().map(|v| v.context_window).filter(|&w| w > 0)?;
-        Some((self.context? as f64 / w as f64).min(1.0))
+        Some(self.context? as f64 / w as f64)
     }
 }
 
