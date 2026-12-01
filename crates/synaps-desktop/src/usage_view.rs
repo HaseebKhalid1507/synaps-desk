@@ -278,7 +278,7 @@ impl AppView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.usage.scroll)
-            .child(h_flex().w_full().pl(px(left)).child(column.child(body)));
+            .child(h_flex().w_full().pl(px(left)).child(column.child(self.accounts_block(w, p)).child(body)));
         let bar = crate::scrollbar::Bar::new(self.usage.scroll.clone(), &self.bars.usage);
         v_flex().size_full().bg(p.canvas).child(header).child(scroll).child(bar).into_any_element()
     }

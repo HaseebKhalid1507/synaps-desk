@@ -104,6 +104,13 @@ pub enum ClientFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         expect: Option<Option<String>>,
     },
+    /// Control fast path: the in-memory account state of the auth broker
+    /// the daemon's sessions share (`synaps auth state`), encoded as
+    /// SynapsCLI's newtype variant (`{"type":"auth_state","clear":false}`).
+    /// Reply: `AuthState`. An older daemon answers `Error{"malformed frame:
+    /// unknown variant `auth_state`, …"}` ([`crate::auth_state::predates_auth_state`])
+    /// and keeps the connection. Not accepted on an attached connection.
+    AuthState(crate::auth_state::AuthStateQuery),
     Bye,
 }
 
@@ -130,6 +137,7 @@ impl std::fmt::Debug for ClientFrame {
             Self::Rename { session_id, name, expect } => {
                 f.debug_struct("Rename").field("session_id", session_id).field("name", name).field("expect", expect).finish()
             }
+            Self::AuthState(q) => f.debug_tuple("AuthState").field(q).finish(),
             Self::Bye => f.write_str("Bye"),
         }
     }
@@ -553,6 +561,12 @@ pub enum DaemonFrame {
     },
     /// Reply to `Rename`: not renamed.
     RenameFailed(RenameFailure),
+    /// Reply to `AuthState`. `rejected`: account and selection rows that
+    /// did not decode (skipped, the report kept).
+    AuthState {
+        report: Box<crate::auth_state::AuthStateReport>,
+        rejected: usize,
+    },
     Bye(Option<ByeReason>),
     Unknown(String),
     Malformed {
@@ -620,10 +634,50 @@ enum RawFrame {
         in_memory_only: bool,
     },
     RenameFailed(RenameFailure),
+    AuthState {
+        report: RawAuthStateReport,
+    },
     Bye {
         #[serde(default)]
         reason: Option<ByeReason>,
     },
+}
+
+/// An `AuthState` report with its rows still JSON: each decodes on its own
+/// ([`lenient`]), so one a newer daemon changed does not lose the others.
+#[derive(Deserialize)]
+struct RawAuthStateReport {
+    schema_version: u32,
+    live: bool,
+    broker_active: bool,
+    generated_at_ms: u64,
+    #[serde(default)]
+    store: String,
+    #[serde(default, deserialize_with = "null_vec")]
+    accounts: Vec<Value>,
+    #[serde(default, deserialize_with = "null_vec")]
+    selections: Vec<Value>,
+    #[serde(default, deserialize_with = "null_vec")]
+    cleared: Vec<Value>,
+}
+
+impl RawAuthStateReport {
+    fn decode(self) -> (crate::auth_state::AuthStateReport, usize) {
+        let (accounts, bad_accounts) = lenient(self.accounts);
+        let (selections, bad_selections) = lenient(self.selections);
+        let (cleared, _) = lenient(self.cleared);
+        let report = crate::auth_state::AuthStateReport {
+            schema_version: self.schema_version,
+            live: self.live,
+            broker_active: self.broker_active,
+            generated_at_ms: self.generated_at_ms,
+            store: self.store,
+            accounts,
+            selections,
+            cleared,
+        };
+        (report, bad_accounts + bad_selections)
+    }
 }
 
 /// Decode each element on its own; return the ones that decoded and how
@@ -668,6 +722,11 @@ pub fn decode_frame(line: &str) -> Result<DaemonFrame, String> {
             }
             RawFrame::Renamed { session_id, name, in_memory_only } => DaemonFrame::Renamed { session_id, name, in_memory_only },
             RawFrame::RenameFailed(f) => DaemonFrame::RenameFailed(f),
+            // TESTS-FIRST STUB: not decoded.
+            RawFrame::AuthState { report } => {
+                let _ = report.decode();
+                DaemonFrame::Unknown("auth_state".into())
+            }
             RawFrame::Bye { reason } => DaemonFrame::Bye(reason),
         }),
         Err(e) => {

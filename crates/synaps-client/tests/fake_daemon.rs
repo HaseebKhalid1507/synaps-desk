@@ -98,7 +98,23 @@ struct Opts {
     noise: bool,
     /// `Welcome.features` lists `cache_expiry`.
     expiry: bool,
+    /// Answers `auth_state` with avante's report (`auth_state_avante.json`);
+    /// an account filter of `zzz` with the daemon's error. Without it, the
+    /// daemon predates the frame: `Error{unknown variant}`, listing the
+    /// frames it knows (`catalog_page` among them).
+    auth: bool,
+    /// Closes the connection on `auth_state`, unanswered.
+    auth_drop: bool,
+    /// With `pages`: a page's reply waits until the next `auth_state` is
+    /// answered, then follows it.
+    hold_pages: bool,
 }
+
+/// An older daemon's reply to `auth_state` (`daemon/conn.rs` `Read::Bad`
+/// over serde's unknown-variant error), as one with pages and rename would
+/// word it.
+const OLD_AUTH: &str = "malformed frame: unknown variant `auth_state`, expected one of `hello`, `ping`, `sessions`, `attach`, \
+                        `cmd`, `shutdown`, `purge`, `close`, `pin`, `rename`, `catalog_page`, `bye` at line 1 column 20";
 
 /// The fake's saved sessions, newest first: five rows, the third named.
 fn catalog() -> Vec<Value> {
@@ -220,6 +236,7 @@ impl Fake {
                 let (atx, ftx) = (atx.clone(), ftx.clone());
                 let hi = welcome_of(opts, &told);
                 tokio::spawn(async move {
+                    let mut held: Option<Value> = None;
                     let mut r = BufReader::new(r).lines();
                     let Ok(Some(hello)) = r.next_line().await else { return };
                     let hello: Value = serde_json::from_str(&hello).unwrap();
@@ -268,6 +285,7 @@ impl Fake {
                                 write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": [], "error": "saved sessions: Permission denied (os error 13)"}))
                                     .await;
                             }
+                            Some("catalog_page") if opts.pages && opts.hold_pages => held = Some(catalog_reply(&f)),
                             Some("catalog_page") if opts.pages => {
                                 // A reply to a page nobody asked for comes first: the
                                 // client must not pass it on.
@@ -296,6 +314,20 @@ impl Fake {
                                     return;
                                 }
                             },
+                            Some("auth_state") if opts.auth_drop => return,
+                            Some("auth_state") => {
+                                let reply = if !opts.auth {
+                                    json!({"type": "error", "session_id": null, "message": OLD_AUTH})
+                                } else if f["account"] == "zzz" {
+                                    json!({"type": "error", "session_id": null, "message": "auth state: unknown account `zzz`"})
+                                } else {
+                                    serde_json::from_str(fixture("auth_state_avante.json").trim()).unwrap()
+                                };
+                                write(&w, reply).await;
+                                if let Some(page) = held.take() {
+                                    write(&w, page).await;
+                                }
+                            }
                             Some("attach") => {
                                 let _ = atx.send(Conn { w, r, hello, attach: f });
                                 return;
@@ -2187,4 +2219,101 @@ async fn cache_expiry_is_not_sent_to_a_daemon_without_the_feature() {
     assert_eq!(expiry_reply(&events).await, (seq, CacheExpiryReply::Unsupported));
     client.on(seq).status().unwrap();
     assert_eq!(conn.recv_cmd().await["query"], json!({"query": "status"}), "the status is the first thing sent");
+}
+
+/// The next `AuthState` reply.
+async fn auth_reply(events: &async_channel::Receiver<Event>) -> Result<(usize, usize, usize), synaps_client::AuthStateError> {
+    wait(events, "an auth state reply", |e| match e {
+        Event::AuthState { report, rejected } => Some(Ok((report.accounts.len(), report.selections.len(), *rejected))),
+        Event::AuthStateFailed(f) => Some(Err(f.clone())),
+        _ => None,
+    })
+    .await
+}
+
+/// `Client::auth_state` asks on the control connection, as `synaps auth
+/// state` does (no attach, no second connection), with SynapsCLI's frame,
+/// and the daemon's report arrives as `Event::AuthState`.
+#[tokio::test]
+async fn auth_state_is_asked_on_the_control_connection() {
+    let mut fake = Fake::start_with("auth", Opts { auth: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    assert_eq!(fake.next_control().await, json!({"type": "auth_state", "clear": false}));
+    assert_eq!(auth_reply(&events).await, Ok((3, 3, 0)));
+    // The connection stays the one control connection, and answers again.
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    fake.next_control().await;
+    assert_eq!(auth_reply(&events).await, Ok((3, 3, 0)));
+    let mut connections = 0;
+    while fake.accepted.try_recv().is_ok() {
+        connections += 1;
+    }
+    assert_eq!(connections, 1, "the control connection only");
+    assert!(fake.attaches.try_recv().is_err(), "never an attach");
+    client.shutdown().unwrap();
+}
+
+/// A daemon that predates `AuthState` answers `Error{unknown variant}`:
+/// `DaemonPredates` with its version, and the connection stays up. Its
+/// list of the frames it knows names `catalog_page`: a page waiting is not
+/// failed by it, and lands after.
+#[tokio::test]
+async fn an_older_daemon_predates_auth_state_and_a_page_waiting_lands() {
+    let mut fake = Fake::start_with("oldauth", Opts { pages: true, hold_pages: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    let req = client.catalog_page(None, 2, false).unwrap();
+    assert_eq!(fake.next_control().await["type"], "catalog_page");
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    assert_eq!(fake.next_control().await["type"], "auth_state");
+    let got = wait(&events, "the replies", |e| match e {
+        Event::AuthStateFailed(f) => Some(Err(f.clone())),
+        Event::CatalogPageFailed { reason, .. } => panic!("the page failed on the auth reply: {reason}"),
+        Event::CatalogPage { .. } => Some(Ok(())),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, Err(synaps_client::AuthStateError::DaemonPredates { daemon_version: "0.0.0-fake".into() }), "the auth reply first");
+    let page = wait(&events, "the page", |e| match e {
+        Event::CatalogPage { req, sessions, .. } => Some((*req, sessions.len())),
+        Event::CatalogPageFailed { reason, .. } => panic!("{reason}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(page, (req, 2));
+    client.list_sessions().unwrap();
+    assert_eq!(fake.next_control().await["type"], "sessions", "the connection is up");
+    client.shutdown().unwrap();
+}
+
+/// The daemon's own error (`auth state: …`) is `AuthStateFailed(Daemon)`;
+/// a connection that drops first is `Dropped`; asked while not connected,
+/// nothing is sent and it is `NotConnected`.
+#[tokio::test]
+async fn auth_state_errors_drops_and_no_daemon() {
+    use synaps_client::AuthStateError;
+    let mut fake = Fake::start_with("autherr", Opts { auth: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    client.auth_state(synaps_client::AuthStateQuery { account: Some("zzz".into()), ..Default::default() }).unwrap();
+    assert_eq!(fake.next_control().await, json!({"type": "auth_state", "account": "zzz", "clear": false}));
+    assert_eq!(auth_reply(&events).await, Err(AuthStateError::Daemon("auth state: unknown account `zzz`".into())));
+    client.shutdown().unwrap();
+
+    let mut fake = Fake::start_with("authdrop", Opts { auth_drop: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    fake.next_control().await;
+    assert!(matches!(auth_reply(&events).await, Err(AuthStateError::Dropped(_))));
+    client.shutdown().unwrap();
+
+    let gone = std::env::temp_dir().join(format!("synaps-fake-{}-nodaemon/d.sock", std::process::id()));
+    let (client, events) = Client::spawn(ClientOptions::new(Endpoint::Socket(gone), Identity::new("tester").unwrap())).unwrap();
+    wait(&events, "offline", |e| matches!(e, Event::Status(Status::Offline(_))).then_some(())).await;
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    assert_eq!(auth_reply(&events).await, Err(AuthStateError::NotConnected));
+    client.shutdown().unwrap();
 }
