@@ -293,8 +293,10 @@ fn a_mid_call_attach_times_the_call_from_the_replay() {
 }
 
 /// A replay that lost the turn's start (the daemon's cap) is a call seen
-/// from its middle: its `Usage` has no rate, no calibration, and the turn
-/// has no first token, call count or tokens of its own.
+/// from its middle: its `Usage` has no rate, no calibration, measures no
+/// prompt (round 6: its `ResponseStart` unheard, its `Usage` is not told
+/// its own), and the turn has no first token, call count or tokens of its
+/// own.
 #[test]
 fn a_replay_without_its_start_times_nothing() {
     let replay = (0..20).map(|i| env(500 + i, 5000 + i * 100, text(40))).collect();
@@ -306,6 +308,7 @@ fn a_replay_without_its_start_times_nothing() {
     assert_eq!(speed(&s), ("—", "last call"), "the call's start not seen: {s:?}");
     assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "{s:?}");
     assert_eq!(s.turn, ["—", "—", "—", "—"].map(String::from), "{s:?}");
+    assert_eq!(r.m.lives[L].stats.context, None, "its start unheard: no prompt measured");
     // Nothing calibrated: the next turn's estimate is its bytes / 4.
     r.live(9000, started());
     r.deltas(10_000, 11, 100);
@@ -1414,10 +1417,17 @@ fn a_lagged_stream_is_not_whole() {
     assert_eq!(speed(&s), ("200.0", "last call"), "B, begun after the gap: {s:?}");
     assert_eq!([s.ttft.as_str(), s.calls.as_str()], ["—", "—"], "{s:?}");
     assert_eq!(r.m.lives[L].stats.context, Some(6000), "B's prompt");
+    // A gap while no call is open: here it held the tool's result, C's
+    // start and C's first output. C, heard from its middle, is a call
+    // (`last call`, not `no call boundaries`), but nothing of its own is
+    // known: its `Usage` measures nothing, its start unheard.
     r.live(9500, lagged());
-    assert_eq!(speed(&r.shown(9600)), ("—", "last call"), "a response may have ended in the gap");
-    r.live(9700, tool_result());
-    r.live(9800, idle());
+    assert_eq!(speed(&r.shown(9550)), ("—", "last call"), "a response may have ended in the gap");
+    r.deltas(9600, 5, 100);
+    r.live(10_100, usage_of(None, 6010, 100));
+    r.live(10_101, idle());
+    assert_eq!(speed(&r.shown(10_200)), ("—", "last call"), "C, from its middle");
+    assert_eq!(r.m.lives[L].stats.context, Some(6000), "still B's: C's start unheard");
     r.live(20_000, started());
     r.live(20_500, response_start());
     r.deltas(21_000, 11, 100);
@@ -1426,6 +1436,12 @@ fn a_lagged_stream_is_not_whole() {
     let s = r.shown(22_200);
     assert_eq!([s.ttft.as_str(), s.calls.as_str()], ["1.00 s", "1"], "the next turn, heard whole: {s:?}");
     assert_eq!(s.turn[0], "7.0k", "{s:?}");
+    // A gap while a turn waits for its first token: it may have come.
+    r.live(30_000, started());
+    assert_eq!(r.shown(30_100).state, State::Waiting);
+    r.live(30_200, lagged());
+    let s = r.shown(30_300);
+    assert_eq!((s.state, s.ttft.as_str()), (State::Running, "—"), "{s:?}");
 }
 
 /// The session's model set to `model` (`setting_changed`).
