@@ -75,6 +75,9 @@ pub struct RuntimeInfo {
     pub bash_max_timeout: Option<u64>,
     /// The session's own system prompt (`None`: the daemon's default).
     pub system_prompt: Option<std::sync::Arc<str>>,
+    /// The daemon's estimate of the system prompt's tokens
+    /// (`prompt_inspection.token_estimate`: its bytes / 4), when it sent it.
+    pub prompt_tokens: Option<u64>,
 }
 
 impl RuntimeInfo {
@@ -94,6 +97,11 @@ impl RuntimeInfo {
             bash_timeout: n("bash_timeout"),
             bash_max_timeout: n("bash_max_timeout"),
             system_prompt: o.get("system_prompt").and_then(Value::as_str).map(std::sync::Arc::from),
+            prompt_tokens: o
+                .get("prompt_inspection")
+                .and_then(Value::as_str)
+                .and_then(|j| serde_json::from_str::<Value>(j).ok())
+                .and_then(|j| j["token_estimate"].as_u64()),
         };
         (info != RuntimeInfo::default()).then_some(info)
     }
@@ -101,7 +109,7 @@ impl RuntimeInfo {
 
 /// The same model, with or without a `provider/` prefix. For telling a
 /// side call's usage from the session's, never for the cache.
-fn same_model(a: &str, b: &str) -> bool {
+pub(crate) fn same_model(a: &str, b: &str) -> bool {
     let bare = |m: &str| m.rsplit_once('/').map_or(m, |(_, m)| m).to_string();
     a == b || bare(a) == bare(b)
 }
@@ -118,6 +126,12 @@ pub(crate) fn same_model_id(a: &str, b: &str) -> bool {
 
 /// The cost unless it is the serde default of a daemon that sent neither
 /// tokens nor a cost (an older one): then it is unknown, not "$0.00".
+/// A call's prompt, as its `Usage` measured it: its input, read from the
+/// cache and written to it.
+fn prompt(u: crate::pace::Used) -> u64 {
+    u.input + u.cache_read + u.cache_write
+}
+
 fn known_cost(cost: f64, tokens: Option<Tokens>) -> Option<f64> {
     (cost > 0.0 || tokens.is_some()).then_some(cost)
 }
@@ -131,8 +145,9 @@ pub struct Stats {
     pub tokens: Option<Tokens>,
     /// The conversation's cost in USD as the daemon reports it.
     pub cost: Option<f64>,
-    /// The last model call's prompt (input + cache read + cache creation):
-    /// what the context window holds now.
+    /// The prompt (input + cache read + cache creation) of the last model
+    /// call that ended with its own `Usage` ([`crate::pace`]): what the
+    /// context window holds, as last measured.
     pub context: Option<u64>,
     /// The attached session's folder (`Attached.meta.cwd`).
     pub cwd: Option<String>,
@@ -161,7 +176,45 @@ pub struct Stats {
     /// `expiry` were answered: a tab's numbers restored under a later one
     /// (the daemon refused the query, or lost it, since) keep neither.
     pub cache_epoch: u64,
+    /// Its output's pace ([`crate::pace`]): fed by the model with each live
+    /// event ([`Stats::pace_event`]), and an attach's replay; only its
+    /// calibration carries across a re-attach of the same session.
+    pub pace: crate::pace::Pace,
+    /// What its context holds, by kind ([`crate::contents`]).
+    pub contents: crate::contents::Contents,
+    /// The prompt a live call's own `Usage` measured (`context`, then):
+    /// the history and the system prompt as they were when the call
+    /// opened, and its total. The breakdown's parts are of that moment,
+    /// never of a history or a system prompt newer than the total they are
+    /// scaled to. `None`: no prompt measured since the attach (a replayed
+    /// call opened before this desk had a history).
+    pub measured: Option<Measured>,
+    /// Moves with `measured`.
+    pub measured_rev: u64,
+    /// The open call's history and system prompt, heard live when it
+    /// opened: `measured` if it ends with its own `Usage`.
+    pub pending: Option<(crate::contents::Contents, Option<u64>)>,
+    /// The breakdown last made (the LIVE section's, made only while it is
+    /// drawn open): its inputs, and it.
+    pub breakdown: std::cell::RefCell<Option<(BreakdownKey, std::sync::Arc<crate::contents::Breakdown>)>>,
+    /// Moves on every change but a streamed delta: the LIVE section draws
+    /// again for it ([`crate::rail_stats`]).
+    pub rev: u64,
 }
+
+/// A measured prompt ([`Stats::measured`]).
+#[derive(Clone, Debug)]
+pub struct Measured {
+    pub contents: crate::contents::Contents,
+    /// The system prompt's estimated tokens, when the daemon sent it.
+    pub system: Option<u64>,
+    pub total: u64,
+}
+
+/// What a breakdown is made from: the measured prompt's revision (paired
+/// with its total) or the history's (not), the system prompt's tokens and
+/// the last call's prompt.
+pub type BreakdownKey = (bool, u64, Option<u64>, Option<u64>);
 
 /// What a live event says of the session's prompt cache ([`Stats::on_session`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +249,9 @@ impl Stats {
         let tokens = Tokens::conversation(&a.conversation.tokens, &a.conversation.keepwarm_tokens);
         let (warm, expiry) = if same { (self.warm.take(), self.expiry.take()) } else { (None, None) };
         let cache_epoch = self.cache_epoch;
+        let pace = std::mem::take(&mut self.pace);
+        let mut contents = std::mem::take(&mut self.contents);
+        contents.reset(&a.conversation.api_messages);
         *self = Stats {
             session: Some(a.meta.id.clone()),
             view: RuntimeInfo::from_value(&a.view),
@@ -212,7 +268,19 @@ impl Stats {
             expiry_retried: false,
             keepwarm: Tokens::from_value(&a.conversation.keepwarm_tokens).map(|t| (t, a.conversation.keepwarm_cost)),
             cache_epoch,
+            pace,
+            contents,
+            measured: None,
+            measured_rev: self.measured_rev + 1,
+            pending: None,
+            breakdown: Default::default(),
+            rev: self.rev + 1,
         };
+        let model = self.view.as_ref().map(|v| v.model.clone());
+        self.pace.on_attached(a, same, model.as_deref());
+        // A call of the replay that ended with its own `Usage`: its prompt
+        // is the gauge's (nothing measured this history).
+        self.context = self.pace.confirmed.map(prompt).filter(|&t| t > 0);
         self.subagents.replaying(true);
         for env in &a.replay {
             if let Ok(ev) = env.decode() {
@@ -222,9 +290,36 @@ impl Stats {
         self.subagents.replaying(false);
     }
 
+    /// A live event's pace ([`crate::pace`]), after [`Stats::on_session`].
+    /// A call that opens keeps the history and the system prompt as they
+    /// are; one that ends with its own `Usage` measured that prompt: the
+    /// gauge's, and the breakdown's with what was kept. One that ends
+    /// otherwise (without it, inexact, unbounded) measured nothing.
+    pub fn pace_event(&mut self, ev: &SessionEvent, raw: &Value, ts: &str, now: std::time::Instant) {
+        let model = self.view.as_ref().map(|v| v.model.as_str());
+        let (opened, confirmed) = (self.pace.opened, self.pace.confirmed_rev);
+        self.pace.on_event(ev, raw, ts, now, model);
+        if self.pace.confirmed_rev != confirmed
+            && let Some(total) = self.pace.confirmed.map(prompt).filter(|&t| t > 0)
+        {
+            self.context = Some(total);
+            if let Some((contents, system)) = self.pending.take() {
+                self.measured = Some(Measured { contents, system, total });
+                self.measured_rev += 1;
+            }
+            self.rev += 1;
+        }
+        if self.pace.opened != opened {
+            self.pending = Some((self.contents.clone(), self.system()));
+        } else if !self.pace.call_open() {
+            self.pending = None;
+        }
+    }
+
     /// The attachment ended.
     pub fn on_detached(&mut self) {
         self.detached = true;
+        self.rev += 1;
     }
 
     pub fn on_history(&mut self, update: &HistoryUpdate) {
@@ -232,14 +327,17 @@ impl Stats {
             HistoryUpdate::Append { messages, .. } => {
                 self.files.append(messages);
                 self.subagents.append(messages);
+                self.contents.append(messages);
             }
             HistoryUpdate::Replace { messages } => {
                 let cwd = self.cwd.clone();
                 self.files.reset(messages, cwd.as_deref(), true);
                 self.subagents.reset(messages, true);
+                self.contents.reset(messages);
             }
             _ => {}
         }
+        self.rev += 1;
     }
 
     /// A live event; `raw` is the wire event (fields the mirror drops).
@@ -247,6 +345,10 @@ impl Stats {
     /// countdown is dropped), or a ping booked.
     pub fn on_session(&mut self, ev: &SessionEvent, raw: &Value) -> CacheNews {
         self.subagents.on_session(ev);
+        // A streamed delta is the pace's ([`crate::pace`]), not a change.
+        if !matches!(ev, SessionEvent::Stream { event: StreamEvent::Llm(_) }) {
+            self.rev += 1;
+        }
         let mut new_cache = false;
         let mut pinged = false;
         match ev {
@@ -271,22 +373,6 @@ impl Stats {
             SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolUse { tool_name, tool_id, input }) } => {
                 self.files.tool_use(tool_name, tool_id, input);
             }
-            SessionEvent::Stream { event: StreamEvent::Session(_) } => {
-                let e = &raw["event"];
-                // A side call on another model (a compaction model, say) is
-                // not what the session's window holds.
-                let other_model = match (e["model"].as_str(), self.view.as_ref().map(|v| v.model.as_str())) {
-                    (Some(m), Some(v)) if !m.is_empty() && !v.is_empty() => !same_model(m, v),
-                    _ => false,
-                };
-                if e["session"] == "usage" && !other_model {
-                    let n = |k: &str| e.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    let prompt = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-                    if prompt > 0 {
-                        self.context = Some(prompt);
-                    }
-                }
-            }
             SessionEvent::Cleared { .. } | SessionEvent::Resumed { .. } | SessionEvent::CompactionApplied { .. } => {
                 self.context = None;
                 new_cache = true;
@@ -304,6 +390,9 @@ impl Stats {
                     // Only an effective change of model: a refused or
                     // same-model `Set`, or a thinking change, keeps it.
                     new_cache = self.view.as_ref().is_some_and(|o| !same_model_id(&o.model, &v.model));
+                    if new_cache {
+                        self.pace.model_changed();
+                    }
                     self.view = Some(v);
                 }
             }
@@ -319,10 +408,53 @@ impl Stats {
         }
     }
 
-    /// Context use, 0..=1, when both the prompt size and the window are known.
+    /// The context's breakdown ([`crate::contents::breakdown`]): the
+    /// history and the system prompt as they were when the last measured
+    /// call opened, scaled to its total; with none measured since the
+    /// attach, the history and the system prompt now, estimated and not
+    /// scaled. Made again only when what it is made of
+    /// changed, never per frame.
+    pub fn breakdown(&self) -> std::sync::Arc<crate::contents::Breakdown> {
+        let paired = self.measured.as_ref().filter(|m| Some(m.total) == self.context);
+        let key = match paired {
+            Some(m) => (true, self.measured_rev, m.system, self.context),
+            None => (false, self.contents.rev, self.system(), self.context),
+        };
+        if let Some((k, b)) = self.breakdown.borrow().as_ref()
+            && *k == key
+        {
+            return b.clone();
+        }
+        let b = match paired {
+            Some(m) => crate::contents::breakdown(&m.contents, m.system, Some(m.total)),
+            None => {
+                crate::contents::Breakdown { unpaired: self.context, ..crate::contents::breakdown(&self.contents, self.system(), None) }
+            }
+        };
+        let b = std::sync::Arc::new(b);
+        *self.breakdown.borrow_mut() = Some((key, b.clone()));
+        b
+    }
+
+    /// The system prompt's estimated tokens now, when the daemon sent it.
+    fn system(&self) -> Option<u64> {
+        self.view
+            .as_ref()
+            .and_then(|v| v.prompt_tokens.or_else(|| v.system_prompt.as_ref().map(|s| (s.len() as u64).div_ceil(crate::contents::BYTES))))
+    }
+
+    /// What the keep-warm pings cost, when they cost anything (it is in
+    /// [`Stats::cost`]).
+    pub fn keepwarm_cost(&self) -> Option<f64> {
+        self.keepwarm.map(|(_, c)| c).filter(|&c| c > 0.)
+    }
+
+    /// The last measured prompt over the window, when both are known: past
+    /// 1 when the prompt is (a window shrunk under it). The bars' fills stop
+    /// at full, never the share's text.
     pub fn context_ratio(&self) -> Option<f64> {
         let w = self.view.as_ref().map(|v| v.context_window).filter(|&w| w > 0)?;
-        Some((self.context? as f64 / w as f64).min(1.0))
+        Some(self.context? as f64 / w as f64)
     }
 }
 
@@ -373,7 +505,7 @@ mod tests {
         assert_eq!(s.tokens, Some(Tokens { input: 10, output: 20, cache_read: 70, cache_creation: 20 }));
         assert_eq!(s.tokens.unwrap().cache_hit(), Some(0.7));
         assert_eq!(s.cost, Some(1.25));
-        assert_eq!(s.context, None, "no model call seen yet: the gauge has nothing");
+        assert_eq!(s.context, None, "not measured: the gauge has nothing");
         assert_eq!(s.context_ratio(), None);
         assert_eq!(s.files.files()[0].path, "a.rs");
         assert_eq!(s.files.totals(), (2, 1));
@@ -392,26 +524,48 @@ mod tests {
         assert_eq!(Tokens::default().cache_hit(), None);
     }
 
+    /// A live event as the model hears it: the stats, then the pace.
+    fn heard(s: &mut Stats, v: Value) {
+        let (e, raw) = ev(v);
+        s.on_session(&e, &raw);
+        s.pace_event(&e, &raw, "", std::time::Instant::now());
+    }
+
+    fn usage(input: u64, read: u64, write: u64, model: &str) -> Value {
+        json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": input,
+            "output_tokens": 5, "cache_read_input_tokens": read, "cache_creation_input_tokens": write, "model": model}})
+    }
+
+    /// A model call heard: its start, its output, `usages`, the turn's end.
+    fn call(s: &mut Stats, usages: Vec<Value>) {
+        heard(s, json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_start"}}));
+        heard(s, json!({"ev": "stream", "event": {"kind": "llm", "llm": "text", "text": "x"}}));
+        for u in usages {
+            heard(s, u);
+        }
+        heard(s, json!({"ev": "idle"}));
+    }
+
+    /// The gauge is the prompt of the last call whose own `Usage` it is
+    /// (Shady #129 round 3): not another model's, nor one heard while no
+    /// call streams.
     #[test]
     fn usage_drives_the_gauge_and_digests_the_totals() {
         let mut s = Stats { view: Some(RuntimeInfo { context_window: 200_000, ..Default::default() }), ..Default::default() };
-        let (e, raw) = ev(json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": 1000,
-            "output_tokens": 50, "cache_read_input_tokens": 90000, "cache_creation_input_tokens": 9000, "model": "m"}}));
-        s.on_session(&e, &raw);
+        call(&mut s, vec![usage(1000, 90000, 9000, "m")]);
         assert_eq!(s.context, Some(100_000));
         assert_eq!(s.context_ratio(), Some(0.5));
         // A call on another model (a compaction model) does not move the gauge.
         s.view.as_mut().unwrap().model = "anthropic/claude-opus-4-1".into();
-        let (e, raw) = ev(json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": 5,
-            "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "model": "anthropic/claude-haiku-4-5"}}));
-        s.on_session(&e, &raw);
+        call(&mut s, vec![usage(5, 0, 0, "anthropic/claude-haiku-4-5")]);
         assert_eq!(s.context, Some(100_000));
-        // The session's model, with or without the provider prefix, does.
-        let (e, raw) = ev(json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": 1000,
-            "output_tokens": 5, "cache_read_input_tokens": 99000, "cache_creation_input_tokens": 0, "model": "claude-opus-4-1"}}));
-        s.on_session(&e, &raw);
+        // Nor one heard while no call streams (a worker's, under the session's model).
+        heard(&mut s, usage(5, 0, 0, "anthropic/claude-opus-4-1"));
         assert_eq!(s.context, Some(100_000));
-        assert_eq!(s.context_ratio(), Some(0.5));
+        // The session's model's call, with or without the provider prefix, does.
+        call(&mut s, vec![usage(1000, 89000, 0, "claude-opus-4-1")]);
+        assert_eq!(s.context, Some(90_000));
+        assert_eq!(s.context_ratio(), Some(0.45));
         let (e, raw) = ev(json!({"ev": "conversation", "digest": {"messages_len": 4, "messages_hash": 1, "cost": 0.5,
             "tokens": {"input": 1, "output": 2, "cache_read": 3, "cache_creation": 4}}}));
         s.on_session(&e, &raw);
@@ -421,7 +575,7 @@ mod tests {
             "view": {"model": "m2", "thinking_level": "off", "reasoning_level": "off", "context_window": 1000000}}}));
         s.on_session(&e, &raw);
         assert_eq!(s.view.as_ref().unwrap().model, "m2");
-        assert_eq!(s.context_ratio(), Some(0.1));
+        assert_eq!(s.context_ratio(), Some(0.09));
         let (e, raw) = ev(json!({"ev": "cleared", "session_id": "x"}));
         s.on_session(&e, &raw);
         assert_eq!(s.context, None);
@@ -471,6 +625,42 @@ mod tests {
         assert!(!s.detached);
     }
 
+    /// COST is the daemon's whole spend for the session, keep-warm pings in
+    /// it (`ConversationSnapshot::keepwarm_cost`: "already in `cost`"), on
+    /// an attach and a digest alike; its tokens are the conversation's, the
+    /// pings' taken off. Known: a positive cost, or any with tokens (a real
+    /// zero); an older daemon's default `0.0` with no tokens is unknown
+    /// (Shady #129 R6-E).
+    #[test]
+    fn cost_is_the_sessions_whole_spend_keep_warm_in_it() {
+        let snap = |conv: Value| attached(json!({"type": "attached", "client": 2, "meta": {"id": "s"}, "conversation": conv}));
+        let mut s = Stats::default();
+        s.on_attached(&snap(json!({"api_messages": [], "cost": 0.35, "keepwarm_cost": 0.25,
+            "tokens": {"input": 100, "output": 50, "cache_read": 1900, "cache_creation": 100},
+            "keepwarm_tokens": {"input": 0, "output": 10, "cache_read": 1800, "cache_creation": 0}})));
+        assert_eq!((s.cost, s.keepwarm_cost()), (Some(0.35), Some(0.25)), "the attach: the whole spend, the pings' in it");
+        assert_eq!(s.tokens, Some(Tokens { input: 100, output: 40, cache_read: 100, cache_creation: 100 }), "the pings' tokens off");
+        let (e, raw) = ev(json!({"ev": "conversation", "digest": {"messages_len": 2, "messages_hash": 1, "cost": 0.5,
+            "tokens": {"input": 200, "output": 50, "cache_read": 1900, "cache_creation": 100}, "keepwarm_cost": 0.3,
+            "keepwarm_tokens": {"input": 0, "output": 10, "cache_read": 1800, "cache_creation": 0}}}));
+        s.on_session(&e, &raw);
+        assert_eq!((s.cost, s.keepwarm_cost()), (Some(0.5), Some(0.3)), "a digest: the same");
+        let mut s = Stats::default();
+        s.on_attached(&snap(json!({"api_messages": [], "cost": 0.5})));
+        assert_eq!((s.cost, s.tokens, s.keepwarm_cost()), (Some(0.5), None, None), "a positive cost, no tokens: known");
+        s.on_attached(&snap(
+            json!({"api_messages": [], "cost": 0.0, "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}}),
+        ));
+        assert_eq!(s.cost, Some(0.0), "a zero with tokens: a real zero");
+        s.on_attached(&snap(json!({"api_messages": []})));
+        assert_eq!((s.cost, s.keepwarm_cost()), (None, None), "an older daemon's defaults: unknown");
+        s.on_attached(&snap(
+            json!({"api_messages": [], "cost": 0.1, "tokens": {"input": 100, "output": 50, "cache_read": 900, "cache_creation": 0},
+            "keepwarm_tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}}),
+        ));
+        assert_eq!((s.cost, s.keepwarm_cost()), (Some(0.1), None), "pings that cost nothing: no word of them");
+    }
+
     /// `RuntimeView` has carried `bash_max_timeout` since 2026-09
     /// (SynapsCLI `session/view.rs:30`); THIS SESSION's row reads it.
     #[test]
@@ -479,6 +669,25 @@ mod tests {
         assert_ne!(view(600), view(300), "two views that differ only in it differ");
         assert!(RuntimeInfo::from_value(&json!({"bash_max_timeout": 600})).is_some(), "a view of it alone is a view");
         assert_ne!(view(300), RuntimeInfo::from_value(&json!({"model": "m", "bash_timeout": 120})), "an older view, without it");
+    }
+
+    /// The system prompt's size is the daemon's: its `prompt_inspection`
+    /// (a JSON string) `token_estimate`, else its text ÷ 4; the breakdown's
+    /// first row, made once for what it is made of.
+    #[test]
+    fn the_system_prompt_is_the_daemons_estimate() {
+        let insp = RuntimeInfo::from_value(&json!({"model": "m", "system_prompt": "x".repeat(4001),
+            "prompt_inspection": "{\"generation\": 3, \"token_estimate\": 9000}"}))
+        .unwrap();
+        assert_eq!((insp.prompt_tokens, insp.system_prompt.as_deref().map(str::len)), (Some(9000), Some(4001)));
+        let text = RuntimeInfo::from_value(&json!({"model": "m", "system_prompt": "x".repeat(4001)})).unwrap();
+        assert_eq!(text.prompt_tokens, None);
+        let mut s = Stats { view: Some(text), context: Some(50_000), ..Stats::default() };
+        let b = s.breakdown();
+        assert_eq!((b.rows[0].part, b.rows[0].tokens, b.system_known), (crate::contents::Part::System, 1001, true));
+        assert!(std::sync::Arc::ptr_eq(&b, &s.breakdown()), "kept while nothing it is made of changed");
+        s.view = Some(insp);
+        assert_eq!(s.breakdown().rows[0].tokens, 9000, "made again for a new system prompt");
     }
 
     #[test]

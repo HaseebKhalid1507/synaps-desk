@@ -114,6 +114,18 @@ pub mod label {
     pub const NEXT_PING: &str = "N E X T   P I N G";
     pub const COST: &str = "C O S T";
     pub const WINDOW: &str = "W I N D O W";
+    /// The right panel's LIVE section ([`crate::rail_stats`]).
+    pub const LIVE: &str = "L I V E";
+    pub const OUTPUT: &str = "O U T P U T";
+    pub const TTFT: &str = "T T F T";
+    pub const TURN_AVG: &str = "T U R N   A V G";
+    /// A running turn's average: its ended calls'.
+    pub const ENDED_AVG: &str = "E N D E D   A V G";
+    pub const CALLS: &str = "C A L L S";
+    pub const THIS_TURN: &str = "T H I S   T U R N";
+    pub const LAST_TURN: &str = "L A S T   T U R N";
+    pub const SESSION: &str = "S E S S I O N";
+    pub const REQUESTS: &str = "R E Q U E S T S";
     pub const AGENT: &str = "A G E N T";
     pub const YOU: &str = "Y O U";
     pub const SYNAPS: &str = "S Y N A P S";

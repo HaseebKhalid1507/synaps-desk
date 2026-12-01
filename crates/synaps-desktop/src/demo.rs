@@ -675,7 +675,8 @@ fn attach_sid(attach_seq: u64) -> Vec<Event> {
     let attached = json!({"type": "attached", "client": 2,
         "meta": {"id": SID, "name": "relay-refresh", "title": "Refresh race in session relay", "model": "anthropic/claude-opus-4-1", "cwd": CWD,
             "lifecycle": "live", "busy": true, "awaiting_input": 1},
-        "view": {"model": "anthropic/claude-opus-4-1", "thinking_level": "high", "reasoning_level": "high", "context_window": 200000},
+        "view": {"model": "anthropic/claude-opus-4-1", "thinking_level": "high", "reasoning_level": "high", "context_window": 200000,
+            "prompt_inspection": "{\"generation\":1,\"token_estimate\":11840}"},
         "conversation": {"header": {"title": "Refresh race in session relay"}, "messages_len": msgs.len(), "api_messages": msgs, "cost": 4.95,
             "tokens": {"input": 18_500, "output": 10_040, "cache_read": 1_410_000, "cache_creation": 96_200}},
         "streaming": true,
@@ -693,12 +694,61 @@ fn attach_sid(attach_seq: u64) -> Vec<Event> {
         {"subagent_id": 2, "agent_name": "reviewer", "status": "completed", "cancel_requested": false, "elapsed_secs": 95.0,
             "finished_elapsed": {"secs": 12, "nanos": 0}, "step": "", "tools": 9, "handle_id": "sa_2",
             "model": "anthropic/claude-sonnet-4-5"}]});
-    for (seq, raw) in [(1, usage), (2, subagents)] {
+    // The call before the attach's tool: its response, its own `Usage`,
+    // the next response's start.
+    let start = json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_start"}});
+    for (seq, raw) in [(1, start.clone()), (2, usage), (3, start), (4, subagents)] {
         if let Ok(event) = decode_event(&raw) {
             out.push(Event::session(attach_seq, SID, seq, event, Arc::new(raw)));
         }
     }
     out
+}
+
+/// `SYNAPS_DEMO_STREAM=1` (stills of the LIVE section): after [`SID`]'s
+/// attach the synthetic daemon streams its reply, 24 deltas a second of
+/// about 2.3 tokens each, a model call every 4 s (its response's start,
+/// its first token 0.9 s after, its `Usage` at its end), for `secs`
+/// seconds; then the turn ends. On its own thread, to `tx`.
+pub(crate) fn stream_feed(tx: async_channel::Sender<Event>, attach_seq: u64, secs: u64) {
+    use std::time::{Duration, Instant};
+    std::thread::spawn(move || {
+        let send = |seq: u64, raw: Value| {
+            if let Ok(e) = decode_event(&raw) {
+                let _ = tx.try_send(Event::session(attach_seq, SID, seq, e, Arc::new(raw)));
+            }
+        };
+        let words = "The refresh path takes the session lock before it reads the upstream token, so a second refresh waits ";
+        let start = Instant::now();
+        let mut seq = 100;
+        std::thread::sleep(Duration::from_millis(1500));
+        // A turn of its own: its first token timed.
+        send(seq, json!({"ev": "idle"}));
+        send(seq + 1, json!({"ev": "turn_started", "turn_baseline": 0, "trigger": "user", "user_text": "Run the regression test again."}));
+        seq += 2;
+        while start.elapsed() < Duration::from_secs(secs) {
+            let call = Instant::now();
+            seq += 1;
+            send(seq, json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_start"}}));
+            std::thread::sleep(Duration::from_millis(900));
+            let mut out = 0;
+            while call.elapsed() < Duration::from_secs(4) {
+                let i = (seq as usize * 9) % (words.len() - 9);
+                seq += 1;
+                send(seq, json!({"ev": "stream", "event": {"kind": "llm", "llm": "text", "text": &words[i..i + 9]}}));
+                out += 1;
+                std::thread::sleep(Duration::from_millis(41));
+            }
+            seq += 1;
+            send(
+                seq,
+                json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": 1_800, "output_tokens": out * 23 / 10,
+                "cache_read_input_tokens": 92_400, "cache_creation_input_tokens": 1_250, "model": "anthropic/claude-opus-4-1"}}),
+            );
+        }
+        send(seq + 1, json!({"ev": "stream", "event": {"kind": "session", "session": "done"}}));
+        send(seq + 2, json!({"ev": "idle"}));
+    });
 }
 
 /// How long the synthetic daemon takes to echo an agent card's answer,

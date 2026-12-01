@@ -449,6 +449,10 @@ pub struct Model {
     /// gone from every store, and a tab's numbers restored from before
     /// ([`Stats::cache_epoch`]) keep none (Shady #100 F2).
     pub cache_epoch: u64,
+    /// When the batch being applied was handed over (the window's clock,
+    /// [`crate::app::AppView::apply_batch`]): what a live event's pace is
+    /// timed by ([`crate::pace`]). `None`: the wall clock.
+    pub now: Option<std::time::Instant>,
 }
 
 /// Tests only (split/architecture.md §6.6): `v.model.transcript`,
@@ -517,6 +521,7 @@ impl Model {
             cache_expiry: false,
             expiry_query: false,
             cache_epoch: 0,
+            now: None,
         }
     }
 
@@ -2101,6 +2106,8 @@ impl Model {
                 // setting may make the next request another (thinking is in
                 // the cache's identity): its cache is asked again.
                 let news = self.lives[lid].stats.on_session(&event, &raw);
+                let now = self.now.unwrap_or_else(std::time::Instant::now);
+                self.lives[lid].stats.pace_event(&event, &raw, &ts, now);
                 if news != crate::stats::CacheNews::Nothing && self.cache_expiry {
                     self.ask_panel(lid, attach_seq, &mut effects);
                 } else if raw["ev"] == "setting_changed" && raw["applied"]["ok"] != false {

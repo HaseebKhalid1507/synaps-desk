@@ -1509,7 +1509,15 @@ impl AppView {
                 v_flex()
                     .items_center()
                     .gap(px(14.))
-                    .child(v_flex().items_center().child(display(pct, 13., q.prose_ch)).child(mono("%", size::META, q.dim_ch)))
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .child({
+                                let shown = pct.clone();
+                                display(pct, 13., q.prose_ch).debug_selector(move || format!("strip-pct {shown}"))
+                            })
+                            .child(mono("%", size::META, q.dim_ch)),
+                    )
                     .child(gauge)
                     .when(agent > 0, |d| {
                         d.child(mono(format!("◆{agent}"), size::META, q.acc).debug_selector(move || format!("strip-agent {agent}")))
@@ -2407,7 +2415,9 @@ impl AppView {
         let glow = |n: u64, v: &str, c: Hsla| fx.glow(GLOW | n, vhash(v), c);
         let scale: SharedString = match (s.context, window) {
             (Some(c), Some(w)) => format!("{} of {} tokens", compact(c), compact(w)).into(),
-            (None, Some(_)) => "no model call seen yet".into(),
+            // As LIVE says it: no call's prompt measured (none seen, or
+            // none told apart), not "no call".
+            (None, Some(w)) => format!("— of {} tokens · not measured", compact(w)).into(),
             _ => "the daemon has not sent a window size".into(),
         };
         let context = v_flex()
@@ -2459,7 +2469,8 @@ impl AppView {
                             .child({
                                 let v = format!("{:.1}", r * 100.0);
                                 let c = glow(1, &v, if hot { p.err_ch } else { p.ink });
-                                display(v, 46., c).line_height(px(46.))
+                                let shown = v.clone();
+                                display(v, 46., c).line_height(px(46.)).debug_selector(move || format!("context-pct {shown}"))
                             })
                             .child(display("%", 16., p.dim_ch).line_height(px(16.)).pb(px(5.)))
                             .into_any_element(),
@@ -2473,7 +2484,12 @@ impl AppView {
                     }),
             )
             .child(segs)
-            .child(mono(scale, size::META, if hot { p.err_ch } else { p.dim_ch }).mt(px(9.)));
+            .child({
+                let shown = scale.clone();
+                mono(scale, size::META, if hot { p.err_ch } else { p.dim_ch })
+                    .mt(px(9.))
+                    .debug_selector(move || format!("context-scale {shown}"))
+            });
         let t = s.tokens;
         let dash = || SharedString::from("—");
         let num = |f: fn(&crate::stats::Tokens) -> u64| t.as_ref().map(|t| SharedString::from(compact(f(t)))).unwrap_or_else(dash);
@@ -2485,7 +2501,18 @@ impl AppView {
             .pb(px(26.))
             .border_b_1()
             .border_color(p.hair)
-            .child(section(label::TOKENS, p))
+            // COST is the daemon's whole spend: the keep-warm pings' in it,
+            // said so when they cost anything (their tokens are not in the
+            // tokens above).
+            .child(
+                h_flex()
+                    .items_center()
+                    .child(section(label::TOKENS, p).flex_none())
+                    .child(div().flex_1())
+                    .when(s.keepwarm_cost().is_some(), |d| {
+                        d.child(crate::rail_stats::caption(crate::rail_stats::COST_NOTE, "tokens-note", p))
+                    }),
+            )
             .child(
                 h_flex()
                     .mt(px(20.))
@@ -2507,10 +2534,16 @@ impl AppView {
                     })),
             )
             .child(
-                h_flex()
-                    .mt(px(22.))
-                    .child(div().flex_1().child(kv(label::CACHE_HIT, hit.clone(), true, glow(7, &hit, p.ink), p)))
-                    .child(div().flex_1().child(kv(label::COST, cost.clone(), true, glow(8, &cost, p.cost_ch), p))),
+                h_flex().mt(px(22.)).child(div().flex_1().child(kv(label::CACHE_HIT, hit.clone(), true, glow(7, &hit, p.ink), p))).child({
+                    let shown = cost.clone();
+                    div().flex_1().debug_selector(move || format!("tokens-cost {shown}")).child(kv(
+                        label::COST,
+                        cost.clone(),
+                        true,
+                        glow(8, &cost, p.cost_ch),
+                        p,
+                    ))
+                }),
             );
         // The prompt cache's countdown and keep-warm (`crate::warm`): once
         // either answer has come, from a daemon that answers the cache
@@ -2733,6 +2766,9 @@ impl AppView {
             })
             .child(context)
             .child(tokens)
+            // The LIVE section (`crate::rail_stats`): its place, drawn by
+            // the window's root, above Prompt cache.
+            .child(self.live_slot(self.panes.cur.live, detached || cached))
             .children(cache)
             // The agent's sections (blocks.md §4, decision 1): `upper`
             // between Prompt cache and Files, `end` after Files.
