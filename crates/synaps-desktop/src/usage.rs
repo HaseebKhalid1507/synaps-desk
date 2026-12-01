@@ -342,44 +342,57 @@ impl Range {
     }
 }
 
-/// The paths one load asks for (`host`: `None` is ALL). The host chips
-/// come from the unfiltered `spend?group=host`.
-pub fn paths(host: Option<&str>, from: Option<i64>) -> Vec<(&'static str, String)> {
-    let q = |extra: &str, with_host: bool| {
-        let mut p: Vec<String> = Vec::new();
-        if !extra.is_empty() {
-            p.push(extra.to_string());
-        }
+/// The questions one load asks (`host`: `None` is ALL): each answer's
+/// place in [`Raw`], its synaps-telemetry method, and its params in the
+/// order the dash's query string takes them. The host chips come from the
+/// unfiltered `spend` by host.
+pub fn queries(host: Option<&str>, from: Option<i64>) -> Vec<(&'static str, &'static str, crate::telemetry::Params)> {
+    use serde_json::Value;
+    let p = |extra: &[(&'static str, Value)], with_host: bool| {
+        let mut p = extra.to_vec();
         if let (true, Some(h)) = (with_host, host) {
-            p.push(format!("host={}", query_value(h)));
+            p.push(("host", Value::from(h)));
         }
         if let Some(f) = from {
-            p.push(format!("from={f}"));
+            p.push(("from", Value::from(f)));
         }
-        if p.is_empty() { String::new() } else { format!("?{}", p.join("&")) }
+        p
     };
-    let t = "/api/telemetry";
+    let day = |group: &str| [("bucket", Value::from("day")), ("group", Value::from(group))];
     vec![
-        ("summary", format!("{t}/summary{}", q("", true))),
-        ("spend_host", format!("{t}/spend{}", q("bucket=day&group=host", false))),
-        ("spend_model", format!("{t}/spend{}", q("bucket=day&group=model", true))),
-        ("spend_role", format!("{t}/spend{}", q("bucket=day&group=role", true))),
-        ("agents", format!("{t}/agents{}", q("", true))),
-        ("cache", format!("{t}/cache{}", q("", true))),
-        ("latency", format!("{t}/latency{}", q("", true))),
-        ("sessions", format!("{t}/sessions{}", q("sort=cost&limit=25", true))),
-        ("heatmap", format!("{t}/heatmap{}", q("", true))),
-        ("health", format!("{t}/health{}", q("", true))),
+        ("summary", "telemetry.summary", p(&[], true)),
+        ("spend_host", "telemetry.spend", p(&day("host"), false)),
+        ("spend_model", "telemetry.spend", p(&day("model"), true)),
+        ("spend_role", "telemetry.spend", p(&day("role"), true)),
+        ("agents", "telemetry.agents", p(&[], true)),
+        ("cache", "telemetry.cache", p(&[], true)),
+        ("latency", "telemetry.latency", p(&[], true)),
+        ("sessions", "telemetry.sessions", p(&[("sort", Value::from("cost")), ("limit", Value::from(25))], true)),
+        ("heatmap", "telemetry.heatmap", p(&[], true)),
+        ("health", "telemetry.health", p(&[], true)),
     ]
 }
 
-/// The per-host `summary` for the source line.
-pub fn source_path(host: &str, from: Option<i64>) -> String {
-    let host = query_value(host);
-    match from {
-        Some(f) => format!("/api/telemetry/summary?host={host}&from={f}"),
-        None => format!("/api/telemetry/summary?host={host}"),
+/// One host's summary, for the source line ("avante live · bella to ...").
+pub fn source_query(host: &str, from: Option<i64>) -> (&'static str, crate::telemetry::Params) {
+    let mut p = vec![("host", serde_json::Value::from(host))];
+    if let Some(f) = from {
+        p.push(("from", serde_json::Value::from(f)));
     }
+    ("telemetry.summary", p)
+}
+
+/// [`queries`] as the dash's paths.
+#[cfg(test)]
+pub fn paths(host: Option<&str>, from: Option<i64>) -> Vec<(&'static str, String)> {
+    queries(host, from).into_iter().map(|(k, m, p)| (k, crate::telemetry::dash_path(m, &p))).collect()
+}
+
+/// [`source_query`] as the dash's path.
+#[cfg(test)]
+pub fn source_path(host: &str, from: Option<i64>) -> String {
+    let (m, p) = source_query(host, from);
+    crate::telemetry::dash_path(m, &p)
 }
 
 /// A query value, percent-encoded (all but `A-Z a-z 0-9 - . _ ~`).
@@ -1331,6 +1344,39 @@ mod tests {
         // A host name is a query value, encoded.
         assert_eq!(source_path("a b&c=d", Some(1)), "/api/telemetry/summary?host=a%20b%26c%3Dd&from=1");
         assert!(paths(Some("x/y"), None).iter().any(|(_, u)| u == "/api/telemetry/summary?host=x%2Fy"));
+    }
+
+    /// The dash is asked what it was asked before the socket: every path,
+    /// byte for byte (`9ffcb83`'s `paths`), from the socket's questions.
+    #[test]
+    fn the_dash_is_asked_the_same_paths_as_before() {
+        let t = "/api/telemetry";
+        let want = |q: &str, f: &str| {
+            [
+                ("summary", format!("{t}/summary{q}")),
+                ("spend_host", format!("{t}/spend?bucket=day&group=host{f}")),
+                ("spend_model", format!("{t}/spend?bucket=day&group=model{}", q.replacen('?', "&", 1))),
+                ("spend_role", format!("{t}/spend?bucket=day&group=role{}", q.replacen('?', "&", 1))),
+                ("agents", format!("{t}/agents{q}")),
+                ("cache", format!("{t}/cache{q}")),
+                ("latency", format!("{t}/latency{q}")),
+                ("sessions", format!("{t}/sessions?sort=cost&limit=25{}", q.replacen('?', "&", 1))),
+                ("heatmap", format!("{t}/heatmap{q}")),
+                ("health", format!("{t}/health{q}")),
+            ]
+            .to_vec()
+        };
+        assert_eq!(paths(Some("bella"), Some(1_790_000_000_000)), want("?host=bella&from=1790000000000", "&from=1790000000000"));
+        assert_eq!(paths(None, None), want("", ""));
+        assert_eq!(paths(None, Some(7)), want("?from=7", "&from=7"));
+        // The socket's params are typed: `from` and `limit` integers.
+        let q = queries(Some("bella"), Some(7));
+        let sessions = &q.iter().find(|(k, ..)| *k == "sessions").unwrap().2;
+        assert_eq!(
+            serde_json::Value::Object(sessions.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()),
+            serde_json::json!({"sort": "cost", "limit": 25, "host": "bella", "from": 7})
+        );
+        assert_eq!(source_query("jade", Some(7)), ("telemetry.summary", vec![("host", "jade".into()), ("from", 7.into())]));
     }
 
     #[test]

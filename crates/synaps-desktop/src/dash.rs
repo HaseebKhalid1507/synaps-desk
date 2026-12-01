@@ -206,8 +206,20 @@ pub enum Fail {
     Starting(String),
     /// Any other refusal, with the dash's own message.
     Http(u16, String),
+    /// synaps-telemetry's socket refused the request: its `code`
+    /// (`bad_params`, `config_set_off`, `conflict`, …) and its message.
+    Refused(String, String),
     /// Not the JSON it should be.
     Bad(String),
+}
+
+impl Fail {
+    /// The channel is lost, not merely refusing: nothing answered, the
+    /// token changed, or the socket now speaks another protocol. It is
+    /// looked for again.
+    pub fn lost(&self) -> bool {
+        matches!(self, Fail::Token | Fail::NoToken | Fail::Unreachable(_)) || matches!(self, Fail::Refused(code, _) if code == "protocol")
+    }
 }
 
 impl std::fmt::Display for Fail {
@@ -218,7 +230,7 @@ impl std::fmt::Display for Fail {
             Fail::NoToken => f.write_str("synaps-dash wants its token and this URL has none"),
             Fail::Starting(m) if m.is_empty() => f.write_str("telemetry is starting"),
             Fail::Starting(m) => f.write_str(m),
-            Fail::Http(_, m) => f.write_str(m),
+            Fail::Http(_, m) | Fail::Refused(_, m) => f.write_str(m),
             Fail::Bad(e) => write!(f, "synaps-dash answered something unexpected: {e}"),
         }
     }
@@ -234,7 +246,8 @@ pub fn post_json(t: &Target, path: &str, body: &str) -> Result<String, Fail> {
     answer(t, request(t, "POST", path, Some(body), deadline(None)).map_err(Fail::Unreachable)?)
 }
 
-/// `get` and decode.
+/// `get` and decode (tests: the channel decodes, `telemetry::Conn`).
+#[cfg(test)]
 pub fn get_json<T: serde::de::DeserializeOwned>(t: &Target, path: &str) -> Result<T, Fail> {
     get_json_by(t, path, None)
 }
