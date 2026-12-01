@@ -504,6 +504,8 @@ fn ambiguous(r: &mut Rig, at: u64, out: &str, what: &str) {
     assert_eq!(speed(&s), ("—", "last call"), "{what}: {s:?}");
     unmeasured(r, what);
     r.live(at + 100, idle());
+    let s = r.shown(at + 200);
+    assert_eq!((s.turn_label, s.calls.as_str()), (crate::fonts::label::LAST_TURN, "1"), "{what}: a response with nothing is no call");
     r.live(20_000, started());
     r.deltas(21_000, 11, 100);
     assert_eq!(r.shown(22_050).turn[1], "≈220", "{what}: the next call calibrated by the first turn alone");
@@ -691,4 +693,15 @@ fn the_measured_breakdown_keeps_its_system_prompt() {
     assert_eq!(epoch(&r), (true, 16_000, Some(19_000), 100), "known to absent: still the call's");
     measured_call(&mut r, 12_000, 3000);
     assert_eq!(epoch(&r), (false, 0, Some(3000), 100));
+    // Changed while a call streams: that call's request had the prompt it
+    // opened with; the next has the new.
+    r.live(15_000, started());
+    r.deltas(16_000, 6, 100);
+    set_system(&mut r, 16_550, Some(500));
+    r.deltas(16_600, 5, 100);
+    r.live(17_000, usage_of(None, 5010, 300));
+    r.live(17_001, idle());
+    assert_eq!(epoch(&r), (false, 0, Some(6000), 100), "the call opened with none");
+    measured_call(&mut r, 18_000, 7000);
+    assert_eq!(epoch(&r), (true, 500, Some(7000), 100));
 }
