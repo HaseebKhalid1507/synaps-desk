@@ -559,6 +559,11 @@ mod tests {
         json!({"ev": "turn_started", "turn_baseline": 0, "trigger": "user"})
     }
 
+    /// A new response: the last one ended.
+    fn response_start() -> Value {
+        json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_start"}})
+    }
+
     /// A boundary after a call: a tool's result.
     fn tool() -> Value {
         json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_result", "tool_id": "t", "result": "ok"}})
@@ -655,8 +660,8 @@ mod tests {
 
     /// `rev` moves for what the section shows but the rate: a turn's
     /// start, its first token, a call's end, the turn's end; never for a
-    /// delta after the first of a call, nor a `Usage` held (shown once its
-    /// call no longer streams: [`Pace::settled`]).
+    /// delta after the first of a call, nor a `Usage` held: it is shown
+    /// once a boundary confirms it, not when its call is still.
     #[test]
     fn gen_moves_on_the_shown_and_not_per_delta() {
         let t0 = Instant::now();
@@ -670,12 +675,11 @@ mod tests {
         }
         assert_eq!(p.rev, g + 1, "no delta after it");
         feed(&mut p, usage(10), "", ms(t0, 100));
-        assert_eq!(p.rev, g + 1, "held");
-        assert!(
-            matches!(p.settled(ms(t0, 69 + 750)).latest, Latest::Timed(r) if (r - 10. / 0.09).abs() < 1e-6),
-            "shown once its call is still"
-        );
-        feed(&mut p, json!({"ev": "idle"}), "", ms(t0, 200));
+        assert_eq!((p.rev, p.latest), (g + 1, Latest::None), "held");
+        assert!(!p.live(ms(t0, 69 + 750)), "its call is still");
+        assert_eq!((p.rev, p.latest), (g + 1, Latest::None), "still held: a pause is no boundary");
+        feed(&mut p, json!({"ev": "idle"}), "", ms(t0, 2000));
+        assert!(matches!(p.latest, Latest::Timed(r) if (r - 10. / 0.09).abs() < 1e-6), "timed to its Usage");
         assert_eq!(p.rev, g + 3, "the call's end, the turn's");
     }
 
@@ -689,6 +693,7 @@ mod tests {
             feed(&mut p, text(400), "", ms(t0, i * 100));
         }
         feed(&mut p, usage(500), "", ms(t0, 1000));
+        feed(&mut p, response_start(), "", ms(t0, 9000));
         let at = ms(t0, 10_000);
         for i in 0..10 {
             feed(&mut p, text(40), "", at + Duration::from_millis(i * 100));
@@ -710,6 +715,7 @@ mod tests {
             feed(&mut p, text(40), "", ms(t0, 100 + i * 50));
         }
         feed(&mut p, usage(400), "", ms(t0, 2100));
+        feed(&mut p, response_start(), "", ms(t0, 2900));
         let next = ms(t0, 3000);
         for i in 0..20 {
             feed(&mut p, text(40), "", next + Duration::from_millis(i * 50));

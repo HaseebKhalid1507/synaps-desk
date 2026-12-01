@@ -10,6 +10,12 @@
 //! - R4: the turn's numbers are its own and the call's are its own: no
 //!   number borrowed from the turn or the call before.
 //! - R6: the breakdown is the composition of the prompt its total measured.
+//!
+//! Round 3 (Shady #129 R2-A, R2-B): a `Usage` is a call's only when the
+//! wire tells it apart, never by a pause; a call that heard two, or output
+//! after one, is ambiguous: counted once, its figures `≈` or `—`, never
+//! calibrating, its prompt measuring nothing. The measured breakdown keeps
+//! the system prompt of its moment.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,6 +72,14 @@ fn tool_result() -> Value {
 
 fn idle() -> Value {
     json!({"ev": "idle"})
+}
+
+fn response_start() -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_start"}})
+}
+
+fn response_reset() -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "response_reset"}})
 }
 
 fn frame(streaming: bool, msgs: &[Value], replay: Vec<Value>) -> Box<Attached> {
@@ -210,10 +224,10 @@ fn side_usage_neither_ends_nor_counts_the_call() {
     assert_eq!((speed(&s), s.calls.as_str(), s.turn[1].as_str()), (("300.0", "last call"), "2", "750"), "{s:?}");
 }
 
-/// A `Usage` with no model in the middle of the stream (a keep-warm ping
-/// sent while the response streams, forwarded into the turn) is not the
-/// call's end: the deltas go on, the call is still live, and its own
-/// `Usage` times and counts it.
+/// A `Usage` with no model in the middle of the stream (a worker's,
+/// forwarded into the turn) is not the call's end: the deltas go on and
+/// the call is still live. Nor is it told apart from the call's own: the
+/// call is counted once, its output the estimate, untimed (round 3).
 #[test]
 fn a_usage_mid_stream_is_not_the_calls_end() {
     let mut r = Rig::idle();
@@ -230,8 +244,9 @@ fn a_usage_mid_stream_is_not_the_calls_end() {
     r.live(3000, usage(420));
     r.live(3001, idle());
     let s = r.shown(3100);
-    assert_eq!(speed(&s), ("210.0", "last call"), "{s:?}");
-    assert_eq!((s.calls.as_str(), s.turn[1].as_str(), s.avg.as_str()), ("1", "420", "210.0 tok/s"), "{s:?}");
+    assert_eq!(speed(&s), ("—", "last call"), "{s:?}");
+    assert_eq!((s.calls.as_str(), s.avg.as_str()), ("1", "—"), "{s:?}");
+    assert_eq!(s.turn, ["—", "≈210", "—", "—"].map(String::from), "{s:?}");
 }
 
 // ── R2: what an attach saw ─────────────────────────────────────────────
@@ -434,8 +449,246 @@ fn the_breakdown_is_the_prompt_its_total_measured() {
     r.replace(vec![json!({"role": "user", "content": "z".repeat(4000)})]);
     let b = r.breakdown();
     assert_eq!((b.total, row(&b, Part::Assistant)), (Some(26_000), 12_000), "{b:?}");
-    // An attach: its replay's total came before this history.
+    // An attach whose replay has a `Usage` and no call of it: no call's
+    // measure (round 3: a worker's is told apart from it by nothing).
     r.reattach(false, vec![env(1, 0, started()), env(9, 9000, usage_of(None, 8010, 30))], None);
+    assert_eq!(r.m.lives[L].stats.context, None, "no call of it seen");
+    assert_eq!(r.breakdown().total, None);
+    // One whose replay has the call whole: the gauge has its prompt, but
+    // nothing measured this history.
+    let mut replay = vec![env(1, 0, started())];
+    replay.extend((0..5).map(|i| env(2 + i, 1000 + i * 100, text(40))));
+    replay.extend([env(10, 2000, usage_of(None, 8010, 30)), env(11, 2001, tool_result())]);
+    r.reattach(true, replay, None);
     assert_eq!(r.m.lives[L].stats.context, Some(9000), "the gauge has it");
-    assert_eq!(r.breakdown().total, None, "but nothing measured this history");
+    let b = r.breakdown();
+    assert_eq!((b.total, b.unpaired), (None, Some(9000)), "the history now, not scaled: {b:?}");
+}
+
+// ── Round 3 (R2-A): whose a Usage is, told by the wire alone ───────────
+
+const WORKER: Option<&str> = None;
+
+/// The sides a `Usage` no call can be told from comes from: unnamed (a
+/// worker's, forwarded), and under the session's own model.
+const SIDES: [Option<&str>; 2] = [WORKER, Some(MODEL)];
+
+/// A turn of one clean call: 11 deltas (110 estimated) from 1 s, its own
+/// `Usage` (220 out over 1 s; its prompt 2,000) and the turn's end. The
+/// calibration is 2 after it, the context 2,000.
+fn first_turn(r: &mut Rig) {
+    r.live(0, started());
+    r.deltas(1000, 11, 100);
+    r.live(2000, usage_of(None, 1010, 220));
+    r.live(2001, idle());
+    let s = r.shown(2100);
+    assert_eq!((speed(&s), s.turn[1].as_str()), (("220.0", "last call"), "220"), "{s:?}");
+    assert_eq!(r.m.lives[L].stats.context, Some(2000));
+}
+
+/// What nobody can attribute leaves: no call ended yet, or one ended
+/// ambiguous; the context and the breakdown still the first turn's.
+fn unmeasured(r: &Rig, what: &str) {
+    assert_eq!(r.m.lives[L].stats.context, Some(2000), "{what}: the context is the first turn's");
+    let b = r.breakdown();
+    assert_eq!((b.total, b.unpaired, row(&b, Part::User)), (Some(2000), None, 100), "{what}: {b:?}");
+}
+
+/// One call ended ambiguous: counted once; its output the estimate, its
+/// prompt and cache unknown, untimed; the turn has no average; the next
+/// turn's estimate calibrated as before (× 2).
+fn ambiguous(r: &mut Rig, at: u64, out: &str, what: &str) {
+    let s = r.shown(at);
+    assert_eq!((s.calls.as_str(), s.avg.as_str()), ("1", "—"), "{what}: {s:?}");
+    assert_eq!(s.turn, ["—", out, "—", "—"].map(String::from), "{what}: {s:?}");
+    assert_eq!(speed(&s), ("—", "last call"), "{what}: {s:?}");
+    unmeasured(r, what);
+    r.live(at + 100, idle());
+    r.live(20_000, started());
+    r.deltas(21_000, 11, 100);
+    assert_eq!(r.shown(22_050).turn[1], "≈220", "{what}: the next call calibrated by the first turn alone");
+}
+
+fn rig() -> Rig {
+    Rig::new(false, &[json!({"role": "user", "content": "u".repeat(400)})], vec![])
+}
+
+/// Shady's counterexample 1, and its fast form: in one response, a side
+/// `Usage` (unnamed, or under the session's model), its output pausing
+/// 50, 650 or 850 ms, then going on to its own `Usage` and a tool. No
+/// boundary came between: one call, ambiguous, whatever the pause; with
+/// the section reading it all along or only at the end.
+#[test]
+fn a_side_usage_then_a_pause_is_one_ambiguous_call() {
+    for side in SIDES {
+        for gap in [50, 650, 850] {
+            for look in [true, false] {
+                let what = format!("side {side:?}, a pause of {gap} ms, looked at: {look}");
+                let mut r = rig();
+                first_turn(&mut r);
+                r.live(3000, started());
+                r.deltas(4000, 10, 100);
+                r.live(4950, usage_of(side, 3000, 1));
+                if look {
+                    let s = r.shown(4950 + gap - 1);
+                    assert_eq!((s.calls.as_str(), speed(&s).1), ("0", if gap > 750 { "last call" } else { "≈ live" }), "{what}: {s:?}");
+                    if gap > 750 {
+                        assert_eq!(speed(&s).0, "220.0", "{what}: the first turn's call, said so");
+                    }
+                    unmeasured(&r, &what);
+                }
+                // 21 deltas at 20 estimated tokens each (× 2).
+                r.deltas(4950 + gap, 11, 100);
+                r.live(7000, usage_of(None, 3010, 600));
+                r.live(7001, tool_result());
+                ambiguous(&mut r, 7100, "≈420", &what);
+            }
+        }
+    }
+}
+
+/// Shady's counterexample 2, and its mirror: after the response's last
+/// output, its own `Usage` and a side one (unnamed, or under the session's
+/// model), in either order, then a real boundary (a tool, the turn's end,
+/// the next response). Neither overwrites the other: one call, ambiguous.
+#[test]
+fn two_usages_before_a_boundary_are_one_ambiguous_call() {
+    for side in SIDES {
+        for own_first in [true, false] {
+            for (b, boundary) in [("a tool", tool_result()), ("the turn's end", idle()), ("the next response", response_start())] {
+                let what = format!("side {side:?}, own first: {own_first}, then {b}");
+                let mut r = rig();
+                first_turn(&mut r);
+                r.live(3000, started());
+                r.deltas(4000, 11, 100);
+                let (own, other) = (usage_of(None, 3010, 600), usage_of(side, 2000, 1));
+                let (a, z) = if own_first { (own, other) } else { (other, own) };
+                r.live(5100, a);
+                r.live(5150, z);
+                r.live(5200, boundary);
+                ambiguous(&mut r, 5300, "≈220", &what);
+            }
+        }
+    }
+}
+
+/// Control: two responses of one turn, no tool between, told apart by the
+/// second's start. Each is its own whole call: timed, counted, calibrating;
+/// its prompt measured once the boundary confirms its `Usage` (not before).
+#[test]
+fn successive_responses_are_told_apart_by_their_start() {
+    let mut r = rig();
+    first_turn(&mut r);
+    r.live(3000, started());
+    r.live(3500, response_start());
+    r.deltas(4000, 11, 100);
+    r.live(5100, usage_of(None, 3010, 330));
+    unmeasured(&r, "held: not yet the call's");
+    r.live(5600, response_start());
+    let s = r.shown(5700);
+    assert_eq!((speed(&s), s.calls.as_str(), s.turn[1].as_str()), (("300.0", "last call"), "1", "330"), "{s:?}");
+    assert_eq!(r.m.lives[L].stats.context, Some(4000));
+    // Calibrated by both calls: (2 + 330 / 110) / 2.
+    r.deltas(6000, 11, 100);
+    assert_eq!(r.shown(7050).turn[1], "≈605", "330 and 110 × 2.5");
+    r.live(7100, usage_of(None, 5010, 440));
+    r.live(7101, idle());
+    let s = r.shown(7200);
+    assert_eq!((speed(&s), s.calls.as_str(), s.avg.as_str()), (("400.0", "last call"), "2", "350.0 tok/s"), "{s:?}");
+    assert_eq!(s.turn, ["8.0k", "770", "1.8k", "180"].map(String::from), "{s:?}");
+    assert_eq!(r.m.lives[L].stats.context, Some(6000));
+    assert_eq!(r.breakdown().total, Some(6000));
+}
+
+/// Control: a response reset (a retry) before its `Usage`, then the retry
+/// whole: two calls, the first without its `Usage` (`≈`, untimed), the
+/// second timed and measured.
+#[test]
+fn a_reset_response_and_its_retry_are_two_calls() {
+    let mut r = rig();
+    first_turn(&mut r);
+    r.live(3000, started());
+    r.live(3500, response_start());
+    r.deltas(4000, 6, 100);
+    r.live(4600, response_reset());
+    r.live(4700, response_start());
+    r.deltas(5000, 11, 100);
+    r.live(6100, usage_of(None, 3010, 330));
+    r.live(6101, idle());
+    let s = r.shown(6200);
+    assert_eq!((speed(&s), s.calls.as_str(), s.avg.as_str()), (("300.0", "last call"), "2", "—"), "{s:?}");
+    assert_eq!(s.turn, ["—", "≈450", "—", "—"].map(String::from), "{s:?}");
+    assert_eq!(r.m.lives[L].stats.context, Some(4000));
+}
+
+/// A `Usage` heard while no call streams (a worker's under the session's
+/// model, in a tool's run) moves neither the context nor the breakdown.
+#[test]
+fn a_usage_between_calls_measures_nothing() {
+    let mut r = rig();
+    first_turn(&mut r);
+    r.live(3000, started());
+    r.deltas(4000, 11, 100);
+    r.live(5000, usage_of(None, 3010, 330));
+    r.live(5001, tool_result());
+    assert_eq!(r.m.lives[L].stats.context, Some(4000));
+    for side in SIDES {
+        r.live(6000, usage_of(side, 50_000, 7));
+        assert_eq!(r.m.lives[L].stats.context, Some(4000), "{side:?}");
+        assert_eq!(r.breakdown().total, Some(4000), "{side:?}");
+    }
+}
+
+// ── Round 3 (R2-B): the measured prompt's system prompt ────────────────
+
+fn view_with(system: Option<u64>) -> Value {
+    let mut v = json!({"model": MODEL, "context_window": 200_000});
+    if let Some(t) = system {
+        v["system_prompt"] = json!("s".repeat(t as usize * 4));
+        v["prompt_inspection"] = json!(format!("{{\"generation\": 1, \"token_estimate\": {t}}}"));
+    }
+    v
+}
+
+fn set_system(r: &mut Rig, ms: u64, system: Option<u64>) {
+    r.live(ms, json!({"ev": "setting_changed", "applied": {"setting": "system_prompt", "ok": true, "view": view_with(system)}}));
+    assert_eq!(r.m.lives[L].stats.view.as_ref().and_then(|v| v.prompt_tokens), system, "applied");
+}
+
+/// A turn at `at` whose call measures a prompt of `total`.
+fn measured_call(r: &mut Rig, at: u64, total: u64) {
+    r.live(at, started());
+    r.deltas(at + 1000, 11, 100);
+    r.live(at + 2000, usage_of(None, total - 990, 300));
+    r.live(at + 2001, idle());
+}
+
+/// The breakdown's system prompt (known, its tokens), its total, its user
+/// row: the same kept and made fresh.
+fn epoch(r: &Rig) -> (bool, u64, Option<u64>, u64) {
+    let b = r.breakdown();
+    (b.system_known, row(&b, Part::System), b.total, row(&b, Part::User))
+}
+
+/// The system prompt changes after a measured call, and no call follows:
+/// the breakdown is still that call's prompt, its system prompt as it was
+/// (absent, 100, 16,000, absent again), until the next call measures one
+/// with the new.
+#[test]
+fn the_measured_breakdown_keeps_its_system_prompt() {
+    let mut r = rig();
+    measured_call(&mut r, 0, 4000);
+    assert_eq!(epoch(&r), (false, 0, Some(4000), 100), "no system prompt sent");
+    set_system(&mut r, 3000, Some(100));
+    assert_eq!(epoch(&r), (false, 0, Some(4000), 100), "absent to known: still the call's");
+    measured_call(&mut r, 4000, 5000);
+    assert_eq!(epoch(&r), (true, 100, Some(5000), 100));
+    set_system(&mut r, 7000, Some(16_000));
+    assert_eq!(epoch(&r), (true, 100, Some(5000), 100), "a larger one: still the call's");
+    measured_call(&mut r, 8000, 19_000);
+    assert_eq!(epoch(&r), (true, 16_000, Some(19_000), 100), "the next call's is the new one");
+    set_system(&mut r, 11_000, None);
+    assert_eq!(epoch(&r), (true, 16_000, Some(19_000), 100), "known to absent: still the call's");
+    measured_call(&mut r, 12_000, 3000);
+    assert_eq!(epoch(&r), (false, 0, Some(3000), 100));
 }

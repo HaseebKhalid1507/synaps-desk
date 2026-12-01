@@ -321,24 +321,24 @@ fn the_place_is_the_sections_height(cx: &mut TestAppContext) {
     assert!(parts > open, "the breakdown opened under the context: {parts} > {open}");
 }
 
-/// The breakdown: each part `≈`, its rows adding up to the last call's
-/// prompt (a live call's `Usage`: the attach's replayed one came before a
-/// history this window never had, so it scales nothing), what the
-/// estimates don't cover one row, the biggest tool results under theirs.
+/// The breakdown: each part `≈`, its rows adding up to the last measured
+/// prompt (a live call's own `Usage`, confirmed by the next response's
+/// start or the turn's end), what the estimates don't cover one row, the
+/// biggest tool results under theirs.
 #[gpui_kit::test]
 fn the_breakdown_adds_up_to_the_real_total(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Off);
     click(cx, w, "live-parts-toggle");
     let b = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
-    assert_eq!((b.total, b.unpaired.is_some()), (None, true), "the attach's total: not scaled to");
-    assert!(has(cx, w, "live-note ≈ text ÷ 4 · history now".into()));
+    assert_eq!((b.total, b.unpaired), (Some(2_100 + 86_000 + 4_100), None), "the demo's call after its attach");
+    assert!(has(cx, w, "live-note ≈ text ÷ 4 · last measured 92.2k".into()));
     heard(cx, w, &view, vec![started(), text(400)]);
     wait(cx, w, &view, 600);
     heard(cx, w, &view, vec![text(400), usage(300), idle()]);
     let b = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
     let total = b.total.expect("a live call measured its prompt");
     assert_eq!(total, 1200 + 90_000 + 2_100);
-    assert!(has(cx, w, "live-note ≈ text ÷ 4 · last call's 93.3k".into()));
+    assert!(has(cx, w, "live-note ≈ text ÷ 4 · last measured 93.3k".into()));
     assert_eq!(b.rows.iter().map(|r| r.tokens).sum::<u64>(), total);
     assert!(b.rows.iter().any(|r| r.part == crate::contents::Part::ToolResults), "{b:?}");
     for r in &b.rows {
@@ -369,6 +369,9 @@ fn the_breakdown_is_not_made_per_delta(cx: &mut TestAppContext) {
     let b1 = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
     assert!(std::sync::Arc::ptr_eq(&b0, &b1), "20 deltas: the same breakdown");
     heard(cx, w, &view, vec![usage(300)]);
+    let held = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
+    assert!(std::sync::Arc::ptr_eq(&b1, &held), "a Usage held: not yet the call's");
+    heard(cx, w, &view, vec![tool_result()]);
     let b2 = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
     assert!(!std::sync::Arc::ptr_eq(&b1, &b2), "a call's prompt: made again");
     assert_eq!(b2.total, Some(1200 + 90_000 + 2_100));

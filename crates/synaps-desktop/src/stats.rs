@@ -486,26 +486,47 @@ mod tests {
         assert_eq!(Tokens::default().cache_hit(), None);
     }
 
+    /// A live event as the model hears it: the stats, then the pace.
+    fn heard(s: &mut Stats, v: Value) {
+        let (e, raw) = ev(v);
+        s.on_session(&e, &raw);
+        s.pace_event(&e, &raw, "", std::time::Instant::now());
+    }
+
+    fn usage(input: u64, read: u64, write: u64, model: &str) -> Value {
+        json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": input,
+            "output_tokens": 5, "cache_read_input_tokens": read, "cache_creation_input_tokens": write, "model": model}})
+    }
+
+    /// A model call heard: its output, `usages`, the turn's end.
+    fn call(s: &mut Stats, usages: Vec<Value>) {
+        heard(s, json!({"ev": "stream", "event": {"kind": "llm", "llm": "text", "text": "x"}}));
+        for u in usages {
+            heard(s, u);
+        }
+        heard(s, json!({"ev": "idle"}));
+    }
+
+    /// The gauge is the prompt of the last call whose own `Usage` it is
+    /// (Shady #129 round 3): not another model's, nor one heard while no
+    /// call streams.
     #[test]
     fn usage_drives_the_gauge_and_digests_the_totals() {
         let mut s = Stats { view: Some(RuntimeInfo { context_window: 200_000, ..Default::default() }), ..Default::default() };
-        let (e, raw) = ev(json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": 1000,
-            "output_tokens": 50, "cache_read_input_tokens": 90000, "cache_creation_input_tokens": 9000, "model": "m"}}));
-        s.on_session(&e, &raw);
+        call(&mut s, vec![usage(1000, 90000, 9000, "m")]);
         assert_eq!(s.context, Some(100_000));
         assert_eq!(s.context_ratio(), Some(0.5));
         // A call on another model (a compaction model) does not move the gauge.
         s.view.as_mut().unwrap().model = "anthropic/claude-opus-4-1".into();
-        let (e, raw) = ev(json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": 5,
-            "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "model": "anthropic/claude-haiku-4-5"}}));
-        s.on_session(&e, &raw);
+        call(&mut s, vec![usage(5, 0, 0, "anthropic/claude-haiku-4-5")]);
         assert_eq!(s.context, Some(100_000));
-        // The session's model, with or without the provider prefix, does.
-        let (e, raw) = ev(json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": 1000,
-            "output_tokens": 5, "cache_read_input_tokens": 99000, "cache_creation_input_tokens": 0, "model": "claude-opus-4-1"}}));
-        s.on_session(&e, &raw);
+        // Nor one heard while no call streams (a worker's, under the session's model).
+        heard(&mut s, usage(5, 0, 0, "anthropic/claude-opus-4-1"));
         assert_eq!(s.context, Some(100_000));
-        assert_eq!(s.context_ratio(), Some(0.5));
+        // The session's model's call, with or without the provider prefix, does.
+        call(&mut s, vec![usage(1000, 89000, 0, "claude-opus-4-1")]);
+        assert_eq!(s.context, Some(90_000));
+        assert_eq!(s.context_ratio(), Some(0.45));
         let (e, raw) = ev(json!({"ev": "conversation", "digest": {"messages_len": 4, "messages_hash": 1, "cost": 0.5,
             "tokens": {"input": 1, "output": 2, "cache_read": 3, "cache_creation": 4}}}));
         s.on_session(&e, &raw);
@@ -515,7 +536,7 @@ mod tests {
             "view": {"model": "m2", "thinking_level": "off", "reasoning_level": "off", "context_window": 1000000}}}));
         s.on_session(&e, &raw);
         assert_eq!(s.view.as_ref().unwrap().model, "m2");
-        assert_eq!(s.context_ratio(), Some(0.1));
+        assert_eq!(s.context_ratio(), Some(0.09));
         let (e, raw) = ev(json!({"ev": "cleared", "session_id": "x"}));
         s.on_session(&e, &raw);
         assert_eq!(s.context, None);
