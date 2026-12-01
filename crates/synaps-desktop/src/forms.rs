@@ -879,11 +879,11 @@ const FLASH_LEN: f64 = 620.;
 /// `l` drawn now (engine2.js `drawLane`), and whether it still moves (the
 /// layer's next tick): working, a dim bar (none where the row shows its
 /// own) and four bands running along it on the site's clock (a tool 1.5 s
-/// a lap, workers too, streaming 0.9 s; thinking goes out and back over
-/// 2.2 s); still, a steady bar. Needs you: the whole bar lit, breathing
-/// while the pings last. An outcome straight from work or needs you: a
-/// flash of its colour, decaying over 620 ms (done: from 110 ms, as its
-/// mark). Reduced and Off: still, no flash.
+/// a lap, workers too, streaming 0.9 s; thinking sweeps out over 2.2 s,
+/// easing, and starts again); still, a steady bar. Needs you: the whole
+/// bar lit, breathing while the pings last. An outcome straight from work
+/// or needs you: a flash of its colour, decaying over 620 ms (done: from
+/// 110 ms, as its mark). Reduced and Off: still, no flash.
 pub(crate) fn lane(pen: &mut dyn Pen, l: &Lane, clock: Clock, now: &Now) -> bool {
     let len = f64::from(l.len);
     let mut fx = Fx::new(pen, 0., 1.);

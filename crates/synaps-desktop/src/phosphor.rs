@@ -34,13 +34,12 @@ fn xy(n: f32, k: usize) -> (f32, f32) {
     (-2. + (k % 3) as f32 * s, -2. + (k / 3) as f32 * s)
 }
 
-impl Family for Phosphor {
-    fn style(&self) -> SpinnerStyle {
-        SpinnerStyle::Phosphor
-    }
+/// The nine cells' light, each 0..1 (its floor not yet put under it).
+type Cells = [f64; 9];
 
-    /// Engine2.js `PHOSPHOR.draw`.
-    fn draw(&self, fx: &mut Fx<'_>, pat: Pat, at: &At, ink: Ink) {
+impl Phosphor {
+    /// Engine2.js `PHOSPHOR.draw`: `pat`'s cells at `at`, its glow drawn.
+    fn cells(fx: &mut Fx<'_>, pat: Pat, at: &At, ink: Ink) -> Cells {
         let n = fx.n;
         let (c, col, t, half) = (n / 2., ink.mark, at.t, cell(n) / 2.);
         let mut a = [0f64; 9];
@@ -146,11 +145,41 @@ impl Family for Phosphor {
                 }
             }
         }
-        let s = cell(n);
+        a
+    }
+
+    /// The cells drawn, each at least [`UNLIT`].
+    fn paint(fx: &mut Fx<'_>, a: Cells, col: Hsla) {
+        let (n, s) = (fx.n, cell(fx.n));
         for (k, v) in a.into_iter().enumerate() {
             let (x, y) = xy(n, k);
             fx.q(x, y, s, s, col, v.max(UNLIT) as f32);
         }
+    }
+}
+
+impl Family for Phosphor {
+    fn style(&self) -> SpinnerStyle {
+        SpinnerStyle::Phosphor
+    }
+
+    fn draw(&self, fx: &mut Fx<'_>, pat: Pat, at: &At, ink: Ink) {
+        let a = Phosphor::cells(fx, pat, at, ink);
+        Phosphor::paint(fx, a, ink.mark);
+    }
+
+    /// Settings' choice (Shady #128 P2): the running still, the mock's,
+    /// lights no cell whole (its brightest 0.71, under `theme::MARK` as
+    /// painted on many a choice's ground); here its brightest is lit
+    /// whole and the rest keep their share of it. The app's still (rail,
+    /// tabs, cards) stays the mock's.
+    fn preview(&self, fx: &mut Fx<'_>, ink: Ink) {
+        let mut a = Phosphor::cells(fx, Pat::Run, &At::still(crate::forms::Clock::LOCKSTEP), ink);
+        let top = a.iter().copied().fold(0., f64::max);
+        for v in &mut a {
+            *v /= top;
+        }
+        Phosphor::paint(fx, a, ink.mark);
     }
 
     /// At 16 px a mark's frame is the app's ring (r 6, 1.5 px).

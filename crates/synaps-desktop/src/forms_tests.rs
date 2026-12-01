@@ -378,10 +378,10 @@ fn lane_at(len: f32, st: &str, t: Option<f64>, from: Option<&str>, bar: bool, ve
 
 /// §7, every line of the mock (two lengths, with and without the row's
 /// own bar): working, a bar at 0.16 and four bands running along it (tool
-/// 1.5 s a lap, streaming 0.9 s, thinking out and back over 2.2 s); still,
-/// a steady bar; needs you, the whole bar lit, breathing while the pings
-/// last; an outcome from work, a flash of its colour decaying over 620 ms.
-/// A row's left edge is the same light turned down the row.
+/// 1.5 s a lap, streaming 0.9 s, thinking sweeping out over 2.2 s and
+/// starting again); still, a steady bar; needs you, the whole bar lit,
+/// breathing while the pings last; an outcome from work, a flash of its
+/// colour decaying over 620 ms. A row's left edge is the same light turned down the row.
 #[test]
 fn the_edge_light_is_the_mocks() {
     let (mut lines, mut bad) = (0, Vec::new());
