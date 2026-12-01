@@ -907,7 +907,7 @@ impl AppView {
             .child(if on {
                 glyph::needs_live(&self.fx, p.warn_mark_ch, p.chrome, crate::forms::Surface::Chrome, glyph::NEEDS_KEY)
             } else {
-                let _ = glyph::needs_ping(&self.fx, false);
+                let _ = glyph::needs_since(&self.fx, false);
                 glyph::draw(glyph::Glyph::Idle, p.rest_mark)
             })
             // The count rolls (polish.md P5) and afterglows (motion.md
@@ -1956,11 +1956,12 @@ impl AppView {
         let fx = &self.fx;
         // While the selection quad moves, it is this row's fill and bar.
         let lit = !(self.rail_fx.moving && self.rail_fx.sel == Some(key));
-        // NEEDS YOU's bar draws top to bottom over `base` (motion.md §6.3).
+        // NEEDS YOU's bar is the edge light's (spinners v2 §7): lit whole,
+        // breathing while its pings last, from when it came.
         let needs = st == State::NeedsYou;
         let since = self.fx.chrome().change(crate::motion::Tag::RowNeeds, key, needs as u64, None).filter(|_| needs).map(|c| c.0);
         let bar = if needs {
-            Some((p.warn_mark_ch, fx.draw(since, std::time::Duration::ZERO, crate::motion::BASE)))
+            None
         } else if shown && lit {
             Some((p.you_bar, 1.))
         } else if in_tab {
@@ -1973,6 +1974,23 @@ impl AppView {
         let flip = self.rail_fx.offsets.get(&key).copied().unwrap_or(0.);
         // Sliding, a row is on its own ground: rows that cross don't mix.
         let fill = fill.or((flip != 0.).then_some(p.chrome));
+        // The edge light (spinners v2 §7): a working row's left edge, on
+        // its session's clock; where the row shows its own bar, only the
+        // bands.
+        let lane = glyph::lane_show(st).filter(|_| !gone).and_then(|show| {
+            let (_, mark) = glyph::ink(glyph::session(st).1, Ground::Chrome, p);
+            let l = crate::forms::Lane {
+                len: 0.,
+                vertical: true,
+                show: Some(show),
+                ink: crate::spinner::Ink { mark, ground: fill.unwrap_or(p.chrome) },
+                lit: bar.filter(|(c, _)| *c == p.you_bar).map(|_| crate::motion::mix(p.you_bar, p.ink, 0.6)),
+                tones: crate::spinner::Tones::one(mark),
+                since,
+                turn: None,
+            };
+            glyph::lane(fx, l, key)
+        });
         // Line 2's room for the sub, past the word (and its count) and the
         // cost: under SUB_MIN_CELLS cells it is dropped.
         let cell = self.top_words.as_ref().map_or(7.2, |t| t.cell);
@@ -2034,6 +2052,7 @@ impl AppView {
             .when_some(fill, |d, c| d.bg(c))
             .children(covers(&self.fx, fill.filter(|_| flip != 0.)))
             .when_some(bar, |d, (c, f)| d.child(div().absolute().left_0().top_0().h(relative(f)).w(px(if in_tab { 1. } else { 2. })).bg(c)))
+            .children(lane)
             .child(
                 h_flex().relative().top(px(dy)).gap(px(10.)).items_start().child(lead.mt(px(5.))).child(
                     v_flex()

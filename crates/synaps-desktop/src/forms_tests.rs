@@ -1,4 +1,4 @@
-//! Round 2's seam (spinners/NOTES.md "Port spec v2"): Lock and the shared
+//! Round 2's seam (spinners/NOTES.md "Port spec v2"): the three families and the shared
 //! choreography against the mock, and §8's tests.
 //!
 //! **The mock** (`spinners_v2_mock.txt`, written by
@@ -21,6 +21,16 @@ use crate::motion::{Level, Motion};
 use crate::spinner::{Ink, LIFE, Outcome, Pat, Prim, Probe, Recorder, Show, SpinnerStyle, TICK, Tones, set_style};
 
 const MOCK: &str = include_str!("spinners_v2_mock.txt");
+/// The same lines for Trace and Phosphor (`golden2.mjs trace`, `phosphor`).
+const MOCK_TRACE: &str = include_str!("spinners_v2_trace_mock.txt");
+const MOCK_PHOSPHOR: &str = include_str!("spinners_v2_phosphor_mock.txt");
+/// The edge light (`golden2.mjs lane`): `len what|items`.
+const MOCK_LANE: &str = include_str!("spinners_v2_lane_mock.txt");
+
+/// The three families round 2 keeps (NOTES v2: Shift and Signal retired).
+fn families() -> [&'static dyn crate::spinner::Family; 3] {
+    [SpinnerStyle::Lock.family(), SpinnerStyle::Trace.family(), SpinnerStyle::Phosphor.family()]
+}
 const SEED: u32 = 0x2b7e_1516;
 
 fn hex(v: u32) -> Hsla {
@@ -112,6 +122,8 @@ fn items(n: f32, prims: &[Prim]) -> Vec<Item> {
             Prim::At(path, s, at, c) => match path.as_ref() {
                 p if crate::forms::is_glow(p) => Item::G([r(at.cx * 4.), r(at.cy * 4.), r(at.sc * s / 2. * 4.)], bytes(*c), a40(*c)),
                 crate::forms::DOT_PATH => Item::S("d".into(), [r(at.cx * 8.), r(at.cy * 8.), 0, r(at.sc * s * 40.)], bytes(*c), a40(*c)),
+                // Phosphor's 16 px mark frame: the app's ring (r 6, 1.5 px).
+                crate::glyph::LIFE_RING => Item::S("o6".into(), [r(at.cx * 8.), r(at.cy * 8.), 0, r(at.sc * 40.)], bytes(*c), a40(*c)),
                 p if p.starts_with("lock/brackets") => {
                     Item::S("b15".into(), [r(at.cx * 8.), r(at.cy * 8.), r(at.rot * 80.), r(at.sc * 40.)], bytes(*c), a40(*c))
                 }
@@ -153,18 +165,18 @@ fn clock() -> Clock {
     Clock { phase: 17, rate: 1.06, seed: SEED }
 }
 
-/// Lock's `st` at `t` (needs you up `since` ms), on the pen at 1×.
-fn draw_at(n: f32, st: &str, t: Option<f64>, since: Option<f64>) -> Vec<Prim> {
+/// `fam`'s `st` at `t` (needs you up `since` ms), on the pen at 1×.
+fn draw_at(fam: &dyn crate::spinner::Family, n: f32, st: &str, t: Option<f64>, since: Option<f64>) -> Vec<Prim> {
     let (s, mark) = show(st);
     let mut r = Recorder::new(1.);
     let mut fx = crate::forms::Fx::new(&mut r, n, 1.);
-    crate::forms::state(&mut fx, &crate::lock::Lock, s, t, since, Ink { mark, ground: ground() }, tones(), clock());
+    crate::forms::state(&mut fx, fam, s, t, since, Ink { mark, ground: ground() }, tones(), clock());
     r.prims
 }
 
 /// A change `dt` ms in, from `from` to `to`, at `level` (the mock's clock:
 /// phase 17, rate 1.06; the change at 20 s).
-fn turn_at(n: f32, level: Level, from: &str, to: &str, dt: f64) -> Vec<Prim> {
+fn turn_at(fam: &dyn crate::spinner::Family, n: f32, level: Level, from: &str, to: &str, dt: f64) -> Vec<Prim> {
     let ((from, old), (to, mark)) = (show(from), show(to));
     let epoch = Instant::now();
     let at = epoch + Duration::from_secs(20);
@@ -180,26 +192,103 @@ fn turn_at(n: f32, level: Level, from: &str, to: &str, dt: f64) -> Vec<Prim> {
     };
     let now = Now { at: at + Duration::from_secs_f64(dt / 1e3), epoch, level, ambient: level == Level::Full };
     let mut r = Recorder::new(1.);
-    render(&mut r, &crate::lock::Lock, &f, clock(), &now);
+    render(&mut r, fam, &f, clock(), &now);
     r.prims
 }
 
 /// Every line of the mock, drawn by the app: the forms, then the changes.
 #[test]
 fn lock_is_the_mocks() {
+    is_the_mocks(SpinnerStyle::Lock.family(), MOCK);
+}
+
+/// Trace (engine2.js `TRACE.draw`): light on a square track, on the same
+/// seam, every form and every change as the mock draws them.
+#[test]
+fn trace_is_the_mocks() {
+    is_the_mocks(SpinnerStyle::Trace.family(), MOCK_TRACE);
+}
+
+/// Phosphor (engine2.js `PHOSPHOR.draw`): an LED matrix of nine cells.
+#[test]
+fn phosphor_is_the_mocks() {
+    is_the_mocks(SpinnerStyle::Phosphor.family(), MOCK_PHOSPHOR);
+}
+
+/// Phosphor's choice in Settings (Shady #128 P2): the mock's running still
+/// (which lights no cell whole, its brightest 0.71) with its brightest
+/// cell lit whole, so its structural stroke reads at `MARK` as painted;
+/// every other cell its share of the brightest (the mock's light ÷
+/// 0.7062, before the floor: the top-left, 0.124 in the mock and drawn at
+/// the floor there, is 0.176 here), the unlit ones still at the floor;
+/// the same nine places and the same glow. Settings' only: the app's
+/// still stays the mock's (`phosphor_is_the_mocks`), and Lock's and
+/// Trace's previews are their stills.
+#[test]
+fn phosphors_preview_is_its_still_lit_whole() {
+    use crate::phosphor::UNLIT;
+    let ink = Ink { mark: Hsla::from(rgb(0xe8132f)), ground: Hsla::from(rgb(0x171920)) };
+    let rec = |f: &dyn Fn(&mut Recorder)| {
+        let mut r = Recorder::new(1.);
+        f(&mut r);
+        r.prims
+    };
+    for n in [10., LIFE] {
+        for s in SpinnerStyle::ALL {
+            let still = rec(&|r| crate::spinner::pose_of(s.family(), r, n, Pat::Run, None, ink));
+            let prev = rec(&|r| crate::spinner::preview_pose(s, r, n, ink));
+            if s != SpinnerStyle::Phosphor {
+                assert_eq!(prev, still, "{n} px {s:?}: its preview is its still");
+                continue;
+            }
+            let cells = |p: &[Prim]| -> Vec<([f32; 4], f32)> {
+                p.iter()
+                    .filter_map(|x| match x {
+                        Prim::Quad(x, y, w, h, c) => Some(([*x, *y, *w, *h], c.a)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let others = |p: &[Prim]| -> Vec<Prim> { p.iter().filter(|x| !matches!(x, Prim::Quad(..))).cloned().collect() };
+            let (a, b) = (cells(&still), cells(&prev));
+            assert_eq!(others(&prev), others(&still), "{n} px: the same glow");
+            assert_eq!(a.len(), 9, "{n} px: nine cells");
+            assert_eq!(a.iter().map(|c| c.0).collect::<Vec<_>>(), b.iter().map(|c| c.0).collect::<Vec<_>>(), "{n} px: the same places");
+            let top = a.iter().map(|c| c.1).fold(0., f32::max);
+            assert!((top - 0.7062).abs() < 0.001, "{n} px: the mock's still, its brightest {top}");
+            let whole: Vec<usize> = (0..9).filter(|&k| b[k].1 >= 0.999).collect();
+            let head = (0..9).find(|&k| a[k].1 == top).unwrap();
+            assert_eq!(whole, vec![head], "{n} px: its brightest cell, and only it, lit whole: {b:?}");
+            for k in 0..9 {
+                let (was, now) = (a[k].1, b[k].1);
+                if f64::from(was) > UNLIT + 1e-4 {
+                    assert!((now - was / top).abs() < 1e-3, "{n} px cell {k}: {was} of {top}, so {}, not {now}", was / top);
+                }
+            }
+            // Row by row: the mock's head at 2.4 round the rim
+            // (`exp(-d / 1.15)` behind it, `(d - 7)^1.6` ahead), the centre
+            // 0.6; each ÷ 0.7062, then the floor.
+            let want = [0.1756, 0.4191, 1., UNLIT as f32, 0.8496, 0.3269, UNLIT as f32, UNLIT as f32, UNLIT as f32];
+            let now: Vec<f32> = b.iter().map(|c| c.1).collect();
+            assert!(now.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-3), "{n} px: the cells {now:?}, not {want:?}");
+        }
+    }
+}
+
+fn is_the_mocks(fam: &dyn crate::spinner::Family, mock: &str) {
     let opt = |s: &str| (s != "null").then(|| s.parse::<f64>().unwrap());
     let (mut lines, mut bad) = (0, Vec::new());
-    for line in MOCK.lines().filter(|l| !l.starts_with('#')) {
+    for line in mock.lines().filter(|l| !l.starts_with('#')) {
         let (head, body) = line.split_once('|').unwrap();
         let w: Vec<&str> = head.split(' ').collect();
         let n: u32 = w[0].parse().unwrap();
         let nf = n as f32;
         let prims = match w[1] {
-            "still" => draw_at(nf, w[2], None, None),
-            "at" => draw_at(nf, w[2], opt(w[3]), opt(w[4])),
+            "still" => draw_at(fam, nf, w[2], None, None),
+            "at" => draw_at(fam, nf, w[2], opt(w[3]), opt(w[4])),
             "turn" => {
                 let level = if w[2] == "full" { Level::Full } else { Level::Reduced };
-                turn_at(nf, level, w[3], w[4], w[5].parse().unwrap())
+                turn_at(fam, nf, level, w[3], w[4], w[5].parse().unwrap())
             }
             k => panic!("{k}"),
         };
@@ -216,7 +305,158 @@ fn lock_is_the_mocks() {
         }
     }
     assert!(lines > 1200, "{lines} lines");
+    assert!(
+        bad.is_empty(),
+        "{:?}: {} of {lines} lines differ:\n{}",
+        fam.style(),
+        bad.len(),
+        bad.iter().take(6).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// NOTES v2: three families, not five. Shift and Signal are retired: a
+/// saved `shift` or `signal` (or a run's) resolves to Lock, said to no one
+/// (it was a choice, not a typo); Settings offers the three; every family
+/// draws round 2's forms on its site's own clock.
+#[test]
+fn shift_and_signal_are_retired_to_lock() {
+    assert_eq!(SpinnerStyle::ALL.map(SpinnerStyle::key).to_vec(), ["lock", "phosphor", "trace"], "the three, the default first");
+    for old in ["shift", "signal", "Signal", " shift "] {
+        assert_eq!(SpinnerStyle::resolve(None, Some(old)), (SpinnerStyle::Lock, Vec::<String>::new()), "saved {old:?}");
+        assert_eq!(SpinnerStyle::resolve(Some(old), Some("trace")), (SpinnerStyle::Lock, Vec::<String>::new()), "a run's {old:?}");
+    }
+    assert_eq!(SpinnerStyle::resolve(None, Some("phosphor")).0, SpinnerStyle::Phosphor);
+    assert_eq!(SpinnerStyle::resolve(None, Some("trace")).0, SpinnerStyle::Trace);
+    assert_eq!(SpinnerStyle::resolve(None, Some("comet")).1.len(), 1, "a name it never knew is still said");
+    // Round 2's forms (a family is its `draw`): every one draws each.
+    for s in SpinnerStyle::ALL {
+        assert_eq!(s.family().style(), s);
+        for p in Pat::ALL {
+            let mut r = Recorder::new(1.);
+            crate::spinner::pose_of(s.family(), &mut r, 16., p, Some(40), Ink { mark: hex(0xffffff), ground: ground() });
+            assert!(!r.prims.is_empty(), "{s:?} draws {p:?}");
+        }
+    }
+}
+
+// ── §7: the edge light ────────────────────────────────────────────────
+
+/// The mock's lane states, as the app's (none: a state with no light).
+fn lane_show(st: &str) -> (Option<Show>, Hsla) {
+    match st {
+        "idle" => (None, hex(0xc0c0c0)),
+        st => {
+            let (s, c) = show(st);
+            (Some(s), c)
+        }
+    }
+}
+
+/// The light's colour on a row that already shows a bar (the mock's `LIT`).
+const LIT: u32 = 0xd0c0ff;
+
+/// A rail row's or a tab's edge light (`vertical`: the row's left edge;
+/// else the tab's top), as the app draws it: still (`t` none), `t` ms
+/// into its state, or `dt` ms into a change from `from`.
+fn lane_at(len: f32, st: &str, t: Option<f64>, from: Option<&str>, bar: bool, vertical: bool) -> Vec<Prim> {
+    let (show, mark) = lane_show(st);
+    let epoch = Instant::now();
+    let at = epoch + Duration::from_secs(20);
+    let l = crate::forms::Lane {
+        len,
+        vertical,
+        show,
+        ink: Ink { mark, ground: ground() },
+        lit: bar.then(|| hex(LIT)),
+        tones: tones(),
+        since: Some(at),
+        // From a state with no light (idle): no change of its own.
+        turn: from.and_then(|f| lane_show(f).0.map(|from| Turn { from, old: lane_show(f).1, at })),
+    };
+    let now = match t {
+        Some(t) => Now { at: at + Duration::from_secs_f64(t / 1e3), epoch, level: Level::Full, ambient: true },
+        None => Now { at, epoch, level: Level::Reduced, ambient: false },
+    };
+    let mut r = Recorder::new(1.);
+    crate::forms::lane(&mut r, &l, clock(), &now);
+    r.prims
+}
+
+/// §7, every line of the mock (two lengths, with and without the row's
+/// own bar): working, a bar at 0.16 and four bands running along it (tool
+/// 1.5 s a lap, streaming 0.9 s, thinking sweeping out over 2.2 s and
+/// starting again); still, a steady bar; needs you, the whole bar lit,
+/// breathing while the pings last; an outcome from work, a flash of its
+/// colour decaying over 620 ms. A row's left edge is the same light turned down the row.
+#[test]
+fn the_edge_light_is_the_mocks() {
+    let (mut lines, mut bad) = (0, Vec::new());
+    for line in MOCK_LANE.lines().filter(|l| !l.starts_with('#')) {
+        let (head, body) = line.split_once('|').unwrap();
+        let w: Vec<&str> = head.split(' ').collect();
+        let len: f32 = w[0].parse().unwrap();
+        let want = parse(16, body);
+        for vertical in [false, true] {
+            let prims = match w[1] {
+                "still" => lane_at(len, w[2], None, None, w[3] == "true", vertical),
+                "at" => lane_at(len, w[2], Some(w[3].parse().unwrap()), None, w[4] == "true", vertical),
+                "turn" => lane_at(len, w[3], Some(w[4].parse().unwrap()), Some(w[2]), w[5] == "true", vertical),
+                k => panic!("{k}"),
+            };
+            // Down the row: the mock's x is the app's y.
+            let got: Vec<Item> = items(16., &prims)
+                .into_iter()
+                .map(|i| match i {
+                    Item::Q([x, y, w, h], c, a) if vertical => Item::Q([y, x, h, w], c, a),
+                    i => i,
+                })
+                .collect();
+            lines += 1;
+            if want.len() != got.len() || want.iter().zip(&got).any(|(a, b)| !alike(a, b)) {
+                bad.push(format!("{head} vertical {vertical}\n  mock {want:?}\n  app  {got:?}"));
+            }
+        }
+    }
+    assert!(lines > 2400, "{lines} lines");
     assert!(bad.is_empty(), "{} of {lines} lines differ:\n{}", bad.len(), bad.iter().take(6).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+/// §7: the light moves (the layer's next tick) while it works, while needs
+/// you pings and while an outcome's flash lasts; else it is still. Never
+/// at Reduced or Off.
+#[test]
+fn the_edge_light_moves_only_while_it_has_to() {
+    let epoch = Instant::now();
+    let at = epoch + Duration::from_secs(20);
+    let moves = |st: &str, from: Option<&str>, dt: f64, level: Level| {
+        let (show, mark) = lane_show(st);
+        let l = crate::forms::Lane {
+            len: 44.,
+            vertical: true,
+            show,
+            ink: Ink { mark, ground: ground() },
+            lit: None,
+            tones: tones(),
+            since: Some(at),
+            turn: from.map(|f| Turn { from: lane_show(f).0.unwrap(), old: lane_show(f).1, at }),
+        };
+        let now = Now { at: at + Duration::from_secs_f64(dt / 1e3), epoch, level, ambient: level == Level::Full };
+        crate::forms::lane(&mut Recorder::new(1.), &l, clock(), &now)
+    };
+    for st in ["tool", "think", "stream", "workers"] {
+        assert!(moves(st, None, 500., Level::Full), "{st} works");
+        for level in [Level::Reduced, Level::Off] {
+            assert!(!moves(st, None, 500., level), "{st} {level:?}: still");
+        }
+    }
+    assert!(moves("needs", None, 6000., Level::Full) && !moves("needs", None, 7000., Level::Full), "needs you: while the pings last");
+    for st in ["idle", "queued", "reconnect", "done"] {
+        assert!(!moves(st, None, 500., Level::Full), "{st}: no light that moves");
+    }
+    assert!(moves("done", Some("tool"), 700., Level::Full) && !moves("done", Some("tool"), 740., Level::Full), "done: 110 ms, then 620");
+    assert!(moves("failed", Some("think"), 600., Level::Full) && !moves("failed", Some("think"), 630., Level::Full), "failed: 620 ms");
+    assert!(!moves("done", Some("queued"), 100., Level::Full), "from a state that was not working: no flash");
+    assert!(!moves("failed", Some("tool"), 100., Level::Reduced), "Reduced: no flash");
 }
 
 // ── §1: the clock ─────────────────────────────────────────────────────
@@ -310,19 +550,25 @@ fn each_site_has_a_key_and_a_clock_of_its_own() {
 /// both sizes, in one ink with the glow ignored.
 #[test]
 fn every_still_is_its_own_shape() {
+    for fam in families() {
+        every_still_is_its_own_shape_in(fam);
+    }
+}
+
+fn every_still_is_its_own_shape_in(fam: &dyn crate::spinner::Family) {
     for n in [16., 10.] {
         let stills: Vec<(Pat, Vec<Prim>)> = Pat::ALL
             .iter()
             .map(|&p| {
                 let mut r = Recorder::new(1.);
-                crate::spinner::pose_of(&crate::lock::Lock, &mut r, n, p, None, Ink { mark: hex(0xffffff), ground: ground() });
+                crate::spinner::pose_of(fam, &mut r, n, p, None, Ink { mark: hex(0xffffff), ground: ground() });
                 (p, r.prims.into_iter().filter(|x| !matches!(x, Prim::At(path, ..) if crate::forms::is_glow(path))).collect())
             })
             .collect();
         for (i, (p, a)) in stills.iter().enumerate() {
-            assert!(!a.is_empty(), "{p:?} {n}: drawn");
+            assert!(!a.is_empty(), "{:?} {p:?} {n}: drawn", fam.style());
             for (q, b) in &stills[i + 1..] {
-                assert_ne!(a, b, "{p:?} and {q:?} at {n}: one still");
+                assert_ne!(a, b, "{:?}: {p:?} and {q:?} at {n}: one still", fam.style());
             }
         }
     }
@@ -470,30 +716,32 @@ fn no_change_has_an_empty_frame() {
     let epoch = Instant::now();
     let at = epoch + Duration::from_secs(20);
     let mut blank = Vec::new();
-    for level in [Level::Full, Level::Reduced] {
-        for n in [16., 10.] {
-            for from in states() {
-                for to in states() {
-                    let Some((_, dur)) = crate::forms::kind(from, to, level) else { continue };
-                    let f = Form {
-                        n,
-                        show: to,
-                        ink: Ink { mark: hex(0xf0e0d0), ground: ground() },
-                        tones: tones(),
-                        gk: 0.,
-                        since: Some(at),
-                        turn: Some(Turn { from, old: hex(0xd0f0e0), at }),
-                        hold: false,
-                    };
-                    let mut t = Duration::ZERO;
-                    while t <= dur + Duration::from_millis(5) {
-                        let now = Now { at: at + t, epoch, level, ambient: level == Level::Full };
-                        let mut p = Probe::new(ground());
-                        render(&mut p, &crate::lock::Lock, &f, clock(), &now);
-                        if p.lit == 0 {
-                            blank.push(format!("{level:?} {n} {from:?} → {to:?} at {t:?}"));
+    for fam in families() {
+        for level in [Level::Full, Level::Reduced] {
+            for n in [16., 10.] {
+                for from in states() {
+                    for to in states() {
+                        let Some((_, dur)) = crate::forms::kind(from, to, level) else { continue };
+                        let f = Form {
+                            n,
+                            show: to,
+                            ink: Ink { mark: hex(0xf0e0d0), ground: ground() },
+                            tones: tones(),
+                            gk: 0.,
+                            since: Some(at),
+                            turn: Some(Turn { from, old: hex(0xd0f0e0), at }),
+                            hold: false,
+                        };
+                        let mut t = Duration::ZERO;
+                        while t <= dur + Duration::from_millis(5) {
+                            let now = Now { at: at + t, epoch, level, ambient: level == Level::Full };
+                            let mut p = Probe::new(ground());
+                            render(&mut p, fam, &f, clock(), &now);
+                            if p.lit == 0 {
+                                blank.push(format!("{:?} {level:?} {n} {from:?} → {to:?} at {t:?}", fam.style()));
+                            }
+                            t += Duration::from_millis(5);
                         }
-                        t += Duration::from_millis(5);
                     }
                 }
             }
@@ -530,8 +778,6 @@ fn put(fx: &std::rc::Rc<Motion>, f: Form, key: u64) {
         fx.site(crate::motion::Site {
             origin: gpui_kit::point(gpui_kit::px(40.), gpui_kit::px(key as f32 % 700.)),
             mask: gpui_kit::ContentMask { bounds: b },
-            mark: f.ink.mark,
-            ground: f.ink.ground,
             beat: crate::motion::Beat::Form(f),
             clock: Clock::of(key),
         });

@@ -402,10 +402,6 @@ impl Pen for Fx<'_> {
         self.q(x, y, w, h, c, 1.);
     }
 
-    fn dot(&mut self, x: f32, y: f32, s: f32, c: Hsla) {
-        self.q(x, y, s, s, c, 1.);
-    }
-
     fn sprite(&mut self, path: SharedString, x: f32, y: f32, s: f32, c: Hsla) {
         self.sprite_at(path, s, Place { cx: x + s / 2., cy: y + s / 2., rot: 0., sc: 1. }, c);
     }
@@ -420,12 +416,6 @@ impl Pen for Fx<'_> {
 
     fn scale(&self) -> f32 {
         self.pen.scale()
-    }
-
-    fn clip(&mut self, x: f32, y: f32, w: f32, h: f32, f: &mut dyn FnMut(&mut dyn Pen)) {
-        let (x0, y0) = (self.x(x), self.y(y));
-        let (n, k, sc, ox, oy, gk) = (self.n, self.k, self.sc, self.ox, self.oy, self.gk);
-        self.pen.clip(x0, y0, self.x(x + w) - x0, self.y(y + h) - y0, &mut |pen| f(&mut Fx { pen, n, k, sc, ox, oy, gk }));
     }
 }
 
@@ -565,7 +555,8 @@ pub(crate) fn lines3(fx: &mut Fx<'_>, x0: f32, ys: [f32; 3], w: f32, h: f32, u: 
         if p <= 0. {
             continue;
         }
-        let len = (w * p as f32 * k).max(1.);
+        // In f64, as the mock's (f32 rounds a half-pixel the other way).
+        let len = (f64::from(w) * p * k).max(1.) as f32;
         let fade = fade as f32;
         fx.q(x0, ys[i], len, h, c, 0.55 * fade);
         if p < 1. {
@@ -855,5 +846,98 @@ pub(crate) fn state(fx: &mut Fx<'_>, fam: &dyn Family, s: Show, t: Option<f64>, 
     match s {
         Show::Mark(o) => mark(fx, fam, o, 1., tones, 0., 1.),
         Show::Pat(p) => fam.draw(fx, p, &At::of(clock, t, since.filter(|_| p == Pat::Needs)), ink),
+    }
+}
+
+// ── the edge light (§7) ───────────────────────────────────────────────
+
+/// A rail row's left edge (`vertical`) or a tab's top: a 2 px bar `len`
+/// px long that the state lights (spinners/NOTES.md "Port spec v2" §7).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Lane {
+    pub(crate) len: f32,
+    pub(crate) vertical: bool,
+    /// The state (none: one with no light).
+    pub(crate) show: Option<Show>,
+    pub(crate) ink: Ink,
+    /// The row already shows a bar (selected, the current tab): only the
+    /// bands, in this colour.
+    pub(crate) lit: Option<Hsla>,
+    pub(crate) tones: Tones,
+    /// When needs you came.
+    pub(crate) since: Option<Instant>,
+    pub(crate) turn: Option<Turn>,
+}
+
+/// The light's four bands, head first (`motion.rs` `SWEEP_LEVELS`: the
+/// TUI's `█ ▓ ▒ ░`).
+const LANE_BANDS: [f64; 4] = [1., 0.66, 0.4, 0.2];
+/// An outcome's flash on the bar: its strength and how long it decays.
+const FLASH: f64 = 0.85;
+const FLASH_LEN: f64 = 620.;
+
+/// `l` drawn now (engine2.js `drawLane`), and whether it still moves (the
+/// layer's next tick): working, a dim bar (none where the row shows its
+/// own) and four bands running along it on the site's clock (a tool 1.5 s
+/// a lap, workers too, streaming 0.9 s; thinking sweeps out over 2.2 s,
+/// easing, and starts again); still, a steady bar. Needs you: the whole
+/// bar lit, breathing while the pings last. An outcome straight from work
+/// or needs you: a flash of its colour, decaying over 620 ms (done: from
+/// 110 ms, as its mark). Reduced and Off: still, no flash.
+pub(crate) fn lane(pen: &mut dyn Pen, l: &Lane, clock: Clock, now: &Now) -> bool {
+    let len = f64::from(l.len);
+    let mut fx = Fx::new(pen, 0., 1.);
+    let mut q = |x: f64, w: f64, c: Hsla, a: f64| {
+        let (x0, x1) = (x.clamp(0., len), (x + w).clamp(0., len));
+        if x1 > x0 {
+            let (x0, w) = (x0 as f32, (x1 - x0) as f32);
+            if l.vertical { fx.q(0., x0, 2., w, c, a as f32) } else { fx.q(x0, 0., w, 2., c, a as f32) }
+        }
+    };
+    let Some(show) = l.show else { return false };
+    let full = now.level == Level::Full;
+    if let (Some(turn), Show::Mark(o), true) = (l.turn, show, full)
+        && matches!(turn.from, Show::Pat(p) if p.work() || p == Pat::Needs)
+    {
+        let dt = now.ms(now.at) - now.ms(turn.at);
+        let delay = if o == Outcome::Done { SETTLE } else { 0. };
+        if dt < delay + FLASH_LEN {
+            q(0., len, l.tones.of(o, 1.), FLASH * (1. - sh(dt, delay, FLASH_LEN, Ez::Out)));
+            return true;
+        }
+    }
+    let t = now.ambient.then(|| clock.tau(now.ms(now.at)));
+    match show {
+        Show::Pat(p) if p.work() => {
+            let col = l.lit.unwrap_or(l.ink.mark);
+            if l.lit.is_none() {
+                q(0., len, col, 0.16);
+            }
+            let Some(t) = t else {
+                if l.lit.is_none() {
+                    q(0., len, col, 0.3);
+                }
+                return false;
+            };
+            let band = crate::spinner::round(len / 7.).clamp(4., 12.);
+            let lap = match p {
+                Pat::Stream => 900.,
+                Pat::Think => 2200.,
+                _ => 1500.,
+            };
+            let u = if p == Pat::Think { 0.5 - 0.5 * (std::f64::consts::PI * frac(t / lap)).cos() } else { frac(t / lap) };
+            let head = (len + band * 5.) * u;
+            for (i, a) in LANE_BANDS.into_iter().enumerate() {
+                q(head - band * (i as f64 + 1.), band, col, a);
+            }
+            true
+        }
+        Show::Pat(Pat::Needs) => {
+            let since = l.since.filter(|_| now.ambient).map(|s| now.ms(now.at) - now.ms(s));
+            let b = needs_beat(since);
+            q(0., len, l.ink.mark, 1. - 0.45 * f64::from(b.breath));
+            b.live
+        }
+        _ => false,
     }
 }

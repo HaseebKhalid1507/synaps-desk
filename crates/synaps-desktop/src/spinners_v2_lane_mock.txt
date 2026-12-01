@@ -1,0 +1,1225 @@
+# spinners/v2port/golden2.mjs: the round 2 mock (engine2.js) at 1x, the edge light. See the script for the format.
+44 still tool false|q 0 0 44 2 f0e0d0 6;q 0 0 44 2 f0e0d0 12
+44 at tool 0 false|q 0 0 44 2 f0e0d0 6;q 32 0 6 2 f0e0d0 40;q 26 0 6 2 f0e0d0 26;q 20 0 6 2 f0e0d0 16;q 14 0 6 2 f0e0d0 8
+44 at tool 100 false|q 0 0 44 2 f0e0d0 6;q 37 0 6 2 f0e0d0 40;q 31 0 6 2 f0e0d0 26;q 25 0 6 2 f0e0d0 16;q 19 0 6 2 f0e0d0 8
+44 at tool 437.5 false|q 0 0 44 2 f0e0d0 6;q 43 0 1 2 f0e0d0 16;q 37 0 6 2 f0e0d0 8
+44 at tool 900 false|q 0 0 44 2 f0e0d0 6;q 5 0 6 2 f0e0d0 40;q 0 0 5 2 f0e0d0 26
+44 at tool 1333.3 false|q 0 0 44 2 f0e0d0 6;q 27 0 6 2 f0e0d0 40;q 21 0 6 2 f0e0d0 26;q 15 0 6 2 f0e0d0 16;q 9 0 6 2 f0e0d0 8
+44 at tool 2600 false|q 0 0 44 2 f0e0d0 6;q 20 0 6 2 f0e0d0 40;q 14 0 6 2 f0e0d0 26;q 8 0 6 2 f0e0d0 16;q 2 0 6 2 f0e0d0 8
+44 at tool 5000 false|q 0 0 44 2 f0e0d0 6;q 0 0 3 2 f0e0d0 40
+44 at tool 7000 false|q 0 0 44 2 f0e0d0 6;q 28 0 6 2 f0e0d0 40;q 22 0 6 2 f0e0d0 26;q 16 0 6 2 f0e0d0 16;q 10 0 6 2 f0e0d0 8
+44 still think false|q 0 0 44 2 d0f0e0 6;q 0 0 44 2 d0f0e0 12
+44 at think 0 false|q 0 0 44 2 d0f0e0 6
+44 at think 100 false|q 0 0 44 2 d0f0e0 6
+44 at think 437.5 false|q 0 0 44 2 d0f0e0 6;q 0 0 2 2 d0f0e0 40
+44 at think 900 false|q 0 0 44 2 d0f0e0 6;q 12 0 6 2 d0f0e0 40;q 6 0 6 2 d0f0e0 26;q 0 0 6 2 d0f0e0 16
+44 at think 1333.3 false|q 0 0 44 2 d0f0e0 6;q 35 0 6 2 d0f0e0 40;q 29 0 6 2 d0f0e0 26;q 23 0 6 2 d0f0e0 16;q 17 0 6 2 d0f0e0 8
+44 at think 2600 false|q 0 0 44 2 d0f0e0 6;q 0 0 4 2 d0f0e0 40
+44 at think 5000 false|q 0 0 44 2 d0f0e0 6;q 9 0 6 2 d0f0e0 40;q 3 0 6 2 d0f0e0 26;q 0 0 3 2 d0f0e0 16
+44 at think 7000 false|q 0 0 44 2 d0f0e0 6;q 6 0 6 2 d0f0e0 40;q 0 0 6 2 d0f0e0 26;q 0 0 1 2 d0f0e0 16
+44 still stream false|q 0 0 44 2 e0d0f0 6;q 0 0 44 2 e0d0f0 12
+44 at stream 0 false|q 0 0 44 2 e0d0f0 6;q 7 0 6 2 e0d0f0 40;q 1 0 6 2 e0d0f0 26;q 0 0 1 2 e0d0f0 16
+44 at stream 100 false|q 0 0 44 2 e0d0f0 6;q 16 0 6 2 e0d0f0 40;q 10 0 6 2 e0d0f0 26;q 4 0 6 2 e0d0f0 16;q 0 0 4 2 e0d0f0 8
+44 at stream 437.5 false|q 0 0 44 2 e0d0f0 6;q 40 0 4 2 e0d0f0 26;q 34 0 6 2 e0d0f0 16;q 28 0 6 2 e0d0f0 8
+44 at stream 900 false|q 0 0 44 2 e0d0f0 6;q 12 0 6 2 e0d0f0 40;q 6 0 6 2 e0d0f0 26;q 0 0 6 2 e0d0f0 16
+44 at stream 1333.3 false|q 0 0 44 2 e0d0f0 6;q 44 0 1 2 e0d0f0 26;q 38 0 6 2 e0d0f0 16;q 32 0 6 2 e0d0f0 8
+44 at stream 2600 false|q 0 0 44 2 e0d0f0 6;q 12 0 6 2 e0d0f0 40;q 6 0 6 2 e0d0f0 26;q 0 0 6 2 e0d0f0 16;q 0 0 1 2 e0d0f0 8
+44 at stream 5000 false|q 0 0 44 2 e0d0f0 6;q 0 0 5 2 e0d0f0 40
+44 at stream 7000 false|q 0 0 44 2 e0d0f0 6;q 26 0 6 2 e0d0f0 40;q 20 0 6 2 e0d0f0 26;q 14 0 6 2 e0d0f0 16;q 8 0 6 2 e0d0f0 8
+44 still workers false|q 0 0 44 2 f0d0e0 6;q 0 0 44 2 f0d0e0 12
+44 at workers 0 false|q 0 0 44 2 f0d0e0 6;q 32 0 6 2 f0d0e0 40;q 26 0 6 2 f0d0e0 26;q 20 0 6 2 f0d0e0 16;q 14 0 6 2 f0d0e0 8
+44 at workers 100 false|q 0 0 44 2 f0d0e0 6;q 37 0 6 2 f0d0e0 40;q 31 0 6 2 f0d0e0 26;q 25 0 6 2 f0d0e0 16;q 19 0 6 2 f0d0e0 8
+44 at workers 437.5 false|q 0 0 44 2 f0d0e0 6;q 43 0 1 2 f0d0e0 16;q 37 0 6 2 f0d0e0 8
+44 at workers 900 false|q 0 0 44 2 f0d0e0 6;q 5 0 6 2 f0d0e0 40;q 0 0 5 2 f0d0e0 26
+44 at workers 1333.3 false|q 0 0 44 2 f0d0e0 6;q 27 0 6 2 f0d0e0 40;q 21 0 6 2 f0d0e0 26;q 15 0 6 2 f0d0e0 16;q 9 0 6 2 f0d0e0 8
+44 at workers 2600 false|q 0 0 44 2 f0d0e0 6;q 20 0 6 2 f0d0e0 40;q 14 0 6 2 f0d0e0 26;q 8 0 6 2 f0d0e0 16;q 2 0 6 2 f0d0e0 8
+44 at workers 5000 false|q 0 0 44 2 f0d0e0 6;q 0 0 3 2 f0d0e0 40
+44 at workers 7000 false|q 0 0 44 2 f0d0e0 6;q 28 0 6 2 f0d0e0 40;q 22 0 6 2 f0d0e0 26;q 16 0 6 2 f0d0e0 16;q 10 0 6 2 f0d0e0 8
+44 still needs false|q 0 0 44 2 ffd080 40
+44 at needs 0 false|q 0 0 44 2 ffd080 40
+44 at needs 100 false|q 0 0 44 2 ffd080 39
+44 at needs 437.5 false|q 0 0 44 2 ffd080 28
+44 at needs 900 false|q 0 0 44 2 ffd080 23
+44 at needs 1333.3 false|q 0 0 44 2 ffd080 37
+44 at needs 2600 false|q 0 0 44 2 ffd080 30
+44 at needs 5000 false|q 0 0 44 2 ffd080 26
+44 at needs 7000 false|q 0 0 44 2 ffd080 40
+44 still queued false|
+44 at queued 0 false|
+44 at queued 100 false|
+44 at queued 437.5 false|
+44 at queued 900 false|
+44 at queued 1333.3 false|
+44 at queued 2600 false|
+44 at queued 5000 false|
+44 at queued 7000 false|
+44 still reconnect false|
+44 at reconnect 0 false|
+44 at reconnect 100 false|
+44 at reconnect 437.5 false|
+44 at reconnect 900 false|
+44 at reconnect 1333.3 false|
+44 at reconnect 2600 false|
+44 at reconnect 5000 false|
+44 at reconnect 7000 false|
+44 still idle false|
+44 at idle 0 false|
+44 at idle 100 false|
+44 at idle 437.5 false|
+44 at idle 900 false|
+44 at idle 1333.3 false|
+44 at idle 2600 false|
+44 at idle 5000 false|
+44 at idle 7000 false|
+44 turn tool done 0 false|q 0 0 44 2 20e040 34
+44 turn tool done 31.25 false|q 0 0 44 2 20e040 34
+44 turn tool done 62.5 false|q 0 0 44 2 20e040 34
+44 turn tool done 93.75 false|q 0 0 44 2 20e040 34
+44 turn tool done 125 false|q 0 0 44 2 20e040 29
+44 turn tool done 156.25 false|q 0 0 44 2 20e040 20
+44 turn tool done 187.5 false|q 0 0 44 2 20e040 14
+44 turn tool done 218.75 false|q 0 0 44 2 20e040 10
+44 turn tool done 250 false|q 0 0 44 2 20e040 7
+44 turn tool done 281.25 false|q 0 0 44 2 20e040 4
+44 turn tool done 312.5 false|q 0 0 44 2 20e040 3
+44 turn tool done 343.75 false|q 0 0 44 2 20e040 2
+44 turn tool done 375 false|q 0 0 44 2 20e040 1
+44 turn tool done 406.25 false|q 0 0 44 2 20e040 1
+44 turn tool done 437.5 false|q 0 0 44 2 20e040 0
+44 turn tool done 468.75 false|q 0 0 44 2 20e040 0
+44 turn tool done 500 false|
+44 turn tool done 531.25 false|
+44 turn tool done 562.5 false|
+44 turn tool done 593.75 false|
+44 turn tool done 625 false|
+44 turn tool done 656.25 false|
+44 turn tool done 687.5 false|
+44 turn tool done 718.75 false|
+44 turn tool done 750 false|
+44 turn tool done 781.25 false|
+44 turn think failed 0 false|q 0 0 44 2 e02020 34
+44 turn think failed 31.25 false|q 0 0 44 2 e02020 24
+44 turn think failed 62.5 false|q 0 0 44 2 e02020 17
+44 turn think failed 93.75 false|q 0 0 44 2 e02020 11
+44 turn think failed 125 false|q 0 0 44 2 e02020 8
+44 turn think failed 156.25 false|q 0 0 44 2 e02020 5
+44 turn think failed 187.5 false|q 0 0 44 2 e02020 4
+44 turn think failed 218.75 false|q 0 0 44 2 e02020 2
+44 turn think failed 250 false|q 0 0 44 2 e02020 2
+44 turn think failed 281.25 false|q 0 0 44 2 e02020 1
+44 turn think failed 312.5 false|q 0 0 44 2 e02020 0
+44 turn think failed 343.75 false|q 0 0 44 2 e02020 0
+44 turn think failed 375 false|
+44 turn think failed 406.25 false|
+44 turn think failed 437.5 false|
+44 turn think failed 468.75 false|
+44 turn think failed 500 false|
+44 turn think failed 531.25 false|
+44 turn think failed 562.5 false|
+44 turn think failed 593.75 false|
+44 turn think failed 625 false|
+44 turn think failed 656.25 false|
+44 turn think failed 687.5 false|
+44 turn think failed 718.75 false|
+44 turn think failed 750 false|
+44 turn think failed 781.25 false|
+44 turn workers cancelled 0 false|q 0 0 44 2 9090a0 34
+44 turn workers cancelled 31.25 false|q 0 0 44 2 9090a0 24
+44 turn workers cancelled 62.5 false|q 0 0 44 2 9090a0 17
+44 turn workers cancelled 93.75 false|q 0 0 44 2 9090a0 11
+44 turn workers cancelled 125 false|q 0 0 44 2 9090a0 8
+44 turn workers cancelled 156.25 false|q 0 0 44 2 9090a0 5
+44 turn workers cancelled 187.5 false|q 0 0 44 2 9090a0 4
+44 turn workers cancelled 218.75 false|q 0 0 44 2 9090a0 2
+44 turn workers cancelled 250 false|q 0 0 44 2 9090a0 2
+44 turn workers cancelled 281.25 false|q 0 0 44 2 9090a0 1
+44 turn workers cancelled 312.5 false|q 0 0 44 2 9090a0 0
+44 turn workers cancelled 343.75 false|q 0 0 44 2 9090a0 0
+44 turn workers cancelled 375 false|
+44 turn workers cancelled 406.25 false|
+44 turn workers cancelled 437.5 false|
+44 turn workers cancelled 468.75 false|
+44 turn workers cancelled 500 false|
+44 turn workers cancelled 531.25 false|
+44 turn workers cancelled 562.5 false|
+44 turn workers cancelled 593.75 false|
+44 turn workers cancelled 625 false|
+44 turn workers cancelled 656.25 false|
+44 turn workers cancelled 687.5 false|
+44 turn workers cancelled 718.75 false|
+44 turn workers cancelled 750 false|
+44 turn workers cancelled 781.25 false|
+44 turn stream denied 0 false|q 0 0 44 2 e02020 34
+44 turn stream denied 31.25 false|q 0 0 44 2 e02020 24
+44 turn stream denied 62.5 false|q 0 0 44 2 e02020 17
+44 turn stream denied 93.75 false|q 0 0 44 2 e02020 11
+44 turn stream denied 125 false|q 0 0 44 2 e02020 8
+44 turn stream denied 156.25 false|q 0 0 44 2 e02020 5
+44 turn stream denied 187.5 false|q 0 0 44 2 e02020 4
+44 turn stream denied 218.75 false|q 0 0 44 2 e02020 2
+44 turn stream denied 250 false|q 0 0 44 2 e02020 2
+44 turn stream denied 281.25 false|q 0 0 44 2 e02020 1
+44 turn stream denied 312.5 false|q 0 0 44 2 e02020 0
+44 turn stream denied 343.75 false|q 0 0 44 2 e02020 0
+44 turn stream denied 375 false|
+44 turn stream denied 406.25 false|
+44 turn stream denied 437.5 false|
+44 turn stream denied 468.75 false|
+44 turn stream denied 500 false|
+44 turn stream denied 531.25 false|
+44 turn stream denied 562.5 false|
+44 turn stream denied 593.75 false|
+44 turn stream denied 625 false|
+44 turn stream denied 656.25 false|
+44 turn stream denied 687.5 false|
+44 turn stream denied 718.75 false|
+44 turn stream denied 750 false|
+44 turn stream denied 781.25 false|
+44 turn needs done 0 false|q 0 0 44 2 20e040 34
+44 turn needs done 31.25 false|q 0 0 44 2 20e040 34
+44 turn needs done 62.5 false|q 0 0 44 2 20e040 34
+44 turn needs done 93.75 false|q 0 0 44 2 20e040 34
+44 turn needs done 125 false|q 0 0 44 2 20e040 29
+44 turn needs done 156.25 false|q 0 0 44 2 20e040 20
+44 turn needs done 187.5 false|q 0 0 44 2 20e040 14
+44 turn needs done 218.75 false|q 0 0 44 2 20e040 10
+44 turn needs done 250 false|q 0 0 44 2 20e040 7
+44 turn needs done 281.25 false|q 0 0 44 2 20e040 4
+44 turn needs done 312.5 false|q 0 0 44 2 20e040 3
+44 turn needs done 343.75 false|q 0 0 44 2 20e040 2
+44 turn needs done 375 false|q 0 0 44 2 20e040 1
+44 turn needs done 406.25 false|q 0 0 44 2 20e040 1
+44 turn needs done 437.5 false|q 0 0 44 2 20e040 0
+44 turn needs done 468.75 false|q 0 0 44 2 20e040 0
+44 turn needs done 500 false|
+44 turn needs done 531.25 false|
+44 turn needs done 562.5 false|
+44 turn needs done 593.75 false|
+44 turn needs done 625 false|
+44 turn needs done 656.25 false|
+44 turn needs done 687.5 false|
+44 turn needs done 718.75 false|
+44 turn needs done 750 false|
+44 turn needs done 781.25 false|
+44 turn tool limit 0 false|q 0 0 44 2 9090a0 34
+44 turn tool limit 31.25 false|q 0 0 44 2 9090a0 24
+44 turn tool limit 62.5 false|q 0 0 44 2 9090a0 17
+44 turn tool limit 93.75 false|q 0 0 44 2 9090a0 11
+44 turn tool limit 125 false|q 0 0 44 2 9090a0 8
+44 turn tool limit 156.25 false|q 0 0 44 2 9090a0 5
+44 turn tool limit 187.5 false|q 0 0 44 2 9090a0 4
+44 turn tool limit 218.75 false|q 0 0 44 2 9090a0 2
+44 turn tool limit 250 false|q 0 0 44 2 9090a0 2
+44 turn tool limit 281.25 false|q 0 0 44 2 9090a0 1
+44 turn tool limit 312.5 false|q 0 0 44 2 9090a0 0
+44 turn tool limit 343.75 false|q 0 0 44 2 9090a0 0
+44 turn tool limit 375 false|
+44 turn tool limit 406.25 false|
+44 turn tool limit 437.5 false|
+44 turn tool limit 468.75 false|
+44 turn tool limit 500 false|
+44 turn tool limit 531.25 false|
+44 turn tool limit 562.5 false|
+44 turn tool limit 593.75 false|
+44 turn tool limit 625 false|
+44 turn tool limit 656.25 false|
+44 turn tool limit 687.5 false|
+44 turn tool limit 718.75 false|
+44 turn tool limit 750 false|
+44 turn tool limit 781.25 false|
+44 turn queued done 0 false|
+44 turn queued done 31.25 false|
+44 turn queued done 62.5 false|
+44 turn queued done 93.75 false|
+44 turn queued done 125 false|
+44 turn queued done 156.25 false|
+44 turn queued done 187.5 false|
+44 turn queued done 218.75 false|
+44 turn queued done 250 false|
+44 turn queued done 281.25 false|
+44 turn queued done 312.5 false|
+44 turn queued done 343.75 false|
+44 turn queued done 375 false|
+44 turn queued done 406.25 false|
+44 turn queued done 437.5 false|
+44 turn queued done 468.75 false|
+44 turn queued done 500 false|
+44 turn queued done 531.25 false|
+44 turn queued done 562.5 false|
+44 turn queued done 593.75 false|
+44 turn queued done 625 false|
+44 turn queued done 656.25 false|
+44 turn queued done 687.5 false|
+44 turn queued done 718.75 false|
+44 turn queued done 750 false|
+44 turn queued done 781.25 false|
+44 turn idle done 0 false|
+44 turn idle done 31.25 false|
+44 turn idle done 62.5 false|
+44 turn idle done 93.75 false|
+44 turn idle done 125 false|
+44 turn idle done 156.25 false|
+44 turn idle done 187.5 false|
+44 turn idle done 218.75 false|
+44 turn idle done 250 false|
+44 turn idle done 281.25 false|
+44 turn idle done 312.5 false|
+44 turn idle done 343.75 false|
+44 turn idle done 375 false|
+44 turn idle done 406.25 false|
+44 turn idle done 437.5 false|
+44 turn idle done 468.75 false|
+44 turn idle done 500 false|
+44 turn idle done 531.25 false|
+44 turn idle done 562.5 false|
+44 turn idle done 593.75 false|
+44 turn idle done 625 false|
+44 turn idle done 656.25 false|
+44 turn idle done 687.5 false|
+44 turn idle done 718.75 false|
+44 turn idle done 750 false|
+44 turn idle done 781.25 false|
+44 turn tool think 0 false|q 0 0 44 2 d0f0e0 6
+44 turn tool think 31.25 false|q 0 0 44 2 d0f0e0 6
+44 turn tool think 62.5 false|q 0 0 44 2 d0f0e0 6
+44 turn tool think 93.75 false|q 0 0 44 2 d0f0e0 6
+44 turn tool think 125 false|q 0 0 44 2 d0f0e0 6
+44 turn tool think 156.25 false|q 0 0 44 2 d0f0e0 6
+44 turn tool think 187.5 false|q 0 0 44 2 d0f0e0 6
+44 turn tool think 218.75 false|q 0 0 44 2 d0f0e0 6
+44 turn tool think 250 false|q 0 0 44 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+44 turn tool think 281.25 false|q 0 0 44 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+44 turn tool think 312.5 false|q 0 0 44 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+44 turn tool think 343.75 false|q 0 0 44 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+44 turn tool think 375 false|q 0 0 44 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+44 turn tool think 406.25 false|q 0 0 44 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+44 turn tool think 437.5 false|q 0 0 44 2 d0f0e0 6;q 0 0 2 2 d0f0e0 40
+44 turn tool think 468.75 false|q 0 0 44 2 d0f0e0 6;q 0 0 3 2 d0f0e0 40
+44 turn tool think 500 false|q 0 0 44 2 d0f0e0 6;q 0 0 3 2 d0f0e0 40
+44 turn tool think 531.25 false|q 0 0 44 2 d0f0e0 6;q 0 0 4 2 d0f0e0 40
+44 turn tool think 562.5 false|q 0 0 44 2 d0f0e0 6;q 0 0 5 2 d0f0e0 40
+44 turn tool think 593.75 false|q 0 0 44 2 d0f0e0 6;q 0 0 6 2 d0f0e0 40
+44 turn tool think 625 false|q 0 0 44 2 d0f0e0 6;q 1 0 6 2 d0f0e0 40;q 0 0 1 2 d0f0e0 26
+44 turn tool think 656.25 false|q 0 0 44 2 d0f0e0 6;q 2 0 6 2 d0f0e0 40;q 0 0 2 2 d0f0e0 26
+44 turn tool think 687.5 false|q 0 0 44 2 d0f0e0 6;q 3 0 6 2 d0f0e0 40;q 0 0 3 2 d0f0e0 26
+44 turn tool think 718.75 false|q 0 0 44 2 d0f0e0 6;q 4 0 6 2 d0f0e0 40;q 0 0 4 2 d0f0e0 26
+44 turn tool think 750 false|q 0 0 44 2 d0f0e0 6;q 5 0 6 2 d0f0e0 40;q 0 0 5 2 d0f0e0 26
+44 turn tool think 781.25 false|q 0 0 44 2 d0f0e0 6;q 6 0 6 2 d0f0e0 40;q 0 0 6 2 d0f0e0 26;q 0 0 1 2 d0f0e0 16
+44 still tool true|
+44 at tool 0 true|q 32 0 6 2 d0c0ff 40;q 26 0 6 2 d0c0ff 26;q 20 0 6 2 d0c0ff 16;q 14 0 6 2 d0c0ff 8
+44 at tool 100 true|q 37 0 6 2 d0c0ff 40;q 31 0 6 2 d0c0ff 26;q 25 0 6 2 d0c0ff 16;q 19 0 6 2 d0c0ff 8
+44 at tool 437.5 true|q 43 0 1 2 d0c0ff 16;q 37 0 6 2 d0c0ff 8
+44 at tool 900 true|q 5 0 6 2 d0c0ff 40;q 0 0 5 2 d0c0ff 26
+44 at tool 1333.3 true|q 27 0 6 2 d0c0ff 40;q 21 0 6 2 d0c0ff 26;q 15 0 6 2 d0c0ff 16;q 9 0 6 2 d0c0ff 8
+44 at tool 2600 true|q 20 0 6 2 d0c0ff 40;q 14 0 6 2 d0c0ff 26;q 8 0 6 2 d0c0ff 16;q 2 0 6 2 d0c0ff 8
+44 at tool 5000 true|q 0 0 3 2 d0c0ff 40
+44 at tool 7000 true|q 28 0 6 2 d0c0ff 40;q 22 0 6 2 d0c0ff 26;q 16 0 6 2 d0c0ff 16;q 10 0 6 2 d0c0ff 8
+44 still think true|
+44 at think 0 true|
+44 at think 100 true|
+44 at think 437.5 true|q 0 0 2 2 d0c0ff 40
+44 at think 900 true|q 12 0 6 2 d0c0ff 40;q 6 0 6 2 d0c0ff 26;q 0 0 6 2 d0c0ff 16
+44 at think 1333.3 true|q 35 0 6 2 d0c0ff 40;q 29 0 6 2 d0c0ff 26;q 23 0 6 2 d0c0ff 16;q 17 0 6 2 d0c0ff 8
+44 at think 2600 true|q 0 0 4 2 d0c0ff 40
+44 at think 5000 true|q 9 0 6 2 d0c0ff 40;q 3 0 6 2 d0c0ff 26;q 0 0 3 2 d0c0ff 16
+44 at think 7000 true|q 6 0 6 2 d0c0ff 40;q 0 0 6 2 d0c0ff 26;q 0 0 1 2 d0c0ff 16
+44 still stream true|
+44 at stream 0 true|q 7 0 6 2 d0c0ff 40;q 1 0 6 2 d0c0ff 26;q 0 0 1 2 d0c0ff 16
+44 at stream 100 true|q 16 0 6 2 d0c0ff 40;q 10 0 6 2 d0c0ff 26;q 4 0 6 2 d0c0ff 16;q 0 0 4 2 d0c0ff 8
+44 at stream 437.5 true|q 40 0 4 2 d0c0ff 26;q 34 0 6 2 d0c0ff 16;q 28 0 6 2 d0c0ff 8
+44 at stream 900 true|q 12 0 6 2 d0c0ff 40;q 6 0 6 2 d0c0ff 26;q 0 0 6 2 d0c0ff 16
+44 at stream 1333.3 true|q 44 0 1 2 d0c0ff 26;q 38 0 6 2 d0c0ff 16;q 32 0 6 2 d0c0ff 8
+44 at stream 2600 true|q 12 0 6 2 d0c0ff 40;q 6 0 6 2 d0c0ff 26;q 0 0 6 2 d0c0ff 16;q 0 0 1 2 d0c0ff 8
+44 at stream 5000 true|q 0 0 5 2 d0c0ff 40
+44 at stream 7000 true|q 26 0 6 2 d0c0ff 40;q 20 0 6 2 d0c0ff 26;q 14 0 6 2 d0c0ff 16;q 8 0 6 2 d0c0ff 8
+44 still workers true|
+44 at workers 0 true|q 32 0 6 2 d0c0ff 40;q 26 0 6 2 d0c0ff 26;q 20 0 6 2 d0c0ff 16;q 14 0 6 2 d0c0ff 8
+44 at workers 100 true|q 37 0 6 2 d0c0ff 40;q 31 0 6 2 d0c0ff 26;q 25 0 6 2 d0c0ff 16;q 19 0 6 2 d0c0ff 8
+44 at workers 437.5 true|q 43 0 1 2 d0c0ff 16;q 37 0 6 2 d0c0ff 8
+44 at workers 900 true|q 5 0 6 2 d0c0ff 40;q 0 0 5 2 d0c0ff 26
+44 at workers 1333.3 true|q 27 0 6 2 d0c0ff 40;q 21 0 6 2 d0c0ff 26;q 15 0 6 2 d0c0ff 16;q 9 0 6 2 d0c0ff 8
+44 at workers 2600 true|q 20 0 6 2 d0c0ff 40;q 14 0 6 2 d0c0ff 26;q 8 0 6 2 d0c0ff 16;q 2 0 6 2 d0c0ff 8
+44 at workers 5000 true|q 0 0 3 2 d0c0ff 40
+44 at workers 7000 true|q 28 0 6 2 d0c0ff 40;q 22 0 6 2 d0c0ff 26;q 16 0 6 2 d0c0ff 16;q 10 0 6 2 d0c0ff 8
+44 still needs true|q 0 0 44 2 ffd080 40
+44 at needs 0 true|q 0 0 44 2 ffd080 40
+44 at needs 100 true|q 0 0 44 2 ffd080 39
+44 at needs 437.5 true|q 0 0 44 2 ffd080 28
+44 at needs 900 true|q 0 0 44 2 ffd080 23
+44 at needs 1333.3 true|q 0 0 44 2 ffd080 37
+44 at needs 2600 true|q 0 0 44 2 ffd080 30
+44 at needs 5000 true|q 0 0 44 2 ffd080 26
+44 at needs 7000 true|q 0 0 44 2 ffd080 40
+44 still queued true|
+44 at queued 0 true|
+44 at queued 100 true|
+44 at queued 437.5 true|
+44 at queued 900 true|
+44 at queued 1333.3 true|
+44 at queued 2600 true|
+44 at queued 5000 true|
+44 at queued 7000 true|
+44 still reconnect true|
+44 at reconnect 0 true|
+44 at reconnect 100 true|
+44 at reconnect 437.5 true|
+44 at reconnect 900 true|
+44 at reconnect 1333.3 true|
+44 at reconnect 2600 true|
+44 at reconnect 5000 true|
+44 at reconnect 7000 true|
+44 still idle true|
+44 at idle 0 true|
+44 at idle 100 true|
+44 at idle 437.5 true|
+44 at idle 900 true|
+44 at idle 1333.3 true|
+44 at idle 2600 true|
+44 at idle 5000 true|
+44 at idle 7000 true|
+44 turn tool done 0 true|q 0 0 44 2 20e040 34
+44 turn tool done 31.25 true|q 0 0 44 2 20e040 34
+44 turn tool done 62.5 true|q 0 0 44 2 20e040 34
+44 turn tool done 93.75 true|q 0 0 44 2 20e040 34
+44 turn tool done 125 true|q 0 0 44 2 20e040 29
+44 turn tool done 156.25 true|q 0 0 44 2 20e040 20
+44 turn tool done 187.5 true|q 0 0 44 2 20e040 14
+44 turn tool done 218.75 true|q 0 0 44 2 20e040 10
+44 turn tool done 250 true|q 0 0 44 2 20e040 7
+44 turn tool done 281.25 true|q 0 0 44 2 20e040 4
+44 turn tool done 312.5 true|q 0 0 44 2 20e040 3
+44 turn tool done 343.75 true|q 0 0 44 2 20e040 2
+44 turn tool done 375 true|q 0 0 44 2 20e040 1
+44 turn tool done 406.25 true|q 0 0 44 2 20e040 1
+44 turn tool done 437.5 true|q 0 0 44 2 20e040 0
+44 turn tool done 468.75 true|q 0 0 44 2 20e040 0
+44 turn tool done 500 true|
+44 turn tool done 531.25 true|
+44 turn tool done 562.5 true|
+44 turn tool done 593.75 true|
+44 turn tool done 625 true|
+44 turn tool done 656.25 true|
+44 turn tool done 687.5 true|
+44 turn tool done 718.75 true|
+44 turn tool done 750 true|
+44 turn tool done 781.25 true|
+44 turn think failed 0 true|q 0 0 44 2 e02020 34
+44 turn think failed 31.25 true|q 0 0 44 2 e02020 24
+44 turn think failed 62.5 true|q 0 0 44 2 e02020 17
+44 turn think failed 93.75 true|q 0 0 44 2 e02020 11
+44 turn think failed 125 true|q 0 0 44 2 e02020 8
+44 turn think failed 156.25 true|q 0 0 44 2 e02020 5
+44 turn think failed 187.5 true|q 0 0 44 2 e02020 4
+44 turn think failed 218.75 true|q 0 0 44 2 e02020 2
+44 turn think failed 250 true|q 0 0 44 2 e02020 2
+44 turn think failed 281.25 true|q 0 0 44 2 e02020 1
+44 turn think failed 312.5 true|q 0 0 44 2 e02020 0
+44 turn think failed 343.75 true|q 0 0 44 2 e02020 0
+44 turn think failed 375 true|
+44 turn think failed 406.25 true|
+44 turn think failed 437.5 true|
+44 turn think failed 468.75 true|
+44 turn think failed 500 true|
+44 turn think failed 531.25 true|
+44 turn think failed 562.5 true|
+44 turn think failed 593.75 true|
+44 turn think failed 625 true|
+44 turn think failed 656.25 true|
+44 turn think failed 687.5 true|
+44 turn think failed 718.75 true|
+44 turn think failed 750 true|
+44 turn think failed 781.25 true|
+44 turn workers cancelled 0 true|q 0 0 44 2 9090a0 34
+44 turn workers cancelled 31.25 true|q 0 0 44 2 9090a0 24
+44 turn workers cancelled 62.5 true|q 0 0 44 2 9090a0 17
+44 turn workers cancelled 93.75 true|q 0 0 44 2 9090a0 11
+44 turn workers cancelled 125 true|q 0 0 44 2 9090a0 8
+44 turn workers cancelled 156.25 true|q 0 0 44 2 9090a0 5
+44 turn workers cancelled 187.5 true|q 0 0 44 2 9090a0 4
+44 turn workers cancelled 218.75 true|q 0 0 44 2 9090a0 2
+44 turn workers cancelled 250 true|q 0 0 44 2 9090a0 2
+44 turn workers cancelled 281.25 true|q 0 0 44 2 9090a0 1
+44 turn workers cancelled 312.5 true|q 0 0 44 2 9090a0 0
+44 turn workers cancelled 343.75 true|q 0 0 44 2 9090a0 0
+44 turn workers cancelled 375 true|
+44 turn workers cancelled 406.25 true|
+44 turn workers cancelled 437.5 true|
+44 turn workers cancelled 468.75 true|
+44 turn workers cancelled 500 true|
+44 turn workers cancelled 531.25 true|
+44 turn workers cancelled 562.5 true|
+44 turn workers cancelled 593.75 true|
+44 turn workers cancelled 625 true|
+44 turn workers cancelled 656.25 true|
+44 turn workers cancelled 687.5 true|
+44 turn workers cancelled 718.75 true|
+44 turn workers cancelled 750 true|
+44 turn workers cancelled 781.25 true|
+44 turn stream denied 0 true|q 0 0 44 2 e02020 34
+44 turn stream denied 31.25 true|q 0 0 44 2 e02020 24
+44 turn stream denied 62.5 true|q 0 0 44 2 e02020 17
+44 turn stream denied 93.75 true|q 0 0 44 2 e02020 11
+44 turn stream denied 125 true|q 0 0 44 2 e02020 8
+44 turn stream denied 156.25 true|q 0 0 44 2 e02020 5
+44 turn stream denied 187.5 true|q 0 0 44 2 e02020 4
+44 turn stream denied 218.75 true|q 0 0 44 2 e02020 2
+44 turn stream denied 250 true|q 0 0 44 2 e02020 2
+44 turn stream denied 281.25 true|q 0 0 44 2 e02020 1
+44 turn stream denied 312.5 true|q 0 0 44 2 e02020 0
+44 turn stream denied 343.75 true|q 0 0 44 2 e02020 0
+44 turn stream denied 375 true|
+44 turn stream denied 406.25 true|
+44 turn stream denied 437.5 true|
+44 turn stream denied 468.75 true|
+44 turn stream denied 500 true|
+44 turn stream denied 531.25 true|
+44 turn stream denied 562.5 true|
+44 turn stream denied 593.75 true|
+44 turn stream denied 625 true|
+44 turn stream denied 656.25 true|
+44 turn stream denied 687.5 true|
+44 turn stream denied 718.75 true|
+44 turn stream denied 750 true|
+44 turn stream denied 781.25 true|
+44 turn needs done 0 true|q 0 0 44 2 20e040 34
+44 turn needs done 31.25 true|q 0 0 44 2 20e040 34
+44 turn needs done 62.5 true|q 0 0 44 2 20e040 34
+44 turn needs done 93.75 true|q 0 0 44 2 20e040 34
+44 turn needs done 125 true|q 0 0 44 2 20e040 29
+44 turn needs done 156.25 true|q 0 0 44 2 20e040 20
+44 turn needs done 187.5 true|q 0 0 44 2 20e040 14
+44 turn needs done 218.75 true|q 0 0 44 2 20e040 10
+44 turn needs done 250 true|q 0 0 44 2 20e040 7
+44 turn needs done 281.25 true|q 0 0 44 2 20e040 4
+44 turn needs done 312.5 true|q 0 0 44 2 20e040 3
+44 turn needs done 343.75 true|q 0 0 44 2 20e040 2
+44 turn needs done 375 true|q 0 0 44 2 20e040 1
+44 turn needs done 406.25 true|q 0 0 44 2 20e040 1
+44 turn needs done 437.5 true|q 0 0 44 2 20e040 0
+44 turn needs done 468.75 true|q 0 0 44 2 20e040 0
+44 turn needs done 500 true|
+44 turn needs done 531.25 true|
+44 turn needs done 562.5 true|
+44 turn needs done 593.75 true|
+44 turn needs done 625 true|
+44 turn needs done 656.25 true|
+44 turn needs done 687.5 true|
+44 turn needs done 718.75 true|
+44 turn needs done 750 true|
+44 turn needs done 781.25 true|
+44 turn tool limit 0 true|q 0 0 44 2 9090a0 34
+44 turn tool limit 31.25 true|q 0 0 44 2 9090a0 24
+44 turn tool limit 62.5 true|q 0 0 44 2 9090a0 17
+44 turn tool limit 93.75 true|q 0 0 44 2 9090a0 11
+44 turn tool limit 125 true|q 0 0 44 2 9090a0 8
+44 turn tool limit 156.25 true|q 0 0 44 2 9090a0 5
+44 turn tool limit 187.5 true|q 0 0 44 2 9090a0 4
+44 turn tool limit 218.75 true|q 0 0 44 2 9090a0 2
+44 turn tool limit 250 true|q 0 0 44 2 9090a0 2
+44 turn tool limit 281.25 true|q 0 0 44 2 9090a0 1
+44 turn tool limit 312.5 true|q 0 0 44 2 9090a0 0
+44 turn tool limit 343.75 true|q 0 0 44 2 9090a0 0
+44 turn tool limit 375 true|
+44 turn tool limit 406.25 true|
+44 turn tool limit 437.5 true|
+44 turn tool limit 468.75 true|
+44 turn tool limit 500 true|
+44 turn tool limit 531.25 true|
+44 turn tool limit 562.5 true|
+44 turn tool limit 593.75 true|
+44 turn tool limit 625 true|
+44 turn tool limit 656.25 true|
+44 turn tool limit 687.5 true|
+44 turn tool limit 718.75 true|
+44 turn tool limit 750 true|
+44 turn tool limit 781.25 true|
+44 turn queued done 0 true|
+44 turn queued done 31.25 true|
+44 turn queued done 62.5 true|
+44 turn queued done 93.75 true|
+44 turn queued done 125 true|
+44 turn queued done 156.25 true|
+44 turn queued done 187.5 true|
+44 turn queued done 218.75 true|
+44 turn queued done 250 true|
+44 turn queued done 281.25 true|
+44 turn queued done 312.5 true|
+44 turn queued done 343.75 true|
+44 turn queued done 375 true|
+44 turn queued done 406.25 true|
+44 turn queued done 437.5 true|
+44 turn queued done 468.75 true|
+44 turn queued done 500 true|
+44 turn queued done 531.25 true|
+44 turn queued done 562.5 true|
+44 turn queued done 593.75 true|
+44 turn queued done 625 true|
+44 turn queued done 656.25 true|
+44 turn queued done 687.5 true|
+44 turn queued done 718.75 true|
+44 turn queued done 750 true|
+44 turn queued done 781.25 true|
+44 turn idle done 0 true|
+44 turn idle done 31.25 true|
+44 turn idle done 62.5 true|
+44 turn idle done 93.75 true|
+44 turn idle done 125 true|
+44 turn idle done 156.25 true|
+44 turn idle done 187.5 true|
+44 turn idle done 218.75 true|
+44 turn idle done 250 true|
+44 turn idle done 281.25 true|
+44 turn idle done 312.5 true|
+44 turn idle done 343.75 true|
+44 turn idle done 375 true|
+44 turn idle done 406.25 true|
+44 turn idle done 437.5 true|
+44 turn idle done 468.75 true|
+44 turn idle done 500 true|
+44 turn idle done 531.25 true|
+44 turn idle done 562.5 true|
+44 turn idle done 593.75 true|
+44 turn idle done 625 true|
+44 turn idle done 656.25 true|
+44 turn idle done 687.5 true|
+44 turn idle done 718.75 true|
+44 turn idle done 750 true|
+44 turn idle done 781.25 true|
+44 turn tool think 0 true|
+44 turn tool think 31.25 true|
+44 turn tool think 62.5 true|
+44 turn tool think 93.75 true|
+44 turn tool think 125 true|
+44 turn tool think 156.25 true|
+44 turn tool think 187.5 true|
+44 turn tool think 218.75 true|
+44 turn tool think 250 true|q 0 0 1 2 d0c0ff 40
+44 turn tool think 281.25 true|q 0 0 1 2 d0c0ff 40
+44 turn tool think 312.5 true|q 0 0 1 2 d0c0ff 40
+44 turn tool think 343.75 true|q 0 0 1 2 d0c0ff 40
+44 turn tool think 375 true|q 0 0 1 2 d0c0ff 40
+44 turn tool think 406.25 true|q 0 0 1 2 d0c0ff 40
+44 turn tool think 437.5 true|q 0 0 2 2 d0c0ff 40
+44 turn tool think 468.75 true|q 0 0 3 2 d0c0ff 40
+44 turn tool think 500 true|q 0 0 3 2 d0c0ff 40
+44 turn tool think 531.25 true|q 0 0 4 2 d0c0ff 40
+44 turn tool think 562.5 true|q 0 0 5 2 d0c0ff 40
+44 turn tool think 593.75 true|q 0 0 6 2 d0c0ff 40
+44 turn tool think 625 true|q 1 0 6 2 d0c0ff 40;q 0 0 1 2 d0c0ff 26
+44 turn tool think 656.25 true|q 2 0 6 2 d0c0ff 40;q 0 0 2 2 d0c0ff 26
+44 turn tool think 687.5 true|q 3 0 6 2 d0c0ff 40;q 0 0 3 2 d0c0ff 26
+44 turn tool think 718.75 true|q 4 0 6 2 d0c0ff 40;q 0 0 4 2 d0c0ff 26
+44 turn tool think 750 true|q 5 0 6 2 d0c0ff 40;q 0 0 5 2 d0c0ff 26
+44 turn tool think 781.25 true|q 6 0 6 2 d0c0ff 40;q 0 0 6 2 d0c0ff 26;q 0 0 1 2 d0c0ff 16
+120 still tool false|q 0 0 120 2 f0e0d0 6;q 0 0 120 2 f0e0d0 12
+120 at tool 0 false|q 0 0 120 2 f0e0d0 6;q 80 0 12 2 f0e0d0 40;q 68 0 12 2 f0e0d0 26;q 56 0 12 2 f0e0d0 16;q 44 0 12 2 f0e0d0 8
+120 at tool 100 false|q 0 0 120 2 f0e0d0 6;q 92 0 12 2 f0e0d0 40;q 80 0 12 2 f0e0d0 26;q 68 0 12 2 f0e0d0 16;q 56 0 12 2 f0e0d0 8
+120 at tool 437.5 false|q 0 0 120 2 f0e0d0 6;q 111 0 9 2 f0e0d0 16;q 99 0 12 2 f0e0d0 8
+120 at tool 900 false|q 0 0 120 2 f0e0d0 6;q 14 0 12 2 f0e0d0 40;q 2 0 12 2 f0e0d0 26;q 0 0 2 2 f0e0d0 16
+120 at tool 1333.3 false|q 0 0 120 2 f0e0d0 6;q 69 0 12 2 f0e0d0 40;q 57 0 12 2 f0e0d0 26;q 45 0 12 2 f0e0d0 16;q 33 0 12 2 f0e0d0 8
+120 at tool 2600 false|q 0 0 120 2 f0e0d0 6;q 50 0 12 2 f0e0d0 40;q 38 0 12 2 f0e0d0 26;q 26 0 12 2 f0e0d0 16;q 14 0 12 2 f0e0d0 8
+120 at tool 5000 false|q 0 0 120 2 f0e0d0 6;q 0 0 8 2 f0e0d0 40
+120 at tool 7000 false|q 0 0 120 2 f0e0d0 6;q 70 0 12 2 f0e0d0 40;q 58 0 12 2 f0e0d0 26;q 46 0 12 2 f0e0d0 16;q 34 0 12 2 f0e0d0 8
+120 still think false|q 0 0 120 2 d0f0e0 6;q 0 0 120 2 d0f0e0 12
+120 at think 0 false|q 0 0 120 2 d0f0e0 6
+120 at think 100 false|q 0 0 120 2 d0f0e0 6
+120 at think 437.5 false|q 0 0 120 2 d0f0e0 6;q 0 0 5 2 d0f0e0 40
+120 at think 900 false|q 0 0 120 2 d0f0e0 6;q 31 0 12 2 d0f0e0 40;q 19 0 12 2 d0f0e0 26;q 7 0 12 2 d0f0e0 16;q 0 0 7 2 d0f0e0 8
+120 at think 1333.3 false|q 0 0 120 2 d0f0e0 6;q 88 0 12 2 d0f0e0 40;q 76 0 12 2 d0f0e0 26;q 64 0 12 2 d0f0e0 16;q 52 0 12 2 d0f0e0 8
+120 at think 2600 false|q 0 0 120 2 d0f0e0 6;q 0 0 9 2 d0f0e0 40
+120 at think 5000 false|q 0 0 120 2 d0f0e0 6;q 25 0 12 2 d0f0e0 40;q 13 0 12 2 d0f0e0 26;q 1 0 12 2 d0f0e0 16;q 0 0 1 2 d0f0e0 8
+120 at think 7000 false|q 0 0 120 2 d0f0e0 6;q 17 0 12 2 d0f0e0 40;q 5 0 12 2 d0f0e0 26;q 0 0 5 2 d0f0e0 16
+120 still stream false|q 0 0 120 2 e0d0f0 6;q 0 0 120 2 e0d0f0 12
+120 at stream 0 false|q 0 0 120 2 e0d0f0 6;q 21 0 12 2 e0d0f0 40;q 9 0 12 2 e0d0f0 26;q 0 0 9 2 e0d0f0 16
+120 at stream 100 false|q 0 0 120 2 e0d0f0 6;q 42 0 12 2 e0d0f0 40;q 30 0 12 2 e0d0f0 26;q 18 0 12 2 e0d0f0 16;q 6 0 12 2 e0d0f0 8
+120 at stream 437.5 false|q 0 0 120 2 e0d0f0 6;q 113 0 7 2 e0d0f0 40;q 101 0 12 2 e0d0f0 26;q 89 0 12 2 e0d0f0 16;q 77 0 12 2 e0d0f0 8
+120 at stream 900 false|q 0 0 120 2 e0d0f0 6;q 31 0 12 2 e0d0f0 40;q 19 0 12 2 e0d0f0 26;q 7 0 12 2 e0d0f0 16;q 0 0 7 2 e0d0f0 8
+120 at stream 1333.3 false|q 0 0 120 2 e0d0f0 6;q 111 0 9 2 e0d0f0 26;q 99 0 12 2 e0d0f0 16;q 87 0 12 2 e0d0f0 8
+120 at stream 2600 false|q 0 0 120 2 e0d0f0 6;q 32 0 12 2 e0d0f0 40;q 20 0 12 2 e0d0f0 26;q 8 0 12 2 e0d0f0 16;q 0 0 8 2 e0d0f0 8
+120 at stream 5000 false|q 0 0 120 2 e0d0f0 6;q 1 0 12 2 e0d0f0 40;q 0 0 1 2 e0d0f0 26
+120 at stream 7000 false|q 0 0 120 2 e0d0f0 6;q 65 0 12 2 e0d0f0 40;q 53 0 12 2 e0d0f0 26;q 41 0 12 2 e0d0f0 16;q 29 0 12 2 e0d0f0 8
+120 still workers false|q 0 0 120 2 f0d0e0 6;q 0 0 120 2 f0d0e0 12
+120 at workers 0 false|q 0 0 120 2 f0d0e0 6;q 80 0 12 2 f0d0e0 40;q 68 0 12 2 f0d0e0 26;q 56 0 12 2 f0d0e0 16;q 44 0 12 2 f0d0e0 8
+120 at workers 100 false|q 0 0 120 2 f0d0e0 6;q 92 0 12 2 f0d0e0 40;q 80 0 12 2 f0d0e0 26;q 68 0 12 2 f0d0e0 16;q 56 0 12 2 f0d0e0 8
+120 at workers 437.5 false|q 0 0 120 2 f0d0e0 6;q 111 0 9 2 f0d0e0 16;q 99 0 12 2 f0d0e0 8
+120 at workers 900 false|q 0 0 120 2 f0d0e0 6;q 14 0 12 2 f0d0e0 40;q 2 0 12 2 f0d0e0 26;q 0 0 2 2 f0d0e0 16
+120 at workers 1333.3 false|q 0 0 120 2 f0d0e0 6;q 69 0 12 2 f0d0e0 40;q 57 0 12 2 f0d0e0 26;q 45 0 12 2 f0d0e0 16;q 33 0 12 2 f0d0e0 8
+120 at workers 2600 false|q 0 0 120 2 f0d0e0 6;q 50 0 12 2 f0d0e0 40;q 38 0 12 2 f0d0e0 26;q 26 0 12 2 f0d0e0 16;q 14 0 12 2 f0d0e0 8
+120 at workers 5000 false|q 0 0 120 2 f0d0e0 6;q 0 0 8 2 f0d0e0 40
+120 at workers 7000 false|q 0 0 120 2 f0d0e0 6;q 70 0 12 2 f0d0e0 40;q 58 0 12 2 f0d0e0 26;q 46 0 12 2 f0d0e0 16;q 34 0 12 2 f0d0e0 8
+120 still needs false|q 0 0 120 2 ffd080 40
+120 at needs 0 false|q 0 0 120 2 ffd080 40
+120 at needs 100 false|q 0 0 120 2 ffd080 39
+120 at needs 437.5 false|q 0 0 120 2 ffd080 28
+120 at needs 900 false|q 0 0 120 2 ffd080 23
+120 at needs 1333.3 false|q 0 0 120 2 ffd080 37
+120 at needs 2600 false|q 0 0 120 2 ffd080 30
+120 at needs 5000 false|q 0 0 120 2 ffd080 26
+120 at needs 7000 false|q 0 0 120 2 ffd080 40
+120 still queued false|
+120 at queued 0 false|
+120 at queued 100 false|
+120 at queued 437.5 false|
+120 at queued 900 false|
+120 at queued 1333.3 false|
+120 at queued 2600 false|
+120 at queued 5000 false|
+120 at queued 7000 false|
+120 still reconnect false|
+120 at reconnect 0 false|
+120 at reconnect 100 false|
+120 at reconnect 437.5 false|
+120 at reconnect 900 false|
+120 at reconnect 1333.3 false|
+120 at reconnect 2600 false|
+120 at reconnect 5000 false|
+120 at reconnect 7000 false|
+120 still idle false|
+120 at idle 0 false|
+120 at idle 100 false|
+120 at idle 437.5 false|
+120 at idle 900 false|
+120 at idle 1333.3 false|
+120 at idle 2600 false|
+120 at idle 5000 false|
+120 at idle 7000 false|
+120 turn tool done 0 false|q 0 0 120 2 20e040 34
+120 turn tool done 31.25 false|q 0 0 120 2 20e040 34
+120 turn tool done 62.5 false|q 0 0 120 2 20e040 34
+120 turn tool done 93.75 false|q 0 0 120 2 20e040 34
+120 turn tool done 125 false|q 0 0 120 2 20e040 29
+120 turn tool done 156.25 false|q 0 0 120 2 20e040 20
+120 turn tool done 187.5 false|q 0 0 120 2 20e040 14
+120 turn tool done 218.75 false|q 0 0 120 2 20e040 10
+120 turn tool done 250 false|q 0 0 120 2 20e040 7
+120 turn tool done 281.25 false|q 0 0 120 2 20e040 4
+120 turn tool done 312.5 false|q 0 0 120 2 20e040 3
+120 turn tool done 343.75 false|q 0 0 120 2 20e040 2
+120 turn tool done 375 false|q 0 0 120 2 20e040 1
+120 turn tool done 406.25 false|q 0 0 120 2 20e040 1
+120 turn tool done 437.5 false|q 0 0 120 2 20e040 0
+120 turn tool done 468.75 false|q 0 0 120 2 20e040 0
+120 turn tool done 500 false|
+120 turn tool done 531.25 false|
+120 turn tool done 562.5 false|
+120 turn tool done 593.75 false|
+120 turn tool done 625 false|
+120 turn tool done 656.25 false|
+120 turn tool done 687.5 false|
+120 turn tool done 718.75 false|
+120 turn tool done 750 false|
+120 turn tool done 781.25 false|
+120 turn think failed 0 false|q 0 0 120 2 e02020 34
+120 turn think failed 31.25 false|q 0 0 120 2 e02020 24
+120 turn think failed 62.5 false|q 0 0 120 2 e02020 17
+120 turn think failed 93.75 false|q 0 0 120 2 e02020 11
+120 turn think failed 125 false|q 0 0 120 2 e02020 8
+120 turn think failed 156.25 false|q 0 0 120 2 e02020 5
+120 turn think failed 187.5 false|q 0 0 120 2 e02020 4
+120 turn think failed 218.75 false|q 0 0 120 2 e02020 2
+120 turn think failed 250 false|q 0 0 120 2 e02020 2
+120 turn think failed 281.25 false|q 0 0 120 2 e02020 1
+120 turn think failed 312.5 false|q 0 0 120 2 e02020 0
+120 turn think failed 343.75 false|q 0 0 120 2 e02020 0
+120 turn think failed 375 false|
+120 turn think failed 406.25 false|
+120 turn think failed 437.5 false|
+120 turn think failed 468.75 false|
+120 turn think failed 500 false|
+120 turn think failed 531.25 false|
+120 turn think failed 562.5 false|
+120 turn think failed 593.75 false|
+120 turn think failed 625 false|
+120 turn think failed 656.25 false|
+120 turn think failed 687.5 false|
+120 turn think failed 718.75 false|
+120 turn think failed 750 false|
+120 turn think failed 781.25 false|
+120 turn workers cancelled 0 false|q 0 0 120 2 9090a0 34
+120 turn workers cancelled 31.25 false|q 0 0 120 2 9090a0 24
+120 turn workers cancelled 62.5 false|q 0 0 120 2 9090a0 17
+120 turn workers cancelled 93.75 false|q 0 0 120 2 9090a0 11
+120 turn workers cancelled 125 false|q 0 0 120 2 9090a0 8
+120 turn workers cancelled 156.25 false|q 0 0 120 2 9090a0 5
+120 turn workers cancelled 187.5 false|q 0 0 120 2 9090a0 4
+120 turn workers cancelled 218.75 false|q 0 0 120 2 9090a0 2
+120 turn workers cancelled 250 false|q 0 0 120 2 9090a0 2
+120 turn workers cancelled 281.25 false|q 0 0 120 2 9090a0 1
+120 turn workers cancelled 312.5 false|q 0 0 120 2 9090a0 0
+120 turn workers cancelled 343.75 false|q 0 0 120 2 9090a0 0
+120 turn workers cancelled 375 false|
+120 turn workers cancelled 406.25 false|
+120 turn workers cancelled 437.5 false|
+120 turn workers cancelled 468.75 false|
+120 turn workers cancelled 500 false|
+120 turn workers cancelled 531.25 false|
+120 turn workers cancelled 562.5 false|
+120 turn workers cancelled 593.75 false|
+120 turn workers cancelled 625 false|
+120 turn workers cancelled 656.25 false|
+120 turn workers cancelled 687.5 false|
+120 turn workers cancelled 718.75 false|
+120 turn workers cancelled 750 false|
+120 turn workers cancelled 781.25 false|
+120 turn stream denied 0 false|q 0 0 120 2 e02020 34
+120 turn stream denied 31.25 false|q 0 0 120 2 e02020 24
+120 turn stream denied 62.5 false|q 0 0 120 2 e02020 17
+120 turn stream denied 93.75 false|q 0 0 120 2 e02020 11
+120 turn stream denied 125 false|q 0 0 120 2 e02020 8
+120 turn stream denied 156.25 false|q 0 0 120 2 e02020 5
+120 turn stream denied 187.5 false|q 0 0 120 2 e02020 4
+120 turn stream denied 218.75 false|q 0 0 120 2 e02020 2
+120 turn stream denied 250 false|q 0 0 120 2 e02020 2
+120 turn stream denied 281.25 false|q 0 0 120 2 e02020 1
+120 turn stream denied 312.5 false|q 0 0 120 2 e02020 0
+120 turn stream denied 343.75 false|q 0 0 120 2 e02020 0
+120 turn stream denied 375 false|
+120 turn stream denied 406.25 false|
+120 turn stream denied 437.5 false|
+120 turn stream denied 468.75 false|
+120 turn stream denied 500 false|
+120 turn stream denied 531.25 false|
+120 turn stream denied 562.5 false|
+120 turn stream denied 593.75 false|
+120 turn stream denied 625 false|
+120 turn stream denied 656.25 false|
+120 turn stream denied 687.5 false|
+120 turn stream denied 718.75 false|
+120 turn stream denied 750 false|
+120 turn stream denied 781.25 false|
+120 turn needs done 0 false|q 0 0 120 2 20e040 34
+120 turn needs done 31.25 false|q 0 0 120 2 20e040 34
+120 turn needs done 62.5 false|q 0 0 120 2 20e040 34
+120 turn needs done 93.75 false|q 0 0 120 2 20e040 34
+120 turn needs done 125 false|q 0 0 120 2 20e040 29
+120 turn needs done 156.25 false|q 0 0 120 2 20e040 20
+120 turn needs done 187.5 false|q 0 0 120 2 20e040 14
+120 turn needs done 218.75 false|q 0 0 120 2 20e040 10
+120 turn needs done 250 false|q 0 0 120 2 20e040 7
+120 turn needs done 281.25 false|q 0 0 120 2 20e040 4
+120 turn needs done 312.5 false|q 0 0 120 2 20e040 3
+120 turn needs done 343.75 false|q 0 0 120 2 20e040 2
+120 turn needs done 375 false|q 0 0 120 2 20e040 1
+120 turn needs done 406.25 false|q 0 0 120 2 20e040 1
+120 turn needs done 437.5 false|q 0 0 120 2 20e040 0
+120 turn needs done 468.75 false|q 0 0 120 2 20e040 0
+120 turn needs done 500 false|
+120 turn needs done 531.25 false|
+120 turn needs done 562.5 false|
+120 turn needs done 593.75 false|
+120 turn needs done 625 false|
+120 turn needs done 656.25 false|
+120 turn needs done 687.5 false|
+120 turn needs done 718.75 false|
+120 turn needs done 750 false|
+120 turn needs done 781.25 false|
+120 turn tool limit 0 false|q 0 0 120 2 9090a0 34
+120 turn tool limit 31.25 false|q 0 0 120 2 9090a0 24
+120 turn tool limit 62.5 false|q 0 0 120 2 9090a0 17
+120 turn tool limit 93.75 false|q 0 0 120 2 9090a0 11
+120 turn tool limit 125 false|q 0 0 120 2 9090a0 8
+120 turn tool limit 156.25 false|q 0 0 120 2 9090a0 5
+120 turn tool limit 187.5 false|q 0 0 120 2 9090a0 4
+120 turn tool limit 218.75 false|q 0 0 120 2 9090a0 2
+120 turn tool limit 250 false|q 0 0 120 2 9090a0 2
+120 turn tool limit 281.25 false|q 0 0 120 2 9090a0 1
+120 turn tool limit 312.5 false|q 0 0 120 2 9090a0 0
+120 turn tool limit 343.75 false|q 0 0 120 2 9090a0 0
+120 turn tool limit 375 false|
+120 turn tool limit 406.25 false|
+120 turn tool limit 437.5 false|
+120 turn tool limit 468.75 false|
+120 turn tool limit 500 false|
+120 turn tool limit 531.25 false|
+120 turn tool limit 562.5 false|
+120 turn tool limit 593.75 false|
+120 turn tool limit 625 false|
+120 turn tool limit 656.25 false|
+120 turn tool limit 687.5 false|
+120 turn tool limit 718.75 false|
+120 turn tool limit 750 false|
+120 turn tool limit 781.25 false|
+120 turn queued done 0 false|
+120 turn queued done 31.25 false|
+120 turn queued done 62.5 false|
+120 turn queued done 93.75 false|
+120 turn queued done 125 false|
+120 turn queued done 156.25 false|
+120 turn queued done 187.5 false|
+120 turn queued done 218.75 false|
+120 turn queued done 250 false|
+120 turn queued done 281.25 false|
+120 turn queued done 312.5 false|
+120 turn queued done 343.75 false|
+120 turn queued done 375 false|
+120 turn queued done 406.25 false|
+120 turn queued done 437.5 false|
+120 turn queued done 468.75 false|
+120 turn queued done 500 false|
+120 turn queued done 531.25 false|
+120 turn queued done 562.5 false|
+120 turn queued done 593.75 false|
+120 turn queued done 625 false|
+120 turn queued done 656.25 false|
+120 turn queued done 687.5 false|
+120 turn queued done 718.75 false|
+120 turn queued done 750 false|
+120 turn queued done 781.25 false|
+120 turn idle done 0 false|
+120 turn idle done 31.25 false|
+120 turn idle done 62.5 false|
+120 turn idle done 93.75 false|
+120 turn idle done 125 false|
+120 turn idle done 156.25 false|
+120 turn idle done 187.5 false|
+120 turn idle done 218.75 false|
+120 turn idle done 250 false|
+120 turn idle done 281.25 false|
+120 turn idle done 312.5 false|
+120 turn idle done 343.75 false|
+120 turn idle done 375 false|
+120 turn idle done 406.25 false|
+120 turn idle done 437.5 false|
+120 turn idle done 468.75 false|
+120 turn idle done 500 false|
+120 turn idle done 531.25 false|
+120 turn idle done 562.5 false|
+120 turn idle done 593.75 false|
+120 turn idle done 625 false|
+120 turn idle done 656.25 false|
+120 turn idle done 687.5 false|
+120 turn idle done 718.75 false|
+120 turn idle done 750 false|
+120 turn idle done 781.25 false|
+120 turn tool think 0 false|q 0 0 120 2 d0f0e0 6
+120 turn tool think 31.25 false|q 0 0 120 2 d0f0e0 6
+120 turn tool think 62.5 false|q 0 0 120 2 d0f0e0 6
+120 turn tool think 93.75 false|q 0 0 120 2 d0f0e0 6
+120 turn tool think 125 false|q 0 0 120 2 d0f0e0 6
+120 turn tool think 156.25 false|q 0 0 120 2 d0f0e0 6
+120 turn tool think 187.5 false|q 0 0 120 2 d0f0e0 6
+120 turn tool think 218.75 false|q 0 0 120 2 d0f0e0 6
+120 turn tool think 250 false|q 0 0 120 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+120 turn tool think 281.25 false|q 0 0 120 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+120 turn tool think 312.5 false|q 0 0 120 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+120 turn tool think 343.75 false|q 0 0 120 2 d0f0e0 6;q 0 0 1 2 d0f0e0 40
+120 turn tool think 375 false|q 0 0 120 2 d0f0e0 6;q 0 0 2 2 d0f0e0 40
+120 turn tool think 406.25 false|q 0 0 120 2 d0f0e0 6;q 0 0 3 2 d0f0e0 40
+120 turn tool think 437.5 false|q 0 0 120 2 d0f0e0 6;q 0 0 5 2 d0f0e0 40
+120 turn tool think 468.75 false|q 0 0 120 2 d0f0e0 6;q 0 0 6 2 d0f0e0 40
+120 turn tool think 500 false|q 0 0 120 2 d0f0e0 6;q 0 0 8 2 d0f0e0 40
+120 turn tool think 531.25 false|q 0 0 120 2 d0f0e0 6;q 0 0 10 2 d0f0e0 40
+120 turn tool think 562.5 false|q 0 0 120 2 d0f0e0 6;q 0 0 12 2 d0f0e0 40
+120 turn tool think 593.75 false|q 0 0 120 2 d0f0e0 6;q 2 0 12 2 d0f0e0 40;q 0 0 2 2 d0f0e0 26
+120 turn tool think 625 false|q 0 0 120 2 d0f0e0 6;q 4 0 12 2 d0f0e0 40;q 0 0 4 2 d0f0e0 26
+120 turn tool think 656.25 false|q 0 0 120 2 d0f0e0 6;q 7 0 12 2 d0f0e0 40;q 0 0 7 2 d0f0e0 26
+120 turn tool think 687.5 false|q 0 0 120 2 d0f0e0 6;q 9 0 12 2 d0f0e0 40;q 0 0 9 2 d0f0e0 26
+120 turn tool think 718.75 false|q 0 0 120 2 d0f0e0 6;q 12 0 12 2 d0f0e0 40;q 0 0 12 2 d0f0e0 26;q 0 0 1 2 d0f0e0 16
+120 turn tool think 750 false|q 0 0 120 2 d0f0e0 6;q 15 0 12 2 d0f0e0 40;q 3 0 12 2 d0f0e0 26;q 0 0 3 2 d0f0e0 16
+120 turn tool think 781.25 false|q 0 0 120 2 d0f0e0 6;q 18 0 12 2 d0f0e0 40;q 6 0 12 2 d0f0e0 26;q 0 0 6 2 d0f0e0 16
+120 still tool true|
+120 at tool 0 true|q 80 0 12 2 d0c0ff 40;q 68 0 12 2 d0c0ff 26;q 56 0 12 2 d0c0ff 16;q 44 0 12 2 d0c0ff 8
+120 at tool 100 true|q 92 0 12 2 d0c0ff 40;q 80 0 12 2 d0c0ff 26;q 68 0 12 2 d0c0ff 16;q 56 0 12 2 d0c0ff 8
+120 at tool 437.5 true|q 111 0 9 2 d0c0ff 16;q 99 0 12 2 d0c0ff 8
+120 at tool 900 true|q 14 0 12 2 d0c0ff 40;q 2 0 12 2 d0c0ff 26;q 0 0 2 2 d0c0ff 16
+120 at tool 1333.3 true|q 69 0 12 2 d0c0ff 40;q 57 0 12 2 d0c0ff 26;q 45 0 12 2 d0c0ff 16;q 33 0 12 2 d0c0ff 8
+120 at tool 2600 true|q 50 0 12 2 d0c0ff 40;q 38 0 12 2 d0c0ff 26;q 26 0 12 2 d0c0ff 16;q 14 0 12 2 d0c0ff 8
+120 at tool 5000 true|q 0 0 8 2 d0c0ff 40
+120 at tool 7000 true|q 70 0 12 2 d0c0ff 40;q 58 0 12 2 d0c0ff 26;q 46 0 12 2 d0c0ff 16;q 34 0 12 2 d0c0ff 8
+120 still think true|
+120 at think 0 true|
+120 at think 100 true|
+120 at think 437.5 true|q 0 0 5 2 d0c0ff 40
+120 at think 900 true|q 31 0 12 2 d0c0ff 40;q 19 0 12 2 d0c0ff 26;q 7 0 12 2 d0c0ff 16;q 0 0 7 2 d0c0ff 8
+120 at think 1333.3 true|q 88 0 12 2 d0c0ff 40;q 76 0 12 2 d0c0ff 26;q 64 0 12 2 d0c0ff 16;q 52 0 12 2 d0c0ff 8
+120 at think 2600 true|q 0 0 9 2 d0c0ff 40
+120 at think 5000 true|q 25 0 12 2 d0c0ff 40;q 13 0 12 2 d0c0ff 26;q 1 0 12 2 d0c0ff 16;q 0 0 1 2 d0c0ff 8
+120 at think 7000 true|q 17 0 12 2 d0c0ff 40;q 5 0 12 2 d0c0ff 26;q 0 0 5 2 d0c0ff 16
+120 still stream true|
+120 at stream 0 true|q 21 0 12 2 d0c0ff 40;q 9 0 12 2 d0c0ff 26;q 0 0 9 2 d0c0ff 16
+120 at stream 100 true|q 42 0 12 2 d0c0ff 40;q 30 0 12 2 d0c0ff 26;q 18 0 12 2 d0c0ff 16;q 6 0 12 2 d0c0ff 8
+120 at stream 437.5 true|q 113 0 7 2 d0c0ff 40;q 101 0 12 2 d0c0ff 26;q 89 0 12 2 d0c0ff 16;q 77 0 12 2 d0c0ff 8
+120 at stream 900 true|q 31 0 12 2 d0c0ff 40;q 19 0 12 2 d0c0ff 26;q 7 0 12 2 d0c0ff 16;q 0 0 7 2 d0c0ff 8
+120 at stream 1333.3 true|q 111 0 9 2 d0c0ff 26;q 99 0 12 2 d0c0ff 16;q 87 0 12 2 d0c0ff 8
+120 at stream 2600 true|q 32 0 12 2 d0c0ff 40;q 20 0 12 2 d0c0ff 26;q 8 0 12 2 d0c0ff 16;q 0 0 8 2 d0c0ff 8
+120 at stream 5000 true|q 1 0 12 2 d0c0ff 40;q 0 0 1 2 d0c0ff 26
+120 at stream 7000 true|q 65 0 12 2 d0c0ff 40;q 53 0 12 2 d0c0ff 26;q 41 0 12 2 d0c0ff 16;q 29 0 12 2 d0c0ff 8
+120 still workers true|
+120 at workers 0 true|q 80 0 12 2 d0c0ff 40;q 68 0 12 2 d0c0ff 26;q 56 0 12 2 d0c0ff 16;q 44 0 12 2 d0c0ff 8
+120 at workers 100 true|q 92 0 12 2 d0c0ff 40;q 80 0 12 2 d0c0ff 26;q 68 0 12 2 d0c0ff 16;q 56 0 12 2 d0c0ff 8
+120 at workers 437.5 true|q 111 0 9 2 d0c0ff 16;q 99 0 12 2 d0c0ff 8
+120 at workers 900 true|q 14 0 12 2 d0c0ff 40;q 2 0 12 2 d0c0ff 26;q 0 0 2 2 d0c0ff 16
+120 at workers 1333.3 true|q 69 0 12 2 d0c0ff 40;q 57 0 12 2 d0c0ff 26;q 45 0 12 2 d0c0ff 16;q 33 0 12 2 d0c0ff 8
+120 at workers 2600 true|q 50 0 12 2 d0c0ff 40;q 38 0 12 2 d0c0ff 26;q 26 0 12 2 d0c0ff 16;q 14 0 12 2 d0c0ff 8
+120 at workers 5000 true|q 0 0 8 2 d0c0ff 40
+120 at workers 7000 true|q 70 0 12 2 d0c0ff 40;q 58 0 12 2 d0c0ff 26;q 46 0 12 2 d0c0ff 16;q 34 0 12 2 d0c0ff 8
+120 still needs true|q 0 0 120 2 ffd080 40
+120 at needs 0 true|q 0 0 120 2 ffd080 40
+120 at needs 100 true|q 0 0 120 2 ffd080 39
+120 at needs 437.5 true|q 0 0 120 2 ffd080 28
+120 at needs 900 true|q 0 0 120 2 ffd080 23
+120 at needs 1333.3 true|q 0 0 120 2 ffd080 37
+120 at needs 2600 true|q 0 0 120 2 ffd080 30
+120 at needs 5000 true|q 0 0 120 2 ffd080 26
+120 at needs 7000 true|q 0 0 120 2 ffd080 40
+120 still queued true|
+120 at queued 0 true|
+120 at queued 100 true|
+120 at queued 437.5 true|
+120 at queued 900 true|
+120 at queued 1333.3 true|
+120 at queued 2600 true|
+120 at queued 5000 true|
+120 at queued 7000 true|
+120 still reconnect true|
+120 at reconnect 0 true|
+120 at reconnect 100 true|
+120 at reconnect 437.5 true|
+120 at reconnect 900 true|
+120 at reconnect 1333.3 true|
+120 at reconnect 2600 true|
+120 at reconnect 5000 true|
+120 at reconnect 7000 true|
+120 still idle true|
+120 at idle 0 true|
+120 at idle 100 true|
+120 at idle 437.5 true|
+120 at idle 900 true|
+120 at idle 1333.3 true|
+120 at idle 2600 true|
+120 at idle 5000 true|
+120 at idle 7000 true|
+120 turn tool done 0 true|q 0 0 120 2 20e040 34
+120 turn tool done 31.25 true|q 0 0 120 2 20e040 34
+120 turn tool done 62.5 true|q 0 0 120 2 20e040 34
+120 turn tool done 93.75 true|q 0 0 120 2 20e040 34
+120 turn tool done 125 true|q 0 0 120 2 20e040 29
+120 turn tool done 156.25 true|q 0 0 120 2 20e040 20
+120 turn tool done 187.5 true|q 0 0 120 2 20e040 14
+120 turn tool done 218.75 true|q 0 0 120 2 20e040 10
+120 turn tool done 250 true|q 0 0 120 2 20e040 7
+120 turn tool done 281.25 true|q 0 0 120 2 20e040 4
+120 turn tool done 312.5 true|q 0 0 120 2 20e040 3
+120 turn tool done 343.75 true|q 0 0 120 2 20e040 2
+120 turn tool done 375 true|q 0 0 120 2 20e040 1
+120 turn tool done 406.25 true|q 0 0 120 2 20e040 1
+120 turn tool done 437.5 true|q 0 0 120 2 20e040 0
+120 turn tool done 468.75 true|q 0 0 120 2 20e040 0
+120 turn tool done 500 true|
+120 turn tool done 531.25 true|
+120 turn tool done 562.5 true|
+120 turn tool done 593.75 true|
+120 turn tool done 625 true|
+120 turn tool done 656.25 true|
+120 turn tool done 687.5 true|
+120 turn tool done 718.75 true|
+120 turn tool done 750 true|
+120 turn tool done 781.25 true|
+120 turn think failed 0 true|q 0 0 120 2 e02020 34
+120 turn think failed 31.25 true|q 0 0 120 2 e02020 24
+120 turn think failed 62.5 true|q 0 0 120 2 e02020 17
+120 turn think failed 93.75 true|q 0 0 120 2 e02020 11
+120 turn think failed 125 true|q 0 0 120 2 e02020 8
+120 turn think failed 156.25 true|q 0 0 120 2 e02020 5
+120 turn think failed 187.5 true|q 0 0 120 2 e02020 4
+120 turn think failed 218.75 true|q 0 0 120 2 e02020 2
+120 turn think failed 250 true|q 0 0 120 2 e02020 2
+120 turn think failed 281.25 true|q 0 0 120 2 e02020 1
+120 turn think failed 312.5 true|q 0 0 120 2 e02020 0
+120 turn think failed 343.75 true|q 0 0 120 2 e02020 0
+120 turn think failed 375 true|
+120 turn think failed 406.25 true|
+120 turn think failed 437.5 true|
+120 turn think failed 468.75 true|
+120 turn think failed 500 true|
+120 turn think failed 531.25 true|
+120 turn think failed 562.5 true|
+120 turn think failed 593.75 true|
+120 turn think failed 625 true|
+120 turn think failed 656.25 true|
+120 turn think failed 687.5 true|
+120 turn think failed 718.75 true|
+120 turn think failed 750 true|
+120 turn think failed 781.25 true|
+120 turn workers cancelled 0 true|q 0 0 120 2 9090a0 34
+120 turn workers cancelled 31.25 true|q 0 0 120 2 9090a0 24
+120 turn workers cancelled 62.5 true|q 0 0 120 2 9090a0 17
+120 turn workers cancelled 93.75 true|q 0 0 120 2 9090a0 11
+120 turn workers cancelled 125 true|q 0 0 120 2 9090a0 8
+120 turn workers cancelled 156.25 true|q 0 0 120 2 9090a0 5
+120 turn workers cancelled 187.5 true|q 0 0 120 2 9090a0 4
+120 turn workers cancelled 218.75 true|q 0 0 120 2 9090a0 2
+120 turn workers cancelled 250 true|q 0 0 120 2 9090a0 2
+120 turn workers cancelled 281.25 true|q 0 0 120 2 9090a0 1
+120 turn workers cancelled 312.5 true|q 0 0 120 2 9090a0 0
+120 turn workers cancelled 343.75 true|q 0 0 120 2 9090a0 0
+120 turn workers cancelled 375 true|
+120 turn workers cancelled 406.25 true|
+120 turn workers cancelled 437.5 true|
+120 turn workers cancelled 468.75 true|
+120 turn workers cancelled 500 true|
+120 turn workers cancelled 531.25 true|
+120 turn workers cancelled 562.5 true|
+120 turn workers cancelled 593.75 true|
+120 turn workers cancelled 625 true|
+120 turn workers cancelled 656.25 true|
+120 turn workers cancelled 687.5 true|
+120 turn workers cancelled 718.75 true|
+120 turn workers cancelled 750 true|
+120 turn workers cancelled 781.25 true|
+120 turn stream denied 0 true|q 0 0 120 2 e02020 34
+120 turn stream denied 31.25 true|q 0 0 120 2 e02020 24
+120 turn stream denied 62.5 true|q 0 0 120 2 e02020 17
+120 turn stream denied 93.75 true|q 0 0 120 2 e02020 11
+120 turn stream denied 125 true|q 0 0 120 2 e02020 8
+120 turn stream denied 156.25 true|q 0 0 120 2 e02020 5
+120 turn stream denied 187.5 true|q 0 0 120 2 e02020 4
+120 turn stream denied 218.75 true|q 0 0 120 2 e02020 2
+120 turn stream denied 250 true|q 0 0 120 2 e02020 2
+120 turn stream denied 281.25 true|q 0 0 120 2 e02020 1
+120 turn stream denied 312.5 true|q 0 0 120 2 e02020 0
+120 turn stream denied 343.75 true|q 0 0 120 2 e02020 0
+120 turn stream denied 375 true|
+120 turn stream denied 406.25 true|
+120 turn stream denied 437.5 true|
+120 turn stream denied 468.75 true|
+120 turn stream denied 500 true|
+120 turn stream denied 531.25 true|
+120 turn stream denied 562.5 true|
+120 turn stream denied 593.75 true|
+120 turn stream denied 625 true|
+120 turn stream denied 656.25 true|
+120 turn stream denied 687.5 true|
+120 turn stream denied 718.75 true|
+120 turn stream denied 750 true|
+120 turn stream denied 781.25 true|
+120 turn needs done 0 true|q 0 0 120 2 20e040 34
+120 turn needs done 31.25 true|q 0 0 120 2 20e040 34
+120 turn needs done 62.5 true|q 0 0 120 2 20e040 34
+120 turn needs done 93.75 true|q 0 0 120 2 20e040 34
+120 turn needs done 125 true|q 0 0 120 2 20e040 29
+120 turn needs done 156.25 true|q 0 0 120 2 20e040 20
+120 turn needs done 187.5 true|q 0 0 120 2 20e040 14
+120 turn needs done 218.75 true|q 0 0 120 2 20e040 10
+120 turn needs done 250 true|q 0 0 120 2 20e040 7
+120 turn needs done 281.25 true|q 0 0 120 2 20e040 4
+120 turn needs done 312.5 true|q 0 0 120 2 20e040 3
+120 turn needs done 343.75 true|q 0 0 120 2 20e040 2
+120 turn needs done 375 true|q 0 0 120 2 20e040 1
+120 turn needs done 406.25 true|q 0 0 120 2 20e040 1
+120 turn needs done 437.5 true|q 0 0 120 2 20e040 0
+120 turn needs done 468.75 true|q 0 0 120 2 20e040 0
+120 turn needs done 500 true|
+120 turn needs done 531.25 true|
+120 turn needs done 562.5 true|
+120 turn needs done 593.75 true|
+120 turn needs done 625 true|
+120 turn needs done 656.25 true|
+120 turn needs done 687.5 true|
+120 turn needs done 718.75 true|
+120 turn needs done 750 true|
+120 turn needs done 781.25 true|
+120 turn tool limit 0 true|q 0 0 120 2 9090a0 34
+120 turn tool limit 31.25 true|q 0 0 120 2 9090a0 24
+120 turn tool limit 62.5 true|q 0 0 120 2 9090a0 17
+120 turn tool limit 93.75 true|q 0 0 120 2 9090a0 11
+120 turn tool limit 125 true|q 0 0 120 2 9090a0 8
+120 turn tool limit 156.25 true|q 0 0 120 2 9090a0 5
+120 turn tool limit 187.5 true|q 0 0 120 2 9090a0 4
+120 turn tool limit 218.75 true|q 0 0 120 2 9090a0 2
+120 turn tool limit 250 true|q 0 0 120 2 9090a0 2
+120 turn tool limit 281.25 true|q 0 0 120 2 9090a0 1
+120 turn tool limit 312.5 true|q 0 0 120 2 9090a0 0
+120 turn tool limit 343.75 true|q 0 0 120 2 9090a0 0
+120 turn tool limit 375 true|
+120 turn tool limit 406.25 true|
+120 turn tool limit 437.5 true|
+120 turn tool limit 468.75 true|
+120 turn tool limit 500 true|
+120 turn tool limit 531.25 true|
+120 turn tool limit 562.5 true|
+120 turn tool limit 593.75 true|
+120 turn tool limit 625 true|
+120 turn tool limit 656.25 true|
+120 turn tool limit 687.5 true|
+120 turn tool limit 718.75 true|
+120 turn tool limit 750 true|
+120 turn tool limit 781.25 true|
+120 turn queued done 0 true|
+120 turn queued done 31.25 true|
+120 turn queued done 62.5 true|
+120 turn queued done 93.75 true|
+120 turn queued done 125 true|
+120 turn queued done 156.25 true|
+120 turn queued done 187.5 true|
+120 turn queued done 218.75 true|
+120 turn queued done 250 true|
+120 turn queued done 281.25 true|
+120 turn queued done 312.5 true|
+120 turn queued done 343.75 true|
+120 turn queued done 375 true|
+120 turn queued done 406.25 true|
+120 turn queued done 437.5 true|
+120 turn queued done 468.75 true|
+120 turn queued done 500 true|
+120 turn queued done 531.25 true|
+120 turn queued done 562.5 true|
+120 turn queued done 593.75 true|
+120 turn queued done 625 true|
+120 turn queued done 656.25 true|
+120 turn queued done 687.5 true|
+120 turn queued done 718.75 true|
+120 turn queued done 750 true|
+120 turn queued done 781.25 true|
+120 turn idle done 0 true|
+120 turn idle done 31.25 true|
+120 turn idle done 62.5 true|
+120 turn idle done 93.75 true|
+120 turn idle done 125 true|
+120 turn idle done 156.25 true|
+120 turn idle done 187.5 true|
+120 turn idle done 218.75 true|
+120 turn idle done 250 true|
+120 turn idle done 281.25 true|
+120 turn idle done 312.5 true|
+120 turn idle done 343.75 true|
+120 turn idle done 375 true|
+120 turn idle done 406.25 true|
+120 turn idle done 437.5 true|
+120 turn idle done 468.75 true|
+120 turn idle done 500 true|
+120 turn idle done 531.25 true|
+120 turn idle done 562.5 true|
+120 turn idle done 593.75 true|
+120 turn idle done 625 true|
+120 turn idle done 656.25 true|
+120 turn idle done 687.5 true|
+120 turn idle done 718.75 true|
+120 turn idle done 750 true|
+120 turn idle done 781.25 true|
+120 turn tool think 0 true|
+120 turn tool think 31.25 true|
+120 turn tool think 62.5 true|
+120 turn tool think 93.75 true|
+120 turn tool think 125 true|
+120 turn tool think 156.25 true|
+120 turn tool think 187.5 true|
+120 turn tool think 218.75 true|
+120 turn tool think 250 true|q 0 0 1 2 d0c0ff 40
+120 turn tool think 281.25 true|q 0 0 1 2 d0c0ff 40
+120 turn tool think 312.5 true|q 0 0 1 2 d0c0ff 40
+120 turn tool think 343.75 true|q 0 0 1 2 d0c0ff 40
+120 turn tool think 375 true|q 0 0 2 2 d0c0ff 40
+120 turn tool think 406.25 true|q 0 0 3 2 d0c0ff 40
+120 turn tool think 437.5 true|q 0 0 5 2 d0c0ff 40
+120 turn tool think 468.75 true|q 0 0 6 2 d0c0ff 40
+120 turn tool think 500 true|q 0 0 8 2 d0c0ff 40
+120 turn tool think 531.25 true|q 0 0 10 2 d0c0ff 40
+120 turn tool think 562.5 true|q 0 0 12 2 d0c0ff 40
+120 turn tool think 593.75 true|q 2 0 12 2 d0c0ff 40;q 0 0 2 2 d0c0ff 26
+120 turn tool think 625 true|q 4 0 12 2 d0c0ff 40;q 0 0 4 2 d0c0ff 26
+120 turn tool think 656.25 true|q 7 0 12 2 d0c0ff 40;q 0 0 7 2 d0c0ff 26
+120 turn tool think 687.5 true|q 9 0 12 2 d0c0ff 40;q 0 0 9 2 d0c0ff 26
+120 turn tool think 718.75 true|q 12 0 12 2 d0c0ff 40;q 0 0 12 2 d0c0ff 26;q 0 0 1 2 d0c0ff 16
+120 turn tool think 750 true|q 15 0 12 2 d0c0ff 40;q 3 0 12 2 d0c0ff 26;q 0 0 3 2 d0c0ff 16
+120 turn tool think 781.25 true|q 18 0 12 2 d0c0ff 40;q 6 0 12 2 d0c0ff 26;q 0 0 6 2 d0c0ff 16

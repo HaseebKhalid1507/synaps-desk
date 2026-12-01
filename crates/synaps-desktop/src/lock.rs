@@ -153,10 +153,6 @@ impl Family for Lock {
         SpinnerStyle::Lock
     }
 
-    fn v2(&self) -> bool {
-        true
-    }
-
     /// Engine2.js `LOCK.draw`.
     fn draw(&self, fx: &mut Fx<'_>, pat: Pat, at: &At, ink: Ink) {
         let n = fx.n;

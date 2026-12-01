@@ -81,7 +81,6 @@ mod handback_view;
 #[cfg(test)]
 #[path = "../../synaps-client/tests/heap/mod.rs"]
 mod heap;
-mod lattice;
 mod lease;
 mod live;
 mod lock;
@@ -100,6 +99,7 @@ mod pace;
 mod palette;
 mod palettes;
 mod pane;
+mod phosphor;
 mod presence;
 mod presentation;
 mod rail;
@@ -122,11 +122,7 @@ mod settings_saved;
 mod settings_value;
 mod settings_view;
 mod shell;
-mod shift;
-mod signal;
 mod spinner;
-#[cfg(test)]
-mod spinner_mock_tests;
 mod split;
 #[cfg(all(test, unix))]
 mod split_motion_tests;
