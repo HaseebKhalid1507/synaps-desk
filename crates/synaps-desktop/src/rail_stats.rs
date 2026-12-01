@@ -715,7 +715,7 @@ impl RailStats {
                 };
                 let why = match total {
                     Some(t) => format!(
-                        "Estimated: each part's text in bytes ÷ 4 (the daemon's own estimate), an image by its pixels. Scaled to the last model call's prompt ({}); what they don't cover is the tool definitions' row.",
+                        "Estimated: each part's text in bytes ÷ 4 (the daemon's own estimate), an image by its pixels. Scaled to the last model call's prompt ({}); what they don't cover is its last row: the tool definitions (and the system prompt, if the daemon didn't send it) and the estimates' error.",
                         compact(t)
                     ),
                     None => "Estimated: each part's text in bytes ÷ 4 (the daemon's own estimate), an image by its pixels. No model call yet to scale them to.".into(),

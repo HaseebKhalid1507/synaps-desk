@@ -11,7 +11,7 @@
 //! bytes over [`BYTES`] (the daemon's own estimate), an image its pixels
 //! (the provider's `w × h / 750`, after its resize), and the parts are
 //! scaled down to the real total if they overshoot it; what they don't
-//! cover is one row (`tools + other`: the tool definitions the daemon
+//! cover is one row (`Tools + other`: the tool definitions the daemon
 //! doesn't send, and the estimates' error). Every part is drawn `≈`.
 
 use std::collections::HashMap;
@@ -50,8 +50,9 @@ impl Part {
     pub(crate) fn name(self, system_known: bool) -> &'static str {
         match self {
             Part::System => "System prompt",
-            Part::Rest if system_known => "Tool definitions + other",
-            Part::Rest => "System + tools + other",
+            // Short enough for the panel's name column at its narrowest.
+            Part::Rest if system_known => "Tools + other",
+            Part::Rest => "System + tools",
             Part::Compaction => "Compaction summary",
             Part::User => "User messages",
             Part::Assistant => "Assistant text",
@@ -466,7 +467,7 @@ mod tests {
         // No system prompt from the daemon: the rest says it holds it.
         let b = breakdown(&c, None, Some(est + 500));
         assert_eq!(b.rows[0].part, Part::Rest);
-        assert_eq!(Part::Rest.name(b.system_known), "System + tools + other");
+        assert_eq!(Part::Rest.name(b.system_known), "System + tools");
         // No total yet: the estimates alone.
         let b = breakdown(&c, Some(10), None);
         assert_eq!((b.total, b.sum), (None, est + 10));
