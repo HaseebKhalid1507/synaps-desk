@@ -794,7 +794,9 @@ fn a_running_turn_says_its_figures_are_its_ended_calls(cx: &mut TestAppContext) 
 }
 
 /// Folded, the one line keeps whose rate it is (R6-C): turn A at 250 a
-/// second, then turn B waiting: `250.0 tok/s last call`, not B's.
+/// second, then turn B waiting: `250.0 tok/s last call`, not B's. It is
+/// the rate and its note alone, whole in the panel at its narrowest (with
+/// the first token's time it ran past it: TTFT is the open section's).
 #[gpui_kit::test]
 fn folded_the_last_calls_rate_says_so(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Off);
@@ -807,10 +809,14 @@ fn folded_the_last_calls_rate_says_so(cx: &mut TestAppContext) {
         heard(cx, w, &view, vec![text(400)]);
     }
     heard(cx, w, &view, vec![usage(500), tool_result(), idle()]);
-    assert!(has(cx, w, "live-summary 250.0 tok/s last call · TTFT 1.20 s".into()), "A's");
+    assert!(has(cx, w, "live-summary 250.0 tok/s last call".into()), "A's");
     heard(cx, w, &view, vec![started()]);
     assert!(has(cx, w, "live-head".into()) && has(cx, w, "live-state waiting".into()));
-    assert!(has(cx, w, "live-summary 250.0 tok/s last call · TTFT …".into()), "B waits: A's rate, said so");
+    assert!(has(cx, w, "live-summary 250.0 tok/s last call".into()), "B waits: A's rate, said so");
+    captions_fit_narrow(cx, w, &view, &["live-summary 250.0 tok/s last call"]);
+    let (line, live) = (bounds(cx, w, "live-summary 250.0 tok/s last call").unwrap(), bounds(cx, w, "right-live").unwrap());
+    let room = f32::from(live.size.width) - 48.;
+    assert!(f32::from(line.size.width) < room, "whole, not cut short: {line:?} in {room}");
 }
 
 /// A prompt past the window (the window shrank under the last measured

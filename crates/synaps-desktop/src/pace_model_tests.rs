@@ -439,7 +439,7 @@ fn the_turns_numbers_are_its_own() {
     assert_eq!((s.avg.as_str(), s.calls.as_str()), ("—", "—"), "turn B has no average yet, nor a call: {s:?}");
     assert_eq!(speed(&s), ("100.0", "last call"), "the last call is A's, said so");
     // Folded, the one line says it too (Shady #129 R6-C): not B's rate.
-    assert_eq!(s.summary, "100.0 tok/s last call · TTFT …", "{s:?}");
+    assert_eq!(s.summary, "100.0 tok/s last call", "{s:?}");
     r.live(5900, response_start());
     r.deltas(6000, 4, 100);
     let s = r.shown(6350);
@@ -1623,7 +1623,7 @@ fn a_rate_over_the_cap_says_its_bound() {
     assert_eq!(speed(&s), (">99k", "last call"), "{s:?}");
     assert_eq!(s.speed.chars().count(), 5, "its box: {s:?}");
     assert_eq!(s.avg, ">99k tok/s", "{s:?}");
-    assert_eq!(s.summary, ">99k tok/s last call · TTFT 1.00 s", "{s:?}");
+    assert_eq!(s.summary, ">99k tok/s last call", "{s:?}");
 }
 
 /// A prompt measured past the model's window (the window shrank under it:
@@ -1674,7 +1674,7 @@ fn a_running_turns_figures_are_its_ended_calls() {
     assert_eq!((s.calls.as_str(), s.avg.as_str(), s.avg_label), ("2", "300.0 tok/s", label::ENDED_AVG), "{s:?}");
     assert_eq!((s.turn_label, s.turn_note), (label::THIS_TURN, "ended calls"), "{s:?}");
     assert_eq!(s.turn, ["3.0k", "330", "900", "90"].map(String::from), "A's alone: {s:?}");
-    assert_eq!(s.summary, "300.0 tok/s last call · TTFT 1.00 s", "{s:?}");
+    assert_eq!(s.summary, "300.0 tok/s last call", "{s:?}");
     r.deltas(3300, 6, 100);
     let s = r.shown(3850);
     assert_eq!(s.state, State::Streaming, "{s:?}");
