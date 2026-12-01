@@ -4361,6 +4361,192 @@ fn a_finished_call_plays_its_familys_change_or_not(cx: &mut TestAppContext) {
     }
 }
 
+/// The rail's sessions at rest (none busy, no workers) and the tray's
+/// workers ended: only what the test runs moves.
+fn rest_the_rail(cx: &mut TestAppContext, view: &Entity<AppView>) {
+    view.update(cx, |v, cx| {
+        let rows: Vec<serde_json::Value> = v
+            .tray
+            .rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({"subagent_id": r.id, "agent_name": r.name.to_string(), "status": "completed", "cancel_requested": false,
+                    "elapsed_secs": 10.0, "finished_elapsed": 20.0, "step": "", "tools": 1, "handle_id": format!("sa_{}", r.id)})
+            })
+            .collect();
+        let ended = synaps_client::protocol::decode_event(&serde_json::json!({"ev": "subagent_rows", "rows": rows})).expect("a rows event");
+        v.model.stats.subagents.on_session(&ended);
+        let metas: Vec<synaps_client::protocol::SessionMeta> = v
+            .model
+            .sessions
+            .iter()
+            .map(|m| synaps_client::protocol::SessionMeta { busy: false, subagents_running: 0, workers: Default::default(), ..m.clone() })
+            .collect();
+        v.apply_batch(vec![synaps_client::Event::Sessions(metas)], cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// The test's clock and the executor's to `at`, timer by timer (each
+/// fires at its time, the clock there).
+fn run_to(cx: &mut TestAppContext, view: &Entity<AppView>, at: std::time::Instant) {
+    let (t0, c0) = (cx.executor().now(), view.read_with(cx, |v, _| v.fx.clock()));
+    let _end = cx.executor().timer(at.saturating_duration_since(c0));
+    loop {
+        cx.dispatcher.advance_clock_to_next_timer();
+        let t = cx.executor().now() - t0;
+        view.read_with(cx, |v, _| v.fx.set_clock(c0 + t));
+        cx.run_until_parked();
+        if c0 + t >= at {
+            return;
+        }
+    }
+}
+
+/// Shady #127 P2-1, in the window: a call finishing between two grid
+/// ticks (the frame that sees it samples the clock; the layer floors it
+/// to the tick before), the rail's other sessions and the tray at rest.
+/// The frame paints the layer at that tick: the resolve's first frame,
+/// never the tick at rest, and the next tick wanted. Every paint after it
+/// draws the resolve until it ends (a paint on every tick), then the tick
+/// at rest. Born 1, 5, 16 and 30 ms past a tick: with its turn, which
+/// ends with it (the call alone on the layer, the one timer at the next
+/// tick; the turn's end draws its foot, rail row and tab in the app's
+/// frames), then nothing armed; and while its turn runs on beside it (its
+/// other call, foot, rail row and tab keep the timer: the tick, then the
+/// resolve from its start, was the flash), a layer paint a tick and no
+/// app frame but a clock's second.
+#[gpui_kit::test]
+fn a_call_finishing_between_ticks_starts_its_change_on_the_layer(cx: &mut TestAppContext) {
+    use synaps_client::protocol::{LlmEvent, StreamEvent};
+    use crate::forms::{Form, Now};
+    use crate::motion::Beat;
+    use crate::spinner::{Outcome, Pat, Recorder, Show, TICK};
+    let result = |cx: &mut TestAppContext, view: &Entity<AppView>, id: &str, idle: bool| {
+        view.update(cx, |v, cx| {
+            v.model.transcript.apply(&SessionEvent::Stream {
+                event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id: id.into(), result: "ok".into() }),
+            });
+            if idle {
+                v.model.transcript.apply(&SessionEvent::Idle);
+            }
+            v.sync_list();
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    for beside in [false, true] {
+        for off in [1u64, 5, 16, 30] {
+            let what = format!("{off} ms past a tick, beside its turn running on: {beside}");
+            let (w, view, _events) = open(cx);
+            set_motion(cx, &view, crate::motion::Level::Full);
+            view.update(cx, |v, _| v.client = None);
+            rest_the_rail(cx, &view);
+            resolve_prompt(cx, &view);
+            let open_calls: Vec<String> = view.read_with(cx, |v, _| {
+                v.model.transcript.items().iter().filter_map(|i| i.tool.as_ref()).filter(|t| t.result.is_empty()).map(|t| t.tool_id.clone()).collect()
+            });
+            for id in open_calls {
+                result(cx, &view, &id, false);
+            }
+            running_tools(cx, &view, 1 + usize::from(beside));
+            view.update(cx, |v, cx| {
+                v.list.scroll_to_end();
+                cx.notify();
+            });
+            for _ in 0..10 {
+                beat(cx, w, &view);
+            }
+            let (epoch, now) = view.read_with(cx, |v, _| (v.fx.grid_epoch(), v.fx.clock()));
+            let at = |t: u32| epoch + TICK * t;
+            let j = ((now - epoch).as_nanos() / TICK.as_nanos()) as u32 + 2;
+            // The turn's: its calls, its foot (16 px), its rail row and its tab.
+            let moving = view.read_with(cx, |v, _| {
+                let paint = v.fx.layer_paint(j - 2);
+                let calls = paint
+                    .iter()
+                    .zip(v.fx.sites())
+                    .filter(|(p, s)| p.1.is_some() && matches!(s.beat, Beat::Form(f) if f.n == crate::glyph::LIFE && f.show == Show::Pat(Pat::Run)))
+                    .count();
+                (calls, paint.iter().filter(|p| p.1.is_some()).count())
+            });
+            assert_eq!(moving, (2 + usize::from(beside), 4 + usize::from(beside)), "{what}: only the turn moves");
+            let born = at(j) + std::time::Duration::from_millis(off);
+            run_to(cx, &view, born);
+            view.read_with(cx, |v, _| *v.fx.layer_log.borrow_mut() = Some(Vec::new()));
+            let f0 = view.read_with(cx, |v, _| v.fx.frames());
+            result(cx, &view, "ui-run-0", !beside);
+            assert_eq!(view.read_with(cx, |v, _| v.fx.frames()), f0 + 1, "{what}: the frame that sees it");
+            // The call's site in a paint: its form, what it drew, and its next tick.
+            let site = |p: &crate::motion::LayerPaint| {
+                p.sites.iter().find_map(|(s, prims, next)| match s.beat {
+                    Beat::Form(f) if f.show == Show::Mark(Outcome::Done) => Some((f, s.clock, prims.clone(), *next)),
+                    _ => None,
+                })
+            };
+            let log = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.layer_log.borrow().clone().unwrap_or_default());
+            let p = log(cx).last().cloned().expect("its frame's layer paint");
+            assert_eq!(p.tick, j, "{what}: its frame paints the layer at the tick before it");
+            let (f, clock, prims, next) = site(&p).expect("the finished call on the layer");
+            assert_eq!(f.turn.map(|t| t.at), Some(born), "{what}: born between the ticks");
+            let draw = |at: std::time::Instant, f: &Form| {
+                let mut r = Recorder::new(1.);
+                crate::forms::render(&mut r, crate::spinner::family(), f, clock, &Now { at, epoch, level: crate::motion::Level::Full, ambient: true });
+                r.prims
+            };
+            let rest = draw(at(j), &Form { turn: None, ..f });
+            assert_ne!(prims, rest, "{what}: tick {j}: not the tick at rest");
+            assert_eq!(prims, draw(born, &f), "{what}: tick {j}: the resolve's first frame");
+            assert_eq!(next, Some(j + 1), "{what}: tick {j}: the next tick wanted");
+            let (_, dur) = crate::forms::kind(Show::Pat(Pat::Run), Show::Mark(Outcome::Done), crate::motion::Level::Full).expect("the resolve");
+            let end = ((born - epoch + dur).as_nanos() as f64 / TICK.as_nanos() as f64).ceil() as u32;
+            if beside {
+                // A layer paint a tick, and the app draws only on a clock's
+                // second (the window's relative times), asking for no frame.
+                let mut frames = f0 + 1;
+                for t in j + 1..end + 3 {
+                    run_to(cx, &view, at(t));
+                    assert_eq!(log(cx).last().map(|p| p.tick), Some(t), "{what}: a layer paint at tick {t}");
+                    let now = view.read_with(cx, |v, _| v.fx.frames());
+                    if now != frames {
+                        assert!(view.read_with(cx, |v, _| v.fx.on_beats(at(t), 8)), "{what}: tick {t}: an app frame off the second");
+                        frames = now;
+                    }
+                    assert!(!motion_pending(cx, &view).0, "{what}: tick {t}: no app frame asked for");
+                }
+            } else {
+                assert_eq!(view.read_with(cx, |v, _| v.fx.wakes()), Some(crate::motion::Wake::Beat), "{what}: the one timer, the layer's");
+                assert_eq!(motion_pending(cx, &view).1, Some(at(j + 1)), "{what}: at the next tick");
+                // As a display draws: the turn's end's frames, the layer's ticks.
+                while view.read_with(cx, |v, _| v.fx.clock()) < at(end + 2) {
+                    fluid_frame(cx, w, &view);
+                }
+                settle(cx, w, 8);
+                assert_eq!(motion_pending(cx, &view), (false, None), "{what}: at rest, nothing armed");
+                assert!(view.read_with(cx, |v, _| v.fx.sites().is_empty()), "{what}: nothing on the layer");
+            }
+            // Every paint since: the resolve until it ends, then the tick at
+            // rest (or off the layer); a paint on every tick of it.
+            let log = log(cx);
+            for p in &log {
+                match site(p) {
+                    Some((_, _, prims, next)) if p.tick < end => {
+                        assert_eq!(next, Some(p.tick + 1), "{what}: tick {}: the resolve, the next tick wanted", p.tick);
+                        assert_ne!(prims, rest, "{what}: tick {}: the tick at rest in the resolve", p.tick);
+                    }
+                    Some((_, _, prims, next)) => assert_eq!((prims, next), (rest.clone(), None), "{what}: tick {}: over, the tick at rest", p.tick),
+                    // An app frame past its end (its tick the one before).
+                    None => assert!(p.at >= born + dur, "{what}: tick {}: off the layer in its resolve", p.tick),
+                }
+            }
+            for t in j..=end {
+                assert!(log.iter().any(|p| p.tick == t), "{what}: no paint at tick {t}");
+            }
+        }
+    }
+}
+
 /// The finish gate of #23, item 1 (indicators/proposal.md §8): a call's
 /// body opens and closes under its row on `glide`: the frame after the
 /// toggle shows less than all of it, `glide` later all of it (or none).

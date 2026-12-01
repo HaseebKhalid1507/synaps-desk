@@ -1007,6 +1007,16 @@ pub(crate) struct Lag {
     pub(crate) skips: u64,
 }
 
+/// Tests: a layer paint: its tick (and when it was), and each site with
+/// what it drew there and the tick it next changes on.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct LayerPaint {
+    pub(crate) tick: u32,
+    pub(crate) at: Instant,
+    pub(crate) sites: Vec<(Site, Vec<crate::spinner::Prim>, Option<u32>)>,
+}
+
 /// A glyph drawn still in the app's frame whose beat the beat layer
 /// paints: where it was painted (its box's origin, under its clip), and
 /// in what.
@@ -1295,6 +1305,10 @@ pub(crate) struct Motion {
     /// Tests: the beat each layer paint with sites drew, in order.
     #[cfg(test)]
     pub(crate) painted: RefCell<Vec<u32>>,
+    /// Tests, when on (`Some`): each layer paint, what it drew
+    /// ([`LayerPaint`]).
+    #[cfg(test)]
+    pub(crate) layer_log: RefCell<Option<Vec<LayerPaint>>>,
     /// Each pane's column's motion ([`ColumnFx`]): split panes step 1 has
     /// one pane; the old methods ([`Motion::born`]...) are its delegates.
     cols: [ColumnFx; crate::pane::PANES_MAX],
@@ -1650,6 +1664,8 @@ impl Motion {
             turn_on_change: Cell::new(turn_on_change()),
             #[cfg(test)]
             painted: RefCell::default(),
+            #[cfg(test)]
+            layer_log: RefCell::default(),
         }
     }
 
@@ -2884,6 +2900,10 @@ impl Motion {
             #[cfg(test)]
             self.painted.borrow_mut().push(tick);
         }
+        #[cfg(test)]
+        if let Some(log) = self.layer_log.borrow_mut().as_mut() {
+            log.push(LayerPaint { tick, at: self.clock(), sites: self.layer_paint(tick).into_iter().zip(self.sites()).map(|(p, s)| (s, p.0, p.1)).collect() });
+        }
         // The one timer to the earliest pose change (Lock running: the 6
         // ticks of each step's turn; Phosphor: every beat; a breath: every
         // other beat).
@@ -2919,6 +2939,21 @@ impl Motion {
                 breath_wake(beat, step)
             }
         }
+    }
+
+    /// The layer's paint at `tick` with the sites recorded (tests): each
+    /// site's drawing (on a recorder at 1x) and the tick it next changes on.
+    #[cfg(test)]
+    pub(crate) fn layer_paint(&self, tick: u32) -> Vec<(Vec<crate::spinner::Prim>, Option<u32>)> {
+        let sites = self.sites();
+        sites
+            .iter()
+            .map(|s| {
+                let mut r = crate::spinner::Recorder::new(1.);
+                let next = self.beat_site(&mut r, s, tick);
+                (r.prims, next)
+            })
+            .collect()
     }
 
     /// The layer's wakes over `ticks` from `tick` with the sites recorded

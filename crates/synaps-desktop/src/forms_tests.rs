@@ -605,6 +605,78 @@ fn still_reduced_off_and_low_power_arm_nothing() {
     set_style(SpinnerStyle::Lock);
 }
 
+/// Shady #127 P2-1: a change the app's frame saw between two grid ticks
+/// (the frame samples the clock; the layer floors it to the tick before).
+/// The layer's paint at that tick, in the same frame, is the change's
+/// first frame (the old form going out), never the new state at rest, and
+/// it wants the next tick; the change plays on each tick after (the app
+/// asked for nothing), then the site rests and, alone, the timer goes.
+/// Born 1, 5, 16 and 30 ms past tick 0 and tick 7; alone, and beside a
+/// form that runs on (it keeps the timer: the mark first, then the change,
+/// was its flash).
+#[test]
+fn a_change_born_between_ticks_starts_at_the_tick_before_it() {
+    let changes = [
+        (Pat::Run, Show::Mark(Outcome::Done)),
+        (Pat::Run, Show::Mark(Outcome::Failed)),
+        (Pat::Run, Show::Mark(Outcome::Denied)),
+        (Pat::Run, Show::Mark(Outcome::Cancelled)),
+        (Pat::Run, Show::Mark(Outcome::Limit)),
+        (Pat::Queued, Show::Pat(Pat::Run)),
+        (Pat::Run, Show::Pat(Pat::Needs)),
+    ];
+    let tick_ms = TICK.as_secs_f64() * 1e3;
+    for beside in [false, true] {
+        for k in [0u32, 7] {
+            for off in [1u64, 5, 16, 30] {
+                for (from, to) in changes {
+                    let what = format!("{from:?} to {to:?}, {off} ms past tick {k}, beside a runner: {beside}");
+                    let t0 = Instant::now();
+                    let born = t0 + TICK * k + Duration::from_millis(off);
+                    let fx = std::rc::Rc::new(Motion::new(t0));
+                    fx.set_layer();
+                    fx.begin_frame(Level::Full, false, born);
+                    let f = Form { show: to, turn: Some(Turn { from: Show::Pat(from), old: hex(0xc0c0c0), at: born }), ..form(Pat::Run) };
+                    put(&fx, f, 1);
+                    if beside {
+                        put(&fx, form(Pat::Run), 2);
+                    }
+                    assert_eq!((fx.site_count(), fx.demand()), (1 + usize::from(beside), (false, None)), "{what}: on the layer, no app frame");
+                    let draw = |at: Instant, f: &Form| {
+                        let mut r = Recorder::new(1.);
+                        render(&mut r, crate::spinner::family(), f, Clock::of(1), &Now { at, epoch: t0, level: Level::Full, ambient: true });
+                        r.prims
+                    };
+                    let rest = |j: u32| draw(t0 + TICK * j, &Form { turn: None, ..f });
+                    let first = draw(born, &f);
+                    assert_ne!(first, rest(k), "{what}: its first frame is not the new state at rest");
+                    // The first tick the change is over at.
+                    let (_, dur) = crate::forms::kind(Show::Pat(from), to, Level::Full).unwrap();
+                    let over = ((born - t0).as_secs_f64() * 1e3 + dur.as_secs_f64() * 1e3) / tick_ms;
+                    assert!(over.fract() > 1e-6, "{what}: the end between two ticks");
+                    let end = over.ceil() as u32;
+                    let ambient = matches!(to, Show::Pat(p) if p != Pat::Needs);
+                    for j in k..end + 4 {
+                        let (prims, next) = fx.layer_paint(j).swap_remove(0);
+                        if j == k {
+                            assert_eq!(prims, first, "{what}: the tick before it, in its frame: its first frame");
+                        }
+                        if j < end {
+                            assert_eq!(next, Some(j + 1), "{what}: tick {j}: the next tick wanted");
+                        } else {
+                            assert_eq!(prims, rest(j), "{what}: tick {j}: over, at rest");
+                            assert_eq!(next, ambient.then_some(j + 1), "{what}: tick {j}: over");
+                        }
+                    }
+                    if !beside && !ambient {
+                        assert_eq!(fx.layer_wakes(k, 64), (k + 1..=end).collect::<Vec<u32>>(), "{what}: a wake a tick through it, then none");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// §5 on the layer: a change is drawn there, a tick at a time, until it is
 /// over, then the site rests (a mark) or moves on (a form); Reduced draws
 /// its 120 ms cross-fade in the app's frames; needs you pings for 6.9 s,
