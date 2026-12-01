@@ -6,7 +6,7 @@
 //!
 //! - **A call** is one model response: from its start (`ResponseStart`)
 //!   to the next response's start, a tool's event, or the turn's end.
-//! - **No `ResponseStart`, no call's numbers.** The Gemini and cloud
+//! - **No `ResponseStart` heard, no call's numbers.** The Gemini and cloud
 //!   transports send none: output with no call open opens one, but where
 //!   one request ends and the next starts can't be seen (a steering
 //!   continuation, a rejected `context_checkpoint` batch, a silent
@@ -14,7 +14,9 @@
 //!   output the estimate, its `Usage` none of its own (any of its requests'
 //!   or none), its rate, prompt and calibration none, and its turn's count
 //!   of calls unknown. While it streams, the live rate is the turn's
-//!   stream's (over requests and the gaps between them), not a call's.
+//!   stream's (over requests and the gaps between them), not a call's. A
+//!   call heard from its middle (an attach's replay, or a lagged stream,
+//!   lost its start) has no `Usage` of its own either.
 //! - **While a call streams** the rate is an estimate: the streamed text,
 //!   thinking and tool input in bytes, [`BYTES_PER_TOKEN`] to a token,
 //!   over the last [`WINDOW`] in [`SLOT`] buckets, from the call's first
@@ -260,6 +262,9 @@ struct Call {
     /// Opened by its output, no `ResponseStart` (and not an attach's lost
     /// middle): requests may have started inside it unseen.
     unbounded: bool,
+    /// Opened by its `ResponseStart`, heard: the only call a `Usage` is
+    /// told the own of.
+    started: bool,
 }
 
 /// The last call that ended: its real rate, or none to be had.
@@ -441,7 +446,7 @@ impl Pace {
             self.rev += 1;
         }
         let whole = !self.lost;
-        self.call = Some(Call { first: None, est: 0., bytes: 0, whole, held: None, inexact: false, unbounded: whole && !started });
+        self.call = Some(Call { first: None, est: 0., bytes: 0, whole, held: None, inexact: false, unbounded: whole && !started, started });
         self.opened += 1;
     }
 
@@ -524,10 +529,11 @@ impl Pace {
     fn end(&mut self, c: Call) {
         self.rev += 1;
         let Some(t) = self.turn.as_mut() else { return };
-        // An inexact call holds none; an unbounded one has none of its own;
-        // one under what streamed is not its total. A response begun that
-        // said nothing (no output, no `Usage`) is a call all the same.
-        let Some((used, at)) = c.held.filter(|(u, _)| !c.unbounded && plausible(u.output, c.bytes)) else {
+        // An inexact call holds none; one whose start wasn't heard
+        // (unbounded, or from its middle) has none of its own; one under
+        // what streamed is not its total. A response begun that said
+        // nothing (no output, no `Usage`) is a call all the same.
+        let Some((used, at)) = c.held.filter(|(u, _)| c.started && plausible(u.output, c.bytes)) else {
             t.unreported += 1;
             t.unreported_est += c.est;
             t.unbounded |= c.unbounded;
