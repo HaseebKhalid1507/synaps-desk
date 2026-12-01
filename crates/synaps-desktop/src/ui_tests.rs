@@ -7695,6 +7695,47 @@ fn palette_reopens_at_the_top(cx: &mut TestAppContext) {
     assert_eq!(y(cx), 0., "a query: the top too");
 }
 
+/// Spinners v2 §1: a session's palette row keeps its session's clock (its
+/// rail row's and its tab's), and a worker's row its worker's (its
+/// chip's): keyed by the id, never by the title, so the palette over the
+/// rail moves with it.
+#[gpui_kit::test]
+fn the_palettes_rows_keep_their_sessions_and_workers_clocks(cx: &mut TestAppContext) {
+    let (w, view, _events) = open(cx);
+    set_motion(cx, &view, crate::motion::Level::Full);
+    settle(cx, w, 8);
+    let (session, worker) = view.read_with(cx, |v, _| {
+        let s = v.model.sessions.iter().find(|s| v.model.state(s) == crate::rail::State::Running).expect("a running session");
+        let r = v.tray.rows.iter().find(|r| r.live == crate::subagents::Liveness::Running).expect("a running worker");
+        (crate::rail::key_of(&s.id), crate::glyph::worker_key(&r.handle))
+    });
+    let on = |cx: &mut TestAppContext, key: u64| {
+        let c = crate::forms::Clock::of(key);
+        view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| (s.clock.phase, s.clock.rate) == (c.phase, c.rate)).count())
+    };
+    let before = (on(cx, session), on(cx, worker));
+    assert!(before.0 >= 1 && before.1 >= 1, "its rail row; its chip: {before:?}");
+    tap(cx, w, palette_key(false));
+    settle(cx, w, 8);
+    let rows = view.read_with(cx, |v, _| {
+        let p = v.palette.as_ref().expect("open");
+        let running = |l: &crate::palette::Lead| {
+            matches!(
+                l,
+                crate::palette::Lead::Session(crate::rail::State::Running)
+                    | crate::palette::Lead::Worker(crate::subagents::Liveness::Running)
+            )
+        };
+        p.shown.iter().filter(|&&i| running(&p.entries()[i].lead)).count()
+    });
+    assert!(rows >= 2, "the palette lists the running session and worker: {rows}");
+    assert_eq!(
+        (on(cx, session), on(cx, worker)),
+        (before.0 + 1, before.1 + 1),
+        "the palette's rows: their session's and their worker's clocks"
+    );
+}
+
 /// Design re-gate #20 (2): a query that matches nothing shows "Nothing
 /// matches": the list is a row high, never 0.
 #[gpui_kit::test]
