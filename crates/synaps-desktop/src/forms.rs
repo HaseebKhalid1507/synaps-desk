@@ -38,9 +38,6 @@ pub(crate) const ENV_CLOCKS: &str = "SYNAPS_DESK_SPINNER_CLOCKS";
 
 /// FNV-1a 32 of the key's bytes (little-endian), then mixed (NOTES §1).
 pub(crate) fn hash(key: u64) -> u32 {
-    if true {
-        return key as u32 & 0; // TESTS-FIRST STUB
-    }
     let mut h: u32 = 0x811c_9dc5;
     for b in key.to_le_bytes() {
         h ^= u32::from(b);
@@ -541,8 +538,12 @@ pub(crate) enum Surface {
 impl Surface {
     /// Its glow on `ground`: halved on paper (a light ground).
     pub(crate) fn glow(self, ground: Hsla) -> f32 {
-        let _ = (self, ground);
-        1. // TESTS-FIRST STUB
+        let k = match self {
+            Surface::Card => 1.,
+            Surface::Chrome => 0.8,
+            Surface::Chip => 0.45,
+        };
+        if ground.l > 0.6 { k * 0.5 } else { k }
     }
 }
 
@@ -575,10 +576,6 @@ fn ms(d: Duration) -> f64 {
 /// Which change `from` → `to` is at `level`, and how long it runs
 /// (engine2.js `transOf`). None: no change (Off, or the same state).
 pub(crate) fn kind(from: Show, to: Show, level: Level) -> Option<(Kind, Duration)> {
-    if level == Level::Off || from == to || level != Level::Off {
-        // TESTS-FIRST STUB
-        return None;
-    }
     if level == Level::Off || from == to {
         return None;
     }
@@ -636,11 +633,6 @@ pub(crate) fn active(f: &Form, now: &Now) -> Option<(Kind, Show)> {
 /// (the next tick wanted). Engine2.js `renderSite2`.
 pub(crate) fn render(pen: &mut dyn Pen, fam: &dyn Family, f: &Form, clock: Clock, now: &Now) -> bool {
     let mut fx = Fx::new(pen, f.n, f.gk);
-    if f.n > 0. {
-        // TESTS-FIRST STUB: the destination's still; nothing moves.
-        state(&mut fx, fam, f.show, None, None, f.ink, f.tones, clock);
-        return false;
-    }
     let tau = |t: Instant| now.ambient.then(|| clock.tau(now.ms(t)));
     let t_now = tau(now.at).filter(|_| !f.hold);
     // How long needs you has been up (none: not ambient, or not known).

@@ -1734,9 +1734,6 @@ impl Motion {
     /// every wake; in the test executor, whose timers fire on its own
     /// clock, a glide moved before a frame of it had been asked for).
     pub(crate) fn app_tick(&self) -> Instant {
-        if self.frame.get() < u64::MAX {
-            return self.tick(); // TESTS-FIRST STUB
-        }
         let now = self.clock();
         match self.woke.get() {
             Some((due, Wake::App)) => due.max(now),
@@ -3804,12 +3801,9 @@ mod tests {
     #[test]
     fn a_live_indicator_wakes_only_on_pose_changes() {
         use crate::spinner::{Pat, SpinnerStyle, TICK, family, set_style};
-        for (style, per_2s) in [
-            (SpinnerStyle::Phosphor, 16),
-            (SpinnerStyle::Trace, 60),
-            (SpinnerStyle::Shift, 21),
-            (SpinnerStyle::Signal, 32),
-        ] {
+        for (style, per_2s) in
+            [(SpinnerStyle::Phosphor, 16), (SpinnerStyle::Trace, 60), (SpinnerStyle::Shift, 21), (SpinnerStyle::Signal, 32)]
+        {
             set_style(style);
             let t0 = Instant::now();
             let m = Motion::new(t0);

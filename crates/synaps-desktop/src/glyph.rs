@@ -426,7 +426,9 @@ pub(crate) fn on_beat_at(
     el.child(
         canvas(
             |_, _, _| {},
-            move |b, _, window, _| fx.site(crate::motion::Site { origin: b.origin, mask: window.content_mask(), mark, ground, beat, clock }),
+            move |b, _, window, _| {
+                fx.site(crate::motion::Site { origin: b.origin, mask: window.content_mask(), mark, ground, beat, clock })
+            },
         )
         .absolute()
         .inset_0(),
@@ -452,7 +454,7 @@ pub(crate) fn worker_key(handle: &str) -> u64 {
 }
 
 /// The space of [`worker_key`].
-const WORKER_KEYS: u64 = 0x30E1; // TESTS-FIRST STUB
+const WORKER_KEYS: u64 = 0x30E1 << 48;
 
 /// A spinner state in a round 2 family (spinners/NOTES.md "Port spec
 /// v2"), on its site's own clock (`key`: the same on every surface, never
@@ -754,18 +756,18 @@ pub(crate) fn ink(f: Family, g: Ground, p: &Palette) -> (Hsla, Hsla) {
     match (g, f) {
         (G::Canvas, F::Ask) => (p.dim, p.focus),
         (G::Card, F::Ask) => (p.dim_k, p.focus_k),
-        (G::Canvas, F::Run) => (p.run, p.run_mark), // TESTS-FIRST STUB
+        (G::Canvas, F::Run) => (p.run, p.you_mark),
         (G::Canvas, F::Warn) => (p.warn, p.warn_mark),
         (G::Canvas, F::Err) => (p.err, p.err),
         (G::Canvas, F::Ok) => (p.ok, p.ok),
         (G::Canvas, F::Ready) => (p.ready, p.ready),
         (G::Canvas, _) => (p.dim, p.dim),
-        (G::Run, F::Run) => (p.run, p.run_mark),
+        (G::Run, F::Run) => (p.run, p.you_mark_t),
         (G::Run, F::Warn) => (p.warn, p.warn_mark),
         (G::Run, F::Err) => (p.err, p.err),
         (G::Run, F::Ok) => (p.ok, p.ok),
         (G::Run, _) => (p.dim_t, p.dim_t),
-        (G::User, F::Run) => (p.run, p.run_mark),
+        (G::User, F::Run) => (p.run, p.you_mark),
         (G::User, F::Warn) => (p.warn, p.warn_mark),
         (G::User, F::Err) => (p.err, p.err),
         (G::User, F::Ok) => (p.ok, p.ok),
@@ -773,7 +775,7 @@ pub(crate) fn ink(f: Family, g: Ground, p: &Palette) -> (Hsla, Hsla) {
         // The word is the hint's ("opening…"); `you` is not floored on `user`.
         (G::User, F::Open | F::Ask) => (p.dim_u, p.you_mark),
         (G::User, _) => (p.dim_u, p.dim_u),
-        (G::Chrome, F::Run) => (p.run_ch, p.run_mark_ch),
+        (G::Chrome, F::Run) => (p.run_ch, p.you_bar),
         (G::Chrome, F::Warn) => (p.warn_ch, p.warn_mark_ch),
         (G::Chrome, F::Err) => (p.err_ch, p.err_mark_ch),
         (G::Chrome, F::Ok) => (p.ok_ch, p.ok_ch),
@@ -781,7 +783,7 @@ pub(crate) fn ink(f: Family, g: Ground, p: &Palette) -> (Hsla, Hsla) {
         (G::Chrome, F::Unread) => (p.unread_ch, p.unread_mark_ch),
         (G::Chrome, F::Open | F::Ask) => (p.open_ch, p.focus_ch),
         (G::Chrome, F::Ready) => (p.ready_ch, p.ready_mark_ch),
-        (G::Card, F::Run) => (p.run_k, p.run_mark_k),
+        (G::Card, F::Run) => (p.run_k, p.you_k),
         (G::Card, F::Warn) => (p.warn_k, p.warn_mark),
         (G::Card, F::Err) => (p.err_k, p.err_mark_k),
         (G::Card, F::Ok) => (p.ok_k, p.ok_k),
@@ -1460,7 +1462,13 @@ fn needs_since(fx: &crate::motion::Motion, on: bool) -> Option<std::time::Instan
 /// The window's Needs you at 10 px (the top bar, the tray's stub): round
 /// 2's crosshair, pinging from when it came (five, then still); round 1's
 /// one ping ([`needs`], [`needs_ping`]).
-pub(crate) fn needs_live(fx: &std::rc::Rc<crate::motion::Motion>, mark: Hsla, ground: Hsla, surface: crate::forms::Surface, key: u64) -> AnyElement {
+pub(crate) fn needs_live(
+    fx: &std::rc::Rc<crate::motion::Motion>,
+    mark: Hsla,
+    ground: Hsla,
+    surface: crate::forms::Surface,
+    key: u64,
+) -> AnyElement {
     if crate::spinner::family().v2()
         && let Some(el) = form10(fx, Glyph::Needs, mark, ground, surface, needs_since(fx, true), None, key)
     {
@@ -1884,7 +1892,17 @@ mod tests {
                 }
             }
             fx.begin_frame(Level::Full, false, at + ms(50));
-            let _ = live_glyph(&fx, Glyph::Run, p.acc, p.card, Some((at, glyph_code(Glyph::Queued))), None, false, crate::forms::Surface::Chip, 7);
+            let _ = live_glyph(
+                &fx,
+                Glyph::Run,
+                p.acc,
+                p.card,
+                Some((at, glyph_code(Glyph::Queued))),
+                None,
+                false,
+                crate::forms::Surface::Chip,
+                7,
+            );
             assert!(fx.demand().0, "{style:?} 10 px: the start, playing, asks for its frames");
             for (from, to) in [(Life::Queued, Life::Run), (Life::Run, Life::Stream), (Life::Stream, Life::Run)] {
                 for later in [ms(1200), ms(1500), ms(2400)] {
@@ -1923,7 +1941,17 @@ mod tests {
             let draw = |now: Duration| {
                 fx.begin_frame(Level::Full, false, at + now);
                 fx.pane_begins(0, id);
-                let _ = live_glyph(&fx, Glyph::Run, p.acc, p.card, Some((at, glyph_code(Glyph::Queued))), None, false, crate::forms::Surface::Chip, 7);
+                let _ = live_glyph(
+                    &fx,
+                    Glyph::Run,
+                    p.acc,
+                    p.card,
+                    Some((at, glyph_code(Glyph::Queued))),
+                    None,
+                    false,
+                    crate::forms::Surface::Chip,
+                    7,
+                );
                 let _ = indicator(&fx, Life::Run, p.card_d, &p, Some((at, Life::Queued.code())), None, 7);
                 fx.in_pane(None);
                 fx.demand()
@@ -1963,7 +1991,8 @@ mod tests {
             {
                 for t in [0, 16, 50, 120, 300] {
                     fx.begin_frame(Level::Full, true, at + ms(t));
-                    let _ = live_glyph(&fx, to, p.acc, p.card, Some((at, glyph_code(from))), Some(at), false, crate::forms::Surface::Chip, 7);
+                    let _ =
+                        live_glyph(&fx, to, p.acc, p.card, Some((at, glyph_code(from))), Some(at), false, crate::forms::Surface::Chip, 7);
                     assert_eq!(fx.demand(), (false, None), "{style:?} 10 px {from:?} → {to:?}, {t} ms in, low power");
                 }
             }
@@ -1989,10 +2018,30 @@ mod tests {
             let _ = indicator(&fx, Life::Run, p.card_d, &p, Some((at, Life::Queued.code())), None, 7);
             assert_eq!(fx.demand(), (false, None), "{style:?}: low power halfway: stopped");
             fx.begin_frame(Level::Full, false, at + ms(100));
-            let _ = live_glyph(&fx, Glyph::Run, p.acc, p.card, Some((at, glyph_code(Glyph::Queued))), None, false, crate::forms::Surface::Chip, 7);
+            let _ = live_glyph(
+                &fx,
+                Glyph::Run,
+                p.acc,
+                p.card,
+                Some((at, glyph_code(Glyph::Queued))),
+                None,
+                false,
+                crate::forms::Surface::Chip,
+                7,
+            );
             assert!(fx.demand().0, "{style:?} 10 px: the start plays");
             fx.begin_frame(Level::Full, true, at + ms(120));
-            let _ = live_glyph(&fx, Glyph::Run, p.acc, p.card, Some((at, glyph_code(Glyph::Queued))), None, false, crate::forms::Surface::Chip, 7);
+            let _ = live_glyph(
+                &fx,
+                Glyph::Run,
+                p.acc,
+                p.card,
+                Some((at, glyph_code(Glyph::Queued))),
+                None,
+                false,
+                crate::forms::Surface::Chip,
+                7,
+            );
             assert_eq!(fx.demand(), (false, None), "{style:?} 10 px: low power halfway: stopped");
         }
         set_style(SpinnerStyle::Lock);

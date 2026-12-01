@@ -78,7 +78,7 @@ pub(crate) fn life_key(row: u64, step: Option<&str>) -> u64 {
 }
 
 /// The space of [`life_key`].
-const LIFE_KEYS: u64 = 0x11FE; // TESTS-FIRST STUB
+const LIFE_KEYS: u64 = 0x11FE << 48;
 
 /// A string's hash, as a painted item carries it (D8's editable parts).
 pub(crate) fn hash_of(s: &str) -> u64 {

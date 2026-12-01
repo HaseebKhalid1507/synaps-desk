@@ -90,7 +90,9 @@ pub(crate) fn svg(path: &str) -> Option<String> {
     };
     let w = 2. * n;
     let d: String = shape.rects.iter().map(|[x, y, w, h]| format!("M{} {}h{w}v{h}h-{w}z", x + n, y + n)).collect();
-    Some(format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{w}" viewBox="0 0 {w} {w}"><path d="{d}" fill="#000"/></svg>"##))
+    Some(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{w}" viewBox="0 0 {w} {w}"><path d="{d}" fill="#000"/></svg>"##
+    ))
 }
 
 /// Which brackets to draw and how: at rest as quads (`mask`'s corners, at
@@ -157,8 +159,6 @@ impl Family for Lock {
 
     /// Engine2.js `LOCK.draw`.
     fn draw(&self, fx: &mut Fx<'_>, pat: Pat, at: &At, ink: Ink) {
-        // TESTS-FIRST STUB: every form its still.
-        let at = &At { t: None, ..*at };
         let n = fx.n;
         let (g, m, col, t) = (geo(n), n / 2., ink.mark, at.t);
         match pat {
@@ -169,7 +169,13 @@ impl Family for Lock {
                 let e = (PI * u).sin().powi(2);
                 let e2 = if t.is_some() { (PI * frac(u + 0.375)).sin().powi(2) } else { 0. };
                 fx.glow(m, m, n, col, 0.62);
-                let turn = Brackets { s: g.s, rot: (PI / 2. * surge(u, 0.4, 1.)) as f32, sc: (1. - 0.12 * e) as f32, mask: 15, smooth: t.is_some() };
+                let turn = Brackets {
+                    s: g.s,
+                    rot: (PI / 2. * surge(u, 0.4, 1.)) as f32,
+                    sc: (1. - 0.12 * e) as f32,
+                    mask: 15,
+                    smooth: t.is_some(),
+                };
                 brackets(fx, &g, turn, col, 1.);
                 pip(fx, &g, m, m, g.pip * (1. + 0.3 * e2 as f32), col, 1., t.is_some());
             }

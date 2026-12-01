@@ -1360,7 +1360,8 @@ impl AppView {
                     let bg = if k == pal.sel { p.card_hi } else { p.card };
                     let lead = match e.lead {
                         Lead::Session(st) => {
-                            crate::glyph::session_live(st, crate::glyph::Ground::Card, bg, p, fx, crate::rail::key_of(&e.title)).into_any_element()
+                            crate::glyph::session_live(st, crate::glyph::Ground::Card, bg, p, fx, crate::rail::key_of(&e.title))
+                                .into_any_element()
                         }
                         Lead::Worker(l) => {
                             let (g, _, _, f) = crate::glyph::worker(l);

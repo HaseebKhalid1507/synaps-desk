@@ -1848,8 +1848,7 @@ fn the_rails_lattices_and_its_fold_never_fight(cx: &mut TestAppContext) {
     open_idle_cpu(cx, &view, crate::tabs::Place::Current);
     settle(cx, w, 8);
     wait(cx, w, &view, crate::motion::GLOW.as_millis() as u64);
-    let spins =
-        |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| s.beat.ten()).count());
+    let spins = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| s.beat.ten()).count());
     let busy = |cx: &mut TestAppContext, on: bool| {
         view.update(cx, |v, cx| {
             for (k, m) in v.model.sessions.iter_mut().enumerate() {
@@ -2212,9 +2211,7 @@ fn the_answered_card_collapses_in_its_row(cx: &mut TestAppContext) {
     let call_row = bounds(cx, &format!("tool-row {call}")).expect("its call's row");
     assert!(live.top() >= call_row.bottom(), "the card's row is under its call's");
     let in_card = |cx: &mut TestAppContext, b: gpui_kit::Bounds<gpui_kit::Pixels>| {
-        view.read_with(cx, |v, _| {
-            v.fx.sites().iter().filter(|s| s.beat.breath() && b.contains(&s.origin)).count()
-        })
+        view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| s.beat.breath() && b.contains(&s.origin)).count())
     };
     // Cards D (cards4/proposal.md §8 #8, an intended change): the card asks
     // once, its dot pings; nothing on it breathes.
@@ -4154,9 +4151,7 @@ fn running_without_a_clock(cx: &mut TestAppContext, w: AnyWindowHandle, view: &E
     for _ in 0..12 {
         beat(cx, w, view);
     }
-    let scans = view.read_with(cx, |v, _| {
-        v.fx.sites().iter().filter(|s| (s.beat.ten() || s.beat.life(None))).count()
-    });
+    let scans = view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| (s.beat.ten() || s.beat.life(None))).count());
     assert!(scans >= n, "the running glyphs are the layer's: {scans}");
     assert!(view.read_with(cx, |v, _| v.tray.rows.is_empty()), "no worker: no clock");
 }
@@ -4281,9 +4276,7 @@ fn the_composers_lattice_steps_only_while_drawn(cx: &mut TestAppContext) {
     for _ in 0..12 {
         beat(cx, w, &view);
     }
-    let cards = |cx: &mut TestAppContext| {
-        view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| s.beat.life(None)).count())
-    };
+    let cards = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| s.beat.life(None)).count());
     assert!(cards(cx) >= 2, "the turn runs: the call's lattice and the composer's");
     assert!(VisualTestContext::from_window(w, cx).debug_bounds("foot-lattice").is_some());
     let (frame, at) = motion_pending(cx, &view);
@@ -4743,7 +4736,9 @@ fn a_watched_start_hands_the_cadence_back(cx: &mut TestAppContext, style: crate:
     let starting = |cx: &mut TestAppContext| {
         if style.family().v2() {
             let ignite = "Ignite Pat(Queued) Pat(Run)";
-            view.read_with(cx, |v, _| v.fx.sites().iter().any(|s| crate::glyph::site_now(&v.fx, s).and_then(|n| n.0).as_deref() == Some(ignite)))
+            view.read_with(cx, |v, _| {
+                v.fx.sites().iter().any(|s| crate::glyph::site_now(&v.fx, s).and_then(|n| n.0).as_deref() == Some(ignite))
+            })
         } else {
             VisualTestContext::from_window(w, cx).debug_bounds(own.clone().leak()).is_some()
         }
@@ -4896,10 +4891,7 @@ fn a_lost_link_stills_every_ambient(cx: &mut TestAppContext) {
     let ambient = |cx: &mut TestAppContext| {
         view.read_with(cx, |v, _| {
             let sites = v.fx.sites();
-            (
-                sites.iter().filter(|s| s.beat.life(None)).count(),
-                sites.iter().filter(|s| s.beat.ten()).count(),
-            )
+            (sites.iter().filter(|s| s.beat.life(None)).count(), sites.iter().filter(|s| s.beat.ten()).count())
         })
     };
     let (orbits, spins) = ambient(cx);
@@ -5002,11 +4994,8 @@ fn a_change_after_beats_still_draws(cx: &mut TestAppContext) {
         assert!(frames(cx, &view).0 > f0, "{what}: the app's view was not drawn");
     };
     // The rail's spinners and the cards' lattices (indicators/proposal.md §8).
-    let spins = |cx: &mut TestAppContext| {
-        view.read_with(cx, |v, _| {
-            v.fx.sites().iter().filter(|s| (s.beat.ten() || s.beat.life(None))).count()
-        })
-    };
+    let spins =
+        |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.sites().iter().filter(|s| (s.beat.ten() || s.beat.life(None))).count());
     let sites = spins(cx);
     // As the pump hands it over (Shady N3): `apply_batch` notifies, not the test.
     drew(cx, "an event", &mut |cx| {
@@ -6363,11 +6352,7 @@ fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate:
             let own: Vec<_> = glyph(&quads, lr).into_iter().filter(|(o, s)| *o > ground.order && meet(*s, over).is_some()).collect();
             assert!(!own.is_empty(), "{style:?}, step {step}: the lead's own glyph drawn over its ground ({lr:?}, order {})", ground.order);
             let at = view.read_with(cx, |v, _| {
-                v.fx.sites()
-                    .iter()
-                    .filter(|s| s.beat.ten())
-                    .map(|s| (f32::from(s.origin.x), f32::from(s.origin.y)))
-                    .collect::<Vec<_>>()
+                v.fx.sites().iter().filter(|s| s.beat.ten()).map(|s| (f32::from(s.origin.x), f32::from(s.origin.y))).collect::<Vec<_>>()
             });
             let want = (lr[0] + off.0, lr[1] + off.1);
             assert!(
@@ -8187,10 +8172,7 @@ fn sticky_band_hides_the_beat(cx: &mut TestAppContext) {
     let cover = Bounds::new(gpui_kit::point(px(band[0]), px(top)), size(px(band[2]), px(line + 1.)));
     assert_eq!(band[1], top, "{band:?}");
     let sites = view.read_with(cx, |v, _| v.fx.sites());
-    let under = sites
-        .iter()
-        .filter(|s| (s.beat.ten() || s.beat.life(None)) && s.origin.y < cover.bottom())
-        .count();
+    let under = sites.iter().filter(|s| (s.beat.ten() || s.beat.life(None)) && s.origin.y < cover.bottom()).count();
     assert!(under >= 1, "a running glyph under the band: {sites:?}");
     for s in &sites {
         assert!(!s.mask.bounds.intersects(&cover), "a beat over the band: {s:?}, band {cover:?}");

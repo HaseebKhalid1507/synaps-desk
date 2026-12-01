@@ -2953,7 +2953,7 @@ impl AppView {
 }
 
 /// The space of [`AppView::life_key`].
-const CALL_KEYS: u64 = 0x11FF; // TESTS-FIRST STUB
+const CALL_KEYS: u64 = 0x11FF << 48;
 
 /// A summary's chevron is keyed apart from its first row's own.
 const RUN_KEY: u64 = 1 << 63;
@@ -2989,7 +2989,8 @@ pub(crate) fn live_glyph(
     if crate::spinner::family().v2() && g.show().is_some() {
         let prev = change.filter(|c| (c.1 as usize) < Glyph::ALL.len()).map(|(at, c)| (at, Glyph::ALL[c as usize]));
         if prev.is_none_or(|(_, from)| from == g || from.show().is_some()) {
-            let turn = prev.filter(|(_, from)| *from != g).and_then(|(at, from)| Some(crate::forms::Turn { from: from.show()?, old: mark, at }));
+            let turn =
+                prev.filter(|(_, from)| *from != g).and_then(|(at, from)| Some(crate::forms::Turn { from: from.show()?, old: mark, at }));
             let since = breath.filter(|_| g == Glyph::Needs);
             if let Some(el) = glyph::form10(fx, g, mark, ground, surface, since, turn, key) {
                 return el;

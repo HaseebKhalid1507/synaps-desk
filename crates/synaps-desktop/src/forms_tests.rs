@@ -122,7 +122,8 @@ fn items(n: f32, prims: &[Prim]) -> Vec<Item> {
                         "failed" => "xcross",
                         k => k,
                     };
-                    let cut = if n >= LIFE { p.rsplit('~').next().and_then(|k| k.trim_end_matches(".svg").parse().ok()).unwrap_or(0) } else { 0 };
+                    let cut =
+                        if n >= LIFE { p.rsplit('~').next().and_then(|k| k.trim_end_matches(".svg").parse().ok()).unwrap_or(0) } else { 0 };
                     Item::M(name.into(), cut, [r(at.sc * 40.), r((at.cx - n / 2.) * 4.)], bytes(*c), a40(*c))
                 }
             },
@@ -457,7 +458,10 @@ fn form(pat: Pat) -> Form {
 fn put(fx: &std::rc::Rc<Motion>, f: Form, key: u64) {
     let _ = crate::glyph::form(fx, f, key);
     if crate::glyph::form_layered(fx, &f, key) {
-        let b = gpui_kit::Bounds::new(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)), gpui_kit::size(gpui_kit::px(800.), gpui_kit::px(800.)));
+        let b = gpui_kit::Bounds::new(
+            gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+            gpui_kit::size(gpui_kit::px(800.), gpui_kit::px(800.)),
+        );
         fx.site(crate::motion::Site {
             origin: gpui_kit::point(gpui_kit::px(40.), gpui_kit::px(key as f32 % 700.)),
             mask: gpui_kit::ContentMask { bounds: b },
@@ -508,9 +512,10 @@ fn still_reduced_off_and_low_power_arm_nothing() {
             let (fx, t0) = fx_at(level, low);
             let idle = level == Level::Full && !low;
             if !idle {
-                for (k, g) in [crate::glyph::Glyph::Run, crate::glyph::Glyph::Workers, crate::glyph::Glyph::Opening, crate::glyph::Glyph::Queued]
-                    .into_iter()
-                    .enumerate()
+                for (k, g) in
+                    [crate::glyph::Glyph::Run, crate::glyph::Glyph::Workers, crate::glyph::Glyph::Opening, crate::glyph::Glyph::Queued]
+                        .into_iter()
+                        .enumerate()
                 {
                     let _ = crate::glyph::spinning(&fx, g, hex(0xf0e0d0), ground(), k as u64);
                 }
@@ -543,7 +548,8 @@ fn still_reduced_off_and_low_power_arm_nothing() {
 fn a_change_plays_on_the_layer_then_rests() {
     let (fx, t0) = fx_at(Level::Full, false);
     let at = t0 + Duration::from_millis(5);
-    let done = Form { show: Show::Mark(Outcome::Done), turn: Some(Turn { from: Show::Pat(Pat::Run), old: hex(0xf0e0d0), at }), ..form(Pat::Run) };
+    let done =
+        Form { show: Show::Mark(Outcome::Done), turn: Some(Turn { from: Show::Pat(Pat::Run), old: hex(0xf0e0d0), at }), ..form(Pat::Run) };
     put(&fx, done, 1);
     assert_eq!((fx.site_count(), fx.demand()), (1, (false, None)), "on the layer, no app frame");
     let wakes = fx.layer_wakes(1, 64);

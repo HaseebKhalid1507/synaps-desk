@@ -93,7 +93,7 @@ const ARRIVE: u64 = 0x7B20 << 48;
 const BODY: u64 = 0x7B21 << 48;
 const TURN: u64 = 0x7B22 << 48;
 /// The NOW line's indicator clock (one a rail).
-const NOW_KEY: u64 = 0x7B23; // TESTS-FIRST STUB
+const NOW_KEY: u64 = 0x7B23 << 48;
 /// Sessions whose rail state this desk keeps (the least recently drawn
 /// goes past them).
 const KEPT: usize = 32;
@@ -1002,12 +1002,15 @@ impl AppView {
                 move || t.clone()
             })
             .child(display(label::NOW, size::D_S, p.dim_ch).flex_none())
-            .child(
-                div()
-                    .flex_none()
-                    .debug_selector(move || format!("agent-now-life {life:?}"))
-                    .child(glyph::indicator(&self.fx, life, p.chrome, p, None, None, motion::key(NOW_KEY, 0))),
-            )
+            .child(div().flex_none().debug_selector(move || format!("agent-now-life {life:?}")).child(glyph::indicator(
+                &self.fx,
+                life,
+                p.chrome,
+                p,
+                None,
+                None,
+                motion::key(NOW_KEY, 0),
+            )))
             .child(mono(text, size::META, ink).min_w_0().overflow_hidden().text_ellipsis())
     }
 

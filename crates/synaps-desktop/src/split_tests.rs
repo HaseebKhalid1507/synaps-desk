@@ -5208,10 +5208,7 @@ fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, styl
         frame_144(cx, window, &view);
     }
     assert!(view.read_with(cx, |v, _| v.model.tabs.view().is_some()), "Settings on screen");
-    assert!(
-        view.read_with(cx, |v, _| v.fx.sites().iter().any(|s| s.beat.ten())),
-        "{style:?}: the rail's sessions spin"
-    );
+    assert!(view.read_with(cx, |v, _| v.fx.sites().iter().any(|s| s.beat.ten())), "{style:?}: the rail's sessions spin");
     let pane = rect(drawn(cx, window, format!("pane {}", kept.index())).expect("Settings' pane drawn"));
     // Settings' quads, in order of where they are.
     let own = |cx: &mut TestAppContext| {
