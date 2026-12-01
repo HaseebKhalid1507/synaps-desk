@@ -34,15 +34,15 @@ fn runs_in(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle) -> bool
     painted(cx, w, &format!("spin-{}-Run", s.key())).is_some()
 }
 
-/// Lock until chosen; the row's value button opens its three choices, each
-/// its family at rest; a pick applies at once to every window (its rail's
-/// running glyphs drawn in it, this window's and another's, nothing
+/// Phosphor until chosen; the row's value button opens its three choices,
+/// each its family at rest; a pick applies at once to every window (its
+/// rail's running glyphs drawn in it, this window's and another's, nothing
 /// notified but the pick), closes the row, saves `"spinner"` and its
 /// receipt, and the next launch reads it. Red: the pick skips
-/// `refresh_windows` (the other window keeps Lock), or `save_app`.
+/// `refresh_windows` (the other window keeps Phosphor), or `save_app`.
 #[gpui_kit::test]
 fn a_spinner_pick_applies_to_every_window_and_saves(cx: &mut TestAppContext) {
-    set_style(SpinnerStyle::Lock);
+    set_style(SpinnerStyle::default());
     // The page's wall clock at 13:58, its receipt's time.
     use chrono::TimeZone as _;
     let t1358 = chrono::Local.with_ymd_and_hms(2026, 11, 28, 13, 58, 0).single().expect("a local time").timestamp_millis();
@@ -52,10 +52,10 @@ fn a_spinner_pick_applies_to_every_window_and_saves(cx: &mut TestAppContext) {
     running(cx, w, &pg.view);
     let (w2, view2, _events2) = open_at(cx, (1000., 700.), crate::theme::Panels::default().text_size);
     running(cx, w2, &view2);
-    assert!(runs_in(cx, w, SpinnerStyle::Lock) && runs_in(cx, w2, SpinnerStyle::Lock), "Lock, the default, in both windows");
+    assert!(runs_in(cx, w, SpinnerStyle::Phosphor) && runs_in(cx, w2, SpinnerStyle::Phosphor), "Phosphor, the default, in both windows");
     find(cx, w, "spinner");
     assert!(drawn(cx, w, "row app-spinner"), "found by its name");
-    assert!(drawn(cx, w, "choice spinner = lock"), "its value");
+    assert!(drawn(cx, w, "choice spinner = phosphor"), "its value");
     click(cx, w, "dropdown spinner");
     for s in SpinnerStyle::ALL {
         assert!(drawn(cx, w, &format!("option spinner {}", s.key())), "{s:?}: a choice");
@@ -66,20 +66,57 @@ fn a_spinner_pick_applies_to_every_window_and_saves(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "choice spinner = trace") && !drawn(cx, w, "option spinner trace"), "shown; the row closed");
     settle(cx, w2, 8);
     assert!(runs_in(cx, w, SpinnerStyle::Trace), "this window's rail, in Trace");
-    assert!(runs_in(cx, w2, SpinnerStyle::Trace) && !runs_in(cx, w2, SpinnerStyle::Lock), "the other window's too, at once");
+    assert!(runs_in(cx, w2, SpinnerStyle::Trace) && !runs_in(cx, w2, SpinnerStyle::Phosphor), "the other window's too, at once");
     saved(cx, &pg);
     assert_eq!(relaunch(&pg), SpinnerStyle::Trace, "read back");
     assert!(drawn(cx, w, "saved-at spinner = saved 13:58"), "its receipt: when it was saved");
-    // And back: each pick its own.
+    // And on: each pick its own.
     click(cx, w, "dropdown spinner");
-    click(cx, w, "option spinner phosphor");
+    click(cx, w, "option spinner lock");
     saved(cx, &pg);
-    assert_eq!((style(), relaunch(&pg)), (SpinnerStyle::Phosphor, SpinnerStyle::Phosphor));
+    assert_eq!((style(), relaunch(&pg)), (SpinnerStyle::Lock, SpinnerStyle::Lock));
     for retired in ["shift", "signal"] {
         assert!(!drawn(cx, w, &format!("option spinner {retired}")), "{retired}: retired, not offered");
     }
     crate::settings_saved::set_clock(None);
-    set_style(SpinnerStyle::Lock);
+    set_style(SpinnerStyle::default());
+}
+
+/// Nothing saved, the launch's style is the default, Phosphor (Haseeb):
+/// the row shows it, unchanged, its meta `default phosphor`, and open,
+/// Phosphor is the current choice (its name in the ink). Lock picked is
+/// saved as `"lock"` and the next launch keeps it (a saved choice is the
+/// user's, the default or not), changed; its ↺ takes the key out and lands
+/// on Phosphor, now and at the next launch. Red on the parent: Lock.
+#[gpui_kit::test]
+fn unset_is_phosphor_a_saved_lock_stays_and_the_reset_lands_on_phosphor(cx: &mut TestAppContext) {
+    // As `main.rs` does with nothing saved.
+    set_style(SpinnerStyle::resolve(None, None).0);
+    let pg = page(cx, "spinner-default", NARROW);
+    let w = pg.w;
+    assert_eq!(crate::theme::load_value(&pg.home.0, crate::spinner::SETTING), None, "nothing saved");
+    assert_eq!((style(), relaunch(&pg)), (SpinnerStyle::Phosphor, SpinnerStyle::Phosphor), "unset: Phosphor");
+    find(cx, w, "spinner");
+    assert!(drawn(cx, w, "choice spinner = phosphor"), "its value");
+    assert!(drawn(cx, w, "default spinner = default phosphor"), "its default");
+    assert!(!drawn(cx, w, "changed spinner") && !drawn(cx, w, "reset spinner"), "unset: not changed, nothing to reset");
+    click(cx, w, "dropdown spinner");
+    let p = cx.update(|cx| crate::theme::palette(cx));
+    assert!(drawn(cx, w, &format!("label spinner phosphor {}", hex(p.ink))), "open: Phosphor the current one");
+    assert!(!drawn(cx, w, &format!("label spinner lock {}", hex(p.ink))), "open: Lock not");
+    click(cx, w, "option spinner lock");
+    saved(cx, &pg);
+    assert_eq!(crate::theme::load_value(&pg.home.0, crate::spinner::SETTING), Some(serde_json::json!("lock")), "saved by name");
+    assert_eq!((style(), relaunch(&pg)), (SpinnerStyle::Lock, SpinnerStyle::Lock), "a saved lock stays Lock");
+    assert!(drawn(cx, w, "choice spinner = lock") && drawn(cx, w, "changed spinner"), "set: changed");
+    assert!(drawn(cx, w, "default spinner = default phosphor"), "not the default's value");
+    assert!(drawn(cx, w, "reset spinner"), "its ↺");
+    click(cx, w, "reset spinner");
+    saved(cx, &pg);
+    assert_eq!(crate::theme::load_value(&pg.home.0, crate::spinner::SETTING), None, "the ↺ unset it: no key");
+    assert_eq!((style(), relaunch(&pg)), (SpinnerStyle::Phosphor, SpinnerStyle::Phosphor), "the ↺ lands on Phosphor");
+    assert!(drawn(cx, w, "choice spinner = phosphor") && !drawn(cx, w, "changed spinner"), "unset again: Phosphor, not changed");
+    set_style(SpinnerStyle::default());
 }
 
 /// The find reaches the row by what each family is called and is: its
@@ -115,7 +152,7 @@ fn a_spinner_pinned_by_the_run_is_read_only(cx: &mut TestAppContext) {
     assert_eq!(style(), SpinnerStyle::Trace, "not applied");
     assert_eq!(crate::theme::load_str(&pg.home.0, crate::spinner::SETTING), None, "nothing saved");
     set_pinned(false);
-    set_style(SpinnerStyle::Lock);
+    set_style(SpinnerStyle::default());
 }
 
 /// The open row's three families are stills: at Full, opening them adds

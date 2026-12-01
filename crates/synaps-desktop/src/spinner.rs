@@ -41,9 +41,10 @@ pub(crate) const LIFE: f32 = 16.;
 pub(crate) enum SpinnerStyle {
     /// A reticle: its brackets turn, hunt, frame and close to a crosshair
     /// ([`crate::lock`]).
-    #[default]
     Lock,
     /// An LED matrix: nine cells that fade, never step ([`crate::phosphor`]).
+    /// The default: an unset setting's (a saved one stays the user's).
+    #[default]
     Phosphor,
     /// Light on a square track ([`crate::trace`]).
     Trace,
@@ -55,11 +56,12 @@ pub(crate) const SETTING: &str = "spinner";
 pub(crate) const ENV: &str = "SYNAPS_DESK_SPINNER";
 
 impl SpinnerStyle {
-    /// The mock's order: the default first, then the page's.
-    pub(crate) const ALL: [SpinnerStyle; 3] = [SpinnerStyle::Lock, SpinnerStyle::Phosphor, SpinnerStyle::Trace];
+    /// The default first, then the mock's order.
+    pub(crate) const ALL: [SpinnerStyle; 3] = [SpinnerStyle::Phosphor, SpinnerStyle::Lock, SpinnerStyle::Trace];
 
     /// The families round 2 retired (NOTES v2: one motion each, no way to
-    /// say seven states apart): a saved one is Lock.
+    /// say seven states apart): a saved one is the default (not a pick of
+    /// Lock).
     pub(crate) const RETIRED: [&str; 2] = ["shift", "signal"];
 
     pub(crate) fn key(self) -> &'static str {
@@ -70,11 +72,11 @@ impl SpinnerStyle {
         }
     }
 
-    /// Its key's style; a retired one's is Lock.
+    /// Its key's style; a retired one's is the default.
     pub(crate) fn parse(s: &str) -> Option<SpinnerStyle> {
         let s = s.trim();
         if SpinnerStyle::RETIRED.iter().any(|r| r.eq_ignore_ascii_case(s)) {
-            return Some(SpinnerStyle::Lock);
+            return Some(SpinnerStyle::default());
         }
         SpinnerStyle::ALL.into_iter().find(|f| f.key().eq_ignore_ascii_case(s))
     }
@@ -87,9 +89,10 @@ impl SpinnerStyle {
         }
     }
 
-    /// [`ENV`] for a run, else the saved choice, else Lock. A name it does
-    /// not know is said (and the next source taken); a retired one is Lock,
-    /// unsaid (it was a choice, not a typo).
+    /// [`ENV`] for a run, else the saved choice, else the default, Phosphor
+    /// (nothing saved: no key, as a reset leaves it, `null` or `""`). A name
+    /// it does not know is said (and the next source taken); a retired one
+    /// is the default, unsaid (it was a choice, not a typo).
     pub(crate) fn resolve(env: Option<&str>, saved: Option<&str>) -> (SpinnerStyle, Vec<String>) {
         let mut said = Vec::new();
         for (from, v) in [(ENV, env), ("settings.json's spinner", saved)] {
@@ -106,7 +109,7 @@ impl SpinnerStyle {
 thread_local! {
     /// The style in force on the UI thread (every paint is on it; a test's
     /// window is its test's thread, so each test has its own).
-    static STYLE: Cell<SpinnerStyle> = const { Cell::new(SpinnerStyle::Lock) };
+    static STYLE: Cell<SpinnerStyle> = const { Cell::new(SpinnerStyle::Phosphor) };
     /// The style is the run's ([`ENV`]): Settings shows it, read-only.
     static PINNED: Cell<bool> = const { Cell::new(false) };
 }
@@ -589,30 +592,61 @@ mod tests {
     // gpui_kit's glob brings its own `test`; the builtin one here.
     use std::prelude::v1::test;
 
-    /// The setting: Lock unless the run or the file says otherwise; a name
-    /// it does not know is said and passed over.
+    /// The setting: Phosphor unless the run or the file says otherwise (a
+    /// saved `lock` stays Lock); a name it does not know is said and passed
+    /// over, to the default.
     #[test]
-    fn the_style_is_lock_unless_chosen() {
-        assert_eq!(SpinnerStyle::default(), SpinnerStyle::Lock);
-        assert_eq!(SpinnerStyle::resolve(None, None), (SpinnerStyle::Lock, vec![]));
+    fn the_style_is_phosphor_unless_chosen() {
+        assert_eq!(SpinnerStyle::default(), SpinnerStyle::Phosphor);
+        assert_eq!(SpinnerStyle::ALL[0], SpinnerStyle::default(), "the default first");
+        assert_eq!(SpinnerStyle::resolve(None, None), (SpinnerStyle::Phosphor, vec![]), "nothing saved");
+        assert_eq!(SpinnerStyle::resolve(None, Some("lock")), (SpinnerStyle::Lock, vec![]), "a saved lock stays Lock");
+        assert_eq!(SpinnerStyle::resolve(Some("lock"), None).0, SpinnerStyle::Lock, "a run's lock");
         assert_eq!(SpinnerStyle::resolve(None, Some("phosphor")).0, SpinnerStyle::Phosphor);
         assert_eq!(SpinnerStyle::resolve(Some(" Lock "), Some("phosphor")).0, SpinnerStyle::Lock, "the run's wins");
         assert_eq!(SpinnerStyle::resolve(Some("trace"), Some("phosphor")).0, SpinnerStyle::Trace);
-        assert_eq!(SpinnerStyle::resolve(None, Some("Shift")).0, SpinnerStyle::Lock, "retired");
-        assert_eq!(SpinnerStyle::resolve(None, Some("signal")).0, SpinnerStyle::Lock, "retired");
+        assert_eq!(SpinnerStyle::resolve(None, Some("Shift")), (SpinnerStyle::Phosphor, vec![]), "retired: the default");
+        assert_eq!(SpinnerStyle::resolve(None, Some("signal")), (SpinnerStyle::Phosphor, vec![]), "retired: the default");
         let (s, said) = SpinnerStyle::resolve(Some("comet"), Some("trace"));
         assert_eq!(s, SpinnerStyle::Trace, "a name it doesn't know: the file's");
-        assert_eq!(said, vec![format!("{ENV} takes lock, phosphor, trace: comet")]);
+        assert_eq!(said, vec![format!("{ENV} takes phosphor, lock, trace: comet")]);
         let (s, said) = SpinnerStyle::resolve(None, Some("comet"));
-        assert_eq!((s, said.len()), (SpinnerStyle::Lock, 1));
+        assert_eq!((s, said.len()), (SpinnerStyle::Phosphor, 1));
         for s in SpinnerStyle::ALL {
             assert_eq!(SpinnerStyle::parse(s.key()), Some(s));
             assert_eq!(s.family().style(), s, "each style is its own family");
         }
-        assert_eq!(style(), SpinnerStyle::Lock, "a thread starts on the default");
-        set_style(SpinnerStyle::Phosphor);
-        assert_eq!(family().style(), SpinnerStyle::Phosphor);
+        assert_eq!(style(), SpinnerStyle::Phosphor, "a thread starts on the default");
         set_style(SpinnerStyle::Lock);
+        assert_eq!(family().style(), SpinnerStyle::Lock);
+        set_style(SpinnerStyle::default());
+    }
+
+    /// What the next launch reads (`main.rs`: [`crate::theme::load_str`],
+    /// then [`SpinnerStyle::resolve`]): no file, no key (a reset takes it
+    /// out), `null` and `""` are unset, the default, and so is a retired
+    /// `shift` or `signal`; a saved `lock`, written while Lock was the
+    /// default, stays Lock.
+    #[test]
+    fn an_unset_spinner_launches_phosphor_and_a_saved_lock_stays() {
+        let home = crate::theme::test_home::own("spinner-default");
+        let path = &home.0;
+        let launch = || SpinnerStyle::resolve(None, crate::theme::load_str(path, SETTING).as_deref()).0;
+        assert_eq!(launch(), SpinnerStyle::Phosphor, "no file");
+        std::fs::create_dir_all(path.parent().expect("its folder")).expect("its folder made");
+        for (file, want) in [
+            ("{}", SpinnerStyle::Phosphor),
+            (r#"{"spinner": null}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": ""}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": "shift"}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": "signal"}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": "lock"}"#, SpinnerStyle::Lock),
+            (r#"{"spinner": "phosphor"}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": "trace"}"#, SpinnerStyle::Trace),
+        ] {
+            std::fs::write(path, file).expect("written");
+            assert_eq!(launch(), want, "{file}");
+        }
     }
 
     /// The grid: a quarter beat, four to a beat, so the beat and the shared
