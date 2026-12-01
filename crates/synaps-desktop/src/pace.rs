@@ -20,13 +20,14 @@
 //!   one heard while no call is open is too (a worker's under the session's
 //!   model, in a tool's run). One heard while a call is open is *held* as
 //!   its own, and is its own when the call ends with it alone: at the next
-//!   response's start, a tool's event, the turn's end (the daemon sends a
-//!   response's one `Usage` after its last output, before any of those). A
-//!   call that hears a second, or output after one, can't tell its own from
-//!   another's (a worker's, unnamed or under the session's model): it is
-//!   *ambiguous*, counted once, its output the estimate, its rate, prompt
-//!   and calibration none. Nothing held is shown, or measures the prompt
-//!   ([`Pace::confirmed`]), before its call ends.
+//!   response's start, a tool's event or a worker's start, the turn's end
+//!   (the daemon sends a response's one `Usage` after its last output,
+//!   before any of those). A call that hears a second, or output after one,
+//!   can't tell its own from another's (a worker's, unnamed or under the
+//!   session's model): it is *ambiguous*, counted once, its output the
+//!   estimate, its rate, prompt and calibration none. Nothing held is
+//!   shown, or measures the prompt ([`Pace::confirmed`]), before its call
+//!   ends.
 //! - **A turn** runs from `TurnStarted` to `Idle` (or an abort, an end):
 //!   its time to first token, its calls' `Usage` summed, and its average
 //!   rate (its calls' output over their stream time). It is *whole* when
@@ -47,7 +48,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use synaps_client::Attached;
-use synaps_client::protocol::{LlmEvent, SessionEvent, SessionStreamEvent, StreamEvent};
+use synaps_client::protocol::{AgentEvent, LlmEvent, SessionEvent, SessionStreamEvent, StreamEvent};
 
 /// The live rate's window.
 pub(crate) const WINDOW: Duration = Duration::from_secs(2);
@@ -314,6 +315,11 @@ impl Pace {
                 | LlmEvent::ToolResultDelta { .. } => self.close(),
                 _ => {}
             },
+            // So does a worker's start (only the subagent tools send it): a
+            // tool that leads its lane sends nothing before its result, and
+            // its worker's `Usage`, under the session's own model, may come
+            // first.
+            SessionEvent::Stream { event: StreamEvent::Agent(AgentEvent::SubagentStart { .. }) } => self.close(),
             SessionEvent::Stream { event: StreamEvent::Session(SessionStreamEvent::Usage { .. }) } => {
                 self.usage(Used::of(&raw["event"]), at, own(&raw["event"], model));
             }
