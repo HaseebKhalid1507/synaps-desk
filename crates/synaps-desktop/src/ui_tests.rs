@@ -2816,6 +2816,8 @@ fn the_end_and_the_held_room_at_125_percent(cx: &mut TestAppContext) {
 /// off the layer.
 #[gpui_kit::test]
 fn needs_you_is_the_crosshair_and_pings_five_times(cx: &mut TestAppContext) {
+    // Lock's crosshair: its style, not the default (Phosphor).
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
     let (w, view, _events) = open(cx);
     set_motion(cx, &view, crate::motion::Level::Full);
     settle(cx, w, 8);
@@ -2853,6 +2855,7 @@ fn needs_you_is_the_crosshair_and_pings_five_times(cx: &mut TestAppContext) {
     assert_eq!(pinging(cx), 0, "7.9 s on: held lit, off the layer");
     assert!(still(cx), "the crosshair, still");
     assert!(!motion_pending(cx, &view).0, "no frame asked for");
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::default());
 }
 
 /// Shady #23 r2 L1: the Outline Allow draws, charged in `acc_line`, and
@@ -4170,9 +4173,10 @@ fn low_power_stops_the_beat_layer(cx: &mut TestAppContext) {
 /// Shady N6: the beat in the app's frame (`SYNAPS_DESKTOP_BEAT_IN_FRAME=1`,
 /// the measuring path, as before the layer): no sites; each pose change is
 /// an app frame, and the running glyph's pose is drawn in it, the frame's
-/// own tick's (in the style in force: Lock).
+/// own tick's (in the style it sets: Lock).
 #[gpui_kit::test]
 fn the_beat_in_the_frame_spins_without_the_layer(cx: &mut TestAppContext) {
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
     let (w, view, _events) = open_with(cx, (1440., 900.), crate::theme::Panels::default().text_size, false);
     running_without_a_clock_in_frame(cx, w, &view);
     let at = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.frame_tick());
@@ -4200,6 +4204,7 @@ fn the_beat_in_the_frame_spins_without_the_layer(cx: &mut TestAppContext) {
     set_motion(cx, &view, crate::motion::Level::Off);
     assert!(drawn(cx, None));
     assert_eq!(motion_pending(cx, &view), (false, None));
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::default());
 }
 
 /// Cards D (step 8, replacing P2's `a_sweep_ticks_only_while_drawn`),
@@ -4245,6 +4250,8 @@ fn the_composers_lattice_steps_only_while_drawn(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_finished_call_plays_its_familys_change_or_not(cx: &mut TestAppContext) {
     use synaps_client::protocol::{LlmEvent, StreamEvent};
+    // Its selectors are Lock's (`spin-lock-…`): its style, not the default.
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
     let (w, view, _events) = open(cx);
     set_motion(cx, &view, crate::motion::Level::Full);
     view.update(cx, |v, _| v.client = None);
@@ -4282,6 +4289,7 @@ fn a_finished_call_plays_its_familys_change_or_not(cx: &mut TestAppContext) {
     wait(cx, w, &view, 1200);
     assert!(has(cx, "life-Done".to_string()), "at rest");
     assert!(!motion_pending(cx, &view).0, "no frame at rest");
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::default());
 }
 
 /// The rail's sessions at rest (none busy, no workers) and the tray's
@@ -4885,7 +4893,7 @@ fn a_watched_start_hands_the_cadence_back(cx: &mut TestAppContext, style: crate:
         view.read_with(cx, |v, _| v.fx.sites().iter().any(|s| s.beat.life(Some(crate::spinner::Pat::Run)))),
         "{style:?}: the running form is the layer's"
     );
-    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::default());
 }
 
 #[gpui_kit::test]
@@ -4941,7 +4949,7 @@ fn low_power_changes(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyl
     });
     cx.run_until_parked();
     still(cx, "finished", "life-Done", "Pat(Run) Mark(Done)");
-    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::default());
 }
 
 #[gpui_kit::test]
@@ -6460,7 +6468,7 @@ fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate:
     assert!(led >= 3, "{style:?}: the pinned row led ({led} frames)");
     assert!(met >= 3, "{style:?}: the lead passed over running rows' glyphs ({met} times in {led} frames)");
     crate::spinner::probe_sprites(false);
-    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::default());
 }
 
 #[gpui_kit::test]

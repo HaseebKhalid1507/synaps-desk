@@ -589,12 +589,16 @@ mod tests {
     // gpui_kit's glob brings its own `test`; the builtin one here.
     use std::prelude::v1::test;
 
-    /// The setting: Lock unless the run or the file says otherwise; a name
-    /// it does not know is said and passed over.
+    /// The setting: Phosphor unless the run or the file says otherwise (a
+    /// saved `lock` stays Lock); a name it does not know is said and passed
+    /// over, to the default.
     #[test]
-    fn the_style_is_lock_unless_chosen() {
-        assert_eq!(SpinnerStyle::default(), SpinnerStyle::Lock);
-        assert_eq!(SpinnerStyle::resolve(None, None), (SpinnerStyle::Lock, vec![]));
+    fn the_style_is_phosphor_unless_chosen() {
+        assert_eq!(SpinnerStyle::default(), SpinnerStyle::Phosphor);
+        assert_eq!(SpinnerStyle::ALL[0], SpinnerStyle::default(), "the default first");
+        assert_eq!(SpinnerStyle::resolve(None, None), (SpinnerStyle::Phosphor, vec![]), "nothing saved");
+        assert_eq!(SpinnerStyle::resolve(None, Some("lock")), (SpinnerStyle::Lock, vec![]), "a saved lock stays Lock");
+        assert_eq!(SpinnerStyle::resolve(Some("lock"), None).0, SpinnerStyle::Lock, "a run's lock");
         assert_eq!(SpinnerStyle::resolve(None, Some("phosphor")).0, SpinnerStyle::Phosphor);
         assert_eq!(SpinnerStyle::resolve(Some(" Lock "), Some("phosphor")).0, SpinnerStyle::Lock, "the run's wins");
         assert_eq!(SpinnerStyle::resolve(Some("trace"), Some("phosphor")).0, SpinnerStyle::Trace);
@@ -602,17 +606,41 @@ mod tests {
         assert_eq!(SpinnerStyle::resolve(None, Some("signal")).0, SpinnerStyle::Lock, "retired");
         let (s, said) = SpinnerStyle::resolve(Some("comet"), Some("trace"));
         assert_eq!(s, SpinnerStyle::Trace, "a name it doesn't know: the file's");
-        assert_eq!(said, vec![format!("{ENV} takes lock, phosphor, trace: comet")]);
+        assert_eq!(said, vec![format!("{ENV} takes phosphor, lock, trace: comet")]);
         let (s, said) = SpinnerStyle::resolve(None, Some("comet"));
-        assert_eq!((s, said.len()), (SpinnerStyle::Lock, 1));
+        assert_eq!((s, said.len()), (SpinnerStyle::Phosphor, 1));
         for s in SpinnerStyle::ALL {
             assert_eq!(SpinnerStyle::parse(s.key()), Some(s));
             assert_eq!(s.family().style(), s, "each style is its own family");
         }
-        assert_eq!(style(), SpinnerStyle::Lock, "a thread starts on the default");
-        set_style(SpinnerStyle::Phosphor);
-        assert_eq!(family().style(), SpinnerStyle::Phosphor);
+        assert_eq!(style(), SpinnerStyle::Phosphor, "a thread starts on the default");
         set_style(SpinnerStyle::Lock);
+        assert_eq!(family().style(), SpinnerStyle::Lock);
+        set_style(SpinnerStyle::default());
+    }
+
+    /// What the next launch reads (`main.rs`: [`crate::theme::load_str`],
+    /// then [`SpinnerStyle::resolve`]): no file, no key (a reset takes it
+    /// out), `null` and `""` are unset, the default; a saved `lock`, written
+    /// while Lock was the default, stays Lock.
+    #[test]
+    fn an_unset_spinner_launches_phosphor_and_a_saved_lock_stays() {
+        let home = crate::theme::test_home::own("spinner-default");
+        let path = &home.0;
+        let launch = || SpinnerStyle::resolve(None, crate::theme::load_str(path, SETTING).as_deref()).0;
+        assert_eq!(launch(), SpinnerStyle::Phosphor, "no file");
+        std::fs::create_dir_all(path.parent().expect("its folder")).expect("its folder made");
+        for (file, want) in [
+            ("{}", SpinnerStyle::Phosphor),
+            (r#"{"spinner": null}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": ""}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": "lock"}"#, SpinnerStyle::Lock),
+            (r#"{"spinner": "phosphor"}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": "trace"}"#, SpinnerStyle::Trace),
+        ] {
+            std::fs::write(path, file).expect("written");
+            assert_eq!(launch(), want, "{file}");
+        }
     }
 
     /// The grid: a quarter beat, four to a beat, so the beat and the shared
