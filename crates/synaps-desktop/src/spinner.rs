@@ -140,7 +140,17 @@ pub(crate) fn set_style(s: SpinnerStyle) {
 
 /// The family in force.
 pub(crate) fn family() -> &'static dyn Family {
+    #[cfg(test)]
+    if let Some(f) = SPY.with(std::cell::Cell::get) {
+        return f;
+    }
     style().family()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a family in the style's place ([`family`]).
+    pub(crate) static SPY: std::cell::Cell<Option<&'static dyn Family>> = const { std::cell::Cell::new(None) };
 }
 
 // ── what an indicator shows ───────────────────────────────────────────
@@ -1192,6 +1202,81 @@ mod tests {
             }
         }
         set_style(SpinnerStyle::Lock);
+    }
+
+    thread_local! {
+        /// What [`Spy`] was handed.
+        static HANDED: std::cell::RefCell<Vec<Change>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A round 1 family that draws every change itself and keeps each one
+    /// it is handed.
+    struct Spy;
+
+    impl Family for Spy {
+        fn style(&self) -> SpinnerStyle {
+            SpinnerStyle::Shift
+        }
+
+        fn frame16(&self, _: &mut dyn Pen, _: Hsla) {}
+
+        fn owns(&self, ch: &Change) -> Option<Duration> {
+            HANDED.with(|h| h.borrow_mut().push(*ch));
+            Some(ms(100))
+        }
+
+        fn change(&self, _: &mut dyn Pen, _: f32, ch: &Change, _: Duration) -> Moving {
+            HANDED.with(|h| h.borrow_mut().push(*ch));
+            Moving::Frame
+        }
+    }
+
+    static SPY_FAMILY: Spy = Spy;
+
+    /// Shady #127 P2-2, the seam's promise: a round 1 family is never handed
+    /// thinking or workers in a change, at either end, by any way in (its
+    /// drawing, which kind, whether it owns it, its length, its element):
+    /// it needn't know round 2's states (PR D's families: the same).
+    #[test]
+    fn a_round_1_family_is_never_handed_thinking_or_workers() {
+        SPY.with(|s| s.set(Some(&SPY_FAMILY)));
+        let (ink, tones) = ink();
+        let alias = |s: Show| matches!(s, Show::Pat(Pat::Think | Pat::Workers));
+        for a in [Pat::Think, Pat::Workers].map(Show::Pat) {
+            for other in [Show::Mark(Outcome::Done), Show::Mark(Outcome::Cancelled), Show::Pat(Pat::Queued), Show::Pat(Pat::Needs)] {
+                for (from, to) in [(a, other), (other, a)] {
+                    let ch =
+                        Change { from, to, old: ink.mark, new: ink.mark, ground: ink.ground, tones, old_tick: Some(9), new_tick: Some(12) };
+                    let ways: [(&str, &dyn Fn()); 5] = [
+                        ("change", &|| {
+                            let _ = change(&mut Recorder::new(1.), LIFE, &ch, ms(10), Level::Full, true);
+                        }),
+                        ("kind", &|| {
+                            let _ = kind(&ch, Level::Full, true);
+                        }),
+                        ("owns", &|| {
+                            let _ = owns(&ch);
+                        }),
+                        ("change_len", &|| {
+                            let _ = change_len(&ch, Level::Full, true);
+                        }),
+                        ("change_el", &|| {
+                            let _ = change_el(LIFE, ch, ms(10), Level::Full, true);
+                        }),
+                    ];
+                    for (way, go) in ways {
+                        HANDED.with(|h| h.borrow_mut().clear());
+                        go();
+                        let seen = HANDED.with(|h| h.borrow().clone());
+                        assert!(!seen.is_empty(), "{way}: {from:?} to {to:?} reaches the family");
+                        for c in seen {
+                            assert!(!alias(c.from) && !alias(c.to), "{way}: {from:?} to {to:?} handed as {:?} to {:?}", c.from, c.to);
+                        }
+                    }
+                }
+            }
+        }
+        SPY.with(|s| s.set(None));
     }
 
     /// The setting: Lock unless the run or the file says otherwise; a name
