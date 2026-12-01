@@ -315,15 +315,16 @@ fn is_the_mocks(fam: &dyn crate::spinner::Family, mock: &str) {
 }
 
 /// NOTES v2: three families, not five. Shift and Signal are retired: a
-/// saved `shift` or `signal` (or a run's) resolves to Lock, said to no one
-/// (it was a choice, not a typo); Settings offers the three; every family
-/// draws round 2's forms on its site's own clock.
+/// saved `shift` or `signal` (or a run's) resolves to the default
+/// (Phosphor, Haseeb: not a pick of Lock), said to no one (it was a
+/// choice, not a typo); Settings offers the three; every family draws
+/// round 2's forms on its site's own clock.
 #[test]
-fn shift_and_signal_are_retired_to_lock() {
-    assert_eq!(SpinnerStyle::ALL.map(SpinnerStyle::key).to_vec(), ["lock", "phosphor", "trace"], "the three, the default first");
+fn shift_and_signal_are_retired_to_the_default() {
+    assert_eq!(SpinnerStyle::ALL.map(SpinnerStyle::key).to_vec(), ["phosphor", "lock", "trace"], "the three, the default first");
     for old in ["shift", "signal", "Signal", " shift "] {
-        assert_eq!(SpinnerStyle::resolve(None, Some(old)), (SpinnerStyle::Lock, Vec::<String>::new()), "saved {old:?}");
-        assert_eq!(SpinnerStyle::resolve(Some(old), Some("trace")), (SpinnerStyle::Lock, Vec::<String>::new()), "a run's {old:?}");
+        assert_eq!(SpinnerStyle::resolve(None, Some(old)), (SpinnerStyle::default(), Vec::<String>::new()), "saved {old:?}");
+        assert_eq!(SpinnerStyle::resolve(Some(old), Some("trace")), (SpinnerStyle::default(), Vec::<String>::new()), "a run's {old:?}");
     }
     assert_eq!(SpinnerStyle::resolve(None, Some("phosphor")).0, SpinnerStyle::Phosphor);
     assert_eq!(SpinnerStyle::resolve(None, Some("trace")).0, SpinnerStyle::Trace);
@@ -848,7 +849,7 @@ fn still_reduced_off_and_low_power_arm_nothing() {
             assert_eq!(fx.site_count(), 0, "{s:?} {level:?} low power {low}: nothing on the layer");
         }
     }
-    set_style(SpinnerStyle::Lock);
+    set_style(SpinnerStyle::default());
 }
 
 /// Shady #127 P2-1: a change the app's frame saw between two grid ticks

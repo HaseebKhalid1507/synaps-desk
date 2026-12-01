@@ -309,7 +309,7 @@ fn main() {
     let (motion_setting, motion_warning) = motion::Setting::resolve(motion_flag.as_deref(), no_boot_fx.as_deref(), saved_motion.as_deref());
     warnings.extend(motion_warning);
     // The spinner style: `SYNAPS_DESK_SPINNER` for a run, else the saved
-    // choice, else Lock (spinners/NOTES.md). The UI thread's, set before
+    // choice, else Phosphor (the default). The UI thread's, set before
     // the app runs on it; a bench measures the default unless the run says.
     let saved_spinner = if bench { None } else { settings.as_deref().and_then(|p| theme::load_str(p, spinner::SETTING)) };
     let spinner_env = std::env::var(spinner::ENV).ok();

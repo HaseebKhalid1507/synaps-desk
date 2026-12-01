@@ -1564,7 +1564,7 @@ mod tests {
                 drawn.push(r.prims);
             }
         }
-        crate::spinner::set_style(SpinnerStyle::Lock);
+        crate::spinner::set_style(SpinnerStyle::default());
         assert_eq!(Glyph::Ok.show(), Some(crate::spinner::Show::Mark(crate::spinner::Outcome::Done)));
         assert_eq!(Glyph::Idle.show(), None);
     }

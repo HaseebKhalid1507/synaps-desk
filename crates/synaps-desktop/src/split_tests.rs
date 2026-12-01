@@ -5148,7 +5148,7 @@ fn the_drop_preview_is_over_a_running_indicator(cx: &mut TestAppContext, style: 
     key(cx, window, "escape");
     mouse_m(cx, window, at, "up", gpui_kit::Modifiers::default());
     crate::spinner::probe_sprites(false);
-    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::default());
     view.update(cx, |v, _| v.client = None);
     let _ = client.shutdown();
 }
@@ -5254,7 +5254,7 @@ fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, styl
         assert_eq!(r4, r3, "{style:?}, round {round}: Settings' pane reused, not drawn");
         assert_eq!(own(cx), drawn_before, "{style:?}, round {round}: Settings' quads where they were, its paint replayed");
     }
-    crate::spinner::set_style(crate::spinner::SpinnerStyle::Lock);
+    crate::spinner::set_style(crate::spinner::SpinnerStyle::default());
 }
 
 #[gpui_kit::test]
