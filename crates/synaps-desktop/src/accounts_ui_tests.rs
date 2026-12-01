@@ -147,9 +147,8 @@ fn a_report_draws_the_usage_pane_and_builds_no_row(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_new_connection_asks_again_while_shown(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
-    let connected = || {
-        Event::Status(synaps_client::Status::Connected { daemon_version: "0.12.0".into(), profile: None, pid: 7, features: vec![] })
-    };
+    let connected =
+        || Event::Status(synaps_client::Status::Connected { daemon_version: "0.12.0".into(), profile: None, pid: 7, features: vec![] });
     open_usage(cx, w, &view);
     assert_eq!(asks(cx, &view), 1);
     view.update(cx, |v, cx| v.apply_batch(vec![connected()], cx));
