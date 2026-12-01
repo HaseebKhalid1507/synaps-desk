@@ -222,8 +222,11 @@ fn themed(
 }
 
 /// A spinner choice's preview as painted (`spin-<style>-preview`) is the
-/// family's pose mixed on the ground it is painted on now (at rest,
-/// hovered or pressed), and its strokes read there.
+/// style's preview (`spinner::preview_pose`) mixed on the ground it is
+/// painted on now (selected or not, at rest, hovered or pressed), and its
+/// brightest stroke reads there as the window painted it: the window's
+/// quads in the mark, each at its own alpha over the ground (Shady #128
+/// P2), worked out here, not by the unit tests' helper.
 fn preview_on(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle, g: Hsla, p: &crate::theme::Palette, what: &str) {
     let sel = format!("spin-{}-preview", s.key());
     let b = at(cx, w, &sel);
@@ -231,21 +234,26 @@ fn preview_on(cx: &mut TestAppContext, w: AnyWindowHandle, s: SpinnerStyle, g: H
     let (strokes, all) = crate::settings_controls::tests::preview(s, p.ctl_mark, g);
     let quads: Vec<Hsla> = {
         let mut rec = crate::spinner::Recorder::new(1.);
-        crate::spinner::pose_of(
-            s.family(),
-            &mut rec,
-            crate::spinner::LIFE,
-            crate::spinner::Pat::Run,
-            None,
-            crate::spinner::Ink { mark: p.ctl_mark, ground: g },
-        );
+        crate::spinner::preview_pose(s, &mut rec, crate::spinner::LIFE, crate::spinner::Ink { mark: p.ctl_mark, ground: g });
         rec.prims.iter().filter(|x| matches!(x, crate::spinner::Prim::Quad(..))).map(|x| x.color()).collect()
     };
-    assert!(alike(&painted, &quads), "{what}: {sel} is not mixed on {}: painted {painted:?}, on its ground {quads:?}", hex(g));
+    assert!(alike(&painted, &quads), "{what}: {sel} is not its preview mixed on {}: painted {painted:?}, its preview {quads:?}", hex(g));
     assert!(!all.is_empty() && !strokes.is_empty(), "{what}: {sel} draws its strokes");
-    for c in strokes {
-        reads(c, g, crate::theme::MARK, &format!("{what}: {sel}'s stroke"));
-    }
+    let (m, f) = (gpui_kit::Rgba::from(p.ctl_mark), gpui_kit::Rgba::from(g));
+    let shown: Vec<(f32, Hsla)> = painted
+        .iter()
+        .map(|c| gpui_kit::Rgba::from(*c))
+        .filter(|c| (c.r - m.r).abs() < 0.01 && (c.g - m.g).abs() < 0.01 && (c.b - m.b).abs() < 0.01)
+        .map(|c| {
+            let o = |v: f32, u: f32| u + (v - u) * c.a;
+            (c.a, Hsla::from(gpui_kit::Rgba { r: o(c.r, f.r), g: o(c.g, f.g), b: o(c.b, f.b), a: 1. }))
+        })
+        .collect();
+    let r = |c: Hsla| crate::theme::contrast(rgb(c), rgb(g));
+    let best = shown.iter().map(|s| s.1).max_by(|a, b| r(*a).total_cmp(&r(*b)));
+    let best = best.unwrap_or_else(|| panic!("{what}: {sel} paints nothing in the mark ({}): {painted:?}", hex(p.ctl_mark)));
+    let all: Vec<(f32, String)> = shown.iter().map(|s| (s.0, hex(s.1))).collect();
+    reads(best, g, crate::theme::MARK, &format!("{what}: {sel}'s brightest stroke as painted (alpha, shows: {all:?})"));
 }
 
 /// The Spinner row in `theme` with `accent` reads (Shady #121 P2): its
@@ -302,38 +310,64 @@ fn the_row_reads_in(cx: &mut TestAppContext, theme: &str, raw: crate::palettes::
         preview_on(cx, w, s, g, &p, &format!("{theme}: {s:?} at rest"));
     }
     // Hovered, then pressed (held: not picked): Trace, whose track is its
-    // faintest stroke (26 %), the one its ground shows through most.
-    let tr = at(cx, w, "option spinner trace");
-    mouse(cx, w, tr.center(), false);
+    // faintest stroke (26 %), the one its ground shows through most; and
+    // Phosphor, whose cells are lit by shares (Shady #128 P2).
+    for s in [SpinnerStyle::Trace, SpinnerStyle::Phosphor] {
+        let opt = format!("option spinner {}", s.key());
+        if !drawn(cx, w, &opt) {
+            click(cx, w, "dropdown spinner");
+            mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), false);
+            settle(cx, w, 8);
+        }
+        let tr = at(cx, w, &opt);
+        mouse(cx, w, tr.center(), false);
+        settle(cx, w, 8);
+        let g = fill(cx, w, tr);
+        assert!(crate::spinner::near(g, ground(&p, false, Under::Hover)), "{theme}: {s:?} hovered on {}", hex(g));
+        reads(p.ctl_fg, g, TEXT, &format!("{theme}: a hovered name"));
+        preview_on(cx, w, s, g, &p, &format!("{theme}: {s:?} hovered"));
+        let ev = gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: tr.center(),
+            modifiers: gpui_kit::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseDown(ev));
+        settle(cx, w, 8);
+        let g = fill(cx, w, tr);
+        assert!(crate::spinner::near(g, ground(&p, false, Under::Press)), "{theme}: {s:?} pressed on {}", hex(g));
+        reads(p.ctl_fg, g, TEXT, &format!("{theme}: a pressed name"));
+        preview_on(cx, w, s, g, &p, &format!("{theme}: {s:?} pressed"));
+        // Let go off it: nothing picked.
+        mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), true);
+        let ev = gpui_kit::MouseUpEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)),
+            modifiers: gpui_kit::Modifiers::default(),
+            click_count: 1,
+        };
+        super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseUp(ev));
+        settle(cx, w, 8);
+        assert_eq!(style(), SpinnerStyle::Lock, "{theme}: let go elsewhere, not picked");
+    }
+    // Phosphor picked, then the choices again: it the current one, on
+    // `raised`.
+    if !drawn(cx, w, "option spinner phosphor") {
+        click(cx, w, "dropdown spinner");
+    }
+    click(cx, w, "option spinner phosphor");
+    saved(cx, &pg);
+    assert_eq!(style(), SpinnerStyle::Phosphor, "{theme}: picked");
+    click(cx, w, "dropdown spinner");
+    mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), false);
     settle(cx, w, 8);
-    let g = fill(cx, w, tr);
-    assert!(crate::spinner::near(g, ground(&p, false, Under::Hover)), "{theme}: hovered on {}", hex(g));
-    reads(p.ctl_fg, g, TEXT, &format!("{theme}: a hovered name"));
-    preview_on(cx, w, SpinnerStyle::Trace, g, &p, &format!("{theme}: hovered"));
-    let ev = gpui_kit::MouseDownEvent {
-        button: gpui_kit::MouseButton::Left,
-        position: tr.center(),
-        modifiers: gpui_kit::Modifiers::default(),
-        click_count: 1,
-        first_mouse: false,
-    };
-    super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseDown(ev));
-    settle(cx, w, 8);
-    let g = fill(cx, w, tr);
-    assert!(crate::spinner::near(g, ground(&p, false, Under::Press)), "{theme}: pressed on {}", hex(g));
-    reads(p.ctl_fg, g, TEXT, &format!("{theme}: a pressed name"));
-    preview_on(cx, w, SpinnerStyle::Trace, g, &p, &format!("{theme}: pressed"));
-    // Let go off it: nothing picked.
-    mouse(cx, w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), true);
-    let ev = gpui_kit::MouseUpEvent {
-        button: gpui_kit::MouseButton::Left,
-        position: gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)),
-        modifiers: gpui_kit::Modifiers::default(),
-        click_count: 1,
-    };
-    super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::MouseUp(ev));
-    settle(cx, w, 8);
-    assert_eq!(style(), SpinnerStyle::Lock, "{theme}: let go elsewhere, not picked");
+    let ph = at(cx, w, "option spinner phosphor");
+    let g = fill(cx, w, ph);
+    assert!(crate::spinner::near(g, ground(&p, true, Under::Rest)), "{theme}: Phosphor selected on {}", hex(g));
+    assert!(drawn(cx, w, &format!("label spinner phosphor {}", hex(p.ink))), "{theme}: Phosphor's name in the ink");
+    preview_on(cx, w, SpinnerStyle::Phosphor, g, &p, &format!("{theme}: Phosphor selected"));
+    set_style(SpinnerStyle::Lock);
     // The row whose button and choices these are: Text size.
     find(cx, w, "text size");
     let b = at(cx, w, "dropdown text-size");

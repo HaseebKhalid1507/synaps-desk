@@ -215,6 +215,60 @@ fn phosphor_is_the_mocks() {
     is_the_mocks(SpinnerStyle::Phosphor.family(), MOCK_PHOSPHOR);
 }
 
+/// Phosphor's choice in Settings (Shady #128 P2): the mock's running still
+/// (which lights no cell whole, its brightest 0.71) with its brightest
+/// cell lit whole, so its structural stroke reads at `MARK` as painted;
+/// every other cell its share of the brightest, the unlit ones still at
+/// the floor; the same nine places and the same glow. Settings' only:
+/// the app's still stays the mock's (`phosphor_is_the_mocks`), and Lock's
+/// and Trace's previews are their stills.
+#[test]
+fn phosphors_preview_is_its_still_lit_whole() {
+    use crate::phosphor::UNLIT;
+    let ink = Ink { mark: Hsla::from(rgb(0xe8132f)), ground: Hsla::from(rgb(0x171920)) };
+    let rec = |f: &dyn Fn(&mut Recorder)| {
+        let mut r = Recorder::new(1.);
+        f(&mut r);
+        r.prims
+    };
+    for n in [10., LIFE] {
+        for s in SpinnerStyle::ALL {
+            let still = rec(&|r| crate::spinner::pose_of(s.family(), r, n, Pat::Run, None, ink));
+            let prev = rec(&|r| crate::spinner::preview_pose(s, r, n, ink));
+            if s != SpinnerStyle::Phosphor {
+                assert_eq!(prev, still, "{n} px {s:?}: its preview is its still");
+                continue;
+            }
+            let cells = |p: &[Prim]| -> Vec<([f32; 4], f32)> {
+                p.iter()
+                    .filter_map(|x| match x {
+                        Prim::Quad(x, y, w, h, c) => Some(([*x, *y, *w, *h], c.a)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let others = |p: &[Prim]| -> Vec<Prim> { p.iter().filter(|x| !matches!(x, Prim::Quad(..))).cloned().collect() };
+            let (a, b) = (cells(&still), cells(&prev));
+            assert_eq!(others(&prev), others(&still), "{n} px: the same glow");
+            assert_eq!(a.len(), 9, "{n} px: nine cells");
+            assert_eq!(a.iter().map(|c| c.0).collect::<Vec<_>>(), b.iter().map(|c| c.0).collect::<Vec<_>>(), "{n} px: the same places");
+            let top = a.iter().map(|c| c.1).fold(0., f32::max);
+            assert!((top - 0.7062).abs() < 0.001, "{n} px: the mock's still, its brightest {top}");
+            let whole: Vec<usize> = (0..9).filter(|&k| b[k].1 >= 0.999).collect();
+            let head = (0..9).find(|&k| a[k].1 == top).unwrap();
+            assert_eq!(whole, vec![head], "{n} px: its brightest cell, and only it, lit whole: {b:?}");
+            for k in 0..9 {
+                let (was, now) = (a[k].1, b[k].1);
+                if f64::from(was) > UNLIT + 1e-4 {
+                    assert!((now - was / top).abs() < 1e-3, "{n} px cell {k}: {was} of {top}, so {}, not {now}", was / top);
+                } else {
+                    assert!(f64::from(now) >= UNLIT - 1e-4 && now <= (UNLIT as f32) / top + 1e-3, "{n} px cell {k}: unlit, {now}");
+                }
+            }
+        }
+    }
+}
+
 fn is_the_mocks(fam: &dyn crate::spinner::Family, mock: &str) {
     let opt = |s: &str| (s != "null").then(|| s.parse::<f64>().unwrap());
     let (mut lines, mut bad) = (0, Vec::new());

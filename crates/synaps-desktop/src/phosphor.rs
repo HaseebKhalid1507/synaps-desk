@@ -21,7 +21,7 @@ pub(crate) struct Phosphor;
 /// The rim's cells, clockwise from the top-left.
 const RING: [usize; 8] = [0, 1, 2, 5, 8, 7, 6, 3];
 /// A cell's floor: unlit, it still glows this much.
-const UNLIT: f64 = 0.13;
+pub(crate) const UNLIT: f64 = 0.13;
 
 /// A cell's side in the `n` px box (the matrix starts 2 px out).
 fn cell(n: f32) -> f32 {

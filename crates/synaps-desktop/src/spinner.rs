@@ -468,6 +468,13 @@ pub(crate) trait Family: Sync {
 
     /// A 16 px mark's frame (failed, cancelled, denied, limit) in `c`.
     fn frame16(&self, pen: &mut dyn Pen, c: Hsla);
+
+    /// Its choice's preview in Settings, at rest: its running still,
+    /// whose structural stroke is drawn whole (it reads on the choice's
+    /// ground at `theme::MARK`, as painted: Shady #128 P2).
+    fn preview(&self, fx: &mut crate::forms::Fx<'_>, ink: Ink) {
+        self.draw(fx, Pat::Run, &crate::forms::At::still(crate::forms::Clock::LOCKSTEP), ink);
+    }
 }
 
 // ── shared drawing ────────────────────────────────────────────────────
@@ -502,6 +509,12 @@ pub(crate) fn pose_of(fam: &dyn Family, pen: &mut dyn Pen, n: f32, pat: Pat, tic
     let clock = crate::forms::Clock::LOCKSTEP;
     let t = tick.map(|t| clock.tau(f64::from(t) * crate::forms::TICK_MS));
     fam.draw(&mut crate::forms::Fx::new(pen, n, 1.), pat, &crate::forms::At::of(clock, t, None), ink);
+}
+
+/// `style`'s preview (Settings' choices, [`Family::preview`]) in the `n`
+/// px box.
+pub(crate) fn preview_pose(style: SpinnerStyle, pen: &mut dyn Pen, n: f32, ink: Ink) {
+    style.family().preview(&mut crate::forms::Fx::new(pen, n, 1.), ink);
 }
 
 /// A state at rest: a form's still, or a mark.
@@ -540,12 +553,11 @@ fn boxed(n: f32, sel: impl FnOnce() -> String + 'static) -> Div {
     div().relative().flex_none().size(px(n)).debug_selector(sel)
 }
 
-/// `style`'s running form at rest, as an element (Settings' choices: a
-/// still, so the page asks for no frames), mixed on the ground it is
+/// `style`'s preview ([`preview_pose`]), as an element (Settings'
+/// choices: a still, so the page asks for no frames), mixed on the ground it is
 /// painted on: the text colour it inherits, which its choice sets to its
 /// fill at rest, hovered and pressed (Shady #121 P2), read at paint.
 pub(crate) fn preview_el(style: SpinnerStyle, n: f32, mark: Hsla) -> Div {
-    let fam = style.family();
     boxed(n, move || format!("spin-{}-preview", style.key())).child(
         canvas(
             |_, _, _| {},
@@ -553,7 +565,7 @@ pub(crate) fn preview_el(style: SpinnerStyle, n: f32, mark: Hsla) -> Div {
                 // A read of the colour (`style_tests` keeps `.text_style()`,
                 // the setter, to `fonts`).
                 let ink = Ink { mark, ground: Window::text_style(window).color };
-                pose_of(fam, &mut WindowPen::new(window, cx, b.origin), n, Pat::Run, None, ink)
+                preview_pose(style, &mut WindowPen::new(window, cx, b.origin), n, ink)
             },
         )
         .absolute()

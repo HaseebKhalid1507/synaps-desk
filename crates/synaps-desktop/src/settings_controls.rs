@@ -370,7 +370,7 @@ impl AppView {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::spinner::{Ink, LIFE, Pat, Prim, Recorder, SpinnerStyle, near};
+    use crate::spinner::{Ink, LIFE, Prim, Recorder, SpinnerStyle, near};
     use crate::theme::{MARK, PRESETS, TEXT, contrast, resolve};
     use std::prelude::v1::test;
 
@@ -386,16 +386,28 @@ pub(crate) mod tests {
         std::iter::once(None).chain(PRESETS.iter().map(|p| Some(p.1))).chain([0x000000, 0xffffff, 0x777777, 0x1a2a6c].map(Some)).collect()
     }
 
-    /// A spinner style's preview on `g`: its strokes in its mark's
-    /// colour, at full strength (the colour the floor is on: Lock's and
-    /// Trace's still draw it whole; Phosphor's, the mock's, lights no cell
-    /// whole, its brightest at 0.71), and every colour it draws.
+    /// `c` painted on `g` at its own alpha: what shows there.
+    pub(crate) fn shows(c: Hsla, g: Hsla) -> Hsla {
+        crate::motion::mix(g, Hsla { a: 1., ..c }, c.a)
+    }
+
+    /// A spinner style's preview on `g` as Settings paints it
+    /// ([`crate::spinner::preview_pose`]): its strokes in its mark's
+    /// colour, each as it shows on `g` (its own alpha over the ground, not
+    /// the mark it is a share of: Shady #128 P2), and every colour it
+    /// draws (not its glow).
     pub(crate) fn preview(s: SpinnerStyle, mark: Hsla, g: Hsla) -> (Vec<Hsla>, Vec<Hsla>) {
         let mut rec = Recorder::new(1.);
-        crate::spinner::pose_of(s.family(), &mut rec, LIFE, Pat::Run, None, Ink { mark, ground: g });
+        crate::spinner::preview_pose(s, &mut rec, LIFE, Ink { mark, ground: g });
         let all: Vec<Hsla> = rec.prims.iter().filter(|x| matches!(x, Prim::Quad(..) | Prim::Sprite(..))).map(Prim::color).collect();
-        let strokes = all.iter().map(|c| Hsla { a: mark.a, ..*c }).filter(|c| near(*c, mark)).collect();
+        let strokes = all.iter().filter(|c| near(Hsla { a: mark.a, ..**c }, mark)).map(|c| shows(*c, g)).collect();
         (strokes, all)
+    }
+
+    /// The stroke of `strokes` that reads best on `g` (none: `g`).
+    pub(crate) fn brightest(strokes: &[Hsla], g: Hsla) -> Hsla {
+        let r = |c: &Hsla| contrast(rgb(*c), rgb(g));
+        strokes.iter().copied().max_by(|a, b| r(a).total_cmp(&r(b))).unwrap_or(g)
     }
 
     /// A theme file (`parse_theme_file`, over the default) whose prose
@@ -434,14 +446,13 @@ pub(crate) mod tests {
                 if on {
                     check("you_bar".into(), p.you_bar, MARK);
                 }
+                // Each style's structural stroke, as it shows: its
+                // brightest (Lock's and Trace's drawn whole, Phosphor's
+                // head cell) at MARK. Its faint cells, tails and glow are
+                // not held to it.
                 for s in SpinnerStyle::ALL {
                     let (strokes, _) = preview(s, p.ctl_mark, g);
-                    if strokes.is_empty() {
-                        check(format!("{s:?}: no stroke in the mark"), g, MARK);
-                    }
-                    for c in strokes {
-                        check(format!("{s:?}'s stroke"), c, MARK);
-                    }
+                    check(format!("{s:?}'s brightest stroke, as painted"), brightest(&strokes, g), MARK);
                 }
             }
         }
@@ -453,8 +464,9 @@ pub(crate) mod tests {
     /// at the edges: a label (the selected one's ink, the others',
     /// a value's afterglow on its way to the ink, the dim one) at
     /// `TEXT`, the selected one's bar and each spinner style's preview
-    /// (its strokes at full strength, in the accent's mark) at `MARK`;
-    /// at rest, hovered and pressed, selected or not.
+    /// (its brightest stroke in the accent's mark, as it shows on the
+    /// ground: Shady #128 P2) at `MARK`; at rest, hovered and pressed,
+    /// selected or not.
     #[test]
     fn the_settings_controls_read_in_every_theme() {
         let mut bad = Vec::new();
@@ -464,6 +476,43 @@ pub(crate) mod tests {
             }
         }
         assert!(bad.is_empty(), "{} unreadable:\n{}", bad.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+    }
+
+    /// Shady #128 P2's example: the default theme with ARASAKA's red,
+    /// Phosphor's choice at rest on `#171920`. The mock's running still
+    /// lights its brightest cell at 0.71, which shows there as `#ab152b`,
+    /// 2.40:1; the opaque red it is a share of reads 3.82:1, but is not
+    /// painted. Read off the quads Settings paints, each at its own alpha
+    /// over the fill, worked out here (not through [`preview`]).
+    #[test]
+    fn phosphors_preview_reads_as_painted() {
+        let raw = crate::theme::builtin("default").expect("a built-in").1;
+        let p = Palette::of(&resolve(&raw, Some(0xe8132f)).0);
+        let g = ground(&p, false, Under::Rest);
+        assert_eq!((hex(g), hex(p.ctl_mark)), ("#171920".to_string(), "#e8132f".to_string()), "the example's ground and mark");
+        let mut rec = Recorder::new(1.);
+        crate::spinner::preview_pose(SpinnerStyle::Phosphor, &mut rec, LIFE, Ink { mark: p.ctl_mark, ground: g });
+        let (m, f) = (Rgba::from(p.ctl_mark), Rgba::from(g));
+        let cells: Vec<(f32, String, f64)> = rec
+            .prims
+            .iter()
+            .filter_map(|x| match x {
+                Prim::Quad(.., c) => Some(Rgba::from(*c)),
+                _ => None,
+            })
+            .filter(|c| (c.r - m.r).abs() < 0.01 && (c.g - m.g).abs() < 0.01 && (c.b - m.b).abs() < 0.01)
+            .map(|c| {
+                let o = |v: f32, u: f32| ((u + (v - u) * c.a) * 255.).round() as u32;
+                let shown = (o(c.r, f.r) << 16) | (o(c.g, f.g) << 8) | o(c.b, f.b);
+                (c.a, crate::theme::to_hex(shown), contrast(shown, rgb(g)))
+            })
+            .collect();
+        assert_eq!(cells.len(), 9, "its nine cells: {cells:?}");
+        let best = cells.iter().map(|c| c.2).fold(0., f64::max);
+        assert!(
+            best >= MARK,
+            "Phosphor's preview on #171920: its brightest cell shows {best:.2}:1, under {MARK}; as painted (alpha, shows, ratio): {cells:?}"
+        );
     }
 
     /// And in a theme of the user's: one whose prose and muted text read
