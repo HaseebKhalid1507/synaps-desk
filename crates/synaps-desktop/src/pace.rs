@@ -4,9 +4,17 @@
 //! is exact only when every input to it is of the same call or turn and
 //! was seen whole; else it is unknown (`None`), never borrowed.
 //!
-//! - **A call** is one model response: from its start (`ResponseStart`,
-//!   or its first output where the daemon sends none) to the next
-//!   response's start, a tool's event, or the turn's end.
+//! - **A call** is one model response: from its start (`ResponseStart`)
+//!   to the next response's start, a tool's event, or the turn's end.
+//! - **No `ResponseStart`, no call's numbers.** The Gemini and cloud
+//!   transports send none: output with no call open opens one, but where
+//!   one request ends and the next starts can't be seen (a steering
+//!   continuation, a rejected `context_checkpoint` batch, a silent
+//!   response send no event between). Such a call is *unbounded*: its
+//!   output the estimate, its `Usage` none of its own (any of its requests'
+//!   or none), its rate, prompt and calibration none, and its turn's count
+//!   of calls unknown. While it streams, the live rate is the turn's
+//!   stream's (over requests and the gaps between them), not a call's.
 //! - **While a call streams** the rate is an estimate: the streamed text,
 //!   thinking and tool input in bytes, [`BYTES_PER_TOKEN`] to a token,
 //!   over the last [`WINDOW`] in [`SLOT`] buckets, from the call's first
@@ -35,12 +43,20 @@
 //!   prompt's tokens and the output's placeholder, 0 or 1). Its own, but
 //!   not its output's total: counted, its output the estimate, its rate,
 //!   prompt and calibration none, as an ambiguous call's.
+//! - **A `Usage` under what streamed** is not its call's total either: a
+//!   stream whose body ends cleanly before its last event (no failure, no
+//!   cancel) ends whole to the daemon, and bills the residual placeholder
+//!   all the same. One whose output is under [`CALIB`]'s floor of the
+//!   streamed estimate (more than [`MAX_BYTES_PER_TOKEN`] streamed bytes a
+//!   token) makes its call inexact. Only ever a downgrade: a small whole
+//!   response (`1` after `OK`) stays exact.
 //! - **A turn** runs from `TurnStarted` to `Idle` (or an abort, an end):
 //!   its time to first token, its calls' `Usage` summed, and its average
 //!   rate (its calls' output over their stream time). It is *whole* when
 //!   seen from its start with every call of it told apart; else its
-//!   numbers are unknown. A call that ends without its `Usage`, ambiguous
-//!   or cut short is counted, its output only estimated.
+//!   numbers are unknown. A call that ends without its `Usage`, ambiguous,
+//!   cut short or under what streamed is counted, its output only
+//!   estimated; an unbounded one leaves the turn's count of calls unknown.
 //! - **An attach** ([`Pace::on_attached`]) keeps nothing of a turn or a
 //!   call: what was running may have ended, or another may run, unseen. It
 //!   reads the snapshot's replay (the turn's events since its last round,
@@ -76,6 +92,11 @@ const MIN_STREAM: f64 = 0.05;
 pub(crate) const MIN_SPAN: Duration = Duration::from_millis(500);
 /// The calibration's bounds (real over estimated tokens).
 const CALIB: (f64, f64) = (0.25, 4.0);
+/// The most streamed bytes a billed output token may stand for: the
+/// calibration's floor, a quarter of the estimate (natural text and code
+/// run 3 to 5 bytes a token, CJK about 3). A `Usage` billing fewer
+/// tokens than its call's bytes over this is not the call's total.
+pub(crate) const MAX_BYTES_PER_TOKEN: f64 = BYTES_PER_TOKEN / CALIB.0;
 
 /// When something happened: on this desk's clock (an event heard live),
 /// and on the daemon's (its envelope's `ts`, when it sent one). A replayed
@@ -151,6 +172,9 @@ pub struct Turn {
     /// their output, estimated and calibrated.
     pub unreported: u32,
     unreported_est: f64,
+    /// A call of it was unbounded (no `ResponseStart`): how many requests
+    /// it made can't be told.
+    pub unbounded: bool,
     /// Seen from its start, every call of it told apart: its numbers are
     /// its own and complete.
     pub whole: bool,
@@ -172,6 +196,7 @@ impl Turn {
             calls: 0,
             unreported: 0,
             unreported_est: 0.,
+            unbounded: false,
             whole: started.is_some(),
             streamed: 0,
             stream_secs: 0.,
@@ -197,8 +222,10 @@ impl Turn {
 struct Call {
     /// Its first output (`None`: none yet).
     first: Option<Stamp>,
-    /// Estimated tokens so far (calibrated as they came).
+    /// Estimated tokens so far (calibrated as they came), and the bytes
+    /// they were estimated from.
     est: f64,
+    bytes: u64,
     /// Seen from its start.
     whole: bool,
     /// The one `Usage` heard while it is open: its own if it ends so.
@@ -207,6 +234,9 @@ struct Call {
     /// told apart), or it was cut short with one (that one may be the
     /// residual): it ends with none.
     inexact: bool,
+    /// Opened by its output, no `ResponseStart` (and not an attach's lost
+    /// middle): requests may have started inside it unseen.
+    unbounded: bool,
 }
 
 /// The last call that ended: its real rate, or none to be had.
@@ -219,6 +249,8 @@ pub enum Latest {
     /// It ended untimed: seen from its middle, a burst, without its
     /// `Usage`.
     Untimed,
+    /// It was unbounded: no call's rate to be had.
+    Unbounded,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -249,6 +281,12 @@ pub struct Pace {
     pub confirmed_rev: u64,
     /// Moves with each call opened.
     pub opened: u64,
+}
+
+/// Whether a `Usage`'s output may be its call's total: no fewer tokens
+/// than the call's streamed bytes over [`MAX_BYTES_PER_TOKEN`].
+fn plausible(output: u64, bytes: u64) -> bool {
+    output as f64 * MAX_BYTES_PER_TOKEN >= bytes as f64
 }
 
 /// Whether a `Usage` may be the session's own call's: not when it names
@@ -306,7 +344,7 @@ impl Pace {
                 // not), this one opens.
                 LlmEvent::ResponseStart => {
                     self.close();
-                    self.open();
+                    self.open(true);
                 }
                 // A retry: the attempt was cut short.
                 LlmEvent::ResponseReset => self.cut(),
@@ -337,19 +375,20 @@ impl Pace {
     }
 
     /// A call opens (a turn with it, if none was seen to start: one running
-    /// at the attach).
-    fn open(&mut self) {
+    /// at the attach): by its `ResponseStart` (`started`), or its output.
+    fn open(&mut self, started: bool) {
         if self.turn.is_none() {
             self.turn = Some(Turn::new(None));
             self.rev += 1;
         }
-        self.call = Some(Call { first: None, est: 0., whole: !self.lost, held: None, inexact: false });
+        let whole = !self.lost;
+        self.call = Some(Call { first: None, est: 0., bytes: 0, whole, held: None, inexact: false, unbounded: whole && !started });
         self.opened += 1;
     }
 
     fn delta(&mut self, bytes: usize, at: Stamp, now: Option<Instant>) {
         if self.call.is_none() {
-            self.open();
+            self.open(false);
         }
         let k = self.k();
         let c = self.call.as_mut().expect("a call");
@@ -360,6 +399,7 @@ impl Pace {
         }
         let tok = bytes as f64 / BYTES_PER_TOKEN;
         c.est += tok * k;
+        c.bytes += bytes as u64;
         if c.first.is_none() {
             c.first = Some(at);
             // A call's rate is its own: the window starts again (the
@@ -431,11 +471,13 @@ impl Pace {
         }
         self.rev += 1;
         let Some(t) = self.turn.as_mut() else { return };
-        // An inexact call holds none.
-        let Some((used, at)) = c.held else {
+        // An inexact call holds none; an unbounded one has none of its own;
+        // one under what streamed is not its total.
+        let Some((used, at)) = c.held.filter(|(u, _)| !c.unbounded && plausible(u.output, c.bytes)) else {
             t.unreported += 1;
             t.unreported_est += c.est;
-            self.latest = Latest::Untimed;
+            t.unbounded |= c.unbounded;
+            self.latest = if c.unbounded { Latest::Unbounded } else { Latest::Untimed };
             return;
         };
         t.used.add(used);
@@ -455,7 +497,7 @@ impl Pace {
             }
         };
         // Calibrated by a call seen whole only (its estimate is its own).
-        let raw = c.est / self.k();
+        let raw = c.bytes as f64 / BYTES_PER_TOKEN;
         if c.whole && raw >= 8. && used.output > 0 {
             let r = (used.output as f64 / raw).clamp(CALIB.0, CALIB.1);
             self.calib = if self.calib == 0. { r } else { 0.5 * self.calib + 0.5 * r };
@@ -553,6 +595,12 @@ impl Pace {
     /// A call is open.
     pub fn call_open(&self) -> bool {
         self.call.is_some()
+    }
+
+    /// The open call is unbounded: its live rate is the stream's, not a
+    /// call's.
+    pub fn call_unbounded(&self) -> bool {
+        self.call.is_some_and(|c| c.unbounded)
     }
 
     /// The last turn that ended.

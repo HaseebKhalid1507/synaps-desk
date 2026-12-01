@@ -191,8 +191,8 @@ pub(crate) fn secs(s: f64) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shown {
     pub(crate) state: State,
-    /// The output rate, its note (`≈ live`, `last call`), and whether it
-    /// is the estimate.
+    /// The output rate, its note (`≈ live`, `≈ stream`, `last call`), and
+    /// whether it is the estimate.
     pub(crate) speed: String,
     pub(crate) speed_note: &'static str,
     pub(crate) speed_est: bool,
@@ -230,11 +230,14 @@ impl Shown {
             State::Idle
         };
         // Streaming: the call's own estimate (none in its first half
-        // second); else the last call's real rate, or none to be had.
+        // second; an unbounded call's is the stream's, said so); else the
+        // last call's real rate, or none to be had.
         let (speed, speed_note, speed_est) = match (live, p.latest) {
+            (true, _) if p.call_unbounded() => (rate(p.rate(now)), "≈ stream", true),
             (true, _) => (rate(p.rate(now)), "≈ live", true),
             (false, Latest::Timed(r)) => (rate(Some(r)), "last call", false),
             (false, Latest::Untimed) => (rate(None), "last call", false),
+            (false, Latest::Unbounded) => (rate(None), "no call boundaries", false),
             (false, Latest::None) => (rate(None), "no call timed yet", false),
         };
         let turn = p.turn().filter(|t| t.whole);
@@ -244,7 +247,10 @@ impl Shown {
             (false, None) => DASH.into(),
         };
         let avg = turn.and_then(|t| t.avg()).map_or_else(|| DASH.into(), |a| format!("{a:.1} tok/s"));
-        let calls = turn.map_or_else(|| DASH.into(), |t| (t.calls + t.unreported).to_string());
+        // Told only where every request of the turn was: none unbounded,
+        // and one at least (a silent request, unbounded, is no event).
+        let calls = turn.filter(|t| !t.unbounded).map(|t| t.calls + t.unreported).filter(|&n| n > 0);
+        let calls = calls.map_or_else(|| DASH.into(), |n| n.to_string());
         let turn_label = if p.running() { label::THIS_TURN } else { label::LAST_TURN };
         let streaming_out = (!seen).then(|| p.call_out()).flatten().filter(|_| p.running());
         let turn = match turn {

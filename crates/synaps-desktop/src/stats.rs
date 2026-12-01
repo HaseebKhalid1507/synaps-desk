@@ -294,7 +294,7 @@ impl Stats {
     /// A call that opens keeps the history and the system prompt as they
     /// are; one that ends with its own `Usage` measured that prompt: the
     /// gauge's, and the breakdown's with what was kept. One that ends
-    /// otherwise (without it, ambiguous) measured nothing.
+    /// otherwise (without it, inexact, unbounded) measured nothing.
     pub fn pace_event(&mut self, ev: &SessionEvent, raw: &Value, ts: &str, now: std::time::Instant) {
         let model = self.view.as_ref().map(|v| v.model.as_str());
         let (opened, confirmed) = (self.pace.opened, self.pace.confirmed_rev);
