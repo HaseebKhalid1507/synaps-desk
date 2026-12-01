@@ -218,10 +218,12 @@ fn phosphor_is_the_mocks() {
 /// Phosphor's choice in Settings (Shady #128 P2): the mock's running still
 /// (which lights no cell whole, its brightest 0.71) with its brightest
 /// cell lit whole, so its structural stroke reads at `MARK` as painted;
-/// every other cell its share of the brightest, the unlit ones still at
-/// the floor; the same nine places and the same glow. Settings' only:
-/// the app's still stays the mock's (`phosphor_is_the_mocks`), and Lock's
-/// and Trace's previews are their stills.
+/// every other cell its share of the brightest (the mock's light ÷
+/// 0.7062, before the floor: the top-left, 0.124 in the mock and drawn at
+/// the floor there, is 0.176 here), the unlit ones still at the floor;
+/// the same nine places and the same glow. Settings' only: the app's
+/// still stays the mock's (`phosphor_is_the_mocks`), and Lock's and
+/// Trace's previews are their stills.
 #[test]
 fn phosphors_preview_is_its_still_lit_whole() {
     use crate::phosphor::UNLIT;
@@ -261,10 +263,14 @@ fn phosphors_preview_is_its_still_lit_whole() {
                 let (was, now) = (a[k].1, b[k].1);
                 if f64::from(was) > UNLIT + 1e-4 {
                     assert!((now - was / top).abs() < 1e-3, "{n} px cell {k}: {was} of {top}, so {}, not {now}", was / top);
-                } else {
-                    assert!(f64::from(now) >= UNLIT - 1e-4 && now <= (UNLIT as f32) / top + 1e-3, "{n} px cell {k}: unlit, {now}");
                 }
             }
+            // Row by row: the mock's head at 2.4 round the rim
+            // (`exp(-d / 1.15)` behind it, `(d - 7)^1.6` ahead), the centre
+            // 0.6; each ÷ 0.7062, then the floor.
+            let want = [0.1756, 0.4191, 1., UNLIT as f32, 0.8496, 0.3269, UNLIT as f32, UNLIT as f32, UNLIT as f32];
+            let now: Vec<f32> = b.iter().map(|c| c.1).collect();
+            assert!(now.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-3), "{n} px: the cells {now:?}, not {want:?}");
         }
     }
 }
