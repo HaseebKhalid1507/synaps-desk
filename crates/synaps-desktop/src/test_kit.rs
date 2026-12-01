@@ -60,6 +60,8 @@ mod keys_tests;
 mod motion_owner_tests;
 #[path = "narrow_tests.rs"]
 mod narrow_tests;
+#[path = "pane_cache_tests.rs"]
+mod pane_cache_tests;
 #[path = "rail_wishes_ui_tests.rs"]
 mod rail_wishes_ui_tests;
 #[path = "remember_tests.rs"]
