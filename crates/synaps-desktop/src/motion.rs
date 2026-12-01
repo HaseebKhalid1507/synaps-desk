@@ -1241,8 +1241,17 @@ pub(crate) struct Motion {
     beat_next: Cell<Option<Instant>>,
     /// Frames the beat layer painted (tests, the bench).
     pub(crate) layer_paints: Cell<u64>,
-    /// Window draws: the root's paint, every frame (tests).
+    /// Window draws: the root's paint, every frame (a view pane's cache
+    /// reads it: [`Motion::pane_cache_holds`]; tests).
     pub(crate) window_paints: Cell<u64>,
+    /// `window_paints` as the app's view last rendered (its frame).
+    app_drew_at: Cell<Option<u64>>,
+    /// This frame of the app's: the window's last draw was the app's last
+    /// frame (no draw replayed the app's view between).
+    pane_cache: Cell<bool>,
+    /// A view pane drawn uncached, its cache broken by a replay (tests).
+    #[cfg(test)]
+    pub(crate) pane_uncached: Cell<u64>,
     /// Settings pane renders, and the list items it built (tests).
     pub(crate) pane_renders: Cell<u64>,
     pub(crate) item_builds: Cell<u64>,
@@ -1615,6 +1624,10 @@ impl Motion {
             beat_next: Cell::new(None),
             layer_paints: Cell::new(0),
             window_paints: Cell::new(0),
+            app_drew_at: Cell::new(None),
+            pane_cache: Cell::new(false),
+            #[cfg(test)]
+            pane_uncached: Cell::new(0),
             pane_renders: Cell::new(0),
             item_builds: Cell::new(0),
             #[cfg(test)]
@@ -1798,6 +1811,10 @@ impl Motion {
         let frame = self.frame.get() + 1;
         self.frame.set(frame);
         self.in_frame.set(true);
+        // The app's last frame was the window's last draw: nothing replayed
+        // the app's view since ([`Motion::pane_cache_holds`]).
+        let draw = self.window_paints.get();
+        self.pane_cache.set(self.app_drew_at.replace(Some(draw)).is_some_and(|last| last + 1 == draw));
         self.display.set(false);
         self.next.set(None);
         // The view panes' changes still to come: asked for when each last
@@ -1948,6 +1965,22 @@ impl Motion {
     /// items), or (`None`) the app's.
     pub(crate) fn in_pane(&self, slot: Option<usize>) {
         self.pane.set(slot);
+    }
+
+    /// Whether a view pane drawn apart may replay its cache this frame of
+    /// the app's: only when the window's last draw was the app's last frame.
+    /// GPUI replays a cached view by the ranges it recorded where it last
+    /// drew (gpui-pre 0.3.12 `view.rs:556–561`, `:640–647`), read against
+    /// the window's last frame (`window.rs:4244–4349`). The pane is a cached
+    /// view inside the app's: a draw that replays the app's view (a beat's)
+    /// replays the pane with it and leaves the pane's record as it was. What
+    /// isn't in the app's cache may differ between the two frames (a
+    /// tooltip shapes its text in its first frame only), so the record can
+    /// point past the last frame's (bella, `6b5c34c`: line 6 of 5, an abort
+    /// in `reuse_layouts`). Not holding, the pane draws uncached: its record
+    /// goes, and the next frame records it afresh.
+    pub(crate) fn pane_cache_holds(&self) -> bool {
+        self.pane_cache.get()
     }
 
     /// Something in view pane `slot` moved as it drew: its next frame (it
@@ -3637,6 +3670,32 @@ mod tests {
     /// cuts itself out of every site recorded so far. A site's clip keeps
     /// what is beside the ground (above, below, left, right), the pieces
     /// its glyph can reach; a glyph wholly under it goes; one in another
+    /// A view pane's cache (bella, `6b5c34c`): it holds for the app's frame
+    /// only when the window's last draw was the app's last frame; a draw
+    /// between (a beat's, the app's view replayed) breaks it, and the app's
+    /// first frame has none.
+    #[test]
+    fn the_apps_frame_knows_a_draw_replayed_it() {
+        let m = Motion::new(Instant::now());
+        let t = Instant::now();
+        let frame = |m: &Motion| {
+            m.begin_frame(Level::Full, false, t);
+            m.pane_cache_holds()
+        };
+        let drawn = |m: &Motion, n: u64| m.window_paints.set(m.window_paints.get() + n);
+        assert!(!frame(&m), "the first frame: nothing recorded");
+        drawn(&m, 1);
+        assert!(frame(&m), "the app's frame after its own");
+        drawn(&m, 1);
+        assert!(frame(&m), "and the next");
+        drawn(&m, 2);
+        assert!(!frame(&m), "after its draw and a beat's");
+        drawn(&m, 1);
+        assert!(frame(&m), "back after one of its own");
+        drawn(&m, 6);
+        assert!(!frame(&m), "after five beats");
+    }
+
     /// clip, or recorded after it (the row's own), is untouched.
     #[test]
     fn a_cover_cuts_itself_out_of_the_sites_drawn_before_it() {
