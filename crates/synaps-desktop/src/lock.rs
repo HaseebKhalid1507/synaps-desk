@@ -1,4 +1,4 @@
-//! Lock (spinners/NOTES.md "Port spec v2" §4; the default style): a
+//! Lock (spinners/NOTES.md "Port spec v2" §4): a
 //! reticle. Every state is a different thing the same object does, so the
 //! states read from the motion with the colour taken away: the brackets
 //! turn for a tool, hunt on the diagonal while it thinks, hold round the

@@ -3763,8 +3763,9 @@ fn beats_repaint_only_the_layer(cx: &mut TestAppContext) {
     let (f0, l0) = frames(cx, &view);
     let p0 = view.read_with(cx, |v, _| v.fx.painted.borrow().len());
     // The timers armed (each once, however many ticks it waits): the
-    // indicators' pose changes (Lock, the default: 6 a 5-beat step, 9.6 a
-    // second) wake only the layer; only the clocks' second wakes the app.
+    // indicators' pose changes (the default style's; Lock's are 6 a 5-beat
+    // step, 9.6 a second) wake only the layer; only the clocks' second
+    // wakes the app.
     let mut armed = Vec::new();
     for _ in 0..16 {
         let a = view.read_with(cx, |v, _| v.fx.pending().1.zip(v.fx.wakes()));
