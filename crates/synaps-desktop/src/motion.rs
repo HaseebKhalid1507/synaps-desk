@@ -1249,6 +1249,9 @@ pub(crate) struct Motion {
     /// This frame of the app's: the window's last draw was the app's last
     /// frame (no draw replayed the app's view between).
     pane_cache: Cell<bool>,
+    /// A view pane drawn uncached, its cache broken by a replay (tests).
+    #[cfg(test)]
+    pub(crate) pane_uncached: Cell<u64>,
     /// Settings pane renders, and the list items it built (tests).
     pub(crate) pane_renders: Cell<u64>,
     pub(crate) item_builds: Cell<u64>,
@@ -1623,6 +1626,8 @@ impl Motion {
             window_paints: Cell::new(0),
             app_drew_at: Cell::new(None),
             pane_cache: Cell::new(false),
+            #[cfg(test)]
+            pane_uncached: Cell::new(0),
             pane_renders: Cell::new(0),
             item_builds: Cell::new(0),
             #[cfg(test)]
