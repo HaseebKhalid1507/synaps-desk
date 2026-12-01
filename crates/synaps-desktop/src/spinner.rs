@@ -604,8 +604,8 @@ mod tests {
         assert_eq!(SpinnerStyle::resolve(None, Some("phosphor")).0, SpinnerStyle::Phosphor);
         assert_eq!(SpinnerStyle::resolve(Some(" Lock "), Some("phosphor")).0, SpinnerStyle::Lock, "the run's wins");
         assert_eq!(SpinnerStyle::resolve(Some("trace"), Some("phosphor")).0, SpinnerStyle::Trace);
-        assert_eq!(SpinnerStyle::resolve(None, Some("Shift")).0, SpinnerStyle::Lock, "retired");
-        assert_eq!(SpinnerStyle::resolve(None, Some("signal")).0, SpinnerStyle::Lock, "retired");
+        assert_eq!(SpinnerStyle::resolve(None, Some("Shift")), (SpinnerStyle::Phosphor, vec![]), "retired: the default");
+        assert_eq!(SpinnerStyle::resolve(None, Some("signal")), (SpinnerStyle::Phosphor, vec![]), "retired: the default");
         let (s, said) = SpinnerStyle::resolve(Some("comet"), Some("trace"));
         assert_eq!(s, SpinnerStyle::Trace, "a name it doesn't know: the file's");
         assert_eq!(said, vec![format!("{ENV} takes phosphor, lock, trace: comet")]);
@@ -623,8 +623,9 @@ mod tests {
 
     /// What the next launch reads (`main.rs`: [`crate::theme::load_str`],
     /// then [`SpinnerStyle::resolve`]): no file, no key (a reset takes it
-    /// out), `null` and `""` are unset, the default; a saved `lock`, written
-    /// while Lock was the default, stays Lock.
+    /// out), `null` and `""` are unset, the default, and so is a retired
+    /// `shift` or `signal`; a saved `lock`, written while Lock was the
+    /// default, stays Lock.
     #[test]
     fn an_unset_spinner_launches_phosphor_and_a_saved_lock_stays() {
         let home = crate::theme::test_home::own("spinner-default");
@@ -636,6 +637,8 @@ mod tests {
             ("{}", SpinnerStyle::Phosphor),
             (r#"{"spinner": null}"#, SpinnerStyle::Phosphor),
             (r#"{"spinner": ""}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": "shift"}"#, SpinnerStyle::Phosphor),
+            (r#"{"spinner": "signal"}"#, SpinnerStyle::Phosphor),
             (r#"{"spinner": "lock"}"#, SpinnerStyle::Lock),
             (r#"{"spinner": "phosphor"}"#, SpinnerStyle::Phosphor),
             (r#"{"spinner": "trace"}"#, SpinnerStyle::Trace),
