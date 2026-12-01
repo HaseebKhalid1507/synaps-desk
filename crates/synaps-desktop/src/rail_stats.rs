@@ -19,9 +19,17 @@
 //! the store and its numbers' generations, the panel's look, the folds),
 //! checked as the app is told of a change (an observer, before the frame:
 //! the same frame), and on its own tick, [`TICK`] (4 Hz), only while a
-//! call streams and the section is drawn ([`crate::pace::Pace::live`]).
-//! A stream's deltas never draw it. At rest it has no timer. Nothing in it
-//! animates: a number steps, at every motion level.
+//! call streams and the section is in the panel's view
+//! ([`crate::pace::Pace::live`], [`Slot::shown`]): scrolled out of it, it
+//! neither ticks nor draws; back in it, the frame that shows it starts the
+//! tick. A stream's deltas never draw it. At rest it has no timer.
+//! Nothing in it animates: a number steps, at every motion level.
+//!
+//! **The pointer.** The section takes it only on its rows that act (its
+//! fold, its breakdown's, its tooltips), all inside its padding: over the
+//! rest the pointer is over the panel under it, so the panel's hover, its
+//! wheel and its scrollbar (whose strip lies under the section's right
+//! edge) work there as anywhere in the panel.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -35,6 +43,7 @@ use crate::contents::{Breakdown, Part};
 use crate::fonts::{label, size};
 use crate::glyph;
 use crate::live::LiveId;
+use crate::pace::Latest;
 use crate::stats::{Stats, compact};
 use crate::theme::{self, Palette};
 
@@ -202,8 +211,11 @@ pub(crate) struct Shown {
 }
 
 impl Shown {
+    /// Every number of the turn shown is that turn's, every number of a
+    /// call that call's: none is borrowed from one before. A turn not seen
+    /// whole ([`crate::pace::Turn::whole`]) has none.
     pub(crate) fn of(s: &Stats, now: Instant, seen: bool) -> Self {
-        let p = &s.pace;
+        let p = &s.pace.settled(now);
         let live = !seen && p.streaming(now);
         let waiting = !seen && p.waiting();
         let state = if seen {
@@ -217,34 +229,32 @@ impl Shown {
         } else {
             State::Idle
         };
-        // Streaming: the call's estimate (its first half second: the last
-        // call's, as the estimate); else the last call's real rate.
-        let (speed, speed_note, speed_est) = match (live, live.then(|| p.rate(now)).flatten(), p.last_call) {
-            (true, r, last) => (rate(r.or(last)), "≈ live", true),
-            (false, _, Some(r)) => (rate(Some(r)), "last call", false),
-            (false, _, None) => (rate(None), "no call timed yet", false),
+        // Streaming: the call's own estimate (none in its first half
+        // second); else the last call's real rate, or none to be had.
+        let (speed, speed_note, speed_est) = match (live, p.latest) {
+            (true, _) => (rate(p.rate(now)), "≈ live", true),
+            (false, Latest::Timed(r)) => (rate(Some(r)), "last call", false),
+            (false, Latest::Untimed) => (rate(None), "last call", false),
+            (false, Latest::None) => (rate(None), "no call timed yet", false),
         };
-        let turn = p.turn();
+        let turn = p.turn().filter(|t| t.whole);
         let ttft = match (waiting, turn.and_then(|t| t.ttft)) {
             (true, _) => "…".into(),
             (false, Some(t)) => secs(t),
             (false, None) => DASH.into(),
         };
-        let avg = p
-            .turn()
-            .and_then(|t| t.avg())
-            .or_else(|| p.last_turn().and_then(|t| t.avg()))
-            .map_or_else(|| DASH.into(), |a| format!("{a:.1} tok/s"));
-        let calls = turn.map_or_else(|| DASH.into(), |t| t.calls.to_string());
+        let avg = turn.and_then(|t| t.avg()).map_or_else(|| DASH.into(), |a| format!("{a:.1} tok/s"));
+        let calls = turn.map_or_else(|| DASH.into(), |t| (t.calls + t.unreported).to_string());
         let turn_label = if p.running() { label::THIS_TURN } else { label::LAST_TURN };
         let streaming_out = (!seen).then(|| p.call_out()).flatten().filter(|_| p.running());
         let turn = match turn {
             Some(t) => {
-                let out = match streaming_out {
-                    Some(o) => format!("≈{}", compact(t.used.output + o)),
-                    None => compact(t.used.output),
-                };
-                [compact(t.used.input), out, compact(t.used.cache_read), compact(t.used.cache_write)]
+                // Output not said by a `Usage` (the call streaming, calls that
+                // ended without one) is the estimate; their prompts unknown.
+                let est = streaming_out.unwrap_or(0) + t.unreported_out();
+                let out = if est > 0 || t.unreported > 0 { format!("≈{}", compact(t.used.output + est)) } else { compact(t.used.output) };
+                let known = |n: u64| if t.unreported > 0 { DASH.into() } else { compact(n) };
+                [known(t.used.input), out, known(t.used.cache_read), known(t.used.cache_write)]
             }
             None => std::array::from_fn(|_| DASH.into()),
         };
@@ -313,6 +323,14 @@ impl Slot {
         self.of.set(None);
     }
 
+    /// In the panel's view: laid out, and not wholly outside its clip
+    /// (scrolled out of it, under a folding panel's edge). A place laid out
+    /// out of sight is kept (the panel scrolls by it) but draws and ticks
+    /// nothing.
+    pub(crate) fn shown(&self) -> bool {
+        self.at.get().is_some_and(|(b, m)| b.intersects(&m.bounds))
+    }
+
     /// Tests: where it was laid out.
     #[cfg(test)]
     pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
@@ -347,10 +365,9 @@ impl AppView {
         let detached = l.stats.detached && l.active.is_none();
         let faded = detached || self.opening();
         let key = Key { live, gens: (l.stats.rev, l.stats.pace.rev), faded, ui: self.stats_ui, p: theme::palette(cx) };
-        // Ticking only where the last frame drew it (a folded panel, a
-        // view's tab: nothing to tick for).
-        let drawn = self.stats_slot.at.get().is_some();
-        (key, drawn && !faded && l.stats.pace.live(self.fx.clock()))
+        // Ticking only where the last frame showed it (a folded panel, a
+        // view's tab, scrolled out of the panel's view: nothing to tick for).
+        (key, self.stats_slot.shown() && !faded && l.stats.pace.live(self.fx.clock()))
     }
 
     /// The section's fold, or its breakdown's.
@@ -374,14 +391,15 @@ pub(crate) struct Key {
     p: Palette,
 }
 
-/// The section, drawn by the window's root at the app's [`Slot`].
+/// The section, drawn by the window's root at the app's [`Slot`], when it
+/// is in the panel's view.
 pub(crate) struct Port {
-    view: AnyView,
+    stats: Entity<RailStats>,
     slot: Rc<Slot>,
 }
 
 pub(crate) fn port(view: &Entity<RailStats>, slot: &Rc<Slot>) -> Port {
-    Port { view: AnyView::from(view.clone()), slot: slot.clone() }
+    Port { stats: view.clone(), slot: slot.clone() }
 }
 
 impl IntoElement for Port {
@@ -424,10 +442,17 @@ impl Element for Port {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        if !self.slot.shown() {
+            return None;
+        }
         let (b, mask) = self.slot.at.get()?;
+        // In sight this frame (scrolled back into the panel's view, say):
+        // its tick runs if its numbers move, with no event to start it.
+        self.stats.update(cx, |s, cx| s.arm(cx));
         // Cached: drawn again only when notified, or when its place or
         // clip moves (both are in GPUI's cache key).
-        let mut el = self.view.clone().cached(StyleRefinement::default().w(b.size.width).h(b.size.height)).into_any_element();
+        let mut el =
+            AnyView::from(self.stats.clone()).cached(StyleRefinement::default().w(b.size.width).h(b.size.height)).into_any_element();
         window.with_content_mask(Some(mask), |window| {
             el.prepaint_as_root(b.origin, b.size.into(), window, cx);
         });
@@ -488,12 +513,24 @@ impl RailStats {
         }
     }
 
+    /// Its tick, if its numbers move and none runs.
+    fn arm(&mut self, cx: &mut Context<Self>) {
+        if self.tick.is_none() && self.moving(cx) {
+            self.start(cx);
+        }
+    }
+
     fn start(&mut self, cx: &mut Context<Self>) {
         self.tick = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
+                // Out of the panel's view: it stops, drawing nothing; in
+                // it, it draws (the last time as its call goes still).
                 let go = this
                     .update(cx, |s, cx| {
+                        if !s.slot.shown() {
+                            return false;
+                        }
                         s.ticks += 1;
                         cx.notify();
                         s.moving(cx)
@@ -507,11 +544,12 @@ impl RailStats {
         }));
     }
 
-    /// Its numbers move on their own: drawn, of a store whose pace is live.
+    /// Its numbers move on their own: in the panel's view, of a store whose
+    /// pace is live.
     fn moving(&self, cx: &App) -> bool {
         let Some(app) = self.app.upgrade() else { return false };
         let a = app.read(cx);
-        self.slot.at.get().is_some()
+        self.slot.shown()
             && self
                 .slot
                 .of
@@ -572,8 +610,11 @@ impl RailStats {
             .border_b_1()
             .border_color(full.hair)
             .line_height(px(LINE))
-            .overflow_hidden()
-            .block_mouse_except_scroll();
+            .overflow_hidden();
+        // No hitbox of its own: the pointer over it is over the panel under
+        // it (the panel's hover, its wheel, its scrollbar's strip, which
+        // lies under the section's right edge); only its rows that act take
+        // it, inside its padding.
         for (line, mt, h) in lines {
             let row = h_flex().w_full().flex_none().mt(px(mt)).h(px(h)).items_center();
             col = col.child(self.line(line, row, &shown, parts.as_deref(), ui, p, cx));
@@ -708,19 +749,27 @@ impl RailStats {
                     .into_any_element()
             }
             Line::Note => {
-                let total = parts.and_then(|b| b.total);
-                let note = match total {
-                    Some(t) => format!("≈ text ÷ 4 · sums to {}", compact(t)),
-                    None => "≈ text ÷ 4 · no call yet".into(),
+                let (total, unpaired) = (parts.and_then(|b| b.total), parts.and_then(|b| b.unpaired));
+                let note = match (total, unpaired) {
+                    (Some(t), _) => format!("≈ text ÷ 4 · last call's {}", compact(t)),
+                    (None, Some(_)) => "≈ text ÷ 4 · history now".into(),
+                    (None, None) => "≈ text ÷ 4 · no call yet".into(),
                 };
-                let why = match total {
-                    Some(t) => format!(
-                        "Estimated: each part's text in bytes ÷ 4 (the daemon's own estimate), an image by its pixels. Scaled to the last model call's prompt ({}); what they don't cover is its last row: the tool definitions (and the system prompt, if the daemon didn't send it) and the estimates' error.",
+                const EST: &str = "Estimated: each part's text in bytes ÷ 4 (the daemon's own estimate), an image by its pixels.";
+                let why = match (total, unpaired) {
+                    (Some(t), _) => format!(
+                        "{EST} What the history held when the last model call's prompt ({}) was measured, scaled to it; what they don't cover is its last row: the tool definitions (and the system prompt, if the daemon didn't send it) and the estimates' error.",
                         compact(t)
                     ),
-                    None => "Estimated: each part's text in bytes ÷ 4 (the daemon's own estimate), an image by its pixels. No model call yet to scale them to.".into(),
+                    (None, Some(t)) => format!(
+                        "{EST} The history now, not scaled: the last model call's prompt ({}) was measured before this window had the history it held. The next call's prompt scales them.",
+                        compact(t)
+                    ),
+                    (None, None) => format!("{EST} No model call yet to scale them to."),
                 };
+                let sel = format!("live-note {note}");
                 row.id("live-parts-note")
+                    .debug_selector(move || sel.clone())
                     .child(mono(note, size::META, p.dim_ch).overflow_hidden().text_ellipsis())
                     .tooltip(move |window, cx| crate::overlay::tip(why.clone(), window, cx))
                     .into_any_element()

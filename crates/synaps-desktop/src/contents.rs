@@ -347,6 +347,9 @@ pub(crate) struct Breakdown {
     pub(crate) system_known: bool,
     /// The estimates were scaled down by this (1: they fit under the total).
     pub(crate) scale: f64,
+    /// Not scaled: the last call's prompt, measured before this desk had
+    /// the history it held (an attach's replay said it).
+    pub(crate) unpaired: Option<u64>,
 }
 
 /// The breakdown of `c`, the system prompt `system` (estimated tokens,
@@ -386,7 +389,7 @@ pub(crate) fn breakdown(c: &Contents, system: Option<u64>, total: Option<u64>) -
         .map(|(part, tokens)| Row { part, tokens, share: if sum > 0 { tokens as f64 / sum as f64 } else { 0. } })
         .collect();
     let top = c.top.iter().map(|b| Big { label: b.label.clone(), tokens: (b.tokens as f64 * scale).round() as u64 }).collect();
-    Breakdown { total, sum, rows, top, system_known: system.is_some(), scale }
+    Breakdown { total, sum, rows, top, system_known: system.is_some(), scale, unpaired: None }
 }
 
 #[cfg(test)]

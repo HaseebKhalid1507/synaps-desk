@@ -322,14 +322,23 @@ fn the_place_is_the_sections_height(cx: &mut TestAppContext) {
 }
 
 /// The breakdown: each part `≈`, its rows adding up to the last call's
-/// prompt (the demo's `Usage`), what the estimates don't cover one row,
-/// the biggest tool results under theirs.
+/// prompt (a live call's `Usage`: the attach's replayed one came before a
+/// history this window never had, so it scales nothing), what the
+/// estimates don't cover one row, the biggest tool results under theirs.
 #[gpui_kit::test]
 fn the_breakdown_adds_up_to_the_real_total(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Off);
     click(cx, w, "live-parts-toggle");
     let b = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
-    let total = b.total.expect("the demo's attach said a call's prompt");
+    assert_eq!((b.total, b.unpaired.is_some()), (None, true), "the attach's total: not scaled to");
+    assert!(has(cx, w, "live-note ≈ text ÷ 4 · history now".into()));
+    heard(cx, w, &view, vec![started(), text(400)]);
+    wait(cx, w, &view, 600);
+    heard(cx, w, &view, vec![text(400), usage(300), idle()]);
+    let b = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
+    let total = b.total.expect("a live call measured its prompt");
+    assert_eq!(total, 1200 + 90_000 + 2_100);
+    assert!(has(cx, w, "live-note ≈ text ÷ 4 · last call's 93.3k".into()));
     assert_eq!(b.rows.iter().map(|r| r.tokens).sum::<u64>(), total);
     assert!(b.rows.iter().any(|r| r.part == crate::contents::Part::ToolResults), "{b:?}");
     for r in &b.rows {

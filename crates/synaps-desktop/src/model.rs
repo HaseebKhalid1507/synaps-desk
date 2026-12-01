@@ -2107,7 +2107,7 @@ impl Model {
                 // the cache's identity): its cache is asked again.
                 let news = self.lives[lid].stats.on_session(&event, &raw);
                 let now = self.now.unwrap_or_else(std::time::Instant::now);
-                self.lives[lid].stats.pace.on_event(&event, &raw, &ts, now);
+                self.lives[lid].stats.pace_event(&event, &raw, &ts, now);
                 if news != crate::stats::CacheNews::Nothing && self.cache_expiry {
                     self.ask_panel(lid, attach_seq, &mut effects);
                 } else if raw["ev"] == "setting_changed" && raw["applied"]["ok"] != false {

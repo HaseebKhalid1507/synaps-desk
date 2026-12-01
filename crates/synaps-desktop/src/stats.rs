@@ -109,7 +109,7 @@ impl RuntimeInfo {
 
 /// The same model, with or without a `provider/` prefix. For telling a
 /// side call's usage from the session's, never for the cache.
-fn same_model(a: &str, b: &str) -> bool {
+pub(crate) fn same_model(a: &str, b: &str) -> bool {
     let bare = |m: &str| m.rsplit_once('/').map_or(m, |(_, m)| m).to_string();
     a == b || bare(a) == bare(b)
 }
@@ -170,21 +170,31 @@ pub struct Stats {
     /// (the daemon refused the query, or lost it, since) keep neither.
     pub cache_epoch: u64,
     /// Its output's pace ([`crate::pace`]): fed by the model with each live
-    /// event (never a replay); kept across a re-attach of the same session.
+    /// event ([`Stats::pace_event`]), and an attach's replay; only its
+    /// calibration carries across a re-attach of the same session.
     pub pace: crate::pace::Pace,
     /// What its context holds, by kind ([`crate::contents`]).
     pub contents: crate::contents::Contents,
-    /// The breakdown last made from `contents` (the LIVE section's, made
-    /// only while it is drawn open): its inputs, and it.
+    /// What the history held when a live call's `Usage` measured its prompt
+    /// (`context`, then): the breakdown's parts are of that moment, never
+    /// of a history newer than the total they are scaled to. `None`: no
+    /// prompt measured since the attach (a replayed `Usage` came after a
+    /// history this desk never had).
+    pub measured: Option<(crate::contents::Contents, u64)>,
+    /// Moves with `measured`.
+    pub measured_rev: u64,
+    /// The breakdown last made (the LIVE section's, made only while it is
+    /// drawn open): its inputs, and it.
     pub breakdown: std::cell::RefCell<Option<(BreakdownKey, std::sync::Arc<crate::contents::Breakdown>)>>,
     /// Moves on every change but a streamed delta: the LIVE section draws
     /// again for it ([`crate::rail_stats`]).
     pub rev: u64,
 }
 
-/// What a breakdown is made from: the history's revision, the system
-/// prompt's tokens and the last call's prompt.
-pub type BreakdownKey = (u64, Option<u64>, Option<u64>);
+/// What a breakdown is made from: the measured prompt's revision (paired
+/// with its total) or the history's (not), the system prompt's tokens and
+/// the last call's prompt.
+pub type BreakdownKey = (bool, u64, Option<u64>, Option<u64>);
 
 /// What a live event says of the session's prompt cache ([`Stats::on_session`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,7 +229,7 @@ impl Stats {
         let tokens = Tokens::conversation(&a.conversation.tokens, &a.conversation.keepwarm_tokens);
         let (warm, expiry) = if same { (self.warm.take(), self.expiry.take()) } else { (None, None) };
         let cache_epoch = self.cache_epoch;
-        let pace = if same { std::mem::take(&mut self.pace) } else { crate::pace::Pace::default() };
+        let pace = std::mem::take(&mut self.pace);
         let mut contents = std::mem::take(&mut self.contents);
         contents.reset(&a.conversation.api_messages);
         *self = Stats {
@@ -240,9 +250,13 @@ impl Stats {
             cache_epoch,
             pace,
             contents,
+            measured: None,
+            measured_rev: self.measured_rev + 1,
             breakdown: Default::default(),
             rev: self.rev + 1,
         };
+        let model = self.view.as_ref().map(|v| v.model.clone());
+        self.pace.on_attached(a, same, model.as_deref());
         self.subagents.replaying(true);
         for env in &a.replay {
             if let Ok(ev) = env.decode() {
@@ -250,6 +264,19 @@ impl Stats {
             }
         }
         self.subagents.replaying(false);
+    }
+
+    /// A live event's pace ([`crate::pace`]), after [`Stats::on_session`]:
+    /// a `Usage` taken as the streaming call's measured its prompt, so the
+    /// history is kept as it was then, with its total.
+    pub fn pace_event(&mut self, ev: &SessionEvent, raw: &Value, ts: &str, now: std::time::Instant) {
+        let model = self.view.as_ref().map(|v| v.model.as_str());
+        if self.pace.on_event(ev, raw, ts, now, model)
+            && let Some(total) = self.context
+        {
+            self.measured = Some((self.contents.clone(), total));
+            self.measured_rev += 1;
+        }
     }
 
     /// The attachment ended.
@@ -357,21 +384,31 @@ impl Stats {
         }
     }
 
-    /// The context's breakdown ([`crate::contents::breakdown`]): made again
-    /// only when what it is made of changed (the history, the last call's
-    /// prompt, the system prompt), never per frame.
+    /// The context's breakdown ([`crate::contents::breakdown`]): the
+    /// history as it was when the last call's prompt was measured, scaled
+    /// to that total; with none measured since the attach, the history now,
+    /// estimated and not scaled. Made again only when what it is made of
+    /// changed, never per frame.
     pub fn breakdown(&self) -> std::sync::Arc<crate::contents::Breakdown> {
         let system = self
             .view
             .as_ref()
             .and_then(|v| v.prompt_tokens.or_else(|| v.system_prompt.as_ref().map(|s| (s.len() as u64).div_ceil(crate::contents::BYTES))));
-        let key = (self.contents.rev, system, self.context);
+        let paired = self.measured.as_ref().filter(|(_, t)| Some(*t) == self.context);
+        let key = match paired {
+            Some(_) => (true, self.measured_rev, system, self.context),
+            None => (false, self.contents.rev, system, self.context),
+        };
         if let Some((k, b)) = self.breakdown.borrow().as_ref()
             && *k == key
         {
             return b.clone();
         }
-        let b = std::sync::Arc::new(crate::contents::breakdown(&self.contents, system, self.context));
+        let b = match paired {
+            Some((c, t)) => crate::contents::breakdown(c, system, Some(*t)),
+            None => crate::contents::Breakdown { unpaired: self.context, ..crate::contents::breakdown(&self.contents, system, None) },
+        };
+        let b = std::sync::Arc::new(b);
         *self.breakdown.borrow_mut() = Some((key, b.clone()));
         b
     }
