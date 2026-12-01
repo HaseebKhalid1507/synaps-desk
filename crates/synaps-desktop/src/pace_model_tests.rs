@@ -784,14 +784,16 @@ fn tool_started() -> Value {
 
 /// Shady's R3-A: a response streams (110 estimated, × 2), or nothing yet;
 /// its stream dies before its end, the engine bills its residual `Usage`
-/// (output 0 or 1), and the turn ends aborted or failed. The call is
-/// counted; its output the estimate (`—`, none streamed), its prompt and
-/// cache unknown, its rate and the turn's average none; it calibrates
-/// nothing (the next call's estimate as after the first turn) and
-/// measures no prompt.
+/// (output 0 or 1), and the turn ends aborted or failed, or the session
+/// ends (its actor gone, no `Idle` after it). The call is counted; its
+/// output the estimate (`—`, none streamed), its prompt and cache
+/// unknown, its rate and the turn's average none; it calibrates nothing
+/// (the next call's estimate as after the first turn) and measures no
+/// prompt.
 #[test]
 fn a_call_cut_short_is_never_exact() {
-    for (how, end) in [("aborted", aborted()), ("failed", failed())] {
+    let ended = json!({"ev": "ended", "reason": "killed"});
+    for (how, end) in [("aborted", vec![aborted(), idle()]), ("failed", vec![failed(), idle()]), ("ended", vec![ended])] {
         for placeholder in [0, 1] {
             for streamed in [true, false] {
                 let what = format!("{how}, its residual output {placeholder}, streamed: {streamed}");
@@ -803,8 +805,9 @@ fn a_call_cut_short_is_never_exact() {
                     r.deltas(4000, 11, 100);
                 }
                 r.live(5100, residual(placeholder));
-                r.live(5200, end.clone());
-                r.live(5201, idle());
+                for (i, e) in end.iter().enumerate() {
+                    r.live(5200 + i as u64, e.clone());
+                }
                 inexact(&mut r, 5300, if streamed { "≈220" } else { "—" }, &what);
             }
         }
