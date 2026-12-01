@@ -141,6 +141,26 @@ fn a_report_draws_the_usage_pane_and_builds_no_row(cx: &mut TestAppContext) {
     assert!(checked, "measured inside one minute");
 }
 
+/// A new connection (a reconnect, a reload, another daemon): asked at
+/// once while Usage is shown (an ask in flight died with the old one);
+/// hidden, not.
+#[gpui_kit::test]
+fn a_new_connection_asks_again_while_shown(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let connected = || {
+        Event::Status(synaps_client::Status::Connected { daemon_version: "0.12.0".into(), profile: None, pid: 7, features: vec![] })
+    };
+    open_usage(cx, w, &view);
+    assert_eq!(asks(cx, &view), 1);
+    view.update(cx, |v, cx| v.apply_batch(vec![connected()], cx));
+    settle(cx, w, 8);
+    assert_eq!(asks(cx, &view), 2, "connected again: asked at once");
+    front(cx, w, &view, 0);
+    view.update(cx, |v, cx| v.apply_batch(vec![connected()], cx));
+    settle(cx, w, 8);
+    assert_eq!(asks(cx, &view), 2, "hidden: not asked");
+}
+
 /// A daemon that predates `AuthState`: no table, and the block says why;
 /// asked again a minute later (it may have been updated).
 #[gpui_kit::test]
