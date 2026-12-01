@@ -599,6 +599,18 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    /// As a round 1 family reads it: thinking and workers, at either end,
+    /// are running (they have no form of their own there: [`Pat::legacy`];
+    /// Shady #127 P2-2). A change is round 1's alone: a round 2 family
+    /// draws its changes through [`crate::forms`], with every state.
+    pub(crate) fn legacy(self) -> Change {
+        let read = |s: Show| match s {
+            Show::Pat(p) => Show::Pat(p.legacy()),
+            mark => mark,
+        };
+        Change { from: read(self.from), to: read(self.to), ..self }
+    }
+
     pub(crate) fn old_ink(&self) -> Ink {
         Ink { mark: self.old, ground: self.ground }
     }
@@ -883,8 +895,10 @@ const SETTLE_LEAD: Duration = ms(40);
 /// draws its own changes (`own`: the switch, [`crate::motion::Motion::turn_on_change`]);
 /// the rest settle onto a mark (the old form going out over `quick`) or
 /// cross-fade over `quick`. Reduced: every change is the `quick`
-/// cross-fade. Off: none.
+/// cross-fade. Off: none. Thinking and workers are read as running, at
+/// both ends ([`Change::legacy`]), here and in [`kind`] and [`owns`].
 pub(crate) fn change(pen: &mut dyn Pen, n: f32, ch: &Change, t: Duration, level: Level, own: bool) -> Option<Moving> {
+    let ch = &ch.legacy();
     if ch.from == ch.to {
         return None;
     }
@@ -923,6 +937,7 @@ fn cross_fade(pen: &mut dyn Pen, n: f32, ch: &Change, t: Duration) -> Option<Mov
 /// Which drawing a change gets at `level`: the family's `own`, the shared
 /// `settle` onto a mark, or the `fade`.
 pub(crate) fn kind(ch: &Change, level: Level, own: bool) -> &'static str {
+    let ch = &ch.legacy();
     match level {
         Level::Full if own && family().owns(ch).is_some() => "own",
         Level::Full if matches!(ch.to, Show::Mark(_)) => "settle",
@@ -932,13 +947,14 @@ pub(crate) fn kind(ch: &Change, level: Level, own: bool) -> &'static str {
 
 /// Whether the family in force draws `ch` itself, and for how long.
 pub(crate) fn owns(ch: &Change) -> Option<Duration> {
-    family().owns(ch)
+    family().owns(&ch.legacy())
 }
 
 /// A change's length at `level` (0: none): how long it draws frames
 /// (tests: [`change`] says when it is over).
 #[cfg(test)]
 pub(crate) fn change_len(ch: &Change, level: Level, own: bool) -> Duration {
+    let ch = &ch.legacy();
     if ch.from == ch.to {
         return Duration::ZERO;
     }
@@ -1047,8 +1063,8 @@ pub(crate) fn change_el(n: f32, ch: Change, t: Duration, level: Level, own: bool
     let mut probe = Probe::new(ch.ground);
     let moving = change(&mut probe, n, &ch, t, level, own)?;
     let lit = probe.lit > 0;
-    let (key, kind) = (style().key(), kind(&ch, level, own));
-    let el = boxed(n, move || format!("spin-{key}-{kind} {:?} {:?}", ch.from, ch.to))
+    let (key, kind, read) = (style().key(), kind(&ch, level, own), ch.legacy());
+    let el = boxed(n, move || format!("spin-{key}-{kind} {:?} {:?}", read.from, read.to))
         .child(
             canvas(
                 |_, _, _| {},
