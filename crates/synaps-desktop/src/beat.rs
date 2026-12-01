@@ -30,10 +30,14 @@ use gpui_kit::*;
 use crate::app::AppView;
 use crate::motion::Motion;
 
-/// The window root's view: the app, cached, and the beat layer.
+/// The window root's view: the app, cached, the right panel's LIVE
+/// section where the app keeps its place ([`crate::rail_stats::port`]),
+/// and the beat layer.
 pub(crate) struct Shell {
     app: Entity<AppView>,
     beat: Entity<BeatLayer>,
+    stats: Entity<crate::rail_stats::RailStats>,
+    slot: Rc<crate::rail_stats::Slot>,
     fx: Rc<Motion>,
 }
 
@@ -69,7 +73,14 @@ impl Render for Shell {
         )
         .absolute()
         .size_0();
-        let shell = div().relative().size_full().child(meter).child(self.app.clone().cached(StyleRefinement::default().size_full()));
+        let shell = div()
+            .relative()
+            .size_full()
+            .child(meter)
+            .child(self.app.clone().cached(StyleRefinement::default().size_full()))
+            // After the app: drawn over its panel, at the place it keeps,
+            // as a view of its own (the app is not its parent).
+            .child(crate::rail_stats::port(&self.stats, &self.slot));
         // Tests: an element's handler, painted after the meter's
         // (`motion::probe_input`).
         #[cfg(test)]
@@ -141,7 +152,10 @@ pub(crate) fn open_window(
             fx.set_layer();
         }
         let beat = cx.new(|_| BeatLayer { fx: fx.clone(), app: app.entity_id() });
-        cx.new(|_| Shell { app, beat, fx })
+        let slot = app.read(cx).stats_slot.clone();
+        let stats = cx.new(|cx| crate::rail_stats::RailStats::new(&app, slot.clone(), cx));
+        app.update(cx, |v, _| v.rail_stats = Some(stats.clone()));
+        cx.new(|_| Shell { app, beat, stats, slot, fx })
     })?;
     Ok((window, built.expect("open_window ran its build closure")))
 }

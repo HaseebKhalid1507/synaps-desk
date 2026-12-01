@@ -2714,6 +2714,9 @@ impl AppView {
             })
             .child(context)
             .child(tokens)
+            // The LIVE section (`crate::rail_stats`): its place, drawn by
+            // the window's root, above Prompt cache.
+            .child(self.live_slot(self.panes.cur.live, detached || cached))
             .children(cache)
             // The agent's sections (blocks.md §4, decision 1): `upper`
             // between Prompt cache and Files, `end` after Files.

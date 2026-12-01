@@ -926,6 +926,9 @@ fn u_ends_a_soft_tombstone_and_x_dismisses_it(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_hover_offers_d6bs_actions_where_they_draw(cx: &mut TestAppContext) {
     let (w, view) = walked(cx);
+    // The right panel's LIVE section folded: the agent's sections under it
+    // in the 1000 px window, where the pointer goes.
+    view.update(cx, |v, cx| v.toggle_live(false, cx));
     rail_blocks(cx, w, &view);
     let c = row("c");
     let at_ = head(cx, w, "c");

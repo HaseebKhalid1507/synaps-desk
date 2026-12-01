@@ -75,6 +75,9 @@ pub struct RuntimeInfo {
     pub bash_max_timeout: Option<u64>,
     /// The session's own system prompt (`None`: the daemon's default).
     pub system_prompt: Option<std::sync::Arc<str>>,
+    /// The daemon's estimate of the system prompt's tokens
+    /// (`prompt_inspection.token_estimate`: its bytes / 4), when it sent it.
+    pub prompt_tokens: Option<u64>,
 }
 
 impl RuntimeInfo {
@@ -94,6 +97,11 @@ impl RuntimeInfo {
             bash_timeout: n("bash_timeout"),
             bash_max_timeout: n("bash_max_timeout"),
             system_prompt: o.get("system_prompt").and_then(Value::as_str).map(std::sync::Arc::from),
+            prompt_tokens: o
+                .get("prompt_inspection")
+                .and_then(Value::as_str)
+                .and_then(|j| serde_json::from_str::<Value>(j).ok())
+                .and_then(|j| j["token_estimate"].as_u64()),
         };
         (info != RuntimeInfo::default()).then_some(info)
     }
@@ -161,7 +169,22 @@ pub struct Stats {
     /// `expiry` were answered: a tab's numbers restored under a later one
     /// (the daemon refused the query, or lost it, since) keep neither.
     pub cache_epoch: u64,
+    /// Its output's pace ([`crate::pace`]): fed by the model with each live
+    /// event (never a replay); kept across a re-attach of the same session.
+    pub pace: crate::pace::Pace,
+    /// What its context holds, by kind ([`crate::contents`]).
+    pub contents: crate::contents::Contents,
+    /// The breakdown last made from `contents` (the LIVE section's, made
+    /// only while it is drawn open): its inputs, and it.
+    pub breakdown: std::cell::RefCell<Option<(BreakdownKey, std::sync::Arc<crate::contents::Breakdown>)>>,
+    /// Moves on every change but a streamed delta: the LIVE section draws
+    /// again for it ([`crate::rail_stats`]).
+    pub rev: u64,
 }
+
+/// What a breakdown is made from: the history's revision, the system
+/// prompt's tokens and the last call's prompt.
+pub type BreakdownKey = (u64, Option<u64>, Option<u64>);
 
 /// What a live event says of the session's prompt cache ([`Stats::on_session`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +219,9 @@ impl Stats {
         let tokens = Tokens::conversation(&a.conversation.tokens, &a.conversation.keepwarm_tokens);
         let (warm, expiry) = if same { (self.warm.take(), self.expiry.take()) } else { (None, None) };
         let cache_epoch = self.cache_epoch;
+        let pace = if same { std::mem::take(&mut self.pace) } else { crate::pace::Pace::default() };
+        let mut contents = std::mem::take(&mut self.contents);
+        contents.reset(&a.conversation.api_messages);
         *self = Stats {
             session: Some(a.meta.id.clone()),
             view: RuntimeInfo::from_value(&a.view),
@@ -212,6 +238,10 @@ impl Stats {
             expiry_retried: false,
             keepwarm: Tokens::from_value(&a.conversation.keepwarm_tokens).map(|t| (t, a.conversation.keepwarm_cost)),
             cache_epoch,
+            pace,
+            contents,
+            breakdown: Default::default(),
+            rev: self.rev + 1,
         };
         self.subagents.replaying(true);
         for env in &a.replay {
@@ -225,6 +255,7 @@ impl Stats {
     /// The attachment ended.
     pub fn on_detached(&mut self) {
         self.detached = true;
+        self.rev += 1;
     }
 
     pub fn on_history(&mut self, update: &HistoryUpdate) {
@@ -232,14 +263,17 @@ impl Stats {
             HistoryUpdate::Append { messages, .. } => {
                 self.files.append(messages);
                 self.subagents.append(messages);
+                self.contents.append(messages);
             }
             HistoryUpdate::Replace { messages } => {
                 let cwd = self.cwd.clone();
                 self.files.reset(messages, cwd.as_deref(), true);
                 self.subagents.reset(messages, true);
+                self.contents.reset(messages);
             }
             _ => {}
         }
+        self.rev += 1;
     }
 
     /// A live event; `raw` is the wire event (fields the mirror drops).
@@ -247,6 +281,10 @@ impl Stats {
     /// countdown is dropped), or a ping booked.
     pub fn on_session(&mut self, ev: &SessionEvent, raw: &Value) -> CacheNews {
         self.subagents.on_session(ev);
+        // A streamed delta is the pace's ([`crate::pace`]), not a change.
+        if !matches!(ev, SessionEvent::Stream { event: StreamEvent::Llm(_) }) {
+            self.rev += 1;
+        }
         let mut new_cache = false;
         let mut pinged = false;
         match ev {
@@ -317,6 +355,25 @@ impl Stats {
         } else {
             CacheNews::Nothing
         }
+    }
+
+    /// The context's breakdown ([`crate::contents::breakdown`]): made again
+    /// only when what it is made of changed (the history, the last call's
+    /// prompt, the system prompt), never per frame.
+    pub fn breakdown(&self) -> std::sync::Arc<crate::contents::Breakdown> {
+        let system = self
+            .view
+            .as_ref()
+            .and_then(|v| v.prompt_tokens.or_else(|| v.system_prompt.as_ref().map(|s| (s.len() as u64).div_ceil(crate::contents::BYTES))));
+        let key = (self.contents.rev, system, self.context);
+        if let Some((k, b)) = self.breakdown.borrow().as_ref()
+            && *k == key
+        {
+            return b.clone();
+        }
+        let b = std::sync::Arc::new(crate::contents::breakdown(&self.contents, system, self.context));
+        *self.breakdown.borrow_mut() = Some((key, b.clone()));
+        b
     }
 
     /// Context use, 0..=1, when both the prompt size and the window are known.
@@ -479,6 +536,25 @@ mod tests {
         assert_ne!(view(600), view(300), "two views that differ only in it differ");
         assert!(RuntimeInfo::from_value(&json!({"bash_max_timeout": 600})).is_some(), "a view of it alone is a view");
         assert_ne!(view(300), RuntimeInfo::from_value(&json!({"model": "m", "bash_timeout": 120})), "an older view, without it");
+    }
+
+    /// The system prompt's size is the daemon's: its `prompt_inspection`
+    /// (a JSON string) `token_estimate`, else its text ÷ 4; the breakdown's
+    /// first row, made once for what it is made of.
+    #[test]
+    fn the_system_prompt_is_the_daemons_estimate() {
+        let insp = RuntimeInfo::from_value(&json!({"model": "m", "system_prompt": "x".repeat(4001),
+            "prompt_inspection": "{\"generation\": 3, \"token_estimate\": 9000}"}))
+        .unwrap();
+        assert_eq!((insp.prompt_tokens, insp.system_prompt.as_deref().map(str::len)), (Some(9000), Some(4001)));
+        let text = RuntimeInfo::from_value(&json!({"model": "m", "system_prompt": "x".repeat(4001)})).unwrap();
+        assert_eq!(text.prompt_tokens, None);
+        let mut s = Stats { view: Some(text), context: Some(50_000), ..Stats::default() };
+        let b = s.breakdown();
+        assert_eq!((b.rows[0].part, b.rows[0].tokens, b.system_known), (crate::contents::Part::System, 1001, true));
+        assert!(std::sync::Arc::ptr_eq(&b, &s.breakdown()), "kept while nothing it is made of changed");
+        s.view = Some(insp);
+        assert_eq!(s.breakdown().rows[0].tokens, 9000, "made again for a new system prompt");
     }
 
     #[test]

@@ -2494,6 +2494,12 @@ pub struct AppView {
     /// in front (the dash poll waits while it is not).
     pub(crate) settings_pane: Entity<crate::views::ViewPane>,
     pub(crate) usage_pane: Entity<crate::views::ViewPane>,
+    /// The right panel's LIVE section ([`crate::rail_stats`]): its view,
+    /// drawn by the window's root (`None` until the window has one), the
+    /// place the panel keeps for it, and its folds.
+    pub(crate) rail_stats: Option<Entity<crate::rail_stats::RailStats>>,
+    pub(crate) stats_slot: Rc<crate::rail_stats::Slot>,
+    pub(crate) stats_ui: crate::rail_stats::Ui,
     /// Each view pane's width, as its pane's draw laid it out
     /// ([`crate::views::pane_slot`]).
     pub(crate) view_width: [f32; 2],
@@ -2811,6 +2817,13 @@ pub(crate) fn count(n: usize) -> SharedString {
 
 pub(crate) fn mono(text: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
     div().font_family(fonts::MONO).text_px(size).text_color(color).whitespace_nowrap().child(text.into())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the transcript's rows built (its list's items rendered), on
+    /// this thread (one window's test).
+    pub(crate) static ROWS_BUILT: Cell<u64> = const { Cell::new(0) };
 }
 
 /// A section header: display caps.
@@ -3248,6 +3261,9 @@ impl AppView {
             shown: Default::default(),
             settings_pane: i.settings_pane,
             usage_pane: i.usage_pane,
+            rail_stats: None,
+            stats_slot: Default::default(),
+            stats_ui: Default::default(),
             view_width: [0.; 2],
             view_height: [0.; 2],
             seg_places: Default::default(),
@@ -3361,6 +3377,8 @@ impl AppView {
     /// the tabs, the visible tab's view and the polls brought to it.
     pub(crate) fn apply_batch(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
         self.model.view_dirty = false;
+        // What the batch's live events are timed by (the LIVE section's pace).
+        self.model.now = Some(self.fx.clock());
         for ev in batch {
             // Split panes: an attachment's event acts in a pane showing its
             // store (the focused one if it does): its tab strip follows its
@@ -3373,6 +3391,7 @@ impl AppView {
                 _ => self.apply_event(ev),
             }
         }
+        self.model.now = None;
         self.start_tabs();
         // A compaction's archive, captured off the frame (D7).
         self.archive_run(cx);
@@ -3740,6 +3759,10 @@ impl AppView {
         if let (Some(src), Some(tx)) = (&self.attach_source, &self.synthetic_tx) {
             for e in src(session_id, seq) {
                 let _ = tx.try_send(e);
+            }
+            let feed = std::env::var("SYNAPS_DEMO_STREAM").ok().and_then(|s| s.parse().ok()).filter(|_| session_id == crate::demo::SID);
+            if let Some(secs) = feed {
+                crate::demo::stream_feed(tx.clone(), seq, secs);
             }
         }
     }
@@ -9531,6 +9554,8 @@ impl AppView {
         let list = list(
             self.panes.cur.list.clone(),
             cx.processor(move |this, ix, _window, cx| {
+                #[cfg(test)]
+                ROWS_BUILT.with(|n| n.set(n.get() + 1));
                 if let Some(seen) = &seen {
                     seen.borrow_mut().push(ix);
                 }
@@ -10416,6 +10441,8 @@ fn span(node: &crate::split::Node, rects: &[(PaneId, crate::split::Rect)]) -> (f
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::diag::mark("first_render");
+        // The LIVE section's place is this frame's panel's, if it draws one.
+        self.stats_slot.clear();
         // Tests: every change to the rail's stores asked for its write
         // (D6b, Shady #103 R3-P2-2: a settle's and a compaction's too).
         #[cfg(test)]
