@@ -322,6 +322,10 @@ impl Pace {
 }
 
 #[cfg(test)]
+#[path = "pace_model_tests.rs"]
+mod model_tests;
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
     use synaps_client::protocol::decode_event;

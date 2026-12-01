@@ -1,0 +1,427 @@
+//! The LIVE section's numbers through the model, from the daemon's own
+//! events (Shady #129 round 2): a number is exact only when every input is
+//! of the same call or turn and complete; else `—`, or `≈`.
+//!
+//! - R2: an attach (fresh, a reconnect, another daemon) takes what it can
+//!   from the snapshot's replay, on the daemon's clock, and carries nothing
+//!   of a turn it did not see end; an abort without `Usage` is not a zero.
+//! - R3: a `Usage` that is not the streaming call's (another model's, a
+//!   keep-warm ping's, a worker's) never ends, counts or calibrates it.
+//! - R4: the turn's numbers are its own and the call's are its own: no
+//!   number borrowed from the turn or the call before.
+//! - R6: the breakdown is the composition of the prompt its total measured.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use synaps_client::protocol::{DaemonFrame, decode_event, decode_frame};
+use synaps_client::{AttachMode, Attached, Event, HistoryUpdate};
+
+use crate::contents::Part;
+use crate::live::LiveId;
+use crate::model::{ConnState, Model};
+use crate::rail_stats::{Shown, State};
+
+const S: &str = "s-live";
+const MODEL: &str = "anthropic/claude-opus-5-5";
+const L: LiveId = LiveId::FIRST;
+
+/// The daemon's time `ms` after the rig's start.
+fn ts(ms: u64) -> String {
+    let base = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z").expect("a time");
+    (base + chrono::Duration::milliseconds(ms as i64)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+/// A replayed envelope: `seq`, sent at `ms`.
+fn env(seq: u64, ms: u64, ev: Value) -> Value {
+    json!({"session_id": S, "seq": seq, "ts": ts(ms), "event": ev})
+}
+
+fn started() -> Value {
+    json!({"ev": "turn_started", "turn_baseline": 0, "trigger": "user"})
+}
+
+fn text(n: usize) -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "text", "text": "x".repeat(n)}})
+}
+
+/// A model call's `Usage` (`model`: the one it names, if any).
+fn usage_of(model: Option<&str>, input: u64, out: u64) -> Value {
+    let mut e = json!({"kind": "session", "session": "usage", "input_tokens": input, "output_tokens": out,
+        "cache_read_input_tokens": 900, "cache_creation_input_tokens": 90});
+    if let Some(m) = model {
+        e["model"] = json!(m);
+    }
+    json!({"ev": "stream", "event": e})
+}
+
+fn usage(out: u64) -> Value {
+    usage_of(None, 10, out)
+}
+
+fn tool_result() -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_result", "tool_id": "t1", "result": "ok"}})
+}
+
+fn idle() -> Value {
+    json!({"ev": "idle"})
+}
+
+fn frame(streaming: bool, msgs: &[Value], replay: Vec<Value>) -> Box<Attached> {
+    let v = json!({"type": "attached", "client": 2, "input_owner": 2, "client_input": "shared",
+        "meta": {"id": S, "model": MODEL, "lifecycle": "live"},
+        "view": {"model": MODEL, "context_window": 200_000},
+        "conversation": {"api_messages": msgs, "messages_len": msgs.len()},
+        "streaming": streaming, "replay": replay});
+    match decode_frame(&v.to_string()).expect("a frame") {
+        DaemonFrame::Attached(a) => a,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A model with one store attached to session `S`, and the clock its live
+/// events are heard on.
+struct Rig {
+    m: Model,
+    t0: Instant,
+    len: usize,
+}
+
+impl Rig {
+    fn new(streaming: bool, msgs: &[Value], replay: Vec<Value>) -> Self {
+        let mut m = Model::new(ConnState::Connecting);
+        m.want(L, 1);
+        m.asked_for(L, S);
+        m.apply(Event::Attached { attach_seq: 1, attached: frame(streaming, msgs, replay), mode: AttachMode::Mirror, reconnect: false });
+        Rig { m, t0: Instant::now(), len: msgs.len() }
+    }
+
+    fn idle() -> Self {
+        Rig::new(false, &[], vec![])
+    }
+
+    /// The client's re-attach of the attachment it holds (after a drop, a
+    /// daemon restart: `daemon`, its new lifetime).
+    fn reattach(&mut self, streaming: bool, replay: Vec<Value>, daemon: Option<u64>) {
+        let mut a = frame(streaming, &[], replay);
+        if let Some(g) = daemon {
+            a.daemon.boot_id = "boot".into();
+            a.daemon.generation = g;
+            a.daemon.pid = 7;
+        }
+        self.m.apply(Event::Reattaching { attach_seq: 1, session_id: S.into(), reason: "the link dropped".into() });
+        self.m.apply(Event::Attached { attach_seq: 1, attached: a, mode: AttachMode::Mirror, reconnect: true });
+        self.len = 0;
+    }
+
+    fn at(&self, ms: u64) -> Instant {
+        self.t0 + Duration::from_millis(ms)
+    }
+
+    /// A live event, sent at `ms` and heard then.
+    fn live(&mut self, ms: u64, v: Value) {
+        self.m.now = Some(self.at(ms));
+        let e = decode_event(&v).unwrap_or_else(|err| panic!("{err}: {v}"));
+        self.m.apply(Event::session(1, S, 0, e, Arc::new(v)).with_ts(ts(ms)));
+    }
+
+    /// `n` deltas of 40 bytes (10 estimated tokens each), `step` ms apart
+    /// from `from`.
+    fn deltas(&mut self, from: u64, n: u64, step: u64) {
+        for i in 0..n {
+            self.live(from + i * step, text(40));
+        }
+    }
+
+    fn append(&mut self, msgs: Vec<Value>) {
+        let base_len = self.len;
+        self.len += msgs.len();
+        self.m.apply(Event::History {
+            attach_seq: 1,
+            session_id: S.into(),
+            seq: 0,
+            update: HistoryUpdate::Append { base_len, messages: msgs },
+        });
+    }
+
+    fn replace(&mut self, msgs: Vec<Value>) {
+        self.len = msgs.len();
+        self.m.apply(Event::History { attach_seq: 1, session_id: S.into(), seq: 0, update: HistoryUpdate::Replace { messages: msgs } });
+    }
+
+    fn shown(&self, ms: u64) -> Shown {
+        Shown::of(&self.m.lives[L].stats, self.at(ms), false)
+    }
+
+    fn breakdown(&self) -> Arc<crate::contents::Breakdown> {
+        self.m.lives[L].stats.breakdown()
+    }
+}
+
+fn speed(s: &Shown) -> (&str, &str) {
+    (s.speed.trim(), s.speed_note)
+}
+
+// ── R3: whose a Usage is ───────────────────────────────────────────────
+
+/// A side model's `Usage` in the middle of the streaming call (a worker's,
+/// a compaction model's) neither ends the call nor counts as one; the
+/// call's own `Usage` times it from its first output; `Usage` heard while
+/// no call streams (a worker's, a keep-warm ping's, named or not) is no
+/// call of the turn. The next call is calibrated by the first alone.
+#[test]
+fn side_usage_neither_ends_nor_counts_the_call() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.deltas(1000, 10, 100);
+    r.live(1950, usage_of(Some("anthropic/claude-haiku-4-5"), 50, 2000));
+    r.deltas(2000, 11, 100);
+    // 21 deltas: 210 estimated tokens; 420 real over 2 s.
+    r.live(3000, usage(420));
+    r.live(3001, tool_result());
+    let s = r.shown(3100);
+    assert_eq!(speed(&s), ("210.0", "last call"), "{s:?}");
+    assert_eq!((s.calls.as_str(), s.turn[1].as_str()), ("1", "420"), "{s:?}");
+    // In the tool round: a worker's, a keep-warm ping's booked under the
+    // session's model, a measured ping's (no model).
+    r.live(3500, usage_of(Some("anthropic/claude-haiku-4-5"), 5, 900));
+    r.live(3600, usage_of(Some(MODEL), 40, 5));
+    r.live(3700, usage_of(None, 40, 1));
+    let s = r.shown(3800);
+    assert_eq!((s.calls.as_str(), s.turn[1].as_str(), s.turn[0].as_str()), ("1", "420", "10"), "no call of the turn: {s:?}");
+    assert_eq!(speed(&s), ("210.0", "last call"));
+    // The next call: 11 deltas, 110 estimated, × 2 (420 / 210).
+    r.deltas(5000, 11, 100);
+    assert_eq!(r.shown(6000).turn[1], "≈640", "calibrated by the call alone");
+}
+
+/// A `Usage` with no model in the middle of the stream (a keep-warm ping
+/// sent while the response streams, forwarded into the turn) is not the
+/// call's end: the deltas go on, the call is still live, and its own
+/// `Usage` times and counts it.
+#[test]
+fn a_usage_mid_stream_is_not_the_calls_end() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.deltas(1000, 10, 100);
+    r.live(1950, usage_of(None, 40, 1));
+    r.deltas(2000, 11, 100);
+    let s = r.shown(2550);
+    assert_eq!((s.state, s.speed_note), (State::Streaming, "≈ live"), "{s:?}");
+    // Were the stream to pause now, the ping's `Usage` is still not the
+    // call's end: the call has none yet.
+    let s = r.shown(3800);
+    assert_eq!((s.state, speed(&s)), (State::Running, ("—", "no call timed yet")), "{s:?}");
+    r.live(3000, usage(420));
+    r.live(3001, idle());
+    let s = r.shown(3100);
+    assert_eq!(speed(&s), ("210.0", "last call"), "{s:?}");
+    assert_eq!((s.calls.as_str(), s.turn[1].as_str(), s.avg.as_str()), ("1", "420", "210.0 tok/s"), "{s:?}");
+}
+
+// ── R2: what an attach saw ─────────────────────────────────────────────
+
+/// Attached in the middle of a call: the replay has its turn's start and
+/// its first output on the daemon's clock, so the call's `Usage` is timed
+/// over its whole stream (1,000 tokens over 9 s), not the tail this desk
+/// heard live; the turn's first token is the replay's.
+#[test]
+fn a_mid_call_attach_times_the_call_from_the_replay() {
+    let mut replay = vec![env(1, 0, started())];
+    replay.extend((0..80).map(|i| env(2 + i, 1000 + i * 100, text(40))));
+    let mut r = Rig::new(true, &[], replay);
+    assert_eq!(r.shown(8950).state, State::Running, "nothing heard live yet");
+    r.deltas(9000, 10, 100);
+    let s = r.shown(9950);
+    assert_eq!((s.state, s.ttft.as_str()), (State::Streaming, "1.00 s"), "{s:?}");
+    r.live(10_000, usage(1000));
+    r.live(10_001, idle());
+    let s = r.shown(10_100);
+    assert_eq!(speed(&s), ("111.1", "last call"), "{s:?}");
+    assert_eq!((s.ttft.as_str(), s.calls.as_str(), s.turn[1].as_str(), s.avg.as_str()), ("1.00 s", "1", "1.0k", "111.1 tok/s"), "{s:?}");
+}
+
+/// A replay that lost the turn's start (the daemon's cap) is a call seen
+/// from its middle: its `Usage` has no rate, no calibration, and the turn
+/// has no first token, call count or tokens of its own.
+#[test]
+fn a_replay_without_its_start_times_nothing() {
+    let replay = (0..20).map(|i| env(500 + i, 5000 + i * 100, text(40))).collect();
+    let mut r = Rig::new(true, &[], replay);
+    r.deltas(7000, 11, 100);
+    r.live(8000, usage(500));
+    r.live(8001, idle());
+    let s = r.shown(8100);
+    assert_eq!(speed(&s), ("—", "last call"), "the call's start not seen: {s:?}");
+    assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "{s:?}");
+    assert_eq!(s.turn, ["—", "—", "—", "—"].map(String::from), "{s:?}");
+    // Nothing calibrated: the next turn's estimate is its bytes / 4.
+    r.live(9000, started());
+    r.deltas(10_000, 11, 100);
+    assert_eq!(r.shown(11_000).turn[1], "≈110", "uncalibrated");
+}
+
+/// Attached after the turn's first round was committed (its output gone
+/// from the replay, its `Usage` kept): the turn's tokens and calls can't
+/// be told, and its first token is not known; the next call, seen whole,
+/// has its rate.
+#[test]
+fn an_attach_after_a_round_times_the_next_call_only() {
+    let mut r = Rig::new(true, &[], vec![env(1, 0, started()), env(40, 3000, usage(300))]);
+    r.deltas(5000, 11, 100);
+    r.live(6000, usage(250));
+    r.live(6001, tool_result());
+    let s = r.shown(6100);
+    assert_eq!(speed(&s), ("250.0", "last call"), "{s:?}");
+    assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "{s:?}");
+    assert_eq!(s.turn[1], "—", "{s:?}");
+}
+
+/// The link dropped while a turn waited for its first token, and the turn
+/// ended unseen: the re-attach's snapshot is idle, so the section is; its
+/// replay is that turn's, on the daemon's clock.
+#[test]
+fn a_reconnect_after_a_missed_idle_is_idle() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    assert_eq!(r.shown(500).state, State::Waiting);
+    let mut replay = vec![env(1, 0, started())];
+    replay.extend((0..10).map(|i| env(2 + i, 1200 + i * 200, text(40))));
+    replay.push(env(20, 3000, usage(300)));
+    r.reattach(false, replay, None);
+    let s = r.shown(10_000);
+    assert_eq!((s.state, s.turn_label), (State::Idle, crate::fonts::label::LAST_TURN), "{s:?}");
+    assert_eq!((s.ttft.as_str(), s.calls.as_str(), s.turn[1].as_str()), ("1.20 s", "1", "300"), "{s:?}");
+    assert_eq!(speed(&s), ("166.7", "last call"), "300 over 1.8 s: {s:?}");
+}
+
+/// The daemon restarted under a streaming call: its turn died unseen. The
+/// new lifetime's snapshot is idle with no replay: nothing of that turn is
+/// running or counted.
+#[test]
+fn a_new_daemon_carries_no_running_turn() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.deltas(1000, 5, 100);
+    r.reattach(false, vec![], Some(2));
+    let s = r.shown(5000);
+    assert_eq!(s.state, State::Idle, "{s:?}");
+    assert_eq!([s.ttft.as_str(), s.calls.as_str(), s.avg.as_str()], ["—", "—", "—"], "{s:?}");
+    assert_eq!(s.turn, ["—", "—", "—", "—"].map(String::from), "{s:?}");
+}
+
+/// Re-attached into another turn than the one this desk saw start: its
+/// first token is timed from its own start, not the old one's.
+#[test]
+fn a_reconnect_into_another_turn_is_that_turns() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(1000, text(40));
+    assert_eq!(r.shown(1100).ttft, "1.00 s");
+    r.reattach(true, vec![env(50, 60_000, started())], None);
+    assert_eq!(r.shown(60_500).state, State::Waiting, "the new turn waits");
+    r.live(61_500, text(40));
+    let s = r.shown(61_600);
+    assert_eq!((s.ttft.as_str(), s.calls.as_str()), ("1.50 s", "0"), "{s:?}");
+}
+
+/// A call that ends without its `Usage` (the turn aborted) is not a known
+/// zero: its output is the estimate (`≈`), the prompt's tokens are not
+/// known, and it is the last call, untimed.
+#[test]
+fn an_abort_without_usage_is_not_a_known_zero() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    for i in 0..5 {
+        r.live(1000 + i * 100, text(400));
+    }
+    r.live(1500, json!({"ev": "aborted", "context_saved": true}));
+    let s = r.shown(2000);
+    assert_eq!(s.turn_label, crate::fonts::label::LAST_TURN);
+    assert_eq!(s.turn, ["—", "≈500", "—", "—"].map(String::from), "{s:?}");
+    assert_eq!((s.calls.as_str(), s.avg.as_str()), ("1", "—"), "{s:?}");
+    assert_eq!(speed(&s), ("—", "last call"), "{s:?}");
+}
+
+// ── R4: no borrowed numbers ────────────────────────────────────────────
+
+/// Two turns at very different rates: the second's average is its own (none
+/// before its first call ends), its first half second's rate is warming up
+/// (not the last call's), and a call it streams in one burst is the last
+/// call, untimed, not the one before.
+#[test]
+fn the_turns_numbers_are_its_own() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.deltas(1000, 21, 100);
+    r.live(3000, usage(200));
+    r.live(3001, idle());
+    assert_eq!(r.shown(3100).avg, "100.0 tok/s");
+    r.live(5000, started());
+    let s = r.shown(5100);
+    assert_eq!((s.avg.as_str(), s.calls.as_str()), ("—", "0"), "turn B has no average yet: {s:?}");
+    assert_eq!(speed(&s), ("100.0", "last call"), "the last call is A's, said so");
+    r.deltas(6000, 4, 100);
+    let s = r.shown(6350);
+    assert_eq!((speed(&s), s.speed_est), (("—", "≈ live"), true), "warming up: {s:?}");
+    r.deltas(6400, 7, 100);
+    r.live(7000, usage(300));
+    r.live(7001, tool_result());
+    assert_eq!(speed(&r.shown(7100)), ("300.0", "last call"));
+    // A burst: three deltas and its Usage within 30 ms.
+    r.deltas(8000, 3, 10);
+    r.live(8030, usage(30));
+    r.live(8031, tool_result());
+    let s = r.shown(8100);
+    assert_eq!(speed(&s), ("—", "last call"), "the last call untimed: {s:?}");
+    assert_eq!((s.calls.as_str(), s.avg.as_str()), ("2", "320.4 tok/s"), "330 tokens over 1.03 s: {s:?}");
+}
+
+// ── R6: the breakdown's epoch ──────────────────────────────────────────
+
+fn row(b: &crate::contents::Breakdown, part: Part) -> u64 {
+    b.rows.iter().find(|r| r.part == part).map_or(0, |r| r.tokens)
+}
+
+/// A small prompt (4,000) whose call writes a long reply and a large tool
+/// result after it: the breakdown is the prompt the 4,000 measured, not
+/// the history since; the next call's prompt holds them, and sums to its
+/// own total. A replaced history keeps the measured prompt's; an attach's
+/// replayed total, with no history of its moment, scales nothing.
+#[test]
+fn the_breakdown_is_the_prompt_its_total_measured() {
+    let user = json!({"role": "user", "content": "u".repeat(400)});
+    let mut r = Rig::new(false, &[user], vec![]);
+    r.live(0, started());
+    r.deltas(1000, 11, 100);
+    r.live(2000, usage_of(None, 3010, 300));
+    r.live(2001, idle());
+    let b = r.breakdown();
+    assert_eq!(b.total, Some(4000), "{b:?}");
+    assert_eq!((row(&b, Part::User), row(&b, Part::Assistant)), (100, 0), "{b:?}");
+    r.append(vec![
+        json!({"role": "assistant", "content": [{"type": "text", "text": "a".repeat(48_000)},
+            {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "big.rs"}}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "r".repeat(40_000)}]}),
+    ]);
+    let b = r.breakdown();
+    assert_eq!(b.total, Some(4000));
+    assert_eq!((row(&b, Part::User), row(&b, Part::Assistant), row(&b, Part::ToolResults)), (100, 0, 0), "the 4,000's prompt: {b:?}");
+    r.live(3000, started());
+    r.deltas(4000, 11, 100);
+    r.live(5000, usage_of(None, 25_010, 300));
+    r.live(5001, idle());
+    let b = r.breakdown();
+    assert_eq!(b.total, Some(26_000));
+    assert_eq!((row(&b, Part::Assistant), row(&b, Part::ToolResults)), (12_000, 10_000), "{b:?}");
+    assert_eq!(b.rows.iter().map(|r| r.tokens).sum::<u64>(), 26_000);
+    // A rewritten history (no new call): still the measured prompt's.
+    r.replace(vec![json!({"role": "user", "content": "z".repeat(4000)})]);
+    let b = r.breakdown();
+    assert_eq!((b.total, row(&b, Part::Assistant)), (Some(26_000), 12_000), "{b:?}");
+    // An attach: its replay's total came before this history.
+    r.reattach(false, vec![env(1, 0, started()), env(9, 9000, usage_of(None, 8010, 30))], None);
+    assert_eq!(r.m.lives[L].stats.context, Some(9000), "the gauge has it");
+    assert_eq!(r.breakdown().total, None, "but nothing measured this history");
+}

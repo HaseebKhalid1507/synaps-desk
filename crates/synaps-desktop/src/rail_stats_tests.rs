@@ -9,12 +9,12 @@
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    TestAppContext, VisualTestContext,
+    PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext, point, px,
 };
 use serde_json::{Value, json};
 
-use super::answer_tests::{has, heard};
-use super::settings_continuity_tests::NARROW;
+use super::answer_tests::{attachment, has, heard};
+use super::settings_continuity_tests::{NARROW, input, mouse};
 use super::{motion_level, open_at, settle, wait};
 use crate::app::AppView;
 use crate::motion::Level;
@@ -36,10 +36,20 @@ fn idle() -> Value {
     json!({"ev": "idle"})
 }
 
+/// A tool's result: the call before it ended.
+fn tool_result() -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_result", "tool_id": "t1", "result": "ok"}})
+}
+
 /// The demo's window at `level`, quiet: the window's root has the keys
 /// (no caret blinks), the motion as asked.
 fn quiet(cx: &mut TestAppContext, level: Level) -> (AnyWindowHandle, Entity<AppView>) {
-    let (w, view, _events) = open_at(cx, NARROW, crate::theme::Panels::default().text_size);
+    quiet_at(cx, NARROW, level)
+}
+
+/// [`quiet`], `size` px.
+fn quiet_at(cx: &mut TestAppContext, size: (f32, f32), level: Level) -> (AnyWindowHandle, Entity<AppView>) {
+    let (w, view, _events) = open_at(cx, size, crate::theme::Panels::default().text_size);
     cx.update_window(w, |_, window, cx| {
         window.activate_window();
         view.update(cx, |v, cx| window.focus(&v.focus, cx));
@@ -242,9 +252,9 @@ fn a_stream_draws_the_section_on_its_tick_off(cx: &mut TestAppContext) {
 
 /// The first token 1.2 s after the turn's start; the call streams for
 /// 2 s and says 500 output tokens: 250 a second, the real rate, in the
-/// frame its `Usage` lands (no roll toward it, at any level). The turn's
-/// tokens are its `Usage`'s; at its end it is the last turn, its average
-/// the same.
+/// frame its end is confirmed (its `Usage`, then its tool: no roll toward
+/// it, at any level). The turn's tokens are its `Usage`'s; at its end it
+/// is the last turn, its average the same.
 fn usage_corrects_the_rate(cx: &mut TestAppContext, level: Level) {
     let (w, view) = quiet(cx, level);
     heard(cx, w, &view, vec![started()]);
@@ -263,7 +273,7 @@ fn usage_corrects_the_rate(cx: &mut TestAppContext, level: Level) {
         crate::rail_stats::Shown::of(s, v.fx.clock(), false)
     });
     assert!(est.speed_est && est.speed_note == "≈ live", "{level:?}: {est:?}");
-    heard(cx, w, &view, vec![usage(500)]);
+    heard(cx, w, &view, vec![usage(500), tool_result()]);
     assert!(has(cx, w, "live-speed 250.0".into()), "{level:?}: the real rate, at once");
     assert!(has(cx, w, "live-turn-out 500".into()) && has(cx, w, "live-turn-cache 90.0k".into()) && has(cx, w, "live-turn-in 1.2k".into()));
     assert!(has(cx, w, "live-calls 1".into()));
@@ -298,7 +308,7 @@ fn the_place_is_the_sections_height(cx: &mut TestAppContext) {
     };
     let open = same(cx);
     click(cx, w, "live-head");
-    assert!(has(cx, w, "live-state idle".into()));
+    assert!(!view.read_with(cx, |v, _| v.stats_ui.open), "folded by its head");
     let folded = same(cx);
     assert!(folded < open / 3., "folded: its head and one line ({folded} of {open})");
     let summary =
@@ -353,6 +363,313 @@ fn the_breakdown_is_not_made_per_delta(cx: &mut TestAppContext) {
     let b2 = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown());
     assert!(!std::sync::Arc::ptr_eq(&b1, &b2), "a call's prompt: made again");
     assert_eq!(b2.total, Some(1200 + 90_000 + 2_100));
+}
+
+// ── Shady #129 round 2: the panel's scrollbar, sight, isolation ────────
+
+/// The right panel's view in the window, and how far it is scrolled.
+fn panel(cx: &mut TestAppContext, view: &Entity<AppView>) -> (Bounds<Pixels>, f32) {
+    view.read_with(cx, |v, _| (v.bars.right.scroll.bounds(), -f32::from(v.bars.right.scroll.offset().y)))
+}
+
+/// Where the panel laid LIVE out (in sight or not).
+fn live_at(cx: &mut TestAppContext, view: &Entity<AppView>) -> Bounds<Pixels> {
+    view.read_with(cx, |v, _| v.stats_slot.bounds()).expect("LIVE laid out")
+}
+
+/// The wheel at `at`, `dy` px down.
+fn wheel(cx: &mut TestAppContext, w: AnyWindowHandle, at: Point<Pixels>, dy: f32) {
+    mouse(cx, w, at, false);
+    let ev = ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    };
+    input(cx, w, PlatformInput::Scroll(ev));
+    settle(cx, w, 8);
+}
+
+/// The left button down or up at `at` (`shift` held).
+fn button(cx: &mut TestAppContext, w: AnyWindowHandle, at: Point<Pixels>, down: bool, shift: bool) {
+    let modifiers = Modifiers { shift, ..Modifiers::default() };
+    let ev = if down {
+        PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers, click_count: 1, first_mouse: false })
+    } else {
+        PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, modifiers, click_count: 1 })
+    };
+    input(cx, w, ev);
+    settle(cx, w, 8);
+}
+
+/// The panel's thumb as last painted (`None`: its bar hidden).
+#[cfg(unix)]
+fn thumb(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> Option<Bounds<Pixels>> {
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 8);
+    view.read_with(cx, |v, _| v.bars.right.bar.thumbs().last().and_then(|t| t.2))
+        .map(|[x, y, w, h]| Bounds::new(point(px(x), px(y)), gpui_kit::size(px(w), px(h))))
+}
+
+/// The panel's scrollbar beside LIVE (part of it in the panel's view): the
+/// pointer over LIVE shows the bar (its pane is hovered through LIVE); the
+/// wheel over LIVE scrolls the panel; the thumb pressed where it lies
+/// beside LIVE drags it; the track beside LIVE pages, and Shift+click
+/// goes straight there; LIVE's own head still folds it.
+#[cfg(unix)]
+fn the_bar_works_beside_live(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, when: &str) {
+    let (vp, _) = panel(cx, view);
+    let live = live_at(cx, view);
+    let (top, bottom) = (live.top().max(vp.top()), live.bottom().min(vp.bottom()));
+    assert!(bottom - top > px(160.), "{when}: LIVE in the panel's view: {live:?} in {vp:?}");
+    let over = point(live.center().x, top + px(70.));
+    // The pointer away and the last scroll's linger over: the bar hidden.
+    mouse(cx, w, point(px(4.), px(4.)), false);
+    wait(cx, w, view, 1500);
+    assert!(thumb(cx, w, view).is_none(), "{when}: the bar hidden, the pointer away");
+    mouse(cx, w, over, false);
+    let t = thumb(cx, w, view).unwrap_or_else(|| panic!("{when}: the pointer over LIVE shows the panel's bar"));
+    let (_, y0) = panel(cx, view);
+    wheel(cx, w, over, 30.);
+    let (_, y1) = panel(cx, view);
+    assert!((y1 - y0 - 30.).abs() < 0.5, "{when}: the wheel over LIVE scrolls the panel ({y0} → {y1})");
+    // The thumb pressed beside LIVE, dragged down 40 px: the panel follows.
+    let t = thumb(cx, w, view).unwrap_or(t);
+    let y = t.center().y.clamp(top + px(8.), bottom - px(8.));
+    assert!(y > t.top() + px(2.) && y < t.bottom() - px(2.), "{when}: the thumb {t:?} beside LIVE ({top:?}..{bottom:?})");
+    let at = point(t.center().x, y);
+    button(cx, w, at, true, false);
+    mouse(cx, w, point(at.x, y + px(20.)), true);
+    mouse(cx, w, point(at.x, y + px(40.)), true);
+    button(cx, w, point(at.x, y + px(40.)), false, false);
+    let (_, y2) = panel(cx, view);
+    assert!(y2 > y1 + 20., "{when}: the thumb dragged beside LIVE ({y1} → {y2})");
+    // The track beside LIVE, off the thumb: a click pages toward it;
+    // Shift+click goes straight there.
+    let track = |cx: &mut TestAppContext| -> (Bounds<Pixels>, Pixels) {
+        let t = thumb(cx, w, view).expect("the bar shows");
+        let below = (t.bottom() + px(24.) < bottom - px(8.)).then(|| t.bottom() + px(24.));
+        let above = (t.top() - px(24.) > top + px(8.)).then(|| t.top() - px(24.));
+        let y = below.or(above).unwrap_or_else(|| panic!("{when}: track beside LIVE off the thumb {t:?} ({top:?}..{bottom:?})"));
+        (t, y)
+    };
+    let (t, y) = track(cx);
+    let at = point(t.center().x, y);
+    button(cx, w, at, true, false);
+    button(cx, w, at, false, false);
+    let (_, y3) = panel(cx, view);
+    assert!((y3 - y2).abs() > 20. && (y3 > y2) == (y > t.center().y), "{when}: the track paged toward the click ({y2} → {y3})");
+    let (t, y) = track(cx);
+    let at = point(t.center().x, y);
+    button(cx, w, at, true, true);
+    button(cx, w, at, false, true);
+    let (_, y4) = panel(cx, view);
+    let t2 = thumb(cx, w, view).expect("the bar shows");
+    assert!((y4 - y3).abs() > 10. && (y4 > y3) == (y > t.center().y), "{when}: Shift+click moved the panel toward it ({y3} → {y4})");
+    let max = view.read_with(cx, |v, _| f32::from(v.bars.right.scroll.max_offset().y));
+    assert!((t2.center().y - y).abs() < px(2.) || y4 < 0.5 || y4 > max - 0.5, "{when}: Shift+click: the thumb there ({t2:?}, {y:?})");
+    // LIVE's head (the panel back at its top) still acts.
+    wheel(cx, w, over, -100_000.);
+    let open = view.read_with(cx, |v, _| v.stats_ui.open);
+    click(cx, w, "live-head");
+    assert_eq!(view.read_with(cx, |v, _| v.stats_ui.open), !open, "{when}: LIVE's head folds it");
+    click(cx, w, "live-head");
+    mouse(cx, w, point(px(4.), px(4.)), false);
+}
+
+/// [`the_bar_works_beside_live`] in a `width` px window (its panel as wide
+/// as that makes it), LIVE's breakdown open: scrolled so LIVE's head is
+/// clipped; after the panel folds and comes back; after the window shrinks.
+#[cfg(unix)]
+fn the_panels_bar_beside_live(cx: &mut TestAppContext, width: f32) {
+    let (w, view) = quiet_at(cx, (width, 700.), Level::Off);
+    click(cx, w, "live-parts-toggle");
+    let into = |cx: &mut TestAppContext| {
+        let (vp, _) = panel(cx, &view);
+        let live = live_at(cx, &view);
+        wheel(cx, w, vp.center(), f32::from(live.top() - vp.top()) + 40.);
+    };
+    into(cx);
+    the_bar_works_beside_live(cx, w, &view, "LIVE's head clipped");
+    for _ in 0..2 {
+        view.update(cx, |v, cx| v.toggle_panel(false, cx));
+        for _ in 0..4 {
+            wait(cx, w, &view, 250);
+        }
+    }
+    into(cx);
+    the_bar_works_beside_live(cx, w, &view, "the panel folded and back");
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(width), px(640.)));
+    settle(cx, w, 8);
+    wait(cx, w, &view, 500);
+    into(cx);
+    the_bar_works_beside_live(cx, w, &view, "the window shorter");
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_panels_bar_beside_live_narrow(cx: &mut TestAppContext) {
+    the_panels_bar_beside_live(cx, 1440.);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_panels_bar_beside_live_wide(cx: &mut TestAppContext) {
+    the_panels_bar_beside_live(cx, 2560.);
+}
+
+/// A call streams with LIVE out of the panel's view: after the first
+/// tick's allowance, it neither ticks nor draws, and has no timer.
+fn out_of_sight(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, when: &str) {
+    heard(cx, w, view, vec![text(40)]);
+    wait(cx, w, view, 300);
+    let m = meters(cx, view);
+    for _ in 0..20 {
+        heard(cx, w, view, vec![text(40)]);
+        wait(cx, w, view, 100);
+    }
+    let d = since(m, meters(cx, view));
+    assert_eq!((d.renders, d.ticks), (0, 0), "{when}: out of sight, 2 s of stream: {d:?}");
+    assert!(!ticking(cx, view), "{when}: no timer");
+    assert!(d.frames > 0, "{when}: the stream drew the app (the control): {d:?}");
+}
+
+/// LIVE laid out but out of the panel's view (Shady #129 R5): below it (a
+/// short window, the panel at its top), above it (the panel at its end, the
+/// breakdown open), and after the window grows and shrinks again, a
+/// streaming call neither ticks nor draws it. Back in sight with no new
+/// delta (the panel scrolled), it ticks from that frame.
+#[gpui_kit::test]
+fn live_out_of_sight_ticks_nothing(cx: &mut TestAppContext) {
+    let (w, view) = quiet_at(cx, (1440., 360.), Level::Off);
+    let sight = |cx: &mut TestAppContext| (live_at(cx, &view), panel(cx, &view).0);
+    heard(cx, w, &view, vec![started()]);
+    let (live, vp) = sight(cx);
+    assert!(live.top() >= vp.bottom(), "below the panel's view: {live:?} {vp:?}");
+    out_of_sight(cx, w, &view, "below");
+    // In sight again between deltas: no delta since, it ticks.
+    heard(cx, w, &view, vec![text(40)]);
+    wheel(cx, w, vp.center(), f32::from(live.top() - vp.top()) + 40.);
+    let (live, vp) = sight(cx);
+    assert!(live.top() < vp.bottom() && live.bottom() > vp.top(), "in sight: {live:?} {vp:?}");
+    assert!(ticking(cx, &view), "back in sight: its tick runs, no delta since");
+    let m = meters(cx, &view);
+    wait(cx, w, &view, 260);
+    let d = since(m, meters(cx, &view));
+    assert!(d.ticks >= 1 && d.renders >= 1, "and draws: {d:?}");
+    click(cx, w, "live-parts-toggle");
+    wheel(cx, w, vp.center(), 100_000.);
+    let (live, vp) = sight(cx);
+    assert!(live.bottom() <= vp.top(), "above the panel's view: {live:?} {vp:?}");
+    out_of_sight(cx, w, &view, "above, its breakdown open");
+    // The window tall: in sight; short again (the panel back at its top): out.
+    heard(cx, w, &view, vec![text(40)]);
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1440.), px(2400.)));
+    settle(cx, w, 8);
+    assert!(ticking(cx, &view), "the window tall: in sight, it ticks");
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1440.), px(360.)));
+    settle(cx, w, 8);
+    let mid = panel(cx, &view).0.center();
+    wheel(cx, w, mid, -100_000.);
+    let (live, vp) = sight(cx);
+    assert!(live.top() >= vp.bottom(), "below again: {live:?} {vp:?}");
+    out_of_sight(cx, w, &view, "resized");
+}
+
+/// One delta, then one tick with nothing else moving: the section draws
+/// (its tick, its render) and the app does not (no frame, no transcript
+/// row), unconditionally, at `level`. (At Full the app's own stream fade
+/// draws frames while text streams, so nothing is still there: Full's is
+/// [`matched_streams_draw_the_same_app_full`], frame for frame.)
+fn a_tick_alone(cx: &mut TestAppContext, level: Level) {
+    let (w, view) = quiet(cx, level);
+    heard(cx, w, &view, vec![started()]);
+    for _ in 0..12 {
+        heard(cx, w, &view, vec![text(40)]);
+        wait(cx, w, &view, 100);
+    }
+    for k in 0..3 {
+        // A delta, and its own frames (its text's fade, at Full) over.
+        heard(cx, w, &view, vec![text(40)]);
+        wait(cx, w, &view, 500);
+        let m = meters(cx, &view);
+        wait(cx, w, &view, 250);
+        let d = since(m, meters(cx, &view));
+        assert!(d.ticks >= 1 && d.renders >= 1, "{level:?} #{k}: a tick drew the section: {d:?}");
+        assert_eq!((d.frames, d.rows), (0, 0), "{level:?} #{k}: a tick alone: no app frame, no transcript row: {d:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_tick_alone_reduced(cx: &mut TestAppContext) {
+    a_tick_alone(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn a_tick_alone_off(cx: &mut TestAppContext) {
+    a_tick_alone(cx, Level::Off);
+}
+
+/// The clock to the section's next tick and, before anything runs, a
+/// delta: one frame has both.
+fn coalesced(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ev: Value) {
+    let d = crate::rail_stats::TICK;
+    view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+    cx.executor().advance_clock(d);
+    let (seq, sid) = attachment(cx, view);
+    let e = synaps_client::protocol::decode_event(&ev).expect("an event");
+    view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::session(seq, sid, 0, e, std::sync::Arc::new(ev))], cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+/// The same stream from the same snapshot in two windows alike but for
+/// LIVE, in the panel's view (it ticks) or not (it doesn't), each delta in
+/// a tick's frame, at `level`: the app draws the same frames and builds
+/// the same transcript rows. A tick adds no app work, on a frame of its own
+/// or on a delta's.
+fn matched_streams_draw_the_same_app(cx: &mut TestAppContext, level: Level) {
+    let run = |cx: &mut TestAppContext, in_sight: bool| -> Meters {
+        let (w, view) = quiet_at(cx, (1440., 360.), level);
+        let (vp, _) = panel(cx, &view);
+        let live = live_at(cx, &view);
+        wheel(cx, w, vp.center(), if in_sight { f32::from(live.top() - vp.top()) + 40. } else { 100_000. });
+        let (live, vp) = (live_at(cx, &view), panel(cx, &view).0);
+        let seen = live.top() < vp.bottom() && live.bottom() > vp.top();
+        assert_eq!(seen, in_sight, "{level:?}: LIVE {live:?} in the panel's view {vp:?}");
+        mouse(cx, w, point(px(4.), px(4.)), false);
+        for _ in 0..4 {
+            wait(cx, w, &view, 500);
+        }
+        heard(cx, w, &view, vec![started()]);
+        let m = meters(cx, &view);
+        for _ in 0..24 {
+            coalesced(cx, w, &view, text(40));
+        }
+        for _ in 0..8 {
+            wait(cx, w, &view, 250);
+        }
+        let d = since(m, meters(cx, &view));
+        cx.update_window(w, |_, window, _| window.remove_window()).expect("the window");
+        cx.run_until_parked();
+        d
+    };
+    let a = run(cx, true);
+    let b = run(cx, false);
+    assert!(a.ticks >= 20 && a.renders >= 20, "{level:?}: in sight: it ticked with the deltas: {a:?}");
+    assert_eq!((b.ticks, b.renders), (0, 0), "{level:?}: out of sight: it didn't: {b:?}");
+    assert_eq!((a.frames, a.rows), (b.frames, b.rows), "{level:?}: the same app frames and rows: {a:?} {b:?}");
+}
+
+#[gpui_kit::test]
+fn matched_streams_draw_the_same_app_full(cx: &mut TestAppContext) {
+    matched_streams_draw_the_same_app(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn matched_streams_draw_the_same_app_off(cx: &mut TestAppContext) {
+    matched_streams_draw_the_same_app(cx, Level::Off);
 }
 
 /// The bench: a session streams 50 deltas a second for 10 s at Full, the

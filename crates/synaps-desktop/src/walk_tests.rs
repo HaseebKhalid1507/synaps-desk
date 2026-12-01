@@ -965,6 +965,147 @@ fn the_hover_offers_d6bs_actions_where_they_draw(cx: &mut TestAppContext) {
     assert!(has(cx, w, format!("block-head {r1}")), "into the transcript");
 }
 
+/// The right panel's view in the window.
+#[cfg(unix)]
+fn panel_view(cx: &mut TestAppContext, view: &Entity<AppView>) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    view.read_with(cx, |v, _| v.bars.right.scroll.bounds())
+}
+
+/// `sel` wholly in the panel's view.
+#[cfg(unix)]
+fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, sel: &str) -> bool {
+    let (b, vp) = (drawn(cx, w, sel.to_string()), panel_view(cx, view));
+    b.top() >= vp.top() + px(4.) && b.bottom() <= vp.bottom() - px(4.)
+}
+
+/// The panel's wheel until `sel` is in its view.
+#[cfg(unix)]
+fn wheel_to(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, sel: &str) {
+    for _ in 0..40 {
+        if in_view(cx, w, view, sel) {
+            return;
+        }
+        let (b, vp) = (drawn(cx, w, sel.to_string()), panel_view(cx, view));
+        let dy = f32::from(b.center().y - vp.center().y).clamp(-200., 200.);
+        let ev = gpui_kit::ScrollEvent {
+            position: vp.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-dy))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        };
+        mouse(cx, w, vp.center(), "move");
+        super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::Scroll(ev));
+        settle(cx, w, 8);
+    }
+    panic!("{sel}: the wheel brought it into the panel's view");
+}
+
+/// The panel scrolled by the wheel until its thumb lies beside LIVE (and
+/// `sel` still below its view), then the thumb, pressed there, dragged
+/// down until `sel` is in the panel's view.
+#[cfg(unix)]
+fn thumb_to(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, sel: &str) {
+    let vp = panel_view(cx, view);
+    let mut at = None;
+    for _ in 0..60 {
+        view.update(cx, |_, cx| cx.notify());
+        settle(cx, w, 8);
+        let t = view.read_with(cx, |v, _| v.bars.right.bar.thumbs().last().and_then(|t| t.2));
+        let live = view.read_with(cx, |v, _| v.stats_slot.bounds()).expect("LIVE laid out");
+        if let Some([x, y, tw, th]) = t {
+            let c = point(px(x + tw / 2.), px(y + th / 2.));
+            if c.y > live.top().max(vp.top()) + px(20.) && c.y < live.bottom().min(vp.bottom()) - px(20.) {
+                at = Some(c);
+                break;
+            }
+        }
+        let ev = gpui_kit::ScrollEvent {
+            position: vp.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        };
+        mouse(cx, w, vp.center(), "move");
+        super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::Scroll(ev));
+        settle(cx, w, 8);
+    }
+    let at = at.expect("the thumb beside LIVE");
+    assert!(!in_view(cx, w, view, sel), "{sel}: still below the panel's view, for the thumb to bring");
+    mouse(cx, w, at, "move");
+    mouse(cx, w, at, "down");
+    for k in 1..=60 {
+        if in_view(cx, w, view, sel) {
+            mouse(cx, w, point(at.x, at.y + px(4. * k as f32)), "up");
+            return;
+        }
+        mouse(cx, w, point(at.x, at.y + px(4. * k as f32)), "drag");
+    }
+    panic!("{sel}: the thumb brought it into the panel's view");
+}
+
+/// [`the_hover_offers_d6bs_actions_where_they_draw`] with LIVE as it is by
+/// default, open, and its breakdown open too (Shady #129): the agent's
+/// sections below the panel's view, reached by the panel's wheel and by
+/// its scrollbar's thumb; their hover actions act.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_hover_offers_d6bs_actions_under_live(cx: &mut TestAppContext) {
+    let (w, view) = walked(cx);
+    assert!(view.read_with(cx, |v, _| v.stats_ui.open), "LIVE open by default");
+    let parts = drawn(cx, w, "live-parts-toggle".into()).center();
+    click(cx, w, parts);
+    rail_blocks(cx, w, &view);
+    let c = row("c");
+    let at_ = head(cx, w, "c");
+    mouse(cx, w, at_, "move");
+    wait(cx, w, &view, 300);
+    let pin = drawn(cx, w, format!("hover-act {c} rail")).center();
+    click(cx, w, pin);
+    landed(cx, w, &view);
+    assert_eq!(sec(cx, &view, "c"), Some((Slot::Upper, true, false)), "pinned into the rail");
+    let rail_head = |cx: &mut TestAppContext, name: &str| {
+        let at_ = drawn(cx, w, format!("agent-head {}", row(name))).center();
+        mouse(cx, w, at_, "move");
+        wait(cx, w, &view, 300);
+    };
+    let (r1, head_r1, head_c) = (row("r1"), format!("agent-head {}", row("r1")), format!("agent-head {c}"));
+    assert!(!in_view(cx, w, &view, &head_r1), "under LIVE: below the panel's view");
+    wheel_to(cx, w, &view, &head_r1);
+    rail_head(cx, "r1");
+    assert!(has(cx, w, format!("hover-act {r1} ⇅")) && has(cx, w, format!("hover-act {r1} transcript")), "reached by the wheel");
+    // The panel back at its top; c's section by the thumb.
+    let vp = panel_view(cx, &view);
+    for _ in 0..20 {
+        let ev = gpui_kit::ScrollEvent {
+            position: vp.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(400.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        };
+        mouse(cx, w, vp.center(), "move");
+        super::settings_continuity_tests::input(cx, w, gpui_kit::PlatformInput::Scroll(ev));
+    }
+    settle(cx, w, 8);
+    assert!(!in_view(cx, w, &view, &head_c), "at the panel's top: c's section below its view");
+    thumb_to(cx, w, &view, &head_c);
+    rail_head(cx, "c");
+    assert!(has(cx, w, format!("hover-act {c} rail")), "reached by the thumb: a pinned one's, out again");
+    let unpin = drawn(cx, w, format!("hover-act {c} rail")).center();
+    click(cx, w, unpin);
+    landed(cx, w, &view);
+    assert_eq!(sec(cx, &view, "c"), None, "out of the rail");
+    wheel_to(cx, w, &view, &head_r1);
+    rail_head(cx, "r1");
+    let into = drawn(cx, w, format!("hover-act {r1} transcript")).center();
+    click(cx, w, into);
+    landed(cx, w, &view);
+    assert_eq!(sec(cx, &view, "r1"), None, "out of the rail");
+    assert!(has(cx, w, format!("block-head {r1}")), "into the transcript");
+}
+
 // ── D6b's undo: its scope, its two stores, the caps, the order ────────
 
 /// The walk to `to`, back (`k`) or on (`j`).
