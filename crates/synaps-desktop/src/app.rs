@@ -9680,8 +9680,13 @@ impl AppView {
         let shown_view = view.filter(|k| *k != crate::tabs::Kind::Session).map(|k| {
             self.view_width[crate::views::pane_slot(k)] = view_pane;
             self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;
-            let pane = AnyView::from(self.pane(k).clone()).cached(StyleRefinement::default().size_full());
-            if closing { pane.into_any_element() } else { crate::views::apart(pane).into_any_element() }
+            let pane = AnyView::from(self.pane(k).clone());
+            let pane = if self.fx.pane_cache_holds() {
+                pane.cached(StyleRefinement::default().size_full()).into_any_element()
+            } else {
+                pane.into_any_element()
+            };
+            if closing { pane } else { crate::views::apart(pane).into_any_element() }
         });
         let session = shown_view.is_none();
         // As elements now (they borrow nothing after this).
