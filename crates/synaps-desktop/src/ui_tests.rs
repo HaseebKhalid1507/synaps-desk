@@ -4979,6 +4979,64 @@ fn a_watched_start_hands_signals_cadence_back_to_the_layer(cx: &mut TestAppConte
     a_watched_start_hands_the_cadence_back(cx, crate::spinner::SpinnerStyle::Signal);
 }
 
+/// Shady #127 P2-2, in the window: under Shift and Signal (round 1 until
+/// PR D), a spawn card whose worker finishes or is cancelled hands the
+/// spinner its state as it is (workers: the routing), and every frame of
+/// the change, from its first, is the one from running: what it painted
+/// is what the running change paints at that instant, from the same tick.
+/// Each at two points of the grid. (A thinking card that finishes draws no
+/// glyph, "thinking done says nothing": its change is the seam's,
+/// `spinner::tests::a_round_1_change_reads_thinking_and_workers_as_running`.)
+#[gpui_kit::test]
+fn shift_and_signal_finish_workers_as_running(cx: &mut TestAppContext) {
+    use crate::spinner::{CHANGES, Change, Outcome, Pat, Recorder, Show, SpinnerStyle};
+    let rows = |status: &str| {
+        serde_json::json!({"ev": "subagent_rows", "rows": [{"subagent_id": 1, "agent_name": "scout", "status": status,
+            "cancel_requested": false, "elapsed_secs": 2.0, "finished_elapsed": 3.0, "step": "", "tools": 1}]})
+    };
+    let alias = |s: Show| matches!(s, Show::Pat(Pat::Think | Pat::Workers));
+    let run = |s: Show| if alias(s) { Show::Pat(Pat::Run) } else { s };
+    for style in [SpinnerStyle::Shift, SpinnerStyle::Signal] {
+        for (status, to) in [("completed", Outcome::Done), ("cancelled", Outcome::Cancelled)] {
+            for late in [0u64, 170] {
+                let what = format!("{style:?}: workers to {to:?}, {late} ms on");
+                let (w, view, _events) = open(cx);
+                crate::spinner::set_style(style);
+                set_motion(cx, &view, crate::motion::Level::Full);
+                life_worker(cx, w, &view);
+                assert!(VisualTestContext::from_window(w, cx).debug_bounds("life-Workers").is_some(), "{what}: the spawn card, workers");
+                wait(cx, w, &view, late);
+                CHANGES.with(|l| *l.borrow_mut() = Some(Vec::new()));
+                local(cx, &view, vec![rows(status)]);
+                for _ in 0..40 {
+                    fluid_frame(cx, w, &view);
+                }
+                let log = CHANGES.with(|l| l.borrow_mut().take()).unwrap_or_default();
+                let mine: Vec<_> =
+                    log.iter().filter(|p| p.n == crate::glyph::LIFE && p.ch.from == Show::Pat(Pat::Workers) && p.ch.to == Show::Mark(to)).collect();
+                assert!(mine.len() >= 2, "{what}: the card's change, from workers: {} frames", mine.len());
+                assert!(mine[0].t < std::time::Duration::from_millis(8), "{what}: from its first frame: {:?}", mine[0].t);
+                assert!(mine[0].ch.old_tick.is_some(), "{what}: from where it was");
+                for p in log.iter().filter(|p| alias(p.ch.from) || alias(p.ch.to)) {
+                    let ch = Change { from: run(p.ch.from), to: run(p.ch.to), ..p.ch };
+                    let mut r = Recorder::new(1.);
+                    let moving = crate::spinner::change(&mut r, p.n, &ch, p.t, p.level, p.own);
+                    assert_eq!(
+                        (&p.prims, p.moving),
+                        (&r.prims, moving),
+                        "{what}: {} px {:?} to {:?} at {:?}: as from running",
+                        p.n,
+                        p.ch.from,
+                        p.ch.to,
+                        p.t
+                    );
+                }
+            }
+        }
+    }
+    crate::spinner::set_style(SpinnerStyle::Lock);
+}
+
 /// Shady #120 P2-1 (NOTES' change policy: "Off and low power: the new
 /// still at once; no frames"): at Full in low power, a watched call's
 /// start and its finish draw the new state at rest on the frame they

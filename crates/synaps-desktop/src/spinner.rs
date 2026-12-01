@@ -930,6 +930,11 @@ pub(crate) fn kind(ch: &Change, level: Level, own: bool) -> &'static str {
     }
 }
 
+/// Whether the family in force draws `ch` itself, and for how long.
+pub(crate) fn owns(ch: &Change) -> Option<Duration> {
+    family().owns(ch)
+}
+
 /// A change's length at `level` (0: none): how long it draws frames
 /// (tests: [`change`] says when it is over).
 #[cfg(test)]
@@ -1049,6 +1054,8 @@ pub(crate) fn change_el(n: f32, ch: Change, t: Duration, level: Level, own: bool
                 |_, _, _| {},
                 move |b, _, window, cx| {
                     let _ = change(&mut WindowPen::new(window, cx, b.origin), n, &ch, t, level, own);
+                    #[cfg(test)]
+                    log_change(n, ch, t, level, own);
                 },
             )
             .absolute()
@@ -1056,6 +1063,38 @@ pub(crate) fn change_el(n: f32, ch: Change, t: Duration, level: Level, own: bool
         )
         .child(div().absolute().size_0().debug_selector(move || format!("ink-{}", u8::from(lit))));
     Some((el, moving))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests, when on (`Some`): each change an element painted
+    /// ([`Painted`]).
+    pub(crate) static CHANGES: std::cell::RefCell<Option<Vec<Painted>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: a change an element painted: what it was handed, and what it
+/// drew (on a recorder at 1x).
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct Painted {
+    pub(crate) n: f32,
+    pub(crate) ch: Change,
+    pub(crate) t: Duration,
+    pub(crate) level: Level,
+    pub(crate) own: bool,
+    pub(crate) prims: Vec<Prim>,
+    pub(crate) moving: Option<Moving>,
+}
+
+#[cfg(test)]
+fn log_change(n: f32, ch: Change, t: Duration, level: Level, own: bool) {
+    CHANGES.with(|l| {
+        if let Some(l) = l.borrow_mut().as_mut() {
+            let mut r = Recorder::new(1.);
+            let moving = change(&mut r, n, &ch, t, level, own);
+            l.push(Painted { n, ch, t, level, own, prims: r.prims, moving });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1073,6 +1112,66 @@ mod tests {
             Ink { mark, ground },
             Tones { ok: hsla(0.35, 0.7, 0.5, 1.), rest: hsla(0., 0., 0.5, 1.), err: hsla(0., 0.8, 0.5, 1.), tone: hsla(0., 0., 0.6, 1.) },
         )
+    }
+
+    /// Shady #127 P2-2: a round 1 family has no thinking or workers form
+    /// (round 2's; they were running), at either end of a change: one from
+    /// (or into) either is the change from (into) running, in every round 1
+    /// family, at both sizes, at Full (its own and the shared) and Reduced,
+    /// from several ticks: the same kind and length, every frame alike from
+    /// the first; thinking or workers to running is no change; and whether
+    /// the family draws it itself is asked as of running.
+    #[test]
+    fn a_round_1_change_reads_thinking_and_workers_as_running() {
+        let (ink, tones) = ink();
+        let marks = [Outcome::Done, Outcome::Failed, Outcome::Denied, Outcome::Cancelled, Outcome::Limit].map(Show::Mark);
+        for s in [SpinnerStyle::Signal, SpinnerStyle::Shift, SpinnerStyle::Phosphor, SpinnerStyle::Trace] {
+            set_style(s);
+            for n in [10., LIFE] {
+                for alias in [Pat::Think, Pat::Workers] {
+                    for tick in [None, Some(3), Some(17), Some(41)] {
+                        let ch = |from, to| Change {
+                            from,
+                            to,
+                            old: ink.mark,
+                            new: ink.mark,
+                            ground: ink.ground,
+                            tones,
+                            old_tick: tick,
+                            new_tick: tick.map(|t| t + 5),
+                        };
+                        let (a, r) = (Show::Pat(alias), Show::Pat(Pat::Run));
+                        let mut pairs: Vec<(Change, Change)> = marks.iter().map(|&m| (ch(a, m), ch(r, m))).collect();
+                        for p in [Pat::Queued, Pat::Needs, Pat::Stream, Pat::Reconnect].map(Show::Pat) {
+                            pairs.push((ch(a, p), ch(r, p)));
+                            pairs.push((ch(p, a), ch(p, r)));
+                        }
+                        for (x, y) in pairs {
+                            assert_eq!(owns(&x), owns(&y), "{s:?} {n} {:?} to {:?}: its own, as running's", x.from, x.to);
+                            for (level, own) in [(Level::Full, true), (Level::Full, false), (Level::Reduced, true)] {
+                                let what = format!("{s:?} {n} {:?} to {:?} (tick {tick:?}) {level:?} own {own}", x.from, x.to);
+                                assert_eq!(kind(&x, level, own), kind(&y, level, own), "{what}: its kind");
+                                let len = change_len(&y, level, own);
+                                assert_eq!(change_len(&x, level, own), len, "{what}: its length");
+                                let mut t = Duration::ZERO;
+                                while t <= len + ms(20) {
+                                    let (mut p, mut q) = (Recorder::new(1.), Recorder::new(1.));
+                                    let (mx, my) = (change(&mut p, n, &x, t, level, own), change(&mut q, n, &y, t, level, own));
+                                    assert_eq!((mx, &p.prims), (my, &q.prims), "{what}: {t:?} in");
+                                    t += ms(7);
+                                }
+                            }
+                        }
+                        for (from, to) in [(a, r), (r, a)] {
+                            let c = ch(from, to);
+                            let none = change(&mut Recorder::new(1.), n, &c, Duration::ZERO, Level::Full, true);
+                            assert_eq!((none, change_len(&c, Level::Full, true)), (None, Duration::ZERO), "{s:?} {n} {from:?} to {to:?}: no change");
+                        }
+                    }
+                }
+            }
+        }
+        set_style(SpinnerStyle::Lock);
     }
 
     /// The setting: Lock unless the run or the file says otherwise; a name

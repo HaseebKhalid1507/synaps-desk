@@ -888,7 +888,7 @@ pub(crate) fn own_change(
         old_tick: fx.grid_at(at),
         new_tick: dest.and_then(|_| fx.grid_now()),
     };
-    crate::spinner::family().owns(&ch)?;
+    crate::spinner::owns(&ch)?;
     let t = fx.now().saturating_duration_since(at);
     let new_tick = ch.new_tick;
     let (el, moving) = crate::spinner::change_el(10., ch, t, crate::motion::Level::Full, true)?;
