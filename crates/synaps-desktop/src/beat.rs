@@ -125,7 +125,16 @@ pub(crate) struct BeatLayer {
 impl Render for BeatLayer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (fx, app, me) = (self.fx.clone(), self.app, cx.entity_id());
-        canvas(|_, _, _| {}, move |_, _, window, cx| fx.paint_beats(window, cx, app, me)).absolute().inset_0()
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                fx.paint_beats(window, cx, app, me);
+                #[cfg(test)]
+                fx.beats_painted(cx);
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 }
 
