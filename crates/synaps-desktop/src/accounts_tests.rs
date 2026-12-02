@@ -366,7 +366,17 @@ fn the_source_reads_as_the_page_comes_and_every_five_minutes() {
     assert!(!a.read_due(at(1000)), "hidden");
     a.shown(true);
     assert!(a.read_due(at(1001)), "back: at once");
-    assert_eq!(a.reads, 4);
+    // A read that landed, the page gone and back within the five minutes:
+    // read at once all the same.
+    assert!(a.readings_landed(a.generation, SourceRead::default()));
+    a.shown(false);
+    a.shown(true);
+    assert!(a.read_due(at(1020)), "opened again after a read: at once");
+    // A slow read: past the five minutes, still one at a time.
+    assert!(!a.read_due(at(1400)), "a read in flight: no second");
+    assert!(a.readings_landed(a.generation, SourceRead::default()));
+    assert!(a.read_due(at(1400)), "landed: the next");
+    assert_eq!(a.reads, 6);
 }
 
 struct Nothing;
