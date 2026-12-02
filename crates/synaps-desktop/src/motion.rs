@@ -1747,10 +1747,16 @@ impl Motion {
     /// clock, a glide moved before a frame of it had been asked for).
     pub(crate) fn app_tick(&self) -> Instant {
         let now = self.clock();
-        match self.woke.get() {
+        let at = match self.woke.get() {
             Some((due, Wake::App)) => due.max(now),
             _ => now,
-        }
+        };
+        // Never before the last frame's (#134): an App wake that fired a
+        // hair early drew its frame at its due, ahead of the clock; a frame
+        // that anything else woke next (the layer's beat, an event) before
+        // the clock caught up would step back what it draws (a glow at 0
+        // lit at ⅓ again).
+        at.max(self.now.get())
     }
 
     /// The OS is in low power: no ambient (§7).
