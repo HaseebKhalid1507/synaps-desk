@@ -796,9 +796,7 @@ pub enum AuthRefusal {
 impl AuthRefusal {
     /// The kind of the daemon's `message`; nothing of it is kept.
     pub fn of(message: &str) -> Self {
-        // TESTS-FIRST STUB: not classified.
-        let _ = message;
-        let m = "";
+        let m = message.strip_prefix("auth state: ").unwrap_or(message);
         if m.starts_with("credential error:") {
             Self::StoreUnreadable
         } else if m.starts_with("unknown provider") {

@@ -713,8 +713,7 @@ pub const AUTH_STATE_FIELDS: &[&str] = &[
 /// `None` when each is as it should be (a row of a list is decoded on its
 /// own, skipped and counted). Never anything of its value.
 pub fn auth_state_bad_field(line: &str) -> Option<&'static str> {
-    // TESTS-FIRST STUB: no field named.
-    let v: Value = serde_json::from_str(line).ok().filter(|_| false)?;
+    let v: Value = serde_json::from_str(line).ok()?;
     let Some(r) = v.get("report").and_then(Value::as_object) else { return Some("report") };
     let list = |k: &str| r.get(k).is_none_or(|v| v.is_null() || v.is_array());
     let checks = [
@@ -800,8 +799,7 @@ pub fn decode_frame(line: &str) -> Result<DaemonFrame, String> {
                 // holds can be a path, an account, a token (Shady #136
                 // P2-A): its field is named instead, on every path the
                 // error takes.
-                // TESTS-FIRST STUB: serde's words, quoted.
-                let error = e.to_string();
+                let error = if tag.kind == "auth_state" { not_understood(auth_state_bad_field(line)) } else { e.to_string() };
                 Ok(DaemonFrame::Malformed { kind: tag.kind, error })
             } else {
                 Ok(DaemonFrame::Unknown(tag.kind))
