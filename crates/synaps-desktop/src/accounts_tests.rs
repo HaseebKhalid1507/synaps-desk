@@ -379,6 +379,43 @@ fn the_source_reads_as_the_page_comes_and_every_five_minutes() {
     assert_eq!(a.reads, 6);
 }
 
+/// Shady #139 P3: a read under way when the page goes lands nothing,
+/// whether the page is still hidden as it lands or already back (hidden
+/// and shown again: an old read is not revived). Back on screen, the next
+/// report is read at once, one read at a time.
+#[test]
+fn a_read_from_before_a_hide_never_lands() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let read = || SourceRead {
+        provenance: Provenance { from: Some("192.0.2.1:8181 (the synaps config)".into()), keys: Some(Vec::new()), ..Default::default() },
+        readings: Vec::new(),
+        cancelled: false,
+    };
+    let mut a = Accounts::default();
+    a.source = Some(Arc::new(Nothing));
+    a.shown(true);
+    let g = a.landed(report(AVANTE).0, 0).unwrap();
+    assert!(a.read_due(at(0)));
+    // Hidden as it lands.
+    a.shown(false);
+    assert!(!a.readings_landed(g, read()), "hidden: dropped");
+    assert!(a.provenance.is_none(), "nothing of it kept");
+    a.shown(true);
+    let g = a.landed(report(AVANTE).0, 0).unwrap();
+    assert!(a.read_due(at(1)), "back: read at once");
+    // Hidden and shown again before it lands, no report between.
+    a.shown(false);
+    a.shown(true);
+    assert!(!a.read_due(at(2)), "one at a time: the old read is still under way");
+    assert!(!a.readings_landed(g, read()), "hidden and back: the old read is not revived");
+    assert!(a.provenance.is_none());
+    assert!(a.read_due(at(3)), "landed (dropped): the next is read at once");
+    let g = a.generation;
+    assert!(a.readings_landed(g, read()), "a read of this showing lands");
+    assert!(a.provenance.is_some());
+}
+
 struct Nothing;
 
 impl UsageSource for Nothing {

@@ -435,11 +435,139 @@ fn every_error_reads_in_fixed_words() {
         BrokerError::TooLarge,
         BrokerError::Malformed,
         BrokerError::Schema(2),
+        BrokerError::BrokerChanged,
     ];
     let mut seen = std::collections::HashSet::new();
     for e in all {
         let s = e.to_string();
         assert!(!s.is_empty() && seen.insert(s.clone()), "{s}");
         clean(&e, &[TOKEN]);
+    }
+}
+
+/// Shady #139 P1: an endpoint and a token are read from one version of the
+/// config, at each request. The config replaced whole (a new file renamed
+/// over it, as an editor writes it) with another broker and its token:
+/// (a) between discovery and the first request, (b) while the provider
+/// list is in flight, before the snapshots. The broker found is refused
+/// (`BrokerChanged`); looked for again, the new one is read with its own
+/// token. Neither broker ever gets the other's token; a rotation at the
+/// same endpoint is still followed.
+#[test]
+fn a_config_switch_never_sends_one_brokers_token_to_the_other() {
+    const A_TOKEN: &str = "SENTINEL_A_TOKEN_71d0";
+    const B_TOKEN: &str = "SENTINEL_B_TOKEN_93e4";
+    let d = dir("switch");
+    let switch = {
+        let d = d.clone();
+        move |url: &str, token: &str| {
+            let tmp = d.join("config.next");
+            std::fs::write(&tmp, format!("auth.remote_endpoint = {url}\nauth.machine_token = {token}\n")).unwrap();
+            std::fs::rename(&tmp, d.join("config")).unwrap();
+        }
+    };
+    let find = |d: &Path| discover(&Discover { url: None, token_file: None, env: &|_| None, base: d, profile: None }).unwrap();
+    let b = FakeBroker::start(fake::avante(B_TOKEN, fake::snapshots()));
+    let leaked = |f: &FakeBroker, other: &str| f.requests().iter().any(|r| r.authorization.as_deref().is_some_and(|h| h.contains(other)));
+
+    // (a) Between discovery and the first request.
+    let a = FakeBroker::start(fake::avante(A_TOKEN, fake::snapshots()));
+    switch(&a.url(), A_TOKEN);
+    let found = find(&d);
+    assert_eq!(found.url, BrokerUrl::parse(&a.url()).unwrap());
+    switch(&b.url(), B_TOKEN);
+    let e = found.capabilities().unwrap_err();
+    assert_eq!(e, BrokerError::BrokerChanged, "(a) the config names another broker by now");
+    clean(&e, &[A_TOKEN, B_TOKEN]);
+    assert!(a.requests().is_empty() && b.requests().is_empty(), "(a) nothing sent: {:?} {:?}", a.requests(), b.requests());
+    let again = find(&d);
+    assert_eq!(again.capabilities().unwrap().providers.len(), 26, "(a) looked for again: B, with B's token");
+    assert_eq!(b.requests().len(), 1);
+
+    // (b) While A answers the provider list.
+    let (to, answer) = (b.url(), fake::avante(A_TOKEN, fake::snapshots()));
+    let on_list = switch.clone();
+    let a = FakeBroker::start(move |r| {
+        if r.target == "/capabilities" {
+            on_list(&to, B_TOKEN);
+        }
+        answer(r)
+    });
+    switch(&a.url(), A_TOKEN);
+    let found = find(&d);
+    assert_eq!(found.capabilities().unwrap().providers.len(), 26, "(b) the list, from A with A's token");
+    let e = found.usage_snapshot("anthropic", "work").unwrap_err();
+    assert_eq!(e, BrokerError::BrokerChanged, "(b) the snapshot: the config names B by now");
+    clean(&e, &[A_TOKEN, B_TOKEN]);
+    assert_eq!(a.requests().len(), 1, "(b) A gets the list only: {:?}", a.requests());
+    assert!(!format!("{found:?}").contains(A_TOKEN) && !format!("{found:?}").contains(B_TOKEN));
+
+    assert!(!leaked(&a, B_TOKEN) && !leaked(&b, A_TOKEN), "a token went to the other broker");
+
+    // A rotation at the same endpoint: the new token, at the next request.
+    let any = FakeBroker::start(|_| Reply::Json(200, fake::CAPABILITIES.to_string()));
+    switch(&any.url(), "SENTINEL_ROTATED_1");
+    let found = find(&d);
+    found.capabilities().unwrap();
+    switch(&any.url(), "SENTINEL_ROTATED_2");
+    found.capabilities().unwrap();
+    let sent: Vec<Option<String>> = any.requests().into_iter().map(|r| r.authorization).collect();
+    assert_eq!(sent, [Some("Bearer SENTINEL_ROTATED_1".to_string()), Some("Bearer SENTINEL_ROTATED_2".to_string())]);
+    // The endpoint gone from the config, or not a URL: changed, nothing sent.
+    for text in [
+        String::new(),
+        "auth.machine_token = SENTINEL_ROTATED_3\n".into(),
+        "auth.remote_endpoint = ftp://x\nauth.machine_token = SENTINEL_ROTATED_3\n".into(),
+    ] {
+        std::fs::write(d.join("config"), text).unwrap();
+        let e = found.capabilities().unwrap_err();
+        assert_eq!(e, BrokerError::BrokerChanged);
+        clean(&e, &["SENTINEL_ROTATED"]);
+    }
+    assert_eq!(any.requests().len(), 2);
+}
+
+/// Shady #139 P2: a chunk size the broker controls is bounded by what is
+/// left of the cap before it is added to anything. After a one-byte chunk,
+/// sizes at and near `usize::MAX` (and past it) are refused, not
+/// overflowed, at the production cap and at small ones; a chunk that
+/// fills the cap exactly reads, one byte more is too large.
+#[test]
+fn a_chunk_size_near_the_largest_is_refused_not_overflowed() {
+    let reply = |text: String| move |_: &Request| Reply::Raw(text.clone().into_bytes());
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let huge = [
+        format!("{:x}", usize::MAX),
+        format!("{:x}", usize::MAX - 1),
+        format!("{:x}", usize::MAX - 64 * 1024),
+        format!("{:x}", usize::MAX / 2 + 1),
+        format!("{:x}", usize::MAX / 2),
+    ];
+    for cap in [64 * 1024, 16, 1] {
+        for size in &huge {
+            for tail in ["X", "X\r\n0\r\n\r\n", ""] {
+                let fake = FakeBroker::start(reply(format!("{head}1\r\n[\r\n{size}\r\n{tail}")));
+                let d = dir("huge-chunk");
+                let mut b = broker(&fake, &token_file(&d, TOKEN));
+                b.limits.max_body = cap;
+                assert_eq!(b.capabilities().unwrap_err(), BrokerError::TooLarge, "cap {cap}, size {size}, tail {tail:?}");
+            }
+        }
+        // Past usize: not a size.
+        let fake = FakeBroker::start(reply(format!("{head}1\r\n[\r\n1{}\r\nX", "0".repeat(16))));
+        let d = dir("huge-chunk");
+        let mut b = broker(&fake, &token_file(&d, TOKEN));
+        b.limits.max_body = cap;
+        assert_eq!(b.capabilities().unwrap_err(), BrokerError::Malformed, "cap {cap}: 17 hex digits");
+    }
+    // At the cap exactly (16 bytes, read whole: not a list, so not
+    // understood), and one byte over it.
+    for (second, want) in [("f", BrokerError::Malformed), ("10", BrokerError::TooLarge)] {
+        let n = usize::from_str_radix(second, 16).unwrap();
+        let fake = FakeBroker::start(reply(format!("{head}1\r\n[\r\n{second}\r\n{}\r\n0\r\n\r\n", "1".repeat(n))));
+        let d = dir("cap-chunk");
+        let mut b = broker(&fake, &token_file(&d, TOKEN));
+        b.limits.max_body = 16;
+        assert_eq!(b.capabilities().unwrap_err(), want, "1 + {n} bytes at a 16-byte cap");
     }
 }

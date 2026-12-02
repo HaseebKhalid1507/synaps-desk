@@ -105,6 +105,7 @@ pub(crate) fn short(e: BrokerError) -> &'static str {
         BrokerError::TooLarge => "too large",
         BrokerError::Malformed => "bad reply",
         BrokerError::Schema(_) => "newer schema",
+        BrokerError::BrokerChanged => "broker changed",
     }
 }
 

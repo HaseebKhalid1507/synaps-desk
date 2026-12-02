@@ -300,6 +300,7 @@ fn every_cell_word_fits_its_column() {
         E::TooLarge,
         E::Malformed,
         E::Schema(2),
+        E::BrokerChanged,
     ];
     for w in all.iter().map(|e| short(*e)).chain(["stale", "not given", NONE]).flat_map(|s| s.split(' ')) {
         assert!(w.chars().count() <= 8, "{w}");
@@ -319,4 +320,109 @@ fn the_desks_setting_is_read_from_its_file() {
     assert_eq!(s.profile.as_deref(), Some("work"));
     let none = BrokerSource::new(None, d, None);
     assert!(none.url.is_none() && none.token_file.is_none());
+}
+
+/// The synaps config written whole (a new file renamed over it), naming
+/// `url` and its `token`.
+fn config(d: &Path, url: &str, token: &str) {
+    let tmp = d.join("config.next");
+    std::fs::write(&tmp, format!("auth.remote_endpoint = {url}\nauth.machine_token = {token}\n")).unwrap();
+    std::fs::rename(&tmp, d.join("config")).unwrap();
+}
+
+/// A source with no setting: the broker the synaps config under `d` names.
+fn by_config(d: &Path) -> BrokerSource {
+    BrokerSource { url: None, token_file: None, base: d.to_path_buf(), profile: None, env: |_| None, limits: Limits::default() }
+}
+
+/// Shady #139 P1: the synaps config switches from broker A to broker B as
+/// A answers the provider list. The read looks for the broker again and
+/// reads B whole, with B's token; A gets the list only, and never B's
+/// token. Switched again as B answers, the read says so in fixed words.
+#[test]
+fn a_broker_switched_mid_read_is_looked_for_again() {
+    const A_TOKEN: &str = "SENTINEL_A_TOKEN_2b7e";
+    const B_TOKEN: &str = "SENTINEL_B_TOKEN_c0f1";
+    let d = dir("switch");
+    let b = FakeBroker::start(fake::avante(B_TOKEN, fake::snapshots()));
+    let (dd, to, answer) = (d.clone(), b.url(), fake::avante(A_TOKEN, fake::snapshots()));
+    let a = FakeBroker::start(move |r| {
+        if r.target == "/capabilities" {
+            config(&dd, &to, B_TOKEN);
+        }
+        answer(r)
+    });
+    config(&d, &a.url(), A_TOKEN);
+    let s = by_config(&d);
+    let got = read(&s);
+    let t = table(&got);
+    assert_eq!(lefts(&t), [vec!["100 %", "100 %"], vec!["75 %", "90 %"], vec!["0 %", ""]], "B, read whole");
+    assert_eq!(got.provenance.from, Some(format!("{} (the synaps config)", b.addr)));
+    let targets = |f: &FakeBroker| f.requests().into_iter().map(|r| r.target).collect::<Vec<_>>();
+    assert_eq!(targets(&a), ["/capabilities"], "A: the list only");
+    assert_eq!(targets(&b).len(), 4, "B: the list and three snapshots");
+    let leaked = |f: &FakeBroker, other: &str| f.requests().iter().any(|r| r.authorization.as_deref().is_some_and(|h| h.contains(other)));
+    assert!(!leaked(&a, B_TOKEN) && !leaked(&b, A_TOKEN), "a token went to the other broker");
+    let all = format!("{} {:?}", shown(&s, &got), s.base);
+    assert!(!all.contains(A_TOKEN) && !all.contains(B_TOKEN));
+
+    // Switched back as B answers it: the read says so; still no token crosses.
+    let d = dir("flap");
+    let (da, db) = (d.clone(), d.clone());
+    let urls: Arc<std::sync::Mutex<(String, String)>> = Arc::default();
+    let (ua, ub) = (urls.clone(), urls.clone());
+    let (aa, ab) = (fake::avante(A_TOKEN, fake::snapshots()), fake::avante(B_TOKEN, fake::snapshots()));
+    let a = FakeBroker::start(move |r| {
+        if r.target == "/capabilities" {
+            config(&da, &ua.lock().unwrap().1, B_TOKEN);
+        }
+        aa(r)
+    });
+    let b = FakeBroker::start(move |r| {
+        if r.target == "/capabilities" {
+            config(&db, &ub.lock().unwrap().0, A_TOKEN);
+        }
+        ab(r)
+    });
+    *urls.lock().unwrap() = (a.url(), b.url());
+    config(&d, &a.url(), A_TOKEN);
+    let got = read(&by_config(&d));
+    assert_eq!(got.provenance.failed.as_deref(), Some("the synaps config named another broker during the read"));
+    assert!(got.readings.iter().all(|(_, r)| *r == Reading::Unknown("broker changed")), "{:?}", got.readings);
+    assert!(!leaked(&a, B_TOKEN) && !leaked(&b, A_TOKEN), "a token went to the other broker");
+}
+
+/// Shady #139 P3: the page goes while the read's last request is under
+/// way (the last snapshot; the provider list, failing): nothing of it
+/// lands, cut short as a hide at any other request.
+#[test]
+fn a_page_hidden_during_the_last_request_lands_nothing() {
+    let d = dir("hidden-last");
+    let report = report();
+    let last = report.accounts.last().unwrap();
+    let last = format!("/usage/snapshot?provider={}&account={}", last.provider, last.label);
+    type Hides = Box<dyn Fn(&fake::Request) -> bool + Send + Sync>;
+    let cases: Vec<(&str, Hides, usize)> = vec![
+        ("the last snapshot", Box::new(move |r: &fake::Request| r.target == last), 4),
+        ("the provider list", Box::new(|r: &fake::Request| r.target == "/capabilities"), 1),
+    ];
+    for (when, hides, asked) in cases {
+        let shown = Arc::new(AtomicBool::new(true));
+        let (flag, answer) = (shown.clone(), fake::avante(TOKEN, fake::snapshots()));
+        let list_fails = asked == 1;
+        let fake = FakeBroker::start(move |r| {
+            if hides(r) {
+                flag.store(false, Ordering::Relaxed);
+                if list_fails {
+                    return Reply::error(500, "boom");
+                }
+            }
+            answer(r)
+        });
+        let s = source(&fake.url(), &d);
+        let got = s.read(&report, &shown);
+        assert!(got.cancelled, "{when}: cut short");
+        assert!(got.readings.is_empty() && got.provenance.from.is_none() && got.provenance.failed.is_none(), "{when}: {got:?}");
+        assert_eq!(fake.requests().len(), asked, "{when}");
+    }
 }

@@ -113,6 +113,9 @@ pub enum BrokerError {
     Malformed,
     /// A snapshot of another schema version.
     Schema(u32),
+    /// The synaps config names another broker (or none) than the one this
+    /// read found: nothing sent, the broker looked for again.
+    BrokerChanged,
 }
 
 impl std::fmt::Display for BrokerError {
@@ -140,6 +143,7 @@ impl std::fmt::Display for BrokerError {
             Self::TooLarge => write!(f, "the broker's reply was too large"),
             Self::Malformed => write!(f, "the broker's reply was not understood"),
             Self::Schema(v) => write!(f, "a usage snapshot of schema {v}; this build reads {SNAPSHOT_SCHEMA_VERSION}"),
+            Self::BrokerChanged => write!(f, "the synaps config named another broker during the read"),
         }
     }
 }

@@ -636,6 +636,47 @@ fn a_window_hidden_mid_read_asks_the_broker_no_more(cx: &mut TestAppContext) {
     assert_eq!(fake.requests().len(), 6, "shown again: read whole, at once");
 }
 
+/// Shady #139 P3: the window hidden during the read's last request (the
+/// last snapshot; the provider list, failing): nothing of it lands (a
+/// read lands only to draw the pane); shown again, read whole, at once.
+fn hidden_during_the_last_request(cx: &mut TestAppContext, list_fails: bool) {
+    let (w, view) = window(cx);
+    let live = view.read_with(cx, |v, _| v.accounts.live.clone());
+    let once = std::sync::atomic::AtomicBool::new(false);
+    let fake = broker_on(cx, &view, &format!("lastreq-{list_fails}"), move |r| {
+        let last = r.target == "/usage/snapshot?provider=openai-codex&account=default";
+        let list = r.target == "/capabilities";
+        if (last || (list_fails && list)) && !once.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            live.store(false, std::sync::atomic::Ordering::Relaxed);
+            if list_fails {
+                return Some(synaps_client::broker::fake::Reply::error(500, "boom"));
+            }
+        }
+        None
+    });
+    open_usage(cx, w, &view);
+    let n = if list_fails { 1 } else { 4 };
+    assert_eq!(fake.requests().len(), n, "all it asked before the page went");
+    let (provenance, readings) = view.read_with(cx, |v, _| (v.accounts.provenance.clone(), v.accounts.readings.len()));
+    assert!(provenance.is_none() && readings == 0, "nothing landed: {provenance:?}");
+    view.update(cx, |v, cx| v.visibility_changed(false, cx));
+    settle(cx, w, 8);
+    view.update(cx, |v, cx| v.visibility_changed(true, cx));
+    settle(cx, w, 8);
+    assert_eq!(fake.requests().len(), n + 4, "shown again: read whole, at once");
+    assert!(view.read_with(cx, |v, _| v.accounts.provenance.as_ref().is_some_and(|p| p.failed.is_none())), "and it landed");
+}
+
+#[gpui_kit::test]
+fn a_window_hidden_during_the_last_snapshot_lands_nothing(cx: &mut TestAppContext) {
+    hidden_during_the_last_request(cx, false);
+}
+
+#[gpui_kit::test]
+fn a_window_hidden_as_the_provider_list_fails_lands_nothing(cx: &mut TestAppContext) {
+    hidden_during_the_last_request(cx, true);
+}
+
 /// A read lands in the Usage pane alone: no transcript row is built and
 /// the rail is not rebuilt.
 #[gpui_kit::test]
