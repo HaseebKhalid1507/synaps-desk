@@ -1741,6 +1741,16 @@ fn live_rate(s: &Shown) -> f64 {
     }
 }
 
+/// The odometer, its caption and the folded line as the needle reads
+/// (Shady #145 R2 P2-1): the live call's rate only while the needle reads
+/// it; while it holds or idles (a call's first half second, a stream
+/// resuming), the last call's figure as such, or why none, and never `live`.
+fn reads(s: &Shown, speed: &str, note: &str, est: bool) {
+    assert_eq!((s.speed.trim(), s.speed_note, s.speed_est), (speed, note, est), "the odometer: {s:?}");
+    let lead = if est { format!("≈{speed} tok/s") } else { format!("{speed} tok/s") };
+    assert_eq!(s.summary, format!("{lead} {}", note.trim_start_matches("≈ ")), "folded: {s:?}");
+}
+
 fn thinking(n: usize) -> Value {
     json!({"ev": "stream", "event": {"kind": "llm", "llm": "thinking", "text": "t".repeat(n)}})
 }
@@ -1781,9 +1791,15 @@ fn a_tool_run_mid_turn_never_reads_zero() {
     r.live(33_100, response_start());
     assert_eq!(r.shown(33_200).needle, Needle::Idle);
     r.deltas(34_000, 5, 100);
-    assert_eq!(r.shown(34_400).needle, Needle::Idle, "its first half second: no rate yet");
+    let s = r.shown(34_400);
+    assert_eq!(s.needle, Needle::Idle, "its first half second: no rate yet");
+    assert_eq!(s.state, crate::rail_stats::State::Streaming, "the session streams all the same");
+    reads(&s, crate::rail_stats::rate(Some(h)).trim(), "last call", false);
     r.deltas(34_500, 16, 100);
-    assert!(live_rate(&r.shown(36_000)) > 50., "it streams: its rate");
+    let s = r.shown(36_000);
+    let v = live_rate(&s);
+    assert!(v > 50., "it streams: its rate");
+    reads(&s, crate::rail_stats::rate(Some(v)).trim(), "≈ live", true);
 }
 
 /// A call that ended without its `Usage` (no real rate to be had): the
@@ -1819,9 +1835,14 @@ fn a_call_boundary_inside_the_hold_holds() {
         assert_eq!(r.shown(ms).needle, Needle::Held(h), "{ms}");
     }
     r.deltas(4100, 5, 100);
-    assert_eq!(r.shown(4550).needle, Needle::Held(h), "its first half second: no rate yet");
+    let s = r.shown(4550);
+    assert_eq!(s.needle, Needle::Held(h), "its first half second: no rate yet");
+    reads(&s, crate::rail_stats::rate(Some(h)).trim(), "last call", false);
     r.deltas(4600, 15, 100);
-    assert!(live_rate(&r.shown(6000)) > 50.);
+    let s = r.shown(6000);
+    let v = live_rate(&s);
+    assert!(v > 50.);
+    reads(&s, crate::rail_stats::rate(Some(v)).trim(), "≈ live", true);
 }
 
 /// A pause inside a call (its output gone still, [`crate::pace::STALE`]):
@@ -1846,9 +1867,15 @@ fn a_pause_mid_call_holds_then_idles_and_resumes() {
     assert_eq!(r.shown(5499).needle, Needle::Held(h));
     assert_eq!(r.shown(5500).needle, Needle::Idle);
     r.deltas(9000, 4, 100);
-    assert_eq!(r.shown(9300).needle, Needle::Idle, "resumed: no rate yet");
+    let s = r.shown(9300);
+    assert_eq!(s.needle, Needle::Idle, "resumed: no rate yet");
+    assert_eq!(s.state, crate::rail_stats::State::Streaming);
+    reads(&s, "—", "no call timed yet", false);
     r.deltas(9400, 7, 100);
-    assert!(live_rate(&r.shown(10_000)) > 50.);
+    let s = r.shown(10_000);
+    let v = live_rate(&s);
+    assert!(v > 50.);
+    reads(&s, crate::rail_stats::rate(Some(v)).trim(), "≈ live", true);
 }
 
 /// The turn's end is the engine off: 0, at once, the hold or not; the next
