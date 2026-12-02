@@ -74,6 +74,12 @@ fn painted_early(cx: &mut TestAppContext, view: &Entity<AppView>) -> (usize, Vec
 fn a_walked_step_fires_each_timer_when_it_is_due(cx: &mut TestAppContext) {
     let (w, view, _events) = super::open_at(cx, (1440., 900.), crate::theme::Panels::default().text_size);
     super::motion_level(cx, &view, Level::Full);
+    // Opened with `wait` (its step still the old one): the timer it armed
+    // last fires early in the first step (CI: tick 33, 10.9 ms before it).
+    // A walked beat first, and every timer after it is armed in walked steps.
+    let at = view.read_with(cx, |v, _| v.fx.clock() + crate::motion::BEAT);
+    crate::test_kit::clocks_to(cx, &view, at);
+    super::settle(cx, w, 8);
     view.read_with(cx, |v, _| *v.fx.layer_log.borrow_mut() = Some(Vec::new()));
     for _ in 0..50 {
         let at = view.read_with(cx, |v, _| v.fx.clock() + ms(20));
