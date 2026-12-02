@@ -831,9 +831,11 @@ fn folded_now(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView
 }
 
 /// A stream gone still on its own clock (Shady R2-P2-1): no event, click
-/// or resize, only time. Folded at 240 px before any call is timed, NOW's
-/// rate reads `live` beside its title; 750 ms after its last delta it
-/// reads `no call timed yet`, too wide there: under it, a line more. The
+/// or resize, only time. Folded at 240 px before any call is timed, a
+/// new call's first half second reads as its needle (no rate yet: `no call
+/// timed yet` under the title, Shady #145 R2 P2-1); its rate reads `live`
+/// beside its title; 750 ms after its last delta it reads `no call timed
+/// yet`, too wide there: under it, a line more. The
 /// panel's place grows with it in one app frame, its last row and padding
 /// inside. Resumed, the place follows it back; the breakdown open, the
 /// same; after an unbounded stream, the same with `no call boundaries`.
@@ -860,10 +862,17 @@ fn a_stream_gone_still_resizes_its_place(cx: &mut TestAppContext) {
         }
         let last = round != 1;
         let whose = if unbounded { "stream" } else { "live" };
+        let gone = if unbounded { "no call boundaries" } else { "no call timed yet" };
         let first = if round == 0 { vec![started(), response_start(), text(400)] } else { vec![text(400)] };
         heard(cx, w, &view, first);
         wait(cx, w, &view, 300);
-        folded_now(cx, w, &view, whose, false, last);
+        // A new call's first half second (rounds 0 and 2): no rate yet,
+        // as its needle; the same call going on (round 1): its rate.
+        if round == 1 {
+            folded_now(cx, w, &view, whose, false, last);
+        } else {
+            folded_now(cx, w, &view, gone, true, last);
+        }
         heard(cx, w, &view, vec![text(400)]);
         wait(cx, w, &view, 300);
         folded_now(cx, w, &view, whose, false, last);
@@ -875,7 +884,6 @@ fn a_stream_gone_still_resizes_its_place(cx: &mut TestAppContext) {
         wait(cx, w, &view, 250);
         let d = since(m, meters(cx, &view));
         assert!(!ticking(cx, &view), "#{round}: the stream still: no tick");
-        let gone = if unbounded { "no call boundaries" } else { "no call timed yet" };
         folded_now(cx, w, &view, gone, true, last);
         assert_eq!(d.frames, 1, "#{round}: one app frame for the line it took: {d:?}");
         if round < 2 {
@@ -891,8 +899,10 @@ fn a_stream_gone_still_resizes_its_place(cx: &mut TestAppContext) {
 /// a tick past its height check (before its paint; before its timer's
 /// decision), or of an app frame past its instant (before its layout: the
 /// app told of something else). Folded at 240 px before any call is
-/// timed, a call streams one delta; its first tick (or the app's frame)
-/// sees it live, then the clock is 760 ms past the delta. No draw's lines are taller than the app's place for them,
+/// timed, a call streams to its first rate (its first half second reads
+/// `no call timed yet`, as its needle: Shady #145 R2 P2-1); its next tick
+/// (or the app's frame) sees it live, then the clock is 760 ms past its
+/// last delta. No draw's lines are taller than the app's place for them,
 /// the first after the crossing included; by the next tick the summary
 /// says the stream still, on its own line, the place as tall, and the
 /// tick ends.
@@ -902,7 +912,14 @@ fn crossing(cx: &mut TestAppContext, at: crate::rail_stats::Step) {
     at_width(cx, w, &view, 240.);
     click(cx, w, "live-head");
     heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    folded_now(cx, w, &view, "no call timed yet", true, true);
+    for _ in 0..2 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
     let last = view.read_with(cx, |v, _| v.fx.clock());
+    // A tick after its last delta drew its rate.
+    wait(cx, w, &view, 250);
     folded_now(cx, w, &view, "live", false, true);
     let armed = std::rc::Rc::new(std::cell::Cell::new(true));
     view.update(cx, |v, cx| {
@@ -966,7 +983,13 @@ fn a_stream_gone_still_out_of_sight_reads_still_at_once(cx: &mut TestAppContext)
     at_width(cx, w, &view, 240.);
     click(cx, w, "live-head");
     heard(cx, w, &view, vec![started(), response_start(), text(400)]);
-    wait(cx, w, &view, 300);
+    // Past its first half second: its rate, live (a tick after its last
+    // delta drew it).
+    for _ in 0..2 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    wait(cx, w, &view, 250);
     folded_now(cx, w, &view, "live", false, true);
     view.update(cx, |v, cx| v.toggle_panel(false, cx));
     settle(cx, w, 8);
@@ -1056,6 +1079,14 @@ fn a_running_turn_says_its_figures_are_its_ended_calls(cx: &mut TestAppContext) 
     heard(cx, w, &view, vec![text(400)]);
     assert!(has(cx, w, "live-state streaming".into()) && has(cx, w, "live-calls 2".into()), "B streams");
     says(cx, w, &view, "live-turn-scope", "ended calls + ≈ open", META);
+    // Its first half second (no rate yet, the needle on A's): A's rate,
+    // said so (Shady #145 R2 P2-1); its first rate, its own.
+    assert!(has(cx, w, "live-speed 500.0".into()), "B warming up: A's rate");
+    says(cx, w, &view, "odometer-scope", "last call", META);
+    for _ in 0..2 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
     says(cx, w, &view, "odometer-scope", "live", META);
     assert!(!has(cx, w, "live-turn-scope ended calls".into()) && !has(cx, w, "odometer-scope last call".into()), "one each");
     assert!(has(cx, w, format!("live-avg-key {}", label::ENDED_AVG)));
@@ -1469,6 +1500,7 @@ fn clock(cx: &mut TestAppContext, view: &Entity<AppView>) -> std::time::Instant 
 fn a_tool_run_never_reads_zero(cx: &mut TestAppContext, level: Level) {
     use crate::dial::IDLE;
     let (w, view) = quiet(cx, level);
+    let fired = hold_fires(cx, &view);
     heard(cx, w, &view, vec![started()]);
     wait(cx, w, &view, 300);
     assert_eq!(needle(cx, &view).1, IDLE, "{level:?}: waiting for the first token: idle revs");
@@ -1547,6 +1579,26 @@ fn a_tool_run_never_reads_zero(cx: &mut TestAppContext, level: Level) {
         assert_eq!(d.frames, 0, "{d:?}");
     }
     assert!(view.read_with(cx, |v, cx| !v.rail_stats.as_ref().unwrap().read(cx).holding()), "{level:?}: no timer");
+    assert!((1..=2).contains(&fired.get()), "{level:?}: one hold, its timer once (twice, its clock short): {}", fired.get());
+}
+
+/// Its timer at a hold's end, counted as it fires; one re-armed on and on
+/// past its end (a zero wait each time, the executor never parked) fails
+/// the test at its fifth.
+fn hold_fires(cx: &mut TestAppContext, view: &Entity<AppView>) -> std::rc::Rc<std::cell::Cell<u32>> {
+    let fired = std::rc::Rc::new(std::cell::Cell::new(0));
+    let n = fired.clone();
+    view.update(cx, |v, cx| {
+        v.rail_stats.as_ref().expect("the section's view").update(cx, |s, _| {
+            s.step = Some(std::rc::Rc::new(move |step| {
+                if step == crate::rail_stats::Step::Hold {
+                    n.set(n.get() + 1);
+                    assert!(n.get() <= 4, "the hold's draw re-armed past its end: {} fires", n.get());
+                }
+            }));
+        });
+    });
+    fired
 }
 
 #[gpui_kit::test]
@@ -1669,6 +1721,8 @@ fn the_odometer_reads_what_the_needle_reads(cx: &mut TestAppContext) {
             wait(cx, w, &view, 250);
             heard(cx, w, &view, vec![text(400)]);
         }
+        // A tick with no delta after it: drawn at the instant it reads.
+        wait(cx, w, &view, 250);
         let s = shown_now(cx, &view);
         assert!(matches!(s.needle, Needle::Live(_)), "folded {folded}: its rate: {s:?}");
         let v = s.speed.trim().to_string();
@@ -1713,9 +1767,9 @@ fn back(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, (se
 /// needle stands at the new reading's target at once, nothing eased from
 /// A's, no wake for it.
 fn a_fold_never_lends_the_needle(cx: &mut TestAppContext, to: &str) {
+    use super::blocks_ui_tests::open_session;
     use crate::dial::IDLE;
     use crate::tabs::Place;
-    use super::blocks_ui_tests::open_session;
     let (w, view) = quiet(cx, Level::Full);
     heard(cx, w, &view, vec![started(), response_start(), text(400)]);
     for _ in 0..8 {
@@ -1844,9 +1898,12 @@ fn a_hold_is_its_readings(cx: &mut TestAppContext, level: Level, b_first: bool) 
     let gap = if b_first { ea.saturating_duration_since(eb) } else { eb.saturating_duration_since(ea) };
     assert!(gap >= std::time::Duration::from_millis(750), "{level:?} b_first {b_first}: a second apart: {gap:?}");
     assert!(holding(cx, &view), "{level:?}: A's draw due");
+    let fired = hold_fires(cx, &view);
     focus(cx, w, &view, &b);
     let (_, held) = needle(cx, &view);
     assert!(held > IDLE * 2., "{level:?} b_first {b_first}: B holds: {held}");
+    let due = view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).hold_at());
+    assert_eq!(due, Some(eb), "{level:?} b_first {b_first}: B's draw due, at B's end");
     let m = meters(cx, &view);
     let mut fell = None;
     for _ in 0..80 {
@@ -1863,8 +1920,12 @@ fn a_hold_is_its_readings(cx: &mut TestAppContext, level: Level, b_first: bool) 
     }
     let fell = fell.expect("idle revs");
     let late_by = fell.saturating_duration_since(eb);
-    assert!(fell >= eb && late_by <= std::time::Duration::from_millis(400), "{level:?} b_first {b_first}: at B's end, not A's: {late_by:?}");
+    assert!(
+        fell >= eb && late_by <= std::time::Duration::from_millis(400),
+        "{level:?} b_first {b_first}: at B's end, not A's: {late_by:?}"
+    );
     assert!(!holding(cx, &view), "{level:?}: no timer after");
+    assert!((1..=2).contains(&fired.get()), "{level:?} b_first {b_first}: B's timer alone: {}", fired.get());
     // B again: a call, a tool, its turn over inside the hold.
     heard_by(cx, w, &view, &b.2, vec![tool_result(), response_start(), text(400)]);
     for _ in 0..6 {

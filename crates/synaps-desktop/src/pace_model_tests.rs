@@ -422,9 +422,10 @@ fn an_abort_without_usage_is_not_a_known_zero() {
 // ── R4: no borrowed numbers ────────────────────────────────────────────
 
 /// Two turns at very different rates: the second's average is its own (none
-/// before its first call ends), its first half second's rate is warming up
-/// (not the last call's), and a call it streams in one burst is the last
-/// call, untimed, not the one before.
+/// before its first call ends), its first half second (no rate yet, the
+/// needle idling) reads the last call's rate as the last call's, never as
+/// its own (Shady #145 R2 P2-1), and a call it streams in one burst is the
+/// last call, untimed, not the one before.
 #[test]
 fn the_turns_numbers_are_its_own() {
     let mut r = Rig::idle();
@@ -443,7 +444,7 @@ fn the_turns_numbers_are_its_own() {
     r.live(5900, response_start());
     r.deltas(6000, 4, 100);
     let s = r.shown(6350);
-    assert_eq!((speed(&s), s.speed_est), (("—", "≈ live"), true), "warming up: {s:?}");
+    assert_eq!((speed(&s), s.speed_est, s.needle), (("100.0", "last call"), false, Needle::Idle), "warming up: {s:?}");
     r.deltas(6400, 7, 100);
     r.live(7000, usage(300));
     r.live(7001, tool_result());
@@ -1140,17 +1141,24 @@ fn no_response_start_no_calls_numbers() {
             }
             if between != Between::Silent {
                 r.deltas(5400, 5, 100);
+                // B's first half second, as the needle reads it (Shady #145
+                // R2 P2-1): its rate once it has one; none yet (a new call's
+                // window), the last call's or why none, never `live`.
                 let s = r.shown(5800);
                 if start {
-                    assert_eq!(speed(&s), ("—", "≈ live"), "{what}: B's first half second: {s:?}");
-                } else {
-                    assert_eq!(s.speed_note, "≈ stream", "{what}: B streams: {s:?}");
+                    assert!(!matches!(s.needle, Needle::Live(_)), "{what}: B's first half second: no rate yet: {s:?}");
+                }
+                match s.needle {
+                    Needle::Live(_) => assert_eq!((s.speed_note, s.speed_est), ("≈ stream", true), "{what}: B streams: {s:?}"),
+                    _ => assert!(!s.speed_est && !s.speed_note.starts_with('≈'), "{what}: B warming up: {s:?}"),
                 }
                 r.deltas(5900, 5, 100);
                 let s = r.shown(6300);
                 if start {
                     // B's own: 10 deltas, 100 estimated, × 2, over 0.9 s.
                     assert_eq!(speed(&s), ("222.2", "≈ live"), "{what}: B's alone: {s:?}");
+                } else {
+                    assert_eq!((s.speed_note, s.speed_est), ("≈ stream", true), "{what}: B streams: {s:?}");
                 }
                 r.live(6400, text(40));
             }
