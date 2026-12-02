@@ -26,8 +26,11 @@ pub(crate) fn this_binary() -> PathBuf {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use super::this_binary;
 
@@ -36,29 +39,47 @@ mod tests {
     const PARENT: &str = "test_exe::tests::a_parent_whose_file_is_already_gone";
     const SPAWNED: &str = "test_exe: spawned after its file went";
 
-    /// The test binary under a path of its own, removed when dropped.
+    /// The test binary under a path of its own, in a directory of its own,
+    /// both removed when dropped.
     struct Staged {
+        dir: PathBuf,
         exe: PathBuf,
     }
 
     impl Drop for Staged {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.exe);
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
-    /// A hard link to the test binary beside it, under a unique name.
+    /// A copy of the running test binary, read through `/proc/self/exe`:
+    /// the running inode, not the path it was started from (which may name
+    /// another file by now, or none). A hard link can't be made from the
+    /// proc link, and the inode may have no other name to link from.
     fn stage() -> Staged {
-        let exe = std::env::current_exe().expect("this test binary");
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let link = exe.with_file_name(format!("test-exe-{}-{nanos}", std::process::id()));
-        std::fs::hard_link(&exe, &link).expect("a hard link beside the binary");
-        Staged { exe: link }
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("synaps-test-exe-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("a directory of its own");
+        let exe = dir.join("test-binary");
+        let staged = Staged { dir, exe };
+        std::fs::copy("/proc/self/exe", &staged.exe).expect("the running binary copied");
+        staged
     }
 
     /// `exe` run as the ignored test `test`, `STEP` naming its own path.
+    /// Another test's child, forked while the copy was still open for
+    /// writing, holds it until that child's exec: `ETXTBSY` for a moment.
     fn run(exe: &Path, test: &str) -> Output {
-        Command::new(exe).args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"]).env(STEP, exe).output().expect("spawned")
+        for _ in 0..100 {
+            let out = Command::new(exe).args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"]).env(STEP, exe).output();
+            match out {
+                Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(20)),
+                out => return out.expect("spawned"),
+            }
+        }
+        panic!("{exe:?} still busy after 2 s");
     }
 
     /// The regression: a staged child loses its own path, then spawns
