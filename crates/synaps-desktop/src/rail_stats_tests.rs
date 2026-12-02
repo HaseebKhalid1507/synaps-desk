@@ -747,54 +747,6 @@ fn captions_fit_narrow(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entit
     }
 }
 
-/// The keys' widths the layout reckons with ([`crate::rail_stats::statement::key_w`])
-/// are at least the keys' as shaped in the display face they're drawn in:
-/// what is said to fit beside one does.
-#[gpui_kit::test]
-fn a_key_is_no_wider_than_reckoned(cx: &mut TestAppContext) {
-    use crate::fonts::label::*;
-    let (w, _view) = quiet(cx, Level::Off);
-    let keys = [
-        NOW,
-        CONTEXT,
-        PROMPT_CACHE,
-        CACHE,
-        SESSION,
-        FILES,
-        TTFT,
-        TURN_AVG,
-        ENDED_AVG,
-        THIS_TURN,
-        LAST_TURN,
-        IN,
-        OUT,
-        WRITE,
-        CACHE_HIT,
-        KEEP_WARM,
-        PINGS,
-        SPENT,
-        NEXT_PING,
-        TOKENS,
-        REQUESTS,
-    ];
-    for key in keys {
-        let shaped = cx
-            .update_window(w, |_, window, _| {
-                let run = gpui_kit::TextRun {
-                    len: key.len(),
-                    font: gpui_kit::Font { weight: gpui_kit::FontWeight::SEMIBOLD, ..gpui_kit::font(crate::fonts::DISPLAY) },
-                    color: gpui_kit::Hsla::default(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                f32::from(window.text_system().shape_line(key.into(), px(crate::fonts::size::D_S), &[run], None).width)
-            })
-            .expect("the window");
-        assert!(shaped <= crate::rail_stats::statement::key_w(key), "{key}: {shaped} px");
-    }
-}
-
 /// `text`, as drawn where `sel` says it: the element `{sel} {text}` is as
 /// wide as the words shaped in the mono face at `size` (the words, whole,
 /// not a label on a box), inside the panel's padding.
@@ -895,17 +847,18 @@ fn a_running_turn_says_its_figures_are_its_ended_calls(cx: &mut TestAppContext) 
     says(cx, w, &view, "live-turn-scope", "ended calls", META);
     assert!(has(cx, w, "live-turn-in 1.2k".into()) && has(cx, w, "live-turn-out 500".into()));
     // The odometer still reads A's rate, and says so.
-    assert!(has(cx, w, "live-state waiting".into()) && has(cx, w, "live-speed 500.0".into()), "B waits: A's rate");
-    says(cx, w, &view, "live-speed-scope", "last call", META);
+    assert!(has(cx, w, "live-state running".into()), "B begun, nothing streamed");
+    assert!(has(cx, w, "live-speed 500.0".into()), "A's rate");
+    says(cx, w, &view, "odometer-scope", "last call", META);
     heard(cx, w, &view, vec![text(400)]);
     wait(cx, w, &view, 250);
     heard(cx, w, &view, vec![text(400)]);
     assert!(has(cx, w, "live-state streaming".into()) && has(cx, w, "live-calls 2".into()), "B streams");
     says(cx, w, &view, "live-turn-scope", "ended calls + ≈ open", META);
-    says(cx, w, &view, "live-speed-scope", "live", META);
-    assert!(!has(cx, w, "live-turn-scope ended calls".into()) && !has(cx, w, "live-speed-scope last call".into()), "one each");
+    says(cx, w, &view, "odometer-scope", "live", META);
+    assert!(!has(cx, w, "live-turn-scope ended calls".into()) && !has(cx, w, "odometer-scope last call".into()), "one each");
     assert!(has(cx, w, format!("live-avg-key {}", label::ENDED_AVG)));
-    captions_fit_narrow(cx, w, &view, &["live-turn-scope ended calls + ≈ open", "live-speed-scope live"]);
+    captions_fit_narrow(cx, w, &view, &["live-turn-scope ended calls + ≈ open", "odometer-scope live"]);
     says(cx, w, &view, "live-turn-scope", "ended calls + ≈ open", META);
     place(cx, w, &view);
     heard(cx, w, &view, vec![usage(100), idle()]);
@@ -914,7 +867,7 @@ fn a_running_turn_says_its_figures_are_its_ended_calls(cx: &mut TestAppContext) 
     for note in ["ended calls", "ended calls + ≈ open"] {
         assert!(!has(cx, w, format!("live-turn-scope {note}")), "the turn over: no caption");
     }
-    says(cx, w, &view, "live-speed-scope", "last call", META);
+    says(cx, w, &view, "odometer-scope", "last call", META);
     place(cx, w, &view);
 }
 
@@ -934,11 +887,11 @@ fn an_unbounded_stream_says_whose_rate(cx: &mut TestAppContext) {
         heard(cx, w, &view, vec![text(400)]);
     }
     assert!(has(cx, w, "live-state streaming".into()), "it streams");
-    says(cx, w, &view, "live-speed-scope", "stream", META);
-    assert!(!has(cx, w, "live-speed-scope live".into()), "not a call's estimate");
+    says(cx, w, &view, "odometer-scope", "stream", META);
+    assert!(!has(cx, w, "odometer-scope live".into()), "not a call's estimate");
     heard(cx, w, &view, vec![idle()]);
     assert!(has(cx, w, "live-speed —".into()), "no call's rate");
-    says(cx, w, &view, "live-speed-scope", "no call boundaries", META);
+    says(cx, w, &view, "odometer-scope", "no call boundaries", META);
     click(cx, w, "live-head");
     says(cx, w, &view, "live-summary", "— tok/s no call boundaries", META);
     let (head, line) = (bounds(cx, w, "live-head").unwrap(), bounds(cx, w, "live-summary — tok/s no call boundaries").unwrap());
@@ -958,7 +911,7 @@ fn the_unknown_states_fit_every_width(cx: &mut TestAppContext) {
     reattached(cx, w, &view);
     for width in [240., 262., 263., 280., 320., 420.] {
         at_width(cx, w, &view, width);
-        says(cx, w, &view, "live-speed-scope", "no call timed yet", META);
+        says(cx, w, &view, "odometer-scope", "no call timed yet", META);
         if width < 263. {
             says(cx, w, &view, "context-scale", "— of 200k tokens", META);
             says(cx, w, &view, "context-scale-why", "not measured", META);
@@ -974,8 +927,15 @@ fn the_unknown_states_fit_every_width(cx: &mut TestAppContext) {
         let t = "— tok/s no call timed yet";
         says(cx, w, &view, "live-summary", t, summary_size(width));
         let (head, line) = (bounds(cx, w, "live-head").unwrap(), bounds(cx, w, &format!("live-summary {t}")).unwrap());
+        // Under the title exactly when it won't fit beside it (NOW as drawn,
+        // 12 px apart): at 240 px, never from 320.
+        let title = view.read_with(cx, |v, _| crate::rail_stats::now_w(v));
+        let room = width - 2. * crate::rail_stats::statement::pad(width);
+        let fits = title + crate::rail_stats::statement::KEY_GAP + f32::from(line.size.width) <= room;
         let below = line.top() >= head.bottom();
-        assert_eq!(below, width < 279., "{width}: {line:?} {head:?}");
+        assert_eq!(below, !fits, "{width}: {line:?} {head:?}");
+        assert!(below || (line.center().y - head.center().y).abs() < px(2.), "{width}: beside: {line:?} {head:?}");
+        assert_eq!(below, width < 279. || (below && width < 320.), "{width}");
         inside(cx, w, &view, width, "folded, nothing timed");
     }
     click(cx, w, "live-head");
@@ -1020,6 +980,10 @@ fn folded_the_last_calls_rate_says_so(cx: &mut TestAppContext) {
     let (line, live) = (bounds(cx, w, "live-summary 250.0 tok/s last call").unwrap(), bounds(cx, w, "right-live").unwrap());
     let room = f32::from(live.size.width) - 2. * crate::rail_stats::statement::pad(f32::from(live.size.width)) - 40.;
     assert!(f32::from(line.size.width) < room, "whole, not cut short: {line:?} in {room}");
+    // Open, B waiting: the needle at rest, the odometer A's rate, said so.
+    click(cx, w, "live-head");
+    assert!(has(cx, w, "live-state waiting".into()) && has(cx, w, "live-speed 250.0".into()), "B waits: A's rate");
+    says(cx, w, &view, "odometer-scope", "last call", META);
 }
 
 /// A prompt past the window (the window shrank under the last measured

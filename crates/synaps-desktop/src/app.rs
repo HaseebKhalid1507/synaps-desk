@@ -10548,8 +10548,10 @@ fn span(node: &crate::split::Node, rects: &[(PaneId, crate::split::Rect)]) -> (f
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::diag::mark("first_render");
-        // The LIVE section's place is this frame's panel's, if it draws one.
+        // The LIVE section's place is this frame's panel's, if it draws one;
+        // its folded line fitted beside NOW's title as drawn.
         self.stats_slot.clear();
+        self.display_w(fonts::label::NOW, fonts::size::D_S, window);
         // Tests: every change to the rail's stores asked for its write
         // (D6b, Shady #103 R3-P2-2: a settle's and a compaction's too).
         #[cfg(test)]

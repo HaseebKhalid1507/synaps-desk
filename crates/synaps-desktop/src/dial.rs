@@ -332,12 +332,13 @@ impl Geo {
 
     /// The caption's top: under the odometer, where its widest clears the
     /// sweep's feet. They run down the ends' rays (as far out as down,
-    /// give or take their 3 px): it sits where the rays are wider than it,
-    /// or under the band's last segment, whichever is higher.
+    /// give or take the band's segment, 8 px across them): it sits where
+    /// the rays are wider than it, or under the band's last segment,
+    /// whichever is higher.
     pub(crate) fn cap_y(&self) -> f32 {
         let cy = self.centre().1;
         let under_odo = self.odo_y() + ODO_H / 2. + 2.;
-        let inside = cy + CAP_W / 2. + 3. + 3.;
+        let inside = cy + CAP_W / 2. + 10.;
         let under_feet = cy + std::f32::consts::FRAC_1_SQRT_2 * (self.r + 3. + 4.) + 1.5 + 3.;
         under_odo.max(inside.min(under_feet)).ceil()
     }

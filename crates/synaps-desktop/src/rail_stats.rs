@@ -138,19 +138,27 @@ pub(crate) struct Fit {
 }
 
 impl Fit {
-    /// For `sh` in a panel `w` px wide. Each holds while its words do (a
-    /// rate's digits never move a line: it is measured at its widest).
-    pub(crate) fn of(sh: &Shown, w: f32) -> Fit {
+    /// For `sh` in a panel `w` px wide, NOW's title `title` px wide (as
+    /// drawn: [`now_w`]). Each holds while its words do (a rate's digits
+    /// never move a line: it is measured at its widest).
+    pub(crate) fn of(sh: &Shown, w: f32, title: f32) -> Fit {
         let room = w - 2. * statement::pad(w);
         let note = sh.speed_note.trim_start_matches("≈ ");
         let widest = if matches!(note, NONE_TIMED | NO_BOUNDS) { format!("{DASH} tok/s {note}") } else { format!("≈00000 tok/s {note}") };
-        let beside = statement::key_w(crate::fonts::label::NOW) + statement::KEY_GAP + statement::value_w(&widest, summary_size(w));
+        let beside = title + statement::KEY_GAP + statement::value_w(&widest, summary_size(w));
         Fit {
             scope: !sh.turn_note.is_empty(),
             summary_below: beside > room,
             ctx_split: sh.ctx_why.is_some_and(|why| statement::value_w(&widest_ctx(why), size::META) > room),
         }
     }
+}
+
+/// NOW's title as drawn (the app measures it each frame, once: its cache
+/// holds it), else as reckoned.
+pub(crate) fn now_w(a: &AppView) -> f32 {
+    let key = (crate::fonts::label::NOW, size::D_S.to_bits());
+    a.widths.borrow().get(&key).copied().unwrap_or_else(|| statement::key_w(crate::fonts::label::NOW))
 }
 
 /// The context's qualified words at their widest (a count at five places).
@@ -412,6 +420,7 @@ const LAST: &str = "last call";
 const NO_BOUNDS: &str = "no call boundaries";
 const NONE_TIMED: &str = "no call timed yet";
 /// Every one, as the odometer's caption says it.
+#[cfg(test)]
 pub(crate) const SPEED_NOTES: [&str; 5] = [LIVE, STREAM, LAST, NO_BOUNDS, NONE_TIMED];
 /// The context's words' qualifications.
 const NOT_MEASURED: &str = "not measured";
@@ -678,7 +687,7 @@ impl AppView {
     pub(crate) fn live_slot(&self, live: LiveId, faded: bool, w: f32) -> AnyElement {
         let s = &self.model.lives[live].stats;
         let parts = (self.stats_ui.ctx && self.stats_ui.parts).then(|| s.breakdown());
-        let fit = Fit::of(&Shown::of(s, self.fx.clock(), faded), w);
+        let fit = Fit::of(&Shown::of(s, self.fx.clock(), faded), w, now_w(self));
         let h = height(&plan(self.stats_ui, window_known(s), parts.as_deref(), w, fit));
         self.stats_slot.of.set(Some((live, faded, w)));
         let slot = self.stats_slot.clone();
@@ -989,7 +998,7 @@ impl RailStats {
         let p = &p;
         let shown = Shown::of(s, now, faded);
         let parts = (ui.ctx && ui.parts).then(|| s.breakdown());
-        let fit = Fit::of(&shown, w);
+        let fit = Fit::of(&shown, w, now_w(a));
         let lines = plan(ui, window_known(s), parts.as_deref(), w, fit);
         let pad = statement::pad(w);
         facts::begin("live");
@@ -1125,11 +1134,11 @@ impl RailStats {
         // Under it, whose rate it reads (its `≈` is the odometer's): the
         // live call's in the accent.
         let scope = note.trim_start_matches("≈ ");
-        facts::drawn("live-speed-scope", None, scope);
+        facts::drawn("odometer-scope", None, scope);
         let color = if sh.state == State::Streaming { p.acc } else { p.dim_ch };
         d = d.child(
             at(cx0, g.cap_y() + dial::CAP_H / 2., dial::CAP_W, dial::CAP_H)
-                .child(mono(scope, size::META, color).flex_none().debug_selector(move || format!("live-speed-scope {scope}"))),
+                .child(mono(scope, size::META, color).flex_none().debug_selector(move || format!("odometer-scope {scope}"))),
         );
         let ttft = sh.ttft.clone();
         facts::drawn("live-ttft", None, &ttft);
@@ -1365,7 +1374,9 @@ mod tests {
         SPEED_NOTES, STACK, STREAM, Shown, State, TOGGLE, Ui, avg, calls_note, fill, height, plan, rate, secs, statement,
     };
     use crate::contents::breakdown;
-    use crate::dial::Geo;
+    use crate::dial::{self, Geo};
+    use crate::fonts::size;
+    use crate::stats::compact;
 
     #[test]
     fn rates_hold_their_width() {
@@ -1464,6 +1475,9 @@ mod tests {
     /// move a line), under it for the rateless notes at 240 and 280 px;
     /// the context's qualified words two lines under 280 px; a running
     /// turn's scope always. The odometer's caption takes every note whole.
+    /// NOW's title in the embedded display face at 12 px (its advances).
+    const NOW_W: f32 = 28.96;
+
     #[test]
     fn what_takes_a_line_by_width() {
         let shown = |note: &'static str, ctx: (Option<u64>, Option<u64>), running: bool| {
@@ -1495,16 +1509,16 @@ mod tests {
                 summary: String::new(),
             }
         };
-        // Beside NOW (at most 30 px, 12 apart): 208 px of room at 240 (12 px
+        // Beside NOW (29 px, 12 apart): 208 px of room at 240 (12 px
         // mono), 247 at 279, 240 at 280 (13 px), 280 at 320.
         for (w, bounds, timed) in
             [(240., true, true), (279., false, false), (280., true, false), (320., false, false), (420., false, false)]
         {
             for note in [LIVE, STREAM, LAST] {
-                assert!(!Fit::of(&shown(note, (None, None), false), w).summary_below, "{w} {note}: beside");
+                assert!(!Fit::of(&shown(note, (None, None), false), w, NOW_W).summary_below, "{w} {note}: beside");
             }
-            assert_eq!(Fit::of(&shown(NO_BOUNDS, (None, None), false), w).summary_below, bounds, "{w} {NO_BOUNDS}");
-            assert_eq!(Fit::of(&shown(NONE_TIMED, (None, None), false), w).summary_below, timed, "{w} {NONE_TIMED}");
+            assert_eq!(Fit::of(&shown(NO_BOUNDS, (None, None), false), w, NOW_W).summary_below, bounds, "{w} {NO_BOUNDS}");
+            assert_eq!(Fit::of(&shown(NONE_TIMED, (None, None), false), w, NOW_W).summary_below, timed, "{w} {NONE_TIMED}");
         }
         // The widest qualified words: 29 characters (no window size: 209 px)
         // and 32 (not measured: 231 px), whatever the count's digits.
@@ -1512,15 +1526,17 @@ mod tests {
             [(240., true, true), (241., false, true), (262., false, true), (263., false, false), (280., false, false), (420., false, false)]
         {
             for ctx in [(Some(185_000), None), (Some(18_500), None), (None, None)] {
-                assert_eq!(Fit::of(&shown(LAST, ctx, false), w).ctx_split, no_window, "{w} {ctx:?}");
+                assert_eq!(Fit::of(&shown(LAST, ctx, false), w, NOW_W).ctx_split, no_window, "{w} {ctx:?}");
             }
             for ctx in [(None, Some(200_000)), (None, Some(1_000_000))] {
-                assert_eq!(Fit::of(&shown(LAST, ctx, false), w).ctx_split, unmeasured, "{w} {ctx:?}");
+                assert_eq!(Fit::of(&shown(LAST, ctx, false), w, NOW_W).ctx_split, unmeasured, "{w} {ctx:?}");
             }
         }
         for w in [240., 420.] {
-            assert!(!Fit::of(&shown(LAST, (Some(1_850_000), Some(2_000_000)), false), w).ctx_split, "{w}: a count alone, one line");
-            assert!(Fit::of(&shown(LAST, (None, None), true), w).scope && !Fit::of(&shown(LAST, (None, None), false), w).scope);
+            assert!(!Fit::of(&shown(LAST, (Some(1_850_000), Some(2_000_000)), false), w, NOW_W).ctx_split, "{w}: a count alone, one line");
+            assert!(
+                Fit::of(&shown(LAST, (None, None), true), w, NOW_W).scope && !Fit::of(&shown(LAST, (None, None), false), w, NOW_W).scope
+            );
         }
         for note in SPEED_NOTES {
             let scope = note.trim_start_matches("≈ ");
