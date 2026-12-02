@@ -1,16 +1,20 @@
 //! Settings and Usage as tabs of the centre pane (`usage-design/spec.md`
 //! section 1): the gear at the foot of the sessions rail and its menu, the
 //! keys that open them, the cached panes they draw in ([`ViewPane`]), and
-//! the one channel both read, synaps-dash on the daemon's machine
-//! ([`crate::dash`]): found, asked and polled here, off the UI thread. A
+//! the one channel both read, the daemon's synaps-dash: its socket
+//! ([`crate::telemetry`]), else (until every host runs it) its HTTP API
+//! ([`crate::dash`]). Found, asked and polled here, off the UI thread. A
 //! view draws when an answer changes what it shows, on a filter or value
 //! change, and under the pointer; nothing animates.
 //!
-//! Config is written only when every link is proven ([`DashUi::config_gate`]):
-//! the daemon is on this machine by one rule for every launch
-//! ([`locality`]), the dash came from that daemon's own URL file, and the
-//! dash says it serves that daemon (`/api/info`'s pid and profile are the
-//! `Welcome`'s). Anything unproven is read-only, with the reason shown.
+//! Config is written only when every link is proven ([`DashUi::config_gate`]).
+//! Over the socket: it says it serves this daemon (`info`'s pid, profile and
+//! version are the `Welcome`'s), and that daemon's config lets it write
+//! (`info.config_set`), here or forwarded. Over the HTTP dash: the daemon
+//! is on this machine by one rule for every launch ([`locality`]), the dash
+//! came from that daemon's own URL file, and it says it serves that daemon
+//! (`/api/info`'s pid and profile). Anything unproven is read-only, with
+//! the reason shown.
 
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
@@ -31,6 +35,7 @@ use crate::dash::{self, ConfigSnapshot, Fail, Info, Source, Target};
 use crate::model::{ConnState, Daemon};
 use crate::settings_view::Write;
 use crate::tabs::Kind;
+use crate::telemetry::{self, Channel, Found, Hello};
 use crate::theme::Palette;
 use crate::usage::{self, Board, Range, Raw};
 
@@ -53,6 +58,8 @@ pub struct Launch {
     pub endpoint: Option<Endpoint>,
     /// `--dash URL|FILE` (never a token: [`dash::flag_target`]).
     pub dash_flag: Option<String>,
+    /// `--telemetry-socket PATH`.
+    pub telemetry_flag: Option<String>,
 }
 
 /// Is the daemon on this machine? One rule for every launch (`--profile`,
@@ -269,12 +276,34 @@ impl ConfigOrder {
 #[derive(Default)]
 pub(crate) struct DashUi {
     pub launch: Launch,
-    /// Where it is (`None`: nowhere to look; `Err`: a URL that is not one).
+    /// Its socket, as the last find asked it (`None`: nowhere to look;
+    /// `Err`: why it is not used). `Ok`: the channel, and [`DashUi::found`]
+    /// is not looked for.
+    pub telemetry: Option<Result<Found, String>>,
+    /// Its HTTP API, where no socket answers (`None`: nowhere to look;
+    /// `Err`: a URL that is not one).
     pub found: Option<Result<(Target, Source), String>>,
     pub answer: Answer,
     pub config: Option<ConfigSnapshot>,
-    /// What `/api/info` said the dash serves (`Err`: it did not say).
+    /// Whose `config` is: what its read's `info` (`/api/info`), or over the
+    /// socket its write's own connection, said it serves (`Err`: it did
+    /// not say). The two change together only ([`DashUi::own`],
+    /// [`DashUi::disown`]): never by a later connection (Shady #135 R2),
+    /// nor by a read that got no config (R3). Another daemon's config is
+    /// never relabelled.
     pub serves: Option<Result<Info, String>>,
+    /// The last read got no config (refused, or not a config): why, as the
+    /// gate says it. Read again each poll ([`AppView::ask_today`]).
+    unread: Option<String>,
+    /// What the socket's newest connection said it serves (a read's, a
+    /// write's or the rail's `info`), and that connection's stamp
+    /// ([`AppView::hello_stamp`]): an older one's never overrides it. Where
+    /// it names another daemon than this one, the config is not this
+    /// one's ([`DashUi::whose`]); where it differs from `serves`, the
+    /// config is read again.
+    said: Option<Result<Info, String>>,
+    said_at: u64,
+    hellos: u64,
     /// The daemon is on this machine ([`locality`]; `Err`: why not; `None`:
     /// not connected, or not checked yet).
     pub local: Option<Result<(), String>>,
@@ -286,7 +315,17 @@ pub(crate) struct DashUi {
     /// `Welcome` started a find for (once per daemon, however it went).
     found_gen: Option<u64>,
     welcomed: Option<u64>,
+    /// The daemon (pid, profile, version) a find last found the socket
+    /// answering for: from then on, for that daemon, the HTTP dash never
+    /// stands in for it ([`telemetry::stands_in`]), however often its
+    /// control connection drops and comes back (each a new `daemon_gen`);
+    /// another daemon starts afresh (Shady #135 R2).
+    answered: Option<Daemon>,
     finding: bool,
+    /// The find under way is a poll's second look at a socket not used
+    /// ([`AppView::dash_tick`]): Settings' config is not read again for it
+    /// unless the channel moved.
+    rechecking: bool,
     /// Asked for while a find ran (it runs again after this one).
     refind: bool,
     /// A 401 started a find for the new token; cleared by an answer.
@@ -299,7 +338,13 @@ pub(crate) struct DashUi {
     /// ([`AppView::dash_found`]).
     want_reference: bool,
     config_asking: bool,
-    today_asking: bool,
+    /// Bumped as the channel moves (another store): what was asked of the
+    /// one before is not this one's.
+    epoch: u64,
+    /// The rail's poll out: its token, and the source it asked (`epoch`,
+    /// `daemon_gen`). Only that poll clears it.
+    today_out: Option<(u64, (u64, u64))>,
+    today_next: u64,
     pub order: ConfigOrder,
     /// Settings' and Usage's holds ([`hold`]): each moves on as its view
     /// lets go of what it showed.
@@ -317,11 +362,28 @@ pub(crate) struct DashUi {
     /// gate until [`AppView::let_through`].
     #[cfg(test)]
     pub gate: Option<Vec<Landing>>,
+    /// Tests: the rail's poll held at the gate too (else it lands as it
+    /// comes, as the gate's other tests count on).
+    #[cfg(test)]
+    pub gate_rail: bool,
     /// Tests: this machine's Synaps folder, the daemon's, and with it a
     /// synthetic view's finds run: the daemon found here, the channel as it
     /// is, its config read there.
     #[cfg(test)]
     pub base: Option<PathBuf>,
+    /// Tests: with [`DashUi::base`], what a synthetic view's find sees in
+    /// place of the channel as it is: the dash `discover` finds, and the
+    /// socket a candidate names (asked `info` as a real find asks it).
+    #[cfg(test)]
+    pub sees: Option<Sees>,
+}
+
+/// Tests: what a synthetic view's find sees ([`DashUi::sees`]).
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Sees {
+    pub dash: Option<Result<(Target, Source), String>>,
+    pub socket: Option<(PathBuf, telemetry::Via)>,
 }
 
 /// Settings' or Usage's place in [`DashUi::holds`]. What a view shows is
@@ -378,10 +440,38 @@ impl DashUi {
         *h = h.wrapping_add(1);
     }
 
-    pub fn target(&self) -> Option<Target> {
+    /// The socket the last find chose, and its `info`.
+    pub fn socket(&self) -> Option<&Found> {
+        self.telemetry.as_ref().and_then(|r| r.as_ref().ok())
+    }
+
+    /// Where the store and config are asked: the socket, else the dash.
+    pub fn channel(&self) -> Option<Channel> {
+        if let Some(f) = self.socket() {
+            return Some(f.channel());
+        }
         match &self.found {
-            Some(Ok((t, _))) => Some(t.clone()),
+            Some(Ok((t, _))) => Some(Channel::Dash(t.clone())),
             _ => None,
+        }
+    }
+
+    /// The HTTP dash standing in for its socket ([`telemetry::stands_in`]):
+    /// where the numbers come from, and why not the socket, as the rail and
+    /// Usage say it where they show them.
+    pub fn stand_in(&self) -> Option<String> {
+        match (&self.telemetry, &self.found) {
+            (Some(Err(why)), Some(Ok((_, src)))) => Some(format!("synaps-dash's HTTP API ({}), not its socket: {why}", src.describe())),
+            _ => None,
+        }
+    }
+
+    /// No channel: why, as Usage says it.
+    pub fn no_channel(&self) -> String {
+        match (&self.found, &self.telemetry) {
+            (Some(Err(e)), _) => e.clone(),
+            (None, Some(Err(e))) => format!("synaps-dash is not reachable: {e}"),
+            _ => "synaps-dash is not reachable: no socket or URL for it".into(),
         }
     }
 
@@ -402,18 +492,73 @@ impl DashUi {
     /// `/api/info` names that pid and profile), it answers, and it can lock
     /// the file. `Err`: the first link that is not, in one line.
     pub fn config_gate(&self, daemon: Option<(u32, Option<&str>)>) -> Result<(), String> {
-        self.gate_on(daemon, self.serves.as_ref(), self.config.as_ref())
+        self.gate_on(daemon, self.whose(daemon), self.config.as_ref(), self.socket().map(|f| &f.hello))
     }
 
-    /// [`DashUi::config_gate`] on what `/api/info` said (`serves`) and the
-    /// config read (`config`): a reply's own, shown or not.
+    /// A reply that got a config (a read's, a write's): it and whose it is
+    /// (`owner`), as one. Nothing else sets either.
+    fn own(&mut self, owner: Result<Info, String>, config: ConfigSnapshot) {
+        (self.serves, self.config, self.unread) = (Some(owner), Some(config), None);
+    }
+
+    /// No config is proven anyone's: neither it nor whose it is is kept
+    /// (Shady #135 R3: a read that got none never leaves an old config
+    /// under a new owner, nor under its old one). `unread`: the read that
+    /// got none, why.
+    fn disown(&mut self, unread: Option<String>) {
+        (self.serves, self.config, self.unread) = (None, None, unread);
+    }
+
+    /// The gate's word where no config is held: why the last read got
+    /// none, else `waiting`.
+    fn unread_or(&self, waiting: &str) -> String {
+        self.unread.clone().unwrap_or_else(|| waiting.into())
+    }
+
+    /// The last read got no config ([`DashUi::unread`]).
+    pub(crate) fn unread(&self) -> bool {
+        self.unread.is_some()
+    }
+
+    /// The socket's newest connection said another daemon than the config
+    /// read did ([`DashUi::said`]): that config is not proven this
+    /// daemon's now, and is read again.
+    pub(crate) fn said_otherwise(&self) -> bool {
+        self.serves.is_some() && self.said.is_some() && self.said != self.serves
+    }
+
+    /// Whose the config is, for this daemon (`daemon`): its read's `info`
+    /// (`serves`), unless the socket's newest connection names another
+    /// daemon than this one; then that one. `None`: no read says.
+    fn whose(&self, daemon: Option<(u32, Option<&str>)>) -> Option<&Result<Info, String>> {
+        let owner = self.serves.as_ref()?;
+        let this = |r: &Result<Info, String>| matches!((r, daemon), (Ok(i), Some((pid, profile))) if i.serves(pid, profile));
+        match &self.said {
+            Some(s) if !this(s) => Some(s),
+            _ => Some(owner),
+        }
+    }
+
+    /// What the dash serves as Settings says it, a read held: the socket's
+    /// newest word, else the read's.
+    pub fn serving(&self) -> Option<&Result<Info, String>> {
+        self.serves.as_ref().map(|owner| self.said.as_ref().unwrap_or(owner))
+    }
+
+    /// [`DashUi::config_gate`] on what `info` or `/api/info` said
+    /// (`serves`), the config read (`config`) and, over the socket, its
+    /// `info` (`hello`): a reply's own, shown or not.
     fn gate_on(
         &self,
         daemon: Option<(u32, Option<&str>)>,
         serves: Option<&Result<Info, String>>,
         config: Option<&ConfigSnapshot>,
+        hello: Option<&Hello>,
     ) -> Result<(), String> {
         let Some((pid, profile)) = daemon else { return Err("not connected to a daemon".into()) };
+        if let Some(found) = self.socket() {
+            return self.socket_gate((pid, profile), serves, config, hello.unwrap_or(&found.hello));
+        }
         match &self.local {
             None => return Err("checking where the daemon runs".into()),
             Some(Err(why)) => return Err(format!("the daemon is not provably on this machine: {why}")),
@@ -425,7 +570,7 @@ impl DashUi {
             _ => return Err("this daemon has no synaps-dash".into()),
         }
         match serves {
-            None => return Err("asking the dash which daemon it serves".into()),
+            None => return Err(self.unread_or("asking the dash which daemon it serves")),
             Some(Err(e)) => return Err(format!("the dash did not say which daemon it serves: {e}")),
             Some(Ok(i)) if !i.serves(pid, profile) => {
                 return Err(format!(
@@ -441,7 +586,45 @@ impl DashUi {
             return Err("synaps-dash is not answering".into());
         }
         match config {
-            None => Err("the config is not read yet".into()),
+            None => Err(self.unread_or("the config is not read yet")),
+            Some(c) if !c.writable => Err("synaps-dash cannot lock the file".into()),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// [`DashUi::gate_on`] over the socket: it serves this daemon (pid,
+    /// profile; its version, [`Hello::serving`]), it answers, the daemon's
+    /// config lets it write, and it can lock the file. Where the daemon
+    /// runs is not asked: the socket says which daemon it serves, here or
+    /// forwarded, and its config is that daemon's say-so.
+    fn socket_gate(
+        &self,
+        (pid, profile): (u32, Option<&str>),
+        serves: Option<&Result<Info, String>>,
+        config: Option<&ConfigSnapshot>,
+        hello: &Hello,
+    ) -> Result<(), String> {
+        match serves {
+            None => return Err(self.unread_or("asking synaps-dash which daemon it serves")),
+            Some(Err(e)) => return Err(e.clone()),
+            Some(Ok(i)) if !i.serves(pid, profile) => {
+                return Err(format!(
+                    "synaps-dash's socket serves pid {} ({}), not this daemon's pid {pid} ({})",
+                    i.pid,
+                    dash::profile_name(i.profile.as_deref()),
+                    dash::profile_name(profile),
+                ));
+            }
+            Some(Ok(_)) => {}
+        }
+        if self.answer != Answer::Up {
+            return Err("synaps-dash is not answering".into());
+        }
+        if !hello.writes() {
+            return Err(telemetry::WRITES_OFF.into());
+        }
+        match config {
+            None => Err(self.unread_or("the config is not read yet")),
             Some(c) if !c.writable => Err("synaps-dash cannot lock the file".into()),
             Some(_) => Ok(()),
         }
@@ -455,7 +638,7 @@ impl DashUi {
     /// this one's.
     pub fn config_of(&self, daemon: Option<(u32, Option<&str>)>) -> Option<&ConfigSnapshot> {
         let (pid, profile) = daemon?;
-        match &self.serves {
+        match self.whose(daemon) {
             Some(Ok(i)) if i.serves(pid, profile) => self.config.as_ref(),
             _ => None,
         }
@@ -468,8 +651,10 @@ impl DashUi {
         if self.config.is_none() || self.config_of(daemon).is_some() {
             return None;
         }
-        Some(match &self.serves {
+        Some(match self.whose(daemon) {
             Some(Ok(i)) => format!("the dash serves pid {} ({}), not this daemon", i.pid, dash::profile_name(i.profile.as_deref())),
+            // The socket's own words (another version: [`Hello::serving`]).
+            Some(Err(e)) if self.socket().is_some() => e.clone(),
             Some(Err(e)) => format!("the dash did not say which daemon it serves: {e}"),
             None => "the dash did not say which daemon it serves".into(),
         })
@@ -481,15 +666,61 @@ impl DashUi {
 pub(crate) struct Probe {
     socket: Option<PathBuf>,
     local: Option<Result<(), String>>,
+    telemetry: Option<Result<Found, String>>,
     found: Option<Result<(Target, Source), String>>,
     reference: Option<crate::settings_rows::Reference>,
 }
 
-/// [`Probe`] for the daemon `daemon` (its `Welcome`).
-pub(crate) fn probe(launch: &Launch, daemon: Option<Daemon>, env: Option<&str>, setting: Option<&str>) -> Probe {
+/// The environment a find reads: `$SYNAPS_DASH_URL`, `$SYNAPS_TELEMETRY_SOCKET`.
+#[derive(Default)]
+pub(crate) struct Env {
+    pub dash: Option<String>,
+    pub socket: Option<String>,
+}
+
+impl Env {
+    pub fn now() -> Env {
+        Env { dash: std::env::var(dash::ENV_DASH).ok(), socket: std::env::var(telemetry::ENV_SOCKET).ok() }
+    }
+}
+
+/// [`Probe`] for the daemon `daemon` (its `Welcome`); `answered`: a socket
+/// answered for it before ([`telemetry::stands_in`]).
+pub(crate) fn probe(launch: &Launch, daemon: Option<Daemon>, env: &Env, setting: Option<&str>, answered: bool) -> Probe {
     let (run, base) = (synaps_client::discovery::run_dir(), synaps_client::discovery::base_dir());
     let socket = launch.endpoint.as_ref().map(Endpoint::resolve);
-    probe_in(&run, &base, socket, launch.dash_flag.as_deref(), daemon, env, setting)
+    let profile = daemon.as_ref().and_then(|d| d.profile.clone());
+    let mut p = probe_in(&run, &base, socket, launch.dash_flag.as_deref(), daemon, env.dash.as_deref(), setting);
+    p.ask_socket(&run, profile.as_deref(), launch.telemetry_flag.as_deref(), env.socket.as_deref(), answered);
+    p
+}
+
+impl Probe {
+    /// The socket, asked `info` ([`telemetry::seek`]): one that answers is
+    /// the channel, and the dash is not used. One that does not: the dash
+    /// as found stands in only where [`telemetry::stands_in`] says (the run
+    /// dir's, not there at all, none answered for this daemon); else there
+    /// is no channel, and the views say why.
+    fn ask_socket(&mut self, run: &Path, profile: Option<&str>, flag: Option<&str>, env: Option<&str>, answered: bool) {
+        let here = matches!(self.local, Some(Ok(())));
+        self.use_socket(telemetry::candidate(here, run, profile, flag, env), answered);
+    }
+
+    /// [`Probe::ask_socket`] for the candidate `at`.
+    fn use_socket(&mut self, at: Option<(PathBuf, telemetry::Via)>, answered: bool) {
+        self.telemetry = at.map(|(path, via)| match telemetry::seek(&path, via) {
+            Ok(f) => Ok(f),
+            Err(u) => {
+                if !telemetry::stands_in(via, &u, answered) {
+                    self.found = None;
+                }
+                Err(u.why)
+            }
+        });
+        if matches!(self.telemetry, Some(Ok(_))) {
+            self.found = None;
+        }
+    }
 }
 
 /// [`probe`] in run dir `run` and base `base`, for the socket the
@@ -508,7 +739,7 @@ fn probe_in(
     let profile = daemon.and_then(|d| d.profile);
     let found = dash::discover(here, run, profile.as_deref(), flag, env, setting);
     let reference = here.then(|| crate::settings::read_reference(base, profile.as_deref()));
-    Probe { socket, local, found, reference }
+    Probe { socket, local, telemetry: None, found, reference }
 }
 
 /// One Usage load's outcome.
@@ -525,26 +756,23 @@ fn demo_board(host: Option<&str>, range: crate::usage::Range) -> Option<crate::u
     Some(crate::usage::Board::build(&raw, host, range, 1_794_654_869_189))
 }
 
-pub(crate) fn load_usage(t: &Target, host: Option<&str>, range: Range, now_ms: i64, chips: &[String], by: Instant) -> Loaded {
+pub(crate) fn load_usage(ch: &Channel, host: Option<&str>, range: Range, now_ms: i64, chips: &[String], by: Instant) -> Loaded {
     let from = range.from(now_ms);
     let mut raw = Raw::default();
-    let get = |path: &str| dash::get(t, path, Some(by));
-    fn de<T: serde::de::DeserializeOwned>(path: &str, body: Result<String, Fail>) -> Result<T, Fail> {
-        serde_json::from_str(&body?).map_err(|e| Fail::Bad(format!("{path}: {e}")))
-    }
-    for (key, path) in usage::paths(host, from) {
-        let body = get(&path);
+    // One connection for the whole load (the dash: one request each).
+    let mut c = ch.open(by)?;
+    for (key, method, params) in usage::queries(host, from) {
         match key {
-            "summary" => raw.summary = de(&path, body)?,
-            "spend_host" => raw.spend_host = de(&path, body)?,
-            "spend_model" => raw.spend_model = de(&path, body)?,
-            "spend_role" => raw.spend_role = de(&path, body)?,
-            "agents" => raw.agents = de(&path, body)?,
-            "cache" => raw.cache = de(&path, body)?,
-            "latency" => raw.latency = de(&path, body)?,
-            "sessions" => raw.sessions = de(&path, body)?,
-            "heatmap" => raw.heatmap = de(&path, body)?,
-            "health" => raw.health = de(&path, body)?,
+            "summary" => raw.summary = c.call(method, &params)?,
+            "spend_host" => raw.spend_host = c.call(method, &params)?,
+            "spend_model" => raw.spend_model = c.call(method, &params)?,
+            "spend_role" => raw.spend_role = c.call(method, &params)?,
+            "agents" => raw.agents = c.call(method, &params)?,
+            "cache" => raw.cache = c.call(method, &params)?,
+            "latency" => raw.latency = c.call(method, &params)?,
+            "sessions" => raw.sessions = c.call(method, &params)?,
+            "heatmap" => raw.heatmap = c.call(method, &params)?,
+            "health" => raw.health = c.call(method, &params)?,
             _ => {}
         }
     }
@@ -555,15 +783,15 @@ pub(crate) fn load_usage(t: &Target, host: Option<&str>, range: Range, now_ms: i
     }
     hosts.sort();
     for h in hosts {
-        let path = usage::source_path(&h, from);
-        let s: usage::Summary = de(&path, get(&path))?;
+        let (method, params) = usage::source_query(&h, from);
+        let s: usage::Summary = c.call(method, &params)?;
         raw.sources.push((h, s.all.last_ts));
     }
     // Today's spend for the rail: an unfiltered summary has it.
     let today = if host.is_none() {
         raw.summary.now.spend_today
     } else {
-        dash::get_json_by::<usage::Summary>(t, "/api/telemetry/summary", Some(by)).ok().and_then(|s| s.now.spend_today)
+        c.call::<usage::Summary>("telemetry.summary", &[]).ok().and_then(|s| s.now.spend_today)
     };
     Ok((Arc::new(Board::build(&raw, host, range, now_ms)), today))
 }
@@ -1043,8 +1271,7 @@ impl AppView {
             if !self.open_in_a_pane(Kind::Settings) {
                 self.settings.drop_view();
             }
-            self.dash.config = None;
-            self.dash.serves = None;
+            self.dash.disown(None);
             self.dash.release(Kind::Settings);
         }
         // Each opening reads the daemon's place, URL file and config again,
@@ -1107,7 +1334,7 @@ impl AppView {
 
     /// The channel must be found (again) first: never yet for this daemon,
     /// or (`retry`) it did not answer last time.
-    fn dash_stale(&self, retry: bool) -> bool {
+    pub(crate) fn dash_stale(&self, retry: bool) -> bool {
         self.dash.finding || self.dash.found_gen != Some(self.model.daemon_gen) || (retry && matches!(self.dash.answer, Answer::Down(_)))
     }
 
@@ -1125,12 +1352,21 @@ impl AppView {
             // machine's config read at `base`.
             #[cfg(test)]
             if let Some(base) = self.dash.base.clone() {
-                let found = self.dash.found.clone();
+                let (found, telemetry) = (self.dash.found.clone(), self.dash.telemetry.clone());
                 let profile = self.model.daemon.as_ref().and_then(|d| d.profile.clone());
+                let sees = self.dash.sees.clone();
+                let answered = self.socket_answered();
                 return self.find_with(
                     move || {
                         let reference = Some(crate::settings::read_reference(&base, profile.as_deref()));
-                        Probe { socket: None, local: Some(Ok(())), found, reference }
+                        match sees {
+                            Some(s) => {
+                                let mut p = Probe { socket: None, local: Some(Ok(())), telemetry: None, found: s.dash, reference };
+                                p.use_socket(s.socket, answered);
+                                p
+                            }
+                            None => Probe { socket: None, local: Some(Ok(())), telemetry, found, reference },
+                        }
                     },
                     cx,
                 );
@@ -1140,13 +1376,21 @@ impl AppView {
         let launch = self.dash.launch.clone();
         let daemon = self.model.daemon.clone();
         let setting = self.app_settings.dash_url.clone();
-        self.find_with(
-            move || {
-                let env = std::env::var(dash::ENV_DASH).ok();
-                probe(&launch, daemon, env.as_deref(), setting.as_deref())
-            },
-            cx,
-        );
+        let answered = self.socket_answered();
+        self.find_with(move || probe(&launch, daemon, &Env::now(), setting.as_deref(), answered), cx);
+    }
+
+    /// A socket answered for this daemon (pid, profile, version), over
+    /// this control connection or an earlier one ([`DashUi::answered`]).
+    fn socket_answered(&self) -> bool {
+        self.model.daemon.is_some() && self.dash.answered == self.model.daemon
+    }
+
+    /// A connection's stamp, taken as it is asked for: whose `info` is the
+    /// newer ([`Self::socket_said`]).
+    fn hello_stamp(&mut self) -> u64 {
+        self.dash.hellos += 1;
+        self.dash.hellos
     }
 
     /// [`Self::dash_find`]'s look, `look` off the UI thread.
@@ -1187,6 +1431,16 @@ impl AppView {
         apply(self, cx)
     }
 
+    /// The rail's poll lands: now, or (tests that ask, [`DashUi::gate_rail`])
+    /// held at the gate as [`Self::lands`] holds the others.
+    fn rail_lands(&mut self, apply: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.dash.gate_rail {
+            return self.lands(apply, cx);
+        }
+        apply(self, cx)
+    }
+
     /// Tests: the replies held at the gate land, in order (the gate stays
     /// as it is).
     #[cfg(test)]
@@ -1218,10 +1472,13 @@ impl AppView {
     /// then what waited on it. Its REFERENCE values are Settings', asked
     /// for under `ticket`.
     fn dash_found(&mut self, p: Probe, ticket: Option<u64>, cx: &mut Context<Self>) {
-        let moved = p.found != self.dash.found;
+        // The socket chosen, by where it is (its `info` is asked again at
+        // each read), or the dash.
+        let place = |t: &Option<Result<Found, String>>| t.as_ref().and_then(|r| r.as_ref().ok()).map(|f| (f.path.clone(), f.via));
+        let moved = p.found != self.dash.found || place(&p.telemetry) != place(&self.dash.telemetry);
         if moved || p.local != self.dash.local {
-            self.dash.config = None;
-            self.dash.serves = None;
+            self.dash.disown(None);
+            self.dash.said = None;
             self.dash.answer = Answer::Unknown;
             self.dash.order.reset();
             self.settings.clear_writes();
@@ -1232,12 +1489,17 @@ impl AppView {
             (u.board, u.error, u.fetched, u.hover) = (None, None, None, None);
             u.generation = u.generation.wrapping_add(1);
             self.dash.today = None;
+            self.dash.epoch = self.dash.epoch.wrapping_add(1);
         }
         if matches!(self.dash.answer, Answer::Down(_)) {
             // Asked again below.
             self.dash.answer = Answer::Unknown;
         }
-        (self.dash.found, self.dash.local) = (p.found, p.local);
+        if matches!(p.telemetry, Some(Ok(_))) {
+            self.dash.answered = self.model.daemon.clone();
+        }
+        let recheck = std::mem::take(&mut self.dash.rechecking);
+        (self.dash.telemetry, self.dash.found, self.dash.local) = (p.telemetry, p.found, p.local);
         if self.holds(Kind::Settings, ticket) {
             self.settings.set_reference(p.reference);
         }
@@ -1251,7 +1513,7 @@ impl AppView {
             self.read_reference(cx);
         }
         let view = self.model.tabs.view();
-        if std::mem::take(&mut self.dash.want_config) || view == Some(Kind::Settings) {
+        if std::mem::take(&mut self.dash.want_config) || (view == Some(Kind::Settings) && (moved || !recheck)) {
             self.ask_config(cx);
         }
         if std::mem::take(&mut self.dash.want_usage) || (view == Some(Kind::Usage) && self.usage.board.is_none()) {
@@ -1265,7 +1527,7 @@ impl AppView {
     /// The channel answered (`Ok`) or not: what Settings and the rail say.
     /// A refusal (telemetry off, a 4xx) is an answer: the dash is up.
     fn dash_said(&mut self, r: Result<(), &Fail>, cx: &mut Context<Self>) {
-        let down = matches!(r, Err(Fail::Token | Fail::NoToken | Fail::Unreachable(_)));
+        let down = r.is_err_and(Fail::lost);
         self.dash.answer = match r {
             Err(e) if down => Answer::Down(e.clone()),
             _ => Answer::Up,
@@ -1276,8 +1538,8 @@ impl AppView {
         }
         // Settings falls back to its no-dash state; the token is new at
         // each daemon start, so look for it again next time.
-        self.dash.config = None;
-        self.dash.serves = None;
+        self.dash.disown(None);
+        self.dash.said = None;
         self.dash.found_gen = None;
         // N-L4: a dash restarted under the same daemon (an extension
         // reload) wrote its new token already: read it now, once (a URL
@@ -1301,17 +1563,18 @@ impl AppView {
         }
     }
 
-    /// `GET /api/info` and `GET /api/config`: which daemon the dash serves,
-    /// and the config. Not while a write is out (its reply is newer). Not
-    /// from another dash than a local daemon's own (`--dash` pointed at
-    /// another machine's): Settings then shows the local file, read-only.
+    /// `info` and `config.get` (the dash: `/api/info`, `/api/config`):
+    /// which daemon it serves, and the config. Not while a write is out
+    /// (its reply is newer). Not from another dash than a local daemon's
+    /// own (`--dash` pointed at another machine's): Settings then shows the
+    /// local file, read-only. A socket says which daemon it serves itself.
     pub(crate) fn ask_config(&mut self, cx: &mut Context<Self>) {
         if self.dash_stale(false) {
             self.dash.want_config = true;
             return self.dash_find(cx);
         }
-        let Some(t) = self.dash.target() else { return };
-        if self.dash.is_local() && !matches!(self.dash.source(), Some(Source::UrlFile(_))) {
+        let Some(ch) = self.dash.channel() else { return };
+        if self.dash.socket().is_none() && self.dash.is_local() && !matches!(self.dash.source(), Some(Source::UrlFile(_))) {
             return;
         }
         if self.dash.config_asking {
@@ -1324,11 +1587,15 @@ impl AppView {
         };
         self.dash.config_asking = true;
         let ticket = self.ticket(Kind::Settings);
+        let (on, at) = (ch.socket().map(Path::to_path_buf), self.hello_stamp());
         cx.spawn(async move |this, cx| {
-            let (info, got) = cx
-                .background_spawn(
-                    async move { (dash::get_json::<Info>(&t, "/api/info"), dash::get_json::<ConfigSnapshot>(&t, "/api/config")) },
-                )
+            let (info, hello, got) = cx
+                .background_spawn(async move {
+                    match ch.open(Instant::now() + dash::REQUEST) {
+                        Ok(mut c) => (c.info(), c.hello().cloned(), c.config()),
+                        Err(e) => (Err(e.clone()), None, Err(e)),
+                    }
+                })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.lands(
@@ -1336,23 +1603,48 @@ impl AppView {
                         v.dash.config_asking = false;
                         let held = v.holds(Kind::Settings, ticket);
                         if v.dash.order.fresh(seq) {
-                            let serves = info.map_err(|e| v.fail_text(&e));
-                            if held {
-                                v.dash.serves = Some(serves.clone());
+                            let version = v.model.daemon.as_ref().map(|d| d.version.clone());
+                            let serves = match &hello {
+                                Some(h) => h.serving(version.as_deref()),
+                                None => info.map_err(|e| v.fail_text(&e)),
+                            };
+                            // The socket's `info` as it is now (`config_set`):
+                            // the connection's, not the config's owner.
+                            if let (Some(path), Some(h)) = (&on, &hello) {
+                                v.socket_said(path, h.clone(), at);
                             }
                             match &got {
                                 Ok(_) => v.dash_said(Ok(()), cx),
                                 Err(e) => v.dash_said(Err(e), cx),
                             }
+                            // A read that got no config: no config is this
+                            // or any daemon's now (Shady #135 R3), and the
+                            // gate says why (a lost channel let go of both
+                            // above, and says it is not answering).
+                            if let (true, Err(e)) = (held, &got)
+                                && !e.lost()
+                            {
+                                let why = format!("the config could not be read: {}", v.fail_text(e));
+                                v.dash.disown(Some(why));
+                            }
                             // Parked writes take this reply as their proof,
                             // shown or not.
-                            let proof = v.dash.order.parked().then(|| v.dash.gate_on(v.daemon_id(), Some(&serves), got.as_ref().ok()));
+                            let proof = v
+                                .dash
+                                .order
+                                .parked()
+                                .then(|| v.dash.gate_on(v.daemon_id(), Some(&serves), got.as_ref().ok(), hello.as_ref()));
+                            // Its config and whose it is, as one.
                             if let (true, Ok(c)) = (held, got) {
-                                v.dash.config = Some(c);
+                                v.dash.own(serves, c);
                             }
                             if let Some(proof) = proof {
                                 v.settle_writes(proof, held, cx);
                             }
+                        }
+                        // A newer connection named another daemon meanwhile.
+                        if v.dash.said_otherwise() {
+                            v.dash.want_config = true;
                         }
                         if std::mem::take(&mut v.dash.want_config) {
                             v.ask_config(cx);
@@ -1382,28 +1674,57 @@ impl AppView {
     }
 
     fn send_write(&mut self, (seq, key, value): Send, cx: &mut Context<Self>) {
-        let Some(t) = self.dash.target() else {
-            // Never: the gate it passed needs the dash's URL.
+        let Some(ch) = self.dash.channel() else {
+            // Never: the gate it passed needs a channel.
             self.dash.order.abandon();
             return;
         };
-        let body = dash::config_body(key, value.as_deref());
         let ticket = self.ticket(Kind::Settings);
         // The daemon this is sent to, as its receipt's owner (with the
         // reply's own writePath): not whichever the window shows when the
         // reply lands (Shady #116 A6).
         let to = (self.dash.socket.clone(), self.model.daemon.as_ref().and_then(|d| d.profile.clone()));
+        // The daemon Settings' read proved (the gate this passed): over the
+        // socket, the write's own connection must serve it, its config
+        // letting it write, or nothing is sent (Shady #135 P1). That
+        // connection's `info` comes back either way ([`AppView::socket_said`]).
+        let want = self.daemon_id().map(|(pid, profile)| (pid, profile.map(str::to_string)));
+        let version = self.model.daemon.as_ref().map(|d| d.version.clone());
+        let (on, at, sent_to) = (ch.socket().map(Path::to_path_buf), self.hello_stamp(), version.clone());
         #[cfg(test)]
         let gate = crate::settings_saved::gate::post_taken();
         cx.spawn(async move |this, cx| {
-            let sent = value;
-            let got = cx
+            let sent = value.clone();
+            let (hello, got) = cx
                 .background_spawn(async move {
-                    let text = dash::post_json(&t, "/api/config", &body)?;
-                    serde_json::from_str::<ConfigSnapshot>(&text).map_err(|e| Fail::Bad(e.to_string()))
+                    let mut c = match ch.open(Instant::now() + dash::REQUEST) {
+                        Ok(c) => c,
+                        Err(e) => return (None, Err(e)),
+                    };
+                    let hello = c.hello().cloned();
+                    if let Some(h) = &hello {
+                        let ok = match &want {
+                            Some((pid, profile)) => h.writes_for((*pid, profile.as_deref()), version.as_deref()),
+                            None => Err("not connected to a daemon".into()),
+                        };
+                        if let Err(why) = ok {
+                            return (hello, Err(Fail::Refused("not_sent".into(), format!("not sent: {why}"))));
+                        }
+                    }
+                    let got = c.config_set(key, value.as_deref());
+                    // Off since this connection's `info` (a reload between):
+                    // the server's word is the newer.
+                    let hello = match (&got, hello) {
+                        (Err(Fail::Refused(code, _)), Some(mut h)) if code == "config_set_off" => {
+                            h.config_set = "off".into();
+                            Some(h)
+                        }
+                        (_, h) => h,
+                    };
+                    (hello, got)
                 })
                 .await;
-            // The dash's 200 is the moment a daemon value was saved.
+            // The dash's answer is the moment a daemon value was saved.
             let at_ms = crate::settings_saved::now_ms();
             #[cfg(test)]
             if let Some(g) = gate {
@@ -1412,6 +1733,12 @@ impl AppView {
             let _ = this.update(cx, |v, cx| {
                 v.lands(
                     move |v, cx| {
+                        // Whose its reply is: its own connection's `info`
+                        // (which let it go), as its config's owner.
+                        let owner = hello.as_ref().map(|h| h.serving(sent_to.as_deref()));
+                        if let (Some(path), Some(h)) = (&on, hello) {
+                            v.socket_said(path, h, at);
+                        }
                         let (newer, next) = v.dash.order.written();
                         // A save only if the reply holds what was sent: the
                         // dash reads the file again for it, after its lock,
@@ -1435,15 +1762,20 @@ impl AppView {
                             match got {
                                 Ok(c) => {
                                     v.dash_said(Ok(()), cx);
-                                    if held {
-                                        v.dash.config = Some(c);
+                                    // Its owner with it: over the socket, its
+                                    // own connection's; the HTTP dash's, the
+                                    // read's (its URL and token, which a write
+                                    // never changes). None known (a lost
+                                    // channel let go of it): not kept.
+                                    if held && let Some(owner) = owner.or_else(|| v.dash.serves.clone()) {
+                                        v.dash.own(owner, c);
                                     }
                                     if !newer {
                                         v.settings.unwrite(key);
                                     }
                                 }
                                 Err(e) => {
-                                    if matches!(e, Fail::Token | Fail::NoToken | Fail::Unreachable(_)) {
+                                    if e.lost() {
                                         v.dash_said(Err(&e), cx);
                                     }
                                     if held && !newer {
@@ -1465,7 +1797,12 @@ impl AppView {
                             }
                             None => {}
                         }
-                        // Every end of a write: the read that waited on it.
+                        // Every end of a write: the read that waited on it,
+                        // or one a newer connection naming another daemon
+                        // asks for.
+                        if v.dash.said_otherwise() {
+                            v.dash.want_config = true;
+                        }
                         if std::mem::take(&mut v.dash.want_config) {
                             v.ask_config(cx);
                         }
@@ -1476,6 +1813,25 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// A socket connection's `info` as it opened (a read's, a write's, the
+    /// rail's), at `path`, stamped `at` as it was asked for
+    /// ([`Self::hello_stamp`]): the gate's `config_set` from now on, and
+    /// what the socket serves now ([`DashUi::said`]): where that is another
+    /// daemon, the gate closes and the config is not shown as this one's.
+    /// It never says whose a config read is (Shady #135 R2): that is the
+    /// read's own. Not for a socket no longer the channel, nor older than
+    /// one already said.
+    fn socket_said(&mut self, path: &Path, h: Hello, at: u64) {
+        let version = self.model.daemon.as_ref().map(|d| d.version.clone());
+        let Some(Ok(f)) = self.dash.telemetry.as_mut() else { return };
+        if f.path != path || at < self.dash.said_at {
+            return;
+        }
+        self.dash.said_at = at;
+        self.dash.said = Some(h.serving(version.as_deref()));
+        f.hello = h;
     }
 
     /// Tests: the daemon queue's write out answered ([`ConfigOrder::fill`]),
@@ -1539,14 +1895,11 @@ impl AppView {
             self.dash.want_usage = true;
             return self.dash_find(cx);
         }
-        let Some(t) = self.dash.target() else {
+        let Some(ch) = self.dash.channel() else {
             // Shown only by a Usage on screen (a load is asked for under its
             // hold, [`AppView::ticket`]).
             if self.ticket(Kind::Usage).is_some() {
-                self.usage.error = Some(match &self.dash.found {
-                    Some(Err(e)) => e.clone(),
-                    _ => "synaps-dash is not reachable: no URL for it".into(),
-                });
+                self.usage.error = Some(self.dash.no_channel());
             }
             return self.views_changed(cx);
         };
@@ -1561,7 +1914,7 @@ impl AppView {
         let want = (host.clone(), range);
         cx.spawn(async move |this, cx| {
             let by = Instant::now() + LOAD;
-            let got = cx.background_spawn(async move { load_usage(&t, host.as_deref(), range, now_ms(), &chips, by) }).await;
+            let got = cx.background_spawn(async move { load_usage(&ch, host.as_deref(), range, now_ms(), &chips, by) }).await;
             let _ = this.update(cx, |v, cx| {
                 v.lands(
                     move |v, cx| {
@@ -1609,35 +1962,72 @@ impl AppView {
 
     /// The rail's spend today: one small request, and a frame only if what
     /// it shows changed.
-    fn ask_today(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = self.dash.target() else {
+    pub(crate) fn ask_today(&mut self, cx: &mut Context<Self>) {
+        let Some(ch) = self.dash.channel() else {
             if self.dash.today.take().is_some() {
                 cx.notify();
             }
             return;
         };
-        if self.dash.today_asking {
+        // Its source: the channel as found, for this daemon. A poll out for
+        // another source (the channel moved since) does not hold this one
+        // off, and its reply or failure, whenever it lands, touches nothing
+        // (Shady #135 P2).
+        let source = (self.dash.epoch, self.model.daemon_gen);
+        if self.dash.today_out.is_some_and(|(_, s)| s == source) {
             return;
         }
-        self.dash.today_asking = true;
+        self.dash.today_next = self.dash.today_next.wrapping_add(1);
+        let token = self.dash.today_next;
+        self.dash.today_out = Some((token, source));
+        let (on, at) = (ch.socket().map(Path::to_path_buf), self.hello_stamp());
         cx.spawn(async move |this, cx| {
-            let got = cx
-                .background_spawn(async move { dash::get_json::<usage::Summary>(&t, "/api/telemetry/summary").map(|s| s.now.spend_today) })
+            let (hello, got) = cx
+                .background_spawn(async move {
+                    let mut c = match ch.open(Instant::now() + dash::REQUEST) {
+                        Ok(c) => c,
+                        Err(e) => return (None, Err(e)),
+                    };
+                    let hello = c.hello().cloned();
+                    (hello, c.call::<usage::Summary>("telemetry.summary", &[]).map(|s| s.now.spend_today))
+                })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.dash.today_asking = false;
-                let today = got.as_ref().ok().copied().flatten();
-                let before = v.dash.answer.clone();
-                match &got {
-                    Ok(_) => v.dash_said(Ok(()), cx),
-                    Err(e) => v.dash_said(Err(e), cx),
-                }
-                if v.dash.answer != before {
-                    v.views_changed(cx);
-                } else if today != v.dash.today {
-                    cx.notify();
-                }
-                v.dash.today = today;
+                v.rail_lands(
+                    move |v, cx| {
+                        // A newer poll owns the busy state.
+                        if v.dash.today_out.map(|(t, _)| t) != Some(token) {
+                            return;
+                        }
+                        v.dash.today_out = None;
+                        if (v.dash.epoch, v.model.daemon_gen) != source {
+                            // Asked of a source since replaced: the current one's.
+                            return v.ask_today(cx);
+                        }
+                        if let (Some(path), Some(h)) = (&on, hello) {
+                            v.socket_said(path, h, at);
+                        }
+                        // Another daemon than Settings' read, or a read that
+                        // got no config: read again (once a poll; a read
+                        // that fails asks for none itself).
+                        if v.dash.said_otherwise() || v.dash.unread() {
+                            v.reread_config(cx);
+                        }
+                        let today = got.as_ref().ok().copied().flatten();
+                        let before = v.dash.answer.clone();
+                        match &got {
+                            Ok(_) => v.dash_said(Ok(()), cx),
+                            Err(e) => v.dash_said(Err(e), cx),
+                        }
+                        if v.dash.answer != before {
+                            v.views_changed(cx);
+                        } else if today != v.dash.today {
+                            cx.notify();
+                        }
+                        v.dash.today = today;
+                    },
+                    cx,
+                )
             });
         })
         .detach();
@@ -1660,12 +2050,21 @@ impl AppView {
         }));
     }
 
-    fn dash_tick(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn dash_tick(&mut self, cx: &mut Context<Self>) {
         if !self.window_active {
             self.dash.missed_tick = true;
             return;
         }
-        if self.dash_stale(true) {
+        // A socket a find named and did not use (not there yet, gone,
+        // another protocol): looked at again each poll, and taken as it
+        // answers, whether the HTTP dash stands in meanwhile or nothing
+        // does (Shady #135 P2).
+        let stale = self.dash_stale(true);
+        if stale || matches!(self.dash.telemetry, Some(Err(_))) {
+            if self.model.tabs.view() == Some(Kind::Usage) {
+                self.dash.want_usage = true;
+            }
+            self.dash.rechecking = !stale && !self.dash.finding;
             return self.dash_find(cx);
         }
         if self.model.tabs.view() == Some(Kind::Usage) {
@@ -1799,6 +2198,12 @@ impl AppView {
     pub(crate) fn render_foot(&self, p: &Palette, cx: &Context<Self>) -> impl IntoElement {
         let on = self.model.tabs.view().is_some();
         let today = self.dash.today.filter(|_| self.dash.answer == Answer::Up);
+        // The HTTP dash standing in: said beside its number, why in the tip.
+        let via = self.dash.stand_in();
+        let tip: SharedString = match &via {
+            Some(v) => format!("Spend today, all hosts, from {v} · open Usage").into(),
+            None => "Spend today, all hosts · open Usage".into(),
+        };
         h_flex()
             .h(px(FOOT))
             .flex_none()
@@ -1818,7 +2223,8 @@ impl AppView {
                         .cursor_pointer()
                         .child(mono(usage::money(t), 12., p.cost_ch))
                         .child(display("T O D A Y", 12., p.dim_ch))
-                        .tooltip(|window, cx| crate::overlay::tip_key("Spend today, all hosts · open Usage", &OpenUsage, window, cx))
+                        .when_some(via, |d, via| d.child(mono("HTTP", 12., p.warn).debug_selector(move || format!("rail-today-via {via}"))))
+                        .tooltip(move |window, cx| crate::overlay::tip_key(tip.clone(), &OpenUsage, window, cx))
                         .on_click(cx.listener(|this, _, _, cx| this.open_view(Kind::Usage, cx))),
                 )
             })
@@ -1911,6 +2317,7 @@ mod tests {
     use super::{Answer, ConfigOrder, DashUi, locality, probe_in, view_keys};
     use crate::dash::{ConfigSnapshot, Fail, Info, Source, Target};
     use crate::model::Daemon;
+    use crate::telemetry::{self, Channel, Found, Hello};
     use std::path::{Path, PathBuf};
     use synaps_client::discovery::DaemonInfo;
 
@@ -2080,6 +2487,182 @@ mod tests {
         // A pid of 0 (an older daemon) never matches.
         let zero = DashUi { serves: Some(Ok(Info { pid: 0, profile: None })), ..proven() };
         assert!(zero.config_gate(Some((0, None))).is_err());
+    }
+
+    /// A socket answering `info` for the daemon `pid` (`profile`, version
+    /// 0.13.0), its writes `config_set`.
+    fn socket(pid: u64, profile: Option<&str>, config_set: &str) -> Found {
+        let hello: Hello = serde_json::from_value(serde_json::json!({
+            "service": "synaps-telemetry", "protocol": 1,
+            "daemon": {"pid": pid, "profile": profile, "daemon_version": "0.13.0"}, "config_set": config_set
+        }))
+        .unwrap();
+        Found { path: PathBuf::from("/run/user/1000/synaps-telemetry-avante.sock"), via: telemetry::Via::Env, hello }
+    }
+
+    /// Every link of the socket's gate proven, for a daemon on another
+    /// machine (its socket forwarded): the gate is open.
+    fn proven_socket() -> DashUi {
+        DashUi {
+            local: Some(Err("no registry entry on this machine has its pid 7".into())),
+            telemetry: Some(Ok(socket(7, Some("p"), "on"))),
+            serves: Some(Ok(Info { pid: 7, profile: Some("p".into()) })),
+            answer: Answer::Up,
+            config: Some(ConfigSnapshot { writable: true, ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    /// The socket's gate: the daemon its `info` names (pid, profile and
+    /// version: [`Hello::serving`]), its daemon's say-so for writes
+    /// (`config_set`), its answer and the file's lock; not where the
+    /// daemon runs. Each mismatch says so in one line.
+    #[test]
+    fn the_sockets_gate_is_its_info_not_where_the_daemon_runs() {
+        let me = Some((7, Some("p")));
+        let why = |d: DashUi| d.config_gate(me).unwrap_err();
+        assert_eq!(proven_socket().config_gate(me), Ok(()), "a remote daemon's config writes over its socket");
+        assert_eq!(DashUi { local: Some(Ok(())), ..proven_socket() }.config_gate(me), Ok(()), "a local one's too");
+        assert_eq!(DashUi { local: None, ..proven_socket() }.config_gate(me), Ok(()), "where it runs is not asked");
+        assert!(proven_socket().config_gate(None).unwrap_err().contains("not connected"));
+        // Another daemon: its pid, its profile, its version.
+        assert_eq!(
+            why(DashUi { serves: Some(Ok(Info { pid: 8, profile: Some("p".into()) })), ..proven_socket() }),
+            "synaps-dash's socket serves pid 8 (p), not this daemon's pid 7 (p)"
+        );
+        assert_eq!(
+            why(DashUi { serves: Some(Ok(Info { pid: 7, profile: None })), ..proven_socket() }),
+            "synaps-dash's socket serves pid 7 (default), not this daemon's pid 7 (p)"
+        );
+        let version = socket(7, Some("p"), "on").hello.serving(Some("0.12.0"));
+        assert_eq!(
+            why(DashUi { serves: Some(version), ..proven_socket() }),
+            "synaps-telemetry serves pid 7 (p) version 0.13.0, this daemon says 0.12.0"
+        );
+        assert_eq!(why(DashUi { serves: None, ..proven_socket() }), "asking synaps-dash which daemon it serves");
+        assert_eq!(
+            why(DashUi { serves: Some(Ok(Info { pid: 0, profile: None })), ..proven_socket() }).split(',').next(),
+            Some("synaps-dash's socket serves pid 0 (default)")
+        );
+        // Its daemon's config says no.
+        assert_eq!(why(DashUi { telemetry: Some(Ok(socket(7, Some("p"), "off"))), ..proven_socket() }), telemetry::WRITES_OFF);
+        // A read's own `info` is its proof (a parked write's), not the one
+        // the find had.
+        let d = proven_socket();
+        let off = socket(7, Some("p"), "off").hello;
+        assert_eq!(d.gate_on(me, d.serves.as_ref(), d.config.as_ref(), Some(&off)), Err(telemetry::WRITES_OFF.into()));
+        // Down, not read, or no lock.
+        assert!(why(DashUi { answer: Answer::Down(Fail::Unreachable("x".into())), ..proven_socket() }).contains("not answering"));
+        assert!(why(DashUi { config: None, ..proven_socket() }).contains("not read"));
+        assert!(why(DashUi { config: Some(ConfigSnapshot::default()), ..proven_socket() }).contains("cannot lock"));
+        // A socket that did not answer is not the channel: the dash's gate,
+        // as it was (a remote daemon's dash, read-only).
+        assert_eq!(DashUi { telemetry: Some(Err("closed before answering".into())), ..proven() }.config_gate(me), Ok(()));
+        let remote_dash = DashUi { telemetry: Some(Err("x".into())), local: Some(Err("not here".into())), ..proven() };
+        assert!(why(remote_dash).contains("not provably on this machine"));
+    }
+
+    /// A socket's config is shown only for the daemon it serves; another's
+    /// says whose.
+    #[test]
+    fn a_sockets_config_shows_only_for_its_daemon() {
+        let me = Some((7, Some("p")));
+        assert!(proven_socket().config_of(me).is_some() && proven_socket().config_foreign(me).is_none());
+        let other = DashUi { serves: Some(Ok(Info { pid: 8, profile: Some("p".into()) })), ..proven_socket() };
+        assert!(other.config_of(me).is_none());
+        assert_eq!(other.config_foreign(me).unwrap(), "the dash serves pid 8 (p), not this daemon");
+        let version = DashUi { serves: Some(socket(7, Some("p"), "on").hello.serving(Some("0.12.0"))), ..proven_socket() };
+        assert!(version.config_of(me).is_none());
+        assert_eq!(version.config_foreign(me).unwrap(), "synaps-telemetry serves pid 7 (p) version 0.13.0, this daemon says 0.12.0");
+    }
+
+    /// The channel: the socket that answered, else the dash; with neither,
+    /// what Usage says.
+    #[test]
+    fn the_socket_first_then_the_dash() {
+        let sock = Channel::Socket(PathBuf::from("/run/user/1000/synaps-telemetry-avante.sock"));
+        assert_eq!(proven_socket().channel(), Some(sock));
+        assert_eq!(
+            DashUi { telemetry: Some(Err("x".into())), ..proven() }.channel(),
+            Some(Channel::Dash(target("http://127.0.0.1:7801/?token=ab")))
+        );
+        let gone = "~/.synaps-cli/run/synaps-telemetry.sock: No such file or directory (os error 2)";
+        let none = DashUi { telemetry: Some(Err(gone.into())), ..DashUi::default() };
+        assert_eq!(none.channel(), None);
+        assert_eq!(none.no_channel(), format!("synaps-dash is not reachable: {gone}"));
+        assert_eq!(DashUi::default().no_channel(), "synaps-dash is not reachable: no socket or URL for it");
+        assert_eq!(
+            DashUi { found: Some(Err("bad host".into())), telemetry: Some(Err(gone.into())), ..DashUi::default() }.no_channel(),
+            "bad host"
+        );
+    }
+
+    /// A find: a socket that answers `info` as synaps-telemetry protocol 1
+    /// is the channel, and the dash is not used; one that does not (none
+    /// there, another protocol) leaves the dash as found, and says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_find_takes_the_socket_that_answers_else_the_dash() {
+        use super::Probe;
+        use crate::telemetry::fake::{self, Server};
+        let dash = || Some(Ok((target("http://127.0.0.1:7801/?token=ab"), Source::UrlFile(PathBuf::from("/run/synaps-dash.url")))));
+        let probe = |local: bool| Probe {
+            socket: None,
+            local: Some(if local { Ok(()) } else { Err("remote".into()) }),
+            telemetry: None,
+            found: dash(),
+            reference: None,
+        };
+        let (empty, _g) = fake::nowhere("probe-run");
+        let run = empty.parent().unwrap();
+        // A remote daemon's forward that answers: the socket.
+        let s = Server::new("probe", fake::hello(7, None, "0.13.0", "on"), serde_json::json!({}));
+        let env = s.path.display().to_string();
+        let mut p = probe(false);
+        p.ask_socket(run, None, None, Some(&env), false);
+        assert!(
+            matches!(&p.telemetry, Some(Ok(f)) if f.via == telemetry::Via::Env && f.path == s.path && f.hello.writes()),
+            "{:?}",
+            p.telemetry
+        );
+        assert!(p.found.is_none(), "the dash is not used");
+        // `--telemetry-socket`, for a local daemon too.
+        let mut p = probe(true);
+        p.ask_socket(run, None, Some(&env), None, false);
+        assert!(matches!(&p.telemetry, Some(Ok(f)) if f.via == telemetry::Via::Flag));
+        // A local daemon with no socket in its run dir (its dash not yet the
+        // headless one): the dash stands in, and why. Its environment is
+        // not read.
+        let mut p = probe(true);
+        p.ask_socket(run, None, None, Some(&env), false);
+        assert!(matches!(&p.telemetry, Some(Err(e)) if e.contains("synaps-telemetry.sock: No such file")), "{:?}", p.telemetry);
+        assert_eq!(p.found, dash());
+        // The same, once a socket answered for this daemon: down, no
+        // stand-in (Shady #135 P2).
+        let mut p = probe(true);
+        p.ask_socket(run, None, None, Some(&env), true);
+        assert!(matches!(&p.telemetry, Some(Err(_))) && p.found.is_none(), "{:?}", p.found);
+        // Another protocol: not used, and nothing stands in for it (a
+        // forward, or the run dir's: there, not ours).
+        let mut h = fake::hello(7, None, "0.13.0", "on");
+        h["protocol"] = 2.into();
+        let two = Server::new("probe-two", h, serde_json::json!({}));
+        let mut p = probe(false);
+        p.ask_socket(run, None, None, Some(&two.path.display().to_string()), false);
+        assert!(matches!(&p.telemetry, Some(Err(e)) if e.ends_with("protocol 2; this app speaks protocol 1")), "{:?}", p.telemetry);
+        assert!(p.found.is_none(), "{:?}", p.found);
+        let mut p = probe(true);
+        p.ask_socket(two.path.parent().unwrap(), None, None, None, false);
+        assert!(matches!(&p.telemetry, Some(Err(e)) if e.ends_with("protocol 2; this app speaks protocol 1")), "{:?}", p.telemetry);
+        assert!(p.found.is_none(), "{:?}", p.found);
+        // A forward named and not there: the one meant, no stand-in.
+        let mut p = probe(false);
+        p.ask_socket(run, None, None, Some(&empty.display().to_string()), false);
+        assert!(matches!(&p.telemetry, Some(Err(e)) if e.contains("No such file")) && p.found.is_none(), "{:?}", p.found);
+        // A remote daemon and no forward named: nothing asked.
+        let mut p = probe(false);
+        p.ask_socket(run, None, None, None, false);
+        assert!(p.telemetry.is_none() && p.found == dash());
     }
 
     /// N-M1: a dash's config shows as this daemon's only when `/api/info`

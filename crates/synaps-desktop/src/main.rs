@@ -1,7 +1,7 @@
 //! Synaps Desktop (GPUI spike): a thin client for the Synaps daemon.
 //!
 //! ```text
-//! synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--accent-picker] [--palette goto|commands] [--size WxH] [--dash URL|FILE] [--motion full|reduced|off]
+//! synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--accent-picker] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off]
 //! synaps-desktop --bench [--profile P --prompt TEXT] [--refresh-hz HZ]
 //! synaps-desktop --bench-tabs [--bench-history FILE] [--refresh-hz HZ]
 //! synaps-desktop --bench-motion [--refresh-hz HZ]
@@ -20,6 +20,9 @@
 //! text size (Ctrl+= / Ctrl+- / Ctrl+0) and the open tabs (per daemon);
 //! `--bench` reads none of them.
 //! `--size`: the window's size in logical pixels (screenshots).
+//! `--telemetry-socket PATH`: the daemon's synaps-dash socket where it is
+//! not in this machine's run dir, a forward (also `$SYNAPS_TELEMETRY_SOCKET`:
+//! `scripts/synaps-desktop-remote` sets it) ([`telemetry`]).
 //! Motion ([`motion`]): `$SYNAPS_NO_BOOT_FX` set turns it off, else
 //! `--motion` for this run, else the settings file, else the OS's.
 //! The spinner style ([`spinner`]): `$SYNAPS_DESK_SPINNER` for this run,
@@ -137,6 +140,7 @@ mod style_tests;
 mod subagents;
 mod tabs;
 mod tabstrip;
+mod telemetry;
 #[cfg(test)]
 mod test_kit;
 #[cfg(all(test, unix))]
@@ -190,6 +194,7 @@ fn main() {
     let mut open_palette = None;
     let mut window_size: Option<(f32, f32)> = None;
     let mut dash_flag: Option<String> = None;
+    let mut telemetry_flag: Option<String> = None;
     let mut motion_flag: Option<String> = None;
     let mut args = std::env::args().skip(1);
     // A flag's value; another flag in its place is a usage error, not the value.
@@ -250,6 +255,8 @@ fn main() {
                 }
                 dash_flag = Some(v);
             }
+            // The daemon's synaps-dash socket, forwarded (`telemetry::candidate`).
+            "--telemetry-socket" => telemetry_flag = Some(value(&mut args, "--telemetry-socket")),
             "--size" => {
                 let v = value(&mut args, "--size");
                 let parsed = v.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
@@ -264,7 +271,7 @@ fn main() {
             "-h" | "--help" => {
                 let names: Vec<&str> = palettes::THEMES.iter().map(|t| t.0).collect();
                 println!(
-                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--accent-picker] [--palette goto|commands] [--size WxH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels]\n\
+                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--accent-picker] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels]\n\
                      theme: --theme, else ${}, else the picker's settings file ({}), else `theme =` in the Synaps config, else {}\n\
                      themes: {}\n\
                      accent (overrides the theme's \"you\" and focus colours): --accent, else ${}, else the settings file, else none",
@@ -349,7 +356,7 @@ fn main() {
     let mut tabs_key = (offline && !bench).then(|| "offline".to_string());
     let mut legacy_key = None;
     // How Settings and Usage find the daemon's synaps-dash (`views::Launch`).
-    let mut launch = views::Launch { dash_flag, ..Default::default() };
+    let mut launch = views::Launch { dash_flag, telemetry_flag, ..Default::default() };
     // No --profile: `$SYNAPS_PROFILE`, else the default daemon (as the TUI).
     let client = if connect {
         let endpoint = match socket {

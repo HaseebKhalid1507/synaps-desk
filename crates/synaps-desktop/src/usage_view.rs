@@ -338,6 +338,12 @@ impl AppView {
         if let Some(e) = self.usage.error.as_ref().filter(|_| self.usage.board.is_some()) {
             line = line.child(mono(format!("  ·  {e}"), 12., p.err));
         }
+        // The HTTP dash standing in for its socket: said where its numbers
+        // are (`DashUi::stand_in`).
+        if let Some(via) = self.dash.stand_in() {
+            let said = via.clone();
+            line = line.child(mono(format!("  ·  from {via}"), 12., p.warn).debug_selector(move || format!("usage-via {said}")));
+        }
         v_flex().flex_none().border_b_1().border_color(p.hair).child(
             h_flex().w_full().pl(px(left)).child(
                 v_flex()
