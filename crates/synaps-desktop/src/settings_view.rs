@@ -1418,7 +1418,7 @@ impl AppView {
             Answer::Unknown => "not asked yet".to_string(),
             Answer::Down(e) => self.fail_text(e),
         };
-        let serves = match &self.dash.serves {
+        let serves = match self.dash.serving() {
             Some(Ok(i)) => format!(" · serves pid {} ({})", i.pid, crate::dash::profile_name(i.profile.as_deref())),
             _ => String::new(),
         };

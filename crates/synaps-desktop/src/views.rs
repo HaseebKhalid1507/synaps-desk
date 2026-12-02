@@ -285,8 +285,20 @@ pub(crate) struct DashUi {
     pub found: Option<Result<(Target, Source), String>>,
     pub answer: Answer,
     pub config: Option<ConfigSnapshot>,
-    /// What `/api/info` said the dash serves (`Err`: it did not say).
+    /// Whose `config` is: what its read's `info` (`/api/info`), or over the
+    /// socket its write's own connection, said it serves (`Err`: it did
+    /// not say). Set with the snapshot only, never by a later connection
+    /// (Shady #135 R2): another daemon's config is never relabelled.
     pub serves: Option<Result<Info, String>>,
+    /// What the socket's newest connection said it serves (a read's, a
+    /// write's or the rail's `info`), and that connection's stamp
+    /// ([`AppView::hello_stamp`]): an older one's never overrides it. Where
+    /// it names another daemon than this one, the config is not this
+    /// one's ([`DashUi::whose`]); where it differs from `serves`, the
+    /// config is read again.
+    said: Option<Result<Info, String>>,
+    said_at: u64,
+    hellos: u64,
     /// The daemon is on this machine ([`locality`]; `Err`: why not; `None`:
     /// not connected, or not checked yet).
     pub local: Option<Result<(), String>>,
@@ -298,10 +310,12 @@ pub(crate) struct DashUi {
     /// `Welcome` started a find for (once per daemon, however it went).
     found_gen: Option<u64>,
     welcomed: Option<u64>,
-    /// The `daemon_gen` a find last found the socket answering for: from
-    /// then on, for that daemon, the HTTP dash never stands in for it
-    /// ([`telemetry::stands_in`]).
-    answered: Option<u64>,
+    /// The daemon (pid, profile, version) a find last found the socket
+    /// answering for: from then on, for that daemon, the HTTP dash never
+    /// stands in for it ([`telemetry::stands_in`]), however often its
+    /// control connection drops and comes back (each a new `daemon_gen`);
+    /// another daemon starts afresh (Shady #135 R2).
+    answered: Option<Daemon>,
     finding: bool,
     /// The find under way is a poll's second look at a socket not used
     /// ([`AppView::dash_tick`]): Settings' config is not read again for it
@@ -473,7 +487,32 @@ impl DashUi {
     /// `/api/info` names that pid and profile), it answers, and it can lock
     /// the file. `Err`: the first link that is not, in one line.
     pub fn config_gate(&self, daemon: Option<(u32, Option<&str>)>) -> Result<(), String> {
-        self.gate_on(daemon, self.serves.as_ref(), self.config.as_ref(), self.socket().map(|f| &f.hello))
+        self.gate_on(daemon, self.whose(daemon), self.config.as_ref(), self.socket().map(|f| &f.hello))
+    }
+
+    /// The socket's newest connection said another daemon than the config
+    /// read did ([`DashUi::said`]): that config is not proven this
+    /// daemon's now, and is read again.
+    pub(crate) fn said_otherwise(&self) -> bool {
+        self.serves.is_some() && self.said.is_some() && self.said != self.serves
+    }
+
+    /// Whose the config is, for this daemon (`daemon`): its read's `info`
+    /// (`serves`), unless the socket's newest connection names another
+    /// daemon than this one; then that one. `None`: no read says.
+    fn whose(&self, daemon: Option<(u32, Option<&str>)>) -> Option<&Result<Info, String>> {
+        let owner = self.serves.as_ref()?;
+        let this = |r: &Result<Info, String>| matches!((r, daemon), (Ok(i), Some((pid, profile))) if i.serves(pid, profile));
+        match &self.said {
+            Some(s) if !this(s) => Some(s),
+            _ => Some(owner),
+        }
+    }
+
+    /// What the dash serves as Settings says it, a read held: the socket's
+    /// newest word, else the read's.
+    pub fn serving(&self) -> Option<&Result<Info, String>> {
+        self.serves.as_ref().map(|owner| self.said.as_ref().unwrap_or(owner))
     }
 
     /// [`DashUi::config_gate`] on what `info` or `/api/info` said
@@ -569,7 +608,7 @@ impl DashUi {
     /// this one's.
     pub fn config_of(&self, daemon: Option<(u32, Option<&str>)>) -> Option<&ConfigSnapshot> {
         let (pid, profile) = daemon?;
-        match &self.serves {
+        match self.whose(daemon) {
             Some(Ok(i)) if i.serves(pid, profile) => self.config.as_ref(),
             _ => None,
         }
@@ -582,7 +621,7 @@ impl DashUi {
         if self.config.is_none() || self.config_of(daemon).is_some() {
             return None;
         }
-        Some(match &self.serves {
+        Some(match self.whose(daemon) {
             Some(Ok(i)) => format!("the dash serves pid {} ({}), not this daemon", i.pid, dash::profile_name(i.profile.as_deref())),
             // The socket's own words (another version: [`Hello::serving`]).
             Some(Err(e)) if self.socket().is_some() => e.clone(),
@@ -1286,7 +1325,7 @@ impl AppView {
                 let (found, telemetry) = (self.dash.found.clone(), self.dash.telemetry.clone());
                 let profile = self.model.daemon.as_ref().and_then(|d| d.profile.clone());
                 let sees = self.dash.sees.clone();
-                let answered = self.dash.answered == Some(self.model.daemon_gen);
+                let answered = self.socket_answered();
                 return self.find_with(
                     move || {
                         let reference = Some(crate::settings::read_reference(&base, profile.as_deref()));
@@ -1307,8 +1346,21 @@ impl AppView {
         let launch = self.dash.launch.clone();
         let daemon = self.model.daemon.clone();
         let setting = self.app_settings.dash_url.clone();
-        let answered = self.dash.answered == Some(self.model.daemon_gen);
+        let answered = self.socket_answered();
         self.find_with(move || probe(&launch, daemon, &Env::now(), setting.as_deref(), answered), cx);
+    }
+
+    /// A socket answered for this daemon (pid, profile, version), over
+    /// this control connection or an earlier one ([`DashUi::answered`]).
+    fn socket_answered(&self) -> bool {
+        self.model.daemon.is_some() && self.dash.answered == self.model.daemon
+    }
+
+    /// A connection's stamp, taken as it is asked for: whose `info` is the
+    /// newer ([`Self::socket_said`]).
+    fn hello_stamp(&mut self) -> u64 {
+        self.dash.hellos += 1;
+        self.dash.hellos
     }
 
     /// [`Self::dash_find`]'s look, `look` off the UI thread.
@@ -1397,6 +1449,7 @@ impl AppView {
         if moved || p.local != self.dash.local {
             self.dash.config = None;
             self.dash.serves = None;
+            self.dash.said = None;
             self.dash.answer = Answer::Unknown;
             self.dash.order.reset();
             self.settings.clear_writes();
@@ -1414,7 +1467,7 @@ impl AppView {
             self.dash.answer = Answer::Unknown;
         }
         if matches!(p.telemetry, Some(Ok(_))) {
-            self.dash.answered = self.dash.found_gen;
+            self.dash.answered = self.model.daemon.clone();
         }
         let recheck = std::mem::take(&mut self.dash.rechecking);
         (self.dash.telemetry, self.dash.found, self.dash.local) = (p.telemetry, p.found, p.local);
@@ -1458,6 +1511,7 @@ impl AppView {
         // each daemon start, so look for it again next time.
         self.dash.config = None;
         self.dash.serves = None;
+        self.dash.said = None;
         self.dash.found_gen = None;
         // N-L4: a dash restarted under the same daemon (an extension
         // reload) wrote its new token already: read it now, once (a URL
@@ -1505,6 +1559,7 @@ impl AppView {
         };
         self.dash.config_asking = true;
         let ticket = self.ticket(Kind::Settings);
+        let (on, at) = (ch.socket().map(Path::to_path_buf), self.hello_stamp());
         cx.spawn(async move |this, cx| {
             let (info, hello, got) = cx
                 .background_spawn(async move {
@@ -1527,10 +1582,10 @@ impl AppView {
                             };
                             if held {
                                 v.dash.serves = Some(serves.clone());
-                                // The socket's `info` as it is now (`config_set`).
-                                if let (Some(h), Some(Ok(f))) = (&hello, v.dash.telemetry.as_mut()) {
-                                    f.hello = h.clone();
-                                }
+                            }
+                            // The socket's `info` as it is now (`config_set`).
+                            if let (Some(path), Some(h)) = (&on, &hello) {
+                                v.socket_said(path, h.clone(), at);
                             }
                             match &got {
                                 Ok(_) => v.dash_said(Ok(()), cx),
@@ -1549,6 +1604,10 @@ impl AppView {
                             if let Some(proof) = proof {
                                 v.settle_writes(proof, held, cx);
                             }
+                        }
+                        // A newer connection named another daemon meanwhile.
+                        if v.dash.said_otherwise() {
+                            v.dash.want_config = true;
                         }
                         if std::mem::take(&mut v.dash.want_config) {
                             v.ask_config(cx);
@@ -1594,10 +1653,7 @@ impl AppView {
         // connection's `info` comes back either way ([`AppView::socket_said`]).
         let want = self.daemon_id().map(|(pid, profile)| (pid, profile.map(str::to_string)));
         let version = self.model.daemon.as_ref().map(|d| d.version.clone());
-        let on = match &ch {
-            Channel::Socket(path) => Some(path.clone()),
-            Channel::Dash(_) => None,
-        };
+        let (on, at, sent_to) = (ch.socket().map(Path::to_path_buf), self.hello_stamp(), version.clone());
         #[cfg(test)]
         let gate = crate::settings_saved::gate::post_taken();
         cx.spawn(async move |this, cx| {
@@ -1640,8 +1696,11 @@ impl AppView {
             let _ = this.update(cx, |v, cx| {
                 v.lands(
                     move |v, cx| {
+                        // Whose its reply is: its own connection's `info`
+                        // (which let it go), as its config's owner.
+                        let owner = hello.as_ref().map(|h| h.serving(sent_to.as_deref()));
                         if let (Some(path), Some(h)) = (&on, hello) {
-                            v.socket_said(path, h);
+                            v.socket_said(path, h, at);
                         }
                         let (newer, next) = v.dash.order.written();
                         // A save only if the reply holds what was sent: the
@@ -1668,6 +1727,11 @@ impl AppView {
                                     v.dash_said(Ok(()), cx);
                                     if held {
                                         v.dash.config = Some(c);
+                                        // Over the socket, its owner with it
+                                        // (the HTTP dash's: the read's).
+                                        if let Some(owner) = owner {
+                                            v.dash.serves = Some(owner);
+                                        }
                                     }
                                     if !newer {
                                         v.settings.unwrite(key);
@@ -1696,7 +1760,12 @@ impl AppView {
                             }
                             None => {}
                         }
-                        // Every end of a write: the read that waited on it.
+                        // Every end of a write: the read that waited on it,
+                        // or one a newer connection naming another daemon
+                        // asks for.
+                        if v.dash.said_otherwise() {
+                            v.dash.want_config = true;
+                        }
                         if std::mem::take(&mut v.dash.want_config) {
                             v.ask_config(cx);
                         }
@@ -1709,23 +1778,22 @@ impl AppView {
         .detach();
     }
 
-    /// A socket connection's `info` as it opened (a write's, the rail's), at
-    /// `path`: the gate's `config_set` from now on; and, where it names
-    /// another daemon than the read did (`serves`), that one's, so the gate
-    /// closes and the config read is not shown as this daemon's. Not for a
-    /// socket no longer the channel.
-    fn socket_said(&mut self, path: &Path, h: Hello) {
+    /// A socket connection's `info` as it opened (a read's, a write's, the
+    /// rail's), at `path`, stamped `at` as it was asked for
+    /// ([`Self::hello_stamp`]): the gate's `config_set` from now on, and
+    /// what the socket serves now ([`DashUi::said`]): where that is another
+    /// daemon, the gate closes and the config is not shown as this one's.
+    /// It never says whose a config read is (Shady #135 R2): that is the
+    /// read's own. Not for a socket no longer the channel, nor older than
+    /// one already said.
+    fn socket_said(&mut self, path: &Path, h: Hello, at: u64) {
         let version = self.model.daemon.as_ref().map(|d| d.version.clone());
         let Some(Ok(f)) = self.dash.telemetry.as_mut() else { return };
-        if f.path != path {
+        if f.path != path || at < self.dash.said_at {
             return;
         }
-        if self.dash.serves.is_some() {
-            let now = h.serving(version.as_deref());
-            if self.dash.serves.as_ref() != Some(&now) {
-                self.dash.serves = Some(now);
-            }
-        }
+        self.dash.said_at = at;
+        self.dash.said = Some(h.serving(version.as_deref()));
         f.hello = h;
     }
 
@@ -1875,10 +1943,7 @@ impl AppView {
         self.dash.today_next = self.dash.today_next.wrapping_add(1);
         let token = self.dash.today_next;
         self.dash.today_out = Some((token, source));
-        let on = match &ch {
-            Channel::Socket(path) => Some(path.clone()),
-            Channel::Dash(_) => None,
-        };
+        let (on, at) = (ch.socket().map(Path::to_path_buf), self.hello_stamp());
         cx.spawn(async move |this, cx| {
             let (hello, got) = cx
                 .background_spawn(async move {
@@ -1903,7 +1968,11 @@ impl AppView {
                             return v.ask_today(cx);
                         }
                         if let (Some(path), Some(h)) = (&on, hello) {
-                            v.socket_said(path, h);
+                            v.socket_said(path, h, at);
+                        }
+                        // Another daemon than Settings' read: read again.
+                        if v.dash.said_otherwise() {
+                            v.reread_config(cx);
                         }
                         let today = got.as_ref().ok().copied().flatten();
                         let before = v.dash.answer.clone();

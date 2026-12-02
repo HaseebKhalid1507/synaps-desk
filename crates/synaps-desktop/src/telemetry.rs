@@ -317,6 +317,14 @@ pub enum Conn {
 }
 
 impl Channel {
+    /// The socket's path (`None`: the HTTP dash).
+    pub fn socket(&self) -> Option<&Path> {
+        match self {
+            Channel::Socket(path) => Some(path),
+            Channel::Dash(_) => None,
+        }
+    }
+
     /// Open it, done by `by`. A socket answers `info` first, and one that
     /// is not synaps-telemetry protocol 1 is refused (nothing else asked).
     pub fn open(&self, by: Instant) -> Result<Conn, Fail> {
