@@ -287,9 +287,14 @@ pub(crate) struct DashUi {
     pub config: Option<ConfigSnapshot>,
     /// Whose `config` is: what its read's `info` (`/api/info`), or over the
     /// socket its write's own connection, said it serves (`Err`: it did
-    /// not say). Set with the snapshot only, never by a later connection
-    /// (Shady #135 R2): another daemon's config is never relabelled.
+    /// not say). The two change together only ([`DashUi::own`],
+    /// [`DashUi::disown`]): never by a later connection (Shady #135 R2),
+    /// nor by a read that got no config (R3). Another daemon's config is
+    /// never relabelled.
     pub serves: Option<Result<Info, String>>,
+    /// The last read got no config (refused, or not a config): why, as the
+    /// gate says it. Read again each poll ([`AppView::ask_today`]).
+    unread: Option<String>,
     /// What the socket's newest connection said it serves (a read's, a
     /// write's or the rail's `info`), and that connection's stamp
     /// ([`AppView::hello_stamp`]): an older one's never overrides it. Where
@@ -490,6 +495,31 @@ impl DashUi {
         self.gate_on(daemon, self.whose(daemon), self.config.as_ref(), self.socket().map(|f| &f.hello))
     }
 
+    /// A reply that got a config (a read's, a write's): it and whose it is
+    /// (`owner`), as one. Nothing else sets either.
+    fn own(&mut self, owner: Result<Info, String>, config: ConfigSnapshot) {
+        (self.serves, self.config, self.unread) = (Some(owner), Some(config), None);
+    }
+
+    /// No config is proven anyone's: neither it nor whose it is is kept
+    /// (Shady #135 R3: a read that got none never leaves an old config
+    /// under a new owner, nor under its old one). `unread`: the read that
+    /// got none, why.
+    fn disown(&mut self, unread: Option<String>) {
+        (self.serves, self.config, self.unread) = (None, None, unread);
+    }
+
+    /// The gate's word where no config is held: why the last read got
+    /// none, else `waiting`.
+    fn unread_or(&self, waiting: &str) -> String {
+        self.unread.clone().unwrap_or_else(|| waiting.into())
+    }
+
+    /// The last read got no config ([`DashUi::unread`]).
+    pub(crate) fn unread(&self) -> bool {
+        self.unread.is_some()
+    }
+
     /// The socket's newest connection said another daemon than the config
     /// read did ([`DashUi::said`]): that config is not proven this
     /// daemon's now, and is read again.
@@ -540,7 +570,7 @@ impl DashUi {
             _ => return Err("this daemon has no synaps-dash".into()),
         }
         match serves {
-            None => return Err("asking the dash which daemon it serves".into()),
+            None => return Err(self.unread_or("asking the dash which daemon it serves")),
             Some(Err(e)) => return Err(format!("the dash did not say which daemon it serves: {e}")),
             Some(Ok(i)) if !i.serves(pid, profile) => {
                 return Err(format!(
@@ -556,7 +586,7 @@ impl DashUi {
             return Err("synaps-dash is not answering".into());
         }
         match config {
-            None => Err("the config is not read yet".into()),
+            None => Err(self.unread_or("the config is not read yet")),
             Some(c) if !c.writable => Err("synaps-dash cannot lock the file".into()),
             Some(_) => Ok(()),
         }
@@ -575,7 +605,7 @@ impl DashUi {
         hello: &Hello,
     ) -> Result<(), String> {
         match serves {
-            None => return Err("asking synaps-dash which daemon it serves".into()),
+            None => return Err(self.unread_or("asking synaps-dash which daemon it serves")),
             Some(Err(e)) => return Err(e.clone()),
             Some(Ok(i)) if !i.serves(pid, profile) => {
                 return Err(format!(
@@ -594,7 +624,7 @@ impl DashUi {
             return Err(telemetry::WRITES_OFF.into());
         }
         match config {
-            None => Err("the config is not read yet".into()),
+            None => Err(self.unread_or("the config is not read yet")),
             Some(c) if !c.writable => Err("synaps-dash cannot lock the file".into()),
             Some(_) => Ok(()),
         }
@@ -1241,8 +1271,7 @@ impl AppView {
             if !self.open_in_a_pane(Kind::Settings) {
                 self.settings.drop_view();
             }
-            self.dash.config = None;
-            self.dash.serves = None;
+            self.dash.disown(None);
             self.dash.release(Kind::Settings);
         }
         // Each opening reads the daemon's place, URL file and config again,
@@ -1447,8 +1476,7 @@ impl AppView {
         let place = |t: &Option<Result<Found, String>>| t.as_ref().and_then(|r| r.as_ref().ok()).map(|f| (f.path.clone(), f.via));
         let moved = p.found != self.dash.found || place(&p.telemetry) != place(&self.dash.telemetry);
         if moved || p.local != self.dash.local {
-            self.dash.config = None;
-            self.dash.serves = None;
+            self.dash.disown(None);
             self.dash.said = None;
             self.dash.answer = Answer::Unknown;
             self.dash.order.reset();
@@ -1509,8 +1537,7 @@ impl AppView {
         }
         // Settings falls back to its no-dash state; the token is new at
         // each daemon start, so look for it again next time.
-        self.dash.config = None;
-        self.dash.serves = None;
+        self.dash.disown(None);
         self.dash.said = None;
         self.dash.found_gen = None;
         // N-L4: a dash restarted under the same daemon (an extension
@@ -1580,16 +1607,24 @@ impl AppView {
                                 Some(h) => h.serving(version.as_deref()),
                                 None => info.map_err(|e| v.fail_text(&e)),
                             };
-                            if held {
-                                v.dash.serves = Some(serves.clone());
-                            }
-                            // The socket's `info` as it is now (`config_set`).
+                            // The socket's `info` as it is now (`config_set`):
+                            // the connection's, not the config's owner.
                             if let (Some(path), Some(h)) = (&on, &hello) {
                                 v.socket_said(path, h.clone(), at);
                             }
                             match &got {
                                 Ok(_) => v.dash_said(Ok(()), cx),
                                 Err(e) => v.dash_said(Err(e), cx),
+                            }
+                            // A read that got no config: no config is this
+                            // or any daemon's now (Shady #135 R3), and the
+                            // gate says why (a lost channel let go of both
+                            // above, and says it is not answering).
+                            if let (true, Err(e)) = (held, &got)
+                                && !e.lost()
+                            {
+                                let why = format!("the config could not be read: {}", v.fail_text(e));
+                                v.dash.disown(Some(why));
                             }
                             // Parked writes take this reply as their proof,
                             // shown or not.
@@ -1598,8 +1633,9 @@ impl AppView {
                                 .order
                                 .parked()
                                 .then(|| v.dash.gate_on(v.daemon_id(), Some(&serves), got.as_ref().ok(), hello.as_ref()));
+                            // Its config and whose it is, as one.
                             if let (true, Ok(c)) = (held, got) {
-                                v.dash.config = Some(c);
+                                v.dash.own(serves, c);
                             }
                             if let Some(proof) = proof {
                                 v.settle_writes(proof, held, cx);
@@ -1725,13 +1761,13 @@ impl AppView {
                             match got {
                                 Ok(c) => {
                                     v.dash_said(Ok(()), cx);
-                                    if held {
-                                        v.dash.config = Some(c);
-                                        // Over the socket, its owner with it
-                                        // (the HTTP dash's: the read's).
-                                        if let Some(owner) = owner {
-                                            v.dash.serves = Some(owner);
-                                        }
+                                    // Its owner with it: over the socket, its
+                                    // own connection's; the HTTP dash's, the
+                                    // read's (its URL and token, which a write
+                                    // never changes). None known (a lost
+                                    // channel let go of it): not kept.
+                                    if held && let Some(owner) = owner.or_else(|| v.dash.serves.clone()) {
+                                        v.dash.own(owner, c);
                                     }
                                     if !newer {
                                         v.settings.unwrite(key);
@@ -1970,8 +2006,10 @@ impl AppView {
                         if let (Some(path), Some(h)) = (&on, hello) {
                             v.socket_said(path, h, at);
                         }
-                        // Another daemon than Settings' read: read again.
-                        if v.dash.said_otherwise() {
+                        // Another daemon than Settings' read, or a read that
+                        // got no config: read again (once a poll; a read
+                        // that fails asks for none itself).
+                        if v.dash.said_otherwise() || v.dash.unread() {
                             v.reread_config(cx);
                         }
                         let today = got.as_ref().ok().copied().flatten();
