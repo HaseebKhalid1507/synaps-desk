@@ -333,8 +333,8 @@ fn another(cx: &mut TestAppContext) -> Win {
 
 fn wait(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ms: u64) {
     let d = Duration::from_millis(ms);
-    view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
-    cx.executor().advance_clock(d);
+    let at = view.read_with(cx, |v, _| v.fx.tick() + d);
+    crate::test_waits::clocks_to(cx, view, at);
     settle(cx, w, 8);
 }
 

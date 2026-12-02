@@ -330,8 +330,8 @@ fn a_send_as_a_reply_grows_into_a_held_room_keeps_it(cx: &mut TestAppContext) {
         // The frame a chunk of the reply comes in: drawn once, the frame
         // it asks for next not yet (the key comes between the two).
         let dt = std::time::Duration::from_micros(6944);
-        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + dt));
-        cx.executor().advance_clock(dt);
+        let at = view.read_with(cx, |v, _| v.fx.clock() + dt);
+        crate::test_waits::clocks_to(cx, &view, at);
         view.update(cx, |v, cx| {
             let text = format!("word{k} and a little more of the reply, ");
             v.model.transcript.apply(&SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::Text { text }) });

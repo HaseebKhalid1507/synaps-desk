@@ -86,8 +86,8 @@ fn open_with(
 /// are by then), and what that drew settles.
 fn wait(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ms: u64) {
     let d = std::time::Duration::from_millis(ms);
-    view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
-    cx.executor().advance_clock(d);
+    let at = view.read_with(cx, |v, _| v.fx.tick() + d);
+    crate::test_waits::clocks_to(cx, view, at);
     settle(cx, w, 8);
 }
 
@@ -1520,8 +1520,8 @@ fn fold_frames_hitched(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entit
     for f in 0..600 {
         if hitch > 0 && f % hitch == hitch - 1 {
             let late = std::time::Duration::from_millis(50) - std::time::Duration::from_micros(6944);
-            view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + late));
-            cx.executor().advance_clock(late);
+            let at = view.read_with(cx, |v, _| v.fx.clock() + late);
+            crate::test_waits::clocks_to(cx, view, at);
         }
         fluid_frame(cx, w, view);
         let now = row_tops(cx, view);
@@ -3566,8 +3566,8 @@ fn a_switch_replays_nothing(cx: &mut TestAppContext) {
     // have put that past the clock): frames this far apart, at least.
     let wait = |cx: &mut TestAppContext, ms: u64| {
         let d = std::time::Duration::from_millis(ms);
-        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
-        cx.executor().advance_clock(d);
+        let at = view.read_with(cx, |v, _| v.fx.tick() + d);
+        crate::test_waits::clocks_to(cx, &view, at);
         settle(cx, w, 8);
     };
     // The launch's column layer settles.
@@ -3720,17 +3720,12 @@ fn a_tool_row_sits_in_its_runs_card(cx: &mut TestAppContext) {
 }
 
 /// One beat goes by: the motion clock and the executor's move on together,
-/// a millisecond at a time (the one timer fires when it is due, as it
-/// would), and what it drew settles. The motion clock is the test's
-/// ([`open_with`]): only this moves it, a millisecond a step.
+/// timer by timer (the one timer fires when it is due, as it would), and
+/// what it drew settles. The motion clock is the test's ([`open_with`]):
+/// only this moves it.
 fn beat(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
-    let ms = std::time::Duration::from_millis(1);
-    let t0 = view.read_with(cx, |v, _| v.fx.clock());
-    for k in 1..=crate::motion::BEAT.as_millis() as u32 {
-        view.read_with(cx, |v, _| v.fx.set_clock(t0 + ms * k));
-        cx.executor().advance_clock(ms);
-        cx.run_until_parked();
-    }
+    let at = view.read_with(cx, |v, _| v.fx.clock() + crate::motion::BEAT);
+    crate::test_waits::clocks_to(cx, view, at);
     settle(cx, w, 4);
 }
 
@@ -5244,8 +5239,8 @@ fn the_lists_end_is_exact_at_any_frame_rate(cx: &mut TestAppContext) {
         let dt = std::time::Duration::from_micros(1_000_000 / hz);
         for k in 0..90 {
             stream_step(cx, &view, k);
-            view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + dt));
-            cx.executor().advance_clock(dt);
+            let at = view.read_with(cx, |v, _| v.fx.clock() + dt);
+            crate::test_waits::clocks_to(cx, &view, at);
             view.update(cx, |_, cx| cx.notify());
             cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
             cx.run_until_parked();
@@ -5643,8 +5638,8 @@ fn the_column_layer_starts_with_the_column(cx: &mut TestAppContext) {
     // have put that past the clock): frames this far apart, at least.
     let wait = |cx: &mut TestAppContext, ms: u64| {
         let d = std::time::Duration::from_millis(ms);
-        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
-        cx.executor().advance_clock(d);
+        let at = view.read_with(cx, |v, _| v.fx.tick() + d);
+        crate::test_waits::clocks_to(cx, &view, at);
         settle(cx, w, 8);
     };
     let layer = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.layer);

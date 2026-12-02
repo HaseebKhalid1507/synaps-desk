@@ -225,6 +225,28 @@ fn frame(cx: &mut TestAppContext, window: AnyWindowHandle) {
     cx.run_until_parked();
 }
 
+/// The test's two clocks on to `at` (an instant of `view`'s motion clock)
+/// together, timer by timer: the executor's walked to each timer due on
+/// the way, the motion clock set to that instant before what fires there
+/// runs, so a timer armed there is due on both clocks at once (as
+/// `ui_tests`' `fluid_frame` and `run_to`, #52). Set to `at` first, then
+/// the executor advanced to it, a timer that fired on the way armed the
+/// next against `at`, and that one fired early by what was left of the step
+/// (#130, #134).
+pub(crate) fn clocks_to(cx: &mut TestAppContext, view: &Entity<AppView>, at: Instant) {
+    let (t0, c0) = (cx.executor().now(), view.read_with(cx, |v, _| v.fx.clock()));
+    let _end = cx.executor().timer(at.saturating_duration_since(c0));
+    loop {
+        cx.dispatcher.advance_clock_to_next_timer();
+        let t = cx.executor().now() - t0;
+        view.read_with(cx, |v, _| v.fx.set_clock(c0 + t));
+        cx.run_until_parked();
+        if c0 + t >= at {
+            return;
+        }
+    }
+}
+
 /// The backstop itself, on short budgets (Shady #74 P1): a closed channel
 /// fails at once, a live one that never brings the event fails named at
 /// its budget, quiet or busy with other events (r2 R2-1), and a wait that
