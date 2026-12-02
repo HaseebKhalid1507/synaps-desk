@@ -1297,6 +1297,10 @@ pub(crate) struct Motion {
     /// ([`LayerPaint`]).
     #[cfg(test)]
     pub(crate) layer_log: RefCell<Option<Vec<LayerPaint>>>,
+    /// Tests: what waits for this frame's beat layer to paint
+    /// ([`Motion::when_painted`]).
+    #[cfg(test)]
+    after_beats: RefCell<Vec<Box<dyn FnOnce(&mut App)>>>,
     /// Each pane's column's motion ([`ColumnFx`]): split panes step 1 has
     /// one pane; the old methods ([`Motion::born`]...) are its delegates.
     cols: [ColumnFx; crate::pane::PANES_MAX],
@@ -1660,6 +1664,8 @@ impl Motion {
             painted: RefCell::default(),
             #[cfg(test)]
             layer_log: RefCell::default(),
+            #[cfg(test)]
+            after_beats: RefCell::default(),
         }
     }
 
@@ -1821,6 +1827,29 @@ impl Motion {
     #[cfg(test)]
     pub(crate) fn frame_now(&self) -> Instant {
         self.now.get()
+    }
+
+    /// Tests: `f` once this frame is painted whole. With a beat layer, that
+    /// is after the layer paints, over the app (`beat::z::BEAT`), and arms
+    /// the frame's one timer ([`Motion::paint_beats`]); read in the app's
+    /// paint, the timer was the frame before's (#137). Without one, now.
+    #[cfg(test)]
+    pub(crate) fn when_painted(&self, cx: &mut App, f: Box<dyn FnOnce(&mut App)>) {
+        if self.layer.get() {
+            self.after_beats.borrow_mut().push(f);
+        } else {
+            f(cx);
+        }
+    }
+
+    /// Tests: the beat layer has painted; what waited for it runs
+    /// ([`Motion::when_painted`]).
+    #[cfg(test)]
+    pub(crate) fn beats_painted(&self, cx: &mut App) {
+        let waiting = std::mem::take(&mut *self.after_beats.borrow_mut());
+        for f in waiting {
+            f(cx);
+        }
     }
 
     /// Tests: the wake the one timer last fired for, as its task sets it.
