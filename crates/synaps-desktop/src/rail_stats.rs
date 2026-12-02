@@ -869,6 +869,24 @@ pub(crate) struct RailStats {
     /// when a call ends, only raised while one streams.
     chase: Chase,
     top: Option<(f64, Option<String>, u64)>,
+    /// Tests: called at each [`Step`] of its tick.
+    #[cfg(test)]
+    pub(crate) step: Option<Rc<dyn Fn(Step)>>,
+    /// Tests: its draws whose lines were not as tall as the app's place
+    /// for them: (theirs, the place's).
+    #[cfg(test)]
+    pub(crate) misfits: Vec<(f32, f32)>,
+}
+
+/// Tests: a point of its tick a test acts at (the clock moved on there,
+/// as a display frame may come a while after a tick).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Its height checked, its timer not yet decided.
+    Fitted,
+    /// The tick done, its draw not yet painted.
+    Ticked,
 }
 
 impl RailStats {
@@ -890,6 +908,10 @@ impl RailStats {
             render_ns: 0,
             chase: Chase::rest(0., Instant::now()),
             top: None,
+            #[cfg(test)]
+            step: None,
+            #[cfg(test)]
+            misfits: Vec::new(),
         }
     }
 
@@ -925,8 +947,13 @@ impl RailStats {
                         }
                         s.ticks += 1;
                         s.refit(cx);
+                        #[cfg(test)]
+                        s.stepped(Step::Fitted);
                         cx.notify();
-                        s.moving(cx)
+                        let go = s.moving(cx);
+                        #[cfg(test)]
+                        s.stepped(Step::Ticked);
+                        go
                     })
                     .unwrap_or(false);
                 if !go {
@@ -962,6 +989,13 @@ impl RailStats {
                 .of
                 .get()
                 .is_some_and(|(live, faded, _)| !faded && a.model.lives.get(live).is_some_and(|l| l.stats.pace.live(a.fx.clock())))
+    }
+
+    #[cfg(test)]
+    fn stepped(&self, at: Step) {
+        if let Some(f) = self.step.clone() {
+            f(at);
+        }
     }
 
     /// Tests: its tick runs.
@@ -1031,6 +1065,10 @@ impl RailStats {
         let parts = (ui.ctx && ui.parts).then(|| s.breakdown());
         let fit = Fit::of(&shown, w, now_w(a));
         let lines = plan(ui, window_known(s), parts.as_deref(), w, fit);
+        #[cfg(test)]
+        if (height(&lines) - self.slot.held.get()).abs() > 0.5 {
+            self.misfits.push((height(&lines), self.slot.held.get()));
+        }
         let pad = statement::pad(w);
         facts::begin("live");
         let gauge = ui.open.then(|| {

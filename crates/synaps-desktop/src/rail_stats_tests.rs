@@ -882,6 +882,62 @@ fn a_stream_gone_still_resizes_its_place(cx: &mut TestAppContext) {
     }
 }
 
+/// The tick's height check and the paint after it read one instant
+/// (Shady R3-P2-1): the clock crosses the stale cutoff at `at`, a point of
+/// a tick past its height check (before its paint; before its timer's
+/// decision). Folded at 240 px before any call is timed, a call streams
+/// one delta; its first tick sees it live, then the clock is 760 ms past
+/// the delta. No draw's lines are taller than the app's place for them,
+/// the first after the crossing included; by the next tick the summary
+/// says the stream still, on its own line, the place as tall, and the
+/// tick ends.
+fn crossing(cx: &mut TestAppContext, at: crate::rail_stats::Step) {
+    let (w, view) = quiet_at(cx, (1600., 2600.), Level::Off);
+    reattached(cx, w, &view);
+    at_width(cx, w, &view, 240.);
+    click(cx, w, "live-head");
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    let last = view.read_with(cx, |v, _| v.fx.clock());
+    folded_now(cx, w, &view, "live", false, true);
+    let armed = std::rc::Rc::new(std::cell::Cell::new(true));
+    view.update(cx, |v, cx| {
+        let (fx, armed) = (v.fx.clone(), armed.clone());
+        v.rail_stats.as_ref().expect("the section's view").update(cx, |s, _| {
+            s.misfits.clear();
+            s.step = Some(std::rc::Rc::new(move |step| {
+                if step == at && armed.replace(false) {
+                    fx.set_clock(last + crate::pace::STALE + std::time::Duration::from_millis(10));
+                }
+            }));
+        });
+    });
+    let misfits = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).misfits.clone());
+    let m = meters(cx, &view);
+    wait(cx, w, &view, 250);
+    assert!(!armed.get(), "{at:?}: a tick crossed the cutoff");
+    assert!(since(m, meters(cx, &view)).renders >= 1, "{at:?}: the tick drew");
+    assert_eq!(misfits(cx), vec![], "{at:?}: the first draw past the cutoff: its lines (theirs, the place's)");
+    place(cx, w, &view);
+    wait(cx, w, &view, 250);
+    folded_now(cx, w, &view, "no call timed yet", true, true);
+    assert!(!ticking(cx, &view), "{at:?}: the stream still: no tick");
+    wait(cx, w, &view, 1000);
+    folded_now(cx, w, &view, "no call timed yet", true, true);
+    assert_eq!(misfits(cx), vec![], "{at:?}: no draw's lines outgrew the place");
+}
+
+/// [`crossing`] between a tick and its paint.
+#[gpui_kit::test]
+fn the_clock_crossing_between_a_tick_and_its_paint_fits(cx: &mut TestAppContext) {
+    crossing(cx, crate::rail_stats::Step::Ticked);
+}
+
+/// [`crossing`] between a tick's height check and its timer's decision.
+#[gpui_kit::test]
+fn the_clock_crossing_inside_a_tick_fits(cx: &mut TestAppContext) {
+    crossing(cx, crate::rail_stats::Step::Fitted);
+}
+
 /// Every fact and word the panel `width` px wide draws (NOW, CONTEXT,
 /// Prompt cache, Session) inside its padding; the section in its place.
 fn inside(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, width: f32, when: &str) {
