@@ -82,6 +82,26 @@ fn wait_fires_each_timer_when_it_is_due(cx: &mut TestAppContext) {
     assert!(early.is_empty(), "{} of {n} paints before their tick: {early:?}", early.len());
 }
 
+/// [`crate::test_kit::clocks_to`] runs what is ready before it looks for
+/// the next timer: a timer armed by a task spawned just before the step
+/// (a settings save's delay, after `save_app`) fires in the step. Looking
+/// first, the walk jumped to the step's end past a timer not yet armed.
+#[gpui_kit::test]
+fn a_timer_a_task_arms_just_before_the_step_fires_in_it(cx: &mut TestAppContext) {
+    let (w, view, _events) = super::open_at(cx, (1440., 900.), crate::theme::Panels::default().text_size);
+    let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+    let f = fired.clone();
+    view.update(cx, |_, cx| {
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(ms(100)).await;
+            f.set(true);
+        })
+        .detach();
+    });
+    super::wait(cx, w, &view, 200);
+    assert!(fired.get(), "the task's 100 ms timer fired in a 200 ms step");
+}
+
 /// #130, #134: no test steps its clocks by setting the motion clock to the
 /// step's end and then advancing the executor's to it (each step walks the
 /// executor's timers with the motion clock at each:
