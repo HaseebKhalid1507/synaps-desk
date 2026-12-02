@@ -163,10 +163,11 @@ fn open_with(
 /// together, timer by timer: the executor's walked to each timer due on
 /// the way, the motion clock set to that instant before what fires there
 /// runs, so a timer armed there is due on both clocks at once (as
-/// `ui_tests`' `fluid_frame` and `run_to`, #52). Set to `at` first, then
-/// the executor advanced to it, a timer that fired on the way armed the
-/// next against `at`, and that one fired early by what was left of the step
-/// (#130, #134).
+/// `ui_tests`' `fluid_frame` and `run_to`, #52; its `beat`, #130). Set to
+/// `at` first, then the executor advanced to it, a timer that fired on the
+/// way armed the next against `at`, and that one fired early by what was
+/// left of the step (#130). [`wait`] still steps so: walked, three tests
+/// that lean on it change (#148).
 ///
 /// What is ready runs before each look for the next timer, as the
 /// scheduler's own `advance_clock` does: a task spawned just before the
@@ -190,8 +191,8 @@ pub(crate) fn clocks_to(cx: &mut TestAppContext, view: &Entity<AppView>, at: std
 /// together, and what that drew settles.
 fn wait(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ms: u64) {
     let d = std::time::Duration::from_millis(ms);
-    let at = view.read_with(cx, |v, _| v.fx.tick() + d);
-    crate::test_kit::clocks_to(cx, view, at);
+    view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+    cx.executor().advance_clock(d);
     settle(cx, w, 8);
 }
 /// Next frames until the window asks for none (at most `max`): how many ran.

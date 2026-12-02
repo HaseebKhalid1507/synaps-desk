@@ -438,8 +438,9 @@ fn shell(cx: &mut TestAppContext, w: AnyWindowHandle) -> Entity<crate::beat::She
 fn idle_for(cx: &mut TestAppContext, view: &Entity<AppView>, ms: u64) {
     let step = std::time::Duration::from_millis(100);
     for _ in 0..ms / 100 {
-        let at = view.read_with(cx, |v, _| v.fx.clock() + step);
-        crate::test_kit::clocks_to(cx, view, at);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + step));
+        cx.executor().advance_clock(step);
+        cx.run_until_parked();
     }
 }
 

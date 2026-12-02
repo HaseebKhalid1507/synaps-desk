@@ -953,8 +953,8 @@ fn through(cx: &mut TestAppContext, pg: &Page, l: &Landing, how: &str, change: i
     on_landing(cx, pg, l, &format!("{how}, its first frame"), false);
     for k in 1..400 {
         let d = Duration::from_millis(7);
-        let at = pg.view.read_with(cx, |v, _| v.fx.tick() + d);
-        crate::test_kit::clocks_to(cx, &pg.view, at);
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
         let ran = cx.update_window(pg.w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
         cx.run_until_parked();
         on_landing(cx, pg, l, &format!("{how}, frame {k}"), false);
@@ -1513,8 +1513,8 @@ fn stopped_jump(cx: &mut TestAppContext, pg: &Page, tree: bool, warm: bool, cut:
     }
     for k in 1..400 {
         let d = Duration::from_millis(7);
-        let at = pg.view.read_with(cx, |v, _| v.fx.tick() + d);
-        crate::test_kit::clocks_to(cx, &pg.view, at);
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
         let ran = frame(cx, pg);
         let how = format!("frame {k}");
         let now = stopped(cx, pg, &l, cut, shown, &how);
@@ -1649,8 +1649,8 @@ fn items_changed_above_a_landing(cx: &mut TestAppContext) {
             let mut rested = false;
             for f in 1..400 {
                 let d = Duration::from_millis(7);
-                let at = pg.view.read_with(cx, |v, _| v.fx.tick() + d);
-                crate::test_kit::clocks_to(cx, &pg.view, at);
+                pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+                cx.executor().advance_clock(d);
                 let ran = frame(cx, &pg);
                 let at = format!("{how}, frame {f}");
                 let (now, room_now) = (marks(cx), room(cx, &pg).0);
@@ -1755,8 +1755,8 @@ fn items_changed_above_a_landing(cx: &mut TestAppContext) {
     let mut rested = false;
     for f in 1..400 {
         let d = Duration::from_millis(7);
-        let at = pg.view.read_with(cx, |v, _| v.fx.tick() + d);
-        crate::test_kit::clocks_to(cx, &pg.view, at);
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
         let ran = frame(cx, &pg);
         let at = format!("frame {f}");
         let (now, room_now) = (marks(cx), room(cx, &pg).0);
@@ -2287,8 +2287,8 @@ fn to_rest(cx: &mut TestAppContext, pg: &Page, what: &str, state: (bool, bool, b
     let (mut held, mut seen) = (room(cx, pg).0, marks(cx));
     for f in 1..400 {
         let d = Duration::from_millis(7);
-        let at = pg.view.read_with(cx, |v, _| v.fx.tick() + d);
-        crate::test_kit::clocks_to(cx, &pg.view, at);
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
         let ran = frame(cx, pg);
         let at = format!("frame {f}");
         let (now, room_now) = (marks(cx), room(cx, pg).0);
@@ -2469,8 +2469,8 @@ fn a_landing_whose_head_goes_ends(cx: &mut TestAppContext) {
         let mut held = room(cx, &pg).0;
         for f in 1..400 {
             let d = Duration::from_millis(7);
-            let at = pg.view.read_with(cx, |v, _| v.fx.tick() + d);
-            crate::test_kit::clocks_to(cx, &pg.view, at);
+            pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+            cx.executor().advance_clock(d);
             let ran = frame(cx, &pg);
             let now = room(cx, &pg).0;
             assert!(now <= held + 0.01, "{what}, frame {f}: the room never more: {held} → {now}");

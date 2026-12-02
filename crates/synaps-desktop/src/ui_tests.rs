@@ -86,8 +86,8 @@ fn open_with(
 /// are by then), and what that drew settles.
 fn wait(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ms: u64) {
     let d = std::time::Duration::from_millis(ms);
-    let at = view.read_with(cx, |v, _| v.fx.tick() + d);
-    crate::test_kit::clocks_to(cx, view, at);
+    view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+    cx.executor().advance_clock(d);
     settle(cx, w, 8);
 }
 
@@ -1520,8 +1520,8 @@ fn fold_frames_hitched(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entit
     for f in 0..600 {
         if hitch > 0 && f % hitch == hitch - 1 {
             let late = std::time::Duration::from_millis(50) - std::time::Duration::from_micros(6944);
-            let at = view.read_with(cx, |v, _| v.fx.clock() + late);
-            crate::test_kit::clocks_to(cx, view, at);
+            view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + late));
+            cx.executor().advance_clock(late);
         }
         fluid_frame(cx, w, view);
         let now = row_tops(cx, view);
@@ -3566,8 +3566,8 @@ fn a_switch_replays_nothing(cx: &mut TestAppContext) {
     // have put that past the clock): frames this far apart, at least.
     let wait = |cx: &mut TestAppContext, ms: u64| {
         let d = std::time::Duration::from_millis(ms);
-        let at = view.read_with(cx, |v, _| v.fx.tick() + d);
-        crate::test_kit::clocks_to(cx, &view, at);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
         settle(cx, w, 8);
     };
     // The launch's column layer settles.
@@ -3720,9 +3720,9 @@ fn a_tool_row_sits_in_its_runs_card(cx: &mut TestAppContext) {
 }
 
 /// One beat goes by: the motion clock and the executor's move on together,
-/// timer by timer (the one timer fires when it is due, as it would), and
-/// what it drew settles. The motion clock is the test's ([`open_with`]):
-/// only this moves it.
+/// timer by timer (the one timer fires when it is due, as it would: #130),
+/// and what it drew settles. The motion clock is the test's
+/// ([`open_with`]): only this moves it.
 fn beat(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     let at = view.read_with(cx, |v, _| v.fx.clock() + crate::motion::BEAT);
     crate::test_kit::clocks_to(cx, view, at);
@@ -5239,8 +5239,8 @@ fn the_lists_end_is_exact_at_any_frame_rate(cx: &mut TestAppContext) {
         let dt = std::time::Duration::from_micros(1_000_000 / hz);
         for k in 0..90 {
             stream_step(cx, &view, k);
-            let at = view.read_with(cx, |v, _| v.fx.clock() + dt);
-            crate::test_kit::clocks_to(cx, &view, at);
+            view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + dt));
+            cx.executor().advance_clock(dt);
             view.update(cx, |_, cx| cx.notify());
             cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
             cx.run_until_parked();
@@ -5638,8 +5638,8 @@ fn the_column_layer_starts_with_the_column(cx: &mut TestAppContext) {
     // have put that past the clock): frames this far apart, at least.
     let wait = |cx: &mut TestAppContext, ms: u64| {
         let d = std::time::Duration::from_millis(ms);
-        let at = view.read_with(cx, |v, _| v.fx.tick() + d);
-        crate::test_kit::clocks_to(cx, &view, at);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
         settle(cx, w, 8);
     };
     let layer = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.layer);
@@ -8381,9 +8381,7 @@ fn scroll_tests_unchanged() {
         ("settle", 0xb6b3_4f31_3ec9_964a),
         ("start_stream", 0xd6a2_22bc_4ece_7d58),
         ("stream_step", 0xbfc1_6760_b75a_fb66),
-        // #130, #134: the motion clock and the executor's together, timer
-        // by timer (`test_kit::clocks_to`), as `fluid_frame` (#52).
-        ("wait", 0xe63e_90cb_04c4_6f1c),
+        ("wait", 0x1217_4e34_2ad1_06e7),
     ] {
         assert_eq!(fnv(&text(name)), main, "{name} changed");
     }
