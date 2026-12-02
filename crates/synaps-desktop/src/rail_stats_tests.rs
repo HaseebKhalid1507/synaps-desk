@@ -667,7 +667,7 @@ fn a_tick_alone_off(cx: &mut TestAppContext) {
 fn coalesced(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ev: Value) {
     let d = crate::rail_stats::TICK;
     let at = view.read_with(cx, |v, _| v.fx.tick() + d);
-    crate::test_waits::clocks_to(cx, view, at);
+    crate::test_kit::clocks_to(cx, view, at);
     let (seq, sid) = attachment(cx, view);
     let e = synaps_client::protocol::decode_event(&ev).expect("an event");
     view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::session(seq, sid, 0, e, std::sync::Arc::new(ev))], cx));

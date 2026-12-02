@@ -159,12 +159,33 @@ fn open_with(
     wait(cx, window, &view, 1000);
     (window, view, events)
 }
+/// The test's two clocks on to `at` (an instant of `view`'s motion clock)
+/// together, timer by timer: the executor's walked to each timer due on
+/// the way, the motion clock set to that instant before what fires there
+/// runs, so a timer armed there is due on both clocks at once (as
+/// `ui_tests`' `fluid_frame` and `run_to`, #52). Set to `at` first, then
+/// the executor advanced to it, a timer that fired on the way armed the
+/// next against `at`, and that one fired early by what was left of the step
+/// (#130, #134).
+pub(crate) fn clocks_to(cx: &mut TestAppContext, view: &Entity<AppView>, at: std::time::Instant) {
+    let (t0, c0) = (cx.executor().now(), view.read_with(cx, |v, _| v.fx.clock()));
+    let _end = cx.executor().timer(at.saturating_duration_since(c0));
+    loop {
+        cx.dispatcher.advance_clock_to_next_timer();
+        let t = cx.executor().now() - t0;
+        view.read_with(cx, |v, _| v.fx.set_clock(c0 + t));
+        cx.run_until_parked();
+        if c0 + t >= at {
+            return;
+        }
+    }
+}
 /// `ms` go by on the test's clock: the motion clock and the executor's
 /// together, and what that drew settles.
 fn wait(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ms: u64) {
     let d = std::time::Duration::from_millis(ms);
     let at = view.read_with(cx, |v, _| v.fx.tick() + d);
-    crate::test_waits::clocks_to(cx, view, at);
+    crate::test_kit::clocks_to(cx, view, at);
     settle(cx, w, 8);
 }
 /// Next frames until the window asks for none (at most `max`): how many ran.

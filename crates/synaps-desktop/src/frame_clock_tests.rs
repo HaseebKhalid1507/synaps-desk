@@ -85,7 +85,7 @@ fn wait_fires_each_timer_when_it_is_due(cx: &mut TestAppContext) {
 /// #130, #134: no test steps its clocks by setting the motion clock to the
 /// step's end and then advancing the executor's to it (each step walks the
 /// executor's timers with the motion clock at each:
-/// [`crate::test_waits::clocks_to`]). A line setting the motion clock right
+/// [`crate::test_kit::clocks_to`]). A line setting the motion clock right
 /// before one advancing the executor's is that step.
 #[test]
 fn no_step_sets_the_motion_clock_before_the_executor_walks_there() {

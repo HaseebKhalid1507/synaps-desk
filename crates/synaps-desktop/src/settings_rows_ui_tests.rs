@@ -439,7 +439,7 @@ fn idle_for(cx: &mut TestAppContext, view: &Entity<AppView>, ms: u64) {
     let step = std::time::Duration::from_millis(100);
     for _ in 0..ms / 100 {
         let at = view.read_with(cx, |v, _| v.fx.clock() + step);
-        crate::test_waits::clocks_to(cx, view, at);
+        crate::test_kit::clocks_to(cx, view, at);
     }
 }
 

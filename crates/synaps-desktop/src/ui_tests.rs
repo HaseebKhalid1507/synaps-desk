@@ -87,7 +87,7 @@ fn open_with(
 fn wait(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ms: u64) {
     let d = std::time::Duration::from_millis(ms);
     let at = view.read_with(cx, |v, _| v.fx.tick() + d);
-    crate::test_waits::clocks_to(cx, view, at);
+    crate::test_kit::clocks_to(cx, view, at);
     settle(cx, w, 8);
 }
 
@@ -1521,7 +1521,7 @@ fn fold_frames_hitched(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entit
         if hitch > 0 && f % hitch == hitch - 1 {
             let late = std::time::Duration::from_millis(50) - std::time::Duration::from_micros(6944);
             let at = view.read_with(cx, |v, _| v.fx.clock() + late);
-            crate::test_waits::clocks_to(cx, view, at);
+            crate::test_kit::clocks_to(cx, view, at);
         }
         fluid_frame(cx, w, view);
         let now = row_tops(cx, view);
@@ -3567,7 +3567,7 @@ fn a_switch_replays_nothing(cx: &mut TestAppContext) {
     let wait = |cx: &mut TestAppContext, ms: u64| {
         let d = std::time::Duration::from_millis(ms);
         let at = view.read_with(cx, |v, _| v.fx.tick() + d);
-        crate::test_waits::clocks_to(cx, &view, at);
+        crate::test_kit::clocks_to(cx, &view, at);
         settle(cx, w, 8);
     };
     // The launch's column layer settles.
@@ -3725,7 +3725,7 @@ fn a_tool_row_sits_in_its_runs_card(cx: &mut TestAppContext) {
 /// only this moves it.
 fn beat(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     let at = view.read_with(cx, |v, _| v.fx.clock() + crate::motion::BEAT);
-    crate::test_waits::clocks_to(cx, view, at);
+    crate::test_kit::clocks_to(cx, view, at);
     settle(cx, w, 4);
 }
 
@@ -5240,7 +5240,7 @@ fn the_lists_end_is_exact_at_any_frame_rate(cx: &mut TestAppContext) {
         for k in 0..90 {
             stream_step(cx, &view, k);
             let at = view.read_with(cx, |v, _| v.fx.clock() + dt);
-            crate::test_waits::clocks_to(cx, &view, at);
+            crate::test_kit::clocks_to(cx, &view, at);
             view.update(cx, |_, cx| cx.notify());
             cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
             cx.run_until_parked();
@@ -5639,7 +5639,7 @@ fn the_column_layer_starts_with_the_column(cx: &mut TestAppContext) {
     let wait = |cx: &mut TestAppContext, ms: u64| {
         let d = std::time::Duration::from_millis(ms);
         let at = view.read_with(cx, |v, _| v.fx.tick() + d);
-        crate::test_waits::clocks_to(cx, &view, at);
+        crate::test_kit::clocks_to(cx, &view, at);
         settle(cx, w, 8);
     };
     let layer = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.layer);
