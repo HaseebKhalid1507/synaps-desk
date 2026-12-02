@@ -236,6 +236,43 @@ impl std::fmt::Display for Fail {
     }
 }
 
+/// How much of a peer's words the views show: a server's or a dash's
+/// refusal is its own message, shown as its, not vetted. It is not a place
+/// for secrets and is not made one here; it is kept to one line (control
+/// characters as spaces) of at most this many characters.
+pub const SAID: usize = 200;
+
+/// A peer's words (a refusal's message, a name it gives) as the views show
+/// them: the first line that says anything, control characters as spaces,
+/// at most `max` characters (` …`: there was more).
+pub fn said_in(s: &str, max: usize) -> String {
+    let clean: String = s.chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect();
+    crate::app::one_line(&clean, max)
+}
+
+/// [`said_in`] at [`SAID`].
+pub fn said(s: &str) -> String {
+    said_in(s, SAID)
+}
+
+/// A reply that does not decode, said without what it held: serde's own
+/// words quote the offending value (anything the peer sent), so only the
+/// failure's class is said, and for text where it is.
+pub fn undecodable(what: &str, e: &serde_json::Error) -> Fail {
+    use serde_json::error::Category;
+    let class = match e.classify() {
+        Category::Io => "could not be read",
+        Category::Syntax => "is not JSON",
+        Category::Eof => "is cut short",
+        Category::Data => "is not the shape this app reads",
+    };
+    Fail::Bad(if e.line() > 0 {
+        format!("{what}: the reply {class} (line {}, column {})", e.line(), e.column())
+    } else {
+        format!("{what}: the reply {class}")
+    })
+}
+
 /// `GET path` → the body (status 200), within [`REQUEST`] and by `by`.
 pub fn get(t: &Target, path: &str, by: Option<Instant>) -> Result<String, Fail> {
     answer(t, request(t, "GET", path, None, deadline(by)).map_err(Fail::Unreachable)?)
@@ -254,7 +291,7 @@ pub fn get_json<T: serde::de::DeserializeOwned>(t: &Target, path: &str) -> Resul
 
 /// `get_json` that also ends by `by` (a whole load's deadline).
 pub fn get_json_by<T: serde::de::DeserializeOwned>(t: &Target, path: &str, by: Option<Instant>) -> Result<T, Fail> {
-    serde_json::from_str(&get(t, path, by)?).map_err(|e| Fail::Bad(format!("{path}: {e}")))
+    serde_json::from_str(&get(t, path, by)?).map_err(|e| undecodable(path, &e))
 }
 
 /// A request's deadline: [`REQUEST`] from now, or `by` if sooner.
@@ -267,8 +304,8 @@ fn answer(t: &Target, (status, body): (u16, String)) -> Result<String, Fail> {
     let said = || {
         serde_json::from_str::<serde_json::Value>(&body)
             .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
-            .unwrap_or_else(|| crate::app::one_line(&body, 160))
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(said))
+            .unwrap_or_else(|| said_in(&body, 160))
     };
     match status {
         200 => Ok(body),

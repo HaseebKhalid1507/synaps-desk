@@ -10,11 +10,16 @@
 //!
 //! The wire: one UTF-8 JSON object per line, on a Unix socket. A connection
 //! asks `info` first, then any number of requests, each answered in order.
-//! The connect and every read and write end by the caller's deadline, and a reply line
-//! over 4 MiB (the server's own `max_response_bytes`) is refused. There is
-//! no token: the socket is 0600 in the daemon's 0700 run dir, so the
-//! filesystem is the gate, as for `daemon.sock`; and, as for that socket,
-//! a server that is not this user is refused before a byte is sent.
+//! The connect and every read and write end by the caller's deadline. A
+//! reply line over 4 MiB (the server's own `max_response_bytes`) is
+//! refused, and a reply buffer never has room for more than that and its
+//! `\r\n`. A reply that is not this request's (another id, no id, both
+//! result and error) leaves the connection out of step: it asks nothing
+//! more. A peer's words are shown on one bounded line, and a reply that
+//! does not decode is said without what it held. There is no token: the
+//! socket is 0600 in the daemon's 0700 run dir, so the filesystem is the
+//! gate, as for `daemon.sock`; and, as for that socket, a server that is
+//! not this user is refused before a byte is sent.
 //!
 //! Which daemon it serves: `info`'s `daemon` (pid, profile, version),
 //! checked against the `Welcome`'s before any of its config is shown or
@@ -45,6 +50,10 @@ pub const PROTOCOL: u64 = 1;
 /// `max_response_bytes`: it answers `too_large` rather than send more).
 #[cfg(unix)]
 pub const MAX_REPLY: usize = 4 << 20;
+/// The most a connection's reply buffer holds, or has room for: the cap
+/// and a `\r\n`.
+#[cfg(unix)]
+const ROOM: usize = MAX_REPLY + 2;
 /// A find's `info`: short, a find runs at every `Welcome`.
 pub const HELLO: Duration = Duration::from_secs(3);
 
@@ -202,6 +211,26 @@ fn whole<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error
 }
 
 impl Hello {
+    /// Its words as the views may show them ([`dash::said_in`]): the names
+    /// it gives cut to one short line. A profile cut is then another
+    /// profile's: the gate closes, as it should for a name that long.
+    fn bounded(mut self) -> Hello {
+        let name = |s: &mut String| *s = dash::said_in(s, 64);
+        name(&mut self.service);
+        name(&mut self.version);
+        name(&mut self.config_set);
+        if let Some(p) = self.daemon.profile.as_mut() {
+            name(p);
+        }
+        if let Some(v) = self.daemon.daemon_version.as_mut() {
+            name(v);
+        }
+        if let Some(w) = self.telemetry.why.as_mut() {
+            *w = dash::said(w);
+        }
+        self
+    }
+
     /// A socket this client can read: synaps-telemetry, protocol 1.
     pub fn usable(&self) -> Result<(), String> {
         if self.service != SERVICE {
@@ -282,7 +311,7 @@ pub enum Channel {
 /// An open [`Channel`]: a socket's connection (its `info` asked as it
 /// opened), or the dash with the deadline its requests end by.
 pub enum Conn {
-    Socket(Link, Hello),
+    Socket(Box<Link>, Hello),
     Dash(dash::Target, Instant),
 }
 
@@ -294,7 +323,7 @@ impl Channel {
             Channel::Socket(path) => {
                 let (link, hello) = Link::open(path, by)?;
                 hello.usable().map_err(|why| Fail::Refused("protocol".into(), format!("{}: {why}", shown(path))))?;
-                Ok(Conn::Socket(link, hello))
+                Ok(Conn::Socket(Box::new(link), hello))
             }
             Channel::Dash(t) => Ok(Conn::Dash(t.clone(), by)),
         }
@@ -325,7 +354,7 @@ impl Conn {
         match self {
             Conn::Socket(link, _) => {
                 let v = link.call(method, params)?;
-                serde_json::from_value(v).map_err(|e| Fail::Bad(format!("{method}: {e}")))
+                serde_json::from_value(v).map_err(|e| dash::undecodable(method, &e))
             }
             Conn::Dash(t, by) => {
                 let text = match method {
@@ -338,11 +367,11 @@ impl Conn {
                     m if m.starts_with("telemetry.") => {
                         let path = dash_path(m, params);
                         let body = dash::get(t, &path, Some(*by))?;
-                        return serde_json::from_str(&body).map_err(|e| Fail::Bad(format!("{path}: {e}")));
+                        return serde_json::from_str(&body).map_err(|e| dash::undecodable(&path, &e));
                     }
                     m => return Err(Fail::Bad(format!("{m}: synaps-dash's HTTP API has no such call"))),
                 };
-                serde_json::from_str(&text).map_err(|e| Fail::Bad(format!("{method}: {e}")))
+                serde_json::from_str(&text).map_err(|e| dash::undecodable(method, &e))
             }
         }
     }
@@ -385,6 +414,12 @@ pub struct Link {
     next: u64,
     by: Instant,
     at: String,
+    /// What ended it: after a reply it could not match to its request (or
+    /// none, in time), the connection is out of step and asks nothing more.
+    dead: Option<Box<Fail>>,
+    /// Tests: the most the reply buffer ever held room for.
+    #[cfg(test)]
+    peak: usize,
 }
 
 /// Off Unix there is no socket: a find never names one ([`candidate`] is
@@ -425,14 +460,44 @@ impl Link {
         let stream = connect_by(path, by)
             .map_err(|e| (unreachable(said_io(&e)), matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)))?;
         same_user(&stream, path).map_err(|e| (unreachable(e), false))?;
-        let mut link = Link { stream, got: Vec::new(), next: 1, by, at: at.clone() };
+        let mut link = Link {
+            stream,
+            got: Vec::new(),
+            next: 1,
+            by,
+            at: at.clone(),
+            dead: None,
+            #[cfg(test)]
+            peak: 0,
+        };
         let v = link.call("info", &[]).map_err(|e| (e, false))?;
-        let hello = serde_json::from_value(v).map_err(|e| (Fail::Bad(format!("info: {e}")), false))?;
-        Ok((link, hello))
+        let hello = serde_json::from_value::<Hello>(v).map_err(|e| (dash::undecodable("info", &e), false))?;
+        Ok((link, hello.bounded()))
     }
 
     /// One request, its reply's `result` (`Err`: its `error`, or no reply).
+    /// A refusal leaves the connection as it was; anything else (no reply in
+    /// time, a reply not its own) ends it ([`Link::dead`]).
     pub fn call(&mut self, method: &str, params: &[(&str, Value)]) -> Result<Value, Fail> {
+        if let Some(e) = &self.dead {
+            return Err((**e).clone());
+        }
+        let r = self.ask(method, params);
+        if let Err(e) = &r
+            && !matches!(e, Fail::Refused(..) | Fail::Starting(_))
+        {
+            self.dead = Some(Box::new(e.clone()));
+        }
+        r
+    }
+
+    /// Tests: the most the reply buffer held room for.
+    #[cfg(test)]
+    pub fn peak(&self) -> usize {
+        self.peak
+    }
+
+    fn ask(&mut self, method: &str, params: &[(&str, Value)]) -> Result<Value, Fail> {
         use std::io::Write as _;
         let id = self.next;
         self.next += 1;
@@ -446,36 +511,45 @@ impl Link {
         self.stream.set_write_timeout(Some(left)).map_err(|e| self.gone(e))?;
         self.stream.write_all(line.as_bytes()).map_err(|e| self.gone(e))?;
         let reply = self.read_line()?;
-        let v: Value = serde_json::from_slice(&reply).map_err(|e| Fail::Bad(format!("{method}: the reply is not JSON: {e}")))?;
-        if v.get("id") != Some(&Value::from(id)) {
-            // A reply to no request of ours (`id` null: the server refused
-            // the connection's line, and closes it).
-            if let Some(e) = v.get("error") {
-                return Err(refusal(e));
-            }
-            return Err(Fail::Bad(format!("{method}: a reply to another request")));
+        let v: Value = serde_json::from_slice(&reply).map_err(|e| dash::undecodable(method, &e))?;
+        let bad = |why: &str| Err(Fail::Bad(format!("{method}: {why}")));
+        // The envelope first: this request's id, or null (the server
+        // refusing the connection's line, then closing it), and exactly one
+        // of result and error; an error with its code.
+        let (result, error) = (v.get("result"), v.get("error"));
+        match v.get("id") {
+            None => return bad("a reply without an id"),
+            Some(Value::Null) if result.is_none() && error.is_some() => {}
+            Some(Value::Null) => return bad("an id-null reply that is not an error"),
+            Some(i) if i.as_u64() != Some(id) => return bad("a reply to another request"),
+            Some(_) => {}
         }
-        match (v.get("result"), v.get("error")) {
+        match (result, error) {
             (Some(r), None) => Ok(r.clone()),
-            (None, Some(e)) => Err(refusal(e)),
-            _ => Err(Fail::Bad(format!("{method}: a reply without exactly one of result and error"))),
+            (None, Some(e)) => Err(refusal(e).unwrap_or_else(|| Fail::Bad(format!("{method}: an error without its code")))),
+            _ => bad("a reply without exactly one of result and error"),
         }
     }
 
-    /// The next reply line, without its newline (blank lines skipped).
+    /// The next reply line, without its newline (blank lines skipped). The
+    /// buffer never holds, nor has room for, more than the cap and a
+    /// `\r\n` ([`ROOM`]): each read takes at most the room left, the
+    /// buffer grows by doubling up to that and no further, and a line that
+    /// ends the buffer is handed on in it, not copied.
     fn read_line(&mut self) -> Result<Vec<u8>, Fail> {
         use std::io::Read as _;
+        let over = || Fail::Bad(format!("a reply over {} MiB", MAX_REPLY >> 20));
         let mut from = 0;
         loop {
             if let Some(i) = self.got[from..].iter().position(|&b| b == b'\n') {
                 let end = from + i;
-                let mut line: Vec<u8> = self.got.drain(..=end).collect();
+                let mut line = if end + 1 == self.got.len() { std::mem::take(&mut self.got) } else { self.got.drain(..=end).collect() };
                 line.pop();
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
                 if line.len() > MAX_REPLY {
-                    return Err(Fail::Bad(format!("a reply over {} MiB", MAX_REPLY >> 20)));
+                    return Err(over());
                 }
                 if line.iter().all(u8::is_ascii_whitespace) {
                     from = 0;
@@ -484,17 +558,29 @@ impl Link {
                 return Ok(line);
             }
             from = self.got.len();
-            // Without its newline, a line past the cap is refused as it
-            // grows (a `\r` before the newline may still come).
-            if self.got.len() > MAX_REPLY + 1 {
-                return Err(Fail::Bad(format!("a reply over {} MiB", MAX_REPLY >> 20)));
+            // No newline in the room a line has: over the cap.
+            let room = ROOM.saturating_sub(self.got.len());
+            if room == 0 {
+                return Err(over());
             }
             let left = self.left()?;
             self.stream.set_read_timeout(Some(left)).map_err(|e| self.gone(e))?;
-            let mut buf = [0u8; 64 << 10];
-            match self.stream.read(&mut buf) {
+            let had = self.got.len();
+            let want = had + room.min(64 << 10);
+            if self.got.capacity() < want {
+                let to = (self.got.capacity() * 2).clamp(want, ROOM);
+                self.got.reserve_exact(to - had);
+            }
+            #[cfg(test)]
+            {
+                self.peak = self.peak.max(self.got.capacity());
+            }
+            self.got.resize(want, 0);
+            let read = self.stream.read(&mut self.got[had..]);
+            self.got.truncate(had + read.as_ref().map_or(0, |n| *n));
+            match read {
                 Ok(0) => return Err(Fail::Unreachable(format!("{}: closed before answering", self.at))),
-                Ok(n) => self.got.extend_from_slice(&buf[..n]),
+                Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(self.gone(e)),
             }
@@ -619,15 +705,24 @@ fn writable_by(fd: std::os::fd::RawFd, by: Instant) -> std::io::Result<()> {
 
 /// An `error` object as a [`Fail`]: `unavailable` (telemetry off or
 /// starting) as [`Fail::Starting`], any other code as [`Fail::Refused`].
+/// Its code a short plain word, its message (if any) a string, shown as
+/// the server's words on one bounded line ([`dash::said`]); else `None`.
 #[cfg(unix)]
-fn refusal(e: &Value) -> Fail {
-    let code = e.get("code").and_then(Value::as_str).unwrap_or("error").to_string();
-    let message = e.get("message").and_then(Value::as_str).unwrap_or_default().to_string();
-    match code.as_str() {
+fn refusal(e: &Value) -> Option<Fail> {
+    let code = e
+        .get("code")?
+        .as_str()
+        .filter(|c| !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')))?;
+    let message = match e.get("message") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(m)) => dash::said(m),
+        Some(_) => return None,
+    };
+    Some(match code {
         "unavailable" => Fail::Starting(message),
-        _ if message.is_empty() => Fail::Refused(code.clone(), code),
-        _ => Fail::Refused(code, message),
-    }
+        _ if message.is_empty() => Fail::Refused(code.into(), code.into()),
+        _ => Fail::Refused(code.into(), message),
+    })
 }
 
 /// The server is this user (`SO_PEERCRED`), as the daemon client checks

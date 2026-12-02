@@ -77,23 +77,29 @@ mod wire {
     use crate::telemetry::fake::{self, Server};
 
     /// A socket answering each request line with `reply(request)` (raw
-    /// bytes, newline and all), on one connection.
-    fn raw(name: &str, reply: impl Fn(&Value) -> Vec<u8> + std::marker::Send + 'static) -> (PathBuf, impl Drop) {
+    /// bytes, newline and all), on each connection.
+    fn raw(name: &str, reply: impl Fn(&Value) -> Vec<u8> + std::marker::Send + Sync + 'static) -> (PathBuf, impl Drop) {
         let (path, guard) = fake::nowhere(name);
         let l = UnixListener::bind(&path).unwrap();
+        let reply = std::sync::Arc::new(reply);
         std::thread::spawn(move || {
-            let Ok((conn, _)) = l.accept() else { return };
-            let mut r = std::io::BufReader::new(conn.try_clone().unwrap());
-            let mut w = conn;
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    return;
-                }
-                let req: Value = serde_json::from_str(&line).unwrap();
-                if w.write_all(&reply(&req)).is_err() {
-                    return;
-                }
+            for conn in l.incoming() {
+                let Ok(conn) = conn else { return };
+                let reply = reply.clone();
+                std::thread::spawn(move || {
+                    let mut r = std::io::BufReader::new(conn.try_clone().unwrap());
+                    let mut w = conn;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        if w.write_all(&reply(&req)).is_err() {
+                            return;
+                        }
+                    }
+                });
             }
         });
         (path, guard)
@@ -132,23 +138,42 @@ mod wire {
         assert_eq!(s.with(|s| s.conns), 1, "one connection");
     }
 
+    /// A refusal is the server's answer, in its words (on one bounded
+    /// line), and the connection goes on. Only this request's id, or an
+    /// id-null error (the server refusing the connection's line), is an
+    /// answer; any other reply, or an error without its code, is not, and
+    /// the connection, out of step, asks nothing more (Shady #135 P3).
     #[test]
     fn errors_say_the_servers_words() {
         let (path, _g) = raw("errors", |req| {
-            let error = |code: &str, message: &str| format!("{}\n", json!({"id": req["id"], "error": {"code": code, "message": message}}));
+            let id = req["id"].clone();
+            let line = |v: Value| format!("{v}\n").into_bytes();
+            let error = |code: &str, message: &str| line(json!({"id": id, "error": {"code": code, "message": message}}));
             match req["method"].as_str().unwrap() {
                 "info" => hello_line(req),
-                "telemetry.summary" => error("unavailable", "telemetry is starting").into_bytes(),
-                "config.set" => error("config_set_off", "config.set is off").into_bytes(),
+                "telemetry.summary" => error("unavailable", "telemetry is starting"),
+                "config.set" => error("config_set_off", "config.set is off"),
                 "config.get" => {
                     format!("\r\n\n{}\r\n", json!({"id": null, "error": {"code": "overloaded", "message": "too many"}})).into_bytes()
                 }
-                "telemetry.cache" => format!("{}\n", json!({"id": 999, "result": {}})).into_bytes(),
-                "telemetry.agents" => format!("{}\n", json!({"id": req["id"], "result": 1, "error": {}})).into_bytes(),
+                "words" => error("conflict", "the lock\u{1b}[31m is held\nby SENTINEL_SECOND_LINE"),
+                "long" => error("conflict", &"w".repeat(100_000)),
+                "telemetry.cache" => line(json!({"id": 999, "result": {}})),
+                "foreign.error" => line(json!({"id": 999, "error": {"code": "conflict", "message": "wrong request"}})),
+                "string.id" => line(json!({"id": "2", "error": {"code": "conflict", "message": "x"}})),
+                "no.id" => line(json!({"error": {"code": "conflict", "message": "x"}})),
+                "foreign.both" => line(json!({"id": 999, "result": 1, "error": {"code": "x"}})),
+                "null.result" => line(json!({"id": null, "result": 1})),
+                "telemetry.agents" => line(json!({"id": id, "result": 1, "error": {}})),
+                "no.code" => line(json!({"id": id, "error": {"message": "x"}})),
+                "code.number" => line(json!({"id": id, "error": {"code": 7, "message": "x"}})),
+                "code.words" => line(json!({"id": id, "error": {"code": "two words", "message": "x"}})),
+                "message.object" => line(json!({"id": id, "error": {"code": "x", "message": {"a": 1}}})),
                 _ => b"not json\n".to_vec(),
             }
         });
-        let (mut l, _) = Link::open(&path, soon()).unwrap();
+        let open = || Link::open(&path, soon()).unwrap().0;
+        let mut l = open();
         assert_eq!(l.call("telemetry.summary", &[]), Err(Fail::Starting("telemetry is starting".into())), "unavailable: starting");
         let off = l.call("config.set", &[("key", "k".into()), ("value", Value::Null)]).unwrap_err();
         assert_eq!(off, Fail::Refused("config_set_off".into(), "config.set is off".into()));
@@ -159,12 +184,61 @@ mod wire {
             Err(Fail::Refused("overloaded".into(), "too many".into())),
             "blank lines skipped; an id-null error is the server's refusal"
         );
-        assert_eq!(l.call("telemetry.cache", &[]), Err(Fail::Bad("telemetry.cache: a reply to another request".into())));
-        assert_eq!(
-            l.call("telemetry.agents", &[]),
-            Err(Fail::Bad("telemetry.agents: a reply without exactly one of result and error".into()))
-        );
+        // Its words on one line, control characters as spaces, bounded.
+        assert_eq!(l.call("words", &[]), Err(Fail::Refused("conflict".into(), "the lock [31m is held …".into())));
+        let long = l.call("long", &[]).unwrap_err().to_string();
+        assert!(long.chars().count() <= dash::SAID + 2 && long.ends_with(" …"), "{} chars", long.chars().count());
+        assert_eq!(l.call("telemetry.summary", &[]), Err(Fail::Starting("telemetry is starting".into())), "still in step");
+        for (m, why) in [
+            ("telemetry.cache", "a reply to another request"),
+            ("foreign.error", "a reply to another request"),
+            ("string.id", "a reply to another request"),
+            ("foreign.both", "a reply to another request"),
+            ("no.id", "a reply without an id"),
+            ("null.result", "an id-null reply that is not an error"),
+            ("telemetry.agents", "a reply without exactly one of result and error"),
+            ("no.code", "an error without its code"),
+            ("code.number", "an error without its code"),
+            ("code.words", "an error without its code"),
+            ("message.object", "an error without its code"),
+        ] {
+            let mut l = open();
+            let want = Err(Fail::Bad(format!("{m}: {why}")));
+            assert_eq!(l.call(m, &[]), want, "{m}");
+            assert_eq!(l.call("telemetry.summary", &[]), want, "{m}: out of step, nothing more asked");
+        }
+        let mut l = open();
         assert!(matches!(l.call("telemetry.heatmap", &[]), Err(Fail::Bad(e)) if e.starts_with("telemetry.heatmap: the reply is not JSON")));
+    }
+
+    /// A reply that does not decode is said by its class, never by what it
+    /// held: `info` as a string, a number as a string (Shady #135 P3).
+    #[test]
+    fn a_reply_that_does_not_decode_never_says_what_it_held() {
+        let (path, _g) = raw("decode", |req| {
+            let v = match req["method"].as_str().unwrap() {
+                "info" => json!({"id": req["id"], "result": "SENTINEL_PRIVATE_VALUE"}),
+                _ => json!({"id": req["id"], "result": {"now": {"spend_today": "SENTINEL_PRIVATE_VALUE"}}}),
+            };
+            format!("{v}\n").into_bytes()
+        });
+        let err = find(&path, Via::Env).unwrap_err();
+        assert!(!err.contains("SENTINEL"), "{err}");
+        assert!(err.ends_with("info: the reply is not the shape this app reads"), "{err}");
+        let s = Server::new("decode-field", fake::hello(7, None, "0.13.0", "off"), json!({}));
+        let mut c = Channel::Socket(s.path.clone()).open(soon()).unwrap();
+        c.call::<Value>("telemetry.summary", &[]).unwrap();
+        let (path, _g2) = raw("decode-num", |req| {
+            let v = match req["method"].as_str().unwrap() {
+                "info" => json!({"id": req["id"], "result": fake::hello(7, None, "0.13.0", "off")}),
+                _ => json!({"id": req["id"], "result": {"now": {"spend_today": "SENTINEL_PRIVATE_VALUE"}}}),
+            };
+            format!("{v}\n").into_bytes()
+        });
+        let mut c = Channel::Socket(path).open(soon()).unwrap();
+        let e = c.call::<crate::usage::Summary>("telemetry.summary", &[]).unwrap_err().to_string();
+        assert!(!e.contains("SENTINEL"), "{e}");
+        assert!(e.ends_with("telemetry.summary: the reply is not the shape this app reads"), "{e}");
     }
 
     #[test]
@@ -275,8 +349,11 @@ mod wire {
         drop(l);
     }
 
-    /// A reply line of 4 MiB is read; one byte more is refused, as it
-    /// arrives (never held past the cap plus a `\r`).
+    /// A reply line of up to 4 MiB is read, with `\n` or `\r\n`; one byte
+    /// more is refused as it arrives, newline or not (no deadline waited
+    /// for). The buffer never has room for more than the cap and a `\r\n`,
+    /// whatever the reads' sizes, a read across the cap among them (Shady
+    /// #135 P3).
     #[test]
     fn a_reply_over_4_mib_is_refused() {
         fn sized(req: &Value, len: usize, end: &str) -> Vec<u8> {
@@ -286,13 +363,28 @@ mod wire {
         }
         let (path, _g) = raw("cap", |req| match req["method"].as_str().unwrap() {
             "info" => hello_line(req),
-            "telemetry.summary" => sized(req, MAX_REPLY, "\r\n"),
-            _ => sized(req, MAX_REPLY + 1, "\n"),
+            "cap-1" => sized(req, MAX_REPLY - 1, "\n"),
+            "cap-crlf" => sized(req, MAX_REPLY, "\r\n"),
+            "cap-lf" => sized(req, MAX_REPLY, "\n"),
+            "cap+1" => sized(req, MAX_REPLY + 1, "\n"),
+            "cap+1-crlf" => sized(req, MAX_REPLY + 1, "\r\n"),
+            // No newline, the connection left open: a full read past the cap.
+            _ => vec![b'x'; MAX_REPLY + (64 << 10)],
         });
-        let (mut l, _) = Link::open(&path, soon()).unwrap();
-        let at = l.call("telemetry.summary", &[]).unwrap();
-        assert_eq!(at.as_str().unwrap().len(), MAX_REPLY - r#"{"id":2,"result":""}"#.len(), "exactly the cap, with a \\r: read");
-        assert_eq!(l.call("telemetry.latency", &[]), Err(Fail::Bad("a reply over 4 MiB".into())));
+        let body = |m: &str| MAX_REPLY - r#"{"id":2,"result":""}"#.len() - usize::from(m == "cap-1");
+        for m in ["cap-1", "cap-crlf", "cap-lf"] {
+            let (mut l, _) = Link::open(&path, soon()).unwrap();
+            let at = l.call(m, &[]).unwrap();
+            assert_eq!(at.as_str().unwrap().len(), body(m), "{m}: read");
+            assert!(l.peak() <= MAX_REPLY + 2, "{m}: room for {} bytes", l.peak());
+        }
+        for m in ["cap+1", "cap+1-crlf", "no-newline"] {
+            let (mut l, _) = Link::open(&path, soon()).unwrap();
+            let t0 = Instant::now();
+            assert_eq!(l.call(m, &[]), Err(Fail::Bad("a reply over 4 MiB".into())), "{m}");
+            assert!(t0.elapsed() < Duration::from_secs(2), "{m}: as it arrives, {:?}", t0.elapsed());
+            assert!(l.peak() <= MAX_REPLY + 2, "{m}: room for {} bytes", l.peak());
+        }
     }
 
     /// A socket that is not synaps-telemetry protocol 1 is refused as it
@@ -428,4 +520,79 @@ fn a_method_and_its_params_as_the_dashs_path() {
         dash_path("telemetry.sessions", &[("sort", "cost".into()), ("limit", 25.into()), ("host", "a b&c".into())]),
         "/api/telemetry/sessions?sort=cost&limit=25&host=a%20b%26c"
     );
+}
+
+/// The launcher's tunnel (`scripts/synaps-desktop-remote`), its `ssh` a
+/// stand-in: an ssh that makes the daemon's forward and dies before the
+/// telemetry's (the app never started, exit 1), an app that exits 23
+/// (kept), and a tunnel that dies while the app runs. On every exit both
+/// forwards' paths are gone (Shady #135 P3: an ssh already dead stopped
+/// the cleanup before them).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_launchers_tunnel_leaves_nothing_behind_on_any_exit() {
+    use std::process::Command;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/synaps-desktop-remote");
+    let d = std::env::temp_dir().join(format!("sd-tel-launch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let (bin, run) = (d.join("bin"), d.join("run"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let write = |name: &str, text: &str| {
+        use std::os::unix::fs::PermissionsExt as _;
+        let p = bin.join(name);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    // `echo $HOME` answered; a `-N` tunnel binds its forwards' local ends
+    // as $SSH_MODE says.
+    write(
+        "ssh",
+        r#"#!/bin/bash
+[[ " $* " == *" -N "* ]] || { echo /home/remote; exit 0; }
+socks=(); prev=
+for a in "$@"; do [ "$prev" = -L ] && socks+=("${a%%:*}"); prev=$a; done
+mk() { python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1"; }
+case "$SSH_MODE" in
+  partial) mk "${socks[0]}"; exit 255 ;;
+  dies) mk "${socks[0]}"; mk "${socks[1]}"; sleep 0.5; exit 255 ;;
+  *) mk "${socks[0]}"; mk "${socks[1]}"; exec sleep 60 ;;
+esac
+"#,
+    );
+    let app = write(
+        "app",
+        r#"#!/bin/bash
+echo "$SYNAPS_TELEMETRY_SOCKET $*" > "$(dirname "$0")/app-ran"
+sleep "${APP_WAIT:-0}"
+exit "${APP_STATUS:-0}"
+"#,
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let (sock, tsock) = (run.join("synaps-h.sock"), run.join("synaps-telemetry-h.sock"));
+    for (mode, wait, status, want, ran) in [("partial", "0", "0", 1, false), ("", "0", "23", 23, true), ("dies", "1.5", "0", 0, true)] {
+        let _ = std::fs::remove_file(bin.join("app-ran"));
+        let out = Command::new("bash")
+            .arg(&script)
+            .arg("h")
+            .env("PATH", &path)
+            .env("XDG_RUNTIME_DIR", &run)
+            .env("SYNAPS_DESKTOP_BIN", &app)
+            .env("SSH_MODE", mode)
+            .env("APP_WAIT", wait)
+            .env("APP_STATUS", status)
+            .env_remove("SYNAPS_PROFILE")
+            .output()
+            .unwrap();
+        let at = if mode.is_empty() { "app exits 23" } else { mode };
+        assert_eq!(out.status.code(), Some(want), "{at}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(bin.join("app-ran").exists(), ran, "{at}: the app run");
+        if ran {
+            let said = std::fs::read_to_string(bin.join("app-ran")).unwrap();
+            assert_eq!(said.trim(), format!("{} --socket {}", tsock.display(), sock.display()), "{at}");
+        }
+        assert!(!sock.exists() && !tsock.exists(), "{at}: both forwards' paths gone");
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

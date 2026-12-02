@@ -204,7 +204,16 @@ rm -f "$sock" "$tsock"
 ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes -o StreamLocalBindMask=0177 \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L "$sock:$remote" -L "$tsock:$tremote" "$host" &
 tunnel=$!
-trap 'kill "$tunnel" 2>/dev/null; rm -f "$sock" "$tsock"' EXIT
+# Every exit: the tunnel stopped (an ssh already gone is no error, and never
+# stops the rest), both forwards' paths removed, the exit's status kept.
+cleanup() {
+  local rc=$?
+  kill "$tunnel" 2>/dev/null || true
+  wait "$tunnel" 2>/dev/null || true
+  rm -f "$sock" "$tsock"
+  exit "$rc"
+}
+trap cleanup EXIT
 for _ in $(seq 1 100); do
   [ -S "$sock" ] && [ -S "$tsock" ] && break
   kill -0 "$tunnel" 2>/dev/null || { echo "synaps-desktop-remote: ssh tunnel to $host failed" >&2; exit 1; }
