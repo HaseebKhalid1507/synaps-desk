@@ -8,9 +8,20 @@
 
 use std::path::PathBuf;
 
-/// The running test binary, as a path a child can be spawned from.
+/// The running test binary, as a path a child can be spawned from. On
+/// Linux `/proc/self/exe`, which the kernel resolves at the exec to the
+/// running inode, whatever is at the binary's path by then. Elsewhere
+/// `current_exe()`: Windows doesn't let a running binary's file be
+/// replaced, and on macOS the path is filled again by the relink.
 pub(crate) fn this_binary() -> PathBuf {
-    std::env::current_exe().expect("this test binary") // TESTS-FIRST STUB
+    #[cfg(target_os = "linux")]
+    {
+        let running = PathBuf::from("/proc/self/exe");
+        if running.exists() {
+            return running;
+        }
+    }
+    std::env::current_exe().expect("this test binary")
 }
 
 #[cfg(all(test, target_os = "linux"))]
