@@ -1,0 +1,208 @@
+{
+ "anthropic/default": {
+  "schema_version": 1,
+  "provider": "anthropic",
+  "account": "default",
+  "observed_at": 1796161706398,
+  "plan": null,
+  "limit_reached": null,
+  "windows": [
+   {
+    "id": "seven_day",
+    "label": "7d",
+    "scope": {
+     "kind": "account"
+    },
+    "duration_secs": 604800,
+    "used_percent": {
+     "state": "valid",
+     "percent": 0.0
+    },
+    "used": null,
+    "limit": null,
+    "reset_at": 1796606849287,
+    "reset_kind": "quota_window",
+    "limit_reached": null,
+    "limit_status": {
+     "severity": "normal",
+     "active": true
+    }
+   },
+   {
+    "id": "limits.weekly_scoped.fable",
+    "label": "7d",
+    "scope": {
+     "kind": "model",
+     "model": "fable"
+    },
+    "duration_secs": 604800,
+    "used_percent": {
+     "state": "valid",
+     "percent": 0.0
+    },
+    "used": null,
+    "limit": null,
+    "reset_at": 1796606849287,
+    "reset_kind": "quota_window",
+    "limit_reached": null,
+    "limit_status": {
+     "name": "Fable",
+     "severity": "normal",
+     "active": false
+    }
+   }
+  ],
+  "model_availability": [
+   {
+    "model": "fable",
+    "availability": "available",
+    "used_percent": {
+     "state": "valid",
+     "percent": 0.0
+    },
+    "reset_at": 1796606849287,
+    "source": "window"
+   }
+  ],
+  "credits": null,
+  "banked_resets": null,
+  "identity_prefix": null,
+  "notes": [
+   "null windows skipped",
+   "unrecognized fields ignored"
+  ]
+ },
+ "anthropic/work": {
+  "schema_version": 1,
+  "provider": "anthropic",
+  "account": "work",
+  "observed_at": 1796161706398,
+  "plan": null,
+  "limit_reached": null,
+  "windows": [
+   {
+    "id": "seven_day",
+    "label": "7d",
+    "scope": {
+     "kind": "account"
+    },
+    "duration_secs": 604800,
+    "used_percent": {
+     "state": "valid",
+     "percent": 25.0
+    },
+    "used": null,
+    "limit": null,
+    "reset_at": 1796675249369,
+    "reset_kind": "quota_window",
+    "limit_reached": null,
+    "limit_status": {
+     "severity": "normal",
+     "active": true
+    }
+   },
+   {
+    "id": "limits.weekly_scoped.fable",
+    "label": "7d",
+    "scope": {
+     "kind": "model",
+     "model": "fable"
+    },
+    "duration_secs": 604800,
+    "used_percent": {
+     "state": "valid",
+     "percent": 10.0
+    },
+    "used": null,
+    "limit": null,
+    "reset_at": 1796675249369,
+    "reset_kind": "quota_window",
+    "limit_reached": null,
+    "limit_status": {
+     "name": "Fable",
+     "severity": "normal",
+     "active": false
+    }
+   }
+  ],
+  "model_availability": [
+   {
+    "model": "fable",
+    "availability": "available",
+    "used_percent": {
+     "state": "valid",
+     "percent": 10.0
+    },
+    "reset_at": 1796675249369,
+    "source": "window"
+   }
+  ],
+  "credits": null,
+  "banked_resets": null,
+  "identity_prefix": null,
+  "notes": [
+   "null windows skipped",
+   "unrecognized fields ignored"
+  ]
+ },
+ "openai-codex/default": {
+  "schema_version": 1,
+  "provider": "openai-codex",
+  "account": "default",
+  "observed_at": 1796161706398,
+  "plan": "pro",
+  "limit_reached": true,
+  "spend_control_reached": false,
+  "windows": [
+   {
+    "id": "primary",
+    "label": "7d",
+    "scope": {
+     "kind": "account"
+    },
+    "duration_secs": 604800,
+    "used_percent": {
+     "state": "valid",
+     "percent": 100.0
+    },
+    "used": null,
+    "limit": null,
+    "reset_at": 1796179729018,
+    "reset_kind": "quota_window",
+    "limit_reached": true
+   }
+  ],
+  "model_availability": [
+   {
+    "model": "gpt-6-astra",
+    "availability": "available",
+    "used_percent": {
+     "state": "unknown",
+     "reason": "missing"
+    },
+    "reset_at": null,
+    "credits_would_enable": false,
+    "source": "model_usage"
+   }
+  ],
+  "credits": {
+   "kind": "codex_credits",
+   "has_credits": true,
+   "unlimited": false,
+   "remaining": 51884.384425,
+   "total": null,
+   "unit": "credits",
+   "renews_at": null
+  },
+  "banked_resets": {
+   "available_count": 2,
+   "credits": [],
+   "inventory_error": null
+  },
+  "identity_prefix": "SCRUBPFX",
+  "seat_fingerprint": "SCRUBBED_SEAT_FINGERPRINT",
+  "notes": [
+   "null window skipped"
+  ]
+ }
+}

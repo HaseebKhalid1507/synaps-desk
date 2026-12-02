@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use synaps_client::Event;
 
-use crate::accounts::{Accounts, NONE, POLL, Pick, Row, Shown, Table, Tone};
+use crate::accounts::{Accounts, KeyRow, NONE, POLL, Pick, Row, Shown, Table, Tone};
 use crate::app::{AppView, display, mono};
 use crate::fonts::{self, TextPx as _};
 use crate::tabs::Kind;
@@ -77,7 +77,9 @@ impl AppView {
     pub(crate) fn accounts_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         match ev {
             Event::AuthState { report, rejected } => {
-                if let Some(generation) = self.accounts.landed(*report, rejected) {
+                if let Some(generation) = self.accounts.landed(*report, rejected)
+                    && self.accounts.read_due(cx.background_executor().now())
+                {
                     self.accounts_read(generation, cx);
                 }
             }
@@ -88,12 +90,16 @@ impl AppView {
     }
 
     /// The percent source reads the report just landed (`generation`), off
-    /// the UI thread; what it reads lands only if no report or connection
-    /// came since.
+    /// the UI thread, asking nothing more once the page goes; what it reads
+    /// lands only if no report or connection came since.
     fn accounts_read(&mut self, generation: u64, cx: &mut Context<Self>) {
-        let (Some(source), Some((report, _))) = (self.accounts.source.clone(), self.accounts.report.clone()) else { return };
+        let (Some(source), Some((report, _))) = (self.accounts.source.clone(), self.accounts.report.clone()) else {
+            self.accounts.reading = false;
+            return;
+        };
+        let live = self.accounts.live.clone();
         cx.spawn(async move |this, cx| {
-            let got = cx.background_spawn(async move { source.read(&report) }).await;
+            let got = cx.background_spawn(async move { source.read(&report, &live) }).await;
             let _ = this.update(cx, |v, cx| {
                 if v.accounts.readings_landed(generation, got) {
                     v.accounts_drawn(cx);
@@ -161,6 +167,11 @@ const HEADS: [&str; 5] = ["PROVIDER", "ACCOUNT", "TOKEN", "COOLDOWN", "USAGE REA
 /// A pick's cells (`pick <row> <column>`).
 pub(crate) const PICK_COLUMNS: [&str; 4] = ["provider", "model", "what", "when"];
 const PICK_HEADS: [&str; 4] = ["LAST AUTO PICK", "MODEL", "ACCOUNT", "WHEN"];
+/// A provider with no quota's cells (`key <row> <column>`).
+pub(crate) const KEY_COLUMNS: [&str; 3] = ["name", "kind", "quota"];
+const KEY_HEADS: [&str; 3] = ["OTHER PROVIDER", "SIGNED IN BY", "QUOTA"];
+/// What a provider with no quota says.
+pub(crate) const NO_QUOTA: &str = "connected, no quota data";
 
 /// What the text columns of a table `w` px wide with `lefts` LEFT columns
 /// share; `None`: too little for a table.
@@ -181,6 +192,11 @@ pub(crate) fn row_texts(r: &Row) -> [String; 5] {
 /// A pick's texts, by [`PICK_COLUMNS`].
 pub(crate) fn pick_texts(k: &Pick) -> [String; 4] {
     [k.provider.clone(), k.model.clone(), k.what.text.clone(), k.age.clone()]
+}
+
+/// A provider with no quota's texts, by [`KEY_COLUMNS`].
+pub(crate) fn key_texts(k: &KeyRow) -> [String; 3] {
+    [k.name.clone(), k.kind.to_string(), NO_QUOTA.to_string()]
 }
 
 /// A cell: mono 13 on [`LINE`], wrapping.
@@ -267,6 +283,41 @@ fn table(t: &Arc<Table>, w: f32, p: &Palette) -> AnyElement {
         }
     }
     out = out.child(rows);
+    if !t.keys.is_empty() {
+        let mut keys = v_flex().w_full().mt(px(12.));
+        let colors = [p.prose, p.dim, p.dim];
+        match fit {
+            Some(_) => {
+                let room = w - 2. * GAP;
+                let widths = PICK_SHARES.map(|s| (s * room).floor());
+                let mut top = h_flex().items_start().gap(px(GAP)).pb(px(4.));
+                for (h, c) in KEY_HEADS.iter().zip(widths) {
+                    top = top.child(head(h, p).w(px(c)).flex_none());
+                }
+                keys = keys.child(top);
+                for (i, k) in t.keys.iter().enumerate() {
+                    let mut row = rule(h_flex().items_start().gap(px(GAP)).py(px(4.)), p);
+                    for (n, ((s, color), c)) in key_texts(k).into_iter().zip(colors).zip(widths).enumerate() {
+                        row = row.child(text(s, color).w(px(c)).flex_none().debug_selector(move || format!("key {i} {}", KEY_COLUMNS[n])));
+                    }
+                    keys = keys.child(row);
+                }
+            }
+            None => {
+                keys = keys.child(head(KEY_HEADS[0], p).pb(px(4.)));
+                for (i, k) in t.keys.iter().enumerate() {
+                    let [name, kind, quota] = key_texts(k);
+                    keys = keys.child(
+                        rule(v_flex().w_full().gap(px(2.)).py(px(6.)), p)
+                            .child(text(name, colors[0]).debug_selector(move || format!("key {i} name")))
+                            .child(line(KEY_HEADS[1], text(kind, colors[1]).debug_selector(move || format!("key {i} kind")), p))
+                            .child(line(KEY_HEADS[2], text(quota, colors[2]).debug_selector(move || format!("key {i} quota")), p)),
+                    );
+                }
+            }
+        }
+        out = out.child(keys);
+    }
     if !t.picks.is_empty() {
         let mut picks = v_flex().w_full().mt(px(12.));
         let colors = |k: &Pick| [p.prose, p.prose, tone(k.what.tone, p), p.dim];

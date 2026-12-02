@@ -11,7 +11,7 @@ use synaps_client::protocol::{DaemonFrame, decode_frame};
 use synaps_client::{AuthStateError, Event};
 
 use super::*;
-use crate::accounts_view::{COLUMNS, LINE, PICK_COLUMNS, pick_texts, row_texts, table_text};
+use crate::accounts_view::{COLUMNS, KEY_COLUMNS, LINE, PICK_COLUMNS, key_texts, pick_texts, row_texts, table_text};
 use crate::app::AppView;
 use crate::tabs::Kind;
 
@@ -539,5 +539,212 @@ fn every_account_cell_reads_whole_at_every_width(cx: &mut TestAppContext) {
         }
         let block = f32::from(bounds_of(cx, w, "usage-accounts").size.width);
         assert_eq!(table_text(block, t.windows.len().max(1)).is_some(), pane >= 760., "{pane} px: a table from 760 px, lines under it");
+    }
+}
+
+/// A fake broker as avante's, its snapshots observed a minute ago, and
+/// the accounts' source on it; `answer` may stand in for a request.
+fn broker_on(
+    cx: &mut TestAppContext,
+    view: &Entity<AppView>,
+    name: &str,
+    answer: impl Fn(&synaps_client::broker::fake::Request) -> Option<synaps_client::broker::fake::Reply> + Send + Sync + 'static,
+) -> synaps_client::broker::fake::FakeBroker {
+    use synaps_client::broker::fake;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let mut snaps = fake::snapshots();
+    for s in snaps.as_object_mut().unwrap().values_mut() {
+        s["observed_at"] = serde_json::json!(now - 60_000);
+    }
+    let avante = fake::avante(crate::broker_source::tests::TOKEN, snaps);
+    let fake = fake::FakeBroker::start(move |r| answer(r).unwrap_or_else(|| avante(r)));
+    let d = std::env::temp_dir().join(format!("synaps-desktop-broker-ui-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let mut source = crate::broker_source::tests::source(&fake.url(), &d);
+    // The deadlines desk reads with: these tests are about when it reads,
+    // not a broker that hangs (`broker_source_tests` has those, at 800 ms),
+    // and a loaded runner can take longer than that over loopback.
+    source.limits = synaps_client::broker::Limits::default();
+    view.update(cx, |v, _| v.accounts.source = Some(std::sync::Arc::new(source)));
+    fake
+}
+
+/// The auth broker, read directly: as Usage opens (the list, then each
+/// account's snapshot), and on the report each five minutes while it
+/// stays; behind a session's tab nothing is asked of it, however long; in
+/// front again, read at once. What it read is in the block, and no token
+/// or identity is.
+#[gpui_kit::test]
+fn the_broker_is_read_as_usage_opens_and_every_five_minutes_never_hidden(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let fake = broker_on(cx, &view, "cadence", |_| None);
+    wait(cx, w, &view, 600_000);
+    assert!(fake.requests().is_empty(), "Usage never opened: the broker never asked");
+    open_usage(cx, w, &view);
+    assert_eq!(fake.requests().len(), 4, "as it opens: the list and three snapshots");
+    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+    assert_eq!(t.windows, ["7d", "7d fable"]);
+    let lefts: Vec<Vec<&str>> = t.rows.iter().map(|r| r.left.iter().map(|c| c.text.as_str()).collect()).collect();
+    assert_eq!(lefts, [vec!["100 %", "100 %"], vec!["75 %", "90 %"], vec!["0 %", ""]]);
+    assert_eq!(t.keys.len(), 5, "four API keys and the local endpoint");
+    let all = format!("{t:?}");
+    for s in [crate::broker_source::tests::TOKEN].iter().chain(crate::broker_source::tests::IDENTITY.iter()) {
+        assert!(!all.contains(s), "{s} in the block");
+    }
+    for m in 1..=4 {
+        wait(cx, w, &view, 60_000);
+        assert_eq!((asks(cx, &view), fake.requests().len()), (1 + m, 4), "minute {m}: the report asked, the broker not");
+    }
+    wait(cx, w, &view, 60_000);
+    assert_eq!((asks(cx, &view), view.read_with(cx, |v, _| v.accounts.reads)), (6, 2), "five minutes: read again");
+    let why = view.read_with(cx, |v, _| v.accounts.provenance.as_ref().map(|p| (p.from.clone(), p.failed.clone())));
+    assert_eq!(fake.requests().len(), 8, "five minutes: the list and three snapshots ({why:?})");
+    front(cx, w, &view, 0);
+    for _ in 0..10 {
+        wait(cx, w, &view, 60_000);
+    }
+    assert_eq!(fake.requests().len(), 8, "ten hidden minutes: nothing asked of the broker");
+    let ix = usage_tab(cx, &view);
+    front(cx, w, &view, ix);
+    assert_eq!(fake.requests().len(), 12, "in front again: read at once");
+    assert!(view.read_with(cx, |v, _| !v.accounts.reading), "landed");
+}
+
+/// The window hidden while a read is under way: what is left of it is not
+/// asked, and nothing of it lands; shown again, read at once.
+#[gpui_kit::test]
+fn a_window_hidden_mid_read_asks_the_broker_no_more(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let hide = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let live = view.read_with(cx, |v, _| v.accounts.live.clone());
+    let flag = hide.clone();
+    // The first snapshot hides the page (as the window would, mid-read).
+    let fake = broker_on(cx, &view, "midread", move |r| {
+        if r.target.starts_with("/usage/snapshot") && !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            live.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        None
+    });
+    open_usage(cx, w, &view);
+    assert_eq!(fake.requests().len(), 2, "the list and one snapshot, then nothing");
+    assert!(view.read_with(cx, |v, _| v.accounts.provenance.is_none()), "nothing of it landed");
+    view.update(cx, |v, cx| v.visibility_changed(false, cx));
+    settle(cx, w, 8);
+    view.update(cx, |v, cx| v.visibility_changed(true, cx));
+    settle(cx, w, 8);
+    assert_eq!(fake.requests().len(), 6, "shown again: read whole, at once");
+}
+
+/// Shady #139 P3: the window hidden during the read's last request (the
+/// last snapshot; the provider list, failing): nothing of it lands (a
+/// read lands only to draw the pane); shown again, read whole, at once.
+fn hidden_during_the_last_request(cx: &mut TestAppContext, list_fails: bool) {
+    let (w, view) = window(cx);
+    let live = view.read_with(cx, |v, _| v.accounts.live.clone());
+    let once = std::sync::atomic::AtomicBool::new(false);
+    let fake = broker_on(cx, &view, &format!("lastreq-{list_fails}"), move |r| {
+        let last = r.target == "/usage/snapshot?provider=openai-codex&account=default";
+        let list = r.target == "/capabilities";
+        if (last || (list_fails && list)) && !once.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            live.store(false, std::sync::atomic::Ordering::Relaxed);
+            if list_fails {
+                return Some(synaps_client::broker::fake::Reply::error(500, "boom"));
+            }
+        }
+        None
+    });
+    open_usage(cx, w, &view);
+    let n = if list_fails { 1 } else { 4 };
+    assert_eq!(fake.requests().len(), n, "all it asked before the page went");
+    let (provenance, readings) = view.read_with(cx, |v, _| (v.accounts.provenance.clone(), v.accounts.readings.len()));
+    assert!(provenance.is_none() && readings == 0, "nothing landed: {provenance:?}");
+    view.update(cx, |v, cx| v.visibility_changed(false, cx));
+    settle(cx, w, 8);
+    view.update(cx, |v, cx| v.visibility_changed(true, cx));
+    settle(cx, w, 8);
+    assert_eq!(fake.requests().len(), n + 4, "shown again: read whole, at once");
+    assert!(view.read_with(cx, |v, _| v.accounts.provenance.as_ref().is_some_and(|p| p.failed.is_none())), "and it landed");
+}
+
+#[gpui_kit::test]
+fn a_window_hidden_during_the_last_snapshot_lands_nothing(cx: &mut TestAppContext) {
+    hidden_during_the_last_request(cx, false);
+}
+
+#[gpui_kit::test]
+fn a_window_hidden_as_the_provider_list_fails_lands_nothing(cx: &mut TestAppContext) {
+    hidden_during_the_last_request(cx, true);
+}
+
+/// A read lands in the Usage pane alone: no transcript row is built and
+/// the rail is not rebuilt.
+#[gpui_kit::test]
+fn a_read_draws_the_usage_pane_and_builds_no_row(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    motion_level(cx, &view, crate::motion::Level::Off);
+    open_usage(cx, w, &view);
+    let rows = || crate::app::ROWS_BUILT.with(|n| n.get());
+    let meters = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (rows(), v.model.rail_gen, v.accounts.draws.get()));
+    let mut checked = false;
+    for n in 0..3 {
+        // A source plugged in now: the next report is read.
+        let _fake = broker_on(cx, &view, &format!("draws-{n}"), |_| None);
+        view.update(cx, |v, _| v.accounts.read_at = None);
+        assert_eq!(settle(cx, w, 8), 0, "at rest");
+        let minute = crate::chrome::now_secs() / 60;
+        let (r0, g0, d0) = meters(cx);
+        view.update(cx, |v, cx| v.apply_batch(vec![crate::demo::auth_state()], cx));
+        settle(cx, w, 8);
+        if crate::chrome::now_secs() / 60 != minute {
+            continue;
+        }
+        assert!(view.read_with(cx, |v, _| v.accounts.provenance.is_some()), "read");
+        let (r1, g1, d1) = meters(cx);
+        assert_eq!(r1, r0, "no transcript row built");
+        assert_eq!(g1, g0, "the rail is not rebuilt");
+        assert!(d1 > d0, "the block drew");
+        checked = true;
+        break;
+    }
+    assert!(checked, "measured inside one minute");
+}
+
+/// The broker's columns, a failure's words, and the providers with no
+/// quota read whole at a split's pane (320 px), a narrow centre (480),
+/// 760 and 1640 px: inside the pane, at least 64 px wide, as tall as their
+/// text wraps to.
+#[gpui_kit::test]
+fn broker_cells_read_whole_at_every_width(cx: &mut TestAppContext) {
+    use synaps_client::broker::fake::Reply;
+    let (w, view) = window(cx);
+    motion_level(cx, &view, crate::motion::Level::Off);
+    let _fake = broker_on(cx, &view, "widths", |r| {
+        r.target.contains("account=work").then(|| Reply::error(502, "usage: usage request failed: HTTP 500"))
+    });
+    open_usage(cx, w, &view);
+    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+    let mut cells: Vec<(String, String)> = Vec::new();
+    for (i, r) in t.rows.iter().enumerate() {
+        cells.extend(COLUMNS.iter().zip(row_texts(r)).map(|(c, s)| (format!("acct {i} {c}"), s)));
+        cells.extend(r.left.iter().enumerate().map(|(j, c)| (format!("acct {i} left {j}"), c.text.clone())));
+    }
+    for (i, k) in t.keys.iter().enumerate() {
+        cells.extend(KEY_COLUMNS.iter().zip(key_texts(k)).map(|(c, s)| (format!("key {i} {c}"), s)));
+    }
+    assert!(cells.iter().any(|(_, s)| s == "— provider failed"), "{cells:?}");
+    assert!(cells.iter().any(|(_, s)| s == "connected, no quota data"));
+    for pane in [320., 480., 760., 1640.] {
+        let (got, win) = pane_at(cx, w, &view, pane);
+        assert!((got - pane).abs() < 0.5, "Usage's pane at {pane} px: {got}");
+        let (left, right) = (win - pane, win);
+        for (sel, s) in cells.iter().filter(|(_, s)| !s.is_empty()) {
+            let b = bounds_of(cx, w, sel);
+            let (x, width, height) = (f32::from(b.origin.x), f32::from(b.size.width), f32::from(b.size.height));
+            assert!(x >= left - 0.5 && x + width <= right + 0.5, "{pane} px: {sel} is outside the pane ({left}..{right}): {b:?}");
+            assert!(width >= 64., "{pane} px: {sel} is {width} px wide");
+            let n = lines(cx, w, s, width);
+            assert!(height + 0.5 >= n as f32 * LINE, "{pane} px: {sel} “{s}” wraps to {n} lines in {width} px, drawn {height} px tall");
+        }
     }
 }

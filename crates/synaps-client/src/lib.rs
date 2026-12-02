@@ -99,6 +99,7 @@
 
 pub mod auth_state;
 pub mod blocks;
+pub mod broker;
 pub mod cache_expiry;
 pub mod cards;
 pub mod client;
