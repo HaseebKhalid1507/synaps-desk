@@ -678,6 +678,13 @@ impl Slot {
     pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
         self.at.get().map(|(b, _)| b)
     }
+
+    /// Tests: whose numbers, faded or not, how wide, as the app's last
+    /// frame laid it out.
+    #[cfg(test)]
+    pub(crate) fn of(&self) -> Option<(LiveId, bool, f32)> {
+        self.of.get()
+    }
 }
 
 impl AppView {

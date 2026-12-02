@@ -774,12 +774,112 @@ fn says(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, sel
 
 const META: f32 = crate::fonts::size::META;
 
-/// The panel keeps the section's place at its height.
+/// The panel keeps the section's place at its height: the height its
+/// lines need at the clock as it stands, not only the drawn box's (which
+/// the place sizes, so the two are equal however wrong).
 fn place(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     let slot = bounds(cx, w, "right-live-slot").expect("the panel keeps its place");
     let live = bounds(cx, w, "right-live").expect("the section is drawn");
     assert_eq!(slot, live, "drawn where its place is, as tall");
     view.read_with(cx, |v, _| assert_eq!(v.stats_slot.bounds(), Some(slot)));
+    let h = need(cx, view);
+    assert!((f32::from(slot.size.height) - h).abs() < 0.5, "the place {slot:?} is as tall as its lines need now ({h} px)");
+}
+
+/// The height the section's lines need now: its plan as the view draws
+/// it, from the store and the clock as they stand (whose numbers, faded,
+/// and the width as the app's last frame laid it out).
+fn need(cx: &mut TestAppContext, view: &Entity<AppView>) -> f32 {
+    use crate::rail_stats::{Fit, Shown, height, now_w, plan, window_known};
+    view.read_with(cx, |v, _| {
+        let (live, faded, width) = v.stats_slot.of().expect("laid out");
+        let s = &v.model.lives[live].stats;
+        let parts = (v.stats_ui.ctx && v.stats_ui.parts).then(|| s.breakdown());
+        let fit = Fit::of(&Shown::of(s, v.fx.clock(), faded), width, now_w(v));
+        height(&plan(v.stats_ui, window_known(s), parts.as_deref(), width, fit))
+    })
+}
+
+/// Folded NOW's one line as the store and the clock say it now, its note
+/// `note`, drawn beside the title or `below` it; the place as tall as the
+/// lines need; the context's toggle (`last`: the last row, the breakdown
+/// closed) and the padding under it inside the place.
+fn folded_now(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, note: &str, below: bool, last: bool) {
+    let text = view.read_with(cx, |v, _| {
+        let (live, faded, _) = v.stats_slot.of().expect("laid out");
+        crate::rail_stats::Shown::of(&v.model.lives[live].stats, v.fx.clock(), faded).summary
+    });
+    assert!(text.ends_with(note), "{text}: whose, {note}");
+    says(cx, w, view, "live-summary", &text, META);
+    let (head, line) = (bounds(cx, w, "live-head").unwrap(), bounds(cx, w, &format!("live-summary {text}")).unwrap());
+    assert_eq!(line.top() >= head.bottom(), below, "{text}: under the title {below}: {line:?} {head:?}");
+    let (slot, h) = (bounds(cx, w, "right-live-slot").expect("its place"), need(cx, view));
+    assert!((f32::from(slot.size.height) - h).abs() < 0.5, "{text}: the place {slot:?}, its lines {h} px now");
+    place(cx, w, view);
+    if last {
+        let (slot, row) = (bounds(cx, w, "right-live-slot").unwrap(), bounds(cx, w, "live-parts-toggle").expect("the toggle"));
+        let pad = crate::rail_stats::PAD_B;
+        assert!(
+            f32::from(row.bottom()) + pad <= f32::from(slot.bottom()) + 0.5,
+            "{text}: the last row {row:?} and its {pad} px inside {slot:?}"
+        );
+    }
+}
+
+/// A stream gone still on its own clock (Shady R2-P2-1): no event, click
+/// or resize, only time. Folded at 240 px before any call is timed, NOW's
+/// rate reads `live` beside its title; 750 ms after its last delta it
+/// reads `no call timed yet`, too wide there: under it, a line more. The
+/// panel's place grows with it in one app frame, its last row and padding
+/// inside. Resumed, the place follows it back; the breakdown open, the
+/// same; after an unbounded stream, the same with `no call boundaries`.
+/// (A delta's own app frames come within 500 ms of it: the frames are
+/// counted from 700 ms on, the stream still live, to 1200.)
+#[gpui_kit::test]
+fn a_stream_gone_still_resizes_its_place(cx: &mut TestAppContext) {
+    let (w, view) = quiet_at(cx, (1600., 2600.), Level::Off);
+    reattached(cx, w, &view);
+    at_width(cx, w, &view, 240.);
+    click(cx, w, "live-head");
+    folded_now(cx, w, &view, "no call timed yet", true, true);
+    for (round, unbounded) in [(0, false), (1, false), (2, true)] {
+        if round == 2 {
+            // An unbounded turn ends: no call boundaries, said so.
+            heard(cx, w, &view, vec![idle(), started(), text(400)]);
+            for _ in 0..3 {
+                wait(cx, w, &view, 250);
+                heard(cx, w, &view, vec![text(400)]);
+            }
+            heard(cx, w, &view, vec![idle()]);
+            folded_now(cx, w, &view, "no call boundaries", true, true);
+            heard(cx, w, &view, vec![started()]);
+        }
+        let last = round != 1;
+        let whose = if unbounded { "stream" } else { "live" };
+        let first = if round == 0 { vec![started(), response_start(), text(400)] } else { vec![text(400)] };
+        heard(cx, w, &view, first);
+        wait(cx, w, &view, 300);
+        folded_now(cx, w, &view, whose, false, last);
+        heard(cx, w, &view, vec![text(400)]);
+        wait(cx, w, &view, 300);
+        folded_now(cx, w, &view, whose, false, last);
+        wait(cx, w, &view, 400);
+        folded_now(cx, w, &view, whose, false, last);
+        assert!(ticking(cx, &view), "#{round}: 700 ms on, it streams");
+        let m = meters(cx, &view);
+        wait(cx, w, &view, 250);
+        wait(cx, w, &view, 250);
+        let d = since(m, meters(cx, &view));
+        assert!(!ticking(cx, &view), "#{round}: the stream still: no tick");
+        let gone = if unbounded { "no call boundaries" } else { "no call timed yet" };
+        folded_now(cx, w, &view, gone, true, last);
+        assert_eq!(d.frames, 1, "#{round}: one app frame for the line it took: {d:?}");
+        if round < 2 {
+            // Round 1 with the breakdown open (its note the last row).
+            click(cx, w, "live-parts-toggle");
+            place(cx, w, &view);
+        }
+    }
 }
 
 /// Every fact and word the panel `width` px wide draws (NOW, CONTEXT,
