@@ -20,14 +20,24 @@
 //! the peak's clock; a faster one is the new peak). Before any call is
 //! timed: [`DEFAULT_TOP`].
 //!
+//! **What it reads** ([`Needle`]), like a car's: a call's live rate while
+//! it streams; in a turn with none streaming (a tool's run, the wait for
+//! the next call's first token, a pause, a call's first half second), the
+//! rate it last read live (its call's real rate once its `Usage` says it)
+//! held [`crate::pace::HOLD`], then idle revs ([`IDLE`] of the sweep, never
+//! 0); the turn ended, or the session as last seen: off, 0.
+//!
 //! **The needle** ([`Chase`]): `shown += (target − shown) × (1 − e^(−dt/τ))`,
-//! τ = 280 ms, in fractions of the sweep, from wherever it is when the
-//! target moves (the section's 4 Hz tick): no overshoot, no jitter. At Full
-//! it is the beat layer's ([`Site`]): a stepped frame replays the app's and
-//! the section's cached frames and paints only the needle and its hub over
-//! them, on the quarter-beat grid, only while it moves (a step is half a
-//! degree; within a quarter of one it snaps and stops: no wake at rest). Reduced, Off,
-//! low power: no easing, the needle at its target in the section's frame.
+//! τ = 280 ms ([`TAU`]; settling down to idle revs or off, [`FALL`]), in
+//! fractions of the sweep, from wherever it is when the target moves (the
+//! section's 4 Hz tick, its draw at the hold's end): no overshoot, no
+//! jitter. At Full (the numbers as last seen too) it is the beat layer's
+//! ([`Site`]): a stepped frame replays the app's and the section's cached
+//! frames and paints only the needle and its hub over them, on the
+//! quarter-beat grid, only while it moves (a step is half a degree; within
+//! a quarter of one it snaps and stops: no wake at rest, none while it
+//! holds or idles). Reduced, Off, low power: no easing, the needle at its
+//! target in the section's frame.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -189,22 +199,72 @@ pub(crate) const STEP: f64 = 0.5 / SWEEP_DEG as f64;
 /// Within a quarter of a degree of its target it is there.
 pub(crate) const SNAP: f64 = STEP / 2.;
 
+/// Idle revs: a turn runs, no call streams, the last live rate's hold
+/// over (a fraction of the sweep).
+pub(crate) const IDLE: f64 = 0.10;
+/// Settling to idle revs, or off: slower than it rises.
+pub(crate) const FALL: Duration = Duration::from_millis(1500);
+
+/// What the needle reads, like a car's: a call's live rate; the turn
+/// running but nothing streaming (a tool's run, the wait for the next
+/// call's first token, a pause), the last live rate held for
+/// [`crate::pace::HOLD`], then idle revs; no turn running, or the session
+/// detached, off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Needle {
+    Live(f64),
+    Held(f64),
+    Idle,
+    Off,
+}
+
+impl Needle {
+    /// The rate it reads, live or held (tok/s).
+    pub(crate) fn rate(self) -> Option<f64> {
+        match self {
+            Needle::Live(r) | Needle::Held(r) => Some(r),
+            Needle::Idle | Needle::Off => None,
+        }
+    }
+
+    /// Its fraction of `scale`'s sweep.
+    pub(crate) fn frac(self, scale: &Scale) -> f64 {
+        match self {
+            Needle::Live(r) | Needle::Held(r) => scale.frac(r),
+            Needle::Idle => IDLE,
+            Needle::Off => 0.,
+        }
+    }
+
+    /// Its time constant from `from` toward `to`: [`TAU`] (a live or held
+    /// rate either way, a rise to idle revs); [`FALL`] settling down to
+    /// idle revs or off.
+    pub(crate) fn tau(self, from: f64, to: f64) -> Duration {
+        match self {
+            Needle::Idle | Needle::Off if to < from => FALL,
+            _ => TAU,
+        }
+    }
+}
+
 /// The needle, damped toward its target (fractions of the sweep).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Chase {
     from: f64,
     at: Instant,
     pub(crate) to: f64,
+    /// Its time constant toward `to` ([`Needle::tau`]).
+    pub(crate) tau: Duration,
 }
 
 impl Chase {
     pub(crate) fn rest(v: f64, now: Instant) -> Chase {
-        Chase { from: v, at: now, to: v }
+        Chase { from: v, at: now, to: v, tau: TAU }
     }
 
     fn raw(&self, t: Instant) -> f64 {
         let dt = t.saturating_duration_since(self.at).as_secs_f64();
-        self.to + (self.from - self.to) * (-dt / TAU.as_secs_f64()).exp()
+        self.to + (self.from - self.to) * (-dt / self.tau.as_secs_f64()).exp()
     }
 
     /// Where it shows at `t` (within [`SNAP`] of its target: there).
@@ -213,23 +273,31 @@ impl Chase {
         if (v - self.to).abs() < SNAP { self.to } else { v }
     }
 
-    /// A new target at `now`: from where it shows then.
-    pub(crate) fn aim(&mut self, to: f64, now: Instant) {
-        if to != self.to {
-            *self = Chase { from: self.at(now), at: now, to };
+    /// A new target at `now`, `tau` its time constant: from where it
+    /// shows then.
+    pub(crate) fn aim(&mut self, to: f64, now: Instant, tau: Duration) {
+        if to != self.to || tau != self.tau {
+            *self = Chase { from: self.at(now), at: now, to, tau };
         }
     }
 
     /// How long from `t` until it has moved a step on (the next paint
     /// worth a wake), or, a step or less from its target, until it is
-    /// there: its last move no bigger than the one before; none: settled.
+    /// there: each move no bigger than the one before (a step that would
+    /// leave under a snap's worth goes half way: its snap no bigger);
+    /// none: settled.
     pub(crate) fn next(&self, t: Instant) -> Option<Duration> {
         let d = (self.raw(t) - self.to).abs();
         if d < SNAP {
             return None;
         }
-        let tau = TAU.as_secs_f64();
-        let wait = if d > STEP { tau * (d / (d - STEP)).ln() } else { tau * (d / SNAP).ln() + 0.001 };
+        let tau = self.tau.as_secs_f64();
+        let wait = if d > STEP {
+            let left = if d - STEP >= SNAP { d - STEP } else { d / 2. };
+            tau * (d / left).ln()
+        } else {
+            tau * (d / SNAP).ln() + 0.001
+        };
         Some(Duration::from_secs_f64(wait.max(0.)))
     }
 

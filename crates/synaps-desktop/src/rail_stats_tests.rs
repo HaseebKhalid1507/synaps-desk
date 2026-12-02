@@ -1410,8 +1410,9 @@ fn the_dial_ranges_from_the_models_peak(cx: &mut TestAppContext) {
 
 /// The needle at Full: eased on the beat layer while a call streams (its
 /// paints come between the view's 4 Hz draws, no app frame for them);
-/// falling to rest when the call ends; then still: for 5 s it asks no
-/// frame, and the section neither ticks nor draws.
+/// falling to rest when the turn ends (slowly: [`crate::dial::FALL`]);
+/// then still: for 5 s it asks no frame, and the section neither ticks
+/// nor draws.
 #[gpui_kit::test]
 fn the_needle_moves_only_while_it_moves(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Full);
@@ -1431,6 +1432,8 @@ fn the_needle_moves_only_while_it_moves(cx: &mut TestAppContext) {
     assert!(wakes(cx) > w0 + 4, "it asked for its steps");
     heard(cx, w, &view, vec![usage(800), idle()]);
     wait(cx, w, &view, 2500);
+    assert!(needle(cx, &view).0 > 0., "falling slowly");
+    wait(cx, w, &view, 10_000);
     let c = view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).chase());
     let now = view.read_with(cx, |v, _| v.fx.clock());
     assert_eq!((c.to, c.at(now)), (0., 0.), "fallen to rest");
@@ -1439,6 +1442,186 @@ fn the_needle_moves_only_while_it_moves(cx: &mut TestAppContext) {
     assert_eq!(wakes(cx) - w2, 0, "at rest: the needle asks no frame");
     let d = since(m2, meters(cx, &view));
     assert_eq!((d.renders, d.ticks), (0, 0), "at rest: no section draw, no tick: {d:?}");
+}
+
+/// The needle as it shows at the clock, and its target.
+fn needle(cx: &mut TestAppContext, view: &Entity<AppView>) -> (f64, f64) {
+    view.read_with(cx, |v, cx| {
+        let c = v.rail_stats.as_ref().unwrap().read(cx).chase();
+        (c.at(v.fx.clock()), c.to)
+    })
+}
+
+fn dial_wakes(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
+    view.read_with(cx, |v, _| v.fx.dial_wakes.get())
+}
+
+fn clock(cx: &mut TestAppContext, view: &Entity<AppView>) -> std::time::Instant {
+    view.read_with(cx, |v, _| v.fx.clock())
+}
+
+/// Haseeb's report, in the window: a call streams, ends, and a tool runs
+/// 30 s. The needle never reads 0 in it: held at its call's rate (no
+/// tick, no wake while it holds), one draw at the hold's end, down to
+/// idle revs (Full: slowly, on the beat layer; Off: at once), then still:
+/// no tick, no draw, no wake for the rest of the run. The next call
+/// climbs from idle revs; the turn's end takes it down to 0, and still.
+fn a_tool_run_never_reads_zero(cx: &mut TestAppContext, level: Level) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, level);
+    heard(cx, w, &view, vec![started()]);
+    wait(cx, w, &view, 300);
+    assert_eq!(needle(cx, &view).1, IDLE, "{level:?}: waiting for the first token: idle revs");
+    heard(cx, w, &view, vec![response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    let (_, live) = needle(cx, &view);
+    assert!(live > IDLE * 2., "{level:?}: streaming: {live}");
+    heard(cx, w, &view, vec![usage(900), tool_result()]);
+    let t0 = clock(cx, &view);
+    let (_, hold) = needle(cx, &view);
+    assert!((hold - live).abs() < 0.1, "{level:?}: held at the call's rate: {hold} ({live} live)");
+    let hold_ms = crate::pace::HOLD.as_millis() as u64;
+    // Held: once at its call's real rate (Full: eased there from the
+    // estimate) and its tick's last draw done, no draw, tick or wake to
+    // the hold's end; its one draw then; settled at idle revs, nothing
+    // for the rest of the run.
+    let (mut m, mut wk, mut still, mut fell) = (meters(cx, &view), dial_wakes(cx, &view), None, None);
+    for i in 1..=600u64 {
+        wait(cx, w, &view, 50);
+        let (at, to) = needle(cx, &view);
+        assert!(at >= IDLE - 1e-9, "{level:?}: {} ms into the tool's run: {at} (to {to})", i * 50);
+        if still.is_none() && (at, to) == (hold, hold) && !ticking(cx, &view) {
+            still = Some(i * 50);
+            (m, wk) = (meters(cx, &view), dial_wakes(cx, &view));
+        }
+        if i * 50 == hold_ms - 50 {
+            assert_eq!(to, hold, "{level:?}: held");
+            assert!(still.is_some_and(|ms| ms <= 1500), "{level:?}: settled on it: {still:?}");
+            let d = since(m, meters(cx, &view));
+            assert_eq!((d.renders, d.ticks, dial_wakes(cx, &view) - wk), (0, 0, 0), "{level:?}: holding: still: {d:?}");
+        }
+        if to == IDLE && fell.is_none() {
+            fell = Some(clock(cx, &view).duration_since(t0));
+            let d = since(m, meters(cx, &view));
+            assert_eq!((d.renders, d.ticks), (1, 0), "{level:?}: the hold's end: the section's one draw: {d:?}");
+        }
+        if i * 50 == 15_000 {
+            assert_eq!(at, IDLE, "{level:?}: settled at idle revs");
+            (m, wk) = (meters(cx, &view), dial_wakes(cx, &view));
+        }
+    }
+    let fell = fell.expect("idle revs");
+    // On the motion clock (at Full it runs a little ahead of the
+    // executor's, its waits on the beat's grid): never before the hold's
+    // end, and its draw then.
+    assert!(fell >= crate::pace::HOLD && fell <= crate::pace::HOLD + std::time::Duration::from_millis(400), "{level:?}: {fell:?}");
+    let d = since(m, meters(cx, &view));
+    assert_eq!((d.renders, d.ticks, dial_wakes(cx, &view) - wk), (0, 0, 0), "{level:?}: 15 s at idle revs: nothing: {d:?}");
+    assert!(!ticking(cx, &view), "{level:?}");
+    // The next call climbs from idle revs.
+    heard(cx, w, &view, vec![response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+        assert!(needle(cx, &view).0 >= IDLE - 1e-9, "{level:?}: from idle revs");
+    }
+    assert!(needle(cx, &view).1 > IDLE * 2., "{level:?}: its rate");
+    // The turn ends: engine off.
+    heard(cx, w, &view, vec![usage(900), idle()]);
+    assert_eq!(needle(cx, &view).1, 0., "{level:?}");
+    for _ in 0..30 {
+        wait(cx, w, &view, 500);
+    }
+    assert_eq!(needle(cx, &view), (0., 0.), "{level:?}: at 0");
+    let (m, wk) = (meters(cx, &view), dial_wakes(cx, &view));
+    for _ in 0..10 {
+        wait(cx, w, &view, 500);
+    }
+    // (At Full the app's own motion may draw: not the section's.)
+    let d = since(m, meters(cx, &view));
+    assert_eq!((d.renders, d.ticks, dial_wakes(cx, &view) - wk), (0, 0, 0), "{level:?}: at rest: nothing: {d:?}");
+    if level == Level::Off {
+        assert_eq!(d.frames, 0, "{d:?}");
+    }
+    assert!(view.read_with(cx, |v, cx| !v.rail_stats.as_ref().unwrap().read(cx).holding()), "{level:?}: no timer");
+}
+
+#[gpui_kit::test]
+fn a_tool_run_never_reads_zero_full(cx: &mut TestAppContext) {
+    a_tool_run_never_reads_zero(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn a_tool_run_never_reads_zero_off(cx: &mut TestAppContext) {
+    a_tool_run_never_reads_zero(cx, Level::Off);
+}
+
+/// A stream gone still with no event (a pause): the needle holds the rate
+/// as last read live (a little under what it last showed, the rate
+/// falling as the output stopped; never up). A call boundary inside the
+/// hold: the next call's rate, never idle revs, and no draw due at the
+/// old hold's end once it streams. Detached mid-stream (its numbers as last
+/// seen): engine off, slowly (Full).
+#[gpui_kit::test]
+fn the_hold_is_what_it_showed_and_ends_with_a_stream(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Full);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    let mut last = needle(cx, &view).1;
+    while ticking(cx, &view) {
+        last = needle(cx, &view).1;
+        wait(cx, w, &view, 50);
+    }
+    let held = needle(cx, &view).1;
+    assert!(held <= last && held > last - 0.1, "gone still: held at the rate last read: {held} ({last} last shown)");
+    assert!(last > IDLE * 2. && view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).holding()), "{last}");
+    // The next call inside the hold.
+    heard(cx, w, &view, vec![tool_result(), response_start(), text(400)]);
+    for _ in 0..6 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+        assert!(needle(cx, &view).1 > IDLE * 2., "never idle revs");
+    }
+    assert!(!view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).holding()), "streaming: no hold's draw due");
+    // Detached.
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        v.apply_batch(vec![synaps_client::Event::Detached { attach_seq: seq, session_id: Some(sid), reason: "gone".into() }], cx)
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(needle(cx, &view).1, 0., "last seen: off");
+    wait(cx, w, &view, 1000);
+    assert!(needle(cx, &view).0 > IDLE, "falling slowly: {:?}", needle(cx, &view));
+}
+
+/// Full: falling to idle revs is slower than a rise (its time constant
+/// [`crate::dial::FALL`]): 1 s past the hold it is not yet there.
+#[gpui_kit::test]
+fn idle_revs_settle_slowly(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Full);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    heard(cx, w, &view, vec![tool_result()]);
+    let (_, hold) = needle(cx, &view);
+    wait(cx, w, &view, crate::pace::HOLD.as_millis() as u64 - 1);
+    wait(cx, w, &view, 1);
+    assert_eq!(needle(cx, &view).1, IDLE);
+    wait(cx, w, &view, 1000);
+    let (at, _) = needle(cx, &view);
+    let want = IDLE + (hold - IDLE) * (-1. / crate::dial::FALL.as_secs_f64()).exp();
+    assert!((at - want).abs() < 0.05 && at > IDLE + 0.05, "a second down: {at} (from {hold}, want ≈{want})");
 }
 
 /// The cache's headline for every answer (NOTES §5): WARM with its
