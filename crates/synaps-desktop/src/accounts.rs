@@ -284,7 +284,6 @@ fn unknown(why: Option<&str>) -> Cell {
 
 /// A snapshot observed at `at` is too old as of `now` (or too far ahead).
 pub(crate) fn stale(now: u64, at: u64) -> bool {
-    return false; // TESTS-FIRST STUB
     now.saturating_sub(at) > STALE_MS || at.saturating_sub(now) > SKEW_MS
 }
 
@@ -456,7 +455,6 @@ impl Accounts {
     /// screen, one at a time: as the page comes, then every [`READ_EVERY`]
     /// (on the report within half a [`POLL`] of it). `true` marks it begun.
     pub(crate) fn read_due(&mut self, now: Instant) -> bool {
-        return false; // TESTS-FIRST STUB
         if self.source.is_none() || !self.on || self.reading {
             return false;
         }

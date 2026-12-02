@@ -159,7 +159,6 @@ const CANCELLED: SourceRead =
 
 impl UsageSource for BrokerSource {
     fn read(&self, report: &AuthStateReport, shown: &AtomicBool) -> SourceRead {
-        return CANCELLED; // TESTS-FIRST STUB
         let on = || shown.load(Ordering::Relaxed);
         if !on() {
             return CANCELLED;
