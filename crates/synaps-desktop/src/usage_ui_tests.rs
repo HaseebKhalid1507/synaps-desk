@@ -162,6 +162,17 @@ fn fold_all_then_open_all(cx: &mut TestAppContext) {
     pane_at(cx, &pg, 760.);
     assert!(folded(cx, w).is_empty(), "under 900 px too: each is a choice by hand now");
     assert!(seen(cx, w, "usage-fold-all F O L D   A L L").is_some());
+    // Down the open page, FOLD ALL goes back to the top, though the folded
+    // page still scrolls (no clamp brings it there).
+    pg.view.update(cx, |v, cx| {
+        v.usage.scroll.set_offset(gpui_kit::point(px(0.), px(-1200.)));
+        v.views_changed(cx);
+    });
+    settle(cx, w, 8);
+    click(cx, w, "usage-fold-all F O L D   A L L");
+    let (at, room) = pg.view.read_with(cx, |v, _| (f32::from(v.usage.scroll.offset().y), f32::from(v.usage.scroll.max_offset().y)));
+    assert!(room > 0., "760 px folded still scrolls: {room}");
+    assert_eq!(at, 0., "back at the top");
 }
 
 /// Accounts folded is a line a login, as the table has them, and the
