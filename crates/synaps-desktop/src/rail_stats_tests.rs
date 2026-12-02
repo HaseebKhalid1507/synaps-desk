@@ -1001,7 +1001,7 @@ fn each_fact_is_drawn_once(cx: &mut TestAppContext) {
     for gone in ["tokens-cost", "live-session-cost", "live-session-hit", "live-ctx", "live-calls-key"] {
         assert!(!facts.iter().any(|(_, f)| f.name == gone || f.value.starts_with(gone)), "{gone}: {facts:?}");
     }
-    assert!(!has(cx, w, format!("live-calls-key {}", crate::fonts::label::CALLS)), "no CALLS column");
+    assert!(!has(cx, w, "live-calls-key C A L L S".into()), "no CALLS column");
     // The calls note sits on THIS TURN's line, right of its title.
     let calls = facts.iter().find(|(_, f)| f.name == "live-calls").map(|(_, f)| f.value.clone()).unwrap();
     assert!(bounds(cx, w, &calls).is_some(), "{calls}");
