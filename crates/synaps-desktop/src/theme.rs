@@ -1690,9 +1690,25 @@ pub(crate) mod test_home {
         ROOT.get_or_init(|| home_for(&std::env::temp_dir(), std::process::id()))
     }
 
-    /// The test home under `tmp` of a process whose id is `pid`.
+    /// A new test home under `tmp` for a process whose id is `pid`: the
+    /// first of `synaps-desktop-test-home-{pid}`, `…-{pid}-1`, `…-{pid}-2`
+    /// … that no process made before, made now (so no other takes it). An
+    /// id is unique only among running processes: one that exited may have
+    /// left its home under the same id (#140).
     fn home_for(tmp: &Path, pid: u32) -> PathBuf {
-        tmp.join(format!("synaps-desktop-test-home-{pid}"))
+        let _ = std::fs::create_dir_all(tmp);
+        let mut n = 0u32;
+        loop {
+            let dir = match n {
+                0 => tmp.join(format!("synaps-desktop-test-home-{pid}")),
+                n => tmp.join(format!("synaps-desktop-test-home-{pid}-{n}")),
+            };
+            match std::fs::create_dir(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                // Made, or it can't be (what uses it then fails as before).
+                _ => return dir,
+            }
+        }
     }
 
     pub fn var(k: &str) -> Option<OsString> {
