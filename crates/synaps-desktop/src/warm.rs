@@ -416,6 +416,81 @@ pub(crate) fn expires(e: Option<&Expiry>, asked: bool, now: Moment) -> Cell {
     }
 }
 
+/// The Prompt cache section's headline: the state's word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Word {
+    Warm,
+    Cold,
+    /// `—`: no answer, a failed one, or one that can't say.
+    Unknown,
+}
+
+/// What the Prompt cache section leads with: the state, and under it the
+/// countdown (`31m`, `left of 1h`, the drain's lit share) or why not
+/// (`expired`, `no cached prefix`, the unknown's reason), its colour, and
+/// the daemon's words for the answer (the tooltip).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Headline {
+    pub word: Word,
+    /// The countdown, or the cold's word.
+    pub lead: Option<String>,
+    /// Beside it: `left of 1h`, `ttl 1h`.
+    pub of: Option<String>,
+    /// The drain's lit share (a warm countdown against its TTL).
+    pub drain: Option<f32>,
+    /// Why there is no countdown (cold and unknown).
+    pub why: Option<(String, Tone)>,
+    pub tip: Option<String>,
+}
+
+/// A reason in words: the daemon's own name for it (`no_matching_request`
+/// reads `no matching request`).
+fn reason_words(r: CacheReason) -> String {
+    serde_json::to_value(r).ok().and_then(|v| v.as_str().map(|s| s.replace('_', " "))).unwrap_or_else(|| "unknown".into())
+}
+
+/// The headline for `e`, now (`asked` as [`expires`]): WARM with its
+/// countdown; COLD, expired or uncached; else `—` and the reason (may have
+/// expired, in amber; no reading yet; couldn't check; the daemon's reason).
+/// Nothing is said cold that the answer doesn't say.
+pub(crate) fn headline(e: Option<&Expiry>, asked: bool, now: Moment) -> Headline {
+    let unknown = |why: String, tone, tip| Headline { word: Word::Unknown, lead: None, of: None, drain: None, why: Some((why, tone)), tip };
+    let Some(e) = e.filter(|_| asked) else {
+        return match asked {
+            false => unknown("can't tell".into(), Tone::Dim, Some(CANT_TELL.to_string())),
+            true => unknown("no reading yet".into(), Tone::Dim, None),
+        };
+    };
+    let c = match e.aged(now) {
+        Ok(c) => c,
+        Err(err) => return unknown(format!("couldn't check ({err})"), Tone::Dim, None),
+    };
+    let tip = Some(render_cache_expiry(&c));
+    let ttl = e.answer.as_ref().ok().and_then(|c| c.proof_ttl_secs);
+    match (c.state, c.reason) {
+        (CacheState::Warm, _) => {
+            let left = e.warm_left(now);
+            Headline {
+                word: Word::Warm,
+                lead: Some(left.map_or_else(|| "warm".into(), clock)),
+                of: left.and(ttl).map(|t| format!("left of {}", self::ttl(t))),
+                drain: left.zip(ttl.filter(|t| *t > 0)).map(|(l, t)| (l.as_secs_f32() / t as f32).clamp(0., 1.)),
+                why: None,
+                tip,
+            }
+        }
+        (CacheState::Unknown, Some(CacheReason::MayHaveExpired)) => unknown("may have expired".into(), Tone::Warn, tip),
+        (CacheState::Cold, Some(CacheReason::Uncached)) => {
+            Headline { word: Word::Cold, lead: None, of: None, drain: None, why: Some(("no cached prefix".into(), Tone::Dim)), tip }
+        }
+        (CacheState::Cold, _) => {
+            Headline { word: Word::Cold, lead: Some("expired".into()), of: ttl.map(|t| format!("ttl {}", self::ttl(t))), drain: None, why: None, tip }
+        }
+        (_, Some(r)) => unknown(reason_words(r), Tone::Dim, tip),
+        (_, None) => unknown("no reading yet".into(), Tone::Dim, tip),
+    }
+}
+
 /// `3:42` under ten minutes, `52m` above; `0:00` at zero.
 pub(crate) fn clock(d: Duration) -> String {
     let s = d.as_secs();

@@ -68,6 +68,7 @@ mod deliver;
 mod demo;
 mod desires;
 mod detail;
+mod dial;
 mod diag;
 mod dnd;
 mod draft_view;

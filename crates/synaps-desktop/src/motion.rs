@@ -1237,6 +1237,16 @@ pub(crate) struct Motion {
     layer: Cell<bool>,
     /// Glyphs whose beat the layer paints, recorded by the app's last paint.
     sites: RefCell<Vec<Site>>,
+    /// The NOW dial's needle ([`crate::dial::Site`]), recorded by the right
+    /// panel's section as it paints (it is drawn apart from the app: an
+    /// app frame neither clears nor records it); none while the section
+    /// draws it itself or is out of sight.
+    pub(crate) dial: Cell<Option<crate::dial::Site>>,
+    /// The needle's paints by the layer (tests, the bench).
+    pub(crate) dial_paints: Cell<u64>,
+    /// Of them, those that asked the layer for another step (the needle
+    /// moving): none at rest.
+    pub(crate) dial_wakes: Cell<u64>,
     /// The next beat the layer's sites change on.
     beat_next: Cell<Option<Instant>>,
     /// Frames the beat layer painted (tests, the bench).
@@ -1621,6 +1631,9 @@ impl Motion {
             woke: Rc::default(),
             layer: Cell::new(false),
             sites: RefCell::default(),
+            dial: Cell::new(None),
+            dial_paints: Cell::new(0),
+            dial_wakes: Cell::new(0),
             beat_next: Cell::new(None),
             layer_paints: Cell::new(0),
             window_paints: Cell::new(0),
@@ -2795,7 +2808,11 @@ impl Motion {
         // refresh, so the cached frame's sites would beat on; the app draws
         // instead, sees low power, and records none (Shady N1). Notified
         // after this frame (a notify while painting draws nothing).
-        if !self.sites.borrow().is_empty() && self.low_power(cx) {
+        let dial = self.dial.get();
+        if (!self.sites.borrow().is_empty() || dial.is_some()) && self.low_power(cx) {
+            if let Some(d) = dial {
+                window.with_content_mask(Some(d.mask), |window| d.still(&mut crate::spinner::WindowPen::new(window, cx, d.origin)));
+            }
             // The frame drew only their boxes: their still poses until it
             // draws them itself.
             for s in self.sites.borrow().iter() {
@@ -2828,6 +2845,19 @@ impl Motion {
                     next = Some(next.map_or(b, |n: u32| n.min(b)));
                 }
             });
+        }
+        // The dial's needle, on the same grid: while it moves, the tick it
+        // next shows a step on (it never wakes the layer at rest).
+        if let Some(d) = dial {
+            self.dial_paints.set(self.dial_paints.get() + 1);
+            let at = self.epoch + crate::spinner::TICK * tick;
+            let wait = window.with_content_mask(Some(d.mask), |window| d.paint(&mut crate::spinner::WindowPen::new(window, cx, d.origin), at));
+            if let Some(w) = wait {
+                self.dial_wakes.set(self.dial_wakes.get() + 1);
+                let n = tick + ((w.as_nanos() / crate::spinner::TICK.as_nanos()) as u32 + u32::from(w.as_nanos() % crate::spinner::TICK.as_nanos() > 0)).max(1);
+                wants = true;
+                next = Some(next.map_or(n, |m: u32| m.min(n)));
+            }
         }
         if wants {
             #[cfg(test)]

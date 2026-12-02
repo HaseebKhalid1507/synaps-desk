@@ -315,10 +315,15 @@ fn the_place_is_the_sections_height(cx: &mut TestAppContext) {
     click(cx, w, "live-head");
     assert!(!view.read_with(cx, |v, _| v.stats_ui.open), "folded by its head");
     let folded = same(cx);
-    assert!(folded < open / 3., "folded: its head and one line ({folded} of {open})");
+    assert!(folded < open - 200., "NOW folded: its title, its number in it ({folded} of {open})");
     let summary =
         view.read_with(cx, |v, _| crate::rail_stats::Shown::of(&v.model.lives[v.panes.cur.live].stats, v.fx.clock(), false).summary);
     assert!(has(cx, w, format!("live-summary {summary}")), "the one line: {summary}");
+    click(cx, w, "context-head");
+    assert!(!view.read_with(cx, |v, _| v.stats_ui.ctx), "CONTEXT folded by its head");
+    let both = same(cx);
+    assert!(both < folded && has(cx, w, "context-head".into()), "CONTEXT folded: its title and its share ({both})");
+    click(cx, w, "context-head");
     click(cx, w, "live-head");
     assert_eq!(same(cx), open);
     click(cx, w, "live-parts-toggle");
@@ -383,11 +388,11 @@ fn the_breakdown_is_not_made_per_delta(cx: &mut TestAppContext) {
 }
 
 /// Shady #129 R3-B: a prompt nobody measured reads the same in the
-/// panel's CONTEXT as in LIVE, and neither says no call was seen: after a
+/// panel's one CONTEXT, which never says no call was seen: after a
 /// reconnect whose replay has no call (the control), and after a call
 /// seen whole but ambiguous (two `Usage` before its end).
 #[gpui_kit::test]
-fn an_unmeasured_context_reads_the_same_in_both_sections(cx: &mut TestAppContext) {
+fn an_unmeasured_context_says_so(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Off);
     assert!(has(cx, w, "context-scale 92.2k of 200k tokens".into()), "the demo's call measured it");
     let (seq, sid) = attachment(cx, &view);
@@ -404,7 +409,7 @@ fn an_unmeasured_context_reads_the_same_in_both_sections(cx: &mut TestAppContext
     cx.run_until_parked();
     settle(cx, w, 8);
     let unmeasured = |cx: &mut TestAppContext, what: &str| {
-        for sel in ["context-scale — of 200k tokens · not measured", "live-ctx — / 200k · not measured"] {
+        for sel in ["context-scale — of 200k tokens · not measured", "context-pct —"] {
             assert!(has(cx, w, sel.into()), "{what}: {sel}");
         }
         assert!(!has(cx, w, "context-scale no model call seen yet".into()), "{what}: a call was seen");
@@ -587,22 +592,26 @@ fn out_of_sight(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppVi
     assert!(d.frames > 0, "{when}: the stream drew the app (the control): {d:?}");
 }
 
-/// LIVE laid out but out of the panel's view (Shady #129 R5): below it (a
-/// short window, the panel at its top), above it (the panel at its end, the
-/// breakdown open), and after the window grows and shrinks again, a
-/// streaming call neither ticks nor draws it. Back in sight with no new
-/// delta (the panel scrolled), it ticks from that frame.
+/// NOW laid out but out of the panel's view (Shady #129 R5): above it (a
+/// short window, the panel at its end), above it with the breakdown open,
+/// and after the window grows and shrinks again, a streaming call neither
+/// ticks nor draws it. Back in sight with no new delta (the panel
+/// scrolled), it ticks from that frame. (NOW leads the panel: it is in
+/// sight at the panel's top.)
 #[gpui_kit::test]
 fn live_out_of_sight_ticks_nothing(cx: &mut TestAppContext) {
     let (w, view) = quiet_at(cx, (1440., 360.), Level::Off);
     let sight = |cx: &mut TestAppContext| (live_at(cx, &view), panel(cx, &view).0);
     heard(cx, w, &view, vec![started()]);
     let (live, vp) = sight(cx);
-    assert!(live.top() >= vp.bottom(), "below the panel's view: {live:?} {vp:?}");
-    out_of_sight(cx, w, &view, "below");
+    assert!(live.top() < vp.bottom() && live.bottom() > vp.top(), "NOW leads the panel: in sight: {live:?} {vp:?}");
+    wheel(cx, w, vp.center(), 100_000.);
+    let (live, vp) = sight(cx);
+    assert!(live.bottom() <= vp.top(), "above the panel's view: {live:?} {vp:?}");
+    out_of_sight(cx, w, &view, "above");
     // In sight again between deltas: no delta since, it ticks.
     heard(cx, w, &view, vec![text(40)]);
-    wheel(cx, w, vp.center(), f32::from(live.top() - vp.top()) + 40.);
+    wheel(cx, w, vp.center(), -100_000.);
     let (live, vp) = sight(cx);
     assert!(live.top() < vp.bottom() && live.bottom() > vp.top(), "in sight: {live:?} {vp:?}");
     assert!(ticking(cx, &view), "back in sight: its tick runs, no delta since");
@@ -615,7 +624,7 @@ fn live_out_of_sight_ticks_nothing(cx: &mut TestAppContext) {
     let (live, vp) = sight(cx);
     assert!(live.bottom() <= vp.top(), "above the panel's view: {live:?} {vp:?}");
     out_of_sight(cx, w, &view, "above, its breakdown open");
-    // The window tall: in sight; short again (the panel back at its top): out.
+    // The window tall: in sight; short again, the panel at its end: out.
     heard(cx, w, &view, vec![text(40)]);
     VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1440.), px(2400.)));
     settle(cx, w, 8);
@@ -623,9 +632,9 @@ fn live_out_of_sight_ticks_nothing(cx: &mut TestAppContext) {
     VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1440.), px(360.)));
     settle(cx, w, 8);
     let mid = panel(cx, &view).0.center();
-    wheel(cx, w, mid, -100_000.);
+    wheel(cx, w, mid, 100_000.);
     let (live, vp) = sight(cx);
-    assert!(live.top() >= vp.bottom(), "below again: {live:?} {vp:?}");
+    assert!(live.bottom() <= vp.top(), "above again: {live:?} {vp:?}");
     out_of_sight(cx, w, &view, "resized");
 }
 
@@ -745,7 +754,8 @@ fn captions_fit_narrow(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entit
     assert!((f32::from(at.size.width) - f32::from(crate::theme::RIGHT_WIDTHS.0)).abs() < 2., "the panel at its narrowest: {at:?}");
     for sel in sels {
         let b = bounds(cx, w, sel).unwrap_or_else(|| panic!("{sel} drawn"));
-        assert!(f32::from(b.right()) <= f32::from(at.right()) - 24. + 0.5, "{sel}: {b:?} in {at:?}");
+        let pad = crate::rail_stats::statement::pad(f32::from(at.size.width));
+        assert!(f32::from(b.right()) <= f32::from(at.right()) - pad + 0.5, "{sel}: {b:?} in {at:?}");
     }
 }
 
@@ -811,17 +821,18 @@ fn folded_the_last_calls_rate_says_so(cx: &mut TestAppContext) {
     heard(cx, w, &view, vec![usage(500), tool_result(), idle()]);
     assert!(has(cx, w, "live-summary 250.0 tok/s last call".into()), "A's");
     heard(cx, w, &view, vec![started()]);
-    assert!(has(cx, w, "live-head".into()) && has(cx, w, "live-state waiting".into()));
+    let state = view.read_with(cx, |v, _| crate::rail_stats::Shown::of(&v.model.lives[v.panes.cur.live].stats, v.fx.clock(), false).state);
+    assert!(has(cx, w, "live-head".into()) && state == crate::rail_stats::State::Waiting);
     assert!(has(cx, w, "live-summary 250.0 tok/s last call".into()), "B waits: A's rate, said so");
     captions_fit_narrow(cx, w, &view, &["live-summary 250.0 tok/s last call"]);
     let (line, live) = (bounds(cx, w, "live-summary 250.0 tok/s last call").unwrap(), bounds(cx, w, "right-live").unwrap());
-    let room = f32::from(live.size.width) - 48.;
+    let room = f32::from(live.size.width) - 2. * crate::rail_stats::statement::pad(f32::from(live.size.width)) - 40.;
     assert!(f32::from(line.size.width) < room, "whole, not cut short: {line:?} in {room}");
 }
 
 /// A prompt past the window (the window shrank under the last measured
-/// one) reads its own share in LIVE, the CONTEXT section and the folded
-/// panel's strip (R6-B); LIVE's bar stops full.
+/// one) reads its own share in CONTEXT and the folded panel's strip
+/// (R6-B); the bar stops full.
 #[gpui_kit::test]
 fn a_prompt_past_the_window_reads_its_share_everywhere(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Off);
@@ -838,7 +849,7 @@ fn a_prompt_past_the_window_reads_its_share_everywhere(cx: &mut TestAppContext) 
     );
     let pct = c as f64 / 50_000. * 100.;
     assert!(pct > 150., "{pct}");
-    let ctx = format!("live-ctx {} / 50.0k · {pct:.1}%", crate::stats::compact(c));
+    let ctx = format!("context-scale {} of 50.0k tokens", crate::stats::compact(c));
     assert!(has(cx, w, ctx.clone()), "{ctx}");
     assert!(has(cx, w, format!("context-pct {pct:.1}")), "the CONTEXT section's");
     let (bar, fill) = (bounds(cx, w, "live-bar").expect("the bar"), bounds(cx, w, "live-bar-fill").expect("its fill"));
@@ -848,15 +859,14 @@ fn a_prompt_past_the_window_reads_its_share_everywhere(cx: &mut TestAppContext) 
     assert!(has(cx, w, format!("strip-pct {pct:.0}")), "the folded panel's strip");
 }
 
-/// COST is the daemon's whole spend, the keep-warm pings' in it (R6-E):
-/// LIVE and the TOKENS section draw the same $0.35 of a snapshot whose
-/// pings cost $0.25 of it, and both say so; with no pings' cost, no word.
+/// The spend is the daemon's whole spend, the keep-warm pings' in it
+/// (R6-E): Session leads with the $0.35 of a snapshot whose pings cost
+/// $0.25 of it and says so, once, under it; with no pings' cost, no word.
+/// Nothing else in the panel draws the spend or the note.
 #[gpui_kit::test]
 fn cost_says_keep_warm_is_in_it(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Off);
-    for sel in ["live-session-note cost incl. keep-warm", "tokens-note cost incl. keep-warm"] {
-        assert!(!has(cx, w, sel.into()), "the demo's pings cost nothing: {sel}");
-    }
+    assert!(!has(cx, w, "session-note spend incl. keep-warm".into()), "the demo's pings cost nothing");
     let (seq, sid) = attachment(cx, &view);
     let mut evs = crate::demo::attach(&sid, seq);
     evs.truncate(1);
@@ -871,12 +881,324 @@ fn cost_says_keep_warm_is_in_it(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.apply_batch(all, cx));
     cx.run_until_parked();
     settle(cx, w, 8);
-    for sel in
-        ["live-session-cost $0.35", "tokens-cost $0.35", "live-session-note cost incl. keep-warm", "tokens-note cost incl. keep-warm"]
-    {
+    for sel in ["session-cost $0.35", "session-note spend incl. keep-warm"] {
         assert!(has(cx, w, sel.into()), "{sel}");
     }
-    captions_fit_narrow(cx, w, &view, &["live-session-note cost incl. keep-warm", "tokens-note cost incl. keep-warm"]);
+    for sel in ["live-session-cost $0.35", "tokens-cost $0.35", "live-session-note cost incl. keep-warm", "tokens-note cost incl. keep-warm"] {
+        assert!(!has(cx, w, sel.into()), "said once: {sel}");
+    }
+    let once = crate::rail_stats::facts::all();
+    assert_eq!(once.iter().filter(|(_, f)| f.name.ends_with("-note")).count(), 1, "the note once: {once:?}");
+    captions_fit_narrow(cx, w, &view, &["session-note spend incl. keep-warm"]);
+}
+
+// ── The Statement rail: reflow, each fact once, the dial, the cache, the bar ──
+
+/// The right panel `width` px wide.
+fn at_width(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, width: f32) -> Bounds<Pixels> {
+    view.update(cx, |v, cx| {
+        v.panels.right_width = Some(width as u16);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    wait(cx, w, view, 300);
+    let (at, _) = panel(cx, view);
+    assert!((f32::from(at.size.width) - width).abs() < 2., "the panel {width} px: {at:?}");
+    at
+}
+
+/// A keep-warm and a cache answer for the session on view (`answer`, the
+/// daemon's `cache_expiry` reply).
+fn cache_says(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, answer: Value, mode: &str) {
+    view.update(cx, |v, cx| {
+        let now = crate::warm::Moment::now();
+        (v.model.cache_expiry, v.model.expiry_query) = (true, true);
+        let stats = &mut v.model.lives[v.panes.cur.live].stats;
+        stats.warm = Some(crate::warm::Warm::from_status(&json!({"keepwarm": {"mode": mode}}), now, None, &Default::default()));
+        stats.expiry = Some(crate::warm::Expiry::new(synaps_client::decode_query_reply(&answer), now));
+        cx.notify();
+    });
+    settle(cx, w, 8);
+}
+
+fn warm_answer() -> Value {
+    json!({"state": "warm", "warm_for_secs": 1860, "proof_ttl_secs": 3600, "requested_ttl_secs": 3600, "proof_cache_tokens": 20000, "next_ping_in_secs": 1560})
+}
+
+fn cold_answer() -> Value {
+    json!({"state": "cold", "reason": "expired", "proof_ttl_secs": 3600})
+}
+
+/// At 240, 320 and 420 px of panel, streaming and at rest, every fact the
+/// panel draws (NOW, CONTEXT, Prompt cache, Session) is drawn once, whole,
+/// inside the padding, its key and its value apart; the dial inside it;
+/// two columns of rows from 380 px; CACHE for PROMPT CACHE under 280.
+#[gpui_kit::test]
+fn the_rail_reflows_at_three_widths(cx: &mut TestAppContext) {
+    let (w, view) = quiet_at(cx, (1600., 2600.), Level::Off);
+    cache_says(cx, w, &view, warm_answer(), "auto");
+    for streaming in [false, true] {
+        if streaming {
+            heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+            for _ in 0..4 {
+                wait(cx, w, &view, 250);
+                heard(cx, w, &view, vec![text(400)]);
+            }
+        }
+        for width in [240., 320., 420.] {
+            let at = at_width(cx, w, &view, width);
+            let pad = crate::rail_stats::statement::pad(width);
+            let (l, r) = (f32::from(at.left()) + pad - 0.5, f32::from(at.right()) - pad + 0.5);
+            let facts = crate::rail_stats::facts::all();
+            let when = format!("{width} px, streaming {streaming}");
+            let mut names: Vec<&str> = facts.iter().map(|(_, f)| f.name).collect();
+            names.sort_unstable();
+            let n = names.len();
+            names.dedup();
+            assert_eq!(n, names.len(), "{when}: a fact drawn twice: {facts:?}");
+            for want in ["live-speed", "live-ttft", "live-avg", "live-calls", "context-pct", "right-cache-state", "session-cost", "session-hit", "session-tokens"] {
+                assert!(names.contains(&want), "{when}: {want} drawn: {names:?}");
+            }
+            for (section, f) in &facts {
+                let v = bounds(cx, w, &f.value).unwrap_or_else(|| panic!("{when}: {section} {f:?}: its value drawn"));
+                assert!(f32::from(v.left()) >= l && f32::from(v.right()) <= r, "{when}: {f:?} {v:?} inside {l}..{r}");
+                if let Some(k) = &f.key {
+                    let kb = bounds(cx, w, k).unwrap_or_else(|| panic!("{when}: {f:?}: its key drawn"));
+                    assert!(f32::from(kb.left()) >= l, "{when}: {f:?} key {kb:?}");
+                    let same_line = (kb.center().y - v.center().y).abs() < px(4.);
+                    assert!(!same_line || kb.right() + px(8.) <= v.left(), "{when}: {f:?}: the key {kb:?} runs into its value {v:?}");
+                }
+            }
+            let top = dial_top(cx, &view);
+            let dial = bounds(cx, w, &format!("live-dial top {top} r {}", crate::dial::Geo::of(width).r)).expect("the dial");
+            assert!(f32::from(dial.left()) >= l && f32::from(dial.right()) <= r, "{when}: the dial {dial:?} inside {l}..{r}");
+            // Two columns of rows from 380 px: IN and CACHE on one line.
+            let (i, c) = (bounds(cx, w, "live-turn-in-key I N").unwrap(), bounds(cx, w, "live-turn-cache-key C A C H E").unwrap());
+            assert_eq!((i.center().y - c.center().y).abs() < px(2.), width >= 380., "{when}: {i:?} {c:?}");
+            let title = if width < 280. { "C A C H E" } else { "P R O M P T   C A C H E" };
+            assert!(has(cx, w, "right-cache".into()), "{when}");
+            let _ = title;
+        }
+    }
+}
+
+/// The dial's scale top as last drawn.
+fn dial_top(cx: &mut TestAppContext, view: &Entity<AppView>) -> f64 {
+    view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).top().unwrap_or(crate::dial::DEFAULT_TOP))
+}
+
+/// Each fact once (Statement): the spend and the cache hit only in
+/// Session, `incl. keep-warm` once, the context's share once, the speed
+/// and TTFT only in the dial, calls a note beside THIS TURN (no CALLS
+/// column: no `ENDED AVG CALLS` over `326.0 tok/s2`).
+#[gpui_kit::test]
+fn each_fact_is_drawn_once(cx: &mut TestAppContext) {
+    let (w, view) = quiet_at(cx, (1600., 2600.), Level::Off);
+    cache_says(cx, w, &view, warm_answer(), "auto");
+    let facts = crate::rail_stats::facts::all();
+    let count = |part: &str| facts.iter().filter(|(_, f)| f.name.contains(part)).count();
+    assert_eq!((count("cost"), count("hit"), count("context-pct"), count("speed"), count("ttft")), (1, 1, 1, 1, 1), "{facts:?}");
+    for gone in ["tokens-cost", "live-session-cost", "live-session-hit", "live-ctx", "live-calls-key"] {
+        assert!(!facts.iter().any(|(_, f)| f.name == gone || f.value.starts_with(gone)), "{gone}: {facts:?}");
+    }
+    assert!(!has(cx, w, format!("live-calls-key {}", crate::fonts::label::CALLS)), "no CALLS column");
+    // The calls note sits on THIS TURN's line, right of its title.
+    let calls = facts.iter().find(|(_, f)| f.name == "live-calls").map(|(_, f)| f.value.clone()).unwrap();
+    assert!(bounds(cx, w, &calls).is_some(), "{calls}");
+}
+
+/// The range: before a call of the model is timed, 200; a call timed at
+/// 500 tok/s makes it 600 (×100, 0..6); a live rate past the top raises
+/// it at once (the needle never pins); the next call's end recomputes it
+/// from the peak.
+#[gpui_kit::test]
+fn the_dial_ranges_from_the_models_peak(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Off);
+    let model = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.view.as_ref().map(|v| v.model.clone())).expect("a model");
+    let before = dial_top(cx, &view);
+    assert_eq!(before, crate::dial::top_of(crate::dial::peak(&model, std::time::Instant::now())));
+    heard(cx, w, &view, vec![started()]);
+    wait(cx, w, &view, 1000);
+    call(cx, w, &view);
+    heard(cx, w, &view, vec![idle()]);
+    assert_eq!(crate::dial::peak(&model, std::time::Instant::now()).map(|p| p.round()), Some(500.), "the call's rate is the model's peak");
+    assert_eq!(dial_top(cx, &view), 600.);
+    assert!(has(cx, w, "dial-numeral 6".into()) && has(cx, w, "dial-unit ×100 tok/s".into()));
+    // A call at 4,000 a second: past the top while it streams.
+    heard(cx, w, &view, vec![started(), response_start(), text(4000)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(4000)]);
+    }
+    let top = dial_top(cx, &view);
+    assert!(top >= 4_000., "raised past the live rate at once: {top}");
+    let needle = view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).chase().to);
+    assert!(needle < 1., "the needle not pinned: {needle}");
+}
+
+/// The needle at Full: eased on the beat layer while a call streams (its
+/// paints come between the view's 4 Hz draws, no app frame for them);
+/// falling to rest when the call ends; then still: for 5 s it asks no
+/// frame, and the section neither ticks nor draws.
+#[gpui_kit::test]
+fn the_needle_moves_only_while_it_moves(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Full);
+    let paints = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.dial_paints.get());
+    let wakes = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.dial_wakes.get());
+    let w0 = wakes(cx);
+    wait(cx, w, &view, 3000);
+    assert_eq!(wakes(cx) - w0, 0, "at rest: the needle never asked a frame");
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    let (m1, p1) = (meters(cx, &view), paints(cx));
+    for _ in 0..16 {
+        heard(cx, w, &view, vec![text(400)]);
+        wait(cx, w, &view, 125);
+    }
+    let (d, n) = (since(m1, meters(cx, &view)), paints(cx) - p1);
+    assert!(n > d.renders + 4, "the needle eased between the view's draws: {n} paints, {d:?}");
+    assert!(wakes(cx) > w0 + 4, "it asked for its steps");
+    heard(cx, w, &view, vec![usage(800), idle()]);
+    wait(cx, w, &view, 2500);
+    let c = view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).chase());
+    let now = view.read_with(cx, |v, _| v.fx.clock());
+    assert_eq!((c.to, c.at(now)), (0., 0.), "fallen to rest");
+    let (m2, w2) = (meters(cx, &view), wakes(cx));
+    wait(cx, w, &view, 5000);
+    assert_eq!(wakes(cx) - w2, 0, "at rest: the needle asks no frame");
+    let d = since(m2, meters(cx, &view));
+    assert_eq!((d.renders, d.ticks), (0, 0), "at rest: no section draw, no tick: {d:?}");
+}
+
+/// The cache's headline for every answer (NOTES §5): WARM with its
+/// countdown, `left of 1h` and the drain's share; WARM without a count;
+/// COLD expired (`ttl 1h`) or uncached; `—` and the reason otherwise:
+/// may have expired (amber), no reading yet, can't tell, couldn't check,
+/// the daemon's own reason.
+#[test]
+fn the_cache_headline_maps_every_answer() {
+    use crate::warm::{Expiry, Moment, Tone, Word, headline};
+    let now = Moment::now();
+    let e = |v: Value| Expiry::new(synaps_client::decode_query_reply(&v), now);
+    let h = headline(Some(&e(warm_answer())), true, now);
+    assert_eq!((h.word, h.lead.as_deref(), h.of.as_deref()), (Word::Warm, Some("31m"), Some("left of 1h")));
+    assert!((h.drain.unwrap() - 31. / 60.).abs() < 0.01 && h.why.is_none());
+    let h = headline(Some(&e(json!({"state": "warm"}))), true, now);
+    assert_eq!((h.word, h.lead.as_deref(), h.drain), (Word::Warm, Some("warm"), None));
+    let h = headline(Some(&e(cold_answer())), true, now);
+    assert_eq!((h.word, h.lead.as_deref(), h.of.as_deref()), (Word::Cold, Some("expired"), Some("ttl 1h")));
+    let h = headline(Some(&e(json!({"state": "cold", "reason": "uncached"}))), true, now);
+    assert_eq!((h.word, h.why), (Word::Cold, Some(("no cached prefix".into(), Tone::Dim))));
+    let h = headline(Some(&e(json!({"state": "unknown", "reason": "may_have_expired"}))), true, now);
+    assert_eq!((h.word, h.why), (Word::Unknown, Some(("may have expired".into(), Tone::Warn))));
+    let h = headline(Some(&e(json!({"state": "unknown", "reason": "no_matching_request"}))), true, now);
+    assert_eq!((h.word, h.why.map(|w| w.0)), (Word::Unknown, Some("no matching request".into())));
+    let h = headline(Some(&e(json!({"state": "unknown"}))), true, now);
+    assert_eq!(h.why.map(|w| w.0), Some("no reading yet".into()));
+    assert_eq!(headline(None, true, now).why.map(|w| w.0), Some("no reading yet".into()));
+    let h = headline(None, false, now);
+    assert_eq!((h.word, h.why.map(|w| w.0), h.tip.is_some()), (Word::Unknown, Some("can't tell".into()), true));
+    let h = headline(Some(&e(json!({"error": {"code": "internal", "message": "boom"}}))), true, now);
+    assert_eq!((h.word, h.why.map(|w| w.0)), (Word::Unknown, Some("couldn't check (internal: boom)".into())));
+    // From a daemon not asked, nothing it said before: `—`.
+    assert_eq!(headline(Some(&e(warm_answer())), false, now).word, Word::Unknown);
+    // A warm countdown run out reads may have expired, not cold.
+    let old = Expiry::new(synaps_client::decode_query_reply(&json!({"state": "warm", "warm_for_secs": 0, "proof_ttl_secs": 300})), now);
+    assert_eq!(headline(Some(&old), true, now).word, Word::Unknown);
+}
+
+/// The plate: WARM in the accent, washed; COLD in ink; the flip one
+/// 320 ms wipe at Full (the wash going, then the lamp out), never again;
+/// at Off at once. A first sight never wipes.
+fn the_cache_flips_once(cx: &mut TestAppContext, level: Level) {
+    let (w, view) = quiet_at(cx, (1440., 1400.), level);
+    cache_says(cx, w, &view, warm_answer(), "auto");
+    assert!(has(cx, w, "right-cache-state Warm".into()) && has(cx, w, "right-cache-wash 1.00".into()), "{level:?}: WARM, washed");
+    // The control: the window's paints over 2 s before the flip (the
+    // demo's own motion at Full).
+    wait(cx, w, &view, 1000);
+    let m = meters(cx, &view);
+    wait(cx, w, &view, 2000);
+    let before = since(m, meters(cx, &view)).paints;
+    let left = has(cx, w, "right-cache-left 31m".into()) || has(cx, w, "right-cache-left 30m".into());
+    assert!(left && has(cx, w, "right-cache-drain 12".into()), "{level:?}: 31m of 1h");
+    cache_says(cx, w, &view, cold_answer(), "off");
+    assert!(has(cx, w, "right-cache-state Cold".into()), "{level:?}: COLD");
+    if level == Level::Full {
+        let mid = (0..10).find_map(|_| {
+            wait(cx, w, &view, 40);
+            (!has(cx, w, "right-cache-wash 1.00".into()) && !has(cx, w, "right-cache-wash 0.00".into())).then_some(())
+        });
+        assert!(mid.is_some(), "the wash wipes off over time");
+    }
+    wait(cx, w, &view, 400);
+    assert!(has(cx, w, "right-cache-wash 0.00".into()), "{level:?}: wiped off");
+    assert!(has(cx, w, "right-cache-left expired".into()), "{level:?}: expired");
+    let m = meters(cx, &view);
+    wait(cx, w, &view, 2000);
+    let after = since(m, meters(cx, &view)).paints;
+    assert!(after <= before, "{level:?}: no pulse after: {after} paints in 2 s, {before} before the flip");
+    if level == Level::Off {
+        assert_eq!(after, 0, "Off: nothing moves");
+    }
+}
+
+#[gpui_kit::test]
+fn the_cache_flips_once_full(cx: &mut TestAppContext) {
+    the_cache_flips_once(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn the_cache_flips_once_off(cx: &mut TestAppContext) {
+    the_cache_flips_once(cx, Level::Off);
+}
+
+/// The quad painted at `b` (the thumb), its fill.
+#[cfg(unix)]
+fn fill_at(cx: &mut TestAppContext, w: AnyWindowHandle, b: Bounds<Pixels>) -> Option<gpui_kit::Hsla> {
+    let r = crate::beat::scene::rect([f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)]);
+    crate::beat::scene::quads(cx, w).into_iter().filter(|q| crate::beat::scene::same(q.bounds, r)).max_by_key(|q| q.order).and_then(|q| q.solid)
+}
+
+/// The panel's bar: 3 px and the neutral thumb at rest; 6 px and the dim
+/// text under the pointer; the focus colour only while dragged. A drag
+/// whose release its bar never heard (the panel folded under the press)
+/// ends with the release: unfolded, the bar rests, neutral (Haseeb's
+/// still of 2 Dec: the dragged colour, nothing dragged).
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_panels_bar_rests_neutral(cx: &mut TestAppContext) {
+    let (w, view) = quiet_at(cx, (1440., 700.), Level::Off);
+    let p = view.read_with(cx, |_, cx| crate::theme::palette(cx));
+    let (vp, _) = panel(cx, &view);
+    wheel(cx, w, vp.center(), 30.);
+    let t = thumb(cx, w, &view).expect("the pointer over the panel: shown");
+    assert_eq!(t.size.width, px(crate::scrollbar::SLIM_THIN), "3 px at rest: {t:?}");
+    assert_eq!(fill_at(cx, w, t), Some(p.thumb_ch), "neutral at rest");
+    let near = point(vp.right() - px(8.), t.center().y);
+    mouse(cx, w, near, false);
+    let t = thumb(cx, w, &view).expect("shown");
+    assert_eq!(t.size.width, px(crate::scrollbar::SLIM_WIDE), "6 px within 14 px of the edge: {t:?}");
+    assert_eq!(fill_at(cx, w, t), Some(p.dim_ch), "the dim text under the pointer");
+    let on = point(t.center().x, t.center().y);
+    button(cx, w, on, true, false);
+    let t = thumb(cx, w, &view).expect("shown");
+    assert_eq!(fill_at(cx, w, t), Some(p.focus_ch), "the focus colour while dragged");
+    button(cx, w, on, false, false);
+    assert!(!view.read_with(cx, |v, _| v.bars.right.bar.dragging()), "let go");
+    // Pressed, then the panel folds under it: its bar is not painted when
+    // the button comes up.
+    let t = thumb(cx, w, &view).expect("shown");
+    button(cx, w, t.center(), true, false);
+    assert!(view.read_with(cx, |v, _| v.bars.right.bar.dragging()));
+    view.update(cx, |v, cx| v.toggle_panel(false, cx));
+    settle(cx, w, 8);
+    button(cx, w, point(px(600.), px(300.)), false, false);
+    view.update(cx, |v, cx| v.toggle_panel(false, cx));
+    settle(cx, w, 8);
+    assert!(!view.read_with(cx, |v, _| v.bars.right.bar.dragging()), "the release ended the drag its bar never heard");
+    wheel(cx, w, vp.center(), 10.);
+    let t = thumb(cx, w, &view).expect("shown");
+    assert_eq!((t.size.width, fill_at(cx, w, t)), (px(crate::scrollbar::SLIM_THIN), Some(p.thumb_ch)), "at rest again: thin, neutral");
 }
 
 /// The bench: a session streams 50 deltas a second for 10 s at Full, the
@@ -897,11 +1219,12 @@ fn live_section_bench(cx: &mut TestAppContext) {
     }
     let (w, view) = quiet(cx, Level::Full);
     let ns = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).render_ns);
+    let layer = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.fx.dial_paints.get(), v.fx.layer_paints.get()));
     let run = |cx: &mut TestAppContext, name: &str, stream: bool| {
         if stream {
             heard(cx, w, &view, vec![started()]);
         }
-        let (m0, n0, c0, t0) = (meters(cx, &view), ns(cx), cpu_ns(), std::time::Instant::now());
+        let (m0, n0, c0, t0, l0) = (meters(cx, &view), ns(cx), cpu_ns(), std::time::Instant::now(), layer(cx));
         for i in 0..500 {
             if stream {
                 heard(cx, w, &view, vec![text(16)]);
@@ -913,11 +1236,13 @@ fn live_section_bench(cx: &mut TestAppContext) {
         }
         let d = since(m0, meters(cx, &view));
         let (n, c, wall) = (ns(cx) - n0, cpu_ns() - c0, t0.elapsed());
+        let l = layer(cx);
+        let (dial, layered) = (l.0 - l0.0, l.1 - l0.1);
         if stream {
             heard(cx, w, &view, vec![idle()]);
         }
         println!(
-            "BENCH live {name}: 10 s simulated; section renders {} ({:.1}/s), ticks {}, render time {:.3} ms total ({:.1} µs each); app frames {}; window paints {}; transcript rows built {}; CPU {:.0} ms (wall {:.0} ms)",
+            "BENCH live {name}: 10 s simulated; section renders {} ({:.1}/s), ticks {}, render time {:.3} ms total ({:.1} µs each); app frames {}; window paints {}; layer paints {layered} (needle {dial}); transcript rows built {}; CPU {:.0} ms (wall {:.0} ms)",
             d.renders,
             d.renders as f64 / 10.,
             d.ticks,

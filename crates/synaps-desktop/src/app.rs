@@ -2504,6 +2504,9 @@ pub struct AppView {
     pub(crate) rail_stats: Option<Entity<crate::rail_stats::RailStats>>,
     pub(crate) stats_slot: Rc<crate::rail_stats::Slot>,
     pub(crate) stats_ui: crate::rail_stats::Ui,
+    /// The Prompt cache section's state as last drawn, for its store, the
+    /// state before it and when it flipped: the WARM wash's one wipe.
+    pub(crate) cache_seen: Cell<Option<(crate::live::LiveId, crate::warm::Word, crate::warm::Word, Instant)>>,
     /// Each view pane's width, as its pane's draw laid it out
     /// ([`crate::views::pane_slot`]).
     pub(crate) view_width: [f32; 2],
@@ -3270,6 +3273,7 @@ impl AppView {
             rail_stats: None,
             stats_slot: Default::default(),
             stats_ui: Default::default(),
+            cache_seen: Cell::new(None),
             view_width: [0.; 2],
             view_height: [0.; 2],
             seg_places: Default::default(),
