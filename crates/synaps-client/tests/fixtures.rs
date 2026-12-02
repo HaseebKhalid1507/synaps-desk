@@ -685,6 +685,54 @@ fn notes_survive_refolds() {
     assert_eq!(texts(&t), rows);
 }
 
+/// A re-attach's replay adds no note the transcript already shows. A note
+/// knows its event by the envelope (`seq`, `ts`), and the replay is the
+/// same envelopes again (SynapsCLI keeps a turn's events, the finished
+/// turn's too, until the next one starts). Text says nothing: the same
+/// words steered twice are two events, two notes. A transcript that never
+/// showed them (another session's tab, a fresh window) gets each once; an
+/// event with a `seq` seen before at another time (an actor made anew
+/// numbers from 0 again) is another event.
+#[test]
+fn a_replay_adds_no_note_already_shown() {
+    use serde_json::json;
+    let a = attached("attached_history.json");
+    let env = |seq: u64, ts: &str, event: serde_json::Value| json!({"session_id": a.meta.id, "seq": seq, "ts": ts, "event": event});
+    let steer = |text: &str| json!({"ev": "steered", "text": text, "delivered": true});
+    let turn = vec![
+        env(100, "2026-12-02T05:20:25Z", steer("faster")),
+        env(101, "2026-12-02T05:20:26Z", steer("faster")),
+        env(102, "2026-12-02T05:20:27Z", json!({"ev": "system_notice", "text": "parked: background shells closed"})),
+        env(103, "2026-12-02T05:20:28Z", json!({"ev": "stream", "event": {"kind": "session", "session": "done"}})),
+    ];
+    let notes = |t: &Transcript| t.items().iter().filter(|i| i.is_note()).map(|i| i.text.clone()).collect::<Vec<_>>();
+    let shown = ["steered: faster", "steered: faster", "parked: background shells closed"];
+    let mut t = Transcript::new();
+    t.load_attached(&a).unwrap();
+    for e in &turn {
+        let mut frame = e.clone();
+        frame["type"] = json!("event");
+        let DaemonFrame::Event(e) = decode_frame(&frame.to_string()).unwrap() else { panic!() };
+        t.apply_seq(&e.decode().unwrap(), e.seq, &e.ts, &EventMeta::of(&e.event));
+    }
+    assert_eq!(notes(&t), shown);
+    let mut v: serde_json::Value = serde_json::from_str(fixture("attached_history.json").trim()).unwrap();
+    v["replay"] = json!(turn);
+    let DaemonFrame::Attached(again) = decode_frame(&v.to_string()).unwrap() else { panic!() };
+    let rows = texts(&t);
+    for _ in 0..3 {
+        t.load_attached(&again).unwrap();
+        assert_eq!(texts(&t), rows, "a re-attach: the same rows");
+    }
+    let mut fresh = Transcript::new();
+    fresh.load_attached(&again).unwrap();
+    assert_eq!(notes(&fresh), shown, "never shown: each once");
+    v["replay"] = json!([env(100, "2026-12-02T06:00:00Z", steer("faster"))]);
+    let DaemonFrame::Attached(anew) = decode_frame(&v.to_string()).unwrap() else { panic!() };
+    t.load_attached(&anew).unwrap();
+    assert_eq!(notes(&t).len(), 4, "seq 100 at another time: another event");
+}
+
 /// M4: an abort leaves no tool "running" and nothing streaming.
 #[test]
 fn abort_settles_tools() {

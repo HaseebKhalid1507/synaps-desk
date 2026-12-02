@@ -2,6 +2,13 @@
 
 Commit hashes are this repository's (`synaps-desk`). PR numbers other than synaps-desk#N are those of the archived `synaps-desktop` repository this history was rewritten from.
 
+## Since 9afde22
+
+A re-attach's replay no longer repeats notes (synaps-desk, Haseeb's desk on avante, 2026-12-02: one steer, `steered:` five times).
+
+- New `Transcript::apply_seq(event, seq, ts, meta)`: `apply_with` of the event sent as envelope `seq` (`Event::Session`'s). A notice or error it adds keeps the envelope (`seq`, `ts`) of its event (with a `ts`). `load_attached` to the same session keeps the transcript's notes, as before, and its replay (applied with each envelope's `seq`) now adds no note for an event whose note is already kept. Before, each re-attach (a tab coming back, a dropped link) added the replayed turn's notes again: SynapsCLI keeps a turn's events (`turn_replay`, `Steered` and subagent notices among them) until the next turn starts, the finished turn's too, so an idle session's every attach repeated them. Matched by the envelope, never by text: the same words steered twice are two notes. A note added without a `seq` or `ts` (`apply`, `apply_at`, `apply_with`) is matched by nothing, as before.
+- Tests: `tests/fixtures.rs` `a_replay_adds_no_note_already_shown`.
+
 ## Since 9ffcb83
 
 Account state from the daemon's auth broker (`synaps auth state`, SynapsCLI origin/dev `013d1c4`). Additive only.
