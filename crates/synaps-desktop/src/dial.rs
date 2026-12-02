@@ -264,7 +264,11 @@ const HUB: f32 = 12.;
 /// The readouts: the odometer's and the trip's heights, and between.
 pub(crate) const ODO_H: f32 = 20.;
 pub(crate) const TRIP_H: f32 = 16.;
-const READ_GAP: f32 = 6.;
+const READ_GAP: f32 = 4.;
+/// The odometer's caption (whose rate it reads): its line, and its
+/// widest (`no call boundaries`: 18 mono characters at 12 px).
+pub(crate) const CAP_H: f32 = 16.;
+pub(crate) const CAP_W: f32 = 18. * 0.6 * 12.;
 
 /// The dial's box: its radius (the ticks' outer ends), width and height.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -285,9 +289,8 @@ impl Geo {
         } else {
             104.
         };
-        let cy = M + r;
-        let h = cy + 0.5 * r + 2. + ODO_H / 2. + READ_GAP + TRIP_H + 4.;
-        Geo { r, w: 2. * (r + M), h: h.round() }
+        let g = Geo { r, w: 2. * (r + M), h: 0. };
+        Geo { h: (g.trip_y() + TRIP_H + 4.).round(), ..g }
     }
 
     /// Fewer numerals.
@@ -327,8 +330,20 @@ impl Geo {
         self.centre().1 + 0.5 * self.r + 2.
     }
 
+    /// The caption's top: under the odometer, where its widest clears the
+    /// sweep's feet. They run down the ends' rays (as far out as down,
+    /// give or take their 3 px): it sits where the rays are wider than it,
+    /// or under the band's last segment, whichever is higher.
+    pub(crate) fn cap_y(&self) -> f32 {
+        let cy = self.centre().1;
+        let under_odo = self.odo_y() + ODO_H / 2. + 2.;
+        let inside = cy + CAP_W / 2. + 3. + 3.;
+        let under_feet = cy + std::f32::consts::FRAC_1_SQRT_2 * (self.r + 3. + 4.) + 1.5 + 3.;
+        under_odo.max(inside.min(under_feet)).ceil()
+    }
+
     pub(crate) fn trip_y(&self) -> f32 {
-        self.odo_y() + ODO_H / 2. + READ_GAP
+        self.cap_y() + CAP_H + READ_GAP
     }
 
     /// The needle: its length from the hub, its tail behind it.

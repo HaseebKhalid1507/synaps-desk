@@ -213,6 +213,46 @@ fn the_geometry_reads_at_every_width() {
         // The ticks' ends at the sweep's ends clear the trip readout.
         let (ex, ey) = g.at(0., g.r);
         assert!(ex < trip[0] || ey < trip[1], "{w}: the 0 tick clear of the trip");
+        // The odometer's caption (whose rate: `last call`, `live`, ...),
+        // its widest whole: under the odometer, over the trip, clear of
+        // the needle at rest, the numerals and every tick and band segment
+        // (each a bar along its angle, 2 px of margin).
+        let cap = [cx - CAP_W / 2., g.cap_y(), cx + CAP_W / 2., g.cap_y() + CAP_H];
+        assert!(cap[1] >= odo[3] && cap[3] <= trip[1], "{w}: between the readouts: {cap:?}");
+        assert!(cap[0] >= 0. && cap[2] <= g.w, "{w}: inside the box: {cap:?}");
+        for k in 0..=40 {
+            let f = k as f32 / 40.;
+            let (x, y) = (cx + (tx - cx) * f, cy + (ty - cy) * f);
+            assert!(
+                !(x > cap[0] - 2. && x < cap[2] + 2. && y > cap[1] - 2. && y < cap[3] + 2.),
+                "{w}: the needle at rest over the caption"
+            );
+        }
+        for (f, t) in scale(800., g.narrow()).labels {
+            let (x, y) = g.at(f, g.numeral_r());
+            assert!(!(x - 8. < cap[2] && x + 8. > cap[0] && y - 8. < cap[3] && y + 8. > cap[1]), "{w}: numeral {t} over the caption");
+        }
+        // A bar: from `from` along `(ux, uy)` for `len`, `half` px each side.
+        let clear = |from: (f32, f32), (ux, uy): (f32, f32), len: f32, half: f32, what: String| {
+            for i in 0..=20 {
+                for j in [-1., 0., 1.] {
+                    let s = len * i as f32 / 20.;
+                    let (x, y) = (from.0 + ux * s - uy * j * half, from.1 + uy * s + ux * j * half);
+                    let over = x > cap[0] - 2. && x < cap[2] + 2. && y > cap[1] - 2. && y < cap[3] + 2.;
+                    assert!(!over, "{w}: the {what} over the caption at ({x}, {y}): {cap:?}");
+                }
+            }
+        };
+        let sc = scale(800., g.narrow());
+        let all = sc.majors() * sc.subs;
+        for i in 0..=all {
+            let f = f64::from(i) / f64::from(all);
+            let a = Geo::angle(f);
+            let (ux, uy) = (a.sin(), -a.cos());
+            clear(g.at(f, g.r - MAJOR_LEN), (ux, uy), MAJOR_LEN, 1.25, format!("tick at {f}"));
+            let (bx, by) = g.at(f, g.r + 3.);
+            clear((bx + uy * 4., by - ux * 4.), (-uy, ux), 8., 1.5, format!("band at {f}"));
+        }
         // The unit plate between the hub and the top numeral.
         let (_, uy) = g.unit_at();
         assert!(uy < cy - HUB && uy > cy - g.numeral_r() + 8., "{w}");

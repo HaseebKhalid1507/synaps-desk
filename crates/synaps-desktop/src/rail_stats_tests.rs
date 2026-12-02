@@ -395,19 +395,7 @@ fn the_breakdown_is_not_made_per_delta(cx: &mut TestAppContext) {
 fn an_unmeasured_context_says_so(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Off);
     assert!(has(cx, w, "context-scale 92.2k of 200k tokens".into()), "the demo's call measured it");
-    let (seq, sid) = attachment(cx, &view);
-    let mut evs = crate::demo::attach(&sid, seq);
-    evs.truncate(1);
-    if let Some(synaps_client::Event::Attached { attached, reconnect, .. }) = evs.first_mut() {
-        attached.streaming = false;
-        attached.replay.clear();
-        *reconnect = true;
-    }
-    let mut all = vec![synaps_client::Event::Reattaching { attach_seq: seq, session_id: sid, reason: "the link dropped".into() }];
-    all.extend(evs);
-    view.update(cx, |v, cx| v.apply_batch(all, cx));
-    cx.run_until_parked();
-    settle(cx, w, 8);
+    reattached(cx, w, &view);
     let unmeasured = |cx: &mut TestAppContext, what: &str| {
         for sel in ["context-scale — of 200k tokens · not measured", "context-pct —"] {
             assert!(has(cx, w, sel.into()), "{what}: {sel}");
@@ -759,6 +747,124 @@ fn captions_fit_narrow(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entit
     }
 }
 
+/// The keys' widths the layout reckons with ([`crate::rail_stats::statement::key_w`])
+/// are at least the keys' as shaped in the display face they're drawn in:
+/// what is said to fit beside one does.
+#[gpui_kit::test]
+fn a_key_is_no_wider_than_reckoned(cx: &mut TestAppContext) {
+    use crate::fonts::label::*;
+    let (w, _view) = quiet(cx, Level::Off);
+    let keys = [
+        NOW,
+        CONTEXT,
+        PROMPT_CACHE,
+        CACHE,
+        SESSION,
+        FILES,
+        TTFT,
+        TURN_AVG,
+        ENDED_AVG,
+        THIS_TURN,
+        LAST_TURN,
+        IN,
+        OUT,
+        WRITE,
+        CACHE_HIT,
+        KEEP_WARM,
+        PINGS,
+        SPENT,
+        NEXT_PING,
+        TOKENS,
+        REQUESTS,
+    ];
+    for key in keys {
+        let shaped = cx
+            .update_window(w, |_, window, _| {
+                let run = gpui_kit::TextRun {
+                    len: key.len(),
+                    font: gpui_kit::Font { weight: gpui_kit::FontWeight::SEMIBOLD, ..gpui_kit::font(crate::fonts::DISPLAY) },
+                    color: gpui_kit::Hsla::default(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                f32::from(window.text_system().shape_line(key.into(), px(crate::fonts::size::D_S), &[run], None).width)
+            })
+            .expect("the window");
+        assert!(shaped <= crate::rail_stats::statement::key_w(key), "{key}: {shaped} px");
+    }
+}
+
+/// `text`, as drawn where `sel` says it: the element `{sel} {text}` is as
+/// wide as the words shaped in the mono face at `size` (the words, whole,
+/// not a label on a box), inside the panel's padding.
+fn says(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, sel: &str, text: &str, size: f32) {
+    let b = bounds(cx, w, &format!("{sel} {text}")).unwrap_or_else(|| panic!("{sel} {text}: drawn"));
+    let shaped = cx
+        .update_window(w, |_, window, _| {
+            let run = gpui_kit::TextRun {
+                len: text.len(),
+                font: gpui_kit::font(crate::fonts::MONO),
+                color: gpui_kit::Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(window.text_system().shape_line(text.to_string().into(), px(size), &[run], None).width)
+        })
+        .expect("the window");
+    assert!((f32::from(b.size.width) - shaped).abs() < 1., "{sel} {text}: {b:?} holds the words ({shaped} px)");
+    let (at, _) = panel(cx, view);
+    let pad = crate::rail_stats::statement::pad(f32::from(at.size.width));
+    let (l, r) = (f32::from(at.left()) + pad - 0.5, f32::from(at.right()) - pad + 0.5);
+    assert!(f32::from(b.left()) >= l && f32::from(b.right()) <= r, "{sel} {text}: {b:?} inside {l}..{r}");
+}
+
+const META: f32 = crate::fonts::size::META;
+
+/// The panel keeps the section's place at its height.
+fn place(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    let slot = bounds(cx, w, "right-live-slot").expect("the panel keeps its place");
+    let live = bounds(cx, w, "right-live").expect("the section is drawn");
+    assert_eq!(slot, live, "drawn where its place is, as tall");
+    view.read_with(cx, |v, _| assert_eq!(v.stats_slot.bounds(), Some(slot)));
+}
+
+/// Every fact and word the panel `width` px wide draws (NOW, CONTEXT,
+/// Prompt cache, Session) inside its padding; the section in its place.
+fn inside(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, width: f32, when: &str) {
+    let (at, _) = panel(cx, view);
+    let pad = crate::rail_stats::statement::pad(width);
+    let (l, r) = (f32::from(at.left()) + pad - 0.5, f32::from(at.right()) - pad + 0.5);
+    for (section, f) in crate::rail_stats::facts::all() {
+        let v = bounds(cx, w, &f.value).unwrap_or_else(|| panic!("{width} {when}: {section} {f:?}: its value drawn"));
+        assert!(f32::from(v.left()) >= l && f32::from(v.right()) <= r, "{width} {when}: {f:?} {v:?} inside {l}..{r}");
+    }
+    for sel in ["live-head", "context-head"] {
+        let b = bounds(cx, w, sel).unwrap_or_else(|| panic!("{sel}"));
+        assert!(f32::from(b.right()) <= r, "{width} {when}: {sel} {b:?}");
+    }
+    place(cx, w, view);
+}
+
+/// A reconnect whose replay holds no call: nothing timed, the context not
+/// measured (its window known).
+fn reattached(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    let (seq, sid) = attachment(cx, view);
+    let mut evs = crate::demo::attach(&sid, seq);
+    evs.truncate(1);
+    if let Some(synaps_client::Event::Attached { attached, reconnect, .. }) = evs.first_mut() {
+        attached.streaming = false;
+        attached.replay.clear();
+        *reconnect = true;
+    }
+    let mut all = vec![synaps_client::Event::Reattaching { attach_seq: seq, session_id: sid, reason: "the link dropped".into() }];
+    all.extend(evs);
+    view.update(cx, |v, cx| v.apply_batch(all, cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
 /// A call of 500 tokens: its start and first output now, 4 more outputs
 /// 250 ms apart, its `Usage` and its tool (500 a second).
 fn call(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
@@ -786,20 +892,106 @@ fn a_running_turn_says_its_figures_are_its_ended_calls(cx: &mut TestAppContext) 
     assert!(has(cx, w, "live-calls 2".into()), "B begun, waiting");
     assert!(has(cx, w, format!("live-avg-key {}", label::ENDED_AVG)), "the average: A's, said so");
     assert!(has(cx, w, "live-avg 500.0 tok/s".into()));
-    assert!(has(cx, w, "live-turn-note ended calls".into()), "the turn's figures: A's, said so");
+    says(cx, w, &view, "live-turn-scope", "ended calls", META);
     assert!(has(cx, w, "live-turn-in 1.2k".into()) && has(cx, w, "live-turn-out 500".into()));
+    // The odometer still reads A's rate, and says so.
+    assert!(has(cx, w, "live-state waiting".into()) && has(cx, w, "live-speed 500.0".into()), "B waits: A's rate");
+    says(cx, w, &view, "live-speed-scope", "last call", META);
     heard(cx, w, &view, vec![text(400)]);
     wait(cx, w, &view, 250);
     heard(cx, w, &view, vec![text(400)]);
     assert!(has(cx, w, "live-state streaming".into()) && has(cx, w, "live-calls 2".into()), "B streams");
-    assert!(has(cx, w, "live-turn-note ended calls + ≈ open".into()), "OUT holds B's estimate");
+    says(cx, w, &view, "live-turn-scope", "ended calls + ≈ open", META);
+    says(cx, w, &view, "live-speed-scope", "live", META);
+    assert!(!has(cx, w, "live-turn-scope ended calls".into()) && !has(cx, w, "live-speed-scope last call".into()), "one each");
     assert!(has(cx, w, format!("live-avg-key {}", label::ENDED_AVG)));
-    captions_fit_narrow(cx, w, &view, &["live-turn-note ended calls + ≈ open"]);
+    captions_fit_narrow(cx, w, &view, &["live-turn-scope ended calls + ≈ open", "live-speed-scope live"]);
+    says(cx, w, &view, "live-turn-scope", "ended calls + ≈ open", META);
+    place(cx, w, &view);
     heard(cx, w, &view, vec![usage(100), idle()]);
     assert!(has(cx, w, "live-calls 2".into()), "B counted once");
     assert!(has(cx, w, format!("live-avg-key {}", label::TURN_AVG)), "the turn's");
     for note in ["ended calls", "ended calls + ≈ open"] {
-        assert!(!has(cx, w, format!("live-turn-note {note}")), "the turn over: no caption");
+        assert!(!has(cx, w, format!("live-turn-scope {note}")), "the turn over: no caption");
+    }
+    says(cx, w, &view, "live-speed-scope", "last call", META);
+    place(cx, w, &view);
+}
+
+/// A stream with no call boundaries (no `ResponseStart`: its rate the
+/// stream's, never a call's): `stream` under the odometer while it runs;
+/// then `no call boundaries`, `—` and no rate, open and folded, whole at
+/// the panel's narrowest (folded: under NOW's title).
+#[gpui_kit::test]
+fn an_unbounded_stream_says_whose_rate(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Off);
+    captions_fit_narrow(cx, w, &view, &[]);
+    heard(cx, w, &view, vec![started()]);
+    wait(cx, w, &view, 600);
+    heard(cx, w, &view, vec![text(400)]);
+    for _ in 0..4 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    assert!(has(cx, w, "live-state streaming".into()), "it streams");
+    says(cx, w, &view, "live-speed-scope", "stream", META);
+    assert!(!has(cx, w, "live-speed-scope live".into()), "not a call's estimate");
+    heard(cx, w, &view, vec![idle()]);
+    assert!(has(cx, w, "live-speed —".into()), "no call's rate");
+    says(cx, w, &view, "live-speed-scope", "no call boundaries", META);
+    click(cx, w, "live-head");
+    says(cx, w, &view, "live-summary", "— tok/s no call boundaries", META);
+    let (head, line) = (bounds(cx, w, "live-head").unwrap(), bounds(cx, w, "live-summary — tok/s no call boundaries").unwrap());
+    assert!(line.top() >= head.bottom(), "under the title: {line:?} {head:?}");
+    place(cx, w, &view);
+}
+
+/// The states a new session or a provider starts in, at 240, 262, 263,
+/// 280, 320 and 420 px: no call timed yet, the context not measured, no
+/// window size; open and folded. Every word whole inside the padding (the
+/// context's words two lines where one won't hold them, the folded rate
+/// under NOW's title), the panel's place the section's height.
+#[gpui_kit::test]
+fn the_unknown_states_fit_every_width(cx: &mut TestAppContext) {
+    use crate::rail_stats::summary_size;
+    let (w, view) = quiet_at(cx, (1600., 2600.), Level::Off);
+    reattached(cx, w, &view);
+    for width in [240., 262., 263., 280., 320., 420.] {
+        at_width(cx, w, &view, width);
+        says(cx, w, &view, "live-speed-scope", "no call timed yet", META);
+        if width < 263. {
+            says(cx, w, &view, "context-scale", "— of 200k tokens", META);
+            says(cx, w, &view, "context-scale-why", "not measured", META);
+        } else {
+            says(cx, w, &view, "context-scale", "— of 200k tokens · not measured", META);
+            assert!(!has(cx, w, "context-scale-why not measured".into()), "{width}: one line");
+        }
+        inside(cx, w, &view, width, "open, nothing timed or measured");
+    }
+    click(cx, w, "live-head");
+    for width in [240., 279., 280., 320.] {
+        at_width(cx, w, &view, width);
+        let t = "— tok/s no call timed yet";
+        says(cx, w, &view, "live-summary", t, summary_size(width));
+        let (head, line) = (bounds(cx, w, "live-head").unwrap(), bounds(cx, w, &format!("live-summary {t}")).unwrap());
+        let below = line.top() >= head.bottom();
+        assert_eq!(below, width < 279., "{width}: {line:?} {head:?}");
+        inside(cx, w, &view, width, "folded, nothing timed");
+    }
+    click(cx, w, "live-head");
+    let model = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.view.as_ref().expect("a view").model.clone());
+    let no_window = json!({"ev": "setting_changed", "applied": {"setting": "model", "ok": true,
+        "view": {"model": model, "thinking_level": "off", "reasoning_level": "off", "context_window": 0}}});
+    heard(cx, w, &view, vec![no_window]);
+    for width in [240., 420.] {
+        at_width(cx, w, &view, width);
+        if width < 241. {
+            says(cx, w, &view, "context-scale", "not measured", META);
+            says(cx, w, &view, "context-scale-why", "no window size", META);
+        } else {
+            says(cx, w, &view, "context-scale", "not measured · no window size", META);
+        }
+        inside(cx, w, &view, width, "no window size");
     }
 }
 
@@ -987,9 +1179,9 @@ fn the_rail_reflows_at_three_widths(cx: &mut TestAppContext) {
             // Two columns of rows from 380 px: IN and CACHE on one line.
             let (i, c) = (bounds(cx, w, "live-turn-in-key I N").unwrap(), bounds(cx, w, "live-turn-cache-key C A C H E").unwrap());
             assert_eq!((i.center().y - c.center().y).abs() < px(2.), width >= 380., "{when}: {i:?} {c:?}");
-            let title = if width < 280. { "C A C H E" } else { "P R O M P T   C A C H E" };
-            assert!(has(cx, w, "right-cache".into()), "{when}");
-            let _ = title;
+            let (title, other) =
+                if width < 280. { ("C A C H E", "P R O M P T   C A C H E") } else { ("P R O M P T   C A C H E", "C A C H E") };
+            assert!(has(cx, w, format!("title {title}")) && !has(cx, w, format!("title {other}")), "{when}: {title}");
         }
     }
 }

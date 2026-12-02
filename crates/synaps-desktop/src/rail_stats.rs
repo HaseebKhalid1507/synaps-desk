@@ -99,10 +99,14 @@ impl Default for Ui {
 pub(crate) enum Line {
     /// NOW's title: its state word, or folded its one number.
     Head,
+    /// Folded, its one number and whose, under the title (too wide beside it).
+    Summary,
     Dial,
     /// The turn's average, the ghost's square before its key.
     Avg,
     TurnHead,
+    /// A running turn's figures' scope, under its title.
+    TurnScope,
     /// The turn's tokens' line `i` (two a line in two columns).
     Turn(usize),
     /// Between the sections: the rule.
@@ -110,6 +114,8 @@ pub(crate) enum Line {
     CtxHead,
     Bar,
     Scale,
+    /// The context's words' second line: why not more (too wide as one).
+    ScaleWhy,
     Toggle,
     Stack,
     /// The breakdown's row `i`.
@@ -119,12 +125,56 @@ pub(crate) enum Line {
     Note,
 }
 
+/// What the lines hang on besides the folds: what is said and how wide
+/// it can be.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Fit {
+    /// A turn runs: its figures' scope under THIS TURN.
+    pub(crate) scope: bool,
+    /// Folded, NOW's rate and whose take their own line.
+    pub(crate) summary_below: bool,
+    /// The context's words take two lines: the count, then why not more.
+    pub(crate) ctx_split: bool,
+}
+
+impl Fit {
+    /// For `sh` in a panel `w` px wide. Each holds while its words do (a
+    /// rate's digits never move a line: it is measured at its widest).
+    pub(crate) fn of(sh: &Shown, w: f32) -> Fit {
+        let room = w - 2. * statement::pad(w);
+        let note = sh.speed_note.trim_start_matches("≈ ");
+        let widest = if matches!(note, NONE_TIMED | NO_BOUNDS) { format!("{DASH} tok/s {note}") } else { format!("≈00000 tok/s {note}") };
+        let beside = statement::key_w(crate::fonts::label::NOW) + statement::KEY_GAP + statement::value_w(&widest, summary_size(w));
+        Fit {
+            scope: !sh.turn_note.is_empty(),
+            summary_below: beside > room,
+            ctx_split: sh.ctx_why.is_some_and(|why| statement::value_w(&widest_ctx(why), size::META) > room),
+        }
+    }
+}
+
+/// The context's qualified words at their widest (a count at five places).
+fn widest_ctx(why: &str) -> String {
+    if why == NOT_MEASURED { format!("{DASH} of 00.0k tokens · {why}") } else { format!("00.0k tokens · {why}") }
+}
+
+/// The folded summary's size: a note's under 280 px, a value's from 280.
+pub(crate) fn summary_size(w: f32) -> f32 {
+    if w < 280. { size::META } else { statement::VALUE }
+}
+
 /// The view's lines for a panel `w` px wide, each with its top margin and
 /// height.
-pub(crate) fn plan(ui: Ui, window: bool, parts: Option<&Breakdown>, w: f32) -> Vec<(Line, f32, f32)> {
+pub(crate) fn plan(ui: Ui, window: bool, parts: Option<&Breakdown>, w: f32, fit: Fit) -> Vec<(Line, f32, f32)> {
     let mut v = vec![(Line::Head, 0., LINE)];
+    if !ui.open && fit.summary_below {
+        v.push((Line::Summary, 4., LINE));
+    }
     if ui.open {
         v.extend([(Line::Dial, 12., Geo::of(w).h), (Line::Avg, 10., ROW), (Line::TurnHead, 14., LINE)]);
+        if fit.scope {
+            v.push((Line::TurnScope, 0., LINE));
+        }
         let lines = 4usize.div_ceil(statement::cols(w));
         v.extend((0..lines).map(|i| (Line::Turn(i), if i == 0 { 6. } else { 0. }, ROW)));
     }
@@ -135,7 +185,11 @@ pub(crate) fn plan(ui: Ui, window: bool, parts: Option<&Breakdown>, w: f32) -> V
     if window {
         v.push((Line::Bar, 12., BAR));
     }
-    v.extend([(Line::Scale, 8., LINE), (Line::Toggle, 6., TOGGLE)]);
+    v.push((Line::Scale, 8., LINE));
+    if fit.ctx_split {
+        v.push((Line::ScaleWhy, 0., LINE));
+    }
+    v.push((Line::Toggle, 6., TOGGLE));
     if let Some(b) = parts.filter(|_| ui.parts) {
         v.push((Line::Stack, 8., STACK));
         for (i, r) in b.rows.iter().enumerate() {
@@ -195,10 +249,10 @@ pub(crate) mod statement {
         if w >= 380. { 2 } else { 1 }
     }
 
-    /// A display key's width (the tracked caps, measured in the embedded
-    /// face: at most 5 px a character at 12 px).
+    /// A display key's width, at most (the tracked caps at 12 px, measured
+    /// in the embedded face: at most 6 px a character).
     pub(crate) fn key_w(key: &str) -> f32 {
-        5. * key.chars().count() as f32
+        6. * key.chars().count() as f32
     }
 
     /// A mono value's width (0.6 em a character).
@@ -218,7 +272,13 @@ pub(crate) mod statement {
     /// A section's title line: its title, and at its right its one number
     /// (`lead`, mono, in its colour) or what it holds.
     pub(crate) fn head(title: &'static str, lead: Option<Div>, p: &Palette) -> Div {
-        h_flex().w_full().h(px(16.)).items_center().child(display(title, size::D_S, p.header).flex_none()).child(spacer()).children(lead)
+        h_flex()
+            .w_full()
+            .h(px(16.))
+            .items_center()
+            .child(display(title, size::D_S, p.header).flex_none().debug_selector(move || format!("title {title}")))
+            .child(spacer())
+            .children(lead)
     }
 
     /// A value as drawn: mono, an estimate's `≈` dim before it.
@@ -345,6 +405,17 @@ const DASH: &str = "—";
 /// estimate in OUT.
 const ENDED: &str = "ended calls";
 const ENDED_OPEN: &str = "ended calls + ≈ open";
+/// Whose rate the odometer reads (`≈`: an estimate, drawn before it).
+const LIVE: &str = "≈ live";
+const STREAM: &str = "≈ stream";
+const LAST: &str = "last call";
+const NO_BOUNDS: &str = "no call boundaries";
+const NONE_TIMED: &str = "no call timed yet";
+/// Every one, as the odometer's caption says it.
+pub(crate) const SPEED_NOTES: [&str; 5] = [LIVE, STREAM, LAST, NO_BOUNDS, NONE_TIMED];
+/// The context's words' qualifications.
+const NOT_MEASURED: &str = "not measured";
+const NO_WINDOW: &str = "no window size";
 /// The session's spend is the daemon's whole spend: the keep-warm pings'
 /// in it. Said once, under it.
 pub(crate) const COST_NOTE: &str = "spend incl. keep-warm";
@@ -416,12 +487,15 @@ pub(crate) struct Shown {
     pub(crate) calls: String,
     /// The turn running (`THIS TURN`) or the last.
     pub(crate) turn_label: &'static str,
-    /// The turn's figures' scope (THIS TURN's tooltip).
+    /// The turn's figures' scope (said under THIS TURN while it runs).
     pub(crate) turn_note: &'static str,
     /// In, out, cache read, cache write; out may be `≈` (a call streaming).
     pub(crate) turn: [String; 4],
-    /// `88.2k of 200k tokens`, or why not.
+    /// `88.2k of 200k tokens`, or why not: as one line, and in its parts
+    /// (the count, and why not more).
     pub(crate) ctx: String,
+    pub(crate) ctx_count: String,
+    pub(crate) ctx_why: Option<&'static str>,
     pub(crate) ratio: Option<f64>,
     pub(crate) summary: String,
 }
@@ -449,12 +523,12 @@ impl Shown {
         // second; an unbounded call's is the stream's, said so); else the
         // last call's real rate, or none to be had.
         let (speed, speed_note, speed_est) = match (live, p.latest) {
-            (true, _) if p.call_unbounded() => (rate(p.rate(now)), "≈ stream", true),
-            (true, _) => (rate(p.rate(now)), "≈ live", true),
-            (false, Latest::Timed(r)) => (rate(Some(r)), "last call", false),
-            (false, Latest::Untimed) => (rate(None), "last call", false),
-            (false, Latest::Unbounded) => (rate(None), "no call boundaries", false),
-            (false, Latest::None) => (rate(None), "no call timed yet", false),
+            (true, _) if p.call_unbounded() => (rate(p.rate(now)), STREAM, true),
+            (true, _) => (rate(p.rate(now)), LIVE, true),
+            (false, Latest::Timed(r)) => (rate(Some(r)), LAST, false),
+            (false, Latest::Untimed) => (rate(None), LAST, false),
+            (false, Latest::Unbounded) => (rate(None), NO_BOUNDS, false),
+            (false, Latest::None) => (rate(None), NONE_TIMED, false),
         };
         let turn = p.turn().filter(|t| t.whole);
         let ttft = match (waiting, turn.and_then(|t| t.ttft)) {
@@ -502,11 +576,15 @@ impl Shown {
         let ratio = s.context_ratio();
         // As the measure stands: no call's prompt measured (none seen, or
         // none told apart), not "no call".
-        let ctx = match (s.context, window) {
-            (Some(c), Some(w)) => format!("{} of {} tokens", compact(c), compact(w)),
-            (Some(c), None) => format!("{} tokens · no window size", compact(c)),
-            (None, Some(w)) => format!("— of {} tokens · not measured", compact(w)),
-            (None, None) => "not measured · no window size".into(),
+        let (ctx_count, ctx_why) = match (s.context, window) {
+            (Some(c), Some(w)) => (format!("{} of {} tokens", compact(c), compact(w)), None),
+            (Some(c), None) => (format!("{} tokens", compact(c)), Some(NO_WINDOW)),
+            (None, Some(w)) => (format!("{DASH} of {} tokens", compact(w)), Some(NOT_MEASURED)),
+            (None, None) => (NOT_MEASURED.into(), Some(NO_WINDOW)),
+        };
+        let ctx = match ctx_why {
+            Some(why) => format!("{ctx_count} · {why}"),
+            None => ctx_count.clone(),
         };
         let lead = if speed_est { format!("≈{} tok/s", speed.trim()) } else { format!("{} tok/s", speed.trim()) };
         // Whose rate, as the dial says it (`live`, `last call`, ...): a
@@ -527,10 +605,18 @@ impl Shown {
             turn_note,
             turn,
             ctx,
+            ctx_count,
+            ctx_why,
             ratio,
             summary,
         }
     }
+}
+
+/// Folded NOW's one line: the rate, and whose.
+fn summary(sh: &Shown, w: f32, p: &Palette) -> Div {
+    let t = sh.summary.clone();
+    mono(sh.summary.clone(), summary_size(w), p.prose_ch).flex_none().debug_selector(move || format!("live-summary {t}"))
 }
 
 /// A part's colour: the theme's own roles.
@@ -592,7 +678,8 @@ impl AppView {
     pub(crate) fn live_slot(&self, live: LiveId, faded: bool, w: f32) -> AnyElement {
         let s = &self.model.lives[live].stats;
         let parts = (self.stats_ui.ctx && self.stats_ui.parts).then(|| s.breakdown());
-        let h = height(&plan(self.stats_ui, window_known(s), parts.as_deref(), w));
+        let fit = Fit::of(&Shown::of(s, self.fx.clock(), faded), w);
+        let h = height(&plan(self.stats_ui, window_known(s), parts.as_deref(), w, fit));
         self.stats_slot.of.set(Some((live, faded, w)));
         let slot = self.stats_slot.clone();
         div()
@@ -902,7 +989,8 @@ impl RailStats {
         let p = &p;
         let shown = Shown::of(s, now, faded);
         let parts = (ui.ctx && ui.parts).then(|| s.breakdown());
-        let lines = plan(ui, window_known(s), parts.as_deref(), w);
+        let fit = Fit::of(&shown, w);
+        let lines = plan(ui, window_known(s), parts.as_deref(), w, fit);
         let pad = statement::pad(w);
         facts::begin("live");
         let gauge = ui.open.then(|| {
@@ -926,7 +1014,7 @@ impl RailStats {
             let row = h_flex().w_full().flex_none().mt(px(mt)).h(px(h)).items_center();
             let el = match line {
                 Line::Dial => row.justify_center().children(gauge.take()).into_any_element(),
-                _ => self.line(line, row, &shown, parts.as_deref(), ui, (w, pad), p, &full, cx),
+                _ => self.line(line, row, &shown, parts.as_deref(), (ui, fit), (w, pad), p, &full, cx),
             };
             col = col.child(el);
         }
@@ -1034,6 +1122,15 @@ impl RailStats {
         if sh.speed_est {
             d = d.child(at(cx0 - ODO_W / 2. - 8., g.odo_y(), 12., dial::ODO_H).child(mono("≈", size::META, p.dim_ch)));
         }
+        // Under it, whose rate it reads (its `≈` is the odometer's): the
+        // live call's in the accent.
+        let scope = note.trim_start_matches("≈ ");
+        facts::drawn("live-speed-scope", None, scope);
+        let color = if sh.state == State::Streaming { p.acc } else { p.dim_ch };
+        d = d.child(
+            at(cx0, g.cap_y() + dial::CAP_H / 2., dial::CAP_W, dial::CAP_H)
+                .child(mono(scope, size::META, color).flex_none().debug_selector(move || format!("live-speed-scope {scope}"))),
+        );
         let ttft = sh.ttft.clone();
         facts::drawn("live-ttft", None, &ttft);
         d = d.child(
@@ -1054,7 +1151,7 @@ impl RailStats {
         row: Div,
         sh: &Shown,
         parts: Option<&Breakdown>,
-        ui: Ui,
+        (ui, fit): (Ui, Fit),
         (w, pad): (f32, f32),
         p: &Palette,
         full: &Palette,
@@ -1068,7 +1165,9 @@ impl RailStats {
                     .cursor_pointer()
                     .child(section(label::NOW, p).flex_none())
                     .child(statement::spacer());
-                let r = if ui.open {
+                let r = if fit.summary_below && !ui.open {
+                    r
+                } else if ui.open {
                     let word = sh.state.word();
                     let color = match sh.state {
                         State::Streaming => p.acc,
@@ -1078,12 +1177,12 @@ impl RailStats {
                     r.child(mono(word, size::META, color).flex_none().debug_selector(move || format!("live-state {word}")))
                 } else {
                     // Folded: its one number, and whose.
-                    let t = sh.summary.clone();
-                    let size = if w < 280. { size::META } else { statement::VALUE };
-                    r.child(mono(sh.summary.clone(), size, p.prose_ch).flex_none().debug_selector(move || format!("live-summary {t}")))
+                    r.child(summary(sh, w, p))
                 };
                 r.on_click(cx.listener(|this, _, _, cx| this.toggle(false, cx))).into_any_element()
             }
+            // Too wide beside the title: under it, on the value's side.
+            Line::Summary => row.justify_end().child(summary(sh, w, p)).into_any_element(),
             Line::Dial => row.into_any_element(),
             Line::Avg => {
                 let (key, v) = (sh.avg_label, sh.avg.clone());
@@ -1110,14 +1209,16 @@ impl RailStats {
                     row.id("live-turn").child(display(sh.turn_label, size::D_S, p.prose_ch).flex_none()).child(statement::spacer()).child(
                         mono(calls_note(&calls), size::META, p.dim_ch).flex_none().debug_selector(move || format!("live-calls {calls}")),
                     );
-                // The figures' scope, in words: the row's tooltip.
-                match sh.turn_note {
-                    "" => r.into_any_element(),
-                    note => r
-                        .debug_selector(move || format!("live-turn-note {note}"))
-                        .tooltip(move |window, cx| crate::overlay::tip(format!("This turn's figures: its {note}"), window, cx))
-                        .into_any_element(),
-                }
+                r.into_any_element()
+            }
+            // A running turn's figures' scope, said under its title.
+            Line::TurnScope => {
+                let note = sh.turn_note;
+                facts::drawn("live-turn-scope", None, note);
+                row.id("live-turn-scope")
+                    .child(mono(note, size::META, p.dim_ch).flex_none().debug_selector(move || format!("live-turn-scope {note}")))
+                    .tooltip(move |window, cx| crate::overlay::tip(format!("This turn's figures: its {note}"), window, cx))
+                    .into_any_element()
             }
             Line::Turn(i) => {
                 const KEYS: [&str; 4] = [label::IN, label::OUT, label::CACHE, label::WRITE];
@@ -1164,14 +1265,19 @@ impl RailStats {
                 .child(div().h_full().w(relative(fill(sh.ratio))).bg(gauge(sh.ratio, p)).debug_selector(|| "live-bar-fill".into()))
                 .into_any_element(),
             Line::Scale => {
-                let t = sh.ctx.clone();
+                let t = if fit.ctx_split { sh.ctx_count.clone() } else { sh.ctx.clone() };
                 facts::drawn("context-scale", None, &t);
                 let hot = sh.ratio.is_some_and(|r| r >= HOT);
+                let shown = t.clone();
                 row.child(
-                    mono(sh.ctx.clone(), size::META, if hot { p.err_ch } else { p.dim_ch })
-                        .debug_selector(move || format!("context-scale {t}")),
+                    mono(t, size::META, if hot { p.err_ch } else { p.dim_ch }).debug_selector(move || format!("context-scale {shown}")),
                 )
                 .into_any_element()
+            }
+            Line::ScaleWhy => {
+                let why = sh.ctx_why.unwrap_or_default();
+                facts::drawn("context-scale-why", None, why);
+                row.child(mono(why, size::META, p.dim_ch).debug_selector(move || format!("context-scale-why {why}"))).into_any_element()
             }
             Line::Toggle => row
                 .id("right-live-parts")
@@ -1254,7 +1360,10 @@ impl RailStats {
 mod tests {
     use serde_json::json;
 
-    use super::{BAR, LINE, Line, PAD_B, PAD_T, PART, ROW, STACK, TOGGLE, Ui, avg, calls_note, fill, height, plan, rate, secs, statement};
+    use super::{
+        BAR, DASH, ENDED_OPEN, Fit, LAST, LINE, LIVE, Line, NO_BOUNDS, NO_WINDOW, NONE_TIMED, NOT_MEASURED, PAD_B, PAD_T, PART, ROW,
+        SPEED_NOTES, STACK, STREAM, Shown, State, TOGGLE, Ui, avg, calls_note, fill, height, plan, rate, secs, statement,
+    };
     use crate::contents::breakdown;
     use crate::dial::Geo;
 
@@ -1299,17 +1408,39 @@ mod tests {
     #[test]
     fn the_plan_is_the_height() {
         for w in [240., 320., 420.] {
-            let open = plan(Ui::default(), true, None, w);
+            let open = plan(Ui::default(), true, None, w, Fit::default());
             let turn = if w >= 380. { 2. } else { 4. } * ROW;
             let ctx = 12. + BAR + 8. + LINE + 6. + TOGGLE;
             let want = LINE + 12. + Geo::of(w).h + 10. + ROW + 14. + LINE + 6. + turn + PAD_B + 1. + PAD_T + LINE + ctx;
             assert_eq!(height(&open), PAD_T + PAD_B + want, "{w}");
-            let no_window = plan(Ui::default(), false, None, w);
+            let no_window = plan(Ui::default(), false, None, w, Fit::default());
             assert_eq!(height(&open) - height(&no_window), 12. + BAR, "{w}: no window size: no bar");
-            let now_shut = plan(Ui { open: false, ..Ui::default() }, true, None, w);
+            let now_shut = plan(Ui { open: false, ..Ui::default() }, true, None, w, Fit::default());
             assert_eq!(height(&open) - height(&now_shut), 12. + Geo::of(w).h + 10. + ROW + 14. + LINE + 6. + turn, "{w}");
-            let both = plan(Ui { open: false, ctx: false, parts: true }, true, None, w);
+            let both = plan(Ui { open: false, ctx: false, parts: true }, true, None, w, Fit::default());
             assert_eq!(height(&both), PAD_T + PAD_B + LINE + PAD_B + 1. + PAD_T + LINE, "{w}: two titles");
+            // What is said and how wide: a running turn's scope a line under
+            // THIS TURN; the folded summary a line under the title; the
+            // context's words two lines.
+            let all = Fit { scope: true, summary_below: true, ctx_split: true };
+            let scoped = plan(Ui::default(), true, None, w, Fit { scope: true, ..Fit::default() });
+            assert_eq!(height(&scoped) - height(&open), LINE, "{w}: the turn's scope");
+            let i = scoped.iter().position(|(l, ..)| *l == Line::TurnScope).expect("scoped");
+            assert_eq!((scoped[i - 1].0, scoped[i + 1].0), (Line::TurnHead, Line::Turn(0)), "{w}: under THIS TURN");
+            let split = plan(Ui::default(), true, None, w, Fit { ctx_split: true, ..Fit::default() });
+            assert_eq!(height(&split) - height(&open), LINE, "{w}: the context's words, two lines");
+            let i = split.iter().position(|(l, ..)| *l == Line::ScaleWhy).expect("split");
+            assert_eq!(split[i - 1].0, Line::Scale, "{w}: why under the count");
+            assert_eq!(
+                height(&plan(Ui::default(), true, None, w, Fit { summary_below: true, ..Fit::default() })),
+                height(&open),
+                "open: no summary"
+            );
+            let below = plan(Ui { open: false, ..Ui::default() }, true, None, w, Fit { summary_below: true, ..Fit::default() });
+            assert_eq!(height(&below) - height(&now_shut), 4. + LINE, "{w}: the summary under the title");
+            assert_eq!(below[1].0, Line::Summary);
+            let shut_all = plan(Ui { open: false, ctx: false, parts: false }, false, None, w, all);
+            assert_eq!(height(&shut_all) - height(&both), 4. + LINE, "{w}: folded: no scope, no split");
         }
         let mut c = crate::contents::Contents::default();
         c.reset(&[
@@ -1318,14 +1449,83 @@ mod tests {
             json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x".repeat(99)}]}),
         ]);
         let b = breakdown(&c, Some(100), Some(1000));
-        let open = plan(Ui::default(), true, None, 320.);
-        let parts = plan(Ui { parts: true, ..Ui::default() }, true, Some(&b), 320.);
+        let open = plan(Ui::default(), true, None, 320., Fit::default());
+        let parts = plan(Ui { parts: true, ..Ui::default() }, true, Some(&b), 320., Fit::default());
         let rows = b.rows.len() + b.top.len();
         assert_eq!(height(&parts) - height(&open), 8. + STACK + 8. + PART * rows as f32 + 6. + LINE);
         assert!(parts.contains(&(Line::Top(0), 0., PART)));
         // CONTEXT folded with its breakdown open: folded.
-        let shut = plan(Ui { open: true, ctx: false, parts: true }, true, Some(&b), 320.);
+        let shut = plan(Ui { open: true, ctx: false, parts: true }, true, Some(&b), 320., Fit::default());
         assert!(!shut.iter().any(|(l, ..)| matches!(l, Line::Toggle | Line::Stack | Line::Part(_))));
+    }
+
+    /// What takes a line of its own, by width: the folded summary beside
+    /// NOW while its widest fits (the rate at five places: its digits never
+    /// move a line), under it for the rateless notes at 240 and 280 px;
+    /// the context's qualified words two lines under 280 px; a running
+    /// turn's scope always. The odometer's caption takes every note whole.
+    #[test]
+    fn what_takes_a_line_by_width() {
+        let shown = |note: &'static str, ctx: (Option<u64>, Option<u64>), running: bool| {
+            let (ctx_count, ctx_why) = match ctx {
+                (Some(c), Some(w)) => (format!("{} of {} tokens", compact(c), compact(w)), None),
+                (Some(c), None) => (format!("{} tokens", compact(c)), Some(NO_WINDOW)),
+                (None, Some(w)) => (format!("{DASH} of {} tokens", compact(w)), Some(NOT_MEASURED)),
+                (None, None) => (NOT_MEASURED.to_string(), Some(NO_WINDOW)),
+            };
+            let ctx = ctx_why.map_or_else(|| ctx_count.clone(), |why| format!("{ctx_count} · {why}"));
+            Shown {
+                state: State::Idle,
+                speed: rate(None),
+                speed_note: note,
+                speed_est: false,
+                live: None,
+                ttft: DASH.into(),
+                avg: DASH.into(),
+                avg_v: None,
+                avg_label: crate::fonts::label::TURN_AVG,
+                calls: DASH.into(),
+                turn_label: crate::fonts::label::LAST_TURN,
+                turn_note: if running { ENDED_OPEN } else { "" },
+                turn: std::array::from_fn(|_| DASH.into()),
+                ctx,
+                ctx_count,
+                ctx_why,
+                ratio: None,
+                summary: String::new(),
+            }
+        };
+        // Beside NOW (at most 30 px, 12 apart): 208 px of room at 240 (12 px
+        // mono), 247 at 279, 240 at 280 (13 px), 280 at 320.
+        for (w, bounds, timed) in
+            [(240., true, true), (279., false, false), (280., true, false), (320., false, false), (420., false, false)]
+        {
+            for note in [LIVE, STREAM, LAST] {
+                assert!(!Fit::of(&shown(note, (None, None), false), w).summary_below, "{w} {note}: beside");
+            }
+            assert_eq!(Fit::of(&shown(NO_BOUNDS, (None, None), false), w).summary_below, bounds, "{w} {NO_BOUNDS}");
+            assert_eq!(Fit::of(&shown(NONE_TIMED, (None, None), false), w).summary_below, timed, "{w} {NONE_TIMED}");
+        }
+        // The widest qualified words: 29 characters (no window size: 209 px)
+        // and 32 (not measured: 231 px), whatever the count's digits.
+        for (w, no_window, unmeasured) in
+            [(240., true, true), (241., false, true), (262., false, true), (263., false, false), (280., false, false), (420., false, false)]
+        {
+            for ctx in [(Some(185_000), None), (Some(18_500), None), (None, None)] {
+                assert_eq!(Fit::of(&shown(LAST, ctx, false), w).ctx_split, no_window, "{w} {ctx:?}");
+            }
+            for ctx in [(None, Some(200_000)), (None, Some(1_000_000))] {
+                assert_eq!(Fit::of(&shown(LAST, ctx, false), w).ctx_split, unmeasured, "{w} {ctx:?}");
+            }
+        }
+        for w in [240., 420.] {
+            assert!(!Fit::of(&shown(LAST, (Some(1_850_000), Some(2_000_000)), false), w).ctx_split, "{w}: a count alone, one line");
+            assert!(Fit::of(&shown(LAST, (None, None), true), w).scope && !Fit::of(&shown(LAST, (None, None), false), w).scope);
+        }
+        for note in SPEED_NOTES {
+            let scope = note.trim_start_matches("≈ ");
+            assert!(statement::value_w(scope, size::META) <= dial::CAP_W, "{scope}: whole under the odometer");
+        }
     }
 
     /// Padding and columns by width (NOTES §1): 16 / 20 / 24 px, two
