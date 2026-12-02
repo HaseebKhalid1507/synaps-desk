@@ -392,8 +392,7 @@ fn a_read_from_before_a_hide_never_lands() {
         readings: Vec::new(),
         cancelled: false,
     };
-    let mut a = Accounts::default();
-    a.source = Some(Arc::new(Nothing));
+    let mut a = Accounts { source: Some(Arc::new(Nothing)), ..Default::default() };
     a.shown(true);
     let g = a.landed(report(AVANTE).0, 0).unwrap();
     assert!(a.read_due(at(0)));
