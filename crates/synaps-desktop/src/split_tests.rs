@@ -8231,6 +8231,33 @@ fn a_worker_tab_dragged_to_another_panes_centre_moves_and_ctrl_copies(cx: &mut T
     let _ = client.shutdown();
 }
 
+/// A worker tab copied while a page waits (its worker's rows changed
+/// since the last frame): the copy builds its own list whole, from the
+/// view as it is (the page pended for it is no slip), and the pane it came
+/// from keeps its list and takes the page as ever.
+#[gpui_kit::test]
+fn a_worker_tab_copied_while_a_page_waits_builds_its_own_list(cx: &mut TestAppContext) {
+    let (window, view, client, _a, _kept, tab, _top) = scout_and_two_panes(cx, "copy-worker-page");
+    let (p0, p1) = view.read_with(cx, |v, _| (v.reading_order()[0], v.reading_order()[1]));
+    view.update(cx, |v, cx| {
+        let live = v.panes.cur.live;
+        let ev: synaps_client::protocol::SessionEvent =
+            serde_json::from_value(json!({"ev": "system_notice", "text": "a page"})).expect("an event");
+        v.model.lives[live].watch.worker_mut("sa_2").expect("its view").transcript.apply(&ev);
+        v.move_tab_to(tab, p0, p1, None, true, cx);
+    });
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    for id in [p1, p0] {
+        let (focus, in_tab, _, rows, items) = scout_in(cx, &view, id);
+        assert_eq!((focus.as_deref(), in_tab), (Some("sa_2"), true), "pane {id:?} on the scout's view");
+        assert_eq!(rows, items, "pane {id:?}'s list has every item of it, the page's too");
+    }
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
 /// The scout's tab dragged to its own pane's right edge splits it there
 /// and moves into the new pane.
 #[gpui_kit::test]
