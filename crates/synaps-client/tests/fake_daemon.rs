@@ -87,6 +87,8 @@ struct Opts {
     /// Lists `saved_sessions` but cannot read the sessions dir: `Error`.
     /// With `pages`: every page is a `catalog_page` with `error`.
     saved_error: bool,
+    /// With `saved_error`: the error names the sessions dir (a path).
+    saved_path: bool,
     /// `Welcome.features` lists `session_page` and answers `catalog_page`
     /// from [`catalog`].
     pages: bool,
@@ -113,7 +115,16 @@ struct Opts {
     /// With `pages`: a page's reply waits until the next `auth_state` is
     /// answered, then follows it.
     hold_pages: bool,
+    /// Answers the first `auth_state` with the daemon's refusal naming a
+    /// credential store under a home directory called `…catalog_page`
+    /// (Shady #136 Round 2), then avante's report.
+    auth_route: bool,
 }
+
+/// [`Opts::auth_route`]'s refusal: the pinned daemon's own wording
+/// (`daemon/conn.rs` `auth state: {e}` over `auth/storage.rs`'s path).
+const ROUTE_LEAK: &str =
+    "auth state: credential error: Failed to read /home/SENTINEL_catalog_page/.synaps-cli/auth.json: Permission denied (os error 13)";
 
 /// An older daemon's reply to `auth_state` (`daemon/conn.rs` `Read::Bad`
 /// over serde's unknown-variant error), as one with pages and rename would
@@ -255,12 +266,12 @@ impl Fake {
                         match f["type"].as_str() {
                             Some("sessions") => write(&w, json!({"type": "session_list", "sessions": []})).await,
                             Some("saved_sessions") if opts.saved && opts.saved_error => {
-                                write(
-                                    &w,
-                                    json!({"type": "error", "session_id": null,
-                                    "message": "saved sessions: Permission denied (os error 13)"}),
-                                )
-                                .await;
+                                let message = if opts.saved_path {
+                                    "saved sessions: Failed to read /home/SENTINEL_HOME/.synaps-cli/sessions: Permission denied (os error 13)"
+                                } else {
+                                    "saved sessions: Permission denied (os error 13)"
+                                };
+                                write(&w, json!({"type": "error", "session_id": null, "message": message})).await;
                             }
                             Some("saved_sessions") if opts.saved => {
                                 let mut list: Value = serde_json::from_str(fixture("saved_session_list.json").trim()).unwrap();
@@ -288,8 +299,12 @@ impl Fake {
                                 write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": "not a list"})).await;
                             }
                             Some("catalog_page") if opts.pages && opts.saved_error => {
-                                write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": [], "error": "saved sessions: Permission denied (os error 13)"}))
-                                    .await;
+                                let error = if opts.saved_path {
+                                    "saved sessions: Failed to read /home/SENTINEL_HOME/.synaps-cli/sessions: Permission denied (os error 13)"
+                                } else {
+                                    "saved sessions: Permission denied (os error 13)"
+                                };
+                                write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": [], "error": error})).await;
                             }
                             Some("catalog_page") if opts.pages && opts.hold_pages => held = Some(catalog_reply(&f)),
                             Some("catalog_page") if opts.pages => {
@@ -325,7 +340,9 @@ impl Fake {
                                 auth_asks += 1;
                                 let reply = if opts.auth_leaks {
                                     leaky_auth_reply(auth_asks)
-                                } else if !opts.auth {
+                                } else if opts.auth_route && auth_asks == 1 {
+                                    json!({"type": "error", "session_id": null, "message": ROUTE_LEAK})
+                                } else if !opts.auth && !opts.auth_route {
                                     json!({"type": "error", "session_id": null, "message": OLD_AUTH})
                                 } else if f["account"] == "zzz" {
                                     json!({"type": "error", "session_id": null, "message": "auth state: unknown account `zzz`"})
@@ -2232,7 +2249,7 @@ async fn cache_expiry_is_not_sent_to_a_daemon_without_the_feature() {
 
 /// What a daemon may put in an error or a report that no screen may show:
 /// a home directory, a credential store's path, an account, a token.
-const LEAK: &str = "/home/SENTINEL_HOME/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
+const LEAK: &str = "/home/SENTINEL_catalog_page/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
 
 /// `auth_leaks`' `n`th reply (from 1).
 fn leaky_auth_reply(n: usize) -> Value {
@@ -2393,5 +2410,91 @@ async fn auth_state_errors_drops_and_no_daemon() {
     wait(&events, "offline", |e| matches!(e, Event::Status(Status::Offline(_))).then_some(())).await;
     client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
     assert_eq!(auth_reply(&events).await, Err(AuthStateError::NotConnected));
+    client.shutdown().unwrap();
+}
+
+/// Shady #136 Round 2: the daemon's refusal naming its credential store
+/// under a home directory called `…catalog_page` answers the AuthState
+/// request it was asked for (replies to in-order requests come in order),
+/// never a page: one `AuthStateFailed`, classified, its words dropped,
+/// whether a page waits or not. A page waiting lands after it, and the
+/// next ask gets the report.
+#[tokio::test]
+async fn an_auth_refusal_naming_catalog_page_answers_the_auth_request() {
+    use synaps_client::{AuthRefusal, AuthStateError};
+    for with_page in [true, false] {
+        let mut fake = Fake::start_with(
+            &format!("authroute-{with_page}"),
+            Opts { pages: true, hold_pages: true, auth_route: true, ..Default::default() },
+        )
+        .await;
+        let (client, events) = fake.client();
+        connected(&events).await;
+        let req = if with_page {
+            let req = client.catalog_page(None, 2, false).unwrap();
+            assert_eq!(fake.next_control().await["type"], "catalog_page");
+            Some(req)
+        } else {
+            None
+        };
+        client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+        assert_eq!(fake.next_control().await["type"], "auth_state");
+        let mut seen: Vec<String> = Vec::new();
+        let (mut failed, mut page) = (None, None);
+        wait(&events, "the refusal and the page", |e| {
+            seen.push(format!("{e:?}"));
+            match e {
+                Event::AuthStateFailed(f) => {
+                    seen.push(f.to_string());
+                    assert!(failed.replace(f.clone()).is_none(), "one AuthStateFailed");
+                }
+                Event::CatalogPage { req, .. } => page = Some(*req),
+                Event::CatalogPageFailed { reason, .. } => panic!("the page failed on the auth reply: {reason}"),
+                _ => {}
+            }
+            (failed.is_some() && page.is_some() == with_page).then_some(())
+        })
+        .await;
+        assert_eq!(failed, Some(AuthStateError::Refused(AuthRefusal::StoreUnreadable)), "with a page: {with_page}");
+        assert_eq!(page, req, "the page waiting lands");
+        for s in &seen {
+            assert!(!s.contains("SENTINEL"), "the daemon's words reached an event: {s}");
+        }
+        client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+        assert_eq!(fake.next_control().await["type"], "auth_state");
+        assert_eq!(auth_reply(&events).await, Ok((3, 3, 0)), "the next ask gets the report");
+        client.shutdown().unwrap();
+    }
+}
+
+/// Every route a req-less `Error` takes passes the daemon's words through
+/// one sanitizer: a saved-sessions refusal naming the sessions dir reaches
+/// `SavedSessionsFailed` without the path, its kind and the OS's words kept;
+/// a page's `error` the same.
+#[tokio::test]
+async fn every_route_of_a_daemon_error_drops_its_paths() {
+    let mut fake = Fake::start_with("savedpath", Opts { saved: true, saved_error: true, saved_path: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    client.saved_sessions(true, 200).unwrap();
+    fake.next_control().await;
+    let reason = wait(&events, "saved failure", |e| match e {
+        Event::SavedSessionsFailed { reason } => Some(reason.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(reason, "saved sessions: Failed to read … Permission denied (os error 13)");
+    client.shutdown().unwrap();
+    let mut fake = Fake::start_with("pagepath", Opts { pages: true, saved_error: true, saved_path: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    let req = client.catalog_page(None, 50, false).unwrap();
+    fake.next_control().await;
+    let failed = wait(&events, "page failure", |e| match e {
+        Event::CatalogPageFailed { req, reason } => Some((*req, reason.clone())),
+        _ => None,
+    })
+    .await;
+    assert_eq!(failed, (req, "saved sessions: Failed to read … Permission denied (os error 13)".to_string()));
     client.shutdown().unwrap();
 }

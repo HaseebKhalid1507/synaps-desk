@@ -357,6 +357,14 @@ pub struct Named {
     pub replace: Option<Replace>,
 }
 
+impl Named {
+    /// The page fetch in flight and its `req` once sent (tests).
+    #[cfg(test)]
+    pub(crate) fn page_req(&self) -> Option<Option<u64>> {
+        self.page.as_ref().map(|f| f.req)
+    }
+}
+
 /// The `attach_seq` of local (bench) sessions fed straight into the pump.
 pub const LOCAL_SEQ: u64 = u64::MAX;
 
