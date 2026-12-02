@@ -55,6 +55,7 @@ mod bench;
 mod blockfiles;
 mod blocks;
 mod board;
+mod broker_source;
 mod cards;
 mod chart;
 mod choice;
@@ -445,6 +446,15 @@ fn main() {
                 v.theme_profile = profile_name.clone();
                 v.config_theme = v.config_choice().0.into();
                 v.app_settings = settings_view::AppSettings::load(theme::settings_path().as_deref());
+                // Usage's percents: the auth broker, read directly, for a
+                // daemon's accounts (the demo has no broker).
+                if v.client.is_some() {
+                    v.accounts.source = Some(std::sync::Arc::new(broker_source::BrokerSource::new(
+                        theme::settings_path().as_deref(),
+                        base.clone(),
+                        profile_name.clone(),
+                    )));
+                }
                 // Agent cards' remembered choices: read now unless turned off
                 // (and what a crash left beside the file swept, off this thread).
                 let remember = recall::enabled(theme::settings_path().and_then(|p| theme::load_value(&p, recall::SETTING)).as_ref());

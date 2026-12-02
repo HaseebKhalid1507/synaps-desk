@@ -1,0 +1,192 @@
+[
+ {
+  "key": "muse",
+  "name": "Meta Muse",
+  "kind": "o_auth",
+  "configured": false
+ },
+ {
+  "key": "anthropic",
+  "name": "Claude",
+  "kind": "o_auth",
+  "configured": true,
+  "accounts": [
+   {
+    "provider": "anthropic",
+    "label": "default",
+    "identity": "SCRUBBED_IDENTITY_1@example.invalid",
+    "account_id_prefix": "SCRUBPFX",
+    "seat_fingerprint": "SCRUBBED_SEAT_FINGERPRINT_1",
+    "expires": 1796201736419,
+    "added_at": 1794167490,
+    "selected": false
+   },
+   {
+    "provider": "anthropic",
+    "label": "work",
+    "identity": "SCRUBBED_IDENTITY_2@example.invalid",
+    "account_id_prefix": "SCRUBPFX",
+    "seat_fingerprint": "SCRUBBED_SEAT_FINGERPRINT_2",
+    "expires": 1796201556514,
+    "added_at": 1794425377,
+    "selected": false
+   }
+  ]
+ },
+ {
+  "key": "github-copilot",
+  "name": "GitHub Copilot",
+  "kind": "o_auth",
+  "configured": false
+ },
+ {
+  "key": "openai-codex",
+  "name": "OpenAI Codex",
+  "kind": "o_auth",
+  "configured": true,
+  "accounts": [
+   {
+    "provider": "openai-codex",
+    "label": "default",
+    "identity": "SCRUBBED_IDENTITY_3@example.invalid",
+    "account_id_prefix": "SCRUBPFX",
+    "seat_fingerprint": "SCRUBBED_SEAT_FINGERPRINT_3",
+    "expires": 1796192490629,
+    "added_at": 1795328790,
+    "selected": true
+   }
+  ]
+ },
+ {
+  "key": "xai-auth",
+  "name": "xAI (Grok)",
+  "kind": "o_auth",
+  "configured": false
+ },
+ {
+  "key": "kimi-code",
+  "name": "Kimi Code",
+  "kind": "o_auth",
+  "configured": false
+ },
+ {
+  "key": "groq",
+  "name": "Groq",
+  "kind": "static_key",
+  "configured": true
+ },
+ {
+  "key": "cerebras",
+  "name": "Cerebras",
+  "kind": "static_key",
+  "configured": true
+ },
+ {
+  "key": "nvidia",
+  "name": "NVIDIA NIM",
+  "kind": "static_key",
+  "configured": true
+ },
+ {
+  "key": "sambanova",
+  "name": "SambaNova",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "openrouter",
+  "name": "OpenRouter",
+  "kind": "static_key",
+  "configured": true
+ },
+ {
+  "key": "google",
+  "name": "Google AI Studio",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "deepinfra",
+  "name": "DeepInfra",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "huggingface",
+  "name": "HuggingFace",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "fireworks",
+  "name": "Fireworks AI",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "hyperbolic",
+  "name": "Hyperbolic",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "scaleway",
+  "name": "Scaleway",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "siliconflow",
+  "name": "SiliconFlow",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "together",
+  "name": "Together AI",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "chutes",
+  "name": "Chutes AI",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "codestral",
+  "name": "Codestral (Mistral)",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "perplexity",
+  "name": "Perplexity",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "ovhcloud",
+  "name": "OVHcloud",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "inferx",
+  "name": "InferX",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "kimi",
+  "name": "Kimi (Moonshot AI)",
+  "kind": "static_key",
+  "configured": false
+ },
+ {
+  "key": "local",
+  "name": "Local endpoint",
+  "kind": "local_endpoint",
+  "configured": true
+ }
+]
