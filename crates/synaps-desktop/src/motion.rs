@@ -1171,6 +1171,10 @@ impl Sprung {
     }
 }
 
+/// Tests: a call that waits for the beat layer's paint ([`Motion::when_painted`]).
+#[cfg(test)]
+type AfterBeats = Box<dyn FnOnce(&mut App)>;
+
 /// One window's motion: the frame's clock, what the frame asked for, and
 /// what elements remember between frames (kept only for what was drawn in
 /// the last frame: nothing grows with history).
@@ -1300,7 +1304,7 @@ pub(crate) struct Motion {
     /// Tests: what waits for this frame's beat layer to paint
     /// ([`Motion::when_painted`]).
     #[cfg(test)]
-    after_beats: RefCell<Vec<Box<dyn FnOnce(&mut App)>>>,
+    after_beats: RefCell<Vec<AfterBeats>>,
     /// Each pane's column's motion ([`ColumnFx`]): split panes step 1 has
     /// one pane; the old methods ([`Motion::born`]...) are its delegates.
     cols: [ColumnFx; crate::pane::PANES_MAX],
@@ -1834,7 +1838,7 @@ impl Motion {
     /// the frame's one timer ([`Motion::paint_beats`]); read in the app's
     /// paint, the timer was the frame before's (#137). Without one, now.
     #[cfg(test)]
-    pub(crate) fn when_painted(&self, cx: &mut App, f: Box<dyn FnOnce(&mut App)>) {
+    pub(crate) fn when_painted(&self, cx: &mut App, f: AfterBeats) {
         if self.layer.get() {
             self.after_beats.borrow_mut().push(f);
         } else {
