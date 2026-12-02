@@ -1130,13 +1130,14 @@ fn the_cache_flips_once(cx: &mut TestAppContext, level: Level) {
     let (w, view) = quiet_at(cx, (1440., 1400.), level);
     cache_says(cx, w, &view, warm_answer(), "auto");
     assert!(has(cx, w, "right-cache-state Warm".into()) && has(cx, w, "right-cache-wash 1.00".into()), "{level:?}: WARM, washed");
-    // The control: 2 s before the flip draw no app frame (at Full the
-    // window still paints: the demo's beats, on the layer, over the
-    // app's cached frame).
+    // The control: the app's frames in 2 s before the flip (at Full the
+    // demo's own: its beats paint on the layer, and the app draws now and
+    // then, its countdowns' steps; at Off none).
     wait(cx, w, &view, 1000);
     let m = meters(cx, &view);
     wait(cx, w, &view, 2000);
-    assert_eq!(since(m, meters(cx, &view)).frames, 0, "{level:?}: the control: no app frame at rest");
+    let before = since(m, meters(cx, &view));
+    assert!(before.frames <= 2, "{level:?}: the control at rest: {before:?}");
     let left = has(cx, w, "right-cache-left 31m".into()) || has(cx, w, "right-cache-left 30m".into());
     assert!(left && has(cx, w, "right-cache-drain 12".into()), "{level:?}: 31m of 1h");
     cache_says(cx, w, &view, cold_answer(), "off");
@@ -1153,12 +1154,13 @@ fn the_cache_flips_once(cx: &mut TestAppContext, level: Level) {
     assert!(has(cx, w, "right-cache-left expired".into()), "{level:?}: expired");
     let m = meters(cx, &view);
     wait(cx, w, &view, 2000);
-    // One wipe, then still: a pulse (the plate's motion asking frames)
-    // draws the app.
+    // One wipe, then still: the same 2 s draw the app no more than
+    // before the flip (a pulse, the plate's motion asking frames, draws
+    // it every frame: 120).
     let after = since(m, meters(cx, &view));
-    assert_eq!(after.frames, 0, "{level:?}: no pulse after the wipe: {after:?}");
+    assert!(after.frames <= before.frames, "{level:?}: no pulse after the wipe: {after:?}, before the flip {before:?}");
     if level == Level::Off {
-        assert_eq!(after.paints, 0, "Off: nothing paints");
+        assert_eq!((after.frames, after.paints), (0, 0), "Off: nothing draws or paints");
     }
 }
 
