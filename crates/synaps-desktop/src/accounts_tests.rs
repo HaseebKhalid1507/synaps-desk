@@ -144,9 +144,9 @@ fn readings_land_and_follow_the_list() {
     }
     let mut a = Accounts { source: Some(Arc::new(Fixed)), ..Default::default() };
     let (r, _) = report(AVANTE);
-    assert!(a.landed(r.clone(), 0), "a source: read it");
+    let generation = a.landed(r.clone(), 0).expect("a source: read it");
     let got = a.source.as_ref().unwrap().read(&a.report.as_ref().unwrap().0);
-    a.readings_landed(got);
+    assert!(a.readings_landed(generation, got));
     let t = a.table.clone().unwrap();
     assert_eq!(t.windows, ["5h"]);
     assert!(t.rows.iter().all(|r| texts(&r.left) == ["75 %"]));
@@ -154,7 +154,42 @@ fn readings_land_and_follow_the_list() {
     fewer.accounts.truncate(1);
     a.landed(fewer, 0);
     assert_eq!(a.readings.len(), 1, "the readings of accounts gone, gone");
-    assert!(!Accounts::default().landed(report(AVANTE).0, 0), "no source: nothing to read");
+    assert_eq!(Accounts::default().landed(report(AVANTE).0, 0), None, "no source: nothing to read");
+}
+
+/// Shady #136 (before a source is wired): a read of report A that finishes
+/// after B's is dropped, not laid over B's; so is one of a report from
+/// before a new connection (another daemon). Only the read of the report
+/// shown lands.
+#[test]
+fn a_late_read_of_an_earlier_report_is_dropped() {
+    struct Nothing;
+    impl UsageSource for Nothing {
+        fn read(&self, _: &AuthStateReport) -> Vec<(AccountKey, Reading)> {
+            Vec::new()
+        }
+    }
+    let used = |pct: f64| {
+        let key = AccountKey { provider: "anthropic".into(), label: "default".into() };
+        vec![(key, Reading::Windows(vec![Window { label: "5h".into(), used_percent: Some(pct), limit_reached: None }]))]
+    };
+    let left = |a: &Accounts| texts(&a.table.as_ref().unwrap().rows[0].left).concat();
+    let mut a = Accounts { source: Some(Arc::new(Nothing)), ..Default::default() };
+    let ga = a.landed(report(AVANTE).0, 0).unwrap();
+    let gb = a.landed(report(AVANTE).0, 0).unwrap();
+    assert_ne!(ga, gb, "each report its own");
+    assert!(a.readings_landed(gb, used(70.)), "B's read, fast");
+    assert_eq!(left(&a), "30 %");
+    assert!(!a.readings_landed(ga, used(10.)), "A's read, late: dropped");
+    assert_eq!(left(&a), "30 %", "B's reading stands");
+    // Another daemon: the read of the report from before it is dropped.
+    let gc = a.landed(report(AVANTE).0, 0).unwrap();
+    a.connected();
+    assert!(!a.readings_landed(gc, used(90.)), "a read from before the new connection");
+    assert_eq!(left(&a), "30 %");
+    let gd = a.landed(report(AVANTE).0, 0).unwrap();
+    assert!(a.readings_landed(gd, used(90.)));
+    assert_eq!(left(&a), "10 %");
 }
 
 /// When it asks: as the page comes on screen, not again while one is in
@@ -171,9 +206,13 @@ fn it_asks_only_while_shown_one_at_a_time() {
     assert!(!a.ask(), "one in flight");
     a.landed(report(AVANTE).0, 0);
     assert!(a.ask(), "answered: the next");
-    a.failed(&AuthStateError::Dropped("daemon closed the connection".into()));
+    a.failed(&AuthStateError::Dropped);
     assert!(a.table.is_some(), "a dropped ask keeps the last table");
-    assert_eq!(a.error.as_deref(), Some("Accounts: the connection dropped before the reply (daemon closed the connection)."));
+    assert_eq!(a.error.as_deref(), Some("Accounts: the connection dropped before the reply."));
+    assert!(a.ask());
+    a.failed(&AuthStateError::Refused(synaps_client::AuthRefusal::StoreUnreadable));
+    assert_eq!(a.error.as_deref(), Some("Accounts: daemon refused: auth store unreadable."));
+    assert!(a.table.is_some(), "a refusal keeps the last table");
     assert_eq!(a.shown(false), Shown::Hidden);
     assert!(!a.ask(), "hidden: no ask");
     assert_eq!(a.shown(true), Shown::Opened);

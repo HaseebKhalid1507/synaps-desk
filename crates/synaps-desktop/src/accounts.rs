@@ -321,6 +321,10 @@ pub(crate) struct Accounts {
     pub source: Option<Arc<dyn UsageSource>>,
     /// What it read, by account.
     pub readings: BTreeMap<AccountKey, Reading>,
+    /// Which report a source's read is of: one per report landed and per
+    /// connection, so a read that finishes after a later one (or after the
+    /// daemon changed) is dropped (Shady #136, before a source is wired).
+    pub generation: u64,
     /// The asks sent (tests).
     #[cfg(test)]
     pub asks: usize,
@@ -363,15 +367,24 @@ impl Accounts {
         self.error = Some(why.to_string());
     }
 
-    /// A report came: the table again. `true`: a source should read it.
-    pub(crate) fn landed(&mut self, report: AuthStateReport, rejected: usize) -> bool {
+    /// A report came: the table again. `Some(generation)`: a source
+    /// should read it, its readings handed back with that
+    /// ([`Accounts::readings_landed`]).
+    pub(crate) fn landed(&mut self, report: AuthStateReport, rejected: usize) -> Option<u64> {
+        self.generation += 1;
         self.asking = false;
         self.error = None;
         // Accounts gone from the list take their readings with them.
         self.readings.retain(|k, _| report.accounts.iter().any(|a| AccountKey::of(a) == *k));
         self.report = Some((Arc::new(report), rejected));
         self.rebuild();
-        self.source.is_some()
+        self.source.is_some().then_some(self.generation)
+    }
+
+    /// A new connection (a reconnect, a reload, another daemon): a read of
+    /// a report from before it is dropped as it lands.
+    pub(crate) fn connected(&mut self) {
+        self.generation += 1;
     }
 
     /// No report: why, beside the last table. A daemon that predates the
@@ -389,10 +402,14 @@ impl Accounts {
         });
     }
 
-    /// A source's readings for the report it was given.
-    pub(crate) fn readings_landed(&mut self, readings: Vec<(AccountKey, Reading)>) {
+    /// A source's readings for the report of `generation`; `false`: of an
+    /// earlier one, dropped.
+    pub(crate) fn readings_landed(&mut self, generation: u64, readings: Vec<(AccountKey, Reading)>) -> bool {
+        // TESTS-FIRST STUB: any generation lands.
+        let _ = generation;
         self.readings.extend(readings);
         self.rebuild();
+        true
     }
 
     fn rebuild(&mut self) {

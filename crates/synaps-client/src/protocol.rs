@@ -694,6 +694,51 @@ fn null_vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
     Ok(Option::<Vec<Value>>::deserialize(d)?.unwrap_or_default())
 }
 
+/// The fields an `auth_state` frame that did not decode is blamed on
+/// ([`auth_state_bad_field`]), by name.
+pub const AUTH_STATE_FIELDS: &[&str] = &[
+    "report",
+    "report.schema_version",
+    "report.live",
+    "report.broker_active",
+    "report.generated_at_ms",
+    "report.store",
+    "report.accounts",
+    "report.selections",
+    "report.cleared",
+];
+
+/// Which of [`AUTH_STATE_FIELDS`] an `auth_state` `line` does not decode
+/// on: the first missing or of the wrong type ([`RawAuthStateReport`]'s);
+/// `None` when each is as it should be (a row of a list is decoded on its
+/// own, skipped and counted). Never anything of its value.
+pub fn auth_state_bad_field(line: &str) -> Option<&'static str> {
+    // TESTS-FIRST STUB: no field named.
+    let v: Value = serde_json::from_str(line).ok().filter(|_| false)?;
+    let Some(r) = v.get("report").and_then(Value::as_object) else { return Some("report") };
+    let list = |k: &str| r.get(k).is_none_or(|v| v.is_null() || v.is_array());
+    let checks = [
+        r.get("schema_version").and_then(Value::as_u64).is_some_and(|n| u32::try_from(n).is_ok()),
+        r.get("live").is_some_and(Value::is_boolean),
+        r.get("broker_active").is_some_and(Value::is_boolean),
+        r.get("generated_at_ms").is_some_and(Value::is_u64),
+        r.get("store").is_none_or(Value::is_string),
+        list("accounts"),
+        list("selections"),
+        list("cleared"),
+    ];
+    checks.iter().position(|ok| !ok).map(|i| AUTH_STATE_FIELDS[i + 1])
+}
+
+/// What an `auth_state` reply that did not decode says: the field, never
+/// its value.
+pub fn not_understood(field: Option<&str>) -> String {
+    match field {
+        Some(f) => format!("reply not understood (field: {f})"),
+        None => "reply not understood".into(),
+    }
+}
+
 /// Decode one NDJSON line. Never fails on a well-formed JSON object: an
 /// unrecognised `type` is `Unknown`, an undecodable body `Malformed`.
 pub fn decode_frame(line: &str) -> Result<DaemonFrame, String> {
@@ -751,7 +796,13 @@ pub fn decode_frame(line: &str) -> Result<DaemonFrame, String> {
                 "bye",
             ];
             if KNOWN.contains(&tag.kind.as_str()) {
-                Ok(DaemonFrame::Malformed { kind: tag.kind, error: e.to_string() })
+                // serde's words quote the value; what an `auth_state`
+                // holds can be a path, an account, a token (Shady #136
+                // P2-A): its field is named instead, on every path the
+                // error takes.
+                // TESTS-FIRST STUB: serde's words, quoted.
+                let error = e.to_string();
+                Ok(DaemonFrame::Malformed { kind: tag.kind, error })
             } else {
                 Ok(DaemonFrame::Unknown(tag.kind))
             }

@@ -4,14 +4,23 @@
 //! the Usage pane and builds no transcript row; an older daemon's answer
 //! is said.
 
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
-use synaps_client::{AuthStateError, Event};
+use gpui_kit::{AnyWindowHandle, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
+use serde_json::{Value, json};
+use synaps_client::protocol::{DaemonFrame, decode_frame};
+use synaps_client::{AuthStateError, Client, ClientOptions, Endpoint, Event, Identity};
 
 use super::*;
+use crate::accounts_view::{COLUMNS, LINE, PICK_COLUMNS, pick_texts, row_texts, table_text};
 use crate::app::AppView;
 use crate::tabs::Kind;
+
+const AVANTE: &str = include_str!("../../synaps-client/tests/fixtures/auth_state_avante.json");
+const FULL: &str = include_str!("../../synaps-client/tests/fixtures/auth_state_full.json");
 
 /// The demo window, its synthetic transport answering (the kit's client
 /// reaches no daemon).
@@ -149,13 +158,22 @@ fn a_new_connection_asks_again_while_shown(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     let connected =
         || Event::Status(synaps_client::Status::Connected { daemon_version: "0.12.0".into(), profile: None, pid: 7, features: vec![] });
+    // A new connection: a source's read of a report from before it is
+    // dropped as it lands (the generation moves on), shown or hidden.
+    let connect = |cx: &mut TestAppContext| {
+        view.update(cx, |v, cx| {
+            let g = v.accounts.generation;
+            v.apply_batch(vec![connected()], cx);
+            assert_eq!(v.accounts.generation, g + 1, "a new connection, a new generation");
+        })
+    };
     open_usage(cx, w, &view);
     assert_eq!(asks(cx, &view), 1);
-    view.update(cx, |v, cx| v.apply_batch(vec![connected()], cx));
+    connect(cx);
     settle(cx, w, 8);
     assert_eq!(asks(cx, &view), 2, "connected again: asked at once");
     front(cx, w, &view, 0);
-    view.update(cx, |v, cx| v.apply_batch(vec![connected()], cx));
+    connect(cx);
     settle(cx, w, 8);
     assert_eq!(asks(cx, &view), 2, "hidden: not asked");
 }
@@ -204,4 +222,281 @@ fn with_no_daemon_the_block_says_so(cx: &mut TestAppContext) {
     assert_eq!(error.as_deref(), Some("Accounts: not connected to the daemon."));
     wait(cx, w, &view, 60_000);
     assert_eq!(asks(cx, &view), 2);
+}
+
+/// What a daemon may put in an error or a report that no screen may show:
+/// a home directory, a credential store's path, an account, a token.
+const LEAK: &str = "/home/SENTINEL_HOME/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
+
+/// A daemon on a socket (std threads): `Welcome` to every connection, an
+/// empty list for `sessions`, and `auth_state` answered with `replies` in
+/// turn (the last again after).
+fn daemon(name: &str, replies: Vec<Value>) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("synaps-desktop-accounts-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("d.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (replies, asked) = (replies.clone(), asked.clone());
+            std::thread::spawn(move || {
+                let mut w = stream.try_clone().unwrap();
+                let mut r = BufReader::new(stream);
+                let mut line = String::new();
+                if !r.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    return;
+                }
+                let welcome = json!({"type": "welcome", "protocol_version": 3, "daemon_version": "0.0.0-fake", "pid": 1, "profile": null,
+                    "sessions": [], "progressive_tool_disclosure": false, "generation": 1, "features": ["owned_sessions"]});
+                let _ = writeln!(w, "{welcome}");
+                line.clear();
+                while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    let f: Value = serde_json::from_str(&line).unwrap_or_default();
+                    line.clear();
+                    match f["type"].as_str() {
+                        Some("sessions") => {
+                            let _ = writeln!(w, "{}", json!({"type": "session_list", "sessions": []}));
+                        }
+                        Some("auth_state") => {
+                            let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let _ = writeln!(w, "{}", replies[n.min(replies.len() - 1)]);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    path
+}
+
+/// The client's events into the view as its pump hands them, each kept as
+/// it would be read (`Debug`, and an error's words), frames drawn, until
+/// `done`.
+fn take(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    events: &async_channel::Receiver<Event>,
+    seen: &mut Vec<String>,
+    what: &str,
+    done: impl Fn(&AppView) -> bool,
+) {
+    let stop = crate::test_waits::Backstop::start();
+    loop {
+        let mut got = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            seen.push(format!("{ev:?}"));
+            match &ev {
+                Event::Error { error, .. } => seen.push(error.to_string()),
+                Event::AuthStateFailed(e) => seen.push(e.to_string()),
+                _ => {}
+            }
+            got.push(ev);
+        }
+        if !got.is_empty() {
+            view.update(cx, |v, cx| v.apply_batch(got, cx));
+        }
+        settle(cx, w, 8);
+        if view.read_with(cx, |v, _| done(v)) {
+            return;
+        }
+        stop.check(what, || format!("{} events seen", seen.len()));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Every string the block and the app's error states show, from the view.
+fn shown(v: &AppView) -> Vec<String> {
+    let mut out: Vec<String> = v.accounts.error.iter().cloned().collect();
+    if let Some(t) = &v.accounts.table {
+        out.extend(t.notes.iter().cloned());
+        out.extend(t.left_note.iter().cloned());
+        for r in &t.rows {
+            out.extend(row_texts(r));
+            out.extend(r.left.iter().map(|c| c.text.clone()));
+        }
+        out.extend(t.picks.iter().flat_map(pick_texts));
+    }
+    out.extend(v.model.lives.iter().filter_map(|l| l.last_error.clone()));
+    out.extend(v.usage.error.iter().cloned());
+    out
+}
+
+/// Shady #136 P2-A, through a real client on a socket: the daemon refuses
+/// with its credential store's path in its words, then sends a report
+/// with that in a field of the wrong type. Neither reaches an event, the
+/// block or a session's error: the block says what happened in fixed
+/// words (the field by its name), the general decode error the same. An
+/// older daemon's answer is still said, and the next ask gets the table.
+#[gpui_kit::test]
+fn no_daemon_words_reach_the_block_or_a_session(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let mut bad: Value = serde_json::from_str(AVANTE.trim()).unwrap();
+    bad["report"]["generated_at_ms"] = json!(LEAK);
+    let refusal = format!("auth state: credential error: Failed to parse {LEAK}: expected value at line 1 column 1");
+    let path = daemon(
+        "leak",
+        vec![
+            json!({"type": "error", "session_id": null, "message": refusal}),
+            bad,
+            json!({"type": "error", "session_id": null,
+                "message": "malformed frame: unknown variant `auth_state`, expected one of `hello`, `ping`, `sessions`, `attach`"}),
+            serde_json::from_str(AVANTE.trim()).unwrap(),
+        ],
+    );
+    let (client, events) = Client::spawn(ClientOptions::new(Endpoint::Socket(path), Identity::desktop())).expect("a client thread");
+    crate::test_waits::until(&events, "connected", |e| matches!(e, Event::Status(synaps_client::Status::Connected { .. })));
+    view.update(cx, |v, _| v.client = Some(client));
+    let mut seen = Vec::new();
+    let error = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.accounts.error.clone());
+    open_usage(cx, w, &view);
+    assert_eq!(asks(cx, &view), 1);
+    take(cx, w, &view, &events, &mut seen, "the refusal", |v| !v.accounts.asking);
+    assert_eq!(error(cx).as_deref(), Some("Accounts: daemon refused: auth store unreadable."));
+    wait(cx, w, &view, 60_000);
+    assert_eq!(asks(cx, &view), 2);
+    take(cx, w, &view, &events, &mut seen, "the report that does not decode", |v| !v.accounts.asking);
+    assert_eq!(error(cx).as_deref(), Some("Accounts: reply not understood (field: report.generated_at_ms)."));
+    let general = "could not decode auth_state: reply not understood (field: report.generated_at_ms)";
+    assert!(seen.iter().any(|s| s == general), "the general decode error came, in the same words: {seen:#?}");
+    let mut drawn = view.read_with(cx, |v, _| shown(v));
+    wait(cx, w, &view, 60_000);
+    take(cx, w, &view, &events, &mut seen, "the older daemon's answer", |v| !v.accounts.asking);
+    assert!(error(cx).is_some_and(|e| e.contains("This daemon (0.0.0-fake) predates account state")), "{:?}", error(cx));
+    drawn.extend(view.read_with(cx, |v, _| shown(v)));
+    wait(cx, w, &view, 60_000);
+    take(cx, w, &view, &events, &mut seen, "the report", |v| !v.accounts.asking);
+    let rows = view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.rows.len()));
+    assert_eq!((rows, error(cx)), (Some(3), None), "the next ask gets the table");
+    assert!(VisualTestContext::from_window(w, cx).debug_bounds("usage-accounts").is_some());
+    drawn.extend(view.read_with(cx, |v, _| shown(v)));
+    for s in seen.iter().chain(&drawn) {
+        assert!(!s.contains("SENTINEL"), "the daemon's words got through: {s}");
+    }
+}
+
+/// The full failure fixture as a reply.
+fn full() -> Event {
+    match decode_frame(FULL.trim()).unwrap() {
+        DaemonFrame::AuthState { report, rejected } => Event::AuthState { report, rejected },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The window resized until Usage's pane is `pane` px wide: (that width,
+/// the window's).
+fn pane_at(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, pane: f32) -> (f32, f32) {
+    let mut win = pane + 400.;
+    let mut got = 0.;
+    for _ in 0..5 {
+        VisualTestContext::from_window(w, cx).simulate_resize(size(px(win), px(900.)));
+        settle(cx, w, 8);
+        got = view.read_with(cx, |v, _| v.view_width[crate::views::pane_slot(Kind::Usage)]);
+        if (got - pane).abs() < 0.5 {
+            break;
+        }
+        win += pane - got;
+    }
+    (got, win)
+}
+
+/// Where `sel` was drawn (GPUI keys its debug bounds by `&'static str`:
+/// the test's few hundred names are leaked).
+fn bounds_of(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Bounds<Pixels> {
+    let key: &'static str = Box::leak(sel.to_owned().into_boxed_str());
+    VisualTestContext::from_window(w, cx).debug_bounds(key).unwrap_or_else(|| panic!("{sel} is not drawn"))
+}
+
+/// The lines `text` wraps to in a mono 13 cell `width` px wide, shaped as
+/// GPUI's text element shapes it (`shape_text` at that wrap width).
+fn lines(cx: &mut TestAppContext, w: AnyWindowHandle, text: &str, width: f32) -> usize {
+    cx.update_window(w, |_, window, _| {
+        let run = gpui_kit::TextRun {
+            len: text.len(),
+            font: gpui_kit::font(crate::fonts::MONO),
+            color: gpui_kit::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_text(text.to_string().into(), px(13.), &[run], Some(px(width)), None).expect("shaped");
+        shaped.iter().map(|l| l.wrap_boundaries().len() + 1).sum()
+    })
+    .expect("the window")
+}
+
+/// Shady #136 P2-B: the full failure fixture (a held refresh with its
+/// HTTP status, a failed read with its Retry-After, a model's cooldown, a
+/// pick whose token was not vended) in a split's pane (320 px), a narrow
+/// centre (480), 760 and 1640 px. Every cell is inside the pane, at least
+/// 64 px wide, and as tall as its whole text wraps to: nothing is cut. A
+/// table from 760 px; under it each account and pick is a stack of lines.
+#[gpui_kit::test]
+fn every_account_cell_reads_whole_at_every_width(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    motion_level(cx, &view, crate::motion::Level::Off);
+    open_usage(cx, w, &view);
+    view.update(cx, |v, cx| {
+        v.accounts.asking = true;
+        v.apply_batch(vec![full()], cx);
+    });
+    settle(cx, w, 8);
+    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).expect("the full fixture's table");
+    let mut cells: Vec<(String, String)> = Vec::new();
+    for (i, r) in t.rows.iter().enumerate() {
+        cells.extend(COLUMNS.iter().zip(row_texts(r)).map(|(c, s)| (format!("acct {i} {c}"), s)));
+        cells.extend(r.left.iter().enumerate().map(|(j, c)| (format!("acct {i} left {j}"), c.text.clone())));
+    }
+    for (i, k) in t.picks.iter().enumerate() {
+        cells.extend(PICK_COLUMNS.iter().zip(pick_texts(k)).map(|(c, s)| (format!("pick {i} {c}"), s)));
+    }
+    for long in [
+        "refresh held: refresh_rejected 400",
+        "usage_rate_limited 429, retry 120s · 12s ago (last ok 6m ago)",
+        "1h00m left (anthropic_quota_exhausted); claude-fable-5 2h00m left",
+        "default, token not vended: refresh_transient 503, retry 30s",
+        "none: usage_read_failed (claude5 usage_rate_limited)",
+    ] {
+        assert!(cells.iter().any(|(_, s)| s == long), "{long} is a cell");
+    }
+    for pane in [320., 480., 760., 1640.] {
+        let (got, win) = pane_at(cx, w, &view, pane);
+        assert!((got - pane).abs() < 0.5, "Usage's pane at {pane} px: {got}");
+        let (left, right) = (win - pane, win);
+        for (sel, s) in &cells {
+            let b = bounds_of(cx, w, sel);
+            let (x, width, height) = (f32::from(b.origin.x), f32::from(b.size.width), f32::from(b.size.height));
+            assert!(x >= left - 0.5 && x + width <= right + 0.5, "{pane} px: {sel} is outside the pane ({left}..{right}): {b:?}");
+            assert!(width >= 64., "{pane} px: {sel} is {width} px wide");
+            let n = lines(cx, w, s, width);
+            assert!(height + 0.5 >= n as f32 * LINE, "{pane} px: {sel} “{s}” wraps to {n} lines in {width} px, drawn {height} px tall");
+        }
+        // Each account and pick below the one before: a row is as tall as
+        // its tallest cell.
+        let span = |cx: &mut TestAppContext, pre: String| {
+            let mut ys = Vec::new();
+            for (sel, _) in cells.iter().filter(|(sel, _)| sel.starts_with(&pre)) {
+                let b = bounds_of(cx, w, sel);
+                ys.push((f32::from(b.origin.y), f32::from(b.origin.y + b.size.height)));
+            }
+            (ys.iter().map(|y| y.0).fold(f32::MAX, f32::min), ys.iter().map(|y| y.1).fold(0., f32::max))
+        };
+        for (kind, n) in [("acct", t.rows.len()), ("pick", t.picks.len())] {
+            for i in 1..n {
+                let (above, below) = (span(cx, format!("{kind} {} ", i - 1)), span(cx, format!("{kind} {i} ")));
+                assert!(
+                    below.0 + 0.5 >= above.1,
+                    "{pane} px: {kind} {i} starts at {} over {kind} {} ending at {}",
+                    below.0,
+                    i - 1,
+                    above.1
+                );
+            }
+        }
+        let block = f32::from(bounds_of(cx, w, "usage-accounts").size.width);
+        assert_eq!(table_text(block, t.windows.len().max(1)).is_some(), pane >= 760., "{pane} px: a table from 760 px, lines under it");
+    }
 }

@@ -105,6 +105,11 @@ struct Opts {
     auth: bool,
     /// Closes the connection on `auth_state`, unanswered.
     auth_drop: bool,
+    /// Answers `auth_state` as a daemon whose words must not reach a
+    /// screen (Shady #136 P2-A): first its `Error` naming the credential
+    /// store's path, then a report with that in a field of the wrong type,
+    /// then avante's report.
+    auth_leaks: bool,
     /// With `pages`: a page's reply waits until the next `auth_state` is
     /// answered, then follows it.
     hold_pages: bool,
@@ -237,6 +242,7 @@ impl Fake {
                 let hi = welcome_of(opts, &told);
                 tokio::spawn(async move {
                     let mut held: Option<Value> = None;
+                    let mut auth_asks = 0;
                     let mut r = BufReader::new(r).lines();
                     let Ok(Some(hello)) = r.next_line().await else { return };
                     let hello: Value = serde_json::from_str(&hello).unwrap();
@@ -316,7 +322,10 @@ impl Fake {
                             },
                             Some("auth_state") if opts.auth_drop => return,
                             Some("auth_state") => {
-                                let reply = if !opts.auth {
+                                auth_asks += 1;
+                                let reply = if opts.auth_leaks {
+                                    leaky_auth_reply(auth_asks)
+                                } else if !opts.auth {
                                     json!({"type": "error", "session_id": null, "message": OLD_AUTH})
                                 } else if f["account"] == "zzz" {
                                     json!({"type": "error", "session_id": null, "message": "auth state: unknown account `zzz`"})
@@ -2221,6 +2230,24 @@ async fn cache_expiry_is_not_sent_to_a_daemon_without_the_feature() {
     assert_eq!(conn.recv_cmd().await["query"], json!({"query": "status"}), "the status is the first thing sent");
 }
 
+/// What a daemon may put in an error or a report that no screen may show:
+/// a home directory, a credential store's path, an account, a token.
+const LEAK: &str = "/home/SENTINEL_HOME/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
+
+/// `auth_leaks`' `n`th reply (from 1).
+fn leaky_auth_reply(n: usize) -> Value {
+    match n {
+        1 => json!({"type": "error", "session_id": null,
+            "message": format!("auth state: credential error: Failed to parse {LEAK}: expected value at line 1 column 1")}),
+        2 => {
+            let mut v: Value = serde_json::from_str(fixture("auth_state_avante.json").trim()).unwrap();
+            v["report"]["generated_at_ms"] = json!(LEAK);
+            v
+        }
+        _ => serde_json::from_str(fixture("auth_state_avante.json").trim()).unwrap(),
+    }
+}
+
 /// The next `AuthState` reply.
 async fn auth_reply(events: &async_channel::Receiver<Event>) -> Result<(usize, usize, usize), synaps_client::AuthStateError> {
     wait(events, "an auth state reply", |e| match e {
@@ -2288,7 +2315,58 @@ async fn an_older_daemon_predates_auth_state_and_a_page_waiting_lands() {
     client.shutdown().unwrap();
 }
 
-/// The daemon's own error (`auth state: …`) is `AuthStateFailed(Daemon)`;
+/// Shady #136 P2-A: a daemon's refusal (the credential store's path in
+/// it) and a report with that in a field of the wrong type reach no event:
+/// `AuthStateFailed` says what happened in fixed words, the field that did
+/// not decode by its name, and the general `Error::Decode` that comes with
+/// the latter the same. The next ask still gets the report.
+#[tokio::test]
+async fn auth_state_failures_carry_no_daemon_text_or_value() {
+    use synaps_client::{AuthRefusal, AuthStateError, Error};
+    let mut fake = Fake::start_with("authleak", Opts { auth_leaks: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    let mut seen: Vec<String> = Vec::new();
+    let mut ask = async |seen: &mut Vec<String>, until_decode: bool| {
+        client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+        fake.next_control().await;
+        let (mut failed, mut decode) = (None, None);
+        wait(&events, "the reply", |e| {
+            seen.push(format!("{e:?}"));
+            match e {
+                Event::AuthStateFailed(f) => failed = Some(f.clone()),
+                Event::AuthState { .. } => failed = Some(AuthStateError::NotConnected),
+                Event::Error { error: Error::Decode(d), .. } => {
+                    seen.push(d.to_string());
+                    decode = Some(d.to_string());
+                }
+                _ => {}
+            }
+            (failed.is_some() && (!until_decode || decode.is_some())).then_some(())
+        })
+        .await;
+        if let Some(f) = &failed {
+            seen.push(f.to_string());
+        }
+        (failed.unwrap(), decode)
+    };
+    let (refused, _) = ask(&mut seen, false).await;
+    assert_eq!(refused, AuthStateError::Refused(AuthRefusal::StoreUnreadable));
+    assert_eq!(refused.to_string(), "daemon refused: auth store unreadable");
+    let (bad, decode) = ask(&mut seen, true).await;
+    assert_eq!(bad, AuthStateError::NotUnderstood { field: Some("report.generated_at_ms") });
+    assert_eq!(bad.to_string(), "reply not understood (field: report.generated_at_ms)");
+    assert_eq!(decode.as_deref(), Some("could not decode auth_state: reply not understood (field: report.generated_at_ms)"));
+    for s in &seen {
+        assert!(!s.contains("SENTINEL"), "the daemon's words reached an event: {s}");
+    }
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    fake.next_control().await;
+    assert_eq!(auth_reply(&events).await, Ok((3, 3, 0)), "the next ask gets the report");
+    client.shutdown().unwrap();
+}
+
+/// The daemon's own error (`auth state: …`) is `AuthStateFailed(Refused)`;
 /// a connection that drops first is `Dropped`; asked while not connected,
 /// nothing is sent and it is `NotConnected`.
 #[tokio::test]
@@ -2299,7 +2377,7 @@ async fn auth_state_errors_drops_and_no_daemon() {
     connected(&events).await;
     client.auth_state(synaps_client::AuthStateQuery { account: Some("zzz".into()), ..Default::default() }).unwrap();
     assert_eq!(fake.next_control().await, json!({"type": "auth_state", "account": "zzz", "clear": false}));
-    assert_eq!(auth_reply(&events).await, Err(AuthStateError::Daemon("auth state: unknown account `zzz`".into())));
+    assert_eq!(auth_reply(&events).await, Err(AuthStateError::Refused(synaps_client::AuthRefusal::UnknownAccount)));
     client.shutdown().unwrap();
 
     let mut fake = Fake::start_with("authdrop", Opts { auth_drop: true, ..Default::default() }).await;
@@ -2307,7 +2385,7 @@ async fn auth_state_errors_drops_and_no_daemon() {
     connected(&events).await;
     client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
     fake.next_control().await;
-    assert!(matches!(auth_reply(&events).await, Err(AuthStateError::Dropped(_))));
+    assert_eq!(auth_reply(&events).await, Err(AuthStateError::Dropped));
     client.shutdown().unwrap();
 
     let gone = std::env::temp_dir().join(format!("synaps-fake-{}-nodaemon/d.sock", std::process::id()));

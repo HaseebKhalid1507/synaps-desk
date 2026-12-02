@@ -182,7 +182,9 @@ pub fn auth_state() -> Event {
     }});
     match decode_frame(&frame.to_string()) {
         Ok(DaemonFrame::AuthState { report, rejected }) => Event::AuthState { report, rejected },
-        other => Event::AuthStateFailed(synaps_client::AuthStateError::Daemon(format!("synthetic auth state did not decode: {other:?}"))),
+        _ => Event::AuthStateFailed(synaps_client::AuthStateError::NotUnderstood {
+            field: synaps_client::protocol::auth_state_bad_field(&frame.to_string()),
+        }),
     }
 }
 

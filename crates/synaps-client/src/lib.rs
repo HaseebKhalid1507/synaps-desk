@@ -113,8 +113,9 @@ pub mod transcript;
 pub use auth_state::{AuthStateQuery, AuthStateReport};
 pub use cache_expiry::{CacheExpiry, CacheReason, CacheState, QueryError, QueryErrorCode, decode_query_reply, render_cache_expiry};
 pub use client::{
-    ATTACH_MAX, AuthStateError, Backoff, CacheExpiryReply, Client, ClientClosed, ClientOptions, Command, CommandReply, CreateOptions, Cwd,
-    Error, Event, Expect, RELOAD_RETRY, RELOAD_WINDOW, RELOADING, RequestError, STEER_UNSUPPORTED, SessionRef, Status, WatchReply,
+    ATTACH_MAX, AuthRefusal, AuthStateError, Backoff, CacheExpiryReply, Client, ClientClosed, ClientOptions, Command, CommandReply,
+    CreateOptions, Cwd, Error, Event, Expect, RELOAD_RETRY, RELOAD_WINDOW, RELOADING, RequestError, STEER_UNSUPPORTED, SessionRef, Status,
+    WatchReply,
 };
 pub use conn::{Endpoint, Identity, Incompatible, InvalidName};
 pub use history::HistoryUpdate;

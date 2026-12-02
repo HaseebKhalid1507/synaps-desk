@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use synaps_client::auth_state::{
     AccountFailureKind, AuthStateQuery, AuthStateReport, CooldownReason, IdentityKind, SelectionFailureKind, predates_auth_state,
 };
-use synaps_client::protocol::{ClientFrame, DaemonFrame, decode_frame};
+use synaps_client::protocol::{AUTH_STATE_FIELDS, ClientFrame, DaemonFrame, auth_state_bad_field, decode_frame};
+use synaps_client::{AuthRefusal, AuthStateError};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -126,6 +127,100 @@ fn a_row_that_does_not_decode_is_skipped_and_counted() {
             other => panic!("{bad}: {other:?}"),
         }
     }
+}
+
+/// What a daemon may put in a report or an error that no screen may show.
+const LEAK: &str = "/home/SENTINEL_HOME/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
+
+/// Shady #136 P2-A: a report that does not decode is named by the field it
+/// failed on, never quoted (serde's own error quotes the value: a path, an
+/// account, a token). Every path the error takes (`AuthStateFailed`, the
+/// general `Error::Decode`, a handshake's) gets this one string.
+#[test]
+fn a_report_that_does_not_decode_names_its_field_never_its_value() {
+    let base: Value = serde_json::from_str(fixture("auth_state_avante.json").trim()).unwrap();
+    let with = |at: &str, v: Value| {
+        let mut b = base.clone();
+        let (parent, key) = at.rsplit_once('/').unwrap();
+        match b.pointer_mut(parent).unwrap() {
+            Value::Array(a) => a[key.parse::<usize>().unwrap()] = v,
+            p => p[key] = v,
+        }
+        b
+    };
+    let without = |key: &str| {
+        let mut b = with("/report/store", json!(LEAK));
+        b["report"].as_object_mut().unwrap().remove(key);
+        b
+    };
+    let cases = [
+        (with("/report", json!(LEAK)), Some("report")),
+        (with("/report/schema_version", json!(LEAK)), Some("report.schema_version")),
+        (with("/report/schema_version", json!(u64::MAX)), Some("report.schema_version")),
+        (with("/report/live", json!(LEAK)), Some("report.live")),
+        (with("/report/broker_active", json!([LEAK])), Some("report.broker_active")),
+        (with("/report/generated_at_ms", json!(LEAK)), Some("report.generated_at_ms")),
+        (with("/report/generated_at_ms", json!(-1)), Some("report.generated_at_ms")),
+        (with("/report/store", json!({ "path": LEAK })), Some("report.store")),
+        (with("/report/accounts", json!(LEAK)), Some("report.accounts")),
+        (with("/report/selections", json!({ "x": LEAK })), Some("report.selections")),
+        (with("/report/cleared", json!(LEAK)), Some("report.cleared")),
+        (without("generated_at_ms"), Some("report.generated_at_ms")),
+        (without("live"), Some("report.live")),
+    ];
+    for (v, field) in cases {
+        let line = v.to_string();
+        assert_eq!(auth_state_bad_field(&line), field, "{line}");
+        let error = match decode_frame(&line).unwrap() {
+            DaemonFrame::Malformed { kind, error } if kind == "auth_state" => error,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(error, format!("reply not understood (field: {})", field.unwrap()), "{line}");
+        assert!(!error.contains("SENTINEL"));
+        assert!(AUTH_STATE_FIELDS.contains(&field.unwrap()));
+    }
+    // A report that decodes blames no field; one whose rows do not decode
+    // is not malformed (they are skipped and counted).
+    assert_eq!(auth_state_bad_field(&base.to_string()), None);
+    assert_eq!(auth_state_bad_field(&with("/report/accounts/0", json!(LEAK)).to_string()), None);
+    // Other frames keep serde's words (their values are the daemon's
+    // sessions, shown anyway).
+    match decode_frame(r#"{"type":"catalog_page","req":"x"}"#).unwrap() {
+        DaemonFrame::Malformed { error, .. } => assert!(error.contains("invalid type"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Shady #136 P2-A: the daemon's refusal is classified and its text not
+/// kept: it can name the credential store's path, an account, a
+/// provider's reply.
+#[test]
+fn a_daemons_refusal_is_classified_and_its_words_dropped() {
+    use AuthRefusal::*;
+    for (said, kind) in [
+        (format!("auth state: credential error: Failed to read {LEAK}: Permission denied (os error 13)"), StoreUnreadable),
+        (format!("auth state: credential error: Failed to parse {LEAK}: expected value at line 1 column 1"), StoreUnreadable),
+        (format!("auth state: unknown provider: {LEAK}"), UnknownProvider),
+        (format!("auth state: unknown account '{LEAK}' for provider 'anthropic' (no fallback)"), UnknownAccount),
+        (format!("auth state: broker transport error: {LEAK}"), Unavailable),
+        (LEAK.to_string(), Unavailable),
+    ] {
+        let e = AuthStateError::Refused(AuthRefusal::of(&said));
+        assert_eq!(e, AuthStateError::Refused(kind), "{said}");
+        assert!(!format!("{e} {e:?}").contains("SENTINEL"));
+    }
+    let said = |k| AuthStateError::Refused(k).to_string();
+    assert_eq!(
+        [said(StoreUnreadable), said(UnknownProvider), said(UnknownAccount), said(Unavailable)],
+        [
+            "daemon refused: auth store unreadable",
+            "daemon refused: unknown provider",
+            "daemon refused: unknown account",
+            "daemon refused: account state unavailable"
+        ]
+    );
+    assert_eq!(AuthStateError::NotUnderstood { field: None }.to_string(), "reply not understood");
+    assert_eq!(AuthStateError::Dropped.to_string(), "the connection dropped before the reply");
 }
 
 /// The query as SynapsCLI encodes `ClientFrame::AuthState(query)` (a

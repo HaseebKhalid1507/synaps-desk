@@ -762,22 +762,72 @@ pub enum AuthStateError {
     /// older daemon answers any frame it cannot decode. Its version, from
     /// its `Welcome`.
     DaemonPredates { daemon_version: String },
-    /// The daemon's `Error` (`auth state: …`), or a reply that did not
-    /// decode.
-    Daemon(String),
+    /// The daemon's `Error` (`auth state: …`), classified. Its words are
+    /// not kept: they can name the credential store's path, an account, a
+    /// provider's reply (Shady #136 P2-A).
+    Refused(AuthRefusal),
+    /// The reply did not decode: the field it failed on, one of
+    /// [`crate::protocol::AUTH_STATE_FIELDS`] (`None`: none of them); never
+    /// its value. An `Error::Decode` came too, in the same words.
+    NotUnderstood { field: Option<&'static str> },
     /// Not connected to the daemon: nothing was sent.
     NotConnected,
     /// The connection dropped before the reply.
-    Dropped(String),
+    Dropped,
+}
+
+/// What a daemon's refusal of `AuthState` was about, from its
+/// `auth state: <BrokerError>` (SynapsCLI `daemon/conn.rs`, `BrokerError`'s
+/// `Display`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthRefusal {
+    /// `credential error: …`: its credential store could not be read or
+    /// parsed.
+    StoreUnreadable,
+    /// `unknown provider: …`: the query's provider.
+    UnknownProvider,
+    /// `unknown account …`: the query's account.
+    UnknownAccount,
+    /// Anything else.
+    Unavailable,
+}
+
+impl AuthRefusal {
+    /// The kind of the daemon's `message`; nothing of it is kept.
+    pub fn of(message: &str) -> Self {
+        // TESTS-FIRST STUB: not classified.
+        let _ = message;
+        let m = "";
+        if m.starts_with("credential error:") {
+            Self::StoreUnreadable
+        } else if m.starts_with("unknown provider") {
+            Self::UnknownProvider
+        } else if m.starts_with("unknown account") {
+            Self::UnknownAccount
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StoreUnreadable => "auth store unreadable",
+            Self::UnknownProvider => "unknown provider",
+            Self::UnknownAccount => "unknown account",
+            Self::Unavailable => "account state unavailable",
+        }
+    }
 }
 
 impl std::fmt::Display for AuthStateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DaemonPredates { daemon_version } => write!(f, "the daemon ({daemon_version}) predates `auth state`"),
-            Self::Daemon(m) => f.write_str(m),
+            Self::Refused(r) => write!(f, "daemon refused: {}", r.as_str()),
+            Self::NotUnderstood { field } => f.write_str(&crate::protocol::not_understood(*field)),
             Self::NotConnected => f.write_str("not connected to the daemon"),
-            Self::Dropped(why) => write!(f, "the connection dropped before the reply ({why})"),
+            Self::Dropped => f.write_str("the connection dropped before the reply"),
         }
     }
 }
@@ -1309,7 +1359,7 @@ fn lost(events: &Events, p: Pending, why: &str) {
                 format!("the connection dropped before the reply ({why}); the rename may have applied"),
             )),
         ),
-        Pending::Auth => emit(events, Event::AuthStateFailed(AuthStateError::Dropped(why.to_string()))),
+        Pending::Auth => emit(events, Event::AuthStateFailed(AuthStateError::Dropped)),
     }
 }
 
@@ -1660,7 +1710,7 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                                 let daemon_version = c.welcome.daemon_version.clone();
                                 emit(events, Event::AuthStateFailed(AuthStateError::DaemonPredates { daemon_version }));
                             }
-                            Some(Pending::Auth) => emit(events, Event::AuthStateFailed(AuthStateError::Daemon(message))),
+                            Some(Pending::Auth) => emit(events, Event::AuthStateFailed(AuthStateError::Refused(AuthRefusal::of(&message)))),
                             _ if unknown => emit_error(events, None, Error::Unsupported { feature: FEATURE_SAVED_SESSIONS }),
                             _ => emit(events, Event::SavedSessionsFailed { reason: message }),
                         }
@@ -1674,8 +1724,10 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                         {
                             emit(events, Event::CatalogPageFailed { req, reason: format!("catalog_page did not decode: {error}") });
                         }
+                        // Its `error` names a field, never a value ([`decode_frame`]).
                         if kind == "auth_state" && take_pending(&mut pending, |p| matches!(p, Pending::Auth)).is_some() {
-                            emit(events, Event::AuthStateFailed(AuthStateError::Daemon(format!("auth_state did not decode: {error}"))));
+                            let field = crate::protocol::AUTH_STATE_FIELDS.iter().copied().find(|&f| error == crate::protocol::not_understood(Some(f)));
+                            emit(events, Event::AuthStateFailed(AuthStateError::NotUnderstood { field }));
                         }
                         emit_error(events, None, Error::Decode(DecodeError { kind, error }));
                     }
