@@ -234,12 +234,14 @@ mod socket {
     const AVANTE: &str = include_str!("../../synaps-client/tests/fixtures/auth_state_avante.json");
 
     /// What a daemon may put in an error or a report that no screen may show:
-    /// a home directory, a credential store's path, an account, a token.
-    const LEAK: &str = "/home/SENTINEL_HOME/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
+    /// a home directory (named so that it names `catalog_page`, Shady #136
+    /// Round 2), a credential store's path, an account, a token.
+    const LEAK: &str = "/home/SENTINEL_catalog_page/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
 
-    /// A daemon on a socket (std threads): `Welcome` to every connection, an
-    /// empty list for `sessions`, and `auth_state` answered with `replies` in
-    /// turn (the last again after).
+    /// A daemon on a socket (std threads) with pages: `Welcome` to every
+    /// connection, an empty list for `sessions`, `auth_state` answered with
+    /// `replies` in turn (the last again after), and a `catalog_page` held
+    /// until the next `auth_state` is answered, then answered empty.
     fn daemon(name: &str, replies: Vec<Value>) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("synaps-desktop-accounts-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -258,7 +260,8 @@ mod socket {
                         return;
                     }
                     let welcome = json!({"type": "welcome", "protocol_version": 3, "daemon_version": "0.0.0-fake", "pid": 1, "profile": null,
-                        "sessions": [], "progressive_tool_disclosure": false, "generation": 1, "features": ["owned_sessions"]});
+                        "sessions": [], "progressive_tool_disclosure": false, "generation": 1, "features": ["owned_sessions", "session_page"]});
+                    let mut held: Vec<Value> = Vec::new();
                     let _ = writeln!(w, "{welcome}");
                     line.clear();
                     while r.read_line(&mut line).is_ok_and(|n| n > 0) {
@@ -271,7 +274,11 @@ mod socket {
                             Some("auth_state") => {
                                 let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 let _ = writeln!(w, "{}", replies[n.min(replies.len() - 1)]);
+                                for req in held.drain(..) {
+                                    let _ = writeln!(w, "{}", json!({"type": "catalog_page", "req": req, "sessions": [], "next": null}));
+                                }
                             }
+                            Some("catalog_page") => held.push(f["req"].clone()),
                             _ => {}
                         }
                     }
@@ -331,15 +338,19 @@ mod socket {
         }
         out.extend(v.model.lives.iter().filter_map(|l| l.last_error.clone()));
         out.extend(v.usage.error.iter().cloned());
+        out.extend(v.model.named.saved_note.iter().cloned());
         out
     }
 
     /// Shady #136 P2-A, through a real client on a socket: the daemon refuses
     /// with its credential store's path in its words, then sends a report
     /// with that in a field of the wrong type. Neither reaches an event, the
-    /// block or a session's error: the block says what happened in fixed
-    /// words (the field by its name), the general decode error the same. An
-    /// older daemon's answer is still said, and the next ask gets the table.
+    /// block, a session's error or the rail's saved-sessions note: the block
+    /// says what happened in fixed words (the field by its name), the
+    /// general decode error the same. Round 2: the path names
+    /// `catalog_page` and the rail's history page is waiting as the refusal
+    /// comes; the refusal answers the ask, and the page lands. An older
+    /// daemon's answer is still said, and the next ask gets the table.
     #[gpui_kit::test]
     fn no_daemon_words_reach_the_block_or_a_session(cx: &mut TestAppContext) {
         let (w, view) = window(cx);
@@ -357,14 +368,34 @@ mod socket {
             ],
         );
         let (client, events) = Client::spawn(ClientOptions::new(Endpoint::Socket(path), Identity::desktop())).expect("a client thread");
-        crate::test_waits::until(&events, "connected", |e| matches!(e, Event::Status(synaps_client::Status::Connected { .. })));
-        view.update(cx, |v, _| v.client = Some(client));
+        let stop = crate::test_waits::Backstop::start();
+        let connected = loop {
+            match events.try_recv() {
+                Ok(ev @ Event::Status(synaps_client::Status::Connected { .. })) => break ev,
+                Ok(_) => {}
+                Err(_) => {
+                    stop.check("connected", String::new);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        // Connected, the rail asks for its history's first page: the daemon
+        // holds it.
+        view.update(cx, |v, cx| {
+            v.client = Some(client);
+            v.apply_batch(vec![connected], cx);
+        });
+        settle(cx, w, 8);
+        let page = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.model.named.page_req());
+        assert!(matches!(page(cx), Some(Some(_))), "a history page waiting: {:?}", page(cx));
         let mut seen = Vec::new();
         let error = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.accounts.error.clone());
         open_usage(cx, w, &view);
         assert_eq!(asks(cx, &view), 1);
-        take(cx, w, &view, &events, &mut seen, "the refusal", |v| !v.accounts.asking);
+        take(cx, w, &view, &events, &mut seen, "the refusal and the page", |v| !v.accounts.asking && v.model.named.page_req().is_none());
         assert_eq!(error(cx).as_deref(), Some("Accounts: daemon refused: auth store unreadable."));
+        let note = view.read_with(cx, |v, _| (v.model.named.saved_note.clone(), v.model.named.saved_failed));
+        assert_eq!(note, (None, false), "the page landed, not failed on the refusal");
         wait(cx, w, &view, 60_000);
         assert_eq!(asks(cx, &view), 2);
         take(cx, w, &view, &events, &mut seen, "the report that does not decode", |v| !v.accounts.asking);
