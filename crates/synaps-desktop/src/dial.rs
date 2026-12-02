@@ -172,7 +172,7 @@ pub(crate) fn scale(top: f64, narrow: bool) -> Scale {
     }
     let (m, step, unit) = found.unwrap_or((1., top / 4., 1.));
     let n = (top / step).round() as u32;
-    let every = if narrow && n + 1 > 6 && n % 2 == 0 { 2 } else { 1 };
+    let every = if narrow && n + 1 > 6 && n.is_multiple_of(2) { 2 } else { 1 };
     let labels = (0..=n)
         .filter(|i| i % every == 0)
         .map(|i| (f64::from(i) / f64::from(n), format!("{}", (f64::from(i) * step / unit).round() as u64)))

@@ -1148,7 +1148,9 @@ fn the_cache_flips_once(cx: &mut TestAppContext, level: Level) {
     let m = meters(cx, &view);
     wait(cx, w, &view, 2000);
     let after = since(m, meters(cx, &view)).paints;
-    assert!(after <= before, "{level:?}: no pulse after: {after} paints in 2 s, {before} before the flip");
+    // A pulse would draw every frame (120 in 2 s); the demo's own beats
+    // vary by a few.
+    assert!(after <= before + 8, "{level:?}: no pulse after: {after} paints in 2 s, {before} before the flip");
     if level == Level::Off {
         assert_eq!(after, 0, "Off: nothing moves");
     }

@@ -1338,7 +1338,6 @@ pub fn palette(cx: &App) -> Palette {
 }
 
 /// A colour's relative luminance (WCAG).
-#[cfg(test)]
 pub fn luminance_hsla(c: Hsla) -> f32 {
     let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
     let rgb = Rgba::from(c);
