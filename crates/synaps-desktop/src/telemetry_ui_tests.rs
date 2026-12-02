@@ -279,9 +279,12 @@ fn a_config_set_off_refusal_makes_settings_read_only(cx: &mut TestAppContext) {
 
 // ── the gate's held replies ──────────────────────────────────────────────
 
-/// The gate up: replies are held as they land.
+/// The gate up: replies are held as they land, the rail's poll's too.
 fn gate_up(cx: &mut TestAppContext, pg: &Page) {
-    pg.view.update(cx, |v, _| v.dash.gate = Some(Vec::new()));
+    pg.view.update(cx, |v, _| {
+        v.dash.gate = Some(Vec::new());
+        v.dash.gate_rail = true;
+    });
 }
 
 /// How many replies the gate holds.

@@ -343,6 +343,10 @@ pub(crate) struct DashUi {
     /// gate until [`AppView::let_through`].
     #[cfg(test)]
     pub gate: Option<Vec<Landing>>,
+    /// Tests: the rail's poll held at the gate too (else it lands as it
+    /// comes, as the gate's other tests count on).
+    #[cfg(test)]
+    pub gate_rail: bool,
     /// Tests: this machine's Synaps folder, the daemon's, and with it a
     /// synthetic view's finds run: the daemon found here, the channel as it
     /// is, its config read there.
@@ -1345,6 +1349,16 @@ impl AppView {
         apply(self, cx)
     }
 
+    /// The rail's poll lands: now, or (tests that ask, [`DashUi::gate_rail`])
+    /// held at the gate as [`Self::lands`] holds the others.
+    fn rail_lands(&mut self, apply: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.dash.gate_rail {
+            return self.lands(apply, cx);
+        }
+        apply(self, cx)
+    }
+
     /// Tests: the replies held at the gate land, in order (the gate stays
     /// as it is).
     #[cfg(test)]
@@ -1877,7 +1891,7 @@ impl AppView {
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.lands(
+                v.rail_lands(
                     move |v, cx| {
                         // A newer poll owns the busy state.
                         if v.dash.today_out.map(|(t, _)| t) != Some(token) {

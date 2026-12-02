@@ -214,6 +214,7 @@ impl Hello {
     /// Its words as the views may show them ([`dash::said_in`]): the names
     /// it gives cut to one short line. A profile cut is then another
     /// profile's: the gate closes, as it should for a name that long.
+    #[cfg(unix)]
     fn bounded(mut self) -> Hello {
         let name = |s: &mut String| *s = dash::said_in(s, 64);
         name(&mut self.service);
