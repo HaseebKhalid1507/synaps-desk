@@ -709,15 +709,7 @@ impl Tabs {
     /// panes, Shady #44 M3): at the end, unless the same one is open here
     /// (a session's tab, a worker's, the one Settings or Usage).
     pub fn adopt(&mut self, t: Tab) -> bool {
-        let open = match t.kind {
-            Kind::Session => t.session.as_deref().and_then(|s| self.find(s)),
-            Kind::Worker => match (&t.worker, t.session.as_deref()) {
-                (Some(w), Some(s)) => self.find_worker(s, &w.handle),
-                _ => None,
-            },
-            k => self.tabs.iter().position(|x| x.kind == k),
-        };
-        if open.is_some() {
+        if self.same_open(&t).is_some() {
             return false;
         }
         self.tabs.push(t);
@@ -726,6 +718,45 @@ impl Tabs {
         }
         self.changed();
         true
+    }
+
+    /// The tab here that is `t` again: its session's tab, its worker's, the
+    /// one Settings or Usage.
+    fn same_open(&self, t: &Tab) -> Option<usize> {
+        match t.kind {
+            Kind::Session => t.session.as_deref().and_then(|s| self.find(s)),
+            Kind::Worker => match (&t.worker, t.session.as_deref()) {
+                (Some(w), Some(s)) => self.find_worker(s, &w.handle),
+                _ => None,
+            },
+            k => self.tabs.iter().position(|x| x.kind == k),
+        }
+    }
+
+    /// Another pane's tab moved or copied in (split.md §2), any kind: a tab
+    /// of this strip's numbering as it was (its kind, session, worker,
+    /// journal, hand-off), before tab `before` if given, else after the
+    /// visible one, and shown. The same one open here already is shown
+    /// instead (and put before `before`).
+    pub fn take_in(&mut self, t: &Tab, before: Option<u64>) {
+        let id = match self.same_open(t) {
+            Some(j) => {
+                self.focus(j);
+                self.tabs[j].id
+            }
+            None => {
+                self.next_id += 1;
+                let id = self.next_id;
+                self.insert_after_visible(Tab { id, ..t.clone() });
+                self.settle_restore();
+                id
+            }
+        };
+        if let Some(b) = before.and_then(|b| self.tabs.iter().position(|t| t.id == b))
+            && let Some(ix) = self.tabs.iter().position(|t| t.id == id)
+        {
+            self.move_tab(ix, if ix < b { b - 1 } else { b });
+        }
     }
 
     /// The reopen stack of a pane that closed (split.md §8), on this one's:
@@ -1511,6 +1542,39 @@ mod tests {
     fn shown(t: &Tabs) -> Option<String> {
         let ix = t.active()?;
         strip(t).get(ix).cloned()
+    }
+
+    /// split.md §2: another pane's tab comes in as it was, any kind, under
+    /// this strip's numbering: after the visible one, or before a given
+    /// tab, and shown; the same one open here already is shown instead.
+    #[test]
+    fn a_tab_from_another_pane_comes_in_as_it_was() {
+        let mut from = Tabs::numbered_from(1 << 32);
+        from.open("b", "b", Place::New);
+        from.open_worker("b", "sa_2", "scout", "b");
+        from.open_view(Kind::Settings);
+        let mut t = Tabs::default();
+        for s in ["a", "c"] {
+            t.open(s, s, Place::New);
+        }
+        t.focus(0);
+        let worker = from.iter().find(|x| x.kind == Kind::Worker).cloned().expect("the worker tab");
+        t.take_in(&worker, None);
+        assert_eq!((strip(&t), shown(&t).as_deref()), (vec!["a".into(), "b/sa_2".into(), "c".into()], Some("b/sa_2")));
+        let w = t.visible().expect("shown");
+        assert!(w.id != worker.id && w.id < 1 << 32, "this strip's numbering: {}", w.id);
+        assert_eq!((w.kind, w.worker.as_ref().map(|w| w.handle.as_str())), (Kind::Worker, Some("sa_2")));
+        assert_eq!(t.composer_tab().map(|c| c.1), Some(Some("b#sa_2")), "its draft key with it");
+        // A view, before a given tab.
+        let settings = from.iter().find(|x| x.kind == Kind::Settings).cloned().expect("Settings");
+        let a = t.iter().next().map(|x| x.id).expect("a's tab");
+        t.take_in(&settings, Some(a));
+        assert_eq!(t.iter().map(|x| x.kind).collect::<Vec<_>>(), [Kind::Settings, Kind::Session, Kind::Worker, Kind::Session]);
+        assert_eq!(t.view(), Some(Kind::Settings), "shown");
+        // The same one again: shown, not a second.
+        t.focus(1);
+        t.take_in(&worker, None);
+        assert_eq!((t.len(), shown(&t).as_deref()), (4, Some("b/sa_2")));
     }
 
     #[test]

@@ -648,10 +648,16 @@ impl Watch {
     }
 
     /// Back to the session's thread (its list is exactly as it was left).
+    /// The poll goes with the view, unless another pane on this store has
+    /// the same worker's view ([`Watch::park`]): its page in flight and
+    /// its next poll are that view's (Shady #141 r2: a tab moved into its
+    /// copy left the copy polling nothing).
     pub fn focus_main(&mut self) {
-        self.focus = None;
-        self.next_poll = None;
-        self.pending = None;
+        let shared = self.focus.take().is_some_and(|h| self.parked.contains(&h));
+        if !shared {
+            self.next_poll = None;
+            self.pending = None;
+        }
     }
 
     /// Esc in a worker's view: back, and an Esc right after is not the
@@ -1152,6 +1158,37 @@ mod tests {
         // Reconnecting: the poll could not go; again a second later.
         w.poll_failed(t0);
         assert_eq!(w.poll_due(), Some(t0 + RETRY));
+    }
+
+    /// Split panes (Shady #141 r2): a pane leaving a worker's view another
+    /// pane on the store has parked leaves that view's poll as it is (its
+    /// page in flight is taken there); a view no other pane has stops it.
+    #[test]
+    fn leaving_a_view_another_pane_has_keeps_its_poll() {
+        let t0 = Instant::now();
+        let c = Candidate::of(2, "sleeper");
+        let mut w = Watch::default();
+        // Pane X on the worker's view; pane Y on a copy of it, polling.
+        w.open_tab(&c, None, t0);
+        let _ = w.take_poll(t0);
+        let x = w.park();
+        w.open_tab(&c, None, t0);
+        assert_eq!(w.take_poll(t0), Some(("sa_2".into(), 0)));
+        let y = w.park();
+        w.unpark(x);
+        // X back on its thread: Y's poll stays in flight.
+        w.focus_main();
+        assert_eq!(w.poll_due(), None, "X polls nothing");
+        let x = w.park();
+        w.unpark(y);
+        assert_eq!(w.poll_due(), Some(t0 + POLL_TIMEOUT), "Y's poll still in flight");
+        assert!(w.on_reply("sa_2", 0, running(4, false, json!([{"kind": "text", "text": "x"}])), t0).shown, "its page taken");
+        assert_eq!(w.poll_due(), Some(t0 + POLL_INTERVAL), "and the next one due");
+        // No other pane has it: leaving it stops its poll.
+        w.drop_parked(x);
+        w.focus_main();
+        w.unpark(ViewFocus { focus: Some("sa_2".into()), ..Default::default() });
+        assert_eq!(w.poll_due(), None);
     }
 
     /// A worker tab's view: the same view, steered from its tab, its hints
