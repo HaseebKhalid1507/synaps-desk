@@ -573,29 +573,22 @@ impl AppView {
             .into_any_element()
     }
 
-    /// A band's switch: in the margin stacked, the pressed one with a 2 px
+    /// Spend's switch: in the margin stacked, the pressed one with a 2 px
     /// `focus` bar at its left; under 900 px a row, underlined.
-    fn switch<T: Copy + PartialEq + 'static>(
-        &self,
-        id: &'static str,
-        items: &[(T, &'static str)],
-        on: T,
-        lay: &Lay,
-        p: &Palette,
-        cx: &ViewCx,
-        pick: fn(&mut AppView, T),
-    ) -> AnyElement {
+    fn spend_switch(&self, lay: &Lay, p: &Palette, cx: &ViewCx) -> AnyElement {
         let mut out = if lay.narrow { h_flex().gap(px(14.)).items_center() } else { v_flex().gap(px(6.)) };
-        for (i, (v, label)) in items.iter().copied().enumerate() {
-            let pressed = v == on;
+        for (i, by) in SpendBy::ALL.into_iter().enumerate() {
+            let (pressed, label) = (self.usage.by == by, by.label());
             let bar = if pressed { p.focus } else { gpui_kit::transparent_black() };
-            let item =
-                div().id((id, i)).cursor_pointer().child(display(label, 12., if pressed { p.ink } else { p.dim }).line_height(px(16.)));
+            let item = div()
+                .id(("spend-by", i))
+                .cursor_pointer()
+                .child(display(label, 12., if pressed { p.ink } else { p.dim }).line_height(px(16.)));
             let item =
                 if lay.narrow { item.pb(px(3.)).border_b_2().border_color(bar) } else { item.pl(px(10.)).border_l_2().border_color(bar) };
-            out = out.child(item.hover(|d| d.text_color(p.ink)).debug_selector(move || format!("{id} {label}")).on_click(cx.listener(
+            out = out.child(item.hover(|d| d.text_color(p.ink)).debug_selector(move || format!("spend-by {label}")).on_click(cx.listener(
                 move |this, _, _, cx| {
-                    pick(this, v);
+                    this.usage.by = by;
                     this.usage.hover = None;
                     this.views_changed(cx);
                 },
@@ -791,8 +784,7 @@ impl AppView {
             SpendBy::Role => 2,
         };
         let (s, axes) = (&b.spend[by], &b.spend_axes[by]);
-        let items = SpendBy::ALL.map(|b| (b, b.label()));
-        let controls = self.switch("spend-by", &items, self.usage.by, lay, p, cx, |v, by| v.usage.by = by);
+        let controls = self.spend_switch(lay, p, cx);
         let bars = chart::bars(s.clone(), ink, axes.fracs(), self.hovered(Chart::Spend), b.request_ix[by], self.usage.spot(Chart::Spend));
         let range_label = format!("{} total", b.range.label());
         let body = v_flex()
