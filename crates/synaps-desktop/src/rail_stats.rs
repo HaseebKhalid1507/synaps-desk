@@ -908,6 +908,9 @@ pub(crate) struct RailStats {
     /// when a call ends, only raised while one streams.
     chase: Chase,
     top: Option<(f64, Option<String>, u64)>,
+    /// Whose reading the needle last showed: the store, its session, and
+    /// whether as last seen ([`Reading`]).
+    reading: Option<Reading>,
     /// Tests: called at each [`Step`] of its tick.
     #[cfg(test)]
     pub(crate) step: Option<Rc<dyn Fn(Step)>>,
@@ -954,6 +957,7 @@ impl RailStats {
             render_ns: 0,
             chase: Chase::rest(0., Instant::now()),
             top: None,
+            reading: None,
             #[cfg(test)]
             step: None,
             #[cfg(test)]
@@ -1139,6 +1143,14 @@ impl Render for RailStats {
     }
 }
 
+/// Whose reading the dial shows: a store's session, live or as last seen.
+#[derive(Clone, Debug, PartialEq)]
+struct Reading {
+    live: LiveId,
+    session: Option<String>,
+    faded: bool,
+}
+
 /// The odometer's and the trip readout's widths: five places at 15 px,
 /// `TTFT 125 s` at 12; each with its padding.
 const ODO_W: f32 = 60.;
@@ -1169,9 +1181,15 @@ impl RailStats {
         }
         let pad = statement::pad(w);
         facts::begin("live");
+        // Another session's reading, or a live one after the last seen:
+        // the needle is there at once (no motion replayed from another
+        // reading); the same reading going on, or going still, eases.
+        let reading = Reading { live, session: s.session.clone(), faded };
+        let fresh = self.reading.as_ref().is_none_or(|r| r.live != live || r.session != reading.session || (r.faded && !faded));
+        self.reading = Some(reading);
         let gauge = ui.open.then(|| {
             let fx = a.fx.clone();
-            self.gauge(&shown, s, fx, p, w, now)
+            self.gauge(&shown, s, fx, p, w, now, fresh)
         });
         let mut col = v_flex()
             .id("right-live")
@@ -1199,9 +1217,20 @@ impl RailStats {
 
     /// The dial for `sh`, `w` px of panel: its scale's top (the model's
     /// peak's, raised past a live rate), the needle aimed (eased by the
-    /// beat layer at Full, else at its target), the face, the numerals, the
-    /// unit plate, the odometer and the trip readout.
-    fn gauge(&mut self, sh: &Shown, s: &Stats, fx: Rc<crate::motion::Motion>, p: &Palette, w: f32, now: Instant) -> AnyElement {
+    /// beat layer at Full, else at its target; a `fresh` reading, there at
+    /// once), the face, the numerals, the unit plate, the odometer and the
+    /// trip readout.
+    #[allow(clippy::too_many_arguments)]
+    fn gauge(
+        &mut self,
+        sh: &Shown,
+        s: &Stats,
+        fx: Rc<crate::motion::Motion>,
+        p: &Palette,
+        w: f32,
+        now: Instant,
+        fresh: bool,
+    ) -> AnyElement {
         let g = Geo::of(w);
         let model = s.view.as_ref().map(|v| v.model.clone());
         let peak = model.as_deref().and_then(|m| dial::peak(m, now));
@@ -1218,7 +1247,7 @@ impl RailStats {
         let rest = sh.state != State::Streaming;
         let target = sh.needle.frac(&scale);
         let layered = fx.layered();
-        if layered {
+        if layered && !fresh {
             let tau = sh.needle.tau(self.chase.at(now), target);
             self.chase.aim(target, now, tau);
         } else {
