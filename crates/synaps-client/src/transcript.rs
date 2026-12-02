@@ -9,7 +9,12 @@
 //!
 //! Notices and errors (turn errors, "turn aborted", subagent start/done,
 //! system notices) are not part of the history; they are kept across
-//! refolds, anchored to the history position they arrived at.
+//! refolds, anchored to the history position they arrived at. A re-attach
+//! to the same session keeps them too, and its replay adds none it already
+//! shows: a note knows the envelope (`seq`, `ts`) of the event that added
+//! it ([`Transcript::apply_seq`]), and the replay sends that same event
+//! again. One steer is one `steered:` note, however often its tab
+//! comes back; the same words steered twice are two.
 //!
 //! An engine event ([`crate::events`]: `synaps send`, agent-comms, a
 //! watcher) is one [`ItemKind::Event`] row, never a user row, whichever way
@@ -337,6 +342,9 @@ pub struct Item {
     /// `Some(n)`: a client-side row (notice, error), not part of the
     /// history, shown after the first `n` history messages.
     anchor: Option<usize>,
+    /// A note's event: its envelope's `seq` and `ts` ([`Origin`]), when
+    /// both were known. `None`: any other row, or a note without them.
+    origin: Option<Origin>,
     /// The agent card it draws ([`crate::cards`]): a card call's, an
     /// answer's, a close's. Part of `rev`: a row whose card changes (an
     /// answer came, it closed) is changed.
@@ -425,6 +433,12 @@ impl std::error::Error for TranscriptError {}
 /// Ids (and revs) of rows about to be rebuilt, for reuse by kind.
 type Reuse = VecDeque<(ItemKind, u64, u64)>;
 
+/// Which event a note came from: its envelope's `seq` (gapless, the
+/// session actor's) and `ts`. An attach's replay is the same envelopes
+/// again; an actor made anew (a reload, a restart) numbers from 0 again,
+/// at other times.
+type Origin = (u64, Arc<str>);
+
 /// How many prompts' outcomes [`Transcript::resolved_outcome`] remembers:
 /// far more than a window could hold back unrendered (a minimised window
 /// resolves its card frames later), 16 bytes each.
@@ -496,6 +510,12 @@ pub struct Transcript {
     /// `stamp` by the first row it starts: most events start no row, so
     /// most never allocate.
     event_ts: String,
+    /// The envelope `seq` of the event being applied, if known
+    /// ([`Transcript::apply_seq`]).
+    event_seq: Option<u64>,
+    /// While an attach's replay is applied: the events whose notes the
+    /// re-attach kept. Replayed again, they add no second one.
+    kept_notes: HashSet<Origin>,
     /// Live event rows whose history message is in the fold under way: the
     /// message takes its row ([`Transcript::fold_event`]).
     held: Vec<Item>,
@@ -961,6 +981,17 @@ impl Transcript {
         self.outcomes.iter().rev().find(|o| o.0 == id).map(|o| o.1).filter(|o| *o != crate::protocol::PromptOutcome::Unknown)
     }
 
+    /// [`Transcript::apply_with`] of the event sent as envelope `seq` (the
+    /// session's, gapless; [`crate::Event::Session`]'s `seq`). The notes it
+    /// adds know their event by `seq` and `ts` (when `ts` is known): an
+    /// attach's replay of the same event adds none again
+    /// ([`Transcript::load_attached`]).
+    pub fn apply_seq(&mut self, ev: &SessionEvent, seq: u64, ts: &str, meta: &crate::protocol::EventMeta) {
+        self.event_seq = Some(seq);
+        self.apply_with(ev, ts, meta);
+        self.event_seq = None;
+    }
+
     /// [`Transcript::apply_at`] with what the event says beyond its typed
     /// form ([`crate::protocol::EventMeta`]), in one step: a resolution's
     /// outcome is the prompt's as it leaves the pending set.
@@ -1118,6 +1149,7 @@ impl Transcript {
                 event: None,
                 form: None,
                 anchor: None,
+                origin: None,
                 card: None,
                 blocks: None,
                 kept_input: None,
@@ -1353,6 +1385,10 @@ impl Transcript {
         let journal = a.conversation.header.get("id").and_then(Value::as_str).unwrap_or(&a.meta.journal_id).to_string();
         let carry = same && self.journal_id == journal;
         let (notes, mut reuse) = if same { self.take_rows(0) } else { (Vec::new(), Reuse::new()) };
+        // The replay sends again events whose notes these are (a tab that
+        // comes back, a dropped link: the daemon keeps a turn's events
+        // until the next one starts, the finished one's too).
+        let kept_notes = notes.iter().filter_map(|n| n.origin.clone()).collect();
         let (next_id, clean_len, before) = (self.next_id, self.clean_len, std::mem::take(&mut self.before));
         let no_subagent_notices = self.no_subagent_notices;
         let pending = if same { std::mem::take(&mut self.pending) } else { Vec::new() };
@@ -1390,11 +1426,13 @@ impl Transcript {
         self.fold_with_notes(&a.conversation.api_messages, notes, &mut reuse);
         self.busy = a.streaming;
         self.replaying = true;
+        self.kept_notes = kept_notes;
         for env in &a.replay {
             if let Ok(ev) = env.decode() {
-                self.apply_with(&ev, &env.ts, &crate::protocol::EventMeta::of(&env.event));
+                self.apply_seq(&ev, env.seq, &env.ts, &crate::protocol::EventMeta::of(&env.event));
             }
         }
+        self.kept_notes = HashSet::new();
         self.replaying = false;
         if !a.streaming {
             // No turn runs: a row still held is the engine's to flush at
@@ -2080,11 +2118,17 @@ impl Transcript {
         self.notice(ItemKind::Output, format!("/{name}\n{}", text.trim_end()));
     }
 
-    /// A client-side row: kept across history refolds.
+    /// A client-side row: kept across history refolds, and across a
+    /// re-attach's replay of the event that added it (its [`Origin`]).
     fn notice(&mut self, kind: ItemKind, text: impl Into<String>) {
         self.end_streaming_text();
+        let origin = self.event_seq.filter(|_| !self.event_ts.is_empty()).map(|seq| (seq, Arc::from(self.event_ts.as_str())));
+        if self.replaying && origin.as_ref().is_some_and(|o| self.kept_notes.contains(o)) {
+            return;
+        }
         let ix = self.push_new(kind, text.into(), None, false);
         self.items[ix].anchor = Some(self.history_len);
+        self.items[ix].origin = origin;
     }
 
     /// One entry of a worker's watch journal (`Client::watch_subagent`), on
