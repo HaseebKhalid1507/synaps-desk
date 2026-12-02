@@ -337,6 +337,7 @@ pub(crate) enum Act {
     CopyHandle,
     CopyResult,
     CopyTask,
+    MoveToNewPane,
 }
 
 /// What the menu's items depend on.
@@ -867,7 +868,7 @@ impl AppView {
                     copy(i.task_full, cx);
                 }
             }
-            Act::Cancel => {}
+            Act::Cancel | Act::MoveToNewPane => {}
         }
         cx.notify();
     }

@@ -8468,3 +8468,463 @@ fn settings_and_usage_tabs_move_across_panes(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |v, _| (v.panes.focused, v.model.tabs.view())), (p1, Some(Kind::Usage)), "shown there");
     assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, Some(crate::demo::IDLE_CPU.into()))], "and out");
 }
+
+// ── #141 round 2 (Shady): a pane lives while it has a tab of any kind; a
+// background worker tab never takes another session's list; a move into
+// a copy keeps its poll; Settings and Usage are one of each ──────────────
+
+/// Every pane's tabs of `kind`, in reading order.
+fn kind_count(cx: &mut TestAppContext, view: &Entity<AppView>, kind: crate::tabs::Kind) -> usize {
+    let ids = view.read_with(cx, |v, _| v.reading_order());
+    ids.into_iter().map(|id| kinds_of(cx, view, id).iter().filter(|(k, _)| *k == kind).count()).sum()
+}
+
+/// A pane whose only tab is a view (Settings, Usage) closes when that tab
+/// leaves it, by key or by drag; a pane that still holds a view when its
+/// last session tab leaves stays, showing the view, and lets go of the
+/// session's store.
+#[gpui_kit::test]
+fn a_pane_lives_while_it_has_a_tab_of_any_kind(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    let idle = || Some(crate::demo::IDLE_CPU.to_string());
+    let (window, view) = demo_split(cx, 1920., 1080.);
+    let p0 = view.read_with(cx, |v, _| v.panes.cur.id);
+    view.update(cx, |v, cx| v.open_view(Kind::Settings, cx));
+    frame(cx, window);
+    // Settings split off alone, then back by key: its pane closes.
+    key(cx, window, "ctrl-alt-right");
+    land(cx, window, &view);
+    let p1 = view.read_with(cx, |v, _| v.panes.focused);
+    assert_eq!(kinds_of(cx, &view, p1), [(Kind::Settings, None)], "Settings alone in its pane");
+    press(cx, window, "ctrl-alt-left");
+    land(cx, window, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1, "the pane Settings left, empty, closed");
+    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, idle()), (Kind::Settings, None)], "back");
+    assert_eq!(view.read_with(cx, |v, _| (v.panes.focused, v.model.tabs.view())), (p0, Some(Kind::Settings)), "shown, focused");
+    // Usage dragged to the edge (a pane of its own), then back to the
+    // first pane's centre: the pane it left closes.
+    view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    frame(cx, window);
+    let tab = kind_tab(cx, &view, p0, Kind::Usage);
+    let from = mid(cx, window, format!("tab {tab}"));
+    let to = in_body(cx, window, p0, 0.92, 0.5);
+    drag_to(cx, window, from, to, gpui_kit::Modifiers::default(), true);
+    land(cx, window, &view);
+    let p2 = view.read_with(cx, |v, _| v.panes.focused);
+    assert_ne!(p2, p0);
+    assert_eq!(kinds_of(cx, &view, p2), [(Kind::Usage, None)], "Usage alone in its pane");
+    let tab = kind_tab(cx, &view, p2, Kind::Usage);
+    let from = mid(cx, window, format!("tab {tab}"));
+    let to = in_body(cx, window, p0, 0.3, 0.5);
+    drag_to(cx, window, from, to, gpui_kit::Modifiers::default(), true);
+    land(cx, window, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1, "the pane Usage left, empty, closed");
+    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, idle()), (Kind::Settings, None), (Kind::Usage, None)]);
+    assert_eq!(view.read_with(cx, |v, _| (v.panes.focused, v.model.tabs.view())), (p0, Some(Kind::Usage)));
+    // Usage split off again with FLAKY beside it; FLAKY's tab moved out:
+    // the pane keeps Usage, shows it, and lets FLAKY's store go.
+    press(cx, window, "ctrl-alt-right");
+    land(cx, window, &view);
+    let p3 = view.read_with(cx, |v, _| v.panes.focused);
+    view.update(cx, |v, cx| {
+        v.open_tab(crate::app::Open::Attach { session_id: crate::demo::FLAKY.into(), fallback: None, open: false }, crate::tabs::Place::New);
+        cx.notify();
+    });
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    let flaky = || Some(crate::demo::FLAKY.to_string());
+    assert_eq!(kinds_of(cx, &view, p3), [(Kind::Usage, None), (Kind::Session, flaky())]);
+    let tab = kind_tab(cx, &view, p3, Kind::Session);
+    let from = mid(cx, window, format!("tab {tab}"));
+    let to = in_body(cx, window, p0, 0.5, 0.5);
+    drag_to(cx, window, from, to, gpui_kit::Modifiers::default(), true);
+    land(cx, window, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 2, "the pane with Usage left stays");
+    assert_eq!(kinds_of(cx, &view, p3), [(Kind::Usage, None)], "Usage still there");
+    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, idle()), (Kind::Settings, None), (Kind::Session, flaky())]);
+    view.update(cx, |v, _| {
+        v.in_pane(p3, |v| {
+            assert_eq!(v.model.tabs.view(), Some(Kind::Usage), "it shows Usage");
+            let l = &v.model.lives[v.panes.cur.live];
+            assert!(!l.is_wanted(crate::demo::FLAKY) && !l.is_active(crate::demo::FLAKY), "FLAKY's store let go there");
+        });
+    });
+    assert!(view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].is_wanted(crate::demo::FLAKY)), "FLAKY where it went");
+    // Its last tab by key: Ctrl+Alt+← from the view-only pane closes it.
+    view.update(cx, |v, cx| v.focus_pane(p3, crate::pane::KeysTo::Pane, cx));
+    press(cx, window, "ctrl-alt-left");
+    land(cx, window, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1);
+}
+
+/// The worker polls asked on `c` since the last read: each one's query id
+/// and cursor.
+fn watches(c: &mut Conn) -> Vec<(u64, u64)> {
+    c.cmds(Duration::from_millis(400))
+        .iter()
+        .filter(|c| c["cmd"] == "query" && c["query"]["query"] == "subagent_watch")
+        .map(|c| (c["id"].as_u64().unwrap_or_default(), c["query"]["since"].as_u64().unwrap_or_default()))
+        .collect()
+}
+
+/// What pane `id`'s list and view are: its worker view's key, its list's
+/// key, top row, rows, folds and the store's poll due.
+#[allow(clippy::type_complexity)]
+fn list_state(
+    cx: &mut TestAppContext,
+    view: &Entity<AppView>,
+    id: crate::pane::PaneId,
+) -> (Option<(String, u64)>, Option<(String, u64)>, gpui_kit::ListOffset, usize, String, Option<Instant>) {
+    view.update(cx, |v, _| {
+        v.in_pane(id, |v| {
+            let w = &v.model.lives[v.panes.cur.live].watch;
+            let p = &v.panes.cur;
+            (
+                w.focus_key().map(|(h, g)| (h.to_string(), g)),
+                p.column_of.clone(),
+                p.list.logical_scroll_top(),
+                p.rows.len(),
+                format!("{:?}", p.toggled),
+                w.poll_due(),
+            )
+        })
+    })
+    .expect("the pane")
+}
+
+/// Two sessions' `sa_2` in one pane (`p0`): A's session tab and A's scout
+/// tab behind, B's tab, and B's scout tab shown, scrolled back; `p1`
+/// beside it on B. A is on screen nowhere (its store went to the tab
+/// cache as `p0` went to B). Focus in `p0`. B's scout has one item more
+/// than A's. A's and B's connections, A's scout tab's id and its items.
+#[allow(clippy::type_complexity)]
+fn scouts_of_two_sessions(
+    cx: &mut TestAppContext,
+    name: &str,
+) -> (AnyWindowHandle, Entity<AppView>, Client, (Conn, Conn), mpsc::Receiver<Conn>, async_channel::Receiver<Event>, u64, usize) {
+    use crate::tabs::Kind;
+    let (window, view, client, a, attaches, events) = on_a_in(cx, name, attached(A, None), (1920., 1080.));
+    let (a_tab, _) = scout_tab(cx, window, &view);
+    let a_items = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].watch.worker("sa_2").map_or(0, |w| w.transcript.items().len()));
+    let b = open_b(cx, window, &view, &attaches, &events);
+    scout_tab(cx, window, &view);
+    view.update(cx, |v, cx| {
+        let live = v.panes.cur.live;
+        let ev: SessionEvent = serde_json::from_value(json!({"ev": "system_notice", "text": "B's own"})).expect("an event");
+        v.model.lives[live].watch.worker_mut("sa_2").expect("B's scout").transcript.apply(&ev);
+        cx.notify();
+    });
+    frame(cx, window);
+    key(cx, window, "ctrl-\\");
+    key(cx, window, "alt-1");
+    let (p0, p1) = view.read_with(cx, |v, _| (v.reading_order()[0], v.reading_order()[1]));
+    assert_eq!(view.read_with(cx, |v, _| v.panes.focused), p0);
+    assert_eq!(
+        kinds_of(cx, &view, p0),
+        [(Kind::Session, Some(A.into())), (Kind::Worker, Some(A.into())), (Kind::Session, Some(B.into())), (Kind::Worker, Some(B.into()))]
+    );
+    assert_eq!(kinds_of(cx, &view, p1), [(Kind::Session, Some(B.into()))]);
+    assert!(
+        view.read_with(cx, |v, _| v.model.lives.ids().into_iter().all(|l| !v.model.lives[l].is_wanted(A) && !v.model.lives[l].is_active(A))),
+        "A on screen nowhere"
+    );
+    (window, view, client, (a, b), attaches, events, a_tab, a_items)
+}
+
+/// A background worker tab (A's `sa_2`) dragged to another pane while
+/// its pane shows another session's `sa_2` (B's), a page of B's waiting:
+/// B's view, list, scroll, folds and poll stay as they were; the tab goes
+/// with A's view, not B's.
+#[gpui_kit::test]
+fn a_background_worker_tab_never_takes_another_sessions_list(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    let (window, view, client, _conns, attaches, _events, a_tab, _) = scouts_of_two_sessions(cx, "move-worker-other-session");
+    let (p0, p1) = view.read_with(cx, |v, _| (v.reading_order()[0], v.reading_order()[1]));
+    let before = list_state(cx, &view, p0);
+    assert_eq!(before.0.as_ref().map(|k| k.0.as_str()), Some("sa_2"), "B's scout on screen");
+    assert!(before.2.item_ix > 2, "scrolled back: {:?}", before.2);
+    let from = mid(cx, window, format!("tab {a_tab}"));
+    let to = in_body(cx, window, p1, 0.5, 0.5);
+    drag_to(cx, window, from, to, gpui_kit::Modifiers::default(), false);
+    // A page of B's scout as it drops.
+    view.update(cx, |v, _| {
+        let live = v.panes.cur.live;
+        let ev: SessionEvent = serde_json::from_value(json!({"ev": "system_notice", "text": "B's page"})).expect("an event");
+        v.model.lives[live].watch.worker_mut("sa_2").expect("B's scout").transcript.apply(&ev);
+    });
+    mouse_m(cx, window, to, "up", gpui_kit::Modifiers::default());
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    assert_eq!(kinds_of(cx, &view, p1), [(Kind::Session, Some(B.into())), (Kind::Worker, Some(A.into()))], "A's scout moved in");
+    assert_eq!(
+        kinds_of(cx, &view, p0),
+        [(Kind::Session, Some(A.into())), (Kind::Session, Some(B.into())), (Kind::Worker, Some(B.into()))],
+        "and out"
+    );
+    let after = list_state(cx, &view, p0);
+    assert_eq!((&after.0, &after.1), (&before.0, &before.1), "B's scout's view and list stay");
+    assert_eq!(after.2, before.2, "its scroll");
+    assert_eq!(after.4, before.4, "its folds");
+    assert_eq!(after.5, before.5, "its poll");
+    let (_, _, _, rows, items) = scout_in(cx, &view, p0);
+    assert_eq!(rows, items, "its list has every item of B's scout, the page's too");
+    assert!(view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].is_wanted(A)), "the pane it went to on A");
+    let _ = next_attach(cx, window, &attaches, "A's attach, where it went");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// A worker tab whose session no pane has on screen (its store in the
+/// tab cache): where it goes, its session comes back from the cache and
+/// attaches once; its view shows its own worker, and Enter steers it on
+/// that attachment.
+#[gpui_kit::test]
+fn a_worker_tab_of_a_session_on_screen_nowhere_attaches_it_once(cx: &mut TestAppContext) {
+    let (window, view, client, (_old_a, mut b), attaches, events, a_tab, a_items) = scouts_of_two_sessions(cx, "move-worker-cached");
+    let p1 = view.read_with(cx, |v, _| v.reading_order()[1]);
+    let from = mid(cx, window, format!("tab {a_tab}"));
+    let to = in_body(cx, window, p1, 0.5, 0.5);
+    drag_to(cx, window, from, to, gpui_kit::Modifiers::default(), true);
+    let mut a = next_attach(cx, window, &attaches, "A's attach, where it went");
+    a.send(attached(A, None));
+    feed(cx, window, &view, &events, "A attached there", |v| v.model.lives[v.panes.cur.live].is_active(A));
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    assert_eq!(view.read_with(cx, |v, _| v.panes.focused), p1);
+    let (focus, in_tab, _, rows, items) = scout_in(cx, &view, p1);
+    assert_eq!((focus.as_deref(), in_tab), (Some("sa_2"), true), "A's scout's view, a tab's");
+    assert_eq!((rows, items), (a_items, a_items), "A's scout's items, never B's");
+    assert!(attaches.try_recv().is_err(), "A attached once");
+    // Its poll on that attachment; its page says it takes a steer.
+    let (qid, since) = *watches(&mut a).last().expect("A's scout polled on A's attachment");
+    a.send(json!({"type": "event", "session_id": A, "seq": 50, "ts": "t", "event": {"ev": "query_result", "id": qid, "value": {
+        "handle_id": "sa_2", "subagent_id": 2, "agent_name": "scout", "status": "running", "steerable": true,
+        "next_seq": since + 3, "more": false, "events": [{"kind": "text", "text": "on A again"}]}}}));
+    feed(cx, window, &view, &events, "A's scout's page", |v| {
+        v.model.lives[v.panes.cur.live].watch.worker("sa_2").is_some_and(|w| w.next_seq == since + 3)
+    });
+    let _ = names(&mut b);
+    let _ = names(&mut a);
+    view.update(cx, |v, cx| assert!(v.enter("left at the fork".into(), cx), "Enter went"));
+    let sent = names(&mut a);
+    assert!(sent.iter().any(|c| c == "subagent_steer"), "a steer of A's scout on A: {sent:?}");
+    assert!(!names(&mut b).iter().any(|c| c == "subagent_steer"), "none on B");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// The positive control: a background worker tab of the session its pane
+/// shows takes the list kept for it, scrolled where it was left.
+#[gpui_kit::test]
+fn a_background_worker_tab_of_the_shown_session_moves_with_its_kept_list(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    let (window, view, client, mut a, _kept, tab, top) = scout_and_two_panes(cx, "move-worker-kept");
+    let (p0, p1) = view.read_with(cx, |v, _| (v.reading_order()[0], v.reading_order()[1]));
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session).expect("A's tab");
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    assert!(view.read_with(cx, |v, _| v.panes.cur.worker_columns.iter().any(|((h, _), _)| h == "sa_2")), "the scout's list kept");
+    let from = mid(cx, window, format!("tab {tab}"));
+    let to = in_body(cx, window, p1, 0.5, 0.5);
+    drag_to(cx, window, from, to, gpui_kit::Modifiers::default(), true);
+    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, Some(A.into()))]);
+    scout_moved(cx, window, &view, p1, top, &mut a);
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// A worker tab moved into the pane that has a copy of it (Ctrl-dragged
+/// there first), a poll of its worker outstanding: one tab of it there,
+/// its own list and scroll; the pane it left back on its session's
+/// thread; the outstanding page taken, and the next poll asked from its
+/// cursor.
+#[gpui_kit::test]
+fn a_worker_tab_moved_into_its_copy_keeps_its_poll(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    let (window, view, client, mut a, kept, tab, _top) = scout_and_two_panes(cx, "move-worker-into-copy");
+    let (p0, p1) = view.read_with(cx, |v, _| (v.reading_order()[0], v.reading_order()[1]));
+    let from = mid(cx, window, format!("tab {tab}"));
+    let to = in_body(cx, window, p1, 0.5, 0.5);
+    drag_to(cx, window, from, to, gpui_kit::Modifiers { control: true, ..Default::default() }, true);
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    let pair = [(Kind::Session, Some(A.to_string())), (Kind::Worker, Some(A.to_string()))];
+    assert_eq!((kinds_of(cx, &view, p0), kinds_of(cx, &view, p1)), (pair.to_vec(), pair.to_vec()), "copied");
+    view.update(cx, |v, cx| {
+        v.panes.cur.list.scroll_to(gpui_kit::ListOffset { item_ix: 5, offset_in_item: px(0.) });
+        cx.notify();
+    });
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    let copy_top = view.read_with(cx, |v, _| v.panes.cur.list.logical_scroll_top());
+    let (qid, since) = *watches(&mut a).last().expect("the copy's poll, outstanding");
+    key(cx, window, "alt-1");
+    let from = mid(cx, window, format!("tab {tab}"));
+    let to = in_body(cx, window, p1, 0.5, 0.5);
+    drag_to(cx, window, from, to, gpui_kit::Modifiers::default(), true);
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    assert_eq!(kinds_of(cx, &view, p1), pair, "one tab of it there");
+    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, Some(A.into()))], "and out");
+    assert_eq!(view.read_with(cx, |v, _| v.panes.focused), p1);
+    assert_eq!(scout_in(cx, &view, p0).0, None, "the pane it left on A's thread");
+    let (focus, in_tab, at, _, _) = scout_in(cx, &view, p1);
+    assert_eq!((focus.as_deref(), in_tab, at), (Some("sa_2"), true, copy_top), "its own view and scroll there");
+    assert!(view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].watch.poll_due().is_some()), "its poll still due");
+    // The outstanding page lands, and is taken.
+    let next = since + 7;
+    a.send(json!({"type": "event", "session_id": A, "seq": 50, "ts": "t", "event": {"ev": "query_result", "id": qid, "value": {
+        "handle_id": "sa_2", "subagent_id": 2, "agent_name": "scout", "status": "running", "steerable": true,
+        "next_seq": next, "more": false, "events": [{"kind": "text", "text": "after the move"}]}}}));
+    let events = &kept.1;
+    feed(cx, window, &view, events, "the outstanding page taken", |v| {
+        v.model.lives[v.panes.cur.live].watch.worker("sa_2").is_some_and(|w| w.next_seq == next)
+    });
+    // The next one asked from there.
+    std::thread::sleep(crate::watch::POLL_INTERVAL + Duration::from_millis(50));
+    cx.executor().advance_clock(crate::watch::POLL_INTERVAL + Duration::from_millis(50));
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    let asked = watches(&mut a);
+    assert!(asked.iter().any(|(_, s)| *s == next), "the next poll from its cursor: {asked:?}");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// Settings and Usage are one of each per window (split.md §0): Ctrl held,
+/// a drag of either moves it (to a pane on another session, of another
+/// width, or onto an edge), never copies; alone in its pane, to its own
+/// edge, nothing (a copy would have split it). Settings' SESSION is its
+/// own pane's, whichever pane has the focus.
+#[gpui_kit::test]
+fn ctrl_drag_moves_settings_and_usage_never_copies_them(cx: &mut TestAppContext) {
+    use crate::dnd::Zone;
+    use crate::tabs::Kind;
+    let ctrl = gpui_kit::Modifiers { control: true, ..Default::default() };
+    let (window, view) = demo_split(cx, 1920., 1080.);
+    let p0 = view.read_with(cx, |v, _| v.panes.cur.id);
+    key(cx, window, "ctrl-\\");
+    let p1 = view.read_with(cx, |v, _| v.panes.focused);
+    view.update(cx, |v, cx| {
+        v.open_tab(crate::app::Open::Attach { session_id: crate::demo::FLAKY.into(), fallback: None, open: false }, crate::tabs::Place::Current);
+        cx.notify();
+    });
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    press(cx, window, "ctrl-\\");
+    let p2 = view.read_with(cx, |v, _| v.panes.focused);
+    land(cx, window, &view);
+    assert!(pane_box(cx, window, p0)[2] > pane_box(cx, window, p1)[2] + 50., "panes of unequal widths");
+    let flaky = || Some(crate::demo::FLAKY.to_string());
+    assert_eq!(kinds_of(cx, &view, p1), [(Kind::Session, flaky())]);
+    // Settings, Ctrl-dragged from the first pane to the second's centre.
+    view.update(cx, |v, cx| v.focus_pane(p0, crate::pane::KeysTo::Pane, cx));
+    view.update(cx, |v, cx| v.open_view(Kind::Settings, cx));
+    frame(cx, window);
+    let tab = kind_tab(cx, &view, p0, Kind::Settings);
+    let from = mid(cx, window, format!("tab {tab}"));
+    let to = in_body(cx, window, p1, 0.5, 0.5);
+    drag_to(cx, window, from, to, ctrl, false);
+    assert_eq!(view.read_with(cx, |v, _| v.dnd.hint.map(|h| (h.pane, h.zone))), Some((p1, Some(Zone::Center))), "OPEN HERE");
+    mouse_m(cx, window, to, "up", ctrl);
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    assert_eq!(kind_count(cx, &view, Kind::Settings), 1, "one Settings in the window");
+    assert_eq!(kinds_of(cx, &view, p1), [(Kind::Session, flaky()), (Kind::Settings, None)], "moved");
+    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, Some(crate::demo::IDLE_CPU.into()))], "never copied");
+    for f in [p1, p0, p2] {
+        view.update(cx, |v, cx| v.focus_pane(f, crate::pane::KeysTo::Pane, cx));
+        let (session, live, own) = view.read_with(cx, |v, _| {
+            let (t, live) = v.settings_session();
+            (t.and_then(|t| t.session.clone()), live, v.panes.get(p1).map(|p| p.live))
+        });
+        assert_eq!((session, Some(live)), (flaky(), own), "Settings' session is its own pane's, focus in {f:?}");
+    }
+    // Usage, Ctrl-dragged from the second pane onto the first's bottom
+    // edge: a new pane with it, none left behind.
+    view.update(cx, |v, cx| v.focus_pane(p1, crate::pane::KeysTo::Pane, cx));
+    view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    frame(cx, window);
+    let tab = kind_tab(cx, &view, p1, Kind::Usage);
+    let from = mid(cx, window, format!("tab {tab}"));
+    let to = in_body(cx, window, p0, 0.5, 0.95);
+    drag_to(cx, window, from, to, ctrl, false);
+    assert_eq!(view.read_with(cx, |v, _| v.dnd.hint.map(|h| (h.pane, h.zone))), Some((p0, Some(Zone::Bottom))), "NEW PANE");
+    mouse_m(cx, window, to, "up", ctrl);
+    land(cx, window, &view);
+    let p3 = view.read_with(cx, |v, _| v.panes.focused);
+    assert_eq!(kinds_of(cx, &view, p3), [(Kind::Usage, None)], "Usage in the new pane");
+    assert_eq!(kind_count(cx, &view, Kind::Usage), 1, "one Usage in the window");
+    assert_eq!(kinds_of(cx, &view, p1), [(Kind::Session, flaky()), (Kind::Settings, None)], "never copied");
+    // Alone in its pane, to its own edge with Ctrl: nothing.
+    let n = view.read_with(cx, |v, _| v.panes.len());
+    let tab = kind_tab(cx, &view, p3, Kind::Usage);
+    let from = mid(cx, window, format!("tab {tab}"));
+    let to = in_body(cx, window, p3, 0.95, 0.5);
+    drag_to(cx, window, from, to, ctrl, false);
+    assert_eq!(view.read_with(cx, |v, _| v.dnd.hint.map(|h| (h.pane, h.zone))), Some((p3, None)), "no drop there");
+    mouse_m(cx, window, to, "up", ctrl);
+    land(cx, window, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), n, "nothing split");
+    assert_eq!(kinds_of(cx, &view, p3), [(Kind::Usage, None)]);
+}
+
+/// A worker tab's menu has Move to new pane (split panes on): it takes
+/// that tab, shown or not, into a new pane, its list with it. Greyed with
+/// why on a pane's only tab.
+#[gpui_kit::test]
+fn a_worker_tabs_menu_moves_it_to_a_new_pane(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    let (window, view, client, mut a, attaches, events) = on_a(cx, "worker-menu-new-pane", None);
+    let _kept = (attaches, events);
+    let p0 = view.read_with(cx, |v, _| v.panes.cur.id);
+    let (tab, top) = scout_tab(cx, window, &view);
+    // Its session's tab shown: the scout's is behind it.
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session).expect("A's tab");
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    let menu = |cx: &mut TestAppContext, tab: u64| {
+        cx.update_window(window, |_, w, cx| view.update(cx, |v, cx| v.worker_tab_menu(tab, Default::default(), w, cx))).expect("the window");
+        view.read_with(cx, |v, _| {
+            let (m, _) = v.menu.as_ref().expect("its menu");
+            m.items.iter().map(|i| (i.act, i.why_not.as_ref().map(|w| w.to_string()))).collect::<Vec<_>>()
+        })
+    };
+    let items = menu(cx, tab);
+    assert!(items.contains(&(crate::wtabs::Act::MoveToNewPane, None)), "Move to new pane offered: {items:?}");
+    cx.update_window(window, |_, w, cx| {
+        view.update(cx, |v, cx| v.menu_pick(crate::wtabs::Act::MoveToNewPane, crate::menu::How::Key { press: true }, w, cx))
+    })
+    .expect("the window");
+    land(cx, window, &view);
+    let new = view.read_with(cx, |v, _| v.panes.focused);
+    assert_ne!(new, p0);
+    assert_eq!(kinds_of(cx, &view, new), [(Kind::Worker, Some(A.into()))], "the scout's tab in a new pane");
+    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, Some(A.into()))], "out of its own");
+    scout_moved(cx, window, &view, new, top, &mut a);
+    // Its pane's only tab now: greyed, with why.
+    let tab = kind_tab(cx, &view, new, Kind::Worker);
+    let items = menu(cx, tab);
+    assert!(items.contains(&(crate::wtabs::Act::MoveToNewPane, Some("its pane's only tab".into()))), "{items:?}");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
