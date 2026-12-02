@@ -7030,6 +7030,16 @@ impl AppView {
         self.set_panels(p, cx);
     }
 
+    /// Usage's folds now `f`, `bands` chosen by hand: those written with
+    /// the next save even where `f` has them as they were (the latest
+    /// choice wins over another window's since).
+    pub(crate) fn set_usage_folds(&mut self, f: crate::usage::Folds, bands: u16, cx: &mut Context<Self>) {
+        let mut p = self.panels;
+        p.usage_folds = f;
+        self.set_panels(p, cx);
+        self.panels_dirty.usage_folds |= bands;
+    }
+
     /// Settings row `k`'s panel key (text size, a fold) written `null`
     /// with the next panels save (a reset, PLAN §2.3); its value is the
     /// caller's to set back to the default first.

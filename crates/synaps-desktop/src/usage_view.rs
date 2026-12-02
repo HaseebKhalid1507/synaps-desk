@@ -284,19 +284,16 @@ impl AppView {
     /// A band's title clicked: folded or opened, as chosen by hand (kept
     /// and saved with the panels); instant, nothing below it animates.
     pub(crate) fn usage_fold(&mut self, b: Band, narrow: bool, cx: &mut Context<Self>) {
-        let mut p = self.panels;
-        p.usage_folds = p.usage_folds.toggled(b, narrow);
-        self.set_panels_pub(p, cx);
+        self.set_usage_folds(self.panels.usage_folds.toggled(b, narrow), b.bit(), cx);
         self.views_changed(cx);
     }
 
     /// FOLD ALL, or OPEN ALL when every band is folded: each set by hand,
     /// and the page back at its top.
     pub(crate) fn usage_fold_all(&mut self, narrow: bool, cx: &mut Context<Self>) {
-        let mut p = self.panels;
-        let shut = !p.usage_folds.all_shut(&DRAWN, narrow);
-        p.usage_folds = p.usage_folds.all(shut);
-        self.set_panels_pub(p, cx);
+        let f = self.panels.usage_folds;
+        let shut = !f.all_shut(&DRAWN, narrow);
+        self.set_usage_folds(f.all(shut), Band::folding(), cx);
         self.usage.scroll.set_offset(point(px(0.), px(0.)));
         self.views_changed(cx);
     }
@@ -563,9 +560,19 @@ impl AppView {
         let narrow = lay.narrow;
         h_flex()
             .id(("usage-fold", id as usize))
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label(usage::untracked(title))
+            .aria_expanded(!shut)
             .gap(px(10.))
             .items_center()
             .cursor_pointer()
+            // The keyboard's focus: a 2 px `focus` underline, in the
+            // title's own height.
+            .border_b_2()
+            .border_color(gpui_kit::transparent_black())
+            .mb(px(-2.))
+            .focus_visible(|s| s.border_color(p.focus))
             .child(t)
             .child(plus_minus(shut, p))
             .debug_selector(move || format!("usage-fold {}", id.key()))
@@ -632,6 +639,12 @@ impl AppView {
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
+                .tab_index(0)
+                .role(Role::Button)
+                .aria_label(usage::untracked(label))
+                .border_b_2()
+                .border_color(gpui_kit::transparent_black())
+                .focus_visible(|s| s.border_color(p.focus))
                 .h(px(28.))
                 .px(px(10.))
                 .flex_none()
@@ -738,17 +751,22 @@ impl AppView {
     }
 
     /// Accounts folded: a login a line (its tightest window, its cooldown,
-    /// or a dash and why), then the API keys.
+    /// or a dash and why), then the API keys. A read that failed says so
+    /// first, as the open band does; what follows is the last read.
     fn accounts_folded(&self, p: &Palette) -> AnyElement {
         let a = &self.accounts;
         let mut out = h_flex().flex_wrap().gap_x(px(16.)).items_center().min_h(px(20.)).debug_selector(|| "usage-accounts-folded".into());
+        let failed = a.error.as_ref().map(|e| ro(e.clone(), p.err).debug_selector(|| "usage-accounts-failed".into()));
         let Some(t) = &a.table else {
-            let (text, color) = match &a.error {
-                Some(e) => (e.clone(), p.err),
-                None => ((if a.asking { "Reading account state…" } else { NONE }).to_string(), p.dim),
-            };
-            return out.child(ro(text, color)).into_any_element();
+            return match failed {
+                Some(f) => out.child(f),
+                None => out.child(ro(if a.asking { "Reading account state…" } else { NONE }, p.dim)),
+            }
+            .into_any_element();
         };
+        if let Some(f) = failed {
+            out = out.child(f).child(ro("as last read:", p.dim));
+        }
         for (i, f) in crate::accounts_view::folded(t).into_iter().enumerate() {
             let sq = match f.square {
                 crate::accounts_view::Square::Ok => swatch(p.ok),

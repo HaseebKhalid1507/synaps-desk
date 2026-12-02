@@ -1858,7 +1858,10 @@ pub struct PanelKeys {
     pub history: bool,
     pub favs: bool,
     pub text_size: bool,
-    pub usage_folds: bool,
+    /// Usage's bands chosen since the last save ([`crate::usage::Band::bit`]s):
+    /// each written alone into the saved folds, so another window's choices
+    /// stay ([`crate::usage::Folds::merged_into`]).
+    pub usage_folds: u16,
     /// Of the Settings rows' keys written, those written `null` (a reset,
     /// PLAN §2.3): [`crate::settings_saved::AppKeySet`]'s bits.
     pub reset: u16,
@@ -1875,7 +1878,7 @@ impl PanelKeys {
             history: a.history_open != b.history_open,
             favs: a.favs_closed != b.favs_closed,
             text_size: a.text_size != b.text_size,
-            usage_folds: a.usage_folds != b.usage_folds,
+            usage_folds: a.usage_folds.changed(b.usage_folds),
             reset: 0,
         }
     }
@@ -1926,7 +1929,7 @@ impl PanelKeys {
             (self.history, Panels::HISTORY),
             (self.favs, Panels::FAVS),
             (self.text_size, Panels::TEXT_SIZE),
-            (self.usage_folds, Panels::USAGE_FOLDS),
+            (self.usage_folds != 0, Panels::USAGE_FOLDS),
         ]
         .into_iter()
         .filter_map(|(on, k)| on.then_some(k))
@@ -1947,7 +1950,7 @@ impl PanelKeys {
             history: self.history || later.history,
             favs: self.favs || later.favs,
             text_size: self.text_size || later.text_size,
-            usage_folds: self.usage_folds || later.usage_folds,
+            usage_folds: self.usage_folds | later.usage_folds,
         }
     }
 }
@@ -2022,10 +2025,7 @@ pub fn save_panels_if(
     if keys.text_size {
         kv.push((Panels::TEXT_SIZE, or_null(AppKey::TextSize, p.text_size.into())));
     }
-    if keys.usage_folds {
-        kv.push((Panels::USAGE_FOLDS, p.usage_folds.to_json()));
-    }
-    if kv.is_empty() {
+    if kv.is_empty() && keys.usage_folds == 0 {
         return Ok(Some(Vec::new()));
     }
     let val = |k: AppKey, v: AppValue| if keys.resets(k) { AppValue::Null } else { v };
@@ -2041,6 +2041,11 @@ pub fn save_panels_if(
         }
         for (k, val) in kv {
             v[k] = val;
+        }
+        // The folds this window chose, merged into the file's as read
+        // under its lock: never the whole object from this window's copy.
+        if keys.usage_folds != 0 {
+            v[Panels::USAGE_FOLDS] = p.usage_folds.merged_into(v.get(Panels::USAGE_FOLDS), keys.usage_folds);
         }
         let at = crate::settings_saved::now_ms();
         let w: Vec<Receipt> = rows.iter().filter(|r| r.0).map(|(_, k, val)| Receipt::app(*k, val, at)).collect();

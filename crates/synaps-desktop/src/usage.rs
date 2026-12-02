@@ -472,8 +472,13 @@ impl Band {
         !matches!(self, Band::Budget | Band::Live)
     }
 
-    fn bit(self) -> u16 {
+    pub fn bit(self) -> u16 {
         1 << self as u16
+    }
+
+    /// Every band that folds, as [`Band::bit`]s.
+    pub fn folding() -> u16 {
+        Band::ALL.into_iter().filter(|b| b.folds()).fold(0, |m, b| m | b.bit())
     }
 }
 
@@ -530,6 +535,26 @@ impl Folds {
     /// FOLD ALL (`shut`) or OPEN ALL: each band that folds set by hand.
     pub fn all(self, shut: bool) -> Folds {
         Band::ALL.into_iter().fold(self, |f, b| f.with(b, shut))
+    }
+
+    /// The bands (as [`Band::bit`]s) set otherwise in `other`.
+    pub fn changed(self, other: Folds) -> u16 {
+        (self.set ^ other.set) | (self.shut ^ other.shut)
+    }
+
+    /// The saved folds `saved` (another window's choices among them) with
+    /// `bands` as this window has them: a band it set written, one it
+    /// left unset taken out; every other key kept as it was.
+    pub fn merged_into(self, saved: Option<&serde_json::Value>, bands: u16) -> serde_json::Value {
+        let mut m = saved.and_then(serde_json::Value::as_object).cloned().unwrap_or_default();
+        for b in Band::ALL.into_iter().filter(|b| b.folds() && bands & b.bit() != 0) {
+            if self.set & b.bit() != 0 {
+                m.insert(b.key().to_string(), (self.shut & b.bit() != 0).into());
+            } else {
+                m.remove(b.key());
+            }
+        }
+        m.into()
     }
 
     /// As saved: `{"spend": false, "data": true}`, the bands set by hand
@@ -1041,7 +1066,9 @@ impl Folded {
     fn of(f: &FoldFrom) -> Folded {
         let s = &f.raw.summary.all;
         let mut out = Folded { data: data_line(f.raw, f.ingest), ..Folded::default() };
-        if s.requests.unwrap_or(0) == 0 && f.by_host.series.iter().all(|l| l.total <= 0.) {
+        // Empty only when the store counted none: an unknown count is not
+        // none.
+        if s.requests == Some(0) && f.by_host.series.iter().all(|l| l.total <= 0.) {
             let none = vec![pair(None, EMPTY, "")];
             return Folded {
                 spend: none.clone(),
@@ -1055,7 +1082,8 @@ impl Folded {
             };
         }
         out.spend = f.by_host.series.iter().map(|l| pair(Some(l.color), l.key.clone(), money(l.total))).collect();
-        out.spend.push(pair(None, "total", money(f.by_host.series.iter().map(|l| l.total).sum())));
+        let total = (!f.by_host.series.is_empty()).then(|| f.by_host.series.iter().map(|l| l.total).sum());
+        out.spend.push(pair(None, "total", money_or(total)));
         out.tokens = f.prompt.series.iter().map(|l| pair(Some(l.color), l.key.clone(), tokens(l.total as u64))).collect();
         out.tokens.push(pair(None, "output", s.tokens.output.map(tokens).unwrap_or_else(|| NONE.into())));
         out.cache = vec![pair(Some(0), "hit rate", f.hit.map(pct).unwrap_or_else(|| NONE.into()))];
@@ -1114,12 +1142,23 @@ impl Folded {
 }
 
 /// Data's folded line: the sources, how far behind, what could not be read.
+/// A source's lag is known when its size and its read point both are: all
+/// known, their sum ("none" at 0); none known (or no sources said), a dash;
+/// some, the known part and how many are unknown.
 fn data_line(raw: &Raw, ingest: &[Source]) -> Vec<Pair> {
     let h = &raw.health.ingest;
-    let behind: u64 = ingest.iter().map(|s| s.size.unwrap_or(0).saturating_sub(s.offset.unwrap_or(0))).sum();
+    let known: Vec<u64> = ingest.iter().filter_map(|s| Some(s.size?.saturating_sub(s.offset?))).collect();
+    let (lag, unknown) = (known.iter().sum::<u64>(), ingest.len() - known.len());
+    let sq = (lag > 0).then_some(WARN);
+    let behind = match (known.is_empty(), unknown) {
+        (true, _) => pair(None, "behind", NONE),
+        (false, 0) if lag == 0 => pair(None, "behind", "none"),
+        (false, 0) => pair(sq, "behind", bytes(lag)),
+        (false, n) => pair(sq, "behind", format!("{} known, {n} {} unknown", bytes(lag), if n == 1 { "source" } else { "sources" })),
+    };
     vec![
         pair(None, "sources", thousands(ingest.len() as u64)),
-        if behind > 0 { pair(Some(WARN), "behind", bytes(behind)) } else { pair(None, "behind", "none") },
+        behind,
         pair(None, "unreadable lines", count_or(h.bad_lines)),
         pair(None, "errors", count_or(h.errors)),
     ]
@@ -1522,6 +1561,17 @@ fn notes(host: Option<&str>, raw: &Raw, request_day: Option<&str>) -> Notes {
     }
 }
 
+/// A tracked title as words, for assistive technology (`S P E N D   O V E R`
+/// → `Spend over`).
+pub fn untracked(s: &str) -> String {
+    let words: Vec<String> = s.split("   ").map(|w| w.split(' ').collect::<String>().to_lowercase()).collect();
+    let mut out = words.join(" ");
+    if let Some(c) = out.get(..1).map(str::to_uppercase) {
+        out.replace_range(..1, &c);
+    }
+    out
+}
+
 /// A short host chip label, tracked caps (`A V A N T E`).
 pub fn tracked(s: &str) -> String {
     let up = s.to_uppercase();
@@ -1860,6 +1910,15 @@ mod tests {
         spent.summary.all.requests = Some(0);
         let f = Board::build(&spent, None, Range::All, 1_794_654_869_189).folded;
         assert_eq!(f.spend.last().unwrap(), &pair(None, "total", "$4,689"), "spend in range: not empty");
+    }
+
+    /// A fold title's name for assistive technology: words, not letters.
+    #[test]
+    fn a_tracked_title_reads_as_words() {
+        assert_eq!(untracked("S P E N D   O V E R   T I M E"), "Spend over time");
+        assert_eq!(untracked("F O L D   A L L"), "Fold all");
+        assert_eq!(untracked("D A T A"), "Data");
+        assert_eq!(untracked(""), "");
     }
 
     /// Data's lag folded: a source's lag is known when both its size and
