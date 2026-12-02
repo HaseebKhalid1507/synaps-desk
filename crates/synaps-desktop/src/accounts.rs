@@ -446,7 +446,12 @@ impl Accounts {
                 self.read_at = None;
                 Shown::Opened
             }
-            (true, false) => Shown::Hidden,
+            (true, false) => {
+                // A read under way lands nothing now, even once the page
+                // is back: its generation is gone.
+                self.generation += 1;
+                Shown::Hidden
+            }
             _ => Shown::Same,
         }
     }

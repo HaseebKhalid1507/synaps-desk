@@ -159,30 +159,56 @@ const CANCELLED: SourceRead =
     SourceRead { provenance: Provenance { from: None, failed: None, keys: None, unconfigured: 0 }, readings: Vec::new(), cancelled: true };
 
 impl UsageSource for BrokerSource {
+    /// A broker the synaps config stops naming mid-read is refused at its
+    /// next request (no token is sent to it), and the broker is looked for
+    /// again: once; changed again, the read says so.
     fn read(&self, report: &AuthStateReport, shown: &AtomicBool) -> SourceRead {
+        for _ in 0..2 {
+            if let Some(read) = self.read_once(report, shown) {
+                return read;
+            }
+        }
+        failed(None, BrokerError::BrokerChanged, report)
+    }
+}
+
+impl BrokerSource {
+    /// One read of the broker found now; `None`: the config names another
+    /// broker by now. The page is checked before each request and after
+    /// each (the last one's answer included): gone, nothing lands.
+    fn read_once(&self, report: &AuthStateReport, shown: &AtomicBool) -> Option<SourceRead> {
         let on = || shown.load(Ordering::Relaxed);
         if !on() {
-            return CANCELLED;
+            return Some(CANCELLED);
         }
         let broker = match self.broker() {
             Ok(b) => b,
-            Err(e) => return failed(None, e, report),
+            Err(e) => return Some(failed(None, e, report)),
         };
         let from = format!("{} ({})", broker.url, found(broker.found));
-        let caps = match broker.capabilities() {
+        let caps = broker.capabilities();
+        if !on() {
+            return Some(CANCELLED);
+        }
+        let caps = match caps {
             Ok(c) => c,
-            Err(e) => return failed(Some(from), e, report),
+            Err(BrokerError::BrokerChanged) => return None,
+            Err(e) => return Some(failed(Some(from), e, report)),
         };
         let mut readings = Vec::with_capacity(report.accounts.len());
         for a in &report.accounts {
             if !on() {
-                return CANCELLED;
+                return Some(CANCELLED);
             }
             let r = match broker.usage_snapshot(&a.provider, &a.label) {
                 Ok(s) => reading(&s),
+                Err(BrokerError::BrokerChanged) => return None,
                 Err(e) => Reading::Unknown(short(e)),
             };
             readings.push((AccountKey::of(a), r));
+        }
+        if !on() {
+            return Some(CANCELLED);
         }
         let keys = caps
             .providers
@@ -198,7 +224,11 @@ impl UsageSource for BrokerSource {
             })
             .collect();
         let unconfigured = caps.providers.iter().filter(|c| !c.configured).count();
-        SourceRead { provenance: Provenance { from: Some(from), failed: None, keys: Some(keys), unconfigured }, readings, cancelled: false }
+        Some(SourceRead {
+            provenance: Provenance { from: Some(from), failed: None, keys: Some(keys), unconfigured },
+            readings,
+            cancelled: false,
+        })
     }
 }
 

@@ -250,13 +250,24 @@ impl Drop for Secret {
 }
 
 impl TokenSource {
-    fn read(&self) -> Result<Secret, BrokerError> {
+    /// The token for a request to `url`. A config's token is taken only
+    /// with the endpoint beside it in the same read of the file, and only
+    /// while that endpoint is still `url`: a config that names another
+    /// broker (or none) by now is [`BrokerError::BrokerChanged`], and
+    /// nothing is sent. A token file is the broker's it was found with.
+    fn read(&self, url: &BrokerUrl) -> Result<Secret, BrokerError> {
         let text = match self {
             TokenSource::File(p) | TokenSource::Config(p) => Secret(std::fs::read_to_string(p).map_err(|_| BrokerError::TokenUnreadable)?),
         };
         let token = match self {
             TokenSource::File(_) => text.0.trim(),
-            TokenSource::Config(_) => config_value(&text.0, "auth.machine_token").ok_or(BrokerError::TokenUnreadable)?,
+            TokenSource::Config(_) => {
+                match config_value(&text.0, "auth.remote_endpoint").map(BrokerUrl::parse) {
+                    Some(Ok(named)) if named == *url => {}
+                    _ => return Err(BrokerError::BrokerChanged),
+                }
+                config_value(&text.0, "auth.machine_token").ok_or(BrokerError::TokenUnreadable)?
+            }
         };
         // A header value: printable ASCII, no space (nothing to inject).
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
@@ -525,7 +536,7 @@ impl Broker {
     fn get(&self, route: &Route) -> Result<Vec<u8>, BrokerError> {
         let deadline = Instant::now() + self.limits.total;
         let target = route.target();
-        let token = self.token.read()?;
+        let token = self.token.read(&self.url)?;
         let mut stream = connect(&self.url, self.limits.connect, deadline)?;
         let request = Secret(format!(
             "GET {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nUser-Agent: synaps-desktop\r\nConnection: close\r\n\r\n",
@@ -685,17 +696,25 @@ fn dechunk(stream: &mut TcpStream, mut raw: Vec<u8>, deadline: Instant, max: usi
         if size == 0 {
             return Ok(body);
         }
-        if body.len() + size > max {
+        // The size is the broker's: bounded by what is left of the cap
+        // before it is added to anything (`body` never holds more than
+        // `max`, so `start + size + 2` is at most `line + max + 4`).
+        if size > max.saturating_sub(body.len()) {
             return Err(BrokerError::TooLarge);
         }
         let start = line + 2;
-        while raw.len() < start + size + 2 {
+        let end = start.checked_add(size).ok_or(BrokerError::TooLarge)?;
+        let next = end.checked_add(2).ok_or(BrokerError::TooLarge)?;
+        while raw.len() < next {
             if more(stream, &mut raw, deadline)? == 0 {
                 return Err(BrokerError::Malformed);
             }
         }
-        body.extend_from_slice(&raw[start..start + size]);
-        raw.drain(..start + size + 2);
+        if raw.get(end..next) != Some(b"\r\n".as_slice()) {
+            return Err(BrokerError::Malformed);
+        }
+        body.extend_from_slice(&raw[start..end]);
+        raw.drain(..next);
     }
 }
 
