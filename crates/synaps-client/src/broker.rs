@@ -157,7 +157,6 @@ impl BrokerUrl {
     /// `http://host[:port][/]`: a name, an IPv4 address or a bracketed
     /// IPv6 one; port 80 when none. No user, path, query or fragment.
     pub fn parse(url: &str) -> Result<BrokerUrl, BrokerError> {
-        return Err(BrokerError::BadUrl); // TESTS-FIRST STUB
         let url = url.trim();
         let lower = url.to_ascii_lowercase();
         if lower.starts_with("https://") {
@@ -267,7 +266,6 @@ impl TokenSource {
 /// comments, the last line for a key wins as synaps reads it); blank:
 /// none.
 pub fn config_value<'a>(config: &'a str, key: &str) -> Option<&'a str> {
-    return None; // TESTS-FIRST STUB
     let mut found = None;
     for line in config.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some((k, v)) = line.split_once('=')
@@ -320,7 +318,6 @@ pub fn config_path(base: &Path, profile: Option<&str>) -> PathBuf {
 /// is there. The first that names a broker is the one: a broken one is its
 /// error, not the next.
 pub fn discover(d: &Discover) -> Result<Broker, BrokerError> {
-    return Err(BrokerError::NotFound); // TESTS-FIRST STUB
     let blank = |s: &str| s.trim().is_empty();
     if let Some(url) = d.url.filter(|u| !blank(u)) {
         let file = d.token_file.filter(|p| !p.as_os_str().is_empty()).ok_or(BrokerError::NoTokenFile)?;
@@ -522,7 +519,6 @@ impl Broker {
 
     /// One `GET`: the token read now, sent in the header only, wiped after.
     fn get(&self, route: &Route) -> Result<Vec<u8>, BrokerError> {
-        return Err(BrokerError::Malformed); // TESTS-FIRST STUB
         let deadline = Instant::now() + self.limits.total;
         let target = route.target();
         let token = self.token.read()?;
