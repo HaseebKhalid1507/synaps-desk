@@ -1805,9 +1805,16 @@ impl Motion {
     /// Tests: the clock stops where it is and moves only when set, with the
     /// executor's ([`Motion::set_clock`]): what a test sees doesn't depend on
     /// how long its runner took between two steps.
+    ///
+    /// Where it stops sets the grid's phase ([`Motion::grid_epoch`]): the
+    /// wall time the window took to build, which a loaded runner draws out
+    /// (#137). `SYNAPS_TEST_PIN_GAP_US` stops it that long after the epoch
+    /// instead (never before now): a phase on demand.
     #[cfg(test)]
     pub(crate) fn pin_clock(&self) {
-        self.pin.set(Some(self.clock()));
+        let gap = std::env::var("SYNAPS_TEST_PIN_GAP_US").ok().and_then(|g| g.parse().ok()).map(Duration::from_micros);
+        let now = self.clock();
+        self.pin.set(Some(gap.map_or(now, |g| now.max(self.epoch + g))));
     }
 
     /// Tests: the last frame's instant (what its timer was armed from).
