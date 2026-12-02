@@ -805,7 +805,7 @@ impl AppView {
         let lanes = {
             let s = s.clone();
             chart::plot(
-                move |a| chart::lanes_quads(a, &s, hovered, LANE_LABEL, reveal),
+                move |a| chart::plot_lanes(a, &s, hovered, LANE_LABEL, reveal),
                 Ink { reveal, ..ink(p) },
                 Some(self.usage.spot(Chart::Prompt)),
             )
@@ -867,7 +867,7 @@ impl AppView {
             let hit = hit.clone();
             let reveal = ink.reveal;
             chart::plot(
-                move |a| chart::miss_quads(a, &hit, scale, &ticks, legacy, &marks, hovered, reveal),
+                move |a| chart::plot_miss(a, &hit, scale, &ticks, legacy, &marks, hovered, reveal),
                 ink,
                 Some(self.usage.spot(Chart::Hit)),
             )
@@ -946,7 +946,7 @@ impl AppView {
         let one = |c: Chart, s: &Arc<Stack>, axes: &Axes, hot: f64, label: &'static str| {
             let (stack, scale, ticks, hovered, reveal) = (s.clone(), axes.scale, axes.fracs(), self.hovered(c), ink.reveal);
             let body =
-                chart::plot(move |a| chart::whisk_quads(a, &stack, scale, &ticks, hot, hovered, reveal), ink, Some(self.usage.spot(c)));
+                chart::plot(move |a| chart::plot_whisk(a, &stack, scale, &ticks, hot, hovered, reveal), ink, Some(self.usage.spot(c)));
             v_flex()
                 .flex_1()
                 .min_w_0()
@@ -999,7 +999,7 @@ impl AppView {
             .into_any_element();
         let (xa, ya) = &b.scatter_axes;
         let (d, ticks) = (b.density.clone(), ya.fracs());
-        let density = chart::plot(move |a| chart::density_quads(a, &d, &ticks), ink(p), None);
+        let density = chart::plot(move |a| chart::plot_density(a, &d, &ticks), ink(p), None);
         let mut xs = div().relative().h(px(20.)).ml(px(Y_AXIS)).mr(px(RIGHT)).flex_1();
         for (v, l) in &xa.y {
             xs = xs.child(mono(l.clone(), 12., p.dim).absolute().top(px(4.)).left(relative(xa.scale.at(*v))));

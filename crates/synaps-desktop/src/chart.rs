@@ -180,7 +180,7 @@ fn hover(a: &Area, n: usize, ix: Option<usize>, out: &mut Vec<Quad>) {
 
 /// Stacked daily bars from 0 to `s.max`; `ticks`: the y rules (0..1);
 /// `request_ix`: a dotted rule where request-level data starts.
-pub fn bars_quads(a: Area, s: &Stack, ticks: &[f32], hovered: Option<usize>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
+pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], hovered: Option<usize>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let mut out = Vec::new();
     grid(&a, ticks, &mut out);
@@ -225,7 +225,7 @@ pub fn bars_quads(a: Area, s: &Stack, ticks: &[f32], hovered: Option<usize>, req
 /// `warn`; days before `dim_until` (legacy) in `frame`; a 1 px tick at each
 /// release (`marks`).
 #[allow(clippy::too_many_arguments)]
-pub fn miss_quads(
+pub fn plot_miss(
     a: Area,
     s: &Stack,
     scale: Scale,
@@ -273,7 +273,7 @@ pub const MISS_WARN: f64 = 5.;
 /// Percentiles a day on `scale` (log): a 3 px block at p50 (series 0), a
 /// 1 px stem to a cap at p95 (series 1), a 2 px point at p99 (series 2, if
 /// there is one). A day whose p95 is over `hot` is `warn`.
-pub fn whisk_quads(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, hovered: Option<usize>, reveal: Reveal) -> Vec<Quad> {
+pub fn plot_whisk(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, hovered: Option<usize>, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let mut out = Vec::new();
     grid(&a, ticks, &mut out);
@@ -317,7 +317,7 @@ pub fn lane_h(h: f32, k: usize) -> f32 {
 /// One lane of bars a series, each on its own scale (they differ a
 /// thousandfold): `pad` px for its label row, then its bars down to its
 /// baseline, a 4 px tick at its top right.
-pub fn lanes_quads(a: Area, s: &Stack, hovered: Option<usize>, pad: f32, reveal: Reveal) -> Vec<Quad> {
+pub fn plot_lanes(a: Area, s: &Stack, hovered: Option<usize>, pad: f32, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let k = s.series.len();
     let mut out = Vec::new();
@@ -352,7 +352,7 @@ pub fn lanes_quads(a: Area, s: &Stack, hovered: Option<usize>, pad: f32, reveal:
 
 /// A sample binned once ([`Density`]): a cell a bin at five steps of
 /// series 0, a 2 px `ink` mark at each column's median, the y rules.
-pub fn density_quads(a: Area, d: &Density, ticks: &[f32]) -> Vec<Quad> {
+pub fn plot_density(a: Area, d: &Density, ticks: &[f32]) -> Vec<Quad> {
     let mut out = Vec::new();
     grid(&a, ticks, &mut out);
     if d.nx == 0 || d.ny == 0 || d.max == 0 {
@@ -412,10 +412,10 @@ pub fn plot(quads: impl Fn(Area) -> Vec<Quad> + 'static, ink: Ink, spot: Option<
     .size_full()
 }
 
-/// [`plot`] of [`bars_quads`].
+/// [`plot`] of [`plot_bars`].
 pub fn bars(s: Arc<Stack>, ink: Ink, ticks: Vec<f32>, hovered: Option<usize>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
     let reveal = ink.reveal;
-    plot(move |a| bars_quads(a, &s, &ticks, hovered, request_ix, reveal), ink, Some(spot))
+    plot(move |a| plot_bars(a, &s, &ticks, hovered, request_ix, reveal), ink, Some(spot))
 }
 
 #[cfg(test)]
@@ -423,8 +423,7 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        Area, LANE_GAP, Pen, Quad, Reveal, STEPS, bar_w, bars_quads, density_quads, fade, heat, lane_h, lanes_quads, miss_quads,
-        whisk_quads,
+        Area, LANE_GAP, Pen, Quad, Reveal, STEPS, bar_w, fade, heat, lane_h, plot_bars, plot_density, plot_lanes, plot_miss, plot_whisk,
     };
     use crate::usage::{Density, Line, Scale, Stack};
 
@@ -467,7 +466,7 @@ mod tests {
     fn a_bar_is_a_rounded_share_of_its_column() {
         assert_eq!((bar_w(0.5), bar_w(10.), bar_w(30.), bar_w(100.)), (1., 6., 14., 14.));
         let s = stack(vec![vec![Some(1.), Some(2.), None, Some(4.)]]);
-        let qs = bars_quads(A, &s, &[0.5], None, None, Reveal::default());
+        let qs = plot_bars(A, &s, &[0.5], None, None, Reveal::default());
         whole(&qs);
         let b = of(&qs, Pen::Series(0));
         assert_eq!(b.len(), 3, "a bar a day with spend");
@@ -484,7 +483,7 @@ mod tests {
     #[test]
     fn stacks_seam_and_the_request_rule_is_dotted() {
         let s = stack(vec![vec![Some(3.), Some(1.)], vec![Some(1.), Some(0.)]]);
-        let qs = bars_quads(A, &s, &[], Some(1), Some(1), Reveal::default());
+        let qs = plot_bars(A, &s, &[], Some(1), Some(1), Reveal::default());
         whole(&qs);
         let (a, b) = (of(&qs, Pen::Series(0))[0], of(&qs, Pen::Series(1))[0]);
         assert_eq!(a.y + a.h, A.y + A.h, "the first series sits on the baseline");
@@ -502,7 +501,7 @@ mod tests {
     fn misses_hang_from_the_top() {
         let s = stack(vec![vec![Some(100.), Some(98.), Some(90.), None, Some(99.)]]);
         let scale = Scale::Linear(80., 100.);
-        let qs = miss_quads(A, &s, scale, &[0.5], Some(1), &[2], None, Reveal::default());
+        let qs = plot_miss(A, &s, scale, &[0.5], Some(1), &[2], None, Reveal::default());
         whole(&qs);
         let bars: Vec<Quad> = qs.iter().filter(|q| matches!(q.pen, Pen::Series(_) | Pen::Warn)).copied().collect();
         assert!(bars.iter().all(|q| q.y == A.y + 1.), "every bar starts under the 100 % rule: {bars:?}");
@@ -524,7 +523,7 @@ mod tests {
     fn whiskers_mark_three_percentiles() {
         let s = stack(vec![vec![Some(1_000.), Some(1_000.)], vec![Some(4_000.), Some(9_000.)], vec![Some(6_000.), None]]);
         let scale = Scale::Log(100f64.ln(), 10_000f64.ln());
-        let qs = whisk_quads(A, &s, scale, &[], 8_000., None, Reveal::default());
+        let qs = plot_whisk(A, &s, scale, &[], 8_000., None, Reveal::default());
         whole(&qs);
         let cool = of(&qs, Pen::Series(0));
         // Day 0: stem (0.6), cap, block.
@@ -546,7 +545,7 @@ mod tests {
     #[test]
     fn lanes_scale_alone() {
         let s = stack(vec![vec![Some(1e9), Some(5e8)], vec![Some(10.), Some(20.)], vec![None, Some(0.)]]);
-        let qs = lanes_quads(A, &s, None, 9., Reveal::default());
+        let qs = plot_lanes(A, &s, None, 9., Reveal::default());
         whole(&qs);
         let lh = lane_h(A.h, 3);
         assert_eq!(lh, 33.);
@@ -566,7 +565,7 @@ mod tests {
         assert_eq!((d.nx, d.ny, d.max), (2, 4, 3));
         assert_eq!(d.cells, vec![3, 0, 0, 0, 0, 1, 1, 0]);
         assert_eq!(d.medians, vec![Some(0.1), None], "a column of fewer than four points has none");
-        let qs = density_quads(A, &d, &[]);
+        let qs = plot_density(A, &d, &[]);
         whole(&qs);
         let cells = of(&qs, Pen::Series(0));
         assert_eq!(cells.len(), 3);
@@ -582,7 +581,7 @@ mod tests {
     fn the_reveal_starts_from_nothing() {
         let s = stack(vec![vec![Some(1.); 4]]);
         let t = Instant::now();
-        let qs = bars_quads(A, &s, &[], None, None, Reveal { at: Some((t, t)) });
+        let qs = plot_bars(A, &s, &[], None, None, Reveal { at: Some((t, t)) });
         assert!(of(&qs, Pen::Series(0)).is_empty(), "at its start nothing has grown");
         assert_eq!(of(&qs, Pen::Grid).len(), 1, "the baseline is there at once");
     }
