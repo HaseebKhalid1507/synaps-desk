@@ -2105,7 +2105,7 @@ impl Model {
                     self.view_dirty = true;
                 }
             }
-            Event::Session { attach_seq, ts, event, meta, raw, .. } if self.lives[lid].current(attach_seq) => {
+            Event::Session { attach_seq, seq, ts, event, meta, raw, .. } if self.lives[lid].current(attach_seq) => {
                 // The engine's note of a worker steer in the main conversation.
                 if raw["ev"] == "external" && raw["event"]["content"]["content_type"] == "subagent_steer" {
                     self.lives[lid].watch.steer_accepted(raw["event"]["content"]["data"]["handle_id"].as_str().unwrap_or(""));
@@ -2149,7 +2149,8 @@ impl Model {
                     .map(|s| (s, crate::deliver::heard(&event, &raw, &self.lives[lid].transcript)));
                 // With what it says beyond its typed form (a prompt's
                 // outcome, SynapsCLI #437: the receipt takes its word).
-                self.lives[lid].transcript.apply_with(&event, &ts, &meta);
+                // By its envelope: a re-attach's replay of it adds no note again.
+                self.lives[lid].transcript.apply_seq(&event, seq, &ts, &meta);
                 if let Some((sid, heard)) = heard {
                     let now = std::time::Instant::now();
                     if let Some(h) = heard {
@@ -4327,6 +4328,7 @@ mod fake_daemon {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    use synaps_client::transcript::ItemKind;
     use synaps_client::{AttachMode, Client, ClientOptions, Endpoint, Identity};
 
     use super::*;
@@ -5180,6 +5182,162 @@ mod fake_daemon {
         assert_eq!(restored, vec![&Effect::Restore(pb, "to B".into())], "{seen:?}");
         assert_eq!(m.lives[la].in_flight.iter().collect::<Vec<_>>(), vec!["to A"], "A's message is still A's, in flight");
         assert!(m.lives[lb].in_flight.is_empty());
+        client.shutdown().unwrap();
+    }
+
+    /// A session's `Attached`: its history `api_messages`, idle unless
+    /// `streaming`, its turn's events (`replay`) as the daemon keeps them.
+    fn attached_turn(sid: &str, history: &[Value], streaming: bool, replay: &[Value]) -> Value {
+        json!({"type": "attached", "client": 2, "input_owner": 2, "client_input": "shared",
+               "meta": {"id": sid, "model": "m", "lifecycle": "live"},
+               "conversation": {"api_messages": history, "messages_len": history.len()},
+               "streaming": streaming, "replay": replay})
+    }
+
+    /// The rows as (kind, text), for a failure to show.
+    fn rows(t: &Transcript) -> Vec<(ItemKind, String)> {
+        t.items().iter().map(|i| (i.kind, i.text.chars().take(48).collect())).collect()
+    }
+
+    /// The steered notes, as their text.
+    fn steer_notes(t: &Transcript) -> Vec<&str> {
+        t.items().iter().filter(|i| i.is_note()).filter_map(|i| i.text.strip_prefix("steered: ")).collect()
+    }
+
+    /// A turn on `a` (`A`'s connection) from `history` (idle): the user's
+    /// message, a call, the user's `steers` while it runs (one `Steered`
+    /// each, the engine drains them after its result), the reply. As
+    /// SynapsCLI dev's actor sends it: the round's history at each
+    /// checkpoint, `Done`, the digest, `Idle`. Returns the history after it
+    /// and the ring an attach replays from then on (`turn_replay`: cleared
+    /// at the next turn's start only; the checkpoints drop its `Llm` and
+    /// `SteeringDelivered` events, keep the `Steered`s and `Done`).
+    fn steered_turn(a: &mut Conn, history: &[Value], steers: &[&str]) -> (Vec<Value>, Vec<Value>) {
+        let env = |seq: u64, event: Value| json!({"session_id": A, "seq": seq, "ts": "t", "event": event});
+        let mut h = history.to_vec();
+        let mut ring = Vec::new();
+        h.push(json!({"role": "user", "content": "redesign the rail"}));
+        let started = json!({"ev": "turn_started", "turn_baseline": h.len() - 1, "trigger": "user", "user_text": "redesign the rail"});
+        a.event(A, 10, started);
+        ring.push(env(10, json!({"ev": "turn_started", "turn_baseline": h.len() - 1, "trigger": "user", "user_text": null})));
+        a.event(A, 11, json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": "t1", "input": {"command": "ls"}}}));
+        let mut seq = 12;
+        for s in steers {
+            let steered = json!({"ev": "steered", "text": s, "delivered": true});
+            a.event(A, seq, steered.clone());
+            ring.push(env(seq, steered));
+            seq += 1;
+        }
+        a.event(A, seq, json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_result", "tool_id": "t1", "result": "ok"}}));
+        h.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "ls"}}]}));
+        h.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}));
+        for s in steers {
+            seq += 1;
+            a.event(A, seq, json!({"ev": "stream", "event": {"kind": "agent", "agent": "steering_delivered", "message": s}}));
+            h.push(json!({"role": "user", "content": s}));
+        }
+        a.event(A, seq + 1, json!({"ev": "stream", "event": {"kind": "session", "session": "message_history", "messages": h}}));
+        a.event(
+            A,
+            seq + 2,
+            json!({"ev": "stream", "event": {"kind": "llm", "llm": "text", "text": "Added: tok/s becomes a speedometer."}}),
+        );
+        h.push(json!({"role": "assistant", "content": [{"type": "text", "text": "Added: tok/s becomes a speedometer."}]}));
+        a.event(A, seq + 3, json!({"ev": "stream", "event": {"kind": "session", "session": "message_history", "messages": h}}));
+        let done = json!({"ev": "stream", "event": {"kind": "session", "session": "done"}});
+        a.event(A, seq + 4, done.clone());
+        ring.push(env(seq + 4, done));
+        let hash = synaps_client::history::messages_hash(&h);
+        a.event(A, seq + 5, json!({"ev": "conversation", "digest": {"messages_len": h.len(), "messages_hash": hash}}));
+        a.event(A, seq + 6, json!({"ev": "idle"}));
+        (h, ring)
+    }
+
+    /// Flip the visible tab to `B` and back to `A`, `n` times, as a pane's
+    /// tab switch does (`ui_switch`: A's transcript to the cache and back).
+    /// Each attach of A gets `snapshot`. Returns A's connection.
+    fn flip_tabs(
+        m: &mut Model,
+        client: &Client,
+        attaches: &mpsc::Receiver<Conn>,
+        events: &async_channel::Receiver<Event>,
+        n: usize,
+        snapshot: &Value,
+    ) -> Conn {
+        m.tabs.open(B, "b", Place::New);
+        let mut cached_b = None;
+        let mut a = None;
+        for _ in 0..n {
+            let cached_a = ui_switch(m, client, B, cached_b.take());
+            attaches.recv_timeout(T).unwrap().send(attached_turn(B, &[], false, &[]));
+            pump(m, events, "B attached", |m| m.is_active(B));
+            cached_b = Some(ui_switch(m, client, A, Some(cached_a)));
+            let mut conn = attaches.recv_timeout(T).unwrap();
+            conn.send(snapshot.clone());
+            pump(m, events, "A attached again", |m| m.is_active(A));
+            a = Some(conn);
+        }
+        a.expect("n > 0")
+    }
+
+    /// Haseeb's desk on avante (synextop, 2026-12-02 00:20-00:27 EST): he
+    /// steered once into a running turn ("and turn tok/s to a speedometer"),
+    /// then flipped the pane between tabs four times before the next turn
+    /// (the daemon log: synextop re-attached as clients #27-#30). Each
+    /// attach of the idle session replays the finished turn's ring, its
+    /// `Steered` among it, onto A's cached transcript, whose notes it keeps:
+    /// `steered:` five times (the one by the steer's message, three under
+    /// the reply, one carried under his next message by that turn's first
+    /// history). One steer is one note.
+    #[test]
+    fn one_steer_is_one_note_however_often_its_tab_comes_back() {
+        let (client, events, attaches, mut m) = connect("steer-once");
+        let h0 = vec![json!({"role": "user", "content": "go"}), json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]})];
+        m.tabs.open(A, "a", Place::Current);
+        ui_attach(&mut m, &client, A);
+        let mut a = attaches.recv_timeout(T).unwrap();
+        a.send(attached_turn(A, &h0, false, &[]));
+        pump(&mut m, &events, "A attached", |m| m.is_active(A));
+        let steer = "and turn tok/s to a speedometer";
+        let (mut h, ring) = steered_turn(&mut a, &h0, &[steer]);
+        let n = h.len();
+        pump(&mut m, &events, "the turn", |m| m.transcript.history_len() == n && !m.transcript.busy());
+        assert_eq!(steer_notes(&m.transcript), [steer], "{:#?}", rows(&m.transcript));
+        let mut a = flip_tabs(&mut m, &client, &attaches, &events, 4, &attached_turn(A, &h, false, &ring));
+        // His next message: a turn of its own (its start clears the ring).
+        h.push(json!({"role": "user", "content": "take sc rn"}));
+        a.event(A, 40, json!({"ev": "turn_started", "turn_baseline": n, "trigger": "user", "user_text": "take sc rn"}));
+        h.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "bash", "input": {"command": "ls"}}]}));
+        h.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]}));
+        a.event(A, 41, json!({"ev": "stream", "event": {"kind": "session", "session": "message_history", "messages": h}}));
+        let n = h.len();
+        pump(&mut m, &events, "the next turn's round", |m| m.transcript.history_len() == n);
+        let rows = rows(&m.transcript);
+        assert_eq!(steer_notes(&m.transcript), [steer], "{rows:#?}");
+        let at = rows.iter().position(|r| r.1 == format!("steered: {steer}")).unwrap();
+        assert_eq!(rows[at - 1], (ItemKind::User, steer.to_string()), "by the steer's message: {rows:#?}");
+        client.shutdown().unwrap();
+    }
+
+    /// The same words steered twice are two steers (two `Steered`s, two
+    /// envelopes): two notes, before and after the tab comes back. The
+    /// replay is matched by what the protocol says it is, never by text.
+    #[test]
+    fn the_same_words_steered_twice_are_two_notes_across_tab_switches() {
+        let (client, events, attaches, mut m) = connect("steer-twice");
+        let h0 = vec![json!({"role": "user", "content": "go"}), json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]})];
+        m.tabs.open(A, "a", Place::Current);
+        ui_attach(&mut m, &client, A);
+        let mut a = attaches.recv_timeout(T).unwrap();
+        a.send(attached_turn(A, &h0, false, &[]));
+        pump(&mut m, &events, "A attached", |m| m.is_active(A));
+        let steer = "faster";
+        let (h, ring) = steered_turn(&mut a, &h0, &[steer, steer]);
+        let n = h.len();
+        pump(&mut m, &events, "the turn", |m| m.transcript.history_len() == n && !m.transcript.busy());
+        assert_eq!(steer_notes(&m.transcript), [steer, steer], "{:#?}", rows(&m.transcript));
+        let _a = flip_tabs(&mut m, &client, &attaches, &events, 2, &attached_turn(A, &h, false, &ring));
+        assert_eq!(steer_notes(&m.transcript), [steer, steer], "{:#?}", rows(&m.transcript));
         client.shutdown().unwrap();
     }
 }
