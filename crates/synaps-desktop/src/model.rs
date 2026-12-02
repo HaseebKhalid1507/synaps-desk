@@ -2105,7 +2105,7 @@ impl Model {
                     self.view_dirty = true;
                 }
             }
-            Event::Session { attach_seq, ts, event, meta, raw, .. } if self.lives[lid].current(attach_seq) => {
+            Event::Session { attach_seq, seq, ts, event, meta, raw, .. } if self.lives[lid].current(attach_seq) => {
                 // The engine's note of a worker steer in the main conversation.
                 if raw["ev"] == "external" && raw["event"]["content"]["content_type"] == "subagent_steer" {
                     self.lives[lid].watch.steer_accepted(raw["event"]["content"]["data"]["handle_id"].as_str().unwrap_or(""));
@@ -2149,7 +2149,8 @@ impl Model {
                     .map(|s| (s, crate::deliver::heard(&event, &raw, &self.lives[lid].transcript)));
                 // With what it says beyond its typed form (a prompt's
                 // outcome, SynapsCLI #437: the receipt takes its word).
-                self.lives[lid].transcript.apply_with(&event, &ts, &meta);
+                // By its envelope: a re-attach's replay of it adds no note again.
+                self.lives[lid].transcript.apply_seq(&event, seq, &ts, &meta);
                 if let Some((sid, heard)) = heard {
                     let now = std::time::Instant::now();
                     if let Some(h) = heard {
