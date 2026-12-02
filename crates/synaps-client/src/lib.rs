@@ -27,10 +27,11 @@
 //!                 client.resync()?;
 //!             }
 //!         }
-//!         Event::Session { event, ts, meta, raw, .. } => {
+//!         Event::Session { event, seq, ts, meta, raw, .. } => {
 //!             // `meta`: what the typed event leaves out (a prompt's outcome);
-//!             // `raw` has every field the mirror drops.
-//!             transcript.apply_with(&event, &ts, &meta);
+//!             // `raw` has every field the mirror drops; `seq` and `ts` say
+//!             // which event it is (an attach's replay sends it again).
+//!             transcript.apply_seq(&event, seq, &ts, &meta);
 //!         }
 //!         Event::Error { error, .. } => eprintln!("{error}"), // typed: Refused, Daemon, ...
 //!         Event::Detached { reason, .. } => eprintln!("detached: {reason}"),
