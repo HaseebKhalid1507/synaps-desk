@@ -656,6 +656,8 @@ fn gauge(ratio: Option<f64>, p: &Palette) -> Hsla {
 pub(crate) struct Slot {
     at: Cell<Option<(Bounds<Pixels>, ContentMask<Pixels>)>>,
     of: Cell<Option<(LiveId, bool, f32)>>,
+    /// The height the app's last frame kept for it.
+    held: Cell<f32>,
 }
 
 impl Slot {
@@ -692,11 +694,9 @@ impl AppView {
     /// (`faded`: its numbers as last seen): as tall as its lines, and
     /// recording where it was laid out as it is ([`Slot`]).
     pub(crate) fn live_slot(&self, live: LiveId, faded: bool, w: f32) -> AnyElement {
-        let s = &self.model.lives[live].stats;
-        let parts = (self.stats_ui.ctx && self.stats_ui.parts).then(|| s.breakdown());
-        let fit = Fit::of(&Shown::of(s, self.fx.clock(), faded), w, now_w(self));
-        let h = height(&plan(self.stats_ui, window_known(s), parts.as_deref(), w, fit));
+        let h = self.live_height(live, faded, w);
         self.stats_slot.of.set(Some((live, faded, w)));
+        self.stats_slot.held.set(h);
         let slot = self.stats_slot.clone();
         div()
             .debug_selector(|| "right-live-slot".into())
@@ -705,6 +705,15 @@ impl AppView {
             .flex_none()
             .child(canvas(move |b, window, _| slot.at.set(Some((b, window.content_mask()))), |_, _, _, _| {}).size_full())
             .into_any_element()
+    }
+
+    /// The view's height for store `live` in a panel `w` px wide: its
+    /// lines' as the store and the clock say them now.
+    pub(crate) fn live_height(&self, live: LiveId, faded: bool, w: f32) -> f32 {
+        let s = &self.model.lives[live].stats;
+        let parts = (self.stats_ui.ctx && self.stats_ui.parts).then(|| s.breakdown());
+        let fit = Fit::of(&Shown::of(s, self.fx.clock(), faded), w, now_w(self));
+        height(&plan(self.stats_ui, window_known(s), parts.as_deref(), w, fit))
     }
 
     /// What the section shows changed (but the live rate), and whether
@@ -915,6 +924,7 @@ impl RailStats {
                             return false;
                         }
                         s.ticks += 1;
+                        s.refit(cx);
                         cx.notify();
                         s.moving(cx)
                     })
@@ -925,6 +935,20 @@ impl RailStats {
             }
             let _ = this.update(cx, |s, _| s.tick = None);
         }));
+    }
+
+    /// Its lines' height moved on the clock alone (a stream gone still:
+    /// folded, its rate and whose may take a line under NOW's title): the
+    /// app lays its place out again, this frame, once (its frame keeps the
+    /// new height). A tick that moves no line draws no app frame. The app
+    /// is no parent of the view: a draw of the view alone never resizes it.
+    fn refit(&self, cx: &mut Context<Self>) {
+        let Some(app) = self.app.upgrade() else { return };
+        let Some((live, faded, w)) = self.slot.of.get() else { return };
+        let a = app.read(cx);
+        if a.model.lives.get(live).is_some() && a.live_height(live, faded, w) != self.slot.held.get() {
+            app.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// Its numbers move on their own: in the panel's view, of a store whose
