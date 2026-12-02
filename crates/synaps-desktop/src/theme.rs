@@ -1684,9 +1684,15 @@ pub(crate) mod test_home {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
+    /// This process's test home ([`home_for`] its id), taken once.
     pub fn root() -> &'static Path {
         static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        ROOT.get_or_init(|| std::env::temp_dir().join(format!("synaps-desktop-test-home-{}", std::process::id())))
+        ROOT.get_or_init(|| home_for(&std::env::temp_dir(), std::process::id()))
+    }
+
+    /// The test home under `tmp` of a process whose id is `pid`.
+    fn home_for(tmp: &Path, pid: u32) -> PathBuf {
+        tmp.join(format!("synaps-desktop-test-home-{pid}"))
     }
 
     pub fn var(k: &str) -> Option<OsString> {
@@ -1727,6 +1733,26 @@ pub(crate) mod test_home {
             let dir = real.parent().unwrap_or(&real);
             assert!(!path.starts_with(dir), "a test resolved the real settings file {}", path.display());
         }
+    }
+
+    /// #140: a process id is unique only among running processes. Windows
+    /// gives an exited process's id to a new one soon, and CI's nextest runs
+    /// each test in a process of its own: a walk test then opened the rail
+    /// files an earlier test of the same id had left in its home
+    /// (`wishes-0`'s desires) and counted one desire too many. A process's
+    /// test home is new, whatever an exited process of the same id left.
+    #[test]
+    fn a_test_home_is_new_where_its_process_id_was_used_before() {
+        let tmp = root().join("ids-used-before");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("the folder");
+        let gone = home_for(&tmp, 4242);
+        let left = gone.join("wishes-0");
+        std::fs::create_dir_all(&left).expect("the exited process's folder");
+        std::fs::write(left.join(crate::desires::FILE), "{}").expect("its desires");
+        let next = home_for(&tmp, 4242);
+        let kept: Vec<_> = std::fs::read_dir(&next).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        assert!(kept.is_empty(), "the new process's home holds what the exited one left: {kept:?}");
     }
 
     #[test]
