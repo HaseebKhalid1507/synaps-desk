@@ -128,7 +128,7 @@ struct Holder {
 
 impl Holder {
     fn start(settings: &Path) -> Holder {
-        let mut child = Command::new(std::env::current_exe().expect("this test binary"))
+        let mut child = Command::new(crate::test_exe::this_binary())
             .args(["--exact", "test_kit::settings_saved_tests::settings_lock_holder", "--ignored", "--nocapture", "--test-threads=1"])
             .env(HOLDER, settings)
             .stdin(Stdio::piped())

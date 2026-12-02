@@ -143,6 +143,8 @@ mod tabs;
 mod tabstrip;
 mod telemetry;
 #[cfg(test)]
+mod test_exe;
+#[cfg(test)]
 mod test_kit;
 #[cfg(all(test, unix))]
 mod test_waits;
