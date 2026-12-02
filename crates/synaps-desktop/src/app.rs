@@ -4085,11 +4085,13 @@ impl AppView {
             return;
         }
         // A pane is open while it has a tab of any kind: a view's (Settings,
-        // Usage) alone is not an empty pane; none at all is (split.md §8).
+        // Usage) alone is not an empty pane; none at all is, once its last
+        // tab has gone (split.md §8).
+        let had = std::mem::replace(&mut self.panes.cur.tabbed, !self.model.tabs.is_empty());
         let empty = self.panes.split() && self.model.tabs.is_empty();
         if vis == self.panes.cur.shown_tab && hint.is_none() {
             // A view's pane whose view left it.
-            if empty {
+            if empty && had {
                 self.close_pane();
             }
             return;

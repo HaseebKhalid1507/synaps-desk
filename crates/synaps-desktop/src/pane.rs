@@ -266,6 +266,9 @@ pub struct Pane {
     pub(crate) secret_input: Entity<InputState>,
     /// The tab (and its session) the model and the list hold now.
     pub(crate) shown_tab: Option<(u64, Option<String>)>,
+    /// It had a tab of any kind at its last reconcile: with none left now,
+    /// it closes (a pane split off empty has had none, and stays).
+    pub(crate) tabbed: bool,
     /// A switch's attach waiting for the gate, and its timer.
     pub(crate) attach_wait: Option<(String, Option<ResumeRequest>, bool)>,
     pub(crate) attach_due: Option<Task<()>>,
@@ -572,6 +575,7 @@ impl Pane {
             esc_composing: false,
             secret_input,
             shown_tab: None,
+            tabbed: false,
             attach_wait: None,
             attach_due: None,
             gate: Default::default(),
