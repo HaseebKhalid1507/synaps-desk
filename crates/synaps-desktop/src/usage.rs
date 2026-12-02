@@ -1081,12 +1081,17 @@ impl Folded {
         out.when = if peak == 0 {
             vec![pair(None, "busiest hour", NONE)]
         } else {
-            vec![pair(None, "busiest hour", format!("{} {:02}:00", DAYS[at.0.min(6)], at.1)), pair(None, "", format!("{} requests", thousands(peak)))]
+            vec![
+                pair(None, "busiest hour", format!("{} {:02}:00", DAYS[at.0.min(6)], at.1)),
+                pair(None, "", format!("{} requests", thousands(peak))),
+            ]
         };
         if let Some((name, spend, _)) = f.models.first() {
             out.who.push(pair(Some(0), name.clone(), money(*spend)));
         }
-        if let Some(a) = f.raw.agents.agents.iter().filter(|a| a.spend.is_some()).max_by(|a, b| a.spend.unwrap_or(0.).total_cmp(&b.spend.unwrap_or(0.))) {
+        if let Some(a) =
+            f.raw.agents.agents.iter().filter(|a| a.spend.is_some()).max_by(|a, b| a.spend.unwrap_or(0.).total_cmp(&b.spend.unwrap_or(0.)))
+        {
             out.who.push(pair(Some(1), a.name.clone(), money_or(a.spend)));
         }
         let roles: f64 = f.roles.iter().map(|r| r.1).sum();
@@ -1098,7 +1103,9 @@ impl Folded {
         }
         let sessions = &f.raw.sessions;
         out.sessions = vec![pair(None, "sessions", count_or(sessions.total))];
-        if let Some(top) = sessions.rows.iter().filter(|r| r.spend.is_some()).max_by(|a, b| a.spend.unwrap_or(0.).total_cmp(&b.spend.unwrap_or(0.))) {
+        if let Some(top) =
+            sessions.rows.iter().filter(|r| r.spend.is_some()).max_by(|a, b| a.spend.unwrap_or(0.).total_cmp(&b.spend.unwrap_or(0.)))
+        {
             let title = top.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| top.id.clone());
             out.sessions.push(pair(None, "costliest", format!("{title} {}", money_or(top.spend))));
         }
@@ -1813,7 +1820,8 @@ mod tests {
         assert_eq!(f.latency.len(), 4);
         let mid = median(b.ttft.series[0].values.iter().copied()).unwrap();
         assert_eq!(f.latency[0].value, secs(mid));
-        let (d, h) = (0..7).flat_map(|d| (0..24).map(move |h| (d, h))).max_by_key(|&(d, h)| (b.heat[d][h], std::cmp::Reverse((d, h)))).unwrap();
+        let (d, h) =
+            (0..7).flat_map(|d| (0..24).map(move |h| (d, h))).max_by_key(|&(d, h)| (b.heat[d][h], std::cmp::Reverse((d, h)))).unwrap();
         assert!(f.when[0].value.ends_with(&format!("{h:02}:00")), "{:?} at {d} {h}", f.when);
         assert_eq!(f.when[1].value, format!("{} requests", thousands(b.heat_max)));
         assert_eq!(f.who[0].key, b.models[0].0);

@@ -53,8 +53,18 @@ pub(crate) enum Chart {
 }
 
 /// The bands drawn, in order (Live and Hosts are not drawn yet).
-pub(crate) const DRAWN: [Band; 10] =
-    [Band::Budget, Band::Accounts, Band::Spend, Band::Tokens, Band::Cache, Band::Latency, Band::When, Band::Who, Band::Sessions, Band::Data];
+pub(crate) const DRAWN: [Band; 10] = [
+    Band::Budget,
+    Band::Accounts,
+    Band::Spend,
+    Band::Tokens,
+    Band::Cache,
+    Band::Latency,
+    Band::When,
+    Band::Who,
+    Band::Sessions,
+    Band::Data,
+];
 
 pub(crate) struct UsageUi {
     /// The chips: `None` is ALL.
@@ -394,11 +404,8 @@ impl AppView {
         let lay = Lay::of(pane);
         let left = ((pane - lay.w) / 2.).floor().max(0.);
         let header = self.usage_header(left, &lay, p, cx);
-        let mut column = v_flex()
-            .w(px(lay.w))
-            .flex_none()
-            .pb(px(64.))
-            .when(self.usage.board.is_some(), |d| d.debug_selector(|| "usage-board".into()));
+        let mut column =
+            v_flex().w(px(lay.w)).flex_none().pb(px(64.)).when(self.usage.board.is_some(), |d| d.debug_selector(|| "usage-board".into()));
         for (i, band) in self.usage_bands(&lay, p, cx).into_iter().enumerate() {
             column = column.child(self.band(band.0, band.1, band.2, i == 0, &lay, p, cx));
         }
@@ -469,7 +476,16 @@ impl AppView {
     /// A band: its rule (`frame` above the first, `line` the rest), then
     /// its title row and parts on the grid, or folded its title and line.
     #[allow(clippy::too_many_arguments)]
-    fn band(&self, id: Band, title: &'static str, parts: Result<Parts, AnyElement>, first: bool, lay: &Lay, p: &Palette, cx: &ViewCx) -> AnyElement {
+    fn band(
+        &self,
+        id: Band,
+        title: &'static str,
+        parts: Result<Parts, AnyElement>,
+        first: bool,
+        lay: &Lay,
+        p: &Palette,
+        cx: &ViewCx,
+    ) -> AnyElement {
         let shut = parts.is_err();
         let state = if shut { "folded" } else { "open" };
         let head = self.band_title(id, title, shut, lay, p, cx);
@@ -573,8 +589,10 @@ impl AppView {
         for (i, (v, label)) in items.iter().copied().enumerate() {
             let pressed = v == on;
             let bar = if pressed { p.focus } else { gpui_kit::transparent_black() };
-            let item = div().id((id, i)).cursor_pointer().child(display(label, 12., if pressed { p.ink } else { p.dim }).line_height(px(16.)));
-            let item = if lay.narrow { item.pb(px(3.)).border_b_2().border_color(bar) } else { item.pl(px(10.)).border_l_2().border_color(bar) };
+            let item =
+                div().id((id, i)).cursor_pointer().child(display(label, 12., if pressed { p.ink } else { p.dim }).line_height(px(16.)));
+            let item =
+                if lay.narrow { item.pb(px(3.)).border_b_2().border_color(bar) } else { item.pl(px(10.)).border_l_2().border_color(bar) };
             out = out.child(item.hover(|d| d.text_color(p.ink)).debug_selector(move || format!("{id} {label}")).on_click(cx.listener(
                 move |this, _, _, cx| {
                     pick(this, v);
@@ -717,7 +735,10 @@ impl AppView {
     fn accounts_parts(&self, lay: &Lay, p: &Palette) -> Parts {
         Parts {
             controls: None,
-            note: Some("What is left in each window, from the daemon's auth broker. A dash is a window that was not read, not an empty one.".into()),
+            note: Some(
+                "What is left in each window, from the daemon's auth broker. A dash is a window that was not read, not an empty one."
+                    .into(),
+            ),
             body: self.accounts_block(lay.instrument(false), p),
             aside: None,
         }
@@ -791,7 +812,11 @@ impl AppView {
         let hovered = self.hovered(Chart::Prompt);
         let lanes = {
             let s = s.clone();
-            chart::plot(move |a| chart::lanes_quads(a, &s, hovered, LANE_LABEL, reveal), Ink { reveal, ..ink(p) }, Some(self.usage.spot(Chart::Prompt)))
+            chart::plot(
+                move |a| chart::lanes_quads(a, &s, hovered, LANE_LABEL, reveal),
+                Ink { reveal, ..ink(p) },
+                Some(self.usage.spot(Chart::Prompt)),
+            )
         };
         // Each lane's label, total and largest day, over its bars.
         let k = s.series.len();
@@ -849,13 +874,24 @@ impl AppView {
         let plot = {
             let hit = hit.clone();
             let reveal = ink.reveal;
-            chart::plot(move |a| chart::miss_quads(a, &hit, scale, &ticks, legacy, &marks, hovered, reveal), ink, Some(self.usage.spot(Chart::Hit)))
+            chart::plot(
+                move |a| chart::miss_quads(a, &hit, scale, &ticks, legacy, &marks, hovered, reveal),
+                ink,
+                Some(self.usage.spot(Chart::Hit)),
+            )
         };
         let release = hovered.and_then(|h| b.releases.iter().find(|r| r.0 == h)).map(|r| format!("release {}", r.1));
         let hit_total = b.cells.get(4).map(|c| c.number.clone()).unwrap_or_default();
         let body = v_flex()
             .gap(px(8.))
-            .child(self.readout(Chart::Hit, &hit, |v| format!("{v:.1} %"), &format!("{} · {hit_total}", b.range.label()), release.as_deref(), p))
+            .child(self.readout(
+                Chart::Hit,
+                &hit,
+                |v| format!("{v:.1} %"),
+                &format!("{} · {hit_total}", b.range.label()),
+                release.as_deref(),
+                p,
+            ))
             .child(self.plot(Chart::Hit, &hit, H_CHART, &b.hit_axes, plot.into_any_element(), p, cx))
             .when(b.hit_below > 0, |d| {
                 d.child(mono(
@@ -887,9 +923,14 @@ impl AppView {
                     .gap(px(8.))
                     .items_center()
                     .child(ro(reason.clone(), p.prose).flex_1().min_w_0().overflow_hidden().text_ellipsis())
-                    .child(div().w(px((inner * 0.25).min(80.))).h(px(4.)).flex_none().bg(rule_color(p)).child(
-                        div().h_full().w(relative(*n as f32 / miss_max as f32)).bg(p.s1),
-                    ))
+                    .child(
+                        div()
+                            .w(px((inner * 0.25).min(80.)))
+                            .h(px(4.))
+                            .flex_none()
+                            .bg(rule_color(p))
+                            .child(div().h_full().w(relative(*n as f32 / miss_max as f32)).bg(p.s1)),
+                    )
                     .child(ro(usage::thousands(*n), p.dim).w(px(56.)).flex_none().text_right()),
             );
         }
@@ -912,7 +953,8 @@ impl AppView {
         let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
         let one = |c: Chart, s: &Arc<Stack>, axes: &Axes, hot: f64, label: &'static str| {
             let (stack, scale, ticks, hovered, reveal) = (s.clone(), axes.scale, axes.fracs(), self.hovered(c), ink.reveal);
-            let body = chart::plot(move |a| chart::whisk_quads(a, &stack, scale, &ticks, hot, hovered, reveal), ink, Some(self.usage.spot(c)));
+            let body =
+                chart::plot(move |a| chart::whisk_quads(a, &stack, scale, &ticks, hot, hovered, reveal), ink, Some(self.usage.spot(c)));
             v_flex()
                 .flex_1()
                 .min_w_0()
@@ -932,7 +974,10 @@ impl AppView {
             .child(cap("W H E R E   T H E   T I M E   G O E S", p))
             .children(b.split.split("  ·  ").map(|s| ro(s.to_string(), p.prose).whitespace_normal()))
             .into_any_element();
-        let note = format!("Per day, on a log scale: a block at p50, a cap at p95, a point at p99. A day twice the median p95 is flagged. {}", b.notes.latency);
+        let note = format!(
+            "Per day, on a log scale: a block at p50, a cap at p95, a point at p99. A day twice the median p95 is flagged. {}",
+            b.notes.latency
+        );
         Parts { controls: None, note: Some(note.into()), body, aside: Some(aside) }
     }
 
@@ -986,7 +1031,10 @@ impl AppView {
                     )
                     .child(h_flex().w_full().child(xs)),
             )
-            .child(note("Requests binned by prompt tokens (across) and total time (up), both log. The bright tick is each column's median.", p))
+            .child(note(
+                "Requests binned by prompt tokens (across) and total time (up), both log. The bright tick is each column's median.",
+                p,
+            ))
             .into_any_element();
         Parts { controls: None, note: Some(b.notes.activity.clone().into()), body, aside: Some(aside) }
     }
@@ -996,12 +1044,13 @@ impl AppView {
     fn who_spent(&self, b: &Board, lay: &Lay, p: &Palette) -> Parts {
         let two = !lay.narrow && lay.instrument(false) >= 720.;
         let half = if two { (lay.instrument(false) - 32.) / 2. } else { lay.instrument(false) };
-        let bar = |frac: f32, c: Hsla| div().w(px(60.)).h(px(6.)).flex_none().bg(rule_color(p)).child(div().h_full().w(relative(frac)).bg(c));
+        let bar =
+            |frac: f32, c: Hsla| div().w(px(60.)).h(px(6.)).flex_none().bg(rule_color(p)).child(div().h_full().w(relative(frac)).bg(c));
         let row = || h_flex().h(px(26.)).gap(px(12.)).items_center().border_t_1().border_color(rule_color(p));
         let top = b.models.first().map(|m| m.1).unwrap_or(0.);
-        let mut models = v_flex().w(px(half)).child(
-            h_flex().h(px(24.)).gap(px(12.)).child(cap("M O D E L", p).flex_1()).child(cap("S P E N D", p).w(px(200.)).flex_none()),
-        );
+        let mut models = v_flex()
+            .w(px(half))
+            .child(h_flex().h(px(24.)).gap(px(12.)).child(cap("M O D E L", p).flex_1()).child(cap("S P E N D", p).w(px(200.)).flex_none()));
         for (i, (name, spend, share)) in b.models.iter().take(12).enumerate() {
             let frac = if top > 0. { (spend / top) as f32 } else { 0. };
             models = models.child(
@@ -1063,7 +1112,15 @@ impl AppView {
                     .child(ro(a.name.clone(), p.prose).flex_1().min_w_0().overflow_hidden().text_ellipsis())
                     .child(ro(usage::count_or(a.runs), p.prose).w(px(56.)).flex_none())
                     .child(ro(usage::count_or(a.requests), p.prose).w(px(80.)).flex_none())
-                    .child(h_flex().w(px(150.)).flex_none().gap(px(8.)).items_center().child(bar(frac, p.s2)).child(ro(usage::money_or(a.spend), p.cost)))
+                    .child(
+                        h_flex()
+                            .w(px(150.))
+                            .flex_none()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(bar(frac, p.s2))
+                            .child(ro(usage::money_or(a.spend), p.cost)),
+                    )
                     .when(wide, |d| d.child(ro(a.models.join(", "), p.dim).w(px(120.)).flex_none().overflow_hidden().text_ellipsis())),
             );
         }
@@ -1074,7 +1131,8 @@ impl AppView {
             agents = agents.child(ro(NONE, p.dim).pt(px(6.)));
         }
         agents = agents.child(ro(format!("worker spend {}", usage::money(b.agents_total)), p.dim).pt(px(8.)));
-        let body = (if two { h_flex().items_start().gap(px(32.)) } else { v_flex().gap(px(24.)) }).child(models).child(agents).into_any_element();
+        let body =
+            (if two { h_flex().items_start().gap(px(32.)) } else { v_flex().gap(px(24.)) }).child(models).child(agents).into_any_element();
         let note = format!("{} {}", b.notes.models, b.notes.agents);
         Parts { controls: None, note: Some(note.into()), body, aside: None }
     }
@@ -1104,10 +1162,19 @@ impl AppView {
                     .items_center()
                     .border_t_1()
                     .border_color(rule)
-                    .child(sans(title, 13., 20., if live.is_some() { p.ink } else { p.prose }).flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
+                    .child(
+                        sans(title, 13., 20., if live.is_some() { p.ink } else { p.prose })
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis(),
+                    )
                     .when(wide, |d| {
                         d.child(ro(s.host.clone().unwrap_or_else(|| NONE.into()), p.dim).w(px(70.)).flex_none()).child(
-                            ro(s.created.map(|t| usage::day_label(&usage::ny_day(t))).unwrap_or_else(|| NONE.into()), p.dim).w(px(70.)).flex_none(),
+                            ro(s.created.map(|t| usage::day_label(&usage::ny_day(t))).unwrap_or_else(|| NONE.into()), p.dim)
+                                .w(px(70.))
+                                .flex_none(),
                         )
                     })
                     .child(ro(usage::money_or(s.spend), p.cost).w(px(110.)).flex_none())
@@ -1122,7 +1189,8 @@ impl AppView {
                     }),
             );
         }
-        let head = ro(format!("top {} of {} by cost · a live one opens in a tab", b.sessions.len(), usage::count_or(b.sessions_total)), p.dim);
+        let head =
+            ro(format!("top {} of {} by cost · a live one opens in a tab", b.sessions.len(), usage::count_or(b.sessions_total)), p.dim);
         let body = v_flex().gap(px(8.)).child(head).child(sessions).into_any_element();
         Parts { controls: None, note: Some(b.notes.sessions.clone().into()), body, aside: None }
     }

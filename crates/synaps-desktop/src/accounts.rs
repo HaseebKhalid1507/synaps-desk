@@ -335,10 +335,9 @@ impl Table {
                 };
                 let tight = match readings.get(&AccountKey::of(a)) {
                     Some(Reading::Windows { observed_at_ms: Some(at), .. }) if stale(now, *at) => None,
-                    Some(Reading::Windows { windows: ws, .. }) => ws
-                        .iter()
-                        .filter_map(|w| w.left().map(|l| (l, w.label.clone())))
-                        .min_by(|x, y| x.0.total_cmp(&y.0)),
+                    Some(Reading::Windows { windows: ws, .. }) => {
+                        ws.iter().filter_map(|w| w.left().map(|l| (l, w.label.clone()))).min_by(|x, y| x.0.total_cmp(&y.0))
+                    }
                     _ => None,
                 };
                 Row {

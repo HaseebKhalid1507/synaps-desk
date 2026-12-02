@@ -422,7 +422,10 @@ pub fn bars(s: Arc<Stack>, ink: Ink, ticks: Vec<f32>, hovered: Option<usize>, re
 mod tests {
     use std::time::Instant;
 
-    use super::{Area, LANE_GAP, Pen, Quad, Reveal, STEPS, bar_w, bars_quads, density_quads, fade, heat, lane_h, lanes_quads, miss_quads, whisk_quads};
+    use super::{
+        Area, LANE_GAP, Pen, Quad, Reveal, STEPS, bar_w, bars_quads, density_quads, fade, heat, lane_h, lanes_quads, miss_quads,
+        whisk_quads,
+    };
     use crate::usage::{Density, Line, Scale, Stack};
 
     const A: Area = Area { x: 10., y: 20., w: 300., h: 120. };
