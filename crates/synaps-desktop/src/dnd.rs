@@ -254,20 +254,19 @@ impl AppView {
     /// pane, a minimum; folded) is the centre,
     /// with the refusal's note; a pane's own last tab to its edge, or a
     /// tab to its own pane's centre, is nothing. A tab still being created
-    /// only reorders in its own strip.
+    /// only reorders in its own strip; Settings and Usage, one of each
+    /// per window, never copy (a drop with Ctrl moves them).
     pub(crate) fn drop_zone(&self, pane: PaneId, zone: Zone, carry: &Carry, copy: bool) -> (Option<Zone>, Option<&'static str>) {
         if !self.split_on() {
             return (None, None);
         }
-        let (moves, own, tabs) = match carry {
-            Carry::Tab { from, moves, .. } => {
-                let tabs = self
-                    .panes
-                    .get(*from)
-                    .map_or(0, |p| if p.id == self.panes.cur.id { self.model.tabs.len() } else { p.parked.tabs.len() });
-                (*moves, *from == pane, tabs)
+        let (moves, own, tabs, copy) = match carry {
+            Carry::Tab { tab, from, moves } => {
+                let strip = self.panes.get(*from).map(|p| if p.id == self.panes.cur.id { &self.model.tabs } else { &p.parked.tabs });
+                let copies = strip.and_then(|s| s.iter().find(|t| t.id == *tab)).is_some_and(|t| t.kind.attaches());
+                (*moves, *from == pane, strip.map_or(0, |s| s.len()), copy && copies)
             }
-            Carry::Row { .. } => (true, false, 0),
+            Carry::Row { .. } => (true, false, 0, copy),
         };
         if !moves {
             return (None, None);

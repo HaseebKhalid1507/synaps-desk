@@ -359,6 +359,9 @@ pub(crate) struct Facts {
     pub has_task: bool,
     /// The menu is its worker tab's (no "Open in new tab").
     pub tab: bool,
+    /// Its tab's Move to new pane (split panes on, a tab's menu), and why
+    /// it can't, if it can't.
+    pub new_pane: Option<Option<&'static str>>,
 }
 
 /// A worker's state in the menus' words: §4.2's Mono column.
@@ -379,6 +382,14 @@ pub(crate) fn items(f: &Facts) -> Vec<Item<Act>> {
         None => i,
     };
     let mut out = vec![if f.tab { Item::new(Act::Open, "Show") } else { off(Item::new(Act::Open, "Open").key("Click")) }];
+    // The tab's, whatever its worker is now (as a session tab's menu has it).
+    if let Some(why) = f.new_pane {
+        let i = Item::new(Act::MoveToNewPane, "Move to new pane");
+        out.push(match why {
+            Some(w) => i.off(w),
+            None => i,
+        });
+    }
     if !f.tab {
         out.push(off(Item::new(Act::OpenTab, "Open in new tab").key("Middle-click")));
     }
@@ -738,6 +749,9 @@ impl AppView {
             result: info.as_ref().filter(|i| !i.result.is_empty()).map(|i| (i.whole, i.result.chars().count())),
             has_task: info.as_ref().is_some_and(|i| !i.task_full.is_empty()),
             tab: t.tab.is_some(),
+            new_pane: t.tab.filter(|_| self.split_on()).map(|_| {
+                if self.model.tabs.len() < 2 { Some("its pane's only tab") } else { self.split_refusal(None) }
+            }),
             handle,
         }
     }
@@ -834,7 +848,8 @@ impl AppView {
         }
         self.close_menu();
         // Its handle names another worker now: nothing of that one's.
-        if act != Act::CopyHandle && !(act == Act::Open && t.tab.is_some()) && self.facts(&t, Instant::now()).other {
+        let tabs = matches!(act, Act::Open | Act::MoveToNewPane) && t.tab.is_some();
+        if act != Act::CopyHandle && !tabs && self.facts(&t, Instant::now()).other {
             self.panes.cur.watch_note = Some(other_why(&t.who.handle(), &t.who.name).into());
             cx.notify();
             return;
@@ -868,7 +883,14 @@ impl AppView {
                     copy(i.task_full, cx);
                 }
             }
-            Act::Cancel | Act::MoveToNewPane => {}
+            // On its tab, as a session tab's menu does: shown first.
+            Act::MoveToNewPane => {
+                if let Some(ix) = t.tab.and_then(|tab| self.model.tabs.iter().position(|x| x.id == tab)) {
+                    self.focus_tab(ix);
+                    self.move_tab_to_new_pane(window, cx);
+                }
+            }
+            Act::Cancel => {}
         }
         cx.notify();
     }
@@ -1217,6 +1239,7 @@ mod tests {
             result: None,
             has_task: true,
             tab: false,
+            new_pane: None,
         }
     }
 
@@ -1381,6 +1404,14 @@ mod tests {
         // A worker tab's menu: Show, no "in new tab".
         let tab = items(&Facts { tab: true, ..facts() });
         assert_eq!((tab[0].label.as_ref(), tab[1].act), ("Show", Steer));
+        // Split panes on: Move to new pane after Show, greyed with why.
+        let tab = items(&Facts { tab: true, new_pane: Some(None), ..facts() });
+        assert_eq!((tab[1].act, tab[1].label.as_ref(), tab[1].enabled(), tab[2].act), (MoveToNewPane, "Move to new pane", true, Steer));
+        let only = items(&Facts { tab: true, new_pane: Some(Some("its pane's only tab")), ..facts() });
+        assert_eq!((only[1].act, only[1].why_not.as_deref()), (MoveToNewPane, Some("its pane's only tab")));
+        // A worker whose handle names another now: its tab still moves.
+        let other = items(&Facts { tab: true, other: true, new_pane: Some(None), ..facts() });
+        assert_eq!((other[1].act, other[1].enabled()), (MoveToNewPane, true));
     }
 
     /// H2: the menu of a worker whose handle names another worker now

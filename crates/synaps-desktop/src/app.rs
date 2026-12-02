@@ -4084,7 +4084,14 @@ impl AppView {
             }
             return;
         }
+        // A pane is open while it has a tab of any kind: a view's (Settings,
+        // Usage) alone is not an empty pane; none at all is (split.md §8).
+        let empty = self.panes.split() && self.model.tabs.is_empty();
         if vis == self.panes.cur.shown_tab && hint.is_none() {
+            // A view's pane whose view left it.
+            if empty {
+                self.close_pane();
+            }
             return;
         }
         let mut attach = true;
@@ -4092,8 +4099,9 @@ impl AppView {
             if self.panes.split() {
                 // Its last tab closed: the pane closes, and leaves its store
                 // there with its rows kept to draw ([`AppView::close_pane`],
-                // finish gate #42 F2).
-                if vis.is_some() {
+                // finish gate #42 F2). A view left alone in it: it lets go
+                // of the session as one pane does (below).
+                if !empty {
                     attach = self.repoint(vis.as_ref().and_then(|v| v.1.clone()));
                 }
             } else {
@@ -4110,7 +4118,8 @@ impl AppView {
             // A create or a resume: the caller sends it.
             Some((_, None)) => {}
             // A pane's last tab closed: the pane closes (split.md §8).
-            None if self.panes.split() => self.close_pane(),
+            None if empty => self.close_pane(),
+            // No session tab left (a view's may be): its attachment goes.
             None => self.detach_all(),
         }
     }
@@ -7520,7 +7529,15 @@ impl AppView {
     /// [`AppView::sync_column`] brings it back: no list of this pane is
     /// left over rows it no longer has (its close syncs it: Shady #36 r2
     /// L-a), and the store's poll is the view's that now shows it.
-    pub(crate) fn take_worker_column(&mut self, handle: &str) -> Option<((String, u64), Column)> {
+    ///
+    /// A worker is its session's `sa_N` (Shady #141 r2): only a pane on
+    /// `session`'s store has a list of it; one on another session's has
+    /// that session's workers' lists, never this one's, and gives none.
+    pub(crate) fn take_worker_column(&mut self, session: &str, handle: &str) -> Option<((String, u64), Column)> {
+        let l = &self.model.lives[self.panes.cur.live];
+        if !l.is_active(session) && !l.is_wanted(session) {
+            return None;
+        }
         if self.panes.cur.column_of.as_ref().is_some_and(|(h, _)| h == handle) {
             let k = self.panes.cur.column_of.take()?;
             let col = self.take_column();

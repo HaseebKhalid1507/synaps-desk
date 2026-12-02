@@ -1534,19 +1534,20 @@ impl crate::app::AppView {
     /// it leaves `from`, with no reopen entry there (Shady #44 M3). A
     /// worker tab's list (rows, folds, heights, scroll) comes too, so its
     /// view goes on where it was left, its worker's pages into that list.
-    /// `copy`: it stays in `from` too, with its draft and list.
+    /// `copy`: it stays in `from` too, with its draft and list; Settings
+    /// and Usage never copy (one of each per window, split.md §0: their
+    /// view, its geometry and Settings' session are one): they move.
     pub(crate) fn bring_tab(&mut self, from: PaneId, t: &crate::tabs::Tab, before: Option<u64>, copy: bool, cx: &Context<Self>) {
+        let copy = copy && t.kind.attaches();
         let draft = match t.draft_key() {
             Some(k) if !copy => self.in_pane(from, |v| v.take_draft(t.id, k, cx)).flatten(),
             _ => None,
         };
-        // A worker this pane has a tab of already: that tab and its own
-        // list are shown ([`crate::tabs::Tabs::take_in`]).
-        let worker = t.worker.as_ref().filter(|_| t.kind == crate::tabs::Kind::Worker).map(|w| w.handle.clone());
-        let fresh = match (&worker, t.session.as_deref()) {
-            (Some(h), Some(s)) => self.model.tabs.find_worker(s, h).is_none(),
-            _ => false,
-        };
+        // A worker is its session's `sa_N` (Shady #141 r2). One this pane
+        // has a tab of already: that tab and its own list are shown
+        // ([`crate::tabs::Tabs::take_in`]).
+        let worker = t.worker.as_ref().filter(|_| t.kind == crate::tabs::Kind::Worker).zip(t.session.clone()).map(|(w, s)| (s, w.handle.clone()));
+        let fresh = worker.as_ref().is_some_and(|(s, h)| self.model.tabs.find_worker(s, h).is_none());
         self.model.tabs.take_in(t, before);
         if let Some((k, d)) = draft {
             self.give_draft(&k, d);
@@ -1556,8 +1557,8 @@ impl crate::app::AppView {
         if copy {
             return;
         }
-        if let Some(h) = worker.filter(|_| fresh)
-            && let Some(col) = self.in_pane(from, |v| v.take_worker_column(&h)).flatten()
+        if let Some((s, h)) = worker.filter(|_| fresh)
+            && let Some(col) = self.in_pane(from, |v| v.take_worker_column(&s, &h)).flatten()
         {
             self.give_worker_column(col);
         }

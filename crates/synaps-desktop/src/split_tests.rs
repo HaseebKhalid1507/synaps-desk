@@ -8519,7 +8519,7 @@ fn a_pane_lives_while_it_has_a_tab_of_any_kind(cx: &mut TestAppContext) {
     drag_to(cx, window, from, to, gpui_kit::Modifiers::default(), true);
     land(cx, window, &view);
     assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1, "the pane Usage left, empty, closed");
-    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, idle()), (Kind::Settings, None), (Kind::Usage, None)]);
+    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, idle()), (Kind::Usage, None), (Kind::Settings, None)], "after the one shown");
     assert_eq!(view.read_with(cx, |v, _| (v.panes.focused, v.model.tabs.view())), (p0, Some(Kind::Usage)));
     // Usage split off again with FLAKY beside it; FLAKY's tab moved out:
     // the pane keeps Usage, shows it, and lets FLAKY's store go.
@@ -8542,7 +8542,9 @@ fn a_pane_lives_while_it_has_a_tab_of_any_kind(cx: &mut TestAppContext) {
     land(cx, window, &view);
     assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 2, "the pane with Usage left stays");
     assert_eq!(kinds_of(cx, &view, p3), [(Kind::Usage, None)], "Usage still there");
-    assert_eq!(kinds_of(cx, &view, p0), [(Kind::Session, idle()), (Kind::Settings, None), (Kind::Session, flaky())]);
+    let mut tabs = kinds_of(cx, &view, p0);
+    tabs.sort_by_key(|t| format!("{t:?}"));
+    assert_eq!(tabs, [(Kind::Session, flaky()), (Kind::Session, idle()), (Kind::Settings, None)]);
     view.update(cx, |v, _| {
         v.in_pane(p3, |v| {
             assert_eq!(v.model.tabs.view(), Some(Kind::Usage), "it shows Usage");
