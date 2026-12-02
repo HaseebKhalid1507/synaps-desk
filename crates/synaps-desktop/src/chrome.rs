@@ -9,8 +9,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use std::collections::HashMap;
-use std::time::Duration;
 use std::hash::{Hash, Hasher};
+use std::time::Duration;
 
 use crate::app::{AppView, EdgeDrag, STRIP, Side, ToggleRail, ToggleRight, count, display, mono, section, tbtn};
 use crate::fonts::TextPx as _;
@@ -2401,7 +2401,13 @@ impl AppView {
         // Changed numbers afterglow (motion.md §6.6).
         let glow = |n: u64, v: &str, c: Hsla| fx.glow(GLOW | n, vhash(v), c);
         // Statement: a section is its rule, its padding, its title line.
-        let sec = |rule: bool| v_flex().px(px(pad)).pt(px(crate::rail_stats::PAD_T)).pb(px(crate::rail_stats::PAD_B)).when(rule, |d| d.border_t_1().border_color(frame.hair));
+        let sec = |rule: bool| {
+            v_flex()
+                .px(px(pad))
+                .pt(px(crate::rail_stats::PAD_T))
+                .pb(px(crate::rail_stats::PAD_B))
+                .when(rule, |d| d.border_t_1().border_color(frame.hair))
+        };
         let dash = || SharedString::from("—");
         // The head: whose numbers (split.md §6, A12: the session behind them,
         // the focused pane's store, on a worker or Settings tab too, and
@@ -2417,7 +2423,14 @@ impl AppView {
             .border_b_1()
             .border_color(frame.hair)
             .when(self.panes.split(), |d| {
-                d.child(div().flex_none().debug_selector(|| "right-pane-map".into()).child(self.pane_map(13., 9., move |id| lit.contains(&id), false, p, cx)))
+                d.child(div().flex_none().debug_selector(|| "right-pane-map".into()).child(self.pane_map(
+                    13.,
+                    9.,
+                    move |id| lit.contains(&id),
+                    false,
+                    p,
+                    cx,
+                )))
             })
             .child(
                 mono(title, size::META, p.prose_ch)
@@ -2484,7 +2497,16 @@ impl AppView {
                 .items_center()
                 .debug_selector(move || format!("right-cache-expires {reading}"))
                 // The wash: the accent's soft fill, wiped on or off once.
-                .child(div().absolute().left_0().top_0().h_full().w(relative(wash)).bg(p.acc_soft).debug_selector(move || format!("right-cache-wash {wash:.2}")))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .w(relative(wash))
+                        .bg(p.acc_soft)
+                        .debug_selector(move || format!("right-cache-wash {wash:.2}")),
+                )
                 .child(lamp)
                 .child(display(word, 20., color).debug_selector(move || format!("right-cache-state {state:?}")))
                 .when_some(hl.tip.clone(), |d, tip| d.tooltip(move |window, cx| crate::overlay::tip(tip.clone(), window, cx)));
@@ -2525,8 +2547,10 @@ impl AppView {
             });
             let ping = w.and_then(|w| w.ping_in(now)).map_or_else(|| "—".to_string(), crate::warm::clock);
             let spent = w.map_or_else(|| "—".to_string(), |w| format!("${:.4}", w.spent));
-            let (mode, pings) = (w.map_or_else(|| "—".to_string(), crate::warm::mode_line), w.map_or_else(|| "—".to_string(), |w| w.pings.to_string()));
-            let cols = st::fit(width, &[(label::KEEP_WARM, &mode), (label::NEXT_PING, &ping), (label::PINGS, &pings), (label::SPENT, &spent)]);
+            let (mode, pings) =
+                (w.map_or_else(|| "—".to_string(), crate::warm::mode_line), w.map_or_else(|| "—".to_string(), |w| w.pings.to_string()));
+            let cols =
+                st::fit(width, &[(label::KEEP_WARM, &mode), (label::NEXT_PING, &ping), (label::PINGS, &pings), (label::SPENT, &spent)]);
 
             let rows = vec![
                 st::row(label::KEEP_WARM, mode, p.prose_ch, "right-cache-mode", p),
@@ -2551,7 +2575,10 @@ impl AppView {
         let total = t.map_or_else(|| "—".into(), |t| compact(t.input + t.output + t.cache_read + t.cache_creation));
         let (requests, tools) = (s.contents.requests.to_string(), s.contents.tool_calls.to_string());
         let [i, o, r, wr] = [num(|t| t.input), num(|t| t.output), num(|t| t.cache_read), num(|t| t.cache_creation)];
-        let cols = st::fit(width, &[(label::TOKENS, &total), (label::CACHE_HIT, &hit), (label::REQUESTS, &requests), (label::TOOLS, &tools), (label::CACHE, &r)]);
+        let cols = st::fit(
+            width,
+            &[(label::TOKENS, &total), (label::CACHE_HIT, &hit), (label::REQUESTS, &requests), (label::TOOLS, &tools), (label::CACHE, &r)],
+        );
         crate::rail_stats::facts::begin("session");
         crate::rail_stats::facts::drawn("session-cost", None, cost.as_deref().unwrap_or("—"));
         let lead = match cost {
@@ -2565,13 +2592,15 @@ impl AppView {
             div().child(st::row(label::TOKENS, total.clone(), glow(9, &total, p.prose_ch), "session-tokens", p)),
             div().child(st::row(label::CACHE_HIT, hit.clone(), glow(7, &hit, p.prose_ch), "session-hit", p)),
             div().child(st::row(label::REQUESTS, requests, p.prose_ch, "session-requests", p).id("live-requests").tooltip(|window, cx| {
-                crate::overlay::tip("Model calls in this conversation's history: its assistant messages, since its last compaction", window, cx)
+                crate::overlay::tip(
+                    "Model calls in this conversation's history: its assistant messages, since its last compaction",
+                    window,
+                    cx,
+                )
             })),
-            div().child(
-                st::row(label::TOOLS, tools, p.prose_ch, "session-tools", p)
-                    .id("live-tools")
-                    .tooltip(|window, cx| crate::overlay::tip("Tool calls in this conversation's history, since its last compaction", window, cx)),
-            ),
+            div().child(st::row(label::TOOLS, tools, p.prose_ch, "session-tools", p).id("live-tools").tooltip(|window, cx| {
+                crate::overlay::tip("Tool calls in this conversation's history, since its last compaction", window, cx)
+            })),
             div().child(st::row(label::IN, i.clone(), glow(3, &i, p.prose_ch), "session-in", p)),
             div().child(st::row(label::OUT, o.clone(), glow(4, &o, p.prose_ch), "session-out", p)),
             div().child(st::row(label::CACHE, r.clone(), glow(5, &r, p.prose_ch), "session-cache", p)),
@@ -2583,7 +2612,12 @@ impl AppView {
             .child(div().mt(px(10.)).child(st::columns(rows, cols)))
             .when(s.keepwarm_cost().is_some(), |d| {
                 crate::rail_stats::facts::drawn("session-note", None, crate::rail_stats::COST_NOTE);
-                d.child(div().mt(px(10.)).debug_selector(|| format!("session-note {}", crate::rail_stats::COST_NOTE)).child(st::note(crate::rail_stats::COST_NOTE, p.dim_ch)))
+                d.child(
+                    div()
+                        .mt(px(10.))
+                        .debug_selector(|| format!("session-note {}", crate::rail_stats::COST_NOTE))
+                        .child(st::note(crate::rail_stats::COST_NOTE, p.dim_ch)),
+                )
             });
         self.rail_frame();
         let upper = self.render_agent(cards_spec::block::Slot::Upper, width, p, cx);
@@ -2779,7 +2813,13 @@ impl AppView {
         } else {
             1.
         };
-        if word == Word::Warm { k } else if flips { 1. - k } else { 0. }
+        if word == Word::Warm {
+            k
+        } else if flips {
+            1. - k
+        } else {
+            0.
+        }
     }
 
     /// The theme picker: SYNAPS CONFIG (follow the TUI's `theme =`, the

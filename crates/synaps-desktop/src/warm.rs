@@ -483,9 +483,14 @@ pub(crate) fn headline(e: Option<&Expiry>, asked: bool, now: Moment) -> Headline
         (CacheState::Cold, Some(CacheReason::Uncached)) => {
             Headline { word: Word::Cold, lead: None, of: None, drain: None, why: Some(("no cached prefix".into(), Tone::Dim)), tip }
         }
-        (CacheState::Cold, _) => {
-            Headline { word: Word::Cold, lead: Some("expired".into()), of: ttl.map(|t| format!("ttl {}", self::ttl(t))), drain: None, why: None, tip }
-        }
+        (CacheState::Cold, _) => Headline {
+            word: Word::Cold,
+            lead: Some("expired".into()),
+            of: ttl.map(|t| format!("ttl {}", self::ttl(t))),
+            drain: None,
+            why: None,
+            tip,
+        },
         (_, Some(r)) => unknown(reason_words(r), Tone::Dim, tip),
         (_, None) => unknown("no reading yet".into(), Tone::Dim, tip),
     }

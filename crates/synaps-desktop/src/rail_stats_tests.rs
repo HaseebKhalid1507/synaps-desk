@@ -884,7 +884,9 @@ fn cost_says_keep_warm_is_in_it(cx: &mut TestAppContext) {
     for sel in ["session-cost $0.35", "session-note spend incl. keep-warm"] {
         assert!(has(cx, w, sel.into()), "{sel}");
     }
-    for sel in ["live-session-cost $0.35", "tokens-cost $0.35", "live-session-note cost incl. keep-warm", "tokens-note cost incl. keep-warm"] {
+    for sel in
+        ["live-session-cost $0.35", "tokens-cost $0.35", "live-session-note cost incl. keep-warm", "tokens-note cost incl. keep-warm"]
+    {
         assert!(!has(cx, w, sel.into()), "said once: {sel}");
     }
     let once = crate::rail_stats::facts::all();
@@ -956,7 +958,17 @@ fn the_rail_reflows_at_three_widths(cx: &mut TestAppContext) {
             let n = names.len();
             names.dedup();
             assert_eq!(n, names.len(), "{when}: a fact drawn twice: {facts:?}");
-            for want in ["live-speed", "live-ttft", "live-avg", "live-calls", "context-pct", "right-cache-state", "session-cost", "session-hit", "session-tokens"] {
+            for want in [
+                "live-speed",
+                "live-ttft",
+                "live-avg",
+                "live-calls",
+                "context-pct",
+                "right-cache-state",
+                "session-cost",
+                "session-hit",
+                "session-tokens",
+            ] {
                 assert!(names.contains(&want), "{when}: {want} drawn: {names:?}");
             }
             for (section, f) in &facts {
@@ -1156,7 +1168,11 @@ fn the_cache_flips_once_off(cx: &mut TestAppContext) {
 #[cfg(unix)]
 fn fill_at(cx: &mut TestAppContext, w: AnyWindowHandle, b: Bounds<Pixels>) -> Option<gpui_kit::Hsla> {
     let r = crate::beat::scene::rect([f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)]);
-    crate::beat::scene::quads(cx, w).into_iter().filter(|q| crate::beat::scene::same(q.bounds, r)).max_by_key(|q| q.order).and_then(|q| q.solid)
+    crate::beat::scene::quads(cx, w)
+        .into_iter()
+        .filter(|q| crate::beat::scene::same(q.bounds, r))
+        .max_by_key(|q| q.order)
+        .and_then(|q| q.solid)
 }
 
 /// The panel's bar: 3 px and the neutral thumb at rest; 6 px and the dim

@@ -2851,10 +2851,14 @@ impl Motion {
         if let Some(d) = dial {
             self.dial_paints.set(self.dial_paints.get() + 1);
             let at = self.epoch + crate::spinner::TICK * tick;
-            let wait = window.with_content_mask(Some(d.mask), |window| d.paint(&mut crate::spinner::WindowPen::new(window, cx, d.origin), at));
+            let wait =
+                window.with_content_mask(Some(d.mask), |window| d.paint(&mut crate::spinner::WindowPen::new(window, cx, d.origin), at));
             if let Some(w) = wait {
                 self.dial_wakes.set(self.dial_wakes.get() + 1);
-                let n = tick + ((w.as_nanos() / crate::spinner::TICK.as_nanos()) as u32 + u32::from(w.as_nanos() % crate::spinner::TICK.as_nanos() > 0)).max(1);
+                let n = tick
+                    + ((w.as_nanos() / crate::spinner::TICK.as_nanos()) as u32
+                        + u32::from(w.as_nanos() % crate::spinner::TICK.as_nanos() > 0))
+                    .max(1);
                 wants = true;
                 next = Some(next.map_or(n, |m: u32| m.min(n)));
             }

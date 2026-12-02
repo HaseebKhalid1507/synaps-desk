@@ -173,7 +173,10 @@ pub(crate) fn scale(top: f64, narrow: bool) -> Scale {
     let (m, step, unit) = found.unwrap_or((1., top / 4., 1.));
     let n = (top / step).round() as u32;
     let every = if narrow && n + 1 > 6 && n % 2 == 0 { 2 } else { 1 };
-    let labels = (0..=n).filter(|i| i % every == 0).map(|i| (f64::from(i) / f64::from(n), format!("{}", (f64::from(i) * step / unit).round() as u64))).collect();
+    let labels = (0..=n)
+        .filter(|i| i % every == 0)
+        .map(|i| (f64::from(i) / f64::from(n), format!("{}", (f64::from(i) * step / unit).round() as u64)))
+        .collect();
     Scale { top, step, unit: unit.max(1.), subs: if m == 2. { 4 } else { 5 }, labels }
 }
 
@@ -450,7 +453,9 @@ pub(crate) fn needle(pen: &mut dyn Pen, g: &Geo, v: f64, trail: &[(f64, f32)], l
 /// its width, the needle (pointing up, its hub the tile's centre) a slim
 /// taper with a short counterweight.
 pub(crate) fn svg(path: &str) -> Option<String> {
-    let doc = |s: f32, body: String| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}" viewBox="0 0 {s} {s}">{body}</svg>"#);
+    let doc = |s: f32, body: String| {
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}" viewBox="0 0 {s} {s}">{body}</svg>"#)
+    };
     match path {
         MAJOR => Some(doc(TICK_TILE, r##"<rect x="4.75" y="1" width="2.5" height="10" fill="#000"/>"##.into())),
         MINOR => Some(doc(TICK_TILE, r##"<rect x="5.5" y="3.5" width="1" height="5" fill="#000"/>"##.into())),
@@ -460,14 +465,7 @@ pub(crate) fn svg(path: &str) -> Option<String> {
             let g = Geo { r, w: 0., h: 0. };
             let (s, len, tail) = (g.needle_tile(), g.needle_len(), g.tail());
             let c = s / 2.;
-            let pts = [
-                (c - 0.5, c - len),
-                (c + 0.5, c - len),
-                (c + 1.75, c),
-                (c + 2.5, c + tail),
-                (c - 2.5, c + tail),
-                (c - 1.75, c),
-            ];
+            let pts = [(c - 0.5, c - len), (c + 0.5, c - len), (c + 1.75, c), (c + 2.5, c + tail), (c - 2.5, c + tail), (c - 1.75, c)];
             let d: Vec<String> = pts.iter().map(|(x, y)| format!("{x} {y}")).collect();
             Some(doc(s, format!(r##"<path d="M{}Z" fill="#000"/>"##, d.join(" L"))))
         }

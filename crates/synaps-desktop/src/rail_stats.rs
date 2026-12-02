@@ -611,7 +611,14 @@ impl AppView {
         let l = &self.model.lives[live];
         let detached = l.stats.detached && l.active.is_none();
         let faded = detached || self.opening();
-        let key = Key { live, gens: (l.stats.rev, l.stats.pace.rev), faded, ui: self.stats_ui, p: theme::palette(cx), layered: self.fx.layered() };
+        let key = Key {
+            live,
+            gens: (l.stats.rev, l.stats.pace.rev),
+            faded,
+            ui: self.stats_ui,
+            p: theme::palette(cx),
+            layered: self.fx.layered(),
+        };
         // Ticking only where the last frame showed it (a folded panel, a
         // view's tab, scrolled out of the panel's view: nothing to tick for).
         (key, self.stats_slot.shown() && !faded && l.stats.pace.live(self.fx.clock()))
@@ -931,7 +938,16 @@ impl RailStats {
     /// beat layer at Full, else at its target), the face, the numerals, the
     /// unit plate, the odometer and the trip readout.
     #[allow(clippy::too_many_arguments)]
-    fn gauge(&mut self, sh: &Shown, s: &Stats, fx: Rc<crate::motion::Motion>, p: &Palette, w: f32, faded: bool, now: Instant) -> AnyElement {
+    fn gauge(
+        &mut self,
+        sh: &Shown,
+        s: &Stats,
+        fx: Rc<crate::motion::Motion>,
+        p: &Palette,
+        w: f32,
+        faded: bool,
+        now: Instant,
+    ) -> AnyElement {
         let g = Geo::of(w);
         let model = s.view.as_ref().map(|v| v.model.clone());
         let peak = model.as_deref().and_then(|m| dial::peak(m, now));
@@ -960,7 +976,9 @@ impl RailStats {
             let ghost = sh.avg_v;
             canvas(
                 |_, _, _| {},
-                move |b, _, window, cx| dial::face(&mut crate::spinner::WindowPen::new(window, cx, b.origin), &g, &scale, peak, ghost, &look),
+                move |b, _, window, cx| {
+                    dial::face(&mut crate::spinner::WindowPen::new(window, cx, b.origin), &g, &scale, peak, ghost, &look)
+                },
             )
             .absolute()
             .top_0()
@@ -982,14 +1000,11 @@ impl RailStats {
         .top_0()
         .left_0()
         .size_full();
-        let at = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x - w / 2.)).top(px(y - h / 2.)).w(px(w)).h(px(h)).flex().items_center().justify_center();
-        let mut d = div()
-            .relative()
-            .flex_none()
-            .w(px(g.w))
-            .h(px(g.h))
-            .debug_selector(move || format!("live-dial top {top} r {}", g.r))
-            .child(face);
+        let at = |x: f32, y: f32, w: f32, h: f32| {
+            div().absolute().left(px(x - w / 2.)).top(px(y - h / 2.)).w(px(w)).h(px(h)).flex().items_center().justify_center()
+        };
+        let mut d =
+            div().relative().flex_none().w(px(g.w)).h(px(g.h)).debug_selector(move || format!("live-dial top {top} r {}", g.r)).child(face);
         for (f, t) in &scale.labels {
             let (x, y) = g.at(*f, g.numeral_r());
             let t = t.clone();
@@ -1074,28 +1089,27 @@ impl RailStats {
                 let (key, v) = (sh.avg_label, sh.avg.clone());
                 facts::drawn("live-avg", Some(key), &v);
                 row.child(
-                        h_flex()
-                            .flex_none()
-                            .gap(px(7.))
-                            .items_center()
-                            .child(div().size(px(7.)).border_1().border_color(p.prose_ch))
-                            .child(display(key, size::D_S, p.dim_ch).debug_selector(move || format!("live-avg-key {key}"))),
-                    )
-                    .child(statement::spacer())
-                    .child({
-                        let shown = v.clone();
-                        statement::value(v, statement::VALUE, p.prose_ch, p).debug_selector(move || format!("live-avg {shown}"))
-                    })
-                    .into_any_element()
+                    h_flex()
+                        .flex_none()
+                        .gap(px(7.))
+                        .items_center()
+                        .child(div().size(px(7.)).border_1().border_color(p.prose_ch))
+                        .child(display(key, size::D_S, p.dim_ch).debug_selector(move || format!("live-avg-key {key}"))),
+                )
+                .child(statement::spacer())
+                .child({
+                    let shown = v.clone();
+                    statement::value(v, statement::VALUE, p.prose_ch, p).debug_selector(move || format!("live-avg {shown}"))
+                })
+                .into_any_element()
             }
             Line::TurnHead => {
                 let calls = sh.calls.clone();
                 facts::drawn("live-calls", None, &calls);
-                let r = row
-                    .id("live-turn")
-                    .child(display(sh.turn_label, size::D_S, p.prose_ch).flex_none())
-                    .child(statement::spacer())
-                    .child(mono(calls_note(&calls), size::META, p.dim_ch).flex_none().debug_selector(move || format!("live-calls {calls}")));
+                let r =
+                    row.id("live-turn").child(display(sh.turn_label, size::D_S, p.prose_ch).flex_none()).child(statement::spacer()).child(
+                        mono(calls_note(&calls), size::META, p.dim_ch).flex_none().debug_selector(move || format!("live-calls {calls}")),
+                    );
                 // The figures' scope, in words: the row's tooltip.
                 match sh.turn_note {
                     "" => r.into_any_element(),
@@ -1153,8 +1167,11 @@ impl RailStats {
                 let t = sh.ctx.clone();
                 facts::drawn("context-scale", None, &t);
                 let hot = sh.ratio.is_some_and(|r| r >= HOT);
-                row.child(mono(sh.ctx.clone(), size::META, if hot { p.err_ch } else { p.dim_ch }).debug_selector(move || format!("context-scale {t}")))
-                    .into_any_element()
+                row.child(
+                    mono(sh.ctx.clone(), size::META, if hot { p.err_ch } else { p.dim_ch })
+                        .debug_selector(move || format!("context-scale {t}")),
+                )
+                .into_any_element()
             }
             Line::Toggle => row
                 .id("right-live-parts")
