@@ -3720,17 +3720,12 @@ fn a_tool_row_sits_in_its_runs_card(cx: &mut TestAppContext) {
 }
 
 /// One beat goes by: the motion clock and the executor's move on together,
-/// a millisecond at a time (the one timer fires when it is due, as it
-/// would), and what it drew settles. The motion clock is the test's
-/// ([`open_with`]): only this moves it, a millisecond a step.
+/// timer by timer (the one timer fires when it is due, as it would: #130),
+/// and what it drew settles. The motion clock is the test's
+/// ([`open_with`]): only this moves it.
 fn beat(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
-    let ms = std::time::Duration::from_millis(1);
-    let t0 = view.read_with(cx, |v, _| v.fx.clock());
-    for k in 1..=crate::motion::BEAT.as_millis() as u32 {
-        view.read_with(cx, |v, _| v.fx.set_clock(t0 + ms * k));
-        cx.executor().advance_clock(ms);
-        cx.run_until_parked();
-    }
+    let at = view.read_with(cx, |v, _| v.fx.clock() + crate::motion::BEAT);
+    crate::test_kit::clocks_to(cx, view, at);
     settle(cx, w, 4);
 }
 

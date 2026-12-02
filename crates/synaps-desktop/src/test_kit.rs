@@ -38,6 +38,8 @@ mod drafts_ui_tests;
 mod effect_tests;
 #[path = "entry_tests.rs"]
 mod entry_tests;
+#[path = "frame_clock_tests.rs"]
+mod frame_clock_tests;
 #[path = "gate_clock_tests.rs"]
 mod gate_clock_tests;
 #[path = "handback_edge_ui_tests.rs"]
@@ -158,6 +160,34 @@ fn open_with(
     // card's charge are over), as a fast runner's wall time used to make it.
     wait(cx, window, &view, 1000);
     (window, view, events)
+}
+/// The test's two clocks on to `at` (an instant of `view`'s motion clock)
+/// together, timer by timer: the executor's walked to each timer due on
+/// the way, the motion clock set to that instant before what fires there
+/// runs, so a timer armed there is due on both clocks at once (as
+/// `ui_tests`' `fluid_frame` and `run_to`, #52; its `beat`, #130). Set to
+/// `at` first, then the executor advanced to it, a timer that fired on the
+/// way armed the next against `at`, and that one fired early by what was
+/// left of the step (#130). [`wait`] still steps so: walked, three tests
+/// that lean on it change (#148).
+///
+/// What is ready runs before each look for the next timer, as the
+/// scheduler's own `advance_clock` does: a task spawned just before the
+/// step (a settings save's [`crate::app::SAVE_DELAY`]) arms its timer as
+/// it first runs, and that timer is on the way.
+pub(crate) fn clocks_to(cx: &mut TestAppContext, view: &Entity<AppView>, at: std::time::Instant) {
+    let (t0, c0) = (cx.executor().now(), view.read_with(cx, |v, _| v.fx.clock()));
+    let _end = cx.executor().timer(at.saturating_duration_since(c0));
+    loop {
+        cx.run_until_parked();
+        if c0 + (cx.executor().now() - t0) >= at {
+            return;
+        }
+        let moved = cx.dispatcher.advance_clock_to_next_timer();
+        assert!(moved, "the step's end is a timer");
+        let t = cx.executor().now() - t0;
+        view.read_with(cx, |v, _| v.fx.set_clock(c0 + t));
+    }
 }
 /// `ms` go by on the test's clock: the motion clock and the executor's
 /// together, and what that drew settles.
