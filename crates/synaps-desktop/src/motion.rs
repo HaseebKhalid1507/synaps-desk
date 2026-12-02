@@ -1810,6 +1810,12 @@ impl Motion {
         self.now.get()
     }
 
+    /// Tests: the wake the one timer last fired for, as its task sets it.
+    #[cfg(test)]
+    pub(crate) fn set_woke(&self, woke: Option<(Instant, Wake)>) {
+        self.woke.set(woke);
+    }
+
     /// A frame starts (the root's render): the clock, the level, and what
     /// was not drawn last frame is forgotten (it comes back at rest).
     pub(crate) fn begin_frame(&self, level: Level, low_power: bool, now: Instant) {
