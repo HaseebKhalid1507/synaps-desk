@@ -1413,21 +1413,31 @@ impl AppView {
             Some(d) => format!("{kind} · v{} · pid {} · {}", d.version, d.pid, crate::named::home_short(&socket)),
             None => kind.clone(),
         };
-        let dash = match &self.dash.found {
-            None => "not found: no URL file, --dash, $SYNAPS_DASH_URL or dash_url".to_string(),
-            Some(Err(e)) => format!("not used: {e}"),
-            Some(Ok((t, src))) => {
-                let state = match &self.dash.answer {
-                    Answer::Up => "answers".to_string(),
-                    Answer::Unknown => "not asked yet".to_string(),
-                    Answer::Down(e) => self.fail_text(e),
-                };
-                let serves = match &self.dash.serves {
-                    Some(Ok(i)) => format!(" · serves pid {} ({})", i.pid, crate::dash::profile_name(i.profile.as_deref())),
-                    _ => String::new(),
-                };
-                format!("{} · {state}{serves} · from {}", t.shown(), src.describe())
-            }
+        let state = match &self.dash.answer {
+            Answer::Up => "answers".to_string(),
+            Answer::Unknown => "not asked yet".to_string(),
+            Answer::Down(e) => self.fail_text(e),
+        };
+        let serves = match self.dash.serving() {
+            Some(Ok(i)) => format!(" · serves pid {} ({})", i.pid, crate::dash::profile_name(i.profile.as_deref())),
+            _ => String::new(),
+        };
+        // Its socket, else its HTTP API (a socket that did not answer says
+        // why first).
+        let socket = match &self.dash.telemetry {
+            Some(Err(e)) => format!("socket not used: {e} · "),
+            _ => String::new(),
+        };
+        let dash = match (self.dash.socket(), &self.dash.found) {
+            (Some(f), _) => format!(
+                "socket {} · {state}{serves} · from {} · config writes {}",
+                crate::telemetry::shown(&f.path),
+                f.via.describe(),
+                if f.hello.writes() { "on" } else { "off" }
+            ),
+            (None, None) => format!("{socket}not found: no URL file, --dash, $SYNAPS_DASH_URL or dash_url"),
+            (None, Some(Err(e))) => format!("{socket}not used: {e}"),
+            (None, Some(Ok((t, src)))) => format!("{socket}{} · {state}{serves} · from {}", t.shown(), src.describe()),
         };
         let sources = self
             .usage

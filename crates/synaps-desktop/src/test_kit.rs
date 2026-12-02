@@ -94,6 +94,9 @@ mod settings_scopes_ui_tests;
 mod settings_spinner_tests;
 #[path = "settings_tests.rs"]
 mod settings_tests;
+#[cfg(unix)]
+#[path = "telemetry_ui_tests.rs"]
+mod telemetry_ui_tests;
 #[path = "walk_tests.rs"]
 mod walk_tests;
 
