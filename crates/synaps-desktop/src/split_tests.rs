@@ -8527,7 +8527,10 @@ fn a_pane_lives_while_it_has_a_tab_of_any_kind(cx: &mut TestAppContext) {
     land(cx, window, &view);
     let p3 = view.read_with(cx, |v, _| v.panes.focused);
     view.update(cx, |v, cx| {
-        v.open_tab(crate::app::Open::Attach { session_id: crate::demo::FLAKY.into(), fallback: None, open: false }, crate::tabs::Place::New);
+        v.open_tab(
+            crate::app::Open::Attach { session_id: crate::demo::FLAKY.into(), fallback: None, open: false },
+            crate::tabs::Place::New,
+        );
         cx.notify();
     });
     for _ in 0..3 {
@@ -8628,7 +8631,12 @@ fn scouts_of_two_sessions(
     );
     assert_eq!(kinds_of(cx, &view, p1), [(Kind::Session, Some(B.into()))]);
     assert!(
-        view.read_with(cx, |v, _| v.model.lives.ids().into_iter().all(|l| !v.model.lives[l].is_wanted(A) && !v.model.lives[l].is_active(A))),
+        view.read_with(cx, |v, _| v
+            .model
+            .lives
+            .ids()
+            .into_iter()
+            .all(|l| !v.model.lives[l].is_wanted(A) && !v.model.lives[l].is_active(A))),
         "A on screen nowhere"
     );
     (window, view, client, (a, b), attaches, events, a_tab, a_items)
@@ -8820,7 +8828,10 @@ fn ctrl_drag_moves_settings_and_usage_never_copies_them(cx: &mut TestAppContext)
     key(cx, window, "ctrl-\\");
     let p1 = view.read_with(cx, |v, _| v.panes.focused);
     view.update(cx, |v, cx| {
-        v.open_tab(crate::app::Open::Attach { session_id: crate::demo::FLAKY.into(), fallback: None, open: false }, crate::tabs::Place::Current);
+        v.open_tab(
+            crate::app::Open::Attach { session_id: crate::demo::FLAKY.into(), fallback: None, open: false },
+            crate::tabs::Place::Current,
+        );
         cx.notify();
     });
     for _ in 0..3 {
@@ -8905,7 +8916,8 @@ fn a_worker_tabs_menu_moves_it_to_a_new_pane(cx: &mut TestAppContext) {
         frame(cx, window);
     }
     let menu = |cx: &mut TestAppContext, tab: u64| {
-        cx.update_window(window, |_, w, cx| view.update(cx, |v, cx| v.worker_tab_menu(tab, Default::default(), w, cx))).expect("the window");
+        cx.update_window(window, |_, w, cx| view.update(cx, |v, cx| v.worker_tab_menu(tab, Default::default(), w, cx)))
+            .expect("the window");
         view.read_with(cx, |v, _| {
             let (m, _) = v.menu.as_ref().expect("its menu");
             m.items.iter().map(|i| (i.act, i.why_not.as_ref().map(|w| w.to_string()))).collect::<Vec<_>>()

@@ -749,9 +749,10 @@ impl AppView {
             result: info.as_ref().filter(|i| !i.result.is_empty()).map(|i| (i.whole, i.result.chars().count())),
             has_task: info.as_ref().is_some_and(|i| !i.task_full.is_empty()),
             tab: t.tab.is_some(),
-            new_pane: t.tab.filter(|_| self.split_on()).map(|_| {
-                if self.model.tabs.len() < 2 { Some("its pane's only tab") } else { self.split_refusal(None) }
-            }),
+            new_pane: t
+                .tab
+                .filter(|_| self.split_on())
+                .map(|_| if self.model.tabs.len() < 2 { Some("its pane's only tab") } else { self.split_refusal(None) }),
             handle,
         }
     }

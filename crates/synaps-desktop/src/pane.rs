@@ -1550,7 +1550,8 @@ impl crate::app::AppView {
         // A worker is its session's `sa_N` (Shady #141 r2). One this pane
         // has a tab of already: that tab and its own list are shown
         // ([`crate::tabs::Tabs::take_in`]).
-        let worker = t.worker.as_ref().filter(|_| t.kind == crate::tabs::Kind::Worker).zip(t.session.clone()).map(|(w, s)| (s, w.handle.clone()));
+        let worker =
+            t.worker.as_ref().filter(|_| t.kind == crate::tabs::Kind::Worker).zip(t.session.clone()).map(|(w, s)| (s, w.handle.clone()));
         let fresh = worker.as_ref().is_some_and(|(s, h)| self.model.tabs.find_worker(s, h).is_none());
         self.model.tabs.take_in(t, before);
         if let Some((k, d)) = draft {
