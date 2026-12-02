@@ -728,3 +728,113 @@ fn a_late_rail_poll_with_no_newer_poll_never_lands_on_another_source(cx: &mut Te
         });
     }
 }
+
+// ── a config read that fails (Shady #135 R3) ─────────────────────────────
+
+const TOO_LARGE: &str = "the config is over the reply's limit";
+
+/// `config.get` refused (`too_large`, as a server may after `info`).
+fn refused_get() -> Value {
+    json!({"error": {"code": "too_large", "message": TOO_LARGE}})
+}
+
+/// `config.get` answered with something that is not a config.
+fn undecodable_get() -> Value {
+    json!({"result": "not a config"})
+}
+
+/// How many `config.get`s the socket took.
+fn reads(s: &Server) -> usize {
+    s.methods().iter().filter(|m| *m == "config.get").count()
+}
+
+/// The rail's poll asked and landed (held), and what it asks for held.
+fn poll(cx: &mut TestAppContext, pg: &Page) {
+    pg.view.update(cx, |v, cx| v.ask_today(cx));
+    settle(cx, pg.w, 8);
+    assert_eq!(held(cx, pg), 1, "the rail's poll, held");
+    land(cx, pg, 0);
+}
+
+/// After a read whose `info` said this daemon (A, pid 7) and whose
+/// `config.get` failed (`why`, as the gate says it): no config is shown
+/// as A's (B's 999 neither shown nor drawn; no config or owner kept at
+/// all), the gate is closed and says why, an edit sends nothing and keeps
+/// no receipt, and nothing more is read until the next poll.
+fn unread(cx: &mut TestAppContext, pg: &Page, s: &Server, why: &str, at: &str) {
+    let w = pg.w;
+    assert_eq!(held(cx, pg), 0, "{at}: the failed read asks no read of its own");
+    let n = reads(s);
+    settle(cx, w, 8);
+    assert_eq!((held(cx, pg), reads(s)), (0, n), "{at}: nothing more read");
+    assert_eq!(shown(cx, pg), None, "{at}: no config shown as A's");
+    assert!(!drawn(cx, w, "field-bash_timeout = 999"), "{at}: B's values not drawn");
+    pg.view.read_with(cx, |v, _| {
+        assert!(v.dash.config.is_none() && v.dash.serves.is_none(), "{at}: neither a config nor whose it is kept");
+    });
+    let gate = gate(cx, pg);
+    assert!(gate.as_ref().is_err_and(|g| g.starts_with(why)), "{at}: closed, said: {gate:?}");
+    let receipts = pg.view.read_with(cx, |v, _| v.settings.wrote.len());
+    pg.view.update(cx, |v, cx| v.config_write("bash_timeout", Some("300".into()), cx));
+    settle(cx, w, 8);
+    assert!(s.sets().is_empty(), "{at}: nothing sent");
+    assert_eq!(s.holds("bash_timeout"), json!("120"), "{at}");
+    assert_eq!(held(cx, pg), 0, "{at}: no write out");
+    pg.view.read_with(cx, |v, _| assert_eq!(v.settings.wrote.len(), receipts, "{at}: no receipt"));
+}
+
+/// Settings for daemon A (pid 7), its socket serving B (pid 8): B's
+/// values read and hidden. The socket comes to serve A, the rail's poll
+/// says so, and A's config is read: its `info` says A, but `config.get` is
+/// refused; the next poll's read gets something that is not a config.
+/// After each, nothing is shown as A's or opens, and nothing more is read
+/// until a poll; the next poll's read that gets A's config shows A's
+/// values and opens the gate. A's own read failing alike hides A's
+/// values until a read gets them again. Red: a failed read's `info`
+/// relabels B's config as A's, and the gate opens on it.
+#[gpui_kit::test]
+fn a_failed_read_never_makes_another_daemons_config_this_ones(cx: &mut TestAppContext) {
+    let (pg, s) = remote(cx, "unread", fake::hello(8, None, VERSION, "on"), json!({"bash_timeout": "999"}));
+    let w = pg.w;
+    find(cx, w, "bash_timeout");
+    assert_eq!(shown(cx, &pg), None, "B's read: hidden");
+    gate_up(cx, &pg);
+    serves(&s, 7, "120");
+    s.with(|s| s.get = Some(refused_get()));
+    poll(cx, &pg);
+    assert_eq!(held(cx, &pg), 1, "a config read of A, asked and held");
+    land(cx, &pg, 0);
+    unread(cx, &pg, &s, &format!("the config could not be read: {TOO_LARGE}"), "refused");
+    click(cx, w, "settings-index 3");
+    let line = format!("group-line 3 = values unknown · CONFIG read-only: the config could not be read: {TOO_LARGE}");
+    assert!(drawn(cx, w, &line), "said: {line}");
+    find(cx, w, "bash_timeout");
+    // The next poll reads again, once.
+    s.with(|s| s.get = Some(undecodable_get()));
+    let n = reads(&s);
+    poll(cx, &pg);
+    assert_eq!((held(cx, &pg), reads(&s)), (1, n + 1), "the poll asks one read");
+    land(cx, &pg, 0);
+    unread(cx, &pg, &s, "the config could not be read: synaps-dash answered something unexpected", "undecodable");
+    // A read that gets A's config: A's values, open.
+    s.with(|s| s.get = None);
+    poll(cx, &pg);
+    assert_eq!(held(cx, &pg), 1, "the poll asks one read");
+    land(cx, &pg, 0);
+    assert_eq!(shown(cx, &pg).as_deref(), Some("120"), "A's values, from A's read");
+    assert_eq!(gate(cx, &pg), Ok(()), "open on A's read");
+    assert!(drawn(cx, w, "field-bash_timeout = 120"));
+    assert_eq!(held(cx, &pg), 0);
+    // A's own read failing: A's values are not proven now, and wait for
+    // a read that gets them.
+    s.with(|s| s.get = Some(refused_get()));
+    pg.view.update(cx, |v, cx| v.ask_config(cx));
+    settle(cx, w, 8);
+    land(cx, &pg, 0);
+    unread(cx, &pg, &s, &format!("the config could not be read: {TOO_LARGE}"), "A's own, refused");
+    s.with(|s| s.get = None);
+    poll(cx, &pg);
+    land(cx, &pg, 0);
+    assert_eq!(shown(cx, &pg).as_deref(), Some("120"), "A's values again");
+    assert_eq!(gate(cx, &pg), Ok(()), "open again");
+}

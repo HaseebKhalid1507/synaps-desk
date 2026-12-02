@@ -795,6 +795,9 @@ pub(crate) mod fake {
         pub values: serde_json::Map<String, Value>,
         /// `config.set`'s refusal (code, message), while set.
         pub refuse: Option<(String, String)>,
+        /// `config.get`'s reply in place of the config, while set: its
+        /// `error` (a refusal) or a `result` that is not a config.
+        pub get: Option<Value>,
         /// Every request: its method and params.
         pub asked: Vec<(String, Value)>,
         /// Connections taken.
@@ -903,7 +906,13 @@ pub(crate) mod fake {
                 let refused = |code: &str, message: &str| json!({"id": id, "error": {"code": code, "message": message}});
                 match method.as_str() {
                     "info" => json!({"id": id, "result": s.hello}),
-                    "config.get" => json!({"id": id, "result": config(&s)}),
+                    "config.get" => match s.get.clone() {
+                        Some(Value::Object(mut reply)) => {
+                            reply.insert("id".into(), id);
+                            Value::Object(reply)
+                        }
+                        _ => json!({"id": id, "result": config(&s)}),
+                    },
                     "config.set" => match s.refuse.clone() {
                         Some((code, message)) => refused(&code, &message),
                         None if s.hello["config_set"] != "on" => refused("config_set_off", "config.set is off"),
