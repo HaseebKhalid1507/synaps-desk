@@ -91,19 +91,27 @@ fn bands_arrive_in_order_folded_by_width(cx: &mut TestAppContext) {
     assert!(seen(cx, w, &format!("usage-line spend total={total}")).is_some(), "Spend folded to its total");
 }
 
-/// Port spec step 3's check: a 760 px pane arrives under 2,700 px, the
-/// Spend chart on it; every band open, it is the whole page again.
+/// Port spec step 3's check: a 760 px pane arrives under 2,700 px with
+/// Live's place on the first screen; every band open, it is the whole page
+/// again.
 #[gpui_kit::test]
 fn a_760_pane_arrives_under_2700_px(cx: &mut TestAppContext) {
     let pg = usage(cx, "ledger-height", 760.);
     let w = pg.w;
     let arrives = height(cx, w);
+    // Live's place (not drawn until PR B): under Budget and Accounts, where
+    // Spend begins; on the first screen.
+    let head = seen(cx, w, "usage-header").unwrap();
+    let live = seen(cx, w, "usage-band spend open").expect("Spend open");
+    let begins = f32::from(live.origin.y - head.origin.y);
+    let screen = pg.view.read_with(cx, |v, _| v.height);
+    assert!(begins < screen, "Live's place begins at {begins} of a {screen} px window");
     click(cx, w, "usage-fold-all F O L D   A L L");
     let shut = height(cx, w);
     click(cx, w, "usage-fold-all O P E N   A L L");
     assert!(folded(cx, w).is_empty());
     let open = height(cx, w);
-    println!("LEDGER-HEIGHT 760 px: arrives {arrives:.0}, all open {open:.0}, all folded {shut:.0}");
+    println!("LEDGER-HEIGHT 760 px: arrives {arrives:.0}, Live's place at {begins:.0}, all open {open:.0}, all folded {shut:.0}");
     assert!(arrives < 2_700., "760 px arrives {arrives} px tall");
     assert!(shut < arrives && arrives < open, "{shut} < {arrives} < {open}");
 }
