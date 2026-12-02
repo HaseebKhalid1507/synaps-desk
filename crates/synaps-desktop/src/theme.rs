@@ -4271,6 +4271,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two windows share one settings file, each with the folds it read at
+    /// its start: a save writes the bands its window chose, never the
+    /// others', so one window's choice is never erased by the other's. On
+    /// a band both chose, the later save wins. A band the file has that
+    /// this build does not know is kept.
+    #[test]
+    fn a_window_saves_only_the_folds_it_chose() {
+        use crate::usage::{Band, Folds};
+        let dir = std::env::temp_dir().join(format!("synaps-desktop-folds-two-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"usage_folds": {"graphs": true}}"#).unwrap();
+        let p0 = Panels::default();
+        let save = |p: Panels| save_panels(&path, p, PanelKeys::changed(p0, p)).unwrap();
+        // A folds Spend; B, open since before, opens Data.
+        let a = Panels { usage_folds: Folds::default().with(Band::Spend, true), ..p0 };
+        let b = Panels { usage_folds: Folds::default().with(Band::Data, false), ..p0 };
+        save(a);
+        save(b);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["usage_folds"], serde_json::json!({"graphs": true, "spend": true, "data": false}), "both kept");
+        assert_eq!(load_panels(&path).usage_folds, Folds::default().with(Band::Spend, true).with(Band::Data, false), "a relaunch");
+        // Both choose Tokens: the later save wins; A's Spend stays.
+        save(Panels { usage_folds: a.usage_folds.with(Band::Tokens, true), ..p0 });
+        save(Panels { usage_folds: b.usage_folds.with(Band::Tokens, false), ..p0 });
+        let f = load_panels(&path).usage_folds;
+        assert_eq!(f, Folds::default().with(Band::Spend, true).with(Band::Data, false).with(Band::Tokens, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn settings_round_trip_and_keep_other_keys() {
         let dir = std::env::temp_dir().join(format!("synaps-desktop-theme-{}", std::process::id()));

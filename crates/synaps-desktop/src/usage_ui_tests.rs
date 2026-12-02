@@ -3,10 +3,12 @@
 //! is folded or opened by hand, which wins at every width and is saved;
 //! FOLD ALL / OPEN ALL in the header; a 760 px pane under 2,700 px.
 
-use gpui_kit::{AnyWindowHandle, Bounds, Pixels, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
 
+use super::keys_tests::press;
 use super::settings_continuity_tests::{Page, click, saved, window};
-use super::settle;
+use super::{motion_level, open_at, settle};
+use crate::app::AppView;
 use crate::tabs::Kind;
 use crate::usage::{Band, Folds};
 use crate::usage_view::DRAWN;
@@ -26,12 +28,16 @@ fn usage(cx: &mut TestAppContext, name: &str, pane: f32) -> Page {
 
 /// The window resized until Usage's pane is `pane` px wide.
 fn pane_at(cx: &mut TestAppContext, pg: &Page, pane: f32) {
+    pane_of(cx, pg.w, &pg.view, pane);
+}
+
+fn pane_of(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, pane: f32) {
     let mut win = pane + 400.;
     let mut got = 0.;
     for _ in 0..6 {
-        VisualTestContext::from_window(pg.w, cx).simulate_resize(size(px(win), px(900.)));
-        settle(cx, pg.w, 8);
-        got = pg.view.read_with(cx, |v, _| v.view_width[crate::views::pane_slot(Kind::Usage)]);
+        VisualTestContext::from_window(w, cx).simulate_resize(size(px(win), px(900.)));
+        settle(cx, w, 8);
+        got = view.read_with(cx, |v, _| v.view_width[crate::views::pane_slot(Kind::Usage)]);
         if (got - pane).abs() < 0.5 {
             return;
         }
@@ -190,4 +196,154 @@ fn accounts_fold_to_a_line_a_login(cx: &mut TestAppContext) {
     assert!(seen(cx, w, "usage-accounts").is_none(), "folded: the table is not built");
     click(cx, w, "usage-fold accounts");
     assert!(seen(cx, w, "usage-accounts").is_some() && seen(cx, w, "usage-accounts-folded").is_none());
+}
+
+/// Two windows, one settings file, each with the folds it began with: a
+/// fold chosen in one is never erased by the other's save, and a relaunch
+/// reads both.
+#[gpui_kit::test]
+fn another_windows_fold_is_kept(cx: &mut TestAppContext) {
+    let pg = usage(cx, "ledger-two", 1640.);
+    let (w2, view2, _events2) = open_at(cx, (1440., 900.), crate::theme::Panels::default().text_size);
+    cx.update_window(w2, |_, window, _| window.activate_window()).expect("the second window");
+    motion_level(cx, &view2, crate::motion::Level::Reduced);
+    view2.update(cx, |v, cx| {
+        v.client = None;
+        v.open_view(Kind::Usage, cx);
+    });
+    settle(cx, w2, 8);
+    pane_of(cx, w2, &view2, 1640.);
+    click(cx, pg.w, "usage-fold spend");
+    saved(cx, &pg);
+    click(cx, w2, "usage-fold accounts");
+    assert_eq!(state(cx, w2, Band::Accounts), Some("folded"), "folded in the second window");
+    saved(cx, &pg);
+    let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pg.home.0).unwrap()).unwrap();
+    assert_eq!(file["usage_folds"], serde_json::json!({"spend": true, "accounts": true}), "each window's choice");
+    let back = crate::theme::load_panels(&pg.home.0).usage_folds;
+    assert_eq!(back, Folds::default().with(Band::Spend, true).with(Band::Accounts, true));
+}
+
+/// FOLD ALL is a choice of every band, saved as one, even of a band this
+/// window had folded already and another window opened since.
+#[gpui_kit::test]
+fn fold_all_saves_every_band(cx: &mut TestAppContext) {
+    let pg = usage(cx, "ledger-fold-all-saved", 1640.);
+    let w = pg.w;
+    click(cx, w, "usage-fold spend");
+    saved(cx, &pg);
+    // Another window opens Spend.
+    let other = crate::theme::Panels { usage_folds: Folds::default().with(Band::Spend, false), ..Default::default() };
+    crate::theme::save_panels(&pg.home.0, other, crate::theme::PanelKeys::changed(Default::default(), other)).unwrap();
+    click(cx, w, "usage-fold-all F O L D   A L L");
+    saved(cx, &pg);
+    let back = crate::theme::load_panels(&pg.home.0).usage_folds;
+    assert_eq!(back, Folds::default().all(true), "every band folded, Spend too");
+}
+
+/// A refresh that fails keeps the last table and says so beside it; folded
+/// too, by the width (760 px) or by hand (1640 px), the line says it, then
+/// the logins as last read.
+#[gpui_kit::test]
+fn a_failed_refresh_is_said_folded(cx: &mut TestAppContext) {
+    let pg = usage(cx, "ledger-accounts-failed", 760.);
+    let w = pg.w;
+    assert_eq!(state(cx, w, Band::Accounts), Some("folded"));
+    assert!(seen(cx, w, "usage-accounts-failed").is_none(), "a good read: nothing to say");
+    pg.view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::AuthStateFailed(synaps_client::AuthStateError::Dropped)], cx));
+    settle(cx, w, 8);
+    let (table, error) = pg.view.read_with(cx, |v, _| (v.accounts.table.is_some(), v.accounts.error.clone()));
+    assert!(table && error.is_some(), "the last table kept, the failure known: {error:?}");
+    assert!(seen(cx, w, "usage-accounts-failed").is_some(), "folded by the width: said");
+    let lines = pg.view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| crate::accounts_view::folded(t))).expect("the table");
+    for (i, l) in lines.iter().enumerate() {
+        assert!(seen(cx, w, &format!("usage-account-line {i} {}", l.what)).is_some(), "then the logins as last read: {i}");
+    }
+    pane_at(cx, &pg, 1640.);
+    assert_eq!(state(cx, w, Band::Accounts), Some("open"));
+    click(cx, w, "usage-fold accounts");
+    assert_eq!(state(cx, w, Band::Accounts), Some("folded"));
+    assert!(seen(cx, w, "usage-accounts-failed").is_some(), "folded by hand: said");
+    pg.view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::AuthStateFailed(synaps_client::AuthStateError::NotConnected)], cx));
+    settle(cx, w, 8);
+    assert!(seen(cx, w, "usage-accounts-failed").is_some(), "not sent: said");
+}
+
+/// Folded, what the store did not say is a dash, never a claim: a source
+/// whose size or read point is unknown is not "behind none", and a range
+/// whose request count is unknown is not "No requests".
+#[gpui_kit::test]
+fn folded_unknowns_are_dashes(cx: &mut TestAppContext) {
+    let pg = usage(cx, "ledger-unknowns", 1640.);
+    let w = pg.w;
+    let path = format!("{}/fixtures/usage/all.json", env!("CARGO_MANIFEST_DIR"));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut raw = crate::usage::Raw::from_fixture(&v).unwrap();
+    for s in raw.health.ingest.sources.iter_mut() {
+        (s.size, s.offset) = (None, None);
+    }
+    raw.summary.all.requests = None;
+    for s in [&mut raw.spend_host, &mut raw.spend_model, &mut raw.spend_role] {
+        s.series.clear();
+    }
+    let board = crate::usage::Board::build(&raw, None, crate::usage::Range::D7, 1_794_654_869_189);
+    pg.view.update(cx, |v, cx| {
+        v.usage.board = Some(std::sync::Arc::new(board));
+        v.views_changed(cx);
+    });
+    settle(cx, w, 8);
+    click(cx, w, "usage-fold-all F O L D   A L L");
+    assert!(seen(cx, w, "usage-line data behind=—").is_some(), "unknown lag: a dash");
+    assert!(seen(cx, w, "usage-line data behind=none").is_none());
+    assert!(seen(cx, w, &format!("usage-line spend {}=", crate::usage::EMPTY)).is_none(), "an unknown count is no claim of none");
+    assert!(seen(cx, w, "usage-line spend total=—").is_some(), "no spend read: a dash");
+}
+
+/// A 2 px `focus` underline painted at `sel` this frame.
+fn underlined(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
+    let at = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
+    let focus = cx.update(|cx| crate::theme::palette(cx).focus);
+    cx.update_window(w, |_, window, _| {
+        let s = window.scale_factor();
+        window.painted_quads().iter().any(|q| {
+            let (x, y) = (q.bounds.origin.x.as_f32() / s, q.bounds.origin.y.as_f32() / s);
+            q.border_color == focus
+                && q.border_widths.bottom.as_f32() / s >= 2.
+                && (x - f32::from(at.origin.x)).abs() < 1.
+                && (y - f32::from(at.origin.y)).abs() < 1.
+        })
+    })
+    .unwrap()
+}
+
+/// The folds are buttons for the keyboard too: a title or FOLD ALL, once
+/// focused (a click focuses it, as Tab does), folds or opens on Enter or
+/// Space; Tab goes on to the next title and Shift+Tab back, the one
+/// focused underlined; at 760 px, where most arrive folded.
+#[gpui_kit::test]
+fn folds_answer_the_keyboard(cx: &mut TestAppContext) {
+    let pg = usage(cx, "ledger-keys", 760.);
+    let w = pg.w;
+    assert_eq!((state(cx, w, Band::Spend), state(cx, w, Band::Tokens)), (Some("open"), Some("folded")));
+    click(cx, w, "usage-fold spend");
+    assert_eq!(state(cx, w, Band::Spend), Some("folded"), "the mouse");
+    assert!(!underlined(cx, w, "usage-fold spend"), "a click shows no focus ring");
+    press(cx, w, "enter");
+    assert_eq!(state(cx, w, Band::Spend), Some("open"), "Enter on the title focused");
+    assert!(underlined(cx, w, "usage-fold spend"), "the keyboard's focus shown");
+    press(cx, w, "space");
+    assert_eq!(state(cx, w, Band::Spend), Some("folded"), "Space");
+    press(cx, w, "tab");
+    assert!(underlined(cx, w, "usage-fold tokens") && !underlined(cx, w, "usage-fold spend"), "Tab: the next title");
+    press(cx, w, "enter");
+    assert_eq!(state(cx, w, Band::Tokens), Some("open"));
+    press(cx, w, "shift-tab");
+    press(cx, w, "space");
+    assert_eq!(state(cx, w, Band::Spend), Some("open"), "Shift+Tab: back to Spend");
+    click(cx, w, "usage-fold-all F O L D   A L L");
+    assert_eq!(folded(cx, w).len(), DRAWN.into_iter().filter(|b| b.folds()).count(), "all folded");
+    press(cx, w, "enter");
+    assert!(folded(cx, w).is_empty(), "Enter on OPEN ALL: all open");
+    press(cx, w, "space");
+    assert!(!folded(cx, w).is_empty(), "Space: all folded again");
 }

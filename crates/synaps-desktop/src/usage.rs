@@ -1827,9 +1827,10 @@ mod tests {
         assert_eq!(f.who[0].key, b.models[0].0);
         assert!(f.sessions[0].value == count_or(raw.sessions.total) && f.sessions[1].key == "costliest");
         assert_eq!(f.data[0], pair(None, "sources", thousands(b.ingest.len() as u64)));
-        // Nothing in range: every history band says so; Data still counts.
+        // Nothing in range (the store counted none): every history band
+        // says so; Data still counts.
         let mut empty = raw.clone();
-        empty.summary.all.requests = None;
+        empty.summary.all.requests = Some(0);
         for s in [&mut empty.spend_host, &mut empty.spend_model, &mut empty.spend_role] {
             s.series.clear();
         }
@@ -1838,6 +1839,48 @@ mod tests {
             assert_eq!(line, &vec![pair(None, EMPTY, "")]);
         }
         assert_eq!(e.data, f.data);
+    }
+
+    /// An unknown request count is not none: with no spend read either,
+    /// no band says "No requests", and Spend's total is a dash; a count
+    /// of none with spend in range is not empty either.
+    #[test]
+    fn an_unknown_count_is_no_claim_of_none() {
+        let mut raw = fixture("all");
+        raw.summary.all.requests = None;
+        for s in [&mut raw.spend_host, &mut raw.spend_model, &mut raw.spend_role] {
+            s.series.clear();
+        }
+        let f = Board::build(&raw, None, Range::D7, 1_794_654_869_189).folded;
+        for line in [&f.spend, &f.tokens, &f.cache, &f.latency, &f.when, &f.who, &f.sessions] {
+            assert!(line.iter().all(|p| p.key != EMPTY), "{line:?}");
+        }
+        assert_eq!(f.spend, vec![pair(None, "total", NONE)], "no spend read: no total");
+        let mut spent = fixture("all");
+        spent.summary.all.requests = Some(0);
+        let f = Board::build(&spent, None, Range::All, 1_794_654_869_189).folded;
+        assert_eq!(f.spend.last().unwrap(), &pair(None, "total", "$4,689"), "spend in range: not empty");
+    }
+
+    /// Data's lag folded: a source's lag is known when both its size and
+    /// its read point are; all known, the sum (or "none"); none known, a
+    /// dash; some, the known part and how many are unknown.
+    #[test]
+    fn data_lag_is_only_what_is_known() {
+        let src = |size: Option<u64>, offset: Option<u64>| Source { size, offset, ..Source::default() };
+        let behind = |sources: &[Source]| data_line(&Raw::default(), sources).into_iter().find(|p| p.key == "behind").unwrap();
+        assert_eq!(behind(&[src(None, None)]), pair(None, "behind", NONE), "null / null");
+        assert_eq!(behind(&[src(Some(900), None)]), pair(None, "behind", NONE), "known size, unknown read point");
+        assert_eq!(behind(&[src(None, Some(900))]), pair(None, "behind", NONE), "unknown size");
+        assert_eq!(behind(&[]), pair(None, "behind", NONE), "no sources said");
+        assert_eq!(behind(&[src(Some(900), Some(900)), src(Some(5), Some(9))]), pair(None, "behind", "none"), "all known, none behind");
+        assert_eq!(behind(&[src(Some(900), Some(400)), src(Some(10), Some(10))]), pair(Some(WARN), "behind", "500 B"));
+        assert_eq!(
+            behind(&[src(Some(900), Some(400)), src(None, Some(10)), src(Some(1), None)]),
+            pair(Some(WARN), "behind", "500 B known, 2 sources unknown"),
+            "mixed: the known part, and how many are not"
+        );
+        assert_eq!(behind(&[src(Some(9), Some(9)), src(None, None)]), pair(None, "behind", "0 B known, 1 source unknown"));
     }
 
     /// The hit rate hangs from 100 % down to the worst day's miss rounded up
