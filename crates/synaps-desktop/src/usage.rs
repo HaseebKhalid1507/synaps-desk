@@ -543,16 +543,12 @@ impl Folds {
     }
 
     /// The saved folds `saved` (another window's choices among them) with
-    /// `bands` as this window has them: a band it set written, one it
-    /// left unset taken out; every other key kept as it was.
+    /// `bands` written as this window set them; every other key kept as it
+    /// was.
     pub fn merged_into(self, saved: Option<&serde_json::Value>, bands: u16) -> serde_json::Value {
         let mut m = saved.and_then(serde_json::Value::as_object).cloned().unwrap_or_default();
-        for b in Band::ALL.into_iter().filter(|b| b.folds() && bands & b.bit() != 0) {
-            if self.set & b.bit() != 0 {
-                m.insert(b.key().to_string(), (self.shut & b.bit() != 0).into());
-            } else {
-                m.remove(b.key());
-            }
+        for b in Band::ALL.into_iter().filter(|b| bands & self.set & b.bit() != 0) {
+            m.insert(b.key().to_string(), (self.shut & b.bit() != 0).into());
         }
         m.into()
     }

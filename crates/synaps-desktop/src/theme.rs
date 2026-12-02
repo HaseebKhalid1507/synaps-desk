@@ -4346,6 +4346,19 @@ mod tests {
         save(Panels { usage_folds: b.usage_folds.with(Band::Tokens, false), ..p0 });
         let f = load_panels(&path).usage_folds;
         assert_eq!(f, Folds::default().with(Band::Spend, true).with(Band::Data, false).with(Band::Tokens, false));
+        // B opens Spend; then A, which folded it before, folds Cache: only
+        // Cache is written, and B's Spend stays open.
+        let (b1, a1) = (Panels { usage_folds: b.usage_folds, ..p0 }, Panels { usage_folds: a.usage_folds, ..p0 });
+        let b2 = Panels { usage_folds: b.usage_folds.with(Band::Spend, false), ..p0 };
+        save_panels(&path, b2, PanelKeys::changed(b1, b2)).unwrap();
+        let a2 = Panels { usage_folds: a.usage_folds.with(Band::Cache, true), ..p0 };
+        save_panels(&path, a2, PanelKeys::changed(a1, a2)).unwrap();
+        let f = load_panels(&path).usage_folds;
+        assert!(!f.shut(Band::Spend, false) && f.shut(Band::Cache, false), "B's Spend open, A's Cache folded: {f:?}");
+        // A band folded, then opened: changed, written.
+        let (shut, open) =
+            (Panels { usage_folds: a.usage_folds, ..p0 }, Panels { usage_folds: Folds::default().with(Band::Spend, false), ..p0 });
+        assert_eq!(PanelKeys::changed(shut, open).usage_folds, Band::Spend.bit());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

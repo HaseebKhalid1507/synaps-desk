@@ -284,7 +284,9 @@ impl AppView {
     /// A band's title clicked: folded or opened, as chosen by hand (kept
     /// and saved with the panels); instant, nothing below it animates.
     pub(crate) fn usage_fold(&mut self, b: Band, narrow: bool, cx: &mut Context<Self>) {
-        self.set_usage_folds(self.panels.usage_folds.toggled(b, narrow), b.bit(), cx);
+        let mut p = self.panels;
+        p.usage_folds = p.usage_folds.toggled(b, narrow);
+        self.set_panels_pub(p, cx);
         self.views_changed(cx);
     }
 
