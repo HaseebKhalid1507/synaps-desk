@@ -570,4 +570,8 @@ fn a_chunk_size_near_the_largest_is_refused_not_overflowed() {
         b.limits.max_body = 16;
         assert_eq!(b.capabilities().unwrap_err(), want, "1 + {n} bytes at a 16-byte cap");
     }
+    // A chunk not followed by its CRLF is not read past.
+    let fake = FakeBroker::start(reply(format!("{head}2\r\n[]XX0\r\n\r\n")));
+    let d = dir("chunk-crlf");
+    assert_eq!(broker(&fake, &token_file(&d, TOKEN)).capabilities().unwrap_err(), BrokerError::Malformed, "no CRLF after the chunk");
 }
