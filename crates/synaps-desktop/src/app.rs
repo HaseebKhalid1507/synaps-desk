@@ -6390,15 +6390,22 @@ impl AppView {
 
     /// Tests: [`Self::on_draw`] at this frame's paint (the root's last
     /// child: after every element's render and layout, and what the
-    /// frame's motion asked for).
+    /// frame's motion asked for). With a beat layer, once it has painted
+    /// too: it arms the frame's one timer, after the app's paint
+    /// ([`crate::motion::Motion::when_painted`], #137).
     fn draw_probe(&self, cx: &Context<Self>) -> Option<AnyElement> {
         #[cfg(test)]
         {
-            let (f, me) = (self.on_draw.clone()?, cx.weak_entity());
+            let (f, me, fx) = (self.on_draw.clone()?, cx.weak_entity(), self.fx.clone());
             let paint = move |_: Bounds<Pixels>, _: (), _: &mut Window, cx: &mut App| {
-                if let Some(v) = me.upgrade() {
-                    f(v.read(cx));
-                }
+                fx.when_painted(
+                    cx,
+                    Box::new(move |cx| {
+                        if let Some(v) = me.upgrade() {
+                            f(v.read(cx));
+                        }
+                    }),
+                );
             };
             Some(canvas(|_, _, _| {}, paint).absolute().size_0().into_any_element())
         }

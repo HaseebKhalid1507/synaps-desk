@@ -1171,6 +1171,10 @@ impl Sprung {
     }
 }
 
+/// Tests: a call that waits for the beat layer's paint ([`Motion::when_painted`]).
+#[cfg(test)]
+type AfterBeats = Box<dyn FnOnce(&mut App)>;
+
 /// One window's motion: the frame's clock, what the frame asked for, and
 /// what elements remember between frames (kept only for what was drawn in
 /// the last frame: nothing grows with history).
@@ -1297,6 +1301,10 @@ pub(crate) struct Motion {
     /// ([`LayerPaint`]).
     #[cfg(test)]
     pub(crate) layer_log: RefCell<Option<Vec<LayerPaint>>>,
+    /// Tests: what waits for this frame's beat layer to paint
+    /// ([`Motion::when_painted`]).
+    #[cfg(test)]
+    after_beats: RefCell<Vec<AfterBeats>>,
     /// Each pane's column's motion ([`ColumnFx`]): split panes step 1 has
     /// one pane; the old methods ([`Motion::born`]...) are its delegates.
     cols: [ColumnFx; crate::pane::PANES_MAX],
@@ -1660,6 +1668,8 @@ impl Motion {
             painted: RefCell::default(),
             #[cfg(test)]
             layer_log: RefCell::default(),
+            #[cfg(test)]
+            after_beats: RefCell::default(),
         }
     }
 
@@ -1747,10 +1757,16 @@ impl Motion {
     /// clock, a glide moved before a frame of it had been asked for).
     pub(crate) fn app_tick(&self) -> Instant {
         let now = self.clock();
-        match self.woke.get() {
+        let at = match self.woke.get() {
             Some((due, Wake::App)) => due.max(now),
             _ => now,
-        }
+        };
+        // Never before the last frame's (#134): an App wake that fired a
+        // hair early drew its frame at its due, ahead of the clock; a frame
+        // that anything else woke next (the layer's beat, an event) before
+        // the clock caught up would step back what it draws (a glow at 0
+        // lit at ⅓ again).
+        at.max(self.now.get())
     }
 
     /// The OS is in low power: no ambient (§7).
@@ -1799,15 +1815,51 @@ impl Motion {
     /// Tests: the clock stops where it is and moves only when set, with the
     /// executor's ([`Motion::set_clock`]): what a test sees doesn't depend on
     /// how long its runner took between two steps.
+    ///
+    /// Where it stops sets the grid's phase ([`Motion::grid_epoch`]): the
+    /// wall time the window took to build, which a loaded runner draws out
+    /// (#137). `SYNAPS_TEST_PIN_GAP_US` stops it that long after the epoch
+    /// instead (never before now): a phase on demand.
     #[cfg(test)]
     pub(crate) fn pin_clock(&self) {
-        self.pin.set(Some(self.clock()));
+        let gap = std::env::var("SYNAPS_TEST_PIN_GAP_US").ok().and_then(|g| g.parse().ok()).map(Duration::from_micros);
+        let now = self.clock();
+        self.pin.set(Some(gap.map_or(now, |g| now.max(self.epoch + g))));
     }
 
     /// Tests: the last frame's instant (what its timer was armed from).
     #[cfg(test)]
     pub(crate) fn frame_now(&self) -> Instant {
         self.now.get()
+    }
+
+    /// Tests: `f` once this frame is painted whole. With a beat layer, that
+    /// is after the layer paints, over the app (`beat::z::BEAT`), and arms
+    /// the frame's one timer ([`Motion::paint_beats`]); read in the app's
+    /// paint, the timer was the frame before's (#137). Without one, now.
+    #[cfg(test)]
+    pub(crate) fn when_painted(&self, cx: &mut App, f: AfterBeats) {
+        if self.layer.get() {
+            self.after_beats.borrow_mut().push(f);
+        } else {
+            f(cx);
+        }
+    }
+
+    /// Tests: the beat layer has painted; what waited for it runs
+    /// ([`Motion::when_painted`]).
+    #[cfg(test)]
+    pub(crate) fn beats_painted(&self, cx: &mut App) {
+        let waiting = std::mem::take(&mut *self.after_beats.borrow_mut());
+        for f in waiting {
+            f(cx);
+        }
+    }
+
+    /// Tests: the wake the one timer last fired for, as its task sets it.
+    #[cfg(test)]
+    pub(crate) fn set_woke(&self, woke: Option<(Instant, Wake)>) {
+        self.woke.set(woke);
     }
 
     /// A frame starts (the root's render): the clock, the level, and what
