@@ -157,6 +157,37 @@ fn sessions(now: i64, settled: bool) -> Vec<SessionMeta> {
     rows.into_iter().filter_map(|r| serde_json::from_value(r).ok()).collect()
 }
 
+/// The synthetic daemon's `AuthState` reply (decoded by the client's own
+/// decoder), shaped as avante's daemon answered it (`synaps-client`'s
+/// `tests/fixtures/auth_state_avante.json`), its times from now: two
+/// Anthropic accounts read and a Codex one not yet, the last picks.
+pub fn auth_state() -> Event {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let (m, h) = (60_000, 3_600_000);
+    let frame = json!({"type": "auth_state", "report": {
+        "schema_version": 1, "live": true, "broker_active": true, "generated_at_ms": now,
+        "store": "/home/me/.synaps-cli/auth.json",
+        "accounts": [
+            {"provider": "anthropic", "label": "default", "identity": "stable", "access_expires_ms": now + 3 * h + 13 * m,
+             "last_usage": {"at_ms": now - 4 * m}, "last_usage_ok_ms": now - 4 * m},
+            {"provider": "anthropic", "label": "work", "identity": "stable", "access_expires_ms": now + 3 * h + 11 * m,
+             "last_usage": {"at_ms": now - 4 * m}, "last_usage_ok_ms": now - 4 * m, "last_refresh": {"at_ms": now - 4 * h - 43 * m}},
+            {"provider": "openai-codex", "label": "default", "identity": "stable", "access_expires_ms": now + 8 * h + 35 * m}
+        ],
+        "selections": [
+            {"provider": "anthropic", "model": "claude-opus-5-5", "at_ms": now - 3 * m, "chosen": "work"},
+            {"provider": "anthropic", "model": "claude-sonnet-5-5", "at_ms": now - 4 * m, "chosen": "work"},
+            {"provider": "anthropic", "model": "claude-fable-5-2", "at_ms": now - 15 * m, "chosen": "work"}
+        ]
+    }});
+    match decode_frame(&frame.to_string()) {
+        Ok(DaemonFrame::AuthState { report, rejected }) => Event::AuthState { report, rejected },
+        _ => Event::AuthStateFailed(synaps_client::AuthStateError::NotUnderstood {
+            field: synaps_client::protocol::auth_state_bad_field(&frame.to_string()),
+        }),
+    }
+}
+
 /// One page of the synthetic daemon's saved sessions (`CatalogPage`,
 /// decoded by the client's own decoder), as `catalog_page(before, limit,
 /// named_only)` would answer `req`: saved rows only (a held session is

@@ -2438,6 +2438,10 @@ pub struct AppView {
     /// screen at the last frame.
     pub(crate) settings: crate::settings_view::SettingsUi,
     pub(crate) usage: crate::usage_view::UsageUi,
+    /// Usage's ACCOUNTS block ([`crate::accounts`]) and its poll, armed
+    /// only while Usage is on screen ([`AppView::accounts_follow`]).
+    pub(crate) accounts: crate::accounts::Accounts,
+    pub(crate) accounts_poll: Option<Task<()>>,
     pub(crate) dash: crate::views::DashUi,
     pub(crate) app_settings: crate::settings_view::AppSettings,
     /// The centre's size as last laid out: what a split has to fit in.
@@ -2537,7 +2541,7 @@ pub struct AppView {
     warm_tick: Option<(WarmTick, Task<()>)>,
     /// Frames drawn for the window are shown (GPUI's visibility: mapped and
     /// not wholly covered, not minimized). Nothing polls while it is not.
-    visible: bool,
+    pub(crate) visible: bool,
     /// The window's motion (motion.md): the frame's clock, what animates,
     /// the one timer.
     pub(crate) fx: Rc<crate::motion::Motion>,
@@ -3228,6 +3232,8 @@ impl AppView {
             refolds: crate::board::Refolds::default(),
             settings: Default::default(),
             usage: crate::usage_view::UsageUi::new(None, Default::default()),
+            accounts: Default::default(),
+            accounts_poll: None,
             dash: Default::default(),
             // Split panes off until `AppSettings::load` (main.rs), and in the
             // tests; on in the tests' split-on lane (`split-on-tests`).
@@ -3379,7 +3385,14 @@ impl AppView {
         self.model.view_dirty = false;
         // What the batch's live events are timed by (the LIVE section's pace).
         self.model.now = Some(self.fx.clock());
+        let daemon_gen = self.model.daemon_gen;
         for ev in batch {
+            // Usage's accounts: its pane draws them; no store, no
+            // attachment, nothing of the model's changes.
+            if matches!(ev, Event::AuthState { .. } | Event::AuthStateFailed(_)) {
+                self.accounts_event(ev, cx);
+                continue;
+            }
             // Split panes: an attachment's event acts in a pane showing its
             // store (the focused one if it does): its tab strip follows its
             // attach, its composer gets its text back, its card its prompt.
@@ -3392,6 +3405,10 @@ impl AppView {
             }
         }
         self.model.now = None;
+        // A new connection: an accounts ask lost with the old one, again.
+        if self.model.daemon_gen != daemon_gen {
+            self.accounts_reconnected(cx);
+        }
         self.start_tabs();
         // A compaction's archive, captured off the frame (D7).
         self.archive_run(cx);
@@ -5483,7 +5500,7 @@ impl AppView {
     }
 
     /// The window was shown or hidden: polls stop while it shows nothing.
-    fn visibility_changed(&mut self, visible: bool, cx: &mut Context<Self>) {
+    pub(crate) fn visibility_changed(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.visible = visible;
         self.arm_watch_poll(cx);
         // Hidden: the cache countdown's timer goes now, not at its wake.
@@ -5492,6 +5509,8 @@ impl AppView {
         }
         // Hidden, the heartbeat stops; shown again, the next frame re-arms it.
         self.fx.set_visible(visible);
+        // Usage's accounts are asked for only while it is seen.
+        self.accounts_follow(cx);
         if visible {
             cx.notify();
         }

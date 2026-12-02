@@ -104,6 +104,13 @@ pub enum ClientFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         expect: Option<Option<String>>,
     },
+    /// Control fast path: the in-memory account state of the auth broker
+    /// the daemon's sessions share (`synaps auth state`), encoded as
+    /// SynapsCLI's newtype variant (`{"type":"auth_state","clear":false}`).
+    /// Reply: `AuthState`. An older daemon answers `Error{"malformed frame:
+    /// unknown variant `auth_state`, …"}` ([`crate::auth_state::predates_auth_state`])
+    /// and keeps the connection. Not accepted on an attached connection.
+    AuthState(crate::auth_state::AuthStateQuery),
     Bye,
 }
 
@@ -130,6 +137,7 @@ impl std::fmt::Debug for ClientFrame {
             Self::Rename { session_id, name, expect } => {
                 f.debug_struct("Rename").field("session_id", session_id).field("name", name).field("expect", expect).finish()
             }
+            Self::AuthState(q) => f.debug_tuple("AuthState").field(q).finish(),
             Self::Bye => f.write_str("Bye"),
         }
     }
@@ -553,6 +561,12 @@ pub enum DaemonFrame {
     },
     /// Reply to `Rename`: not renamed.
     RenameFailed(RenameFailure),
+    /// Reply to `AuthState`. `rejected`: account and selection rows that
+    /// did not decode (skipped, the report kept).
+    AuthState {
+        report: Box<crate::auth_state::AuthStateReport>,
+        rejected: usize,
+    },
     Bye(Option<ByeReason>),
     Unknown(String),
     Malformed {
@@ -620,10 +634,50 @@ enum RawFrame {
         in_memory_only: bool,
     },
     RenameFailed(RenameFailure),
+    AuthState {
+        report: RawAuthStateReport,
+    },
     Bye {
         #[serde(default)]
         reason: Option<ByeReason>,
     },
+}
+
+/// An `AuthState` report with its rows still JSON: each decodes on its own
+/// ([`lenient`]), so one a newer daemon changed does not lose the others.
+#[derive(Deserialize)]
+struct RawAuthStateReport {
+    schema_version: u32,
+    live: bool,
+    broker_active: bool,
+    generated_at_ms: u64,
+    #[serde(default)]
+    store: String,
+    #[serde(default, deserialize_with = "null_vec")]
+    accounts: Vec<Value>,
+    #[serde(default, deserialize_with = "null_vec")]
+    selections: Vec<Value>,
+    #[serde(default, deserialize_with = "null_vec")]
+    cleared: Vec<Value>,
+}
+
+impl RawAuthStateReport {
+    fn decode(self) -> (crate::auth_state::AuthStateReport, usize) {
+        let (accounts, bad_accounts) = lenient(self.accounts);
+        let (selections, bad_selections) = lenient(self.selections);
+        let (cleared, _) = lenient(self.cleared);
+        let report = crate::auth_state::AuthStateReport {
+            schema_version: self.schema_version,
+            live: self.live,
+            broker_active: self.broker_active,
+            generated_at_ms: self.generated_at_ms,
+            store: self.store,
+            accounts,
+            selections,
+            cleared,
+        };
+        (report, bad_accounts + bad_selections)
+    }
 }
 
 /// Decode each element on its own; return the ones that decoded and how
@@ -638,6 +692,50 @@ pub fn lenient<T: DeserializeOwned>(raw: Vec<Value>) -> (Vec<T>, usize) {
 /// A missing or `null` list is empty.
 fn null_vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
     Ok(Option::<Vec<Value>>::deserialize(d)?.unwrap_or_default())
+}
+
+/// The fields an `auth_state` frame that did not decode is blamed on
+/// ([`auth_state_bad_field`]), by name.
+pub const AUTH_STATE_FIELDS: &[&str] = &[
+    "report",
+    "report.schema_version",
+    "report.live",
+    "report.broker_active",
+    "report.generated_at_ms",
+    "report.store",
+    "report.accounts",
+    "report.selections",
+    "report.cleared",
+];
+
+/// Which of [`AUTH_STATE_FIELDS`] an `auth_state` `line` does not decode
+/// on: the first missing or of the wrong type ([`RawAuthStateReport`]'s);
+/// `None` when each is as it should be (a row of a list is decoded on its
+/// own, skipped and counted). Never anything of its value.
+pub fn auth_state_bad_field(line: &str) -> Option<&'static str> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let Some(r) = v.get("report").and_then(Value::as_object) else { return Some("report") };
+    let list = |k: &str| r.get(k).is_none_or(|v| v.is_null() || v.is_array());
+    let checks = [
+        r.get("schema_version").and_then(Value::as_u64).is_some_and(|n| u32::try_from(n).is_ok()),
+        r.get("live").is_some_and(Value::is_boolean),
+        r.get("broker_active").is_some_and(Value::is_boolean),
+        r.get("generated_at_ms").is_some_and(Value::is_u64),
+        r.get("store").is_none_or(Value::is_string),
+        list("accounts"),
+        list("selections"),
+        list("cleared"),
+    ];
+    checks.iter().position(|ok| !ok).map(|i| AUTH_STATE_FIELDS[i + 1])
+}
+
+/// What an `auth_state` reply that did not decode says: the field, never
+/// its value.
+pub fn not_understood(field: Option<&str>) -> String {
+    match field {
+        Some(f) => format!("reply not understood (field: {f})"),
+        None => "reply not understood".into(),
+    }
 }
 
 /// Decode one NDJSON line. Never fails on a well-formed JSON object: an
@@ -668,6 +766,10 @@ pub fn decode_frame(line: &str) -> Result<DaemonFrame, String> {
             }
             RawFrame::Renamed { session_id, name, in_memory_only } => DaemonFrame::Renamed { session_id, name, in_memory_only },
             RawFrame::RenameFailed(f) => DaemonFrame::RenameFailed(f),
+            RawFrame::AuthState { report } => {
+                let (report, rejected) = report.decode();
+                DaemonFrame::AuthState { report: Box::new(report), rejected }
+            }
             RawFrame::Bye { reason } => DaemonFrame::Bye(reason),
         }),
         Err(e) => {
@@ -689,10 +791,16 @@ pub fn decode_frame(line: &str) -> Result<DaemonFrame, String> {
                 "catalog_page",
                 "renamed",
                 "rename_failed",
+                "auth_state",
                 "bye",
             ];
             if KNOWN.contains(&tag.kind.as_str()) {
-                Ok(DaemonFrame::Malformed { kind: tag.kind, error: e.to_string() })
+                // serde's words quote the value; what an `auth_state`
+                // holds can be a path, an account, a token (Shady #136
+                // P2-A): its field is named instead, on every path the
+                // error takes.
+                let error = if tag.kind == "auth_state" { not_understood(auth_state_bad_field(line)) } else { e.to_string() };
+                Ok(DaemonFrame::Malformed { kind: tag.kind, error })
             } else {
                 Ok(DaemonFrame::Unknown(tag.kind))
             }
