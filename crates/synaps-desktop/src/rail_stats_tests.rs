@@ -1130,12 +1130,13 @@ fn the_cache_flips_once(cx: &mut TestAppContext, level: Level) {
     let (w, view) = quiet_at(cx, (1440., 1400.), level);
     cache_says(cx, w, &view, warm_answer(), "auto");
     assert!(has(cx, w, "right-cache-state Warm".into()) && has(cx, w, "right-cache-wash 1.00".into()), "{level:?}: WARM, washed");
-    // The control: the window's paints over 2 s before the flip (the
-    // demo's own motion at Full).
+    // The control: 2 s before the flip draw no app frame (at Full the
+    // window still paints: the demo's beats, on the layer, over the
+    // app's cached frame).
     wait(cx, w, &view, 1000);
     let m = meters(cx, &view);
     wait(cx, w, &view, 2000);
-    let before = since(m, meters(cx, &view)).paints;
+    assert_eq!(since(m, meters(cx, &view)).frames, 0, "{level:?}: the control: no app frame at rest");
     let left = has(cx, w, "right-cache-left 31m".into()) || has(cx, w, "right-cache-left 30m".into());
     assert!(left && has(cx, w, "right-cache-drain 12".into()), "{level:?}: 31m of 1h");
     cache_says(cx, w, &view, cold_answer(), "off");
@@ -1152,12 +1153,12 @@ fn the_cache_flips_once(cx: &mut TestAppContext, level: Level) {
     assert!(has(cx, w, "right-cache-left expired".into()), "{level:?}: expired");
     let m = meters(cx, &view);
     wait(cx, w, &view, 2000);
-    let after = since(m, meters(cx, &view)).paints;
-    // A pulse would draw every frame (120 in 2 s); the demo's own beats
-    // vary by a few.
-    assert!(after <= before + 8, "{level:?}: no pulse after: {after} paints in 2 s, {before} before the flip");
+    // One wipe, then still: a pulse (the plate's motion asking frames)
+    // draws the app.
+    let after = since(m, meters(cx, &view));
+    assert_eq!(after.frames, 0, "{level:?}: no pulse after the wipe: {after:?}");
     if level == Level::Off {
-        assert_eq!(after, 0, "Off: nothing moves");
+        assert_eq!(after.paints, 0, "Off: nothing paints");
     }
 }
 
