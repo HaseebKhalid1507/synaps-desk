@@ -167,17 +167,23 @@ fn open_with(
 /// the executor advanced to it, a timer that fired on the way armed the
 /// next against `at`, and that one fired early by what was left of the step
 /// (#130, #134).
+///
+/// What is ready runs before each look for the next timer, as the
+/// scheduler's own `advance_clock` does: a task spawned just before the
+/// step (a settings save's [`crate::app::SAVE_DELAY`]) arms its timer as
+/// it first runs, and that timer is on the way.
 pub(crate) fn clocks_to(cx: &mut TestAppContext, view: &Entity<AppView>, at: std::time::Instant) {
     let (t0, c0) = (cx.executor().now(), view.read_with(cx, |v, _| v.fx.clock()));
     let _end = cx.executor().timer(at.saturating_duration_since(c0));
     loop {
-        cx.dispatcher.advance_clock_to_next_timer();
-        let t = cx.executor().now() - t0;
-        view.read_with(cx, |v, _| v.fx.set_clock(c0 + t));
         cx.run_until_parked();
-        if c0 + t >= at {
+        if c0 + (cx.executor().now() - t0) >= at {
             return;
         }
+        let moved = cx.dispatcher.advance_clock_to_next_timer();
+        assert!(moved, "the step's end is a timer");
+        let t = cx.executor().now() - t0;
+        view.read_with(cx, |v, _| v.fx.set_clock(c0 + t));
     }
 }
 /// `ms` go by on the test's clock: the motion clock and the executor's
