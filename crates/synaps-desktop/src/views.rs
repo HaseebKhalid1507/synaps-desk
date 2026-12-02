@@ -1297,6 +1297,7 @@ impl AppView {
                 self.usage_load(cx);
             }
         }
+        self.accounts_follow(cx);
         self.views_changed(cx);
     }
 

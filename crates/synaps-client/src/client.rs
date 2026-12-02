@@ -32,6 +32,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::auth_state::{AuthStateQuery, AuthStateReport, predates_auth_state};
 use crate::cache_expiry::{CacheExpiry, QueryError, decode_query_reply};
 use crate::conn::{Conn, Endpoint, Identity, Incompatible};
 use crate::history::{HistoryMirror, HistoryUpdate};
@@ -278,6 +279,9 @@ pub enum Command {
         name: Option<String>,
         expect: Option<Option<String>>,
     },
+    /// `AuthState` on the control connection → `Event::AuthState` /
+    /// `AuthStateFailed`. See [`Client::auth_state`].
+    AuthState(AuthStateQuery),
     Detach,
     Shutdown,
     /// One page of worker `handle_id`'s watch journal from `since`
@@ -331,6 +335,7 @@ impl Command {
             Command::SavedSessions { .. } => "saved_sessions",
             Command::CatalogPage { .. } => "catalog_page",
             Command::Rename { .. } => "rename",
+            Command::AuthState(_) => "auth_state",
             Command::Detach => "detach",
             Command::Shutdown => "shutdown",
             Command::SubagentWatch { .. } => "subagent_watch",
@@ -378,6 +383,7 @@ impl std::fmt::Debug for Command {
             Command::Rename { session_id, name, expect } => {
                 f.debug_struct("Rename").field("session_id", session_id).field("name", name).field("expect", expect).finish()
             }
+            Command::AuthState(q) => f.debug_tuple("AuthState").field(q).finish(),
             Command::SubagentWatch { handle_id, since } => {
                 f.debug_struct("SubagentWatch").field("handle_id", handle_id).field("since", since).finish()
             }
@@ -590,6 +596,15 @@ pub enum Event {
     },
     /// Reply to [`Client::rename`]: not renamed (see [`RenameRefusal`]).
     RenameFailed(RenameFailure),
+    /// Reply to [`Client::auth_state`]: the daemon broker's account state.
+    /// `rejected`: account and selection rows that did not decode
+    /// (skipped, the report kept).
+    AuthState {
+        report: Box<AuthStateReport>,
+        rejected: usize,
+    },
+    /// A [`Client::auth_state`] that got no report (see [`AuthStateError`]).
+    AuthStateFailed(AuthStateError),
     /// Reply to [`Client::watch_subagent`] for worker `handle_id` from
     /// `since` (as asked: a late reply to an earlier ask can be told apart).
     SubagentWatch {
@@ -732,7 +747,85 @@ impl Event {
             | Event::CatalogPage { .. }
             | Event::CatalogPageFailed { .. }
             | Event::Renamed { .. }
-            | Event::RenameFailed(_) => None,
+            | Event::RenameFailed(_)
+            | Event::AuthState { .. }
+            | Event::AuthStateFailed(_) => None,
+        }
+    }
+}
+
+/// Why a [`Client::auth_state`] got no report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthStateError {
+    /// The daemon predates `AuthState`: it answered the frame the way an
+    /// older daemon answers any frame it cannot decode. Its version, from
+    /// its `Welcome`.
+    DaemonPredates { daemon_version: String },
+    /// The daemon's `Error` (`auth state: …`), classified. Its words are
+    /// not kept: they can name the credential store's path, an account, a
+    /// provider's reply (Shady #136 P2-A).
+    Refused(AuthRefusal),
+    /// The reply did not decode: the field it failed on, one of
+    /// [`crate::protocol::AUTH_STATE_FIELDS`] (`None`: none of them); never
+    /// its value. An `Error::Decode` came too, in the same words.
+    NotUnderstood { field: Option<&'static str> },
+    /// Not connected to the daemon: nothing was sent.
+    NotConnected,
+    /// The connection dropped before the reply.
+    Dropped,
+}
+
+/// What a daemon's refusal of `AuthState` was about, from its
+/// `auth state: <BrokerError>` (SynapsCLI `daemon/conn.rs`, `BrokerError`'s
+/// `Display`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthRefusal {
+    /// `credential error: …`: its credential store could not be read or
+    /// parsed.
+    StoreUnreadable,
+    /// `unknown provider: …`: the query's provider.
+    UnknownProvider,
+    /// `unknown account …`: the query's account.
+    UnknownAccount,
+    /// Anything else.
+    Unavailable,
+}
+
+impl AuthRefusal {
+    /// The kind of the daemon's `message`; nothing of it is kept.
+    pub fn of(message: &str) -> Self {
+        let m = message.strip_prefix("auth state: ").unwrap_or(message);
+        if m.starts_with("credential error:") {
+            Self::StoreUnreadable
+        } else if m.starts_with("unknown provider") {
+            Self::UnknownProvider
+        } else if m.starts_with("unknown account") {
+            Self::UnknownAccount
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StoreUnreadable => "auth store unreadable",
+            Self::UnknownProvider => "unknown provider",
+            Self::UnknownAccount => "unknown account",
+            Self::Unavailable => "account state unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for AuthStateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DaemonPredates { daemon_version } => write!(f, "the daemon ({daemon_version}) predates `auth state`"),
+            Self::Refused(r) => write!(f, "daemon refused: {}", r.as_str()),
+            Self::NotUnderstood { field } => f.write_str(&crate::protocol::not_understood(*field)),
+            Self::NotConnected => f.write_str("not connected to the daemon"),
+            Self::Dropped => f.write_str("the connection dropped before the reply"),
         }
     }
 }
@@ -987,6 +1080,17 @@ impl Client {
         Ok(self.send(Command::Rename { session_id: session_id.into(), name: name.map(str::to_string), expect })?)
     }
 
+    /// What the daemon's auth broker remembers about its accounts
+    /// (`synaps auth state`: labels, cooldowns, the last usage read and
+    /// refresh, the last automatic pick per model), on the control
+    /// connection; memory only on the daemon's side. → `Event::AuthState`,
+    /// or `Event::AuthStateFailed` ([`AuthStateError::DaemonPredates`] from
+    /// a daemon without it). Replies come in the order asked. Never send a
+    /// `clear` you did not mean: it drops the matched accounts' cooldowns.
+    pub fn auth_state(&self, query: AuthStateQuery) -> Result<(), ClientClosed> {
+        self.send(Command::AuthState(query))
+    }
+
     /// Send a message to the newest attachment (the one a tab switch made;
     /// with more than one, address it: [`Client::on`]).
     pub fn submit(&self, text: impl Into<String>) -> Result<(), ClientClosed> {
@@ -1206,6 +1310,7 @@ enum Ctl {
     SavedSessions { named_only: bool, limit: u32 },
     CatalogPage { req: u64, before: Option<CatalogCursor>, limit: u32, named_only: bool },
     Rename { session_id: String, name: Option<String>, expect: Option<Option<String>> },
+    AuthState(AuthStateQuery),
     Shutdown,
 }
 
@@ -1221,6 +1326,20 @@ enum Pending {
     Saved,
     Catalog(u64),
     Rename(String),
+    /// `AuthState` (served inline: in order).
+    Auth,
+}
+
+impl Pending {
+    /// The frame it was asked by, as a daemon names it.
+    fn frame(&self) -> &'static str {
+        match self {
+            Pending::Saved => "saved_sessions",
+            Pending::Catalog(_) => "catalog_page",
+            Pending::Rename(_) => "rename",
+            Pending::Auth => "auth_state",
+        }
+    }
 }
 
 /// A control request that cannot be sent (no connection): answer it now.
@@ -1232,6 +1351,7 @@ fn not_sent(events: &Events, ctl: Ctl) {
             events,
             Event::RenameFailed(RenameFailure::new(session_id, RenameRefusal::Offline, "not connected to the daemon; nothing was renamed")),
         ),
+        Ctl::AuthState(_) => emit(events, Event::AuthStateFailed(AuthStateError::NotConnected)),
         Ctl::Refresh | Ctl::Shutdown => {}
     }
 }
@@ -1249,6 +1369,7 @@ fn lost(events: &Events, p: Pending, why: &str) {
                 format!("the connection dropped before the reply ({why}); the rename may have applied"),
             )),
         ),
+        Pending::Auth => emit(events, Event::AuthStateFailed(AuthStateError::Dropped)),
     }
 }
 
@@ -1294,6 +1415,9 @@ async fn run(options: ClientOptions, mut rx: mpsc::UnboundedReceiver<Msg>, event
                     }
                     Command::Rename { session_id, name, expect } => {
                         let _ = ctl_tx.send(Ctl::Rename { session_id, name, expect });
+                    }
+                    Command::AuthState(query) => {
+                        let _ = ctl_tx.send(Ctl::AuthState(query));
                     }
                     Command::Attach { .. } | Command::Create(_) | Command::AttachMore { .. } | Command::CreateMore(_) => {
                         let more = matches!(cmd, Command::AttachMore { .. } | Command::CreateMore(_));
@@ -1489,6 +1613,15 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                             break (e.to_string(), Duration::ZERO);
                         }
                     }
+                    // Every daemon is asked: one that predates the frame
+                    // answers `Error{unknown variant}` and keeps the
+                    // connection (below).
+                    Some(Ctl::AuthState(query)) => {
+                        pending.push_back(Pending::Auth);
+                        if let Err(e) = c.send(&ClientFrame::AuthState(query)).await {
+                            break (e.to_string(), Duration::ZERO);
+                        }
+                    }
                     Some(Ctl::Shutdown) | None => {
                         c.bye().await;
                         return;
@@ -1520,7 +1653,7 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                     Ok(Some(DaemonFrame::CatalogPage { req, sessions, next, rejected, error })) => {
                         if take_pending(&mut pending, |p| matches!(p, Pending::Catalog(r) if *r == req)).is_some() {
                             emit(events, match error {
-                                Some(reason) => Event::CatalogPageFailed { req, reason },
+                                Some(reason) => Event::CatalogPageFailed { req, reason: daemon_words(&reason) },
                                 None => Event::CatalogPage { req, sessions, next, rejected },
                             });
                         }
@@ -1533,6 +1666,13 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                         take_pending(&mut pending, |p| matches!(p, Pending::Rename(_)));
                         emit(events, Event::RenameFailed(f));
                     }
+                    // One not asked for (never, or on a dropped connection)
+                    // is not ours to report.
+                    Ok(Some(DaemonFrame::AuthState { report, rejected })) => {
+                        if take_pending(&mut pending, |p| matches!(p, Pending::Auth)).is_some() {
+                            emit(events, Event::AuthState { report, rejected });
+                        }
+                    }
                     // `Refused{UnknownSession}` answers a rename; the daemon
                     // closes the connection after it (and we reconnect).
                     Ok(Some(DaemonFrame::Refused { reason, message })) => {
@@ -1541,33 +1681,47 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                             emit(events, Event::RenameFailed(RenameFailure::new(sid, r, message)));
                         }
                     }
-                    // A control `Error` answers the oldest pending request:
-                    // an older daemon's "malformed frame: unknown variant".
-                    // It carries no `req`. A page answers with
-                    // `catalog_page{error}`; the only req-less error a page
-                    // can cause is a `before` the daemon could not parse
-                    // ("malformed frame"), so a page is its target only then
-                    // (no in-order request waiting) or when it names
-                    // `catalog_page`. Any other error leaves pages pending.
+                    // A control `Error` carries no `req`: it answers a request
+                    // by the requests waiting, never by its words (Shady #136
+                    // Round 2: a path naming `catalog_page`). Replies to the
+                    // in-order requests (`saved_sessions`, `rename`,
+                    // `auth_state`) come in order, so an error answers the
+                    // oldest of them. A page's replies carry its `req`
+                    // (`catalog_page{error}`); the only req-less error a page
+                    // can draw is the daemon failing to read its frame, which
+                    // starts `malformed frame: `. One of those that names the
+                    // frame it could not read (an older daemon's unknown
+                    // variant, [`unknown_variant`]) answers the oldest request
+                    // of that frame; one that names none (a `before` it could
+                    // not parse) answers a page only when no in-order request
+                    // waits. Every route takes the daemon's words through one
+                    // sanitizer: an auth refusal is classified and its words
+                    // dropped, the rest go through [`daemon_words`].
                     Ok(Some(DaemonFrame::Error { session_id: None, message })) if !pending.is_empty() => {
-                        let unknown = message.contains("unknown variant");
+                        let read_failure = message.starts_with("malformed frame: ");
+                        let named = unknown_variant(&message).filter(|v| pending.iter().any(|p| p.frame() == *v));
                         let in_order = pending.iter().any(|p| !matches!(p, Pending::Catalog(_)));
-                        let page = message.contains("catalog_page") || (message.starts_with("malformed frame") && !in_order);
-                        let p = if page {
-                            take_pending(&mut pending, |p| matches!(p, Pending::Catalog(_)))
-                        } else {
-                            take_pending(&mut pending, |p| !matches!(p, Pending::Catalog(_)))
+                        let p = match named {
+                            Some(v) => take_pending(&mut pending, |p| p.frame() == v),
+                            None if read_failure && !in_order => take_pending(&mut pending, |p| matches!(p, Pending::Catalog(_))),
+                            None => take_pending(&mut pending, |p| !matches!(p, Pending::Catalog(_))),
                         };
+                        let unknown = unknown_variant(&message).is_some();
                         match p {
                             // Not a reply to anything waiting (pages stay pending).
                             None => {}
-                            Some(Pending::Catalog(req)) => emit(events, Event::CatalogPageFailed { req, reason: message }),
+                            Some(Pending::Catalog(req)) => emit(events, Event::CatalogPageFailed { req, reason: daemon_words(&message) }),
                             Some(Pending::Rename(sid)) => {
                                 let r = if unknown { RenameRefusal::Unsupported } else { RenameRefusal::Failed };
-                                emit(events, Event::RenameFailed(RenameFailure::new(sid, r, message)));
+                                emit(events, Event::RenameFailed(RenameFailure::new(sid, r, daemon_words(&message))));
                             }
-                            _ if unknown => emit_error(events, None, Error::Unsupported { feature: FEATURE_SAVED_SESSIONS }),
-                            _ => emit(events, Event::SavedSessionsFailed { reason: message }),
+                            Some(Pending::Auth) if predates_auth_state(&message) => {
+                                let daemon_version = c.welcome.daemon_version.clone();
+                                emit(events, Event::AuthStateFailed(AuthStateError::DaemonPredates { daemon_version }));
+                            }
+                            Some(Pending::Auth) => emit(events, Event::AuthStateFailed(AuthStateError::Refused(AuthRefusal::of(&message)))),
+                            Some(Pending::Saved) if unknown => emit_error(events, None, Error::Unsupported { feature: FEATURE_SAVED_SESSIONS }),
+                            Some(Pending::Saved) => emit(events, Event::SavedSessionsFailed { reason: daemon_words(&message) }),
                         }
                     }
                     // A page reply that did not decode carries no `req` we
@@ -1578,6 +1732,11 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                             && let Some(Pending::Catalog(req)) = take_pending(&mut pending, |p| matches!(p, Pending::Catalog(_)))
                         {
                             emit(events, Event::CatalogPageFailed { req, reason: format!("catalog_page did not decode: {error}") });
+                        }
+                        // Its `error` names a field, never a value ([`decode_frame`]).
+                        if kind == "auth_state" && take_pending(&mut pending, |p| matches!(p, Pending::Auth)).is_some() {
+                            let field = crate::protocol::AUTH_STATE_FIELDS.iter().copied().find(|&f| error == crate::protocol::not_understood(Some(f)));
+                            emit(events, Event::AuthStateFailed(AuthStateError::NotUnderstood { field }));
                         }
                         emit_error(events, None, Error::Decode(DecodeError { kind, error }));
                     }
@@ -1857,9 +2016,36 @@ pub const STEER_UNSUPPORTED: &str = "this daemon predates steering workers (Syna
 /// The tag in an older daemon's `malformed frame: unknown variant `x`,
 /// expected one of …` (serde names it in backticks).
 fn unknown_variant(message: &str) -> Option<&str> {
-    let rest = message.strip_prefix("malformed frame")?;
-    let (_, rest) = rest.split_once("unknown variant `")?;
+    let rest = message.strip_prefix("malformed frame: unknown variant `")?;
     Some(rest.split_once('`')?.0)
+}
+
+/// The most of a daemon's words an event carries.
+const WORDS_MAX: usize = 240;
+
+/// A daemon's words on their way to an event: every route of a req-less
+/// control `Error` but an auth refusal (classified, [`AuthRefusal::of`]),
+/// and a page's `error`. A word holding a path or an address (`/`, `\`,
+/// `@`) is `…`; the rest is kept (the kind, the OS's words), at most
+/// [`WORDS_MAX`] bytes.
+fn daemon_words(message: &str) -> String {
+    let mut out = String::new();
+    for word in message.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(if word.contains(['/', '\\', '@']) { "…" } else { word });
+        if out.len() > WORDS_MAX {
+            let mut end = WORDS_MAX;
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
+            out.push('…');
+            break;
+        }
+    }
+    out
 }
 
 /// A typed query in flight on a session connection.

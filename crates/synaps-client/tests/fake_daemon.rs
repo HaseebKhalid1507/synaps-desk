@@ -87,6 +87,8 @@ struct Opts {
     /// Lists `saved_sessions` but cannot read the sessions dir: `Error`.
     /// With `pages`: every page is a `catalog_page` with `error`.
     saved_error: bool,
+    /// With `saved_error`: the error names the sessions dir (a path).
+    saved_path: bool,
     /// `Welcome.features` lists `session_page` and answers `catalog_page`
     /// from [`catalog`].
     pages: bool,
@@ -98,7 +100,37 @@ struct Opts {
     noise: bool,
     /// `Welcome.features` lists `cache_expiry`.
     expiry: bool,
+    /// Answers `auth_state` with avante's report (`auth_state_avante.json`);
+    /// an account filter of `zzz` with the daemon's error. Without it, the
+    /// daemon predates the frame: `Error{unknown variant}`, listing the
+    /// frames it knows (`catalog_page` among them).
+    auth: bool,
+    /// Closes the connection on `auth_state`, unanswered.
+    auth_drop: bool,
+    /// Answers `auth_state` as a daemon whose words must not reach a
+    /// screen (Shady #136 P2-A): first its `Error` naming the credential
+    /// store's path, then a report with that in a field of the wrong type,
+    /// then avante's report.
+    auth_leaks: bool,
+    /// With `pages`: a page's reply waits until the next `auth_state` is
+    /// answered, then follows it.
+    hold_pages: bool,
+    /// Answers the first `auth_state` with the daemon's refusal naming a
+    /// credential store under a home directory called `…catalog_page`
+    /// (Shady #136 Round 2), then avante's report.
+    auth_route: bool,
 }
+
+/// [`Opts::auth_route`]'s refusal: the pinned daemon's own wording
+/// (`daemon/conn.rs` `auth state: {e}` over `auth/storage.rs`'s path).
+const ROUTE_LEAK: &str =
+    "auth state: credential error: Failed to read /home/SENTINEL_catalog_page/.synaps-cli/auth.json: Permission denied (os error 13)";
+
+/// An older daemon's reply to `auth_state` (`daemon/conn.rs` `Read::Bad`
+/// over serde's unknown-variant error), as one with pages and rename would
+/// word it.
+const OLD_AUTH: &str = "malformed frame: unknown variant `auth_state`, expected one of `hello`, `ping`, `sessions`, `attach`, \
+                        `cmd`, `shutdown`, `purge`, `close`, `pin`, `rename`, `catalog_page`, `bye` at line 1 column 20";
 
 /// The fake's saved sessions, newest first: five rows, the third named.
 fn catalog() -> Vec<Value> {
@@ -220,6 +252,8 @@ impl Fake {
                 let (atx, ftx) = (atx.clone(), ftx.clone());
                 let hi = welcome_of(opts, &told);
                 tokio::spawn(async move {
+                    let mut held: Option<Value> = None;
+                    let mut auth_asks = 0;
                     let mut r = BufReader::new(r).lines();
                     let Ok(Some(hello)) = r.next_line().await else { return };
                     let hello: Value = serde_json::from_str(&hello).unwrap();
@@ -232,12 +266,12 @@ impl Fake {
                         match f["type"].as_str() {
                             Some("sessions") => write(&w, json!({"type": "session_list", "sessions": []})).await,
                             Some("saved_sessions") if opts.saved && opts.saved_error => {
-                                write(
-                                    &w,
-                                    json!({"type": "error", "session_id": null,
-                                    "message": "saved sessions: Permission denied (os error 13)"}),
-                                )
-                                .await;
+                                let message = if opts.saved_path {
+                                    "saved sessions: Failed to read /home/SENTINEL_HOME/.synaps-cli/sessions: Permission denied (os error 13)"
+                                } else {
+                                    "saved sessions: Permission denied (os error 13)"
+                                };
+                                write(&w, json!({"type": "error", "session_id": null, "message": message})).await;
                             }
                             Some("saved_sessions") if opts.saved => {
                                 let mut list: Value = serde_json::from_str(fixture("saved_session_list.json").trim()).unwrap();
@@ -265,9 +299,14 @@ impl Fake {
                                 write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": "not a list"})).await;
                             }
                             Some("catalog_page") if opts.pages && opts.saved_error => {
-                                write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": [], "error": "saved sessions: Permission denied (os error 13)"}))
-                                    .await;
+                                let error = if opts.saved_path {
+                                    "saved sessions: Failed to read /home/SENTINEL_HOME/.synaps-cli/sessions: Permission denied (os error 13)"
+                                } else {
+                                    "saved sessions: Permission denied (os error 13)"
+                                };
+                                write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": [], "error": error})).await;
                             }
+                            Some("catalog_page") if opts.pages && opts.hold_pages => held = Some(catalog_reply(&f)),
                             Some("catalog_page") if opts.pages => {
                                 // A reply to a page nobody asked for comes first: the
                                 // client must not pass it on.
@@ -296,6 +335,25 @@ impl Fake {
                                     return;
                                 }
                             },
+                            Some("auth_state") if opts.auth_drop => return,
+                            Some("auth_state") => {
+                                auth_asks += 1;
+                                let reply = if opts.auth_leaks {
+                                    leaky_auth_reply(auth_asks)
+                                } else if opts.auth_route && auth_asks == 1 {
+                                    json!({"type": "error", "session_id": null, "message": ROUTE_LEAK})
+                                } else if !opts.auth && !opts.auth_route {
+                                    json!({"type": "error", "session_id": null, "message": OLD_AUTH})
+                                } else if f["account"] == "zzz" {
+                                    json!({"type": "error", "session_id": null, "message": "auth state: unknown account `zzz`"})
+                                } else {
+                                    serde_json::from_str(fixture("auth_state_avante.json").trim()).unwrap()
+                                };
+                                write(&w, reply).await;
+                                if let Some(page) = held.take() {
+                                    write(&w, page).await;
+                                }
+                            }
                             Some("attach") => {
                                 let _ = atx.send(Conn { w, r, hello, attach: f });
                                 return;
@@ -2187,4 +2245,256 @@ async fn cache_expiry_is_not_sent_to_a_daemon_without_the_feature() {
     assert_eq!(expiry_reply(&events).await, (seq, CacheExpiryReply::Unsupported));
     client.on(seq).status().unwrap();
     assert_eq!(conn.recv_cmd().await["query"], json!({"query": "status"}), "the status is the first thing sent");
+}
+
+/// What a daemon may put in an error or a report that no screen may show:
+/// a home directory, a credential store's path, an account, a token.
+const LEAK: &str = "/home/SENTINEL_catalog_page/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
+
+/// `auth_leaks`' `n`th reply (from 1).
+fn leaky_auth_reply(n: usize) -> Value {
+    match n {
+        1 => json!({"type": "error", "session_id": null,
+            "message": format!("auth state: credential error: Failed to parse {LEAK}: expected value at line 1 column 1")}),
+        2 => {
+            let mut v: Value = serde_json::from_str(fixture("auth_state_avante.json").trim()).unwrap();
+            v["report"]["generated_at_ms"] = json!(LEAK);
+            v
+        }
+        _ => serde_json::from_str(fixture("auth_state_avante.json").trim()).unwrap(),
+    }
+}
+
+/// The next `AuthState` reply.
+async fn auth_reply(events: &async_channel::Receiver<Event>) -> Result<(usize, usize, usize), synaps_client::AuthStateError> {
+    wait(events, "an auth state reply", |e| match e {
+        Event::AuthState { report, rejected } => Some(Ok((report.accounts.len(), report.selections.len(), *rejected))),
+        Event::AuthStateFailed(f) => Some(Err(f.clone())),
+        _ => None,
+    })
+    .await
+}
+
+/// `Client::auth_state` asks on the control connection, as `synaps auth
+/// state` does (no attach, no second connection), with SynapsCLI's frame,
+/// and the daemon's report arrives as `Event::AuthState`.
+#[tokio::test]
+async fn auth_state_is_asked_on_the_control_connection() {
+    let mut fake = Fake::start_with("auth", Opts { auth: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    assert_eq!(fake.next_control().await, json!({"type": "auth_state", "clear": false}));
+    assert_eq!(auth_reply(&events).await, Ok((3, 3, 0)));
+    // The connection stays the one control connection, and answers again.
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    fake.next_control().await;
+    assert_eq!(auth_reply(&events).await, Ok((3, 3, 0)));
+    let mut connections = 0;
+    while fake.accepted.try_recv().is_ok() {
+        connections += 1;
+    }
+    assert_eq!(connections, 1, "the control connection only");
+    assert!(fake.attaches.try_recv().is_err(), "never an attach");
+    client.shutdown().unwrap();
+}
+
+/// A daemon that predates `AuthState` answers `Error{unknown variant}`:
+/// `DaemonPredates` with its version, and the connection stays up. Its
+/// list of the frames it knows names `catalog_page`: a page waiting is not
+/// failed by it, and lands after.
+#[tokio::test]
+async fn an_older_daemon_predates_auth_state_and_a_page_waiting_lands() {
+    let mut fake = Fake::start_with("oldauth", Opts { pages: true, hold_pages: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    let req = client.catalog_page(None, 2, false).unwrap();
+    assert_eq!(fake.next_control().await["type"], "catalog_page");
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    assert_eq!(fake.next_control().await["type"], "auth_state");
+    let got = wait(&events, "the replies", |e| match e {
+        Event::AuthStateFailed(f) => Some(Err(f.clone())),
+        Event::CatalogPageFailed { reason, .. } => panic!("the page failed on the auth reply: {reason}"),
+        Event::CatalogPage { .. } => Some(Ok(())),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, Err(synaps_client::AuthStateError::DaemonPredates { daemon_version: "0.0.0-fake".into() }), "the auth reply first");
+    let page = wait(&events, "the page", |e| match e {
+        Event::CatalogPage { req, sessions, .. } => Some((*req, sessions.len())),
+        Event::CatalogPageFailed { reason, .. } => panic!("{reason}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(page, (req, 2));
+    client.list_sessions().unwrap();
+    assert_eq!(fake.next_control().await["type"], "sessions", "the connection is up");
+    client.shutdown().unwrap();
+}
+
+/// Shady #136 P2-A: a daemon's refusal (the credential store's path in
+/// it) and a report with that in a field of the wrong type reach no event:
+/// `AuthStateFailed` says what happened in fixed words, the field that did
+/// not decode by its name, and the general `Error::Decode` that comes with
+/// the latter the same. The next ask still gets the report.
+#[tokio::test]
+async fn auth_state_failures_carry_no_daemon_text_or_value() {
+    use synaps_client::{AuthRefusal, AuthStateError, Error};
+    let mut fake = Fake::start_with("authleak", Opts { auth_leaks: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    let mut seen: Vec<String> = Vec::new();
+    let mut ask = async |seen: &mut Vec<String>, until_decode: bool| {
+        client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+        fake.next_control().await;
+        let (mut failed, mut decode) = (None, None);
+        wait(&events, "the reply", |e| {
+            seen.push(format!("{e:?}"));
+            match e {
+                Event::AuthStateFailed(f) => failed = Some(f.clone()),
+                Event::AuthState { .. } => failed = Some(AuthStateError::NotConnected),
+                Event::Error { error: Error::Decode(d), .. } => {
+                    seen.push(d.to_string());
+                    decode = Some(d.to_string());
+                }
+                _ => {}
+            }
+            (failed.is_some() && (!until_decode || decode.is_some())).then_some(())
+        })
+        .await;
+        if let Some(f) = &failed {
+            seen.push(f.to_string());
+        }
+        (failed.unwrap(), decode)
+    };
+    let (refused, _) = ask(&mut seen, false).await;
+    assert_eq!(refused, AuthStateError::Refused(AuthRefusal::StoreUnreadable));
+    assert_eq!(refused.to_string(), "daemon refused: auth store unreadable");
+    let (bad, decode) = ask(&mut seen, true).await;
+    assert_eq!(bad, AuthStateError::NotUnderstood { field: Some("report.generated_at_ms") });
+    assert_eq!(bad.to_string(), "reply not understood (field: report.generated_at_ms)");
+    assert_eq!(decode.as_deref(), Some("could not decode auth_state: reply not understood (field: report.generated_at_ms)"));
+    for s in &seen {
+        assert!(!s.contains("SENTINEL"), "the daemon's words reached an event: {s}");
+    }
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    fake.next_control().await;
+    assert_eq!(auth_reply(&events).await, Ok((3, 3, 0)), "the next ask gets the report");
+    client.shutdown().unwrap();
+}
+
+/// The daemon's own error (`auth state: …`) is `AuthStateFailed(Refused)`;
+/// a connection that drops first is `Dropped`; asked while not connected,
+/// nothing is sent and it is `NotConnected`.
+#[tokio::test]
+async fn auth_state_errors_drops_and_no_daemon() {
+    use synaps_client::AuthStateError;
+    let mut fake = Fake::start_with("autherr", Opts { auth: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    client.auth_state(synaps_client::AuthStateQuery { account: Some("zzz".into()), ..Default::default() }).unwrap();
+    assert_eq!(fake.next_control().await, json!({"type": "auth_state", "account": "zzz", "clear": false}));
+    assert_eq!(auth_reply(&events).await, Err(AuthStateError::Refused(synaps_client::AuthRefusal::UnknownAccount)));
+    client.shutdown().unwrap();
+
+    let mut fake = Fake::start_with("authdrop", Opts { auth_drop: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    fake.next_control().await;
+    assert_eq!(auth_reply(&events).await, Err(AuthStateError::Dropped));
+    client.shutdown().unwrap();
+
+    let gone = std::env::temp_dir().join(format!("synaps-fake-{}-nodaemon/d.sock", std::process::id()));
+    let (client, events) = Client::spawn(ClientOptions::new(Endpoint::Socket(gone), Identity::new("tester").unwrap())).unwrap();
+    wait(&events, "offline", |e| matches!(e, Event::Status(Status::Offline(_))).then_some(())).await;
+    client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+    assert_eq!(auth_reply(&events).await, Err(AuthStateError::NotConnected));
+    client.shutdown().unwrap();
+}
+
+/// Shady #136 Round 2: the daemon's refusal naming its credential store
+/// under a home directory called `…catalog_page` answers the AuthState
+/// request it was asked for (replies to in-order requests come in order),
+/// never a page: one `AuthStateFailed`, classified, its words dropped,
+/// whether a page waits or not. A page waiting lands after it, and the
+/// next ask gets the report.
+#[tokio::test]
+async fn an_auth_refusal_naming_catalog_page_answers_the_auth_request() {
+    use synaps_client::{AuthRefusal, AuthStateError};
+    for with_page in [true, false] {
+        let mut fake = Fake::start_with(
+            &format!("authroute-{with_page}"),
+            Opts { pages: true, hold_pages: true, auth_route: true, ..Default::default() },
+        )
+        .await;
+        let (client, events) = fake.client();
+        connected(&events).await;
+        let req = if with_page {
+            let req = client.catalog_page(None, 2, false).unwrap();
+            assert_eq!(fake.next_control().await["type"], "catalog_page");
+            Some(req)
+        } else {
+            None
+        };
+        client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+        assert_eq!(fake.next_control().await["type"], "auth_state");
+        let mut seen: Vec<String> = Vec::new();
+        let (mut failed, mut page) = (None, None);
+        wait(&events, "the refusal and the page", |e| {
+            seen.push(format!("{e:?}"));
+            match e {
+                Event::AuthStateFailed(f) => {
+                    seen.push(f.to_string());
+                    assert!(failed.replace(f.clone()).is_none(), "one AuthStateFailed");
+                }
+                Event::CatalogPage { req, .. } => page = Some(*req),
+                Event::CatalogPageFailed { reason, .. } => panic!("the page failed on the auth reply: {reason}"),
+                _ => {}
+            }
+            (failed.is_some() && page.is_some() == with_page).then_some(())
+        })
+        .await;
+        assert_eq!(failed, Some(AuthStateError::Refused(AuthRefusal::StoreUnreadable)), "with a page: {with_page}");
+        assert_eq!(page, req, "the page waiting lands");
+        for s in &seen {
+            assert!(!s.contains("SENTINEL"), "the daemon's words reached an event: {s}");
+        }
+        client.auth_state(synaps_client::AuthStateQuery::default()).unwrap();
+        assert_eq!(fake.next_control().await["type"], "auth_state");
+        assert_eq!(auth_reply(&events).await, Ok((3, 3, 0)), "the next ask gets the report");
+        client.shutdown().unwrap();
+    }
+}
+
+/// Every route a req-less `Error` takes passes the daemon's words through
+/// one sanitizer: a saved-sessions refusal naming the sessions dir reaches
+/// `SavedSessionsFailed` without the path, its kind and the OS's words kept;
+/// a page's `error` the same.
+#[tokio::test]
+async fn every_route_of_a_daemon_error_drops_its_paths() {
+    let mut fake = Fake::start_with("savedpath", Opts { saved: true, saved_error: true, saved_path: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    client.saved_sessions(true, 200).unwrap();
+    fake.next_control().await;
+    let reason = wait(&events, "saved failure", |e| match e {
+        Event::SavedSessionsFailed { reason } => Some(reason.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(reason, "saved sessions: Failed to read … Permission denied (os error 13)");
+    client.shutdown().unwrap();
+    let mut fake = Fake::start_with("pagepath", Opts { pages: true, saved_error: true, saved_path: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    let req = client.catalog_page(None, 50, false).unwrap();
+    fake.next_control().await;
+    let failed = wait(&events, "page failure", |e| match e {
+        Event::CatalogPageFailed { req, reason } => Some((*req, reason.clone())),
+        _ => None,
+    })
+    .await;
+    assert_eq!(failed, (req, "saved sessions: Failed to read … Permission denied (os error 13)".to_string()));
+    client.shutdown().unwrap();
 }

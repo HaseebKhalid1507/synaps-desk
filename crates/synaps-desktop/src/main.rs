@@ -42,6 +42,8 @@
 // The test binary's global allocator: synaps-client's counting one
 // (#102's, one copy of it), whose accounts the kit-input gates read
 // (settings-overhaul PLAN §3.4, `settings_editor_tests.rs`).
+mod accounts;
+mod accounts_view;
 mod agent_rail;
 mod agent_rail_view;
 mod agent_surface;
