@@ -465,15 +465,22 @@ pub(crate) fn headline(e: Option<&Expiry>, asked: bool, now: Moment) -> Headline
         Ok(c) => c,
         Err(err) => return unknown(format!("couldn't check ({err})"), Tone::Dim, None),
     };
-    let tip = Some(render_cache_expiry(&c));
+    // The daemon's words, and what a TTL asked but not proved means.
+    let tip = Some(match ttl_tip(e) {
+        Some(t) => format!("{}\n{t}", render_cache_expiry(&c)),
+        None => render_cache_expiry(&c),
+    });
     let ttl = e.answer.as_ref().ok().and_then(|c| c.proof_ttl_secs);
+    // `1h`, or `5m of 1h` (1h asked, 5m proved).
+    let line = ttl_line(e);
+    let asked = line.as_deref().is_some_and(|l| l.contains(" of "));
     match (c.state, c.reason) {
         (CacheState::Warm, _) => {
             let left = e.warm_left(now);
             Headline {
                 word: Word::Warm,
                 lead: Some(left.map_or_else(|| "warm".into(), clock)),
-                of: left.and(ttl).map(|t| format!("left of {}", self::ttl(t))),
+                of: left.and(line).map(|l| if asked { format!("left · ttl {l}") } else { format!("left of {l}") }),
                 drain: left.zip(ttl.filter(|t| *t > 0)).map(|(l, t)| (l.as_secs_f32() / t as f32).clamp(0., 1.)),
                 why: None,
                 tip,
@@ -483,14 +490,9 @@ pub(crate) fn headline(e: Option<&Expiry>, asked: bool, now: Moment) -> Headline
         (CacheState::Cold, Some(CacheReason::Uncached)) => {
             Headline { word: Word::Cold, lead: None, of: None, drain: None, why: Some(("no cached prefix".into(), Tone::Dim)), tip }
         }
-        (CacheState::Cold, _) => Headline {
-            word: Word::Cold,
-            lead: Some("expired".into()),
-            of: ttl.map(|t| format!("ttl {}", self::ttl(t))),
-            drain: None,
-            why: None,
-            tip,
-        },
+        (CacheState::Cold, _) => {
+            Headline { word: Word::Cold, lead: Some("expired".into()), of: line.map(|l| format!("ttl {l}")), drain: None, why: None, tip }
+        }
         (_, Some(r)) => unknown(reason_words(r), Tone::Dim, tip),
         (_, None) => unknown("no reading yet".into(), Tone::Dim, tip),
     }

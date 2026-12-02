@@ -218,6 +218,7 @@ fn place(axis: Axis, at: f32, keep: Point<Pixels>) -> Point<Pixels> {
 
 /// The track (its full length, `width` across) along the viewport's right
 /// or bottom edge.
+#[cfg(test)]
 pub(crate) fn lane(axis: Axis, vp: Bounds<Pixels>, width: f32) -> Bounds<Pixels> {
     lane_in(axis, vp, width, EDGE)
 }
@@ -244,6 +245,7 @@ pub(crate) fn thumb_rect(axis: Axis, lane: Bounds<Pixels>, t: Thumb) -> Bounds<P
 }
 
 /// Where the pointer is taken while the bar shows.
+#[cfg(test)]
 pub(crate) fn strip(axis: Axis, vp: Bounds<Pixels>) -> Bounds<Pixels> {
     strip_of(axis, vp, EDGE + WIDE + SLOP)
 }

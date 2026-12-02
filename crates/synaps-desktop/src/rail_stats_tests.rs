@@ -1094,6 +1094,11 @@ fn the_cache_headline_maps_every_answer() {
     let h = headline(Some(&e(warm_answer())), true, now);
     assert_eq!((h.word, h.lead.as_deref(), h.of.as_deref()), (Word::Warm, Some("31m"), Some("left of 1h")));
     assert!((h.drain.unwrap() - 31. / 60.).abs() < 0.01 && h.why.is_none());
+    // 1h asked, 5m proved: both, once; the tooltip says what it means.
+    let h =
+        headline(Some(&e(json!({"state": "warm", "warm_for_secs": 120, "proof_ttl_secs": 300, "requested_ttl_secs": 3600}))), true, now);
+    assert_eq!((h.lead.as_deref(), h.of.as_deref()), (Some("2:00"), Some("left · ttl 5m of 1h")));
+    assert!(h.tip.is_some_and(|t| t.contains("1h asked; counted as 5m")));
     let h = headline(Some(&e(json!({"state": "warm"}))), true, now);
     assert_eq!((h.word, h.lead.as_deref(), h.drain), (Word::Warm, Some("warm"), None));
     let h = headline(Some(&e(cold_answer())), true, now);
