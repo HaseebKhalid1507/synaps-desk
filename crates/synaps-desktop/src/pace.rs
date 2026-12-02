@@ -81,6 +81,11 @@
 //!   Only the calibration is kept, for the same session.
 //! - Nothing here is per frame: a delta is a bucket's add. [`Pace::rev`]
 //!   moves on what the section shows that is not the live rate.
+//! - **Its instant** ([`Pace::at`]): what the section shows that moves on
+//!   time alone (the stream gone still, its live rate) is read at one
+//!   instant, a live event's or the one the section took
+//!   ([`Pace::settle`]), never at the wall clock: the app's place for the
+//!   section and its draw read the same one.
 
 use std::time::{Duration, Instant};
 
@@ -306,6 +311,8 @@ pub struct Pace {
     /// The streaming run's start (live deltas no more than [`WINDOW`] apart).
     since: Option<Instant>,
     last_delta: Option<Instant>,
+    /// The instant the section reads it at ([`Pace::at`]).
+    at: Option<Instant>,
     /// Real over estimated output tokens (0: no call has said yet).
     calib: f64,
     /// The next output may be a call's middle (an attach's replay lost the
@@ -343,6 +350,7 @@ impl Pace {
     /// A live session event (never a replay), heard at `now`; `ts` is its
     /// envelope's, `model` the session's.
     pub fn on_event(&mut self, ev: &SessionEvent, raw: &Value, ts: &str, now: Instant, model: Option<&str>) {
+        self.settle(now);
         self.event(ev, raw, Stamp::new(Some(now), ts), Some(now), model);
     }
 
@@ -611,6 +619,24 @@ impl Pace {
     /// The calibration (1 until a call has said its `Usage`).
     fn k(&self) -> f64 {
         if self.calib == 0. { 1. } else { self.calib }
+    }
+
+    /// The instant the section reads what moves on time alone at: the last
+    /// live event's, or a later one it took ([`Pace::settle`]). None since
+    /// an attach, until a live event: nothing then moves on time (no
+    /// live output), whatever the instant.
+    pub fn at(&self) -> Option<Instant> {
+        self.at
+    }
+
+    /// The section takes `now` as its instant (never back).
+    pub fn settle(&mut self, now: Instant) {
+        self.at = Some(self.at.map_or(now, |at| at.max(now)));
+    }
+
+    /// [`Pace::live`] at [`Pace::at`].
+    pub fn live_at(&self) -> bool {
+        self.at.is_some_and(|at| self.live(at))
     }
 
     /// A call streams: it has output, its last heard live under [`STALE`] old.

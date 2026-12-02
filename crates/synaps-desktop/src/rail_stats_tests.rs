@@ -275,7 +275,7 @@ fn usage_corrects_the_rate(cx: &mut TestAppContext, level: Level) {
     // While it streams: the estimate, said so.
     let est = view.read_with(cx, |v, _| {
         let s = &v.model.lives[v.panes.cur.live].stats;
-        crate::rail_stats::Shown::of(s, v.fx.clock(), false)
+        crate::rail_stats::Shown::of(s, crate::rail_stats::seen_at(s, v), false)
     });
     assert!(est.speed_est && est.speed_note == "≈ live", "{level:?}: {est:?}");
     heard(cx, w, &view, vec![usage(500), tool_result()]);
@@ -317,7 +317,10 @@ fn the_place_is_the_sections_height(cx: &mut TestAppContext) {
     let folded = same(cx);
     assert!(folded < open - 200., "NOW folded: its title, its number in it ({folded} of {open})");
     let summary =
-        view.read_with(cx, |v, _| crate::rail_stats::Shown::of(&v.model.lives[v.panes.cur.live].stats, v.fx.clock(), false).summary);
+        view.read_with(cx, |v, _| {
+            let s = &v.model.lives[v.panes.cur.live].stats;
+            crate::rail_stats::Shown::of(s, crate::rail_stats::seen_at(s, v), false)
+        }.summary);
     assert!(has(cx, w, format!("live-summary {summary}")), "the one line: {summary}");
     click(cx, w, "context-head");
     assert!(!view.read_with(cx, |v, _| v.stats_ui.ctx), "CONTEXT folded by its head");
@@ -795,7 +798,7 @@ fn need(cx: &mut TestAppContext, view: &Entity<AppView>) -> f32 {
         let (live, faded, width) = v.stats_slot.of().expect("laid out");
         let s = &v.model.lives[live].stats;
         let parts = (v.stats_ui.ctx && v.stats_ui.parts).then(|| s.breakdown());
-        let fit = Fit::of(&Shown::of(s, v.fx.clock(), faded), width, now_w(v));
+        let fit = Fit::of(&Shown::of(s, crate::rail_stats::seen_at(s, v), faded), width, now_w(v));
         height(&plan(v.stats_ui, window_known(s), parts.as_deref(), width, fit))
     })
 }
@@ -807,7 +810,8 @@ fn need(cx: &mut TestAppContext, view: &Entity<AppView>) -> f32 {
 fn folded_now(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, note: &str, below: bool, last: bool) {
     let text = view.read_with(cx, |v, _| {
         let (live, faded, _) = v.stats_slot.of().expect("laid out");
-        crate::rail_stats::Shown::of(&v.model.lives[live].stats, v.fx.clock(), faded).summary
+        let s = &v.model.lives[live].stats;
+        crate::rail_stats::Shown::of(s, crate::rail_stats::seen_at(s, v), faded).summary
     });
     assert!(text.ends_with(note), "{text}: whose, {note}");
     says(cx, w, view, "live-summary", &text, META);
@@ -885,9 +889,10 @@ fn a_stream_gone_still_resizes_its_place(cx: &mut TestAppContext) {
 /// The tick's height check and the paint after it read one instant
 /// (Shady R3-P2-1): the clock crosses the stale cutoff at `at`, a point of
 /// a tick past its height check (before its paint; before its timer's
-/// decision). Folded at 240 px before any call is timed, a call streams
-/// one delta; its first tick sees it live, then the clock is 760 ms past
-/// the delta. No draw's lines are taller than the app's place for them,
+/// decision), or of an app frame past its instant (before its layout: the
+/// app told of something else). Folded at 240 px before any call is
+/// timed, a call streams one delta; its first tick (or the app's frame)
+/// sees it live, then the clock is 760 ms past the delta. No draw's lines are taller than the app's place for them,
 /// the first after the crossing included; by the next tick the summary
 /// says the stream still, on its own line, the place as tall, and the
 /// tick ends.
@@ -913,6 +918,13 @@ fn crossing(cx: &mut TestAppContext, at: crate::rail_stats::Step) {
     });
     let misfits = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).misfits.clone());
     let m = meters(cx, &view);
+    if at == crate::rail_stats::Step::Seen {
+        view.update(cx, |_, cx| cx.notify());
+        settle(cx, w, 8);
+        assert!(!armed.get(), "{at:?}: the app's frame crossed the cutoff");
+        assert_eq!(misfits(cx), vec![], "{at:?}: the app's frame past the cutoff: its lines (theirs, the place's)");
+        place(cx, w, &view);
+    }
     wait(cx, w, &view, 250);
     assert!(!armed.get(), "{at:?}: a tick crossed the cutoff");
     assert!(since(m, meters(cx, &view)).renders >= 1, "{at:?}: the tick drew");
@@ -936,6 +948,39 @@ fn the_clock_crossing_between_a_tick_and_its_paint_fits(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn the_clock_crossing_inside_a_tick_fits(cx: &mut TestAppContext) {
     crossing(cx, crate::rail_stats::Step::Fitted);
+}
+
+/// [`crossing`] between an app frame's instant and its layout.
+#[gpui_kit::test]
+fn the_clock_crossing_inside_an_app_frame_fits(cx: &mut TestAppContext) {
+    crossing(cx, crate::rail_stats::Step::Seen);
+}
+
+/// A stream gone still while the panel was folded (no tick: nowhere to
+/// draw): unfolded, its first frame says the stream still, on its own
+/// line, the place as tall; and no tick, nothing moving.
+#[gpui_kit::test]
+fn a_stream_gone_still_out_of_sight_reads_still_at_once(cx: &mut TestAppContext) {
+    let (w, view) = quiet_at(cx, (1600., 2600.), Level::Off);
+    reattached(cx, w, &view);
+    at_width(cx, w, &view, 240.);
+    click(cx, w, "live-head");
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    wait(cx, w, &view, 300);
+    folded_now(cx, w, &view, "live", false, true);
+    view.update(cx, |v, cx| v.toggle_panel(false, cx));
+    settle(cx, w, 8);
+    assert!(bounds(cx, w, "right-live").is_none(), "folded: not drawn");
+    wait(cx, w, &view, 1000);
+    assert!(!ticking(cx, &view), "folded: no tick");
+    view.update(cx, |v, cx| {
+        v.rail_stats.as_ref().expect("the section's view").update(cx, |s, _| s.misfits.clear());
+        v.toggle_panel(false, cx);
+    });
+    settle(cx, w, 8);
+    folded_now(cx, w, &view, "no call timed yet", true, true);
+    assert!(!ticking(cx, &view), "unfolded, the stream still: no tick");
+    assert_eq!(view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).misfits.clone()), vec![]);
 }
 
 /// Every fact and word the panel `width` px wide draws (NOW, CONTEXT,
@@ -1129,7 +1174,10 @@ fn folded_the_last_calls_rate_says_so(cx: &mut TestAppContext) {
     heard(cx, w, &view, vec![usage(500), tool_result(), idle()]);
     assert!(has(cx, w, "live-summary 250.0 tok/s last call".into()), "A's");
     heard(cx, w, &view, vec![started()]);
-    let state = view.read_with(cx, |v, _| crate::rail_stats::Shown::of(&v.model.lives[v.panes.cur.live].stats, v.fx.clock(), false).state);
+    let state = view.read_with(cx, |v, _| {
+            let s = &v.model.lives[v.panes.cur.live].stats;
+            crate::rail_stats::Shown::of(s, crate::rail_stats::seen_at(s, v), false)
+        }.state);
     assert!(has(cx, w, "live-head".into()) && state == crate::rail_stats::State::Waiting);
     assert!(has(cx, w, "live-summary 250.0 tok/s last call".into()), "B waits: A's rate, said so");
     captions_fit_narrow(cx, w, &view, &["live-summary 250.0 tok/s last call"]);

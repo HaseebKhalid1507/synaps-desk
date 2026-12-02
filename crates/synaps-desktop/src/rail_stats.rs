@@ -689,6 +689,15 @@ impl Slot {
     }
 }
 
+/// The instant the section reads store `s` at ([`crate::pace::Pace::at`]):
+/// what it shows that moves on time alone (the stream gone still, the live
+/// rate) is read there, never at the wall clock, by the app's place for
+/// it, its draw and its timer alike. The clock's only where no live event
+/// was heard since an attach: nothing it shows moves on time then.
+pub(crate) fn seen_at(s: &Stats, a: &AppView) -> Instant {
+    s.pace.at().unwrap_or_else(|| a.fx.clock())
+}
+
 impl AppView {
     /// The view's place in the right panel, `w` px wide, for store `live`
     /// (`faded`: its numbers as last seen): as tall as its lines, and
@@ -708,11 +717,11 @@ impl AppView {
     }
 
     /// The view's height for store `live` in a panel `w` px wide: its
-    /// lines' as the store and the clock say them now.
+    /// lines' as the store says them at its instant ([`seen_at`]).
     pub(crate) fn live_height(&self, live: LiveId, faded: bool, w: f32) -> f32 {
         let s = &self.model.lives[live].stats;
         let parts = (self.stats_ui.ctx && self.stats_ui.parts).then(|| s.breakdown());
-        let fit = Fit::of(&Shown::of(s, self.fx.clock(), faded), w, now_w(self));
+        let fit = Fit::of(&Shown::of(s, seen_at(s, self), faded), w, now_w(self));
         height(&plan(self.stats_ui, window_known(s), parts.as_deref(), w, fit))
     }
 
@@ -733,7 +742,18 @@ impl AppView {
         };
         // Ticking only where the last frame showed it (a folded panel, a
         // view's tab, scrolled out of the panel's view: nothing to tick for).
-        (key, self.stats_slot.shown() && !faded && l.stats.pace.live(self.fx.clock()))
+        (key, self.stats_slot.shown() && !faded && l.stats.pace.live_at())
+    }
+
+    /// The app lays the section's place out this frame: the section takes
+    /// the clock with it ([`crate::pace::Pace::settle`]), the app's place
+    /// and the section's draw reading that instant.
+    fn settle_live(&mut self) {
+        let now = self.fx.clock();
+        let live = self.panes.cur.live;
+        if let Some(l) = self.model.lives.get_mut(live) {
+            l.stats.pace.settle(now);
+        }
     }
 
     /// NOW's fold, or the context's breakdown's.
@@ -883,6 +903,8 @@ pub(crate) struct RailStats {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
+    /// The app told of (its instant taken), its frame not yet laid out.
+    Seen,
     /// Its height checked, its timer not yet decided.
     Fitted,
     /// The tick done, its draw not yet painted.
@@ -894,6 +916,10 @@ impl RailStats {
     /// what it shows changing.
     pub(crate) fn new(app: &Entity<AppView>, slot: Rc<Slot>, cx: &mut Context<Self>) -> Self {
         let watch = cx.observe(app, |this, app, cx| {
+            // Told before its frame: the app lays out after this.
+            app.update(cx, |a, _| a.settle_live());
+            #[cfg(test)]
+            this.stepped(Step::Seen);
             let (key, live) = app.read(cx).live_key(cx);
             this.sync(key, live, cx);
         });
@@ -946,7 +972,7 @@ impl RailStats {
                             return false;
                         }
                         s.ticks += 1;
-                        s.refit(cx);
+                        s.settle(cx);
                         #[cfg(test)]
                         s.stepped(Step::Fitted);
                         cx.notify();
@@ -964,31 +990,35 @@ impl RailStats {
         }));
     }
 
-    /// Its lines' height moved on the clock alone (a stream gone still:
+    /// The tick takes the clock, once ([`crate::pace::Pace::settle`]): its
+    /// draw, its timer's decision and the app's place read that instant,
+    /// none the wall clock, so a frame painted later draws what was
+    /// measured. Its lines' height moved at it (a stream gone still:
     /// folded, its rate and whose may take a line under NOW's title): the
     /// app lays its place out again, this frame, once (its frame keeps the
     /// new height). A tick that moves no line draws no app frame. The app
     /// is no parent of the view: a draw of the view alone never resizes it.
-    fn refit(&self, cx: &mut Context<Self>) {
+    fn settle(&self, cx: &mut Context<Self>) {
         let Some(app) = self.app.upgrade() else { return };
         let Some((live, faded, w)) = self.slot.of.get() else { return };
-        let a = app.read(cx);
-        if a.model.lives.get(live).is_some() && a.live_height(live, faded, w) != self.slot.held.get() {
-            app.update(cx, |_, cx| cx.notify());
-        }
+        let held = self.slot.held.get();
+        app.update(cx, |a, cx| {
+            let now = a.fx.clock();
+            let Some(l) = a.model.lives.get_mut(live) else { return };
+            l.stats.pace.settle(now);
+            if a.live_height(live, faded, w) != held {
+                cx.notify();
+            }
+        });
     }
 
     /// Its numbers move on their own: in the panel's view, of a store whose
-    /// pace is live.
+    /// pace is live at its instant.
     fn moving(&self, cx: &App) -> bool {
         let Some(app) = self.app.upgrade() else { return false };
         let a = app.read(cx);
         self.slot.shown()
-            && self
-                .slot
-                .of
-                .get()
-                .is_some_and(|(live, faded, _)| !faded && a.model.lives.get(live).is_some_and(|l| l.stats.pace.live(a.fx.clock())))
+            && self.slot.of.get().is_some_and(|(live, faded, _)| !faded && a.model.lives.get(live).is_some_and(|l| l.stats.pace.live_at()))
     }
 
     #[cfg(test)]
@@ -1057,11 +1087,12 @@ impl RailStats {
         let Some(l) = a.model.lives.get(live) else { return div().into_any_element() };
         let s = &l.stats;
         let ui = a.stats_ui;
-        let now = a.fx.clock();
+        // What it says at its instant; the needle moves on the clock.
+        let (at, now) = (seen_at(s, a), a.fx.clock());
         let full = theme::palette(cx);
         let p = if faded { full.faded() } else { full };
         let p = &p;
-        let shown = Shown::of(s, now, faded);
+        let shown = Shown::of(s, at, faded);
         let parts = (ui.ctx && ui.parts).then(|| s.breakdown());
         let fit = Fit::of(&shown, w, now_w(a));
         let lines = plan(ui, window_known(s), parts.as_deref(), w, fit);
