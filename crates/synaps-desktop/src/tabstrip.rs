@@ -155,8 +155,9 @@ pub(crate) struct TabDrag {
     /// The pane it is a tab of (split panes step 4: a drop in another pane
     /// moves it there).
     pub from: crate::pane::PaneId,
-    /// Its session (none: a view's or a worker's tab, which only reorders).
-    pub session: Option<String>,
+    /// It moves to another pane (any tab but a session's still being
+    /// created, whose create is its pane's store's).
+    pub moves: bool,
     label: SharedString,
     bg: Hsla,
     fg: Hsla,
@@ -618,6 +619,7 @@ impl AppView {
         let (word_color, mark_color) = glyph::ink(family, Ground::Chrome, p);
         let here = self.panes.cur.id;
         let session = self.model.tabs.iter().nth(ix).filter(|t| t.kind == Kind::Session).and_then(|t| t.session.clone());
+        let moves = self.model.tabs.iter().nth(ix).is_some_and(|t| !t.pending());
         // Its indicator's clock (spinners v2 §1): its session's (the rail
         // row's), or its worker's (the chip's).
         let clock_key = match self.model.tabs.iter().nth(ix) {
@@ -659,7 +661,7 @@ impl AppView {
         };
         // Its session's open agent cards (D3): a still dot.
         let dot = self.tab_dot(id, session.as_deref(), p, cx);
-        let drag = TabDrag { id, ix, from: here, session, label: label.clone(), bg: p.raised, fg: p.ink, edge: p.edge };
+        let drag = TabDrag { id, ix, from: here, moves, label: label.clone(), bg: p.raised, fg: p.ink, edge: p.edge };
         let mark = p.focus_ch;
         let name = match (kind, worker) {
             _ if view => "view",
@@ -785,16 +787,16 @@ impl AppView {
                 // come up for it. It updates the view, so pointer input is
                 // never dispatched from inside an `AppView` update (a double
                 // lease: `3fe2291`, Shady #48 n6).
-                let carry = crate::dnd::Carry::Tab { tab: d.id, from: d.from, session: d.session.clone() };
+                let carry = crate::dnd::Carry::Tab { tab: d.id, from: d.from, moves: d.moves };
                 let _ = me_drag.update(cx, |v, cx| v.drag_started(carry, cx));
                 cx.new(|_| d.clone())
             })
             // From another pane's strip: it goes in before this one.
             .drag_over::<TabDrag>(move |s, d, _, _| match d.ix.cmp(&ix) {
-                // Only a session's tab drops in another pane's strip (Shady
-                // #48 n2): a view's or a worker's shows no mark there.
+                // A tab that moves drops in another pane's strip (Shady #48
+                // n2: one still being created shows no mark there).
                 _ if d.from != here => {
-                    if d.session.is_some() {
+                    if d.moves {
                         s.border_l_2().border_color(mark)
                     } else {
                         s

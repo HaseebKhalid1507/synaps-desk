@@ -1169,15 +1169,12 @@ impl AppView {
         let n = self.panes.len();
         let order = self.reading_order();
         let at = order.iter().position(|id| *id == self.panes.focused).unwrap_or(0);
-        let session_tab = self
-            .model
-            .tabs
-            .active()
-            .and_then(|ix| self.model.tabs.iter().nth(ix))
-            .is_some_and(|t| t.kind == crate::tabs::Kind::Session && t.session.is_some());
+        // Any tab moves (a worker's, Settings, Usage), but one still being
+        // created.
+        let movable = self.model.tabs.visible().is_some_and(|t| !t.pending());
         let mv = |back: bool| -> Option<&'static str> {
-            if !session_tab {
-                Some("no session tab on screen")
+            if !movable {
+                Some("no tab to move")
             } else if back && at == 0 {
                 Some("the first pane")
             } else if !back && at + 1 >= n && (self.model.tabs.len() < 2 || self.split_refusal(None).is_some()) {
