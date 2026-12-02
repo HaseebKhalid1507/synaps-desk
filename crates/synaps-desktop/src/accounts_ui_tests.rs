@@ -561,7 +561,11 @@ fn broker_on(
     let d = std::env::temp_dir().join(format!("synaps-desktop-broker-ui-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    let source = crate::broker_source::tests::source(&fake.url(), &d);
+    let mut source = crate::broker_source::tests::source(&fake.url(), &d);
+    // The deadlines desk reads with: these tests are about when it reads,
+    // not a broker that hangs (`broker_source_tests` has those, at 800 ms),
+    // and a loaded runner can take longer than that over loopback.
+    source.limits = synaps_client::broker::Limits::default();
     view.update(cx, |v, _| v.accounts.source = Some(std::sync::Arc::new(source)));
     fake
 }
@@ -593,7 +597,9 @@ fn the_broker_is_read_as_usage_opens_and_every_five_minutes_never_hidden(cx: &mu
         assert_eq!((asks(cx, &view), fake.requests().len()), (1 + m, 4), "minute {m}: the report asked, the broker not");
     }
     wait(cx, w, &view, 60_000);
-    assert_eq!((asks(cx, &view), fake.requests().len()), (6, 8), "five minutes: read again");
+    assert_eq!((asks(cx, &view), view.read_with(cx, |v, _| v.accounts.reads)), (6, 2), "five minutes: read again");
+    let why = view.read_with(cx, |v, _| v.accounts.provenance.as_ref().map(|p| (p.from.clone(), p.failed.clone())));
+    assert_eq!(fake.requests().len(), 8, "five minutes: the list and three snapshots ({why:?})");
     front(cx, w, &view, 0);
     for _ in 0..10 {
         wait(cx, w, &view, 60_000);
