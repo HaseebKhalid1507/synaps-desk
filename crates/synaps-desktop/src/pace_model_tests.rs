@@ -1639,14 +1639,14 @@ fn a_prompt_over_the_window_reads_its_real_share() {
     r.live(2000, usage_of(None, 99_010, 300));
     r.live(2001, idle());
     let s = r.shown(2100);
-    assert_eq!((s.ctx.as_str(), s.ratio), ("100k / 200k · 50.0%", Some(0.5)), "{s:?}");
+    assert_eq!((s.ctx.as_str(), s.ratio), ("100k of 200k tokens", Some(0.5)), "{s:?}");
     r.live(
         3000,
         json!({"ev": "setting_changed", "applied": {"setting": "model", "ok": true,
         "view": {"model": "anthropic/claude-sonnet-5", "thinking_level": "off", "reasoning_level": "off", "context_window": 50_000}}}),
     );
     let s = r.shown(3100);
-    assert_eq!((s.ctx.as_str(), s.ratio), ("100k / 50.0k · 200.0%", Some(2.0)), "{s:?}");
+    assert_eq!((s.ctx.as_str(), s.ratio), ("100k of 50.0k tokens", Some(2.0)), "{s:?}");
     assert_eq!((crate::rail_stats::fill(s.ratio), crate::rail_stats::fill(Some(0.5))), (1.0, 0.5), "the bar's fill, bounded");
     assert_eq!(r.m.lives[L].stats.context_ratio(), Some(2.0), "the main section's and the strip's share");
 }
