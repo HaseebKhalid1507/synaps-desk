@@ -299,6 +299,13 @@ impl Stats {
         let model = self.view.as_ref().map(|v| v.model.as_str());
         let (opened, confirmed) = (self.pace.opened, self.pace.confirmed_rev);
         self.pace.on_event(ev, raw, ts, now, model);
+        // A call timed: the model's peak, the dial's range ([`crate::dial::note`]).
+        if self.pace.confirmed_rev != confirmed
+            && let crate::pace::Latest::Timed(r) = self.pace.latest
+            && let Some(m) = model
+        {
+            crate::dial::note(m, r, now);
+        }
         if self.pace.confirmed_rev != confirmed
             && let Some(total) = self.pace.confirmed.map(prompt).filter(|&t| t > 0)
         {

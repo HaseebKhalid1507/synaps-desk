@@ -64,11 +64,13 @@ impl Render for Shell {
         // reuses its cache, and a beat's. Painted first, it holds the flag
         // for each mouse event first too.
         let fx = self.fx.clone();
+        let app = self.app.downgrade();
         let meter = canvas(
             |_, _, _| {},
             move |_, _, window, _| {
                 fx.window_paints.set(fx.window_paints.get() + 1);
                 crate::motion::hold_on_input(window);
+                crate::scrollbar::watch_releases(window, app.clone());
             },
         )
         .absolute()

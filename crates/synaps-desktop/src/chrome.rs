@@ -10,6 +10,7 @@ use gpui_kit::*;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::time::Duration;
 
 use crate::app::{AppView, EdgeDrag, STRIP, Side, ToggleRail, ToggleRight, count, display, mono, section, tbtn};
 use crate::fonts::TextPx as _;
@@ -25,9 +26,10 @@ use crate::theme::{self, Palette};
 /// Left inset of the layout before the rail. The mark strip that used to
 /// sit here is gone; the connection disc is in the top bar.
 pub(crate) const MARK: f32 = 0.;
-/// Context-gauge segments (the folded panel's upright gauge: `STRIP_SEGMENTS`).
-const SEGMENTS: usize = 48;
+/// The folded panel's upright context gauge.
 const STRIP_SEGMENTS: usize = 24;
+/// The Prompt cache plate's wipe, WARM to COLD and back.
+pub(crate) const CACHE_WIPE: Duration = Duration::from_millis(320);
 /// The gauge turns `error_color` from here (the TUI's `context_bar_color`).
 const HOT: f64 = 0.75;
 /// Files listed before "+N more".
@@ -109,15 +111,6 @@ fn gauge_color(ratio: Option<f64>, p: &Palette) -> Hsla {
         r if r < HOT => p.run_mark_ch,
         _ => p.err_mark_ch,
     }
-}
-
-fn kv(key: &'static str, value: impl Into<SharedString>, big: bool, color: Hsla, p: &Palette) -> impl IntoElement {
-    let value = value.into();
-    v_flex().gap(px(5.)).child(display(key, size::D_S, p.dim_ch)).child(if big {
-        display(value, 17., color).into_any_element()
-    } else {
-        mono(value, 13., color).into_any_element()
-    })
 }
 
 pub(crate) fn now_secs() -> i64 {
@@ -1365,7 +1358,7 @@ impl AppView {
                 h_flex()
                     .h_full()
                     .child(self.render_right(w, p, cx))
-                    .child(self.bars.right.bar(crate::scrollbar::Ground::Chrome))
+                    .child(self.bars.right.bar(crate::scrollbar::Ground::Chrome).slim())
                     .into_any_element()
             }
         };
@@ -2393,239 +2386,265 @@ impl AppView {
     }
 
     pub(crate) fn render_right(&self, width: f32, p: &Palette, cx: &Context<Self>) -> impl IntoElement {
-        let s = &self.model.lives[self.panes.cur.live].stats;
+        use crate::rail_stats::statement as st;
+        let live = self.panes.cur.live;
+        let s = &self.model.lives[live].stats;
         // Detached: the last numbers seen, in the dim roles and labelled,
         // not live. A cached tab whose attach is on its way: the same, as
         // last seen.
-        let detached = s.detached && self.model.lives[self.panes.cur.live].active.is_none();
+        let detached = s.detached && self.model.lives[live].active.is_none();
         let cached = !detached && self.opening();
         let (frame, faded) = (p, p.faded());
         let p = if detached || cached { &faded } else { p };
-        let window = s.view.as_ref().map(|v| v.context_window).filter(|&w| w > 0);
-        let ratio = s.context_ratio();
-        let filled = ratio.map(|r| ((r * SEGMENTS as f64).round() as usize).min(SEGMENTS)).unwrap_or(0);
-        let hot = ratio.is_some_and(|r| r >= HOT);
         let fx = &self.fx;
-        let bar = self.gauge_bar(METER, ratio, p);
-        let mut segs = h_flex().gap(px(2.)).h(px(8.)).mt(px(20.));
-        for i in 0..SEGMENTS {
-            segs = segs.child(div().flex_1().h_full().bg(fx.segment(METER | 2, filled, i, p.edge, bar)));
-        }
+        let pad = st::pad(width);
         // Changed numbers afterglow (motion.md §6.6).
         let glow = |n: u64, v: &str, c: Hsla| fx.glow(GLOW | n, vhash(v), c);
-        let scale: SharedString = match (s.context, window) {
-            (Some(c), Some(w)) => format!("{} of {} tokens", compact(c), compact(w)).into(),
-            // As LIVE says it: no call's prompt measured (none seen, or
-            // none told apart), not "no call".
-            (None, Some(w)) => format!("— of {} tokens · not measured", compact(w)).into(),
-            _ => "the daemon has not sent a window size".into(),
+        // Statement: a section is its rule, its padding, its title line.
+        let sec = |rule: bool| {
+            v_flex()
+                .px(px(pad))
+                .pt(px(crate::rail_stats::PAD_T))
+                .pb(px(crate::rail_stats::PAD_B))
+                .when(rule, |d| d.border_t_1().border_color(frame.hair))
         };
-        let context = v_flex()
-            .px(px(24.))
-            .pt(px(24.))
-            .pb(px(26.))
+        let dash = || SharedString::from("—");
+        // The head: whose numbers (split.md §6, A12: the session behind them,
+        // the focused pane's store, on a worker or Settings tab too, and
+        // the cells of the panes that show it, Shady #44 L6), the model,
+        // the panel's fold.
+        let (title, lit) = self.numbers_session();
+        let model = s.view.as_ref().map(|v| SharedString::from(v.model.rsplit_once('/').map_or(v.model.as_str(), |(_, m)| m).to_string()));
+        let head = h_flex()
+            .h(px(36.))
+            .px(px(pad))
+            .gap(px(10.))
+            .items_center()
             .border_b_1()
-            .border_color(p.hair)
-            .child(h_flex().items_center().child(section(label::CONTEXT, p)).child(div().flex_1()).child(fold(
-                "right-fold",
-                "›",
-                "Hide context, tokens and files",
-                false,
-                p,
-                cx,
-            )))
-            // Whose numbers (split.md §6, A12): the session behind them (the
-            // focused pane's store, on a worker or Settings tab too), its
-            // title, and the cells of the panes that show it (Shady #44 L6).
+            .border_color(frame.hair)
             .when(self.panes.split(), |d| {
-                let (title, lit) = self.numbers_session();
-                d.child(
-                    h_flex()
-                        .mt(px(6.))
-                        .gap(px(8.))
-                        .items_center()
-                        .debug_selector(|| "right-pane-map".into())
-                        .child(self.pane_map(13., 9., move |id| lit.contains(&id), false, p, cx))
-                        .child(
-                            mono(title, 12., p.prose)
-                                .debug_selector(|| "right-pane-title".into())
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis(),
-                        ),
-                )
+                d.child(div().flex_none().debug_selector(|| "right-pane-map".into()).child(self.pane_map(
+                    13.,
+                    9.,
+                    move |id| lit.contains(&id),
+                    false,
+                    p,
+                    cx,
+                )))
             })
             .child(
-                h_flex()
-                    .mt(px(20.))
-                    .items_end()
-                    .child(match ratio {
-                        // Bottom-aligned with the `%` lifted onto the
-                        // number's baseline (GPUI flex has no text baseline).
-                        Some(r) => h_flex()
-                            .items_end()
-                            .gap(px(3.))
-                            .child({
-                                let v = format!("{:.1}", r * 100.0);
-                                let c = glow(1, &v, if hot { p.err_ch } else { p.ink });
-                                let shown = v.clone();
-                                display(v, 46., c).line_height(px(46.)).debug_selector(move || format!("context-pct {shown}"))
-                            })
-                            .child(display("%", 16., p.dim_ch).line_height(px(16.)).pb(px(5.)))
-                            .into_any_element(),
-                        None => display("—", 46., p.dim_ch).into_any_element(),
-                    })
-                    .child(div().flex_1())
-                    .when_some(window, |d, w| {
-                        let v = compact(w);
-                        let c = glow(2, &v, p.prose_ch);
-                        d.child(v_flex().items_end().gap(px(5.)).child(display(label::WINDOW, size::D_S, p.dim_ch)).child(mono(v, 13., c)))
-                    }),
+                mono(title, size::META, p.prose_ch)
+                    .debug_selector(|| "right-pane-title".into())
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis(),
             )
-            .child(segs)
-            .child({
-                let shown = scale.clone();
-                mono(scale, size::META, if hot { p.err_ch } else { p.dim_ch })
-                    .mt(px(9.))
-                    .debug_selector(move || format!("context-scale {shown}"))
-            });
-        let t = s.tokens;
-        let dash = || SharedString::from("—");
-        let num = |f: fn(&crate::stats::Tokens) -> u64| t.as_ref().map(|t| SharedString::from(compact(f(t)))).unwrap_or_else(dash);
-        let hit = t.and_then(|t| t.cache_hit()).map(|h| SharedString::from(format!("{:.1}%", h * 100.0))).unwrap_or_else(dash);
-        let cost = s.cost.map(|c| SharedString::from(format!("${c:.2}"))).unwrap_or_else(dash);
-        let tokens = v_flex()
-            .px(px(24.))
-            .pt(px(24.))
-            .pb(px(26.))
-            .border_b_1()
-            .border_color(p.hair)
-            // COST is the daemon's whole spend: the keep-warm pings' in it,
-            // said so when they cost anything (their tokens are not in the
-            // tokens above).
+            .child(div().flex_1())
+            .children(model.map(|m| mono(m, size::META, p.dim_ch).min_w_0().overflow_hidden().text_ellipsis()))
             .child(
-                h_flex()
+                div()
+                    .id("right-fold")
+                    .size(px(20.))
+                    .flex()
+                    .flex_none()
                     .items_center()
-                    .child(section(label::TOKENS, p).flex_none())
-                    .child(div().flex_1())
-                    .when(s.keepwarm_cost().is_some(), |d| {
-                        d.child(crate::rail_stats::caption(crate::rail_stats::COST_NOTE, "tokens-note", p))
-                    }),
-            )
-            .child(
-                h_flex()
-                    .mt(px(20.))
-                    .child(div().flex_1().child({
-                        let v = num(|t| t.input);
-                        kv(label::IN, v.clone(), false, glow(3, &v, p.ink), p)
-                    }))
-                    .child(div().flex_1().child({
-                        let v = num(|t| t.output);
-                        kv(label::OUT, v.clone(), false, glow(4, &v, p.ink), p)
-                    }))
-                    .child(div().flex_1().child({
-                        let v = num(|t| t.cache_read);
-                        kv(label::CACHE, v.clone(), false, glow(5, &v, p.ink), p)
-                    }))
-                    .child(div().flex_1().child({
-                        let v = num(|t| t.cache_creation);
-                        kv(label::WRITE, v.clone(), false, glow(6, &v, p.ink), p)
-                    })),
-            )
-            .child(
-                h_flex().mt(px(22.)).child(div().flex_1().child(kv(label::CACHE_HIT, hit.clone(), true, glow(7, &hit, p.ink), p))).child({
-                    let shown = cost.clone();
-                    div().flex_1().debug_selector(move || format!("tokens-cost {shown}")).child(kv(
-                        label::COST,
-                        cost.clone(),
-                        true,
-                        glow(8, &cost, p.cost_ch),
-                        p,
-                    ))
-                }),
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(mono("›", size::META, p.dim_ch))
+                    .hover(|d| d.bg(frame.raised))
+                    .tooltip(move |window, cx| crate::overlay::tip_key("Hide the panel", &ToggleRight, window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_panel(false, cx))),
             );
-        // The prompt cache's countdown and keep-warm (`crate::warm`): once
-        // either answer has come, from a daemon that answers the cache
-        // query (one without it: no section, whatever a store kept; one
-        // that refused it: its keep-warm, and `—`).
+        // Prompt cache (`crate::warm`): once either answer has come, from a
+        // daemon that answers the cache query (one without it: no section,
+        // whatever a store kept; one that refused it: its keep-warm, and
+        // `—`). The state is its headline.
         let asked = self.model.expiry_query;
         let cache = (self.model.cache_expiry && (s.warm.is_some() || s.expiry.is_some())).then(|| {
             let now = crate::warm::Moment::now();
             let w = s.warm.as_ref();
             let e = s.expiry.as_ref().filter(|_| asked);
-            let exp = crate::warm::expires(e, asked, now);
-            let exp_c = match exp.tone {
-                crate::warm::Tone::Ink => p.ink,
-                crate::warm::Tone::Warn => p.warn_ch,
-                crate::warm::Tone::Dim => p.dim_ch,
+            let hl = crate::warm::headline(e, asked, now);
+            // The answer's reading, as the panel's tests name it.
+            let reading = crate::warm::expires(e, asked, now).text;
+            crate::rail_stats::facts::begin("cache");
+            crate::rail_stats::facts::drawn("right-cache-state", None, &format!("{:?}", hl.word));
+            if let Some(l) = &hl.lead {
+                crate::rail_stats::facts::drawn("right-cache-left", None, l);
+            }
+            let wash = self.cache_wash(live, hl.word);
+            let warm = hl.word == crate::warm::Word::Warm;
+            let lit = if warm { wash >= 1. } else { wash > 0. };
+            let (word, color) = match hl.word {
+                crate::warm::Word::Warm => ("W A R M", p.acc),
+                crate::warm::Word::Cold => ("C O L D", p.ink),
+                crate::warm::Word::Unknown => ("—", p.dim_ch),
             };
-            let dash = || "—".to_string();
-            let ping = w.and_then(|w| w.ping_in(now)).map_or_else(dash, crate::warm::clock);
-            let spent = w.map_or_else(dash, |w| format!("${:.4}", w.spent));
-            let text = exp.text.clone();
-            let expires = div().flex_1().id("right-cache-expires").debug_selector(move || format!("right-cache-expires {text}")).child(kv(
-                label::EXPIRES,
-                exp.text,
-                true,
-                exp_c,
-                p,
-            ));
-            let expires = match exp.tip {
-                Some(tip) => expires.tooltip(move |window, cx| crate::overlay::tip(tip.clone(), window, cx)).into_any_element(),
-                None => expires.into_any_element(),
+            let lamp = match (lit, hl.word) {
+                (true, _) => div().size(px(12.)).flex_none().bg(p.acc),
+                (false, crate::warm::Word::Cold) => div().size(px(12.)).flex_none().border_2().border_color(p.ink),
+                (false, _) => div().size(px(12.)).flex_none().border_1().border_color(p.dim_ch),
             };
-            v_flex()
+            let state = hl.word;
+            let plate = h_flex()
+                .id("right-cache-plate")
+                .relative()
+                .mt(px(12.))
+                .h(px(32.))
+                .px(px(10.))
+                .gap(px(10.))
+                .items_center()
+                .debug_selector(move || format!("right-cache-expires {reading}"))
+                // The wash: the accent's soft fill, wiped on or off once.
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .w(relative(wash))
+                        .bg(p.acc_soft)
+                        .debug_selector(move || format!("right-cache-wash {wash:.2}")),
+                )
+                .child(lamp)
+                .child(display(word, 20., color).debug_selector(move || format!("right-cache-state {state:?}")))
+                .when_some(hl.tip.clone(), |d, tip| d.tooltip(move |window, cx| crate::overlay::tip(tip.clone(), window, cx)));
+            let under = match (&hl.lead, &hl.why) {
+                (Some(lead), _) => {
+                    let (lead, of) = (lead.clone(), hl.of.clone());
+                    let sel = format!("right-cache-left {lead}");
+                    Some(
+                        h_flex()
+                            .mt(px(8.))
+                            .gap(px(12.))
+                            .items_baseline()
+                            .flex_wrap()
+                            .debug_selector(move || sel.clone())
+                            .child(mono(lead, 20., if warm { p.ink } else { p.dim_ch }))
+                            .children(of.map(|o| mono(o, size::META, p.dim_ch))),
+                    )
+                }
+                (None, Some((why, tone))) => {
+                    let c = match tone {
+                        crate::warm::Tone::Warn => p.warn_ch,
+                        _ => p.dim_ch,
+                    };
+                    let (sel, why) = (format!("right-cache-why {why}"), why.clone());
+                    Some(div().mt(px(8.)).debug_selector(move || sel.clone()).child(st::note(why, c)))
+                }
+                (None, None) => None,
+            };
+            // The drain: 24 segments, lit to what is left of the TTL; it
+            // steps, never animates.
+            let drain = hl.drain.map(|f| {
+                let on = (f * 24.).round() as usize;
+                let mut d = h_flex().mt(px(10.)).h(px(6.)).gap(px(2.)).debug_selector(move || format!("right-cache-drain {on}"));
+                for i in 0..24 {
+                    d = d.child(div().flex_1().h_full().bg(if i < on { p.acc } else { p.edge }));
+                }
+                d
+            });
+            let ping = w.and_then(|w| w.ping_in(now)).map_or_else(|| "—".to_string(), crate::warm::clock);
+            let spent = w.map_or_else(|| "—".to_string(), |w| format!("${:.4}", w.spent));
+            let (mode, pings) =
+                (w.map_or_else(|| "—".to_string(), crate::warm::mode_line), w.map_or_else(|| "—".to_string(), |w| w.pings.to_string()));
+            let cols =
+                st::fit(width, &[(label::KEEP_WARM, &mode), (label::NEXT_PING, &ping), (label::PINGS, &pings), (label::SPENT, &spent)]);
+
+            let rows = vec![
+                st::row(label::KEEP_WARM, mode, p.prose_ch, "right-cache-mode", p),
+                st::row(label::NEXT_PING, ping, p.prose_ch, "right-cache-ping", p),
+                st::row(label::PINGS, pings, p.prose_ch, "right-cache-pings", p),
+                st::row(label::SPENT, spent, p.cost_ch, "right-cache-spent", p),
+            ];
+            sec(true)
                 .debug_selector(|| "right-cache".into())
-                .px(px(24.))
-                .pt(px(24.))
-                .pb(px(26.))
-                .border_b_1()
-                .border_color(p.hair)
-                .child(section(label::PROMPT_CACHE, p))
-                .child(h_flex().mt(px(20.)).child(expires).child({
-                    let ttl = div().flex_1().child(kv(label::TTL, e.and_then(crate::warm::ttl_line).unwrap_or_else(dash), false, p.ink, p));
-                    match e.and_then(crate::warm::ttl_tip) {
-                        Some(tip) => ttl
-                            .id("right-cache-ttl")
-                            .tooltip(move |window, cx| crate::overlay::tip(tip.clone(), window, cx))
-                            .into_any_element(),
-                        None => ttl.into_any_element(),
-                    }
-                }))
-                .child(
-                    h_flex()
-                        .mt(px(22.))
-                        .child(div().flex_1().child(kv(label::KEEP_WARM, w.map_or_else(dash, crate::warm::mode_line), false, p.ink, p)))
-                        .child(div().flex_1().child(kv(label::PINGS, w.map_or_else(dash, |w| w.pings.to_string()), false, p.ink, p))),
-                )
-                .child(
-                    h_flex()
-                        .mt(px(22.))
-                        .child(div().flex_1().child(kv(label::SPENT, spent, false, p.cost_ch, p)))
-                        .child(div().flex_1().child(kv(label::NEXT_PING, ping, false, p.ink, p))),
-                )
+                .child(st::head(if width < 280. { label::CACHE } else { label::PROMPT_CACHE }, None, p))
+                .child(plate)
+                .children(drain)
+                .children(under)
+                .child(div().mt(px(10.)).child(st::columns(rows, cols)))
         });
+        // Session: the totals, each once; the spend leads, said once to
+        // hold the keep-warm pings' (their tokens are not in the tokens).
+        let t = s.tokens;
+        let num = |f: fn(&crate::stats::Tokens) -> u64| t.as_ref().map(|t| compact(f(t))).unwrap_or_else(|| "—".into());
+        let hit = t.and_then(|t| t.cache_hit()).map(|h| format!("{:.1}%", h * 100.0)).unwrap_or_else(|| "—".into());
+        let cost = s.cost.map(|c| format!("${c:.2}"));
+        let total = t.map_or_else(|| "—".into(), |t| compact(t.input + t.output + t.cache_read + t.cache_creation));
+        let (requests, tools) = (s.contents.requests.to_string(), s.contents.tool_calls.to_string());
+        let [i, o, r, wr] = [num(|t| t.input), num(|t| t.output), num(|t| t.cache_read), num(|t| t.cache_creation)];
+        let cols = st::fit(
+            width,
+            &[(label::TOKENS, &total), (label::CACHE_HIT, &hit), (label::REQUESTS, &requests), (label::TOOLS, &tools), (label::CACHE, &r)],
+        );
+        crate::rail_stats::facts::begin("session");
+        crate::rail_stats::facts::drawn("session-cost", None, cost.as_deref().unwrap_or("—"));
+        let lead = match cost {
+            Some(c) => {
+                let shown = c.clone();
+                mono(c.clone(), st::VALUE, glow(8, &c, p.cost_ch)).debug_selector(move || format!("session-cost {shown}"))
+            }
+            None => mono(dash(), st::VALUE, p.dim_ch).debug_selector(|| "session-cost —".into()),
+        };
+        let rows = vec![
+            div().child(st::row(label::TOKENS, total.clone(), glow(9, &total, p.prose_ch), "session-tokens", p)),
+            div().child(st::row(label::CACHE_HIT, hit.clone(), glow(7, &hit, p.prose_ch), "session-hit", p)),
+            div().child(st::row(label::REQUESTS, requests, p.prose_ch, "session-requests", p).id("live-requests").tooltip(|window, cx| {
+                crate::overlay::tip(
+                    "Model calls in this conversation's history: its assistant messages, since its last compaction",
+                    window,
+                    cx,
+                )
+            })),
+            div().child(st::row(label::TOOLS, tools, p.prose_ch, "session-tools", p).id("live-tools").tooltip(|window, cx| {
+                crate::overlay::tip("Tool calls in this conversation's history, since its last compaction", window, cx)
+            })),
+            div().child(st::row(label::IN, i.clone(), glow(3, &i, p.prose_ch), "session-in", p)),
+            div().child(st::row(label::OUT, o.clone(), glow(4, &o, p.prose_ch), "session-out", p)),
+            div().child(st::row(label::CACHE, r.clone(), glow(5, &r, p.prose_ch), "session-cache", p)),
+            div().child(st::row(label::WRITE, wr.clone(), glow(6, &wr, p.prose_ch), "session-write", p)),
+        ];
+        let session = sec(true)
+            .debug_selector(|| "right-session".into())
+            .child(st::head(label::SESSION, Some(lead.flex_none()), p))
+            .child(div().mt(px(10.)).child(st::columns(rows, cols)))
+            .when(s.keepwarm_cost().is_some(), |d| {
+                crate::rail_stats::facts::drawn("session-note", None, crate::rail_stats::COST_NOTE);
+                d.child(
+                    div()
+                        .mt(px(10.))
+                        .debug_selector(|| format!("session-note {}", crate::rail_stats::COST_NOTE))
+                        .child(st::note(crate::rail_stats::COST_NOTE, p.dim_ch)),
+                )
+            });
+        self.rail_frame();
+        let upper = self.render_agent(cards_spec::block::Slot::Upper, width, p, cx);
+        let end = self.render_agent(cards_spec::block::Slot::End, width, p, cx);
+        self.rail_retire();
         let ledger = &s.files;
         let (added, removed) = ledger.totals();
         // An estimate is never shown as an exact count (`files::changed_lines`).
         let tilde = |approx: bool| if approx { "~" } else { "" };
         let approx = tilde(ledger.approx());
-        let mut files = v_flex()
+        // After the agent's upper slot, its rule is the slot's.
+        let mut files = sec(upper.is_none())
             .debug_selector(|| "right-files".into())
-            .px(px(24.))
-            .pt(px(24.))
-            .pb(px(26.))
-            .child(h_flex().items_end().child(section(label::FILES, p)).child(div().flex_1()).when(added + removed > 0, |d| {
-                d.child(h_flex().gap(px(8.)).child(mono(format!("{approx}+{added}"), size::META, p.ok_ch)).child(mono(
-                    format!("−{removed}"),
-                    size::META,
-                    p.err_ch,
-                )))
-            }))
+            .child(st::head(
+                label::FILES,
+                (added + removed > 0).then(|| {
+                    h_flex().flex_none().gap(px(8.)).child(mono(format!("{approx}+{added}"), size::META, p.ok_ch)).child(mono(
+                        format!("−{removed}"),
+                        size::META,
+                        p.err_ch,
+                    ))
+                }),
+                p,
+            ))
             // The session's folder (design.md §8.18): the paths under it are
             // relative to it. Cut from the left, so its leaf stays.
-            .when_some(self.session_cwd(((width - 48.) / (12. * 0.6)).floor() as usize), |d, (cwd, whole)| {
+            .when_some(self.session_cwd(((width - 2. * pad) / (12. * 0.6)).floor() as usize), |d, (cwd, whole)| {
                 d.child(
                     mono(cwd, 12., p.prose_ch)
                         .id("files-cwd")
@@ -2734,10 +2753,6 @@ impl AppView {
                 files = files.child(mono(format!("+{} more", shell.len() - FILES_SHOWN), size::META, p.dim_ch).mt(px(6.)));
             }
         }
-        self.rail_frame();
-        let upper = self.render_agent(cards_spec::block::Slot::Upper, width, p, cx);
-        let end = self.render_agent(cards_spec::block::Slot::End, width, p, cx);
-        self.rail_retire();
         let panel = v_flex()
             .id("right")
             .w(px(width))
@@ -2751,7 +2766,7 @@ impl AppView {
                 let p = frame;
                 d.child(
                     h_flex()
-                        .px(px(24.))
+                        .px(px(pad))
                         .py(px(10.))
                         .gap(px(10.))
                         .border_b_1()
@@ -2761,21 +2776,50 @@ impl AppView {
                             size::D_S,
                             if cached { p.dim_ch } else { p.warn_ch },
                         ))
-                        .child(mono(if cached { "as last seen · opening…" } else { "last numbers seen" }, size::META, p.dim_ch)),
+                        .child(st::note(if cached { "as last seen · opening…" } else { "last numbers seen" }, p.dim_ch)),
                 )
             })
-            .child(context)
-            .child(tokens)
-            // The LIVE section (`crate::rail_stats`): its place, drawn by
-            // the window's root, above Prompt cache.
-            .child(self.live_slot(self.panes.cur.live, detached || cached))
+            .child(head)
+            // NOW and CONTEXT (`crate::rail_stats`): their place, drawn by
+            // the window's root.
+            .child(self.live_slot(live, detached || cached, width))
             .children(cache)
+            .child(session)
             // The agent's sections (blocks.md §4, decision 1): `upper`
-            // between Prompt cache and Files, `end` after Files.
-            .children(upper)
+            // after Session, directly above Files (its own rule above it);
+            // `end` after Files.
+            .children(upper.map(|u| div().border_t_1().border_color(frame.hair).child(u)))
             .child(files)
             .children(end);
         crate::agent_rail_view::KeepY::new(panel.into_any_element(), &self.agent_rail, &self.bars.right.scroll, self.fx.now())
+    }
+
+    /// The Prompt cache plate's wash for store `live` now showing `word`:
+    /// 1 washed (WARM), 0 not; across a flip to or from WARM, one 320 ms
+    /// wipe (ease out; Reduced and Off: at once). A tab's other store, or
+    /// the first sight of one, does not wipe.
+    fn cache_wash(&self, live: crate::live::LiveId, word: crate::warm::Word) -> f32 {
+        use crate::warm::Word;
+        let now = self.fx.now();
+        let (was, since) = match self.cache_seen.get() {
+            Some((l, w, _, _)) if l == live && w != word => (w, Some(now)),
+            Some((l, w, prev, at)) if l == live && w == word => (prev, Some(at)),
+            _ => (word, None),
+        };
+        self.cache_seen.set(Some((live, word, was, since.unwrap_or(now))));
+        let flips = (was == Word::Warm) != (word == Word::Warm);
+        let k = if flips {
+            self.fx.shot(since, Duration::ZERO, CACHE_WIPE, &crate::motion::ease::OUT, crate::motion::Kind::Spatial)
+        } else {
+            1.
+        };
+        if word == Word::Warm {
+            k
+        } else if flips {
+            1. - k
+        } else {
+            0.
+        }
     }
 
     /// The theme picker: SYNAPS CONFIG (follow the TUI's `theme =`, the

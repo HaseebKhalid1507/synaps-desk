@@ -730,6 +730,9 @@ impl AssetSource for Sprites {
         if path.starts_with("lock/") {
             return Ok(crate::lock::svg(path).map(|s| Cow::Owned(s.into_bytes())));
         }
+        if path.starts_with("dial/") {
+            return Ok(crate::dial::svg(path).map(|s| Cow::Owned(s.into_bytes())));
+        }
         if path == RESET {
             return Ok(Some(Cow::Borrowed(RESET_SVG.as_bytes())));
         }

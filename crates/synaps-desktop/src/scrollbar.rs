@@ -48,6 +48,13 @@ const END: f32 = 2.;
 /// (16 px), so it never covers the reading column.
 const SLOP: f32 = 2.;
 pub(crate) const MIN_THUMB: f32 = 24.;
+/// A slim bar (the right panel's, rail-redesign §8): 3 px at rest, 6 px
+/// with the pointer within 14 px of the edge, 2 px in from it; neutral at
+/// rest, the focus colour only while dragged.
+pub(crate) const SLIM_THIN: f32 = 3.;
+pub(crate) const SLIM_WIDE: f32 = 6.;
+const SLIM_EDGE: f32 = 2.;
+const SLIM_REACH: f32 = 14.;
 /// How long a bar stays after a scroll.
 pub(crate) const LINGER: Duration = Duration::from_secs(1);
 
@@ -211,14 +218,20 @@ fn place(axis: Axis, at: f32, keep: Point<Pixels>) -> Point<Pixels> {
 
 /// The track (its full length, `width` across) along the viewport's right
 /// or bottom edge.
+#[cfg(test)]
 pub(crate) fn lane(axis: Axis, vp: Bounds<Pixels>, width: f32) -> Bounds<Pixels> {
+    lane_in(axis, vp, width, EDGE)
+}
+
+/// [`lane`], `edge` px in from the viewport's edge.
+pub(crate) fn lane_in(axis: Axis, vp: Bounds<Pixels>, width: f32, edge: f32) -> Bounds<Pixels> {
     let w = px(width);
     match axis {
         Axis::Vertical => {
-            Bounds::new(point(vp.right() - px(EDGE) - w, vp.top() + px(END)), size(w, (vp.size.height - px(2. * END)).max(px(0.))))
+            Bounds::new(point(vp.right() - px(edge) - w, vp.top() + px(END)), size(w, (vp.size.height - px(2. * END)).max(px(0.))))
         }
         Axis::Horizontal => {
-            Bounds::new(point(vp.left() + px(END), vp.bottom() - px(EDGE) - w), size((vp.size.width - px(2. * END)).max(px(0.)), w))
+            Bounds::new(point(vp.left() + px(END), vp.bottom() - px(edge) - w), size((vp.size.width - px(2. * END)).max(px(0.)), w))
         }
     }
 }
@@ -232,8 +245,14 @@ pub(crate) fn thumb_rect(axis: Axis, lane: Bounds<Pixels>, t: Thumb) -> Bounds<P
 }
 
 /// Where the pointer is taken while the bar shows.
+#[cfg(test)]
 pub(crate) fn strip(axis: Axis, vp: Bounds<Pixels>) -> Bounds<Pixels> {
-    let across = px(EDGE + WIDE + SLOP);
+    strip_of(axis, vp, EDGE + WIDE + SLOP)
+}
+
+/// [`strip`], `across` px wide.
+fn strip_of(axis: Axis, vp: Bounds<Pixels>, across: f32) -> Bounds<Pixels> {
+    let across = px(across);
     match axis {
         Axis::Vertical => Bounds::new(point(vp.right() - across, vp.top()), size(across, vp.size.height)),
         Axis::Horizontal => Bounds::new(point(vp.left(), vp.bottom() - across), size(vp.size.width, across)),
@@ -430,6 +449,26 @@ impl BarState {
         std::mem::take(&mut self.0.borrow_mut().thumbs)
     }
 
+    /// A drag whose release it never heard (its pane not painted when the
+    /// button came up, the release taken before it): over, where it was.
+    /// Whether one was.
+    pub(crate) fn release_stale(&self) -> bool {
+        let mut s = self.0.borrow_mut();
+        if s.grab.is_none() {
+            return false;
+        }
+        let end = s.end();
+        drop(s);
+        end.into_iter().for_each(|f| f());
+        true
+    }
+
+    /// Tests: a drag is on.
+    #[cfg(test)]
+    pub(crate) fn dragging(&self) -> bool {
+        self.0.borrow().grab.is_some()
+    }
+
     /// Its target goes (another list takes its place): a drag ends on it,
     /// and nothing of where its thumb was carries over.
     pub(crate) fn release(&self) {
@@ -584,6 +623,57 @@ pub(crate) struct Bars {
     pub palette: BarState,
 }
 
+impl Bars {
+    /// Every bar's drag whose release it never heard ([`BarState::release_stale`]):
+    /// whether one was.
+    pub(crate) fn release_stale(&self) -> bool {
+        let all =
+            [&self.transcript, &self.rail, &self.right.bar, &self.picker.bar, &self.settings, &self.prompt.bar, &self.usage, &self.palette];
+        all.iter().fold(false, |any, b| b.release_stale() | any)
+    }
+}
+
+thread_local! {
+    /// A bar's thumb was taken since the window's root last looked.
+    static GRABBED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The window's root, first in every mouse event's capture phase (its
+/// paint is every frame's, never a cached one's, so its listeners always
+/// stand): a left button's release, or a move with it up, while a thumb is
+/// held ends, once the event is through (each bar's own release first),
+/// any drag still on: one whose bar wasn't painted to hear it (its panel
+/// folding, say) would otherwise stay on, drawn wide in the focus colour,
+/// until the pointer next moved over the window (the right panel's thumb
+/// in Haseeb's still of 2 Dec).
+pub(crate) fn watch_releases(window: &mut Window, app: WeakEntity<crate::app::AppView>) {
+    fn end(app: &WeakEntity<crate::app::AppView>, cx: &mut App) {
+        if GRABBED.with(|g| g.replace(false)) {
+            let app = app.clone();
+            cx.defer(move |cx| {
+                let _ = app.update(cx, |a, cx| {
+                    if a.bars.release_stale() {
+                        cx.notify();
+                    }
+                });
+            });
+        }
+    }
+    window.on_mouse_event({
+        let app = app.clone();
+        move |e: &MouseUpEvent, phase, _, cx| {
+            if phase.capture() && e.button == MouseButton::Left {
+                end(&app, cx);
+            }
+        }
+    });
+    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+        if phase.capture() && e.pressed_button != Some(MouseButton::Left) {
+            end(&app, cx);
+        }
+    });
+}
+
 /// A bar over `scroll`.
 pub(crate) struct Bar<S: Scrolled> {
     scroll: S,
@@ -596,6 +686,8 @@ pub(crate) struct Bar<S: Scrolled> {
     /// Held where it was last drawn from settled rows ([`Bar::still`]).
     still: bool,
     focus: Option<FocusHandle>,
+    /// The slim bar's sizes ([`SLIM_THIN`]).
+    slim: bool,
     #[cfg(all(test, unix))]
     tag: f32,
 }
@@ -611,9 +703,23 @@ impl<S: Scrolled> Bar<S> {
             instant: false,
             still: false,
             focus: None,
+            slim: false,
             #[cfg(all(test, unix))]
             tag: 0.,
         }
+    }
+
+    /// The slim bar: [`SLIM_THIN`] at rest, [`SLIM_WIDE`] under the
+    /// pointer or dragged, [`SLIM_EDGE`] in from the edge, taking the
+    /// pointer [`SLIM_REACH`] px in.
+    pub(crate) fn slim(mut self) -> Self {
+        self.slim = true;
+        self
+    }
+
+    /// Its thumb's widths at rest and wide, its edge inset, and its strip.
+    fn dims(&self) -> (f32, f32, f32, f32) {
+        if self.slim { (SLIM_THIN, SLIM_WIDE, SLIM_EDGE, SLIM_REACH) } else { (THIN, WIDE, EDGE, EDGE + WIDE + SLOP) }
     }
 
     /// Tests: noted with each frame in its log ([`BarState::thumbs`]).
@@ -725,10 +831,11 @@ impl<S: Scrolled> IntoElement for Bar<S> {
 
 impl<S: Scrolled> Bar<S> {
     fn prepaint(self, window: &mut Window, cx: &mut App) -> Option<Frame<S>> {
+        let (thin, wide, edge, reach) = self.dims();
         let mut st = self.state.0.borrow_mut();
         let vp = self.scroll.viewport();
         let axis = self.axis;
-        let lane0 = lane(axis, vp, WIDE);
+        let lane0 = lane_in(axis, vp, wide, edge);
         let mut geo =
             Geo { track: length(axis, lane0.size), view: length(axis, vp.size), content: length(axis, self.scroll.content()), warp: None };
         let offset = self.scroll.offset();
@@ -799,14 +906,14 @@ impl<S: Scrolled> Bar<S> {
             thumb.start = st.held;
         }
         let (strip_hit, thumb_hit) = if look.0 {
-            let s = window.insert_hitbox(strip(axis, vp), HitboxBehavior::BlockMouseExceptScroll);
+            let s = window.insert_hitbox(strip_of(axis, vp, reach), HitboxBehavior::BlockMouseExceptScroll);
             let t = window.insert_hitbox(thumb_rect(axis, lane0, thumb), HitboxBehavior::Normal);
             (Some(s), Some(t))
         } else {
             (None, None)
         };
         let pane = window.insert_hitbox(vp, HitboxBehavior::Normal);
-        let drawn = lane(axis, vp, if look.1 { WIDE } else { THIN });
+        let drawn = lane_in(axis, vp, if look.1 { wide } else { thin }, edge);
         #[cfg(all(test, unix))]
         st.thumbs.push((rect4(vp), self.tag, look.0.then(|| rect4(thumb_rect(axis, drawn, thumb)))));
         drop(st);
@@ -987,6 +1094,7 @@ impl<S: Scrolled> Frame<S> {
                     scroll.drag(true);
                     let mut s = state.0.borrow_mut();
                     (s.grab, s.held) = (Some(g), geo.start_at(at - g));
+                    GRABBED.with(|h| h.set(true));
                     s.release = Some(Box::new({
                         let scroll = scroll.clone();
                         move || scroll.drag(false)

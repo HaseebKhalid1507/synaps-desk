@@ -70,6 +70,7 @@ mod demo;
 mod desires;
 mod detail;
 mod diag;
+mod dial;
 mod dnd;
 mod draft_view;
 mod drafts;

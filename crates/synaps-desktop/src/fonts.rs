@@ -106,22 +106,15 @@ pub mod label {
     pub const CACHE_HIT: &str = "C A C H E   H I T";
     /// The right panel's cache countdown and keep-warm ([`crate::warm`]).
     pub const PROMPT_CACHE: &str = "P R O M P T   C A C H E";
-    pub const EXPIRES: &str = "E X P I R E S";
-    pub const TTL: &str = "T T L";
     pub const KEEP_WARM: &str = "K E E P   W A R M";
     pub const PINGS: &str = "P I N G S";
     pub const SPENT: &str = "S P E N T";
     pub const NEXT_PING: &str = "N E X T   P I N G";
-    pub const COST: &str = "C O S T";
-    pub const WINDOW: &str = "W I N D O W";
-    /// The right panel's LIVE section ([`crate::rail_stats`]).
-    pub const LIVE: &str = "L I V E";
-    pub const OUTPUT: &str = "O U T P U T";
+    /// The right panel's NOW section ([`crate::rail_stats`]).
     pub const TTFT: &str = "T T F T";
     pub const TURN_AVG: &str = "T U R N   A V G";
     /// A running turn's average: its ended calls'.
     pub const ENDED_AVG: &str = "E N D E D   A V G";
-    pub const CALLS: &str = "C A L L S";
     pub const THIS_TURN: &str = "T H I S   T U R N";
     pub const LAST_TURN: &str = "L A S T   T U R N";
     pub const SESSION: &str = "S E S S I O N";

@@ -2508,6 +2508,9 @@ pub struct AppView {
     pub(crate) rail_stats: Option<Entity<crate::rail_stats::RailStats>>,
     pub(crate) stats_slot: Rc<crate::rail_stats::Slot>,
     pub(crate) stats_ui: crate::rail_stats::Ui,
+    /// The Prompt cache section's state as last drawn, for its store, the
+    /// state before it and when it flipped: the WARM wash's one wipe.
+    pub(crate) cache_seen: Cell<Option<(crate::live::LiveId, crate::warm::Word, crate::warm::Word, Instant)>>,
     /// Each view pane's width, as its pane's draw laid it out
     /// ([`crate::views::pane_slot`]).
     pub(crate) view_width: [f32; 2],
@@ -3274,6 +3277,7 @@ impl AppView {
             rail_stats: None,
             stats_slot: Default::default(),
             stats_ui: Default::default(),
+            cache_seen: Cell::new(None),
             view_width: [0.; 2],
             view_height: [0.; 2],
             seg_places: Default::default(),
@@ -10544,8 +10548,10 @@ fn span(node: &crate::split::Node, rects: &[(PaneId, crate::split::Rect)]) -> (f
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::diag::mark("first_render");
-        // The LIVE section's place is this frame's panel's, if it draws one.
+        // The LIVE section's place is this frame's panel's, if it draws one;
+        // its folded line fitted beside NOW's title as drawn.
         self.stats_slot.clear();
+        self.display_w(fonts::label::NOW, fonts::size::D_S, window);
         // Tests: every change to the rail's stores asked for its write
         // (D6b, Shady #103 R3-P2-2: a settle's and a compaction's too).
         #[cfg(test)]
