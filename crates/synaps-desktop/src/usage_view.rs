@@ -272,13 +272,10 @@ impl AppView {
             }
         };
         let column = div().w(px(w)).flex_none().pb(px(64.)).when(self.usage.board.is_some(), |d| d.debug_selector(|| "usage-board".into()));
-        let scroll = div()
-            .id("usage-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.usage.scroll)
-            .child(h_flex().w_full().pl(px(left)).child(column.child(self.accounts_block(w, p)).child(body)));
+        let scroll =
+            div().id("usage-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.usage.scroll).child(
+                h_flex().w_full().pl(px(left)).child(column.child(self.accounts_block(w.min((pane - 48.).max(160.)), p)).child(body)),
+            );
         let bar = crate::scrollbar::Bar::new(self.usage.scroll.clone(), &self.bars.usage);
         v_flex().size_full().bg(p.canvas).child(header).child(scroll).child(bar).into_any_element()
     }
