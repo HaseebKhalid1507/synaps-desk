@@ -1384,7 +1384,7 @@ fn child() {
 }
 
 fn spawn(task: &str, d: &Path) -> std::process::Child {
-    std::process::Command::new(std::env::current_exe().unwrap())
+    std::process::Command::new(crate::test_exe::this_binary())
         .args(["desires::tests::child", "--exact", "--test-threads=1", "--nocapture"])
         .env("SYNAPS_D6B_CHILD", format!("{task}:{}", d.display()))
         .stdout(std::process::Stdio::null())
