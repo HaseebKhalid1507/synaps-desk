@@ -2,6 +2,8 @@
 //! of one with every kind, what a percent source fills, and when it asks.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use synaps_client::AuthStateError;
 use synaps_client::auth_state::AuthStateReport;
@@ -21,11 +23,25 @@ fn report(line: &str) -> (AuthStateReport, usize) {
 
 fn table(line: &str) -> Table {
     let (r, rejected) = report(line);
-    Table::build(&r, rejected, &BTreeMap::new(), false)
+    Table::build(&r, rejected, &BTreeMap::new(), false, None)
 }
 
 fn texts(cells: &[Cell]) -> Vec<&str> {
     cells.iter().map(|c| c.text.as_str()).collect()
+}
+
+/// Windows with no time.
+fn windows(windows: Vec<Window>) -> Reading {
+    Reading::Windows { observed_at_ms: None, windows }
+}
+
+fn win5h(used: f64) -> Window {
+    Window { label: "5h".into(), used_percent: Some(used), limit_reached: None, unknown: None }
+}
+
+/// A read of these readings, from nowhere said.
+fn read(readings: Vec<(AccountKey, Reading)>) -> SourceRead {
+    SourceRead { readings, ..Default::default() }
 }
 
 /// avante's daemon, as it answered: each account with its token, cooldown
@@ -87,7 +103,8 @@ fn every_kind_reads_as_the_cli_says() {
 /// rest is clamped to 0..=100.
 #[test]
 fn unknown_is_never_capacity() {
-    let w = |used: Option<f64>, reached: Option<bool>| Window { label: "5h".into(), used_percent: used, limit_reached: reached };
+    let w =
+        |used: Option<f64>, reached: Option<bool>| Window { label: "5h".into(), used_percent: used, limit_reached: reached, unknown: None };
     assert_eq!(w(None, None).left(), None);
     assert_eq!(w(Some(f64::NAN), None).left(), None);
     assert_eq!(w(None, Some(false)).left(), None, "not used up is not a percent");
@@ -106,23 +123,25 @@ fn unknown_is_never_capacity() {
 fn a_source_fills_a_left_column_per_window() {
     let (r, _) = report(AVANTE);
     let key = |p: &str, l: &str| AccountKey { provider: p.into(), label: l.into() };
-    let win = |label: &str, used: Option<f64>| Window { label: label.into(), used_percent: used, limit_reached: None };
+    let win = |label: &str, used: Option<f64>| Window { label: label.into(), used_percent: used, limit_reached: None, unknown: None };
     let mut readings = BTreeMap::new();
-    readings
-        .insert(key("anthropic", "default"), Reading::Windows(vec![win("5h", Some(12.)), win("7d", None), win("7d sonnet", Some(100.))]));
-    readings.insert(key("anthropic", "work"), Reading::Unknown("usage_rate_limited".into()));
-    readings.insert(key("openai-codex", "default"), Reading::Windows(vec![win("7d", Some(40.))]));
-    let t = Table::build(&r, 0, &readings, true);
+    readings.insert(key("anthropic", "default"), windows(vec![win("5h", Some(12.)), win("7d", None), win("7d sonnet", Some(100.))]));
+    readings.insert(key("anthropic", "work"), Reading::Unknown("token refused"));
+    readings.insert(key("openai-codex", "default"), windows(vec![win("7d", Some(40.))]));
+    let t = Table::build(&r, 0, &readings, true, None);
     assert_eq!(t.windows, ["5h", "7d", "7d sonnet"]);
     assert_eq!(texts(&t.rows[0].left), ["88 %", NONE, "0 %"]);
     assert_eq!(t.rows[0].left[2].tone, Tone::Err, "nothing left");
-    assert_eq!(texts(&t.rows[1].left), [NONE, NONE, NONE]);
+    assert_eq!(texts(&t.rows[1].left), ["— token refused"; 3], "unknown, and why, in every column");
     assert_eq!(texts(&t.rows[2].left), ["", "60 %", ""]);
     assert_eq!(t.left_note, None);
     // Wired, and nothing read: unknown, and the note says so.
-    let t = Table::build(&r, 0, &BTreeMap::new(), true);
+    let t = Table::build(&r, 0, &BTreeMap::new(), true, Some(&Provenance::default()));
     assert!(t.rows.iter().all(|r| texts(&r.left) == [NONE]));
     assert!(t.left_note.as_deref().is_some_and(|n| n.starts_with("No account's usage could be read")));
+    // Wired, before its first read lands.
+    let t = Table::build(&r, 0, &BTreeMap::new(), true, None);
+    assert!(t.left_note.as_deref().is_some_and(|n| n.starts_with("LEFT is — until the auth broker's snapshots are read")));
 }
 
 /// The plug: a source given the report reads it off the UI thread; its
@@ -132,20 +151,14 @@ fn a_source_fills_a_left_column_per_window() {
 fn readings_land_and_follow_the_list() {
     struct Fixed;
     impl UsageSource for Fixed {
-        fn read(&self, report: &AuthStateReport) -> Vec<(AccountKey, Reading)> {
-            report
-                .accounts
-                .iter()
-                .map(|a| {
-                    (AccountKey::of(a), Reading::Windows(vec![Window { label: "5h".into(), used_percent: Some(25.), limit_reached: None }]))
-                })
-                .collect()
+        fn read(&self, report: &AuthStateReport, _: &AtomicBool) -> SourceRead {
+            read(report.accounts.iter().map(|a| (AccountKey::of(a), windows(vec![win5h(25.)]))).collect())
         }
     }
     let mut a = Accounts { source: Some(Arc::new(Fixed)), ..Default::default() };
     let (r, _) = report(AVANTE);
     let generation = a.landed(r.clone(), 0).expect("a source: read it");
-    let got = a.source.as_ref().unwrap().read(&a.report.as_ref().unwrap().0);
+    let got = a.source.as_ref().unwrap().read(&a.report.as_ref().unwrap().0, &AtomicBool::new(true));
     assert!(a.readings_landed(generation, got));
     let t = a.table.clone().unwrap();
     assert_eq!(t.windows, ["5h"]);
@@ -165,13 +178,13 @@ fn readings_land_and_follow_the_list() {
 fn a_late_read_of_an_earlier_report_is_dropped() {
     struct Nothing;
     impl UsageSource for Nothing {
-        fn read(&self, _: &AuthStateReport) -> Vec<(AccountKey, Reading)> {
-            Vec::new()
+        fn read(&self, _: &AuthStateReport, _: &AtomicBool) -> SourceRead {
+            SourceRead::default()
         }
     }
     let used = |pct: f64| {
         let key = AccountKey { provider: "anthropic".into(), label: "default".into() };
-        vec![(key, Reading::Windows(vec![Window { label: "5h".into(), used_percent: Some(pct), limit_reached: None }]))]
+        read(vec![(key, windows(vec![win5h(pct)]))])
     };
     let left = |a: &Accounts| texts(&a.table.as_ref().unwrap().rows[0].left).concat();
     let mut a = Accounts { source: Some(Arc::new(Nothing)), ..Default::default() };
@@ -233,7 +246,7 @@ fn it_asks_only_while_shown_one_at_a_time() {
 #[test]
 fn a_report_says_what_it_cannot_show() {
     let (mut r, _) = report(AVANTE);
-    let notes = |r: &AuthStateReport, rejected| Table::build(r, rejected, &BTreeMap::new(), false).notes;
+    let notes = |r: &AuthStateReport, rejected| Table::build(r, rejected, &BTreeMap::new(), false, None).notes;
     r.live = false;
     assert!(notes(&r, 0)[0].starts_with("Not the running daemon's broker"));
     r.live = true;
@@ -253,4 +266,159 @@ fn a_report_says_what_it_cannot_show() {
 #[test]
 fn spans_read_as_the_cli_writes_them() {
     assert_eq!([span(12_000), span(360_000), span(11_580_000), span(187_200_000)], ["12s", "6m", "3h13m", "2d04h"]);
+}
+
+/// A snapshot older than ten minutes as of the report is unknown, and so
+/// is one more than two minutes ahead of it (another host's clock); a
+/// window the source could not read says why.
+#[test]
+fn a_stale_snapshot_is_unknown_and_says_so() {
+    let (r, _) = report(AVANTE);
+    let now = r.generated_at_ms;
+    let key = AccountKey { provider: "anthropic".into(), label: "default".into() };
+    let left = |at: u64| {
+        let readings = BTreeMap::from([(key.clone(), Reading::Windows { observed_at_ms: Some(at), windows: vec![win5h(40.)] })]);
+        texts(&Table::build(&r, 0, &readings, true, None).rows[0].left).concat()
+    };
+    let m = 60_000;
+    assert_eq!(left(now - 9 * m), "60 %");
+    assert_eq!(left(now - 10 * m), "60 %", "ten minutes: still fresh");
+    assert_eq!(left(now - 10 * m - 1), "— stale");
+    assert_eq!(left(now - 3 * 60 * m), "— stale");
+    assert_eq!(left(now + m), "60 %", "a minute ahead: a clock's skew");
+    assert_eq!(left(now + 2 * m + 1), "— stale");
+    assert!(stale(now, 0) && !stale(now, now));
+    // A window with no percent says why; one used up is 0 whatever.
+    let not_given = Window { label: "5h".into(), used_percent: None, limit_reached: None, unknown: Some("not given") };
+    let used_up = Window { label: "7d".into(), used_percent: None, limit_reached: Some(true), unknown: Some("not given") };
+    let readings = BTreeMap::from([(key, windows(vec![not_given, used_up]))]);
+    let t = Table::build(&r, 0, &readings, true, None);
+    assert_eq!(texts(&t.rows[0].left), ["— not given", "0 %"]);
+    assert_eq!(texts(&t.rows[1].left), [NONE, NONE], "no reading: unknown, no reason to give");
+}
+
+/// What the source said: where it read (a host and how it was found),
+/// why it read nothing, the providers with no quota, how many have no
+/// credential.
+#[test]
+fn the_source_says_where_it_read_and_why_not() {
+    let (r, _) = report(AVANTE);
+    let notes = |p: &Provenance| Table::build(&r, 0, &BTreeMap::new(), true, Some(p)).notes;
+    let ok = Provenance {
+        from: Some("192.168.1.187:8181 (the synaps config)".into()),
+        failed: None,
+        keys: Some(vec![KeyRow { name: "Groq".into(), kind: "API key" }, KeyRow { name: "Local endpoint".into(), kind: "local endpoint" }]),
+        unconfigured: 19,
+    };
+    assert_eq!(
+        notes(&ok),
+        [
+            "Usage windows from the auth broker at 192.168.1.187:8181 (the synaps config).",
+            "19 more providers at the broker have no credential (not shown)."
+        ]
+    );
+    assert_eq!(Table::build(&r, 0, &BTreeMap::new(), true, Some(&ok)).keys, ok.keys.clone().unwrap());
+    let refused = Provenance { failed: Some("the broker refused the machine token (HTTP 401)".into()), keys: None, unconfigured: 0, ..ok };
+    assert_eq!(
+        notes(&refused),
+        ["Usage windows: the auth broker at 192.168.1.187:8181 (the synaps config): the broker refused the machine token (HTTP 401)."]
+    );
+    assert!(Table::build(&r, 0, &BTreeMap::new(), true, Some(&refused)).keys.is_empty());
+    let none = Provenance { from: None, failed: Some("no auth broker found".into()), ..Default::default() };
+    assert_eq!(notes(&none), ["Usage windows: no auth broker found."]);
+}
+
+/// When the source reads: as the page comes on screen, then on the report
+/// that lands each five minutes (within half a minute's poll), one at a
+/// time, never while hidden. A read dropped (a later report, a new
+/// connection, the page gone) is made again on the next report.
+#[test]
+fn the_source_reads_as_the_page_comes_and_every_five_minutes() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut a = Accounts::default();
+    a.shown(true);
+    assert!(!a.read_due(at(0)), "no source: nothing to read");
+    a.source = Some(Arc::new(Nothing));
+    a.shown(false);
+    assert!(!a.read_due(at(0)), "hidden: no read");
+    a.shown(true);
+    assert!(a.live.load(std::sync::atomic::Ordering::Relaxed));
+    let g = a.landed(report(AVANTE).0, 0).unwrap();
+    assert!(a.read_due(at(0)), "as it comes");
+    assert!(!a.read_due(at(1)), "one at a time");
+    assert!(a.readings_landed(g, SourceRead::default()));
+    for s in [60, 120, 180, 240, 269] {
+        assert!(!a.read_due(at(s)), "{s} s: not yet");
+    }
+    assert!(a.read_due(at(270)), "the report within half a poll of five minutes");
+    a.landed(report(AVANTE).0, 0).unwrap();
+    // A later report lands while it reads: the read is dropped, and the
+    // next report reads again.
+    let late = a.generation - 1;
+    assert!(!a.readings_landed(late, SourceRead::default()));
+    assert!(a.read_due(at(330)), "dropped: read again at once");
+    // The page goes while it reads: cut short, nothing lands; hidden, no
+    // read; back, it reads at once.
+    a.shown(false);
+    assert!(!a.live.load(std::sync::atomic::Ordering::Relaxed), "a read in flight sees the page go");
+    assert!(!a.readings_landed(a.generation, SourceRead { cancelled: true, ..Default::default() }));
+    assert!(!a.read_due(at(1000)), "hidden");
+    a.shown(true);
+    assert!(a.read_due(at(1001)), "back: at once");
+    // A read that landed, the page gone and back within the five minutes:
+    // read at once all the same.
+    assert!(a.readings_landed(a.generation, SourceRead::default()));
+    a.shown(false);
+    a.shown(true);
+    assert!(a.read_due(at(1020)), "opened again after a read: at once");
+    // A slow read: past the five minutes, still one at a time.
+    assert!(!a.read_due(at(1400)), "a read in flight: no second");
+    assert!(a.readings_landed(a.generation, SourceRead::default()));
+    assert!(a.read_due(at(1400)), "landed: the next");
+    assert_eq!(a.reads, 6);
+}
+
+/// Shady #139 P3: a read under way when the page goes lands nothing,
+/// whether the page is still hidden as it lands or already back (hidden
+/// and shown again: an old read is not revived). Back on screen, the next
+/// report is read at once, one read at a time.
+#[test]
+fn a_read_from_before_a_hide_never_lands() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let read = || SourceRead {
+        provenance: Provenance { from: Some("192.0.2.1:8181 (the synaps config)".into()), keys: Some(Vec::new()), ..Default::default() },
+        readings: Vec::new(),
+        cancelled: false,
+    };
+    let mut a = Accounts { source: Some(Arc::new(Nothing)), ..Default::default() };
+    a.shown(true);
+    let g = a.landed(report(AVANTE).0, 0).unwrap();
+    assert!(a.read_due(at(0)));
+    // Hidden as it lands.
+    a.shown(false);
+    assert!(!a.readings_landed(g, read()), "hidden: dropped");
+    assert!(a.provenance.is_none(), "nothing of it kept");
+    a.shown(true);
+    let g = a.landed(report(AVANTE).0, 0).unwrap();
+    assert!(a.read_due(at(1)), "back: read at once");
+    // Hidden and shown again before it lands, no report between.
+    a.shown(false);
+    a.shown(true);
+    assert!(!a.read_due(at(2)), "one at a time: the old read is still under way");
+    assert!(!a.readings_landed(g, read()), "hidden and back: the old read is not revived");
+    assert!(a.provenance.is_none());
+    assert!(a.read_due(at(3)), "landed (dropped): the next is read at once");
+    let g = a.generation;
+    assert!(a.readings_landed(g, read()), "a read of this showing lands");
+    assert!(a.provenance.is_some());
+}
+
+struct Nothing;
+
+impl UsageSource for Nothing {
+    fn read(&self, _: &AuthStateReport, _: &AtomicBool) -> SourceRead {
+        SourceRead::default()
+    }
 }
