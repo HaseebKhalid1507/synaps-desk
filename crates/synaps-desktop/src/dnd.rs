@@ -87,9 +87,10 @@ pub(crate) fn preview(r: Rect, zone: Zone) -> Rect {
 /// active drag can't be read from the app).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Carry {
-    /// A tab of pane `from`: its session (none: a view's or a worker's
-    /// tab, which only reorders in its own strip).
-    Tab { tab: u64, from: PaneId, session: Option<String> },
+    /// A tab of pane `from`, any kind, and whether it moves to another
+    /// pane (a session's still being created only reorders in its own
+    /// strip: its create is its pane's store's).
+    Tab { tab: u64, from: PaneId, moves: bool },
     /// A rail row: it opens, never moves anything (split.md §2).
     Row { action: RowAction },
 }
@@ -252,23 +253,23 @@ impl AppView {
     /// `pane` does (split.md §2–§3): an edge a limit would refuse (a 10th
     /// pane, a minimum; folded) is the centre,
     /// with the refusal's note; a pane's own last tab to its edge, or a
-    /// tab to its own pane's centre, is nothing. A view's or a worker's tab
+    /// tab to its own pane's centre, is nothing. A tab still being created
     /// only reorders in its own strip.
     pub(crate) fn drop_zone(&self, pane: PaneId, zone: Zone, carry: &Carry, copy: bool) -> (Option<Zone>, Option<&'static str>) {
         if !self.split_on() {
             return (None, None);
         }
-        let (session, own, tabs) = match carry {
-            Carry::Tab { from, session, .. } => {
+        let (moves, own, tabs) = match carry {
+            Carry::Tab { from, moves, .. } => {
                 let tabs = self
                     .panes
                     .get(*from)
                     .map_or(0, |p| if p.id == self.panes.cur.id { self.model.tabs.len() } else { p.parked.tabs.len() });
-                (session.is_some(), *from == pane, tabs)
+                (*moves, *from == pane, tabs)
             }
             Carry::Row { .. } => (true, false, 0),
         };
-        if !session {
+        if !moves {
             return (None, None);
         }
         let (mut zone, mut note) = (zone, None);
@@ -456,34 +457,30 @@ impl AppView {
                 }
                 self.focus_composer(cx);
             }
-            (Carry::Tab { tab, from, session: Some(_) }, None) => self.move_tab_to(tab, from, pane, None, copy, cx),
-            (Carry::Tab { tab, from, session: Some(s) }, Some(side)) => {
-                let Some(label) = self.dragged_label(from, tab) else { return };
-                if self.split_at(pane, Some(side), Some((s.clone(), label)), window, cx).is_none() {
+            (Carry::Tab { tab, from, moves: true }, None) => self.move_tab_to(tab, from, pane, None, copy, cx),
+            (Carry::Tab { tab, from, moves: true }, Some(side)) => {
+                let Some(t) = self.movable_tab(from, tab) else { return };
+                // An empty pane there, the tab brought into it as a drop on
+                // a pane's centre brings it ([`AppView::bring_tab`]).
+                if self.split_at(pane, Some(side), None, window, cx).is_none() {
                     return;
                 }
-                if !copy {
-                    // Its draft with it (Shady #44 M2), out of its pane.
-                    let draft = self.in_pane(from, |v| v.take_draft(tab, &s, cx)).flatten();
-                    if let Some((k, d)) = draft {
-                        self.give_draft(&k, d);
-                    }
-                    self.take_tab(from, tab);
-                }
+                self.bring_tab(from, &t, None, copy, cx);
                 self.focus_composer(cx);
             }
-            (Carry::Tab { session: None, .. }, _) => {}
+            (Carry::Tab { moves: false, .. }, _) => {}
         }
     }
 
-    /// Tab `tab`'s label in pane `from`.
-    fn dragged_label(&mut self, from: PaneId, tab: u64) -> Option<String> {
-        self.in_pane(from, |v| v.model.tabs.iter().find(|t| t.id == tab).map(|t| t.label.clone())).flatten()
+    /// Tab `tab` of pane `from` as it is there, if it can move to another
+    /// pane (any but a session's still being created).
+    pub(crate) fn movable_tab(&mut self, from: PaneId, tab: u64) -> Option<crate::tabs::Tab> {
+        self.in_pane(from, |v| v.model.tabs.iter().find(|t| t.id == tab && !t.pending()).cloned()).flatten()
     }
 
     /// Tab `tab` out of pane `from` with no reopen entry (it is on screen
     /// in another pane: Shady #44 M3); with its last tab the pane closes.
-    fn take_tab(&mut self, from: PaneId, tab: u64) {
+    pub(crate) fn take_tab(&mut self, from: PaneId, tab: u64) {
         self.in_pane(from, |v| {
             let ix = v.model.tabs.iter().position(|t| t.id == tab);
             if let Some(ix) = ix
@@ -495,52 +492,26 @@ impl AppView {
         });
     }
 
-    /// Session tab `tab` of pane `from` into pane `to` (split.md §2: a
-    /// drop on its centre or its tab strip), before tab `before` there if
-    /// given, else after its visible one; focused there. As Ctrl+Alt+→
-    /// moves one (3b-2's path): its draft comes with it, and its store
-    /// (what it sent unconfirmed, its worker views) is shared with the
-    /// pane it goes to before it leaves the pane it was in. `copy`: it
-    /// stays there too.
+    /// Tab `tab` of pane `from`, any kind (a session's, a worker's,
+    /// Settings, Usage), into pane `to` (split.md §2: a drop on its centre
+    /// or its tab strip), before tab `before` there if given, else after
+    /// its visible one; focused there. As Ctrl+Alt+→ moves one
+    /// ([`AppView::bring_tab`]): its draft and a worker's list come with
+    /// it, and its store (what it sent unconfirmed, its worker views) is
+    /// shared with the pane it goes to before it leaves the pane it was
+    /// in. `copy`: it stays there too.
     pub(crate) fn move_tab_to(&mut self, tab: u64, from: PaneId, to: PaneId, before: Option<u64>, copy: bool, cx: &mut Context<Self>) {
-        use crate::tabs::{Kind, Place};
         // Into a pane that is gone, nothing moves (Shady #48 L4: the
         // tab would be opened, and taken, in its own pane).
         if from == to || self.panes.get(to).is_none() {
             return;
         }
-        let Some((session, label)) = self
-            .in_pane(from, |v| {
-                v.model
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tab && t.kind == Kind::Session)
-                    .and_then(|t| Some((t.session.clone()?, t.label.clone())))
-            })
-            .flatten()
-        else {
-            return;
-        };
+        let Some(t) = self.movable_tab(from, tab) else { return };
         self.focus_pane(to, KeysTo::Pane, cx);
         if self.panes.cur.id != to {
             return;
         }
-        let draft = if copy { None } else { self.in_pane(from, |v| v.take_draft(tab, &session, cx)).flatten() };
-        self.model.tabs.open(&session, &label, Place::New);
-        if let Some(b) = before.and_then(|b| self.model.tabs.iter().position(|t| t.id == b))
-            && let Some(ix) = self.model.tabs.find(&session)
-        {
-            let to = if ix < b { b - 1 } else { b };
-            self.model.tabs.move_tab(ix, to);
-        }
-        if let Some((k, d)) = draft {
-            self.give_draft(&k, d);
-        }
-        self.model.rail_gen += 1;
-        self.reconcile(None);
-        if !copy {
-            self.take_tab(from, tab);
-        }
+        self.bring_tab(from, &t, before, copy, cx);
         self.focus_composer(cx);
         cx.notify();
     }
@@ -565,7 +536,7 @@ impl AppView {
         let to = self.pane_of_tab(onto);
         self.dnd.end();
         match to {
-            Some(to) if to != d.from && self.split_on() && d.session.is_some() => self.move_tab_to(d.id, d.from, to, Some(onto), copy, cx),
+            Some(to) if to != d.from && self.split_on() && d.moves => self.move_tab_to(d.id, d.from, to, Some(onto), copy, cx),
             Some(to) => {
                 self.in_pane(to, |v| v.move_tab(d.id, onto));
             }
@@ -627,7 +598,7 @@ impl AppView {
                         .h(px(r.h))
                         .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<TabDrag>, window, cx| {
                             let d = ev.drag(cx);
-                            let carry = Carry::Tab { tab: d.id, from: d.from, session: d.session.clone() };
+                            let carry = Carry::Tab { tab: d.id, from: d.from, moves: d.moves };
                             this.drag_over(id, carry, ev.bounds, &ev.event, window, cx);
                         }))
                         .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<RailDrag>, window, cx| {

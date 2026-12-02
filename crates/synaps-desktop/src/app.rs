@@ -190,6 +190,10 @@ pub(crate) struct Column {
     pending: Option<Splice>,
     /// Its block state ([`crate::blocks::Kept`]).
     blocks: crate::blocks::Kept,
+    /// A full build owed to it when it went (its pane had just come to
+    /// its transcript: a repoint, a load): owed again when it comes back,
+    /// never to the list put on in its place.
+    rebuild: bool,
 }
 
 impl TabCache {
@@ -7240,20 +7244,24 @@ impl AppView {
         self.fan_out();
         let busy = self.model.lives[self.panes.cur.live].shown().busy();
         let mut splice = self.panes.cur.pending.take();
+        let rebuild = std::mem::take(&mut self.panes.cur.full_rebuild);
         // A splice that adds items (a delta to the last one adds no row).
-        let live_splice = splice.as_ref().is_some_and(|sp| sp.start > 0 && sp.new_len > sp.old_len && sp.new_len <= sp.old_len + 16)
-            && !self.panes.cur.full_rebuild;
+        let live_splice =
+            splice.as_ref().is_some_and(|sp| sp.start > 0 && sp.new_len > sp.old_len && sp.new_len <= sp.old_len + 16) && !rebuild;
         let n = self.model.lives[self.panes.cur.live].shown().len();
         // A splice from past the transcript's end is not this list's (never,
         // since Shady #36 H1): built again rather than read out of range.
-        let stray = splice.as_ref().is_some_and(|sp| sp.start > n || sp.start > self.panes.cur.rows.len());
+        // A list built whole takes its transcript as it is: what was pended
+        // for it before (a worker's page since another pane's list of it
+        // last took one, as a worker tab is copied) is no slip.
+        let stray = !rebuild && splice.as_ref().is_some_and(|sp| sp.start > n || sp.start > self.panes.cur.rows.len());
         if stray {
             log::warn!(target: "synaps_desktop::list", "a splice past the list's end ({splice:?}, {n} items): rebuilt");
         }
         // Tests fail on it (Shady #36 r2 L-a: the rebuild would hide a
         // routing slip from them); a release build still rebuilds.
         debug_assert!(!stray, "a splice past the list's end: {splice:?}, {n} items, {} rows", self.panes.cur.rows.len());
-        if std::mem::take(&mut self.panes.cur.full_rebuild) || stray {
+        if rebuild || stray {
             splice = Some(Splice { start: 0, old_len: self.panes.cur.rows.len(), new_len: n });
         }
         let pinned_from = self.sync_pinned();
@@ -7366,7 +7374,8 @@ impl AppView {
     /// view comes on, the session's list (rows, folds, heights, scroll)
     /// waits in [`Pane::main_column`] and a fresh one is built for the
     /// worker; when it goes, the worker's is dropped and the session's
-    /// comes back exactly as it was left.
+    /// comes back exactly as it was left. A full build owed to the list
+    /// that goes is owed to it ([`Column::rebuild`]).
     fn sync_column(&mut self) {
         let want = self.model.lives[self.panes.cur.live].watch.focus_key();
         if want == self.panes.cur.column_of.as_ref().map(|(h, g)| (h.as_str(), *g)) {
@@ -7479,6 +7488,7 @@ impl AppView {
             metrics_gen: self.panes.cur.metrics_gen,
             pending: self.panes.cur.pending.take(),
             blocks: self.panes.cur.blocks_out(),
+            rebuild: std::mem::take(&mut self.panes.cur.full_rebuild),
         }
     }
 
@@ -7496,8 +7506,53 @@ impl AppView {
         self.panes.cur.waiting_on = p.waiting_on;
         self.panes.cur.rows_session = p.rows_session;
         self.panes.cur.scroll_carry = p.scroll_carry;
-        self.panes.cur.pending = p.pending;
+        // Built again whole: what it was owed since is in that build.
+        self.panes.cur.pending = if p.rebuild { None } else { p.pending };
+        self.panes.cur.full_rebuild |= p.rebuild;
         self.panes.cur.blocks_in(p.blocks);
+    }
+
+    /// Worker `handle`'s list out of the pane acted on, its tab going to
+    /// another pane ([`AppView::bring_tab`]): the list on screen if it is
+    /// that worker's, else the one kept for its tab. With its key, its view
+    /// and generation. On screen, the pane lets go of the worker's view
+    /// too, and the session's list comes back in its place, as
+    /// [`AppView::sync_column`] brings it back: no list of this pane is
+    /// left over rows it no longer has (its close syncs it: Shady #36 r2
+    /// L-a), and the store's poll is the view's that now shows it.
+    pub(crate) fn take_worker_column(&mut self, handle: &str) -> Option<((String, u64), Column)> {
+        if self.panes.cur.column_of.as_ref().is_some_and(|(h, _)| h == handle) {
+            let k = self.panes.cur.column_of.take()?;
+            let col = self.take_column();
+            match self.panes.cur.main_column.take() {
+                Some(main) => {
+                    let stale = main.metrics_gen != self.panes.cur.metrics_gen;
+                    self.put_column(main);
+                    if stale {
+                        self.panes.cur.list.remeasure();
+                    }
+                }
+                None => self.panes.cur.full_rebuild = true,
+            }
+            let watch = &mut self.model.lives[self.panes.cur.live].watch;
+            if watch.focus() == Some(handle) {
+                let view = watch.park();
+                watch.drop_parked(view);
+            }
+            return Some((k, col));
+        }
+        let i = self.panes.cur.worker_columns.iter().position(|((h, _), _)| h == handle)?;
+        Some(self.panes.cur.worker_columns.swap_remove(i))
+    }
+
+    /// A worker tab's list from another pane ([`AppView::take_worker_column`])
+    /// into the pane acted on: kept for its tab, and shown as its view comes
+    /// on ([`AppView::sync_column`]). Its worker's pages pend into it from
+    /// here ([`AppView::fan_out`]); one whose view this pane's store does
+    /// not have goes at its next sync ([`AppView::drop_released_panes`]).
+    pub(crate) fn give_worker_column(&mut self, (k, col): ((String, u64), Column)) {
+        self.panes.cur.worker_columns.retain(|(w, _)| *w != k);
+        self.panes.cur.worker_columns.push((k, col));
     }
 
     /// Each transcript's changes since the last frame, to the list showing

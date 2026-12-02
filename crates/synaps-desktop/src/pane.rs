@@ -1525,53 +1525,66 @@ impl crate::app::AppView {
         }
     }
 
-    /// Ctrl+Alt+→ / ← (split.md §9): the focused pane's active session tab
-    /// to the next / previous pane in reading order, focused there. At the
-    /// end of the order a pane with more than one tab splits one off with
-    /// it (Ctrl+\'s rules); a pane's only tab moves and its pane closes.
+    /// Tab `t` of pane `from` into the pane acted on (split.md §2, §9: a
+    /// drop, Ctrl+Alt+→, Move to new pane), any kind, as it was
+    /// ([`crate::tabs::Tabs::take_in`]). Its draft comes with it (Shady #44
+    /// M2), and its store with the session it shows is shared with this
+    /// pane (its reconcile shows the session from the store that has it:
+    /// one attachment, a worker's view from that store's `Watch`) before
+    /// it leaves `from`, with no reopen entry there (Shady #44 M3). A
+    /// worker tab's list (rows, folds, heights, scroll) comes too, so its
+    /// view goes on where it was left, its worker's pages into that list.
+    /// `copy`: it stays in `from` too, with its draft and list.
+    pub(crate) fn bring_tab(&mut self, from: PaneId, t: &crate::tabs::Tab, before: Option<u64>, copy: bool, cx: &Context<Self>) {
+        let draft = match t.draft_key() {
+            Some(k) if !copy => self.in_pane(from, |v| v.take_draft(t.id, k, cx)).flatten(),
+            _ => None,
+        };
+        // A worker this pane has a tab of already: that tab and its own
+        // list are shown ([`crate::tabs::Tabs::take_in`]).
+        let worker = t.worker.as_ref().filter(|_| t.kind == crate::tabs::Kind::Worker).map(|w| w.handle.clone());
+        let fresh = match (&worker, t.session.as_deref()) {
+            (Some(h), Some(s)) => self.model.tabs.find_worker(s, h).is_none(),
+            _ => false,
+        };
+        self.model.tabs.take_in(t, before);
+        if let Some((k, d)) = draft {
+            self.give_draft(&k, d);
+        }
+        self.model.rail_gen += 1;
+        self.reconcile(None);
+        if copy {
+            return;
+        }
+        if let Some(h) = worker.filter(|_| fresh)
+            && let Some(col) = self.in_pane(from, |v| v.take_worker_column(&h)).flatten()
+        {
+            self.give_worker_column(col);
+        }
+        self.take_tab(from, t.id);
+    }
+
+    /// Ctrl+Alt+→ / ← (split.md §9): the focused pane's active tab, any
+    /// kind, to the next / previous pane in reading order, focused there.
+    /// At the end of the order a pane with more than one tab splits one
+    /// off with it (Ctrl+\'s rules); a pane's only tab moves and its pane
+    /// closes.
     pub(crate) fn move_tab_pane(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.split_on() {
             return;
         }
-        let Some(ix) = self.model.tabs.active() else { return };
-        let Some((tab, session, label)) = self
-            .model
-            .tabs
-            .iter()
-            .nth(ix)
-            .filter(|t| t.kind == crate::tabs::Kind::Session)
-            .and_then(|t| Some((t.id, t.session.clone()?, t.label.clone())))
-        else {
-            return;
-        };
+        let Some(t) = self.model.tabs.visible().filter(|t| !t.pending()).cloned() else { return };
         let source = self.panes.focused;
         let order = self.reading_order();
         let Some(i) = order.iter().position(|p| *p == source) else { return };
         let target = if back { i.checked_sub(1).map(|j| order[j]) } else { order.get(i + 1).copied() };
-        // Out of the source with no reopen entry (it is on screen next
-        // door: Shady #44 M3); with its last tab the pane closes.
-        let take = |v: &mut Self| {
-            let ix = v.model.tabs.iter().position(|t| t.id == tab);
-            if let Some(ix) = ix
-                && v.model.tabs.take(ix).is_some()
-            {
-                v.model.rail_gen += 1;
-                v.reconcile(None);
-            }
-        };
         match target {
             Some(to) => {
                 self.focus_pane(to, KeysTo::Pane, cx);
-                // Its draft with it (Shady #44 M2).
-                let draft = self.in_pane(source, |v| v.take_draft(tab, &session, cx)).flatten();
-                self.model.tabs.open(&session, &label, crate::tabs::Place::New);
-                if let Some((k, d)) = draft {
-                    self.give_draft(&k, d);
+                if self.panes.cur.id == to {
+                    self.bring_tab(source, &t, None, false, cx);
+                    self.focus_composer(cx);
                 }
-                self.model.rail_gen += 1;
-                self.reconcile(None);
-                self.in_pane(source, take);
-                self.focus_composer(cx);
             }
             None if !back && self.model.tabs.len() > 1 => self.move_tab_to_new_pane(window, cx),
             None => {}
@@ -1579,37 +1592,20 @@ impl crate::app::AppView {
         cx.notify();
     }
 
-    /// The focused pane's shown session tab into a new pane split off
-    /// it (Ctrl+Alt+→ at the end of the order; the tab menu's Move to
-    /// new pane), its draft with it, out of its pane with no reopen
-    /// entry. Not a pane's only tab (its pane would be left empty).
+    /// The focused pane's shown tab, any kind, into a new pane split off
+    /// it (Ctrl+Alt+→ at the end of the order; the tab menu's Move to new
+    /// pane), as [`Self::bring_tab`] brings it. Not a pane's only tab (its
+    /// pane would be left empty).
     pub(crate) fn move_tab_to_new_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.split_on() || self.model.tabs.len() < 2 {
             return;
         }
-        let Some(ix) = self.model.tabs.active() else { return };
-        let Some((tab, session)) =
-            self.model.tabs.iter().nth(ix).filter(|t| t.kind == crate::tabs::Kind::Session).and_then(|t| Some((t.id, t.session.clone()?)))
-        else {
-            return;
-        };
+        let Some(t) = self.model.tabs.visible().filter(|t| !t.pending()).cloned() else { return };
         let source = self.panes.focused;
-        let before = self.panes.len();
-        self.split_pane(None, window, cx);
-        if self.panes.len() > before {
-            let draft = self.in_pane(source, |v| v.take_draft(tab, &session, cx)).flatten();
-            if let Some((k, d)) = draft {
-                self.give_draft(&k, d);
-            }
-            self.in_pane(source, |v| {
-                let ix = v.model.tabs.iter().position(|t| t.id == tab);
-                if let Some(ix) = ix
-                    && v.model.tabs.take(ix).is_some()
-                {
-                    v.model.rail_gen += 1;
-                    v.reconcile(None);
-                }
-            });
+        // An empty pane beside it (Ctrl+\'s side and refusals).
+        if self.split_at(source, None, None, window, cx).is_some() {
+            self.bring_tab(source, &t, None, false, cx);
+            self.focus_composer(cx);
         }
         cx.notify();
     }
