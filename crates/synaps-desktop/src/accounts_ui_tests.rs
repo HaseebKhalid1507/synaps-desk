@@ -4,22 +4,17 @@
 //! the Usage pane and builds no transcript row; an older daemon's answer
 //! is said.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
-use serde_json::{Value, json};
 use synaps_client::protocol::{DaemonFrame, decode_frame};
-use synaps_client::{AuthStateError, Client, ClientOptions, Endpoint, Event, Identity};
+use synaps_client::{AuthStateError, Event};
 
 use super::*;
 use crate::accounts_view::{COLUMNS, LINE, PICK_COLUMNS, pick_texts, row_texts, table_text};
 use crate::app::AppView;
 use crate::tabs::Kind;
 
-const AVANTE: &str = include_str!("../../synaps-client/tests/fixtures/auth_state_avante.json");
 const FULL: &str = include_str!("../../synaps-client/tests/fixtures/auth_state_full.json");
 
 /// The demo window, its synthetic transport answering (the kit's client
@@ -224,157 +219,172 @@ fn with_no_daemon_the_block_says_so(cx: &mut TestAppContext) {
     assert_eq!(asks(cx, &view), 2);
 }
 
-/// What a daemon may put in an error or a report that no screen may show:
-/// a home directory, a credential store's path, an account, a token.
-const LEAK: &str = "/home/SENTINEL_HOME/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
+/// Through a real client on a unix socket (as `split_tests`).
+#[cfg(unix)]
+mod socket {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
 
-/// A daemon on a socket (std threads): `Welcome` to every connection, an
-/// empty list for `sessions`, and `auth_state` answered with `replies` in
-/// turn (the last again after).
-fn daemon(name: &str, replies: Vec<Value>) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("synaps-desktop-accounts-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("d.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (replies, asked) = (replies.clone(), asked.clone());
-            std::thread::spawn(move || {
-                let mut w = stream.try_clone().unwrap();
-                let mut r = BufReader::new(stream);
-                let mut line = String::new();
-                if !r.read_line(&mut line).is_ok_and(|n| n > 0) {
-                    return;
-                }
-                let welcome = json!({"type": "welcome", "protocol_version": 3, "daemon_version": "0.0.0-fake", "pid": 1, "profile": null,
-                    "sessions": [], "progressive_tool_disclosure": false, "generation": 1, "features": ["owned_sessions"]});
-                let _ = writeln!(w, "{welcome}");
-                line.clear();
-                while r.read_line(&mut line).is_ok_and(|n| n > 0) {
-                    let f: Value = serde_json::from_str(&line).unwrap_or_default();
-                    line.clear();
-                    match f["type"].as_str() {
-                        Some("sessions") => {
-                            let _ = writeln!(w, "{}", json!({"type": "session_list", "sessions": []}));
-                        }
-                        Some("auth_state") => {
-                            let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let _ = writeln!(w, "{}", replies[n.min(replies.len() - 1)]);
-                        }
-                        _ => {}
+    use serde_json::{Value, json};
+    use synaps_client::{Client, ClientOptions, Endpoint, Identity};
+
+    use super::*;
+
+    const AVANTE: &str = include_str!("../../synaps-client/tests/fixtures/auth_state_avante.json");
+
+    /// What a daemon may put in an error or a report that no screen may show:
+    /// a home directory, a credential store's path, an account, a token.
+    const LEAK: &str = "/home/SENTINEL_HOME/.synaps-cli/auth.json alice@SENTINEL.example sk-ant-SENTINEL_TOKEN";
+
+    /// A daemon on a socket (std threads): `Welcome` to every connection, an
+    /// empty list for `sessions`, and `auth_state` answered with `replies` in
+    /// turn (the last again after).
+    fn daemon(name: &str, replies: Vec<Value>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("synaps-desktop-accounts-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("d.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (replies, asked) = (replies.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    let mut w = stream.try_clone().unwrap();
+                    let mut r = BufReader::new(stream);
+                    let mut line = String::new();
+                    if !r.read_line(&mut line).is_ok_and(|n| n > 0) {
+                        return;
                     }
-                }
-            });
-        }
-    });
-    path
-}
-
-/// The client's events into the view as its pump hands them, each kept as
-/// it would be read (`Debug`, and an error's words), frames drawn, until
-/// `done`.
-fn take(
-    cx: &mut TestAppContext,
-    w: AnyWindowHandle,
-    view: &Entity<AppView>,
-    events: &async_channel::Receiver<Event>,
-    seen: &mut Vec<String>,
-    what: &str,
-    done: impl Fn(&AppView) -> bool,
-) {
-    let stop = crate::test_waits::Backstop::start();
-    loop {
-        let mut got = Vec::new();
-        while let Ok(ev) = events.try_recv() {
-            seen.push(format!("{ev:?}"));
-            match &ev {
-                Event::Error { error, .. } => seen.push(error.to_string()),
-                Event::AuthStateFailed(e) => seen.push(e.to_string()),
-                _ => {}
+                    let welcome = json!({"type": "welcome", "protocol_version": 3, "daemon_version": "0.0.0-fake", "pid": 1, "profile": null,
+                        "sessions": [], "progressive_tool_disclosure": false, "generation": 1, "features": ["owned_sessions"]});
+                    let _ = writeln!(w, "{welcome}");
+                    line.clear();
+                    while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+                        let f: Value = serde_json::from_str(&line).unwrap_or_default();
+                        line.clear();
+                        match f["type"].as_str() {
+                            Some("sessions") => {
+                                let _ = writeln!(w, "{}", json!({"type": "session_list", "sessions": []}));
+                            }
+                            Some("auth_state") => {
+                                let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let _ = writeln!(w, "{}", replies[n.min(replies.len() - 1)]);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
             }
-            got.push(ev);
-        }
-        if !got.is_empty() {
-            view.update(cx, |v, cx| v.apply_batch(got, cx));
-        }
-        settle(cx, w, 8);
-        if view.read_with(cx, |v, _| done(v)) {
-            return;
-        }
-        stop.check(what, || format!("{} events seen", seen.len()));
-        std::thread::sleep(Duration::from_millis(5));
+        });
+        path
     }
-}
 
-/// Every string the block and the app's error states show, from the view.
-fn shown(v: &AppView) -> Vec<String> {
-    let mut out: Vec<String> = v.accounts.error.iter().cloned().collect();
-    if let Some(t) = &v.accounts.table {
-        out.extend(t.notes.iter().cloned());
-        out.extend(t.left_note.iter().cloned());
-        for r in &t.rows {
-            out.extend(row_texts(r));
-            out.extend(r.left.iter().map(|c| c.text.clone()));
+    /// The client's events into the view as its pump hands them, each kept as
+    /// it would be read (`Debug`, and an error's words), frames drawn, until
+    /// `done`.
+    fn take(
+        cx: &mut TestAppContext,
+        w: AnyWindowHandle,
+        view: &Entity<AppView>,
+        events: &async_channel::Receiver<Event>,
+        seen: &mut Vec<String>,
+        what: &str,
+        done: impl Fn(&AppView) -> bool,
+    ) {
+        let stop = crate::test_waits::Backstop::start();
+        loop {
+            let mut got = Vec::new();
+            while let Ok(ev) = events.try_recv() {
+                seen.push(format!("{ev:?}"));
+                match &ev {
+                    Event::Error { error, .. } => seen.push(error.to_string()),
+                    Event::AuthStateFailed(e) => seen.push(e.to_string()),
+                    _ => {}
+                }
+                got.push(ev);
+            }
+            if !got.is_empty() {
+                view.update(cx, |v, cx| v.apply_batch(got, cx));
+            }
+            settle(cx, w, 8);
+            if view.read_with(cx, |v, _| done(v)) {
+                return;
+            }
+            stop.check(what, || format!("{} events seen", seen.len()));
+            std::thread::sleep(Duration::from_millis(5));
         }
-        out.extend(t.picks.iter().flat_map(pick_texts));
     }
-    out.extend(v.model.lives.iter().filter_map(|l| l.last_error.clone()));
-    out.extend(v.usage.error.iter().cloned());
-    out
-}
 
-/// Shady #136 P2-A, through a real client on a socket: the daemon refuses
-/// with its credential store's path in its words, then sends a report
-/// with that in a field of the wrong type. Neither reaches an event, the
-/// block or a session's error: the block says what happened in fixed
-/// words (the field by its name), the general decode error the same. An
-/// older daemon's answer is still said, and the next ask gets the table.
-#[gpui_kit::test]
-fn no_daemon_words_reach_the_block_or_a_session(cx: &mut TestAppContext) {
-    let (w, view) = window(cx);
-    let mut bad: Value = serde_json::from_str(AVANTE.trim()).unwrap();
-    bad["report"]["generated_at_ms"] = json!(LEAK);
-    let refusal = format!("auth state: credential error: Failed to parse {LEAK}: expected value at line 1 column 1");
-    let path = daemon(
-        "leak",
-        vec![
-            json!({"type": "error", "session_id": null, "message": refusal}),
-            bad,
-            json!({"type": "error", "session_id": null,
-                "message": "malformed frame: unknown variant `auth_state`, expected one of `hello`, `ping`, `sessions`, `attach`"}),
-            serde_json::from_str(AVANTE.trim()).unwrap(),
-        ],
-    );
-    let (client, events) = Client::spawn(ClientOptions::new(Endpoint::Socket(path), Identity::desktop())).expect("a client thread");
-    crate::test_waits::until(&events, "connected", |e| matches!(e, Event::Status(synaps_client::Status::Connected { .. })));
-    view.update(cx, |v, _| v.client = Some(client));
-    let mut seen = Vec::new();
-    let error = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.accounts.error.clone());
-    open_usage(cx, w, &view);
-    assert_eq!(asks(cx, &view), 1);
-    take(cx, w, &view, &events, &mut seen, "the refusal", |v| !v.accounts.asking);
-    assert_eq!(error(cx).as_deref(), Some("Accounts: daemon refused: auth store unreadable."));
-    wait(cx, w, &view, 60_000);
-    assert_eq!(asks(cx, &view), 2);
-    take(cx, w, &view, &events, &mut seen, "the report that does not decode", |v| !v.accounts.asking);
-    assert_eq!(error(cx).as_deref(), Some("Accounts: reply not understood (field: report.generated_at_ms)."));
-    let general = "could not decode auth_state: reply not understood (field: report.generated_at_ms)";
-    assert!(seen.iter().any(|s| s == general), "the general decode error came, in the same words: {seen:#?}");
-    let mut drawn = view.read_with(cx, |v, _| shown(v));
-    wait(cx, w, &view, 60_000);
-    take(cx, w, &view, &events, &mut seen, "the older daemon's answer", |v| !v.accounts.asking);
-    assert!(error(cx).is_some_and(|e| e.contains("This daemon (0.0.0-fake) predates account state")), "{:?}", error(cx));
-    drawn.extend(view.read_with(cx, |v, _| shown(v)));
-    wait(cx, w, &view, 60_000);
-    take(cx, w, &view, &events, &mut seen, "the report", |v| !v.accounts.asking);
-    let rows = view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.rows.len()));
-    assert_eq!((rows, error(cx)), (Some(3), None), "the next ask gets the table");
-    assert!(VisualTestContext::from_window(w, cx).debug_bounds("usage-accounts").is_some());
-    drawn.extend(view.read_with(cx, |v, _| shown(v)));
-    for s in seen.iter().chain(&drawn) {
-        assert!(!s.contains("SENTINEL"), "the daemon's words got through: {s}");
+    /// Every string the block and the app's error states show, from the view.
+    fn shown(v: &AppView) -> Vec<String> {
+        let mut out: Vec<String> = v.accounts.error.iter().cloned().collect();
+        if let Some(t) = &v.accounts.table {
+            out.extend(t.notes.iter().cloned());
+            out.extend(t.left_note.iter().cloned());
+            for r in &t.rows {
+                out.extend(row_texts(r));
+                out.extend(r.left.iter().map(|c| c.text.clone()));
+            }
+            out.extend(t.picks.iter().flat_map(pick_texts));
+        }
+        out.extend(v.model.lives.iter().filter_map(|l| l.last_error.clone()));
+        out.extend(v.usage.error.iter().cloned());
+        out
+    }
+
+    /// Shady #136 P2-A, through a real client on a socket: the daemon refuses
+    /// with its credential store's path in its words, then sends a report
+    /// with that in a field of the wrong type. Neither reaches an event, the
+    /// block or a session's error: the block says what happened in fixed
+    /// words (the field by its name), the general decode error the same. An
+    /// older daemon's answer is still said, and the next ask gets the table.
+    #[gpui_kit::test]
+    fn no_daemon_words_reach_the_block_or_a_session(cx: &mut TestAppContext) {
+        let (w, view) = window(cx);
+        let mut bad: Value = serde_json::from_str(AVANTE.trim()).unwrap();
+        bad["report"]["generated_at_ms"] = json!(LEAK);
+        let refusal = format!("auth state: credential error: Failed to parse {LEAK}: expected value at line 1 column 1");
+        let path = daemon(
+            "leak",
+            vec![
+                json!({"type": "error", "session_id": null, "message": refusal}),
+                bad,
+                json!({"type": "error", "session_id": null,
+                    "message": "malformed frame: unknown variant `auth_state`, expected one of `hello`, `ping`, `sessions`, `attach`"}),
+                serde_json::from_str(AVANTE.trim()).unwrap(),
+            ],
+        );
+        let (client, events) = Client::spawn(ClientOptions::new(Endpoint::Socket(path), Identity::desktop())).expect("a client thread");
+        crate::test_waits::until(&events, "connected", |e| matches!(e, Event::Status(synaps_client::Status::Connected { .. })));
+        view.update(cx, |v, _| v.client = Some(client));
+        let mut seen = Vec::new();
+        let error = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.accounts.error.clone());
+        open_usage(cx, w, &view);
+        assert_eq!(asks(cx, &view), 1);
+        take(cx, w, &view, &events, &mut seen, "the refusal", |v| !v.accounts.asking);
+        assert_eq!(error(cx).as_deref(), Some("Accounts: daemon refused: auth store unreadable."));
+        wait(cx, w, &view, 60_000);
+        assert_eq!(asks(cx, &view), 2);
+        take(cx, w, &view, &events, &mut seen, "the report that does not decode", |v| !v.accounts.asking);
+        assert_eq!(error(cx).as_deref(), Some("Accounts: reply not understood (field: report.generated_at_ms)."));
+        let general = "could not decode auth_state: reply not understood (field: report.generated_at_ms)";
+        assert!(seen.iter().any(|s| s == general), "the general decode error came, in the same words: {seen:#?}");
+        let mut drawn = view.read_with(cx, |v, _| shown(v));
+        wait(cx, w, &view, 60_000);
+        take(cx, w, &view, &events, &mut seen, "the older daemon's answer", |v| !v.accounts.asking);
+        assert!(error(cx).is_some_and(|e| e.contains("This daemon (0.0.0-fake) predates account state")), "{:?}", error(cx));
+        drawn.extend(view.read_with(cx, |v, _| shown(v)));
+        wait(cx, w, &view, 60_000);
+        take(cx, w, &view, &events, &mut seen, "the report", |v| !v.accounts.asking);
+        let rows = view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.rows.len()));
+        assert_eq!((rows, error(cx)), (Some(3), None), "the next ask gets the table");
+        assert!(VisualTestContext::from_window(w, cx).debug_bounds("usage-accounts").is_some());
+        drawn.extend(view.read_with(cx, |v, _| shown(v)));
+        for s in seen.iter().chain(&drawn) {
+            assert!(!s.contains("SENTINEL"), "the daemon's words got through: {s}");
+        }
     }
 }
 
