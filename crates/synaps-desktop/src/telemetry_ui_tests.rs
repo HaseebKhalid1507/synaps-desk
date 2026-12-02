@@ -484,3 +484,247 @@ fn a_late_rail_poll_never_lands_on_another_source(cx: &mut TestAppContext) {
     drain(cx, &pg);
     owned(cx, &pg, HTTP_TODAY, "the HTTP dash");
 }
+
+// ── a config's owner (Shady #135 R2) ─────────────────────────────────────
+
+/// `bash_timeout` as Settings shows it, this daemon's (pid 7).
+fn shown(cx: &mut TestAppContext, pg: &Page) -> Option<String> {
+    pg.view.read_with(cx, |v, _| v.shown_config().and_then(|c| c.value("bash_timeout")).map(String::from))
+}
+
+/// The socket at the same path now serves `pid`, its config `bash_timeout`.
+fn serves(s: &Server, pid: u32, bash_timeout: &str) {
+    s.with(|s| {
+        s.hello = fake::hello(pid, None, VERSION, "on");
+        s.values.insert("bash_timeout".into(), json!(bash_timeout));
+    });
+}
+
+/// Settings for daemon A (pid 7), its socket serving B (pid 8): B's
+/// values read, not shown, read-only. The socket comes to serve A (A's
+/// values), and only the rail's poll lands: B's values are never shown as
+/// A's and nothing opens; a config read is asked of A, and until it lands
+/// (held) still nothing; as it lands, A's values, the gate open. Red: the
+/// poll's `info` relabels B's config as A's, and the gate opens on it.
+#[gpui_kit::test]
+fn a_later_connections_info_never_makes_another_daemons_config_this_ones(cx: &mut TestAppContext) {
+    let (pg, s) = remote(cx, "relabel", fake::hello(8, None, VERSION, "on"), json!({"bash_timeout": "999"}));
+    let w = pg.w;
+    find(cx, w, "bash_timeout");
+    let closed = |cx: &mut TestAppContext, at: &str| {
+        assert_eq!(shown(cx, &pg), None, "{at}: B's values are not A's");
+        assert!(!drawn(cx, w, "field-bash_timeout = 999"), "{at}: not drawn as A's");
+        assert!(gate(cx, &pg).is_err(), "{at}: closed");
+    };
+    closed(cx, "B's read");
+    gate_up(cx, &pg);
+    serves(&s, 7, "120");
+    pg.view.update(cx, |v, cx| v.ask_today(cx));
+    settle(cx, w, 8);
+    assert_eq!(held(cx, &pg), 1, "the rail's poll, held");
+    land(cx, &pg, 0);
+    closed(cx, "the poll's info, A's");
+    assert_eq!(held(cx, &pg), 1, "a config read of A, asked and held");
+    closed(cx, "A's read held");
+    land(cx, &pg, 0);
+    assert_eq!(shown(cx, &pg).as_deref(), Some("120"), "A's values, from A's read");
+    assert_eq!(gate(cx, &pg), Ok(()), "open on A's read");
+    assert!(drawn(cx, w, "field-bash_timeout = 120"));
+    assert_eq!(held(cx, &pg), 0);
+}
+
+/// An older connection's `info` landing after a newer one's: the rail's
+/// poll, out while the socket served A, lands after the socket came to
+/// serve B and B's config was read; a write's, sent to A, lands after the
+/// rail's poll said B. Neither shows B's config as A's or opens the gate.
+/// Red: whichever lands last relabels the config, however old it is.
+#[gpui_kit::test]
+fn an_older_connections_info_never_relabels_what_a_newer_one_said(cx: &mut TestAppContext) {
+    let closed = |cx: &mut TestAppContext, pg: &Page, at: &str| {
+        assert_eq!(shown(cx, pg), None, "{at}: nothing shown as A's");
+        assert!(gate(cx, pg).is_err(), "{at}: closed");
+    };
+    // The rail's poll, A's, across B's read.
+    let (pg, s) = remote(cx, "stale-rail", fake::hello(7, None, VERSION, "on"), json!({"bash_timeout": "120"}));
+    assert_eq!(gate(cx, &pg), Ok(()), "A's read: open");
+    gate_up(cx, &pg);
+    pg.view.update(cx, |v, cx| v.ask_today(cx));
+    settle(cx, pg.w, 8);
+    serves(&s, 8, "999");
+    pg.view.update(cx, |v, cx| v.ask_config(cx));
+    settle(cx, pg.w, 8);
+    assert_eq!(held(cx, &pg), 2, "A's poll, B's read");
+    land(cx, &pg, 1);
+    closed(cx, &pg, "B's read");
+    land(cx, &pg, 0);
+    closed(cx, &pg, "A's older poll after it");
+    drain(cx, &pg);
+    closed(cx, &pg, "all landed");
+    // A write's, A's, across the rail's poll saying B.
+    let (pg, s) = remote(cx, "stale-write", fake::hello(7, None, VERSION, "on"), json!({"bash_timeout": "120"}));
+    let w = pg.w;
+    gate_up(cx, &pg);
+    find(cx, w, "bash_timeout");
+    edit(cx, w, "field-bash_timeout", "300");
+    assert_eq!(s.sets().len(), 1, "sent to A, its reply held");
+    serves(&s, 8, "999");
+    pg.view.update(cx, |v, cx| v.ask_today(cx));
+    settle(cx, w, 8);
+    assert_eq!(held(cx, &pg), 2, "the write, the rail's poll");
+    land(cx, &pg, 1);
+    closed(cx, &pg, "the poll said B");
+    land(cx, &pg, 0);
+    closed(cx, &pg, "the write's older info after it");
+    drain(cx, &pg);
+    closed(cx, &pg, "all landed");
+    assert_eq!(s.sets().len(), 1, "nothing more sent");
+}
+
+// ── the socket's history across a reconnect (Shady #135 R2) ──────────────
+
+/// A `Welcome` as the desk takes it (the client's `Status::Connected`):
+/// daemon `pid`, this version, the default profile.
+fn welcome(cx: &mut TestAppContext, pg: &Page, pid: u32) {
+    pg.view.update(cx, |v, cx| {
+        let hello = synaps_client::Status::Connected { daemon_version: VERSION.into(), profile: None, pid, features: vec![] };
+        let _ = v.model.apply(synaps_client::Event::Status(hello));
+        v.dash_on_welcome(cx);
+        v.views_changed(cx);
+    });
+    settle(cx, pg.w, 8);
+}
+
+/// The socket answered for daemon pid 7 and went (its extension stopped),
+/// the HTTP dash still up; the daemon's control connection drops and comes
+/// back to the same daemon (pid, profile and version as before), Usage on
+/// screen: its find has no stand-in: no HTTP board, spend or channel, and
+/// Usage says why. The socket back, the next poll takes it. Then another
+/// daemon (pid 9), no socket: the HTTP dash stands in for it, said. Red:
+/// every `Welcome` forgets that the socket answered.
+#[gpui_kit::test]
+fn a_reconnect_to_the_same_daemon_keeps_its_sockets_history(cx: &mut TestAppContext) {
+    let name = "reconnect";
+    let s = Server::new(name, fake::hello(7, None, VERSION, "off"), json!({}));
+    let pg = local_window(cx, name, &s.path, Via::RunDir);
+    let w = pg.w;
+    let why = format!("{}: No such file or directory (os error 2)", telemetry::shown(&s.path));
+    assert_eq!(today(cx, &pg), Some(SOCKET_TODAY), "the socket's");
+    pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    settle(cx, w, 8);
+    let g0 = pg.view.read_with(cx, |v, _| v.model.daemon_gen);
+    drop(s);
+    welcome(cx, &pg, 7);
+    pg.view.read_with(cx, |v, _| {
+        assert_eq!(v.model.daemon_gen, g0 + 1, "a new connection");
+        assert!(v.dash.channel().is_none(), "no channel: {:?}", v.dash.channel());
+        assert_eq!(v.dash.stand_in(), None, "no stand-in");
+        assert_ne!(v.dash.today, Some(HTTP_TODAY), "not the HTTP dash's spend");
+        assert!(v.usage.board.is_none(), "no board");
+        assert!(v.usage.error.as_ref().is_some_and(|e| e.contains(&why)), "Usage says why: {:?}", v.usage.error);
+    });
+    let s = Server::new(name, fake::hello(7, None, VERSION, "off"), json!({}));
+    tick(cx, &pg);
+    assert_eq!(today(cx, &pg), Some(SOCKET_TODAY), "the socket's again");
+    assert!(pg.view.read_with(cx, |v, _| v.usage.board.is_some() && v.usage.error.is_none()));
+    // Another daemon, its socket not there: the HTTP dash stands in.
+    let path = s.path.clone();
+    drop(s);
+    welcome(cx, &pg, 9);
+    let via =
+        format!("synaps-dash's HTTP API ({URL_FILE}), not its socket: {}: No such file or directory (os error 2)", telemetry::shown(&path));
+    pg.view.read_with(cx, |v, _| {
+        assert_eq!(v.dash.stand_in().as_deref(), Some(via.as_str()), "the HTTP dash, for pid 9");
+        assert!(v.usage.board.is_some(), "its board");
+    });
+    assert_eq!(today(cx, &pg), Some(HTTP_TODAY), "its spend");
+    assert!(drawn(cx, w, &format!("usage-via {via}")), "said");
+}
+
+// ── the rail's poll with no newer poll (Shady #135 R2, R9) ───────────────
+
+/// A loopback URL nothing answers (its port closed): an HTTP dash gone.
+fn dead_dash() -> crate::dash::Target {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = l.local_addr().expect("its port").port();
+    drop(l);
+    crate::dash::Target::parse(&format!("http://127.0.0.1:{port}/?token=ab")).expect("a URL")
+}
+
+/// The rail's poll out as a find moves the channel and asks no poll of its
+/// own: Usage on screen (the find loads its board instead), the HTTP dash's
+/// poll as the socket is taken; or no channel left, the socket's poll as
+/// it goes. Its success or its failure lands after the new source's board
+/// (or the find): dropped. The spend, the answer, the find and Usage stay
+/// the new source's. Red (R9): only the token guards it.
+#[gpui_kit::test]
+fn a_late_rail_poll_with_no_newer_poll_never_lands_on_another_source(cx: &mut TestAppContext) {
+    for fails in [false, true] {
+        // Usage on screen; the HTTP dash's poll out, the socket taken.
+        let name = format!("r9-usage-{fails}");
+        let sock = gone_socket(&name);
+        let pg = local_window(cx, &name, &sock, Via::RunDir);
+        pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+        settle(cx, pg.w, 8);
+        assert!(pg.view.read_with(cx, |v, _| v.usage.board.is_some()), "{name}: the HTTP dash's board");
+        if fails {
+            changed(cx, &pg, |v| v.dash.found = Some(Ok((dead_dash(), Source::UrlFile(URL_FILE.into())))));
+        }
+        gate_up(cx, &pg);
+        pg.view.update(cx, |v, cx| v.ask_today(cx));
+        settle(cx, pg.w, 8);
+        assert_eq!(held(cx, &pg), 1, "{name}: the HTTP dash's poll, held");
+        let _s = Server::new(&name, fake::hello(7, None, VERSION, "off"), json!({}));
+        pg.view.update(cx, |v, cx| v.dash_find(cx));
+        settle(cx, pg.w, 8);
+        land(cx, &pg, 1);
+        assert_eq!(held(cx, &pg), 2, "{name}: the socket's board asked, no poll");
+        land(cx, &pg, 1);
+        let socket_board = |cx: &mut TestAppContext, at: &str| {
+            pg.view.read_with(cx, |v, _| {
+                assert_eq!(v.usage.error, None, "{name} {at}");
+                assert_eq!(
+                    v.usage.board.as_ref().map(|b| b.hosts.clone()),
+                    Some(vec!["avante".into(), "bella".into(), "jade".into()]),
+                    "{name} {at}"
+                );
+                assert_eq!(v.dash.answer, Answer::Up, "{name} {at}: up");
+                assert!(!v.dash_stale(true), "{name} {at}: nothing to look for again");
+            });
+        };
+        socket_board(cx, "the socket's board");
+        land(cx, &pg, 0);
+        socket_board(cx, "the old poll landed");
+        assert_ne!(today(cx, &pg), Some(HTTP_TODAY), "{name}: not the HTTP dash's spend");
+        drain(cx, &pg);
+        socket_board(cx, "drained");
+        assert_eq!(today(cx, &pg), Some(SOCKET_TODAY), "{name}: the socket's spend");
+        // No channel left: the socket's poll out as it goes.
+        let name = format!("r9-none-{fails}");
+        let s = Server::new(&name, fake::hello(7, None, VERSION, "off"), json!({}));
+        let pg = local_window(cx, &name, &s.path, Via::RunDir);
+        assert_eq!(today(cx, &pg), Some(SOCKET_TODAY));
+        gate_up(cx, &pg);
+        let s = if fails {
+            drop(s);
+            None
+        } else {
+            Some(s)
+        };
+        pg.view.update(cx, |v, cx| v.ask_today(cx));
+        settle(cx, pg.w, 8);
+        assert_eq!(held(cx, &pg), 1, "{name}: the socket's poll, held");
+        drop(s);
+        pg.view.update(cx, |v, cx| v.dash_find(cx));
+        settle(cx, pg.w, 8);
+        land(cx, &pg, 1);
+        assert_eq!(held(cx, &pg), 1, "{name}: no channel, no poll");
+        land(cx, &pg, 0);
+        drain(cx, &pg);
+        pg.view.read_with(cx, |v, _| {
+            assert!(v.dash.channel().is_none(), "{name}: no channel");
+            assert_eq!(v.dash.today, None, "{name}: no spend");
+            assert_eq!(v.dash.answer, Answer::Unknown, "{name}: not asked");
+            assert!(!v.dash_stale(true), "{name}: the find stands");
+        });
+    }
+}
