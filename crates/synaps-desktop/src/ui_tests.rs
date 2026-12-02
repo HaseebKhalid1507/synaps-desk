@@ -8381,7 +8381,9 @@ fn scroll_tests_unchanged() {
         ("settle", 0xb6b3_4f31_3ec9_964a),
         ("start_stream", 0xd6a2_22bc_4ece_7d58),
         ("stream_step", 0xbfc1_6760_b75a_fb66),
-        ("wait", 0x1217_4e34_2ad1_06e7),
+        // #130, #134: the motion clock and the executor's together, timer
+        // by timer (`test_kit::clocks_to`), as `fluid_frame` (#52).
+        ("wait", 0xe63e_90cb_04c4_6f1c),
     ] {
         assert_eq!(fnv(&text(name)), main, "{name} changed");
     }
