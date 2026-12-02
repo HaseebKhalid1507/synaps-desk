@@ -405,8 +405,9 @@ impl Accounts {
     /// A source's readings for the report of `generation`; `false`: of an
     /// earlier one, dropped.
     pub(crate) fn readings_landed(&mut self, generation: u64, readings: Vec<(AccountKey, Reading)>) -> bool {
-        // TESTS-FIRST STUB: any generation lands.
-        let _ = generation;
+        if generation != self.generation {
+            return false;
+        }
         self.readings.extend(readings);
         self.rebuild();
         true
