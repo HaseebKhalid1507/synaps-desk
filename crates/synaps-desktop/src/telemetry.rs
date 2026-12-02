@@ -10,7 +10,7 @@
 //!
 //! The wire: one UTF-8 JSON object per line, on a Unix socket. A connection
 //! asks `info` first, then any number of requests, each answered in order.
-//! Every read and write ends by the caller's deadline, and a reply line
+//! The connect and every read and write end by the caller's deadline, and a reply line
 //! over 4 MiB (the server's own `max_response_bytes`) is refused. There is
 //! no token: the socket is 0600 in the daemon's 0700 run dir, so the
 //! filesystem is the gate, as for `daemon.sock`; and, as for that socket,
@@ -116,16 +116,48 @@ impl Found {
 }
 
 /// A find's look at the socket `path` (blocking, by [`HELLO`]): it answers
-/// `info`, as synaps-telemetry protocol 1. `Err`: why not, in one line.
+/// `info`, as synaps-telemetry protocol 1. `Err`: why not, in one line
+/// (the tests'; a find takes [`seek`]'s word on whether it was there).
+#[cfg(test)]
 pub fn find(path: &Path, via: Via) -> Result<Found, String> {
+    seek(path, via).map_err(|u| u.why)
+}
+
+/// Why a find did not use a socket, in one line, and whether nothing was
+/// there at all: no socket file, or no listener on it (a host without the
+/// headless dash yet), not one that answered wrong or not in time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unused {
+    pub why: String,
+    pub absent: bool,
+}
+
+/// [`find`], saying whether the socket was not there at all.
+pub fn seek(path: &Path, via: Via) -> Result<Found, Unused> {
     let at = shown(path);
-    let (_, hello) = Link::open(path, Instant::now() + HELLO).map_err(|e| match e {
-        // Its own line names the path already.
-        Fail::Unreachable(why) => why,
-        e => format!("{at}: {e}"),
+    let (_, hello) = Link::open_at(path, Instant::now() + HELLO).map_err(|(e, absent)| Unused {
+        why: match e {
+            // Its own line names the path already.
+            Fail::Unreachable(why) => why,
+            e => format!("{at}: {e}"),
+        },
+        absent,
     })?;
-    hello.usable().map_err(|why| format!("{at}: {why}"))?;
+    hello.usable().map_err(|why| Unused { why: format!("{at}: {why}"), absent: false })?;
     Ok(Found { path: path.to_path_buf(), via, hello })
+}
+
+/// May the HTTP dash stand in for a socket a find did not use (`u`, named
+/// by `via`)? Only while that socket is not there at all, as on a host
+/// still on the old dash; only for the daemon's own run dir's (one named by
+/// --telemetry-socket or a launcher's forward is the one meant); and only
+/// while no socket has answered for this daemon (`answered`: one that did
+/// and went is down, not replaced). Incompatible, wedged or refused: no
+/// stand-in, as another store's numbers are never shown in its place. A
+/// stand-in is said where its numbers are shown, and each poll looks at the
+/// socket again ([`crate::views`]' `dash_tick`).
+pub fn stands_in(via: Via, u: &Unused, answered: bool) -> bool {
+    via == Via::RunDir && u.absent && !answered
 }
 
 // ── info ──────────────────────────────────────────────────────────────────
@@ -211,6 +243,26 @@ impl Hello {
     /// `config.set` writes on that daemon.
     pub fn writes(&self) -> bool {
         self.config_set == "on"
+    }
+
+    /// May a write go on the connection that said this, to the daemon
+    /// `pid`/`profile` whose `Welcome` said `version` (the one Settings'
+    /// read proved)? It serves that daemon, and its config lets it write.
+    /// `Err`: why not, before anything is sent.
+    pub fn writes_for(&self, (pid, profile): (u32, Option<&str>), version: Option<&str>) -> Result<(), String> {
+        let i = self.serving(version)?;
+        if !i.serves(pid, profile) {
+            return Err(format!(
+                "synaps-dash's socket serves pid {} ({}), not this daemon's pid {pid} ({})",
+                i.pid,
+                dash::profile_name(i.profile.as_deref()),
+                dash::profile_name(profile),
+            ));
+        }
+        if !self.writes() {
+            return Err(WRITES_OFF.into());
+        }
+        Ok(())
     }
 }
 
@@ -346,6 +398,10 @@ impl Link {
         Err(Fail::Unreachable(format!("{}: Unix sockets only", shown(path))))
     }
 
+    fn open_at(path: &Path, by: Instant) -> Result<(Link, Hello), (Fail, bool)> {
+        Self::open(path, by).map_err(|e| (e, true))
+    }
+
     pub fn call(&mut self, _method: &str, _params: &[(&str, Value)]) -> Result<Value, Fail> {
         Err(Fail::Unreachable("Unix sockets only".into()))
     }
@@ -353,18 +409,25 @@ impl Link {
 
 #[cfg(unix)]
 impl Link {
-    /// Connect, check the server is this user, and ask `info`. A Unix
-    /// connect returns at once (refused, absent, or queued on the
-    /// listener's backlog); a server that never answers meets `by` in the
-    /// read.
+    /// Connect, check the server is this user, and ask `info`, all by
+    /// `by`: the connect too ([`connect_by`]), as a listener whose backlog
+    /// is full holds a blocking one for as long as it lives.
     pub fn open(path: &Path, by: Instant) -> Result<(Link, Hello), Fail> {
+        Self::open_at(path, by).map_err(|(e, _)| e)
+    }
+
+    /// [`Link::open`], and whether nothing was there: no socket file, or no
+    /// listener on it.
+    fn open_at(path: &Path, by: Instant) -> Result<(Link, Hello), (Fail, bool)> {
+        use std::io::ErrorKind;
         let at = shown(path);
         let unreachable = |e: String| Fail::Unreachable(format!("{at}: {e}"));
-        let stream = std::os::unix::net::UnixStream::connect(path).map_err(|e| unreachable(e.to_string()))?;
-        same_user(&stream, path).map_err(unreachable)?;
+        let stream = connect_by(path, by)
+            .map_err(|e| (unreachable(said_io(&e)), matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)))?;
+        same_user(&stream, path).map_err(|e| (unreachable(e), false))?;
         let mut link = Link { stream, got: Vec::new(), next: 1, by, at: at.clone() };
-        let v = link.call("info", &[])?;
-        let hello = serde_json::from_value(v).map_err(|e| Fail::Bad(format!("info: {e}")))?;
+        let v = link.call("info", &[]).map_err(|e| (e, false))?;
+        let hello = serde_json::from_value(v).map_err(|e| (Fail::Bad(format!("info: {e}")), false))?;
         Ok((link, hello))
     }
 
@@ -447,11 +510,110 @@ impl Link {
     }
 
     fn gone(&self, e: std::io::Error) -> Fail {
-        let why = match e.kind() {
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "timed out".to_string(),
-            _ => e.to_string(),
-        };
-        Fail::Unreachable(format!("{}: {why}", self.at))
+        Fail::Unreachable(format!("{}: {}", self.at, said_io(&e)))
+    }
+}
+
+/// An I/O error as a find says it (a deadline met: `timed out`).
+#[cfg(unix)]
+fn said_io(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "timed out".to_string(),
+        _ => e.to_string(),
+    }
+}
+
+/// A connection to the socket at `path`, made by `by` and never past it:
+/// a nonblocking connect, tried again while the listener's backlog is full
+/// (`EAGAIN`: a wedged server that never accepts), and waited on while it
+/// is under way (`EINPROGRESS`, where a platform says so). A deadline
+/// already past is met before anything is tried. Blocking once made (each
+/// read and write has its own timeout, the time left).
+#[cfg(unix)]
+pub(crate) fn connect_by(path: &Path, by: Instant) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    let left = || by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| Error::from(ErrorKind::TimedOut));
+    left()?;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: plain data; all-zero is a valid sockaddr_un.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a socket path (empty, too long, or a NUL in it)"));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *s as libc::c_char;
+    }
+    let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    // SAFETY: socket(2) with constant arguments.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: a new descriptor no one else owns; closed with this.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let raw = fd.as_raw_fd();
+    // SAFETY: fcntl(2) on a descriptor this owns.
+    let set = unsafe {
+        libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) == 0 && {
+            let flags = libc::fcntl(raw, libc::F_GETFL);
+            flags >= 0 && libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+        }
+    };
+    if !set {
+        return Err(Error::last_os_error());
+    }
+    loop {
+        // SAFETY: `addr` is a sockaddr_un of at least `len` bytes.
+        if unsafe { libc::connect(raw, (&raw const addr).cast(), len) } == 0 {
+            break;
+        }
+        let e = Error::last_os_error();
+        match e.raw_os_error() {
+            // The backlog full: room again, by `by`.
+            Some(libc::EAGAIN) => std::thread::sleep(left()?.min(Duration::from_millis(10))),
+            Some(libc::EINPROGRESS | libc::EINTR | libc::EALREADY) => {
+                writable_by(raw, by)?;
+                let mut err: libc::c_int = 0;
+                let mut n = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: SO_ERROR into a c_int of `n` bytes.
+                let r = unsafe { libc::getsockopt(raw, libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut err).cast(), &mut n) };
+                if r != 0 {
+                    return Err(Error::last_os_error());
+                }
+                if err != 0 {
+                    return Err(Error::from_raw_os_error(err));
+                }
+                break;
+            }
+            _ => return Err(e),
+        }
+    }
+    let s = std::os::unix::net::UnixStream::from(fd);
+    s.set_nonblocking(false)?;
+    Ok(s)
+}
+
+/// `fd` writable (its connect done), by `by`.
+#[cfg(unix)]
+fn writable_by(fd: std::os::fd::RawFd, by: Instant) -> std::io::Result<()> {
+    loop {
+        let left = by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or(std::io::ErrorKind::TimedOut)?;
+        let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        // SAFETY: one pollfd, as told.
+        match unsafe { libc::poll(&mut p, 1, ms) } {
+            n if n > 0 => return Ok(()),
+            0 => {}
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
     }
 }
 

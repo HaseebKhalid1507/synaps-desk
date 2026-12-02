@@ -176,24 +176,47 @@ fn usage_and_todays_spend_come_over_the_socket(cx: &mut TestAppContext) {
 /// there (the extension reloaded, `remote_config` off), Settings open
 /// throughout. Nothing is sent; another daemon's config is not shown as
 /// this one's, and no receipt is kept; the gate closes, and the page says
-/// why. A window for a daemon here and one forwarded alike. Red: a write
-/// sent on whatever answers, the gate as the read left it.
+/// why: a forwarded daemon's values unknown, whose they are; a daemon
+/// here's read from its local file, read-only, the gate's why. A window for
+/// a daemon here and one forwarded alike. Red: a write sent on whatever
+/// answers, the gate as the read left it.
 #[gpui_kit::test]
 fn a_write_goes_only_where_its_own_connection_serves_this_daemon(cx: &mut TestAppContext) {
     for local in [false, true] {
-        for (name, now, line) in [
-            ("pid", fake::hello(8, None, VERSION, "on"), "values unknown · the dash serves pid 8 (default), not this daemon".to_string()),
-            ("profile", fake::hello(7, Some("work"), VERSION, "on"), "values unknown · the dash serves pid 7 (work), not this daemon".into()),
+        for (name, now, why, forwarded) in [
+            (
+                "pid",
+                fake::hello(8, None, VERSION, "on"),
+                "synaps-dash's socket serves pid 8 (default), not this daemon's pid 7 (default)",
+                "values unknown · the dash serves pid 8 (default), not this daemon",
+            ),
+            (
+                "profile",
+                fake::hello(7, Some("work"), VERSION, "on"),
+                "synaps-dash's socket serves pid 7 (work), not this daemon's pid 7 (default)",
+                "values unknown · the dash serves pid 7 (work), not this daemon",
+            ),
             (
                 "version",
                 fake::hello(7, None, "0.12.0", "on"),
-                "values unknown · synaps-telemetry serves pid 7 (default) version 0.12.0, this daemon says 0.13.0".into(),
+                "synaps-telemetry serves pid 7 (default) version 0.12.0, this daemon says 0.13.0",
+                "values unknown · synaps-telemetry serves pid 7 (default) version 0.12.0, this daemon says 0.13.0",
             ),
-            ("off", fake::hello(7, None, VERSION, "off"), format!("{FILE} · CONFIG read-only: {}", telemetry::WRITES_OFF)),
+            ("off", fake::hello(7, None, VERSION, "off"), telemetry::WRITES_OFF, ""),
         ] {
+            let line = match (name, local) {
+                ("off", _) => format!("{FILE} · CONFIG read-only: {why}"),
+                (_, true) => format!("read from the local config · CONFIG read-only: {why}"),
+                (_, false) => forwarded.to_string(),
+            };
             let at = format!("{name}{}", if local { " (here)" } else { " (forwarded)" });
-            let (pg, s) =
-                socket_page(cx, &format!("moved-{name}-{local}"), local, fake::hello(7, None, VERSION, "on"), json!({"bash_timeout": "120"}));
+            let (pg, s) = socket_page(
+                cx,
+                &format!("moved-{name}-{local}"),
+                local,
+                fake::hello(7, None, VERSION, "on"),
+                json!({"bash_timeout": "120"}),
+            );
             let w = pg.w;
             assert_eq!(gate(cx, &pg), Ok(()), "{at}: open, as the read proved it");
             let receipts = pg.view.read_with(cx, |v, _| v.settings.wrote.len());
@@ -202,7 +225,7 @@ fn a_write_goes_only_where_its_own_connection_serves_this_daemon(cx: &mut TestAp
             edit(cx, w, "field-bash_timeout", "300");
             assert!(s.sets().is_empty(), "{at}: nothing sent");
             assert_eq!(s.holds("bash_timeout"), json!("120"), "{at}");
-            assert!(gate(cx, &pg).is_err(), "{at}: closed");
+            assert_eq!(gate(cx, &pg), Err(why.to_string()), "{at}: closed");
             pg.view.read_with(cx, |v, _| {
                 assert_eq!(v.settings.wrote.len(), receipts, "{at}: no receipt");
                 assert_eq!(v.shown_config().is_some(), name == "off", "{at}: another daemon's config is not this one's");
@@ -236,6 +259,22 @@ fn a_queued_write_is_not_sent_to_another_daemon(cx: &mut TestAppContext) {
     assert!(gate(cx, &pg).is_err(), "closed");
     let why = "not sent: synaps-dash's socket serves pid 8 (default), not this daemon's pid 7 (default)";
     assert!(drawn(cx, w, &format!("refused cache_ttl = {why}")), "its row says why");
+}
+
+/// Writes turned off between a write's `info` and its `config.set` (a
+/// reload just then): the server refuses it, `config_set_off`, and that is
+/// the newer word: Settings goes read-only, said, its value as it was.
+#[gpui_kit::test]
+fn a_config_set_off_refusal_makes_settings_read_only(cx: &mut TestAppContext) {
+    let (pg, s) = remote(cx, "off-race", fake::hello(7, None, VERSION, "on"), json!({"bash_timeout": "120"}));
+    let w = pg.w;
+    s.with(|s| s.refuse = Some(("config_set_off".into(), "config.set is off".into())));
+    find(cx, w, "bash_timeout");
+    edit(cx, w, "field-bash_timeout", "300");
+    assert_eq!(s.sets().len(), 1, "sent: its info said on");
+    assert_eq!(gate(cx, &pg), Err(telemetry::WRITES_OFF.into()), "read-only now");
+    click(cx, w, "settings-index 3");
+    assert!(drawn(cx, w, &format!("group-line 3 = {FILE} · CONFIG read-only: {}", telemetry::WRITES_OFF)), "said");
 }
 
 // ── the gate's held replies ──────────────────────────────────────────────
