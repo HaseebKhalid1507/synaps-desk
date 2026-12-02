@@ -1330,6 +1330,18 @@ enum Pending {
     Auth,
 }
 
+impl Pending {
+    /// The frame it was asked by, as a daemon names it.
+    fn frame(&self) -> &'static str {
+        match self {
+            Pending::Saved => "saved_sessions",
+            Pending::Catalog(_) => "catalog_page",
+            Pending::Rename(_) => "rename",
+            Pending::Auth => "auth_state",
+        }
+    }
+}
+
 /// A control request that cannot be sent (no connection): answer it now.
 fn not_sent(events: &Events, ctl: Ctl) {
     match ctl {
@@ -1641,7 +1653,7 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                     Ok(Some(DaemonFrame::CatalogPage { req, sessions, next, rejected, error })) => {
                         if take_pending(&mut pending, |p| matches!(p, Pending::Catalog(r) if *r == req)).is_some() {
                             emit(events, match error {
-                                Some(reason) => Event::CatalogPageFailed { req, reason },
+                                Some(reason) => Event::CatalogPageFailed { req, reason: daemon_words(&reason) },
                                 None => Event::CatalogPage { req, sessions, next, rejected },
                             });
                         }
@@ -1669,48 +1681,47 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
                             emit(events, Event::RenameFailed(RenameFailure::new(sid, r, message)));
                         }
                     }
-                    // A control `Error` answers the oldest pending request:
-                    // an older daemon's "malformed frame: unknown variant".
-                    // It carries no `req`. A page answers with
-                    // `catalog_page{error}`; the only req-less error a page
-                    // can cause is a `before` the daemon could not parse
-                    // ("malformed frame"), so a page is its target only then
-                    // (no in-order request waiting) or when it names
-                    // `catalog_page`. Any other error leaves pages pending.
-                    // An unknown-variant error names the frame it could not
-                    // read, and its list of those it can may name
-                    // `catalog_page` (a daemon with pages and without
-                    // `auth_state`): the named one is its target.
+                    // A control `Error` carries no `req`: it answers a request
+                    // by the requests waiting, never by its words (Shady #136
+                    // Round 2: a path naming `catalog_page`). Replies to the
+                    // in-order requests (`saved_sessions`, `rename`,
+                    // `auth_state`) come in order, so an error answers the
+                    // oldest of them. A page's replies carry its `req`
+                    // (`catalog_page{error}`); the only req-less error a page
+                    // can draw is the daemon failing to read its frame, which
+                    // starts `malformed frame: `. One of those that names the
+                    // frame it could not read (an older daemon's unknown
+                    // variant, [`unknown_variant`]) answers the oldest request
+                    // of that frame; one that names none (a `before` it could
+                    // not parse) answers a page only when no in-order request
+                    // waits. Every route takes the daemon's words through one
+                    // sanitizer: an auth refusal is classified and its words
+                    // dropped, the rest go through [`daemon_words`].
                     Ok(Some(DaemonFrame::Error { session_id: None, message })) if !pending.is_empty() => {
-                        let unknown = message.contains("unknown variant");
+                        let read_failure = message.starts_with("malformed frame: ");
+                        let named = unknown_variant(&message).filter(|v| pending.iter().any(|p| p.frame() == *v));
                         let in_order = pending.iter().any(|p| !matches!(p, Pending::Catalog(_)));
-                        let named = unknown_variant(&message);
-                        let page = match named {
-                            Some(v) => v == "catalog_page",
-                            None => message.contains("catalog_page") || (message.starts_with("malformed frame") && !in_order),
+                        let p = match named {
+                            Some(v) => take_pending(&mut pending, |p| p.frame() == v),
+                            None if read_failure && !in_order => take_pending(&mut pending, |p| matches!(p, Pending::Catalog(_))),
+                            None => take_pending(&mut pending, |p| !matches!(p, Pending::Catalog(_))),
                         };
-                        let p = if page {
-                            take_pending(&mut pending, |p| matches!(p, Pending::Catalog(_)))
-                        } else if named == Some("auth_state") {
-                            take_pending(&mut pending, |p| matches!(p, Pending::Auth))
-                        } else {
-                            take_pending(&mut pending, |p| !matches!(p, Pending::Catalog(_)))
-                        };
+                        let unknown = unknown_variant(&message).is_some();
                         match p {
                             // Not a reply to anything waiting (pages stay pending).
                             None => {}
-                            Some(Pending::Catalog(req)) => emit(events, Event::CatalogPageFailed { req, reason: message }),
+                            Some(Pending::Catalog(req)) => emit(events, Event::CatalogPageFailed { req, reason: daemon_words(&message) }),
                             Some(Pending::Rename(sid)) => {
                                 let r = if unknown { RenameRefusal::Unsupported } else { RenameRefusal::Failed };
-                                emit(events, Event::RenameFailed(RenameFailure::new(sid, r, message)));
+                                emit(events, Event::RenameFailed(RenameFailure::new(sid, r, daemon_words(&message))));
                             }
                             Some(Pending::Auth) if predates_auth_state(&message) => {
                                 let daemon_version = c.welcome.daemon_version.clone();
                                 emit(events, Event::AuthStateFailed(AuthStateError::DaemonPredates { daemon_version }));
                             }
                             Some(Pending::Auth) => emit(events, Event::AuthStateFailed(AuthStateError::Refused(AuthRefusal::of(&message)))),
-                            _ if unknown => emit_error(events, None, Error::Unsupported { feature: FEATURE_SAVED_SESSIONS }),
-                            _ => emit(events, Event::SavedSessionsFailed { reason: message }),
+                            Some(Pending::Saved) if unknown => emit_error(events, None, Error::Unsupported { feature: FEATURE_SAVED_SESSIONS }),
+                            Some(Pending::Saved) => emit(events, Event::SavedSessionsFailed { reason: daemon_words(&message) }),
                         }
                     }
                     // A page reply that did not decode carries no `req` we
@@ -2005,9 +2016,36 @@ pub const STEER_UNSUPPORTED: &str = "this daemon predates steering workers (Syna
 /// The tag in an older daemon's `malformed frame: unknown variant `x`,
 /// expected one of …` (serde names it in backticks).
 fn unknown_variant(message: &str) -> Option<&str> {
-    let rest = message.strip_prefix("malformed frame")?;
-    let (_, rest) = rest.split_once("unknown variant `")?;
+    let rest = message.strip_prefix("malformed frame: unknown variant `")?;
     Some(rest.split_once('`')?.0)
+}
+
+/// The most of a daemon's words an event carries.
+const WORDS_MAX: usize = 240;
+
+/// A daemon's words on their way to an event: every route of a req-less
+/// control `Error` but an auth refusal (classified, [`AuthRefusal::of`]),
+/// and a page's `error`. A word holding a path or an address (`/`, `\`,
+/// `@`) is `…`; the rest is kept (the kind, the OS's words), at most
+/// [`WORDS_MAX`] bytes.
+fn daemon_words(message: &str) -> String {
+    let mut out = String::new();
+    for word in message.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(if word.contains(['/', '\\', '@']) { "…" } else { word });
+        if out.len() > WORDS_MAX {
+            let mut end = WORDS_MAX;
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
+            out.push('…');
+            break;
+        }
+    }
+    out
 }
 
 /// A typed query in flight on a session connection.

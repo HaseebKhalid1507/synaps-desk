@@ -299,8 +299,12 @@ impl Fake {
                                 write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": "not a list"})).await;
                             }
                             Some("catalog_page") if opts.pages && opts.saved_error => {
-                                write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": [], "error": "saved sessions: Permission denied (os error 13)"}))
-                                    .await;
+                                let error = if opts.saved_path {
+                                    "saved sessions: Failed to read /home/SENTINEL_HOME/.synaps-cli/sessions: Permission denied (os error 13)"
+                                } else {
+                                    "saved sessions: Permission denied (os error 13)"
+                                };
+                                write(&w, json!({"type": "catalog_page", "req": f["req"], "sessions": [], "error": error})).await;
                             }
                             Some("catalog_page") if opts.pages && opts.hold_pages => held = Some(catalog_reply(&f)),
                             Some("catalog_page") if opts.pages => {
@@ -2465,7 +2469,8 @@ async fn an_auth_refusal_naming_catalog_page_answers_the_auth_request() {
 
 /// Every route a req-less `Error` takes passes the daemon's words through
 /// one sanitizer: a saved-sessions refusal naming the sessions dir reaches
-/// `SavedSessionsFailed` without the path, its kind and the OS's words kept.
+/// `SavedSessionsFailed` without the path, its kind and the OS's words kept;
+/// a page's `error` the same.
 #[tokio::test]
 async fn every_route_of_a_daemon_error_drops_its_paths() {
     let mut fake = Fake::start_with("savedpath", Opts { saved: true, saved_error: true, saved_path: true, ..Default::default() }).await;
@@ -2479,5 +2484,17 @@ async fn every_route_of_a_daemon_error_drops_its_paths() {
     })
     .await;
     assert_eq!(reason, "saved sessions: Failed to read … Permission denied (os error 13)");
+    client.shutdown().unwrap();
+    let mut fake = Fake::start_with("pagepath", Opts { pages: true, saved_error: true, saved_path: true, ..Default::default() }).await;
+    let (client, events) = fake.client();
+    connected(&events).await;
+    let req = client.catalog_page(None, 50, false).unwrap();
+    fake.next_control().await;
+    let failed = wait(&events, "page failure", |e| match e {
+        Event::CatalogPageFailed { req, reason } => Some((*req, reason.clone())),
+        _ => None,
+    })
+    .await;
+    assert_eq!(failed, (req, "saved sessions: Failed to read … Permission denied (os error 13)".to_string()));
     client.shutdown().unwrap();
 }
