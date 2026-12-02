@@ -164,6 +164,7 @@ pub struct LatencyDay {
     pub day: String,
     pub ttft_p50: Option<f64>,
     pub ttft_p95: Option<f64>,
+    pub ttft_p99: Option<f64>,
     pub total_p50: Option<f64>,
     pub total_p95: Option<f64>,
     pub n: Option<u64>,
@@ -408,6 +409,150 @@ pub fn query_value(v: &str) -> String {
     out
 }
 
+// ── the ledger's bands and their folds ─────────────────────────────────────
+
+/// A band of the Usage page, in a statement's order (port spec §1): the
+/// balance, what is open, then the history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Band {
+    Budget,
+    Accounts,
+    Live,
+    Spend,
+    Tokens,
+    Cache,
+    Latency,
+    When,
+    Hosts,
+    Who,
+    Sessions,
+    Data,
+}
+
+impl Band {
+    pub const ALL: [Band; 12] = [
+        Band::Budget,
+        Band::Accounts,
+        Band::Live,
+        Band::Spend,
+        Band::Tokens,
+        Band::Cache,
+        Band::Latency,
+        Band::When,
+        Band::Hosts,
+        Band::Who,
+        Band::Sessions,
+        Band::Data,
+    ];
+
+    /// Its key in the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Band::Budget => "budget",
+            Band::Accounts => "accounts",
+            Band::Live => "live",
+            Band::Spend => "spend",
+            Band::Tokens => "tokens",
+            Band::Cache => "cache",
+            Band::Latency => "latency",
+            Band::When => "when",
+            Band::Hosts => "hosts",
+            Band::Who => "who",
+            Band::Sessions => "sessions",
+            Band::Data => "data",
+        }
+    }
+
+    pub fn parse(key: &str) -> Option<Band> {
+        Band::ALL.into_iter().find(|b| b.key() == key)
+    }
+
+    /// Budget (the balance) and Live (what is open) never fold.
+    pub fn folds(self) -> bool {
+        !matches!(self, Band::Budget | Band::Live)
+    }
+
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+/// Which bands are folded by hand. A band nobody folded or opened takes
+/// its width's default ([`Folds::DEFAULT`]); a choice made by hand wins
+/// and is kept (saved with the panels, `usage_folds` in the settings file).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Folds {
+    /// The bands chosen by hand.
+    pub set: u16,
+    /// Of those, the folded ones.
+    pub shut: u16,
+}
+
+impl Folds {
+    /// Under this pane width (px) the history arrives folded.
+    pub const NARROW: f32 = 900.;
+
+    /// The default at a width: at 900 px and over only Data arrives folded;
+    /// under it, Accounts and every history band but Spend.
+    pub fn default_shut(b: Band, narrow: bool) -> bool {
+        b.folds() && if narrow { b != Band::Spend } else { b == Band::Data }
+    }
+
+    /// Whether `b` is folded at this width.
+    pub fn shut(self, b: Band, narrow: bool) -> bool {
+        if !b.folds() {
+            false
+        } else if self.set & b.bit() != 0 {
+            self.shut & b.bit() != 0
+        } else {
+            Folds::default_shut(b, narrow)
+        }
+    }
+
+    /// `b` set by hand to `shut`.
+    pub fn with(self, b: Band, shut: bool) -> Folds {
+        if !b.folds() {
+            return self;
+        }
+        Folds { set: self.set | b.bit(), shut: if shut { self.shut | b.bit() } else { self.shut & !b.bit() } }
+    }
+
+    /// Its title clicked: the other way from how it is drawn, kept.
+    pub fn toggled(self, b: Band, narrow: bool) -> Folds {
+        self.with(b, !self.shut(b, narrow))
+    }
+
+    /// Every one of `bands` that folds is folded at this width.
+    pub fn all_shut(self, bands: &[Band], narrow: bool) -> bool {
+        bands.iter().filter(|b| b.folds()).all(|b| self.shut(*b, narrow))
+    }
+
+    /// FOLD ALL (`shut`) or OPEN ALL: each band that folds set by hand.
+    pub fn all(self, shut: bool) -> Folds {
+        Band::ALL.into_iter().fold(self, |f, b| f.with(b, shut))
+    }
+
+    /// As saved: `{"spend": false, "data": true}`, the bands set by hand
+    /// (`true`: folded).
+    pub fn to_json(self) -> serde_json::Value {
+        let m: serde_json::Map<String, serde_json::Value> = Band::ALL
+            .into_iter()
+            .filter(|b| self.set & b.bit() != 0)
+            .map(|b| (b.key().to_string(), (self.shut & b.bit() != 0).into()))
+            .collect();
+        m.into()
+    }
+
+    /// Read back; an unknown band or a value not a bool is skipped.
+    pub fn from_json(v: Option<&serde_json::Value>) -> Folds {
+        let Some(m) = v.and_then(serde_json::Value::as_object) else { return Folds::default() };
+        m.iter().fold(Folds::default(), |f, (k, v)| match (Band::parse(k), v.as_bool()) {
+            (Some(b), Some(shut)) => f.with(b, shut),
+            _ => f,
+        })
+    }
+}
+
 /// The spend chart's switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpendBy {
@@ -420,11 +565,12 @@ pub enum SpendBy {
 impl SpendBy {
     pub const ALL: [SpendBy; 3] = [SpendBy::Host, SpendBy::Model, SpendBy::Role];
 
+    /// Its switch's label, tracked capitals.
     pub fn label(self) -> &'static str {
         match self {
-            SpendBy::Host => "HOST",
-            SpendBy::Model => "MODEL",
-            SpendBy::Role => "MAIN / WORKER",
+            SpendBy::Host => "H O S T",
+            SpendBy::Model => "M O D E L",
+            SpendBy::Role => "M A I N   /   W O R K E R S",
         }
     }
 }
@@ -767,9 +913,12 @@ pub struct Board {
     pub prompt_axes: Axes,
     pub models: Vec<(String, f64, f64)>,
     pub roles: Vec<(String, f64)>,
+    /// The hit rate a day, drawn as what missed: its axes run from the
+    /// plot's floor (the worst miss, rounded up, at most [`HIT_FLOOR`]) to
+    /// 100 % at the top.
     pub hit: Arc<Stack>,
     pub hit_axes: Axes,
-    /// Days whose hit rate is under the plot's 50 % floor (drawn at it).
+    /// Days whose hit rate is under the plot's floor (drawn at it).
     pub hit_below: usize,
     pub legacy_until: Option<usize>,
     pub releases: Vec<(usize, String)>,
@@ -781,8 +930,12 @@ pub struct Board {
     pub total: Arc<Stack>,
     pub ttft_axes: Axes,
     pub total_axes: Axes,
+    /// A day whose p95 is over this is flagged: twice the median p95.
+    pub ttft_hot: f64,
+    pub total_hot: f64,
     pub split: String,
-    pub scatter: Arc<[(f32, f32)]>,
+    /// Total time against prompt size, binned once.
+    pub density: Arc<Density>,
     /// Tokens across (x), total time up (y), both logarithmic.
     pub scatter_axes: (Axes, Axes),
     pub heat: Vec<[u64; 24]>,
@@ -797,6 +950,182 @@ pub struct Board {
     pub ingest_line: String,
     /// What each section cannot show for this host.
     pub notes: Notes,
+    /// What each band still says folded.
+    pub folded: Folded,
+}
+
+/// A sample binned once on arrival: `nx` × `ny` counts (row `j` from the
+/// bottom), the largest, and each column's median y (0..1) where it has
+/// four points or more.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Density {
+    pub nx: usize,
+    pub ny: usize,
+    pub cells: Vec<u32>,
+    pub max: u32,
+    pub medians: Vec<Option<f32>>,
+}
+
+impl Density {
+    /// The bins the plot draws (port spec §2: up to 44 × 18).
+    pub const NX: usize = 44;
+    pub const NY: usize = 18;
+
+    /// `points` (each 0..1 both ways) into `nx` × `ny` bins.
+    pub fn bin(points: &[(f32, f32)], nx: usize, ny: usize) -> Density {
+        let mut cells = vec![0u32; nx * ny];
+        let mut cols: Vec<Vec<f32>> = vec![Vec::new(); nx];
+        let at = |v: f32, n: usize| ((v * n as f32).floor().max(0.) as usize).min(n.saturating_sub(1));
+        for &(x, y) in points.iter().filter(|p| p.0.is_finite() && p.1.is_finite()) {
+            let (i, j) = (at(x, nx), at(y, ny));
+            cells[j * nx + i] += 1;
+            cols[i].push(y.clamp(0., 1.));
+        }
+        let medians = cols
+            .into_iter()
+            .map(|mut c| {
+                (c.len() >= 4).then(|| {
+                    c.sort_by(f32::total_cmp);
+                    c[c.len() / 2]
+                })
+            })
+            .collect();
+        Density { nx, ny, max: cells.iter().copied().max().unwrap_or(0), cells, medians }
+    }
+}
+
+/// One label and value of a folded band's line, with its series square.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pair {
+    pub square: Option<usize>,
+    pub key: String,
+    pub value: String,
+}
+
+fn pair(square: Option<usize>, key: impl Into<String>, value: impl Into<String>) -> Pair {
+    Pair { square, key: key.into(), value: value.into() }
+}
+
+/// What each history band says folded (port spec §2 `fold_line`): the
+/// range's totals, formatted once per load.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Folded {
+    pub spend: Vec<Pair>,
+    pub tokens: Vec<Pair>,
+    pub cache: Vec<Pair>,
+    pub latency: Vec<Pair>,
+    pub when: Vec<Pair>,
+    pub who: Vec<Pair>,
+    pub sessions: Vec<Pair>,
+    pub data: Vec<Pair>,
+}
+
+/// What [`Folded::of`] reads: the raw load and what the board built.
+struct FoldFrom<'a> {
+    raw: &'a Raw,
+    by_host: &'a Stack,
+    prompt: &'a Stack,
+    hit: Option<f64>,
+    ttft: &'a Stack,
+    total: &'a Stack,
+    heat: &'a [[u64; 24]],
+    models: &'a [(String, f64, f64)],
+    roles: &'a [(String, f64)],
+    ingest: &'a [Source],
+}
+
+/// What a band with nothing in the range says folded.
+pub const EMPTY: &str = "No requests in this range.";
+
+impl Folded {
+    fn of(f: &FoldFrom) -> Folded {
+        let s = &f.raw.summary.all;
+        let mut out = Folded { data: data_line(f.raw, f.ingest), ..Folded::default() };
+        if s.requests.unwrap_or(0) == 0 && f.by_host.series.iter().all(|l| l.total <= 0.) {
+            let none = vec![pair(None, EMPTY, "")];
+            return Folded {
+                spend: none.clone(),
+                tokens: none.clone(),
+                cache: none.clone(),
+                latency: none.clone(),
+                when: none.clone(),
+                who: none.clone(),
+                sessions: none,
+                ..out
+            };
+        }
+        out.spend = f.by_host.series.iter().map(|l| pair(Some(l.color), l.key.clone(), money(l.total))).collect();
+        out.spend.push(pair(None, "total", money(f.by_host.series.iter().map(|l| l.total).sum())));
+        out.tokens = f.prompt.series.iter().map(|l| pair(Some(l.color), l.key.clone(), tokens(l.total as u64))).collect();
+        out.tokens.push(pair(None, "output", s.tokens.output.map(tokens).unwrap_or_else(|| NONE.into())));
+        out.cache = vec![pair(Some(0), "hit rate", f.hit.map(pct).unwrap_or_else(|| NONE.into()))];
+        if let Some(n) = f.raw.cache.keepwarm.pings {
+            out.cache.push(pair(None, "keep-warm", format!("{} pings", thousands(n))));
+        }
+        let mid = |st: &Stack, i: usize| secs_or(median(st.series.get(i).into_iter().flat_map(|l| l.values.iter().copied())));
+        out.latency = vec![
+            pair(Some(0), "first token p50", mid(f.ttft, 0)),
+            pair(None, "p95", mid(f.ttft, 1)),
+            pair(Some(1), "total p50", mid(f.total, 0)),
+            pair(None, "p95", mid(f.total, 1)),
+        ];
+        let (mut peak, mut at) = (0, (0, 0));
+        for (d, row) in f.heat.iter().enumerate() {
+            for (h, &n) in row.iter().enumerate() {
+                if n > peak {
+                    (peak, at) = (n, (d, h));
+                }
+            }
+        }
+        const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        out.when = if peak == 0 {
+            vec![pair(None, "busiest hour", NONE)]
+        } else {
+            vec![pair(None, "busiest hour", format!("{} {:02}:00", DAYS[at.0.min(6)], at.1)), pair(None, "", format!("{} requests", thousands(peak)))]
+        };
+        if let Some((name, spend, _)) = f.models.first() {
+            out.who.push(pair(Some(0), name.clone(), money(*spend)));
+        }
+        if let Some(a) = f.raw.agents.agents.iter().filter(|a| a.spend.is_some()).max_by(|a, b| a.spend.unwrap_or(0.).total_cmp(&b.spend.unwrap_or(0.))) {
+            out.who.push(pair(Some(1), a.name.clone(), money_or(a.spend)));
+        }
+        let roles: f64 = f.roles.iter().map(|r| r.1).sum();
+        if let Some(w) = f.roles.iter().find(|r| r.0 == "workers").filter(|_| roles > 0.) {
+            out.who.push(pair(None, "workers", format!("{:.0} %", 100. * w.1 / roles)));
+        }
+        if out.who.is_empty() {
+            out.who.push(pair(None, "spend by model", NONE));
+        }
+        let sessions = &f.raw.sessions;
+        out.sessions = vec![pair(None, "sessions", count_or(sessions.total))];
+        if let Some(top) = sessions.rows.iter().filter(|r| r.spend.is_some()).max_by(|a, b| a.spend.unwrap_or(0.).total_cmp(&b.spend.unwrap_or(0.))) {
+            let title = top.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| top.id.clone());
+            out.sessions.push(pair(None, "costliest", format!("{title} {}", money_or(top.spend))));
+        }
+        out
+    }
+}
+
+/// Data's folded line: the sources, how far behind, what could not be read.
+fn data_line(raw: &Raw, ingest: &[Source]) -> Vec<Pair> {
+    let h = &raw.health.ingest;
+    let behind: u64 = ingest.iter().map(|s| s.size.unwrap_or(0).saturating_sub(s.offset.unwrap_or(0))).sum();
+    vec![
+        pair(None, "sources", thousands(ingest.len() as u64)),
+        if behind > 0 { pair(Some(WARN), "behind", bytes(behind)) } else { pair(None, "behind", "none") },
+        pair(None, "unreadable lines", count_or(h.bad_lines)),
+        pair(None, "errors", count_or(h.errors)),
+    ]
+}
+
+/// A [`Pair`]'s square in `warn_mark`, not a series.
+pub const WARN: usize = usize::MAX;
+
+/// The middle value of those known (the lower of two middles).
+fn median(v: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    let mut v: Vec<f64> = v.flatten().filter(|x| x.is_finite()).collect();
+    v.sort_by(f64::total_cmp);
+    (!v.is_empty()).then(|| v[(v.len() - 1) / 2])
 }
 
 #[derive(Clone, Debug, Default)]
@@ -909,7 +1238,12 @@ impl Board {
             total: hit.unwrap_or(0.),
             label: String::new(),
         };
-        let hit_below = cd.iter().filter(|d| d.hit_pct.is_some_and(|v| v < HIT_FLOOR)).count();
+        // The miss plot's depth: the worst day's miss, rounded up to a step,
+        // never past the floor.
+        let worst = cd.iter().filter_map(|d| d.hit_pct).map(|h| 100. - h).fold(0., f64::max);
+        let depth = [2., 5., 10., 20., 50.].into_iter().find(|s| *s >= worst).unwrap_or(100. - HIT_FLOOR).min(100. - HIT_FLOOR);
+        let floor = 100. - depth;
+        let hit_below = cd.iter().filter(|d| d.hit_pct.is_some_and(|v| v < floor)).count();
         let legacy_until = cd.iter().rposition(|d| d.grain == "legacy").map(|i| i + 1);
         let releases = raw
             .cache
@@ -928,8 +1262,14 @@ impl Board {
             let values: Vec<Option<f64>> = ld.iter().map(|d| f(d).filter(|v| *v > 0.)).collect();
             Line { key: key.into(), color, total: 0., values, label: String::new() }
         };
-        let ttft = lines_of(lat_days.clone(), vec![lat("p50", 0, |d| d.ttft_p50), lat("p95", 0, |d| d.ttft_p95)]).labeled(secs, true);
+        let mut ttft_lines = vec![lat("p50", 0, |d| d.ttft_p50), lat("p95", 0, |d| d.ttft_p95)];
+        if ld.iter().any(|d| d.ttft_p99.is_some()) {
+            ttft_lines.push(lat("p99", 0, |d| d.ttft_p99));
+        }
+        let ttft = lines_of(lat_days.clone(), ttft_lines).labeled(secs, true);
         let total = lines_of(lat_days, vec![lat("p50", 1, |d| d.total_p50), lat("p95", 1, |d| d.total_p95)]).labeled(secs, true);
+        let p95 = |s: &Stack| median(s.series.get(1).into_iter().flat_map(|l| l.values.iter().copied()));
+        let (ttft_hot, total_hot) = (p95(&ttft).map_or(f64::INFINITY, |m| 2. * m), p95(&total).map_or(f64::INFINITY, |m| 2. * m));
         let sp = &raw.latency.split;
         let split = format!(
             "headers p50 {}  ·  first event p50 {}  ·  stream p50 {}  ·  retries {}",
@@ -949,8 +1289,9 @@ impl Board {
             if pts.is_empty() { (1., 10.) } else { (lo.ln(), hi.ln().max(lo.ln() + 1e-6)) }
         };
         let (xr, yr) = (lo_hi(|p| p.0), lo_hi(|p| p.1));
-        let scatter: Arc<[(f32, f32)]> =
+        let scatter: Vec<(f32, f32)> =
             pts.iter().map(|(t, ms)| (((t.ln() - xr.0) / (xr.1 - xr.0)) as f32, ((ms.ln() - yr.0) / (yr.1 - yr.0)) as f32)).collect();
+        let density = Density::bin(&scatter, Density::NX, Density::NY);
         // Activity.
         let mut heat = vec![[0u64; 24]; 7];
         for &(d, h, n) in &raw.heatmap.cells {
@@ -1058,6 +1399,18 @@ impl Board {
         let mut ingest: Vec<Source> = h.ingest.sources.iter().filter(|x| host.is_none_or(|hh| hh == x.host)).cloned().collect();
         ingest.sort_by(|a, b| (a.host.as_str(), a.kind.as_str()).cmp(&(b.host.as_str(), b.kind.as_str())));
         let notes = notes(host, raw, request_day);
+        let folded = Folded::of(&FoldFrom {
+            raw,
+            by_host: &by_host,
+            prompt: &prompt,
+            hit,
+            ttft: &ttft,
+            total: &total,
+            heat: &heat,
+            models: &models,
+            roles: &roles,
+            ingest: &ingest,
+        });
         let hit_stack = lines_of(cache_days, vec![hit_line]).labeled(pct, false);
         let scatter_axes = (
             Axes { scale: Scale::Log(xr.0, xr.1), y: log_ticks(xr.0, xr.1, token_axis), x: Vec::new() },
@@ -1076,7 +1429,7 @@ impl Board {
             prompt: Arc::new(prompt),
             models,
             roles,
-            hit_axes: Axes::between(&hit_stack, HIT_FLOOR, 100., |v| format!("{v:.0} %")),
+            hit_axes: Axes::between(&hit_stack, floor, 100., |v| format!("{v:.0} %")),
             hit: Arc::new(hit_stack),
             hit_below,
             legacy_until,
@@ -1087,10 +1440,12 @@ impl Board {
             misses: raw.cache.miss_reasons.iter().map(|m| (m.reason.clone().unwrap_or_else(|| "unknown".into()), m.count)).collect(),
             ttft_axes: Axes::log(&ttft, secs),
             total_axes: Axes::log(&total, secs),
+            ttft_hot,
+            total_hot,
             ttft: Arc::new(ttft),
             total: Arc::new(total),
             split,
-            scatter,
+            density: Arc::new(density),
             scatter_axes,
             heat,
             heat_max,
@@ -1103,11 +1458,13 @@ impl Board {
             ingest,
             ingest_line,
             notes,
+            folded,
         }
     }
 }
 
-/// The hit-rate plot's floor (%): days under it are drawn at it, and counted.
+/// The hit-rate plot's deepest floor (%): days under it are drawn at it,
+/// and counted.
 pub const HIT_FLOOR: f64 = 50.;
 
 /// Tokens on an axis.
@@ -1377,6 +1734,143 @@ mod tests {
             serde_json::json!({"sort": "cost", "limit": 25, "host": "bella", "from": 7})
         );
         assert_eq!(source_query("jade", Some(7)), ("telemetry.summary", vec![("host", "jade".into()), ("from", 7.into())]));
+    }
+
+    /// Port spec §1 and §3: at 900 px and over only Data arrives folded;
+    /// under it Accounts and every history band but Spend. Budget and Live
+    /// never fold.
+    #[test]
+    fn folds_default_by_width() {
+        let f = Folds::default();
+        let shut = |narrow: bool| Band::ALL.into_iter().filter(|b| f.shut(*b, narrow)).map(Band::key).collect::<Vec<_>>();
+        assert_eq!(shut(false), ["data"]);
+        assert_eq!(shut(true), ["accounts", "tokens", "cache", "latency", "when", "hosts", "who", "sessions", "data"]);
+        for b in [Band::Budget, Band::Live] {
+            assert!(!b.folds() && !f.with(b, true).shut(b, true) && !f.all(true).shut(b, false), "{b:?} never folds");
+        }
+    }
+
+    /// A choice made by hand wins at every width and is kept; the others
+    /// still follow the width.
+    #[test]
+    fn a_hand_choice_wins_and_is_kept() {
+        let f = Folds::default().toggled(Band::Spend, true);
+        assert!(f.shut(Band::Spend, true) && f.shut(Band::Spend, false), "Spend folded by hand: folded at both widths");
+        let f = f.toggled(Band::Data, false);
+        assert!(!f.shut(Band::Data, false) && !f.shut(Band::Data, true), "Data opened by hand: open at both");
+        assert!(f.shut(Band::Tokens, true) && !f.shut(Band::Tokens, false), "Tokens, never touched: the width's default");
+        let f = f.toggled(Band::Spend, false);
+        assert!(!f.shut(Band::Spend, true), "opened again by hand");
+        assert_eq!((f.set.count_ones(), f.shut), (2, 0));
+    }
+
+    /// FOLD ALL folds every band that folds; OPEN ALL opens them; each
+    /// becomes a choice by hand.
+    #[test]
+    fn fold_all_and_open_all() {
+        let drawn = [Band::Budget, Band::Accounts, Band::Spend, Band::Data];
+        for narrow in [false, true] {
+            let f = Folds::default().all(true);
+            assert!(f.all_shut(&drawn, narrow) && f.all_shut(&Band::ALL, narrow));
+            let f = f.all(false);
+            assert!(Band::ALL.into_iter().all(|b| !f.shut(b, narrow)), "all open at {narrow}");
+            assert!(!f.all_shut(&drawn, narrow));
+        }
+        assert!(!Folds::default().all_shut(&drawn, true), "Spend arrives open under 900");
+        assert!(Folds::default().with(Band::Spend, true).all_shut(&drawn, true), "the bands drawn decide");
+    }
+
+    /// Saved as the bands set by hand, `true` folded; read back the same; an
+    /// unknown band, a band that never folds or a value not a bool skipped.
+    #[test]
+    fn folds_save_and_read_back() {
+        let f = Folds::default().with(Band::Tokens, true).with(Band::Data, false);
+        assert_eq!(f.to_json(), serde_json::json!({"tokens": true, "data": false}));
+        assert_eq!(Folds::from_json(Some(&f.to_json())), f);
+        let odd = serde_json::json!({"tokens": true, "graphs": true, "budget": true, "data": "yes"});
+        assert_eq!(Folds::from_json(Some(&odd)), Folds::default().with(Band::Tokens, true));
+        assert_eq!(Folds::from_json(Some(&serde_json::json!([1]))), Folds::default());
+        assert_eq!(Folds::from_json(None), Folds::default());
+        assert_eq!(Folds::default().to_json(), serde_json::json!({}));
+    }
+
+    /// A folded band keeps its number: Spend its hosts and total, Tokens
+    /// its lanes, Cache its hit rate, Latency its medians, When its
+    /// busiest hour, Who its top model and agent, Sessions its costliest,
+    /// Data its sources.
+    #[test]
+    fn a_folded_band_keeps_its_number() {
+        let raw = fixture("all");
+        let b = Board::build(&raw, None, Range::All, 1_794_654_869_189);
+        let f = &b.folded;
+        let kv = |v: &[Pair]| v.iter().map(|p| (p.key.clone(), p.value.clone())).collect::<Vec<_>>();
+        let spend = kv(&f.spend);
+        assert_eq!(spend.last().unwrap(), &("total".to_string(), "$4,689".to_string()));
+        assert_eq!(spend.len(), b.spend[0].series.len() + 1, "a pair a host, then the total");
+        assert!(f.spend.iter().zip(&b.spend[0].series).all(|(p, l)| p.square == Some(l.color) && p.value == money(l.total)));
+        assert_eq!(kv(&f.tokens).iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["cache read", "cache write", "fresh input", "output"]);
+        assert_eq!(f.cache[0], pair(Some(0), "hit rate", b.cells[4].number.clone()));
+        assert_eq!(f.latency.len(), 4);
+        let mid = median(b.ttft.series[0].values.iter().copied()).unwrap();
+        assert_eq!(f.latency[0].value, secs(mid));
+        let (d, h) = (0..7).flat_map(|d| (0..24).map(move |h| (d, h))).max_by_key(|&(d, h)| (b.heat[d][h], std::cmp::Reverse((d, h)))).unwrap();
+        assert!(f.when[0].value.ends_with(&format!("{h:02}:00")), "{:?} at {d} {h}", f.when);
+        assert_eq!(f.when[1].value, format!("{} requests", thousands(b.heat_max)));
+        assert_eq!(f.who[0].key, b.models[0].0);
+        assert!(f.sessions[0].value == count_or(raw.sessions.total) && f.sessions[1].key == "costliest");
+        assert_eq!(f.data[0], pair(None, "sources", thousands(b.ingest.len() as u64)));
+        // Nothing in range: every history band says so; Data still counts.
+        let mut empty = raw.clone();
+        empty.summary.all.requests = None;
+        for s in [&mut empty.spend_host, &mut empty.spend_model, &mut empty.spend_role] {
+            s.series.clear();
+        }
+        let e = Board::build(&empty, None, Range::D7, 1_794_654_869_189).folded;
+        for line in [&e.spend, &e.tokens, &e.cache, &e.latency, &e.when, &e.who, &e.sessions] {
+            assert_eq!(line, &vec![pair(None, EMPTY, "")]);
+        }
+        assert_eq!(e.data, f.data);
+    }
+
+    /// The hit rate hangs from 100 % down to the worst day's miss rounded up
+    /// to 2, 5, 10, 20 or 50 %; deeper days are drawn at that floor and
+    /// counted.
+    #[test]
+    fn the_miss_plot_is_as_deep_as_the_worst_day() {
+        let mut raw = fixture("all");
+        let depth = |raw: &Raw| {
+            let b = Board::build(raw, None, Range::All, 1_794_654_869_189);
+            (b.hit_axes.y.iter().map(|y| y.0).collect::<Vec<_>>(), b.hit_below)
+        };
+        for d in raw.cache.daily.iter_mut() {
+            d.hit_pct = d.hit_pct.map(|_| 99.);
+        }
+        raw.cache.daily[0].hit_pct = Some(96.5);
+        assert_eq!(depth(&raw), (vec![95., 97.5, 100.], 0), "3.5 % missed: 5 % deep");
+        raw.cache.daily[0].hit_pct = Some(98.);
+        assert_eq!(depth(&raw).0, [98., 99., 100.], "2 % missed: 2 % deep");
+        raw.cache.daily[0].hit_pct = Some(20.);
+        raw.cache.daily[1].hit_pct = Some(45.);
+        assert_eq!(depth(&raw), (vec![HIT_FLOOR, 75., 100.], 2), "past the floor: drawn at 50 %, both counted");
+    }
+
+    /// A day is slow when its p95 is over twice the median p95; p99 is
+    /// drawn where the store has it (first token only).
+    #[test]
+    fn a_slow_day_is_twice_the_median_p95() {
+        let raw = fixture("all");
+        let b = Board::build(&raw, None, Range::All, 1_794_654_869_189);
+        let m = median(raw.latency.daily.iter().map(|d| d.ttft_p95.filter(|v| *v > 0.))).unwrap();
+        assert_eq!(b.ttft_hot, 2. * m);
+        let m = median(raw.latency.daily.iter().map(|d| d.total_p95.filter(|v| *v > 0.))).unwrap();
+        assert_eq!(b.total_hot, 2. * m);
+        assert_eq!(b.total.series.len(), 2, "no p99 for total time");
+        let mut with = raw.clone();
+        with.latency.daily[0].ttft_p99 = Some(9_000.);
+        let b = Board::build(&with, None, Range::All, 1_794_654_869_189);
+        assert_eq!(b.ttft.series.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(), ["p50", "p95", "p99"]);
+        assert_eq!(median([None, Some(3.), Some(1.), Some(2.), Some(4.)].into_iter()), Some(2.), "the lower middle");
+        assert_eq!(Board::build(&fixture("unknown"), Some("unknown"), Range::All, 0).ttft_hot, f64::INFINITY, "no days: nothing is slow");
     }
 
     #[test]

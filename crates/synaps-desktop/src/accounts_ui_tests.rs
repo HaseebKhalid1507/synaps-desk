@@ -481,6 +481,8 @@ fn every_account_cell_reads_whole_at_every_width(cx: &mut TestAppContext) {
     motion_level(cx, &view, crate::motion::Level::Off);
     open_usage(cx, w, &view);
     view.update(cx, |v, cx| {
+        // Accounts opened by hand: under 900 px it arrives folded.
+        v.panels.usage_folds = v.panels.usage_folds.with(crate::usage::Band::Accounts, false);
         v.accounts.asking = true;
         v.apply_batch(vec![full()], cx);
     });

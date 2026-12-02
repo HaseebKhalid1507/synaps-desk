@@ -12,7 +12,7 @@ use gpui_kit::*;
 use synaps_client::Event;
 
 use crate::accounts::{Accounts, KeyRow, NONE, POLL, Pick, Row, Shown, Table, Tone};
-use crate::app::{AppView, display, mono};
+use crate::app::{AppView, mono};
 use crate::fonts::{self, TextPx as _};
 use crate::tabs::Kind;
 use crate::theme::Palette;
@@ -119,14 +119,7 @@ impl AppView {
         let a = &self.accounts;
         #[cfg(test)]
         a.draws.set(a.draws.get() + 1);
-        let mut out = v_flex().w(px(w)).pt(px(28.)).gap(px(8.)).debug_selector(|| "usage-accounts".into());
-        out = out.child(
-            h_flex().gap(px(16.)).items_baseline().child(display("A C C O U N T S", crate::fonts::size::D_M, p.header)).child(mono(
-                "the daemon's auth broker, from memory",
-                12.,
-                p.dim,
-            )),
-        );
+        let mut out = v_flex().w(px(w)).gap(px(8.)).debug_selector(|| "usage-accounts".into());
         if let Some(e) = &a.error {
             out = out.child(mono(e.clone(), 13., p.err).whitespace_normal());
         }
@@ -138,6 +131,55 @@ impl AppView {
             None => out.into_any_element(),
         }
     }
+}
+
+/// A login's square on Usage's folded line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Square {
+    /// A window is known.
+    Ok,
+    /// Cooling down.
+    Warn,
+    /// Nothing known (drawn hollow).
+    Unknown,
+}
+
+/// A login's folded line: who, then what is tightest.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FoldedLine {
+    pub square: Square,
+    pub who: String,
+    pub what: String,
+    pub tone: Tone,
+}
+
+/// Under this much left (%) a window is low (`warn`).
+pub(crate) const LOW: f64 = 20.;
+
+/// Accounts folded (port spec §2): a line a login with its cooldown, or its
+/// tightest known window (`14 % left of 7d opus`), or a dash and why.
+pub(crate) fn folded(t: &Table) -> Vec<FoldedLine> {
+    t.rows
+        .iter()
+        .map(|r| {
+            let who = format!("{} {}", r.provider, r.label);
+            if r.cooldown.tone == Tone::Warn {
+                return FoldedLine { square: Square::Warn, who, what: format!("cooling: {}", r.cooldown.text), tone: Tone::Warn };
+            }
+            match &r.tight {
+                Some((l, w)) => FoldedLine {
+                    square: Square::Ok,
+                    who,
+                    what: format!("{l:.0} % left of {w}"),
+                    tone: if *l <= LOW { Tone::Warn } else { Tone::Plain },
+                },
+                None => {
+                    let why = r.left.iter().find(|c| !c.text.is_empty()).map_or_else(|| NONE.to_string(), |c| c.text.clone());
+                    FoldedLine { square: Square::Unknown, who, what: why, tone: Tone::Dim }
+                }
+            }
+        })
+        .collect()
 }
 
 /// Every cell's line: its text wraps (nothing is cut), so a row is as tall

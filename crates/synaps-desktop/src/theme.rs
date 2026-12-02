@@ -1814,6 +1814,8 @@ pub struct Panels {
     pub history_open: u8,
     pub favs_closed: bool,
     pub text_size: u8,
+    /// Usage's bands folded or opened by hand ([`crate::usage::Folds`]).
+    pub usage_folds: crate::usage::Folds,
 }
 
 /// The widths a drag can give the sessions rail and the right panel (px).
@@ -1830,6 +1832,7 @@ impl Default for Panels {
             history_open: Bucket::DEFAULT_OPEN,
             favs_closed: false,
             text_size: DEFAULT_TEXT,
+            usage_folds: crate::usage::Folds::default(),
         }
     }
 }
@@ -1842,6 +1845,7 @@ impl Panels {
     pub(crate) const HISTORY: &str = "history_open";
     pub(crate) const FAVS: &str = "favourites_closed";
     pub(crate) const TEXT_SIZE: &str = "text_size";
+    pub(crate) const USAGE_FOLDS: &str = "usage_folds";
 }
 
 /// Which of the panel keys a window changed (and so writes).
@@ -1854,6 +1858,7 @@ pub struct PanelKeys {
     pub history: bool,
     pub favs: bool,
     pub text_size: bool,
+    pub usage_folds: bool,
     /// Of the Settings rows' keys written, those written `null` (a reset,
     /// PLAN §2.3): [`crate::settings_saved::AppKeySet`]'s bits.
     pub reset: u16,
@@ -1870,6 +1875,7 @@ impl PanelKeys {
             history: a.history_open != b.history_open,
             favs: a.favs_closed != b.favs_closed,
             text_size: a.text_size != b.text_size,
+            usage_folds: a.usage_folds != b.usage_folds,
             reset: 0,
         }
     }
@@ -1920,6 +1926,7 @@ impl PanelKeys {
             (self.history, Panels::HISTORY),
             (self.favs, Panels::FAVS),
             (self.text_size, Panels::TEXT_SIZE),
+            (self.usage_folds, Panels::USAGE_FOLDS),
         ]
         .into_iter()
         .filter_map(|(on, k)| on.then_some(k))
@@ -1940,6 +1947,7 @@ impl PanelKeys {
             history: self.history || later.history,
             favs: self.favs || later.favs,
             text_size: self.text_size || later.text_size,
+            usage_folds: self.usage_folds || later.usage_folds,
         }
     }
 }
@@ -1968,6 +1976,7 @@ pub fn load_panels(path: &Path) -> Panels {
             .and_then(|s| u8::try_from(s).ok())
             .filter(|s| TEXT_STEPS.contains(s))
             .unwrap_or(DEFAULT_TEXT),
+        usage_folds: crate::usage::Folds::from_json(v.get(Panels::USAGE_FOLDS)),
     }
 }
 
@@ -2012,6 +2021,9 @@ pub fn save_panels_if(
     }
     if keys.text_size {
         kv.push((Panels::TEXT_SIZE, or_null(AppKey::TextSize, p.text_size.into())));
+    }
+    if keys.usage_folds {
+        kv.push((Panels::USAGE_FOLDS, p.usage_folds.to_json()));
     }
     if kv.is_empty() {
         return Ok(Some(Vec::new()));
@@ -4235,6 +4247,27 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             assert_eq!(load_panels(&path).text_size, DEFAULT_TEXT, "{bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Usage's folds are saved with the panels, only when they change,
+    /// beside the other keys, and read back as saved.
+    #[test]
+    fn usage_folds_round_trip() {
+        use crate::usage::{Band, Folds};
+        let dir = std::env::temp_dir().join(format!("synaps-desktop-folds-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_panels(&path).usage_folds, Folds::default());
+        let p0 = Panels::default();
+        let p = Panels { usage_folds: Folds::default().with(Band::Tokens, true).with(Band::Data, false), ..p0 };
+        let keys = PanelKeys::changed(p0, p);
+        assert_eq!(keys.names(), ["usage_folds"], "only the folds are written");
+        save_panels(&path, Panels { text_size: 20, ..p }, keys).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(without_receipts(v), serde_json::json!({"usage_folds": {"tokens": true, "data": false}}));
+        assert_eq!(load_panels(&path), p);
+        assert!(PanelKeys::changed(p, p).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

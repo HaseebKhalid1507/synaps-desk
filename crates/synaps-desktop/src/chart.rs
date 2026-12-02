@@ -1,10 +1,12 @@
-//! Usage's charts on GPUI's `canvas()`: bars are quads, lines one stroked
-//! path per run, grid lines `hair`. No chart library: a chart paints when
-//! its pane draws (data, a filter, the pointer, a scroll, its reveal). The data and axes are laid out once per load
-//! ([`crate::usage::Board`]); a line chart's paths are tessellated once per
-//! plot size ([`Paths`]) and only moved to where the plot is painted.
+//! Usage's charts on GPUI's `canvas()`: quads only (Ledger, `telemetry-native`
+//! port spec §1). No paths and no chart library: percentiles are whiskers,
+//! the hit rate is bars hanging from 100 %, the hover is a column wash.
+//! Each plot is a pure function from its area to [`Quad`]s (tested as
+//! geometry, every x and width on a whole pixel), painted when its pane
+//! draws (data, a filter, the pointer, a scroll, its reveal). The data and
+//! axes are laid out once per load ([`crate::usage::Board`]).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,53 +14,116 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 pub use crate::usage::Scale;
-use crate::usage::Stack;
+use crate::usage::{Density, Stack};
 
 /// Where a plot was painted last (the pointer's day is read from it).
 pub type Spot = Rc<Cell<Option<Bounds<Pixels>>>>;
 
-/// A data colour at `alpha` (a series' thin line, a scatter's dots, the
-/// heatmap's steps): opacity is for data only, so it lives here, and only
-/// here (design.md §5; clippy's `disallowed-methods` holds the rest).
+/// A data colour at `alpha` (a stem, a density cell, the heatmap's steps):
+/// opacity is for data only, so it lives here, and only here (design.md
+/// §5; clippy's `disallowed-methods` holds the rest).
 #[allow(clippy::disallowed_methods)]
 fn fade(c: Hsla, alpha: f32) -> Hsla {
     c.opacity(alpha)
 }
 
+/// A cell scale's five steps: one colour at these alphas (port spec §1).
+pub const STEPS: [f32; 5] = [0.16, 0.32, 0.52, 0.76, 1.];
+
 /// A heatmap cell's colour: its step of 5 in `full` (data), an empty one
 /// `empty` at half.
 pub fn heat(empty: Hsla, full: Hsla, step: usize) -> Hsla {
-    if step == 0 { fade(empty, 0.5) } else { fade(full, step as f32 / 5.) }
-}
-
-/// A line chart's paths at the origin, for the plot size they were built
-/// for, with how each is inked: a hover or a scroll paints them again
-/// without tessellating. Emptied with each load.
-pub type Paths = Rc<RefCell<Option<(Size<Pixels>, Vec<(Path<Pixels>, Stroke)>)>>>;
-
-/// How a cached path is inked: a series (its colour, thin) or the grid
-/// colour (legacy days).
-#[derive(Clone, Copy, Debug)]
-pub enum Stroke {
-    Series(usize, bool),
-    Grid,
+    if step == 0 { fade(empty, 0.5) } else { fade(full, STEPS[(step - 1).min(4)]) }
 }
 
 /// The colours a chart paints with, and how far its data is revealed.
 #[derive(Clone, Copy)]
 pub struct Ink {
     pub series: [Hsla; 6],
+    /// Rules and baselines (`line`).
     pub grid: Hsla,
+    /// Text-strength marks: a p99 point, the request-level dots (`dim`).
     pub rule: Hsla,
     pub hover: Hsla,
+    /// Ticks and the 100 % rule (`frame`).
+    pub frame: Hsla,
+    /// A miss, a slow day (`warn_mark`).
+    pub warn: Hsla,
+    /// A column's median (`ink`).
+    pub mark: Hsla,
     pub reveal: Reveal,
+}
+
+/// What a quad is painted with, resolved through [`Ink`] at paint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pen {
+    Series(usize),
+    Grid,
+    Rule,
+    Hover,
+    Frame,
+    Warn,
+    Mark,
+}
+
+/// One filled rectangle of a plot, on whole pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quad {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub pen: Pen,
+    pub alpha: f32,
+}
+
+fn quad(x: f32, y: f32, w: f32, h: f32, pen: Pen) -> Quad {
+    Quad { x: x.round(), y: y.round(), w: w.round(), h: h.round(), pen, alpha: 1. }
+}
+
+fn faded(q: Quad, alpha: f32) -> Quad {
+    Quad { alpha, ..q }
+}
+
+/// A plot's area in window pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Area {
+    pub fn of(b: Bounds<Pixels>) -> Area {
+        Area { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) }
+    }
+
+    fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    /// Day `i` of `n`'s column: its left edge and width.
+    fn col(&self, n: usize) -> f32 {
+        self.w / n.max(1) as f32
+    }
+}
+
+/// A day's bar width: `round(col × 0.56)`, 1 to 14 px.
+pub fn bar_w(col: f32) -> f32 {
+    (col * 0.56).round().clamp(1., 14.)
+}
+
+/// A bar's left edge, centred in day `i`'s column.
+fn bar_x(a: &Area, col: f32, i: usize, bw: f32) -> f32 {
+    (a.x + col * i as f32 + (col - bw) / 2.).round()
 }
 
 /// A chart's reveal on first open and on a range change (motion.md §6.8,
 /// Full only): bars grow from the baseline over `slow` `out`, column by
-/// column from the left (`stagger` 30, the whole sweep capped at 150);
-/// lines draw on left to right, clipped at x ≤ p · width. Grid, axes and
-/// figures are instant. Paint-only: nothing is laid out again.
+/// column from the left (`stagger` 30, the whole sweep capped at 150).
+/// Grid, axes and figures are instant. Paint-only: nothing is laid out
+/// again.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Reveal {
     /// When it began and the frame's time (none: shown whole).
@@ -82,7 +147,8 @@ impl Reveal {
         crate::motion::ease::OUT.sample(t.clamp(0., 1.))
     }
 
-    /// A line chart's drawn width (0..1).
+    /// The sweep's own progress (its first column's, 0..1).
+    #[cfg(test)]
     pub fn line(&self) -> f32 {
         self.column(0, 1)
     }
@@ -95,246 +161,293 @@ pub fn day_at(spot: &Spot, s: &Stack, x: Pixels) -> Option<usize> {
     (w > 0.).then(|| s.index_at((f32::from(x) - f32::from(b.origin.x)) / w)).flatten()
 }
 
-fn grid_lines(b: Bounds<Pixels>, ticks: &[f32], ink: &Ink, window: &mut Window) {
+/// The y rules at `ticks` (0..1 up the plot) and the baseline.
+fn grid(a: &Area, ticks: &[f32], out: &mut Vec<Quad>) {
     for &t in ticks {
-        let y = b.origin.y + b.size.height * (1. - t);
-        window.paint_quad(fill(Bounds::new(point(b.origin.x, y.floor()), size(b.size.width, px(1.))), ink.grid));
+        out.push(quad(a.x, (a.y + a.h * (1. - t)).floor(), a.w, 1., Pen::Grid));
     }
-    // The base line.
-    window.paint_quad(fill(Bounds::new(point(b.origin.x, b.origin.y + b.size.height - px(1.)), size(b.size.width, px(1.))), ink.grid));
+    out.push(quad(a.x, a.bottom() - 1., a.w, 1., Pen::Grid));
 }
 
-/// A dotted vertical rule at day `ix` (request-level data from here).
-fn rule(b: Bounds<Pixels>, n: usize, ix: usize, color: Hsla, window: &mut Window) {
-    let x = b.origin.x + b.size.width * (ix as f32 / n as f32);
-    let mut p = PathBuilder::stroke(px(1.)).dash_array(&[px(2.), px(3.)]);
-    p.move_to(point(x.floor() + px(0.5), b.origin.y));
-    p.line_to(point(x.floor() + px(0.5), b.origin.y + b.size.height));
-    if let Ok(path) = p.build() {
-        window.paint_path(path, color);
+/// The pointer's day: a wash over its column.
+fn hover(a: &Area, n: usize, ix: Option<usize>, out: &mut Vec<Quad>) {
+    if let Some(i) = ix.filter(|&i| i < n) {
+        let col = a.col(n);
+        let x = (a.x + col * i as f32).round();
+        out.push(quad(x, a.y, ((a.x + col * (i + 1) as f32).round() - x).max(1.), a.h, Pen::Hover));
     }
 }
 
-fn hover_column(b: Bounds<Pixels>, n: usize, ix: usize, color: Hsla, window: &mut Window) {
-    let w = b.size.width / n as f32;
-    window.paint_quad(fill(Bounds::new(point(b.origin.x + w * ix as f32, b.origin.y), size(w.max(px(1.)), b.size.height)), color));
-}
-
-/// Stacked daily bars from 0 to `s.max`; `ticks`: grid lines (0..1).
-pub fn bars(s: Arc<Stack>, ink: Ink, ticks: Vec<f32>, hover: Option<usize>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |b, _, window, _| {
-            spot.set(Some(b));
-            let n = s.days.len();
-            grid_lines(b, &ticks, &ink, window);
-            if n == 0 || s.max <= 0. {
-                return;
-            }
-            if let Some(h) = hover {
-                hover_column(b, n, h, ink.hover, window);
-            }
-            let w = f32::from(b.size.width) / n as f32;
-            let gap = if w >= 4. { 1. } else { 0. };
-            let h = f32::from(b.size.height);
-            for i in 0..n {
-                let grown = ink.reveal.column(i, n);
-                if grown <= 0. {
-                    continue;
-                }
-                let x = f32::from(b.origin.x) + w * i as f32;
-                let mut y = f32::from(b.origin.y) + h;
-                for l in &s.series {
-                    let v = l.values[i].unwrap_or(0.);
-                    if v <= 0. {
-                        continue;
-                    }
-                    let bh = (v / s.max) as f32 * h * grown;
-                    y -= bh;
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(x), px(y)), size(px((w - gap).max(1.)), px(bh.max(0.5)))),
-                        ink.series[l.color.min(5)],
-                    ));
-                }
-            }
-            if let Some(r) = request_ix {
-                rule(b, n, r, ink.rule, window);
-            }
-        },
-    )
-    .size_full()
-}
-
-/// One line per series on `scale`; a `None` breaks it (a gap, never a
-/// dip). `thin`: series drawn 1 px in their colour at half strength (p95).
-/// `dim_until`: days before it are drawn in the grid colour (legacy data).
-/// `marks`: x-axis ticks (days) drawn as short `rule` lines at the foot.
-#[allow(clippy::too_many_arguments)]
-pub fn lines(
-    s: Arc<Stack>,
-    scale: Scale,
-    ink: Ink,
-    ticks: Vec<f32>,
-    thin: Vec<bool>,
-    dim_until: Option<usize>,
-    marks: Vec<usize>,
-    hover: Option<usize>,
-    spot: Spot,
-    paths: Paths,
-) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |b, _, window, _| {
-            spot.set(Some(b));
-            let n = s.days.len();
-            grid_lines(b, &ticks, &ink, window);
-            if n == 0 {
-                return;
-            }
-            if let Some(h) = hover {
-                hover_column(b, n, h, ink.hover, window);
-            }
-            let step = b.size.width / n as f32;
-            let x_of = |i: usize| b.origin.x + step * (i as f32 + 0.5);
-            for &m in &marks {
-                let x = x_of(m).floor();
-                window.paint_quad(fill(Bounds::new(point(x, b.origin.y + b.size.height - px(6.)), size(px(1.), px(6.))), ink.rule));
-            }
-            // The data drawn on, left to right.
-            let shown = ink.reveal.line();
-            if shown <= 0. {
-                return;
-            }
-            let mut clip = b;
-            clip.size.width *= shown;
-            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                paint_lines(b, &s, scale, &ink, &thin, dim_until, &paths, window)
-            });
-        },
-    )
-    .size_full()
-}
-
-/// A line chart's dots and paths in `b`.
-#[allow(clippy::too_many_arguments)]
-fn paint_lines(
-    b: Bounds<Pixels>,
-    s: &Stack,
-    scale: Scale,
-    ink: &Ink,
-    thin: &[bool],
-    dim_until: Option<usize>,
-    paths: &Paths,
-    window: &mut Window,
-) {
+/// Stacked daily bars from 0 to `s.max`; `ticks`: the y rules (0..1);
+/// `request_ix`: a dotted rule where request-level data starts.
+pub fn bars_quads(a: Area, s: &Stack, ticks: &[f32], hovered: Option<usize>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
-    let step = b.size.width / n as f32;
-    let x_of = |i: usize| b.origin.x + step * (i as f32 + 0.5);
-    let y_of = |v: f64| b.origin.y + b.size.height * (1. - scale.at(v));
-    // A lone day is a dot (a quad, cheap): painted here each time.
-    for (si, l) in s.series.iter().enumerate() {
-        let thin = thin.get(si).copied().unwrap_or(false);
-        for i in 0..n {
-            let alone = l.values[i].is_some() && (i == 0 || l.values[i - 1].is_none()) && (i + 1 == n || l.values[i + 1].is_none());
-            if alone {
-                let c = if dim_until.is_some_and(|d| i < d) { ink.grid } else { color_of(Stroke::Series(l.color, thin), ink) };
-                let (x, y) = (x_of(i), y_of(l.values[i].unwrap_or(0.)));
-                window.paint_quad(fill(Bounds::new(point(x - px(1.5), y - px(1.5)), size(px(3.), px(3.))), c));
-            }
-        }
-    }
-    let cached = paths.borrow().as_ref().filter(|(at, _)| *at == b.size).map(|(_, v)| v.clone());
-    let built = cached.unwrap_or_else(|| {
-        let v = build_lines(s, scale, thin, dim_until, b.size);
-        *paths.borrow_mut() = Some((b.size, v.clone()));
-        v
-    });
-    for (mut path, stroke) in built {
-        for v in &mut path.vertices {
-            v.xy_position += b.origin;
-        }
-        path.bounds.origin += b.origin;
-        window.paint_path(path, color_of(stroke, ink));
-    }
-}
-
-fn color_of(stroke: Stroke, ink: &Ink) -> Hsla {
-    match stroke {
-        Stroke::Series(c, thin) => {
-            let base = ink.series[c.min(5)];
-            if thin { fade(base, 0.5) } else { base }
-        }
-        Stroke::Grid => ink.grid,
-    }
-}
-
-/// The paths of a line chart `size` large at the origin: one per run of
-/// known days (two or more), split where legacy days end.
-fn build_lines(s: &Stack, scale: Scale, thin: &[bool], dim_until: Option<usize>, size: Size<Pixels>) -> Vec<(Path<Pixels>, Stroke)> {
-    let n = s.days.len();
-    let step = size.width / n as f32;
-    let x_of = |i: usize| step * (i as f32 + 0.5);
-    let y_of = |v: f64| size.height * (1. - scale.at(v));
     let mut out = Vec::new();
-    for (si, l) in s.series.iter().enumerate() {
-        let thin = thin.get(si).copied().unwrap_or(false);
-        let own = Stroke::Series(l.color, thin);
-        let mut i = 0;
-        while i < n {
-            if l.values[i].is_none() {
-                i += 1;
+    grid(&a, ticks, &mut out);
+    if n == 0 || s.max <= 0. {
+        return out;
+    }
+    hover(&a, n, hovered, &mut out);
+    let col = a.col(n);
+    let bw = bar_w(col);
+    for i in 0..n {
+        let grown = reveal.column(i, n);
+        if grown <= 0. {
+            continue;
+        }
+        let x = bar_x(&a, col, i, bw);
+        let mut y = a.bottom();
+        for l in &s.series {
+            let v = l.values[i].unwrap_or(0.);
+            if v <= 0. {
                 continue;
             }
-            let start = i;
-            while i < n && l.values[i].is_some() {
-                i += 1;
-            }
-            let mut push = |from: usize, to: usize, stroke: Stroke| {
-                if to - from < 2 {
-                    return;
-                }
-                let mut p = PathBuilder::stroke(px(if thin { 1. } else { 1.5 }));
-                p.move_to(point(x_of(from), y_of(l.values[from].unwrap_or(0.))));
-                for (j, v) in l.values.iter().enumerate().take(to).skip(from + 1) {
-                    p.line_to(point(x_of(j), y_of(v.unwrap_or(0.))));
-                }
-                if let Ok(path) = p.build() {
-                    out.push((path, stroke));
-                }
-            };
-            match dim_until.filter(|&d| d > start) {
-                Some(d) if d < i => {
-                    push(start, d + 1, Stroke::Grid);
-                    push(d, i, own);
-                }
-                Some(_) => push(start, i, Stroke::Grid),
-                None => push(start, i, own),
-            }
+            let h = ((v / s.max) as f32 * a.h * grown).round().max(1.);
+            y -= h;
+            // A 1 px seam between stacked parts taller than 2 px.
+            let seam = if h > 2. { 1. } else { 0. };
+            out.push(quad(x, y + seam, bw, h - seam, Pen::Series(l.color.min(5))));
+        }
+    }
+    if let Some(r) = request_ix.filter(|&r| r < n) {
+        let x = (a.x + col * r as f32).floor();
+        let mut y = a.y;
+        while y < a.bottom() {
+            out.push(quad(x, y, 1., 2., Pen::Rule));
+            y += 5.;
         }
     }
     out
 }
 
-/// 2-px squares at half strength; points already on 0..1 both ways.
-pub fn scatter(points: Arc<[(f32, f32)]>, color: Hsla, grid: Hsla, ticks: Vec<f32>) -> impl IntoElement {
+/// The hit rate drawn as what missed: a bar a day hanging from the 100 %
+/// rule down to the day's rate on `scale` (`lo..100`); a miss over 5 % in
+/// `warn`; days before `dim_until` (legacy) in `frame`; a 1 px tick at each
+/// release (`marks`).
+#[allow(clippy::too_many_arguments)]
+pub fn miss_quads(
+    a: Area,
+    s: &Stack,
+    scale: Scale,
+    ticks: &[f32],
+    dim_until: Option<usize>,
+    marks: &[usize],
+    hovered: Option<usize>,
+    reveal: Reveal,
+) -> Vec<Quad> {
+    let n = s.days.len();
+    let mut out = Vec::new();
+    for &t in ticks {
+        out.push(quad(a.x, (a.y + a.h * (1. - t)).floor(), a.w, 1., Pen::Grid));
+    }
+    out.push(quad(a.x, a.y, a.w, 1., Pen::Frame));
+    let Some(line) = s.series.first().filter(|_| n > 0) else { return out };
+    hover(&a, n, hovered, &mut out);
+    let col = a.col(n);
+    let bw = bar_w(col);
+    for &m in marks.iter().filter(|&&m| m < n) {
+        out.push(quad(a.x + col * m as f32 + col / 2., a.y, 1., a.h, Pen::Frame));
+    }
+    for (i, v) in line.values.iter().enumerate() {
+        let Some(hit) = *v else { continue };
+        let grown = reveal.column(i, n);
+        if grown <= 0. {
+            continue;
+        }
+        let h = ((1. - scale.at(hit)) * a.h * grown).round().max(1.);
+        let pen = if dim_until.is_some_and(|d| i < d) {
+            Pen::Frame
+        } else if 100. - hit > MISS_WARN {
+            Pen::Warn
+        } else {
+            Pen::Series(line.color.min(5))
+        };
+        out.push(quad(bar_x(&a, col, i, bw), a.y + 1., bw, h, pen));
+    }
+    out
+}
+
+/// A day that missed more than this (%) is a miss (`warn`).
+pub const MISS_WARN: f64 = 5.;
+
+/// Percentiles a day on `scale` (log): a 3 px block at p50 (series 0), a
+/// 1 px stem to a cap at p95 (series 1), a 2 px point at p99 (series 2, if
+/// there is one). A day whose p95 is over `hot` is `warn`.
+pub fn whisk_quads(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, hovered: Option<usize>, reveal: Reveal) -> Vec<Quad> {
+    let n = s.days.len();
+    let mut out = Vec::new();
+    grid(&a, ticks, &mut out);
+    let Some(p50) = s.series.first().filter(|_| n > 0) else { return out };
+    hover(&a, n, hovered, &mut out);
+    let (p95, p99) = (s.series.get(1), s.series.get(2));
+    let col = a.col(n);
+    let bw = (col * 0.56).round().clamp(3., 13.);
+    let y_of = |v: f64| (a.y + a.h * (1. - scale.at(v))).round();
+    for i in 0..n {
+        let Some(mid) = p50.values[i] else { continue };
+        if reveal.column(i, n) <= 0. {
+            continue;
+        }
+        let x = bar_x(&a, col, i, bw);
+        let xc = x + (bw / 2.).floor();
+        let y50 = y_of(mid);
+        let top = p95.and_then(|l| l.values[i]);
+        let pen = if top.is_some_and(|t| t > hot) { Pen::Warn } else { Pen::Series(p50.color.min(5)) };
+        if let Some(t) = top {
+            let y95 = y_of(t).min(y50);
+            out.push(faded(quad(xc, y95, 1., y50 - y95, pen), 0.6));
+            out.push(quad(x + 1., y95, bw - 2., 1., pen));
+        }
+        if let Some(v) = p99.and_then(|l| l.values[i]) {
+            out.push(quad(xc - 1., y_of(v) - 1., 2., 2., Pen::Rule));
+        }
+        out.push(quad(x, y50 - 1., bw, 3., pen));
+    }
+    out
+}
+
+/// The lanes' gap (px).
+pub const LANE_GAP: f32 = 10.;
+
+/// Each lane's height for `k` lanes in `h` px.
+pub fn lane_h(h: f32, k: usize) -> f32 {
+    ((h - LANE_GAP * (k.max(1) - 1) as f32) / k.max(1) as f32).floor()
+}
+
+/// One lane of bars a series, each on its own scale (they differ a
+/// thousandfold): `pad` px for its label row, then its bars down to its
+/// baseline, a 4 px tick at its top right.
+pub fn lanes_quads(a: Area, s: &Stack, hovered: Option<usize>, pad: f32, reveal: Reveal) -> Vec<Quad> {
+    let n = s.days.len();
+    let k = s.series.len();
+    let mut out = Vec::new();
+    if k == 0 {
+        return out;
+    }
+    hover(&a, n, hovered, &mut out);
+    let lh = lane_h(a.h, k);
+    let col = a.col(n);
+    let bw = bar_w(col);
+    for (j, l) in s.series.iter().enumerate() {
+        let y0 = a.y + j as f32 * (lh + LANE_GAP);
+        let base = y0 + lh;
+        out.push(quad(a.x, base, a.w, 1., Pen::Grid));
+        out.push(quad(a.x + a.w - 4., y0 + pad, 4., 1., Pen::Frame));
+        let max = l.values.iter().flatten().copied().fold(0., f64::max);
+        if max <= 0. {
+            continue;
+        }
+        for (i, v) in l.values.iter().enumerate() {
+            let v = v.unwrap_or(0.);
+            let grown = reveal.column(i, n);
+            if v <= 0. || grown <= 0. {
+                continue;
+            }
+            let h = ((v / max) as f32 * (lh - pad - 2.) * grown).round().max(1.);
+            out.push(quad(bar_x(&a, col, i, bw), base - h, bw, h, Pen::Series(l.color.min(5))));
+        }
+    }
+    out
+}
+
+/// A sample binned once ([`Density`]): a cell a bin at five steps of
+/// series 0, a 2 px `ink` mark at each column's median, the y rules.
+pub fn density_quads(a: Area, d: &Density, ticks: &[f32]) -> Vec<Quad> {
+    let mut out = Vec::new();
+    grid(&a, ticks, &mut out);
+    if d.nx == 0 || d.ny == 0 || d.max == 0 {
+        return out;
+    }
+    let (cw, ch) = (a.w / d.nx as f32, a.h / d.ny as f32);
+    for j in 0..d.ny {
+        for i in 0..d.nx {
+            let c = d.cells[j * d.nx + i];
+            if c == 0 {
+                continue;
+            }
+            let step = (((c as f32 / d.max as f32).sqrt() * 5.).floor() as usize).min(4);
+            let x = (a.x + i as f32 * cw).round() + 1.;
+            let y = (a.y + a.h - (j + 1) as f32 * ch).round() + 1.;
+            out.push(faded(quad(x, y, cw.round() - 1., ch.round() - 1., Pen::Series(0)), STEPS[step]));
+        }
+    }
+    for (i, m) in d.medians.iter().enumerate() {
+        if let Some(m) = m {
+            out.push(quad((a.x + i as f32 * cw).round() + 1., (a.y + a.h * (1. - m)).round() - 1., cw.round() - 1., 2., Pen::Mark));
+        }
+    }
+    out
+}
+
+fn color(ink: &Ink, q: &Quad) -> Hsla {
+    let c = match q.pen {
+        Pen::Series(i) => ink.series[i.min(5)],
+        Pen::Grid => ink.grid,
+        Pen::Rule => ink.rule,
+        Pen::Hover => ink.hover,
+        Pen::Frame => ink.frame,
+        Pen::Warn => ink.warn,
+        Pen::Mark => ink.mark,
+    };
+    if q.alpha < 1. { fade(c, q.alpha) } else { c }
+}
+
+/// A plot on `canvas()`: `quads` laid out for the area painted, each a
+/// filled rectangle. Where it was painted goes to `spot` (the pointer's
+/// day is read from it).
+pub fn plot(quads: impl Fn(Area) -> Vec<Quad> + 'static, ink: Ink, spot: Option<Spot>) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |b, _, window, _| {
-            let ink = Ink { series: [color; 6], grid, rule: grid, hover: grid, reveal: Reveal::default() };
-            grid_lines(b, &ticks, &ink, window);
-            let c = fade(color, 0.5);
-            let (w, h) = (b.size.width - px(2.), b.size.height - px(2.));
-            for &(x, y) in points.iter() {
-                window.paint_quad(fill(Bounds::new(point(b.origin.x + w * x, b.origin.y + h * (1. - y)), size(px(2.), px(2.))), c));
+            if let Some(s) = &spot {
+                s.set(Some(b));
+            }
+            for q in quads(Area::of(b)) {
+                if q.w > 0. && q.h > 0. {
+                    window.paint_quad(fill(Bounds::new(point(px(q.x), px(q.y)), size(px(q.w), px(q.h))), color(&ink, &q)));
+                }
             }
         },
     )
     .size_full()
 }
 
+/// [`plot`] of [`bars_quads`].
+pub fn bars(s: Arc<Stack>, ink: Ink, ticks: Vec<f32>, hovered: Option<usize>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
+    let reveal = ink.reveal;
+    plot(move |a| bars_quads(a, &s, &ticks, hovered, request_ix, reveal), ink, Some(spot))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Scale;
+    use std::time::Instant;
+
+    use super::{Area, LANE_GAP, Pen, Quad, Reveal, STEPS, bar_w, bars_quads, density_quads, fade, heat, lane_h, lanes_quads, miss_quads, whisk_quads};
+    use crate::usage::{Density, Line, Scale, Stack};
+
+    const A: Area = Area { x: 10., y: 20., w: 300., h: 120. };
+
+    fn stack(series: Vec<Vec<Option<f64>>>) -> Stack {
+        let n = series.first().map_or(0, Vec::len);
+        let days: Vec<String> = (0..n).map(|i| format!("2026-11-{:02}", i + 1)).collect();
+        let series: Vec<Line> = series
+            .into_iter()
+            .enumerate()
+            .map(|(c, values)| Line { key: format!("s{c}"), color: c, total: values.iter().flatten().sum(), values, label: String::new() })
+            .collect();
+        let max = (0..n).map(|i| series.iter().map(|l| l.values[i].unwrap_or(0.)).sum::<f64>()).fold(0., f64::max);
+        Stack { days: days.into(), series, max }
+    }
+
+    fn whole(qs: &[Quad]) {
+        for q in qs {
+            assert!([q.x, q.y, q.w, q.h].iter().all(|v| v.fract() == 0.), "on whole pixels: {q:?}");
+        }
+    }
+
+    fn of(qs: &[Quad], pen: Pen) -> Vec<Quad> {
+        qs.iter().filter(|q| q.pen == pen).copied().collect()
+    }
 
     #[test]
     fn scales_clamp_and_log() {
@@ -344,5 +457,149 @@ mod tests {
         let l = Scale::Log(1f64.ln(), 100f64.ln());
         assert!((l.at(10.) - 0.5).abs() < 1e-6);
         assert_eq!(l.at(0.), 0.);
+    }
+
+    /// Bars are `round(col × 0.56)`, 1 to 14 px, centred in their day.
+    #[test]
+    fn a_bar_is_a_rounded_share_of_its_column() {
+        assert_eq!((bar_w(0.5), bar_w(10.), bar_w(30.), bar_w(100.)), (1., 6., 14., 14.));
+        let s = stack(vec![vec![Some(1.), Some(2.), None, Some(4.)]]);
+        let qs = bars_quads(A, &s, &[0.5], None, None, Reveal::default());
+        whole(&qs);
+        let b = of(&qs, Pen::Series(0));
+        assert_eq!(b.len(), 3, "a bar a day with spend");
+        // Columns of 75 px: bars 14 wide, centred.
+        assert_eq!(b.iter().map(|q| (q.x, q.w)).collect::<Vec<_>>(), [(41., 14.), (116., 14.), (266., 14.)]);
+        // The tallest reaches the top; heights scale.
+        assert_eq!(b[2].y + b[2].h, A.y + A.h);
+        assert_eq!(b[2].y - 1., A.y, "the 1 px seam under the top");
+        assert_eq!(b[0].h + 1., 30.);
+        assert_eq!(of(&qs, Pen::Grid).len(), 2, "the tick's rule and the baseline");
+    }
+
+    /// Stacked parts with a seam; the request-level rule is dots of quads.
+    #[test]
+    fn stacks_seam_and_the_request_rule_is_dotted() {
+        let s = stack(vec![vec![Some(3.), Some(1.)], vec![Some(1.), Some(0.)]]);
+        let qs = bars_quads(A, &s, &[], Some(1), Some(1), Reveal::default());
+        whole(&qs);
+        let (a, b) = (of(&qs, Pen::Series(0))[0], of(&qs, Pen::Series(1))[0]);
+        assert_eq!(a.y + a.h, A.y + A.h, "the first series sits on the baseline");
+        assert!(b.y + b.h < a.y + 1., "the second stacks on it");
+        let dots = of(&qs, Pen::Rule);
+        assert_eq!(dots.len(), 24, "a 2 px dot every 5 px down 120 px");
+        assert!(dots.iter().all(|d| d.x == 160. && d.w == 1. && d.h == 2.));
+        let wash = of(&qs, Pen::Hover);
+        assert_eq!(wash.iter().map(|q| (q.x, q.w, q.h)).collect::<Vec<_>>(), [(160., 150., 120.)], "the hovered day's column");
+    }
+
+    /// The hit rate hangs from 100 %: a bar a day as long as what missed;
+    /// over 5 % a miss is `warn`; legacy days in `frame`; release ticks.
+    #[test]
+    fn misses_hang_from_the_top() {
+        let s = stack(vec![vec![Some(100.), Some(98.), Some(90.), None, Some(99.)]]);
+        let scale = Scale::Linear(80., 100.);
+        let qs = miss_quads(A, &s, scale, &[0.5], Some(1), &[2], None, Reveal::default());
+        whole(&qs);
+        let bars: Vec<Quad> = qs.iter().filter(|q| matches!(q.pen, Pen::Series(_) | Pen::Warn)).copied().collect();
+        assert!(bars.iter().all(|q| q.y == A.y + 1.), "every bar starts under the 100 % rule: {bars:?}");
+        let warn = of(&qs, Pen::Warn);
+        assert_eq!(warn.len(), 1, "only the 90 % day missed more than 5 %");
+        assert_eq!(warn[0].h, 60., "10 % of a 20 % scale is half of 120 px");
+        let ok = of(&qs, Pen::Series(0));
+        assert_eq!(ok.iter().map(|q| q.h).collect::<Vec<_>>(), [12., 6.], "98 % and 99 %, as long as they missed");
+        // The legacy day (index 0, 100 %) still shows: 1 px in `frame`.
+        let frame = of(&qs, Pen::Frame);
+        assert!(frame.iter().any(|q| (q.x, q.y, q.w, q.h) == (33., 21., 14., 1.)), "{frame:?}");
+        assert!(frame.iter().any(|q| q.w == 1. && q.h == A.h && q.x == 160.), "the release tick, full height, mid-column");
+        assert!(frame.iter().any(|q| q.y == A.y && q.w == A.w && q.h == 1.), "the 100 % rule");
+    }
+
+    /// Percentiles: a block at p50, a stem and cap at p95, a point at p99;
+    /// a day over `hot` is `warn`, whole.
+    #[test]
+    fn whiskers_mark_three_percentiles() {
+        let s = stack(vec![vec![Some(1_000.), Some(1_000.)], vec![Some(4_000.), Some(9_000.)], vec![Some(6_000.), None]]);
+        let scale = Scale::Log(100f64.ln(), 10_000f64.ln());
+        let qs = whisk_quads(A, &s, scale, &[], 8_000., None, Reveal::default());
+        whole(&qs);
+        let cool = of(&qs, Pen::Series(0));
+        // Day 0: stem (0.6), cap, block.
+        assert_eq!(cool.len(), 3, "{cool:?}");
+        let (stem, cap, block) = (cool[0], cool[1], cool[2]);
+        assert_eq!((stem.w, stem.alpha), (1., 0.6));
+        assert_eq!(block.h, 3.);
+        let y50 = (A.y + A.h * 0.5).round();
+        assert_eq!(block.y, y50 - 1., "the block is centred on p50");
+        assert_eq!(stem.y + stem.h, y50, "the stem runs from p95 down to p50");
+        assert_eq!(cap.y, stem.y, "the cap sits on p95");
+        assert_eq!(cap.w, block.w - 2.);
+        assert_eq!(of(&qs, Pen::Rule).len(), 1, "one p99 point (day 1 has none)");
+        assert_eq!(of(&qs, Pen::Warn).len(), 3, "day 1's p95 is over the hot line: all its marks warn");
+    }
+
+    /// Each lane has its own scale: its tallest day fills it, whatever the
+    /// other lanes hold.
+    #[test]
+    fn lanes_scale_alone() {
+        let s = stack(vec![vec![Some(1e9), Some(5e8)], vec![Some(10.), Some(20.)], vec![None, Some(0.)]]);
+        let qs = lanes_quads(A, &s, None, 9., Reveal::default());
+        whole(&qs);
+        let lh = lane_h(A.h, 3);
+        assert_eq!(lh, 33.);
+        let (a, b) = (of(&qs, Pen::Series(0)), of(&qs, Pen::Series(1)));
+        assert_eq!(a.iter().map(|q| q.h).collect::<Vec<_>>(), [22., 11.], "1e9 fills its lane (under its label, less 2 px); 5e8 half");
+        assert_eq!(b.iter().map(|q| q.h).collect::<Vec<_>>(), [11., 22.], "20 fills its own");
+        assert_eq!(b[0].y + b[0].h, A.y + lh + LANE_GAP + lh, "on lane 2's baseline");
+        assert!(of(&qs, Pen::Series(2)).is_empty(), "an empty lane draws its baseline only");
+        assert_eq!(of(&qs, Pen::Grid).len(), 3);
+    }
+
+    /// Density: cells at the five steps, the median of a column with four
+    /// or more points as a 2 px mark.
+    #[test]
+    fn density_cells_step_and_medians_mark() {
+        let d = Density::bin(&[(0.05, 0.1), (0.05, 0.1), (0.05, 0.1), (0.05, 0.9), (0.95, 0.5)], 2, 4);
+        assert_eq!((d.nx, d.ny, d.max), (2, 4, 3));
+        assert_eq!(d.cells, vec![3, 0, 0, 0, 0, 1, 1, 0]);
+        assert_eq!(d.medians, vec![Some(0.1), None], "a column of fewer than four points has none");
+        let qs = density_quads(A, &d, &[]);
+        whole(&qs);
+        let cells = of(&qs, Pen::Series(0));
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells.iter().map(|q| q.alpha).collect::<Vec<_>>(), [1., STEPS[2], STEPS[2]], "sqrt(1/3)·5 → step 2");
+        assert_eq!(cells[0].w, 149., "a cell a bin, a 1 px gap");
+        let m = of(&qs, Pen::Mark);
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].h, m[0].y), (2., (A.y + A.h * 0.9).round() - 1.));
+    }
+
+    /// The reveal grows the bars, never their geometry's grid.
+    #[test]
+    fn the_reveal_starts_from_nothing() {
+        let s = stack(vec![vec![Some(1.); 4]]);
+        let t = Instant::now();
+        let qs = bars_quads(A, &s, &[], None, None, Reveal { at: Some((t, t)) });
+        assert!(of(&qs, Pen::Series(0)).is_empty(), "at its start nothing has grown");
+        assert_eq!(of(&qs, Pen::Grid).len(), 1, "the baseline is there at once");
+    }
+
+    /// No paths: every chart is quads (port spec §5 step 1). The Usage
+    /// view's files name no path call.
+    #[test]
+    fn no_paths_in_usage() {
+        let (path, builder) = (concat!("paint", "_path"), concat!("Path", "Builder"));
+        for (name, src) in [("chart.rs", include_str!("chart.rs")), ("usage_view.rs", include_str!("usage_view.rs"))] {
+            assert!(!src.contains(path) && !src.contains(builder), "{name} paints a path");
+        }
+    }
+
+    #[test]
+    fn heat_steps_are_the_five() {
+        let (e, f) = (gpui_kit::black(), gpui_kit::white());
+        assert_eq!(heat(e, f, 1), fade(f, 0.16));
+        assert_eq!(heat(e, f, 5), fade(f, 1.));
+        assert_eq!(heat(e, f, 9), fade(f, 1.));
+        assert_eq!(heat(e, f, 0), fade(e, 0.5));
     }
 }
