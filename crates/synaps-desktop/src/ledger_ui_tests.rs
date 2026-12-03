@@ -204,3 +204,72 @@ fn the_focus_ring_moves_nothing(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// The fixture with explicit nulls: avante's last day of spend, every day
+/// of jade's, and the last cache day's read.
+fn with_nulls() -> crate::usage::Raw {
+    let path = format!("{}/fixtures/usage/all.json", env!("CARGO_MANIFEST_DIR"));
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for s in v["spend_host"]["series"].as_array_mut().unwrap() {
+        let key = s["key"].as_str().unwrap().to_string();
+        let points = s["points"].as_array_mut().unwrap();
+        match key.as_str() {
+            "avante" => points.last_mut().unwrap()[1] = serde_json::Value::Null,
+            "jade" => points.iter_mut().for_each(|p| p[1] = serde_json::Value::Null),
+            _ => {}
+        }
+    }
+    v["cache"]["daily"].as_array_mut().unwrap().last_mut().unwrap()["read"] = serde_json::Value::Null;
+    crate::usage::Raw::from_fixture(&v).unwrap()
+}
+
+/// `sel` scrolled to 40 px under the view's top.
+fn in_view(cx: &mut TestAppContext, pg: &super::settings_continuity_tests::Page, sel: &str) {
+    let (view, y) = viewport(cx, pg);
+    let at = seen(cx, pg.w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
+    pg.view.update(cx, |v, cx| {
+        v.usage.scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(y + 40.) - (at.top() - view.top())));
+        v.views_changed(cx);
+    });
+    super::settle(cx, pg.w, 8);
+}
+
+/// The pointer over `chart`'s last day (scrolled into view).
+fn point_at_last_day(cx: &mut TestAppContext, pg: &super::settings_continuity_tests::Page, chart: &str) {
+    let sel = format!("usage-plot {chart}");
+    in_view(cx, pg, &sel);
+    let at = seen(cx, pg.w, &sel).unwrap_or_else(|| panic!("{chart}: not drawn"));
+    let p = gpui_kit::point(at.right() - gpui_kit::px(2.), at.top() + gpui_kit::px(20.));
+    super::settings_continuity_tests::mouse(cx, pg.w, p, false);
+    super::settle(cx, pg.w, 8);
+}
+
+/// From a raw answer to what is drawn, an explicit null is unknown, never
+/// zero: avante's null day reads a dash on Spend's readout (not $0.00),
+/// jade, null every day, reads a dash folded and open; the null cache read
+/// is a dash on Tokens' readout. What is known still adds up.
+#[gpui_kit::test]
+fn null_points_read_as_dashes(cx: &mut TestAppContext) {
+    let pg = usage(cx, "b1-nulls", 1640.);
+    let w = pg.w;
+    let board = crate::usage::Board::build(&with_nulls(), None, Range::D30, 1_794_654_869_189);
+    let avante: f64 = board.spend[0].series.iter().find(|l| l.key == "avante").unwrap().values.iter().flatten().sum();
+    pg.view.update(cx, |v, cx| {
+        v.usage.board = Some(std::sync::Arc::new(board));
+        v.views_changed(cx);
+    });
+    super::settle(cx, w, 8);
+    assert!(seen(cx, w, "usage-ro spend jade=—").is_some(), "jade's range: nothing known");
+    assert!(seen(cx, w, &format!("usage-ro spend avante={}", crate::usage::money(avante))).is_some(), "avante: what is known");
+    point_at_last_day(cx, &pg, "spend");
+    assert!(seen(cx, w, "usage-ro spend avante=—").is_some(), "avante's null day: a dash");
+    assert!(seen(cx, w, "usage-ro spend avante=$0.00").is_none(), "never $0.00");
+    assert!(seen(cx, w, "usage-ro spend jade=—").is_some());
+    point_at_last_day(cx, &pg, "prompt");
+    assert!(seen(cx, w, "usage-ro prompt cache read=—").is_some(), "the null read: a dash");
+    assert!(seen(cx, w, "usage-ro prompt cache read=0").is_none());
+    in_view(cx, &pg, "usage-fold spend");
+    click(cx, w, "usage-fold spend");
+    assert!(seen(cx, w, "usage-line spend jade=—").is_some(), "folded: jade a dash");
+    assert!(seen(cx, w, "usage-line spend jade=$0.00").is_none());
+}

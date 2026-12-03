@@ -946,7 +946,9 @@ pub struct Board {
     pub legacy_until: Option<usize>,
     pub releases: Vec<(usize, String)>,
     pub saved: (Option<f64>, Option<f64>),
-    pub writes: (u64, u64, u64),
+    /// Cache writes by how long they were kept: 5 min, 1 hour, unknown;
+    /// `None` where no day said.
+    pub writes: (Option<u64>, Option<u64>, Option<u64>),
     pub keepwarm: Keepwarm,
     pub misses: Vec<(String, u64)>,
     pub ttft: Arc<Stack>,
@@ -1479,7 +1481,7 @@ impl Board {
             legacy_until,
             releases,
             saved: (s.saved_by_cache, s.saved_by_cache_net),
-            writes: (sum(|d| d.write_5m), sum(|d| d.write_1h), sum(|d| d.write_unknown)),
+            writes: (Some(sum(|d| d.write_5m)), Some(sum(|d| d.write_1h)), Some(sum(|d| d.write_unknown))),
             keepwarm: raw.cache.keepwarm.clone(),
             misses: raw.cache.miss_reasons.iter().map(|m| (m.reason.clone().unwrap_or_else(|| "unknown".into()), m.count)).collect(),
             ttft_axes: Axes::log(&ttft, secs),
@@ -1736,6 +1738,65 @@ mod tests {
         let unknown = Board::build(&fixture("unknown"), Some("unknown"), Range::All, 1_794_654_869_189);
         assert!(unknown.ttft.days.is_empty());
         assert!(unknown.notes.latency.contains("no request-level latency"));
+    }
+
+    /// An explicit null spend point is a gap, not a zero: its day reads a
+    /// dash, and a series with nothing known reads a dash for its total
+    /// (folded too); the known days still add up.
+    #[test]
+    fn a_null_spend_point_is_unknown() {
+        let mut raw = fixture("all");
+        for s in raw.spend_host.series.iter_mut() {
+            match s.key.as_str() {
+                "avante" => s.points.last_mut().unwrap().1 = None,
+                "jade" => s.points.iter_mut().for_each(|p| p.1 = None),
+                _ => {}
+            }
+        }
+        let b = Board::build(&raw, None, Range::All, 1_794_654_869_189);
+        let line = |k: &str| b.spend[0].series.iter().find(|l| l.key == k).unwrap().clone();
+        let (avante, jade) = (line("avante"), line("jade"));
+        assert_eq!(avante.values.last(), Some(&None), "avante's null day: a gap");
+        assert!(avante.values.iter().rev().skip(1).any(|v| v.is_some_and(|v| v > 0.)), "the rest known");
+        assert!(jade.values.iter().all(Option::is_none), "jade: nothing known");
+        assert_eq!(jade.label, NONE, "a total of nothing known: a dash");
+        assert_eq!(avante.label, money(avante.values.iter().flatten().sum()), "what is known adds up");
+        let folded = |k: &str| b.folded.spend.iter().find(|p| p.key == k).map(|p| p.value.clone());
+        assert_eq!(folded("jade").as_deref(), Some(NONE), "folded: a dash");
+        assert_eq!(folded("avante"), Some(avante.label.clone()));
+    }
+
+    /// A null daily cache count is a gap in its lane, not a zero; the hit
+    /// rate counts only the days whose read, write and fresh input are all
+    /// known; a write split no day reported is unknown, not 0.
+    #[test]
+    fn a_null_cache_count_is_unknown() {
+        let mut raw = fixture("all");
+        let last = raw.cache.daily.last_mut().unwrap();
+        last.read = None;
+        let b = Board::build(&raw, None, Range::All, 1_794_654_869_189);
+        assert_eq!(b.prompt.series[0].key, "cache read");
+        assert_eq!(b.prompt.series[0].values.last(), Some(&None), "the null read: a gap");
+        let known: Vec<&CacheDay> =
+            raw.cache.daily.iter().filter(|d| d.read.is_some() && d.write.is_some() && d.fresh_input.is_some()).collect();
+        let (r, d): (u64, u64) =
+            known.iter().fold((0, 0), |(r, d), x| (r + x.read.unwrap(), d + x.read.unwrap() + x.write.unwrap() + x.fresh_input.unwrap()));
+        assert_eq!(b.cells[4].number, pct(100. * r as f64 / d as f64), "the hit rate leaves the unknown day out");
+        assert_eq!(b.prompt.series[0].label, token_axis(known.iter().map(|x| x.read.unwrap() as f64).sum()));
+        // No day split its writes: unknown; some did: what they said.
+        for d in raw.cache.daily.iter_mut() {
+            d.write_5m = None;
+        }
+        let b = Board::build(&raw, None, Range::All, 1_794_654_869_189);
+        assert_eq!(b.writes.0, None, "5 min writes: none reported");
+        assert_eq!(b.writes.1, Some(raw.cache.daily.iter().filter_map(|d| d.write_1h).sum()));
+        // A lane nobody reported: a dash for its total.
+        for d in raw.cache.daily.iter_mut() {
+            d.fresh_input = None;
+        }
+        let b = Board::build(&raw, None, Range::All, 1_794_654_869_189);
+        assert_eq!(b.prompt.series[2].label, NONE);
+        assert_eq!(b.folded.tokens.iter().find(|p| p.key == "fresh input").map(|p| p.value.as_str()), Some(NONE));
     }
 
     #[test]

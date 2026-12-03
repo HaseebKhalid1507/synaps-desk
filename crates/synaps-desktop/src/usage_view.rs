@@ -54,6 +54,19 @@ pub(crate) enum Chart {
     Total,
 }
 
+impl Chart {
+    /// Its name in debug selectors.
+    pub fn key(self) -> &'static str {
+        match self {
+            Chart::Spend => "spend",
+            Chart::Prompt => "prompt",
+            Chart::Hit => "hit",
+            Chart::Ttft => "ttft",
+            Chart::Total => "total",
+        }
+    }
+}
+
 /// The bands drawn, in order (Live and Hosts are not drawn yet).
 pub(crate) const DRAWN: [Band; 10] = [
     Band::Budget,
@@ -407,6 +420,11 @@ fn note(t: impl Into<SharedString>, p: &Palette) -> Div {
     sans(t, 13., 20., p.dim).whitespace_normal()
 }
 
+/// Tokens, or a dash for none known.
+fn tokens_or(v: Option<u64>) -> String {
+    v.map(usage::tokens).unwrap_or_else(|| NONE.into())
+}
+
 fn swatch(c: Hsla) -> Div {
     div().size(px(8.)).flex_none().bg(c)
 }
@@ -648,6 +666,7 @@ impl AppView {
     fn pointed(&self, c: Chart, s: &Arc<Stack>, area: Div, cx: &ViewCx) -> Stateful<Div> {
         let (stack, spot) = (s.clone(), self.usage.spot(c));
         area.id(("plot", c as usize))
+            .debug_selector(move || format!("usage-plot {}", c.key()))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 let ix = chart::day_at(&spot, &stack, ev.position.x);
                 this.usage_hover(c, ix, cx);
@@ -672,8 +691,15 @@ impl AppView {
                 Some(i) => l.values[i].map(fmt).unwrap_or_else(|| NONE.into()),
                 None => l.label.clone(),
             };
+            let said = format!("usage-ro {} {}={v}", c.key(), l.key);
             row = row.child(
-                h_flex().gap(px(6.)).items_center().child(swatch(p.series(l.color))).child(ro(l.key.clone(), p.dim)).child(ro(v, p.ink)),
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(swatch(p.series(l.color)))
+                    .child(ro(l.key.clone(), p.dim))
+                    .child(ro(v, p.ink))
+                    .debug_selector(move || said.clone()),
             );
         }
         if let Some(e) = extra.filter(|_| day.is_some()) {
@@ -1190,9 +1216,9 @@ impl AppView {
             .child(kv("gross", usage::money_or(b.saved.0)))
             .child(kv("net", usage::money_or(b.saved.1)))
             .child(cap("W R I T E S", p).mt(px(8.)))
-            .child(kv("5 min", usage::tokens(b.writes.0)))
-            .child(kv("1 hour", usage::tokens(b.writes.1)))
-            .child(kv("unknown", usage::tokens(b.writes.2)))
+            .child(kv("5 min", tokens_or(b.writes.0)))
+            .child(kv("1 hour", tokens_or(b.writes.1)))
+            .child(kv("unknown", tokens_or(b.writes.2)))
             .into_any_element();
         let note = format!("Each lane has its own scale: cache reads run a hundred times the rest. {}", b.notes.tokens);
         let _ = lay;
