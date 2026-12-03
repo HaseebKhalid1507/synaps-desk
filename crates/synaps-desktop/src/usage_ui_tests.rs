@@ -3,12 +3,17 @@
 //! is folded or opened by hand, which wins at every width and is saved;
 //! FOLD ALL / OPEN ALL in the header; a 760 px pane under 2,700 px.
 
-use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
+    point, px, size,
+};
 
-use super::keys_tests::press;
-use super::settings_continuity_tests::{Page, click, saved, window};
+use super::keys_tests::{keystroke, press};
+use super::settings_continuity_tests::{Page, click, mouse, saved, window};
 use super::{motion_level, open_at, settle};
 use crate::app::AppView;
+use crate::motion::Level;
 use crate::tabs::Kind;
 use crate::usage::{Band, Folds};
 use crate::usage_view::DRAWN;
@@ -16,7 +21,14 @@ use crate::usage_view::DRAWN;
 /// The demo window with Usage open (the fixtures' board), its pane `pane`
 /// px wide.
 fn usage(cx: &mut TestAppContext, name: &str, pane: f32) -> Page {
+    usage_at(cx, name, pane, Level::Reduced)
+}
+
+/// [`usage`], its motion at `level` from before Usage opens.
+fn usage_at(cx: &mut TestAppContext, name: &str, pane: f32, level: Level) -> Page {
     let pg = window(cx, name, (1440., 900.));
+    motion_level(cx, &pg.view, level);
+    settle(cx, pg.w, 8);
     // The synthetic daemon answers Accounts (the kit's client reaches none).
     pg.view.update(cx, |v, _| v.client = None);
     pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
@@ -389,7 +401,21 @@ fn walk(cx: &mut TestAppContext, pg: &Page, titles: &[Band], back: bool) -> usiz
 /// the width and again every band open (the lower titles far down).
 #[gpui_kit::test]
 fn tab_brings_a_title_into_view(cx: &mut TestAppContext) {
-    let pg = usage(cx, "ledger-reveal", 760.);
+    tab_reveals(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn tab_brings_a_title_into_view_off(cx: &mut TestAppContext) {
+    tab_reveals(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn tab_brings_a_title_into_view_full(cx: &mut TestAppContext) {
+    tab_reveals(cx, Level::Full);
+}
+
+fn tab_reveals(cx: &mut TestAppContext, level: Level) {
+    let pg = usage_at(cx, &format!("ledger-reveal-{level:?}"), 760., level);
     let w = pg.w;
     let titles: Vec<Band> = DRAWN.into_iter().filter(|b| b.folds()).collect();
     let data = seen(cx, w, "usage-fold data").unwrap();
@@ -420,10 +446,12 @@ fn tab_brings_a_title_into_view(cx: &mut TestAppContext) {
 }
 
 /// A click focuses a title too, but scrolls nothing: a title half under
-/// the view's bottom stays where it is, opened.
-#[gpui_kit::test]
-fn a_click_scrolls_nothing(cx: &mut TestAppContext) {
-    let pg = usage(cx, "ledger-click-still", 760.);
+/// the view's bottom stays where it is, opened. A key on it then (the
+/// focus never moved, so nothing revealed it) shows it whole, its
+/// underline too, scrolled only as far as it must; whole in view, the next
+/// key keeps it where it is.
+fn click_then_keys(cx: &mut TestAppContext, level: Level) {
+    let pg = usage_at(cx, &format!("ledger-click-still-{level:?}"), 760., level);
     let w = pg.w;
     let (view, _) = viewport(cx, &pg);
     let data = seen(cx, w, "usage-fold data").unwrap();
@@ -438,6 +466,44 @@ fn a_click_scrolls_nothing(cx: &mut TestAppContext) {
     click(cx, w, "usage-fold data");
     assert_eq!(state(cx, w, Band::Data), Some("open"), "the click landed");
     assert_eq!(viewport(cx, &pg).1, y, "and scrolled nothing");
+    let data = seen(cx, w, "usage-fold data").unwrap();
+    assert!(data.bottom() > viewport(cx, &pg).0.bottom(), "Data's title still partly under the view: {data:?}");
+    press(cx, w, "enter");
+    assert_eq!(state(cx, w, Band::Data), Some("folded"), "Enter folded Data");
+    whole(cx, &pg, "usage-fold data", "clicked then Enter");
+    let data = seen(cx, w, "usage-fold data").unwrap();
+    assert!(f32::from(data.bottom() - viewport(cx, &pg).0.bottom()).abs() < 0.5, "only as far as it must: at the bottom edge, {data:?}");
+    press(cx, w, "space");
+    assert_eq!(state(cx, w, Band::Data), Some("open"), "Space opened Data");
+    kept(cx, &pg, "usage-fold data", data.top(), "whole in view, Space opened", false);
+}
+
+#[gpui_kit::test]
+fn a_click_scrolls_nothing(cx: &mut TestAppContext) {
+    click_then_keys(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn a_click_scrolls_nothing_off(cx: &mut TestAppContext) {
+    click_then_keys(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn a_click_scrolls_nothing_full(cx: &mut TestAppContext) {
+    click_then_keys(cx, Level::Full);
+}
+
+/// `sel` focused (its underline painted) and whole in the scroll's view,
+/// which begins under the header that stays put.
+fn whole(cx: &mut TestAppContext, pg: &Page, sel: &str, what: &str) {
+    let w = pg.w;
+    let (view, _) = viewport(cx, pg);
+    let head = seen(cx, w, "usage-header").expect("the header");
+    let b = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
+    let (t, v, h) = (f32::from(b.top()), f32::from(view.top()), f32::from(head.bottom()));
+    assert!(t >= v - 0.5 && v >= h - 0.5, "{what}: {sel}'s top at {t}, the view's at {v}, the header's bottom at {h}");
+    assert!(f32::from(b.bottom()) <= f32::from(view.bottom()) + 0.5, "{what}: {sel} whole in view: {b:?} in {view:?}");
+    assert!(underlined(cx, w, sel), "{what}: {sel} still focused, its underline painted");
 }
 
 /// `sel` focused (its underline painted) and whole in the scroll's view,
@@ -445,14 +511,8 @@ fn a_click_scrolls_nothing(cx: &mut TestAppContext) {
 /// it was before the key, or (`end`) lower, the page scrolled to its end:
 /// a fold that shortens the page near its end, the page can only give way.
 fn kept(cx: &mut TestAppContext, pg: &Page, sel: &str, top: Pixels, what: &str, end: bool) {
-    let w = pg.w;
-    let (view, _) = viewport(cx, pg);
-    let head = seen(cx, w, "usage-header").expect("the header");
-    let b = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
-    assert!(underlined(cx, w, sel), "{what}: {sel} still focused, its underline painted");
-    let (t, v, h) = (f32::from(b.top()), f32::from(view.top()), f32::from(head.bottom()));
-    assert!(t >= v - 0.5 && v >= h - 0.5, "{what}: {sel}'s top at {t}, the view's at {v}, the header's bottom at {h}");
-    assert!(f32::from(b.bottom()) <= f32::from(view.bottom()) + 0.5, "{what}: {sel} whole in view: {b:?} in {view:?}");
+    whole(cx, pg, sel, what);
+    let b = seen(cx, pg.w, sel).unwrap();
     let moved = f32::from(b.top() - top);
     if end && moved.abs() >= 0.5 {
         let (y, max) = pg.view.read_with(cx, |v, _| (f32::from(v.usage.scroll.offset().y), f32::from(v.usage.scroll.max_offset().y)));
@@ -485,9 +545,8 @@ fn back_to_the_top_edge(cx: &mut TestAppContext, pg: &Page, back: &[Band]) -> Ba
 /// OPEN ALL are tab stops of their own (a key or a click puts the focus on
 /// them first): from the keyboard too they go back to the top, the button
 /// focused.
-#[gpui_kit::test]
-fn a_keyboard_fold_keeps_its_title_in_place(cx: &mut TestAppContext) {
-    let pg = usage(cx, "ledger-keep", 760.);
+fn keyboard_fold_keeps(cx: &mut TestAppContext, level: Level) {
+    let pg = usage_at(cx, &format!("ledger-keep-{level:?}"), 760., level);
     let w = pg.w;
     let titles: Vec<Band> = DRAWN.into_iter().filter(|b| b.folds()).collect();
     click(cx, w, "usage-fold accounts");
@@ -563,4 +622,302 @@ fn a_keyboard_fold_keeps_its_title_in_place(cx: &mut TestAppContext) {
     press(cx, w, "space");
     assert!(folded(cx, w).is_empty(), "Space on OPEN ALL: all open");
     assert_eq!(viewport(cx, &pg).1, 0., "at the top");
+}
+
+#[gpui_kit::test]
+fn a_keyboard_fold_keeps_its_title_in_place(cx: &mut TestAppContext) {
+    keyboard_fold_keeps(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn a_keyboard_fold_keeps_its_title_in_place_off(cx: &mut TestAppContext) {
+    keyboard_fold_keeps(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn a_keyboard_fold_keeps_its_title_in_place_full(cx: &mut TestAppContext) {
+    keyboard_fold_keeps(cx, Level::Full);
+}
+
+/// Every band open at 760 px, then a title well down the page, with room
+/// to scroll it out of view above and below: its band.
+fn open_page_and_a_middle_title(cx: &mut TestAppContext, pg: &Page) -> Band {
+    let w = pg.w;
+    click(cx, w, "usage-fold-all F O L D   A L L");
+    click(cx, w, "usage-fold-all O P E N   A L L");
+    assert!(folded(cx, w).is_empty());
+    let (view, _) = viewport(cx, pg);
+    let max = pg.view.read_with(cx, |v, _| f32::from(v.usage.scroll.max_offset().y));
+    let h = f32::from(view.size.height);
+    DRAWN
+        .into_iter()
+        .filter(|b| b.folds())
+        .find(|b| {
+            let t = page_top(cx, pg, *b);
+            t > h + 400. && t + 400. < max
+        })
+        .expect("a title with the page around it")
+}
+
+/// `b`'s title's top on the page (from the column's top, unscrolled).
+fn page_top(cx: &mut TestAppContext, pg: &Page, b: Band) -> f32 {
+    let (view, y) = viewport(cx, pg);
+    let at = seen(cx, pg.w, &format!("usage-fold {}", b.key())).expect("the title");
+    f32::from(at.top() - view.top()) - y
+}
+
+/// The page scrolled to `y`, drawn.
+fn scroll_to(cx: &mut TestAppContext, pg: &Page, y: f32) {
+    pg.view.update(cx, |v, cx| {
+        v.usage.scroll.set_offset(point(px(0.), px(y)));
+        v.views_changed(cx);
+    });
+    settle(cx, pg.w, 8);
+    assert!((viewport(cx, pg).1 - y).abs() < 0.5, "scrolled to {y}");
+}
+
+/// `b`'s title focused by the mouse (clicked twice: as it was).
+fn focus_by_mouse(cx: &mut TestAppContext, pg: &Page, b: Band) {
+    let sel = format!("usage-fold {}", b.key());
+    let was = state(cx, pg.w, b);
+    click(cx, pg.w, &sel);
+    click(cx, pg.w, &sel);
+    assert_eq!(state(cx, pg.w, b), was);
+    assert!(focused(cx, pg, b), "{sel} focused");
+}
+
+fn focused(cx: &mut TestAppContext, pg: &Page, b: Band) -> bool {
+    let view = pg.view.clone();
+    cx.update_window(pg.w, |_, window, cx| view.read(cx).usage_stops.focus(b).is_focused(window)).unwrap()
+}
+
+/// A focused title scrolled out of view (by the wheel, the scrollbar, a
+/// resize: the focus stays, and nothing reveals it), then a key on it:
+/// shown whole, its underline too, at the edge it was beyond; far above
+/// the view, Enter folds it; far below, Space opens it.
+fn scrolled_away(cx: &mut TestAppContext, level: Level) {
+    let pg = usage_at(cx, &format!("ledger-away-{level:?}"), 760., level);
+    let w = pg.w;
+    let b = open_page_and_a_middle_title(cx, &pg);
+    let sel = format!("usage-fold {}", b.key());
+    let t = page_top(cx, &pg, b);
+    scroll_to(cx, &pg, -(t - 200.));
+    focus_by_mouse(cx, &pg, b);
+    let (view, _) = viewport(cx, &pg);
+    let h = f32::from(view.size.height);
+    // Far above the view.
+    scroll_to(cx, &pg, -(t + 300.));
+    assert!(seen(cx, w, &sel).unwrap().bottom() < view.top(), "{sel} above the view");
+    press(cx, w, "enter");
+    assert_eq!(state(cx, w, b), Some("folded"), "Enter folded {b:?}");
+    whole(cx, &pg, &sel, "scrolled above, Enter");
+    assert!(f32::from(seen(cx, w, &sel).unwrap().top() - view.top()).abs() < 0.5, "{sel} at the top edge");
+    // Far below it.
+    let t = page_top(cx, &pg, b);
+    scroll_to(cx, &pg, -(t - h - 300.));
+    assert!(seen(cx, w, &sel).unwrap().top() > view.bottom(), "{sel} below the view");
+    press(cx, w, "space");
+    assert_eq!(state(cx, w, b), Some("open"), "Space opened {b:?}");
+    whole(cx, &pg, &sel, "scrolled below, Space");
+    assert!(f32::from(seen(cx, w, &sel).unwrap().bottom() - view.bottom()).abs() < 0.5, "{sel} at the bottom edge");
+}
+
+#[gpui_kit::test]
+fn a_key_shows_a_focused_title_scrolled_away(cx: &mut TestAppContext) {
+    scrolled_away(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn a_key_shows_a_focused_title_scrolled_away_off(cx: &mut TestAppContext) {
+    scrolled_away(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn a_key_shows_a_focused_title_scrolled_away_full(cx: &mut TestAppContext) {
+    scrolled_away(cx, Level::Full);
+}
+
+/// `k` pressed (down and up) as the first of `then`, every one dispatched
+/// before anything draws (a slow frame's input), then drawn.
+fn key_then(cx: &mut TestAppContext, w: AnyWindowHandle, k: &str, then: Vec<PlatformInput>) {
+    let keystroke = keystroke(cx, k);
+    let mut events = vec![
+        PlatformInput::KeyDown(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false }),
+        PlatformInput::KeyUp(KeyUpEvent { keystroke }),
+    ];
+    events.extend(then);
+    cx.update_window(w, |_, window, cx| {
+        for ev in events {
+            window.dispatch_event(ev, cx);
+        }
+    })
+    .expect("the window");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    crate::app::next_press();
+}
+
+/// A mouse click at `at`, as events.
+fn click_at(at: Point<Pixels>) -> Vec<PlatformInput> {
+    let m = Modifiers::default();
+    vec![
+        PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: m }),
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: m,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, modifiers: m, click_count: 1 }),
+    ]
+}
+
+/// A fold toggled from the keyboard keeps its title until the frame that
+/// draws it; input that lands before that frame is newer, and wins. The
+/// page every band open at 760 px, a title well down it 40 px under the
+/// view's top, focused by the mouse (the key then shows the focus).
+fn before_a_newer_input(cx: &mut TestAppContext, name: &str, level: Level) -> (Page, Band, String) {
+    let pg = usage_at(cx, &format!("ledger-{name}-{level:?}"), 760., level);
+    let b = open_page_and_a_middle_title(cx, &pg);
+    let t = page_top(cx, &pg, b);
+    scroll_to(cx, &pg, -(t - 40.));
+    focus_by_mouse(cx, &pg, b);
+    let sel = format!("usage-fold {}", b.key());
+    (pg, b, sel)
+}
+
+/// The wheel, turned before the key's frame: it scrolls by its own amount.
+fn the_wheel_wins(cx: &mut TestAppContext, level: Level) {
+    let (pg, b, _) = before_a_newer_input(cx, "wheel", level);
+    let w = pg.w;
+    let (view, y) = viewport(cx, &pg);
+    mouse(cx, w, view.center(), false);
+    settle(cx, w, 8);
+    let wheel = ScrollEvent {
+        position: view.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    };
+    key_then(cx, w, "enter", vec![PlatformInput::Scroll(wheel)]);
+    assert_eq!(state(cx, w, b), Some("folded"), "Enter folded {b:?}");
+    assert!((viewport(cx, &pg).1 - (y - 120.)).abs() < 0.5, "the wheel's 120 px, not the keep: {y} then {}", viewport(cx, &pg).1);
+}
+
+/// FOLD ALL, clicked before the key's frame: every band folded, the page
+/// at its top, the focus on the button.
+fn fold_all_wins(cx: &mut TestAppContext, level: Level) {
+    let (pg, b, sel) = before_a_newer_input(cx, "fold-all", level);
+    let w = pg.w;
+    let fold_all = seen(cx, w, "usage-fold-all F O L D   A L L").expect("FOLD ALL").center();
+    key_then(cx, w, "enter", click_at(fold_all));
+    let titles = DRAWN.into_iter().filter(|b| b.folds()).count();
+    assert_eq!(folded(cx, w).len(), titles, "Enter folded {b:?}, then FOLD ALL every band");
+    assert_eq!(viewport(cx, &pg).1, 0., "FOLD ALL's top, not the keep");
+    assert!(!focused(cx, &pg, b), "the focus on FOLD ALL, not {sel}");
+    press(cx, w, "enter");
+    assert!(folded(cx, w).is_empty(), "Enter on OPEN ALL (it has the focus): all open");
+    assert!(underlined(cx, w, "usage-fold-all F O L D   A L L"), "the button focused");
+}
+
+/// [`before_a_newer_input`], then the title clicked where it is partly
+/// under the view (a click scrolls nothing; folded, still clipped): the
+/// page, its band, its title, where it is and the offset.
+fn clipped_by_a_click(cx: &mut TestAppContext, name: &str, level: Level) -> (Page, Band, String, Bounds<Pixels>, f32) {
+    let (pg, b, sel) = before_a_newer_input(cx, name, level);
+    let w = pg.w;
+    let t = page_top(cx, &pg, b);
+    let (view, _) = viewport(cx, &pg);
+    let h = seen(cx, w, &sel).unwrap().size.height;
+    scroll_to(cx, &pg, -(t + f32::from(h) - f32::from(view.size.height) - 6.));
+    click(cx, w, &sel);
+    assert_eq!(state(cx, w, b), Some("folded"), "the click folded {b:?}");
+    let (view, y) = viewport(cx, &pg);
+    let at = seen(cx, w, &sel).unwrap();
+    assert!(at.bottom() > view.bottom() && at.center().y < view.bottom(), "{sel} partly under the view: {at:?} in {view:?}");
+    (pg, b, sel, at, y)
+}
+
+/// A click on the title, partly under the view, before the key's frame: it
+/// scrolls nothing, as a click does.
+fn the_click_wins(cx: &mut TestAppContext, level: Level) {
+    let (pg, b, _, at, y) = clipped_by_a_click(cx, "click", level);
+    let w = pg.w;
+    key_then(cx, w, "enter", click_at(at.center()));
+    assert_eq!(state(cx, w, b), Some("folded"), "Enter opened {b:?}, the click folded it");
+    assert_eq!(viewport(cx, &pg).1, y, "the click scrolled nothing, the keep neither");
+}
+
+/// A click on REFRESH before the key's frame: the focus goes to it, and the
+/// keep with it (the title no longer the key's); nothing scrolls.
+fn a_click_elsewhere_wins(cx: &mut TestAppContext, level: Level) {
+    let (pg, b, sel, _, y) = clipped_by_a_click(cx, "elsewhere", level);
+    let w = pg.w;
+    let refresh = seen(cx, w, "usage-refresh R E F R E S H").expect("REFRESH").center();
+    key_then(cx, w, "enter", click_at(refresh));
+    assert_eq!(state(cx, w, b), Some("open"), "Enter opened {b:?}");
+    assert!(!focused(cx, &pg, b), "the focus on REFRESH, not {sel}");
+    assert_eq!(viewport(cx, &pg).1, y, "the click scrolled nothing, the keep neither");
+}
+
+#[gpui_kit::test]
+fn a_wheel_after_a_key_wins(cx: &mut TestAppContext) {
+    the_wheel_wins(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn a_wheel_after_a_key_wins_off(cx: &mut TestAppContext) {
+    the_wheel_wins(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn a_wheel_after_a_key_wins_full(cx: &mut TestAppContext) {
+    the_wheel_wins(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn fold_all_after_a_key_wins(cx: &mut TestAppContext) {
+    fold_all_wins(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn fold_all_after_a_key_wins_off(cx: &mut TestAppContext) {
+    fold_all_wins(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn fold_all_after_a_key_wins_full(cx: &mut TestAppContext) {
+    fold_all_wins(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn a_click_after_a_key_wins(cx: &mut TestAppContext) {
+    the_click_wins(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn a_click_after_a_key_wins_off(cx: &mut TestAppContext) {
+    the_click_wins(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn a_click_after_a_key_wins_full(cx: &mut TestAppContext) {
+    the_click_wins(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn a_click_elsewhere_after_a_key_wins(cx: &mut TestAppContext) {
+    a_click_elsewhere_wins(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn a_click_elsewhere_after_a_key_wins_off(cx: &mut TestAppContext) {
+    a_click_elsewhere_wins(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn a_click_elsewhere_after_a_key_wins_full(cx: &mut TestAppContext) {
+    a_click_elsewhere_wins(cx, Level::Full);
 }
