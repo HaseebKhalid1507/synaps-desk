@@ -327,6 +327,16 @@ impl Range {
         }
     }
 
+    /// In words, for assistive technology.
+    pub fn words(self) -> &'static str {
+        match self {
+            Range::D7 => "7 days",
+            Range::D30 => "30 days",
+            Range::D90 => "90 days",
+            Range::All => "All time",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Range> {
         Range::ALL.into_iter().find(|r| r.key().eq_ignore_ascii_case(s) || r.label().eq_ignore_ascii_case(s))
     }

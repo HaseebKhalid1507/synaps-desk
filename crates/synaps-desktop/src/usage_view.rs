@@ -243,6 +243,7 @@ impl Stops {
     }
 
     /// The stop in the scroll that has keyboard focus.
+    #[cfg(test)]
     pub fn focused(&self, window: &Window) -> Option<Stop> {
         Stop::all().find(|s| self.stop(*s).is_focused(window))
     }
@@ -422,6 +423,45 @@ pub(crate) fn ring_color(p: &Palette) -> Hsla {
     crate::theme::mix_hsla(p.canvas, p.focus, 0.6)
 }
 
+/// Where a stop records its layout: the stops' places, its own, the scroll.
+type Record = (Rc<[Cell<Option<Laid>>]>, usize, ScrollHandle);
+
+/// The keyboard's ring on a chip, a switch button or a row: a canvas over
+/// its box (`out`: how far its borders reach past its padding box, top,
+/// left, bottom), painting a 1 px outline inside the box while `focus`
+/// has the keyboard's focus (a click's focus shows none). Out of the flow:
+/// nothing moves. A stop in the scroll records where it was laid out
+/// (`at`: its reveal reads it).
+fn ring(focus: FocusHandle, color: Hsla, out: (f32, f32, f32), at: Option<Record>) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(-out.0))
+        .left(px(-out.1))
+        .right_0()
+        .bottom(px(-out.2))
+        .child(
+            canvas(
+                move |b, _, _| {
+                    if let Some((at, ix, scroll)) = &at {
+                        at[*ix].set(Some((b, scroll.offset().y)));
+                    }
+                },
+                move |b, _, window, _| {
+                    if focus.is_focused(window) && window.last_input_was_keyboard() {
+                        window.paint_quad(outline(b, color, BorderStyle::Solid));
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Pressed or not, for assistive technology.
+fn toggled(on: bool) -> Toggled {
+    if on { Toggled::True } else { Toggled::False }
+}
+
 /// The aside's rule: `line` at 62 % on the canvas.
 fn rule_color(p: &Palette) -> Hsla {
     crate::theme::mix_hsla(p.canvas, p.line, 0.62)
@@ -521,14 +561,15 @@ impl AppView {
         self.views_changed(cx);
     }
 
-    /// A fold title keyboard focus reached: the page scrolled as little as
-    /// it can to show it whole ([`usage::reveal`]). A click's focus, under
-    /// the pointer already, moves nothing.
-    pub(crate) fn usage_show_title(&mut self, b: Band, window: &mut Window, cx: &mut Context<Self>) {
+    /// A stop in the scroll keyboard focus reached (a fold title, a button
+    /// of Spend's switch, a Sessions row): the page scrolled as little as it
+    /// can to show it whole ([`usage::reveal`]). A click's focus, under the
+    /// pointer already, moves nothing.
+    pub(crate) fn usage_show(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
         if !window.last_input_was_keyboard() {
             return;
         }
-        let Some((at, y0)) = self.usage_stops.at[b as usize].get() else { return };
+        let Some((at, y0)) = self.usage_stops.at[stop.ix()].get() else { return };
         let s = &self.usage.scroll;
         let (view, now) = (s.bounds(), s.offset());
         let top = f32::from(at.top() - view.top() - y0);
@@ -848,15 +889,26 @@ impl AppView {
     /// `focus` bar at its left; under 900 px a row, underlined.
     fn spend_switch(&self, lay: &Lay, p: &Palette, cx: &ViewCx) -> AnyElement {
         let mut out = if lay.narrow { h_flex().gap(px(14.)).items_center() } else { v_flex().gap(px(6.)) };
+        let s = &self.usage_stops;
         for (i, by) in SpendBy::ALL.into_iter().enumerate() {
             let (pressed, label) = (self.usage.by == by, by.label());
             let bar = if pressed { p.focus } else { gpui_kit::transparent_black() };
+            let stop = Stop::By(by);
+            let at = (s.at.clone(), stop.ix(), self.usage.scroll.clone());
             let item = div()
                 .id(("spend-by", i))
+                .track_focus(s.stop(stop))
+                .role(Role::Button)
+                .aria_label(format!("Stack by {}", usage::untracked(label).to_lowercase()))
+                .aria_toggled(toggled(pressed))
                 .cursor_pointer()
                 .child(display(label, 12., if pressed { p.ink } else { p.dim }).line_height(px(16.)));
-            let item =
-                if lay.narrow { item.pb(px(3.)).border_b_2().border_color(bar) } else { item.pl(px(10.)).border_l_2().border_color(bar) };
+            let (item, out_by) = if lay.narrow {
+                (item.pb(px(3.)).border_b_2().border_color(bar), (0., 0., 2.))
+            } else {
+                (item.pl(px(10.)).border_l_2().border_color(bar), (0., 2., 0.))
+            };
+            let item = item.child(ring(s.stop(stop).clone(), ring_color(p), out_by, Some(at)));
             out = out.child(item.hover(|d| d.text_color(p.ink)).debug_selector(move || format!("spend-by {label}")).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.usage.by = by;
@@ -869,35 +921,43 @@ impl AppView {
     }
 
     fn usage_header(&self, left: f32, lay: &Lay, p: &Palette, cx: &ViewCx) -> impl IntoElement {
-        let chip = |id: (&'static str, usize), label: SharedString, on: bool| {
+        // A chip: a button for the keyboard too (a stop, while there are
+        // handles for it), its focus the ring, its selection the underline.
+        let chip = |id: (&'static str, usize), label: SharedString, on: bool, focus: Option<&FocusHandle>, aria: String| {
             let said = label.clone();
             div()
                 .id(id)
                 .debug_selector(move || format!("{} {said}", id.0))
+                .when_some(focus, |d, f| d.track_focus(f))
+                .role(Role::Button)
+                .aria_label(aria)
+                .aria_toggled(toggled(on))
                 .pb(px(3.))
                 .border_b_2()
                 .border_color(if on { p.focus } else { gpui_kit::transparent_black() })
                 .cursor_pointer()
                 .child(display(label, 12., if on { p.ink } else { p.dim }))
+                .when_some(focus, |d, f| d.child(ring(f.clone(), ring_color(p), (0., 0., 2.), None)))
                 .hover(|d| d.text_color(p.ink))
         };
+        let stops = &self.usage_stops;
         let mut hosts = h_flex().gap(px(16.)).items_baseline();
         hosts = hosts.child(
-            chip(("usage-host", 0), "A L L".into(), self.usage.host.is_none())
+            chip(("usage-host", 0), "A L L".into(), self.usage.host.is_none(), stops.host_chip(0), "All hosts".into())
                 .on_click(cx.listener(|this, _, _, cx| this.usage_chip(None, cx))),
         );
         for (i, h) in self.usage.chips.iter().enumerate() {
             let on = self.usage.host.as_deref() == Some(h.as_str());
             let host = h.clone();
             hosts = hosts.child(
-                chip(("usage-host", i + 1), usage::tracked(h).into(), on)
+                chip(("usage-host", i + 1), usage::tracked(h).into(), on, stops.host_chip(i + 1), format!("Host {h}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.usage_chip(Some(host.clone()), cx))),
             );
         }
         let mut ranges = h_flex().gap(px(14.)).items_baseline();
         for (i, r) in Range::ALL.into_iter().enumerate() {
             ranges = ranges.child(
-                chip(("usage-range", i), r.label().into(), self.usage.range == r)
+                chip(("usage-range", i), r.label().into(), self.usage.range == r, Some(stops.range_chip(r)), r.words().into())
                     .on_click(cx.listener(move |this, _, _, cx| this.usage_range(r, cx))),
             );
         }
@@ -1430,10 +1490,20 @@ impl AppView {
         for (i, s) in b.sessions.iter().enumerate() {
             let live = self.model.sessions.iter().find(|m| m.is(&s.id)).map(|m| m.id.clone());
             let title: SharedString = s.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| s.id.clone()).into();
+            // A stop for the keyboard (Enter on a live one opens it, as a
+            // click does), its focus the ring.
+            let stop = (i < usage::SESSION_ROWS).then_some(Stop::Row(i));
+            let focus =
+                stop.map(|st| (self.usage_stops.stop(st).clone(), (self.usage_stops.at.clone(), st.ix(), self.usage.scroll.clone())));
+            let live_row = live.is_some();
+            let aria = if live_row { format!("Open {title} in a tab") } else { title.to_string() };
             sessions = sessions.child(
                 h_flex()
                     .id(("usage-session", i))
                     .debug_selector(move || format!("usage-session {i}"))
+                    .when_some(focus.as_ref(), |d, (f, _)| d.track_focus(f))
+                    .role(if live_row { Role::Button } else { Role::Row })
+                    .aria_label(aria)
                     .h(px(26.))
                     .gap(px(12.))
                     .items_center()
@@ -1463,7 +1533,11 @@ impl AppView {
                             this.open_tab(Open::Attach { session_id: id.clone(), fallback, open: false }, Place::New);
                             cx.notify();
                         }))
-                    }),
+                    })
+                    // Not live here: a stop that Enter and Space leave as it
+                    // is (nothing under them hears the key).
+                    .when(!live_row, |d| d.on_click(|_, _, _| {}))
+                    .when_some(focus, |d, (f, at)| d.child(ring(f, ring_color(p), (1., 0., 0.), Some(at)))),
             );
         }
         let head =

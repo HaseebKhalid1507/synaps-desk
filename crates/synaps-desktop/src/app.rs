@@ -3073,10 +3073,10 @@ impl AppView {
         // new presses only, a key held from before entry too (Shady #86 R3-1).
         subs.push(Self::intercept_keys(window, cx));
         crate::views::view_fallbacks(cx.weak_entity(), window.window_handle(), cx);
-        // A Usage fold title keyboard focus reaches is scrolled into view.
+        // A stop in Usage's scroll keyboard focus reaches is scrolled into view.
         let usage_stops = crate::usage_view::Stops::new(cx);
-        for b in crate::usage::Band::ALL.into_iter().filter(|b| b.folds()) {
-            subs.push(cx.on_focus(usage_stops.focus(b), window, move |this, window, cx| this.usage_show_title(b, window, cx)));
+        for s in crate::usage_view::Stop::all() {
+            subs.push(cx.on_focus(usage_stops.stop(s), window, move |this, window, cx| this.usage_show(s, window, cx)));
         }
         let me = cx.weak_entity();
         let settings_pane = cx.new(|_| crate::views::ViewPane::new(me.clone(), crate::tabs::Kind::Settings));
