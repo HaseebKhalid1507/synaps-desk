@@ -2442,6 +2442,7 @@ pub struct AppView {
     /// screen at the last frame.
     pub(crate) settings: crate::settings_view::SettingsUi,
     pub(crate) usage: crate::usage_view::UsageUi,
+    pub(crate) usage_stops: crate::usage_view::Stops,
     /// Usage's ACCOUNTS block ([`crate::accounts`]) and its poll, armed
     /// only while Usage is on screen ([`AppView::accounts_follow`]).
     pub(crate) accounts: crate::accounts::Accounts,
@@ -3072,6 +3073,11 @@ impl AppView {
         // new presses only, a key held from before entry too (Shady #86 R3-1).
         subs.push(Self::intercept_keys(window, cx));
         crate::views::view_fallbacks(cx.weak_entity(), window.window_handle(), cx);
+        // A Usage fold title keyboard focus reaches is scrolled into view.
+        let usage_stops = crate::usage_view::Stops::new(cx);
+        for b in crate::usage::Band::ALL.into_iter().filter(|b| b.folds()) {
+            subs.push(cx.on_focus(usage_stops.focus(b), window, move |this, window, cx| this.usage_show_title(b, window, cx)));
+        }
         let me = cx.weak_entity();
         let settings_pane = cx.new(|_| crate::views::ViewPane::new(me.clone(), crate::tabs::Kind::Settings));
         let usage_pane = cx.new(|_| crate::views::ViewPane::new(me, crate::tabs::Kind::Usage));
@@ -3090,6 +3096,7 @@ impl AppView {
             settings_input_subs,
             settings_pane,
             usage_pane,
+            usage_stops,
             focus,
             allow_all_focus,
             visible: window.is_visible(),
@@ -3239,6 +3246,7 @@ impl AppView {
             refolds: crate::board::Refolds::default(),
             settings: Default::default(),
             usage: crate::usage_view::UsageUi::new(None, Default::default()),
+            usage_stops: i.usage_stops,
             accounts: Default::default(),
             accounts_poll: None,
             dash: Default::default(),
@@ -9390,6 +9398,7 @@ struct Inputs {
     settings_input_subs: [Subscription; 3],
     settings_pane: Entity<crate::views::ViewPane>,
     usage_pane: Entity<crate::views::ViewPane>,
+    usage_stops: crate::usage_view::Stops,
     focus: FocusHandle,
     allow_all_focus: FocusHandle,
     visible: bool,

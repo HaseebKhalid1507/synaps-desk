@@ -1551,8 +1551,15 @@ fn notes(host: Option<&str>, raw: &Raw, request_day: Option<&str>) -> Notes {
 /// tall, moving as little as it can, within `max` of scroll; `None` when
 /// it is in view already (or no scroll would show more of it).
 pub fn reveal(top: f32, bottom: f32, y: f32, view: f32, max: f32) -> Option<f32> {
-    let _ = (top, bottom, y, view, max);
-    None
+    let to = if top + y < 0. {
+        -top
+    } else if bottom + y > view {
+        view - bottom
+    } else {
+        return None;
+    };
+    let to = to.clamp(-max.max(0.), 0.);
+    (to != y).then_some(to)
 }
 
 /// A tracked title as words, for assistive technology (`S P E N D   O V E R`

@@ -11,6 +11,8 @@
 //! a cached pane ([`crate::views::ViewPane`]), never because the session
 //! behind it streams.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -134,6 +136,30 @@ impl UsageUi {
     /// A new board. (Its plots are quads laid out as they paint: nothing
     /// is kept between boards.)
     pub fn clear_paths(&mut self) {}
+}
+
+/// The fold titles' keyboard focus, each a tab stop, and where each was
+/// last laid out (its window bounds, and the scroll's offset then): a title
+/// keyboard focus reaches is scrolled into view
+/// ([`AppView::usage_show_title`]). Kept with the window, not with [`UsageUi`],
+/// which the settings' load replaces.
+pub(crate) struct Stops {
+    focus: Vec<FocusHandle>,
+    at: Rc<[Cell<Option<Laid>>]>,
+}
+
+/// A title's window bounds, its underline in them, and the scroll's offset
+/// when it was laid out.
+type Laid = (Bounds<Pixels>, Pixels);
+
+impl Stops {
+    pub fn new(cx: &App) -> Self {
+        Stops { focus: Band::ALL.map(|_| cx.focus_handle().tab_stop(true)).to_vec(), at: Band::ALL.map(|_| Cell::new(None)).into() }
+    }
+
+    pub fn focus(&self, b: Band) -> &FocusHandle {
+        &self.focus[b as usize]
+    }
 }
 
 /// The band grid at a pane's width (port spec §1): a column of at most
@@ -298,6 +324,24 @@ impl AppView {
         self.set_usage_folds(f.all(shut), Band::folding(), cx);
         self.usage.scroll.set_offset(point(px(0.), px(0.)));
         self.views_changed(cx);
+    }
+
+    /// A fold title keyboard focus reached: the page scrolled as little as
+    /// it can to show it whole ([`usage::reveal`]). A click's focus, under
+    /// the pointer already, moves nothing.
+    pub(crate) fn usage_show_title(&mut self, b: Band, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.last_input_was_keyboard() {
+            return;
+        }
+        let Some((at, y0)) = self.usage_stops.at[b as usize].get() else { return };
+        let s = &self.usage.scroll;
+        let (view, now) = (s.bounds(), s.offset());
+        let top = f32::from(at.top() - view.top() - y0);
+        let bottom = top + f32::from(at.size.height);
+        if let Some(y) = usage::reveal(top, bottom, f32::from(now.y), f32::from(view.size.height), f32::from(s.max_offset().y)) {
+            s.set_offset(point(now.x, px(y)));
+            self.views_changed(cx);
+        }
     }
 
     /// The charts' reveal (motion.md §6.8): on the first board drawn and on
@@ -560,9 +604,12 @@ impl AppView {
             return t.into_any_element();
         }
         let narrow = lay.narrow;
-        h_flex()
+        // Where it is laid out (its box, the underline in it), for a
+        // keyboard focus that reaches it.
+        let (at, scroll, ix) = (self.usage_stops.at.clone(), self.usage.scroll.clone(), id as usize);
+        let button = h_flex()
             .id(("usage-fold", id as usize))
-            .tab_index(0)
+            .track_focus(self.usage_stops.focus(id))
             .role(Role::Button)
             .aria_label(usage::untracked(title))
             .aria_expanded(!shut)
@@ -578,8 +625,8 @@ impl AppView {
             .child(t)
             .child(plus_minus(shut, p))
             .debug_selector(move || format!("usage-fold {}", id.key()))
-            .on_click(cx.listener(move |this, _, _, cx| this.usage_fold(id, narrow, cx)))
-            .into_any_element()
+            .on_click(cx.listener(move |this, _, _, cx| this.usage_fold(id, narrow, cx)));
+        div().child(button).on_children_prepainted(move |b, _, _| at[ix].set(b.first().map(|b| (*b, scroll.offset().y)))).into_any_element()
     }
 
     /// Spend's switch: in the margin stacked, the pressed one with a 2 px
