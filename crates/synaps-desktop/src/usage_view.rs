@@ -146,6 +146,10 @@ impl UsageUi {
 pub(crate) struct Stops {
     focus: Vec<FocusHandle>,
     at: Rc<[Cell<Option<Laid>>]>,
+    /// A fold toggled from the keyboard: its title, and the screen y its
+    /// top keeps ([`KeepTitle`]); the title's layout this frame.
+    keep: Rc<Cell<Option<(Band, f32)>>>,
+    mark: Rc<Cell<Option<LayoutId>>>,
 }
 
 /// A title's window bounds, its underline in them, and the scroll's offset
@@ -154,11 +158,93 @@ type Laid = (Bounds<Pixels>, Pixels);
 
 impl Stops {
     pub fn new(cx: &App) -> Self {
-        Stops { focus: Band::ALL.map(|_| cx.focus_handle().tab_stop(true)).to_vec(), at: Band::ALL.map(|_| Cell::new(None)).into() }
+        Stops {
+            focus: Band::ALL.map(|_| cx.focus_handle().tab_stop(true)).to_vec(),
+            at: Band::ALL.map(|_| Cell::new(None)).into(),
+            keep: Rc::default(),
+            mark: Rc::default(),
+        }
     }
 
     pub fn focus(&self, b: Band) -> &FocusHandle {
         &self.focus[b as usize]
+    }
+}
+
+/// Usage's scroll, around it: a fold toggled from the keyboard keeps its
+/// title's screen y. The title's new layout is read before the scroll's
+/// own prepaint applies the offset (which GPUI then clamps to what the
+/// page can scroll), so the frame that draws the fold draws the title in
+/// place.
+struct KeepTitle {
+    child: AnyElement,
+    keep: Rc<Cell<Option<(Band, f32)>>>,
+    mark: Rc<Cell<Option<LayoutId>>>,
+    scroll: ScrollHandle,
+}
+
+impl IntoElement for KeepTitle {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for KeepTitle {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        self.mark.set(None);
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some((_, y)) = self.keep.take()
+            && let Some(id) = self.mark.get()
+        {
+            // Its top as laid out, the page unscrolled.
+            let top = f32::from(window.layout_bounds(id).top());
+            let off = self.scroll.offset();
+            self.scroll.set_offset(point(off.x, px(y - top)));
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
     }
 }
 
@@ -309,7 +395,14 @@ impl AppView {
 
     /// A band's title clicked: folded or opened, as chosen by hand (kept
     /// and saved with the panels); instant, nothing below it animates.
-    pub(crate) fn usage_fold(&mut self, b: Band, narrow: bool, cx: &mut Context<Self>) {
+    /// Pressed from the keyboard (`keys`), its title keeps its place on
+    /// screen, the focus marked on it (open and folded bands are padded
+    /// differently): the scroll takes up the shift.
+    pub(crate) fn usage_fold(&mut self, b: Band, narrow: bool, keys: bool, cx: &mut Context<Self>) {
+        // Where it was last drawn (any scroll since has drawn it again).
+        if keys && let Some((at, _)) = self.usage_stops.at[b as usize].get() {
+            self.usage_stops.keep.set(Some((b, f32::from(at.top()))));
+        }
         let mut p = self.panels;
         p.usage_folds = p.usage_folds.toggled(b, narrow);
         self.set_panels_pub(p, cx);
@@ -459,6 +552,9 @@ impl AppView {
             .overflow_y_scroll()
             .track_scroll(&self.usage.scroll)
             .child(h_flex().w_full().pl(px(left)).debug_selector(|| "usage-column".into()).child(column));
+        let s = &self.usage_stops;
+        let scroll =
+            KeepTitle { child: scroll.into_any_element(), keep: s.keep.clone(), mark: s.mark.clone(), scroll: self.usage.scroll.clone() };
         let bar = crate::scrollbar::Bar::new(self.usage.scroll.clone(), &self.bars.usage);
         v_flex().size_full().bg(p.canvas).child(header).child(scroll).child(bar).into_any_element()
     }
@@ -625,8 +721,13 @@ impl AppView {
             .child(t)
             .child(plus_minus(shut, p))
             .debug_selector(move || format!("usage-fold {}", id.key()))
-            .on_click(cx.listener(move |this, _, _, cx| this.usage_fold(id, narrow, cx)));
-        div().child(button).on_children_prepainted(move |b, _, _| at[ix].set(b.first().map(|b| (*b, scroll.offset().y)))).into_any_element()
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.usage_fold(id, narrow, ev.is_keyboard(), cx)));
+        let el = div()
+            .child(button)
+            .on_children_prepainted(move |b, _, _| at[ix].set(b.first().map(|b| (*b, scroll.offset().y))))
+            .into_any_element();
+        let s = &self.usage_stops;
+        if s.keep.get().is_some_and(|k| k.0 == id) { crate::agent_rail_view::Mark::new(el, s.mark.clone()).into_any_element() } else { el }
     }
 
     /// Spend's switch: in the margin stacked, the pressed one with a 2 px
