@@ -879,7 +879,8 @@ fn scheme(cx: &mut TestAppContext) -> (String, Option<u32>) {
 
 /// The Theme row's grid (PR 11a; the door to the picker before it), and
 /// `entry` in it (`follow`, or a theme's name) brought into view and
-/// clicked.
+/// clicked; then the row's own value brought back into view (the wheel
+/// took it under the band on the way to the entry).
 fn theme_grid_pick(cx: &mut TestAppContext, w: AnyWindowHandle, entry: &str) {
     if !drawn(cx, w, "theme-grid") {
         click(cx, w, "theme-button");
@@ -887,6 +888,7 @@ fn theme_grid_pick(cx: &mut TestAppContext, w: AnyWindowHandle, entry: &str) {
     let sel = format!("theme-option {entry}");
     wheel_to(cx, w, &sel);
     click(cx, w, &sel);
+    wheel_to(cx, w, "theme-button");
 }
 
 /// 16. Theme's grid (PR 11a; the door before it), then `nord`: the app's

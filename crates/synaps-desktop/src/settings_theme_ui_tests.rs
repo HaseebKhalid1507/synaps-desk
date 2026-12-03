@@ -543,11 +543,12 @@ fn enter_commits_once_and_stamps(cx: &mut TestAppContext) {
 }
 
 /// A preview's cross-fade ends, and then nothing draws: 0 window paints
-/// with the picker still open (past its field's caret rest). Red on the
-/// parent: no such command.
+/// with the picker still open (past its field's caret rest), over
+/// Settings (a session's transcript has its own running glyphs). Red on
+/// the parent: no such command.
 #[gpui_kit::test]
 fn preview_settles_to_zero_frames(cx: &mut TestAppContext) {
-    let pg = window(cx, "settles", NARROW);
+    let pg = page(cx, "settles", NARROW);
     at_rest(cx, &pg);
     motion_level(cx, &pg.view, Level::Full);
     command(cx, &pg, "Change theme…");
