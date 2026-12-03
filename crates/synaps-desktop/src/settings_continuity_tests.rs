@@ -100,7 +100,7 @@ pub(super) fn app_of(cx: &mut TestAppContext, w: AnyWindowHandle) -> Entity<AppV
 
 /// What of the Settings list a user sees, in the window: its view below
 /// the sticky band (none: no Settings list on screen).
-fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle) -> Option<Bounds<Pixels>> {
+pub(super) fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle) -> Option<Bounds<Pixels>> {
     let view = app_of(cx, w);
     let (vp, crumb) = view.read_with(cx, |v, _| {
         let vp = v.settings.view.borrow().as_ref().map(|s| s.list.viewport_bounds())?;

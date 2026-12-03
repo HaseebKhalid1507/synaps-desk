@@ -734,3 +734,293 @@ fn an_empty_hex_field_is_the_themes_own(cx: &mut TestAppContext) {
     saved(cx, &pg);
     assert!(file(&pg).get("accent").is_none_or(Value::is_null), "the key gone: {}", file(&pg));
 }
+
+// ── Round 2 (Shady #151 R1 at 59bc961) ────────────────────────────────
+
+/// A palette's three colours as a chip row shows them.
+fn chips_of(raw: &crate::palettes::Raw) -> String {
+    format!("{} {} {}", to_hex(raw.message_bg), to_hex(raw.prompt_fg), to_hex(raw.claude_label))
+}
+
+/// This test's Synaps base folder (what following the config reads), its
+/// `themes/` folder made, and nothing in it yet.
+fn base_of(pg: &Page) -> PathBuf {
+    let base = pg.home.0.parent().expect("the settings folder").join("synaps-base");
+    std::fs::create_dir_all(base.join("themes")).expect("a base folder");
+    crate::theme::test_home::set_synaps_base(Some(base.clone()));
+    base
+}
+
+/// The app launched with `theme` saved as its theme: resolved as
+/// `main.rs` resolves it ([`crate::theme::resolve_theme`] over the Synaps
+/// config's), explicit, the settings file saying so.
+fn launched_with(cx: &mut TestAppContext, pg: &Page, theme: &str, base: &std::path::Path) {
+    let (config, _) = crate::theme::synaps_theme(base, None);
+    let (name, raw, src, warnings) = crate::theme::resolve_theme(None, None, Some(theme), config, Some(base));
+    assert_eq!((src, warnings.len()), (crate::theme::Source::Settings, 0), "{theme}: the saved theme, explicit");
+    std::fs::write(&pg.home.0, json!({ "theme": theme }).to_string()).expect("the settings file");
+    changed(cx, pg, |v| {
+        v.theme_follows_config = false;
+        v.theme_source = src;
+    });
+    cx.update(|cx| {
+        crate::theme::update(cx, |c| {
+            c.theme = name.clone();
+            c.raw = raw;
+        })
+    });
+    settle(cx, pg.w, 8);
+}
+
+/// The palette's rows marked `current`, by title.
+fn current_rows(cx: &mut TestAppContext, view: &Entity<AppView>) -> Vec<String> {
+    view.read_with(cx, |v, _| {
+        let Some(p) = v.palette.as_ref() else { return Vec::new() };
+        p.shown.iter().map(|&i| &p.entries()[i]).filter(|e| e.meta.ends_with("current")).map(|e| e.title.to_string()).collect()
+    })
+}
+
+/// What the window paints with: its palette.
+fn raw_now(cx: &mut TestAppContext) -> crate::palettes::Raw {
+    cx.update(|cx| cx.global::<crate::theme::Scheme>().choice.raw)
+}
+
+/// Saves asked of the app's writer so far.
+fn app_gen(cx: &mut TestAppContext, pg: &Page) -> u64 {
+    pg.view.read_with(cx, |v, _| v.settings.app_gen)
+}
+
+/// Shady #151 R1 11a-01: at the legal minimum (320) and up (360, 480) and
+/// in a normal pane, every grid entry keeps its colours and its words in
+/// its own cell, and its cell in the pane; Follow's label is cut to its
+/// cell, its whole words (and the theme it follows) in its tooltip. A
+/// click just inside Follow's neighbour picks the neighbour. Red on
+/// `59bc961`: Follow's label, never shrinking, ran 145 px into a 106 px
+/// cell at 320, over `default`.
+#[gpui_kit::test]
+fn the_grid_keeps_each_entry_in_its_cell_down_to_the_legal_minimum(cx: &mut TestAppContext) {
+    use super::settings_scopes_ui_tests::{inside, pane_box, split_page, split_to};
+    let pg = split_page(cx, "grid-narrow", (2560., 1080.));
+    let w = pg.w;
+    pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    let (name, raw) = pg.view.read_with(cx, |v, _| v.config_choice());
+    for target in [320., 360., 480., 900.] {
+        split_to(cx, &pg, target);
+        grid(cx, w);
+        let pb = pane_box(cx, w);
+        let entries = std::iter::once(("follow", raw)).chain(crate::palettes::THEMES.iter().map(|(t, r)| (*t, *r)));
+        for (entry, r) in entries {
+            let cell_sel = format!("theme-option {entry}");
+            wheel_to(cx, w, &cell_sel);
+            let cell = painted(cx, w, &cell_sel).expect("its cell");
+            assert!(inside(cell, pb), "{target} {entry}: its cell in the pane: {cell:?} {pb:?}");
+            let chips = painted(cx, w, &format!("theme-chips {entry} = {}", chips_of(&r)));
+            assert!(chips.is_some_and(|c| inside(c, cell)), "{target} {entry}: its colours in its cell: {chips:?} {cell:?}");
+            let words = painted(cx, w, &format!("theme-label {entry}"));
+            assert!(words.is_some_and(|b| inside(b, cell)), "{target} {entry}: its words in its cell: {words:?} {cell:?}");
+        }
+        let cell = painted(cx, w, "theme-option follow").expect("Follow");
+        let label = painted(cx, w, "theme-said follow");
+        assert!(label.is_some_and(|b| inside(b, cell)), "{target}: Follow's label in its cell: {label:?} {cell:?}");
+        // Its whole words, in its tooltip.
+        let at = cell.center();
+        super::settings_continuity_tests::mouse(cx, w, at, false);
+        wait(cx, w, &pg.view, 800);
+        super::settings_continuity_tests::mouse(cx, w, at, false);
+        let tip = format!("theme-tip follow = Follow the Synaps config · {name}");
+        assert!(drawn(cx, w, &tip), "{target}: {tip}");
+        super::settings_continuity_tests::mouse(cx, w, point(pb.right() - px(4.), pb.bottom() - px(4.)), false);
+        settle(cx, w, 8);
+    }
+    // At 320, a click just inside the neighbour is the neighbour's.
+    split_to(cx, &pg, 320.);
+    grid(cx, w);
+    wheel_to(cx, w, "theme-option default");
+    let next = painted(cx, w, "theme-option default").expect("default");
+    click_at(cx, w, point(next.left() + px(6.), next.center().y));
+    assert_eq!((scheme(cx).0.as_str(), follows(cx, &pg)), ("default", false), "the neighbour picked");
+}
+
+/// Exact colour… in `pg` (Ctrl K, Change accent…, Exact colour…): the
+/// hex field whole in the list's view, under the band, and what is typed
+/// in it, at each motion level, with nothing found, and with a find and a
+/// scope that hid the Accent row.
+fn exact_shows_the_field(cx: &mut TestAppContext, pg: &Page, what: &str) {
+    let w = pg.w;
+    for level in [Level::Off, Level::Reduced, Level::Full] {
+        motion_level(cx, &pg.view, level);
+        for hide in ["", "bash", "scope Session"] {
+            open_settings(cx, pg);
+            match hide {
+                "scope Session" => {
+                    find(cx, w, "");
+                    click(cx, w, "settings-scope Session");
+                }
+                q => {
+                    click(cx, w, "settings-scope All");
+                    find(cx, w, q);
+                }
+            }
+            command(cx, pg, "Change accent…");
+            type_in(cx, w, "exact");
+            press(cx, w, "enter");
+            wait(cx, w, &pg.view, 1_500);
+            let case = format!("{what}, {level:?}, “{hide}”");
+            let view = super::settings_continuity_tests::in_view(cx, w).expect("the Settings list");
+            let field = painted(cx, w, "field-accent").unwrap_or_else(|| panic!("{case}: the hex field drawn"));
+            let shown = field.top() >= view.top() - px(0.5) && field.bottom() <= view.bottom() + px(0.5);
+            assert!(shown, "{case}: the field whole in the list's view, under the band: {field:?} in {view:?}");
+            type_in(cx, w, "#2bd47d");
+            let field = painted(cx, w, "field-accent").expect("the hex field");
+            assert!(field.top() >= view.top() - px(0.5) && field.bottom() <= view.bottom() + px(0.5), "{case}: typed, still in view");
+            let typed = pg.view.read_with(cx, |v, cx| v.settings_input.read(cx).value().to_string());
+            assert_eq!(typed, "#2bd47d", "{case}: what is typed, in it");
+            press(cx, w, "escape");
+            pg.view.update(cx, |v, cx| {
+                v.settings_close();
+                cx.notify();
+            });
+            settle(cx, w, 8);
+        }
+    }
+}
+
+/// Shady #151 R1 11a-02: Exact colour… brings the hex field into view in
+/// the shortest legal split pane (320 × 240). Red on `59bc961`: Look's
+/// head held at the top, the field under the view's foot.
+#[gpui_kit::test]
+fn exact_colour_shows_the_field_in_the_shortest_legal_pane(cx: &mut TestAppContext) {
+    use super::settings_scopes_ui_tests::{resize, split_page, split_to};
+    let pg = split_page(cx, "exact-short-pane", (1920., 1080.));
+    // The window as short as leaves the pane its legal least, 240.
+    let mut h = crate::split::PANE_MIN_H + crate::chrome::TOP;
+    for _ in 0..6 {
+        resize(cx, &pg, (1920., h));
+        split_to(cx, &pg, 320.);
+        let got = pg.view.read_with(cx, |v, _| v.view_height[0]);
+        if (got - crate::split::PANE_MIN_H).abs() < 0.5 {
+            break;
+        }
+        h += crate::split::PANE_MIN_H - got;
+    }
+    assert_eq!(pg.view.read_with(cx, |v, _| v.view_height[0]), crate::split::PANE_MIN_H, "the shortest legal pane");
+    exact_shows_the_field(cx, &pg, "320 × 240");
+}
+
+/// Shady #151 R1 11a-02: and in a short window, one pane.
+#[gpui_kit::test]
+fn exact_colour_shows_the_field_in_a_short_window(cx: &mut TestAppContext) {
+    let pg = window(cx, "exact-short-window", (1440., 480.));
+    exact_shows_the_field(cx, &pg, "1440 × 480");
+}
+
+/// Shady #151 R1 11a-03: an explicit theme that is none of the 20 (a
+/// `themes/studio` file, saved as the app's theme and resolved as launch
+/// resolves it) is a row of its own in Change theme…, after the 20, marked
+/// current and selected; Follow is not, though studio's colours are the
+/// followed theme's (colours are not a binding). A preview and Esc put it
+/// back; Enter on it unmoved keeps it and writes nothing. Settings' grid
+/// marks it too. Red on `59bc961`: Follow the Synaps config · current,
+/// and Enter followed the config.
+#[gpui_kit::test]
+fn an_explicit_custom_theme_is_its_own_current_row(cx: &mut TestAppContext) {
+    let pg = page(cx, "custom", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    std::fs::write(base.join("config"), "theme = default\n").expect("its config");
+    std::fs::write(base.join("themes").join("studio"), "# default's colours, by another name\n").expect("studio");
+    launched_with(cx, &pg, "studio", &base);
+    let studio = raw_now(cx);
+    assert_eq!(studio, crate::theme::builtin("default").expect("built in").1, "the followed theme's colours");
+    let (before, gen0) = (bytes(&pg), app_gen(cx, &pg));
+    command(cx, &pg, "Change theme…");
+    let mut want = theme_rows();
+    want.push("studio".into());
+    assert_eq!(rows(cx, &pg.view), want, "studio, after the 20");
+    assert_eq!(current_rows(cx, &pg.view), ["studio"], "the one current");
+    assert_eq!(selected(cx, &pg.view).as_deref(), Some("studio"), "selected");
+    press(cx, w, "up");
+    assert_eq!(scheme(cx).0, "paper", "↑ previews the one above");
+    press(cx, w, "escape");
+    assert_eq!((scheme(cx).0, raw_now(cx)), ("studio".to_string(), studio), "Esc: studio back");
+    command(cx, &pg, "Change theme…");
+    press(cx, w, "enter");
+    assert!(!palette_open(cx, &pg.view), "closed");
+    assert_eq!((scheme(cx).0, raw_now(cx), follows(cx, &pg)), ("studio".to_string(), studio, false), "Enter unmoved: still studio");
+    assert_eq!(app_gen(cx, &pg), gen0, "nothing asked of the writer");
+    saved(cx, &pg);
+    assert_eq!(bytes(&pg), before, "the file as it was");
+    grid(cx, w);
+    assert!(painted(cx, w, "theme-on studio").is_some(), "the grid marks studio");
+    assert!(painted(cx, w, "theme-on follow").is_none(), "not Follow");
+}
+
+/// Shady #151 R1 11a-03: Enter on the current row, unmoved, is nothing:
+/// following, a picked theme, a preset accent. Red on `59bc961`: each
+/// asked the writer to save what it held.
+#[gpui_kit::test]
+fn enter_on_the_current_row_keeps_the_binding_and_writes_nothing(cx: &mut TestAppContext) {
+    let pg = window(cx, "enter-current", NARROW);
+    for (what, set) in [("following", None), ("nord, picked", Some("nord"))] {
+        if let Some(t) = set {
+            pg.view.update(cx, |v, cx| v.set_theme(t, cx));
+            saved(cx, &pg);
+        }
+        let (gen0, before, now) = (app_gen(cx, &pg), bytes(&pg), scheme(cx).0);
+        command(cx, &pg, "Change theme…");
+        press(cx, pg.w, "enter");
+        assert!(!palette_open(cx, &pg.view), "{what}: closed");
+        assert_eq!((scheme(cx).0, follows(cx, &pg)), (now, set.is_none()), "{what}: kept");
+        assert_eq!(app_gen(cx, &pg), gen0, "{what}: nothing asked of the writer");
+        saved(cx, &pg);
+        assert_eq!(bytes(&pg), before, "{what}: the file as it was");
+    }
+    pg.view.update(cx, |v, cx| v.set_accent(Some(PRESETS[3].1), cx));
+    saved(cx, &pg);
+    let (gen0, before) = (app_gen(cx, &pg), bytes(&pg));
+    command(cx, &pg, "Change accent…");
+    assert_eq!(selected(cx, &pg.view).as_deref(), Some(PRESETS[3].0));
+    press(cx, pg.w, "enter");
+    assert_eq!(scheme(cx).1, Some(PRESETS[3].1), "the accent kept");
+    assert_eq!(app_gen(cx, &pg), gen0, "the accent: nothing asked of the writer");
+    saved(cx, &pg);
+    assert_eq!(bytes(&pg), before, "the accent: the file as it was");
+}
+
+/// Shady #151 R1 11a-04: with a theme picked, Follow's colours in the grid
+/// are what following would paint, resolved as following resolves it: a
+/// config naming a `themes/` file, a built-in's name with a file over it,
+/// a `theme` file; and Follow clicked paints just those. Red on
+/// `59bc961`: no colours for the first and the last, built-in nord's for
+/// the second.
+#[gpui_kit::test]
+fn follows_colours_are_what_following_would_paint(cx: &mut TestAppContext) {
+    let pg = page(cx, "follow-chips", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    let studio = "message_bg = #203040\nprompt_fg = #e0a030\nclaude_label = #40c0a0\n";
+    let mine = "message_bg = #302010\nprompt_fg = #30e0a0\nclaude_label = #a040c0\n";
+    let own = "message_bg = #102030\nprompt_fg = #c0e030\nclaude_label = #3040e0\n";
+    std::fs::write(base.join("themes").join("studio"), studio).expect("studio");
+    pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    let cases = [
+        ("a config naming a themes/ file", "theme = studio\n", None, studio),
+        ("a built-in's name, a file over it", "theme = nord\n", Some(base.join("themes").join("nord")), mine),
+        ("a theme file", "theme = nord\n", Some(base.join("theme")), own),
+    ];
+    for (what, config, file, text) in cases {
+        std::fs::write(base.join("config"), config).expect("its config");
+        if let Some(f) = file {
+            std::fs::write(f, text).expect("its file");
+        }
+        grid(cx, w);
+        let want = chips_of(&crate::theme::parse_theme_file(text));
+        assert!(drawn(cx, w, &format!("theme-chips follow = {want}")), "{what}: Follow's colours, {want}");
+        click(cx, w, "theme-button");
+        assert!(!drawn(cx, w, "theme-grid"), "{what}: closed again");
+    }
+    grid(cx, w);
+    grid_pick(cx, w, "follow");
+    assert!(follows(cx, &pg), "following");
+    assert_eq!(chips_of(&raw_now(cx)), chips_of(&crate::theme::parse_theme_file(own)), "Follow paints what its colours said");
+}

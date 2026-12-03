@@ -526,12 +526,12 @@ fn settings_churn_holds_no_growth(cx: &mut TestAppContext) {
 // crumb menu's dismissal, the closed row's one line ──────────────────────
 
 /// Where the Settings pane is drawn.
-fn pane_box(cx: &mut TestAppContext, w: AnyWindowHandle) -> Bounds<Pixels> {
+pub(super) fn pane_box(cx: &mut TestAppContext, w: AnyWindowHandle) -> Bounds<Pixels> {
     at(cx, w, "settings-pane")
 }
 
 /// `b` inside `outer` (to half a pixel), and not empty.
-fn inside(b: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+pub(super) fn inside(b: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
     let e = px(0.5);
     b.size.width > px(0.)
         && b.size.height > px(0.)
@@ -550,7 +550,7 @@ fn apart(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
 /// Two split panes in a `size` window, Settings in the left one: its
 /// neighbour, a session, is right of it (what overflows Settings would
 /// overflow into it).
-fn split_page(cx: &mut TestAppContext, name: &str, size: (f32, f32)) -> Page {
+pub(super) fn split_page(cx: &mut TestAppContext, name: &str, size: (f32, f32)) -> Page {
     let pg = window(cx, name, size);
     let w = pg.w;
     changed(cx, &pg, |v| v.app_settings.split = true);
@@ -568,7 +568,7 @@ fn split_page(cx: &mut TestAppContext, name: &str, size: (f32, f32)) -> Page {
 
 /// The split's Settings pane (the left) `target` px wide: the root split's
 /// shares set so, the layout landed.
-fn split_to(cx: &mut TestAppContext, pg: &Page, target: f32) {
+pub(super) fn split_to(cx: &mut TestAppContext, pg: &Page, target: f32) {
     for _ in 0..6 {
         let p = f32::from(pane_box(cx, pg.w).size.width);
         if (p - target).abs() < 0.5 {
@@ -592,7 +592,7 @@ fn split_to(cx: &mut TestAppContext, pg: &Page, target: f32) {
 }
 
 /// The window resized to `size`, drawn.
-fn resize(cx: &mut TestAppContext, pg: &Page, size: (f32, f32)) {
+pub(super) fn resize(cx: &mut TestAppContext, pg: &Page, size: (f32, f32)) {
     gpui_kit::VisualTestContext::from_window(pg.w, cx).simulate_resize(gpui_kit::size(px(size.0), px(size.1)));
     settle(cx, pg.w, 8);
     land(cx, pg);

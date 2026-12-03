@@ -3075,12 +3075,20 @@ impl AppView {
             h_flex()
                 .min_w_0()
                 .gap(px(8.))
-                .child(sans_in(13., 20., p.ctl_fg).flex_none().whitespace_nowrap().child("Follow the Synaps config"))
+                .child(
+                    sans_in(13., 20., p.ctl_fg)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child("Follow the Synaps config")
+                        .debug_selector(|| "theme-said follow".into()),
+                )
                 .child(mono(self.config_theme.clone(), 12., p.dim).min_w_0().overflow_hidden().text_ellipsis())
+                .debug_selector(|| "theme-label follow".into())
                 .into_any_element(),
         );
         let themes = crate::palettes::THEMES.iter().map(|(t, r)| {
-            (*t, Some(crate::palette::chips(r)), mono(*t, 13., p.ctl_fg).min_w_0().overflow_hidden().text_ellipsis().into_any_element())
+            let words = mono(*t, 13., p.ctl_fg).min_w_0().overflow_hidden().text_ellipsis();
+            (*t, Some(crate::palette::chips(r)), words.debug_selector(move || format!("theme-label {t}")).into_any_element())
         });
         let mut cells: Vec<AnyElement> = Vec::with_capacity(22);
         for (i, (entry, c, label)) in std::iter::once(follow).chain(themes).enumerate() {
