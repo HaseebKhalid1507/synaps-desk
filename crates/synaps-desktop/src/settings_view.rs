@@ -908,8 +908,11 @@ fn closed_help(help: &str, hits: &[Hit], fit: usize) -> (SharedString, Runs) {
     (format!("… {}", &help[at..to]).into(), Runs::of(hits, find::HELP, at, to, "… ".len()))
 }
 
-/// `text` (13 px sans) as it shows in `width` px: whole, or cut with `…`,
-/// measured as GPUI cuts ([`cut_line`]'s wrapper).
+/// `text` (13 px sans) as it shows in `width` px: whole, or cut with `…`
+/// by GPUI's line wrapper ([`cut_line`]'s), which sums each character's
+/// advance. GPUI's own truncation first keeps a shaped whole that fits,
+/// so at a boundary a fraction of a pixel wide they may differ; the cell
+/// clips either way (Shady #151 R2).
 fn cut_words(text: &'static str, width: f32, cx: &App) -> SharedString {
     let mut wrapper = cx.text_system().line_wrapper(font(fonts::SANS), px(13.));
     wrapper.truncate_line(text.into(), px(width), "…", &[], TruncateFrom::End).0
@@ -3169,9 +3172,9 @@ impl AppView {
     ///
     /// Every cell holds its colours and words, down to the legal pane
     /// (Shady #151 R1 11a-01): a theme's name cut with `…`; Follow's label
-    /// cut to what its cell leaves it, measured as GPUI cuts, its whole
-    /// words and the theme it follows in its tooltip. Its colours are the
-    /// palette following resolves to, kept as the row opened (11a-04).
+    /// cut to what its cell leaves it ([`cut_words`]), its whole words and
+    /// the theme it follows in its tooltip. Each cell's colours are what
+    /// choosing it paints, read as the row opened (11a-04, R2-02, R2-03).
     fn theme_grid(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
         use crate::settings_controls::{Under, ground};
         let (name, raw, _) = self.bound_look(cx);
