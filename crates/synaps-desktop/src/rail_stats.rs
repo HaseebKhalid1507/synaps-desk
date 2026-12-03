@@ -31,8 +31,9 @@
 //! tick, [`TICK`] (4 Hz), only while a call streams and the view is in the
 //! panel's sight ([`crate::pace::Pace::live`], [`Slot::shown`]): scrolled
 //! out of it, it neither ticks nor draws; back in it, the frame that shows
-//! it starts the tick. A stream's deltas never draw it. At rest it has no
-//! timer. Its numbers step. The dial's needle eases at Full on the beat
+//! it starts the tick. A stream's deltas never draw it. Gone still in a
+//! turn, once more at the needle's hold's end ([`crate::pace::Pace::hold_end`]:
+//! idle revs then). At rest it has no timer. Its numbers step. The dial's needle eases at Full on the beat
 //! layer, only while it moves ([`crate::dial::Site`]); Reduced and Off: it
 //! steps with the tick.
 //!
@@ -485,8 +486,8 @@ pub(crate) struct Shown {
     pub(crate) speed: String,
     pub(crate) speed_note: &'static str,
     pub(crate) speed_est: bool,
-    /// The live rate (streaming), for the dial.
-    pub(crate) live: Option<f64>,
+    /// What the dial's needle reads ([`dial::Needle`]).
+    pub(crate) needle: dial::Needle,
     pub(crate) ttft: String,
     pub(crate) avg: String,
     /// The average, for the dial's ghost.
@@ -528,16 +529,19 @@ impl Shown {
         } else {
             State::Idle
         };
-        // Streaming: the call's own estimate (none in its first half
-        // second; an unbounded call's is the stream's, said so); else the
-        // last call's real rate, or none to be had.
-        let (speed, speed_note, speed_est) = match (live, p.latest) {
-            (true, _) if p.call_unbounded() => (rate(p.rate(now)), STREAM, true),
-            (true, _) => (rate(p.rate(now)), LIVE, true),
-            (false, Latest::Timed(r)) => (rate(Some(r)), LAST, false),
-            (false, Latest::Untimed) => (rate(None), LAST, false),
-            (false, Latest::Unbounded) => (rate(None), NO_BOUNDS, false),
-            (false, Latest::None) => (rate(None), NONE_TIMED, false),
+        // The odometer reads what the needle does (Shady #145 R2 P2-1): a
+        // streaming call's own estimate once it has one (an unbounded
+        // call's is the stream's, said so); else (its first half second, a
+        // stream resuming: the needle holding or idling) the last call's
+        // real rate, or why none.
+        let rated = if live { p.rate(now) } else { None };
+        let (speed, speed_note, speed_est) = match (rated, p.latest) {
+            (Some(r), _) if p.call_unbounded() => (rate(Some(r)), STREAM, true),
+            (Some(r), _) => (rate(Some(r)), LIVE, true),
+            (None, Latest::Timed(r)) => (rate(Some(r)), LAST, false),
+            (None, Latest::Untimed) => (rate(None), LAST, false),
+            (None, Latest::Unbounded) => (rate(None), NO_BOUNDS, false),
+            (None, Latest::None) => (rate(None), NONE_TIMED, false),
         };
         let turn = p.turn().filter(|t| t.whole);
         let ttft = match (waiting, turn.and_then(|t| t.ttft)) {
@@ -604,7 +608,7 @@ impl Shown {
             speed,
             speed_note,
             speed_est,
-            live: live.then(|| p.rate(now)).flatten(),
+            needle: needle(p, rated, seen, now),
             ttft,
             avg,
             avg_v,
@@ -619,6 +623,23 @@ impl Shown {
             ratio,
             summary,
         }
+    }
+}
+
+/// What the needle reads at `now` ([`dial::Needle`]): a streaming call's
+/// live rate (`rated`, the odometer's too); in a turn with none (a tool's
+/// run, the wait for the next call, a pause, a call's first half second),
+/// the last held [`crate::pace::HOLD`], then idle revs; no turn, or as
+/// last seen: off.
+fn needle(p: &crate::pace::Pace, rated: Option<f64>, seen: bool, now: Instant) -> dial::Needle {
+    if seen || !p.running() {
+        dial::Needle::Off
+    } else if let Some(r) = rated {
+        dial::Needle::Live(r)
+    } else if let Some(r) = p.held(now) {
+        dial::Needle::Held(r)
+    } else {
+        dial::Needle::Idle
     }
 }
 
@@ -726,7 +747,8 @@ impl AppView {
     }
 
     /// What the section shows changed (but the live rate), and whether
-    /// its numbers move on their own now (its tick runs).
+    /// its numbers move on their own now (its tick runs). Its instant
+    /// past a hold's end (whoever took it there) is a change.
     pub(crate) fn live_key(&self, cx: &App) -> (Key, bool) {
         let live = self.panes.cur.live;
         let l = &self.model.lives[live];
@@ -739,6 +761,7 @@ impl AppView {
             ui: self.stats_ui,
             p: theme::palette(cx),
             layered: self.fx.layered(),
+            holds: !faded && l.stats.pace.hold_end().is_some(),
         };
         // Ticking only where the last frame showed it (a folded panel, a
         // view's tab, scrolled out of the panel's view: nothing to tick for).
@@ -773,7 +796,8 @@ impl AppView {
     }
 }
 
-/// What the section draws from, but the clock.
+/// What the section draws from, but the clock (save whether the needle
+/// holds at the section's instant).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Key {
     live: LiveId,
@@ -783,6 +807,10 @@ pub(crate) struct Key {
     p: Palette,
     /// The needle is the beat layer's (else the view draws it).
     layered: bool,
+    /// The needle holds at the section's instant ([`crate::pace::Pace::hold_end`]):
+    /// the app taking the clock past the hold's end before its timer's
+    /// turn draws the needle off it (Shady #145 R3), else none would.
+    holds: bool,
 }
 
 /// The view, drawn by the window's root at the app's [`Slot`], when it
@@ -878,6 +906,9 @@ pub(crate) struct RailStats {
     slot: Rc<Slot>,
     key: Option<Key>,
     tick: Option<Task<()>>,
+    /// Its one draw at the needle's hold's end ([`crate::pace::Pace::hold_end`]),
+    /// and the reading and the end it is for ([`Hold`]).
+    hold: Option<(Hold, Task<()>)>,
     _watch: Subscription,
     /// Renders and ticks so far (tests, the bench).
     pub(crate) renders: u64,
@@ -889,6 +920,9 @@ pub(crate) struct RailStats {
     /// when a call ends, only raised while one streams.
     chase: Chase,
     top: Option<(f64, Option<String>, u64)>,
+    /// Whose reading the needle last showed: the store, its session, and
+    /// whether as last seen ([`Reading`]).
+    reading: Option<Reading>,
     /// Tests: called at each [`Step`] of its tick.
     #[cfg(test)]
     pub(crate) step: Option<Rc<dyn Fn(Step)>>,
@@ -909,6 +943,8 @@ pub(crate) enum Step {
     Fitted,
     /// The tick done, its draw not yet painted.
     Ticked,
+    /// Its timer at a hold's end fired.
+    Hold,
 }
 
 impl RailStats {
@@ -928,12 +964,14 @@ impl RailStats {
             slot,
             key: None,
             tick: None,
+            hold: None,
             _watch: watch,
             renders: 0,
             ticks: 0,
             render_ns: 0,
             chase: Chase::rest(0., Instant::now()),
             top: None,
+            reading: None,
             #[cfg(test)]
             step: None,
             #[cfg(test)]
@@ -941,8 +979,10 @@ impl RailStats {
         }
     }
 
-    /// The app changed: draw again if what is shown did, and tick while
-    /// the numbers move on their own.
+    /// The app changed: draw again if what is shown did (its instant past
+    /// a hold's end, say), and tick while the numbers move on their own;
+    /// else its draw at a hold's end only for the reading that holds now
+    /// (a turn ended, or the hold over: none).
     fn sync(&mut self, key: Key, live: bool, cx: &mut Context<Self>) {
         if self.key != Some(key) {
             self.key = Some(key);
@@ -950,17 +990,72 @@ impl RailStats {
         }
         if live && self.tick.is_none() {
             self.start(cx);
+        } else {
+            self.arm_hold(cx);
         }
     }
 
-    /// Its tick, if its numbers move and none runs.
+    /// Its tick, if its numbers move and none runs; else its draw at the
+    /// hold's end, if the needle holds.
     fn arm(&mut self, cx: &mut Context<Self>) {
         if self.tick.is_none() && self.moving(cx) {
             self.start(cx);
+        } else {
+            self.arm_hold(cx);
         }
     }
 
+    /// The needle holds the last live rate (its store's turn running, no
+    /// call streaming, in the panel's view): one draw at the hold's end,
+    /// the needle to idle revs, and no timer after it. Never with the
+    /// tick (it arms this as it ends). The draw is the reading's on screen
+    /// and its end's (Shady #145 R2 P2-3): one armed for another (another
+    /// store or session, a turn over, a detach, out of sight, another
+    /// end) goes, and the one wanted now is armed.
+    fn arm_hold(&mut self, cx: &mut Context<Self>) {
+        if self.tick.is_some() {
+            return;
+        }
+        let due = self.hold_due(cx);
+        if self.hold.as_ref().map(|(h, _)| h) == due.as_ref() {
+            return;
+        }
+        self.hold = None;
+        let (Some(h), Some(app)) = (due, self.app.upgrade()) else { return };
+        let wait = h.end.saturating_duration_since(app.read(cx).fx.clock());
+        let armed = h.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |s, cx| {
+                s.hold = None;
+                #[cfg(test)]
+                s.stepped(Step::Hold);
+                // Still what it was armed for: its draw (else nothing of
+                // another reading's is drawn on its clock).
+                if s.hold_due(cx).as_ref() == Some(&armed) {
+                    s.settle(cx);
+                    cx.notify();
+                }
+                // Its clock short of the end: the rest; another's: its own.
+                s.arm_hold(cx);
+            });
+        });
+        self.hold = Some((h, task));
+    }
+
+    /// The draw at a hold's end wanted now: the reading the panel shows
+    /// (in its view, live), if its needle holds at the section's instant.
+    fn hold_due(&self, cx: &App) -> Option<Hold> {
+        let (live, faded, _) = self.slot.of.get().filter(|(_, faded, _)| !faded && self.slot.shown())?;
+        let app = self.app.upgrade()?;
+        let s = &app.read(cx).model.lives.get(live)?.stats;
+        let end = s.pace.hold_end()?;
+        Some(Hold { reading: Reading { live, session: s.session.clone(), faded }, end })
+    }
+
     fn start(&mut self, cx: &mut Context<Self>) {
+        // A stream again: the tick draws the needle on.
+        self.hold = None;
         self.tick = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -986,7 +1081,10 @@ impl RailStats {
                     break;
                 }
             }
-            let _ = this.update(cx, |s, _| s.tick = None);
+            let _ = this.update(cx, |s, cx| {
+                s.tick = None;
+                s.arm_hold(cx);
+            });
         }));
     }
 
@@ -998,7 +1096,7 @@ impl RailStats {
     /// app lays its place out again, this frame, once (its frame keeps the
     /// new height). A tick that moves no line draws no app frame. The app
     /// is no parent of the view: a draw of the view alone never resizes it.
-    fn settle(&self, cx: &mut Context<Self>) {
+    fn settle(&mut self, cx: &mut Context<Self>) {
         let Some(app) = self.app.upgrade() else { return };
         let Some((live, faded, w)) = self.slot.of.get() else { return };
         let held = self.slot.held.get();
@@ -1010,6 +1108,9 @@ impl RailStats {
                 cx.notify();
             }
         });
+        // It draws at this instant: what the app's next change is told
+        // apart from (a hold it drew over is no change then).
+        self.key = Some(app.read(cx).live_key(cx).0);
     }
 
     /// Its numbers move on their own: in the panel's view, of a store whose
@@ -1034,6 +1135,18 @@ impl RailStats {
         self.tick.is_some()
     }
 
+    /// Tests: its draw at the hold's end is due.
+    #[cfg(test)]
+    pub(crate) fn holding(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    /// Tests: the hold's end its draw is due at.
+    #[cfg(test)]
+    pub(crate) fn hold_at(&self) -> Option<Instant> {
+        self.hold.as_ref().map(|(h, _)| h.end)
+    }
+
     fn toggle(&mut self, parts: bool, cx: &mut Context<Self>) {
         let _ = self.app.update(cx, |a, cx| a.toggle_live(parts, cx));
     }
@@ -1042,8 +1155,10 @@ impl RailStats {
         let _ = self.app.update(cx, |a, cx| a.toggle_ctx(cx));
     }
 
-    /// Out of the panel's sight: the layer has no needle to paint.
+    /// Out of the panel's sight: the layer has no needle to paint, and
+    /// no draw is due at a hold's end (back in sight, it is armed again).
     fn unseen(&mut self, cx: &mut Context<Self>) {
+        self.hold = None;
         if let Some(a) = self.app.upgrade() {
             a.read(cx).fx.dial.set(None);
         }
@@ -1070,6 +1185,21 @@ impl Render for RailStats {
         self.render_ns += at.elapsed().as_nanos() as u64;
         el
     }
+}
+
+/// Whose reading the dial shows: a store's session, live or as last seen.
+#[derive(Clone, Debug, PartialEq)]
+struct Reading {
+    live: LiveId,
+    session: Option<String>,
+    faded: bool,
+}
+
+/// What a draw at a hold's end is for: the reading, and its hold's end.
+#[derive(Clone, Debug, PartialEq)]
+struct Hold {
+    reading: Reading,
+    end: Instant,
 }
 
 /// The odometer's and the trip readout's widths: five places at 15 px,
@@ -1102,9 +1232,19 @@ impl RailStats {
         }
         let pad = statement::pad(w);
         facts::begin("live");
+        // Another session's reading, or a live one after the last seen:
+        // the needle is there at once (no motion replayed from another
+        // reading); the same reading going on, or going still, eases. Its
+        // owner and its needle move together, NOW open or folded (Shady
+        // #145 R2 P2-2): a fold never keeps one reading's needle for the
+        // next.
+        let reading = Reading { live, session: s.session.clone(), faded };
+        let fresh = self.reading.as_ref().is_none_or(|r| r.live != live || r.session != reading.session || (r.faded && !faded));
+        self.reading = Some(reading);
+        let (top, scale, peak) = self.aim(&shown, s, w, now, a.fx.layered(), fresh);
         let gauge = ui.open.then(|| {
             let fx = a.fx.clone();
-            self.gauge(&shown, s, fx, p, w, faded, now)
+            self.gauge(&shown, (top, scale, peak), fx, p, w)
         });
         let mut col = v_flex()
             .id("right-live")
@@ -1130,22 +1270,11 @@ impl RailStats {
         col.into_any_element()
     }
 
-    /// The dial for `sh`, `w` px of panel: its scale's top (the model's
-    /// peak's, raised past a live rate), the needle aimed (eased by the
-    /// beat layer at Full, else at its target), the face, the numerals, the
-    /// unit plate, the odometer and the trip readout.
-    #[allow(clippy::too_many_arguments)]
-    fn gauge(
-        &mut self,
-        sh: &Shown,
-        s: &Stats,
-        fx: Rc<crate::motion::Motion>,
-        p: &Palette,
-        w: f32,
-        faded: bool,
-        now: Instant,
-    ) -> AnyElement {
-        let g = Geo::of(w);
+    /// The needle for `sh`, `w` px of panel, drawn or not: its scale's top
+    /// (the model's peak's, raised past a live rate), and the needle aimed
+    /// on it (eased by the beat layer at Full, else at its target; a
+    /// `fresh` reading, there at once). The scale and the model's peak.
+    fn aim(&mut self, sh: &Shown, s: &Stats, w: f32, now: Instant, layered: bool, fresh: bool) -> (f64, dial::Scale, Option<f64>) {
         let model = s.view.as_ref().map(|v| v.model.clone());
         let peak = model.as_deref().and_then(|m| dial::peak(m, now));
         let rev = s.pace.confirmed_rev;
@@ -1153,19 +1282,35 @@ impl RailStats {
             Some((t, m, r)) if *m == model && *r == rev => *t,
             _ => dial::top_of(peak),
         };
-        if let Some(r) = sh.live.filter(|r| *r > top) {
+        if let Some(r) = sh.needle.rate().filter(|r| *r > top) {
             top = dial::top_for(r);
         }
         self.top = Some((top, model, rev));
-        let scale = dial::scale(top, g.narrow());
-        let rest = sh.state != State::Streaming;
-        let target = sh.live.map_or(0., |r| scale.frac(r));
-        let layered = fx.layered() && !faded;
-        if layered {
-            self.chase.aim(target, now);
+        let scale = dial::scale(top, Geo::of(w).narrow());
+        let target = sh.needle.frac(&scale);
+        if layered && !fresh {
+            let tau = sh.needle.tau(self.chase.at(now), target);
+            self.chase.aim(target, now, tau);
         } else {
             self.chase = Chase::rest(target, now);
         }
+        (top, scale, peak)
+    }
+
+    /// The dial for `sh`, `w` px of panel, its needle as [`Self::aim`]ed
+    /// on `scale`: the face, the numerals, the unit plate, the odometer
+    /// and the trip readout.
+    fn gauge(
+        &self,
+        sh: &Shown,
+        (top, scale, peak): (f64, dial::Scale, Option<f64>),
+        fx: Rc<crate::motion::Motion>,
+        p: &Palette,
+        w: f32,
+    ) -> AnyElement {
+        let g = Geo::of(w);
+        let layered = fx.layered();
+        let rest = sh.state != State::Streaming;
         let (chase, look) = (self.chase, dial::Look::of(p, rest));
         let (cx0, _) = g.centre();
         let face = {
@@ -1212,11 +1357,9 @@ impl RailStats {
         let unit = scale.unit_text();
         let usel = format!("dial-unit {unit}");
         d = d.child(at(ux, uy, 120., 16.).debug_selector(move || usel.clone()).child(mono(unit, size::META, p.dim_ch)));
-        // The odometer: the live rate in the accent, the last call's dim.
-        let digits = match sh.state {
-            State::Streaming => p.acc,
-            _ => p.dim_ch,
-        };
+        // The odometer: the live rate in the accent, the last call's dim
+        // (a call's first half second too: as the needle reads).
+        let digits = if sh.speed_est { p.acc } else { p.dim_ch };
         let v = sh.speed.trim().to_string();
         facts::drawn("live-speed", None, &v);
         let note = sh.speed_note;
@@ -1235,7 +1378,7 @@ impl RailStats {
         // live call's in the accent.
         let scope = note.trim_start_matches("≈ ");
         facts::drawn("odometer-scope", None, scope);
-        let color = if sh.state == State::Streaming { p.acc } else { p.dim_ch };
+        let color = digits;
         d = d.child(
             at(cx0, g.cap_y() + dial::CAP_H / 2., dial::CAP_W, dial::CAP_H)
                 .child(mono(scope, size::META, color).flex_none().debug_selector(move || format!("odometer-scope {scope}"))),
@@ -1593,7 +1736,7 @@ mod tests {
                 speed: rate(None),
                 speed_note: note,
                 speed_est: false,
-                live: None,
+                needle: dial::Needle::Off,
                 ttft: DASH.into(),
                 avg: DASH.into(),
                 avg_v: None,

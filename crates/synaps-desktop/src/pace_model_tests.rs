@@ -422,9 +422,10 @@ fn an_abort_without_usage_is_not_a_known_zero() {
 // ── R4: no borrowed numbers ────────────────────────────────────────────
 
 /// Two turns at very different rates: the second's average is its own (none
-/// before its first call ends), its first half second's rate is warming up
-/// (not the last call's), and a call it streams in one burst is the last
-/// call, untimed, not the one before.
+/// before its first call ends), its first half second (no rate yet, the
+/// needle idling) reads the last call's rate as the last call's, never as
+/// its own (Shady #145 R2 P2-1), and a call it streams in one burst is the
+/// last call, untimed, not the one before.
 #[test]
 fn the_turns_numbers_are_its_own() {
     let mut r = Rig::idle();
@@ -443,7 +444,7 @@ fn the_turns_numbers_are_its_own() {
     r.live(5900, response_start());
     r.deltas(6000, 4, 100);
     let s = r.shown(6350);
-    assert_eq!((speed(&s), s.speed_est), (("—", "≈ live"), true), "warming up: {s:?}");
+    assert_eq!((speed(&s), s.speed_est, s.needle), (("100.0", "last call"), false, Needle::Idle), "warming up: {s:?}");
     r.deltas(6400, 7, 100);
     r.live(7000, usage(300));
     r.live(7001, tool_result());
@@ -1140,17 +1141,47 @@ fn no_response_start_no_calls_numbers() {
             }
             if between != Between::Silent {
                 r.deltas(5400, 5, 100);
+                // B's first half second (Shady #145 R2 P2-1), as the
+                // fixture says it (R2-P3-1). With its `ResponseStart`, B is
+                // a call of its own with no rate yet: the needle holds A's
+                // real rate (its `Usage` at 5.1 s, timed from its first
+                // output at 4 s), the odometer says it as `last call`.
+                // Without, where A ended can't be told. A tool's start
+                // (Tool) ended a stream, and B's own has no rate yet: the
+                // needle holds A's estimate as last read, at that start
+                // (11 deltas, 110 estimated, × 2, from 4 s to 5.101 s); the
+                // odometer, `no call boundaries`. Else (Steering,
+                // Checkpoint) nothing ended it: the stream goes on, its rate
+                // `≈ stream` (from 4 s, over 1.8 s: A's 110 estimated, the
+                // checkpoint's tools' 5.5 more, B's 5 deltas' 50, × 2). To a
+                // thousandth of a token a second (the envelopes' times are
+                // epoch seconds: a call's span is good to a microsecond).
+                let a_est = if between == Between::Checkpoint { 115.5 } else { 110. };
+                let (needle, figure, note, est) = match (start, between) {
+                    (true, _) => {
+                        let r = a_out as f64 / 1.1;
+                        (Needle::Held(r), format!("{r:.1}"), "last call", false)
+                    }
+                    (false, Between::Tool) => (Needle::Held(220. / 1.101), "—".to_string(), "no call boundaries", false),
+                    (false, _) => {
+                        let r = (a_est + 50.) * 2. / 1.8;
+                        (Needle::Live(r), format!("{r:.1}"), "≈ stream", true)
+                    }
+                };
                 let s = r.shown(5800);
-                if start {
-                    assert_eq!(speed(&s), ("—", "≈ live"), "{what}: B's first half second: {s:?}");
-                } else {
-                    assert_eq!(s.speed_note, "≈ stream", "{what}: B streams: {s:?}");
-                }
+                let near = match (s.needle, needle) {
+                    (Needle::Held(a), Needle::Held(b)) | (Needle::Live(a), Needle::Live(b)) => (a - b).abs() < 1e-3,
+                    _ => false,
+                };
+                assert!(near, "{what}: B's first half second: the needle {:?}, want {needle:?}: {s:?}", s.needle);
+                assert_eq!((speed(&s), s.speed_est), ((figure.as_str(), note), est), "{what}: B's first half second: {s:?}");
                 r.deltas(5900, 5, 100);
                 let s = r.shown(6300);
                 if start {
                     // B's own: 10 deltas, 100 estimated, × 2, over 0.9 s.
                     assert_eq!(speed(&s), ("222.2", "≈ live"), "{what}: B's alone: {s:?}");
+                } else {
+                    assert_eq!((s.speed_note, s.speed_est), ("≈ stream", true), "{what}: B streams: {s:?}");
                 }
                 r.live(6400, text(40));
             }
@@ -1720,4 +1751,216 @@ fn a_turn_average_withholds_what_it_cannot_time() {
     r.live(1031, idle());
     let s = r.shown(1100);
     assert_eq!((s.calls.as_str(), s.turn[1].as_str(), s.avg.as_str()), ("1", "30", "—"), "30 ms in all: {s:?}");
+}
+
+// ── the dial's needle through a turn ─────────────────────────────────────
+
+use crate::dial::Needle;
+use crate::pace::HOLD;
+
+fn held(s: &Shown) -> f64 {
+    match s.needle {
+        Needle::Held(r) => r,
+        n => panic!("held: {n:?} {s:?}"),
+    }
+}
+
+fn live_rate(s: &Shown) -> f64 {
+    match s.needle {
+        Needle::Live(r) => r,
+        n => panic!("live: {n:?} {s:?}"),
+    }
+}
+
+/// The odometer, its caption and the folded line as the needle reads
+/// (Shady #145 R2 P2-1): the live call's rate only while the needle reads
+/// it; while it holds or idles (a call's first half second, a stream
+/// resuming), the last call's figure as such, or why none, and never `live`.
+fn reads(s: &Shown, speed: &str, note: &str, est: bool) {
+    assert_eq!((s.speed.trim(), s.speed_note, s.speed_est), (speed, note, est), "the odometer: {s:?}");
+    let lead = if est { format!("≈{speed} tok/s") } else { format!("{speed} tok/s") };
+    assert_eq!(s.summary, format!("{lead} {}", note.trim_start_matches("≈ ")), "folded: {s:?}");
+}
+
+fn thinking(n: usize) -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "thinking", "text": "t".repeat(n)}})
+}
+
+fn tool_use_delta(n: usize) -> Value {
+    json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_use_delta", "tool_id": "t1", "delta": "j".repeat(n)}})
+}
+
+/// Haseeb's report: the needle never drops to 0 in the middle of a turn.
+/// Waiting for the first token: idle revs. A call streams: its live rate.
+/// It ends and a tool runs 30 s: held [`HOLD`] from the instant it last
+/// read live (its call's real rate, once its `Usage` says it: the
+/// odometer's figure), then idle revs to the tool's end and through the
+/// next call's first half second (no rate yet); its rate then. Never 0.
+#[test]
+fn a_tool_run_mid_turn_never_reads_zero() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    assert_eq!(r.shown(100).needle, Needle::Idle, "waiting for the first token: idle revs");
+    r.live(900, response_start());
+    r.deltas(1000, 21, 100);
+    let live = live_rate(&r.shown(3050));
+    r.live(3050, usage(420));
+    r.live(3060, tool_started());
+    let s = r.shown(3060);
+    let h = held(&s);
+    assert_eq!((s.speed.as_str(), s.speed_note), (crate::rail_stats::rate(Some(h)).as_str(), "last call"), "its real rate ({live} live)");
+    assert!((h - 420. / 2.05).abs() < 0.5, "{h}");
+    let end = 3060 + HOLD.as_millis() as u64;
+    for ms in (3060..end).step_by(50) {
+        assert_eq!(r.shown(ms).needle, Needle::Held(h), "{ms}: held");
+    }
+    assert_eq!(r.m.lives[L].stats.pace.hold_end(), Some(r.at(end)));
+    for ms in (end..33_000).step_by(250) {
+        assert_eq!(r.shown(ms).needle, Needle::Idle, "{ms}: idle revs");
+    }
+    r.live(33_000, tool_result());
+    r.live(33_100, response_start());
+    assert_eq!(r.shown(33_200).needle, Needle::Idle);
+    r.deltas(34_000, 5, 100);
+    let s = r.shown(34_400);
+    assert_eq!(s.needle, Needle::Idle, "its first half second: no rate yet");
+    assert_eq!(s.state, crate::rail_stats::State::Streaming, "the session streams all the same");
+    reads(&s, crate::rail_stats::rate(Some(h)).trim(), "last call", false);
+    r.deltas(34_500, 16, 100);
+    let s = r.shown(36_000);
+    let v = live_rate(&s);
+    assert!(v > 50., "it streams: its rate");
+    reads(&s, crate::rail_stats::rate(Some(v)).trim(), "≈ live", true);
+}
+
+/// A call that ended without its `Usage` (no real rate to be had): the
+/// live rate it last read, held.
+#[test]
+fn a_call_without_its_usage_holds_its_live_rate() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 21, 100);
+    let live = live_rate(&r.shown(3060));
+    r.live(3060, tool_started());
+    let s = r.shown(3060);
+    assert_eq!((held(&s), s.speed.trim()), (live, "—"));
+    assert_eq!(r.shown(5060).needle, Needle::Idle);
+}
+
+/// A call boundary inside the hold (a quick tool, the next call's first
+/// token under [`HOLD`] on) never reads idle revs: the last rate holds
+/// until the next call's own.
+#[test]
+fn a_call_boundary_inside_the_hold_holds() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 21, 100);
+    r.live(3050, usage(420));
+    r.live(3060, tool_started());
+    let h = held(&r.shown(3060));
+    r.live(3400, tool_result());
+    r.live(3500, response_start());
+    for ms in (3060..4100).step_by(50) {
+        assert_eq!(r.shown(ms).needle, Needle::Held(h), "{ms}");
+    }
+    r.deltas(4100, 5, 100);
+    let s = r.shown(4550);
+    assert_eq!(s.needle, Needle::Held(h), "its first half second: no rate yet");
+    reads(&s, crate::rail_stats::rate(Some(h)).trim(), "last call", false);
+    r.deltas(4600, 15, 100);
+    let s = r.shown(6000);
+    let v = live_rate(&s);
+    assert!(v > 50.);
+    reads(&s, crate::rail_stats::rate(Some(v)).trim(), "≈ live", true);
+}
+
+/// A pause inside a call (its output gone still, [`crate::pace::STALE`]):
+/// the rate last read live at its instant (the last event's, or the
+/// section's later), held from that instant; then idle revs; the stream
+/// resuming climbs from there, its rate after its first half second again.
+#[test]
+fn a_pause_mid_call_holds_then_idles_and_resumes() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 21, 100);
+    let last = live_rate(&r.shown(3000));
+    assert_eq!(held(&r.shown(3800)), last, "the rate as the last event read it live");
+    // The section's tick reads it later, still live: that is the rate held.
+    let tick = r.at(3500);
+    r.m.lives[L].stats.pace.settle(tick);
+    let read = live_rate(&r.shown(3500));
+    assert!(read < last, "decayed: {read} {last}");
+    let h = held(&r.shown(3800));
+    assert_eq!(h, read);
+    assert_eq!(r.shown(5499).needle, Needle::Held(h));
+    assert_eq!(r.shown(5500).needle, Needle::Idle);
+    r.deltas(9000, 4, 100);
+    let s = r.shown(9300);
+    assert_eq!(s.needle, Needle::Idle, "resumed: no rate yet");
+    assert_eq!(s.state, crate::rail_stats::State::Streaming);
+    reads(&s, "—", "no call timed yet", false);
+    r.deltas(9400, 7, 100);
+    let s = r.shown(10_000);
+    let v = live_rate(&s);
+    assert!(v > 50.);
+    reads(&s, crate::rail_stats::rate(Some(v)).trim(), "≈ live", true);
+}
+
+/// The turn's end is the engine off: 0, at once, the hold or not; the next
+/// turn's start, idle revs again (nothing held from the last turn).
+#[test]
+fn the_turns_end_is_engine_off() {
+    let mut r = Rig::idle();
+    assert_eq!(r.shown(0).needle, Needle::Off, "no turn: off");
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 21, 100);
+    r.live(3050, usage(420));
+    r.live(3060, idle());
+    assert_eq!(r.shown(3060).needle, Needle::Off);
+    assert_eq!(r.m.lives[L].stats.pace.hold_end(), None, "nothing held past its turn");
+    r.live(3500, started());
+    assert_eq!(r.shown(3600).needle, Needle::Idle, "a new turn: idle revs, nothing of the last");
+}
+
+/// An attach in the middle of a turn: no rate seen yet, idle revs; an
+/// idle session, off; the numbers as last seen (detached), off.
+#[test]
+fn an_attach_mid_turn_idles() {
+    let r = Rig::new(true, &[], vec![]);
+    assert_eq!(r.shown(0).needle, Needle::Idle);
+    assert_eq!(Shown::of(&r.m.lives[L].stats, r.at(0), true).needle, Needle::Off, "last seen: off");
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    r.deltas(1000, 21, 100);
+    r.reattach(true, vec![], None);
+    assert_eq!(r.shown(3100).needle, Needle::Idle, "a re-attach mid-call holds nothing it did not see live");
+}
+
+/// Thinking and a tool call's input are output: their deltas keep the
+/// call live (`≈ live`), the needle on its rate through both, never held.
+#[test]
+fn thinking_and_tool_input_keep_it_live() {
+    let mut r = Rig::idle();
+    r.live(0, started());
+    r.live(900, response_start());
+    for i in 0..30 {
+        let ms = 1000 + i * 100;
+        match i {
+            0..16 => r.live(ms, thinking(40)),
+            16 => r.live(ms, tool_use_start("bash", "t1")),
+            _ => r.live(ms, tool_use_delta(40)),
+        }
+        for at in [ms, ms + 50] {
+            let s = r.shown(at);
+            if at >= 1500 {
+                assert!(live_rate(&s) > 50., "{at}: {s:?}");
+                assert_eq!(s.speed_note, "≈ live", "{at}");
+            }
+        }
+    }
 }

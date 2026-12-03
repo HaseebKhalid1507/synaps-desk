@@ -113,7 +113,7 @@ fn the_needle_is_damped_and_settles() {
     let t0 = Instant::now();
     let mut c = Chase::rest(0., t0);
     assert_eq!((c.at(t0), c.next(t0)), (0., None), "at rest: no wake");
-    c.aim(0.65, t0);
+    c.aim(0.65, t0, TAU);
     let tick = crate::spinner::TICK;
     let (mut last, mut step) = (0., f64::MAX);
     let mut t = t0;
@@ -131,16 +131,16 @@ fn the_needle_is_damped_and_settles() {
     let settled = t.duration_since(t0);
     assert!(settled < Duration::from_millis(2200) && settled > Duration::from_millis(900), "{settled:?}");
     // Within a quarter degree of its target it is there (no crawl).
-    let near = Chase { from: 0.65 + SNAP * 0.9, at: t0, to: 0.65 };
+    let near = Chase { from: 0.65 + SNAP * 0.9, at: t0, to: 0.65, tau: TAU };
     assert_eq!((near.at(t0), near.next(t0)), (0.65, None));
-    let step = Chase { from: 0.65 + STEP * 0.9, at: t0, to: 0.65 };
+    let step = Chase { from: 0.65 + STEP * 0.9, at: t0, to: 0.65, tau: TAU };
     assert!(step.at(t0) > 0.65 && step.next(t0).is_some(), "a step off: it moves there");
     // Re-aimed mid-flight it starts from where it shows (continuous).
     let mut c = Chase::rest(0., t0);
-    c.aim(1., t0);
+    c.aim(1., t0, TAU);
     let mid = t0 + Duration::from_millis(140);
     let shown = c.at(mid);
-    c.aim(0.2, mid);
+    c.aim(0.2, mid, TAU);
     assert_eq!(c.at(mid), shown, "no jump at a new target");
 }
 
@@ -149,8 +149,64 @@ fn the_needle_is_damped_and_settles() {
 fn the_needle_moves_with_its_time_constant() {
     let t0 = Instant::now();
     let mut c = Chase::rest(0., t0);
-    c.aim(1., t0);
+    c.aim(1., t0, TAU);
     assert!((c.at(t0 + TAU) - (1. - (-1f64).exp())).abs() < 1e-6);
+}
+
+/// What it reads, like a car's: a live or held rate on the scale, idle
+/// revs a tenth of the sweep (never 0), off at 0.
+#[test]
+fn the_needle_reads_live_held_idle_off() {
+    let s = scale(400., false);
+    assert_eq!(Needle::Live(100.).frac(&s), 0.25);
+    assert_eq!(Needle::Held(300.).frac(&s), 0.75);
+    assert_eq!((Needle::Idle.frac(&s), Needle::Off.frac(&s)), (IDLE, 0.));
+    const { assert!(IDLE > 0.05 && IDLE < 0.2, "a small fixed share") };
+    assert_eq!(
+        (Needle::Live(5.).rate(), Needle::Held(6.).rate(), Needle::Idle.rate(), Needle::Off.rate()),
+        (Some(5.), Some(6.), None, None)
+    );
+}
+
+/// A live or held rate moves at [`TAU`] either way, and so does a rise to
+/// idle revs (the engine starting); settling down to idle revs or off it
+/// falls at [`FALL`], slower: after [`FALL`], 63 % of the way.
+#[test]
+fn it_settles_slower_than_it_rises() {
+    assert!(FALL > TAU * 4, "{FALL:?}");
+    for n in [Needle::Live(1.), Needle::Held(1.)] {
+        assert_eq!((n.tau(0.2, 0.8), n.tau(0.8, 0.2)), (TAU, TAU), "{n:?}");
+    }
+    assert_eq!((Needle::Idle.tau(0.6, IDLE), Needle::Off.tau(IDLE, 0.)), (FALL, FALL));
+    assert_eq!(Needle::Idle.tau(0., IDLE), TAU, "starting: up at once");
+    let t0 = Instant::now();
+    let mut c = Chase::rest(0.6, t0);
+    c.aim(IDLE, t0, FALL);
+    assert!((c.at(t0 + FALL) - (IDLE + 0.5 * (-1f64).exp())).abs() < 1e-6);
+    assert!(c.trail(t0 + FALL).is_empty(), "falling: no trail");
+}
+
+/// The slow fall is damped as the rise: no overshoot, its steps never
+/// larger than the one before, and then still (no wake).
+#[test]
+fn the_slow_fall_settles() {
+    let t0 = Instant::now();
+    let mut c = Chase::rest(1., t0);
+    c.aim(0., t0, FALL);
+    let tick = crate::spinner::TICK;
+    let (mut last, mut step, mut t, mut wakes) = (1., f64::MAX, t0, 0);
+    while let Some(w) = c.next(t) {
+        t += w.max(tick);
+        wakes += 1;
+        let v = c.at(t);
+        assert!(v >= 0. && v <= last, "{v} after {last}: no overshoot");
+        assert!(last - v <= step + 1e-9, "the steps shrink: {} after {step}", last - v);
+        (step, last) = (last - v, v);
+        assert!(wakes < 600, "it settles");
+    }
+    assert_eq!(c.at(t), 0.);
+    let settled = t.duration_since(t0);
+    assert!(settled < Duration::from_secs(12) && settled > Duration::from_secs(5), "{settled:?}");
 }
 
 /// Rising, a faint trail behind it; falling or still, none.
@@ -158,14 +214,14 @@ fn the_needle_moves_with_its_time_constant() {
 fn a_rising_needle_trails() {
     let t0 = Instant::now();
     let mut c = Chase::rest(0., t0);
-    c.aim(0.8, t0);
+    c.aim(0.8, t0, TAU);
     let t = t0 + Duration::from_millis(200);
     let trail = c.trail(t);
     assert_eq!(trail.len(), 3, "{trail:?}");
     assert!(trail.windows(2).all(|w| w[0].0 > w[1].0 && w[0].1 > w[1].1), "fainter further back: {trail:?}");
     assert!(trail.iter().all(|(v, _)| *v < c.at(t)));
     let mut f = Chase::rest(0.8, t0);
-    f.aim(0., t0);
+    f.aim(0., t0, TAU);
     assert!(f.trail(t).is_empty(), "falling: none");
     assert!(Chase::rest(0.4, t0).trail(t).is_empty(), "still: none");
 }

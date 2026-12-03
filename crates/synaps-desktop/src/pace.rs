@@ -81,6 +81,12 @@
 //!   Only the calibration is kept, for the same session.
 //! - Nothing here is per frame: a delta is a bucket's add. [`Pace::rev`]
 //!   moves on what the section shows that is not the live rate.
+//! - **The rate held** ([`Pace::held`]): the live rate as last read at
+//!   its instant (an event's, or the section's), its call's real rate
+//!   once its `Usage` times it; the dial's needle holds it [`HOLD`] after
+//!   it goes still in a turn. Nothing held carries into the next turn, or
+//!   across an attach. Thinking and a tool call's input stream as output:
+//!   their deltas keep a call live, as text's.
 //! - **Its instant** ([`Pace::at`]): what the section shows that moves on
 //!   time alone (the stream gone still, its live rate) is read at one
 //!   instant, a live event's or the one the section took
@@ -99,6 +105,10 @@ pub(crate) const WINDOW: Duration = Duration::from_secs(2);
 /// rate stands still (and the section's tick stops) until output again.
 /// The tick's, never whose a `Usage` is.
 pub(crate) const STALE: Duration = Duration::from_millis(750);
+/// The stream gone still in a turn (a tool's run, the next call's wait, a
+/// pause), the dial's needle holds the last live rate this long from the
+/// last instant it read it live ([`Pace::held`]); then idle revs.
+pub(crate) const HOLD: Duration = Duration::from_secs(2);
 /// Its buckets.
 pub(crate) const SLOT: Duration = Duration::from_millis(250);
 const SLOTS: usize = 8;
@@ -313,6 +323,9 @@ pub struct Pace {
     last_delta: Option<Instant>,
     /// The instant the section reads it at ([`Pace::at`]).
     at: Option<Instant>,
+    /// The live rate as last read ([`Pace::read`]), and the instant: the
+    /// dial's needle holds it [`HOLD`] from then ([`Pace::held`]).
+    held: Option<(f64, Instant)>,
     /// Real over estimated output tokens (0: no call has said yet).
     calib: f64,
     /// The next output may be a call's middle (an attach's replay lost the
@@ -352,6 +365,7 @@ impl Pace {
     pub fn on_event(&mut self, ev: &SessionEvent, raw: &Value, ts: &str, now: Instant, model: Option<&str>) {
         self.settle(now);
         self.event(ev, raw, Stamp::new(Some(now), ts), Some(now), model);
+        self.read();
     }
 
     /// A (re-)attach: nothing of a turn or a call carries over; the
@@ -579,6 +593,11 @@ impl Pace {
                 Latest::Untimed
             }
         };
+        // The rate held is its real one now, as the odometer's (the
+        // hold's clock runs on).
+        if let (Latest::Timed(r), Some((_, at))) = (self.latest, self.held) {
+            self.held = Some((r, at));
+        }
         // Calibrated by a call seen whole only (its estimate is its own).
         let raw = c.bytes as f64 / BYTES_PER_TOKEN;
         if c.whole && raw >= 8. && used.output > 0 {
@@ -589,6 +608,8 @@ impl Pace {
 
     fn finish(&mut self) {
         self.close();
+        // The engine off: nothing held into the next turn.
+        self.held = None;
         if let Some(t) = self.turn.take() {
             self.last = Some(t);
             self.rev += 1;
@@ -632,6 +653,17 @@ impl Pace {
     /// The section takes `now` as its instant (never back).
     pub fn settle(&mut self, now: Instant) {
         self.at = Some(self.at.map_or(now, |at| at.max(now)));
+        self.read();
+    }
+
+    /// The live rate at its instant, if a call streams with one: the rate
+    /// the needle holds once it goes still.
+    fn read(&mut self) {
+        if let Some(at) = self.at
+            && let Some(r) = self.rate(at)
+        {
+            self.held = Some((r, at));
+        }
     }
 
     /// [`Pace::live`] at [`Pace::at`].
@@ -671,6 +703,20 @@ impl Pace {
     /// output says so and waits still: it may wait minutes).
     pub fn live(&self, now: Instant) -> bool {
         self.streaming(now)
+    }
+
+    /// The live rate last read (its call's real rate, once said), held
+    /// at `now`: under [`HOLD`] after the instant it was read.
+    pub fn held(&self, now: Instant) -> Option<f64> {
+        self.held.filter(|(_, at)| now < *at + HOLD).map(|(r, _)| r)
+    }
+
+    /// When the hold ends, if the needle holds at [`Pace::at`] (a turn
+    /// running, no call streaming): the section's one draw then.
+    pub fn hold_end(&self) -> Option<Instant> {
+        let end = self.held?.1 + HOLD;
+        let at = self.at?;
+        (self.running() && at < end && !self.streaming(at)).then_some(end)
     }
 
     /// A turn seen to start waits for its first output.
