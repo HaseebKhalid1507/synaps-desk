@@ -1141,17 +1141,40 @@ fn no_response_start_no_calls_numbers() {
             }
             if between != Between::Silent {
                 r.deltas(5400, 5, 100);
-                // B's first half second, as the needle reads it (Shady #145
-                // R2 P2-1): its rate once it has one; none yet (a new call's
-                // window), the last call's or why none, never `live`.
+                // B's first half second (Shady #145 R2 P2-1), as the
+                // fixture says it (R2-P3-1). With its `ResponseStart`, B is
+                // a call of its own with no rate yet: the needle holds A's
+                // real rate (its `Usage` at 5.1 s, timed from its first
+                // output at 4 s), the odometer says it as `last call`.
+                // Without, where A ended can't be told. A tool's start
+                // (Tool) ended a stream, and B's own has no rate yet: the
+                // needle holds A's estimate as last read, at that start
+                // (11 deltas, 110 estimated, × 2, from 4 s to 5.101 s); the
+                // odometer, `no call boundaries`. Else (Steering,
+                // Checkpoint) nothing ended it: the stream goes on, its rate
+                // `≈ stream` (from 4 s, over 1.8 s: A's 110 estimated, the
+                // checkpoint's tools' 5.5 more, B's 5 deltas' 50, × 2). To a
+                // thousandth of a token a second (the envelopes' times are
+                // epoch seconds: a call's span is good to a microsecond).
+                let a_est = if between == Between::Checkpoint { 115.5 } else { 110. };
+                let (needle, figure, note, est) = match (start, between) {
+                    (true, _) => {
+                        let r = a_out as f64 / 1.1;
+                        (Needle::Held(r), format!("{r:.1}"), "last call", false)
+                    }
+                    (false, Between::Tool) => (Needle::Held(220. / 1.101), "—".to_string(), "no call boundaries", false),
+                    (false, _) => {
+                        let r = (a_est + 50.) * 2. / 1.8;
+                        (Needle::Live(r), format!("{r:.1}"), "≈ stream", true)
+                    }
+                };
                 let s = r.shown(5800);
-                if start {
-                    assert!(!matches!(s.needle, Needle::Live(_)), "{what}: B's first half second: no rate yet: {s:?}");
-                }
-                match s.needle {
-                    Needle::Live(_) => assert_eq!((s.speed_note, s.speed_est), ("≈ stream", true), "{what}: B streams: {s:?}"),
-                    _ => assert!(!s.speed_est && !s.speed_note.starts_with('≈'), "{what}: B warming up: {s:?}"),
-                }
+                let near = match (s.needle, needle) {
+                    (Needle::Held(a), Needle::Held(b)) | (Needle::Live(a), Needle::Live(b)) => (a - b).abs() < 1e-3,
+                    _ => false,
+                };
+                assert!(near, "{what}: B's first half second: the needle {:?}, want {needle:?}: {s:?}", s.needle);
+                assert_eq!((speed(&s), s.speed_est), ((figure.as_str(), note), est), "{what}: B's first half second: {s:?}");
                 r.deltas(5900, 5, 100);
                 let s = r.shown(6300);
                 if start {

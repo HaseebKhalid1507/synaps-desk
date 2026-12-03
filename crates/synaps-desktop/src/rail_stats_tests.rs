@@ -1970,7 +1970,9 @@ fn a_hold_is_its_readings_a_first_full(cx: &mut TestAppContext) {
 /// due; back inside the hold, due again, drawn once at its end. The panel
 /// folded inside a hold: none due once the app next changes, no draw. The
 /// same session re-attached inside a hold (nothing held after): none due,
-/// no draw after. Detached inside one: the same.
+/// no draw after. Detached inside one: the same. In each, the app's change
+/// past the old hold's end draws nothing either (a faded needle holds
+/// nothing: R3).
 #[gpui_kit::test]
 fn a_pending_hold_goes_with_its_reading(cx: &mut TestAppContext) {
     use crate::dial::IDLE;
@@ -1993,6 +1995,9 @@ fn a_pending_hold_goes_with_its_reading(cx: &mut TestAppContext) {
         for _ in 0..12 {
             wait(cx, w, &view, 250);
         }
+        // Past the old hold's end, a change of the app's: nothing of its.
+        view.update(cx, |_, cx| cx.notify());
+        settle(cx, w, 8);
         assert_eq!(since(m, meters(cx, &view)).renders, 0, "{what}: no draw after");
     };
     hold(cx);
@@ -2038,6 +2043,194 @@ fn a_pending_hold_goes_with_its_reading(cx: &mut TestAppContext) {
     hold(cx);
     detach(cx, w, &view);
     quiet_after(cx, "detached");
+}
+
+// ── Shady #145 round 3: a hold's end is drawn, whoever takes the clock ──
+
+fn hold_at(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<std::time::Instant> {
+    view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).hold_at())
+}
+
+/// Whole milliseconds on the clock to `at`, rounded up.
+fn ms_to(cx: &mut TestAppContext, view: &Entity<AppView>, at: std::time::Instant) -> u64 {
+    at.saturating_duration_since(clock(cx, view)).as_nanos().div_ceil(1_000_000) as u64
+}
+
+/// A call streams 1.5 s and a tool's start ends it: the needle holds its
+/// rate (Full: eased there), its tick's last draw done, its draw due at the
+/// hold's end.
+fn held(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> f64 {
+    heard(cx, w, view, vec![started(), response_start(), text(400)]);
+    for _ in 0..6 {
+        wait(cx, w, view, 250);
+        heard(cx, w, view, vec![text(400)]);
+    }
+    heard(cx, w, view, vec![tool_result()]);
+    while ticking(cx, view) || needle(cx, view).0 != needle(cx, view).1 {
+        wait(cx, w, view, 50);
+    }
+    let (at, to) = needle(cx, view);
+    assert!(to > crate::dial::IDLE * 2. && at == to && holding(cx, view), "held, settled, its draw due: {at} {to}");
+    to
+}
+
+/// R2-P2-1: the app takes the clock to the hold's end (a change of its
+/// own, nothing of the section's: its key and its place the same) before
+/// the hold's timer has its turn. That app frame draws the needle off the
+/// hold, the section's one draw (Off: at idle revs at once; Full: falling
+/// slowly); no timer, tick or wake is left, the hold's timer never fires,
+/// and the next same-key change draws nothing.
+fn a_holds_end_is_drawn_whoever_takes_the_clock(cx: &mut TestAppContext, level: Level) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, level);
+    let fired = hold_fires(cx, &view);
+    let rate = held(cx, w, &view);
+    let end = hold_at(cx, &view).expect("its end");
+    let gens = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let s = &v.model.lives[v.panes.cur.live].stats;
+            (s.rev, s.pace.rev, v.stats_ui)
+        })
+    };
+    let (g, place, m) = (gens(cx), live_at(cx, &view), meters(cx, &view));
+    view.read_with(cx, |v, _| v.fx.set_clock(end));
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 8);
+    assert_eq!((gens(cx), live_at(cx, &view)), (g, place), "{level:?}: the section's key and place the same");
+    assert_eq!(fired.get(), 0, "{level:?}: the hold's timer not yet run");
+    assert_eq!(since(m, meters(cx, &view)).renders, 1, "{level:?}: the hold's end: the section's one draw");
+    let (at, to) = needle(cx, &view);
+    assert_eq!(to, IDLE, "{level:?}: off the hold: idle revs");
+    if level == Level::Off {
+        assert_eq!(at, IDLE, "Off: at once");
+    } else {
+        assert!(at > IDLE && at <= rate, "Full: falling slowly from the hold: {at} ({rate})");
+    }
+    assert!(!holding(cx, &view) && !ticking(cx, &view), "{level:?}: no timer, no tick");
+    for _ in 0..30 {
+        wait(cx, w, &view, 500);
+    }
+    assert_eq!(needle(cx, &view), (IDLE, IDLE), "{level:?}: settled at idle revs");
+    let (m, wk) = (meters(cx, &view), dial_wakes(cx, &view));
+    view.update(cx, |_, cx| cx.notify());
+    for _ in 0..10 {
+        wait(cx, w, &view, 500);
+    }
+    let d = since(m, meters(cx, &view));
+    assert_eq!(
+        (d.renders, d.ticks, dial_wakes(cx, &view) - wk),
+        (0, 0, 0),
+        "{level:?}: at idle revs, a change of the app's: nothing: {d:?}"
+    );
+    assert_eq!(fired.get(), 0, "{level:?}: the hold's timer never fired");
+}
+
+#[gpui_kit::test]
+fn a_holds_end_is_drawn_whoever_takes_the_clock_off(cx: &mut TestAppContext) {
+    a_holds_end_is_drawn_whoever_takes_the_clock(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn a_holds_end_is_drawn_whoever_takes_the_clock_full(cx: &mut TestAppContext) {
+    a_holds_end_is_drawn_whoever_takes_the_clock(cx, Level::Full);
+}
+
+/// The hold's timer drawn by its own clock (round 2's mutant 13): its
+/// end's draw at the end, then a same-key change of the app's draws
+/// nothing more (what the timer drew is what the section's key says).
+#[gpui_kit::test]
+fn the_holds_own_draw_is_its_last(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Off);
+    let fired = hold_fires(cx, &view);
+    held(cx, w, &view);
+    let end = hold_at(cx, &view).expect("its end");
+    let m = meters(cx, &view);
+    let ms = ms_to(cx, &view, end);
+    wait(cx, w, &view, ms);
+    assert_eq!((fired.get(), needle(cx, &view).1, since(m, meters(cx, &view)).renders), (1, IDLE, 1), "its timer's one draw");
+    let m = meters(cx, &view);
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 8);
+    assert_eq!(since(m, meters(cx, &view)).renders, 0, "drawn: the app's next change draws nothing");
+}
+
+/// Round 2's mutant 13: the hold's timer is set by the clock, never by the
+/// section's instant. Its tick's last draw done, the clock goes a second on
+/// before the timer is armed (a busy UI between the two): its draw is
+/// still at the hold's end, not a second after it.
+#[gpui_kit::test]
+fn the_holds_draw_is_at_its_end_however_late_it_is_armed(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Off);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..6 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    heard(cx, w, &view, vec![tool_result()]);
+    assert!(ticking(cx, &view), "its tick's last draw to come");
+    let end = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.pace.hold_end()).expect("held");
+    let late = std::time::Duration::from_secs(1);
+    let armed = std::rc::Rc::new(std::cell::Cell::new(true));
+    view.update(cx, |v, cx| {
+        let (fx, armed) = (v.fx.clone(), armed.clone());
+        v.rail_stats.as_ref().expect("the section's view").update(cx, |s, _| {
+            s.step = Some(std::rc::Rc::new(move |step| {
+                if step == crate::rail_stats::Step::Ticked && armed.replace(false) {
+                    fx.set_clock(fx.clock() + late);
+                }
+            }));
+        });
+    });
+    let mut fell = None;
+    for _ in 0..80 {
+        wait(cx, w, &view, 50);
+        if fell.is_none() && needle(cx, &view).1 == IDLE {
+            fell = Some(clock(cx, &view));
+        }
+    }
+    assert!(!armed.get(), "its tick's last draw came");
+    let fell = fell.expect("idle revs");
+    let after = fell.saturating_duration_since(end);
+    assert!(fell >= end && after <= std::time::Duration::from_millis(100), "at its end, not later: {after:?} after it");
+}
+
+/// Round 2's mutant 23: a call paused till its tick stopped (its hold's
+/// draw due) goes on before its rate's window resets, and a tool's start
+/// ends it, in one batch of the app's (no tick starts for it). Its hold's
+/// draw moves to the new end at once: no timer fires at the old one (no
+/// wake inside the hold), and its one draw is at the new end.
+#[gpui_kit::test]
+fn a_call_going_on_moves_its_holds_end(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Off);
+    let fired = hold_fires(cx, &view);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..6 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    let last = clock(cx, &view);
+    while ticking(cx, &view) {
+        wait(cx, w, &view, 50);
+    }
+    let old = hold_at(cx, &view).expect("gone still: its draw due");
+    let paused = clock(cx, &view).duration_since(last).as_millis() as u64;
+    assert!(paused < 1250, "{paused} ms");
+    wait(cx, w, &view, 1250 - paused);
+    heard(cx, w, &view, vec![text(400), tool_result()]);
+    assert!(!ticking(cx, &view), "the call ended in the batch: no tick");
+    let end = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.pace.hold_end()).expect("held");
+    assert!(end > old, "a later hold");
+    assert_eq!(hold_at(cx, &view), Some(end), "its draw at the new end, at once");
+    let (m, rate) = (meters(cx, &view), needle(cx, &view).1);
+    let ms = ms_to(cx, &view, end);
+    wait(cx, w, &view, ms - 1);
+    assert!(clock(cx, &view) > old, "past the old end");
+    assert_eq!((fired.get(), since(m, meters(cx, &view)).renders, needle(cx, &view).1), (0, 0, rate), "held: no timer fired, no draw");
+    wait(cx, w, &view, 1);
+    assert_eq!((fired.get(), since(m, meters(cx, &view)).renders, needle(cx, &view).1), (1, 1, IDLE), "at the new end: its one draw");
 }
 
 /// The cache's headline for every answer (NOTES §5): WARM with its
