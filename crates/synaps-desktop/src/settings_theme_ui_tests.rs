@@ -638,6 +638,29 @@ fn a_preview_leaves_the_rows_value_the_binding(cx: &mut TestAppContext) {
     assert_eq!(bytes(&pg), None, "nothing saved");
 }
 
+/// A preview leaves the Theme row's meta the binding's too: set to the
+/// theme following would show, it says `set · same as the default` while
+/// Change theme… paints another, and after. Found in the stills (`theme-11a`,
+/// bella): previewing `paper` over `nord`, the meta said the default's words.
+#[gpui_kit::test]
+fn a_preview_leaves_the_rows_meta_the_binding(cx: &mut TestAppContext) {
+    let pg = page(cx, "under-meta", NARROW);
+    let w = pg.w;
+    config_says(cx, &pg, "dracula");
+    grid(cx, w);
+    grid_pick(cx, w, "dracula");
+    saved(cx, &pg);
+    assert_eq!(file(&pg)["theme"], json!("dracula"), "set explicitly");
+    assert!(drawn(cx, w, "default theme = set · same as the default"), "set, the default's value");
+    command(cx, &pg, "Change theme…");
+    press(cx, w, "down");
+    assert_ne!(scheme(cx).0, "dracula", "the window previews another");
+    assert!(drawn(cx, w, "default theme = set · same as the default"), "the meta under a preview: the binding's");
+    press(cx, w, "escape");
+    assert_eq!(scheme(cx).0, "dracula", "Esc: back");
+    assert!(drawn(cx, w, "default theme = set · same as the default"));
+}
+
 // ── Added with the mutations ──────────────────────────────────────────
 
 /// The pickers open on the current choice wherever it is in the list (a
