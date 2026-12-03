@@ -1892,6 +1892,7 @@ impl Panels {
     pub(crate) const FAVS: &str = "favourites_closed";
     pub(crate) const TEXT_SIZE: &str = "text_size";
     pub(crate) const USAGE_FOLDS: &str = "usage_folds";
+    pub(crate) const USAGE_LIMIT: &str = "usage_limit";
 }
 
 /// Which of the panel keys a window changed (and so writes).
@@ -1908,6 +1909,8 @@ pub struct PanelKeys {
     /// each written alone into the saved folds, so another window's choices
     /// stay ([`crate::usage::Folds::merged_into`]).
     pub usage_folds: u16,
+    /// Usage's monthly limit.
+    pub usage_limit: bool,
     /// Of the Settings rows' keys written, those written `null` (a reset,
     /// PLAN §2.3): [`crate::settings_saved::AppKeySet`]'s bits.
     pub reset: u16,
@@ -1925,6 +1928,7 @@ impl PanelKeys {
             favs: a.favs_closed != b.favs_closed,
             text_size: a.text_size != b.text_size,
             usage_folds: a.usage_folds.changed(b.usage_folds),
+            usage_limit: a.usage_limit != b.usage_limit,
             reset: 0,
         }
     }
@@ -1976,6 +1980,7 @@ impl PanelKeys {
             (self.favs, Panels::FAVS),
             (self.text_size, Panels::TEXT_SIZE),
             (self.usage_folds != 0, Panels::USAGE_FOLDS),
+            (self.usage_limit, Panels::USAGE_LIMIT),
         ]
         .into_iter()
         .filter_map(|(on, k)| on.then_some(k))
@@ -1997,6 +2002,7 @@ impl PanelKeys {
             favs: self.favs || later.favs,
             text_size: self.text_size || later.text_size,
             usage_folds: self.usage_folds | later.usage_folds,
+            usage_limit: self.usage_limit || later.usage_limit,
         }
     }
 }
@@ -2026,7 +2032,7 @@ pub fn load_panels(path: &Path) -> Panels {
             .filter(|s| TEXT_STEPS.contains(s))
             .unwrap_or(DEFAULT_TEXT),
         usage_folds: crate::usage::Folds::from_json(v.get(Panels::USAGE_FOLDS)),
-        usage_limit: None,
+        usage_limit: v.get(Panels::USAGE_LIMIT).and_then(serde_json::Value::as_u64).filter(|l| *l > 0).and_then(|l| u32::try_from(l).ok()),
     }
 }
 
@@ -2071,6 +2077,9 @@ pub fn save_panels_if(
     }
     if keys.text_size {
         kv.push((Panels::TEXT_SIZE, or_null(AppKey::TextSize, p.text_size.into())));
+    }
+    if keys.usage_limit {
+        kv.push((Panels::USAGE_LIMIT, p.usage_limit.into()));
     }
     if kv.is_empty() && keys.usage_folds == 0 {
         return Ok(Some(Vec::new()));

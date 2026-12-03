@@ -357,14 +357,13 @@ fn a_day_locks_across_the_charts(cx: &mut TestAppContext) {
     click_on(cx, w, p);
     assert_eq!(lock(cx, &pg), Some(day.clone()), "the day under the click locked");
     let focus = focus_color(cx);
-    assert!(brackets(cx, w, "spend", focus).is_some(), "Spend's brackets");
-    // Tokens and Cache: one plot width (each beside its aside), one day
-    // axis: the same x, one line down the page. (Spend joins them once it
-    // has its aside: `spend_has_the_now_figures`.)
-    in_view(cx, &pg, "usage-plot prompt");
-    let x = brackets(cx, w, "prompt", focus).expect("Tokens' brackets");
-    in_view(cx, &pg, "usage-plot hit");
-    assert_eq!(brackets(cx, w, "hit", focus), Some(x), "hit: the same day, one line down the page");
+    // Spend, Tokens and Cache: one plot width (each beside its aside), one
+    // day axis: the same x, one line down the page.
+    let x = brackets(cx, w, "spend", focus).expect("Spend's brackets");
+    for chart in ["prompt", "hit"] {
+        in_view(cx, &pg, &format!("usage-plot {chart}"));
+        assert_eq!(brackets(cx, w, chart, focus), Some(x), "{chart}: the same day, one line down the page");
+    }
     in_view(cx, &pg, "usage-plot ttft");
     assert!(brackets(cx, w, "ttft", focus).is_some() && brackets(cx, w, "total", focus).is_some(), "both latency charts");
     // Each readout says the day.

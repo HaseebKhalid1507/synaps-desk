@@ -2233,6 +2233,8 @@ pub struct AppView {
     pub(crate) name_input: Entity<InputState>,
     /// The accent picker's custom colour.
     pub(crate) hex_input: Entity<InputState>,
+    /// Usage's monthly limit, being edited.
+    pub(crate) limit_input: Entity<InputState>,
     /// The find text, trimmed and lowercased.
     pub(crate) find: String,
     /// The count chip filtering the rail.
@@ -2914,6 +2916,7 @@ impl AppView {
         let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::palette::PLACEHOLDER));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("name: a-z, 0-9, '-'"));
         let hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB"));
+        let limit_input = cx.new(|cx| InputState::new(window, cx).placeholder("dollars a month"));
         // Settings' two short fields, each capped by the kit's validator,
         // their subscriptions beside them: the edit guard replaces both
         // (`settings_editor.rs`).
@@ -2984,6 +2987,11 @@ impl AppView {
                     && !this.enter_is_the_picks()
                 {
                     this.apply_custom_accent(cx);
+                }
+            }),
+            cx.subscribe_in(&limit_input, window, |this: &mut Self, _input, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.usage_limit_keep(window, cx);
                 }
             }),
         ];
@@ -3089,6 +3097,7 @@ impl AppView {
             palette_input,
             name_input,
             hex_input,
+            limit_input,
             secret_input,
             settings_find,
             settings_input,
@@ -3148,6 +3157,7 @@ impl AppView {
             find_input: i.find_input,
             name_input: i.name_input,
             hex_input: i.hex_input,
+            limit_input: i.limit_input,
             find: String::new(),
             chip: None,
             expanded: 0,
@@ -7045,6 +7055,13 @@ impl AppView {
         self.set_panels(p, cx);
     }
 
+    /// Usage's monthly limit now `l` (none: unset), saved with the panels.
+    pub(crate) fn set_usage_limit(&mut self, l: Option<u32>, cx: &mut Context<Self>) {
+        let mut p = self.panels;
+        p.usage_limit = l;
+        self.set_panels(p, cx);
+    }
+
     /// Usage's folds now `f`, `bands` chosen by hand: those written with
     /// the next save even where `f` has them as they were (the latest
     /// choice wins over another window's since).
@@ -8162,6 +8179,7 @@ impl AppView {
                 &self.find_input,
                 &self.name_input,
                 &self.hex_input,
+                &self.limit_input,
                 &self.panes.cur.secret_input,
                 &self.settings_find,
                 &self.settings_input,
@@ -9391,6 +9409,7 @@ struct Inputs {
     palette_input: Entity<InputState>,
     name_input: Entity<InputState>,
     hex_input: Entity<InputState>,
+    limit_input: Entity<InputState>,
     pub(crate) secret_input: Entity<InputState>,
     settings_find: Entity<InputState>,
     settings_input: Entity<InputState>,
@@ -11265,6 +11284,14 @@ impl Render for AppView {
                     }
                     cx.stop_propagation();
                     this.views_changed(cx);
+                } else if ev.keystroke.key == "escape"
+                    && !this.esc_ime
+                    && this.usage.limit_edit
+                    && this.limit_input.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    // Usage's limit field: left, the limit as it was.
+                    this.usage_limit_close(window, cx);
+                    cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"
                     && !this.esc_ime
                     && this.model.tabs.view() == Some(crate::tabs::Kind::Usage)

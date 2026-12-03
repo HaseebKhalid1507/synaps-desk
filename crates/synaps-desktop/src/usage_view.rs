@@ -25,7 +25,7 @@ use crate::chart::{self, Ink, Spot};
 use crate::fonts::TextPx as _;
 use crate::tabs::Place;
 use crate::theme::Palette;
-use crate::usage::{self, Axes, Band, Board, Folds, NONE, Pair, Range, SpendBy, Stack};
+use crate::usage::{self, Axes, Band, Board, Folds, NONE, PaceState, Pair, Range, SpendBy, Stack};
 use crate::views::ViewCx;
 
 /// The column at most (px), centred.
@@ -100,6 +100,9 @@ pub(crate) struct UsageUi {
     /// The day locked, and when its brackets began to land.
     pub lock: Option<String>,
     pub locked_at: Option<Instant>,
+    /// Budget's limit being edited; the figure typed refused.
+    pub limit_edit: bool,
+    pub limit_refused: bool,
     pub scroll: ScrollHandle,
     /// A selection made while a load ran: loaded after it.
     pub queued: bool,
@@ -138,6 +141,8 @@ impl UsageUi {
             hover: None,
             lock: None,
             locked_at: None,
+            limit_edit: false,
+            limit_refused: false,
             scroll: ScrollHandle::new(),
             queued: false,
             #[cfg(test)]
@@ -184,12 +189,14 @@ impl Stop {
 
     /// Each stop that can be drawn (the titles of the bands that fold).
     pub fn all() -> impl Iterator<Item = Stop> {
-        Band::ALL
-            .into_iter()
-            .filter(|b| b.folds())
-            .map(Stop::Title)
-            .chain(SpendBy::ALL.map(Stop::By))
-            .chain((0..usage::SESSION_ROWS).map(Stop::Row))
+        std::iter::once(Stop::Limit).chain(
+            Band::ALL
+                .into_iter()
+                .filter(|b| b.folds())
+                .map(Stop::Title)
+                .chain(SpendBy::ALL.map(Stop::By))
+                .chain((0..usage::SESSION_ROWS).map(Stop::Row)),
+        )
     }
 
     /// Its debug selector.
@@ -695,6 +702,42 @@ impl AppView {
         Some(chart::DayMark { ix, locked, land })
     }
 
+    /// The limit's button: its field, holding the limit, has the keyboard.
+    fn usage_limit_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.panels.usage_limit.map(|l| l.to_string()).unwrap_or_default();
+        self.limit_input.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.usage.limit_edit = true;
+        self.usage.limit_refused = false;
+        let f = self.limit_input.read(cx).focus_handle(cx);
+        window.focus(&f, cx);
+        self.views_changed(cx);
+    }
+
+    /// Enter in the limit's field: the figure kept (emptied: no limit),
+    /// the field gone, its button focused; a figure that is none refused,
+    /// said, the field kept.
+    pub(crate) fn usage_limit_keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match usage::parse_limit(&self.limit_input.read(cx).value()) {
+            Ok(l) => {
+                self.set_usage_limit(l, cx);
+                self.usage_limit_close(window, cx);
+            }
+            Err(_) => {
+                self.usage.limit_refused = true;
+                self.views_changed(cx);
+            }
+        }
+    }
+
+    /// The limit's field gone (Escape: the limit as it was), its button
+    /// focused.
+    pub(crate) fn usage_limit_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage.limit_edit = false;
+        self.usage.limit_refused = false;
+        window.focus(self.usage_stops.stop(Stop::Limit), cx);
+        self.views_changed(cx);
+    }
+
     /// A board landed: drawn; a lock whose day it has not got released,
     /// the pointer's day forgotten.
     pub(crate) fn set_usage_board(&mut self, board: Arc<Board>, cx: &mut Context<Self>) {
@@ -820,14 +863,14 @@ impl AppView {
         let mut out = Vec::new();
         let board = self.usage.board.clone();
         match &board {
-            Some(b) => out.push((Band::Budget, "T O T A L S", Ok(self.totals(b, lay, p)))),
+            Some(b) => out.push((Band::Budget, b.month.title(), Ok(self.budget(b, lay, p, cx)))),
             None => {
                 let (text, color) = match &self.usage.error {
                     Some(e) => (e.clone(), p.err),
                     None => ((if self.usage.loading { "Reading the telemetry store…" } else { NONE }).to_string(), p.dim),
                 };
                 let body = sans(text, 14., 22., color).whitespace_normal().into_any_element();
-                out.push((Band::Budget, "T O T A L S", Ok(Parts { controls: None, note: None, body, aside: None })));
+                out.push((Band::Budget, "B U D G E T", Ok(Parts { controls: None, note: None, body, aside: None })));
             }
         }
         let accounts = if shut(Band::Accounts) { Err(self.accounts_folded(p)) } else { Ok(self.accounts_parts(lay, p)) };
@@ -957,7 +1000,7 @@ impl AppView {
     fn band_title(&self, id: Band, title: &'static str, shut: bool, lay: &Lay, p: &Palette, cx: &ViewCx) -> AnyElement {
         let t = display(title, crate::fonts::size::D_L, if shut { p.prose } else { p.header }).line_height(px(20.));
         if !id.folds() {
-            return t.into_any_element();
+            return t.debug_selector(move || format!("usage-{}-title {title}", id.key())).into_any_element();
         }
         let narrow = lay.narrow;
         // Where it is laid out (its box, the underline in it), for a
@@ -1145,32 +1188,6 @@ impl AppView {
 
     // ── the bands ──────────────────────────────────────────────────────
 
-    /// Budget's place: until a limit can be set, the range's totals.
-    fn totals(&self, b: &Board, lay: &Lay, p: &Palette) -> Parts {
-        let w = lay.instrument(false);
-        let n = if w >= 1080. {
-            6.
-        } else if w >= 540. {
-            3.
-        } else {
-            2.
-        };
-        let cell = ((w - (n - 1.) * lay.gap) / n).floor() - 1.;
-        let mut cells = h_flex().flex_wrap().items_start().gap_x(px(lay.gap)).gap_y(px(16.));
-        for c in &b.cells {
-            cells = cells.child(
-                v_flex()
-                    .w(px(cell))
-                    .gap(px(4.))
-                    .child(cap(c.label, p))
-                    .child(display(c.number.clone(), 22., if c.money { p.cost } else { p.ink }).line_height(px(26.)))
-                    .child(mono(c.second.clone(), 12., p.dim).line_height(px(16.)).whitespace_normal()),
-            );
-        }
-        let body = v_flex().gap(px(16.)).child(cells).when(!lay.narrow, |d| d.child(note(b.notes.headline.clone(), p))).into_any_element();
-        Parts { controls: None, note: None, body, aside: None }
-    }
-
     fn accounts_parts(&self, lay: &Lay, p: &Palette) -> Parts {
         Parts {
             controls: None,
@@ -1244,7 +1261,208 @@ impl AppView {
             .child(self.plot(Chart::Spend, s, H_SPEND, axes, bars.into_any_element(), p, cx))
             .when(b.request_ix[by].is_some(), |d| d.child(mono("┊ request-level from here (the dotted rule)", 12., p.dim)))
             .into_any_element();
-        Parts { controls: Some(controls), note: (!b.notes.spend.is_empty()).then(|| b.notes.spend.clone().into()), body, aside: None }
+        let aside = self.now_figures(b, lay, p);
+        Parts {
+            controls: Some(controls),
+            note: (!b.notes.spend.is_empty()).then(|| b.notes.spend.clone().into()),
+            body,
+            aside: Some(aside),
+        }
+    }
+
+    /// Spend's aside (port spec §2 `spend`): the now figures two across,
+    /// each over its last 14 days.
+    fn now_figures(&self, b: &Board, lay: &Lay, p: &Palette) -> AnyElement {
+        let inner = lay.aside_inner();
+        let across = if lay.narrow { ((inner + 16.) / 144.).floor().clamp(2., 6.) } else { 2. };
+        let w = ((inner - 16. * (across - 1.)) / across).floor();
+        let allowance = b.month.pace(self.panels.usage_limit.map(f64::from)).map(|x| x.allowance).filter(|a| *a > 0.);
+        let mut grid = h_flex().flex_wrap().items_start().gap_x(px(16.)).gap_y(px(16.));
+        for f in &b.now {
+            let note = match (f.label, f.n, allowance) {
+                ("burn", Some(burn), Some(a)) => format!("{:.1}× allowance", burn / (a / 24.)),
+                _ => f.note.clone(),
+            };
+            let said = format!("usage-now {}={}", f.label, f.value);
+            let top = f.strip.iter().flatten().copied().fold(0., f64::max).max(1e-9);
+            let mut strip = h_flex().items_end().gap(px(1.)).h(px(18.)).max_w(px(132.)).border_b_1().border_color(p.line);
+            for v in &f.strip {
+                let h = v.filter(|v| *v > 0.).map_or(0., |v| (v / top * 18.).round().max(2.) as f32);
+                strip = strip.child(div().flex_1().min_w(px(2.)).h(px(h)).bg(p.s1));
+            }
+            grid = grid.child(
+                v_flex()
+                    .w(px(w))
+                    .gap(px(2.))
+                    .child(cap(usage::tracked(f.label), p))
+                    .child(display(f.value.clone(), 22., p.ink).line_height(px(26.)).debug_selector(move || said.clone()))
+                    .when(!f.strip.is_empty(), |d| d.child(strip))
+                    .child(mono(note, 12., p.dim).line_height(px(16.))),
+            );
+        }
+        grid.into_any_element()
+    }
+
+    /// Budget (port spec §2 `budget`): the month to date against the
+    /// limit, every host whatever the filter. In the margin its state and
+    /// the limit's button (or its field); the month's figure and the pace
+    /// plot; the aside's facts.
+    fn budget(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
+        let m = &b.month;
+        let pace = m.pace(self.panels.usage_limit.map(f64::from));
+        let (state, color) = match pace.as_ref().map(|x| x.state) {
+            None => ("no limit set", p.dim),
+            Some(PaceState::Under) => ("under pace", p.ok),
+            Some(PaceState::Heading) => ("on course to go over", p.warn),
+            Some(PaceState::Over) => ("over the limit", p.err),
+        };
+        let state = h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(div().size(px(8.)).flex_none().bg(color))
+            .child(display(usage::tracked(state), 12., color).line_height(px(16.)))
+            .debug_selector(move || format!("usage-budget-state {state}"));
+        let controls = v_flex().gap(px(12.)).items_start().child(state).child(self.limit_edit(pace.is_some(), p, cx)).into_any_element();
+        // The month's figure, then the pace plot.
+        let spent = usage::money(m.spent);
+        let (sub, said) = match &pace {
+            Some(x) => (
+                format!(
+                    "of {} · {} · day {} of {} · all hosts",
+                    usage::money(x.limit),
+                    usage::pct(m.spent / x.limit * 100.),
+                    m.dom,
+                    m.days
+                ),
+                format!("usage-budget limit={}", usage::money(x.limit)),
+            ),
+            None => (format!("day {} of {} · all hosts", m.dom, m.days), "usage-budget day".to_string()),
+        };
+        let big = h_flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .child(display(spent.clone(), 30., p.cost).line_height(px(32.)).debug_selector(move || format!("usage-budget spent={spent}")))
+            .child(ro(sub, p.dim).debug_selector(move || said.clone()));
+        let w = lay.instrument(true).floor();
+        let pin = chart::PaceIn {
+            bricks: m.bricks.iter().map(|x| x.parts.clone()).collect(),
+            spent: m.spent,
+            projected: m.projected,
+            limit: pace.as_ref().map(|x| (x.limit, x.even)),
+        };
+        let (_, labels) = chart::pace(w, &pin);
+        let mut plot = div().relative().w(px(w)).h(px(chart::PACE_H)).debug_selector(|| "usage-plot budget".into()).child(chart::plot(
+            move |a| chart::placed(chart::pace(a.w, &pin).0, &a),
+            ink(p),
+            None,
+        ));
+        for l in labels {
+            let color = match l.pen {
+                chart::Pen::Mark => p.ink,
+                chart::Pen::Warn => p.warn,
+                _ => p.dim,
+            };
+            let t = mono(l.text, 12., color).line_height(px(16.)).whitespace_nowrap().absolute().top(px(l.y));
+            plot = plot.child(if l.ends { t.right(px(w - l.x)) } else { t.left(px(l.x)) });
+        }
+        let body = v_flex().gap(px(12.)).child(big).child(plot).into_any_element();
+        // The aside: the burn, today, the allowance, where it ends.
+        let burn = b.now.iter().find(|f| f.label == "burn");
+        let fact = |label: &'static str, value: String, note: String, warn: bool| {
+            let (v, n) = (value.clone(), note.clone());
+            v_flex()
+                .gap(px(2.))
+                .min_w_0()
+                .child(cap(usage::tracked(label), p))
+                .child(
+                    display(value, 18., if warn { p.warn } else { p.ink })
+                        .line_height(px(24.))
+                        .debug_selector(move || format!("usage-fact {label}={v}")),
+                )
+                .when(!note.is_empty(), |d| {
+                    d.child(
+                        mono(note, 12., p.dim)
+                            .line_height(px(16.))
+                            .whitespace_normal()
+                            .debug_selector(move || format!("usage-fact-note {label}={n}")),
+                    )
+                })
+        };
+        let burn_note = match (burn.and_then(|f| f.n), pace.as_ref().map(|x| x.allowance).filter(|a| *a > 0.)) {
+            (Some(v), Some(a)) => format!("{:.1}× the allowance", v / (a / 24.)),
+            _ => String::new(),
+        };
+        let mut facts = vec![
+            fact("burn, last hour", burn.map_or_else(|| NONE.into(), |f| f.value.clone()), burn_note, false),
+            fact("today so far", usage::money(m.bricks.last().map_or(0., |x| x.v)), String::new(), false),
+        ];
+        let over = pace.as_ref().is_some_and(|x| m.projected > x.limit);
+        if let Some(x) = &pace {
+            facts.push(fact("allowance", format!("{}/day", usage::money(x.allowance)), "to end under the limit".into(), false));
+        }
+        let ends = match &pace {
+            Some(x) if over => {
+                format!("{} over · limit hit {}", usage::dollars(m.projected - x.limit), x.limit_day.clone().unwrap_or_default())
+            }
+            Some(x) => format!("{} to spare", usage::dollars(x.limit - m.projected)),
+            None => "at the last seven days' pace".into(),
+        };
+        facts.push(fact(if over { "projected" } else { "on course for" }, usage::money(m.projected), ends, over));
+        let inner = lay.aside_inner();
+        let across = if lay.narrow { ((inner + 16.) / 134.).floor().clamp(2., 4.) } else { 2. };
+        let fw = ((inner - 16. * (across - 1.)) / across).floor();
+        let mut aside = h_flex().flex_wrap().items_start().gap_x(px(16.)).gap_y(px(12.));
+        for f in facts {
+            aside = aside.child(f.w(px(fw)));
+        }
+        let note = "The limit is yours, for all hosts together. Spend is API-equivalent at list price, without compaction calls \
+                    (not in the api-log). A brick is a day, split by host; the projection carries the last seven full days to the \
+                    month's end.";
+
+        Parts { controls: Some(controls), note: Some(note.into()), body, aside: Some(aside.into_any_element()) }
+    }
+
+    /// The limit's button (a stop: its ring the keyboard's), or its field
+    /// with what was refused.
+    fn limit_edit(&self, set: bool, p: &Palette, cx: &ViewCx) -> AnyElement {
+        if self.usage.limit_edit {
+            return v_flex()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .w(px(136.))
+                        .font_family(crate::fonts::MONO)
+                        .debug_selector(|| "usage-limit-field".into())
+                        .child(gpui_kit::component::input::Input::new(&self.limit_input)),
+                )
+                .when(self.usage.limit_refused, |d| {
+                    d.child(sans(usage::LIMIT_REFUSED, 12., 16., p.err).whitespace_normal().debug_selector(|| "usage-limit-refused".into()))
+                })
+                .into_any_element();
+        }
+        let label = if set { "E D I T   L I M I T" } else { "S E T   A   L I M I T" };
+        let s = &self.usage_stops;
+        let at = (s.at.clone(), Stop::Limit.ix(), self.usage.scroll.clone());
+        div()
+            .id("usage-limit")
+            .debug_selector(|| "usage-limit".into())
+            .track_focus(s.stop(Stop::Limit))
+            .role(Role::Button)
+            .aria_label(if set { "Edit the monthly limit" } else { "Set a monthly limit" })
+            .relative()
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .bg(p.raised)
+            .cursor_pointer()
+            .child(display(label, 12., p.prose).debug_selector(move || format!("usage-budget-edit {label}")))
+            .child(ring(s.stop(Stop::Limit).clone(), ring_color(p), (0., 0., 0.), Some(at)))
+            .hover(|d| d.bg(p.press_ch))
+            .on_click(cx.listener(|this, _, window, cx| this.usage_limit_open(window, cx)))
+            .into_any_element()
     }
 
     /// Tokens: a lane a quantity, each on its own scale; the aside what
@@ -1324,7 +1542,7 @@ impl AppView {
             )
         };
         let release = hovered.and_then(|h| b.releases.iter().find(|r| r.0 == h.ix)).map(|r| format!("release {}", r.1));
-        let hit_total = b.cells.get(4).map(|c| c.number.clone()).unwrap_or_default();
+        let hit_total = b.cells.get(4).cloned().unwrap_or_default();
         let body = v_flex()
             .gap(px(8.))
             .child(self.readout(

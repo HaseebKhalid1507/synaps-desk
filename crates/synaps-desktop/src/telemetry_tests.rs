@@ -418,8 +418,10 @@ mod wire {
             let s = Server::new(&format!("usage-{}", host.unwrap_or("all")), fake::hello(7, None, "0.13.0", "off"), json!({}));
             let (board, today) = crate::views::load_usage(&Channel::Socket(s.path.clone()), host, range, now, &[], soon()).unwrap();
             let mut raw = Raw::from_fixture(&fixture(host.unwrap_or("all"))).unwrap();
-            // The chips' series is every host's, whatever the filter.
+            // The chips' series is every host's, whatever the filter; so
+            // is Budget's month.
             raw.spend_host = serde_json::from_value(fixture("all")["spend_host"].clone()).unwrap();
+            raw.month = raw.spend_host.clone();
             let chips = ["avante", "bella", "jade"];
             for h in chips {
                 let sum: Summary = serde_json::from_value(fixture(h)["summary"].clone()).unwrap();
@@ -435,6 +437,7 @@ mod wire {
             let from = range.from(now);
             let mut want_methods = vec!["info".to_string()];
             want_methods.extend(crate::usage::queries(host, from).into_iter().map(|(_, m, _)| m.to_string()));
+            want_methods.push("telemetry.spend".into());
             want_methods.extend(chips.iter().map(|_| "telemetry.summary".to_string()));
             if host.is_some() {
                 want_methods.push("telemetry.summary".into());
@@ -446,6 +449,12 @@ mod wire {
                 let want = if p.is_empty() { Value::Null } else { Value::Object(p.into_iter().map(|(k, v)| (k.to_string(), v)).collect()) };
                 assert_eq!(asked[i + 1], (m.to_string(), want));
             }
+            // Then Budget's month, every host's, from the 1st.
+            let n = crate::usage::queries(host, from).len();
+            assert_eq!(
+                asked[n + 1],
+                ("telemetry.spend".to_string(), json!({"bucket": "day", "group": "host", "from": 1_793_505_600_000i64}))
+            );
         }
     }
 

@@ -684,7 +684,7 @@ fn keyboard_fold_keeps(cx: &mut TestAppContext, level: Level) {
     assert_eq!(state(cx, w, Band::Tokens), Some("open"), "Space opened Tokens");
     kept(cx, &pg, "usage-fold tokens", top, "top edge, Space opened", false);
     // FOLD ALL from the keyboard: Shift+Tab from Accounts' title, past
-    // REFRESH, to it.
+    // Budget's limit button and REFRESH, to it.
     pg.view.update(cx, |v, cx| {
         v.usage.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
         v.views_changed(cx);
@@ -692,6 +692,8 @@ fn keyboard_fold_keeps(cx: &mut TestAppContext, level: Level) {
     settle(cx, w, 8);
     click(cx, w, "usage-fold accounts");
     click(cx, w, "usage-fold accounts");
+    press(cx, w, "shift-tab");
+    assert_eq!(focused_stop(cx, &pg), Some(Stop::Limit), "the limit's button");
     press(cx, w, "shift-tab");
     press(cx, w, "shift-tab");
     assert!(underlined(cx, w, "usage-fold-all F O L D   A L L"), "FOLD ALL focused");

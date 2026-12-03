@@ -1057,6 +1057,7 @@ impl crate::app::AppView {
         // pane's that shows that view; the theme picker's colour is the
         // window's (an overlay: Shady #36 r2 n10).
         let view_field = [&self.settings_find, &self.settings_input].iter().any(|f| f.read(cx).focus_handle(cx).is_focused(window));
+        let usage_field = self.limit_input.read(cx).focus_handle(cx).is_focused(window);
         for p in self.panes.iter() {
             let tabs = if p.id == self.panes.cur.id { &self.model.tabs } else { &p.parked.tabs };
             let has = p.composer.read(cx).focus_handle(cx).is_focused(window)
@@ -1064,7 +1065,8 @@ impl crate::app::AppView {
                 || p.allow_all_focus.is_focused(window)
                 || p.ask.focus.as_ref().is_some_and(|f| f.is_focused(window))
                 || p.walk.holds(window)
-                || (view_field && tabs.view() == Some(crate::tabs::Kind::Settings));
+                || (view_field && tabs.view() == Some(crate::tabs::Kind::Settings))
+                || (usage_field && tabs.view() == Some(crate::tabs::Kind::Usage));
             if has {
                 return if p.id == focused { KeysAt::Focused } else { KeysAt::Other };
             }

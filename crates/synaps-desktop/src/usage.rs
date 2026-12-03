@@ -266,6 +266,8 @@ pub struct Raw {
     pub health: Health,
     /// `summary?host=<h>` per host chip: its last data in the range.
     pub sources: Vec<(String, Option<i64>)>,
+    /// The month's spend by host, every host ([`month_query`]).
+    pub month: Spend,
 }
 
 impl Raw {
@@ -290,6 +292,7 @@ impl Raw {
             heatmap: de!("heatmap"),
             health: de!("health"),
             sources: Vec::new(),
+            month: de!("spend_host"),
         })
     }
 }
@@ -914,15 +917,6 @@ impl Stack {
     }
 }
 
-/// One headline cell.
-#[derive(Clone, Debug, Default)]
-pub struct Cell {
-    pub label: &'static str,
-    pub number: String,
-    pub money: bool,
-    pub second: String,
-}
-
 /// A host's line under the header.
 #[derive(Clone, Debug)]
 pub struct SourceLine {
@@ -950,7 +944,10 @@ pub struct Board {
     pub generated_at: Option<i64>,
     pub hosts: Vec<String>,
     pub sources: Vec<SourceLine>,
-    pub cells: Vec<Cell>,
+    /// The range's figures (spend, requests, sessions, tokens, cache hit;
+    /// first token in the last hour), as the bands and fold lines give
+    /// them; the cache band says its hit rate.
+    pub cells: Vec<String>,
     /// Host, model, main / worker, and their axes.
     pub spend: [Arc<Stack>; 3],
     pub spend_axes: [Axes; 3],
@@ -1198,6 +1195,35 @@ fn data_line(raw: &Raw, ingest: &[Source]) -> Vec<Pair> {
 /// A [`Pair`]'s square in `warn_mark`, not a series.
 pub const WARN: usize = usize::MAX;
 
+/// Spend's aside (port spec §2 `spend`): today and the last hour, each
+/// over its last 14 days on the day axis (`spend`: the spend chart's
+/// series; `ttft`, `total`: p50 first).
+fn now_figures(raw: &Raw, axis: &[String], spend: &Stack, ttft: &Stack, total: &Stack) -> Vec<NowFigure> {
+    let n = &raw.summary.now;
+    let tail = |v: Vec<Option<f64>>| v[v.len().saturating_sub(14)..].to_vec();
+    let p50 = |s: &Stack| tail(s.series.first().map(|l| l.values.clone()).unwrap_or_default());
+    let spent: Vec<Option<f64>> = (0..axis.len())
+        .map(|i| {
+            let known: Vec<f64> = spend.series.iter().filter_map(|l| l.values.get(i).copied().flatten()).collect();
+            (!known.is_empty()).then(|| known.iter().sum())
+        })
+        .collect();
+    let day_note =
+        median(spent.iter().map(|v| v.filter(|v| *v > 0.))).map_or_else(|| "none in range".into(), |m| format!("median {}", money(m)));
+    let requests = tail(axis.iter().map(|d| raw.latency.daily.iter().find(|x| x.day == *d)?.n.map(|v| v as f64)).collect());
+    let hit = tail(axis.iter().map(|d| raw.cache.daily.iter().find(|x| x.day == *d)?.hit_pct.map(|v| (v - 75.).max(0.))).collect());
+    let fig = |label, value: String, n, note: &str, strip| NowFigure { label, value, n, note: note.into(), strip };
+    let burn = n.burn_rate_per_hour;
+    vec![
+        fig("spend today", money_or(n.spend_today), n.spend_today, &day_note, tail(spent)),
+        fig("burn", burn.map_or_else(|| NONE.into(), |v| format!("{}/h", money(v))), burn, "last hour", Vec::new()),
+        fig("requests", count_or(n.requests_today), n.requests_today.map(|v| v as f64), "14 days", requests),
+        fig("cache hit", n.hit_pct_1h.map_or_else(|| NONE.into(), pct), n.hit_pct_1h, "last hour", hit),
+        fig("first token", secs_or(n.ttft_p50_ms_1h), n.ttft_p50_ms_1h, "p50, last hour", p50(ttft)),
+        fig("total time", secs_or(n.total_p50_ms_1h), n.total_p50_ms_1h, "p50, last hour", p50(total)),
+    ]
+}
+
 /// The middle value of those known (the lower of two middles).
 fn median(v: impl Iterator<Item = Option<f64>>) -> Option<f64> {
     let mut v: Vec<f64> = v.flatten().filter(|x| x.is_finite()).collect();
@@ -1207,7 +1233,6 @@ fn median(v: impl Iterator<Item = Option<f64>>) -> Option<f64> {
 
 #[derive(Clone, Debug, Default)]
 pub struct Notes {
-    pub headline: String,
     pub spend: String,
     pub tokens: String,
     pub models: String,
@@ -1413,52 +1438,16 @@ impl Board {
             .iter()
             .map(|k| ((if *k == "main" { "main" } else { "workers" }).to_string(), role_total(k).unwrap_or(0.)))
             .collect();
-        // Headline.
+        // The range's figures.
         let tokens_all = s.tokens.sum();
-        let span = match (s.first_ts, s.last_ts) {
-            (Some(a), Some(b)) => format!("{} to {}", day_label(&ny_day(a)), day_label(&ny_day(b))),
-            _ => "no data in range".into(),
-        };
         let now = &raw.summary.now;
         let cells = vec![
-            Cell {
-                label: "S P E N D",
-                number: money_or(s.spend),
-                money: true,
-                second: format!("main {} · workers {}", money_or(role_total("main")), money_or(role_total("worker"))),
-            },
-            Cell {
-                label: "R E Q U E S T S",
-                number: count_or(s.requests),
-                money: false,
-                second: format!("{} today", count_or(now.requests_today)),
-            },
-            Cell { label: "S E S S I O N S", number: count_or(s.sessions), money: false, second: span },
-            Cell {
-                label: "T O K E N S",
-                number: if s.requests.is_some() || tokens_all > 0 { tokens(tokens_all) } else { NONE.into() },
-                money: false,
-                second: format!(
-                    "out {} · cached {}",
-                    s.tokens.output.map(tokens).unwrap_or_else(|| NONE.into()),
-                    s.tokens.cache_read.map(tokens).unwrap_or_else(|| NONE.into())
-                ),
-            },
-            Cell {
-                label: "C A C H E",
-                number: hit.map(pct).unwrap_or_else(|| NONE.into()),
-                money: false,
-                second: match s.saved_by_cache_net {
-                    Some(v) if hit.is_some() => format!("saved {} net", money(v)),
-                    _ => format!("saved {NONE}"),
-                },
-            },
-            Cell {
-                label: "L A T E N C Y",
-                number: secs_or(now.ttft_p50_ms_1h),
-                money: false,
-                second: format!("TTFT p50, last hour · total p50 {}", secs_or(now.total_p50_ms_1h)),
-            },
+            money_or(s.spend),
+            count_or(s.requests),
+            count_or(s.sessions),
+            if s.requests.is_some() || tokens_all > 0 { tokens(tokens_all) } else { NONE.into() },
+            hit.map(pct).unwrap_or_else(|| NONE.into()),
+            secs_or(now.ttft_p50_ms_1h),
         ];
         // The source line: each host chip's last data in the range.
         let sources = raw
@@ -1508,6 +1497,8 @@ impl Board {
             ingest: &ingest,
         });
         let hit_stack = lines_of(cache_days, vec![hit_line]).labeled(pct, false).onto(&axis);
+        let now = now_figures(raw, &axis, &by_host, &ttft, &total);
+        let month = Month::of(&raw.month, now_ms, |k| host_color(k, rank(k).saturating_sub(3)));
         let scatter_axes = (
             Axes { scale: Scale::Log(xr.0, xr.1), y: log_ticks(xr.0, xr.1, token_axis), x: Vec::new() },
             Axes { scale: Scale::Log(yr.0, yr.1), y: log_ticks(yr.0, yr.1, secs), x: Vec::new() },
@@ -1555,8 +1546,8 @@ impl Board {
             ingest_line,
             notes,
             folded,
-            month: Month::default(),
-            now: Vec::new(),
+            month,
+            now,
         }
     }
 }
@@ -1647,39 +1638,164 @@ pub enum PaceState {
     Over,
 }
 
+const MONTH_NAMES: [&str; 12] =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/// Budget's title a month.
+const BUDGET_TITLES: [&str; 12] = [
+    "J A N U A R Y   B U D G E T",
+    "F E B R U A R Y   B U D G E T",
+    "M A R C H   B U D G E T",
+    "A P R I L   B U D G E T",
+    "M A Y   B U D G E T",
+    "J U N E   B U D G E T",
+    "J U L Y   B U D G E T",
+    "A U G U S T   B U D G E T",
+    "S E P T E M B E R   B U D G E T",
+    "O C T O B E R   B U D G E T",
+    "N O V E M B E R   B U D G E T",
+    "D E C E M B E R   B U D G E T",
+];
+
 impl Month {
-    /// The days left, today's rest among them.
-    pub fn left(&self) -> f64 {
-        0.
+    /// The month `now_ms` is in, New York's, from its spend by host
+    /// (`color`: a host's series colour).
+    pub fn of(spend: &Spend, now_ms: i64, color: impl Fn(&str) -> usize) -> Month {
+        let off = ny_offset(now_ms.div_euclid(1000)) * 1000;
+        let (y, m, dom) = civil((now_ms + off).div_euclid(86_400_000));
+        let frac = (now_ms + off).rem_euclid(86_400_000) as f64 / 86_400_000.;
+        let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+        let days = (days_from_civil(ny, nm, 1) - days_from_civil(y, m, 1)) as u32;
+        let bricks: Vec<Brick> = (1..=dom)
+            .map(|d| {
+                let day = format!("{y:04}-{m:02}-{d:02}");
+                let mut parts: Vec<(usize, f64)> = spend
+                    .series
+                    .iter()
+                    .filter_map(|s| Some((color(&s.key), s.points.iter().find(|p| p.0 == day)?.1?)))
+                    .filter(|p| p.1 > 0.)
+                    .collect();
+                parts.sort_by_key(|p| p.0);
+                Brick { v: parts.iter().map(|p| p.1).sum(), day, parts }
+            })
+            .collect();
+        let spent = bricks.iter().map(|b| b.v).sum();
+        // The last seven full days (today is not one).
+        let full = &bricks[..bricks.len() - 1];
+        let last = &full[full.len().saturating_sub(7)..];
+        let rate = last.iter().map(|b| b.v).sum::<f64>() / last.len().max(1) as f64;
+        let mut month = Month {
+            name: MONTH_NAMES[m as usize - 1],
+            first: format!("{y:04}-{m:02}-01"),
+            days,
+            dom,
+            frac,
+            bricks,
+            spent,
+            rate,
+            projected: 0.,
+        };
+        month.projected = spent + rate * month.left();
+        month
     }
 
+    /// Its title on Budget's band.
+    pub fn title(&self) -> &'static str {
+        MONTH_NAMES.iter().position(|m| *m == self.name).map_or(BUDGET_TITLES[0], |i| BUDGET_TITLES[i])
+    }
+
+    /// The days left, today's rest among them.
+    pub fn left(&self) -> f64 {
+        f64::from(self.days) - f64::from(self.dom) + (1. - self.frac)
+    }
+
+    /// Day `d` of the month.
+    fn date(&self, d: u32) -> String {
+        format!("{}{d:02}", &self.first[..8])
+    }
+
+    /// Against `limit` (none: no pace): where an even pace is, what a day
+    /// may cost to end under it, and the day it falls (the day the month
+    /// passed it, or at the last seven days' pace).
     pub fn pace(&self, limit: Option<f64>) -> Option<Pace> {
-        let _ = limit;
-        None
+        let limit = limit.filter(|l| *l > 0.)?;
+        let state = if self.spent > limit {
+            PaceState::Over
+        } else if self.projected > limit {
+            PaceState::Heading
+        } else {
+            PaceState::Under
+        };
+        let limit_day = match state {
+            PaceState::Over => {
+                let mut run = 0.;
+                self.bricks
+                    .iter()
+                    .find(|b| {
+                        run += b.v;
+                        run >= limit
+                    })
+                    .map(|b| day_label(&b.day))
+            }
+            PaceState::Heading => {
+                let d = (f64::from(self.dom) + self.frac + (limit - self.spent) / self.rate).floor() as u32;
+                Some(day_label(&self.date(d.clamp(self.dom, self.days))))
+            }
+            PaceState::Under => None,
+        };
+        Some(Pace {
+            limit,
+            even: limit * ((f64::from(self.dom) - 1. + self.frac) / f64::from(self.days)),
+            allowance: (limit - self.spent).max(0.) / self.left(),
+            limit_day,
+            state,
+        })
     }
 }
 
 /// New York's midnight on the 1st of the month `now_ms` is in.
 pub fn month_from(now_ms: i64) -> i64 {
-    now_ms
+    let t = now_ms.div_euclid(1000);
+    let (y, m, _) = civil((t + ny_offset(t)).div_euclid(86_400));
+    let base = days_from_civil(y, m, 1) * 86_400;
+    // New York is four or five hours behind: its offset five hours on.
+    (base - ny_offset(base + 5 * 3600)) * 1000
 }
 
-/// The month's spend by host, every host (Budget's question).
+/// The month's spend by host, every host whatever the filter (Budget's
+/// question).
 pub fn month_query(from: i64) -> (&'static str, crate::telemetry::Params) {
-    let _ = from;
-    ("telemetry.spend", Vec::new())
+    ("telemetry.spend", vec![("bucket", "day".into()), ("group", "host".into()), ("from", from.into())])
 }
 
 /// Whole dollars: `$225`, `$7,225`.
 pub fn dollars(v: f64) -> String {
-    let _ = v;
-    String::new()
+    let sign = if v.round() < 0. { "-" } else { "" };
+    format!("{sign}${}", thousands(v.abs().round() as u64))
 }
+
+/// Why a limit was refused.
+pub const LIMIT_REFUSED: &str = "A limit is dollars a month: 7000, $7,500 or 7.5k.";
 
 /// A limit typed in dollars (`7000`, `$7,500`, `7.5k`); empty: none.
 pub fn parse_limit(s: &str) -> Result<Option<u32>, &'static str> {
-    let _ = s;
-    Ok(None)
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let t = t.strip_prefix('$').unwrap_or(t).trim().replace(',', "");
+    let (t, k) = match t.strip_suffix(['k', 'K']) {
+        Some(r) => (r, 1000.),
+        None => (t.as_str(), 1.),
+    };
+    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit() || c == '.') || t.matches('.').count() > 1 {
+        return Err(LIMIT_REFUSED);
+    }
+    let v = (t.parse::<f64>().map_err(|_| LIMIT_REFUSED)? * k).round();
+    if !(1. ..=f64::from(u32::MAX)).contains(&v) {
+        return Err(LIMIT_REFUSED);
+    }
+    Ok(Some(v as u32))
 }
 
 /// A figure of Spend's aside: what it is, its value, what it is against,
@@ -1687,7 +1803,9 @@ pub fn parse_limit(s: &str) -> Result<Option<u32>, &'static str> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NowFigure {
     pub label: &'static str,
+    /// Its value, and the number (none: not known).
     pub value: String,
+    pub n: Option<f64>,
     pub note: String,
     pub strip: Vec<Option<f64>>,
 }
@@ -1715,10 +1833,6 @@ fn notes(host: Option<&str>, raw: &Raw, request_day: Option<&str>) -> Notes {
     let no_ttft = raw.latency.daily.iter().all(|d| d.ttft_p50.is_none());
     let unknown = host == Some("unknown");
     Notes {
-        headline: "API-equivalent at list price. Compaction calls are not in the api-log, so request-level spend undercounts a session's own total. \
-                   TOKENS is session totals, where sessions from before cache totals were kept count no cache reads; the prompt chart below is \
-                   request-level, so the two differ."
-            .into(),
         spend: grain,
         tokens: "Output tokens per day need the store's daily totals (not in API v1): prompt tokens only.".into(),
         models: "Requests, tokens, hit rate and latency per model need the store's totals endpoint (not in API v1): spend only.".into(),
@@ -1737,10 +1851,12 @@ fn notes(host: Option<&str>, raw: &Raw, request_day: Option<&str>) -> Notes {
             "TTFT is sampled: older api-log rows carry no first-event time, so its days have fewer samples than requests.".into()
         },
         activity: "Requests and sessions per day need the store's daily totals (not in API v1): the hour grid only.".into(),
-        agents: "Runs count worker archives as stored: avante's copies of bella's archives count twice (329 runs when measured on 2026-11-14)."
-            .into(),
-        sessions: "MAIN CONVERSATION is session_cost alone; a session's workers are not in it. Sessions belong to the host that began them."
-            .into(),
+        agents:
+            "Runs count worker archives as stored: avante's copies of bella's archives count twice (329 runs when measured on 2026-11-14)."
+                .into(),
+        sessions:
+            "MAIN CONVERSATION is session_cost alone; a session's workers are not in it. Sessions belong to the host that began them."
+                .into(),
     }
 }
 
@@ -1845,7 +1961,7 @@ mod tests {
         let now = 1_794_654_869_189;
         let cells = |h: &str| {
             let b = Board::build(&fixture(h), (h != "all").then_some(h), Range::All, now);
-            b.cells.iter().map(|c| c.number.clone()).collect::<Vec<_>>()
+            b.cells.clone()
         };
         //            spend          requests    sessions  tokens    cache
         let want = [
@@ -1858,12 +1974,15 @@ mod tests {
         for (h, w) in want {
             assert_eq!(&cells(h)[..5], &w[..], "{h}");
         }
-        // Saved by cache, net.
+        // Saved by cache, net (Tokens' aside).
         let b = Board::build(&fixture("all"), None, Range::All, now);
-        assert_eq!(b.cells[4].second, "saved $4,067 net");
-        assert_eq!(Board::build(&fixture("bella"), Some("bella"), Range::All, now).cells[4].second, "saved $1,890 net");
+        assert_eq!(money_or(b.saved.1), "$4,067");
+        assert_eq!(money_or(Board::build(&fixture("bella"), Some("bella"), Range::All, now).saved.1), "$1,890");
         // Workers' share: the role series.
-        assert_eq!(b.cells[0].second, "main $4,200 · workers $488.32");
+        assert_eq!(
+            b.spend[2].series.iter().map(|l| (l.key.as_str(), money(l.total))).collect::<Vec<_>>(),
+            [("main", "$4,200".to_string()), ("worker", "$488.32".to_string())]
+        );
         // The host series add up to `all`.
         let host_total: f64 = b.spend[0].series.iter().map(|l| l.total).sum();
         assert!((host_total - 4_688.67).abs() < 0.05, "{host_total}");
@@ -1914,8 +2033,8 @@ mod tests {
     fn nulls_are_dashes_not_zeroes() {
         let jade = Board::build(&fixture("jade"), Some("jade"), Range::All, 1_794_654_869_189);
         // jade has no live numbers: its last hour is unknown.
-        assert_eq!(jade.cells[5].number, NONE);
-        assert_eq!(jade.cells[1].second, format!("{NONE} today"));
+        assert_eq!(jade.cells[5], NONE);
+        assert_eq!(jade.now.iter().map(|f| f.value.as_str()).collect::<Vec<_>>(), [NONE; 6], "nothing now");
         // A percentile with no data is a gap, not a zero.
         assert!(jade.ttft.series[0].values.iter().any(Option::is_none));
         assert!(jade.ttft.series[0].values.iter().flatten().all(|v| *v > 0.));
@@ -1965,7 +2084,7 @@ mod tests {
             raw.cache.daily.iter().filter(|d| d.read.is_some() && d.write.is_some() && d.fresh_input.is_some()).collect();
         let (r, d): (u64, u64) =
             known.iter().fold((0, 0), |(r, d), x| (r + x.read.unwrap(), d + x.read.unwrap() + x.write.unwrap() + x.fresh_input.unwrap()));
-        assert_eq!(b.cells[4].number, pct(100. * r as f64 / d as f64), "the hit rate leaves the unknown day out");
+        assert_eq!(b.cells[4], pct(100. * r as f64 / d as f64), "the hit rate leaves the unknown day out");
         assert_eq!(b.prompt.series[0].label, token_axis(known.iter().map(|x| x.read.unwrap() as f64).sum()));
         // No day split its writes: unknown; some did: what they said.
         for d in raw.cache.daily.iter_mut() {
@@ -2273,7 +2392,7 @@ mod tests {
         assert_eq!(spend.len(), b.spend[0].series.len() + 1, "a pair a host, then the total");
         assert!(f.spend.iter().zip(&b.spend[0].series).all(|(p, l)| p.square == Some(l.color) && p.value == money(l.total)));
         assert_eq!(kv(&f.tokens).iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["cache read", "cache write", "fresh input", "output"]);
-        assert_eq!(f.cache[0], pair(Some(0), "hit rate", b.cells[4].number.clone()));
+        assert_eq!(f.cache[0], pair(Some(0), "hit rate", b.cells[4].clone()));
         assert_eq!(f.latency.len(), 4);
         let mid = median(b.ttft.series[0].values.iter().copied()).unwrap();
         assert_eq!(f.latency[0].value, secs(mid));

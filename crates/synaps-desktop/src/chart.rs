@@ -473,6 +473,141 @@ pub fn plot(quads: impl Fn(Area) -> Vec<Quad> + 'static, ink: Ink, spot: Option<
     .size_full()
 }
 
+/// Budget's pace plot's height (px).
+pub const PACE_H: f32 = 88.;
+
+/// The month for the pace plot: a brick a day (each host's part: its
+/// colour, dollars), what is spent, the projection, and against a limit,
+/// the limit and the even pace.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaceIn {
+    pub bricks: Vec<Vec<(usize, f64)>>,
+    pub spent: f64,
+    pub projected: f64,
+    pub limit: Option<(f64, f64)>,
+}
+
+/// A label on the pace plot: its text, its anchor's x and its top (local
+/// px), whether it ends at the anchor (else starts there), its pen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub ends: bool,
+    pub pen: Pen,
+}
+
+/// 12 px mono's advance: which side of its mark a label fits.
+const MONO_ADV: f32 = 7.3;
+
+fn text_w(s: &str) -> f32 {
+    s.chars().count() as f32 * MONO_ADV
+}
+
+/// The ruler's step: 1, 2 or 5 a power of ten, at most 8 across `top`;
+/// and its minor step.
+fn ruler_steps(top: f64) -> (f64, f64) {
+    let mut p = 1.;
+    loop {
+        for m in [1., 2., 5.] {
+            if top / (m * p) <= 8. {
+                return (m * p, m * p / if m == 5. { 5. } else { 4. });
+            }
+        }
+        p *= 10.;
+    }
+}
+
+/// The month against its limit (port spec §2 `budget`), `w` px wide, in
+/// local px: a dollar ruler, a brick a day split by host (today's at 0.6),
+/// the limit's 2 px mark, the even-pace tick, a dotted run from what is
+/// spent to the projection (past the limit `warn`); and their labels.
+pub fn pace(w: f32, m: &PaceIn) -> (Vec<Quad>, Vec<Label>) {
+    let (mut out, mut labels) = (Vec::new(), Vec::new());
+    let top = m.limit.map_or(0., |l| l.0).max(m.projected).max(m.spent).max(1.) * 1.035;
+    let sx = |v: f64| ((v / top) as f32 * (w - 2.)).round();
+    let (by, bh) = (24., 24.);
+    let label = |text: String, x: f32, y: f32, ends: bool, pen: Pen| Label { text, x, y, ends, pen };
+    // The limit's label first: the ruler's give way to it.
+    let lim = m.limit.map(|(l, _)| {
+        let (x, text) = (sx(l), format!("LIMIT {}", crate::usage::money(l)));
+        let ends = x - 6. - text_w(&text) > 0.;
+        (x, text_w(&text), ends, text)
+    });
+    let (step, minor) = ruler_steps(top);
+    let mut i = 0.;
+    while i * minor <= top {
+        let v = i * minor;
+        let major = ((v / step).round() * step - v).abs() < 1e-6;
+        let x = sx(v);
+        out.push(quad(x, if major { 10. } else { 14. }, 1., if major { 8. } else { 4. }, if major { Pen::Frame } else { Pen::Grid }));
+        let clash =
+            lim.as_ref().is_some_and(
+                |(xl, lw, ends, _)| {
+                    if *ends { x + 40. > xl - 12. - lw && x < xl + 6. } else { x + 40. > *xl && x < xl + 12. + lw }
+                },
+            );
+        if major && x < w - 30. && !clash && (w > 520. || ((v / step).round() as u64).is_multiple_of(2)) {
+            labels.push(label(crate::usage::money(v), x + 4., 0., false, Pen::Rule));
+        }
+        i += 1.;
+    }
+    if let Some((x, _, ends, text)) = lim.clone() {
+        labels.push(label(text, if ends { x - 6. } else { x + 8. }, 0., ends, Pen::Mark));
+    }
+    // The track, then the bricks.
+    out.push(faded(quad(0., by, w, bh, Pen::Grid), 0.3));
+    let mut cum = 0.;
+    let n = m.bricks.len();
+    for (i, parts) in m.bricks.iter().enumerate() {
+        let v: f64 = parts.iter().map(|p| p.1).sum();
+        let (x0, x1) = (sx(cum), sx(cum + v));
+        cum += v;
+        if x1 - x0 < 1. {
+            continue;
+        }
+        let (bw, alpha) = ((x1 - x0 - 1.).max(1.), if i + 1 == n { 0.6 } else { 1. });
+        let mut y = by;
+        for (k, &(c, pv)) in parts.iter().enumerate() {
+            let last = k + 1 == parts.len();
+            let h = if last { by + bh - y } else { ((pv / v) as f32 * bh).round() };
+            if h > 0. {
+                out.push(faded(quad(x0, y, bw, h - if !last && h > 2. { 1. } else { 0. }, Pen::Series(c)), alpha));
+            }
+            y += h;
+        }
+    }
+    // The run to the projection, the limit, the even pace, the projection.
+    let (xs, xp) = (sx(m.spent), sx(m.projected));
+    let over = m.limit.is_some_and(|(l, _)| m.projected > l);
+    let xl = lim.as_ref().map_or(f32::INFINITY, |l| l.0);
+    let mut x = xs + 3.;
+    while x < xp - 1. {
+        out.push(quad(x, by + 9., 3., 6., if over && x >= xl { Pen::Warn } else { Pen::Frame }));
+        x += 6.;
+    }
+    if let Some((_, even)) = m.limit {
+        out.push(quad(xl, 8., 2., by + bh - 2., Pen::Mark));
+        let (xe, text) = (sx(even), format!("EVEN PACE {}", crate::usage::money(even)));
+        out.push(quad(xe, by + bh + 2., 1., 8., Pen::Frame));
+        let ends = xe - 6. - text_w(&text) > 0.;
+        labels.push(label(text, if ends { xe - 6. } else { xe + 6. }, by + bh + 6., ends, Pen::Rule));
+    }
+    let pen = if over { Pen::Warn } else { Pen::Frame };
+    out.push(quad(xp, by - 3., 1., bh + 6., pen));
+    out.push(faded(quad(xp, by + bh + 3., 1., 22., pen), 0.6));
+    let text = format!("{}{}", if over { "PROJECTED " } else { "ON COURSE FOR " }, crate::usage::money(m.projected));
+    let ends = xp - 6. - text_w(&text) > 0.;
+    labels.push(label(text, if ends { xp - 6. } else { xp + 6. }, by + bh + 22., ends, if over { Pen::Warn } else { Pen::Rule }));
+    (out, labels)
+}
+
+/// Quads in local px, placed in `a`.
+pub fn placed(qs: Vec<Quad>, a: &Area) -> Vec<Quad> {
+    qs.into_iter().map(|q| Quad { x: q.x + a.x, y: q.y + a.y, ..q }).collect()
+}
+
 /// [`plot`] of [`plot_bars`].
 pub fn bars(s: Arc<Stack>, ink: Ink, ticks: Vec<f32>, mark: Option<DayMark>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
     let reveal = ink.reveal;

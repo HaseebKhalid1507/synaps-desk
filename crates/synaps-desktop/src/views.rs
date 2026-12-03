@@ -752,7 +752,13 @@ pub(crate) type Loaded = Result<(Arc<Board>, Option<f64>), Fail>;
 fn demo_board(host: Option<&str>, range: crate::usage::Range) -> Option<crate::usage::Board> {
     let path = format!("{}/fixtures/usage/{}.json", env!("CARGO_MANIFEST_DIR"), host.unwrap_or("all"));
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    let raw = crate::usage::Raw::from_fixture(&v).ok()?;
+    let mut raw = crate::usage::Raw::from_fixture(&v).ok()?;
+    // Budget's month is every host's, whatever the filter.
+    if host.is_some() {
+        let all = format!("{}/fixtures/usage/all.json", env!("CARGO_MANIFEST_DIR"));
+        let all: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(all).ok()?).ok()?;
+        raw.month = serde_json::from_value(all["spend_host"].clone()).ok()?;
+    }
     Some(crate::usage::Board::build(&raw, host, range, 1_794_654_869_189))
 }
 
@@ -776,6 +782,9 @@ pub(crate) fn load_usage(ch: &Channel, host: Option<&str>, range: Range, now_ms:
             _ => {}
         }
     }
+    // Budget's month: every host's, from New York's midnight on the 1st.
+    let (method, params) = usage::month_query(usage::month_from(now_ms));
+    raw.month = c.call(method, &params)?;
     // The chips: this load's host series, else the last ones known.
     let mut hosts: Vec<String> = raw.spend_host.series.iter().map(|s| s.key.clone()).filter(|k| k != "unknown").collect();
     if hosts.is_empty() {
