@@ -3187,9 +3187,9 @@ impl AppView {
                         .flex_none()
                         .whitespace_nowrap()
                         .child(follow_said)
-                        .debug_selector(|| "theme-said follow".into()),
+                        .debug_selector(|| "theme-said @follow".into()),
                 )
-                .debug_selector(|| "theme-label follow".into())
+                .debug_selector(|| "theme-label @follow".into())
                 .into_any_element(),
         );
         let named = |t: SharedString, r: &crate::palettes::Raw| {
@@ -3203,11 +3203,13 @@ impl AppView {
         let mut cells: Vec<AnyElement> = Vec::with_capacity(22);
         for (i, (entry, c, label)) in std::iter::once(follow).chain(themes).chain(kept).enumerate() {
             let is = entry == on;
+            // Tests: Follow's key, one no theme's name can be.
+            let key: SharedString = if i == 0 { "@follow".into() } else { entry.clone() };
             let chips = c.map(|c| {
-                let (said, entry) = (c.map(theme::to_hex).join(" "), entry.clone());
-                Self::chips(c, p).debug_selector(move || format!("theme-chips {entry} = {said}"))
+                let (said, key) = (c.map(theme::to_hex).join(" "), key.clone());
+                Self::chips(c, p).debug_selector(move || format!("theme-chips {key} = {said}"))
             });
-            let (sel, bar) = (entry.clone(), entry.clone());
+            let (sel, bar) = (key.clone(), key.clone());
             let tip = (entry == "follow").then(|| tip.clone());
             cells.push(
                 h_flex()
@@ -3252,7 +3254,7 @@ impl AppView {
                                         .text_px(13.)
                                         .line_height(px(18.))
                                         .text_color(p.prose_k)
-                                        .debug_selector(move || format!("theme-tip follow = {said}"))
+                                        .debug_selector(move || format!("theme-tip @follow = {said}"))
                                         .child(tip.clone())
                                 },
                                 window,

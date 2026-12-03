@@ -906,7 +906,7 @@ fn theme_pick_and_follow_save(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "value theme = nord"), "the row says so");
     saved(cx, &pg);
     assert_eq!(relaunch(&pg).theme.as_deref(), Some("nord"), "read back");
-    theme_grid_pick(cx, w, "follow");
+    theme_grid_pick(cx, w, "@follow");
     let config = pg.view.read_with(cx, |v, _| v.config_choice().0);
     assert_eq!(scheme(cx).0, config, "the config's theme");
     assert!(pg.view.read_with(cx, |v, _| v.theme_follows_config));

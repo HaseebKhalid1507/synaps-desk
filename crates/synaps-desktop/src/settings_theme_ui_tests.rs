@@ -104,8 +104,8 @@ fn grid(cx: &mut TestAppContext, w: AnyWindowHandle) {
     assert!(painted(cx, w, "theme-grid").is_some(), "the row open: its grid");
 }
 
-/// A grid entry (`follow`, or a theme's name) brought into view and
-/// clicked.
+/// A grid entry (`@follow`, Follow the Synaps config's key, or a theme's
+/// name) brought into view and clicked.
 fn grid_pick(cx: &mut TestAppContext, w: AnyWindowHandle, entry: &str) {
     let sel = format!("theme-option {entry}");
     wheel_to(cx, w, &sel);
@@ -230,7 +230,7 @@ fn the_theme_row_opens_a_grid_of_follow_and_every_theme_in_two_columns(cx: &mut 
     assert!(!drawn(cx, w, "app-theme-pick"), "no door");
     grid(cx, w);
     let mut at: Vec<Bounds<Pixels>> = Vec::new();
-    for (i, entry) in std::iter::once("follow").chain(crate::palettes::THEMES.iter().map(|t| t.0)).enumerate() {
+    for (i, entry) in std::iter::once("@follow").chain(crate::palettes::THEMES.iter().map(|t| t.0)).enumerate() {
         let sel = format!("theme-option {entry}");
         wheel_to(cx, w, &sel);
         at.push(painted(cx, w, &sel).unwrap_or_else(|| panic!("{sel}")));
@@ -238,7 +238,7 @@ fn the_theme_row_opens_a_grid_of_follow_and_every_theme_in_two_columns(cx: &mut 
             assert!(drawn(cx, w, &format!("theme-chips {entry} = {}", chips(entry))), "{entry}: its three colours");
         }
     }
-    assert!(drawn(cx, w, "theme-option follow"), "Follow the Synaps config first");
+    assert!(drawn(cx, w, "theme-option @follow"), "Follow the Synaps config first");
     assert_eq!(at.len(), 21, "follow and the 20");
     // Two columns: even entries at one left, odd at another; each pair on
     // one line, as wide as each other.
@@ -263,14 +263,14 @@ fn the_grid_marks_the_current_theme(cx: &mut TestAppContext) {
     config_says(cx, &pg, "dracula");
     grid(cx, w);
     let marked = |cx: &mut TestAppContext| -> Vec<String> {
-        std::iter::once("follow")
+        std::iter::once("@follow")
             .chain(crate::palettes::THEMES.iter().map(|t| t.0))
             .filter(|e| painted(cx, w, &format!("theme-on {e}")).is_some())
             .map(String::from)
             .collect()
     };
-    wheel_to(cx, w, "theme-option follow");
-    assert_eq!(marked(cx), ["follow"], "following: Follow the Synaps config, though dracula shows");
+    wheel_to(cx, w, "theme-option @follow");
+    assert_eq!(marked(cx), ["@follow"], "following: Follow the Synaps config, though dracula shows");
     grid_pick(cx, w, "nord");
     wheel_to(cx, w, "theme-option nord");
     assert_eq!(marked(cx), ["nord"], "nord picked");
@@ -636,7 +636,7 @@ fn a_preview_leaves_the_rows_value_the_binding(cx: &mut TestAppContext) {
     assert_eq!(scheme(cx).0, crate::palettes::THEMES[0].0, "the window previews");
     assert!(drawn(cx, w, "value theme = dracula · follows the Synaps config"), "the row: what is chosen");
     assert!(drawn(cx, w, &format!("theme-chips = {}", chips("dracula"))), "its colours: the binding's");
-    assert!(painted(cx, w, "theme-on follow").is_some(), "the grid marks it");
+    assert!(painted(cx, w, "theme-on @follow").is_some(), "the grid marks it");
     wait(cx, w, &pg.view, 1_000);
     press(cx, w, "escape");
     assert_eq!(scheme(cx).0, "dracula", "Esc: back");
@@ -808,7 +808,7 @@ fn the_grid_keeps_each_entry_in_its_cell_down_to_the_legal_minimum(cx: &mut Test
         split_to(cx, &pg, target);
         grid(cx, w);
         let pb = pane_box(cx, w);
-        let entries = std::iter::once(("follow", raw)).chain(crate::palettes::THEMES.iter().map(|(t, r)| (*t, *r)));
+        let entries = std::iter::once(("@follow", raw)).chain(crate::palettes::THEMES.iter().map(|(t, r)| (*t, *r)));
         for (entry, r) in entries {
             let cell_sel = format!("theme-option {entry}");
             wheel_to(cx, w, &cell_sel);
@@ -819,15 +819,15 @@ fn the_grid_keeps_each_entry_in_its_cell_down_to_the_legal_minimum(cx: &mut Test
             let words = painted(cx, w, &format!("theme-label {entry}"));
             assert!(words.is_some_and(|b| inside(b, cell)), "{target} {entry}: its words in its cell: {words:?} {cell:?}");
         }
-        let cell = painted(cx, w, "theme-option follow").expect("Follow");
-        let label = painted(cx, w, "theme-said follow");
+        let cell = painted(cx, w, "theme-option @follow").expect("Follow");
+        let label = painted(cx, w, "theme-said @follow");
         assert!(label.is_some_and(|b| inside(b, cell)), "{target}: Follow's label in its cell: {label:?} {cell:?}");
         // Its whole words, in its tooltip.
         let at = cell.center();
         super::settings_continuity_tests::mouse(cx, w, at, false);
         wait(cx, w, &pg.view, 800);
         super::settings_continuity_tests::mouse(cx, w, at, false);
-        let tip = format!("theme-tip follow = Follow the Synaps config · {name}");
+        let tip = format!("theme-tip @follow = Follow the Synaps config · {name}");
         assert!(drawn(cx, w, &tip), "{target}: {tip}");
         super::settings_continuity_tests::mouse(cx, w, point(pb.right() - px(4.), pb.bottom() - px(4.)), false);
         // Closed for the next width (its button would close it).
@@ -1117,7 +1117,7 @@ fn an_explicit_custom_theme_is_its_own_current_row(cx: &mut TestAppContext) {
     assert_eq!(bytes(&pg), before, "the file as it was");
     grid(cx, w);
     assert!(painted(cx, w, "theme-on studio").is_some(), "the grid marks studio");
-    assert!(painted(cx, w, "theme-on follow").is_none(), "not Follow");
+    assert!(painted(cx, w, "theme-on @follow").is_none(), "not Follow");
 }
 
 /// Shady #151 R1 11a-03: Enter on the current row, unmoved, is nothing:
@@ -1181,12 +1181,214 @@ fn follows_colours_are_what_following_would_paint(cx: &mut TestAppContext) {
         }
         grid(cx, w);
         let want = chips_of(&crate::theme::parse_theme_file(text));
-        assert!(drawn(cx, w, &format!("theme-chips follow = {want}")), "{what}: Follow's colours, {want}");
+        assert!(drawn(cx, w, &format!("theme-chips @follow = {want}")), "{what}: Follow's colours, {want}");
         click(cx, w, "theme-button");
         assert!(!drawn(cx, w, "theme-grid"), "{what}: closed again");
     }
     grid(cx, w);
-    grid_pick(cx, w, "follow");
+    grid_pick(cx, w, "@follow");
     assert!(follows(cx, &pg), "following");
     assert_eq!(chips_of(&raw_now(cx)), chips_of(&crate::theme::parse_theme_file(own)), "Follow paints what its colours said");
+}
+
+// ── Round 3 (Shady #151 R2 at 9ed0af6) ────────────────────────────────
+
+/// Change theme…'s row titled `title`: its three colours (none: no such
+/// row, or none shown).
+fn list_chips(cx: &mut TestAppContext, view: &Entity<AppView>, title: &str) -> Option<String> {
+    view.read_with(cx, |v, _| {
+        let e = v.palette.as_ref()?.entries().iter().find(|e| e.title.as_ref() == title)?;
+        match e.lead {
+            crate::palette::Lead::Chips(c) => Some(c.map(to_hex).join(" ")),
+            _ => None,
+        }
+    })
+}
+
+/// The grid's entries marked current, by key (`@follow`, a theme's name),
+/// each brought into view to be looked at.
+fn grid_marked(cx: &mut TestAppContext, w: AnyWindowHandle, keys: &[&str]) -> Vec<String> {
+    let mut on = Vec::new();
+    for k in keys {
+        wheel_to(cx, w, &format!("theme-option {k}"));
+        if painted(cx, w, &format!("theme-on {k}")).is_some() {
+            on.push(k.to_string());
+        }
+    }
+    on
+}
+
+/// A theme file of three colours, each `k` on from a base.
+fn palette_text(k: u32) -> String {
+    format!(
+        "message_bg = #{:06x}\nprompt_fg = #{:06x}\nclaude_label = #{:06x}\n",
+        0x203040 + k * 0x010101,
+        0xe0a030 - k * 0x010100,
+        0x40c0a0 + k * 0x000101
+    )
+}
+
+/// Shady #151 R2-01: a custom theme named `follow` (a `themes/follow`
+/// file, saved as the app's theme and resolved as launch resolves it, the
+/// config naming nord) is a cell of its own after the 20 and the one
+/// marked; Follow the Synaps config is an action no theme's name can be.
+/// Its cell has no Follow tooltip; a click on it keeps it (its colours,
+/// explicit, nothing asked of the writer, the file as it was). Ctrl K
+/// agrees. Follow itself still follows. Red on `9ed0af6`: both cells
+/// marked, the `follow` cell with Follow's tooltip, and its click followed
+/// the config.
+#[gpui_kit::test]
+fn a_custom_theme_named_follow_is_not_follow(cx: &mut TestAppContext) {
+    let pg = page(cx, "named-follow", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    std::fs::write(base.join("config"), "theme = nord\n").expect("its config");
+    let text = palette_text(3);
+    std::fs::write(base.join("themes").join("follow"), &text).expect("follow");
+    launched_with(cx, &pg, "follow", &base);
+    let mine = raw_now(cx);
+    assert_eq!(chips_of(&mine), chips_of(&crate::theme::parse_theme_file(&text)), "its own colours");
+    let (before, gen0) = (bytes(&pg), app_gen(cx, &pg));
+    // Ctrl K: its own row, current and selected; Follow not.
+    command(cx, &pg, "Change theme…");
+    assert_eq!(current_rows(cx, &pg.view), ["follow"], "Ctrl K: the one current");
+    assert_eq!(selected(cx, &pg.view).as_deref(), Some("follow"), "Ctrl K: selected");
+    press(cx, w, "escape");
+    grid(cx, w);
+    let mut keys = vec!["@follow"];
+    keys.extend(crate::palettes::THEMES.iter().map(|t| t.0));
+    keys.push("follow");
+    assert_eq!(grid_marked(cx, w, &keys), ["follow"], "the one marked: the theme named follow, not Follow");
+    // Its cell, hovered: no tooltip of Follow's.
+    let at = painted(cx, w, "theme-option follow").expect("its cell").center();
+    super::settings_continuity_tests::mouse(cx, w, at, false);
+    wait(cx, w, &pg.view, 800);
+    super::settings_continuity_tests::mouse(cx, w, at, false);
+    assert!(!drawn(cx, w, "theme-tip @follow = Follow the Synaps config · nord"), "no Follow tooltip on the theme named follow");
+    // A click on it keeps it.
+    grid_pick(cx, w, "follow");
+    assert_eq!((scheme(cx).0, chips_of(&raw_now(cx)), follows(cx, &pg)), ("follow".to_string(), chips_of(&mine), false), "kept");
+    assert_eq!(app_gen(cx, &pg), gen0, "nothing asked of the writer");
+    saved(cx, &pg);
+    assert_eq!(bytes(&pg), before, "the file as it was");
+    // Follow follows.
+    grid_pick(cx, w, "@follow");
+    assert_eq!((scheme(cx).0.as_str(), follows(cx, &pg)), ("nord", true), "Follow: the config's nord, followed");
+    saved(cx, &pg);
+    assert_eq!(file(&pg)["theme"], Value::Null, "no theme saved: it follows");
+}
+
+/// Shady #151 R2-02: Follow's colours are what following resolves to now,
+/// read as any route opens a picker: the Theme row by its value button
+/// and by its words (`help theme`), Ctrl K's Change theme…; with a theme
+/// picked and while following (then not the colours on screen, resolved
+/// before the config's file changed); and with that file gone. Clicking
+/// Follow paints them. Red on `9ed0af6`: the row's words opened the grid
+/// on what was read last, and following showed the colours on screen.
+#[gpui_kit::test]
+fn follows_colours_are_read_on_every_route_that_opens_a_picker(cx: &mut TestAppContext) {
+    let pg = page(cx, "follow-routes", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    std::fs::write(base.join("config"), "theme = studio\n").expect("its config");
+    let studio = base.join("themes").join("studio");
+    std::fs::write(&studio, palette_text(0)).expect("studio");
+    let mut k = 0;
+    for binding in ["paper, picked", "following"] {
+        match binding {
+            "following" => pg.view.update(cx, |v, cx| v.follow_config(cx)),
+            _ => pg.view.update(cx, |v, cx| v.set_theme("paper", cx)),
+        }
+        settle(cx, w, 8);
+        for route in ["its words", "its value button", "Ctrl K"] {
+            k += 1;
+            std::fs::write(&studio, palette_text(k)).expect("studio, changed");
+            let want = chips_of(&crate::theme::parse_theme_file(&palette_text(k)));
+            let resolved = pg.view.read_with(cx, |v, _| v.config_choice());
+            assert_eq!((resolved.0.as_str(), chips_of(&resolved.1)), ("studio", want.clone()), "the resolver reads the new file");
+            assert_ne!(chips_of(&raw_now(cx)), want, "{binding}: the screen's colours are not the new file's");
+            let case = format!("{binding}, {route}");
+            match route {
+                "Ctrl K" => {
+                    command(cx, &pg, "Change theme…");
+                    assert_eq!(list_chips(cx, &pg.view, "Follow the Synaps config"), Some(want.clone()), "{case}: Follow's colours");
+                    press(cx, w, "escape");
+                }
+                _ => {
+                    theme_row(cx, w);
+                    let by = if route == "its words" { "help theme" } else { "theme-button" };
+                    click(cx, w, by);
+                    assert!(drawn(cx, w, "theme-grid"), "{case}: the grid open");
+                    wheel_to(cx, w, "theme-option @follow");
+                    assert!(drawn(cx, w, &format!("theme-chips @follow = {want}")), "{case}: Follow's colours, {want}");
+                    wheel_to(cx, w, by);
+                    click(cx, w, by);
+                    assert!(!drawn(cx, w, "theme-grid"), "{case}: closed again");
+                }
+            }
+        }
+    }
+    // The file gone: what the resolver falls back to.
+    std::fs::remove_file(&studio).expect("studio, gone");
+    let want = chips_of(&pg.view.read_with(cx, |v, _| v.config_choice()).1);
+    theme_row(cx, w);
+    click(cx, w, "help theme");
+    wheel_to(cx, w, "theme-option @follow");
+    assert!(drawn(cx, w, &format!("theme-chips @follow = {want}")), "the file gone: Follow's colours, {want}");
+    grid_pick(cx, w, "@follow");
+    assert_eq!(chips_of(&raw_now(cx)), want, "Follow paints what its colours said");
+}
+
+/// Shady #151 R2-03: a built-in's name with a `themes/<name>` file over
+/// it shows the file's colours in Ctrl K's list and Settings' grid, each
+/// read as it opens, what previewing and picking it paint; the file
+/// changed, or gone, the next opening shows that. A file changed while the
+/// grid is open: picking paints the new one, and its cell says so. Red on
+/// `9ed0af6`: the compiled nord's colours while the pick and the preview
+/// painted the file's.
+#[gpui_kit::test]
+fn named_entries_show_what_their_name_resolves_to(cx: &mut TestAppContext) {
+    let pg = page(cx, "named-files", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    let over = base.join("themes").join("nord");
+    let compiled = chips_of(&crate::theme::builtin("nord").expect("built in").1);
+    let nord = || chips_of(&crate::theme::lookup("nord", Some(&base)).expect("nord"));
+    for (what, text) in [("a file over nord", Some(palette_text(5))), ("the file changed", Some(palette_text(9))), ("the file gone", None)]
+    {
+        pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+        settle(cx, w, 8);
+        match &text {
+            Some(t) => std::fs::write(&over, t).expect("nord's file"),
+            None => std::fs::remove_file(&over).expect("nord's file, gone"),
+        }
+        let want = nord();
+        assert_eq!(want != compiled, text.is_some(), "{what}: the file's colours are not the compiled nord's");
+        // Ctrl K's list first (nothing else read the file since), and its
+        // preview.
+        command(cx, &pg, "Change theme…");
+        assert_eq!(list_chips(cx, &pg.view, "nord"), Some(want.clone()), "{what}: Ctrl K's nord");
+        type_in(cx, w, "nord");
+        assert_eq!((selected(cx, &pg.view).as_deref(), chips_of(&raw_now(cx))), (Some("nord"), want.clone()), "{what}: its preview");
+        press(cx, w, "escape");
+        // Settings' grid, and its pick.
+        grid(cx, w);
+        wheel_to(cx, w, "theme-option nord");
+        assert!(drawn(cx, w, &format!("theme-chips nord = {want}")), "{what}: the grid's nord, {want}");
+        grid_pick(cx, w, "nord");
+        assert_eq!(chips_of(&raw_now(cx)), want, "{what}: picking nord paints them");
+        wheel_to(cx, w, "theme-option nord");
+        assert!(drawn(cx, w, &format!("theme-chips nord = {want}")), "{what}: nord, picked, the same");
+        wheel_to(cx, w, "theme-button");
+        click(cx, w, "theme-button");
+    }
+    // A file changed while the grid is open.
+    pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    grid(cx, w);
+    std::fs::write(&over, palette_text(12)).expect("nord's file, while open");
+    let want = nord();
+    grid_pick(cx, w, "nord");
+    assert_eq!(chips_of(&raw_now(cx)), want, "changed while open: picking paints the new file");
+    wheel_to(cx, w, "theme-option nord");
+    assert!(drawn(cx, w, &format!("theme-chips nord = {want}")), "changed while open: nord's cell says what it painted");
 }
