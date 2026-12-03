@@ -342,10 +342,9 @@ pub(crate) struct SettingsView {
     /// A row's guess in the form last drawn ([`Geo::row_guess`]).
     row: Cell<f32>,
     /// Exact colour…'s reveal ([`SettingsView::reveal_field`]): the
-    /// passes left (0: none), the row's item, and where the field being
-    /// edited was laid out in this frame (its own prepaint sets it).
+    /// passes left (0: none), and where the field being edited was laid
+    /// out in this frame (its own prepaint sets it).
     reveal: Cell<u8>,
-    reveal_row: Cell<usize>,
     pub(crate) field_at: Cell<Option<Bounds<Pixels>>>,
     /// Tests: each row's help as it was last drawn, its text and its hit
     /// runs, by key; kept once a test asks (`Some`).
@@ -434,7 +433,6 @@ impl SettingsView {
             hint: Cell::new((0., f32::NAN)),
             row: Cell::new(88.),
             reveal: Cell::new(0),
-            reveal_row: Cell::new(usize::MAX),
             field_at: Cell::new(None),
             #[cfg(test)]
             helps: RefCell::default(),
@@ -545,10 +543,11 @@ impl SettingsView {
     /// Exact colour…'s reveal (Shady #151 R1 11a-02), after the list's
     /// layout: the field being edited, laid out in this frame, scrolled to
     /// as little as shows it whole in the list's view under the band (as
-    /// the Ledger's [`crate::usage::reveal`], #147 Round 3); its row not
-    /// laid out (far off), the row brought into view first. A few passes
-    /// at most, each in a frame of its own. `true`: the list moved, to be
-    /// drawn again.
+    /// the Ledger's [`crate::usage::reveal`], #147 Round 3). GPUI's own
+    /// autoscroll for a newly focused input knows nothing of the band: it
+    /// can leave the field under it (a tall row closing above Accent, in a
+    /// short window). A few passes at most, each in a frame of its own.
+    /// `true`: the list moved, to be drawn again.
     fn reveal_field(&self) -> bool {
         let left = self.reveal.get();
         if left == 0 {
@@ -556,12 +555,14 @@ impl SettingsView {
         }
         self.reveal.set(left - 1);
         let view = self.list.viewport_bounds();
+        // The field is laid out in the frame Exact colour… draws: its
+        // handler brings the row in on every route (a list never drawn or
+        // narrowed, far either way, a tall row closing above it, a find or
+        // scope cleared, a jump stopped: `exact_enter`'s first assertion).
+        // Not laid out, there is nothing to measure.
         let Some(at) = self.field_at.take() else {
-            let ix = self.reveal_row.get();
-            if ix < self.list.item_count() {
-                self.list.scroll_to_reveal_item(ix);
-            }
-            return left > 1;
+            self.reveal.set(0);
+            return false;
         };
         // From the view's top, under the band (where it pins), and its
         // height there.
@@ -646,7 +647,6 @@ impl SettingsView {
             hint: _,
             row: _,
             reveal: _,
-            reveal_row: _,
             field_at: _,
             helps: _,
         } = self;
@@ -1389,7 +1389,6 @@ impl AppView {
         v.open = v.inv.rows.iter().find(|r| r.id == id).map(RowState::slot);
         if let Some(ix) = row {
             v.list.scroll_to_reveal_item(ix);
-            v.reveal_row.set(ix);
             v.field_at.set(None);
             v.reveal.set(REVEAL_PASSES);
         }
