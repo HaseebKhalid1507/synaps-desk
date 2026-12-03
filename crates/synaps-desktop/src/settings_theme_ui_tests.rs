@@ -830,6 +830,11 @@ fn the_grid_keeps_each_entry_in_its_cell_down_to_the_legal_minimum(cx: &mut Test
         let tip = format!("theme-tip follow = Follow the Synaps config · {name}");
         assert!(drawn(cx, w, &tip), "{target}: {tip}");
         super::settings_continuity_tests::mouse(cx, w, point(pb.right() - px(4.), pb.bottom() - px(4.)), false);
+        // Closed for the next width (its button would close it).
+        pg.view.update(cx, |v, cx| {
+            v.settings_close();
+            cx.notify();
+        });
         settle(cx, w, 8);
     }
     // At 320, a click just inside the neighbour is the neighbour's.
@@ -961,6 +966,7 @@ fn an_explicit_custom_theme_is_its_own_current_row(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn enter_on_the_current_row_keeps_the_binding_and_writes_nothing(cx: &mut TestAppContext) {
     let pg = window(cx, "enter-current", NARROW);
+    config_says(cx, &pg, "dracula");
     for (what, set) in [("following", None), ("nord, picked", Some("nord"))] {
         if let Some(t) = set {
             pg.view.update(cx, |v, cx| v.set_theme(t, cx));
