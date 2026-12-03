@@ -95,6 +95,21 @@ const GLIDE: u64 = 0x7AE9 << 48;
 /// The accent's hex field refuses what isn't a colour, under its row.
 const ACCENT_REFUSED: &str = "not a colour: use #RRGGBB";
 
+/// This app's row of `k`.
+fn app_row(k: AppKey) -> RowId {
+    RowId::new(Scope::App, AppKey::ALL.iter().position(|x| *x == k).unwrap_or_default() as u8)
+}
+
+/// A cell of Theme's grid, by what choosing it does, never by a name (a
+/// theme may be named `follow`, Shady #151 R2-01): Follow the Synaps
+/// config, one of the 20 (its index), or the theme bound now, none of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeCell {
+    Follow,
+    Named(usize),
+    Kept,
+}
+
 /// Theme's grid (PR 11a): two columns, each at most this wide.
 const GRID_CELL: f32 = 220.;
 /// Follow's words in the grid, whole in its tooltip.
@@ -1331,10 +1346,15 @@ impl AppView {
         }
     }
 
-    /// A row opened, or closed when it was the open one.
+    /// A row opened, or closed when it was the open one. Theme's opened,
+    /// by any route (its value button, its words, a control's button):
+    /// what each entry of its grid paints, read now (Shady #151 R2-02).
     pub(crate) fn settings_open(&mut self, slot: Slot, cx: &mut Context<Self>) {
         let v = self.settings.view();
         v.open = if v.open == Some(slot) { None } else { Some(slot) };
+        if v.open == Some(slot) && slot.row == app_row(AppKey::Theme) {
+            self.read_theme_choices();
+        }
         self.views_changed(cx);
     }
 
@@ -1343,8 +1363,7 @@ impl AppView {
     /// scope that hides the row is cleared first.
     pub(crate) fn settings_accent_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_view(crate::tabs::Kind::Settings, cx);
-        let ix = AppKey::ALL.iter().position(|k| *k == AppKey::Accent).unwrap_or_default() as u8;
-        let id = RowId::new(Scope::App, ix);
+        let id = app_row(AppKey::Accent);
         let listed = |v: &SettingsView| {
             v.results.items.iter().any(|e| matches!(e.item, Item::Row(i) if v.inv.rows.get(usize::from(i)).is_some_and(|r| r.id == id)))
         };
@@ -3131,11 +3150,7 @@ impl AppView {
                     .debug_selector(move || format!("value theme = {}", said.0)),
             )
             .child(mono("▾", 12., p.ctl_dim).flex_none())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // What following the config would show, read as it opens.
-                this.read_config_choice();
-                this.settings_open(slot, cx);
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.settings_open(slot, cx)))
             .into_any_element()
     }
 
@@ -3161,21 +3176,25 @@ impl AppView {
     fn theme_grid(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
         use crate::settings_controls::{Under, ground};
         let (name, raw, _) = self.bound_look(cx);
-        let follows = self.theme_follows_config;
-        let on: SharedString = if follows { "follow".into() } else { name.to_string().into() };
-        // Following: what it shows; else what following resolves to, read
-        // as the row opened.
-        let config = match follows {
-            true => Some(*raw),
-            false => self.config_raw.or_else(|| theme::builtin(&self.config_theme).map(|t| t.1)),
+        let on = match self.theme_follows_config {
+            true => ThemeCell::Follow,
+            false => crate::palettes::THEMES.iter().position(|t| t.0 == name).map_or(ThemeCell::Kept, ThemeCell::Named),
         };
+        // Each cell's colours, what choosing it paints, read as the row
+        // opened (Shady #151 R2-02, R2-03): Follow's what following
+        // resolves to, picked or following (not the colours on screen,
+        // resolved before); each of the 20 its name's (a `themes/` file
+        // over the built-in); the kept one its own, as it was bound.
+        let config = self.config_raw.or_else(|| theme::builtin(&self.config_theme).map(|t| t.1));
         // A cell's words get what its padding (10 a side), its colours (3
         // of 10 and 2 gaps of 2) and their gap (8) leave of its column.
         let grid_w = (g.col - g.gutter).min(2. * GRID_CELL + 4.);
         let words = ((grid_w - 4.) / 2. - 20. - 34. - 8.).max(0.);
         let follow_said = cut_words(FOLLOW_WORDS, words, cx);
         let follow = (
-            SharedString::from("follow"),
+            ThemeCell::Follow,
+            // Tests: a key no theme's name can be.
+            SharedString::from("@follow"),
             config.map(|r| crate::palette::chips(&r)),
             h_flex()
                 .min_w_0()
@@ -3192,25 +3211,27 @@ impl AppView {
                 .debug_selector(|| "theme-label @follow".into())
                 .into_any_element(),
         );
-        let named = |t: SharedString, r: &crate::palettes::Raw| {
+        let named = |cell: ThemeCell, t: SharedString, r: &crate::palettes::Raw| {
             let words = mono(t.clone(), 13., p.ctl_fg).min_w_0().overflow_hidden().text_ellipsis();
             let said = t.clone();
-            (t, Some(crate::palette::chips(r)), words.debug_selector(move || format!("theme-label {said}")).into_any_element())
+            (cell, t, Some(crate::palette::chips(r)), words.debug_selector(move || format!("theme-label {said}")).into_any_element())
         };
-        let themes = crate::palettes::THEMES.iter().map(|(t, r)| named(SharedString::from(*t), r));
-        let kept = (!follows && !crate::palettes::THEMES.iter().any(|t| t.0 == name)).then(|| named(on.clone(), raw));
+        let themes = crate::palettes::THEMES
+            .iter()
+            .zip(&self.named_raw)
+            .enumerate()
+            .map(|(i, ((t, _), r))| named(ThemeCell::Named(i), SharedString::from(*t), r));
+        let kept = (on == ThemeCell::Kept).then(|| named(ThemeCell::Kept, SharedString::from(name.to_string()), raw));
         let tip: SharedString = format!("{FOLLOW_WORDS} · {}", self.config_theme).into();
         let mut cells: Vec<AnyElement> = Vec::with_capacity(22);
-        for (i, (entry, c, label)) in std::iter::once(follow).chain(themes).chain(kept).enumerate() {
-            let is = entry == on;
-            // Tests: Follow's key, one no theme's name can be.
-            let key: SharedString = if i == 0 { "@follow".into() } else { entry.clone() };
+        for (i, (cell, key, c, label)) in std::iter::once(follow).chain(themes).chain(kept).enumerate() {
+            let is = cell == on;
             let chips = c.map(|c| {
                 let (said, key) = (c.map(theme::to_hex).join(" "), key.clone());
                 Self::chips(c, p).debug_selector(move || format!("theme-chips {key} = {said}"))
             });
             let (sel, bar) = (key.clone(), key.clone());
-            let tip = (entry == "follow").then(|| tip.clone());
+            let tip = (cell == ThemeCell::Follow).then(|| tip.clone());
             cells.push(
                 h_flex()
                     .id(("theme-option", i))
@@ -3262,14 +3283,11 @@ impl AppView {
                             )
                         })
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| match entry.as_ref() {
-                        "follow" => this.follow_config(cx),
-                        t => {
-                            // One of the 20; the kept one is kept.
-                            if let Some(t) = crate::palettes::THEMES.iter().find(|x| x.0 == t) {
-                                this.set_theme(t.0, cx);
-                            }
-                        }
+                    .on_click(cx.listener(move |this, _, _, cx| match cell {
+                        ThemeCell::Follow => this.follow_config(cx),
+                        ThemeCell::Named(i) => this.set_theme(crate::palettes::THEMES[i].0, cx),
+                        // The binding as it is: nothing to write.
+                        ThemeCell::Kept => {}
                     }))
                     .into_any_element(),
             );
@@ -3505,6 +3523,9 @@ impl AppView {
         let slot = self.settings.view().inv.rows.iter().find(|r| r.key == key).map(RowState::slot);
         if let Some(s) = slot {
             self.settings.view().open = Some(s);
+            if s.row == app_row(AppKey::Theme) {
+                self.read_theme_choices();
+            }
         }
         self.views_changed(cx);
     }

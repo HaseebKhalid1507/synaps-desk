@@ -2337,6 +2337,10 @@ pub struct AppView {
     /// there: Follow's colours (Shady #151 R1 11a-04).
     pub(crate) config_theme: SharedString,
     pub(crate) config_raw: Option<crate::palettes::Raw>,
+    /// What each of the 20 paints if chosen, by the resolver choosing it
+    /// uses ([`theme::lookup`]: a `<base>/themes/<name>` file over the
+    /// built-in), read as a picker opens ([`AppView::read_theme_choices`]).
+    pub(crate) named_raw: [crate::palettes::Raw; crate::palettes::THEMES.len()],
     /// Ctrl K's theme or accent picker while it is open (PLAN §1.10): the
     /// raw binding it opened on, which a cancel puts back.
     pub(crate) preview: Option<crate::palette::Preview>,
@@ -3206,6 +3210,7 @@ impl AppView {
             theme_profile: None,
             config_theme: SharedString::default(),
             config_raw: None,
+            named_raw: crate::palettes::THEMES.map(|t| t.1),
             preview: None,
             rail: Default::default(),
             focus: i.focus,
@@ -6936,6 +6941,10 @@ impl AppView {
     pub(crate) fn set_theme(&mut self, name: &'static str, cx: &mut Context<Self>) {
         let base = synaps_base();
         let Some(raw) = theme::lookup(name, Some(&base)) else { return };
+        // What it read, what its entries show from now.
+        if let Some(i) = crate::palettes::THEMES.iter().position(|t| t.0 == name) {
+            self.named_raw[i] = raw;
+        }
         self.show_theme(name.to_string(), raw, Some(name), cx);
     }
 
@@ -6944,6 +6953,20 @@ impl AppView {
     pub(crate) fn follow_config(&mut self, cx: &mut Context<Self>) {
         let (name, raw) = self.read_config_choice();
         self.show_theme(name, raw, None, cx);
+    }
+
+    /// What each entry of the theme pickers paints if chosen, read now by
+    /// the resolvers choosing it uses (Shady #151 R2-02, R2-03): each of
+    /// the 20 by [`theme::lookup`] (`named_raw`), Follow by
+    /// [`Self::read_config_choice`]. Read as a picker opens (Settings'
+    /// Theme row, by any route; Ctrl K's Change theme…), never per frame;
+    /// a pick, a follow or a cancel that follows again keeps what it read.
+    pub(crate) fn read_theme_choices(&mut self) -> (String, crate::palettes::Raw) {
+        let base = synaps_base();
+        for (i, (name, raw)) in crate::palettes::THEMES.iter().enumerate() {
+            self.named_raw[i] = theme::lookup(name, Some(&base)).unwrap_or(*raw);
+        }
+        self.read_config_choice()
     }
 
     /// [`Self::config_choice`], read now and kept (`config_theme`,

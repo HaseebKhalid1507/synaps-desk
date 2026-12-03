@@ -451,7 +451,7 @@ fn main() {
                 v.theme_source = theme_source;
                 v.theme_follows_config = follows_config;
                 v.theme_profile = profile_name.clone();
-                v.read_config_choice();
+                v.read_theme_choices();
                 v.app_settings = settings_view::AppSettings::load(theme::settings_path().as_deref());
                 // Usage's percents: the auth broker, read directly, for a
                 // daemon's accounts (the demo has no broker).

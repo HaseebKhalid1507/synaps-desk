@@ -760,14 +760,21 @@ pub(crate) fn chips(raw: &crate::palettes::Raw) -> [u32; 3] {
 }
 
 /// Change theme…'s rows: Follow the Synaps config (the theme it shows,
-/// `config`), then the 20, each with its three colours; `on`, the current
-/// choice, says so.
-fn theme_rows(config: &str, raw: &crate::palettes::Raw, on: Choose, kept: Option<(&str, &crate::palettes::Raw)>) -> Vec<Entry> {
+/// `config`), then the 20, each with its three colours, what choosing it
+/// paints (`named`, as [`crate::app::AppView::read_theme_choices`] read
+/// them); `on`, the current choice, says so.
+fn theme_rows(
+    config: &str,
+    raw: &crate::palettes::Raw,
+    on: Choose,
+    kept: Option<(&str, &crate::palettes::Raw)>,
+    named: &[crate::palettes::Raw; crate::palettes::THEMES.len()],
+) -> Vec<Entry> {
     let mut e = Entry::new(Group::Themes, Act::Choose(Choose::Follow), "Follow the Synaps config");
     e.meta = format!("now {config}").into();
     e.lead = Lead::Chips(chips(raw));
     let mut rows = vec![e];
-    for (i, (name, raw)) in crate::palettes::THEMES.iter().enumerate() {
+    for (i, ((name, _), raw)) in crate::palettes::THEMES.iter().zip(named).enumerate() {
         let mut e = Entry::new(Group::Themes, Act::Choose(Choose::Theme(name)), *name);
         e.mono = true;
         e.lead = Lead::Chips(chips(raw));
@@ -1221,7 +1228,8 @@ impl AppView {
         };
         let (rows, on) = match what {
             Previewing::Theme => {
-                let (name, raw) = self.read_config_choice();
+                // Each row's colours, what choosing it paints, read now.
+                let (name, raw) = self.read_theme_choices();
                 // The binding, never collapsed into Follow: a picked theme
                 // none of the 20 is its own row (Shady #151 R1 11a-03).
                 let on = match pv.follows {
@@ -1229,7 +1237,7 @@ impl AppView {
                     false => crate::palettes::THEMES.iter().find(|t| t.0 == pv.theme).map_or(Choose::Kept, |t| Choose::Theme(t.0)),
                 };
                 let kept = (on == Choose::Kept).then_some((pv.theme.as_str(), &pv.raw));
-                (theme_rows(&name, &raw, on, kept), on)
+                (theme_rows(&name, &raw, on, kept, &self.named_raw), on)
             }
             Previewing::Accent => (accent_rows(pv.raw.prompt_fg, pv.accent), Choose::Accent(pv.accent)),
         };
