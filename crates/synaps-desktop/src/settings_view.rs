@@ -80,6 +80,12 @@ const TREE_H: u64 = 0x7AE7 << 48;
 const TREE_AT: u64 = 0x7AE8 << 48;
 const GLIDE: u64 = 0x7AE9 << 48;
 
+/// The accent's hex field refuses what isn't a colour, under its row.
+const ACCENT_REFUSED: &str = "not a colour: use #RRGGBB";
+
+/// Theme's grid (PR 11a): two columns, each at most this wide.
+const GRID_CELL: f32 = 220.;
+
 /// A write's words (a value on its way, or the refusal) are cut past this.
 pub(crate) const WRITE_MAX: usize = 256;
 
@@ -230,6 +236,8 @@ pub(crate) enum Edit {
     Config(&'static str),
     DaemonLabel,
     DashUrl,
+    /// The accent's hex field, in its open row (PR 11a).
+    Accent,
 }
 
 /// What a click on a choice sets.
@@ -1079,6 +1087,7 @@ impl AppView {
             Edit::Config(k) => self.shown_config().and_then(|c| c.value(k)).unwrap_or("").to_string(),
             Edit::DaemonLabel => self.app_settings.daemon_label.clone().unwrap_or_default(),
             Edit::DashUrl => self.app_settings.dash_url.as_deref().map(crate::dash::strip_token).unwrap_or_default(),
+            Edit::Accent => self.bound_look(cx).2.map(theme::to_hex).unwrap_or_default(),
         };
         // Fresh on each open (its history starts empty); a value past the
         // field's cap never opens it (its row says so).
@@ -1112,6 +1121,13 @@ impl AppView {
                 self.save_app(AppKey::DashUrl, AppValue::of(saved), cx);
                 self.dash_refind(cx);
             }
+            // A colour applies and saves; nothing clears it (the theme's
+            // own); anything else is refused under the row.
+            Edit::Accent => match theme::parse_hex(&typed) {
+                _ if typed.is_empty() => self.set_accent(None, cx),
+                Some(hex) => self.set_accent(Some(hex), cx),
+                None => self.settings.write(AppKey::Accent.key(), Write::refused(ACCENT_REFUSED)),
+            },
         }
         self.views_changed(cx);
     }
@@ -1251,6 +1267,29 @@ impl AppView {
         let v = self.settings.view();
         v.open = if v.open == Some(slot) { None } else { Some(slot) };
         self.views_changed(cx);
+    }
+
+    /// Ctrl K's Exact colour… (PLAN §1.10): Settings on screen at This app
+    /// › Look, the Accent row open and its hex field focused. A find or a
+    /// scope that hides the row is cleared first.
+    pub(crate) fn settings_accent_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_view(crate::tabs::Kind::Settings, cx);
+        let ix = AppKey::ALL.iter().position(|k| *k == AppKey::Accent).unwrap_or_default() as u8;
+        let id = RowId::new(Scope::App, ix);
+        let listed = |v: &SettingsView| {
+            v.results.items.iter().any(|e| matches!(e.item, Item::Row(i) if v.inv.rows.get(usize::from(i)).is_some_and(|r| r.id == id)))
+        };
+        self.settings_sync(cx);
+        if !listed(self.settings.view()) {
+            self.settings_find.update(cx, |s, cx| s.set_value("", window, cx));
+            self.settings_find(String::new(), cx);
+            self.settings_scope(ScopeTab::All, cx);
+            self.settings_sync(cx);
+        }
+        self.settings_tree_jump(Node::Sub(crate::settings_rows::Sub::Look), cx);
+        let slot = self.settings.view().inv.rows.iter().find(|r| r.id == id).map(RowState::slot);
+        self.settings.view().open = slot;
+        self.settings_edit(Edit::Accent, window, cx);
     }
 
     /// The open row closed (its caller draws).
@@ -1463,19 +1502,14 @@ impl AppView {
 
     /// The app rows' values, in `AppKey::ALL`'s order, and their locks.
     fn app_values(&self, cx: &App) -> [(String, Option<Lock>); crate::settings_saved::APP_KEYS] {
-        let scheme = cx.global::<theme::Scheme>();
-        let pin = |src: theme::Source, flag: &'static str, env: &'static str| match src {
-            theme::Source::Flag => Some(flag),
-            theme::Source::Env => Some(env),
-            _ => None,
-        };
-        let theme_pin = pin(self.theme_source, "set by --theme for this run", theme::PIN_THEME_ENV);
-        let accent_pin = pin(self.accent_source, "set by --accent for this run", theme::PIN_ACCENT_ENV);
-        let accent = scheme.choice.accent.map(theme::to_hex).unwrap_or_else(|| "none (the theme's)".into());
+        let (theme_pin, accent_pin) = (self.theme_pin(), self.accent_pin());
+        // As bound: under Ctrl K's picker, what it opened on.
+        let (name, _, accent) = self.bound_look(cx);
+        let accent = accent.map(theme::to_hex).unwrap_or_else(|| "none (the theme's)".into());
         let theme = match (theme_pin, self.theme_follows_config) {
-            (Some(why), _) => format!("{} · {why}", scheme.choice.theme),
-            (None, true) => format!("{} · follows the Synaps config", scheme.choice.theme),
-            (None, false) => scheme.choice.theme.clone(),
+            (Some(why), _) => format!("{name} · {why}"),
+            (None, true) => format!("{name} · follows the Synaps config"),
+            (None, false) => name.to_string(),
         };
         let motion = cx.try_global::<crate::motion::Setting>().copied().unwrap_or_default();
         let level = crate::motion::Level::current(cx);
@@ -2801,24 +2835,30 @@ impl AppView {
         let on_off: [SharedString; 2] = ["on".into(), "off".into()];
         let control = match (k, r.lock) {
             (_, Some(_)) => Self::locked(key, shown.clone(), p),
-            (AppKey::Theme | AppKey::Accent, None) => {
-                // Its value, and the door to the picker beside it, as today.
-                let (what, pick) = if k == AppKey::Theme { ("theme", "app-theme-pick") } else { ("accent", "app-accent-pick") };
-                let said = shown.clone();
-                // Its column's width at most: the name cut with `…`.
-                h_flex()
-                    .max_w_full()
-                    .gap(px(10.))
-                    .items_center()
-                    .child(
-                        mono(shown.clone(), 13., p.prose)
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .debug_selector(move || format!("value {what} = {said}")),
-                    )
-                    .child(self.door(pick, p, cx))
-                    .into_any_element()
+            (AppKey::Theme, None) => {
+                // Closed, a value button with the theme's colours; open,
+                // the grid (PLAN §1.6.2–§1.6.3).
+                if open {
+                    extras.push(self.theme_grid(p, cx));
+                }
+                let k = self.saved_glow(r.id, &shown, false);
+                self.theme_button(r.slot(), shown.clone(), k, p, cx)
+            }
+            (AppKey::Accent, None) => {
+                // The 7 swatches, closed or open; open, the hex field too.
+                if open {
+                    let now: SharedString = self.bound_look(cx).2.map(theme::to_hex).unwrap_or_default().into();
+                    extras.push(self.field(Edit::Accent, r.id, now.clone(), now.len(), "", false, p, cx));
+                }
+                let refused = self.settings.view.borrow().as_ref().and_then(|v| match v.writes.get(key) {
+                    Some(Write::Refused(m)) => Some(m.to_string()),
+                    _ => None,
+                });
+                under.extend(refused.map(|m| {
+                    let said = m.clone();
+                    mono(m, 12., p.err).whitespace_normal().debug_selector(move || format!("refused {key} = {said}")).into_any_element()
+                }));
+                self.accent_swatches(shown.clone(), p, cx)
             }
             (AppKey::TextSize, None) => {
                 let steps: Vec<SharedString> = theme::TEXT_STEPS.iter().map(|s| SharedString::from(s.to_string())).collect();
@@ -2971,24 +3011,181 @@ impl AppView {
         Some(v_flex().child(line).child(pending).into_any_element())
     }
 
-    /// The theme picker's door, in an open row (today's, kept until PR 11).
-    fn door(&self, id: &'static str, p: &Palette, cx: &ViewCx) -> AnyElement {
+    /// Theme's closed control (PLAN §1.6.3): a value button with the
+    /// theme's three colours (`theme-chips`), its value and `▾`; it opens
+    /// the row and its grid. Glows as its value lands.
+    fn theme_button(&self, slot: Slot, shown: SharedString, k: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let c = crate::palette::chips(self.bound_look(cx).1);
+        let said = (shown.clone(), c.map(theme::to_hex).join(" "));
         h_flex()
-            .justify_end()
+            .id("theme-button")
+            .debug_selector(|| "theme-button".into())
+            .max_w_full()
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(8.))
+            .bg(crate::settings_controls::ground(p, false, crate::settings_controls::Under::Rest))
+            .items_center()
+            .cursor_pointer()
+            .hover(|d| d.bg(crate::settings_controls::ground(p, false, crate::settings_controls::Under::Hover)))
+            .child(Self::chips(c, p).debug_selector({
+                let s = said.1.clone();
+                move || format!("theme-chips = {s}")
+            }))
             .child(
-                div()
-                    .id(id)
-                    .debug_selector(move || id.into())
-                    .h(px(28.))
-                    .px(px(16.))
-                    .flex()
-                    .items_center()
-                    .bg(crate::settings_controls::ground(p, false, crate::settings_controls::Under::Rest))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(crate::settings_controls::ground(p, false, crate::settings_controls::Under::Hover)))
-                    .child(mono("Choose…", 13., p.ctl_fg))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
+                mono(shown, 13., crate::motion::mix(p.ctl_fg, p.ink, k))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .debug_selector(move || format!("value theme = {}", said.0)),
             )
+            .child(mono("▾", 12., p.ctl_dim).flex_none())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // What following the config would show, read as it opens.
+                this.config_theme = this.config_choice().0.into();
+                this.settings_open(slot, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// A theme's three colours, 10 × 10 each, on a hairline.
+    fn chips(c: [u32; 3], p: &Palette) -> Div {
+        h_flex().flex_none().gap(px(2.)).children(c.map(|c| div().size(px(10.)).bg(rgb(c)).border_1().border_color(p.hair)))
+    }
+
+    /// Theme's open control (PLAN §1.6.2): Follow the Synaps config, then
+    /// the 20 themes, each with its three colours, in two columns (`theme-
+    /// option <entry>`); the current choice on `raised` with its 2 px
+    /// `you_bar` (`theme-on <entry>`), as bound (never what Ctrl K's
+    /// picker previews). A click applies at once and saves; the grid stays
+    /// open, to try another.
+    fn theme_grid(&self, p: &Palette, cx: &ViewCx) -> AnyElement {
+        use crate::settings_controls::{Under, ground};
+        let (name, raw, _) = self.bound_look(cx);
+        let on = if self.theme_follows_config { "follow" } else { name };
+        // Following: what it shows; else what the config names, read as
+        // the row opened.
+        let config = match self.theme_follows_config {
+            true => Some(*raw),
+            false => theme::builtin(&self.config_theme).map(|t| t.1),
+        };
+        let follow = (
+            "follow",
+            config.map(|r| crate::palette::chips(&r)),
+            h_flex()
+                .min_w_0()
+                .gap(px(8.))
+                .child(sans_in(13., 20., p.ctl_fg).flex_none().whitespace_nowrap().child("Follow the Synaps config"))
+                .child(mono(self.config_theme.clone(), 12., p.dim).min_w_0().overflow_hidden().text_ellipsis())
+                .into_any_element(),
+        );
+        let themes = crate::palettes::THEMES.iter().map(|(t, r)| {
+            (*t, Some(crate::palette::chips(r)), mono(*t, 13., p.ctl_fg).min_w_0().overflow_hidden().text_ellipsis().into_any_element())
+        });
+        let mut cells: Vec<AnyElement> = Vec::with_capacity(22);
+        for (i, (entry, c, label)) in std::iter::once(follow).chain(themes).enumerate() {
+            let is = entry == on;
+            let chips = c.map(|c| {
+                let said = c.map(theme::to_hex).join(" ");
+                Self::chips(c, p).debug_selector(move || format!("theme-chips {entry} = {said}"))
+            });
+            cells.push(
+                h_flex()
+                    .id(("theme-option", i))
+                    .debug_selector(move || format!("theme-option {entry}"))
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .items_center()
+                    .bg(ground(p, is, Under::Rest))
+                    .when(is, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(p.you_bar)
+                                .debug_selector(move || format!("theme-on {entry}")),
+                        )
+                    })
+                    .cursor_pointer()
+                    .when(!is, |d| d.hover(|d| d.bg(ground(p, false, Under::Hover))))
+                    .active(|d| d.bg(ground(p, is, Under::Press)))
+                    .children(chips)
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| match entry {
+                        "follow" => this.follow_config(cx),
+                        t => {
+                            if let Some(t) = crate::palettes::THEMES.iter().find(|x| x.0 == t) {
+                                this.set_theme(t.0, cx);
+                            }
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        // Pairs, one line each; an odd one out keeps its column's width (its
+        // neighbour padded as a cell is: a flex basis of 0 still counts it).
+        let mut grid = v_flex().debug_selector(|| "theme-grid".into()).w_full().max_w(px(2. * GRID_CELL + 4.)).pt(px(6.)).gap(px(4.));
+        let mut cells = cells.into_iter();
+        while let Some(a) = cells.next() {
+            let b = cells.next().unwrap_or_else(|| div().flex_1().min_w_0().px(px(10.)).into_any_element());
+            grid = grid.child(h_flex().w_full().gap(px(4.)).child(a).child(b));
+        }
+        grid.into_any_element()
+    }
+
+    /// Accent's control (PLAN §1.6.3): 7 swatches, 20 × 20, the theme's own
+    /// colour and the 6 presets (`accent-swatch <name>`, `theme` the
+    /// theme's), the one set ringed (`accent-on <name>`), and under them
+    /// its value (an exact colour is none of the 7). A click applies at
+    /// once and saves.
+    fn accent_swatches(&self, shown: SharedString, p: &Palette, cx: &ViewCx) -> AnyElement {
+        let (_, raw, now) = self.bound_look(cx);
+        let all = std::iter::once(("theme", raw.prompt_fg, None)).chain(theme::PRESETS.iter().map(|&(n, c)| (n, c, Some(c))));
+        let mut row = h_flex().debug_selector(|| "accent-swatches".into()).gap(px(8.)).items_center();
+        for (i, (name, colour, set)) in all.enumerate() {
+            row = row.child(
+                div()
+                    .id(("accent-swatch", i))
+                    .debug_selector(move || format!("accent-swatch {name}"))
+                    .relative()
+                    .flex_none()
+                    .size(px(20.))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(rgb(colour))
+                            .debug_selector(move || format!("accent-colour {name} = {}", theme::to_hex(colour))),
+                    )
+                    .when(set == now, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(-3.))
+                                .left(px(-3.))
+                                .size(px(26.))
+                                .border_1()
+                                .border_color(p.ink)
+                                .debug_selector(move || format!("accent-on {name}")),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_accent(set, cx))),
+            );
+        }
+        let said = shown.clone();
+        v_flex()
+            .items_end()
+            .gap(px(4.))
+            .child(row)
+            .child(mono(shown, 12., p.dim).debug_selector(move || format!("value accent = {said}")))
             .into_any_element()
     }
 

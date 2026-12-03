@@ -614,7 +614,6 @@ pub(crate) struct Bars {
     pub transcript: BarState,
     pub rail: BarState,
     pub right: Pane,
-    pub picker: Pane,
     pub settings: BarState,
     /// The session's system prompt in Settings.
     pub prompt: Pane,
@@ -627,8 +626,7 @@ impl Bars {
     /// Every bar's drag whose release it never heard ([`BarState::release_stale`]):
     /// whether one was.
     pub(crate) fn release_stale(&self) -> bool {
-        let all =
-            [&self.transcript, &self.rail, &self.right.bar, &self.picker.bar, &self.settings, &self.prompt.bar, &self.usage, &self.palette];
+        let all = [&self.transcript, &self.rail, &self.right.bar, &self.settings, &self.prompt.bar, &self.usage, &self.palette];
         all.iter().fold(false, |any, b| b.release_stale() | any)
     }
 }

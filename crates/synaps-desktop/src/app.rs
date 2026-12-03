@@ -576,6 +576,15 @@ pub(crate) const fn palette_keys(mac: bool) -> (&'static str, &'static str) {
     if mac { ("cmd-p", "cmd-k") } else { ("ctrl-p", "ctrl-k") }
 }
 
+/// Paint the window with theme `name` (`raw`): the scheme changes (a
+/// cross-fade under Full, motion.md §6.8), nothing is chosen or saved.
+pub(crate) fn paint_theme(name: String, raw: crate::palettes::Raw, cx: &mut App) {
+    theme::update(cx, |c| {
+        c.theme = name;
+        c.raw = raw;
+    });
+}
+
 /// The Synaps base folder (`<base>/config`, `<base>/themes/`) that
 /// following the Synaps config reads (tests: their own, while one is set).
 pub(crate) fn synaps_base() -> std::path::PathBuf {
@@ -1924,15 +1933,6 @@ pub(crate) fn lines_below(below: f32, line: f32) -> usize {
     (below / line).ceil() as usize
 }
 
-/// What the picker says after a save.
-pub(crate) fn saved_note(saved: Option<(std::io::Result<()>, std::path::PathBuf)>, overridden: &str) -> SharedString {
-    match saved {
-        Some((Ok(()), path)) => format!("saved to {}{overridden}", path.display()).into(),
-        Some((Err(e), _)) => format!("not saved: {e}").into(),
-        None => "not saved: no config folder".into(),
-    }
-}
-
 /// What the well shows of a prompt: all of it, as sent (blank lines and
 /// indentation kept; long lines wrap, nothing is cut).
 pub(crate) fn well_body(prompt: &str) -> SharedString {
@@ -2241,8 +2241,6 @@ pub struct AppView {
     /// session…" (the naming row's) inputs.
     pub(crate) find_input: Entity<InputState>,
     pub(crate) name_input: Entity<InputState>,
-    /// The accent picker's custom colour.
-    pub(crate) hex_input: Entity<InputState>,
     /// Usage's monthly limit, being edited.
     pub(crate) limit_input: Entity<InputState>,
     /// The find text, trimmed and lowercased.
@@ -2324,26 +2322,22 @@ pub struct AppView {
     /// Its scale at the last frame, unclamped (a card's edge holds a device
     /// pixel at any: `cards::slab`).
     pub(crate) scale: f32,
-    /// Its height (the picker fits under it).
+    /// Its height (the palette fits under it).
     pub(crate) height: f32,
-    pub picker_open: bool,
-    pub(crate) picker_note: Option<SharedString>,
-    /// The picker's last save was the theme's (else the accent's).
-    pub(crate) picker_theme: bool,
-    /// Where the mouse-down that closed the picker from outside was: the
-    /// click it starts must not reopen it on its trigger, however long it
-    /// is held.
-    pub(crate) picker_dismissed: Option<Point<Pixels>>,
     /// Where the launch accent and theme came from (a flag or env wins
-    /// over the picker's file).
+    /// over the settings file's, and pins it for this run).
     pub accent_source: theme::Source,
     pub theme_source: theme::Source,
-    /// No theme is picked: the Synaps config's is shown (the picker's
-    /// SYNAPS CONFIG entry), read again from the profile's config.
+    /// No theme is picked: the Synaps config's is shown (Settings' Follow
+    /// the Synaps config), read again from the profile's config.
     pub theme_follows_config: bool,
     pub theme_profile: Option<String>,
-    /// What following the config shows now (read when the picker opens).
+    /// What following the config shows now (read as Settings' Theme row
+    /// or Ctrl K's theme picker opens).
     pub(crate) config_theme: SharedString,
+    /// Ctrl K's theme or accent picker while it is open (PLAN §1.10): the
+    /// raw binding it opened on, which a cancel puts back.
+    pub(crate) preview: Option<crate::palette::Preview>,
     /// The running dot's step, and the 2 Hz timer while a turn runs.
     pub(crate) rail: crate::chrome::RailCache,
     pub(crate) focus: FocusHandle,
@@ -2925,7 +2919,6 @@ impl AppView {
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::chrome::FIND.0));
         let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::palette::PLACEHOLDER));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("name: a-z, 0-9, '-'"));
-        let hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB"));
         let limit_input = cx.new(|cx| InputState::new(window, cx).placeholder("dollars a month"));
         // Settings' two short fields, each capped by the kit's validator,
         // their subscriptions beside them: the edit guard replaces both
@@ -2948,6 +2941,8 @@ impl AppView {
                 {
                     p.set_query(&input.read(cx).value());
                     this.palette_scroll.set_offset(Point::default());
+                    // Change theme…'s list: its first match, shown.
+                    this.preview_selected(cx);
                     cx.notify();
                 }
             }),
@@ -2992,13 +2987,6 @@ impl AppView {
                     cx.notify();
                 }
             }),
-            cx.subscribe_in(&hex_input, window, |this: &mut Self, _input, ev: &InputEvent, _window, cx| {
-                if let InputEvent::PressEnter { .. } = ev
-                    && !this.enter_is_the_picks()
-                {
-                    this.apply_custom_accent(cx);
-                }
-            }),
             cx.subscribe_in(&limit_input, window, |this: &mut Self, _input, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.usage_limit_keep(window, cx);
@@ -3019,7 +3007,8 @@ impl AppView {
                 window.focus(&this.focus, cx);
             }
         }));
-        // The window went: a card's keys are not live. It came back: they
+        // The window went: a card's keys are not live, and Ctrl K's theme
+        // or accent picker cancels (PLAN §1.10). It came back: the keys
         // wait again ([`Arm`]), whether or not a frame was drawn meanwhile
         // (a hidden Wayland surface or an occluded macOS window draws none).
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
@@ -3027,6 +3016,9 @@ impl AppView {
                 this.restart_card_keys(cx);
             } else {
                 this.panes.cur.keys_live = false;
+                if this.preview.is_some() {
+                    this.close_palette(window, cx);
+                }
             }
             cx.notify();
         }));
@@ -3106,7 +3098,6 @@ impl AppView {
             find_input,
             palette_input,
             name_input,
-            hex_input,
             limit_input,
             secret_input,
             settings_find,
@@ -3166,7 +3157,6 @@ impl AppView {
             find_short: false,
             find_input: i.find_input,
             name_input: i.name_input,
-            hex_input: i.hex_input,
             limit_input: i.limit_input,
             find: String::new(),
             chip: None,
@@ -3208,15 +3198,12 @@ impl AppView {
             width: 0.,
             scale: 1.,
             height: 0.,
-            picker_open: false,
-            picker_note: None,
-            picker_theme: false,
-            picker_dismissed: None,
             accent_source: theme::Source::Default,
             theme_source: theme::Source::Default,
             theme_follows_config: true,
             theme_profile: None,
             config_theme: SharedString::default(),
+            preview: None,
             rail: Default::default(),
             focus: i.focus,
             drafts: Default::default(),
@@ -6503,8 +6490,8 @@ impl AppView {
 
     /// The card's keys act: it is on screen in the active window with its
     /// buttons whole (a tiled window can be shorter than its minimum), no
-    /// overlay is open (the theme picker, the gear's menu, a worker's, a
-    /// session's or the workers menu: Tab steps them; the palette: Tab
+    /// overlay is open (the gear's menu, a worker's, a session's or the
+    /// workers menu: Tab steps them; the palette: Tab
     /// flips its mode), and nothing
     /// typed in has the focus (the window's own), or a secret prompt's
     /// field does (`Some(true)`: Enter there submits). The composer, find
@@ -6513,7 +6500,7 @@ impl AppView {
         let shown = self.card_on_screen();
         let menu =
             self.menu.is_some() || self.smenu.is_some() || self.wmenu.is_some() || self.choice.menu.is_some() || self.palette.is_some();
-        if !self.card_up() || !shown || self.picker_open || self.gear_menu || menu || !window.is_window_active() {
+        if !self.card_up() || !shown || self.gear_menu || menu || !window.is_window_active() {
             None
         } else if self.panes.cur.secret_input.read(cx).focus_handle(cx).is_focused(window) {
             Some(true)
@@ -6898,51 +6885,46 @@ impl AppView {
         self.panes.cur.keys_live = live;
     }
 
-    /// Open the picker with the focus on this view, so Esc reaches the
-    /// root's key listener even if the focused input has since gone
-    /// (a card answered, a name bar closed): GPUI dispatches a vanished
-    /// focus at the window's root, above this view.
-    pub(crate) fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker_open = true;
-        self.picker_note = None;
-        self.config_theme = self.config_choice().0.into();
-        // It opens at its top, as it did before it kept a scroll handle.
-        self.bars.picker.scroll.set_offset(point(px(0.), px(0.)));
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
-
-    /// Close the picker; focus in its hex field moves back to this view.
-    pub(crate) fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker_open = false;
-        if self.hex_input.read(cx).focus_handle(cx).is_focused(window) {
-            window.focus(&self.focus, cx);
-        }
-        cx.notify();
-    }
-
     /// The accent override (`None`: the theme's own `prompt_fg` and
     /// `border_active`), repainted at once and saved with the app's batch
-    /// (off the UI thread; the picker's note says how it went).
+    /// (off the UI thread; a failure says so under Settings' Accent row).
     pub(crate) fn set_accent(&mut self, hex: Option<u32>, cx: &mut Context<Self>) {
         theme::update(cx, |c| c.accent = hex);
-        self.picker_note = None;
-        self.picker_theme = false;
+        self.settings.unwrite(crate::settings_saved::AppKey::Accent.key());
         self.save_app(crate::settings_saved::AppKey::Accent, crate::settings_saved::AppValue::of(hex.map(theme::to_hex)), cx);
-        cx.notify();
+        self.views_changed(cx);
     }
 
-    /// What the picker's note adds to `saved to …`: the pin that wins at
-    /// the next launch over the theme (or the accent) saved.
-    pub(crate) fn picker_overridden(&self) -> String {
-        let (flag, env, src) = match self.picker_theme {
-            true => ("--theme", theme::ENV_THEME, self.theme_source),
-            false => ("--accent", theme::ENV_ACCENT, self.accent_source),
-        };
-        match src {
-            theme::Source::Flag => format!(" (the next launch's {flag} wins over it)"),
-            theme::Source::Env if !(self.picker_theme && self.theme_follows_config) => format!(" (${env} wins over it at the next launch)"),
-            _ => String::new(),
+    /// The theme (its name and colours) and the accent as bound, what
+    /// Settings shows and keeps: under Ctrl K's picker, what it opened on,
+    /// never what it previews.
+    pub(crate) fn bound_look<'a>(&'a self, cx: &'a App) -> (&'a str, &'a crate::palettes::Raw, Option<u32>) {
+        match &self.preview {
+            Some(pv) => (&pv.theme, &pv.raw, pv.accent),
+            None => {
+                let c = &cx.global::<theme::Scheme>().choice;
+                (&c.theme, &c.raw, c.accent)
+            }
+        }
+    }
+
+    /// Why the theme can't be changed in this run: what pinned it
+    /// (`--theme`, `$SYNAPS_THEME`), in a Settings row's short words.
+    pub(crate) fn theme_pin(&self) -> Option<&'static str> {
+        match self.theme_source {
+            theme::Source::Flag => Some("set by --theme for this run"),
+            theme::Source::Env => Some(theme::PIN_THEME_ENV),
+            _ => None,
+        }
+    }
+
+    /// Why the accent can't be changed in this run (`--accent`,
+    /// `$SYNAPS_DESKTOP_ACCENT`).
+    pub(crate) fn accent_pin(&self) -> Option<&'static str> {
+        match self.accent_source {
+            theme::Source::Flag => Some("set by --accent for this run"),
+            theme::Source::Env => Some(theme::PIN_ACCENT_ENV),
+            _ => None,
         }
     }
 
@@ -6954,8 +6936,8 @@ impl AppView {
         self.show_theme(name.to_string(), raw, Some(name), cx);
     }
 
-    /// SYNAPS CONFIG: no picked theme any more (`"theme": null`); the
-    /// theme the TUI's config names, read now, as at launch.
+    /// Follow the Synaps config: no picked theme any more (`"theme":
+    /// null`); the theme the TUI's config names, read now, as at launch.
     pub(crate) fn follow_config(&mut self, cx: &mut Context<Self>) {
         let (name, raw) = self.config_choice();
         self.config_theme = name.clone().into();
@@ -6974,15 +6956,10 @@ impl AppView {
     /// Repaint with a theme and save the choice (`saved`: `None` follows
     /// the config).
     fn show_theme(&mut self, name: String, raw: crate::palettes::Raw, saved: Option<&str>, cx: &mut Context<Self>) {
-        theme::update(cx, |c| {
-            c.theme = name;
-            c.raw = raw;
-        });
+        paint_theme(name, raw, cx);
         self.theme_follows_config = saved.is_none();
-        self.picker_note = None;
-        self.picker_theme = true;
         self.save_app(crate::settings_saved::AppKey::Theme, crate::settings_saved::AppValue::of(saved.map(String::from)), cx);
-        cx.notify();
+        self.views_changed(cx);
     }
 
     /// Ctrl+= / Ctrl+- (`Some(±1)`), Ctrl+0 (`None`): the centre pane's
@@ -7008,17 +6985,6 @@ impl AppView {
     pub(crate) fn show_text_size(&mut self, next: u8, cx: &mut App) {
         theme::update(cx, |c| c.text = next);
         self.text_metrics_changed();
-    }
-
-    pub(crate) fn apply_custom_accent(&mut self, cx: &mut Context<Self>) {
-        let typed = self.hex_input.read(cx).value().to_string();
-        match theme::parse_hex(&typed) {
-            Some(hex) => self.set_accent(Some(hex), cx),
-            None => {
-                self.picker_note = Some("not a colour: use #RRGGBB".into());
-                cx.notify();
-            }
-        }
     }
 
     /// Fold or unfold a side panel (`rail`: the sessions rail, else the
@@ -8191,7 +8157,6 @@ impl AppView {
             || [
                 &self.find_input,
                 &self.name_input,
-                &self.hex_input,
                 &self.limit_input,
                 &self.panes.cur.secret_input,
                 &self.settings_find,
@@ -9421,7 +9386,6 @@ struct Inputs {
     find_input: Entity<InputState>,
     palette_input: Entity<InputState>,
     name_input: Entity<InputState>,
-    hex_input: Entity<InputState>,
     limit_input: Entity<InputState>,
     pub(crate) secret_input: Entity<InputState>,
     settings_find: Entity<InputState>,
@@ -10724,18 +10688,24 @@ impl Render for AppView {
         // from the app's frame; Settings and Usage draw with it. Sampled as
         // `Spatial` (a colour, but Reduced wants it at once: a level change
         // mid-fade ends it); its last frame syncs the kit and text views.
-        if let Some((at, _)) = cx.global::<theme::Scheme>().fading() {
-            let at = at.unwrap_or(self.fx.now());
+        // The text views and the view pane follow only a frame the fade
+        // moved on: told again at the same instant (an app frame drawn
+        // twice in one instant, as a test's inline draws are), they would
+        // draw again for nothing, and the pane's draw would draw the app
+        // again (Ctrl K's theme preview over Settings, PR 11a).
+        if let Some((was, t0)) = cx.global::<theme::Scheme>().fading() {
+            let at = was.unwrap_or(self.fx.now());
             let t = self.fx.shot(Some(at), Duration::ZERO, crate::motion::SLOW, &crate::motion::ease::INOUT, crate::motion::Kind::Spatial);
+            let moved = was.is_none() || t != t0;
             if cx.global::<theme::Scheme>().fade(at, t) {
                 cx.defer(|cx| {
                     theme::settle_fade(cx);
                     cx.refresh_windows();
                 });
-            } else if t < 1. {
+            } else if t < 1. && moved {
                 cx.defer(theme::blend_text);
             }
-            if let Some(k) = self.model.tabs.view() {
+            if let Some(k) = self.model.tabs.view().filter(|_| moved) {
                 let pane = self.pane(k).clone();
                 cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
             }
@@ -11133,8 +11103,8 @@ impl Render for AppView {
                 this.panes.cur.esc_composing = this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
                     && this.panes.cur.composer.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some();
             }))
-            // Esc closes the picker, wherever the focus is; in find it clears
-            // it and leaves it.
+            // Esc closes Settings' open menu, wherever the focus is; in find
+            // it clears it and leaves it.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 // A key releases the pointer lease (blocks.md §6.2), after
                 // it acts.
@@ -11264,20 +11234,16 @@ impl Render for AppView {
                 }
                 // The worker menu from the keyboard: from the session's
                 // thread or a worker's (the composer, the view), never over
-                // the accent picker or the find field.
+                // the find field.
                 if crate::wtabs::is_menu_key(&ev.keystroke)
                     && this.model.tabs.view().is_none()
-                    && !this.picker_open
                     && (this.focus.is_focused(window) || this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window))
                 {
                     cx.stop_propagation();
                     this.menu_key(window, cx);
                     return;
                 }
-                if this.picker_open && ev.keystroke.key == "escape" {
-                    this.close_picker(window, cx);
-                    cx.stop_propagation();
-                } else if ev.keystroke.key == "escape" && !this.esc_ime && this.settings_menu_close(cx) {
+                if ev.keystroke.key == "escape" && !this.esc_ime && this.settings_menu_close(cx) {
                     // Settings' crumb menu, over an open row or a field
                     // being edited: the menu alone (Shady #122 P2-3). Not
                     // an Esc that came in mid composition, in any text field
@@ -11494,13 +11460,6 @@ impl Render for AppView {
             // Drag and drop's targets and preview (split panes step 4).
             .children(drop_layer.into_iter().map(crate::views::over_panes))
             .children(retired)
-            .when(self.picker_open, |d| {
-                d.child(
-                    deferred(self.render_picker(&p, if view.is_some() { Side::Open(0.) } else { right }, cx))
-                        .with_priority(crate::beat::z::PICKER),
-                )
-                .child(deferred(self.bars.picker.bar(crate::scrollbar::Ground::Chrome)).with_priority(crate::beat::z::PICKER))
-            })
             .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
                 d.child(deferred(self.render_gear_menu(rail == Side::Strip, &p, cx)).with_priority(crate::beat::z::GEAR))
             })

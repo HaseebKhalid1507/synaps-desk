@@ -302,6 +302,7 @@ impl AppView {
             Edit::Config(k) => format!("field-{k}").into(),
             Edit::DaemonLabel => "field-daemon-label".into(),
             Edit::DashUrl => "field-dash-url".into(),
+            Edit::Accent => "field-accent".into(),
         };
         // Longer than the field takes: its length, and where to edit it.
         let long = !editing && len > crate::settings_editor::VALUE_CAP;

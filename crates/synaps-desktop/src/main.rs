@@ -1,7 +1,7 @@
 //! Synaps Desktop (GPUI spike): a thin client for the Synaps daemon.
 //!
 //! ```text
-//! synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--accent-picker] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off]
+//! synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off]
 //! synaps-desktop --bench [--profile P --prompt TEXT] [--refresh-hz HZ]
 //! synaps-desktop --bench-tabs [--bench-history FILE] [--refresh-hz HZ]
 //! synaps-desktop --bench-motion [--refresh-hz HZ]
@@ -12,7 +12,7 @@
 //! given (never the default daemon), runs the synthetic scenarios, prints
 //! JSON and exits (watchdog: 30 s). `--offline` shows the synthetic
 //! transport's sessions ([`demo`]). The theme (one of the Synaps TUI's):
-//! `--theme`, else `$SYNAPS_THEME`, else the settings file the in-app picker
+//! `--theme`, else `$SYNAPS_THEME`, else the settings file Settings' Theme row
 //! writes ([`theme::settings_path`]), else `theme =` in the Synaps config,
 //! else nord. The accent override: `--accent`, else
 //! `$SYNAPS_DESKTOP_ACCENT`, else the settings file, else none. The same
@@ -194,7 +194,6 @@ fn main() {
     let mut accent: Option<String> = None;
     let mut theme_flag: Option<String> = None;
     let mut start_session: Option<String> = None;
-    let mut open_picker = false;
     let mut open_palette = None;
     let mut window_size: Option<(f32, f32)> = None;
     let mut dash_flag: Option<String> = None;
@@ -239,7 +238,6 @@ fn main() {
             "--theme" => theme_flag = Some(value(&mut args, "--theme")),
             "--motion" => motion_flag = Some(value(&mut args, "--motion")),
             "--session" => start_session = Some(value(&mut args, "--session")),
-            "--accent-picker" => open_picker = true,
             "--palette" => {
                 open_palette = Some(match value(&mut args, "--palette").as_str() {
                     "goto" => palette::Mode::GoTo,
@@ -275,8 +273,8 @@ fn main() {
             "-h" | "--help" => {
                 let names: Vec<&str> = palettes::THEMES.iter().map(|t| t.0).collect();
                 println!(
-                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--accent-picker] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels]\n\
-                     theme: --theme, else ${}, else the picker's settings file ({}), else `theme =` in the Synaps config, else {}\n\
+                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels]\n\
+                     theme: --theme, else ${}, else the app's settings file ({}), else `theme =` in the Synaps config, else {}\n\
                      themes: {}\n\
                      accent (overrides the theme's \"you\" and focus colours): --accent, else ${}, else the settings file, else none",
                     theme::ENV_THEME,
@@ -442,7 +440,6 @@ fn main() {
                 v.restore_tabs = restore_tabs;
                 v.restore_layout = restore_layout;
                 v.model.favs = favourites::Favourites::new(favs);
-                v.picker_open = open_picker;
                 if let Some(mode) = open_palette {
                     v.open_palette(mode, window, cx);
                 }
