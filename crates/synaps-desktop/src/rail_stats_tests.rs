@@ -1967,9 +1967,10 @@ fn a_hold_is_its_readings_a_first_full(cx: &mut TestAppContext) {
 }
 
 /// P2-3: a pending hold's draw goes with its reading. Out of sight: none
-/// due; back inside the hold, due again, drawn once at its end. The same
-/// session re-attached inside a hold (nothing held after): none due, no
-/// draw after. Detached inside one: the same.
+/// due; back inside the hold, due again, drawn once at its end. The panel
+/// folded inside a hold: none due once the app next changes, no draw. The
+/// same session re-attached inside a hold (nothing held after): none due,
+/// no draw after. Detached inside one: the same.
 #[gpui_kit::test]
 fn a_pending_hold_goes_with_its_reading(cx: &mut TestAppContext) {
     use crate::dial::IDLE;
@@ -2015,6 +2016,21 @@ fn a_pending_hold_goes_with_its_reading(cx: &mut TestAppContext) {
     assert!(fell >= end && fell.saturating_duration_since(end) <= std::time::Duration::from_millis(100), "at its end: {fell:?} {end:?}");
     assert_eq!(since(m, meters(cx, &view)).renders, 1, "its one draw");
     assert!(!holding(cx, &view));
+    heard(cx, w, &view, vec![idle()]);
+    // The panel folded inside a hold (its place not laid out): none due
+    // once the app next changes, and no draw; open past the hold's end,
+    // idle revs.
+    hold(cx);
+    view.update(cx, |v, cx| v.toggle_panel(false, cx));
+    settle(cx, w, 8);
+    assert!(bounds(cx, w, "right-live").is_none(), "the panel folded");
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 8);
+    quiet_after(cx, "the panel folded");
+    view.update(cx, |v, cx| v.toggle_panel(false, cx));
+    settle(cx, w, 8);
+    assert!(bounds(cx, w, "right-live").is_some(), "the panel open");
+    assert_eq!(needle(cx, &view).1, IDLE, "open past the hold's end: idle revs");
     heard(cx, w, &view, vec![idle()]);
     hold(cx);
     reattached(cx, w, &view);
