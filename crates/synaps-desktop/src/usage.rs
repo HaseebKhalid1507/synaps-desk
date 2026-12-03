@@ -887,6 +887,26 @@ impl Stack {
         self
     }
 
+    /// The same series on `axis` (its days among them): a day it has not
+    /// got is a gap.
+    fn onto(mut self, axis: &Arc<[String]>) -> Self {
+        if *self.days == **axis {
+            return self;
+        }
+        let ix: BTreeMap<&str, usize> = axis.iter().enumerate().map(|(i, d)| (d.as_str(), i)).collect();
+        for l in &mut self.series {
+            let mut values = vec![None; axis.len()];
+            for (d, v) in self.days.iter().zip(&l.values) {
+                if let Some(&i) = ix.get(d.as_str()) {
+                    values[i] = *v;
+                }
+            }
+            l.values = values;
+        }
+        self.days = axis.clone();
+        self
+    }
+
     /// The day index `x` (0..1 across the plot) falls on.
     pub fn index_at(&self, x: f32) -> Option<usize> {
         let n = self.days.len();
@@ -935,7 +955,7 @@ pub struct Board {
     pub spend: [Arc<Stack>; 3],
     pub spend_axes: [Axes; 3],
     /// The day request-level data starts (from the host-filtered series),
-    /// as an index into each spend stack's own days.
+    /// as an index into the day axis.
     pub request_ix: [Option<usize>; 3],
     pub prompt: Arc<Stack>,
     pub prompt_axes: Axes,
@@ -1262,6 +1282,15 @@ impl Board {
             .labeled(money, false);
         let by_model = stack_of(&raw.spend_model, |_| true, Some(5), |_, r| r.min(4)).labeled(money, false);
         let by_role = stack_of(&raw.spend_role, |_| true, None, |k, _| if k == "main" { 0 } else { 1 }).labeled(money, false);
+        // One day axis (port spec §1): every day chart on the union of
+        // their days, so a day is one vertical line down the page.
+        let cache_days: Vec<String> = raw.cache.daily.iter().map(|d| d.day.clone()).collect();
+        let lat_days: Vec<String> = raw.latency.daily.iter().map(|d| d.day.clone()).collect();
+        let axis: Arc<[String]> = days_of(
+            [&by_host.days[..], &by_model.days[..], &by_role.days[..], &cache_days, &lat_days].into_iter().flatten().map(String::as_str),
+        )
+        .into();
+        let (by_host, by_model, by_role) = (by_host.onto(&axis), by_model.onto(&axis), by_role.onto(&axis));
         // The host-filtered series say where request-level data starts
         // (`spend_host` is unfiltered: the chips come from it).
         let request_day = raw.spend_model.request_day().or(raw.spend_role.request_day());
@@ -1282,7 +1311,6 @@ impl Board {
             .filter_map(|d| Some((d.read?, d.read? + d.write? + d.fresh_input?)))
             .fold((0u64, 0u64), |(r, a), (x, y)| (r + x, a + y));
         let hit = (all > 0).then(|| 100. * read as f64 / all as f64);
-        let cache_days: Vec<String> = cd.iter().map(|d| d.day.clone()).collect();
         let col = |key: &str, color: usize, f: fn(&CacheDay) -> Option<u64>| {
             let values: Vec<Option<f64>> = cd.iter().map(|d| f(d).map(|v| v as f64)).collect();
             Line { key: key.into(), color, total: values.iter().flatten().sum(), values, label: String::new() }
@@ -1293,7 +1321,8 @@ impl Board {
             max: 0.,
         }
         .finish_bars()
-        .labeled(token_axis, false);
+        .labeled(token_axis, false)
+        .onto(&axis);
         let hit_line = Line {
             key: "hit rate".into(),
             color: 0,
@@ -1307,20 +1336,19 @@ impl Board {
         let depth = [2., 5., 10., 20., 50.].into_iter().find(|s| *s >= worst).unwrap_or(100. - HIT_FLOOR).min(100. - HIT_FLOOR);
         let floor = 100. - depth;
         let hit_below = cd.iter().filter(|d| d.hit_pct.is_some_and(|v| v < floor)).count();
-        let legacy_until = cd.iter().rposition(|d| d.grain == "legacy").map(|i| i + 1);
+        let legacy_until = cd.iter().rfind(|d| d.grain == "legacy").and_then(|d| axis.iter().position(|x| *x == d.day)).map(|i| i + 1);
         let releases = raw
             .cache
             .releases
             .iter()
             .filter_map(|r| {
                 let day = ny_day(r.ts);
-                let i = cache_days.iter().position(|d| *d >= day)?;
+                let i = axis.iter().position(|d| *d >= day)?;
                 (cache_days.first().is_some_and(|f| *f <= day)).then(|| (i, r.tag.clone()))
             })
             .collect();
         // Latency.
         let ld = &raw.latency.daily;
-        let lat_days: Vec<String> = ld.iter().map(|d| d.day.clone()).collect();
         let lat = |key: &str, color: usize, f: fn(&LatencyDay) -> Option<f64>| {
             let values: Vec<Option<f64>> = ld.iter().map(|d| f(d).filter(|v| *v > 0.)).collect();
             Line { key: key.into(), color, total: 0., values, label: String::new() }
@@ -1329,8 +1357,9 @@ impl Board {
         if ld.iter().any(|d| d.ttft_p99.is_some()) {
             ttft_lines.push(lat("p99", 0, |d| d.ttft_p99));
         }
-        let ttft = lines_of(lat_days.clone(), ttft_lines).labeled(secs, true);
-        let total = lines_of(lat_days, vec![lat("p50", 1, |d| d.total_p50), lat("p95", 1, |d| d.total_p95)]).labeled(secs, true);
+        let ttft = lines_of(lat_days.clone(), ttft_lines).labeled(secs, true).onto(&axis);
+        let total =
+            lines_of(lat_days, vec![lat("p50", 1, |d| d.total_p50), lat("p95", 1, |d| d.total_p95)]).labeled(secs, true).onto(&axis);
         let p95 = |s: &Stack| median(s.series.get(1).into_iter().flat_map(|l| l.values.iter().copied()));
         let (ttft_hot, total_hot) = (p95(&ttft).map_or(f64::INFINITY, |m| 2. * m), p95(&total).map_or(f64::INFINITY, |m| 2. * m));
         let sp = &raw.latency.split;
@@ -1474,7 +1503,7 @@ impl Board {
             roles: &roles,
             ingest: &ingest,
         });
-        let hit_stack = lines_of(cache_days, vec![hit_line]).labeled(pct, false);
+        let hit_stack = lines_of(cache_days, vec![hit_line]).labeled(pct, false).onto(&axis);
         let scatter_axes = (
             Axes { scale: Scale::Log(xr.0, xr.1), y: log_ticks(xr.0, xr.1, token_axis), x: Vec::new() },
             Axes { scale: Scale::Log(yr.0, yr.1), y: log_ticks(yr.0, yr.1, secs), x: Vec::new() },
@@ -1531,8 +1560,36 @@ impl Board {
     /// Tokens, Cache and Latency that day's figures; the others keep the
     /// range (`None`).
     pub fn folded_on(&self, band: Band, day: &str) -> Option<Vec<Pair>> {
-        let _ = (band, day);
-        None
+        let get = |s: &Stack, k: usize| s.days.iter().position(|d| d == day).and_then(|i| s.series.get(k)?.values[i]);
+        let tok = |k: usize| get(&self.prompt, k).map(|v| tokens(v as u64)).unwrap_or_else(|| NONE.into());
+        Some(match band {
+            Band::Spend => {
+                let s = &self.spend[0];
+                let mut out: Vec<Pair> =
+                    s.series.iter().enumerate().map(|(k, l)| pair(Some(l.color), l.key.clone(), money_or(get(s, k)))).collect();
+                let known: Vec<f64> = (0..s.series.len()).filter_map(|k| get(s, k)).collect();
+                out.push(pair(None, "total", money_or((!known.is_empty()).then(|| known.iter().sum()))));
+                out
+            }
+            Band::Tokens => self.prompt.series.iter().enumerate().map(|(k, l)| pair(Some(l.color), l.key.clone(), tok(k))).collect(),
+            Band::Cache => vec![
+                pair(Some(0), "hit rate", get(&self.hit, 0).map(pct).unwrap_or_else(|| NONE.into())),
+                pair(None, "rewritten", tok(1)),
+                pair(None, "read", tok(0)),
+            ],
+            Band::Latency => vec![
+                pair(Some(0), "first token p50", secs_or(get(&self.ttft, 0))),
+                pair(None, "p95", secs_or(get(&self.ttft, 1))),
+                pair(Some(1), "total p50", secs_or(get(&self.total, 0))),
+                pair(None, "p95", secs_or(get(&self.total, 1))),
+            ],
+            _ => return None,
+        })
+    }
+
+    /// Whether `day` is on the page's day axis.
+    pub fn has_day(&self, day: &str) -> bool {
+        self.spend[0].days.iter().any(|d| d == day)
     }
 }
 
@@ -1721,7 +1778,8 @@ mod tests {
             .unwrap();
         assert_eq!((day.as_str(), money(v)), ("2026-11-11", "$225.02".to_string()));
         assert!((v - 225.02).abs() < 0.01);
-        assert_eq!(b.ttft.days.iter().position(|d| d == "2026-11-11").map(|i| fixture("all").latency.daily[i].n), Some(Some(633)));
+        assert!(b.ttft.days.iter().any(|d| d == "2026-11-11"));
+        assert_eq!(fixture("all").latency.daily.iter().find(|d| d.day == "2026-11-11").map(|d| d.n), Some(Some(633)));
         // Request-level from 2026-06-12, as the dotted rule, on each stack's own axis.
         for i in 0..3 {
             assert_eq!(b.request_ix[i].map(|ix| b.spend[i].days[ix].as_str()), Some("2026-06-12"), "stack {i}");
@@ -1763,7 +1821,7 @@ mod tests {
         assert!(jade.ttft.series[0].values.iter().any(Option::is_none));
         assert!(jade.ttft.series[0].values.iter().flatten().all(|v| *v > 0.));
         let unknown = Board::build(&fixture("unknown"), Some("unknown"), Range::All, 1_794_654_869_189);
-        assert!(unknown.ttft.days.is_empty());
+        assert!(unknown.ttft.series.iter().all(|l| l.values.iter().all(Option::is_none)), "no latency: every day a gap");
         assert!(unknown.notes.latency.contains("no request-level latency"));
     }
 

@@ -730,7 +730,7 @@ fn usage_in_a_split_keeps_its_board_as_the_session_pane_takes_focus(cx: &mut Tes
     // A resize folds the split: all Usage held goes.
     pg.view.update(cx, |v, _| {
         v.usage.error = Some("held".into());
-        v.usage.hover = Some((crate::usage_view::Chart::Spend, 0));
+        v.usage.hover = Some((crate::usage_view::Chart::Spend, "2026-11-01".into()));
     });
     assert_eq!(pg.view.read_with(cx, |v, _| usage_held(v)), [true; 4]);
     resize_frame(cx, &pg, FOLDS);
@@ -1177,7 +1177,7 @@ fn usage_loads_landing_after_a_fold_or_a_close_bring_nothing_back(cx: &mut TestA
     let hold = |v: &mut crate::app::AppView| {
         v.usage.fetched = Some(std::time::Instant::now());
         v.usage.error = Some("held".into());
-        v.usage.hover = Some((crate::usage_view::Chart::Spend, 0));
+        v.usage.hover = Some((crate::usage_view::Chart::Spend, "2026-11-01".into()));
     };
     // A load under way, its reply held; the fold.
     gate(cx, &pg);

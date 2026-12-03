@@ -51,6 +51,10 @@ pub struct Ink {
     pub warn: Hsla,
     /// A column's median (`ink`).
     pub mark: Hsla,
+    /// The locked day's wash (`focus` at 0.12 on the canvas) and its
+    /// brackets (`focus`).
+    pub locked: Hsla,
+    pub focus: Hsla,
     pub reveal: Reveal,
 }
 
@@ -64,11 +68,52 @@ pub struct DayMark {
     pub land: f32,
 }
 
-/// The marked day's box on a plot of `n` days: left, width, top, height.
+/// The brackets' landing on a lock (port spec §3, Full only): from 5 px
+/// out, closing in 180 ms on `cubic-bezier(.2, .7, .2, 1)`, one play.
+pub const LAND: Duration = Duration::from_millis(180);
+pub const LAND_EASE: gpui_kit::base::motion::Easing = gpui_kit::base::motion::Easing::CubicBezier { x1: 0.2, y1: 0.7, x2: 0.2, y2: 1. };
+const LAND_FROM: f32 = 5.;
+
+/// The marked day's box on a plot of `n` days (left, width, top,
+/// height): its column and 2 px either side, 9 px at least, from 3 px
+/// above the plot to 4 below.
 pub fn day_box(a: &Area, n: usize, i: usize) -> (f32, f32, f32, f32) {
     let col = a.col(n);
-    let x = (a.x + col * i as f32).round();
-    (x, ((a.x + col * (i + 1) as f32).round() - x).max(1.), a.y, a.h)
+    let w = (col.round() + 4.).max(9.);
+    ((a.x + col * i as f32 + col / 2. - w / 2.).round(), w, a.y - 3., a.h + 7.)
+}
+
+/// The marked day's wash, under the data: `focus` at 0.12 locked, at 0.07
+/// the pointer's.
+fn wash(a: &Area, n: usize, mark: Option<DayMark>, out: &mut Vec<Quad>) {
+    if let Some(m) = mark.filter(|m| m.ix < n) {
+        let (x, w, y, h) = day_box(a, n, m.ix);
+        out.push(quad(x, y, w, h, if m.locked { Pen::Locked } else { Pen::Hover }));
+    }
+}
+
+/// Its four corner brackets, over the data: 6 px arms 2 px thick, 2 px
+/// outside the box; `focus` locked (landing: from 5 px out, fading in),
+/// `frame` the pointer's.
+fn brackets(a: &Area, n: usize, mark: Option<DayMark>, out: &mut Vec<Quad>) {
+    let Some(m) = mark.filter(|m| m.ix < n) else { return };
+    let (x, w, y, h) = day_box(a, n, m.ix);
+    let land = m.land.clamp(0., 1.);
+    let d = LAND_FROM * (1. - land);
+    let pen = if m.locked { Pen::Focus } else { Pen::Frame };
+    let (l, r, t, b) = (x - 2. - d, x + w + d, y - 2. - d, y + h + d);
+    for q in [
+        quad(l, t, 6., 2., pen),
+        quad(l, t, 2., 6., pen),
+        quad(r - 4., t, 6., 2., pen),
+        quad(r, t, 2., 6., pen),
+        quad(l, b - 4., 2., 6., pen),
+        quad(l, b, 6., 2., pen),
+        quad(r, b - 4., 2., 6., pen),
+        quad(r - 4., b, 6., 2., pen),
+    ] {
+        out.push(if land < 1. { faded(q, land) } else { q });
+    }
 }
 
 /// What a quad is painted with, resolved through [`Ink`] at paint.
@@ -188,15 +233,6 @@ fn grid(a: &Area, ticks: &[f32], out: &mut Vec<Quad>) {
     out.push(quad(a.x, a.bottom() - 1., a.w, 1., Pen::Grid));
 }
 
-/// The pointer's day: a wash over its column.
-fn hover(a: &Area, n: usize, ix: Option<usize>, out: &mut Vec<Quad>) {
-    if let Some(i) = ix.filter(|&i| i < n) {
-        let col = a.col(n);
-        let x = (a.x + col * i as f32).round();
-        out.push(quad(x, a.y, ((a.x + col * (i + 1) as f32).round() - x).max(1.), a.h, Pen::Hover));
-    }
-}
-
 /// Stacked daily bars from 0 to `s.max`; `ticks`: the y rules (0..1);
 /// `request_ix`: a dotted rule where request-level data starts.
 pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], mark: Option<DayMark>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
@@ -206,7 +242,7 @@ pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], mark: Option<DayMark>, reque
     if n == 0 || s.max <= 0. {
         return out;
     }
-    hover(&a, n, mark.map(|m| m.ix), &mut out);
+    wash(&a, n, mark, &mut out);
     let col = a.col(n);
     let bw = bar_w(col);
     for i in 0..n {
@@ -236,6 +272,7 @@ pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], mark: Option<DayMark>, reque
             y += 5.;
         }
     }
+    brackets(&a, n, mark, &mut out);
     out
 }
 
@@ -261,7 +298,7 @@ pub fn plot_miss(
     }
     out.push(quad(a.x, a.y, a.w, 1., Pen::Frame));
     let Some(line) = s.series.first().filter(|_| n > 0) else { return out };
-    hover(&a, n, mark.map(|m| m.ix), &mut out);
+    wash(&a, n, mark, &mut out);
     let col = a.col(n);
     let bw = bar_w(col);
     for &m in marks.iter().filter(|&&m| m < n) {
@@ -283,6 +320,7 @@ pub fn plot_miss(
         };
         out.push(quad(bar_x(&a, col, i, bw), a.y + 1., bw, h, pen));
     }
+    brackets(&a, n, mark, &mut out);
     out
 }
 
@@ -297,7 +335,7 @@ pub fn plot_whisk(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, mar
     let mut out = Vec::new();
     grid(&a, ticks, &mut out);
     let Some(p50) = s.series.first().filter(|_| n > 0) else { return out };
-    hover(&a, n, mark.map(|m| m.ix), &mut out);
+    wash(&a, n, mark, &mut out);
     let (p95, p99) = (s.series.get(1), s.series.get(2));
     let col = a.col(n);
     let bw = (col * 0.56).round().clamp(3., 13.);
@@ -322,6 +360,7 @@ pub fn plot_whisk(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, mar
         }
         out.push(quad(x, y50 - 1., bw, 3., pen));
     }
+    brackets(&a, n, mark, &mut out);
     out
 }
 
@@ -343,7 +382,7 @@ pub fn plot_lanes(a: Area, s: &Stack, mark: Option<DayMark>, pad: f32, reveal: R
     if k == 0 {
         return out;
     }
-    hover(&a, n, mark.map(|m| m.ix), &mut out);
+    wash(&a, n, mark, &mut out);
     let lh = lane_h(a.h, k);
     let col = a.col(n);
     let bw = bar_w(col);
@@ -366,6 +405,7 @@ pub fn plot_lanes(a: Area, s: &Stack, mark: Option<DayMark>, pad: f32, reveal: R
             out.push(quad(bar_x(&a, col, i, bw), base - h, bw, h, Pen::Series(l.color.min(5))));
         }
     }
+    brackets(&a, n, mark, &mut out);
     out
 }
 
@@ -403,8 +443,9 @@ fn color(ink: &Ink, q: &Quad) -> Hsla {
         Pen::Series(i) => ink.series[i.min(5)],
         Pen::Grid => ink.grid,
         Pen::Rule => ink.rule,
-        Pen::Hover | Pen::Locked => ink.hover,
-        Pen::Focus => ink.frame,
+        Pen::Hover => ink.hover,
+        Pen::Locked => ink.locked,
+        Pen::Focus => ink.focus,
         Pen::Frame => ink.frame,
         Pen::Warn => ink.warn,
         Pen::Mark => ink.mark,

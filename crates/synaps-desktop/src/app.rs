@@ -11265,6 +11265,13 @@ impl Render for AppView {
                     }
                     cx.stop_propagation();
                     this.views_changed(cx);
+                } else if ev.keystroke.key == "escape"
+                    && !this.esc_ime
+                    && this.model.tabs.view() == Some(crate::tabs::Kind::Usage)
+                    && this.usage_unlock(cx)
+                {
+                    // Usage's locked day released (port spec §3).
+                    cx.stop_propagation();
                 } else if ev.keystroke.key == "escape" && this.find_input.read(cx).focus_handle(cx).is_focused(window) {
                     this.find_input.update(cx, |s, cx| s.set_value("", window, cx));
                     this.find.clear();

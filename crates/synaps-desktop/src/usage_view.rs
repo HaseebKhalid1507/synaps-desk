@@ -94,9 +94,12 @@ pub(crate) struct UsageUi {
     /// The host chips last seen.
     pub chips: Vec<String>,
     pub fetched: Option<Instant>,
-    pub hover: Option<(Chart, usize)>,
-    /// The day locked (a date on the page's one day axis).
+    /// The day under the pointer (a date on the page's one day axis), and
+    /// the chart it is over (leaving that chart clears it).
+    pub hover: Option<(Chart, String)>,
+    /// The day locked, and when its brackets began to land.
     pub lock: Option<String>,
+    pub locked_at: Option<Instant>,
     pub scroll: ScrollHandle,
     /// A selection made while a load ran: loaded after it.
     pub queued: bool,
@@ -134,6 +137,7 @@ impl UsageUi {
             fetched: None,
             hover: None,
             lock: None,
+            locked_at: None,
             scroll: ScrollHandle::new(),
             queued: false,
             #[cfg(test)]
@@ -494,6 +498,8 @@ fn ink(p: &Palette) -> Ink {
         grid: p.line,
         rule: p.dim,
         hover: crate::theme::mix_hsla(p.canvas, p.focus, 0.07),
+        locked: crate::theme::mix_hsla(p.canvas, p.focus, 0.12),
+        focus: p.focus,
         frame: p.frame,
         warn: p.warn_mark,
         mark: p.ink,
@@ -516,7 +522,9 @@ fn plus_minus(plus: bool, p: &Palette) -> Div {
 fn fold_line(band: Band, range: Option<&str>, pairs: &[Pair], p: &Palette) -> Div {
     let mut row = h_flex().flex_wrap().gap_x(px(16.)).items_center().min_h(px(20.));
     if let Some(r) = range {
-        row = row.child(display(usage::tracked(r), 12., p.prose).line_height(px(20.)));
+        let r = usage::tracked(r);
+        let said = format!("usage-line {} @{r}", band.key());
+        row = row.child(display(r, 12., p.prose).line_height(px(20.)).debug_selector(move || said.clone()));
     }
     for x in pairs {
         let sq = x.square.map(|i| swatch(if i == usage::WARN { p.warn_mark } else { p.series(i) }));
@@ -630,30 +638,66 @@ impl AppView {
         chart::Reveal { at: at.filter(|_| t < 1.).map(|a| (a, self.fx.now())) }
     }
 
-    fn usage_hover(&mut self, c: Chart, ix: Option<usize>, cx: &mut Context<Self>) {
-        let h = ix.map(|i| (c, i));
-        if self.usage.hover != h && (h.is_some() || self.usage.hover.is_some_and(|x| x.0 == c)) {
+    /// The pointer over chart `c`'s `day` (none: it left `c`): every chart
+    /// and readout shows that day (port spec §3).
+    fn usage_hover(&mut self, c: Chart, day: Option<String>, cx: &mut Context<Self>) {
+        let h = day.map(|d| (c, d));
+        if self.usage.hover != h && (h.is_some() || self.usage.hover.as_ref().is_some_and(|x| x.0 == c)) {
             self.usage.hover = h;
             self.views_changed(cx);
         }
     }
 
-    fn hovered(&self, c: Chart) -> Option<usize> {
-        self.usage.hover.filter(|h| h.0 == c).map(|h| h.1)
+    /// A day clicked: locked, its brackets landing (at Full); the locked
+    /// day clicked again, released.
+    fn usage_lock(&mut self, day: String, cx: &mut Context<Self>) {
+        let again = self.usage.lock.as_deref() == Some(day.as_str());
+        self.usage.lock = (!again).then_some(day);
+        self.usage.locked_at = (!again).then(|| self.fx.now());
+        self.usage.hover = None;
+        self.views_changed(cx);
+    }
+
+    /// Escape: the lock released. Whether there was one.
+    pub(crate) fn usage_unlock(&mut self, cx: &mut Context<Self>) -> bool {
+        let had = self.usage.lock.take().is_some();
+        if had {
+            self.views_changed(cx);
+        }
+        had
     }
 
     /// The day under the pointer, on any day chart.
     pub(crate) fn usage_pointed(&self) -> Option<&str> {
-        None
+        self.usage.hover.as_ref().map(|h| h.1.as_str())
     }
 
-    /// The day marked on chart `c`.
-    fn mark(&self, c: Chart) -> Option<chart::DayMark> {
-        self.hovered(c).map(|ix| chart::DayMark { ix, locked: false, land: 1. })
+    /// The day the page shows: the pointer's, else the one locked.
+    fn usage_day(&self) -> Option<&str> {
+        self.usage_pointed().or(self.usage.lock.as_deref())
     }
 
-    /// A board landed: drawn.
+    /// The day marked on a chart of `s`'s days: locked (no pointer, or the
+    /// pointer on the lock), its brackets landing; or the pointer's.
+    fn mark(&self, s: &Stack) -> Option<chart::DayMark> {
+        let day = self.usage_day()?;
+        let ix = s.days.iter().position(|d| d == day)?;
+        let locked = self.usage.lock.is_some() && (self.usage.hover.is_none() || self.usage_pointed() == self.usage.lock.as_deref());
+        let land = if locked {
+            self.fx.shot(self.usage.locked_at, std::time::Duration::ZERO, chart::LAND, &chart::LAND_EASE, crate::motion::Kind::Spatial)
+        } else {
+            1.
+        };
+        Some(chart::DayMark { ix, locked, land })
+    }
+
+    /// A board landed: drawn; a lock whose day it has not got released,
+    /// the pointer's day forgotten.
     pub(crate) fn set_usage_board(&mut self, board: Arc<Board>, cx: &mut Context<Self>) {
+        if self.usage.lock.as_deref().is_some_and(|d| !board.has_day(d)) {
+            self.usage.lock = None;
+        }
+        self.usage.hover = None;
         self.usage.board = Some(board);
         self.views_changed(cx);
     }
@@ -686,9 +730,17 @@ impl AppView {
         let (stack, spot) = (s.clone(), self.usage.spot(c));
         area.id(("plot", c as usize))
             .debug_selector(move || format!("usage-plot {}", c.key()))
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                let ix = chart::day_at(&spot, &stack, ev.position.x);
-                this.usage_hover(c, ix, cx);
+            .on_mouse_move(cx.listener({
+                let (stack, spot) = (stack.clone(), spot.clone());
+                move |this, ev: &MouseMoveEvent, _, cx| {
+                    let day = chart::day_at(&spot, &stack, ev.position.x).map(|i| stack.days[i].clone());
+                    this.usage_hover(c, day, cx);
+                }
+            }))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if let Some(i) = chart::day_at(&spot, &stack, ev.position().x) {
+                    this.usage_lock(stack.days[i].clone(), cx);
+                }
             }))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if !*hovered {
@@ -702,7 +754,7 @@ impl AppView {
     /// not add up its last known day: formatted once per load). It is also
     /// the legend; `extra`: what the hovered day adds (a release).
     fn readout(&self, c: Chart, s: &Stack, fmt: fn(f64) -> String, total_label: &str, extra: Option<&str>, p: &Palette) -> AnyElement {
-        let day = self.hovered(c).filter(|&i| i < s.days.len());
+        let day = self.usage_day().and_then(|d| s.days.iter().position(|x| x == d));
         let mut row = h_flex().flex_wrap().gap_x(px(16.)).items_center().min_h(px(20.));
         row = row.child(display(day.map(|i| usage::day_label(&s.days[i])).unwrap_or_else(|| total_label.to_string()), 12., p.prose));
         for l in &s.series {
@@ -788,9 +840,16 @@ impl AppView {
             (Band::Who, "W H O   S P E N T   I T", &f.who, true),
             (Band::Sessions, "S E S S I O N S", &f.sessions, true),
         ];
+        // Spend, Tokens, Cache and Latency folded follow the day shown.
+        let day = self.usage_day().map(|d| (d, usage::day_label(d)));
         for (id, title, pairs, ranged) in history {
+            let on = day.as_ref().and_then(|(d, label)| Some((b.folded_on(id, d)?, label.as_str())));
             let parts = if shut(id) {
-                Err(fold_line(id, ranged.then_some(range), pairs, p).into_any_element())
+                Err(match &on {
+                    Some((pairs, label)) => fold_line(id, Some(label), pairs, p),
+                    None => fold_line(id, ranged.then_some(range), pairs, p),
+                }
+                .into_any_element())
             } else {
                 Ok(match id {
                     Band::Spend => self.spend(&b, lay, p, cx),
@@ -957,7 +1016,6 @@ impl AppView {
             out = out.child(item.hover(|d| d.text_color(p.ink)).debug_selector(move || format!("spend-by {label}")).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.usage.by = by;
-                    this.usage.hover = None;
                     this.views_changed(cx);
                 },
             )));
@@ -1174,7 +1232,7 @@ impl AppView {
         };
         let (s, axes) = (&b.spend[by], &b.spend_axes[by]);
         let controls = self.spend_switch(lay, p, cx);
-        let bars = chart::bars(s.clone(), ink, axes.fracs(), self.mark(Chart::Spend), b.request_ix[by], self.usage.spot(Chart::Spend));
+        let bars = chart::bars(s.clone(), ink, axes.fracs(), self.mark(s), b.request_ix[by], self.usage.spot(Chart::Spend));
         let range_label = format!("{} total", b.range.label());
         let body = v_flex()
             .gap(px(8.))
@@ -1190,7 +1248,7 @@ impl AppView {
     fn tokens(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         let reveal = self.usage_reveal();
         let s = b.prompt.clone();
-        let hovered = self.mark(Chart::Prompt);
+        let hovered = self.mark(&s);
         let lanes = {
             let s = s.clone();
             chart::plot(
@@ -1249,7 +1307,7 @@ impl AppView {
     fn cache(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
         let hit = b.hit.clone();
-        let hovered = self.mark(Chart::Hit);
+        let hovered = self.mark(&hit);
         let (scale, ticks, legacy) = (b.hit_axes.scale, b.hit_axes.fracs(), b.legacy_until);
         let marks: Vec<usize> = b.releases.iter().map(|r| r.0).collect();
         let plot = {
@@ -1333,7 +1391,7 @@ impl AppView {
     fn latency(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
         let one = |c: Chart, s: &Arc<Stack>, axes: &Axes, hot: f64, label: &'static str| {
-            let (stack, scale, ticks, hovered, reveal) = (s.clone(), axes.scale, axes.fracs(), self.mark(c), ink.reveal);
+            let (stack, scale, ticks, hovered, reveal) = (s.clone(), axes.scale, axes.fracs(), self.mark(s), ink.reveal);
             let body =
                 chart::plot(move |a| chart::plot_whisk(a, &stack, scale, &ticks, hot, hovered, reveal), ink, Some(self.usage.spot(c)));
             v_flex()

@@ -1885,7 +1885,7 @@ impl AppView {
                 Some(board) => {
                     self.usage.error = None;
                     self.usage.clear_paths();
-                    self.usage.board = Some(std::sync::Arc::new(board));
+                    self.set_usage_board(std::sync::Arc::new(board), cx);
                 }
                 None => self.usage.error = Some("offline: no synaps-dash".into()),
             }
@@ -1937,9 +1937,8 @@ impl AppView {
                                         }
                                     }
                                     v.usage.error = None;
-                                    v.usage.hover = None;
                                     v.usage.clear_paths();
-                                    v.usage.board = Some(board);
+                                    v.set_usage_board(board, cx);
                                     v.dash.today = today;
                                 }
                                 Err(e) => {
