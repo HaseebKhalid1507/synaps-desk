@@ -2669,7 +2669,8 @@ mod tests {
             .sum();
         assert!(!m.whole && (m.spent.unwrap() - known).abs() < 1e-6, "what is known, said to be part: {:?}", m.spent);
         assert_eq!((m.rate.is_some(), m.projected), (true, None), "no forecast from part of the month");
-        assert_eq!(m.pace(Some(known * 10.)).unwrap().state, PaceState::Unknown, "never under on part of it");
+        let p = m.pace(Some(known * 10.)).unwrap();
+        assert_eq!((p.state, p.allowance), (PaceState::Unknown, None), "never under, no allowance, on part of it");
         let p = m.pace(Some(known / 2.)).unwrap();
         assert_eq!((p.state, p.allowance, p.limit_day), (PaceState::Over, Some(0.), None), "past it on what is known");
     }
@@ -2775,6 +2776,7 @@ mod tests {
             "7500,",
             "1,2345",
             "12,34,567",
+            "1234,567",
             "1,000,00",
             "7.",
             ".5",
