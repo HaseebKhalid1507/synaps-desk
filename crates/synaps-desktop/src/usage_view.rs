@@ -493,6 +493,29 @@ fn ring(focus: FocusHandle, color: Hsla, out: (f32, f32, f32), at: Option<Record
         .into_any_element()
 }
 
+/// `items` in rows of `across`, each `w` wide, 16 px apart, rows `gap`
+/// apart: explicit rows, so an exact fit never wraps one short.
+fn rows(items: Vec<Div>, across: usize, w: f32, gap: f32) -> Div {
+    let mut out = v_flex().gap(px(gap));
+    let mut items = items.into_iter().peekable();
+    while items.peek().is_some() {
+        out = out.child(h_flex().items_start().gap(px(16.)).children(items.by_ref().take(across.max(1)).map(|i| i.w(px(w)).flex_none())));
+    }
+    out
+}
+
+/// How many across, each at least `min` wide, 16 px apart, in `inner`;
+/// and each one's width.
+fn across(inner: f32, min: f32, most: usize) -> (usize, f32) {
+    let n = (((inner + 16.) / (min + 16.)).floor() as usize).clamp(1, most);
+    (n, ((inner - 16. * (n - 1) as f32) / n as f32).floor())
+}
+
+/// A label cut to its column, with an ellipsis (as the mock's `dt`).
+fn label(text: &str, p: &Palette) -> Div {
+    cap(usage::tracked(text), p).w_full().overflow_hidden().text_ellipsis()
+}
+
 /// Pressed or not, for assistive technology.
 fn toggled(on: bool) -> Toggled {
     if on { Toggled::True } else { Toggled::False }
@@ -1273,11 +1296,9 @@ impl AppView {
     /// Spend's aside (port spec §2 `spend`): the now figures two across,
     /// each over its last 14 days.
     fn now_figures(&self, b: &Board, lay: &Lay, p: &Palette) -> AnyElement {
-        let inner = lay.aside_inner();
-        let across = if lay.narrow { ((inner + 16.) / 144.).floor().clamp(2., 6.) } else { 2. };
-        let w = ((inner - 16. * (across - 1.)) / across).floor();
+        let (n, w) = if lay.narrow { across(lay.aside_inner(), 128., 6) } else { across(lay.aside_inner(), 0., 2) };
         let allowance = b.month.pace(self.panels.usage_limit.map(f64::from)).map(|x| x.allowance).filter(|a| *a > 0.);
-        let mut grid = h_flex().flex_wrap().items_start().gap_x(px(16.)).gap_y(px(16.));
+        let mut figures = Vec::new();
         for f in &b.now {
             let note = match (f.label, f.n, allowance) {
                 ("burn", Some(burn), Some(a)) => format!("{:.1}× allowance", burn / (a / 24.)),
@@ -1290,17 +1311,17 @@ impl AppView {
                 let h = v.filter(|v| *v > 0.).map_or(0., |v| (v / top * 18.).round().max(2.) as f32);
                 strip = strip.child(div().flex_1().min_w(px(2.)).h(px(h)).bg(p.s1));
             }
-            grid = grid.child(
+            figures.push(
                 v_flex()
-                    .w(px(w))
+                    .min_w_0()
                     .gap(px(2.))
-                    .child(cap(usage::tracked(f.label), p))
+                    .child(label(f.label, p))
                     .child(display(f.value.clone(), 22., p.ink).line_height(px(26.)).debug_selector(move || said.clone()))
                     .when(!f.strip.is_empty(), |d| d.child(strip))
                     .child(mono(note, 12., p.dim).line_height(px(16.))),
             );
         }
-        grid.into_any_element()
+        rows(figures, n, w, 16.).into_any_element()
     }
 
     /// Budget (port spec §2 `budget`): the month to date against the
@@ -1322,7 +1343,12 @@ impl AppView {
             .child(div().size(px(8.)).flex_none().bg(color))
             .child(display(usage::tracked(state), 12., color).line_height(px(16.)))
             .debug_selector(move || format!("usage-budget-state {state}"));
-        let controls = v_flex().gap(px(12.)).items_start().child(state).child(self.limit_edit(pace.is_some(), p, cx)).into_any_element();
+        let edit = self.limit_edit(pace.is_some(), p, cx);
+        let controls = if lay.narrow {
+            h_flex().gap(px(16.)).items_center().child(state).child(edit).into_any_element()
+        } else {
+            v_flex().gap(px(12.)).items_start().child(state).child(edit).into_any_element()
+        };
         // The month's figure, then the pace plot.
         let spent = usage::money(m.spent);
         let (sub, said) = match &pace {
@@ -1375,7 +1401,7 @@ impl AppView {
             v_flex()
                 .gap(px(2.))
                 .min_w_0()
-                .child(cap(usage::tracked(label), p))
+                .child(self::label(label, p))
                 .child(
                     display(value, 18., if warn { p.warn } else { p.ink })
                         .line_height(px(24.))
@@ -1407,19 +1433,13 @@ impl AppView {
                 format!("{} over · limit hit {}", usage::dollars(m.projected - x.limit), x.limit_day.clone().unwrap_or_default())
             }
             Some(x) => format!("{} to spare", usage::dollars(x.limit - m.projected)),
-            None => "at the last seven days' pace".into(),
+            None => "the last 7 days' pace".into(),
         };
         facts.push(fact(if over { "projected" } else { "on course for" }, usage::money(m.projected), ends, over));
-        let inner = lay.aside_inner();
-        let across = if lay.narrow { ((inner + 16.) / 134.).floor().clamp(2., 4.) } else { 2. };
-        let fw = ((inner - 16. * (across - 1.)) / across).floor();
-        let mut aside = h_flex().flex_wrap().items_start().gap_x(px(16.)).gap_y(px(12.));
-        for f in facts {
-            aside = aside.child(f.w(px(fw)));
-        }
-        let note = "The limit is yours, for all hosts together. Spend is API-equivalent at list price, without compaction calls \
-                    (not in the api-log). A brick is a day, split by host; the projection carries the last seven full days to the \
-                    month's end.";
+        let (n, w) = if lay.narrow { across(lay.aside_inner(), 118., 4) } else { across(lay.aside_inner(), 0., 2) };
+        let aside = rows(facts, n, w, 12.);
+        let note = "For all hosts, at list price (compaction calls are not in the api-log). A brick is a day, split by host; \
+                    the projection carries the last seven full days on.";
 
         Parts { controls: Some(controls), note: Some(note.into()), body, aside: Some(aside.into_any_element()) }
     }
