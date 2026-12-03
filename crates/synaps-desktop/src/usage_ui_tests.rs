@@ -411,13 +411,14 @@ pub(super) fn marked(cx: &mut TestAppContext, w: AnyWindowHandle, s: Stop) -> bo
 /// box (its edges on the box's edges).
 pub(super) fn ringed(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
     let at = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
-    let ring = cx.update(|cx| crate::usage_view::ring_color(&crate::theme::palette(cx)));
+    let p = cx.update(|cx| crate::theme::palette(cx));
+    let rings = [crate::usage_view::ring_color(&p, p.canvas), crate::usage_view::ring_color(&p, p.raised)];
     cx.update_window(w, |_, window, _| {
         let s = window.scale_factor();
         let near = |a: f32, b: Pixels| (a / s - f32::from(b)).abs() < 0.5;
         window.painted_quads().iter().any(|q| {
             let e = &q.border_widths;
-            q.border_color == ring
+            rings.contains(&q.border_color)
                 && [e.top, e.right, e.bottom, e.left].iter().all(|x| (x.as_f32() / s - 1.).abs() < 0.01)
                 && near(q.bounds.origin.x.as_f32(), at.origin.x)
                 && near(q.bounds.origin.y.as_f32(), at.origin.y)

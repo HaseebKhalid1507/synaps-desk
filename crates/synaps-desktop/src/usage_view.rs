@@ -455,7 +455,7 @@ fn hollow(p: &Palette) -> Div {
 /// The keyboard's focus on a chip, a switch button or a row: a 1 px ring
 /// inside its box, the accent at 60 % on the canvas (the selection keeps
 /// its 2 px `focus` mark).
-pub(crate) fn ring_color(p: &Palette) -> Hsla {
+pub(crate) fn ring_color(p: &Palette, _on: Hsla) -> Hsla {
     crate::theme::mix_hsla(p.canvas, p.focus, 0.6)
 }
 
@@ -1082,7 +1082,7 @@ impl AppView {
             } else {
                 (item.pl(px(10.)).border_l_2().border_color(bar), (0., 2., 0.))
             };
-            let item = item.child(ring(s.stop(stop).clone(), ring_color(p), out_by, Some(at)));
+            let item = item.child(ring(s.stop(stop).clone(), ring_color(p, p.canvas), out_by, Some(at)));
             out = out.child(item.hover(|d| d.text_color(p.ink)).debug_selector(move || format!("spend-by {label}")).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.usage.by = by;
@@ -1110,7 +1110,7 @@ impl AppView {
                 .border_color(if on { p.focus } else { gpui_kit::transparent_black() })
                 .cursor_pointer()
                 .child(display(label, 12., if on { p.ink } else { p.dim }))
-                .when_some(focus, |d, f| d.child(ring(f.clone(), ring_color(p), (0., 0., 2.), None)))
+                .when_some(focus, |d, f| d.child(ring(f.clone(), ring_color(p, p.canvas), (0., 0., 2.), None)))
                 .hover(|d| d.text_color(p.ink))
         };
         let stops = &self.usage_stops;
@@ -1274,13 +1274,43 @@ impl AppView {
             SpendBy::Model => 1,
             SpendBy::Role => 2,
         };
-        let (s, axes) = (&b.spend[by], &b.spend_axes[by]);
+        let s = &b.spend[by];
+        // The allowance a day ruled across, on a scale that reaches it.
+        let allowance = b.month.pace(self.panels.usage_limit.map(f64::from)).and_then(|x| x.allowance);
+        let rule = usage::spend_rule(self.usage.host.is_none(), b.range, allowance);
+        let ruled;
+        let (axes, top) = match rule {
+            Some(a) => {
+                let top = s.max.max(a * 1.08);
+                ruled = usage::Axes::linear_to(s, top, usage::money);
+                (&ruled, top)
+            }
+            None => (&b.spend_axes[by], s.max),
+        };
+        let sc = chart::BarScale { top, ticks: axes.fracs(), rule: rule.map(|a| (a / top) as f32) };
         let controls = self.spend_switch(lay, p, cx);
-        let bars = chart::bars(s.clone(), ink, axes.fracs(), self.mark(s), b.request_ix[by], self.usage.spot(Chart::Spend));
+        let bars = chart::bars(s.clone(), ink, sc, self.mark(s), b.request_ix[by], self.usage.spot(Chart::Spend));
         let range_label = format!("{} total", b.range.label());
+        let key = rule.map(|a| {
+            let text = format!("ALLOWANCE {} A DAY", usage::money(a));
+            let said = text.clone();
+            h_flex()
+                .flex_none()
+                .gap(px(8.))
+                .items_center()
+                .h(px(20.))
+                .child(div().w(px(14.)).h(px(1.)).bg(p.warn_mark))
+                .child(mono(text, 12., p.warn).line_height(px(16.)))
+                .debug_selector(move || format!("usage-spend-allowance {said}"))
+        });
+        let head = h_flex()
+            .items_start()
+            .gap(px(16.))
+            .child(div().flex_1().min_w_0().child(self.readout(Chart::Spend, s, usage::money, &range_label, None, p)))
+            .children(key);
         let body = v_flex()
             .gap(px(8.))
-            .child(self.readout(Chart::Spend, s, usage::money, &range_label, None, p))
+            .child(head)
             .child(self.plot(Chart::Spend, s, H_SPEND, axes, bars.into_any_element(), p, cx))
             .when(b.request_ix[by].is_some(), |d| d.child(mono("┊ request-level from here (the dotted rule)", 12., p.dim)))
             .into_any_element();
@@ -1297,7 +1327,7 @@ impl AppView {
     /// each over its last 14 days.
     fn now_figures(&self, b: &Board, lay: &Lay, p: &Palette) -> AnyElement {
         let (n, w) = if lay.narrow { across(lay.aside_inner(), 128., 6) } else { across(lay.aside_inner(), 0., 2) };
-        let allowance = b.month.pace(self.panels.usage_limit.map(f64::from)).map(|x| x.allowance).filter(|a| *a > 0.);
+        let allowance = b.month.pace(self.panels.usage_limit.map(f64::from)).and_then(|x| x.allowance).filter(|a| *a > 0.);
         let mut figures = Vec::new();
         for f in &b.now {
             let note = match (f.label, f.n, allowance) {
@@ -1336,6 +1366,7 @@ impl AppView {
             Some(PaceState::Under) => ("under pace", p.ok),
             Some(PaceState::Heading) => ("on course to go over", p.warn),
             Some(PaceState::Over) => ("over the limit", p.err),
+            Some(PaceState::Unknown) => ("pace not known", p.dim),
         };
         let state = h_flex()
             .gap(px(8.))
@@ -1350,19 +1381,21 @@ impl AppView {
             v_flex().gap(px(12.)).items_start().child(state).child(edit).into_any_element()
         };
         // The month's figure, then the pace plot.
-        let spent = usage::money(m.spent);
+        let spent = m.spent.map_or_else(|| NONE.to_string(), usage::money);
+        // Some of it not known: what is, said to be part.
+        let part = if m.whole || m.spent.is_none() { "" } else { " · some spend not known" };
         let (sub, said) = match &pace {
             Some(x) => (
                 format!(
-                    "of {} · {} · day {} of {} · all hosts",
+                    "of {} · {} · day {} of {} · all hosts{part}",
                     usage::money(x.limit),
-                    usage::pct(m.spent / x.limit * 100.),
+                    m.spent.map_or_else(|| NONE.to_string(), |s| usage::pct(s / x.limit * 100.)),
                     m.dom,
                     m.days
                 ),
                 format!("usage-budget limit={}", usage::money(x.limit)),
             ),
-            None => (format!("day {} of {} · all hosts", m.dom, m.days), "usage-budget day".to_string()),
+            None => (format!("day {} of {} · all hosts{part}", m.dom, m.days), "usage-budget day".to_string()),
         };
         let big = h_flex()
             .flex_wrap()
@@ -1374,7 +1407,7 @@ impl AppView {
         let w = lay.instrument(true).floor();
         let pin = chart::PaceIn {
             bricks: m.bricks.iter().map(|x| x.parts.clone()).collect(),
-            spent: m.spent,
+            spent: m.spent.unwrap_or(0.),
             projected: m.projected,
             limit: pace.as_ref().map(|x| (x.limit, x.even)),
         };
@@ -1394,8 +1427,8 @@ impl AppView {
             plot = plot.child(if l.ends { t.right(px(w - l.x)) } else { t.left(px(l.x)) });
         }
         let body = v_flex().gap(px(12.)).child(big).child(plot).into_any_element();
-        // The aside: the burn, today, the allowance, where it ends.
-        let burn = b.now.iter().find(|f| f.label == "burn");
+        // The aside: every host's burn, today, the allowance, where it ends.
+        let burn = b.budget_burn;
         let fact = |label: &'static str, value: String, note: String, warn: bool| {
             let (v, n) = (value.clone(), note.clone());
             v_flex()
@@ -1416,26 +1449,35 @@ impl AppView {
                     )
                 })
         };
-        let burn_note = match (burn.and_then(|f| f.n), pace.as_ref().map(|x| x.allowance).filter(|a| *a > 0.)) {
+        let burn_note = match (burn, pace.as_ref().and_then(|x| x.allowance).filter(|a| *a > 0.)) {
             (Some(v), Some(a)) => format!("{:.1}× the allowance", v / (a / 24.)),
             _ => String::new(),
         };
         let mut facts = vec![
-            fact("burn, last hour", burn.map_or_else(|| NONE.into(), |f| f.value.clone()), burn_note, false),
-            fact("today so far", usage::money(m.bricks.last().map_or(0., |x| x.v)), String::new(), false),
+            fact("burn, last hour", burn.map_or_else(|| NONE.into(), |v| format!("{}/h", usage::money(v))), burn_note, false),
+            fact("today so far", m.bricks.last().and_then(|x| x.v).map_or_else(|| NONE.into(), usage::money), String::new(), false),
         ];
-        let over = pace.as_ref().is_some_and(|x| m.projected > x.limit);
+        let over = pace.as_ref().zip(m.projected).is_some_and(|(x, v)| v > x.limit);
         if let Some(x) = &pace {
-            facts.push(fact("allowance", format!("{}/day", usage::money(x.allowance)), "to end under the limit".into(), false));
+            let (value, note) = match x.allowance {
+                Some(a) => (format!("{}/day", usage::money(a)), "to end under the limit"),
+                None => (NONE.into(), "spend not known"),
+            };
+            facts.push(fact("allowance", value, note.into(), false));
         }
-        let ends = match &pace {
-            Some(x) if over => {
-                format!("{} over · limit hit {}", usage::dollars(m.projected - x.limit), x.limit_day.clone().unwrap_or_default())
+        let ends = match (&pace, m.projected) {
+            (_, None) if m.spent.is_none() => "spend not known".into(),
+            (_, None) if !m.whole => "some spend not known".into(),
+            (_, None) => "no full day yet".into(),
+            (Some(x), Some(v)) if over => {
+                let day = x.limit_day.as_ref().map_or_else(String::new, |d| format!(" · limit hit {d}"));
+                format!("{} over{day}", usage::dollars(v - x.limit))
             }
-            Some(x) => format!("{} to spare", usage::dollars(x.limit - m.projected)),
-            None => "the last 7 days' pace".into(),
+            (Some(x), Some(v)) => format!("{} to spare", usage::dollars(x.limit - v)),
+            (None, Some(_)) => m.pace_said(),
         };
-        facts.push(fact(if over { "projected" } else { "on course for" }, usage::money(m.projected), ends, over));
+        let projected = m.projected.map_or_else(|| NONE.into(), usage::money);
+        facts.push(fact(if over { "projected" } else { "on course for" }, projected, ends, over));
         let (n, w) = if lay.narrow { across(lay.aside_inner(), 118., 4) } else { across(lay.aside_inner(), 0., 2) };
         let aside = rows(facts, n, w, 12.);
         let note = "For all hosts, at list price (compaction calls are not in the api-log). A brick is a day, split by host; \
@@ -1479,7 +1521,7 @@ impl AppView {
             .bg(p.raised)
             .cursor_pointer()
             .child(display(label, 12., p.prose).debug_selector(move || format!("usage-budget-edit {label}")))
-            .child(ring(s.stop(Stop::Limit).clone(), ring_color(p), (0., 0., 0.), Some(at)))
+            .child(ring(s.stop(Stop::Limit).clone(), ring_color(p, p.raised), (0., 0., 0.), Some(at)))
             .hover(|d| d.bg(p.press_ch))
             .on_click(cx.listener(|this, _, window, cx| this.usage_limit_open(window, cx)))
             .into_any_element()
@@ -1882,7 +1924,7 @@ impl AppView {
                     // Not live here: a stop that Enter and Space leave as it
                     // is (nothing under them hears the key).
                     .when(!live_row, |d| d.on_click(|_, _, _| {}))
-                    .when_some(focus, |d, (f, at)| d.child(ring(f, ring_color(p), (1., 0., 0.), Some(at)))),
+                    .when_some(focus, |d, (f, at)| d.child(ring(f, ring_color(p, p.canvas), (1., 0., 0.), Some(at)))),
             );
         }
         let head =

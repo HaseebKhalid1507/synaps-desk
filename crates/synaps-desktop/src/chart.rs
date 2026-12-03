@@ -23,7 +23,7 @@ pub type Spot = Rc<Cell<Option<Bounds<Pixels>>>>;
 /// opacity is for data only, so it lives here, and only here (design.md
 /// §5; clippy's `disallowed-methods` holds the rest).
 #[allow(clippy::disallowed_methods)]
-fn fade(c: Hsla, alpha: f32) -> Hsla {
+pub(crate) fn fade(c: Hsla, alpha: f32) -> Hsla {
     c.opacity(alpha)
 }
 
@@ -233,12 +233,21 @@ fn grid(a: &Area, ticks: &[f32], out: &mut Vec<Quad>) {
     out.push(quad(a.x, a.bottom() - 1., a.w, 1., Pen::Grid));
 }
 
-/// Stacked daily bars from 0 to `s.max`; `ticks`: the y rules (0..1);
-/// `request_ix`: a dotted rule where request-level data starts.
-pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], mark: Option<DayMark>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
+/// A bar plot's scale: its top (from 0), its y rules (0..1) and a rule
+/// across (0..1: Spend's allowance).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BarScale {
+    pub top: f64,
+    pub ticks: Vec<f32>,
+    pub rule: Option<f32>,
+}
+
+/// Stacked daily bars on `sc`; `request_ix`: a dotted rule where
+/// request-level data starts.
+pub fn plot_bars(a: Area, s: &Stack, sc: &BarScale, mark: Option<DayMark>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let mut out = Vec::new();
-    grid(&a, ticks, &mut out);
+    grid(&a, &sc.ticks, &mut out);
     if n == 0 || s.max <= 0. {
         return out;
     }
@@ -257,7 +266,7 @@ pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], mark: Option<DayMark>, reque
             if v <= 0. {
                 continue;
             }
-            let h = ((v / s.max) as f32 * a.h * grown).round().max(1.);
+            let h = ((v / sc.top) as f32 * a.h * grown).round().max(1.);
             y -= h;
             // A 1 px seam between stacked parts taller than 2 px.
             let seam = if h > 2. { 1. } else { 0. };
@@ -483,7 +492,8 @@ pub const PACE_H: f32 = 88.;
 pub struct PaceIn {
     pub bricks: Vec<Vec<(usize, f64)>>,
     pub spent: f64,
-    pub projected: f64,
+    /// None: no projection drawn.
+    pub projected: Option<f64>,
     pub limit: Option<(f64, f64)>,
 }
 
@@ -525,7 +535,7 @@ fn ruler_steps(top: f64) -> (f64, f64) {
 /// spent to the projection (past the limit `warn`); and their labels.
 pub fn pace(w: f32, m: &PaceIn) -> (Vec<Quad>, Vec<Label>) {
     let (mut out, mut labels) = (Vec::new(), Vec::new());
-    let top = m.limit.map_or(0., |l| l.0).max(m.projected).max(m.spent).max(1.) * 1.035;
+    let top = m.limit.map_or(0., |l| l.0).max(m.projected.unwrap_or(0.)).max(m.spent).max(1.) * 1.035;
     let sx = |v: f64| ((v / top) as f32 * (w - 2.)).round();
     let (by, bh) = (24., 24.);
     let label = |text: String, x: f32, y: f32, ends: bool, pen: Pen| Label { text, x, y, ends, pen };
@@ -578,14 +588,17 @@ pub fn pace(w: f32, m: &PaceIn) -> (Vec<Quad>, Vec<Label>) {
             y += h;
         }
     }
-    // The run to the projection, the limit, the even pace, the projection.
-    let (xs, xp) = (sx(m.spent), sx(m.projected));
-    let over = m.limit.is_some_and(|(l, _)| m.projected > l);
+    // The run to the projection (one known), the limit, the even pace,
+    // the projection.
+    let over = m.limit.zip(m.projected).is_some_and(|((l, _), p)| p > l);
     let xl = lim.as_ref().map_or(f32::INFINITY, |l| l.0);
-    let mut x = xs + 3.;
-    while x < xp - 1. {
-        out.push(quad(x, by + 9., 3., 6., if over && x >= xl { Pen::Warn } else { Pen::Frame }));
-        x += 6.;
+    if let Some(p) = m.projected {
+        let (xs, xp) = (sx(m.spent), sx(p));
+        let mut x = xs + 3.;
+        while x < xp - 1. {
+            out.push(quad(x, by + 9., 3., 6., if over && x >= xl { Pen::Warn } else { Pen::Frame }));
+            x += 6.;
+        }
     }
     if let Some((_, even)) = m.limit {
         out.push(quad(xl, 8., 2., by + bh - 2., Pen::Mark));
@@ -594,10 +607,11 @@ pub fn pace(w: f32, m: &PaceIn) -> (Vec<Quad>, Vec<Label>) {
         let ends = xe - 6. - text_w(&text) > 0.;
         labels.push(label(text, if ends { xe - 6. } else { xe + 6. }, by + bh + 6., ends, Pen::Rule));
     }
-    let pen = if over { Pen::Warn } else { Pen::Frame };
+    let Some(p) = m.projected else { return (out, labels) };
+    let (xp, pen) = (sx(p), if over { Pen::Warn } else { Pen::Frame });
     out.push(quad(xp, by - 3., 1., bh + 6., pen));
     out.push(faded(quad(xp, by + bh + 3., 1., 22., pen), 0.6));
-    let text = format!("{}{}", if over { "PROJECTED " } else { "ON COURSE FOR " }, crate::usage::money(m.projected));
+    let text = format!("{}{}", if over { "PROJECTED " } else { "ON COURSE FOR " }, crate::usage::money(p));
     let ends = xp - 6. - text_w(&text) > 0.;
     labels.push(label(text, if ends { xp - 6. } else { xp + 6. }, by + bh + 22., ends, if over { Pen::Warn } else { Pen::Rule }));
     (out, labels)
@@ -609,9 +623,9 @@ pub fn placed(qs: Vec<Quad>, a: &Area) -> Vec<Quad> {
 }
 
 /// [`plot`] of [`plot_bars`].
-pub fn bars(s: Arc<Stack>, ink: Ink, ticks: Vec<f32>, mark: Option<DayMark>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
+pub fn bars(s: Arc<Stack>, ink: Ink, sc: BarScale, mark: Option<DayMark>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
     let reveal = ink.reveal;
-    plot(move |a| plot_bars(a, &s, &ticks, mark, request_ix, reveal), ink, Some(spot))
+    plot(move |a| plot_bars(a, &s, &sc, mark, request_ix, reveal), ink, Some(spot))
 }
 
 #[cfg(test)]
@@ -619,12 +633,17 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        Area, DayMark, LANE_GAP, Pen, Quad, Reveal, STEPS, Scale, bar_w, day_box, fade, heat, lane_h, plot_bars, plot_density, plot_lanes,
-        plot_miss, plot_whisk,
+        Area, BarScale, DayMark, LANE_GAP, Pen, Quad, Reveal, STEPS, Scale, bar_w, day_box, fade, heat, lane_h, plot_bars, plot_density,
+        plot_lanes, plot_miss, plot_whisk,
     };
     use crate::usage::{Density, Line, Stack};
 
     const A: Area = Area { x: 10., y: 20., w: 300., h: 120. };
+
+    /// `s` on its own max, `ticks` its rules, no rule across.
+    fn sc(s: &Stack, ticks: &[f32]) -> BarScale {
+        BarScale { top: s.max, ticks: ticks.to_vec(), rule: None }
+    }
 
     fn stack(series: Vec<Vec<Option<f64>>>) -> Stack {
         let n = series.first().map_or(0, Vec::len);
@@ -663,7 +682,7 @@ mod tests {
     fn a_bar_is_a_rounded_share_of_its_column() {
         assert_eq!((bar_w(0.5), bar_w(10.), bar_w(30.), bar_w(100.)), (1., 6., 14., 14.));
         let s = stack(vec![vec![Some(1.), Some(2.), None, Some(4.)]]);
-        let qs = plot_bars(A, &s, &[0.5], None, None, Reveal::default());
+        let qs = plot_bars(A, &s, &sc(&s, &[0.5]), None, None, Reveal::default());
         whole(&qs);
         let b = of(&qs, Pen::Series(0));
         assert_eq!(b.len(), 3, "a bar a day with spend");
@@ -680,7 +699,7 @@ mod tests {
     #[test]
     fn stacks_seam_and_the_request_rule_is_dotted() {
         let s = stack(vec![vec![Some(3.), Some(1.)], vec![Some(1.), Some(0.)]]);
-        let qs = plot_bars(A, &s, &[], Some(DayMark { ix: 1, locked: false, land: 1. }), Some(1), Reveal::default());
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(DayMark { ix: 1, locked: false, land: 1. }), Some(1), Reveal::default());
         whole(&qs);
         let (a, b) = (of(&qs, Pen::Series(0))[0], of(&qs, Pen::Series(1))[0]);
         assert_eq!(a.y + a.h, A.y + A.h, "the first series sits on the baseline");
@@ -782,7 +801,7 @@ mod tests {
     fn the_reveal_starts_from_nothing() {
         let s = stack(vec![vec![Some(1.); 4]]);
         let t = Instant::now();
-        let qs = plot_bars(A, &s, &[], None, None, Reveal { at: Some((t, t)) });
+        let qs = plot_bars(A, &s, &sc(&s, &[]), None, None, Reveal { at: Some((t, t)) });
         assert!(of(&qs, Pen::Series(0)).is_empty(), "at its start nothing has grown");
         assert_eq!(of(&qs, Pen::Grid).len(), 1, "the baseline is there at once");
     }
@@ -798,7 +817,7 @@ mod tests {
     fn a_marked_day_is_a_wash_and_four_brackets() {
         let s = stack(vec![vec![Some(1.), Some(2.), Some(3.), Some(4.)]]);
         let locked = DayMark { ix: 1, locked: true, land: 1. };
-        let qs = plot_bars(A, &s, &[], Some(locked), None, Reveal::default());
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(locked), None, Reveal::default());
         whole(&qs);
         let (x, w, y, h) = day_box(&A, 4, 1);
         let col = A.w / 4.;
@@ -817,15 +836,15 @@ mod tests {
         let at = |p: Pen| qs.iter().position(|q| q.pen == p).unwrap();
         assert!(at(Pen::Locked) < at(Pen::Series(0)) && at(Pen::Series(0)) < at(Pen::Focus));
         // The pointer's day: the light wash, `frame` brackets.
-        let qs = plot_bars(A, &s, &[], Some(DayMark { locked: false, ..locked }), None, Reveal::default());
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(DayMark { locked: false, ..locked }), None, Reveal::default());
         assert_eq!((of(&qs, Pen::Hover).len(), of(&qs, Pen::Frame).len(), of(&qs, Pen::Focus).len()), (1, 8, 0));
         // Landing: 5 px out at its start.
-        let qs = plot_bars(A, &s, &[], Some(DayMark { land: 0., ..locked }), None, Reveal::default());
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(DayMark { land: 0., ..locked }), None, Reveal::default());
         let arms = of(&qs, Pen::Focus);
         assert_eq!(arms.iter().map(|q| q.x).fold(f32::MAX, f32::min), l - 5.);
         assert_eq!(arms.iter().map(|q| q.y + q.h).fold(0., f32::max), b + 5.);
         // A day off this plot: nothing.
-        let qs = plot_bars(A, &s, &[], Some(DayMark { ix: 9, ..locked }), None, Reveal::default());
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(DayMark { ix: 9, ..locked }), None, Reveal::default());
         assert!(of(&qs, Pen::Locked).is_empty() && of(&qs, Pen::Focus).is_empty());
     }
 
@@ -837,7 +856,7 @@ mod tests {
         let m = Some(DayMark { ix: 3, locked: true, land: 1. });
         let scale = Scale::Log(1f64.ln(), 1000f64.ln());
         let boxes: Vec<Vec<Quad>> = vec![
-            plot_bars(A, &s, &[], m, None, Reveal::default()),
+            plot_bars(A, &s, &sc(&s, &[]), m, None, Reveal::default()),
             plot_miss(A, &s, Scale::Linear(50., 100.), &[], None, &[], m, Reveal::default()),
             plot_whisk(A, &s, scale, &[], f64::INFINITY, m, Reveal::default()),
             plot_lanes(A, &s, m, 9., Reveal::default()),
@@ -849,6 +868,41 @@ mod tests {
             assert_eq!(b, &boxes[0]);
         }
         assert_eq!(boxes[0].len(), 9);
+    }
+
+    /// A mark on a stack with no bar to draw (B1-10): all 0, all unknown,
+    /// or no series on another source's days; the same wash and brackets
+    /// as over bars.
+    #[test]
+    fn a_mark_needs_no_bars() {
+        let m = Some(DayMark { ix: 1, locked: true, land: 1. });
+        let marks = |s: &Stack| {
+            let qs = plot_bars(A, s, &sc(s, &[]), m, None, Reveal::default());
+            [of(&qs, Pen::Locked), of(&qs, Pen::Focus)]
+        };
+        let want = marks(&stack(vec![vec![Some(1.), Some(2.), Some(3.)]]));
+        assert_eq!((want[0].len(), want[1].len()), (1, 8));
+        let none = Stack { days: stack(vec![vec![None; 3]]).days, series: Vec::new(), max: 0. };
+        for (what, s) in [("all 0", stack(vec![vec![Some(0.); 3]])), ("all unknown", stack(vec![vec![None; 3]])), ("no series", none)] {
+            assert_eq!(marks(&s), want, "{what}");
+        }
+    }
+
+    /// Spend's allowance rule (port spec §2 `spend`): 1 px across the plot
+    /// at its height on the scale, `warn` at 0.75; the bars on the same
+    /// scale's top; none without one.
+    #[test]
+    fn the_allowance_is_ruled_across() {
+        let s = stack(vec![vec![Some(1.), Some(2.)]]);
+        let qs = plot_bars(A, &s, &BarScale { top: 4., ticks: Vec::new(), rule: Some(0.25) }, None, None, Reveal::default());
+        let rule = of(&qs, Pen::Warn);
+        assert_eq!(rule.len(), 1, "{qs:?}");
+        let q = rule[0];
+        assert_eq!((q.x, q.y, q.w, q.h, q.alpha), (A.x, (A.y + A.h * 0.75).round(), A.w, 1., 0.75));
+        let bars = of(&qs, Pen::Series(0));
+        assert_eq!(bars.iter().map(|b| b.h + 1.).collect::<Vec<_>>(), [30., 60.], "a quarter and half the plot, seam and all");
+        let qs = plot_bars(A, &s, &sc(&s, &[]), None, None, Reveal::default());
+        assert!(of(&qs, Pen::Warn).is_empty(), "no rule");
     }
 
     #[test]

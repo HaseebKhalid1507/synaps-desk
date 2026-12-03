@@ -509,29 +509,30 @@ fn budget_draws_the_month_against_its_limit(cx: &mut TestAppContext) {
     let w = pg.w;
     let m = pg.view.read_with(cx, |v, _| v.usage.board.as_ref().unwrap().month.clone());
     let money = crate::usage::money;
+    let (spent, projected) = (m.spent.unwrap(), m.projected.unwrap());
     assert_eq!(state(cx, w, Band::Budget), Some("open"));
     assert!(seen(cx, w, "usage-budget-title N O V E M B E R   B U D G E T").is_some());
-    assert!(seen(cx, w, &format!("usage-budget spent={}", money(m.spent))).is_some(), "the month to date");
+    assert!(seen(cx, w, &format!("usage-budget spent={}", money(spent))).is_some(), "the month to date");
     assert!(seen(cx, w, "usage-budget-state no limit set").is_some(), "no limit yet");
     assert!(seen(cx, w, "usage-budget-edit S E T   A   L I M I T").is_some());
-    assert!(seen(cx, w, &format!("usage-fact on course for={}", money(m.projected))).is_some());
-    assert!(seen(cx, w, &format!("usage-fact today so far={}", money(m.bricks.last().unwrap().v))).is_some());
+    assert!(seen(cx, w, &format!("usage-fact on course for={}", money(projected))).is_some());
+    assert!(seen(cx, w, &format!("usage-fact today so far={}", money(m.bricks.last().unwrap().v.unwrap()))).is_some());
     assert!(seen(cx, w, "usage-plot budget").is_some(), "the pace plot");
-    let lim = ((m.spent + m.projected) / 2.).round() as u32;
+    let lim = ((spent + projected) / 2.).round() as u32;
     set_limit(cx, &pg, Some(lim));
     let p = m.pace(Some(lim as f64)).unwrap();
     assert!(seen(cx, w, "usage-budget-state on course to go over").is_some());
     assert!(seen(cx, w, &format!("usage-budget limit={}", money(lim as f64))).is_some());
-    assert!(seen(cx, w, &format!("usage-fact allowance={}/day", money(p.allowance))).is_some());
-    assert!(seen(cx, w, &format!("usage-fact projected={}", money(m.projected))).is_some());
-    let note = format!("{} over · limit hit {}", crate::usage::dollars(m.projected - lim as f64), p.limit_day.clone().unwrap());
+    assert!(seen(cx, w, &format!("usage-fact allowance={}/day", money(p.allowance.unwrap()))).is_some());
+    assert!(seen(cx, w, &format!("usage-fact projected={}", money(projected))).is_some());
+    let note = format!("{} over · limit hit {}", crate::usage::dollars(projected - lim as f64), p.limit_day.clone().unwrap());
     assert!(seen(cx, w, &format!("usage-fact-note projected={note}")).is_some(), "{note}");
     assert!(seen(cx, w, "usage-budget-edit E D I T   L I M I T").is_some());
-    set_limit(cx, &pg, Some((m.spent / 2.) as u32));
+    set_limit(cx, &pg, Some((spent / 2.) as u32));
     assert!(seen(cx, w, "usage-budget-state over the limit").is_some());
-    set_limit(cx, &pg, Some((m.projected * 2.) as u32));
+    set_limit(cx, &pg, Some((projected * 2.) as u32));
     assert!(seen(cx, w, "usage-budget-state under pace").is_some());
-    let spare = crate::usage::dollars((m.projected * 2.).floor() - m.projected);
+    let spare = crate::usage::dollars((projected * 2.).floor() - projected);
     assert!(seen(cx, w, &format!("usage-fact-note on course for={spare} to spare")).is_some(), "{spare}");
 }
 
@@ -556,10 +557,17 @@ fn the_limit_is_edited_in_place_and_saved(cx: &mut TestAppContext) {
     assert_eq!(file["usage_limit"], serde_json::json!(7500));
     assert_eq!(crate::theme::load_panels(&pg.home.0).usage_limit, Some(7500), "read back as a relaunch reads it");
     click(cx, w, "usage-budget-edit E D I T   L I M I T");
-    super::settings_continuity_tests::type_over(cx, w, "lots");
-    press(cx, w, "enter");
-    assert!(seen(cx, w, "usage-limit-field").is_some() && seen(cx, w, "usage-limit-refused").is_some(), "refused, said, kept open");
-    assert_eq!(limit(cx), Some(7500));
+    for typed in ["lots", "7,5k", "1.234,56", "7,,500"] {
+        super::settings_continuity_tests::type_over(cx, w, typed);
+        press(cx, w, "enter");
+        assert!(
+            seen(cx, w, "usage-limit-field").is_some() && seen(cx, w, "usage-limit-refused").is_some(),
+            "{typed}: refused, said, kept open"
+        );
+        assert_eq!(limit(cx), Some(7500), "{typed}: never another amount");
+    }
+    super::settings_continuity_tests::saved(cx, &pg);
+    assert_eq!(crate::theme::load_panels(&pg.home.0).usage_limit, Some(7500), "nothing else saved");
     press(cx, w, "escape");
     assert!(seen(cx, w, "usage-limit-field").is_none(), "Escape: left");
     assert_eq!(limit(cx), Some(7500), "as it was");
@@ -651,12 +659,12 @@ fn the_asides_sit_in_rows(cx: &mut TestAppContext) {
         assert_eq!(rows_of(cx, w, &now).len(), figures, "{pane}: the now figures' rows");
         let p = b.month.pace(Some(7000.)).unwrap();
         let money = crate::usage::money;
-        let last = if b.month.projected > 7000. { "projected" } else { "on course for" };
+        let last = if b.month.projected.unwrap() > 7000. { "projected" } else { "on course for" };
         let said = [
             format!("usage-fact burn, last hour={}", b.now[1].value),
-            format!("usage-fact today so far={}", money(b.month.bricks.last().unwrap().v)),
-            format!("usage-fact allowance={}/day", money(p.allowance)),
-            format!("usage-fact {last}={}", money(b.month.projected)),
+            format!("usage-fact today so far={}", money(b.month.bricks.last().unwrap().v.unwrap())),
+            format!("usage-fact allowance={}/day", money(p.allowance.unwrap())),
+            format!("usage-fact {last}={}", money(b.month.projected.unwrap())),
         ];
         assert_eq!(rows_of(cx, w, &said).len(), facts, "{pane}: the facts' rows");
         if pane < 900. {
@@ -665,6 +673,7 @@ fn the_asides_sit_in_rows(cx: &mut TestAppContext) {
                 crate::usage::PaceState::Under => "under pace",
                 crate::usage::PaceState::Heading => "on course to go over",
                 crate::usage::PaceState::Over => "over the limit",
+                crate::usage::PaceState::Unknown => "pace not known",
             };
             for sel in [format!("usage-budget-state {state}"), "usage-limit".into()] {
                 let at = seen(cx, w, &sel).unwrap_or_else(|| panic!("{sel}"));
@@ -696,17 +705,27 @@ fn ring_on(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, sel: &str) -> 
     .unwrap()
 }
 
-/// The keyboard's ring is the accent at 60 % over the canvas, mixed in
-/// sRGB, in the theme's own colours: nord, paper, night-city, and a
-/// custom accent over nord. Each its own colour.
+/// The keyboard's ring stands off what it is on (B1-07): the accent at
+/// 60 % over its surface where that reaches the marks' 3:1, else the least
+/// mix toward the accent that does; over the canvas (a chip, the switch, a
+/// row) and over the limit button's `raised`, in every built-in theme and
+/// with custom accents, dark and light. The button's as painted.
 #[gpui_kit::test]
-fn the_ring_is_the_accent_at_60_percent(cx: &mut TestAppContext) {
-    let pg = usage(cx, "b1-ring", 1640.);
+fn the_ring_stands_off_its_surface(cx: &mut TestAppContext) {
+    use gpui_kit::{Hsla, Rgba};
+    let pg = usage(cx, "r2-ring", 1640.);
     let w = pg.w;
     click_in_view(cx, &pg, "usage-fold accounts");
     step(cx, &pg, Stop::Limit, true);
-    let mut rings = Vec::new();
-    for (name, accent) in [("nord", None), ("paper", None), ("night-city", None), ("nord", Some(0x35c2a0))] {
+    let hex = |c: Hsla| {
+        let c = Rgba::from(c);
+        let b = |x: f32| (x * 255.).round() as u32;
+        (b(c.r) << 16) | (b(c.g) << 8) | b(c.b)
+    };
+    let mut cases: Vec<(&str, Option<u32>)> = crate::palettes::THEMES.iter().map(|(n, _)| (*n, None)).collect();
+    cases.extend([("nord", Some(0x35c2a0)), ("paper", Some(0xff88aa)), ("night-city", Some(0xffe066))]);
+    let mut stepped = Vec::new();
+    for (name, accent) in cases {
         cx.update(|cx| {
             let raw = crate::theme::builtin(name).expect("built in").1;
             crate::theme::update(cx, |c| {
@@ -718,13 +737,216 @@ fn the_ring_is_the_accent_at_60_percent(cx: &mut TestAppContext) {
         pg.view.update(cx, |v, cx| v.views_changed(cx));
         super::settle(cx, w, 8);
         let p = cx.update(|cx| crate::theme::palette(cx));
-        let ring = ring_on(cx, w, "usage-limit").unwrap_or_else(|| panic!("{name} {accent:?}: no ring"));
-        let (c, f, r) = (gpui_kit::Rgba::from(p.canvas), gpui_kit::Rgba::from(p.focus), gpui_kit::Rgba::from(ring));
-        for (x, y, z) in [(c.r, f.r, r.r), (c.g, f.g, r.g), (c.b, f.b, r.b)] {
-            assert!((x + 0.6 * (y - x) - z).abs() < 0.01, "{name} {accent:?}: the ring {r:?}, the canvas {c:?}, the accent {f:?}");
+        for (on, what) in [(p.canvas, "canvas"), (p.raised, "raised")] {
+            let ring = crate::usage_view::ring_color(&p, on);
+            let c = crate::theme::contrast(hex(ring), hex(on));
+            assert!(c >= crate::theme::MARK - 1e-6, "{name} {accent:?} over the {what}: {c:.2}");
+            // On the line from the surface to the accent, 60 % of it or more.
+            let (s, f, r) = (Rgba::from(on), Rgba::from(p.focus), Rgba::from(ring));
+            let ch = [(s.r, f.r, r.r), (s.g, f.g, r.g), (s.b, f.b, r.b)];
+            let (s0, f0, r0) = ch.iter().copied().max_by(|a, b| (a.1 - a.0).abs().total_cmp(&(b.1 - b.0).abs())).unwrap();
+            let t = (r0 - s0) / (f0 - s0);
+            for (x, y, z) in ch {
+                assert!((x + t * (y - x) - z).abs() < 0.01, "{name} {accent:?} over the {what}: the ring off the line, t {t}");
+            }
+            let at = |t: f32| crate::theme::contrast(hex(crate::theme::mix_hsla(on, p.focus, t)), hex(on));
+            if at(0.6) >= crate::theme::MARK {
+                assert!((t - 0.6).abs() < 0.01, "{name} {accent:?} over the {what}: 60 % passes, kept: {t}");
+            } else {
+                assert!(t > 0.6 && at(t - 0.015) < crate::theme::MARK, "{name} {accent:?} over the {what}: the least that passes: {t}");
+                stepped.push((name, accent, what));
+            }
         }
-        rings.push(ring);
+        let painted = ring_on(cx, w, "usage-limit").unwrap_or_else(|| panic!("{name} {accent:?}: no ring"));
+        assert_eq!(painted, crate::usage_view::ring_color(&p, p.raised), "{name} {accent:?}: the button's ring over its own fill");
     }
-    rings.dedup();
-    assert_eq!(rings.len(), 4, "each theme and the custom accent its own ring");
+    assert!(stepped.iter().any(|x| x.0 == "paper"), "paper needs more than 60 %: {stepped:?}");
+}
+
+fn fixture_raw() -> crate::usage::Raw {
+    let path = format!("{}/fixtures/usage/all.json", env!("CARGO_MANIFEST_DIR"));
+    crate::usage::Raw::from_fixture(&serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap()
+}
+
+const NOW: i64 = 1_794_654_869_189;
+
+fn set_board(cx: &mut TestAppContext, pg: &super::settings_continuity_tests::Page, b: crate::usage::Board) {
+    pg.view.update(cx, |v, cx| {
+        v.usage.board = Some(std::sync::Arc::new(b));
+        v.views_changed(cx);
+    });
+    super::settle(cx, pg.w, 8);
+}
+
+/// Budget with nothing known of the month (B1-01): a dash for the month,
+/// today and the projection, no allowance, its state "pace not known";
+/// never $0 and under pace. On the 1st, a month known but no full day to
+/// go on (B1-05): no projection, and why.
+#[gpui_kit::test]
+fn an_unknown_month_reads_as_dashes(cx: &mut TestAppContext) {
+    let pg = usage(cx, "r2-unknown-month", 1640.);
+    let w = pg.w;
+    let mut raw = fixture_raw();
+    for s in raw.month.series.iter_mut() {
+        for p in s.points.iter_mut().filter(|p| p.0.starts_with("2026-11")) {
+            p.1 = None;
+        }
+    }
+    set_board(cx, &pg, crate::usage::Board::build(&raw, None, Range::D30, NOW));
+    set_limit(cx, &pg, Some(1000));
+    for sel in [
+        "usage-budget spent=—",
+        "usage-budget-state pace not known",
+        "usage-fact today so far=—",
+        "usage-fact allowance=—",
+        "usage-fact-note allowance=spend not known",
+        "usage-fact on course for=—",
+        "usage-fact-note on course for=spend not known",
+    ] {
+        assert!(seen(cx, w, sel).is_some(), "{sel}");
+    }
+    assert!(seen(cx, w, "usage-budget-state under pace").is_none() && seen(cx, w, "usage-budget spent=$0.00").is_none(), "never $0, under");
+    let first = crate::usage::month_from(NOW) + 12 * 3_600_000;
+    set_board(cx, &pg, crate::usage::Board::build(&fixture_raw(), None, Range::D30, first));
+    for sel in ["usage-budget-state pace not known", "usage-fact on course for=—", "usage-fact-note on course for=no full day yet"] {
+        assert!(seen(cx, w, sel).is_some(), "the 1st: {sel}");
+    }
+}
+
+/// Budget's burn is every host's whatever the host chosen (B1-02), as its
+/// month is; Spend's is the host's. ALL, then bella, then jade (whose own
+/// burn is not known), each the demo's load.
+#[gpui_kit::test]
+fn budgets_burn_is_every_hosts(cx: &mut TestAppContext) {
+    let pg = usage(cx, "r2-burn", 1640.);
+    let w = pg.w;
+    with_chips(cx, &pg);
+    let burn = |v: Option<f64>| v.map_or_else(|| "—".to_string(), |v| format!("{}/h", crate::usage::money(v)));
+    let all = burn(fixture_raw().summary.now.burn_rate_per_hour);
+    let budget = format!("usage-fact burn, last hour={all}");
+    assert!(seen(cx, w, &budget).is_some(), "ALL: {budget}");
+    for host in ["bella", "jade"] {
+        click(cx, w, &format!("usage-host {}", crate::usage::tracked(host)));
+        super::settle(cx, w, 8);
+        assert_eq!(pg.view.read_with(cx, |v, _| v.usage.host.clone()).as_deref(), Some(host));
+        let path = format!("{}/fixtures/usage/{host}.json", env!("CARGO_MANIFEST_DIR"));
+        let own: crate::usage::Raw =
+            crate::usage::Raw::from_fixture(&serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
+        let own = burn(own.summary.now.burn_rate_per_hour);
+        assert_ne!(own, all, "{host}: the fixtures tell them apart");
+        assert!(seen(cx, w, &format!("usage-now burn={own}")).is_some(), "{host}: Spend's the host's, {own}");
+        assert!(seen(cx, w, &budget).is_some(), "{host}: Budget's still every host's, {all}");
+    }
+}
+
+/// Open, folded and on a day, Cache's hit rate says what is known
+/// (B1-04): with no day's counts all known the range's is a dash, open and
+/// folded; a day's own rate is that day's.
+#[gpui_kit::test]
+fn an_unknown_hit_rate_reads_as_a_dash(cx: &mut TestAppContext) {
+    let pg = usage(cx, "r2-hit", 1640.);
+    let w = pg.w;
+    let mut raw = fixture_raw();
+    for d in raw.cache.daily.iter_mut() {
+        d.read = None;
+    }
+    let b = crate::usage::Board::build(&raw, None, Range::D30, NOW);
+    let last = b.hit.series[0].values.last().copied().flatten().map_or_else(|| "—".to_string(), crate::usage::pct);
+    set_board(cx, &pg, b);
+    assert!(seen(cx, w, "usage-ro hit hit rate=—").is_some(), "open: the range's a dash");
+    assert!(seen(cx, w, &format!("usage-ro hit hit rate={}", crate::usage::pct(0.))).is_none(), "never 0 %");
+    point_at_last_day(cx, &pg, "hit");
+    assert!(seen(cx, w, &format!("usage-ro hit hit rate={last}")).is_some(), "the day's own: {last}");
+    in_view(cx, &pg, "usage-fold cache");
+    click(cx, w, "usage-fold cache");
+    assert!(seen(cx, w, "usage-line cache hit rate=—").is_some(), "folded: a dash");
+}
+
+/// A limit kept by hand is written even where this window had it already
+/// (B1-06): another window saved another since; here the same figure is
+/// kept, and later an empty field kept unsets it, each what a relaunch
+/// reads.
+#[gpui_kit::test]
+fn a_limit_kept_by_hand_is_written(cx: &mut TestAppContext) {
+    use super::settings_continuity_tests::{saved, type_over};
+    let pg = usage(cx, "r2-limit-windows", 1640.);
+    let w = pg.w;
+    let other = |l: Option<u32>| {
+        let p = crate::theme::Panels { usage_limit: l, ..Default::default() };
+        crate::theme::save_panels(&pg.home.0, p, crate::theme::PanelKeys::changed(Default::default(), p)).unwrap();
+    };
+    let read = || crate::theme::load_panels(&pg.home.0).usage_limit;
+    set_limit(cx, &pg, Some(7000));
+    saved(cx, &pg);
+    assert_eq!(read(), Some(7000));
+    other(Some(9000));
+    assert_eq!(read(), Some(9000), "another window's since");
+    click(cx, w, "usage-budget-edit E D I T   L I M I T");
+    type_over(cx, w, "7000");
+    press(cx, w, "enter");
+    saved(cx, &pg);
+    assert_eq!(read(), Some(7000), "the same figure kept here: written");
+    set_limit(cx, &pg, None);
+    saved(cx, &pg);
+    assert_eq!(read(), None);
+    other(Some(9000));
+    click(cx, w, "usage-budget-edit S E T   A   L I M I T");
+    type_over(cx, w, "");
+    press(cx, w, "enter");
+    saved(cx, &pg);
+    assert_eq!(read(), None, "an empty field kept here: unset");
+}
+
+/// Where Spend's allowance rule is painted: its top, in `warn` at 0.75,
+/// 1 px tall inside the plot.
+fn allowance_rule(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle) -> Option<f32> {
+    let at = seen(cx, w, "usage-plot spend")?;
+    let color = cx.update(|cx| crate::chart::fade(crate::theme::palette(cx).warn_mark, 0.75));
+    cx.update_window(w, |_, window, _| {
+        let s = window.scale_factor();
+        window
+            .painted_quads()
+            .iter()
+            .filter(|q| q.background == color.into() && (q.bounds.size.height.as_f32() / s - 1.).abs() < 0.1)
+            .map(|q| (q.bounds.origin.x.as_f32() / s, q.bounds.origin.y.as_f32() / s, q.bounds.size.width.as_f32() / s))
+            .find(|(x, y, qw)| {
+                *x >= f32::from(at.left()) - 1.
+                    && x + qw <= f32::from(at.right()) + 1.
+                    && *qw > f32::from(at.size.width) / 2.
+                    && *y >= f32::from(at.top())
+                    && *y <= f32::from(at.bottom())
+            })
+            .map(|q| q.1)
+    })
+    .unwrap()
+}
+
+/// Spend rules the allowance a day across (port spec §2 `spend`, B1-08):
+/// every host, 7 or 30 days, a limit set; its key above the plot, the rule
+/// in it. Not for one host, not over 90 days or all time, not without a
+/// limit.
+#[gpui_kit::test]
+fn spend_rules_the_allowance(cx: &mut TestAppContext) {
+    let pg = usage(cx, "r2-allowance", 1640.);
+    let w = pg.w;
+    with_chips(cx, &pg);
+    let m = pg.view.read_with(cx, |v, _| v.usage.board.as_ref().unwrap().month.clone());
+    let lim = (m.projected.unwrap() * 2.).round() as u32;
+    let a = m.pace(Some(f64::from(lim))).unwrap().allowance.unwrap();
+    let key = format!("usage-spend-allowance ALLOWANCE {} A DAY", crate::usage::money(a));
+    let shown = |cx: &mut TestAppContext| (seen(cx, w, &key).is_some(), allowance_rule(cx, w).is_some());
+    assert_eq!(shown(cx), (false, false), "no limit, no rule");
+    set_limit(cx, &pg, Some(lim));
+    assert_eq!(shown(cx), (true, true), "{key}");
+    click(cx, w, "usage-host B E L L A");
+    super::settle(cx, w, 8);
+    assert_eq!(shown(cx), (false, false), "one host: none");
+    click(cx, w, "usage-host A L L");
+    super::settle(cx, w, 8);
+    assert_eq!(shown(cx), (true, true), "every host again");
+    for (r, want) in [(Range::D90, false), (Range::All, false), (Range::D7, true)] {
+        click(cx, w, &format!("usage-range {}", r.label()));
+        super::settle(cx, w, 8);
+        assert_eq!(shown(cx), (want, want), "{r:?}");
+    }
 }
