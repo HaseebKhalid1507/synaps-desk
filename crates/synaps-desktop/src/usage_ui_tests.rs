@@ -347,3 +347,95 @@ fn folds_answer_the_keyboard(cx: &mut TestAppContext) {
     press(cx, w, "space");
     assert!(!folded(cx, w).is_empty(), "Space: all folded again");
 }
+
+/// The scroll's viewport (window px) and its offset.
+fn viewport(cx: &mut TestAppContext, pg: &Page) -> (Bounds<Pixels>, f32) {
+    pg.view.read_with(cx, |v, _| (v.usage.scroll.bounds(), f32::from(v.usage.scroll.offset().y)))
+}
+
+fn inside(b: Bounds<Pixels>, view: Bounds<Pixels>) -> bool {
+    f32::from(b.top()) >= f32::from(view.top()) - 0.5 && f32::from(b.bottom()) <= f32::from(view.bottom()) + 0.5
+}
+
+/// Tab (`back`: Shift+Tab) to each of `titles` in turn: each one lands in
+/// the scroll's view, its underline painted; one in view already moves
+/// nothing, one out of it scrolls only as far as it must (to the edge it
+/// came in at). How many scrolled.
+fn walk(cx: &mut TestAppContext, pg: &Page, titles: &[Band], back: bool) -> usize {
+    let w = pg.w;
+    let mut moved = 0;
+    for b in titles {
+        let sel = format!("usage-fold {}", b.key());
+        let (view, y0) = viewport(cx, pg);
+        let before = seen(cx, w, &sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
+        press(cx, w, if back { "shift-tab" } else { "tab" });
+        let (_, y1) = viewport(cx, pg);
+        let after = seen(cx, w, &sel).unwrap();
+        assert!(underlined(cx, w, &sel), "{sel}: focused, its underline painted");
+        assert!(inside(after, view), "{sel} in view: {after:?} in {view:?} (offset {y0} then {y1})");
+        if inside(before, view) {
+            assert_eq!(y1, y0, "{sel} in view already: no jump");
+        } else {
+            moved += 1;
+            let edge = if before.bottom() > view.bottom() { after.bottom() - view.bottom() } else { after.top() - view.top() };
+            assert!(f32::from(edge).abs() < 1., "{sel}: only as far as it must ({edge:?} past the edge)");
+        }
+    }
+    moved
+}
+
+/// Keyboard focus reaches a title off the screen: the page scrolls it into
+/// view, as little as it can, going forward and back, at 760 px folded by
+/// the width and again every band open (the lower titles far down).
+#[gpui_kit::test]
+fn tab_brings_a_title_into_view(cx: &mut TestAppContext) {
+    let pg = usage(cx, "ledger-reveal", 760.);
+    let w = pg.w;
+    let titles: Vec<Band> = DRAWN.into_iter().filter(|b| b.folds()).collect();
+    let data = seen(cx, w, "usage-fold data").unwrap();
+    assert!(!inside(data, viewport(cx, &pg).0), "760 px: Data's title arrives off the screen");
+    // Focus on Accounts' title (two clicks: folded again, as it arrived).
+    click(cx, w, "usage-fold accounts");
+    click(cx, w, "usage-fold accounts");
+    assert_eq!(viewport(cx, &pg).1, 0.);
+    assert!(walk(cx, &pg, &titles[1..], false) > 0, "forward: a title below the view scrolled up to");
+    // Back up from Data at the page's top: Sessions below the view, then
+    // each in view.
+    pg.view.update(cx, |v, cx| {
+        v.usage.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        v.views_changed(cx);
+    });
+    settle(cx, w, 8);
+    let back: Vec<Band> = titles[..titles.len() - 1].iter().rev().copied().collect();
+    assert!(walk(cx, &pg, &back, true) > 0, "back: Sessions below the view scrolled to");
+    // Every band open: from the top forward to Data, each lower title
+    // under the view, then back to Accounts.
+    click(cx, w, "usage-fold-all F O L D   A L L");
+    click(cx, w, "usage-fold-all O P E N   A L L");
+    assert!(folded(cx, w).is_empty());
+    click(cx, w, "usage-fold accounts");
+    click(cx, w, "usage-fold accounts");
+    assert!(walk(cx, &pg, &titles[1..], false) >= titles.len() - 3, "open, the lower titles each scrolled to");
+    assert!(walk(cx, &pg, &back, true) > 0, "and back: the titles above the view scrolled to");
+}
+
+/// A click focuses a title too, but scrolls nothing: a title half under
+/// the view's bottom stays where it is, opened.
+#[gpui_kit::test]
+fn a_click_scrolls_nothing(cx: &mut TestAppContext) {
+    let pg = usage(cx, "ledger-click-still", 760.);
+    let w = pg.w;
+    let (view, _) = viewport(cx, &pg);
+    let data = seen(cx, w, "usage-fold data").unwrap();
+    // Data's title 6 px under the view's bottom edge; its centre in view.
+    let y = -f32::from(data.bottom() - view.bottom() - px(6.));
+    pg.view.update(cx, |v, cx| {
+        v.usage.scroll.set_offset(gpui_kit::point(px(0.), px(y)));
+        v.views_changed(cx);
+    });
+    settle(cx, w, 8);
+    assert_eq!(viewport(cx, &pg).1, y);
+    click(cx, w, "usage-fold data");
+    assert_eq!(state(cx, w, Band::Data), Some("open"), "the click landed");
+    assert_eq!(viewport(cx, &pg).1, y, "and scrolled nothing");
+}

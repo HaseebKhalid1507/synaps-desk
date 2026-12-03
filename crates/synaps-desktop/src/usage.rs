@@ -1546,6 +1546,15 @@ fn notes(host: Option<&str>, raw: &Raw, request_day: Option<&str>) -> Notes {
     }
 }
 
+/// The scroll offset (GPUI's: 0 at the top, down the page below 0) that
+/// brings `top..bottom` (px from the content's top) into a view `view` px
+/// tall, moving as little as it can, within `max` of scroll; `None` when
+/// it is in view already (or no scroll would show more of it).
+pub fn reveal(top: f32, bottom: f32, y: f32, view: f32, max: f32) -> Option<f32> {
+    let _ = (top, bottom, y, view, max);
+    None
+}
+
 /// A tracked title as words, for assistive technology (`S P E N D   O V E R`
 /// → `Spend over`).
 pub fn untracked(s: &str) -> String {
@@ -1968,6 +1977,23 @@ mod tests {
         assert_eq!(b.ttft.series.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(), ["p50", "p95", "p99"]);
         assert_eq!(median([None, Some(3.), Some(1.), Some(2.), Some(4.)].into_iter()), Some(2.), "the lower middle");
         assert_eq!(Board::build(&fixture("unknown"), Some("unknown"), Range::All, 0).ttft_hot, f64::INFINITY, "no days: nothing is slow");
+    }
+
+    /// A title Tab reaches is scrolled to: in view, nothing moves; under the
+    /// view it comes up to the bottom edge, over it down to the top edge,
+    /// and never past the page's ends.
+    #[test]
+    fn reveal_moves_as_little_as_it_can() {
+        // A 600 px view at offset -1000 shows 1000..1600 of the page.
+        assert_eq!(reveal(1000., 1020., -1000., 600., 5000.), None, "at the top edge: in view");
+        assert_eq!(reveal(1580., 1600., -1000., 600., 5000.), None, "at the bottom edge: in view");
+        assert_eq!(reveal(1590., 1610., -1000., 600., 5000.), Some(-1010.), "10 px under: 10 px");
+        assert_eq!(reveal(2400., 2420., -1000., 600., 5000.), Some(-1820.), "far under: to the bottom edge");
+        assert_eq!(reveal(990., 1010., -1000., 600., 5000.), Some(-990.), "10 px over: 10 px");
+        assert_eq!(reveal(100., 120., -1000., 600., 5000.), Some(-100.), "far over: to the top edge");
+        assert_eq!(reveal(5590., 5610., -1000., 600., 5000.), Some(-5000.), "never past the page's end");
+        assert_eq!(reveal(-10., 10., -1000., 600., 5000.), Some(0.), "nor its top");
+        assert_eq!(reveal(5590., 5610., -5000., 600., 5000.), None, "at the end already: no move");
     }
 
     #[test]
