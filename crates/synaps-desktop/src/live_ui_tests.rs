@@ -204,6 +204,15 @@ fn the_cache_line_is_the_right_panels(cx: &mut TestAppContext) {
     pg.view.update(cx, |_, cx| cx.notify());
     super::settle(cx, pg.w, 8);
     assert_eq!(key(cx), k, "nothing new: the same key");
+    // A new answer alone (the query still answered): the pane reads it.
+    pg.view.update(cx, |v, cx| {
+        let e = serde_json::json!({"state": "cold", "reason": "expired", "proof_ttl_secs": 300});
+        v.model.lives[v.panes.cur.live].stats.expiry =
+            Some(crate::warm::Expiry::new(synaps_client::decode_query_reply(&e), crate::warm::Moment::now()));
+        cx.notify();
+    });
+    super::settle(cx, pg.w, 8);
+    assert_eq!(said(cx, &pg, &format!("cache {sid}=")).as_deref(), Some("expired|keep-warm in 4m"), "a new answer, drawn");
     pg.view.update(cx, |v, cx| {
         v.model.expiry_query = false;
         cx.notify();
@@ -305,6 +314,9 @@ fn each_tape_is_asked_of_the_store(cx: &mut TestAppContext) {
         super::settle(cx, pg.w, 8);
     };
     more(cx, true);
+    // The band's next draw (its timer) comes: its tape is fresh, not yet.
+    pg.view.update(cx, |v, cx| v.usage_live_due(cx));
+    super::settle(cx, pg.w, 8);
     assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes_asked), n, "more, its tape fresh: not yet");
     // Its tape old enough, at the band's next draw (its timer, armed
     // within a minute): asked again.
@@ -343,4 +355,31 @@ fn a_760_pane_with_live_arrives_under_2700_px(cx: &mut TestAppContext) {
     assert!(begins < SCREEN, "Live begins at {begins} of a {SCREEN} px screen");
     assert!(arrives < 2_700., "760 px arrives {arrives} px tall");
     let _ = VisualTestContext::from_window(w, cx);
+}
+
+/// The band's one timer follows the motion level: every session 30m 30s
+/// old (no worker's age drawn, at 760 px; no countdown, the cache query
+/// not answered), at Full its next draw is in a second, at Off at the
+/// minute, 30 s on.
+#[gpui_kit::test]
+fn the_band_draws_at_the_minute_calm(cx: &mut TestAppContext) {
+    for level in [Level::Full, Level::Off] {
+        let pg = usage_at(cx, &format!("live-minute-{level:?}"), 760., level);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        pg.view.update(cx, |v, cx| {
+            for s in v.model.sessions.iter_mut() {
+                s.created_at = crate::demo::rfc3339(now - 1830);
+            }
+            v.model.cache_expiry = false;
+            v.usage_tick = None;
+            v.usage_live_due(cx);
+        });
+        let due = pg.view.read_with(cx, |v, _| v.usage_tick.as_ref().map(|t| t.0.saturating_duration_since(std::time::Instant::now())));
+        let due = due.expect("one draw asked for");
+        if level == Level::Full {
+            assert!(due <= std::time::Duration::from_millis(1100), "{level:?}: {due:?}");
+        } else {
+            assert!(due >= std::time::Duration::from_secs(25) && due <= std::time::Duration::from_secs(31), "{level:?}: {due:?}");
+        }
+    }
 }

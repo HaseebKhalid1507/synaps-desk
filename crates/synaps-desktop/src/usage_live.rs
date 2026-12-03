@@ -562,6 +562,13 @@ mod tests {
             cache(Some(&hour), None, true, true, at, false),
             Cache { lit: Some(20), hot: false, text: "about 39m left of 1h".into(), keep: None, tone: Tone::Dim }
         );
+        // 1h asked, 5m proved: counted against what the server honours,
+        // and the ask said.
+        let asked = answer(json!({"state": "warm", "warm_for_secs": 268, "proof_ttl_secs": 300, "requested_ttl_secs": 3600}), at);
+        assert_eq!(
+            (cache(Some(&asked), None, true, true, at, false).text.as_str(), cache(Some(&asked), None, true, true, at, false).lit),
+            ("about 4m left · ttl 5m of 1h", Some(27))
+        );
         // Run out: may have expired, as the panel says.
         let c = cache(Some(&e), None, true, true, later(at, 300), false);
         assert_eq!((c.text.as_str(), c.lit, c.tone), ("may have expired", Some(0), Tone::Warn));

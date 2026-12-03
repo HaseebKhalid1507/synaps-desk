@@ -748,6 +748,8 @@ mod tests {
         let ticks: Vec<&Quad> = q.iter().filter(|q| q.pen == Pen::Series(0)).collect();
         assert_eq!((ticks.len(), ticks[0].x, ticks[19].x), (20, 100., 176.));
         assert!(ticks[19].h > ticks[0].h, "the newest, the tallest");
+        // The 11th to the 30th: 10k and 29k of 30k, of 17 px.
+        assert_eq!((ticks[0].h, ticks[19].h), (6., 16.), "the newest twenty, not the oldest");
         assert!(plot_tape(a, &[], 1).iter().all(|q| q.pen == Pen::Grid), "none: the baseline alone");
     }
 
