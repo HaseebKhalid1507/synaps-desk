@@ -1851,7 +1851,7 @@ fn the_rails_lattices_and_its_fold_never_fight(cx: &mut TestAppContext) {
     let busy = |cx: &mut TestAppContext, on: bool| {
         view.update(cx, |v, cx| {
             for (k, m) in v.model.sessions.iter_mut().enumerate() {
-                (m.busy, m.subagents_running) = (on && k < 3, 0);
+                (m.busy, m.subagents_running, m.workers) = (on && k < 3, 0, Default::default());
             }
             v.model.rail_gen += 1;
             cx.notify();
@@ -1919,7 +1919,7 @@ fn only_the_rail_spins(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entit
     assert_eq!(view.read_with(cx, |v, _| v.fx.wakes()), Some(crate::motion::Wake::Beat), "{what}: the layer's beat, not the app");
     view.update(cx, |v, cx| {
         for m in v.model.sessions.iter_mut() {
-            (m.busy, m.subagents_running) = (false, 0);
+            (m.busy, m.subagents_running, m.workers) = (false, 0, Default::default());
         }
         v.model.rail_gen += 1;
         cx.notify();
@@ -6376,7 +6376,7 @@ fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate:
     let lk = crate::rail::key_of(&lead);
     let others: Vec<u64> = view.update(cx, |v, cx| {
         for s in v.model.sessions.iter_mut() {
-            (s.busy, s.subagents_running) = (s.id != lead || lead_runs, 0);
+            (s.busy, s.subagents_running, s.workers) = (s.id != lead || lead_runs, 0, Default::default());
         }
         v.model.rail_gen += 1;
         cx.notify();

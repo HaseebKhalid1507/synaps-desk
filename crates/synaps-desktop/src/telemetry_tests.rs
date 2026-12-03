@@ -429,6 +429,13 @@ mod wire {
             let chips = ["avante", "bella", "jade"];
             for h in chips {
                 let sum: Summary = serde_json::from_value(fixture(h)["summary"].clone()).unwrap();
+                let n = &sum.now;
+                raw.hosts_now.push(crate::usage::HostNow {
+                    host: h.to_string(),
+                    last: sum.all.last_ts,
+                    live_sessions: n.live_sessions,
+                    live_workers: n.live_workers,
+                });
                 raw.sources.push((h.to_string(), sum.all.last_ts));
             }
             let want = Board::build(&raw, host, range, now);

@@ -20,7 +20,7 @@ fn relaunch(pg: &Page) -> SpinnerStyle {
 fn running(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<crate::app::AppView>) {
     view.update(cx, |v, cx| {
         for s in v.model.sessions.iter_mut() {
-            (s.busy, s.subagents_running) = (true, 0);
+            (s.busy, s.subagents_running, s.workers) = (true, 0, Default::default());
         }
         v.model.rail_gen += 1;
         cx.notify();

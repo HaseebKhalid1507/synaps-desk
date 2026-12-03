@@ -5190,7 +5190,7 @@ fn a_cached_view_pane_keeps_its_paint_across_poses(cx: &mut TestAppContext, styl
         v.model.tabs.open_view(crate::tabs::Kind::Settings);
         v.reconcile(None);
         for s in v.model.sessions.iter_mut() {
-            (s.busy, s.subagents_running) = (true, 0);
+            (s.busy, s.subagents_running, s.workers) = (true, 0, Default::default());
         }
         v.model.rail_gen += 1;
         cx.notify();
@@ -6928,7 +6928,7 @@ fn nothing_is_drawn_after_a_landing(cx: &mut TestAppContext) {
             panels_at(cx, &view, true, 480, 520);
             view.update(cx, |v, cx| {
                 for m in v.model.sessions.iter_mut() {
-                    (m.busy, m.subagents_running) = (false, 0);
+                    (m.busy, m.subagents_running, m.workers) = (false, 0, Default::default());
                 }
                 v.model.rail_gen += 1;
                 cx.notify();
@@ -7195,7 +7195,7 @@ fn the_key_scenarios_hold_at_one_and_at_two_panes(cx: &mut TestAppContext) {
         // `nothing_is_drawn_after_a_landing`: the fake daemon's list).
         view.update(cx, |v, cx| {
             for m in v.model.sessions.iter_mut() {
-                (m.busy, m.subagents_running) = (false, 0);
+                (m.busy, m.subagents_running, m.workers) = (false, 0, Default::default());
             }
             v.model.rail_gen += 1;
             cx.notify();

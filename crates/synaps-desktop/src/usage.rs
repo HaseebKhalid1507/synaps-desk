@@ -2237,6 +2237,23 @@ mod tests {
         assert_eq!(crate::telemetry::dash_path(m, &p), "/api/telemetry/session/a%20b%2Fc", "its id one path segment");
     }
 
+    /// Live now's line for another host: the sessions and workers the
+    /// store counts live on it, else its last request as the source line
+    /// says it (live within 15 minutes, else when); nothing heard, no data.
+    #[test]
+    fn a_hosts_line_is_its_counts_or_its_last_request() {
+        let now = 1_794_654_869_189;
+        let h =
+            |last: Option<i64>, s: Option<u64>, w: Option<u64>| HostNow { host: "bella".into(), last, live_sessions: s, live_workers: w };
+        assert_eq!(h(Some(now - 60_000), Some(3), Some(5)).line(now), ("3 sessions · 5 workers".into(), true));
+        assert_eq!(h(Some(now - 60_000), Some(1), None).line(now), ("1 session · — workers".into(), true));
+        assert_eq!(h(Some(now - 14 * 60_000), None, None).line(now), ("live".into(), true), "within 15 minutes");
+        let t = now - 15 * 60_000;
+        assert_eq!(h(Some(t), None, None).line(now), (format!("to {}", stamp(t)), false), "15 minutes: not live");
+        assert_eq!(h(None, None, None).line(now), ("no data".into(), false));
+        assert_eq!(h(None, Some(0), Some(0)).line(now), ("0 sessions · 0 workers".into(), false), "counted, nothing heard: not live");
+    }
+
     fn fixture(host: &str) -> Raw {
         let path = format!("{}/fixtures/usage/{host}.json", env!("CARGO_MANIFEST_DIR"));
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

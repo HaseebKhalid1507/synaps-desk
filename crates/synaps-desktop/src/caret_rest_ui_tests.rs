@@ -242,6 +242,10 @@ fn settings_hex_caret_rests_then_wakes(cx: &mut TestAppContext) {
 /// frame of its own, so a case ends inside the window's first minute.)
 fn usage_limit(cx: &mut TestAppContext, name: &str) -> super::settings_continuity_tests::Page {
     let pg = super::usage_ui_tests::usage(cx, name, 1640.);
+    // Live now's next draw (its sessions' ages, at the minute: armed on
+    // the wall clock, so where it falls in the test's time is the hour's)
+    // is the band's, not the caret's: let go, the counts are the caret's.
+    pg.view.update(cx, |v, _| v.usage_tick = None);
     click(cx, pg.w, "usage-budget-edit S E T   A   L I M I T");
     let limit = pg.view.read_with(cx, |v, _| v.limit_input.clone());
     assert!(keys(cx, pg.w, &limit), "the limit field has the keys");
