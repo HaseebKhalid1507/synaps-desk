@@ -544,23 +544,12 @@ impl Folds {
 
     /// The saved folds `saved` (another window's choices among them) with
     /// `bands` written as this window set them; every other key kept as it
-    /// was.
+    /// was. Saved as `{"spend": false, "data": true}` (`true`: folded).
     pub fn merged_into(self, saved: Option<&serde_json::Value>, bands: u16) -> serde_json::Value {
         let mut m = saved.and_then(serde_json::Value::as_object).cloned().unwrap_or_default();
         for b in Band::ALL.into_iter().filter(|b| bands & self.set & b.bit() != 0) {
             m.insert(b.key().to_string(), (self.shut & b.bit() != 0).into());
         }
-        m.into()
-    }
-
-    /// As saved: `{"spend": false, "data": true}`, the bands set by hand
-    /// (`true`: folded).
-    pub fn to_json(self) -> serde_json::Value {
-        let m: serde_json::Map<String, serde_json::Value> = Band::ALL
-            .into_iter()
-            .filter(|b| self.set & b.bit() != 0)
-            .map(|b| (b.key().to_string(), (self.shut & b.bit() != 0).into()))
-            .collect();
         m.into()
     }
 
@@ -1838,13 +1827,15 @@ mod tests {
     #[test]
     fn folds_save_and_read_back() {
         let f = Folds::default().with(Band::Tokens, true).with(Band::Data, false);
-        assert_eq!(f.to_json(), serde_json::json!({"tokens": true, "data": false}));
-        assert_eq!(Folds::from_json(Some(&f.to_json())), f);
+        // As a save from nothing writes them.
+        let json = |f: Folds| f.merged_into(None, u16::MAX);
+        assert_eq!(json(f), serde_json::json!({"tokens": true, "data": false}));
+        assert_eq!(Folds::from_json(Some(&json(f))), f);
         let odd = serde_json::json!({"tokens": true, "graphs": true, "budget": true, "data": "yes"});
         assert_eq!(Folds::from_json(Some(&odd)), Folds::default().with(Band::Tokens, true));
         assert_eq!(Folds::from_json(Some(&serde_json::json!([1]))), Folds::default());
         assert_eq!(Folds::from_json(None), Folds::default());
-        assert_eq!(Folds::default().to_json(), serde_json::json!({}));
+        assert_eq!(json(Folds::default()), serde_json::json!({}));
     }
 
     /// A folded band keeps its number: Spend its hosts and total, Tokens
