@@ -1788,7 +1788,8 @@ pub fn parse_limit(s: &str) -> Result<Option<u32>, &'static str> {
         Some(r) => (r, 1000.),
         None => (t.as_str(), 1.),
     };
-    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit() || c == '.') || t.matches('.').count() > 1 {
+    // Digits and a point (two points, or a point alone, do not parse).
+    if !t.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return Err(LIMIT_REFUSED);
     }
     let v = (t.parse::<f64>().map_err(|_| LIMIT_REFUSED)? * k).round();
