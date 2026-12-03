@@ -33,8 +33,13 @@ fn polling(cx: &mut TestAppContext, view: &Entity<AppView>) -> bool {
     view.read_with(cx, |v, _| v.accounts_poll.is_some())
 }
 
+/// Usage opened, its Accounts band opened by hand (under 900 px it
+/// arrives folded).
 fn open_usage(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
-    view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    view.update(cx, |v, cx| {
+        v.panels.usage_folds = v.panels.usage_folds.with(crate::usage::Band::Accounts, false);
+        v.open_view(Kind::Usage, cx)
+    });
     settle(cx, w, 8);
 }
 

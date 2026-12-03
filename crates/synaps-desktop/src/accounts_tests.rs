@@ -144,6 +144,48 @@ fn a_source_fills_a_left_column_per_window() {
     assert!(t.left_note.as_deref().is_some_and(|n| n.starts_with("LEFT is — until the auth broker's snapshots are read")));
 }
 
+/// Usage's folded line, a login each: a cooldown first; else the tightest
+/// window known and fresh (`warn` at 20 % left or under); else a dash and
+/// why, its square hollow.
+#[test]
+fn folded_a_login_is_its_cooldown_or_its_tightest_window() {
+    use crate::accounts_view::{FoldedLine, Square, folded};
+    let (r, _) = report(AVANTE);
+    let key = |p: &str, l: &str| AccountKey { provider: p.into(), label: l.into() };
+    let win = |label: &str, used: Option<f64>| Window { label: label.into(), used_percent: used, limit_reached: None, unknown: None };
+    let mut readings = BTreeMap::new();
+    readings.insert(key("anthropic", "default"), windows(vec![win("5h", Some(12.)), win("7d", None), win("7d sonnet", Some(81.))]));
+    readings.insert(key("anthropic", "work"), Reading::Unknown("token refused"));
+    readings.insert(key("openai-codex", "default"), windows(vec![win("7d", Some(40.)), win("5h", Some(30.))]));
+    let t = Table::build(&r, 0, &readings, true, None);
+    let line = |square, who: &str, what: &str, tone| FoldedLine { square, who: who.into(), what: what.into(), tone };
+    assert_eq!(
+        folded(&t),
+        [
+            line(Square::Ok, "anthropic default", "19 % left of 7d sonnet", Tone::Warn),
+            line(Square::Unknown, "anthropic work", "— token refused", Tone::Dim),
+            line(Square::Ok, "openai-codex default", "60 % left of 7d", Tone::Plain),
+        ]
+    );
+    // Stale: unknown, never its old figure.
+    let old = BTreeMap::from([(key("anthropic", "default"), Reading::Windows { observed_at_ms: Some(0), windows: vec![win5h(10.)] })]);
+    let t = Table::build(&r, 0, &old, true, None);
+    assert_eq!(folded(&t)[0], line(Square::Unknown, "anthropic default", "— stale", Tone::Dim));
+    // A cooldown says so, whatever is left.
+    let t = table(FULL);
+    let f = folded(&t);
+    assert_eq!(
+        f[0],
+        line(
+            Square::Warn,
+            &format!("{} {}", t.rows[0].provider, t.rows[0].label),
+            "cooling: 41m left (anthropic_quota_exhausted)",
+            Tone::Warn
+        )
+    );
+    assert!(f.iter().all(|l| l.square == Square::Warn), "{f:?}");
+}
+
 /// The plug: a source given the report reads it off the UI thread; its
 /// readings land in the table, and an account that leaves the list takes
 /// its reading with it.

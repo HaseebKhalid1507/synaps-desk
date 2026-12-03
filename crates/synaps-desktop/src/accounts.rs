@@ -169,6 +169,9 @@ pub(crate) struct Row {
     /// source said), `""` a window this account does not have (its source
     /// read others).
     pub left: Vec<Cell>,
+    /// Its tightest window known, fresh: `(left %, window)` (Usage's
+    /// folded line).
+    pub tight: Option<(f64, String)>,
 }
 
 /// The last automatic pick for one provider and model.
@@ -330,7 +333,15 @@ impl Table {
                     Some(Reading::Unknown(why)) => (0..windows.len().max(1)).map(|_| unknown(Some(why))).collect(),
                     None => (0..windows.len().max(1)).map(|_| unknown(None)).collect(),
                 };
+                let tight = match readings.get(&AccountKey::of(a)) {
+                    Some(Reading::Windows { observed_at_ms: Some(at), .. }) if stale(now, *at) => None,
+                    Some(Reading::Windows { windows: ws, .. }) => {
+                        ws.iter().filter_map(|w| w.left().map(|l| (l, w.label.clone()))).min_by(|x, y| x.0.total_cmp(&y.0))
+                    }
+                    _ => None,
+                };
                 Row {
+                    tight,
                     provider: a.provider.clone(),
                     label: a.label.clone(),
                     identity: (a.identity != IdentityKind::Stable).then_some(a.identity.as_str()),

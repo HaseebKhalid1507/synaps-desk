@@ -1744,6 +1744,12 @@ pub(crate) struct Mark {
     at: Rc<Cell<Option<LayoutId>>>,
 }
 
+impl Mark {
+    pub(crate) fn new(child: AnyElement, at: Rc<Cell<Option<LayoutId>>>) -> Self {
+        Mark { child, at }
+    }
+}
+
 impl IntoElement for Mark {
     type Element = Self;
 

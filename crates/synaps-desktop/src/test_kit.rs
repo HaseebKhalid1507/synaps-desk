@@ -99,6 +99,8 @@ mod settings_tests;
 #[cfg(unix)]
 #[path = "telemetry_ui_tests.rs"]
 mod telemetry_ui_tests;
+#[path = "usage_ui_tests.rs"]
+mod usage_ui_tests;
 #[path = "walk_tests.rs"]
 mod walk_tests;
 
