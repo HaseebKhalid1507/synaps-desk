@@ -248,7 +248,7 @@ pub fn plot_bars(a: Area, s: &Stack, sc: &BarScale, mark: Option<DayMark>, reque
     let n = s.days.len();
     let mut out = Vec::new();
     grid(&a, &sc.ticks, &mut out);
-    if n == 0 || s.max <= 0. {
+    if n == 0 {
         return out;
     }
     wash(&a, n, mark, &mut out);
@@ -280,6 +280,9 @@ pub fn plot_bars(a: Area, s: &Stack, sc: &BarScale, mark: Option<DayMark>, reque
             out.push(quad(x, y, 1., 2., Pen::Rule));
             y += 5.;
         }
+    }
+    if let Some(r) = sc.rule.filter(|r| (0. ..=1.).contains(r)) {
+        out.push(faded(quad(a.x, a.y + a.h * (1. - r), a.w, 1., Pen::Warn), 0.75));
     }
     brackets(&a, n, mark, &mut out);
     out
@@ -903,6 +906,24 @@ mod tests {
         assert_eq!(bars.iter().map(|b| b.h + 1.).collect::<Vec<_>>(), [30., 60.], "a quarter and half the plot, seam and all");
         let qs = plot_bars(A, &s, &sc(&s, &[]), None, None, Reveal::default());
         assert!(of(&qs, Pen::Warn).is_empty(), "no rule");
+    }
+
+    /// The pace plot with no projection known (B1-01, B1-05): the bricks,
+    /// the limit and the even pace, and no run, mark or label to a month's
+    /// end.
+    #[test]
+    fn no_projection_is_drawn_unknown() {
+        let m =
+            |projected| super::PaceIn { bricks: vec![vec![(0, 40.)], vec![(1, 60.)]], spent: 100., projected, limit: Some((300., 80.)) };
+        let (qs, labels) = super::pace(600., &m(Some(250.)));
+        let said = |l: &[super::Label]| l.iter().any(|l| l.text.starts_with("ON COURSE FOR") || l.text.starts_with("PROJECTED"));
+        assert!(said(&labels) && !of(&qs, Pen::Frame).is_empty());
+        let (none, labels) = super::pace(600., &m(None));
+        assert!(!said(&labels), "{labels:?}");
+        assert!(labels.iter().any(|l| l.text.starts_with("LIMIT")) && labels.iter().any(|l| l.text.starts_with("EVEN PACE")));
+        let runs = |qs: &[Quad]| qs.iter().filter(|q| (q.w, q.h) == (3., 6.)).count();
+        assert!(runs(&qs) > 0 && runs(&none) == 0, "no run to it");
+        assert_eq!(of(&none, Pen::Series(0)).len() + of(&none, Pen::Series(1)).len(), 2, "the bricks");
     }
 
     #[test]

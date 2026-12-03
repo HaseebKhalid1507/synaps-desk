@@ -200,6 +200,21 @@ pub fn contrast(a: u32, b: u32) -> f64 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// The keyboard's ring over `on`: `focus` at 60 % over it, or where that
+/// stands short of [`MARK`] off it, the least mix further on that does;
+/// where `focus` itself does not (a light accent on a light surface), the
+/// least on from it toward `ink`.
+pub fn ring(on: Hsla, focus: Hsla, ink: Hsla) -> Hsla {
+    let hex = |c: Hsla| {
+        let c = Rgba::from(c);
+        let b = |x: f32| (x.clamp(0., 1.) * 255.).round() as u32;
+        (b(c.r) << 16) | (b(c.g) << 8) | b(c.b)
+    };
+    let (on, focus, ink) = (hex(on), hex(focus), hex(ink));
+    let c = lift(mix(on, focus, 0.6), focus, &[on], MARK);
+    hsla(if contrast(c, on) >= MARK { c } else { lift(focus, ink, &[on], MARK) })
+}
+
 /// `b` over `a` at `t` (0: `a`, 1: `b`), opaque: a state's colour between
 /// two roles (never an opacity, design.md §5).
 pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {

@@ -7055,11 +7055,14 @@ impl AppView {
         self.set_panels(p, cx);
     }
 
-    /// Usage's monthly limit now `l` (none: unset), saved with the panels.
+    /// Usage's monthly limit now `l` (none: unset), kept by hand: written
+    /// with the next save even where this window had it already (another
+    /// window may have saved another since).
     pub(crate) fn set_usage_limit(&mut self, l: Option<u32>, cx: &mut Context<Self>) {
         let mut p = self.panels;
         p.usage_limit = l;
         self.set_panels(p, cx);
+        self.panels_dirty.usage_limit = true;
     }
 
     /// Usage's folds now `f`, `bands` chosen by hand: those written with

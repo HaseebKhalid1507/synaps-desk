@@ -707,9 +707,10 @@ fn ring_on(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, sel: &str) -> 
 
 /// The keyboard's ring stands off what it is on (B1-07): the accent at
 /// 60 % over its surface where that reaches the marks' 3:1, else the least
-/// mix toward the accent that does; over the canvas (a chip, the switch, a
-/// row) and over the limit button's `raised`, in every built-in theme and
-/// with custom accents, dark and light. The button's as painted.
+/// mix toward the accent that does, or where the accent itself does not,
+/// the least on from it toward the ink; over the canvas (a chip, the
+/// switch, a row) and over the limit button's `raised`, in every built-in
+/// theme and with custom accents, dark and light. The button's as painted.
 #[gpui_kit::test]
 fn the_ring_stands_off_its_surface(cx: &mut TestAppContext) {
     use gpui_kit::{Hsla, Rgba};
@@ -741,25 +742,40 @@ fn the_ring_stands_off_its_surface(cx: &mut TestAppContext) {
             let ring = crate::usage_view::ring_color(&p, on);
             let c = crate::theme::contrast(hex(ring), hex(on));
             assert!(c >= crate::theme::MARK - 1e-6, "{name} {accent:?} over the {what}: {c:.2}");
-            // On the line from the surface to the accent, 60 % of it or more.
-            let (s, f, r) = (Rgba::from(on), Rgba::from(p.focus), Rgba::from(ring));
-            let ch = [(s.r, f.r, r.r), (s.g, f.g, r.g), (s.b, f.b, r.b)];
-            let (s0, f0, r0) = ch.iter().copied().max_by(|a, b| (a.1 - a.0).abs().total_cmp(&(b.1 - b.0).abs())).unwrap();
-            let t = (r0 - s0) / (f0 - s0);
-            for (x, y, z) in ch {
-                assert!((x + t * (y - x) - z).abs() < 0.01, "{name} {accent:?} over the {what}: the ring off the line, t {t}");
-            }
-            let at = |t: f32| crate::theme::contrast(hex(crate::theme::mix_hsla(on, p.focus, t)), hex(on));
-            if at(0.6) >= crate::theme::MARK {
-                assert!((t - 0.6).abs() < 0.01, "{name} {accent:?} over the {what}: 60 % passes, kept: {t}");
+            // On the line from `a` to `b`: how far along (by the channel
+            // that moves most), every channel on it.
+            let along = |a: Hsla, b: Hsla| {
+                let (a, b, r) = (Rgba::from(a), Rgba::from(b), Rgba::from(ring));
+                let ch = [(a.r, b.r, r.r), (a.g, b.g, r.g), (a.b, b.b, r.b)];
+                let (a0, b0, r0) = ch.iter().copied().max_by(|x, y| (x.1 - x.0).abs().total_cmp(&(y.1 - y.0).abs())).unwrap();
+                let t = (r0 - a0) / (b0 - a0);
+                for (x, y, z) in ch {
+                    assert!((x + t * (y - x) - z).abs() < 0.01, "{name} {accent:?} over the {what}: the ring off the line, t {t}");
+                }
+                t
+            };
+            let at = |a: Hsla, b: Hsla, t: f32| crate::theme::contrast(hex(crate::theme::mix_hsla(a, b, t)), hex(on));
+            let mark = crate::theme::MARK;
+            if at(on, p.focus, 0.6) >= mark {
+                assert!((along(on, p.focus) - 0.6).abs() < 0.01, "{name} {accent:?} over the {what}: 60 % passes, kept");
+            } else if at(on, p.focus, 1.) >= mark {
+                let t = along(on, p.focus);
+                assert!(t > 0.6 && at(on, p.focus, t - 0.015) < mark, "{name} {accent:?} over the {what}: the least that passes: {t}");
+                stepped.push((name, accent, what, "toward the accent"));
             } else {
-                assert!(t > 0.6 && at(t - 0.015) < crate::theme::MARK, "{name} {accent:?} over the {what}: the least that passes: {t}");
-                stepped.push((name, accent, what));
+                // The accent itself short of it: on from the accent toward the ink.
+                let t = along(p.focus, p.ink);
+                assert!(
+                    t > 0. && at(p.focus, p.ink, t - 0.015) < mark,
+                    "{name} {accent:?} over the {what}: the least past the accent: {t}"
+                );
+                stepped.push((name, accent, what, "past the accent"));
             }
         }
         let painted = ring_on(cx, w, "usage-limit").unwrap_or_else(|| panic!("{name} {accent:?}: no ring"));
         assert_eq!(painted, crate::usage_view::ring_color(&p, p.raised), "{name} {accent:?}: the button's ring over its own fill");
     }
+    println!("RING-STEPPED {stepped:?}");
     assert!(stepped.iter().any(|x| x.0 == "paper"), "paper needs more than 60 %: {stepped:?}");
 }
 
@@ -949,4 +965,14 @@ fn spend_rules_the_allowance(cx: &mut TestAppContext) {
         super::settle(cx, w, 8);
         assert_eq!(shown(cx), (want, want), "{r:?}");
     }
+    // An allowance over every bar: the scale reaches it, the rule still in
+    // the plot.
+    let max = pg.view.read_with(cx, |v, _| v.usage.board.as_ref().unwrap().spend[0].max);
+    let lim = (m.spent.unwrap() + max * 2. * m.left()).round() as u32;
+    let a = m.pace(Some(f64::from(lim))).unwrap().allowance.unwrap();
+    assert!(a > max, "{a} over {max}");
+    set_limit(cx, &pg, Some(lim));
+    assert!(seen(cx, w, &format!("usage-spend-allowance ALLOWANCE {} A DAY", crate::usage::money(a))).is_some());
+    let (plot, y) = (seen(cx, w, "usage-plot spend").unwrap(), allowance_rule(cx, w).expect("the rule, over every bar"));
+    assert!(y > f32::from(plot.top()) && y < f32::from(plot.top()) + f32::from(plot.size.height) / 4., "near the top: {y} in {plot:?}");
 }

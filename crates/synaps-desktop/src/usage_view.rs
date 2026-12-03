@@ -452,11 +452,13 @@ fn hollow(p: &Palette) -> Div {
     div().size(px(8.)).flex_none().border_2().border_color(p.frame)
 }
 
-/// The keyboard's focus on a chip, a switch button or a row: a 1 px ring
-/// inside its box, the accent at 60 % on the canvas (the selection keeps
-/// its 2 px `focus` mark).
-pub(crate) fn ring_color(p: &Palette, _on: Hsla) -> Hsla {
-    crate::theme::mix_hsla(p.canvas, p.focus, 0.6)
+/// The keyboard's focus on a chip, a switch button or a row (`on`: the
+/// canvas) or the limit button (`raised`): a 1 px ring inside its box, the
+/// accent at 60 % over it, more where that would not stand 3:1 off it,
+/// on toward the ink where the accent itself would not (the selection
+/// keeps its 2 px `focus` mark).
+pub(crate) fn ring_color(p: &Palette, on: Hsla) -> Hsla {
+    crate::theme::ring(on, p.focus, p.ink)
 }
 
 /// Where a stop records its layout: the stops' places, its own, the scroll.

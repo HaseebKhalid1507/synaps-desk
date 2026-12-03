@@ -1507,7 +1507,12 @@ impl Board {
             roles: &roles,
             ingest: &ingest,
         });
-        let hit_stack = lines_of(cache_days, vec![hit_line]).labeled(pct, false).onto(&axis);
+        let mut hit_stack = lines_of(cache_days, vec![hit_line]).labeled(pct, false).onto(&axis);
+        // The range's rate is the counts' (none: a dash), whatever the
+        // days' own say.
+        if let Some(l) = hit_stack.series.first_mut() {
+            l.label = hit.map_or_else(|| NONE.into(), pct);
+        }
         let now = now_figures(raw, &axis, &by_host, &ttft, &total);
         let month = Month::of(&raw.month, now_ms, |k| host_color(k, rank(k).saturating_sub(3)));
         let scatter_axes = (
@@ -1558,7 +1563,10 @@ impl Board {
             notes,
             folded,
             month,
-            budget_burn: raw.summary.now.burn_rate_per_hour,
+            budget_burn: match host {
+                None => raw.summary.now.burn_rate_per_hour,
+                Some(_) => raw.all_now.as_ref().and_then(|n| n.burn_rate_per_hour),
+            },
             now,
         }
     }
@@ -1683,28 +1691,39 @@ impl Month {
     /// (`color`: a host's series colour).
     pub fn of(spend: &Spend, now_ms: i64, color: impl Fn(&str) -> usize) -> Month {
         let off = ny_offset(now_ms.div_euclid(1000)) * 1000;
-        let (y, m, dom) = civil((now_ms + off).div_euclid(86_400_000));
-        let frac = (now_ms + off).rem_euclid(86_400_000) as f64 / 86_400_000.;
+        let today = (now_ms + off).div_euclid(86_400_000);
+        let (y, m, dom) = civil(today);
+        // How much of today has gone: from its midnight to the next, as
+        // long as the day is (23 or 25 hours when the clocks change).
+        let (start, next) = (ny_midnight(today), ny_midnight(today + 1));
+        let frac = ((now_ms - start) as f64 / (next - start) as f64).clamp(0., 1.);
         let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
         let days = (days_from_civil(ny, nm, 1) - days_from_civil(y, m, 1)) as u32;
-        let bricks: Vec<Brick> = (1..=dom)
+        // Each host's point a day: a figure, or an explicit null (not
+        // known); none sent is nothing spent (a dense series ends at its
+        // last day of spend).
+        let (bricks, whole): (Vec<Brick>, Vec<bool>) = (1..=dom)
             .map(|d| {
                 let day = format!("{y:04}-{m:02}-{d:02}");
-                let mut parts: Vec<(usize, f64)> = spend
-                    .series
-                    .iter()
-                    .filter_map(|s| Some((color(&s.key), s.points.iter().find(|p| p.0 == day)?.1?)))
-                    .filter(|p| p.1 > 0.)
-                    .collect();
+                let said: Vec<(usize, Option<f64>)> =
+                    spend.series.iter().filter_map(|s| Some((color(&s.key), s.points.iter().find(|p| p.0 == day)?.1))).collect();
+                let known: Vec<(usize, f64)> = said.iter().filter_map(|&(c, v)| Some((c, v?))).collect();
+                let whole = known.len() == said.len();
+                let mut parts: Vec<(usize, f64)> = known.iter().copied().filter(|p| p.1 > 0.).collect();
                 parts.sort_by_key(|p| p.0);
-                Brick { v: Some(parts.iter().map(|p| p.1).sum()), day, parts }
+                // Every point null: nothing known that day.
+                let v = (whole || !known.is_empty()).then(|| known.iter().map(|p| p.1).sum());
+                (Brick { v, day, parts }, whole)
             })
-            .collect();
-        let spent: f64 = bricks.iter().map(|b| b.v.unwrap_or(0.)).sum();
-        // The last seven full days (today is not one).
+            .unzip();
+        let whole = whole.iter().all(|w| *w);
+        let known: Vec<f64> = bricks.iter().filter_map(|b| b.v).collect();
+        let spent = (!known.is_empty()).then(|| known.iter().sum::<f64>());
+        // The last seven full days (today is not one), those known; on the
+        // 1st there are none.
         let full = &bricks[..bricks.len() - 1];
-        let last = &full[full.len().saturating_sub(7)..];
-        let (rate, sample) = (last.iter().map(|b| b.v.unwrap_or(0.)).sum::<f64>() / last.len().max(1) as f64, last.len());
+        let last: Vec<f64> = full[full.len().saturating_sub(7)..].iter().filter_map(|b| b.v).collect();
+        let rate = (!last.is_empty()).then(|| last.iter().sum::<f64>() / last.len() as f64);
         let mut month = Month {
             name: MONTH_NAMES[m as usize - 1],
             first: format!("{y:04}-{m:02}-01"),
@@ -1712,20 +1731,24 @@ impl Month {
             dom,
             frac,
             bricks,
-            spent: Some(spent),
-            whole: true,
-            rate: Some(rate),
-            sample: 0,
+            spent,
+            whole,
+            rate,
+            sample: last.len(),
             projected: None,
         };
-        month.projected = Some(spent + rate * month.left());
-        month.sample = sample;
+        // A forecast only from the whole month and a full day to go on.
+        month.projected = spent.zip(rate).filter(|_| whole).map(|(s, r)| s + r * month.left());
         month
     }
 
-    /// What the projection goes on.
+    /// What the projection goes on: the last full days, as many as there
+    /// are (seven at most).
     pub fn pace_said(&self) -> String {
-        "the last 7 days' pace".into()
+        match self.sample {
+            1 => "the last day's pace".into(),
+            n => format!("the last {n} days' pace"),
+        }
     }
 
     /// Its title on Budget's band.
@@ -1748,15 +1771,17 @@ impl Month {
     /// passed it, or at the last seven days' pace).
     pub fn pace(&self, limit: Option<f64>) -> Option<Pace> {
         let limit = limit.filter(|l| *l > 0.)?;
-        let (spent, projected, rate) = (self.spent.unwrap_or(0.), self.projected.unwrap_or(0.), self.rate.unwrap_or(0.));
-        let state = if spent > limit {
-            PaceState::Over
-        } else if projected > limit {
-            PaceState::Heading
-        } else {
-            PaceState::Under
+        // Past it on what is known is past it; under or heading over needs
+        // the projection (the whole month, a full day to go on).
+        let state = match (self.spent, self.projected) {
+            (Some(s), _) if s > limit => PaceState::Over,
+            (_, Some(p)) if p > limit => PaceState::Heading,
+            (_, Some(_)) => PaceState::Under,
+            (_, None) => PaceState::Unknown,
         };
         let limit_day = match state {
+            // Part of the month unknown: the day it fell is too.
+            PaceState::Over if !self.whole => None,
             PaceState::Over => {
                 let mut run = 0.;
                 self.bricks
@@ -1768,6 +1793,7 @@ impl Month {
                     .map(|b| day_label(&b.day))
             }
             PaceState::Heading => {
+                let (spent, rate) = (self.spent.unwrap_or(0.), self.rate.unwrap_or(0.));
                 let d = (f64::from(self.dom) + self.frac + (limit - spent) / rate).floor() as u32;
                 Some(day_label(&self.date(d.clamp(self.dom, self.days))))
             }
@@ -1776,7 +1802,13 @@ impl Month {
         Some(Pace {
             limit,
             even: limit * ((f64::from(self.dom) - 1. + self.frac) / f64::from(self.days)),
-            allowance: Some((limit - spent).max(0.) / self.left()),
+            // Past it, none; else what is left, if all of what is spent is
+            // known.
+            allowance: match self.spent {
+                Some(s) if s >= limit => Some(0.),
+                Some(s) if self.whole => Some((limit - s) / self.left()),
+                _ => None,
+            },
             limit_day,
             state,
         })
@@ -1787,8 +1819,14 @@ impl Month {
 pub fn month_from(now_ms: i64) -> i64 {
     let t = now_ms.div_euclid(1000);
     let (y, m, _) = civil((t + ny_offset(t)).div_euclid(86_400));
-    let base = days_from_civil(y, m, 1) * 86_400;
-    // New York is four or five hours behind: its offset five hours on.
+    ny_midnight(days_from_civil(y, m, 1))
+}
+
+/// New York's midnight starting day `day` (days since 1970-01-01), in ms.
+fn ny_midnight(day: i64) -> i64 {
+    let base = day * 86_400;
+    // New York is four or five hours behind: its offset five hours on
+    // (before any change of clocks, at 2 am).
     (base - ny_offset(base + 5 * 3600)) * 1000
 }
 
@@ -1800,8 +1838,9 @@ pub fn month_query(from: i64) -> (&'static str, crate::telemetry::Params) {
 
 /// Spend's allowance rule (port spec §2 `spend`): the allowance a day,
 /// drawn for every host over a range of 45 days or less.
-pub fn spend_rule(_all_hosts: bool, _range: Range, _allowance: Option<f64>) -> Option<f64> {
-    None
+pub fn spend_rule(all_hosts: bool, range: Range, allowance: Option<f64>) -> Option<f64> {
+    let short = matches!(range, Range::D7 | Range::D30);
+    allowance.filter(|a| all_hosts && short && *a > 0.)
 }
 
 /// Whole dollars: `$225`, `$7,225`.
@@ -1819,16 +1858,26 @@ pub fn parse_limit(s: &str) -> Result<Option<u32>, &'static str> {
     if t.is_empty() {
         return Ok(None);
     }
-    let t = t.strip_prefix('$').unwrap_or(t).trim().replace(',', "");
+    let t = t.strip_prefix('$').unwrap_or(t).trim();
     let (t, k) = match t.strip_suffix(['k', 'K']) {
         Some(r) => (r, 1000.),
-        None => (t.as_str(), 1.),
+        None => (t, 1.),
     };
-    // Digits and a point (two points, or a point alone, do not parse).
-    if !t.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    // Whole dollars, in groups of three between commas or ungrouped; then
+    // a point and digits, if any. Checked before a comma is dropped.
+    let (whole, cents) = match t.split_once('.') {
+        Some((w, c)) => (w, Some(c)),
+        None => (t, None),
+    };
+    let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    let groups: Vec<&str> = whole.split(',').collect();
+    let grouped =
+        digits(groups[0]) && (groups.len() == 1 || (groups[0].len() <= 3 && groups[1..].iter().all(|g| g.len() == 3 && digits(g))));
+    if !grouped || cents.is_some_and(|c| !digits(c)) {
         return Err(LIMIT_REFUSED);
     }
-    let v = (t.parse::<f64>().map_err(|_| LIMIT_REFUSED)? * k).round();
+    let figure = format!("{}.{}", groups.concat(), cents.unwrap_or("0"));
+    let v = (figure.parse::<f64>().map_err(|_| LIMIT_REFUSED)? * k).round();
     if !(1. ..=f64::from(u32::MAX)).contains(&v) {
         return Err(LIMIT_REFUSED);
     }
