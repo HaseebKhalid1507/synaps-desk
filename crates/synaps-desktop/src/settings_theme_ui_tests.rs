@@ -637,3 +637,71 @@ fn a_preview_leaves_the_rows_value_the_binding(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "value theme = dracula · follows the Synaps config"));
     assert_eq!(bytes(&pg), None, "nothing saved");
 }
+
+// ── Added with the mutations ──────────────────────────────────────────
+
+/// The pickers open on the current choice wherever it is in the list (a
+/// picked theme, a preset, an exact accent: its own row), and follow what
+/// is typed (its first match, previewed); Tab leaves the list where it is.
+/// Esc puts each back. Added with the mutations (`theme-11a` K8, K9,
+/// K10): every other test opens them on their first row.
+#[gpui_kit::test]
+fn the_pickers_open_on_the_current_choice_and_follow_what_is_typed(cx: &mut TestAppContext) {
+    let pg = window(cx, "current", NARROW);
+    pg.view.update(cx, |v, cx| v.set_theme("nord", cx));
+    saved(cx, &pg);
+    let before = bytes(&pg);
+    command(cx, &pg, "Change theme…");
+    assert_eq!(selected(cx, &pg.view).as_deref(), Some("nord"), "a picked theme: its row");
+    press(cx, pg.w, "tab");
+    assert_eq!(rows(cx, &pg.view), theme_rows(), "Tab: still the list");
+    type_in(cx, pg.w, "paper");
+    assert_eq!(selected(cx, &pg.view).as_deref(), Some("paper"));
+    assert_eq!(scheme(cx).0, "paper", "typed: its first match, previewed");
+    press(cx, pg.w, "escape");
+    assert_eq!(scheme(cx).0, "nord", "put back");
+    assert!(!follows(cx, &pg), "still picked");
+    let (name, hex) = PRESETS[2];
+    pg.view.update(cx, |v, cx| v.set_accent(Some(hex), cx));
+    command(cx, &pg, "Change accent…");
+    assert_eq!(selected(cx, &pg.view).as_deref(), Some(name), "a preset: its row");
+    press(cx, pg.w, "escape");
+    pg.view.update(cx, |v, cx| v.set_accent(Some(0x12_3456), cx));
+    command(cx, &pg, "Change accent…");
+    let mut want = accent_rows();
+    want.insert(7, "#123456".into());
+    assert_eq!(rows(cx, &pg.view), want, "an exact accent: a row of its own, before Exact colour…");
+    assert_eq!(selected(cx, &pg.view).as_deref(), Some("#123456"), "selected");
+    press(cx, pg.w, "up");
+    assert_eq!(scheme(cx).1, Some(PRESETS[5].1), "↑ previews the preset above it");
+    press(cx, pg.w, "escape");
+    assert_eq!(scheme(cx).1, Some(0x12_3456), "put back");
+    saved(cx, &pg);
+    assert_ne!(bytes(&pg), before, "the accents set above were saved");
+}
+
+/// The hex field emptied: the theme's own accent, the key gone from the
+/// file, and the refusal before it gone from under the row. Added with
+/// the mutations (`theme-11a` H2, H4).
+#[gpui_kit::test]
+fn an_empty_hex_field_is_the_themes_own(cx: &mut TestAppContext) {
+    let pg = page(cx, "hex-empty", NARROW);
+    let w = pg.w;
+    find(cx, w, "accent");
+    click(cx, w, &format!("accent-swatch {}", PRESETS[0].0));
+    saved(cx, &pg);
+    assert_eq!(crate::theme::load_accent(&pg.home.0), Some(to_hex(PRESETS[0].1)), "a preset saved");
+    click(cx, w, "help accent");
+    click(cx, w, "field-accent");
+    super::settings_continuity_tests::type_over(cx, w, "nope");
+    press(cx, w, "enter");
+    assert!(drawn(cx, w, "refused accent = not a colour: use #RRGGBB"), "refused first");
+    click(cx, w, "field-accent");
+    super::settings_continuity_tests::type_over(cx, w, "");
+    press(cx, w, "enter");
+    assert_eq!(scheme(cx).1, None, "the theme's own");
+    assert!(drawn(cx, w, "value accent = none (the theme's)"), "the row says so");
+    assert!(!drawn(cx, w, "refused accent = not a colour: use #RRGGBB"), "not refused");
+    saved(cx, &pg);
+    assert!(file(&pg).get("accent").is_none_or(Value::is_null), "the key gone: {}", file(&pg));
+}
