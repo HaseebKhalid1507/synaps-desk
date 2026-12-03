@@ -673,3 +673,58 @@ fn the_asides_sit_in_rows(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// The colour of the 1 px ring painted on `sel`'s own box, if one is.
+fn ring_on(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, sel: &str) -> Option<gpui_kit::Hsla> {
+    let at = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
+    cx.update_window(w, |_, window, _| {
+        let s = window.scale_factor();
+        let near = |a: f32, b: Pixels| (a / s - f32::from(b)).abs() < 0.5;
+        window
+            .painted_quads()
+            .iter()
+            .find(|q| {
+                let e = &q.border_widths;
+                [e.top, e.right, e.bottom, e.left].iter().all(|x| (x.as_f32() / s - 1.).abs() < 0.01)
+                    && near(q.bounds.origin.x.as_f32(), at.origin.x)
+                    && near(q.bounds.origin.y.as_f32(), at.origin.y)
+                    && near(q.bounds.size.width.as_f32(), at.size.width)
+                    && near(q.bounds.size.height.as_f32(), at.size.height)
+            })
+            .map(|q| q.border_color)
+    })
+    .unwrap()
+}
+
+/// The keyboard's ring is the accent at 60 % over the canvas, mixed in
+/// sRGB, in the theme's own colours: nord, paper, night-city, and a
+/// custom accent over nord. Each its own colour.
+#[gpui_kit::test]
+fn the_ring_is_the_accent_at_60_percent(cx: &mut TestAppContext) {
+    let pg = usage(cx, "b1-ring", 1640.);
+    let w = pg.w;
+    click_in_view(cx, &pg, "usage-fold accounts");
+    step(cx, &pg, Stop::Limit, true);
+    let mut rings = Vec::new();
+    for (name, accent) in [("nord", None), ("paper", None), ("night-city", None), ("nord", Some(0x35c2a0))] {
+        cx.update(|cx| {
+            let raw = crate::theme::builtin(name).expect("built in").1;
+            crate::theme::update(cx, |c| {
+                c.theme = name.into();
+                c.raw = raw;
+                c.accent = accent;
+            });
+        });
+        pg.view.update(cx, |v, cx| v.views_changed(cx));
+        super::settle(cx, w, 8);
+        let p = cx.update(|cx| crate::theme::palette(cx));
+        let ring = ring_on(cx, w, "usage-limit").unwrap_or_else(|| panic!("{name} {accent:?}: no ring"));
+        let (c, f, r) = (gpui_kit::Rgba::from(p.canvas), gpui_kit::Rgba::from(p.focus), gpui_kit::Rgba::from(ring));
+        for (x, y, z) in [(c.r, f.r, r.r), (c.g, f.g, r.g), (c.b, f.b, r.b)] {
+            assert!((x + 0.6 * (y - x) - z).abs() < 0.01, "{name} {accent:?}: the ring {r:?}, the canvas {c:?}, the accent {f:?}");
+        }
+        rings.push(ring);
+    }
+    rings.dedup();
+    assert_eq!(rings.len(), 4, "each theme and the custom accent its own ring");
+}
