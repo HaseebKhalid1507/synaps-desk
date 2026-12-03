@@ -625,3 +625,51 @@ fn the_limit_answers_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(focused_stop(cx, &pg), Some(Stop::Limit));
     assert!(marked(cx, w, Stop::Limit));
 }
+
+/// The distinct tops of `sels` (each drawn), in order.
+fn rows_of(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, sels: &[String]) -> Vec<f32> {
+    let mut tops: Vec<f32> = sels.iter().map(|s| f32::from(seen(cx, w, s).unwrap_or_else(|| panic!("{s}: not drawn")).top())).collect();
+    tops.sort_by(f32::total_cmp);
+    tops.dedup_by(|a, b| (*a - *b).abs() < 1.);
+    tops
+}
+
+/// Spend's now figures and Budget's facts sit in rows, as many across as
+/// fit: two across in the aside (the figures in three rows, the facts in
+/// two), and under 900 px, where the aside is under the instrument, as
+/// many as fit 128 px (the figures in two rows, the facts in one); so an
+/// aside is no taller than its rows. Under 900 px Budget's state and limit
+/// button sit on its title's row.
+#[gpui_kit::test]
+fn the_asides_sit_in_rows(cx: &mut TestAppContext) {
+    for (pane, figures, facts) in [(1640., 3, 2), (1180., 3, 2), (760., 2, 1)] {
+        let pg = usage(cx, &format!("b1-rows-{pane}"), pane);
+        let w = pg.w;
+        set_limit(cx, &pg, Some(7000));
+        let b = pg.view.read_with(cx, |v, _| v.usage.board.clone().unwrap());
+        let now: Vec<String> = b.now.iter().map(|f| format!("usage-now {}={}", f.label, f.value)).collect();
+        assert_eq!(rows_of(cx, w, &now).len(), figures, "{pane}: the now figures' rows");
+        let p = b.month.pace(Some(7000.)).unwrap();
+        let money = crate::usage::money;
+        let last = if b.month.projected > 7000. { "projected" } else { "on course for" };
+        let said = [
+            format!("usage-fact burn, last hour={}", b.now[1].value),
+            format!("usage-fact today so far={}", money(b.month.bricks.last().unwrap().v)),
+            format!("usage-fact allowance={}/day", money(p.allowance)),
+            format!("usage-fact {last}={}", money(b.month.projected)),
+        ];
+        assert_eq!(rows_of(cx, w, &said).len(), facts, "{pane}: the facts' rows");
+        if pane < 900. {
+            let title = seen(cx, w, "usage-budget-title N O V E M B E R   B U D G E T").unwrap();
+            let state = match p.state {
+                crate::usage::PaceState::Under => "under pace",
+                crate::usage::PaceState::Heading => "on course to go over",
+                crate::usage::PaceState::Over => "over the limit",
+            };
+            for sel in [format!("usage-budget-state {state}"), "usage-limit".into()] {
+                let at = seen(cx, w, &sel).unwrap_or_else(|| panic!("{sel}"));
+                assert!(at.top() < title.bottom() && title.top() < at.bottom(), "{sel} on the title's row: {at:?} by {title:?}");
+            }
+        }
+    }
+}
