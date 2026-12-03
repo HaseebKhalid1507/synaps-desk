@@ -95,6 +95,8 @@ pub(crate) struct UsageUi {
     pub chips: Vec<String>,
     pub fetched: Option<Instant>,
     pub hover: Option<(Chart, usize)>,
+    /// The day locked (a date on the page's one day axis).
+    pub lock: Option<String>,
     pub scroll: ScrollHandle,
     /// A selection made while a load ran: loaded after it.
     pub queued: bool,
@@ -131,6 +133,7 @@ impl UsageUi {
             chips: Vec::new(),
             fetched: None,
             hover: None,
+            lock: None,
             scroll: ScrollHandle::new(),
             queued: false,
             #[cfg(test)]
@@ -637,6 +640,22 @@ impl AppView {
 
     fn hovered(&self, c: Chart) -> Option<usize> {
         self.usage.hover.filter(|h| h.0 == c).map(|h| h.1)
+    }
+
+    /// The day under the pointer, on any day chart.
+    pub(crate) fn usage_pointed(&self) -> Option<&str> {
+        None
+    }
+
+    /// The day marked on chart `c`.
+    fn mark(&self, c: Chart) -> Option<chart::DayMark> {
+        self.hovered(c).map(|ix| chart::DayMark { ix, locked: false, land: 1. })
+    }
+
+    /// A board landed: drawn.
+    pub(crate) fn set_usage_board(&mut self, board: Arc<Board>, cx: &mut Context<Self>) {
+        self.usage.board = Some(board);
+        self.views_changed(cx);
     }
 
     /// A plot on the day axis: its y labels in the 52 px gutter, the x
@@ -1155,7 +1174,7 @@ impl AppView {
         };
         let (s, axes) = (&b.spend[by], &b.spend_axes[by]);
         let controls = self.spend_switch(lay, p, cx);
-        let bars = chart::bars(s.clone(), ink, axes.fracs(), self.hovered(Chart::Spend), b.request_ix[by], self.usage.spot(Chart::Spend));
+        let bars = chart::bars(s.clone(), ink, axes.fracs(), self.mark(Chart::Spend), b.request_ix[by], self.usage.spot(Chart::Spend));
         let range_label = format!("{} total", b.range.label());
         let body = v_flex()
             .gap(px(8.))
@@ -1171,7 +1190,7 @@ impl AppView {
     fn tokens(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         let reveal = self.usage_reveal();
         let s = b.prompt.clone();
-        let hovered = self.hovered(Chart::Prompt);
+        let hovered = self.mark(Chart::Prompt);
         let lanes = {
             let s = s.clone();
             chart::plot(
@@ -1230,7 +1249,7 @@ impl AppView {
     fn cache(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
         let hit = b.hit.clone();
-        let hovered = self.hovered(Chart::Hit);
+        let hovered = self.mark(Chart::Hit);
         let (scale, ticks, legacy) = (b.hit_axes.scale, b.hit_axes.fracs(), b.legacy_until);
         let marks: Vec<usize> = b.releases.iter().map(|r| r.0).collect();
         let plot = {
@@ -1242,7 +1261,7 @@ impl AppView {
                 Some(self.usage.spot(Chart::Hit)),
             )
         };
-        let release = hovered.and_then(|h| b.releases.iter().find(|r| r.0 == h)).map(|r| format!("release {}", r.1));
+        let release = hovered.and_then(|h| b.releases.iter().find(|r| r.0 == h.ix)).map(|r| format!("release {}", r.1));
         let hit_total = b.cells.get(4).map(|c| c.number.clone()).unwrap_or_default();
         let body = v_flex()
             .gap(px(8.))
@@ -1314,7 +1333,7 @@ impl AppView {
     fn latency(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
         let one = |c: Chart, s: &Arc<Stack>, axes: &Axes, hot: f64, label: &'static str| {
-            let (stack, scale, ticks, hovered, reveal) = (s.clone(), axes.scale, axes.fracs(), self.hovered(c), ink.reveal);
+            let (stack, scale, ticks, hovered, reveal) = (s.clone(), axes.scale, axes.fracs(), self.mark(c), ink.reveal);
             let body =
                 chart::plot(move |a| chart::plot_whisk(a, &stack, scale, &ticks, hot, hovered, reveal), ink, Some(self.usage.spot(c)));
             v_flex()

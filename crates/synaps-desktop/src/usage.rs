@@ -1526,6 +1526,16 @@ impl Board {
     }
 }
 
+impl Board {
+    /// What a folded band says on `day` (port spec §2 `fold_line`): Spend,
+    /// Tokens, Cache and Latency that day's figures; the others keep the
+    /// range (`None`).
+    pub fn folded_on(&self, band: Band, day: &str) -> Option<Vec<Pair>> {
+        let _ = (band, day);
+        None
+    }
+}
+
 /// The hit-rate plot's deepest floor (%): days under it are drawn at it,
 /// and counted.
 pub const HIT_FLOOR: f64 = 50.;
@@ -1814,6 +1824,71 @@ mod tests {
         let b = Board::build(&raw, None, Range::All, 1_794_654_869_189);
         assert_eq!(b.prompt.series[2].label, NONE);
         assert_eq!(b.folded.tokens.iter().find(|p| p.key == "fresh input").map(|p| p.value.as_str()), Some(NONE));
+    }
+
+    /// One day axis (port spec §1): every day chart is on the same days, so
+    /// a day is one vertical line down the page; a day one source has not
+    /// got is a gap there.
+    #[test]
+    fn the_charts_share_one_day_axis() {
+        for h in ["all", "bella", "jade"] {
+            let raw = fixture(h);
+            let b = Board::build(&raw, (h != "all").then_some(h), Range::All, 1_794_654_869_189);
+            let axis = b.spend[0].days.clone();
+            for (what, s) in [
+                ("model", &b.spend[1]),
+                ("role", &b.spend[2]),
+                ("prompt", &b.prompt),
+                ("hit", &b.hit),
+                ("ttft", &b.ttft),
+                ("total", &b.total),
+            ] {
+                assert_eq!(s.days, axis, "{h}: {what} on the one axis");
+            }
+            // A cache day sits at its own date, wherever the axis begins.
+            let d = raw.cache.daily.last().unwrap();
+            let i = axis.iter().position(|x| *x == d.day).unwrap();
+            assert_eq!(b.hit.series[0].values[i], d.hit_pct, "{h}: the last cache day in its place");
+            if let Some(first) = raw.cache.daily.first().map(|d| d.day.as_str()).filter(|f| *f > axis[0].as_str()) {
+                assert_eq!(b.prompt.series[0].values[0], None, "{h}: before the cache's first day ({first}), a gap");
+            }
+            // The releases and the legacy days on the axis too.
+            for (ix, tag) in &b.releases {
+                let r = raw.cache.releases.iter().find(|r| &r.tag == tag).unwrap();
+                assert!(axis[*ix].as_str() >= ny_day(r.ts).as_str(), "{h}: release {tag}");
+            }
+        }
+    }
+
+    /// A folded band on a day (port spec §2 `fold_line`): Spend, Tokens,
+    /// Cache and Latency say that day's figures; the others keep the range.
+    #[test]
+    fn a_folded_band_follows_the_day() {
+        let b = Board::build(&fixture("all"), None, Range::All, 1_794_654_869_189);
+        let day = "2026-11-11";
+        let i = b.spend[0].days.iter().position(|d| d == day).unwrap();
+        let spend = b.folded_on(Band::Spend, day).expect("Spend follows the day");
+        for l in &b.spend[0].series {
+            assert!(spend.contains(&pair(Some(l.color), l.key.clone(), money_or(l.values[i]))), "{}", l.key);
+        }
+        assert_eq!(spend.last(), Some(&pair(None, "total", "$225.02")), "the day's total");
+        let tokens = b.folded_on(Band::Tokens, day).unwrap();
+        assert_eq!(tokens[0], pair(Some(0), "cache read", tokens_or_dash(b.prompt.series[0].values[i])));
+        let cache = b.folded_on(Band::Cache, day).unwrap();
+        assert_eq!(cache[0], pair(Some(0), "hit rate", b.hit.series[0].values[i].map(pct).unwrap()));
+        let lat = b.folded_on(Band::Latency, day).unwrap();
+        assert_eq!(lat[0], pair(Some(0), "first token p50", secs_or(b.ttft.series[0].values[i])));
+        assert_eq!(lat[2], pair(Some(1), "total p50", secs_or(b.total.series[0].values[i])));
+        for band in [Band::When, Band::Who, Band::Sessions, Band::Data, Band::Accounts] {
+            assert_eq!(b.folded_on(band, day), None, "{band:?} keeps the range");
+        }
+        // A day off the axis: each figure a dash.
+        let off = b.folded_on(Band::Cache, "1999-01-01").unwrap();
+        assert_eq!(off[0].value, NONE);
+    }
+
+    fn tokens_or_dash(v: Option<f64>) -> String {
+        v.map(|v| tokens(v as u64)).unwrap_or_else(|| NONE.into())
     }
 
     #[test]

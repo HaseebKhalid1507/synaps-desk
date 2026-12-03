@@ -54,6 +54,23 @@ pub struct Ink {
     pub reveal: Reveal,
 }
 
+/// The day the pointer is over or the one locked, on a plot (port spec
+/// §2 `day_lock`): its column, whether it is the lock, and how far its
+/// brackets have landed (0..1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DayMark {
+    pub ix: usize,
+    pub locked: bool,
+    pub land: f32,
+}
+
+/// The marked day's box on a plot of `n` days: left, width, top, height.
+pub fn day_box(a: &Area, n: usize, i: usize) -> (f32, f32, f32, f32) {
+    let col = a.col(n);
+    let x = (a.x + col * i as f32).round();
+    (x, ((a.x + col * (i + 1) as f32).round() - x).max(1.), a.y, a.h)
+}
+
 /// What a quad is painted with, resolved through [`Ink`] at paint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pen {
@@ -61,6 +78,8 @@ pub enum Pen {
     Grid,
     Rule,
     Hover,
+    Locked,
+    Focus,
     Frame,
     Warn,
     Mark,
@@ -180,14 +199,14 @@ fn hover(a: &Area, n: usize, ix: Option<usize>, out: &mut Vec<Quad>) {
 
 /// Stacked daily bars from 0 to `s.max`; `ticks`: the y rules (0..1);
 /// `request_ix`: a dotted rule where request-level data starts.
-pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], hovered: Option<usize>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
+pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], mark: Option<DayMark>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let mut out = Vec::new();
     grid(&a, ticks, &mut out);
     if n == 0 || s.max <= 0. {
         return out;
     }
-    hover(&a, n, hovered, &mut out);
+    hover(&a, n, mark.map(|m| m.ix), &mut out);
     let col = a.col(n);
     let bw = bar_w(col);
     for i in 0..n {
@@ -232,7 +251,7 @@ pub fn plot_miss(
     ticks: &[f32],
     dim_until: Option<usize>,
     marks: &[usize],
-    hovered: Option<usize>,
+    mark: Option<DayMark>,
     reveal: Reveal,
 ) -> Vec<Quad> {
     let n = s.days.len();
@@ -242,7 +261,7 @@ pub fn plot_miss(
     }
     out.push(quad(a.x, a.y, a.w, 1., Pen::Frame));
     let Some(line) = s.series.first().filter(|_| n > 0) else { return out };
-    hover(&a, n, hovered, &mut out);
+    hover(&a, n, mark.map(|m| m.ix), &mut out);
     let col = a.col(n);
     let bw = bar_w(col);
     for &m in marks.iter().filter(|&&m| m < n) {
@@ -273,12 +292,12 @@ pub const MISS_WARN: f64 = 5.;
 /// Percentiles a day on `scale` (log): a 3 px block at p50 (series 0), a
 /// 1 px stem to a cap at p95 (series 1), a 2 px point at p99 (series 2, if
 /// there is one). A day whose p95 is over `hot` is `warn`.
-pub fn plot_whisk(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, hovered: Option<usize>, reveal: Reveal) -> Vec<Quad> {
+pub fn plot_whisk(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, mark: Option<DayMark>, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let mut out = Vec::new();
     grid(&a, ticks, &mut out);
     let Some(p50) = s.series.first().filter(|_| n > 0) else { return out };
-    hover(&a, n, hovered, &mut out);
+    hover(&a, n, mark.map(|m| m.ix), &mut out);
     let (p95, p99) = (s.series.get(1), s.series.get(2));
     let col = a.col(n);
     let bw = (col * 0.56).round().clamp(3., 13.);
@@ -317,14 +336,14 @@ pub fn lane_h(h: f32, k: usize) -> f32 {
 /// One lane of bars a series, each on its own scale (they differ a
 /// thousandfold): `pad` px for its label row, then its bars down to its
 /// baseline, a 4 px tick at its top right.
-pub fn plot_lanes(a: Area, s: &Stack, hovered: Option<usize>, pad: f32, reveal: Reveal) -> Vec<Quad> {
+pub fn plot_lanes(a: Area, s: &Stack, mark: Option<DayMark>, pad: f32, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let k = s.series.len();
     let mut out = Vec::new();
     if k == 0 {
         return out;
     }
-    hover(&a, n, hovered, &mut out);
+    hover(&a, n, mark.map(|m| m.ix), &mut out);
     let lh = lane_h(a.h, k);
     let col = a.col(n);
     let bw = bar_w(col);
@@ -384,7 +403,8 @@ fn color(ink: &Ink, q: &Quad) -> Hsla {
         Pen::Series(i) => ink.series[i.min(5)],
         Pen::Grid => ink.grid,
         Pen::Rule => ink.rule,
-        Pen::Hover => ink.hover,
+        Pen::Hover | Pen::Locked => ink.hover,
+        Pen::Focus => ink.frame,
         Pen::Frame => ink.frame,
         Pen::Warn => ink.warn,
         Pen::Mark => ink.mark,
@@ -413,9 +433,9 @@ pub fn plot(quads: impl Fn(Area) -> Vec<Quad> + 'static, ink: Ink, spot: Option<
 }
 
 /// [`plot`] of [`plot_bars`].
-pub fn bars(s: Arc<Stack>, ink: Ink, ticks: Vec<f32>, hovered: Option<usize>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
+pub fn bars(s: Arc<Stack>, ink: Ink, ticks: Vec<f32>, mark: Option<DayMark>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
     let reveal = ink.reveal;
-    plot(move |a| plot_bars(a, &s, &ticks, hovered, request_ix, reveal), ink, Some(spot))
+    plot(move |a| plot_bars(a, &s, &ticks, mark, request_ix, reveal), ink, Some(spot))
 }
 
 #[cfg(test)]
@@ -423,9 +443,10 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        Area, LANE_GAP, Pen, Quad, Reveal, STEPS, bar_w, fade, heat, lane_h, plot_bars, plot_density, plot_lanes, plot_miss, plot_whisk,
+        Area, DayMark, LANE_GAP, Pen, Quad, Reveal, STEPS, Scale, bar_w, day_box, fade, heat, lane_h, plot_bars, plot_density, plot_lanes,
+        plot_miss, plot_whisk,
     };
-    use crate::usage::{Density, Line, Scale, Stack};
+    use crate::usage::{Density, Line, Stack};
 
     const A: Area = Area { x: 10., y: 20., w: 300., h: 120. };
 
@@ -483,7 +504,7 @@ mod tests {
     #[test]
     fn stacks_seam_and_the_request_rule_is_dotted() {
         let s = stack(vec![vec![Some(3.), Some(1.)], vec![Some(1.), Some(0.)]]);
-        let qs = plot_bars(A, &s, &[], Some(1), Some(1), Reveal::default());
+        let qs = plot_bars(A, &s, &[], Some(DayMark { ix: 1, locked: false, land: 1. }), Some(1), Reveal::default());
         whole(&qs);
         let (a, b) = (of(&qs, Pen::Series(0))[0], of(&qs, Pen::Series(1))[0]);
         assert_eq!(a.y + a.h, A.y + A.h, "the first series sits on the baseline");
@@ -492,7 +513,11 @@ mod tests {
         assert_eq!(dots.len(), 24, "a 2 px dot every 5 px down 120 px");
         assert!(dots.iter().all(|d| d.x == 160. && d.w == 1. && d.h == 2.));
         let wash = of(&qs, Pen::Hover);
-        assert_eq!(wash.iter().map(|q| (q.x, q.w, q.h)).collect::<Vec<_>>(), [(160., 150., 120.)], "the hovered day's column");
+        assert_eq!(
+            wash.iter().map(|q| (q.x, q.y, q.w, q.h)).collect::<Vec<_>>(),
+            [(158., 17., 154., 127.)],
+            "the pointer's day: its column and 2 px either side, 3 px above the plot to 4 below"
+        );
     }
 
     /// The hit rate hangs from 100 %: a bar a day as long as what missed;
@@ -588,6 +613,68 @@ mod tests {
 
     /// No paths: every chart is quads (port spec §5 step 1). The Usage
     /// view's files name no path call.
+    /// The marked day (port spec §2 `day_lock`): a wash over its box (the
+    /// column and 2 px either side, 9 px at least, 3 px above the plot to 4
+    /// below), then four corner brackets, 6 px arms 2 px thick just outside
+    /// it; `focus` and a deeper wash locked, `frame` and the light one the
+    /// pointer's. Landing, the brackets start 5 px out.
+    #[test]
+    fn a_marked_day_is_a_wash_and_four_brackets() {
+        let s = stack(vec![vec![Some(1.), Some(2.), Some(3.), Some(4.)]]);
+        let locked = DayMark { ix: 1, locked: true, land: 1. };
+        let qs = plot_bars(A, &s, &[], Some(locked), None, Reveal::default());
+        whole(&qs);
+        let (x, w, y, h) = day_box(&A, 4, 1);
+        let col = A.w / 4.;
+        let bw = (col.round() + 4.).max(9.);
+        assert_eq!((x, w, y, h), ((A.x + col + col / 2. - bw / 2.).round(), bw, A.y - 3., A.h + 7.));
+        assert_eq!(of(&qs, Pen::Locked).iter().map(|q| (q.x, q.y, q.w, q.h)).collect::<Vec<_>>(), [(x, y, w, h)]);
+        let arms = of(&qs, Pen::Focus);
+        assert_eq!(arms.len(), 8, "four corners, two arms each");
+        assert!(arms.iter().all(|q| (q.w, q.h) == (6., 2.) || (q.w, q.h) == (2., 6.)));
+        let (l, r, t, b) = (x - 2., x + w + 2., y - 2., y + h + 2.);
+        assert_eq!(arms.iter().map(|q| q.x).fold(f32::MAX, f32::min), l);
+        assert_eq!(arms.iter().map(|q| q.x + q.w).fold(0., f32::max), r);
+        assert_eq!(arms.iter().map(|q| q.y).fold(f32::MAX, f32::min), t);
+        assert_eq!(arms.iter().map(|q| q.y + q.h).fold(0., f32::max), b);
+        // The wash under the bars, the brackets over them.
+        let at = |p: Pen| qs.iter().position(|q| q.pen == p).unwrap();
+        assert!(at(Pen::Locked) < at(Pen::Series(0)) && at(Pen::Series(0)) < at(Pen::Focus));
+        // The pointer's day: the light wash, `frame` brackets.
+        let qs = plot_bars(A, &s, &[], Some(DayMark { locked: false, ..locked }), None, Reveal::default());
+        assert_eq!((of(&qs, Pen::Hover).len(), of(&qs, Pen::Frame).len(), of(&qs, Pen::Focus).len()), (1, 8, 0));
+        // Landing: 5 px out at its start.
+        let qs = plot_bars(A, &s, &[], Some(DayMark { land: 0., ..locked }), None, Reveal::default());
+        let arms = of(&qs, Pen::Focus);
+        assert_eq!(arms.iter().map(|q| q.x).fold(f32::MAX, f32::min), l - 5.);
+        assert_eq!(arms.iter().map(|q| q.y + q.h).fold(0., f32::max), b + 5.);
+        // A day off this plot: nothing.
+        let qs = plot_bars(A, &s, &[], Some(DayMark { ix: 9, ..locked }), None, Reveal::default());
+        assert!(of(&qs, Pen::Locked).is_empty() && of(&qs, Pen::Focus).is_empty());
+    }
+
+    /// Every day plot marks a day in the same box: on one day axis and the
+    /// same gutters, a locked day is one line down the page.
+    #[test]
+    fn every_plot_marks_the_same_box() {
+        let s = stack(vec![vec![Some(90.), Some(95.), None, Some(99.)], vec![Some(120.), Some(140.), None, Some(160.)]]);
+        let m = Some(DayMark { ix: 3, locked: true, land: 1. });
+        let scale = Scale::Log(1f64.ln(), 1000f64.ln());
+        let boxes: Vec<Vec<Quad>> = vec![
+            plot_bars(A, &s, &[], m, None, Reveal::default()),
+            plot_miss(A, &s, Scale::Linear(50., 100.), &[], None, &[], m, Reveal::default()),
+            plot_whisk(A, &s, scale, &[], f64::INFINITY, m, Reveal::default()),
+            plot_lanes(A, &s, m, 9., Reveal::default()),
+        ]
+        .into_iter()
+        .map(|qs| of(&qs, Pen::Locked).into_iter().chain(of(&qs, Pen::Focus)).collect())
+        .collect();
+        for b in &boxes[1..] {
+            assert_eq!(b, &boxes[0]);
+        }
+        assert_eq!(boxes[0].len(), 9);
+    }
+
     #[test]
     fn no_paths_in_usage() {
         let (path, builder) = (concat!("paint", "_path"), concat!("Path", "Builder"));
