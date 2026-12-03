@@ -386,25 +386,37 @@ fn the_band_draws_at_the_minute_calm(cx: &mut TestAppContext) {
 
 /// A Live tick draws Live alone (B2a round 2, the bench's finding: each
 /// second at Full drew the whole page, 9 to 13 ms). Every session began
-/// ten minutes ago, so at Full its age counts each second: five seconds of
-/// the band's ticks draw Live each second and no other band.
+/// ten minutes ago, so at Full its age counts each second. The motion
+/// clock runs with the executor's (else the page's reveal and the tab
+/// strip's springs run on in wall time through it), the page at rest
+/// first: five seconds of the band's ticks draw Live each second and no
+/// other band.
 #[gpui_kit::test]
 fn a_live_tick_draws_no_other_band(cx: &mut TestAppContext) {
     let pg = usage_at(cx, "live-tick-alone", 1640., Level::Full);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     pg.view.update(cx, |v, cx| {
+        v.fx.pin_clock();
         for s in v.model.sessions.iter_mut() {
             s.created_at = crate::demo::rfc3339(now - 600);
         }
         v.views_changed(cx);
     });
-    super::settle(cx, pg.w, 8);
+    let step = |cx: &mut TestAppContext, ms: u64, frames: usize| {
+        let d = std::time::Duration::from_millis(ms);
+        pg.view.update(cx, |v, _| v.fx.set_clock(v.fx.clock() + d));
+        cx.executor().advance_clock(d);
+        super::settle(cx, pg.w, frames);
+    };
+    // At rest: the reveal and the springs done.
+    for _ in 0..30 {
+        step(cx, 100, 8);
+    }
     let draws = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| (v.usage.band_draws.get(), v.usage.live_draws.get()));
     let (bands, live) = draws(cx);
     assert!(bands > 0 && live > 0, "the page drawn");
     for _ in 0..5 {
-        cx.executor().advance_clock(std::time::Duration::from_millis(1010));
-        super::settle(cx, pg.w, 4);
+        step(cx, 1010, 4);
     }
     let (bands2, live2) = draws(cx);
     assert!(live2 - live >= 4, "Live drew each second: {}", live2 - live);

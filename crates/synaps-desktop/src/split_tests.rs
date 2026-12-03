@@ -7933,10 +7933,12 @@ fn usage_alone_keeps_the_cache_asks_of_what_live_shows(cx: &mut TestAppContext) 
     pass(cx, window, 3);
     assert_eq!(panel_asks(cx, &view), [(a, "cache_expiry")], "the zero: asked once, for A");
     let kw = json!({"keepwarm": {"mode": "auto", "period": {"next_ping_in_secs": 3}}});
-    view.update(cx, |v, _| {
+    // As its status reply lands: the store's answer, a frame.
+    view.update(cx, |v, cx| {
         let lid = v.model.lives.ids().into_iter().find(|&l| v.model.lives[l].is_active(A)).expect("A's store");
         let s = &mut v.model.lives[lid].stats;
         s.warm = Some(crate::warm::Warm::from_status(&kw, crate::warm::Moment::now(), None, &Default::default()));
+        cx.notify();
     });
     pass(cx, window, 40);
     assert_eq!(panel_asks(cx, &view), [(a, "status")], "the ping's status: once, after it");
