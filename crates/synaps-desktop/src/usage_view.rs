@@ -146,10 +146,20 @@ impl UsageUi {
 pub(crate) struct Stops {
     focus: Vec<FocusHandle>,
     at: Rc<[Cell<Option<Laid>>]>,
-    /// A fold toggled from the keyboard: its title, and the screen y its
-    /// top keeps ([`KeepTitle`]); the title's layout this frame.
-    keep: Rc<Cell<Option<(Band, f32)>>>,
+    /// A fold toggled from the keyboard, until the frame that draws it
+    /// ([`KeepTitle`]); the title's layout this frame.
+    keep: Rc<Cell<Option<Keep>>>,
     mark: Rc<Cell<Option<LayoutId>>>,
+}
+
+/// A fold toggled from the keyboard: its band, the screen y its title's
+/// top keeps, and the scroll's offset at the key (scrolled since, by the
+/// wheel, the scrollbar or FOLD ALL, the page is no longer the key's).
+#[derive(Clone, Copy, Debug)]
+struct Keep {
+    band: Band,
+    top: f32,
+    offset: Pixels,
 }
 
 /// A title's window bounds, its underline in them, and the scroll's offset
@@ -172,15 +182,20 @@ impl Stops {
 }
 
 /// Usage's scroll, around it: a fold toggled from the keyboard keeps its
-/// title's screen y. The title's new layout is read before the scroll's
-/// own prepaint applies the offset (which GPUI then clamps to what the
-/// page can scroll), so the frame that draws the fold draws the title in
-/// place.
+/// title's screen y, then shows it whole if that leaves it clipped (a
+/// title the mouse focused half out of view, or one scrolled away since).
+/// The title's new layout is read before the scroll's own prepaint applies
+/// the offset (which GPUI then clamps to what the page can scroll), so the
+/// frame that draws the fold draws the title in place. The keep is the
+/// key's until that frame: the title no longer focused, or the page
+/// scrolled since, it is dropped.
 struct KeepTitle {
     child: AnyElement,
-    keep: Rc<Cell<Option<(Band, f32)>>>,
+    keep: Rc<Cell<Option<Keep>>>,
     mark: Rc<Cell<Option<LayoutId>>>,
     scroll: ScrollHandle,
+    /// The kept title's focus.
+    focus: Option<FocusHandle>,
 }
 
 impl IntoElement for KeepTitle {
@@ -218,18 +233,25 @@ impl Element for KeepTitle {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        view: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some((_, y)) = self.keep.take()
+        let off = self.scroll.offset();
+        if let Some(k) = self.keep.take()
             && let Some(id) = self.mark.get()
+            && self.focus.as_ref().is_some_and(|f| f.is_focused(window))
+            && off.y == k.offset
         {
-            // Its top as laid out, the page unscrolled.
-            let top = f32::from(window.layout_bounds(id).top());
-            let off = self.scroll.offset();
-            self.scroll.set_offset(point(off.x, px(y - top)));
+            // Its place on the page as laid out, from the view's top (the
+            // page unscrolled); the offset that keeps its screen y, then
+            // the least move that shows it whole in the view.
+            let at = window.layout_bounds(id);
+            let top = f32::from(at.top() - view.top());
+            let y = k.top - f32::from(view.top()) - top;
+            let y = usage::reveal(top, top + f32::from(at.size.height), y, f32::from(view.size.height), f32::INFINITY).unwrap_or(y);
+            self.scroll.set_offset(point(off.x, px(y)));
         }
         self.child.prepaint(window, cx);
     }
@@ -397,12 +419,17 @@ impl AppView {
     /// and saved with the panels); instant, nothing below it animates.
     /// Pressed from the keyboard (`keys`), its title keeps its place on
     /// screen, the focus marked on it (open and folded bands are padded
-    /// differently): the scroll takes up the shift.
+    /// differently): the scroll takes up the shift; left clipped, it is
+    /// shown whole. A click scrolls nothing, and drops a key's keep the
+    /// frame has not drawn yet.
     pub(crate) fn usage_fold(&mut self, b: Band, narrow: bool, keys: bool, cx: &mut Context<Self>) {
         // Where it was last drawn (any scroll since has drawn it again).
-        if keys && let Some((at, _)) = self.usage_stops.at[b as usize].get() {
-            self.usage_stops.keep.set(Some((b, f32::from(at.top()))));
-        }
+        let keep = self.usage_stops.at[b as usize].get().filter(|_| keys).map(|(at, _)| Keep {
+            band: b,
+            top: f32::from(at.top()),
+            offset: self.usage.scroll.offset().y,
+        });
+        self.usage_stops.keep.set(keep);
         let mut p = self.panels;
         p.usage_folds = p.usage_folds.toggled(b, narrow);
         self.set_panels_pub(p, cx);
@@ -410,8 +437,9 @@ impl AppView {
     }
 
     /// FOLD ALL, or OPEN ALL when every band is folded: each set by hand,
-    /// and the page back at its top.
+    /// and the page back at its top (a keep not drawn yet dropped).
     pub(crate) fn usage_fold_all(&mut self, narrow: bool, cx: &mut Context<Self>) {
+        self.usage_stops.keep.set(None);
         let f = self.panels.usage_folds;
         let shut = !f.all_shut(&DRAWN, narrow);
         self.set_usage_folds(f.all(shut), Band::folding(), cx);
@@ -433,7 +461,11 @@ impl AppView {
         let bottom = top + f32::from(at.size.height);
         if let Some(y) = usage::reveal(top, bottom, f32::from(now.y), f32::from(view.size.height), f32::from(s.max_offset().y)) {
             s.set_offset(point(now.x, px(y)));
-            self.views_changed(cx);
+            // Focus is heard in the draw that moved it, where a notify only
+            // marks the view (GPUI's focus phase): drawn again after it, or
+            // at motion Off (no frame comes after) it waited for the next
+            // input.
+            cx.defer_in(window, |this, _, cx| this.views_changed(cx));
         }
     }
 
@@ -553,8 +585,13 @@ impl AppView {
             .track_scroll(&self.usage.scroll)
             .child(h_flex().w_full().pl(px(left)).debug_selector(|| "usage-column".into()).child(column));
         let s = &self.usage_stops;
-        let scroll =
-            KeepTitle { child: scroll.into_any_element(), keep: s.keep.clone(), mark: s.mark.clone(), scroll: self.usage.scroll.clone() };
+        let scroll = KeepTitle {
+            child: scroll.into_any_element(),
+            keep: s.keep.clone(),
+            mark: s.mark.clone(),
+            scroll: self.usage.scroll.clone(),
+            focus: s.keep.get().map(|k| s.focus(k.band).clone()),
+        };
         let bar = crate::scrollbar::Bar::new(self.usage.scroll.clone(), &self.bars.usage);
         v_flex().size_full().bg(p.canvas).child(header).child(scroll).child(bar).into_any_element()
     }
@@ -722,12 +759,15 @@ impl AppView {
             .child(plus_minus(shut, p))
             .debug_selector(move || format!("usage-fold {}", id.key()))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.usage_fold(id, narrow, ev.is_keyboard(), cx)));
-        let el = div()
-            .child(button)
-            .on_children_prepainted(move |b, _, _| at[ix].set(b.first().map(|b| (*b, scroll.offset().y))))
-            .into_any_element();
+        // The kept title's box, its underline in it (the wrapper's layout
+        // ends 2 px short, over the underline's negative margin).
         let s = &self.usage_stops;
-        if s.keep.get().is_some_and(|k| k.0 == id) { crate::agent_rail_view::Mark::new(el, s.mark.clone()).into_any_element() } else { el }
+        let button = if s.keep.get().is_some_and(|k| k.band == id) {
+            crate::agent_rail_view::Mark::new(button.into_any_element(), s.mark.clone()).into_any_element()
+        } else {
+            button.into_any_element()
+        };
+        div().child(button).on_children_prepainted(move |b, _, _| at[ix].set(b.first().map(|b| (*b, scroll.offset().y)))).into_any_element()
     }
 
     /// Spend's switch: in the margin stacked, the pressed one with a 2 px
