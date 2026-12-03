@@ -301,6 +301,8 @@ impl AppView {
     pub(crate) fn live_parts(&self, lay: &Lay, p: &Palette) -> Parts {
         #[cfg(test)]
         self.usage.said.borrow_mut().clear();
+        #[cfg(test)]
+        self.usage.live_draws.set(self.usage.live_draws.get() + 1);
         let live = self.live_now();
         let calm = self.fx.level() != Level::Full;
         let (now_ms, moment) = (unix_ms(), crate::warm::Moment::now());

@@ -383,3 +383,30 @@ fn the_band_draws_at_the_minute_calm(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// A Live tick draws Live alone (B2a round 2, the bench's finding: each
+/// second at Full drew the whole page, 9 to 13 ms). Every session began
+/// ten minutes ago, so at Full its age counts each second: five seconds of
+/// the band's ticks draw Live each second and no other band.
+#[gpui_kit::test]
+fn a_live_tick_draws_no_other_band(cx: &mut TestAppContext) {
+    let pg = usage_at(cx, "live-tick-alone", 1640., Level::Full);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    pg.view.update(cx, |v, cx| {
+        for s in v.model.sessions.iter_mut() {
+            s.created_at = crate::demo::rfc3339(now - 600);
+        }
+        v.views_changed(cx);
+    });
+    super::settle(cx, pg.w, 8);
+    let draws = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| (v.usage.band_draws.get(), v.usage.live_draws.get()));
+    let (bands, live) = draws(cx);
+    assert!(bands > 0 && live > 0, "the page drawn");
+    for _ in 0..5 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(1010));
+        super::settle(cx, pg.w, 4);
+    }
+    let (bands2, live2) = draws(cx);
+    assert!(live2 - live >= 4, "Live drew each second: {}", live2 - live);
+    assert_eq!(bands2 - bands, 0, "no other band drawn in 5 s of Live's ticks");
+}

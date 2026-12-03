@@ -126,6 +126,11 @@ pub(crate) struct UsageUi {
     /// Tests: what Live now drew, said (`l2 <id>=…`).
     #[cfg(test)]
     pub said: std::cell::RefCell<Vec<String>>,
+    /// Tests: the bands but Live drawn, and Live's draws.
+    #[cfg(test)]
+    pub band_draws: std::cell::Cell<u64>,
+    #[cfg(test)]
+    pub live_draws: std::cell::Cell<u64>,
 }
 
 impl UsageUi {
@@ -166,6 +171,10 @@ impl UsageUi {
             tapes_out: false,
             #[cfg(test)]
             said: Default::default(),
+            #[cfg(test)]
+            band_draws: Default::default(),
+            #[cfg(test)]
+            live_draws: Default::default(),
         }
     }
 
@@ -970,6 +979,10 @@ impl AppView {
         p: &Palette,
         cx: &ViewCx,
     ) -> AnyElement {
+        #[cfg(test)]
+        if id != Band::Live {
+            self.usage.band_draws.set(self.usage.band_draws.get() + 1);
+        }
         let shut = parts.is_err();
         let state = if shut { "folded" } else { "open" };
         let head = self.band_title(id, title, shut, lay, p, cx);
