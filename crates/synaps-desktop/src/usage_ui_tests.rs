@@ -439,3 +439,128 @@ fn a_click_scrolls_nothing(cx: &mut TestAppContext) {
     assert_eq!(state(cx, w, Band::Data), Some("open"), "the click landed");
     assert_eq!(viewport(cx, &pg).1, y, "and scrolled nothing");
 }
+
+/// `sel` focused (its underline painted) and whole in the scroll's view,
+/// which begins under the header that stays put; its top at `top`, where
+/// it was before the key, or (`end`) lower, the page scrolled to its end:
+/// a fold that shortens the page near its end, the page can only give way.
+fn kept(cx: &mut TestAppContext, pg: &Page, sel: &str, top: Pixels, what: &str, end: bool) {
+    let w = pg.w;
+    let (view, _) = viewport(cx, pg);
+    let head = seen(cx, w, "usage-header").expect("the header");
+    let b = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
+    assert!(underlined(cx, w, sel), "{what}: {sel} still focused, its underline painted");
+    let (t, v, h) = (f32::from(b.top()), f32::from(view.top()), f32::from(head.bottom()));
+    assert!(t >= v - 0.5 && v >= h - 0.5, "{what}: {sel}'s top at {t}, the view's at {v}, the header's bottom at {h}");
+    assert!(f32::from(b.bottom()) <= f32::from(view.bottom()) + 0.5, "{what}: {sel} whole in view: {b:?} in {view:?}");
+    let moved = f32::from(b.top() - top);
+    if end && moved.abs() >= 0.5 {
+        let (y, max) = pg.view.read_with(cx, |v, _| (f32::from(v.usage.scroll.offset().y), f32::from(v.usage.scroll.max_offset().y)));
+        assert!(moved > 0. && (y + max).abs() < 0.5, "{what}: {sel} moved {moved} px, the page at {y} of {max}: only its end moves it");
+    } else {
+        assert!(moved.abs() < 0.5, "{what}: {sel} kept where it was on screen: {:?} then {:?}", top, b.top());
+    }
+}
+
+/// The focused title at the view's top edge after Shift+Tab steps back
+/// from Data through `back` (the first one scrolled to from above).
+fn back_to_the_top_edge(cx: &mut TestAppContext, pg: &Page, back: &[Band]) -> Band {
+    for b in back {
+        let sel = format!("usage-fold {}", b.key());
+        press(cx, pg.w, "shift-tab");
+        assert!(underlined(cx, pg.w, &sel), "{sel} focused");
+        if f32::from(seen(cx, pg.w, &sel).unwrap().top() - viewport(cx, pg).0.top()).abs() < 0.5 {
+            return *b;
+        }
+    }
+    panic!("no title came in at the view's top edge");
+}
+
+/// A fold opened or folded from the keyboard keeps its focused title where
+/// it was on screen (open and folded bands are padded differently): at the
+/// view's bottom edge, Data reached by Tab, Enter opens it and Space folds
+/// it; at the top edge, every band open, a lower title reached by
+/// Shift+Tab (near the page's end, which can only give way) and Tokens
+/// with the whole page under it, Enter folds and Space opens. FOLD ALL and
+/// OPEN ALL are tab stops of their own (a key or a click puts the focus on
+/// them first): from the keyboard too they go back to the top, the button
+/// focused.
+#[gpui_kit::test]
+fn a_keyboard_fold_keeps_its_title_in_place(cx: &mut TestAppContext) {
+    let pg = usage(cx, "ledger-keep", 760.);
+    let w = pg.w;
+    let titles: Vec<Band> = DRAWN.into_iter().filter(|b| b.folds()).collect();
+    click(cx, w, "usage-fold accounts");
+    click(cx, w, "usage-fold accounts");
+    walk(cx, &pg, &titles[1..], false);
+    let data = seen(cx, w, "usage-fold data").unwrap();
+    assert!(f32::from(data.bottom() - viewport(cx, &pg).0.bottom()).abs() < 0.5, "Data's title at the view's bottom edge");
+    assert_eq!(state(cx, w, Band::Data), Some("folded"));
+    press(cx, w, "enter");
+    assert_eq!(state(cx, w, Band::Data), Some("open"), "Enter opened Data");
+    kept(cx, &pg, "usage-fold data", data.top(), "bottom edge, Enter opened", false);
+    press(cx, w, "space");
+    assert_eq!(state(cx, w, Band::Data), Some("folded"), "Space folded Data");
+    kept(cx, &pg, "usage-fold data", data.top(), "bottom edge, Space folded", false);
+    // Every band open; down to Data, then back up until a title comes in
+    // at the top edge.
+    click(cx, w, "usage-fold-all F O L D   A L L");
+    click(cx, w, "usage-fold-all O P E N   A L L");
+    click(cx, w, "usage-fold accounts");
+    click(cx, w, "usage-fold accounts");
+    walk(cx, &pg, &titles[1..], false);
+    let back: Vec<Band> = titles[..titles.len() - 1].iter().rev().copied().collect();
+    let b = back_to_the_top_edge(cx, &pg, &back);
+    let sel = format!("usage-fold {}", b.key());
+    let top = seen(cx, w, &sel).unwrap().top();
+    press(cx, w, "enter");
+    assert_eq!(state(cx, w, b), Some("folded"), "Enter folded {b:?}");
+    kept(cx, &pg, &sel, top, "top edge near the end, Enter folded", true);
+    let top = seen(cx, w, &sel).unwrap().top();
+    press(cx, w, "space");
+    assert_eq!(state(cx, w, b), Some("open"), "Space opened {b:?}");
+    kept(cx, &pg, &sel, top, "near the end, Space opened", false);
+    // Back to Tokens, then Tokens at the top edge: the whole page under it.
+    let to = back.iter().position(|x| *x == b).unwrap() + 1;
+    let tokens = back.iter().position(|x| *x == Band::Tokens).unwrap();
+    walk(cx, &pg, &back[to..=tokens], true);
+    let (view, y) = viewport(cx, &pg);
+    let at = seen(cx, w, "usage-fold tokens").unwrap();
+    pg.view.update(cx, |v, cx| {
+        v.usage.scroll.set_offset(gpui_kit::point(px(0.), px(y) - (at.top() - view.top())));
+        v.views_changed(cx);
+    });
+    settle(cx, w, 8);
+    let top = seen(cx, w, "usage-fold tokens").unwrap().top();
+    assert!(f32::from(top - view.top()).abs() < 0.5, "Tokens' title at the view's top edge");
+    press(cx, w, "enter");
+    assert_eq!(state(cx, w, Band::Tokens), Some("folded"), "Enter folded Tokens");
+    kept(cx, &pg, "usage-fold tokens", top, "top edge, Enter folded", false);
+    press(cx, w, "space");
+    assert_eq!(state(cx, w, Band::Tokens), Some("open"), "Space opened Tokens");
+    kept(cx, &pg, "usage-fold tokens", top, "top edge, Space opened", false);
+    // FOLD ALL from the keyboard: Shift+Tab from Accounts' title, past
+    // REFRESH, to it.
+    pg.view.update(cx, |v, cx| {
+        v.usage.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        v.views_changed(cx);
+    });
+    settle(cx, w, 8);
+    click(cx, w, "usage-fold accounts");
+    click(cx, w, "usage-fold accounts");
+    press(cx, w, "shift-tab");
+    press(cx, w, "shift-tab");
+    assert!(underlined(cx, w, "usage-fold-all F O L D   A L L"), "FOLD ALL focused");
+    pg.view.update(cx, |v, cx| {
+        v.usage.scroll.set_offset(gpui_kit::point(px(0.), px(-900.)));
+        v.views_changed(cx);
+    });
+    settle(cx, w, 8);
+    press(cx, w, "enter");
+    assert_eq!(folded(cx, w).len(), titles.len(), "Enter on FOLD ALL: all folded");
+    assert_eq!(viewport(cx, &pg).1, 0., "back at the top");
+    assert!(underlined(cx, w, "usage-fold-all O P E N   A L L"), "the button still focused");
+    press(cx, w, "space");
+    assert!(folded(cx, w).is_empty(), "Space on OPEN ALL: all open");
+    assert_eq!(viewport(cx, &pg).1, 0., "at the top");
+}
