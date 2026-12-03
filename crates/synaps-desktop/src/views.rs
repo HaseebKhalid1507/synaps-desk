@@ -1520,12 +1520,7 @@ impl AppView {
             self.settings.clear_writes();
         }
         if moved {
-            // Another store's numbers never stand under this one's header.
-            let u = &mut self.usage;
-            (u.board, u.error, u.fetched, u.hover) = (None, None, None, None);
-            u.generation = u.generation.wrapping_add(1);
-            self.dash.today = None;
-            self.dash.epoch = self.dash.epoch.wrapping_add(1);
+            self.usage_store_moved();
         }
         if matches!(self.dash.answer, Answer::Down(_)) {
             // Asked again below.
@@ -2184,6 +2179,25 @@ impl AppView {
         return self.dash.base.clone();
         #[cfg(not(test))]
         Some(synaps_client::discovery::base_dir())
+    }
+
+    /// Another store: its numbers never stand under this one's header.
+    pub(crate) fn usage_store_moved(&mut self) {
+        let u = &mut self.usage;
+        (u.board, u.error, u.fetched, u.hover) = (None, None, None, None);
+        u.generation = u.generation.wrapping_add(1);
+        self.dash.today = None;
+        self.dash.epoch = self.dash.epoch.wrapping_add(1);
+    }
+
+    /// The store's epoch (a reply asked of another is not its).
+    pub(crate) fn dash_epoch(&self) -> u64 {
+        self.dash.epoch
+    }
+
+    /// The hold a request for Usage is made under.
+    pub(crate) fn usage_ticket(&self) -> Option<u64> {
+        self.ticket(Kind::Usage)
     }
 
     /// The hold a request for `kind`'s view is made under ([`hold`]):

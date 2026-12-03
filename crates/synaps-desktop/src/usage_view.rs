@@ -122,6 +122,8 @@ pub(crate) struct UsageUi {
     pub tapes: std::collections::HashMap<String, crate::usage_live_view::Held>,
     /// Tapes asked for, rounds: one at a time.
     pub tapes_asked: u64,
+    /// Rounds of tapes made ([`crate::usage_live_view::TapeAsk`]).
+    pub tape_rounds: u64,
     pub tapes_out: bool,
     /// Tests: what Live now drew, said (`l2 <id>=…`).
     #[cfg(test)]
@@ -168,6 +170,7 @@ impl UsageUi {
             spots: Default::default(),
             tapes: Default::default(),
             tapes_asked: 0,
+            tape_rounds: 0,
             tapes_out: false,
             #[cfg(test)]
             said: Default::default(),

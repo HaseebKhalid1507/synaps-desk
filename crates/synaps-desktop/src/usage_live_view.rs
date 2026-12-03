@@ -58,6 +58,14 @@ const TICKS_W: f32 = 89.;
 /// The space of the under-900 worker count's glyph clocks, by session.
 const COUNT_KEYS: u64 = 0x11FE << 48;
 
+/// What a round of tapes was asked under ([`AppView::tape_ask`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TapeAsk {
+    pub round: u64,
+    epoch: u64,
+    ticket: Option<u64>,
+}
+
 /// A live session's tape as held: what the store said (or why not), when
 /// it was asked and the list's messages and busy for the session then.
 #[derive(Clone, Debug)]
@@ -209,18 +217,19 @@ impl AppView {
             self.usage.tapes.insert(j.clone(), Held { at: now, messages: *messages, busy: *busy, got });
         }
         let ids: Vec<String> = due.into_iter().map(|d| d.0).collect();
+        let ask = self.tape_ask();
         if self.synthetic && !self.usage.loads_live() {
-            for j in ids {
-                let got = crate::demo::session_file(&j)
-                    .and_then(|v| serde_json::from_value::<SessionFile>(v).ok())
-                    .map(|f| Arc::new(Tape::of(&f)))
-                    .ok_or_else(|| "not in the store yet".to_string());
-                if let Some(h) = self.usage.tapes.get_mut(&j) {
-                    h.got = Some(got);
-                }
-            }
-            let pane = self.usage_pane.clone();
-            cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
+            let got = ids
+                .into_iter()
+                .map(|j| {
+                    let got = crate::demo::session_file(&j)
+                        .and_then(|v| serde_json::from_value::<SessionFile>(v).ok())
+                        .map(|f| Arc::new(Tape::of(&f)))
+                        .ok_or_else(|| "not in the store yet".to_string());
+                    (j, got)
+                })
+                .collect();
+            self.land_tapes(ask, got, cx);
             return;
         }
         let Some(ch) = self.dash.channel() else {
@@ -253,18 +262,29 @@ impl AppView {
                         .collect()
                 })
                 .await;
-            let _ = this.update(cx, |v, cx| {
-                v.usage.tapes_out = false;
-                for (j, got) in got {
-                    if let Some(h) = v.usage.tapes.get_mut(&j) {
-                        h.got = Some(got);
-                    }
-                }
-                v.usage_pane.update(cx, |_, cx| cx.notify());
-                cx.notify();
-            });
+            let _ = this.update(cx, |v, cx| v.land_tapes(ask, got, cx));
         })
         .detach();
+    }
+
+    /// What a round of tapes is asked under: its round, the store (its
+    /// epoch) and Usage's hold.
+    pub(crate) fn tape_ask(&mut self) -> TapeAsk {
+        self.usage.tape_rounds += 1;
+        TapeAsk { round: self.usage.tape_rounds, epoch: self.dash_epoch(), ticket: self.usage_ticket() }
+    }
+
+    /// A round of tapes lands.
+    pub(crate) fn land_tapes(&mut self, ask: TapeAsk, got: Vec<(String, Result<Arc<Tape>, String>)>, cx: &mut Context<Self>) {
+        let _ = ask;
+        self.usage.tapes_out = false;
+        for (j, got) in got {
+            if let Some(h) = self.usage.tapes.get_mut(&j) {
+                h.got = Some(got);
+            }
+        }
+        let pane = self.usage_pane.clone();
+        cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
     }
 
     /// Usage's next draw for Live now: when the first age or countdown it
@@ -505,8 +525,16 @@ impl AppView {
                         .min_w_0()
                         .flex_wrap()
                         .gap_x(px(12.))
-                        .child(mono(c.text.clone(), 12.5, tone).line_height(px(20.)))
-                        .when_some(c.keep.clone(), |d, k| d.child(mono(k, 12.5, p.dim).line_height(px(20.)))),
+                        .child(mono(c.text.clone(), 12.5, tone).line_height(px(20.)).debug_selector({
+                            let id = id.clone();
+                            move || format!("usage-live-cache-text {id}")
+                        }))
+                        .when_some(c.keep.clone(), |d, k| {
+                            d.child(mono(k, 12.5, p.dim).line_height(px(20.)).debug_selector({
+                                let id = id.clone();
+                                move || format!("usage-live-keep {id}")
+                            }))
+                        }),
                 )
                 .debug_selector({
                     let id = id.clone();

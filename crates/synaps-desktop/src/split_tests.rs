@@ -7911,6 +7911,39 @@ fn two_panes_on_one_session_ask_once_at_the_zero(cx: &mut TestAppContext) {
     let _ = client.shutdown();
 }
 
+/// Shady #150 R1 P2-4: Usage alone on screen (no right panel: its timer
+/// is off), its Live band showing A, attached and waiting on a prompt: the
+/// shared cache scheduler still serves A's store for Live. Its countdown's
+/// zero is asked once, for A's attachment; a ping scheduled, its status,
+/// once, a little after it. Usage gone, nothing more for Live.
+#[gpui_kit::test]
+fn usage_alone_keeps_the_cache_asks_of_what_live_shows(cx: &mut TestAppContext) {
+    let (window, view, client, _a, _attaches, _events) = on_a_in(cx, "cache-usage-alone", attached(A, Some(1)), (1920., 1080.));
+    let a = attachment_of(cx, &view, view.read_with(cx, |v, _| v.panes.cur.id));
+    let metas = vec![serde_json::from_value(json!({"id": A, "model": "m", "lifecycle": "live"})).expect("a session")];
+    view.update(cx, |v, cx| v.apply_batch(vec![Event::Sessions(metas)], cx));
+    view.update(cx, |v, cx| v.open_view(crate::tabs::Kind::Usage, cx));
+    for _ in 0..3 {
+        frame(cx, window);
+    }
+    assert!(view.read_with(cx, |v, _| v.visible_on_screen(crate::tabs::Kind::Usage)), "Usage on screen");
+    assert!(view.read_with(cx, |v, _| v.live_now().sessions.iter().any(|s| s.id == A && s.attached)), "Live shows A, attached");
+    cache_on(cx, &view);
+    give(cx, window, &view, vec![cache_reply(a, json!({"state": "warm", "warm_for_secs": 2}))]);
+    pass(cx, window, 3);
+    assert_eq!(panel_asks(cx, &view), [(a, "cache_expiry")], "the zero: asked once, for A");
+    let kw = json!({"keepwarm": {"mode": "auto", "period": {"next_ping_in_secs": 3}}});
+    view.update(cx, |v, _| {
+        let lid = v.model.lives.ids().into_iter().find(|&l| v.model.lives[l].is_active(A)).expect("A's store");
+        let s = &mut v.model.lives[lid].stats;
+        s.warm = Some(crate::warm::Warm::from_status(&kw, crate::warm::Moment::now(), None, &Default::default()));
+    });
+    pass(cx, window, 40);
+    assert_eq!(panel_asks(cx, &view), [(a, "status")], "the ping's status: once, after it");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
 /// Shady #100 R3.1 on a split: two panes on one session share its store
 /// and its ping's look. The ping in flight, three transport reconnects in
 /// its first seconds (the same attachment, a new connection: each asks

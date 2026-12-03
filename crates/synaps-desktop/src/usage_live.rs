@@ -487,6 +487,63 @@ mod tests {
         assert_eq!(w.iter().map(|w| w.handle.as_str()).collect::<Vec<_>>(), ["sa_4", "sa_7"]);
     }
 
+    /// The newer word on a worker wins and an end is for good (Shady #150
+    /// R1 P2-3): a row that ended stands over a store still running it; a
+    /// re-attach's demoted start never stands over a row the list says
+    /// runs; a cancel the list says stays cancelling over a store's
+    /// running; a store's end stands over a row still running; a store's
+    /// cancelling worker with no row yet is drawn. Each with its clock.
+    #[test]
+    fn the_newer_word_on_a_worker_wins_and_an_end_is_for_good() {
+        let at = Instant::now();
+        let t = Some(Tick::new(30., at));
+        let h = [
+            Heard { demoted: true, ..heard(4, "spike", Status::Started, "", None, None) },
+            heard(5, "shady", Status::Running, "still going", Some(30.), t),
+            heard(2, "zero", Status::Running, "back from the dead", Some(30.), t),
+            heard(3, "okarin", Status::Running, "", Some(30.), t),
+            heard(6, "gojo", Status::Done, "finished", Some(9.), None),
+            heard(9, "kenny", Status::Cancelling, "stopping", Some(3.), Some(Tick::new(3., at))),
+        ];
+        let w = workers(&listed(), Some(&h));
+        assert_eq!(
+            w.iter().map(|w| (w.handle.as_str(), w.life)).collect::<Vec<_>>(),
+            [
+                ("sa_4", Liveness::Running),
+                ("sa_5", Liveness::Cancelling),
+                ("sa_2", Liveness::Failed),
+                ("sa_3", Liveness::Done),
+                ("sa_6", Liveness::Done),
+                ("sa_9", Liveness::Cancelling),
+            ]
+        );
+        assert_eq!(
+            (w[0].age, w[2].age, w[3].age, w[4].age),
+            (Age::Since(secs("2026-11-18T12:00:00Z")), Age::Ran(330), Age::Ran(62), Age::Ran(9)),
+            "the clock of the word that stands"
+        );
+        assert_eq!((w[2].doing.as_deref(), w[4].doing.as_deref()), (None, Some("finished")));
+    }
+
+    /// The keep-warm clause says what is true of the ping (Shady #150 R1
+    /// P3-1): one scheduled, in whole minutes up; one in flight (the
+    /// daemon says `0` or `in_flight`), pinging now; one whose countdown
+    /// ran out before the next answer, due now. Never `in 1m` for either.
+    #[test]
+    fn the_keep_warm_clause_says_what_is_true_of_the_ping() {
+        let at = Moment::now();
+        let st =
+            |p: serde_json::Value| Warm::from_status(&json!({"keepwarm": {"mode": "auto", "period": p}}), at, None, &Default::default());
+        let keep = |w: &Warm, now: Moment| cache(None, Some(w), true, true, now, false).keep;
+        let scheduled = st(json!({"next_ping_in_secs": 90}));
+        assert_eq!(keep(&scheduled, at).as_deref(), Some("keep-warm in 2m"));
+        assert_eq!(keep(&scheduled, later(at, 89)).as_deref(), Some("keep-warm in 1m"));
+        assert_eq!(keep(&scheduled, later(at, 90)).as_deref(), Some("keep-warm due now"), "its countdown ran out");
+        assert_eq!(keep(&st(json!({"next_ping_in_secs": 0})), at).as_deref(), Some("keep-warm pinging now"));
+        assert_eq!(keep(&st(json!({"in_flight": true, "next_ping_in_secs": 120})), at).as_deref(), Some("keep-warm pinging now"));
+        assert_eq!(keep(&st(json!({})), at), None, "no ping scheduled: no clause");
+    }
+
     fn worker(life: Liveness) -> Worker {
         Worker { handle: "sa_1".into(), key: 1, agent: "a".into(), life, doing: None, age: Age::Unknown }
     }

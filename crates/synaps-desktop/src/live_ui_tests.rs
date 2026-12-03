@@ -410,3 +410,178 @@ fn a_live_tick_draws_no_other_band(cx: &mut TestAppContext) {
     assert!(live2 - live >= 4, "Live drew each second: {}", live2 - live);
     assert_eq!(bands2 - bands, 0, "no other band drawn in 5 s of Live's ticks");
 }
+
+/// A tape the store didn't have, or had nothing of, is asked again on its
+/// own backoff, though the session sent nothing more; one held a while is
+/// asked again however still the session; REFRESH asks every tape again
+/// (Shady #150 R1 P2-1). A good tape is kept while it is asked again.
+#[gpui_kit::test]
+fn a_missed_tape_is_asked_again_on_its_backoff(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-retry", 1640.);
+    let j = crate::demo::FLAKY.to_string();
+    let asked = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage.tapes_asked);
+    let set = |cx: &mut TestAppContext, got: Option<Result<std::sync::Arc<crate::usage::Tape>, String>>, ago: u64| {
+        pg.view.update(cx, |v, cx| {
+            let h = v.usage.tapes.get_mut(&j).expect("held");
+            if let Some(g) = got {
+                h.got = Some(g);
+            }
+            h.at = std::time::Instant::now() - std::time::Duration::from_secs(ago);
+            v.usage_live_due(cx);
+        });
+        super::settle(cx, pg.w, 8);
+    };
+    let ok =
+        |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| matches!(v.usage.tapes[&j].got, Some(Ok(ref t)) if !t.marks.is_empty()));
+    assert!(ok(cx), "its tape");
+    // Not in the store yet: not again at once, again after its backoff.
+    let n = asked(cx);
+    set(cx, Some(Err("not in the store yet".into())), 1);
+    assert_eq!(asked(cx), n, "a miss: not again at once");
+    set(cx, None, 6);
+    assert_eq!(asked(cx), n + 1, "a miss: again after its backoff");
+    assert!(ok(cx), "the store has it now");
+    // A tape with nothing in it is the store behind: the same.
+    set(cx, Some(Ok(std::sync::Arc::new(crate::usage::Tape::default()))), 6);
+    assert_eq!(asked(cx), n + 2, "an empty tape: again");
+    // A good tape held two minutes, the session still: again.
+    set(cx, None, 1);
+    assert_eq!(asked(cx), n + 2, "a good tape, fresh: not again");
+    set(cx, None, 121);
+    assert_eq!(asked(cx), n + 3, "a good tape, two minutes old: again");
+    // REFRESH: every tape again.
+    let before = asked(cx);
+    click(cx, pg.w, "usage-refresh R E F R E S H");
+    super::settle(cx, pg.w, 8);
+    assert_eq!(asked(cx), before + 1, "REFRESH asks the tapes again");
+}
+
+/// A tape is its store's and its hold's (Shady #150 R1 P2-2): a round
+/// asked before the store changed, or before Usage let go, lands nowhere;
+/// and the attached host is named only by the tapes of the sessions shown,
+/// never one left from a session gone.
+#[gpui_kit::test]
+fn a_tape_from_before_lands_nowhere(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-owned", 1640.);
+    let w = pg.w;
+    let j = crate::demo::FLAKY.to_string();
+    assert!(seen(cx, w, "usage-live-host avante attached").is_some(), "its tapes' host");
+    let base = pg.view.read_with(cx, |v, _| (**v.usage.tapes[&j].got.as_ref().unwrap().as_ref().unwrap()).clone());
+    let jade = std::sync::Arc::new(crate::usage::Tape { host: Some("jade".into()), ..base });
+    let host = |cx: &mut TestAppContext, pg: &Page| {
+        pg.view.read_with(cx, |v, _| v.usage.tapes.get(&j).and_then(|h| h.got.as_ref()?.as_ref().ok()?.host.clone()))
+    };
+    // Asked of the store before: it changed (another socket, another dash).
+    pg.view.update(cx, |v, cx| {
+        let ask = v.tape_ask();
+        v.usage_store_moved();
+        v.land_tapes(ask, vec![(j.clone(), Ok(jade.clone()))], cx);
+    });
+    super::settle(cx, w, 8);
+    assert_ne!(host(cx, &pg).as_deref(), Some("jade"), "another store's tape: not landed");
+    assert!(seen(cx, w, "usage-live-host jade attached").is_none(), "nor its host");
+    // Asked under a hold Usage let go of since.
+    let pg = usage(cx, "live-owned-hold", 1640.);
+    pg.view.update(cx, |v, cx| {
+        let ask = v.tape_ask();
+        let t = v.usage_ticket().expect("Usage held");
+        v.dash.hold_at(crate::tabs::Kind::Usage, t.wrapping_add(1));
+        v.land_tapes(ask, vec![(j.clone(), Ok(jade.clone()))], cx);
+    });
+    super::settle(cx, pg.w, 8);
+    assert_eq!(host(cx, &pg).as_deref(), Some("avante"), "a hold let go of: not landed");
+    // A tape left from a session no longer shown, the newest asked: never
+    // the attached host.
+    let pg = usage(cx, "live-owned-gone", 1640.);
+    pg.view.update(cx, |v, cx| {
+        let mut h = v.usage.tapes[&j].clone();
+        h.got = Some(Ok(jade.clone()));
+        h.at = std::time::Instant::now();
+        v.usage.tapes.insert("20261101-000000-gone".into(), h);
+        v.views_changed(cx);
+    });
+    super::settle(cx, pg.w, 8);
+    assert!(seen(cx, pg.w, "usage-live-host avante attached").is_some(), "the sessions shown name it");
+    assert!(seen(cx, pg.w, "usage-live-host jade attached").is_none(), "a session gone's tape never does");
+}
+
+/// The other hosts are the store's, whatever the local tapes (Shady #150
+/// R1 P2-5): every local tape missed, the attached host unknown, every
+/// host's line is still drawn, none called attached.
+#[gpui_kit::test]
+fn the_other_hosts_stand_without_a_tape(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-hosts", 1640.);
+    pg.view.update(cx, |v, cx| {
+        let now = std::time::Instant::now();
+        for h in v.usage.tapes.values_mut() {
+            h.got = Some(Err("not in the store yet".into()));
+            h.at = now;
+        }
+        v.views_changed(cx);
+    });
+    super::settle(cx, pg.w, 8);
+    assert_eq!(pg.view.read_with(cx, |v, _| v.live_host()), None, "no tape: the host unknown");
+    for h in ["avante", "bella", "jade"] {
+        assert!(said(cx, &pg, &format!("other {h}=")).is_some(), "{h}: its line");
+        assert!(seen(cx, pg.w, &format!("usage-live-other {h}")).is_some(), "{h}: drawn");
+    }
+    assert!(seen(cx, pg.w, "usage-live-host avante attached").is_none(), "none called attached");
+}
+
+/// A session's cache line stays in its block at every width (Shady #150
+/// R1 P2-6): the legal minimum pane, the widths around the 900 px
+/// breakpoint (two across from 900), and wide; a session not attached
+/// (its reason in full), the attached one warm with its keep-warm.
+#[gpui_kit::test]
+fn the_cache_line_stays_in_its_block(cx: &mut TestAppContext) {
+    for pane in [320., 440., 899., 900., 1000.] {
+        let pg = usage(cx, &format!("live-cache-fit-{pane}"), pane);
+        pg.view.update(cx, |v, cx| {
+            let now = crate::warm::Moment::now();
+            (v.model.cache_expiry, v.model.expiry_query) = (true, true);
+            let stats = &mut v.model.lives[v.panes.cur.live].stats;
+            let kw = serde_json::json!({"keepwarm": {"mode": "auto", "period": {"next_ping_in_secs": 240}}});
+            stats.warm = Some(crate::warm::Warm::from_status(&kw, now, None, &Default::default()));
+            let e = serde_json::json!({"state": "warm", "warm_for_secs": 2340, "proof_ttl_secs": 3600, "requested_ttl_secs": 3600});
+            stats.expiry = Some(crate::warm::Expiry::new(synaps_client::decode_query_reply(&e), now));
+            v.views_changed(cx);
+        });
+        super::settle(cx, pg.w, 8);
+        let mut checked = 0;
+        for (id, _) in live(cx, &pg) {
+            let block = seen(cx, pg.w, &format!("usage-live-session {id}")).unwrap_or_else(|| panic!("{pane}: {id} drawn"));
+            for sel in [format!("usage-live-cache-text {id}"), format!("usage-live-keep {id}")] {
+                let Some(t) = seen(cx, pg.w, &sel) else { continue };
+                checked += 1;
+                assert!(
+                    t.origin.x >= block.origin.x - gpui_kit::px(0.5) && t.right() <= block.right() + gpui_kit::px(0.5),
+                    "{pane} px: {sel} ({:?}..{:?}) out of its block ({:?}..{:?})",
+                    t.origin.x,
+                    t.right(),
+                    block.origin.x,
+                    block.right()
+                );
+            }
+        }
+        assert!(checked >= 4, "{pane}: the lines checked ({checked})");
+    }
+}
+
+/// A daemon that sends no worker rows: a session's count line at every
+/// width (Shady #150 R1 P3-2), never a list of none.
+#[gpui_kit::test]
+fn no_rows_a_count_at_every_width(cx: &mut TestAppContext) {
+    for pane in [899., 900., 1640.] {
+        let pg = usage(cx, &format!("live-count-{pane}"), pane);
+        pg.view.update(cx, |v, cx| {
+            if let Some(s) = v.model.sessions.iter_mut().find(|s| s.id == crate::demo::FLAKY) {
+                s.workers = serde_json::from_value(serde_json::json!({"running": 2})).unwrap();
+            }
+            v.model.view_dirty = true;
+            v.views_changed(cx);
+        });
+        super::settle(cx, pg.w, 8);
+        assert_eq!(said(cx, &pg, &format!("workers {}=", crate::demo::FLAKY)).as_deref(), Some("2 workers running"), "{pane}");
+        assert!(seen(cx, pg.w, &format!("usage-live-workers {}", crate::demo::FLAKY)).is_some(), "{pane}: drawn");
+    }
+}
