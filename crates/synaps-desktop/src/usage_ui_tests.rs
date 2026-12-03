@@ -787,6 +787,25 @@ fn before_a_newer_input(cx: &mut TestAppContext, name: &str, level: Level) -> (P
     (pg, b, sel)
 }
 
+/// A keep is spent by the frame that draws it: the page scrolled back to
+/// where the key found it stays there, frame after frame, the title still
+/// focused.
+fn a_keep_is_spent(cx: &mut TestAppContext, level: Level) {
+    let (pg, b, sel) = before_a_newer_input(cx, "spent", level);
+    let w = pg.w;
+    let (_, y) = viewport(cx, &pg);
+    let top = seen(cx, w, &sel).unwrap().top();
+    press(cx, w, "enter");
+    assert_eq!(state(cx, w, b), Some("folded"), "Enter folded {b:?}");
+    kept(cx, &pg, &sel, top, "Enter folded", false);
+    assert!((viewport(cx, &pg).1 - y).abs() >= 0.5, "the keep took up the title's shift: {y} then {}", viewport(cx, &pg).1);
+    scroll_to(cx, &pg, y);
+    pg.view.update(cx, |v, cx| v.views_changed(cx));
+    settle(cx, w, 8);
+    assert_eq!(viewport(cx, &pg).1, y, "drawn again: still where it was put");
+    assert!(focused(cx, &pg, b), "{sel} still focused");
+}
+
 /// The wheel, turned before the key's frame: it scrolls by its own amount.
 fn the_wheel_wins(cx: &mut TestAppContext, level: Level) {
     let (pg, b, _) = before_a_newer_input(cx, "wheel", level);
@@ -920,4 +939,19 @@ fn a_click_elsewhere_after_a_key_wins_off(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_click_elsewhere_after_a_key_wins_full(cx: &mut TestAppContext) {
     a_click_elsewhere_wins(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn a_keep_is_spent_by_its_frame(cx: &mut TestAppContext) {
+    a_keep_is_spent(cx, Level::Reduced);
+}
+
+#[gpui_kit::test]
+fn a_keep_is_spent_by_its_frame_off(cx: &mut TestAppContext) {
+    a_keep_is_spent(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn a_keep_is_spent_by_its_frame_full(cx: &mut TestAppContext) {
+    a_keep_is_spent(cx, Level::Full);
 }
