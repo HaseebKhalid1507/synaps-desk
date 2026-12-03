@@ -511,7 +511,8 @@ mod tests {
     }
 
     /// The newer word on a worker wins and an end is for good (Shady #150
-    /// R1 P2-3): a row that ended stands over a store still running it; a
+    /// R1 P2-3): a row that ended stands over a store still running it, and
+    /// over a store's other end; a
     /// re-attach's demoted start never stands over a row the list says
     /// runs; a cancel the list says stays cancelling over a store's
     /// running; a store's end stands over a row still running; a store's
@@ -523,7 +524,7 @@ mod tests {
         let h = [
             Heard { demoted: true, ..heard(4, "spike", Status::Started, "", None, None) },
             heard(5, "shady", Status::Running, "still going", Some(30.), t),
-            heard(2, "zero", Status::Running, "back from the dead", Some(30.), t),
+            heard(2, "zero", Status::Done, "done, it says", Some(30.), None),
             heard(3, "okarin", Status::Running, "", Some(30.), t),
             heard(6, "gojo", Status::Done, "finished", Some(9.), None),
             heard(9, "kenny", Status::Cancelling, "stopping", Some(3.), Some(Tick::new(3., at))),

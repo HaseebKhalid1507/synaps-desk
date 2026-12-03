@@ -468,8 +468,60 @@ fn a_missed_tape_is_asked_again_on_its_backoff(cx: &mut TestAppContext) {
     assert_eq!(asked(cx), before + 1, "REFRESH asks the tapes again");
 }
 
+/// A miss's backoff doubles with the misses in a row, to a minute; one
+/// had clears them; a board landing (the store's ingest on since) asks a
+/// miss again at once (Shady #150 R1 P2-1).
+#[gpui_kit::test]
+fn a_miss_backs_off_and_a_board_asks_it_again(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-backoff", 1640.);
+    let j = crate::demo::FLAKY.to_string();
+    let asked = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage.tapes_asked);
+    let misses = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage.tapes[&j].misses);
+    let missed = || Err::<std::sync::Arc<crate::usage::Tape>, String>("not in the store yet".into());
+    // Three misses land, one after another.
+    for k in 1..=3 {
+        pg.view.update(cx, |v, cx| {
+            let ask = v.tape_ask();
+            v.land_tapes(ask, vec![(j.clone(), missed())], cx);
+        });
+        assert_eq!(misses(cx), k, "a miss counted");
+    }
+    let ago = |cx: &mut TestAppContext, secs: u64, n: Option<u32>| {
+        pg.view.update(cx, |v, cx| {
+            let h = v.usage.tapes.get_mut(&j).expect("held");
+            if let Some(n) = n {
+                (h.got, h.misses) = (Some(missed()), n);
+            }
+            h.at = std::time::Instant::now() - std::time::Duration::from_secs(secs);
+            v.usage_live_due(cx);
+        });
+        super::settle(cx, pg.w, 8);
+    };
+    // Three in a row: 20 s.
+    let n = asked(cx);
+    ago(cx, 19, None);
+    assert_eq!(asked(cx), n, "three misses: not at 19 s");
+    ago(cx, 21, None);
+    assert_eq!(asked(cx), n + 1, "three misses: at 20 s");
+    assert_eq!(misses(cx), 0, "one had: none in a row");
+    // Nine in a row: a minute at most.
+    ago(cx, 59, Some(9));
+    assert_eq!(asked(cx), n + 1, "nine misses: not at 59 s");
+    ago(cx, 61, None);
+    assert_eq!(asked(cx), n + 2, "nine misses: at a minute");
+    // A board landed: a miss asked again at once.
+    ago(cx, 0, Some(1));
+    assert_eq!(asked(cx), n + 2, "a fresh miss: not yet");
+    pg.view.update(cx, |v, cx| {
+        v.usage.tapes_caught_up = true;
+        v.usage_live_due(cx);
+    });
+    assert_eq!(asked(cx), n + 3, "a board landed: at once");
+}
+
 /// A tape is its store's and its hold's (Shady #150 R1 P2-2): a round
-/// asked before the store changed, or before Usage let go, lands nowhere;
+/// asked before the store or the daemon changed, before another round, or
+/// before Usage let go, lands nowhere;
 /// and the attached host is named only by the tapes of the sessions shown,
 /// never one left from a session gone.
 #[gpui_kit::test]
@@ -492,6 +544,28 @@ fn a_tape_from_before_lands_nowhere(cx: &mut TestAppContext) {
     super::settle(cx, w, 8);
     assert_ne!(host(cx, &pg).as_deref(), Some("jade"), "another store's tape: not landed");
     assert!(seen(cx, w, "usage-live-host jade attached").is_none(), "nor its host");
+    // Asked of the daemon before: another since (#135's fence: the store
+    // and the daemon).
+    let pg = usage(cx, "live-owned-daemon", 1640.);
+    pg.view.update(cx, |v, cx| {
+        let ask = v.tape_ask();
+        v.model.daemon_gen += 1;
+        v.land_tapes(ask, vec![(j.clone(), Ok(jade.clone()))], cx);
+    });
+    super::settle(cx, pg.w, 8);
+    assert_eq!(host(cx, &pg).as_deref(), Some("avante"), "another daemon's: not landed");
+    // A round made since: the one before lands nowhere, the one out stays
+    // out.
+    let pg = usage(cx, "live-owned-round", 1640.);
+    pg.view.update(cx, |v, cx| {
+        let old = v.tape_ask();
+        let _new = v.tape_ask();
+        v.usage.tapes_out = true;
+        v.land_tapes(old, vec![(j.clone(), Ok(jade.clone()))], cx);
+        assert!(v.usage.tapes_out, "the round out: still out");
+    });
+    super::settle(cx, pg.w, 8);
+    assert_eq!(host(cx, &pg).as_deref(), Some("avante"), "a round before another: not landed");
     // Asked under a hold Usage let go of since.
     let pg = usage(cx, "live-owned-hold", 1640.);
     pg.view.update(cx, |v, cx| {
