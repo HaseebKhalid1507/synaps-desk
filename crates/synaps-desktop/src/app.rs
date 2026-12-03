@@ -2511,6 +2511,11 @@ pub struct AppView {
     pub(crate) rail_stats: Option<Entity<crate::rail_stats::RailStats>>,
     pub(crate) stats_slot: Rc<crate::rail_stats::Slot>,
     pub(crate) stats_ui: crate::rail_stats::Ui,
+    /// Usage's Live now ([`crate::usage_live_view::LiveBand`]): its view,
+    /// drawn by the window's root (`None` until the window has one), and
+    /// the place the Usage pane keeps for it.
+    pub(crate) usage_live: Option<Entity<crate::usage_live_view::LiveBand>>,
+    pub(crate) live_place: Rc<crate::usage_live_view::Place>,
     /// The Prompt cache section's state as last drawn, for its store, the
     /// state before it and when it flipped: the WARM wash's one wipe.
     pub(crate) cache_seen: Cell<Option<(crate::live::LiveId, crate::warm::Word, crate::warm::Word, Instant)>>,
@@ -3299,6 +3304,8 @@ impl AppView {
             rail_stats: None,
             stats_slot: Default::default(),
             stats_ui: Default::default(),
+            usage_live: None,
+            live_place: Default::default(),
             cache_seen: Cell::new(None),
             view_width: [0.; 2],
             view_height: [0.; 2],
@@ -10604,6 +10611,11 @@ impl Render for AppView {
         // The LIVE section's place is this frame's panel's, if it draws one;
         // its folded line fitted beside NOW's title as drawn.
         self.stats_slot.clear();
+        // Live now's place is the Usage pane's, kept while it replays; no
+        // Usage on screen, none.
+        if !self.visible_on_screen(crate::tabs::Kind::Usage) {
+            self.live_place.clear();
+        }
         self.display_w(fonts::label::NOW, fonts::size::D_S, window);
         // Tests: every change to the rail's stores asked for its write
         // (D6b, Shady #103 R3-P2-2: a settle's and a compaction's too).
@@ -10676,11 +10688,16 @@ impl Render for AppView {
         // (`ViewPane`); a change it asked for that came due (an
         // afterglow's step) draws it, the timer's or this frame's
         // (Shady #118 R2-A2).
-        for (due, k) in self.fx.panes_due().into_iter().zip([crate::tabs::Kind::Settings, crate::tabs::Kind::Usage]) {
+        let due = self.fx.panes_due();
+        for (due, k) in due.into_iter().zip([crate::tabs::Kind::Settings, crate::tabs::Kind::Usage]) {
             if due {
                 let pane = self.pane(k).clone();
                 cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
             }
+        }
+        // Live now's, drawn apart from its pane.
+        if let Some(live) = self.usage_live.clone().filter(|_| due[crate::motion::LIVE_PANE]) {
+            cx.defer(move |cx| live.update(cx, |_, cx| cx.notify()));
         }
         // The link (motion.md §5.1, §5.3; never offline): up, it scans;
         // dropped, it tears and the palette drains, held while down; back,

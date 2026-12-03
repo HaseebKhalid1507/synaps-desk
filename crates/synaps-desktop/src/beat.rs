@@ -38,6 +38,7 @@ pub(crate) struct Shell {
     beat: Entity<BeatLayer>,
     stats: Entity<crate::rail_stats::RailStats>,
     slot: Rc<crate::rail_stats::Slot>,
+    live: Entity<crate::usage_live_view::LiveBand>,
     fx: Rc<Motion>,
 }
 
@@ -82,7 +83,11 @@ impl Render for Shell {
             .child(self.app.clone().cached(StyleRefinement::default().size_full()))
             // After the app: drawn over its panel, at the place it keeps,
             // as a view of its own (the app is not its parent).
-            .child(crate::rail_stats::port(&self.stats, &self.slot));
+            .child(crate::rail_stats::port(&self.stats, &self.slot))
+            // Usage's Live now, over the place its pane keeps: a deferred
+            // draw after the pane's own ([`z::APART`], in the order
+            // deferred), under the beat layer.
+            .child(deferred(crate::usage_live_view::port(&self.live, &self.fx)).with_priority(z::APART));
         // Tests: an element's handler, painted after the meter's
         // (`motion::probe_input`).
         #[cfg(test)]
@@ -166,7 +171,10 @@ pub(crate) fn open_window(
         let slot = app.read(cx).stats_slot.clone();
         let stats = cx.new(|cx| crate::rail_stats::RailStats::new(&app, slot.clone(), cx));
         app.update(cx, |v, _| v.rail_stats = Some(stats.clone()));
-        cx.new(|_| Shell { app, beat, stats, slot, fx })
+        let place = app.read(cx).live_place.clone();
+        let live = cx.new(|_| crate::usage_live_view::LiveBand::new(app.downgrade(), place));
+        app.update(cx, |v, _| v.usage_live = Some(live.clone()));
+        cx.new(|_| Shell { app, beat, stats, slot, live, fx })
     })?;
     Ok((window, built.expect("open_window ran its build closure")))
 }

@@ -11,8 +11,19 @@
 //! when the first of them changes ([`AppView::arm_usage_tick`]). Its tapes
 //! are asked of the store when the band shows a session first, when its
 //! turn ends, and at most every [`TAPE_EVERY`] while it sends more.
+//!
+//! **Drawn apart from the page.** The band's body is its own view
+//! ([`LiveBand`]), cached, drawn by the window's root ([`port`], in
+//! [`crate::beat::Shell`]) over the place the Usage pane keeps for it
+//! ([`Place`]: the pane lays the body out there, unpainted, so the bands
+//! under it stand where they will). The pane is not its parent: its tick
+//! (an age, a countdown: at Full each second) draws Live alone, never the
+//! page (B2a round 2: drawn in the pane, each second was the whole page,
+//! 9 to 13 ms). The pane drawing draws it too (its place, its data).
 
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -289,7 +300,11 @@ impl AppView {
             let _ = this.update(cx, |v, cx| {
                 v.usage_tick = None;
                 if v.visible_on_screen(Kind::Usage) {
-                    v.usage_pane.update(cx, |_, cx| cx.notify());
+                    // Live alone draws (its own view), never the page.
+                    match v.usage_live.clone() {
+                        Some(live) => live.update(cx, |_, cx| cx.notify()),
+                        None => v.usage_pane.update(cx, |_, cx| cx.notify()),
+                    }
                     v.usage_live_due(cx);
                 }
             });
@@ -297,19 +312,45 @@ impl AppView {
         self.usage_tick = Some((due, task));
     }
 
-    /// The band's parts: the caption in the margin, the note, the body.
+    /// The band's parts: the caption in the margin, the note, and the
+    /// place its body is drawn at, apart ([`LiveBand`]): laid out here as
+    /// it draws, unpainted, recording where ([`Place`]).
     pub(crate) fn live_parts(&self, lay: &Lay, p: &Palette) -> Parts {
+        let caption = display(self.live_now().caption(), 12., p.dim).line_height(px(16.)).into_any_element();
+        let note = "Sessions and workers come from the daemon this window is attached to; fill, doing and cache only for \
+                    the ones attached here. The tapes and other hosts come from the store, an ingest behind.";
+        let place = self.live_place.clone();
+        place.lay.set(Some(*lay));
+        place.laid.set(place.laid.get() + 1);
+        let mut ghost = self.live_body(lay, p, true);
+        ghost.style().visibility = Some(Visibility::Hidden);
+        let body = div()
+            .w_full()
+            .relative()
+            .child(ghost)
+            .child(canvas(move |b, window, _| place.at.set(Some((b, window.content_mask()))), |_, _, _, _| {}).absolute().inset_0())
+            .into_any_element();
+        Parts { controls: Some(caption), note: Some(note.into()), body, aside: None }
+    }
+
+    /// The band's body: the attached host, the sessions, the other hosts.
+    /// A `ghost` (the pane's, laid out unpainted) has the same boxes and
+    /// none of what draws in them: no glyph, no plot, nothing said.
+    pub(crate) fn live_body(&self, lay: &Lay, p: &Palette, ghost: bool) -> Div {
         #[cfg(test)]
-        self.usage.said.borrow_mut().clear();
-        #[cfg(test)]
-        self.usage.live_draws.set(self.usage.live_draws.get() + 1);
+        if !ghost {
+            self.usage.said.borrow_mut().clear();
+            self.usage.live_draws.set(self.usage.live_draws.get() + 1);
+        }
         let live = self.live_now();
         let calm = self.fx.level() != Level::Full;
         let (now_ms, moment) = (unix_ms(), crate::warm::Moment::now());
         let now = now_ms / 1000;
         let said = |s: String| {
             #[cfg(test)]
-            self.usage.said.borrow_mut().push(s);
+            if !ghost {
+                self.usage.said.borrow_mut().push(s);
+            }
             #[cfg(not(test))]
             let _ = s;
         };
@@ -342,7 +383,7 @@ impl AppView {
                 mono("Nothing is running on this daemon.", 12.5, p.dim).line_height(px(20.)).py(px(10.)).border_t_1().border_color(p.line),
             );
         }
-        let mut blocks = live.sessions.iter().map(|s| self.live_block(s, w, lay.narrow, now, moment, calm, &said, p)).peekable();
+        let mut blocks = live.sessions.iter().map(|s| self.live_block(s, w, lay.narrow, now, moment, calm, ghost, &said, p)).peekable();
         while blocks.peek().is_some() {
             body = body.child(h_flex().w_full().items_start().gap(px(GAP)).children(blocks.by_ref().take(across)));
         }
@@ -368,10 +409,7 @@ impl AppView {
                 );
             }
         }
-        let caption = display(live.caption(), 12., p.dim).line_height(px(16.)).into_any_element();
-        let note = "Sessions and workers come from the daemon this window is attached to; fill, doing and cache only for \
-                    the ones attached here. The tapes and other hosts come from the store, an ingest behind.";
-        Parts { controls: Some(caption), note: Some(note.into()), body: body.into_any_element(), aside: None }
+        body
     }
 
     /// One session: its glyph, title and word; line 2; what it is doing,
@@ -386,13 +424,14 @@ impl AppView {
         now: i64,
         moment: crate::warm::Moment,
         calm: bool,
+        ghost: bool,
         said: &dyn Fn(String),
         p: &Palette,
     ) -> Div {
         let id = s.id.clone();
         let (g, fam) = glyph::session(s.state);
         let (word_c, mark_c) = glyph::ink(fam, Ground::Canvas, p);
-        let g = g.map(|g| glyph::spinning16(&self.fx, g, mark_c, p.canvas, Surface::Card, s.key));
+        let g = g.filter(|_| !ghost).map(|g| glyph::spinning16(&self.fx, g, mark_c, p.canvas, Surface::Card, s.key));
         let word = s.state.word().unwrap_or_default();
         said(format!("word {id}={word}{}", s.count.map(|c| format!(" {c}")).unwrap_or_default()));
         let l1 =
@@ -433,7 +472,7 @@ impl AppView {
         if !narrow {
             said(format!("doing {id}={}", s.doing));
             out = out.child(div().pl(px(INSET)).child(line(s.doing.clone(), p.prose)));
-            out = out.child(self.live_tape(s, said, p));
+            out = out.child(self.live_tape(s, ghost, said, p));
         }
         // The cache line.
         let c = self.live_cache(s, moment, calm);
@@ -452,11 +491,14 @@ impl AppView {
                 .gap(px(10.))
                 .items_start()
                 .child(display("C A C H E", 12., p.dim).line_height(px(20.)).flex_none())
-                .child(div().w(px(TICKS_W)).h(px(8.)).mt(px(6.)).flex_none().child(chart::plot(
-                    move |a| chart::plot_expiry(a, lit, hot),
-                    ink,
-                    None,
-                )))
+                .child(
+                    div()
+                        .w(px(TICKS_W))
+                        .h(px(8.))
+                        .mt(px(6.))
+                        .flex_none()
+                        .when(!ghost, |d| d.child(chart::plot(move |a| chart::plot_expiry(a, lit, hot), ink, None))),
+                )
                 .child(
                     h_flex()
                         .flex_1()
@@ -481,7 +523,9 @@ impl AppView {
             let alive = s.running > 0 || s.workers.iter().any(|w| !w.life.ended());
             let (g, fam) = if alive { glyph::session(State::Workers) } else { (Some(glyph::Glyph::Ok), glyph::Family::Ok) };
             let (_, mark) = glyph::ink(fam, Ground::Canvas, p);
-            let g = g.map(|g| glyph::spinning_on(&self.fx, g, mark, p.canvas, Surface::Card, crate::motion::key(COUNT_KEYS, s.key)));
+            let g = g
+                .filter(|_| !ghost)
+                .map(|g| glyph::spinning_on(&self.fx, g, mark, p.canvas, Surface::Card, crate::motion::key(COUNT_KEYS, s.key)));
             let mut row = h_flex().pl(px(INSET)).gap(px(10.)).items_center().child(div().flex_none().size(px(10.)).children(g));
             let mut text = h_flex().min_w_0().overflow_hidden();
             for (t, bad) in parts {
@@ -496,7 +540,7 @@ impl AppView {
             let tape = self.usage.tapes.get(&s.journal).and_then(|h| h.got.as_ref()?.as_ref().ok().cloned());
             let mut list = v_flex().ml(px(INSET - 15.)).pl(px(15.)).mt(px(4.)).border_l_1().border_color(p.line);
             for wk in &s.workers {
-                list = list.child(self.live_worker(&id, wk, tape.as_deref(), now, calm, said, p));
+                list = list.child(self.live_worker(&id, wk, tape.as_deref(), now, calm, ghost, said, p));
             }
             if s.more > 0 {
                 list = list.child(line(format!("{} more", s.more), p.dim).h(px(24.)));
@@ -516,6 +560,7 @@ impl AppView {
         tape: Option<&Tape>,
         now: i64,
         calm: bool,
+        ghost: bool,
         said: &dyn Fn(String),
         p: &Palette,
     ) -> Div {
@@ -534,7 +579,12 @@ impl AppView {
             .w_full()
             .gap(px(10.))
             .items_center()
-            .child(div().flex_none().size(px(10.)).child(glyph::spinning_on(&self.fx, g, mark, p.canvas, Surface::Card, wk.key)))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(10.))
+                    .when(!ghost, |d| d.child(glyph::spinning_on(&self.fx, g, mark, p.canvas, Surface::Card, wk.key))),
+            )
             .child(mono(wk.agent.clone(), 12.5, p.ink).w(px(80.)).flex_none().overflow_hidden().text_ellipsis().whitespace_nowrap())
             .child(mono(doing, 12.5, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap())
             .child(mono(age, 12.5, p.dim).flex_none())
@@ -543,7 +593,7 @@ impl AppView {
     }
 
     /// A session's tape (port spec §2 `tape`), or why there is none.
-    fn live_tape(&self, s: &Session, said: &dyn Fn(String), p: &Palette) -> Div {
+    fn live_tape(&self, s: &Session, ghost: bool, said: &dyn Fn(String), p: &Palette) -> Div {
         let id = s.id.clone();
         let held = self.usage.tapes.get(&s.journal).and_then(|h| h.got.clone());
         let out = div().pl(px(INSET)).mt(px(3.)).mb(px(2.));
@@ -556,7 +606,7 @@ impl AppView {
                     div()
                         .w_full()
                         .h(px(chart::TAPE_H))
-                        .child(chart::plot(move |a: Area| chart::plot_tape(a, &t.marks, window), ink, None))
+                        .when(!ghost, |d| d.child(chart::plot(move |a: Area| chart::plot_tape(a, &t.marks, window), ink, None)))
                         .debug_selector(move || format!("usage-live-tape {id}")),
                 )
             }
@@ -570,5 +620,187 @@ impl AppView {
     #[cfg(test)]
     pub(crate) fn live_said(&self) -> Vec<String> {
         self.usage.said.borrow().clone()
+    }
+}
+
+// ── drawn apart: the place, the view, the root's port ────────────────────
+
+/// The place the Usage pane keeps for Live now's body: where it was laid
+/// out (and its clip), the band's layout, the pane's draws of it and the
+/// one the view last drew for, and the body's height as the view last laid
+/// it out.
+#[derive(Default)]
+pub(crate) struct Place {
+    at: Cell<Option<(Bounds<Pixels>, ContentMask<Pixels>)>>,
+    lay: Cell<Option<Lay>>,
+    laid: Cell<u64>,
+    drawn: Cell<u64>,
+    natural: Cell<f32>,
+}
+
+impl Place {
+    /// No place: Usage is not on screen.
+    pub(crate) fn clear(&self) {
+        self.at.set(None);
+    }
+
+    /// Laid out, and not wholly outside its clip (scrolled out of the
+    /// page's view: kept, but drawn by nothing).
+    pub(crate) fn shown(&self) -> bool {
+        self.at.get().is_some_and(|(b, m)| b.intersects(&m.bounds))
+    }
+
+    /// Tests: where it was laid out.
+    #[cfg(test)]
+    pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
+        self.at.get().map(|(b, _)| b)
+    }
+}
+
+/// Live now's body, a view of its own: drawn by the window's root at the
+/// Usage pane's [`Place`], again when notified (its tick) or when the pane
+/// drew since.
+pub(crate) struct LiveBand {
+    app: WeakEntity<AppView>,
+    place: Rc<Place>,
+    /// Its draws (tests, the bench).
+    pub(crate) renders: u64,
+}
+
+impl LiveBand {
+    pub(crate) fn new(app: WeakEntity<AppView>, place: Rc<Place>) -> Self {
+        LiveBand { app, place, renders: 0 }
+    }
+}
+
+impl Render for LiveBand {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        let me = cx.entity_id();
+        let (Some(app), Some(lay)) = (self.app.upgrade(), self.place.lay.get()) else { return div().into_any_element() };
+        let cx: &App = cx;
+        let p = crate::theme::palette(cx);
+        let a = app.read(cx);
+        // What moves in it from here asks its own frames (`LIVE_PANE`);
+        // its glyphs' sites are its own.
+        a.fx.apart_begins(me);
+        let body = a.live_body(&lay, &p, false);
+        a.fx.in_pane(None);
+        let (fx, place) = (a.fx.clone(), self.place.clone());
+        div()
+            .relative()
+            .w_full()
+            .child(body)
+            .child(
+                canvas(
+                    move |b, _, _| place.natural.set(f32::from(b.size.height)),
+                    move |_, _, window, _| {
+                        if fx.pane_frame(crate::motion::LIVE_PANE) {
+                            window.request_animation_frame();
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
+    }
+}
+
+/// Live now's body drawn by the window's root at its [`Place`], when the
+/// place is in the page's view.
+pub(crate) struct Port {
+    live: Entity<LiveBand>,
+    fx: Rc<crate::motion::Motion>,
+}
+
+pub(crate) fn port(live: &Entity<LiveBand>, fx: &Rc<crate::motion::Motion>) -> Port {
+    Port { live: live.clone(), fx: fx.clone() }
+}
+
+impl IntoElement for Port {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Port {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<(AnyElement, ContentMask<Pixels>)>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = Style { position: Position::Absolute, ..Style::default() };
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let place = self.live.read(cx).place.clone();
+        let Some((b, mask)) = place.at.get().filter(|_| place.shown()) else {
+            // Out of sight: no glyph of it for the layer to paint.
+            self.fx.apart_gone();
+            return None;
+        };
+        // The pane drew since it last did: drawn afresh (what it shows, or
+        // where, changed). Else cached: drawn again only when notified (its
+        // tick), or when its place or clip moves (GPUI's cache key).
+        let fresh = place.drawn.replace(place.laid.get()) != place.laid.get();
+        let view = AnyView::from(self.live.clone());
+        let mut el = if fresh {
+            view.into_any_element()
+        } else {
+            view.cached(StyleRefinement::default().w(b.size.width).h(b.size.height)).into_any_element()
+        };
+        window.with_content_mask(Some(mask), |window| el.prepaint_as_root(b.origin, b.size.into(), window, cx));
+        // Its lines not as tall as the place the pane laid out (a
+        // countdown's words wrapping otherwise since): the pane lays it out
+        // again.
+        if (place.natural.get() - f32::from(b.size.height)).abs() > 0.5
+            && let Some(app) = self.live.read(cx).app.upgrade()
+        {
+            let pane = app.read(cx).usage_pane.clone();
+            cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
+        }
+        Some((el, mask))
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        state: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some((el, mask)) = state {
+            self.fx.painting_apart(true);
+            window.with_content_mask(Some(*mask), |window| el.paint(window, cx));
+            self.fx.painting_apart(false);
+        }
     }
 }
