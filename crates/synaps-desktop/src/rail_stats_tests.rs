@@ -831,9 +831,11 @@ fn folded_now(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView
 }
 
 /// A stream gone still on its own clock (Shady R2-P2-1): no event, click
-/// or resize, only time. Folded at 240 px before any call is timed, NOW's
-/// rate reads `live` beside its title; 750 ms after its last delta it
-/// reads `no call timed yet`, too wide there: under it, a line more. The
+/// or resize, only time. Folded at 240 px before any call is timed, a
+/// new call's first half second reads as its needle (no rate yet: `no call
+/// timed yet` under the title, Shady #145 R2 P2-1); its rate reads `live`
+/// beside its title; 750 ms after its last delta it reads `no call timed
+/// yet`, too wide there: under it, a line more. The
 /// panel's place grows with it in one app frame, its last row and padding
 /// inside. Resumed, the place follows it back; the breakdown open, the
 /// same; after an unbounded stream, the same with `no call boundaries`.
@@ -860,10 +862,17 @@ fn a_stream_gone_still_resizes_its_place(cx: &mut TestAppContext) {
         }
         let last = round != 1;
         let whose = if unbounded { "stream" } else { "live" };
+        let gone = if unbounded { "no call boundaries" } else { "no call timed yet" };
         let first = if round == 0 { vec![started(), response_start(), text(400)] } else { vec![text(400)] };
         heard(cx, w, &view, first);
         wait(cx, w, &view, 300);
-        folded_now(cx, w, &view, whose, false, last);
+        // A new call's first half second (rounds 0 and 2): no rate yet,
+        // as its needle; the same call going on (round 1): its rate.
+        if round == 1 {
+            folded_now(cx, w, &view, whose, false, last);
+        } else {
+            folded_now(cx, w, &view, gone, true, last);
+        }
         heard(cx, w, &view, vec![text(400)]);
         wait(cx, w, &view, 300);
         folded_now(cx, w, &view, whose, false, last);
@@ -875,7 +884,6 @@ fn a_stream_gone_still_resizes_its_place(cx: &mut TestAppContext) {
         wait(cx, w, &view, 250);
         let d = since(m, meters(cx, &view));
         assert!(!ticking(cx, &view), "#{round}: the stream still: no tick");
-        let gone = if unbounded { "no call boundaries" } else { "no call timed yet" };
         folded_now(cx, w, &view, gone, true, last);
         assert_eq!(d.frames, 1, "#{round}: one app frame for the line it took: {d:?}");
         if round < 2 {
@@ -891,8 +899,10 @@ fn a_stream_gone_still_resizes_its_place(cx: &mut TestAppContext) {
 /// a tick past its height check (before its paint; before its timer's
 /// decision), or of an app frame past its instant (before its layout: the
 /// app told of something else). Folded at 240 px before any call is
-/// timed, a call streams one delta; its first tick (or the app's frame)
-/// sees it live, then the clock is 760 ms past the delta. No draw's lines are taller than the app's place for them,
+/// timed, a call streams to its first rate (its first half second reads
+/// `no call timed yet`, as its needle: Shady #145 R2 P2-1); its next tick
+/// (or the app's frame) sees it live, then the clock is 760 ms past its
+/// last delta. No draw's lines are taller than the app's place for them,
 /// the first after the crossing included; by the next tick the summary
 /// says the stream still, on its own line, the place as tall, and the
 /// tick ends.
@@ -902,7 +912,14 @@ fn crossing(cx: &mut TestAppContext, at: crate::rail_stats::Step) {
     at_width(cx, w, &view, 240.);
     click(cx, w, "live-head");
     heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    folded_now(cx, w, &view, "no call timed yet", true, true);
+    for _ in 0..2 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
     let last = view.read_with(cx, |v, _| v.fx.clock());
+    // A tick after its last delta drew its rate.
+    wait(cx, w, &view, 250);
     folded_now(cx, w, &view, "live", false, true);
     let armed = std::rc::Rc::new(std::cell::Cell::new(true));
     view.update(cx, |v, cx| {
@@ -966,7 +983,13 @@ fn a_stream_gone_still_out_of_sight_reads_still_at_once(cx: &mut TestAppContext)
     at_width(cx, w, &view, 240.);
     click(cx, w, "live-head");
     heard(cx, w, &view, vec![started(), response_start(), text(400)]);
-    wait(cx, w, &view, 300);
+    // Past its first half second: its rate, live (a tick after its last
+    // delta drew it).
+    for _ in 0..2 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    wait(cx, w, &view, 250);
     folded_now(cx, w, &view, "live", false, true);
     view.update(cx, |v, cx| v.toggle_panel(false, cx));
     settle(cx, w, 8);
@@ -1056,6 +1079,14 @@ fn a_running_turn_says_its_figures_are_its_ended_calls(cx: &mut TestAppContext) 
     heard(cx, w, &view, vec![text(400)]);
     assert!(has(cx, w, "live-state streaming".into()) && has(cx, w, "live-calls 2".into()), "B streams");
     says(cx, w, &view, "live-turn-scope", "ended calls + ≈ open", META);
+    // Its first half second (no rate yet, the needle on A's): A's rate,
+    // said so (Shady #145 R2 P2-1); its first rate, its own.
+    assert!(has(cx, w, "live-speed 500.0".into()), "B warming up: A's rate");
+    says(cx, w, &view, "odometer-scope", "last call", META);
+    for _ in 0..2 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
     says(cx, w, &view, "odometer-scope", "live", META);
     assert!(!has(cx, w, "live-turn-scope ended calls".into()) && !has(cx, w, "odometer-scope last call".into()), "one each");
     assert!(has(cx, w, format!("live-avg-key {}", label::ENDED_AVG)));
@@ -1410,8 +1441,9 @@ fn the_dial_ranges_from_the_models_peak(cx: &mut TestAppContext) {
 
 /// The needle at Full: eased on the beat layer while a call streams (its
 /// paints come between the view's 4 Hz draws, no app frame for them);
-/// falling to rest when the call ends; then still: for 5 s it asks no
-/// frame, and the section neither ticks nor draws.
+/// falling to rest when the turn ends (slowly: [`crate::dial::FALL`]);
+/// then still: for 5 s it asks no frame, and the section neither ticks
+/// nor draws.
 #[gpui_kit::test]
 fn the_needle_moves_only_while_it_moves(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Full);
@@ -1431,6 +1463,8 @@ fn the_needle_moves_only_while_it_moves(cx: &mut TestAppContext) {
     assert!(wakes(cx) > w0 + 4, "it asked for its steps");
     heard(cx, w, &view, vec![usage(800), idle()]);
     wait(cx, w, &view, 2500);
+    assert!(needle(cx, &view).0 > 0., "falling slowly");
+    wait(cx, w, &view, 10_000);
     let c = view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).chase());
     let now = view.read_with(cx, |v, _| v.fx.clock());
     assert_eq!((c.to, c.at(now)), (0., 0.), "fallen to rest");
@@ -1439,6 +1473,764 @@ fn the_needle_moves_only_while_it_moves(cx: &mut TestAppContext) {
     assert_eq!(wakes(cx) - w2, 0, "at rest: the needle asks no frame");
     let d = since(m2, meters(cx, &view));
     assert_eq!((d.renders, d.ticks), (0, 0), "at rest: no section draw, no tick: {d:?}");
+}
+
+/// The needle as it shows at the clock, and its target.
+fn needle(cx: &mut TestAppContext, view: &Entity<AppView>) -> (f64, f64) {
+    view.read_with(cx, |v, cx| {
+        let c = v.rail_stats.as_ref().unwrap().read(cx).chase();
+        (c.at(v.fx.clock()), c.to)
+    })
+}
+
+fn dial_wakes(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
+    view.read_with(cx, |v, _| v.fx.dial_wakes.get())
+}
+
+fn clock(cx: &mut TestAppContext, view: &Entity<AppView>) -> std::time::Instant {
+    view.read_with(cx, |v, _| v.fx.clock())
+}
+
+/// Haseeb's report, in the window: a call streams, ends, and a tool runs
+/// 30 s. The needle never reads 0 in it: held at its call's rate (no
+/// tick, no wake while it holds), one draw at the hold's end, down to
+/// idle revs (Full: slowly, on the beat layer; Off: at once), then still:
+/// no tick, no draw, no wake for the rest of the run. The next call
+/// climbs from idle revs; the turn's end takes it down to 0, and still.
+fn a_tool_run_never_reads_zero(cx: &mut TestAppContext, level: Level) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, level);
+    let fired = hold_fires(cx, &view);
+    heard(cx, w, &view, vec![started()]);
+    wait(cx, w, &view, 300);
+    assert_eq!(needle(cx, &view).1, IDLE, "{level:?}: waiting for the first token: idle revs");
+    heard(cx, w, &view, vec![response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    let (_, live) = needle(cx, &view);
+    assert!(live > IDLE * 2., "{level:?}: streaming: {live}");
+    heard(cx, w, &view, vec![usage(900), tool_result()]);
+    let t0 = clock(cx, &view);
+    let (_, hold) = needle(cx, &view);
+    assert!((hold - live).abs() < 0.1, "{level:?}: held at the call's rate: {hold} ({live} live)");
+    let hold_ms = crate::pace::HOLD.as_millis() as u64;
+    // Held: once at its call's real rate (Full: eased there from the
+    // estimate) and its tick's last draw done, no draw, tick or wake to
+    // the hold's end; its one draw then; settled at idle revs, nothing
+    // for the rest of the run.
+    let (mut m, mut wk, mut still, mut fell) = (meters(cx, &view), dial_wakes(cx, &view), None, None);
+    for i in 1..=600u64 {
+        wait(cx, w, &view, 50);
+        let (at, to) = needle(cx, &view);
+        assert!(at >= IDLE - 1e-9, "{level:?}: {} ms into the tool's run: {at} (to {to})", i * 50);
+        if still.is_none() && (at, to) == (hold, hold) && !ticking(cx, &view) {
+            still = Some(i * 50);
+            (m, wk) = (meters(cx, &view), dial_wakes(cx, &view));
+        }
+        if i * 50 == hold_ms - 50 {
+            assert_eq!(to, hold, "{level:?}: held");
+            assert!(still.is_some_and(|ms| ms <= 1500), "{level:?}: settled on it: {still:?}");
+            let d = since(m, meters(cx, &view));
+            assert_eq!((d.renders, d.ticks, dial_wakes(cx, &view) - wk), (0, 0, 0), "{level:?}: holding: still: {d:?}");
+        }
+        if to == IDLE && fell.is_none() {
+            fell = Some(clock(cx, &view).duration_since(t0));
+            let d = since(m, meters(cx, &view));
+            assert_eq!((d.renders, d.ticks), (1, 0), "{level:?}: the hold's end: the section's one draw: {d:?}");
+        }
+        if i * 50 == 15_000 {
+            assert_eq!(at, IDLE, "{level:?}: settled at idle revs");
+            (m, wk) = (meters(cx, &view), dial_wakes(cx, &view));
+        }
+    }
+    let fell = fell.expect("idle revs");
+    // On the motion clock (at Full it runs a little ahead of the
+    // executor's, its waits on the beat's grid): never before the hold's
+    // end, and its draw then.
+    assert!(fell >= crate::pace::HOLD && fell <= crate::pace::HOLD + std::time::Duration::from_millis(400), "{level:?}: {fell:?}");
+    let d = since(m, meters(cx, &view));
+    assert_eq!((d.renders, d.ticks, dial_wakes(cx, &view) - wk), (0, 0, 0), "{level:?}: 15 s at idle revs: nothing: {d:?}");
+    assert!(!ticking(cx, &view), "{level:?}");
+    // The next call climbs from idle revs.
+    heard(cx, w, &view, vec![response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+        assert!(needle(cx, &view).0 >= IDLE - 1e-9, "{level:?}: from idle revs");
+    }
+    assert!(needle(cx, &view).1 > IDLE * 2., "{level:?}: its rate");
+    // The turn ends: engine off.
+    heard(cx, w, &view, vec![usage(900), idle()]);
+    assert_eq!(needle(cx, &view).1, 0., "{level:?}");
+    for _ in 0..30 {
+        wait(cx, w, &view, 500);
+    }
+    assert_eq!(needle(cx, &view), (0., 0.), "{level:?}: at 0");
+    let (m, wk) = (meters(cx, &view), dial_wakes(cx, &view));
+    for _ in 0..10 {
+        wait(cx, w, &view, 500);
+    }
+    // (At Full the app's own motion may draw: not the section's.)
+    let d = since(m, meters(cx, &view));
+    assert_eq!((d.renders, d.ticks, dial_wakes(cx, &view) - wk), (0, 0, 0), "{level:?}: at rest: nothing: {d:?}");
+    if level == Level::Off {
+        assert_eq!(d.frames, 0, "{d:?}");
+    }
+    assert!(view.read_with(cx, |v, cx| !v.rail_stats.as_ref().unwrap().read(cx).holding()), "{level:?}: no timer");
+    assert!((1..=2).contains(&fired.get()), "{level:?}: one hold, its timer once (twice, its clock short): {}", fired.get());
+}
+
+/// Its timer at a hold's end, counted as it fires; one re-armed on and on
+/// past its end (a zero wait each time, the executor never parked) fails
+/// the test at its fifth.
+fn hold_fires(cx: &mut TestAppContext, view: &Entity<AppView>) -> std::rc::Rc<std::cell::Cell<u32>> {
+    let fired = std::rc::Rc::new(std::cell::Cell::new(0));
+    let n = fired.clone();
+    view.update(cx, |v, cx| {
+        v.rail_stats.as_ref().expect("the section's view").update(cx, |s, _| {
+            s.step = Some(std::rc::Rc::new(move |step| {
+                if step == crate::rail_stats::Step::Hold {
+                    n.set(n.get() + 1);
+                    assert!(n.get() <= 4, "the hold's draw re-armed past its end: {} fires", n.get());
+                }
+            }));
+        });
+    });
+    fired
+}
+
+#[gpui_kit::test]
+fn a_tool_run_never_reads_zero_full(cx: &mut TestAppContext) {
+    a_tool_run_never_reads_zero(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn a_tool_run_never_reads_zero_off(cx: &mut TestAppContext) {
+    a_tool_run_never_reads_zero(cx, Level::Off);
+}
+
+/// A stream gone still with no event (a pause): the needle holds the rate
+/// as last read live (a little under what it last showed, the rate
+/// falling as the output stopped; never up). A call boundary inside the
+/// hold: the next call's rate, never idle revs, and no draw due at the
+/// old hold's end once it streams. Detached mid-stream (its numbers as last
+/// seen): engine off, slowly (Full).
+#[gpui_kit::test]
+fn the_hold_is_what_it_showed_and_ends_with_a_stream(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Full);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    let mut last = needle(cx, &view).1;
+    while ticking(cx, &view) {
+        last = needle(cx, &view).1;
+        wait(cx, w, &view, 50);
+    }
+    let held = needle(cx, &view).1;
+    assert!(held <= last && held > last - 0.1, "gone still: held at the rate last read: {held} ({last} last shown)");
+    assert!(last > IDLE * 2. && view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).holding()), "{last}");
+    // The next call inside the hold.
+    heard(cx, w, &view, vec![tool_result(), response_start(), text(400)]);
+    for _ in 0..6 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+        assert!(needle(cx, &view).1 > IDLE * 2., "never idle revs");
+    }
+    assert!(!view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).holding()), "streaming: no hold's draw due");
+    // Detached.
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        v.apply_batch(vec![synaps_client::Event::Detached { attach_seq: seq, session_id: Some(sid), reason: "gone".into() }], cx)
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(needle(cx, &view).1, 0., "last seen: off");
+    wait(cx, w, &view, 1000);
+    assert!(needle(cx, &view).0 > IDLE, "falling slowly: {:?}", needle(cx, &view));
+}
+
+/// Full: falling to idle revs is slower than a rise (its time constant
+/// [`crate::dial::FALL`]): 1 s past the hold it is not yet there.
+#[gpui_kit::test]
+fn idle_revs_settle_slowly(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Full);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    heard(cx, w, &view, vec![tool_result()]);
+    let (_, hold) = needle(cx, &view);
+    wait(cx, w, &view, crate::pace::HOLD.as_millis() as u64 - 1);
+    wait(cx, w, &view, 1);
+    assert_eq!(needle(cx, &view).1, IDLE);
+    wait(cx, w, &view, 1000);
+    let (at, _) = needle(cx, &view);
+    let want = IDLE + (hold - IDLE) * (-1. / crate::dial::FALL.as_secs_f64()).exp();
+    assert!((at - want).abs() < 0.05 && at > IDLE + 0.05, "a second down: {at} (from {hold}, want ≈{want})");
+}
+
+// ── Shady #145 round 2: the needle is its reading's ─────────────────────
+
+/// What the section shows at its instant, for the store on screen.
+fn shown_now(cx: &mut TestAppContext, view: &Entity<AppView>) -> crate::rail_stats::Shown {
+    view.read_with(cx, |v, _| {
+        let s = &v.model.lives[v.panes.cur.live].stats;
+        crate::rail_stats::Shown::of(s, crate::rail_stats::seen_at(s, v), false)
+    })
+}
+
+fn holding(cx: &mut TestAppContext, view: &Entity<AppView>) -> bool {
+    view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).holding())
+}
+
+/// P2-1, in the window: the next call's first half second (no rate yet,
+/// the needle on the last call's) reads the last call's rate on the
+/// odometer and under it, open and folded; its first live rate reads
+/// `live` on both. Every draw fits its place.
+#[gpui_kit::test]
+fn the_odometer_reads_what_the_needle_reads(cx: &mut TestAppContext) {
+    use crate::dial::Needle;
+    let (w, view) = quiet(cx, Level::Off);
+    heard(cx, w, &view, vec![started()]);
+    call(cx, w, &view);
+    for folded in [false, true] {
+        if folded {
+            click(cx, w, "live-head");
+        }
+        heard(cx, w, &view, vec![response_start(), text(400)]);
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+        let s = shown_now(cx, &view);
+        assert!(matches!(s.needle, Needle::Held(_)), "folded {folded}: its first half second, held: {s:?}");
+        let last = s.speed.trim().to_string();
+        assert!(last != "—" && s.speed_note == "last call" && !s.speed_est, "folded {folded}: the last call's: {s:?}");
+        if folded {
+            assert!(has(cx, w, format!("live-summary {last} tok/s last call")), "folded: the last call's, said so: {s:?}");
+        } else {
+            assert!(has(cx, w, format!("live-speed {last}")), "the last call's rate: {s:?}");
+            assert!(has(cx, w, "odometer-scope last call".into()) && !has(cx, w, "odometer-scope live".into()), "said so: {s:?}");
+        }
+        for _ in 0..3 {
+            wait(cx, w, &view, 250);
+            heard(cx, w, &view, vec![text(400)]);
+        }
+        // A tick with no delta after it: drawn at the instant it reads.
+        wait(cx, w, &view, 250);
+        let s = shown_now(cx, &view);
+        assert!(matches!(s.needle, Needle::Live(_)), "folded {folded}: its rate: {s:?}");
+        let v = s.speed.trim().to_string();
+        if folded {
+            assert!(has(cx, w, format!("live-summary ≈{v} tok/s live")), "folded: live: {s:?}");
+        } else {
+            assert!(has(cx, w, format!("live-speed {v}")) && has(cx, w, "odometer-scope live".into()), "live: {s:?}");
+        }
+        heard(cx, w, &view, vec![usage(500), tool_result()]);
+    }
+    let misfits = view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).misfits.clone());
+    assert_eq!(misfits, vec![], "every draw fits its place");
+}
+
+/// A detach as the daemon sends it, and the same attachment back
+/// (`running`: its turn under way), its replay empty.
+fn detach(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> (u64, String) {
+    let (seq, sid) = attachment(cx, view);
+    view.update(cx, |v, cx| {
+        v.apply_batch(vec![synaps_client::Event::Detached { attach_seq: seq, session_id: Some(sid.clone()), reason: "gone".into() }], cx)
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    (seq, sid)
+}
+
+fn back(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, (seq, sid): (u64, String), running: bool) {
+    let mut evs = crate::demo::attach(&sid, seq);
+    evs.truncate(1);
+    if let Some(synaps_client::Event::Attached { attached, reconnect, .. }) = evs.first_mut() {
+        attached.streaming = running;
+        attached.replay.clear();
+        *reconnect = true;
+    }
+    view.update(cx, |v, cx| v.apply_batch(evs, cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+/// P2-2: the needle is its reading's, NOW open or folded. Full: A
+/// streams high; NOW folds; another reading comes (`to`); NOW opens: the
+/// needle stands at the new reading's target at once, nothing eased from
+/// A's, no wake for it.
+fn a_fold_never_lends_the_needle(cx: &mut TestAppContext, to: &str) {
+    use super::blocks_ui_tests::open_session;
+    use crate::dial::IDLE;
+    use crate::tabs::Place;
+    let (w, view) = quiet(cx, Level::Full);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    let (at, _) = needle(cx, &view);
+    assert!(at > IDLE * 2., "A streams: {at}");
+    click(cx, w, "live-head");
+    let want = match to {
+        "idle revs" => {
+            open_session(cx, w, &view, crate::demo::FLAKY, Place::Current);
+            IDLE
+        }
+        "off" => {
+            open_session(cx, w, &view, crate::demo::IDLE_CPU, Place::Current);
+            0.
+        }
+        _ => {
+            // A as last seen a while, then live again, its turn running.
+            let att = detach(cx, w, &view);
+            wait(cx, w, &view, 500);
+            back(cx, w, &view, att, true);
+            IDLE
+        }
+    };
+    wait(cx, w, &view, 500);
+    let wk = dial_wakes(cx, &view);
+    click(cx, w, "live-head");
+    assert_eq!(needle(cx, &view), (want, want), "{to}: there at once, nothing of A's");
+    wait(cx, w, &view, 1000);
+    assert_eq!(needle(cx, &view), (want, want), "{to}");
+    assert_eq!(dial_wakes(cx, &view) - wk, 0, "{to}: nothing to ease, no wake");
+}
+
+#[gpui_kit::test]
+fn a_fold_never_lends_the_needle_idle_revs(cx: &mut TestAppContext) {
+    a_fold_never_lends_the_needle(cx, "idle revs");
+}
+
+#[gpui_kit::test]
+fn a_fold_never_lends_the_needle_off(cx: &mut TestAppContext) {
+    a_fold_never_lends_the_needle(cx, "off");
+}
+
+#[gpui_kit::test]
+fn a_fold_never_lends_the_needle_seen_then_live(cx: &mut TestAppContext) {
+    a_fold_never_lends_the_needle(cx, "last seen, then live");
+}
+
+/// Events as the daemon sends them to the store attached as `att`.
+fn heard_by(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, att: &(u64, String), events: Vec<Value>) {
+    let (seq, sid) = att.clone();
+    view.update(cx, |v, cx| {
+        let batch = events
+            .into_iter()
+            .map(|e| {
+                let ev = synaps_client::protocol::decode_event(&e).unwrap_or_else(|err| panic!("{err}: {e}"));
+                synaps_client::Event::session(seq, sid.clone(), 0, ev, std::sync::Arc::new(e))
+            })
+            .collect();
+        v.apply_batch(batch, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+/// Two panes, wide enough for both and the panel: the first on the demo's
+/// session, the second on Idle CPU's; each pane, its store and its
+/// attachment.
+type Store = (crate::pane::PaneId, crate::live::LiveId, (u64, String));
+
+fn two_stores(cx: &mut TestAppContext, level: Level) -> (AnyWindowHandle, Entity<AppView>, Store, Store) {
+    let (w, view) = quiet_at(cx, (1800., 900.), level);
+    let at = |cx: &mut TestAppContext| -> Store {
+        let (p, l) = view.read_with(cx, |v, _| (v.panes.focused, v.panes.cur.live));
+        (p, l, attachment(cx, &view))
+    };
+    let a = at(cx);
+    super::blocks_ui_tests::split(cx, w, &view);
+    super::blocks_ui_tests::open_session(cx, w, &view, crate::demo::IDLE_CPU, crate::tabs::Place::Current);
+    let b = at(cx);
+    assert!(a.0 != b.0 && a.1 != b.1 && a.2 != b.2, "two panes, two stores: {a:?} {b:?}");
+    (w, view, a, b)
+}
+
+fn focus(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, s: &Store) {
+    view.update(cx, |v, cx| v.focus_pane(s.0, crate::pane::KeysTo::Pane, cx));
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.cur.live), s.1, "the panel on its store");
+}
+
+fn hold_end(cx: &mut TestAppContext, view: &Entity<AppView>, s: &Store) -> std::time::Instant {
+    view.read_with(cx, |v, _| v.model.lives[s.1].stats.pace.hold_end()).expect("it holds")
+}
+
+/// P2-3: the hold's draw is the reading's on screen, at its own end. Two
+/// panes, each store a call streaming then a tool running, their holds
+/// ending a second apart, the panel on A's; focused on B inside both: B
+/// goes to idle revs at B's end, its one draw then, none before (B's
+/// first: A's later timer never keeps B's needle up; A's first: A's
+/// earlier one never draws B). B's turn ends inside its next hold: no
+/// timer left, no draw after.
+fn a_hold_is_its_readings(cx: &mut TestAppContext, level: Level, b_first: bool) {
+    use crate::dial::IDLE;
+    let (w, view, a, b) = two_stores(cx, level);
+    focus(cx, w, &view, &a);
+    let (early, late) = if b_first { (&b, &a) } else { (&a, &b) };
+    for s in [&a, &b] {
+        heard_by(cx, w, &view, &s.2, vec![started(), response_start(), text(400)]);
+    }
+    for i in 0..8 {
+        wait(cx, w, &view, 250);
+        heard_by(cx, w, &view, &late.2, vec![text(400)]);
+        match i {
+            0..3 => heard_by(cx, w, &view, &early.2, vec![text(400)]),
+            3 => heard_by(cx, w, &view, &early.2, vec![tool_result()]),
+            _ => {}
+        }
+    }
+    heard_by(cx, w, &view, &late.2, vec![tool_result()]);
+    while ticking(cx, &view) {
+        wait(cx, w, &view, 50);
+    }
+    let (ea, eb) = (hold_end(cx, &view, &a), hold_end(cx, &view, &b));
+    let gap = if b_first { ea.saturating_duration_since(eb) } else { eb.saturating_duration_since(ea) };
+    assert!(gap >= std::time::Duration::from_millis(750), "{level:?} b_first {b_first}: a second apart: {gap:?}");
+    assert!(holding(cx, &view), "{level:?}: A's draw due");
+    let fired = hold_fires(cx, &view);
+    focus(cx, w, &view, &b);
+    let (_, held) = needle(cx, &view);
+    assert!(held > IDLE * 2., "{level:?} b_first {b_first}: B holds: {held}");
+    let due = view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).hold_at());
+    assert_eq!(due, Some(eb), "{level:?} b_first {b_first}: B's draw due, at B's end");
+    let m = meters(cx, &view);
+    let mut fell = None;
+    for _ in 0..80 {
+        wait(cx, w, &view, 50);
+        let (_, to) = needle(cx, &view);
+        if to == IDLE && fell.is_none() {
+            fell = Some(clock(cx, &view));
+            let d = since(m, meters(cx, &view));
+            assert_eq!((d.renders, d.ticks), (1, 0), "{level:?} b_first {b_first}: B's one draw, at its end: {d:?}");
+        }
+        if fell.is_none() {
+            assert_eq!(to, held, "{level:?} b_first {b_first}: held to its end");
+        }
+    }
+    let fell = fell.expect("idle revs");
+    let late_by = fell.saturating_duration_since(eb);
+    assert!(
+        fell >= eb && late_by <= std::time::Duration::from_millis(400),
+        "{level:?} b_first {b_first}: at B's end, not A's: {late_by:?}"
+    );
+    assert!(!holding(cx, &view), "{level:?}: no timer after");
+    assert!((1..=2).contains(&fired.get()), "{level:?} b_first {b_first}: B's timer alone: {}", fired.get());
+    // B again: a call, a tool, its turn over inside the hold.
+    heard_by(cx, w, &view, &b.2, vec![tool_result(), response_start(), text(400)]);
+    for _ in 0..6 {
+        wait(cx, w, &view, 250);
+        heard_by(cx, w, &view, &b.2, vec![text(400)]);
+    }
+    heard_by(cx, w, &view, &b.2, vec![tool_result()]);
+    while ticking(cx, &view) {
+        wait(cx, w, &view, 50);
+    }
+    assert!(holding(cx, &view), "{level:?}: B's draw due");
+    heard_by(cx, w, &view, &b.2, vec![idle()]);
+    assert!(!holding(cx, &view), "{level:?}: the turn over: no hold's draw left");
+    let m = meters(cx, &view);
+    for _ in 0..12 {
+        wait(cx, w, &view, 250);
+    }
+    assert_eq!(since(m, meters(cx, &view)).renders, 0, "{level:?}: no draw after");
+}
+
+#[gpui_kit::test]
+fn a_hold_is_its_readings_b_first_off(cx: &mut TestAppContext) {
+    a_hold_is_its_readings(cx, Level::Off, true);
+}
+
+#[gpui_kit::test]
+fn a_hold_is_its_readings_a_first_off(cx: &mut TestAppContext) {
+    a_hold_is_its_readings(cx, Level::Off, false);
+}
+
+#[gpui_kit::test]
+fn a_hold_is_its_readings_b_first_full(cx: &mut TestAppContext) {
+    a_hold_is_its_readings(cx, Level::Full, true);
+}
+
+#[gpui_kit::test]
+fn a_hold_is_its_readings_a_first_full(cx: &mut TestAppContext) {
+    a_hold_is_its_readings(cx, Level::Full, false);
+}
+
+/// P2-3: a pending hold's draw goes with its reading. Out of sight: none
+/// due; back inside the hold, due again, drawn once at its end. The panel
+/// folded inside a hold: none due once the app next changes, no draw. The
+/// same session re-attached inside a hold (nothing held after): none due,
+/// no draw after. Detached inside one: the same. In each, the app's change
+/// past the old hold's end draws nothing either (a faded needle holds
+/// nothing: R3).
+#[gpui_kit::test]
+fn a_pending_hold_goes_with_its_reading(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet_at(cx, (1440., 360.), Level::Off);
+    let hold = |cx: &mut TestAppContext| {
+        heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+        for _ in 0..6 {
+            wait(cx, w, &view, 250);
+            heard(cx, w, &view, vec![text(400)]);
+        }
+        heard(cx, w, &view, vec![tool_result()]);
+        while ticking(cx, &view) {
+            wait(cx, w, &view, 50);
+        }
+        assert!(holding(cx, &view), "its draw due");
+    };
+    let quiet_after = |cx: &mut TestAppContext, what: &str| {
+        assert!(!holding(cx, &view), "{what}: no hold's draw due");
+        let m = meters(cx, &view);
+        for _ in 0..12 {
+            wait(cx, w, &view, 250);
+        }
+        // Past the old hold's end, a change of the app's: nothing of its.
+        view.update(cx, |_, cx| cx.notify());
+        settle(cx, w, 8);
+        assert_eq!(since(m, meters(cx, &view)).renders, 0, "{what}: no draw after");
+    };
+    hold(cx);
+    let end = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.pace.hold_end()).expect("held");
+    let vp = panel(cx, &view).0;
+    wheel(cx, w, vp.center(), 100_000.);
+    assert!(live_at(cx, &view).bottom() <= panel(cx, &view).0.top(), "out of sight");
+    assert!(!holding(cx, &view), "out of sight: no hold's draw due");
+    wait(cx, w, &view, 300);
+    wheel(cx, w, vp.center(), -100_000.);
+    assert!(holding(cx, &view), "back in sight inside the hold: due again");
+    let m = meters(cx, &view);
+    let mut fell = None;
+    for _ in 0..60 {
+        wait(cx, w, &view, 50);
+        if fell.is_none() && needle(cx, &view).1 == IDLE {
+            fell = Some(clock(cx, &view));
+        }
+    }
+    let fell = fell.expect("idle revs");
+    assert!(fell >= end && fell.saturating_duration_since(end) <= std::time::Duration::from_millis(100), "at its end: {fell:?} {end:?}");
+    assert_eq!(since(m, meters(cx, &view)).renders, 1, "its one draw");
+    assert!(!holding(cx, &view));
+    heard(cx, w, &view, vec![idle()]);
+    // The panel folded inside a hold (its place not laid out): none due
+    // once the app next changes, and no draw; open past the hold's end,
+    // idle revs.
+    hold(cx);
+    view.update(cx, |v, cx| v.toggle_panel(false, cx));
+    settle(cx, w, 8);
+    assert!(bounds(cx, w, "right-live").is_none(), "the panel folded");
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 8);
+    quiet_after(cx, "the panel folded");
+    view.update(cx, |v, cx| v.toggle_panel(false, cx));
+    settle(cx, w, 8);
+    assert!(bounds(cx, w, "right-live").is_some(), "the panel open");
+    assert_eq!(needle(cx, &view).1, IDLE, "open past the hold's end: idle revs");
+    heard(cx, w, &view, vec![idle()]);
+    hold(cx);
+    reattached(cx, w, &view);
+    quiet_after(cx, "re-attached");
+    hold(cx);
+    detach(cx, w, &view);
+    quiet_after(cx, "detached");
+}
+
+// ── Shady #145 round 3: a hold's end is drawn, whoever takes the clock ──
+
+fn hold_at(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<std::time::Instant> {
+    view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).hold_at())
+}
+
+/// Whole milliseconds on the clock to `at`, rounded up.
+fn ms_to(cx: &mut TestAppContext, view: &Entity<AppView>, at: std::time::Instant) -> u64 {
+    at.saturating_duration_since(clock(cx, view)).as_nanos().div_ceil(1_000_000) as u64
+}
+
+/// A call streams 1.5 s and a tool's start ends it: the needle holds its
+/// rate (Full: eased there), its tick's last draw done, its draw due at the
+/// hold's end.
+fn held(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> f64 {
+    heard(cx, w, view, vec![started(), response_start(), text(400)]);
+    for _ in 0..6 {
+        wait(cx, w, view, 250);
+        heard(cx, w, view, vec![text(400)]);
+    }
+    heard(cx, w, view, vec![tool_result()]);
+    while ticking(cx, view) || needle(cx, view).0 != needle(cx, view).1 {
+        wait(cx, w, view, 50);
+    }
+    let (at, to) = needle(cx, view);
+    assert!(to > crate::dial::IDLE * 2. && at == to && holding(cx, view), "held, settled, its draw due: {at} {to}");
+    to
+}
+
+/// R2-P2-1: the app takes the clock to the hold's end (a change of its
+/// own, nothing of the section's: its key and its place the same) before
+/// the hold's timer has its turn. That app frame draws the needle off the
+/// hold, the section's one draw (Off: at idle revs at once; Full: falling
+/// slowly); no timer, tick or wake is left, the hold's timer never fires,
+/// and the next same-key change draws nothing.
+fn a_holds_end_is_drawn_whoever_takes_the_clock(cx: &mut TestAppContext, level: Level) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, level);
+    let fired = hold_fires(cx, &view);
+    let rate = held(cx, w, &view);
+    let end = hold_at(cx, &view).expect("its end");
+    let gens = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let s = &v.model.lives[v.panes.cur.live].stats;
+            (s.rev, s.pace.rev, v.stats_ui)
+        })
+    };
+    let (g, place, m) = (gens(cx), live_at(cx, &view), meters(cx, &view));
+    view.read_with(cx, |v, _| v.fx.set_clock(end));
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 8);
+    assert_eq!((gens(cx), live_at(cx, &view)), (g, place), "{level:?}: the section's key and place the same");
+    assert_eq!(fired.get(), 0, "{level:?}: the hold's timer not yet run");
+    assert_eq!(since(m, meters(cx, &view)).renders, 1, "{level:?}: the hold's end: the section's one draw");
+    let (at, to) = needle(cx, &view);
+    assert_eq!(to, IDLE, "{level:?}: off the hold: idle revs");
+    if level == Level::Off {
+        assert_eq!(at, IDLE, "Off: at once");
+    } else {
+        assert!(at > IDLE && at <= rate, "Full: falling slowly from the hold: {at} ({rate})");
+    }
+    assert!(!holding(cx, &view) && !ticking(cx, &view), "{level:?}: no timer, no tick");
+    for _ in 0..30 {
+        wait(cx, w, &view, 500);
+    }
+    assert_eq!(needle(cx, &view), (IDLE, IDLE), "{level:?}: settled at idle revs");
+    let (m, wk) = (meters(cx, &view), dial_wakes(cx, &view));
+    view.update(cx, |_, cx| cx.notify());
+    for _ in 0..10 {
+        wait(cx, w, &view, 500);
+    }
+    let d = since(m, meters(cx, &view));
+    assert_eq!(
+        (d.renders, d.ticks, dial_wakes(cx, &view) - wk),
+        (0, 0, 0),
+        "{level:?}: at idle revs, a change of the app's: nothing: {d:?}"
+    );
+    assert_eq!(fired.get(), 0, "{level:?}: the hold's timer never fired");
+}
+
+#[gpui_kit::test]
+fn a_holds_end_is_drawn_whoever_takes_the_clock_off(cx: &mut TestAppContext) {
+    a_holds_end_is_drawn_whoever_takes_the_clock(cx, Level::Off);
+}
+
+#[gpui_kit::test]
+fn a_holds_end_is_drawn_whoever_takes_the_clock_full(cx: &mut TestAppContext) {
+    a_holds_end_is_drawn_whoever_takes_the_clock(cx, Level::Full);
+}
+
+/// The hold's timer drawn by its own clock (round 2's mutant 13): its
+/// end's draw at the end, then a same-key change of the app's draws
+/// nothing more (what the timer drew is what the section's key says).
+#[gpui_kit::test]
+fn the_holds_own_draw_is_its_last(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Off);
+    let fired = hold_fires(cx, &view);
+    held(cx, w, &view);
+    let end = hold_at(cx, &view).expect("its end");
+    let m = meters(cx, &view);
+    let ms = ms_to(cx, &view, end);
+    wait(cx, w, &view, ms);
+    assert_eq!((fired.get(), needle(cx, &view).1, since(m, meters(cx, &view)).renders), (1, IDLE, 1), "its timer's one draw");
+    let m = meters(cx, &view);
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 8);
+    assert_eq!(since(m, meters(cx, &view)).renders, 0, "drawn: the app's next change draws nothing");
+}
+
+/// Round 2's mutant 13: the hold's timer is set by the clock, never by the
+/// section's instant. Its tick's last draw done, the clock goes a second on
+/// before the timer is armed (a busy UI between the two): its draw is
+/// still at the hold's end, not a second after it.
+#[gpui_kit::test]
+fn the_holds_draw_is_at_its_end_however_late_it_is_armed(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Off);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..6 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    heard(cx, w, &view, vec![tool_result()]);
+    assert!(ticking(cx, &view), "its tick's last draw to come");
+    let end = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.pace.hold_end()).expect("held");
+    let late = std::time::Duration::from_secs(1);
+    let armed = std::rc::Rc::new(std::cell::Cell::new(true));
+    view.update(cx, |v, cx| {
+        let (fx, armed) = (v.fx.clone(), armed.clone());
+        v.rail_stats.as_ref().expect("the section's view").update(cx, |s, _| {
+            s.step = Some(std::rc::Rc::new(move |step| {
+                if step == crate::rail_stats::Step::Ticked && armed.replace(false) {
+                    fx.set_clock(fx.clock() + late);
+                }
+            }));
+        });
+    });
+    let mut fell = None;
+    for _ in 0..80 {
+        wait(cx, w, &view, 50);
+        if fell.is_none() && needle(cx, &view).1 == IDLE {
+            fell = Some(clock(cx, &view));
+        }
+    }
+    assert!(!armed.get(), "its tick's last draw came");
+    let fell = fell.expect("idle revs");
+    let after = fell.saturating_duration_since(end);
+    assert!(fell >= end && after <= std::time::Duration::from_millis(100), "at its end, not later: {after:?} after it");
+}
+
+/// Round 2's mutant 23: a call paused till its tick stopped (its hold's
+/// draw due) goes on before its rate's window resets, and a tool's start
+/// ends it, in one batch of the app's (no tick starts for it). Its hold's
+/// draw moves to the new end at once: no timer fires at the old one (no
+/// wake inside the hold), and its one draw is at the new end.
+#[gpui_kit::test]
+fn a_call_going_on_moves_its_holds_end(cx: &mut TestAppContext) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, Level::Off);
+    let fired = hold_fires(cx, &view);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..6 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    let last = clock(cx, &view);
+    while ticking(cx, &view) {
+        wait(cx, w, &view, 50);
+    }
+    let old = hold_at(cx, &view).expect("gone still: its draw due");
+    let paused = clock(cx, &view).duration_since(last).as_millis() as u64;
+    assert!(paused < 1250, "{paused} ms");
+    wait(cx, w, &view, 1250 - paused);
+    heard(cx, w, &view, vec![text(400), tool_result()]);
+    assert!(!ticking(cx, &view), "the call ended in the batch: no tick");
+    let end = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.pace.hold_end()).expect("held");
+    assert!(end > old, "a later hold");
+    assert_eq!(hold_at(cx, &view), Some(end), "its draw at the new end, at once");
+    let (m, rate) = (meters(cx, &view), needle(cx, &view).1);
+    let ms = ms_to(cx, &view, end);
+    wait(cx, w, &view, ms - 1);
+    assert!(clock(cx, &view) > old, "past the old end");
+    assert_eq!((fired.get(), since(m, meters(cx, &view)).renders, needle(cx, &view).1), (0, 0, rate), "held: no timer fired, no draw");
+    wait(cx, w, &view, 1);
+    assert_eq!((fired.get(), since(m, meters(cx, &view)).renders, needle(cx, &view).1), (1, 1, IDLE), "at the new end: its one draw");
 }
 
 /// The cache's headline for every answer (NOTES §5): WARM with its
