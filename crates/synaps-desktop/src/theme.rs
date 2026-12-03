@@ -1733,6 +1733,18 @@ pub(crate) mod test_home {
 
     thread_local! {
         static OWN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        static SYNAPS_BASE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// This test's Synaps base folder (its `config`, its `themes/`), while
+    /// set: what following the Synaps config reads
+    /// ([`crate::app::synaps_base`]), never the user's.
+    pub fn set_synaps_base(dir: Option<PathBuf>) {
+        SYNAPS_BASE.with(|b| *b.borrow_mut() = dir);
+    }
+
+    pub fn synaps_base() -> Option<PathBuf> {
+        SYNAPS_BASE.with(|b| b.borrow().clone())
     }
 
     /// A test's own config folder, while it holds this: the settings file
@@ -1754,6 +1766,7 @@ pub(crate) mod test_home {
     impl Drop for Own {
         fn drop(&mut self) {
             OWN.with(|o| *o.borrow_mut() = None);
+            set_synaps_base(None);
         }
     }
 

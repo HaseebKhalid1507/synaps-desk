@@ -151,7 +151,7 @@ fn held(cx: &mut TestAppContext, pg: &Page) -> isize {
     pg.view.read_with(cx, |v: &AppView, _| {
         drop(v.chrome_log.take());
         let b = &v.bars;
-        for s in [&b.transcript, &b.rail, &b.right.bar, &b.picker.bar, &b.settings, &b.prompt.bar, &b.usage, &b.palette] {
+        for s in [&b.transcript, &b.rail, &b.right.bar, &b.settings, &b.prompt.bar, &b.usage, &b.palette] {
             s.drain_test_logs();
         }
     });

@@ -576,6 +576,16 @@ pub(crate) const fn palette_keys(mac: bool) -> (&'static str, &'static str) {
     if mac { ("cmd-p", "cmd-k") } else { ("ctrl-p", "ctrl-k") }
 }
 
+/// The Synaps base folder (`<base>/config`, `<base>/themes/`) that
+/// following the Synaps config reads (tests: their own, while one is set).
+pub(crate) fn synaps_base() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(b) = theme::test_home::synaps_base() {
+        return b;
+    }
+    synaps_client::discovery::base_dir()
+}
+
 /// Favourites the session on screen, or unfavourites it (as a browser's
 /// bookmark key): Ctrl+D, Cmd+D on macOS. No input, app, view or card key
 /// is it (`tab_keys_parse_and_clash_with_nothing`).
@@ -6939,7 +6949,7 @@ impl AppView {
     /// A built-in theme (or the `<base>/themes/<name>` file over it),
     /// repainted at once and saved.
     pub(crate) fn set_theme(&mut self, name: &'static str, cx: &mut Context<Self>) {
-        let base = synaps_client::discovery::base_dir();
+        let base = synaps_base();
         let Some(raw) = theme::lookup(name, Some(&base)) else { return };
         self.show_theme(name.to_string(), raw, Some(name), cx);
     }
@@ -6956,7 +6966,7 @@ impl AppView {
     /// profile's `theme` file or `theme =` line, else nord.
     pub(crate) fn config_choice(&self) -> (String, crate::palettes::Raw) {
         let env = std::env::var(theme::ENV_THEME).ok();
-        let base = synaps_client::discovery::base_dir();
+        let base = synaps_base();
         let (name, raw, _, _) = theme::follow_config(env.as_deref(), &base, self.theme_profile.as_deref());
         (name, raw)
     }
