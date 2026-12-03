@@ -138,13 +138,61 @@ impl UsageUi {
     pub fn clear_paths(&mut self) {}
 }
 
-/// The fold titles' keyboard focus, each a tab stop, and where each was
-/// last laid out (its window bounds, and the scroll's offset then): a title
-/// keyboard focus reaches is scrolled into view
-/// ([`AppView::usage_show_title`]). Kept with the window, not with [`UsageUi`],
+/// A tab stop in Usage's scroll, in the page's order: a fold title, a
+/// button of Spend's switch, a Sessions row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Title(Band),
+    By(SpendBy),
+    Row(usize),
+}
+
+impl Stop {
+    /// Every stop there can be.
+    pub const N: usize = Band::ALL.len() + SpendBy::ALL.len() + usage::SESSION_ROWS;
+
+    fn ix(self) -> usize {
+        match self {
+            Stop::Title(b) => b as usize,
+            Stop::By(by) => Band::ALL.len() + by as usize,
+            Stop::Row(i) => Band::ALL.len() + SpendBy::ALL.len() + i.min(usage::SESSION_ROWS - 1),
+        }
+    }
+
+    /// Each stop that can be drawn (the titles of the bands that fold).
+    pub fn all() -> impl Iterator<Item = Stop> {
+        Band::ALL
+            .into_iter()
+            .filter(|b| b.folds())
+            .map(Stop::Title)
+            .chain(SpendBy::ALL.map(Stop::By))
+            .chain((0..usage::SESSION_ROWS).map(Stop::Row))
+    }
+
+    /// Its debug selector.
+    #[cfg(test)]
+    pub fn sel(self) -> String {
+        match self {
+            Stop::Title(b) => format!("usage-fold {}", b.key()),
+            Stop::By(by) => format!("spend-by {}", by.label()),
+            Stop::Row(i) => format!("usage-session {i}"),
+        }
+    }
+}
+
+/// The header's chips a window can focus: ALL and the host chips, then the
+/// ranges.
+const HOST_CHIPS: usize = 16;
+
+/// Usage's keyboard focus, each a tab stop, and where each stop in the
+/// scroll was last laid out (its window bounds, and the scroll's offset
+/// then): a stop keyboard focus reaches is scrolled into view
+/// ([`AppView::usage_show`]). Kept with the window, not with [`UsageUi`],
 /// which the settings' load replaces.
 pub(crate) struct Stops {
     focus: Vec<FocusHandle>,
+    /// The header's chips: [`HOST_CHIPS`] hosts (ALL first), then the ranges.
+    chips: Vec<FocusHandle>,
     at: Rc<[Cell<Option<Laid>>]>,
     /// A fold toggled from the keyboard, until the frame that draws it
     /// ([`KeepTitle`]); the title's layout this frame.
@@ -169,15 +217,34 @@ type Laid = (Bounds<Pixels>, Pixels);
 impl Stops {
     pub fn new(cx: &App) -> Self {
         Stops {
-            focus: Band::ALL.map(|_| cx.focus_handle().tab_stop(true)).to_vec(),
-            at: Band::ALL.map(|_| Cell::new(None)).into(),
+            focus: (0..Stop::N).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            chips: (0..HOST_CHIPS + Range::ALL.len()).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            at: (0..Stop::N).map(|_| Cell::new(None)).collect(),
             keep: Rc::default(),
             mark: Rc::default(),
         }
     }
 
     pub fn focus(&self, b: Band) -> &FocusHandle {
-        &self.focus[b as usize]
+        self.stop(Stop::Title(b))
+    }
+
+    pub fn stop(&self, s: Stop) -> &FocusHandle {
+        &self.focus[s.ix()]
+    }
+
+    /// Host chip `i` (ALL is 0); none past [`HOST_CHIPS`].
+    pub fn host_chip(&self, i: usize) -> Option<&FocusHandle> {
+        self.chips.get(i).filter(|_| i < HOST_CHIPS)
+    }
+
+    pub fn range_chip(&self, r: Range) -> &FocusHandle {
+        &self.chips[HOST_CHIPS + Range::ALL.iter().position(|x| *x == r).unwrap_or(0)]
+    }
+
+    /// The stop in the scroll that has keyboard focus.
+    pub fn focused(&self, window: &Window) -> Option<Stop> {
+        Stop::all().find(|s| self.stop(*s).is_focused(window))
     }
 }
 
@@ -346,6 +413,13 @@ fn swatch(c: Hsla) -> Div {
 /// An 8 px square drawn hollow: nothing known.
 fn hollow(p: &Palette) -> Div {
     div().size(px(8.)).flex_none().border_2().border_color(p.frame)
+}
+
+/// The keyboard's focus on a chip, a switch button or a row: a 1 px ring
+/// inside its box, the accent at 60 % on the canvas (the selection keeps
+/// its 2 px `focus` mark).
+pub(crate) fn ring_color(p: &Palette) -> Hsla {
+    crate::theme::mix_hsla(p.canvas, p.focus, 0.6)
 }
 
 /// The aside's rule: `line` at 62 % on the canvas.
@@ -796,8 +870,10 @@ impl AppView {
 
     fn usage_header(&self, left: f32, lay: &Lay, p: &Palette, cx: &ViewCx) -> impl IntoElement {
         let chip = |id: (&'static str, usize), label: SharedString, on: bool| {
+            let said = label.clone();
             div()
                 .id(id)
+                .debug_selector(move || format!("{} {said}", id.0))
                 .pb(px(3.))
                 .border_b_2()
                 .border_color(if on { p.focus } else { gpui_kit::transparent_black() })
@@ -1357,6 +1433,7 @@ impl AppView {
             sessions = sessions.child(
                 h_flex()
                     .id(("usage-session", i))
+                    .debug_selector(move || format!("usage-session {i}"))
                     .h(px(26.))
                     .gap(px(12.))
                     .items_center()

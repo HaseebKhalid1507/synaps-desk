@@ -368,11 +368,14 @@ pub fn queries(host: Option<&str>, from: Option<i64>) -> Vec<(&'static str, &'st
         ("agents", "telemetry.agents", p(&[], true)),
         ("cache", "telemetry.cache", p(&[], true)),
         ("latency", "telemetry.latency", p(&[], true)),
-        ("sessions", "telemetry.sessions", p(&[("sort", Value::from("cost")), ("limit", Value::from(25))], true)),
+        ("sessions", "telemetry.sessions", p(&[("sort", Value::from("cost")), ("limit", Value::from(SESSION_ROWS as u64))], true)),
         ("heatmap", "telemetry.heatmap", p(&[], true)),
         ("health", "telemetry.health", p(&[], true)),
     ]
 }
+
+/// The Sessions band's rows: the costliest this many.
+pub const SESSION_ROWS: usize = 25;
 
 /// One host's summary, for the source line ("avante live · bella to ...").
 pub fn source_query(host: &str, from: Option<i64>) -> (&'static str, crate::telemetry::Params) {

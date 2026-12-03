@@ -15,17 +15,17 @@ use super::{motion_level, open_at, settle};
 use crate::app::AppView;
 use crate::motion::Level;
 use crate::tabs::Kind;
-use crate::usage::{Band, Folds};
-use crate::usage_view::DRAWN;
+use crate::usage::{Band, Folds, SpendBy};
+use crate::usage_view::{DRAWN, Stop};
 
 /// The demo window with Usage open (the fixtures' board), its pane `pane`
 /// px wide.
-fn usage(cx: &mut TestAppContext, name: &str, pane: f32) -> Page {
+pub(super) fn usage(cx: &mut TestAppContext, name: &str, pane: f32) -> Page {
     usage_at(cx, name, pane, Level::Reduced)
 }
 
 /// [`usage`], its motion at `level` from before Usage opens.
-fn usage_at(cx: &mut TestAppContext, name: &str, pane: f32, level: Level) -> Page {
+pub(super) fn usage_at(cx: &mut TestAppContext, name: &str, pane: f32, level: Level) -> Page {
     let pg = window(cx, name, (1440., 900.));
     motion_level(cx, &pg.view, level);
     settle(cx, pg.w, 8);
@@ -39,7 +39,7 @@ fn usage_at(cx: &mut TestAppContext, name: &str, pane: f32, level: Level) -> Pag
 }
 
 /// The window resized until Usage's pane is `pane` px wide.
-fn pane_at(cx: &mut TestAppContext, pg: &Page, pane: f32) {
+pub(super) fn pane_at(cx: &mut TestAppContext, pg: &Page, pane: f32) {
     pane_of(cx, pg.w, &pg.view, pane);
 }
 
@@ -58,23 +58,23 @@ fn pane_of(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, 
     panic!("Usage's pane at {pane} px: {got}");
 }
 
-fn seen(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Option<Bounds<Pixels>> {
+pub(super) fn seen(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Option<Bounds<Pixels>> {
     let key: &'static str = Box::leak(sel.to_owned().into_boxed_str());
     VisualTestContext::from_window(w, cx).debug_bounds(key)
 }
 
 /// How `b` is drawn: `open`, `folded`, or not at all.
-fn state(cx: &mut TestAppContext, w: AnyWindowHandle, b: Band) -> Option<&'static str> {
+pub(super) fn state(cx: &mut TestAppContext, w: AnyWindowHandle, b: Band) -> Option<&'static str> {
     ["open", "folded"].into_iter().find(|s| seen(cx, w, &format!("usage-band {} {s}", b.key())).is_some())
 }
 
 /// The bands folded, as drawn.
-fn folded(cx: &mut TestAppContext, w: AnyWindowHandle) -> Vec<&'static str> {
+pub(super) fn folded(cx: &mut TestAppContext, w: AnyWindowHandle) -> Vec<&'static str> {
     DRAWN.into_iter().filter(|b| state(cx, w, *b) == Some("folded")).map(Band::key).collect()
 }
 
 /// The page's height: the header and the column it scrolls.
-fn height(cx: &mut TestAppContext, w: AnyWindowHandle) -> f32 {
+pub(super) fn height(cx: &mut TestAppContext, w: AnyWindowHandle) -> f32 {
     let head = seen(cx, w, "usage-header").expect("the header");
     let column = seen(cx, w, "usage-column").expect("the column");
     f32::from(head.size.height + column.size.height)
@@ -312,7 +312,7 @@ fn folded_unknowns_are_dashes(cx: &mut TestAppContext) {
 }
 
 /// A 2 px `focus` underline painted at `sel` this frame.
-fn underlined(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
+pub(super) fn underlined(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
     let at = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
     let focus = cx.update(|cx| crate::theme::palette(cx).focus);
     cx.update_window(w, |_, window, _| {
@@ -361,36 +361,119 @@ fn folds_answer_the_keyboard(cx: &mut TestAppContext) {
 }
 
 /// The scroll's viewport (window px) and its offset.
-fn viewport(cx: &mut TestAppContext, pg: &Page) -> (Bounds<Pixels>, f32) {
+pub(super) fn viewport(cx: &mut TestAppContext, pg: &Page) -> (Bounds<Pixels>, f32) {
     pg.view.read_with(cx, |v, _| (v.usage.scroll.bounds(), f32::from(v.usage.scroll.offset().y)))
 }
 
-fn inside(b: Bounds<Pixels>, view: Bounds<Pixels>) -> bool {
+pub(super) fn inside(b: Bounds<Pixels>, view: Bounds<Pixels>) -> bool {
     f32::from(b.top()) >= f32::from(view.top()) - 0.5 && f32::from(b.bottom()) <= f32::from(view.bottom()) + 0.5
 }
 
-/// Tab (`back`: Shift+Tab) to each of `titles` in turn: each one lands in
-/// the scroll's view, its underline painted; one in view already moves
-/// nothing, one out of it scrolls only as far as it must (to the edge it
-/// came in at). How many scrolled.
-fn walk(cx: &mut TestAppContext, pg: &Page, titles: &[Band], back: bool) -> usize {
+/// The stops in Usage's scroll as drawn, in the page's order: each title
+/// of a band that folds, Spend's switch while Spend is open, each Sessions
+/// row while Sessions is.
+pub(super) fn stops(cx: &mut TestAppContext, w: AnyWindowHandle) -> Vec<Stop> {
+    let mut out = Vec::new();
+    for b in DRAWN.into_iter().filter(|b| b.folds()) {
+        out.push(Stop::Title(b));
+        let open = state(cx, w, b) == Some("open");
+        if b == Band::Spend && open {
+            out.extend(SpendBy::ALL.map(Stop::By));
+        }
+        if b == Band::Sessions && open {
+            for i in 0..crate::usage::SESSION_ROWS {
+                if seen(cx, w, &Stop::Row(i).sel()).is_none() {
+                    break;
+                }
+                out.push(Stop::Row(i));
+            }
+        }
+    }
+    out
+}
+
+/// The stop in the scroll that has the focus.
+pub(super) fn focused_stop(cx: &mut TestAppContext, pg: &Page) -> Option<Stop> {
+    let view = pg.view.clone();
+    cx.update_window(pg.w, |_, window, cx| view.read(cx).usage_stops.focused(window)).unwrap()
+}
+
+/// The keyboard's focus shown on `s`: a title's 2 px underline, any other
+/// stop's 1 px ring.
+pub(super) fn marked(cx: &mut TestAppContext, w: AnyWindowHandle, s: Stop) -> bool {
+    match s {
+        Stop::Title(_) => underlined(cx, w, &s.sel()),
+        _ => ringed(cx, w, &s.sel()),
+    }
+}
+
+/// A 1 px ring in the ring's colour painted this frame, inside `sel`'s own
+/// box (its edges on the box's edges).
+pub(super) fn ringed(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
+    let at = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
+    let ring = cx.update(|cx| crate::usage_view::ring_color(&crate::theme::palette(cx)));
+    cx.update_window(w, |_, window, _| {
+        let s = window.scale_factor();
+        let near = |a: f32, b: Pixels| (a / s - f32::from(b)).abs() < 0.5;
+        window.painted_quads().iter().any(|q| {
+            let e = &q.border_widths;
+            q.border_color == ring
+                && [e.top, e.right, e.bottom, e.left].iter().all(|x| (x.as_f32() / s - 1.).abs() < 0.01)
+                && near(q.bounds.origin.x.as_f32(), at.origin.x)
+                && near(q.bounds.origin.y.as_f32(), at.origin.y)
+                && near(q.bounds.size.width.as_f32(), at.size.width)
+                && near(q.bounds.size.height.as_f32(), at.size.height)
+        })
+    })
+    .unwrap()
+}
+
+/// The next stop from the one focused (`back`: the one before), in the
+/// page's order as drawn.
+pub(super) fn neighbour(cx: &mut TestAppContext, pg: &Page, back: bool) -> Stop {
+    let order = stops(cx, pg.w);
+    let cur = focused_stop(cx, pg).expect("a stop in the scroll focused");
+    let i = order.iter().position(|s| *s == cur).unwrap_or_else(|| panic!("{cur:?} not drawn: {order:?}"));
+    if back { order[i - 1] } else { order[i + 1] }
+}
+
+/// Tab (`back`: Shift+Tab) to `next`: it is focused and lands in the
+/// scroll's view, its mark painted; in view already it moves nothing, out
+/// of it it scrolls only as far as it must (to the edge it came in at).
+/// Whether it scrolled.
+pub(super) fn step(cx: &mut TestAppContext, pg: &Page, next: Stop, back: bool) -> bool {
     let w = pg.w;
+    let sel = next.sel();
+    let (view, y0) = viewport(cx, pg);
+    let before = seen(cx, w, &sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
+    press(cx, w, if back { "shift-tab" } else { "tab" });
+    assert_eq!(focused_stop(cx, pg), Some(next), "the next stop focused");
+    let (_, y1) = viewport(cx, pg);
+    let after = seen(cx, w, &sel).unwrap();
+    assert!(marked(cx, w, next), "{sel}: focused, its mark painted");
+    assert!(inside(after, view), "{sel} in view: {after:?} in {view:?} (offset {y0} then {y1})");
+    if inside(before, view) {
+        assert_eq!(y1, y0, "{sel} in view already: no jump");
+        false
+    } else {
+        let edge = if before.bottom() > view.bottom() { after.bottom() - view.bottom() } else { after.top() - view.top() };
+        assert!(f32::from(edge).abs() < 1., "{sel}: only as far as it must ({edge:?} past the edge)");
+        true
+    }
+}
+
+/// Tab (`back`: Shift+Tab) on to each of `titles` in turn, through every
+/// stop between (Spend's switch, the Sessions rows): each one [`step`]
+/// checks. How many scrolled.
+fn walk(cx: &mut TestAppContext, pg: &Page, titles: &[Band], back: bool) -> usize {
     let mut moved = 0;
     for b in titles {
-        let sel = format!("usage-fold {}", b.key());
-        let (view, y0) = viewport(cx, pg);
-        let before = seen(cx, w, &sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
-        press(cx, w, if back { "shift-tab" } else { "tab" });
-        let (_, y1) = viewport(cx, pg);
-        let after = seen(cx, w, &sel).unwrap();
-        assert!(underlined(cx, w, &sel), "{sel}: focused, its underline painted");
-        assert!(inside(after, view), "{sel} in view: {after:?} in {view:?} (offset {y0} then {y1})");
-        if inside(before, view) {
-            assert_eq!(y1, y0, "{sel} in view already: no jump");
-        } else {
-            moved += 1;
-            let edge = if before.bottom() > view.bottom() { after.bottom() - view.bottom() } else { after.top() - view.top() };
-            assert!(f32::from(edge).abs() < 1., "{sel}: only as far as it must ({edge:?} past the edge)");
+        loop {
+            let next = neighbour(cx, pg, back);
+            moved += usize::from(step(cx, pg, next, back));
+            if next == Stop::Title(*b) {
+                break;
+            }
         }
     }
     moved
@@ -523,14 +606,16 @@ fn kept(cx: &mut TestAppContext, pg: &Page, sel: &str, top: Pixels, what: &str, 
 }
 
 /// The focused title at the view's top edge after Shift+Tab steps back
-/// from Data through `back` (the first one scrolled to from above).
-fn back_to_the_top_edge(cx: &mut TestAppContext, pg: &Page, back: &[Band]) -> Band {
-    for b in back {
-        let sel = format!("usage-fold {}", b.key());
-        press(cx, pg.w, "shift-tab");
-        assert!(underlined(cx, pg.w, &sel), "{sel} focused");
-        if f32::from(seen(cx, pg.w, &sel).unwrap().top() - viewport(cx, pg).0.top()).abs() < 0.5 {
-            return *b;
+/// from Data, through every stop between (the first title scrolled to
+/// from above).
+fn back_to_the_top_edge(cx: &mut TestAppContext, pg: &Page) -> Band {
+    for _ in 0..Stop::N {
+        let next = neighbour(cx, pg, true);
+        step(cx, pg, next, true);
+        if let Stop::Title(b) = next
+            && f32::from(seen(cx, pg.w, &next.sel()).unwrap().top() - viewport(cx, pg).0.top()).abs() < 0.5
+        {
+            return b;
         }
     }
     panic!("no title came in at the view's top edge");
@@ -569,7 +654,7 @@ fn keyboard_fold_keeps(cx: &mut TestAppContext, level: Level) {
     click(cx, w, "usage-fold accounts");
     walk(cx, &pg, &titles[1..], false);
     let back: Vec<Band> = titles[..titles.len() - 1].iter().rev().copied().collect();
-    let b = back_to_the_top_edge(cx, &pg, &back);
+    let b = back_to_the_top_edge(cx, &pg);
     let sel = format!("usage-fold {}", b.key());
     let top = seen(cx, w, &sel).unwrap().top();
     press(cx, w, "enter");
