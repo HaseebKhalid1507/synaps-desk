@@ -1858,6 +1858,9 @@ pub struct Panels {
     pub text_size: u8,
     /// Usage's bands folded or opened by hand ([`crate::usage::Folds`]).
     pub usage_folds: crate::usage::Folds,
+    /// Usage's monthly limit, whole dollars for every host together
+    /// (`usage_limit`); `None`: unset.
+    pub usage_limit: Option<u32>,
 }
 
 /// The widths a drag can give the sessions rail and the right panel (px).
@@ -1875,6 +1878,7 @@ impl Default for Panels {
             favs_closed: false,
             text_size: DEFAULT_TEXT,
             usage_folds: crate::usage::Folds::default(),
+            usage_limit: None,
         }
     }
 }
@@ -2022,6 +2026,7 @@ pub fn load_panels(path: &Path) -> Panels {
             .filter(|s| TEXT_STEPS.contains(s))
             .unwrap_or(DEFAULT_TEXT),
         usage_folds: crate::usage::Folds::from_json(v.get(Panels::USAGE_FOLDS)),
+        usage_limit: None,
     }
 }
 
@@ -4293,6 +4298,33 @@ mod tests {
         for bad in [r#"{"text_size": 19}"#, r#"{"text_size": "big"}"#, r#"{"text_size": -1}"#, r#"{"text_size": 1e9}"#] {
             std::fs::write(&path, bad).unwrap();
             assert_eq!(load_panels(&path).text_size, DEFAULT_TEXT, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Usage's limit is saved with the panels as whole dollars, read back;
+    /// unset, `null`; anything not a whole number over 0, none.
+    #[test]
+    fn usage_limit_round_trip() {
+        let dir = std::env::temp_dir().join(format!("synaps-desktop-limit-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_panels(&path).usage_limit, None);
+        let p0 = Panels::default();
+        let p = Panels { usage_limit: Some(7000), ..p0 };
+        let keys = PanelKeys::changed(p0, p);
+        assert_eq!(keys.names(), ["usage_limit"], "only the limit is written");
+        save_panels(&path, p, keys).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(without_receipts(v), serde_json::json!({"usage_limit": 7000}));
+        assert_eq!(load_panels(&path), p);
+        save_panels(&path, p0, PanelKeys::changed(p, p0)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(without_receipts(v), serde_json::json!({"usage_limit": null}), "unset: null");
+        assert_eq!(load_panels(&path).usage_limit, None);
+        for bad in [serde_json::json!(0), serde_json::json!(-3), serde_json::json!("7000"), serde_json::json!(1.5)] {
+            std::fs::write(&path, serde_json::json!({ "usage_limit": bad }).to_string()).unwrap();
+            assert_eq!(load_panels(&path).usage_limit, None, "{bad}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -165,17 +165,20 @@ pub(crate) enum Stop {
     Title(Band),
     By(SpendBy),
     Row(usize),
+    /// Budget's limit button.
+    Limit,
 }
 
 impl Stop {
     /// Every stop there can be.
-    pub const N: usize = Band::ALL.len() + SpendBy::ALL.len() + usage::SESSION_ROWS;
+    pub const N: usize = Band::ALL.len() + SpendBy::ALL.len() + usage::SESSION_ROWS + 1;
 
     fn ix(self) -> usize {
         match self {
             Stop::Title(b) => b as usize,
             Stop::By(by) => Band::ALL.len() + by as usize,
             Stop::Row(i) => Band::ALL.len() + SpendBy::ALL.len() + i.min(usage::SESSION_ROWS - 1),
+            Stop::Limit => Self::N - 1,
         }
     }
 
@@ -196,6 +199,7 @@ impl Stop {
             Stop::Title(b) => format!("usage-fold {}", b.key()),
             Stop::By(by) => format!("spend-by {}", by.label()),
             Stop::Row(i) => format!("usage-session {i}"),
+            Stop::Limit => "usage-limit".into(),
         }
     }
 }

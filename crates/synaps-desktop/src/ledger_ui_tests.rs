@@ -489,3 +489,140 @@ fn a_lock_goes_with_its_day(cx: &mut TestAppContext) {
     super::settle(cx, w, 8);
     assert_eq!(lock(cx, &pg), None, "its day gone: released");
 }
+
+fn set_limit(cx: &mut TestAppContext, pg: &super::settings_continuity_tests::Page, limit: Option<u32>) {
+    pg.view.update(cx, |v, cx| {
+        let mut p = v.panels;
+        p.usage_limit = limit;
+        v.set_panels_pub(p, cx);
+        v.views_changed(cx);
+    });
+    super::settle(cx, pg.w, 8);
+}
+
+/// Budget's band (port spec step 6): the month's name, what it has spent
+/// against the limit, its state, the pace plot, and the aside's facts (the
+/// burn, today so far, the allowance, the projection); with no limit, what
+/// it has spent and the projection, and a way to set one.
+#[gpui_kit::test]
+fn budget_draws_the_month_against_its_limit(cx: &mut TestAppContext) {
+    let pg = usage(cx, "b1-budget", 1640.);
+    let w = pg.w;
+    let m = pg.view.read_with(cx, |v, _| v.usage.board.as_ref().unwrap().month.clone());
+    let money = crate::usage::money;
+    assert_eq!(state(cx, w, Band::Budget), Some("open"));
+    assert!(seen(cx, w, "usage-budget-title N O V E M B E R   B U D G E T").is_some());
+    assert!(seen(cx, w, &format!("usage-budget spent={}", money(m.spent))).is_some(), "the month to date");
+    assert!(seen(cx, w, "usage-budget-state no limit set").is_some(), "no limit yet");
+    assert!(seen(cx, w, "usage-budget-edit S E T   A   L I M I T").is_some());
+    assert!(seen(cx, w, &format!("usage-fact on course for={}", money(m.projected))).is_some());
+    assert!(seen(cx, w, &format!("usage-fact today so far={}", money(m.bricks.last().unwrap().v))).is_some());
+    assert!(seen(cx, w, "usage-plot budget").is_some(), "the pace plot");
+    let lim = ((m.spent + m.projected) / 2.).round() as u32;
+    set_limit(cx, &pg, Some(lim));
+    let p = m.pace(Some(lim as f64)).unwrap();
+    assert!(seen(cx, w, "usage-budget-state on course to go over").is_some());
+    assert!(seen(cx, w, &format!("usage-budget limit={}", money(lim as f64))).is_some());
+    assert!(seen(cx, w, &format!("usage-fact allowance={}/day", money(p.allowance))).is_some());
+    assert!(seen(cx, w, &format!("usage-fact projected={}", money(m.projected))).is_some());
+    let note = format!("{} over · limit hit {}", crate::usage::dollars(m.projected - lim as f64), p.limit_day.clone().unwrap());
+    assert!(seen(cx, w, &format!("usage-fact-note projected={note}")).is_some(), "{note}");
+    assert!(seen(cx, w, "usage-budget-edit E D I T   L I M I T").is_some());
+    set_limit(cx, &pg, Some((m.spent / 2.) as u32));
+    assert!(seen(cx, w, "usage-budget-state over the limit").is_some());
+    set_limit(cx, &pg, Some((m.projected * 2.) as u32));
+    assert!(seen(cx, w, "usage-budget-state under pace").is_some());
+    let spare = crate::usage::dollars((m.projected * 2.).floor() - m.projected);
+    assert!(seen(cx, w, &format!("usage-fact-note on course for={spare} to spare")).is_some(), "{spare}");
+}
+
+/// The limit is edited in place on Budget's band: SET A LIMIT opens a
+/// field; Enter keeps the dollars typed (`$7,500`), saved to settings.json
+/// as `usage_limit` and read back as a relaunch reads it; a figure that is
+/// not one is refused and said, the field kept; Escape leaves it as it
+/// was; emptied and kept, the limit is unset.
+#[gpui_kit::test]
+fn the_limit_is_edited_in_place_and_saved(cx: &mut TestAppContext) {
+    let pg = usage(cx, "b1-limit", 1640.);
+    let w = pg.w;
+    let limit = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.panels.usage_limit);
+    click(cx, w, "usage-budget-edit S E T   A   L I M I T");
+    assert!(seen(cx, w, "usage-limit-field").is_some(), "the field, in place");
+    super::settings_continuity_tests::type_over(cx, w, "$7,500");
+    press(cx, w, "enter");
+    assert_eq!(limit(cx), Some(7500));
+    assert!(seen(cx, w, "usage-limit-field").is_none(), "kept: the field goes");
+    super::settings_continuity_tests::saved(cx, &pg);
+    let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pg.home.0).unwrap()).unwrap();
+    assert_eq!(file["usage_limit"], serde_json::json!(7500));
+    assert_eq!(crate::theme::load_panels(&pg.home.0).usage_limit, Some(7500), "read back as a relaunch reads it");
+    click(cx, w, "usage-budget-edit E D I T   L I M I T");
+    super::settings_continuity_tests::type_over(cx, w, "lots");
+    press(cx, w, "enter");
+    assert!(seen(cx, w, "usage-limit-field").is_some() && seen(cx, w, "usage-limit-refused").is_some(), "refused, said, kept open");
+    assert_eq!(limit(cx), Some(7500));
+    press(cx, w, "escape");
+    assert!(seen(cx, w, "usage-limit-field").is_none(), "Escape: left");
+    assert_eq!(limit(cx), Some(7500), "as it was");
+    click(cx, w, "usage-budget-edit E D I T   L I M I T");
+    super::settings_continuity_tests::type_over(cx, w, "");
+    press(cx, w, "enter");
+    assert_eq!(limit(cx), None, "emptied: unset");
+    super::settings_continuity_tests::saved(cx, &pg);
+    assert_eq!(crate::theme::load_panels(&pg.home.0).usage_limit, None);
+}
+
+/// Spend's aside (port spec §2 `spend`): the now figures two across, each
+/// over its 14-day strip: spend today, the burn, requests, cache hit, first
+/// token, total time, from the summary's `now`. With it, Spend's plot is as
+/// wide as Tokens' and Cache's: a locked day is one line down the page.
+#[gpui_kit::test]
+fn spend_has_the_now_figures(cx: &mut TestAppContext) {
+    let pg = usage(cx, "b1-now", 1640.);
+    let w = pg.w;
+    let now = pg.view.read_with(cx, |v, _| v.usage.board.as_ref().unwrap().now.clone());
+    assert_eq!(now.len(), 6, "six figures");
+    for f in &now {
+        assert!(seen(cx, w, &format!("usage-now {}={}", f.label, f.value)).is_some(), "{}", f.label);
+    }
+    assert!(seen(cx, w, &format!("usage-now spend today={}", crate::usage::money(2707.9559))).is_some(), "the fixture's spend today");
+    assert!(seen(cx, w, "usage-now cache hit=85.0 %").is_some());
+    let (spend, prompt, hit) =
+        (seen(cx, w, "usage-plot spend").unwrap(), seen(cx, w, "usage-plot prompt").unwrap(), seen(cx, w, "usage-plot hit").unwrap());
+    assert_eq!((spend.left(), spend.right()), (prompt.left(), prompt.right()), "Spend's plot as wide as Tokens'");
+    assert_eq!((prompt.left(), prompt.right()), (hit.left(), hit.right()));
+}
+
+/// The limit's button is a stop, before Accounts' title: Enter opens the
+/// field holding the limit (Enter again keeps it as it was), and typing
+/// goes to it; Enter keeps the figure and gives the button the focus back,
+/// its ring shown; Escape leaves the field the same way, the limit as it
+/// was.
+#[gpui_kit::test]
+fn the_limit_answers_the_keyboard(cx: &mut TestAppContext) {
+    let pg = usage(cx, "b1-limit-keys", 1640.);
+    let w = pg.w;
+    let limit = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.panels.usage_limit);
+    set_limit(cx, &pg, Some(7000));
+    click_in_view(cx, &pg, "usage-fold accounts");
+    step(cx, &pg, Stop::Limit, true);
+    press(cx, w, "enter");
+    assert!(seen(cx, w, "usage-limit-field").is_some(), "Enter: the field");
+    press(cx, w, "enter");
+    assert_eq!(limit(cx), Some(7000), "it held the limit: kept as it was");
+    assert!(seen(cx, w, "usage-limit-field").is_none());
+    assert_eq!(focused_stop(cx, &pg), Some(Stop::Limit), "the button has the focus back");
+    assert!(marked(cx, w, Stop::Limit), "its ring shown");
+    press(cx, w, "enter");
+    super::settings_continuity_tests::type_over(cx, w, "8k");
+    press(cx, w, "enter");
+    assert_eq!(limit(cx), Some(8000), "typed into: the field had the keyboard");
+    assert_eq!(focused_stop(cx, &pg), Some(Stop::Limit));
+    press(cx, w, "enter");
+    super::settings_continuity_tests::type_over(cx, w, "9000");
+    press(cx, w, "escape");
+    assert!(seen(cx, w, "usage-limit-field").is_none(), "Escape: left");
+    assert_eq!(limit(cx), Some(8000), "as it was");
+    assert_eq!(focused_stop(cx, &pg), Some(Stop::Limit));
+    assert!(marked(cx, w, Stop::Limit));
+}
