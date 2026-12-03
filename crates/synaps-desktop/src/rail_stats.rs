@@ -747,7 +747,8 @@ impl AppView {
     }
 
     /// What the section shows changed (but the live rate), and whether
-    /// its numbers move on their own now (its tick runs).
+    /// its numbers move on their own now (its tick runs). Its instant
+    /// past a hold's end (whoever took it there) is a change.
     pub(crate) fn live_key(&self, cx: &App) -> (Key, bool) {
         let live = self.panes.cur.live;
         let l = &self.model.lives[live];
@@ -760,6 +761,7 @@ impl AppView {
             ui: self.stats_ui,
             p: theme::palette(cx),
             layered: self.fx.layered(),
+            holds: !faded && l.stats.pace.hold_end().is_some(),
         };
         // Ticking only where the last frame showed it (a folded panel, a
         // view's tab, scrolled out of the panel's view: nothing to tick for).
@@ -794,7 +796,8 @@ impl AppView {
     }
 }
 
-/// What the section draws from, but the clock.
+/// What the section draws from, but the clock (save whether the needle
+/// holds at the section's instant).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Key {
     live: LiveId,
@@ -804,6 +807,10 @@ pub(crate) struct Key {
     p: Palette,
     /// The needle is the beat layer's (else the view draws it).
     layered: bool,
+    /// The needle holds at the section's instant ([`crate::pace::Pace::hold_end`]):
+    /// the app taking the clock past the hold's end before its timer's
+    /// turn draws the needle off it (Shady #145 R3), else none would.
+    holds: bool,
 }
 
 /// The view, drawn by the window's root at the app's [`Slot`], when it
@@ -972,9 +979,10 @@ impl RailStats {
         }
     }
 
-    /// The app changed: draw again if what is shown did, and tick while
-    /// the numbers move on their own; else its draw at a hold's end only
-    /// for the reading that holds now (a turn ended, say: none).
+    /// The app changed: draw again if what is shown did (its instant past
+    /// a hold's end, say), and tick while the numbers move on their own;
+    /// else its draw at a hold's end only for the reading that holds now
+    /// (a turn ended, or the hold over: none).
     fn sync(&mut self, key: Key, live: bool, cx: &mut Context<Self>) {
         if self.key != Some(key) {
             self.key = Some(key);
@@ -1088,7 +1096,7 @@ impl RailStats {
     /// app lays its place out again, this frame, once (its frame keeps the
     /// new height). A tick that moves no line draws no app frame. The app
     /// is no parent of the view: a draw of the view alone never resizes it.
-    fn settle(&self, cx: &mut Context<Self>) {
+    fn settle(&mut self, cx: &mut Context<Self>) {
         let Some(app) = self.app.upgrade() else { return };
         let Some((live, faded, w)) = self.slot.of.get() else { return };
         let held = self.slot.held.get();
@@ -1100,6 +1108,9 @@ impl RailStats {
                 cx.notify();
             }
         });
+        // It draws at this instant: what the app's next change is told
+        // apart from (a hold it drew over is no change then).
+        self.key = Some(app.read(cx).live_key(cx).0);
     }
 
     /// Its numbers move on their own: in the panel's view, of a store whose
