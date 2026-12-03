@@ -1971,6 +1971,10 @@ impl AppView {
                                     v.usage.clear_paths();
                                     v.set_usage_board(board, cx);
                                     v.dash.today = today;
+                                    // The store's ingest on: Live's missed
+                                    // tapes asked again.
+                                    v.usage.tapes_caught_up = true;
+                                    v.usage_live_due(cx);
                                 }
                                 Err(e) => {
                                     v.dash_said(Err(&e), cx);
@@ -2185,6 +2189,9 @@ impl AppView {
     pub(crate) fn usage_store_moved(&mut self) {
         let u = &mut self.usage;
         (u.board, u.error, u.fetched, u.hover) = (None, None, None, None);
+        // Live's tapes were the other store's (a round out lands nowhere).
+        u.tapes.clear();
+        u.tapes_out = false;
         u.generation = u.generation.wrapping_add(1);
         self.dash.today = None;
         self.dash.epoch = self.dash.epoch.wrapping_add(1);

@@ -99,9 +99,10 @@ const REUSE_ROWS: usize = 32;
 /// What a tab opened by a create is called until the daemon names it.
 pub(crate) const NEW_SESSION: &str = "New session";
 
-/// The right panel's timer: when it fires, and the store and attachment it
-/// was armed for ([`AppView::arm_warm_tick`]).
-type WarmTick = (Instant, crate::live::LiveId, Option<u64>);
+/// The cache's timer: when it fires, and the stores and attachments it was
+/// armed for, each with whether its countdowns are drawn by it (the right
+/// panel's) or only its asks served (Live now's: [`AppView::arm_warm_tick`]).
+type WarmTick = (Instant, Vec<(crate::live::LiveId, Option<u64>, bool)>);
 
 /// A background tab's session as it was last on screen: its transcript and
 /// numbers, and everything the list built from them (rows, folds, measured
@@ -5500,19 +5501,37 @@ impl AppView {
     /// that store still shows with that attachment, on what is due then
     /// ([`Model::panel_due`]); otherwise the next frame arms the store that
     /// shows.
+    ///
+    /// Usage on screen, the stores its Live now band shows attached are
+    /// served by the same timer, their asks only (Shady #150 R1 P2-4): the
+    /// cache's deadlines are the store's, never the paint's; Live draws its
+    /// countdowns on its own timer.
     fn arm_warm_tick(&mut self, shown: bool, cx: &mut Context<Self>) {
         let now = crate::warm::Moment::now();
-        let live = self.panes.cur.live;
-        let seq = self.model.lives[live].attachment().filter(|_| self.client.is_some());
-        let due = (shown && self.visible).then(|| self.model.panel_wake(live, seq, now)).flatten();
+        let seq_of = |v: &Self, l: crate::live::LiveId| v.model.lives[l].attachment().filter(|_| v.client.is_some());
+        let mut serve: Vec<(crate::live::LiveId, Option<u64>, bool)> = Vec::new();
+        if shown && self.visible {
+            let live = self.panes.cur.live;
+            serve.push((live, seq_of(self, live), true));
+        }
+        if self.visible && self.visible_on_screen(crate::tabs::Kind::Usage) {
+            for s in self.live_now().sessions.iter().filter(|s| s.attached) {
+                let Some(lid) = self.model.lives.ids().into_iter().find(|&l| self.model.lives[l].is_active(&s.id)) else { continue };
+                if !serve.iter().any(|x| x.0 == lid) {
+                    serve.push((lid, seq_of(self, lid), false));
+                }
+            }
+        }
+        let due = serve.iter().filter_map(|&(l, seq, paint)| self.model.cache_wake(l, seq, now, paint)).min();
         let Some(due) = due else {
             self.warm_tick = None;
             return;
         };
-        let key = (due, live, seq);
+        let key = (due, serve);
         if self.warm_tick.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
+        let serve = key.1.clone();
         let task = cx.spawn(async move |this, cx| {
             let left = due.saturating_duration_since(crate::warm::Moment::now().mono);
             if !left.is_zero() {
@@ -5520,12 +5539,23 @@ impl AppView {
             }
             let _ = this.update(cx, |v, cx| {
                 v.warm_tick = None;
-                if v.panes.cur.live == live {
-                    for fx in v.model.panel_due(live, seq, crate::warm::Moment::now()) {
+                for &(lid, seq, panel) in &serve {
+                    // The panel's: still the pane's store; Live's: still a
+                    // store (its attachment checked by `panel_due`).
+                    if (panel && v.panes.cur.live != lid) || v.model.lives.get(lid).is_none() {
+                        continue;
+                    }
+                    for fx in v.model.panel_due(lid, seq, crate::warm::Moment::now()) {
                         v.effect(fx);
                     }
                 }
-                cx.notify();
+                // The panel's countdowns: a frame (which arms it again).
+                // Live's asks alone: armed again here, no page drawn.
+                if serve.iter().any(|x| x.2) {
+                    cx.notify();
+                } else {
+                    v.arm_warm_tick(false, cx);
+                }
             });
         });
         self.warm_tick = Some((key, task));

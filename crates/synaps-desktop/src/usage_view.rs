@@ -124,6 +124,11 @@ pub(crate) struct UsageUi {
     pub tapes_asked: u64,
     /// Rounds of tapes made ([`crate::usage_live_view::TapeAsk`]).
     pub tape_rounds: u64,
+    /// Every tape asked again at the next round (REFRESH).
+    pub tapes_again: bool,
+    /// Each missed tape asked again at the next round (a board landed:
+    /// the store's ingest on since).
+    pub tapes_caught_up: bool,
     pub tapes_out: bool,
     /// Tests: what Live now drew, said (`l2 <id>=…`).
     #[cfg(test)]
@@ -171,6 +176,8 @@ impl UsageUi {
             tapes: Default::default(),
             tapes_asked: 0,
             tape_rounds: 0,
+            tapes_again: false,
+            tapes_caught_up: false,
             tapes_out: false,
             #[cfg(test)]
             said: Default::default(),
@@ -1194,8 +1201,14 @@ impl AppView {
         let all_shut = self.panels.usage_folds.all_shut(&DRAWN, narrow);
         let fold_all = button("usage-fold-all", if all_shut { "O P E N   A L L" } else { "F O L D   A L L" })
             .on_click(cx.listener(move |this, _, _, cx| this.usage_fold_all(narrow, cx)));
-        let refresh = button("usage-refresh", if self.usage.loading { "R E A D I N G" } else { "R E F R E S H" })
-            .on_click(cx.listener(|this, _, _, cx| this.usage_load(cx)));
+        let refresh = button("usage-refresh", if self.usage.loading { "R E A D I N G" } else { "R E F R E S H" }).on_click(cx.listener(
+            |this, _, _, cx| {
+                // Live's tapes too (Shady #150 R1 P2-1).
+                this.usage.tapes_again = true;
+                this.usage_load(cx);
+                this.usage_live_due(cx);
+            },
+        ));
         let sources = self.usage.board.as_ref().map(|b| b.sources.clone()).unwrap_or_default();
         let mut line = h_flex().gap_x(px(16.)).items_center().flex_wrap().min_h(px(20.));
         for s in &sources {

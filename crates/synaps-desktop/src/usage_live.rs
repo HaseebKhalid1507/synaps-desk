@@ -178,9 +178,8 @@ pub(crate) fn workers_line(ws: &[Worker], more: usize, running: usize) -> Vec<(S
 
 /// A session's workers: the list's rows, in its order (running oldest
 /// first, then finished newest first), what an attached store has heard
-/// of each over it (its state runs ahead of the poll, and its step is
-/// sampled); then the store's own running workers the list has no row of
-/// yet. `now`: this clock's.
+/// of each over it where it is the newer word ([`heard_over`]); then the
+/// store's own running or cancelling workers the list has no row of yet.
 pub(crate) fn workers(rows: &[WorkerRow], heard: Option<&[crate::subagents::Live]>) -> Vec<Worker> {
     let heard = heard.unwrap_or_default();
     let of = |id: u64| heard.iter().find(|h| h.id == id && h.watchable);
@@ -217,7 +216,7 @@ pub(crate) fn workers(rows: &[WorkerRow], heard: Option<&[crate::subagents::Live
             }
         })
         .collect();
-    for h in heard.iter().filter(|h| h.watchable && h.status == Status::Running) {
+    for h in heard.iter().filter(|h| h.watchable && !h.demoted && matches!(h.status, Status::Running | Status::Cancelling)) {
         let handle = format!("sa_{}", h.id);
         if rows.iter().any(|r| r.subagent_id == h.id) {
             continue;
@@ -226,7 +225,7 @@ pub(crate) fn workers(rows: &[WorkerRow], heard: Option<&[crate::subagents::Live
             key: crate::glyph::worker_key(&handle),
             handle,
             agent: h.name.clone(),
-            life: Liveness::Running,
+            life: Liveness::Started,
             doing: None,
             age: Age::Unknown,
         };
@@ -235,10 +234,27 @@ pub(crate) fn workers(rows: &[WorkerRow], heard: Option<&[crate::subagents::Live
     out
 }
 
-/// What an attached store heard of a worker, over its row: its state, its
-/// line, its clock (running) or its run (ended).
+/// How far on a worker's life is: queued, running, cancelling, ended. It
+/// only goes on.
+fn stage(l: Liveness) -> u8 {
+    match l {
+        Liveness::Started => 0,
+        Liveness::Running | Liveness::LastSeen => 1,
+        Liveness::Cancelling => 2,
+        _ => 3,
+    }
+}
+
+/// What an attached store heard of a worker, over its row, when it is the
+/// newer word (Shady #150 R1 P2-3): its state, its line, its clock
+/// (running) or its run (ended). A re-attach's demoted start is no word;
+/// a row further on stands (an end is for good, a cancel the list says
+/// stays), as does a row that ended when the store says so too.
 fn heard_over(w: Worker, h: &crate::subagents::Live) -> Worker {
     let life = Liveness::of(Some(h.status), true, true);
+    if h.demoted || stage(life) < stage(w.life) || (w.life.ended() && life.ended()) {
+        return w;
+    }
     let age = match (h.tick, h.elapsed) {
         (Some(t), _) if !life.ended() => Age::Tick(t),
         (_, Some(e)) if life.ended() => Age::Ran(e.max(0.).round() as u64),
@@ -284,8 +300,15 @@ pub(crate) fn cache(e: Option<&Expiry>, w: Option<&Warm>, asked: bool, attached:
     if !asked {
         return dash(NO_CACHE);
     }
-    // In whole minutes, up: `1m` its last minute.
-    let keep = w.and_then(|w| w.ping_in(now)).map(|d| format!("keep-warm in {}m", (d.as_secs_f64() / 60.).ceil().max(1.) as u64));
+    // A ping in flight (the daemon says `0`, or `in_flight`): pinging now;
+    // one whose countdown ran out before the next answer: due now; else in
+    // whole minutes, up (`1m` its last minute). Shady #150 R1 P3-1.
+    let keep = w.and_then(|w| match w.ping_in(now) {
+        _ if w.flight.is_some() => Some("keep-warm pinging now".to_string()),
+        Some(d) if d.is_zero() => Some("keep-warm due now".to_string()),
+        Some(d) => Some(format!("keep-warm in {}m", (d.as_secs_f64() / 60.).ceil() as u64)),
+        None => None,
+    });
     let h = crate::warm::headline(e, true, now);
     let left = e.and_then(|e| e.warm_left(now));
     let ttl = e.and_then(|e| e.answer.as_ref().ok()?.proof_ttl_secs).filter(|t| *t > 0);

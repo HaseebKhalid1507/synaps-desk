@@ -10,7 +10,12 @@
 //! ages and countdowns are read at the draw; one timer asks the next draw
 //! when the first of them changes ([`AppView::arm_usage_tick`]). Its tapes
 //! are asked of the store when the band shows a session first, when its
-//! turn ends, and at most every [`TAPE_EVERY`] while it sends more.
+//! turn ends, and at most every [`TAPE_EVERY`] while it sends more; one
+//! missed (not in the store, or nothing in it yet) again on its backoff
+//! ([`RETRY`] doubling to [`RETRY_MAX`]), one held [`TAPE_STALE`] again
+//! (the store an ingest behind), and every one at REFRESH. A round is its
+//! store's and Usage's hold's ([`TapeAsk`]): asked of another, it lands
+//! nowhere.
 //!
 //! **Drawn apart from the page.** The band's body is its own view
 //! ([`LiveBand`]), cached, drawn by the window's root ([`port`], in
@@ -47,6 +52,13 @@ use crate::usage_view::{Lay, Parts};
 /// A session that sent more since its tape was asked has it asked again
 /// at most this often (a turn's end asks at once).
 pub(crate) const TAPE_EVERY: Duration = Duration::from_secs(30);
+/// A tape missed (not in the store yet, or nothing in it) is asked again
+/// this long after, doubling each miss, to [`RETRY_MAX`].
+pub(crate) const RETRY: Duration = Duration::from_secs(5);
+pub(crate) const RETRY_MAX: Duration = Duration::from_secs(60);
+/// A tape held this long is asked again, the session still (the store was
+/// an ingest behind when it was asked).
+pub(crate) const TAPE_STALE: Duration = Duration::from_secs(120);
 /// A tape not had from the store, why.
 const NO_STORE: &str = "the tape needs the store";
 /// Columns apart, two across.
@@ -55,6 +67,9 @@ const GAP: f32 = 32.;
 const INSET: f32 = 26.;
 /// A cache line's ticks: 30 at 2 px, 1 px apart.
 const TICKS_W: f32 = 89.;
+/// A session block narrower than this has its cache line's words under
+/// its ticks: beside them, under 180 px would be left for them.
+const STACK_W: f32 = 420.;
 /// The space of the under-900 worker count's glyph clocks, by session.
 const COUNT_KEYS: u64 = 0x11FE << 48;
 
@@ -67,13 +82,34 @@ pub(crate) struct TapeAsk {
 }
 
 /// A live session's tape as held: what the store said (or why not), when
-/// it was asked and the list's messages and busy for the session then.
+/// it was asked and the list's messages and busy for the session then;
+/// the misses in a row (none, or nothing in it).
 #[derive(Clone, Debug)]
 pub(crate) struct Held {
     pub at: Instant,
     pub messages: usize,
     pub busy: bool,
     pub got: Option<Result<Arc<Tape>, String>>,
+    pub misses: u32,
+}
+
+impl Held {
+    /// What it holds is a miss: none had, or nothing in it.
+    fn missed(&self) -> bool {
+        match &self.got {
+            Some(Ok(t)) => t.marks.is_empty(),
+            Some(Err(_)) => true,
+            None => false,
+        }
+    }
+
+    /// When it is asked again, the session unchanged: a miss on its
+    /// backoff; one had, when it is [`TAPE_STALE`]; one out, never.
+    fn again(&self) -> Option<Instant> {
+        self.got.as_ref()?;
+        let wait = if self.missed() { RETRY.saturating_mul(1 << self.misses.saturating_sub(1).min(4)).min(RETRY_MAX) } else { TAPE_STALE };
+        Some(self.at + wait)
+    }
 }
 
 fn unix_ms() -> i64 {
@@ -169,13 +205,21 @@ impl AppView {
                     .hash(h);
             }
         }
-        (self.cache_asked(), live.running, self.live_host()).hash(h);
+        (self.cache_asked(), live.running, self.live_host_of(&live)).hash(h);
     }
 
     /// The attached daemon's host, as the store names it: the host its
     /// live sessions' tapes are on.
+    #[cfg(test)]
     pub(crate) fn live_host(&self) -> Option<String> {
-        let mut held: Vec<&Held> = self.usage.tapes.values().collect();
+        self.live_host_of(&self.live_now())
+    }
+
+    /// [`Self::live_host`] of `live`: only the tapes of the sessions it
+    /// shows, this store's (Shady #150 R1 P2-2), the newest asked first;
+    /// none, unknown.
+    fn live_host_of(&self, live: &Live) -> Option<String> {
+        let mut held: Vec<&Held> = live.sessions.iter().filter_map(|s| self.usage.tapes.get(&s.journal)).collect();
         held.sort_by_key(|h| std::cmp::Reverse(h.at));
         held.into_iter().find_map(|h| h.got.as_ref()?.as_ref().ok()?.host.clone())
     }
@@ -195,6 +239,9 @@ impl AppView {
         if self.usage.tapes_out {
             return;
         }
+        // REFRESH: every one; a board landed since (the store's ingest on):
+        // each missed.
+        let (all, caught_up) = (std::mem::take(&mut self.usage.tapes_again), std::mem::take(&mut self.usage.tapes_caught_up));
         let now = Instant::now();
         let due: Vec<(String, usize, bool)> = live
             .sessions
@@ -203,7 +250,13 @@ impl AppView {
                 let meta = self.model.sessions.iter().find(|m| m.id == s.id)?;
                 let due = match self.usage.tapes.get(&s.journal) {
                     None => true,
-                    Some(h) => (h.busy && !meta.busy) || (h.messages != meta.messages && now.saturating_duration_since(h.at) >= TAPE_EVERY),
+                    Some(h) => {
+                        all || h.got.is_none()
+                            || (caught_up && h.missed())
+                            || (h.busy && !meta.busy)
+                            || (h.messages != meta.messages && now.saturating_duration_since(h.at) >= TAPE_EVERY)
+                            || h.again().is_some_and(|t| now >= t)
+                    }
                 };
                 due.then(|| (s.journal.clone(), meta.messages, meta.busy))
             })
@@ -213,8 +266,8 @@ impl AppView {
         }
         self.usage.tapes_asked += 1;
         for (j, messages, busy) in &due {
-            let got = self.usage.tapes.get(j).and_then(|h| h.got.clone());
-            self.usage.tapes.insert(j.clone(), Held { at: now, messages: *messages, busy: *busy, got });
+            let (got, misses) = self.usage.tapes.get(j).map_or((None, 0), |h| (h.got.clone(), h.misses));
+            self.usage.tapes.insert(j.clone(), Held { at: now, messages: *messages, busy: *busy, got, misses });
         }
         let ids: Vec<String> = due.into_iter().map(|d| d.0).collect();
         let ask = self.tape_ask();
@@ -233,12 +286,8 @@ impl AppView {
             return;
         }
         let Some(ch) = self.dash.channel() else {
-            for j in ids {
-                if let Some(h) = self.usage.tapes.get_mut(&j) {
-                    h.got = Some(Err(NO_STORE.into()));
-                }
-            }
-            return;
+            let got = ids.into_iter().map(|j| (j, Err(NO_STORE.to_string()))).collect();
+            return self.land_tapes(ask, got, cx);
         };
         self.usage.tapes_out = true;
         cx.spawn(async move |this, cx| {
@@ -274,15 +323,26 @@ impl AppView {
         TapeAsk { round: self.usage.tape_rounds, epoch: self.dash_epoch(), ticket: self.usage_ticket() }
     }
 
-    /// A round of tapes lands.
+    /// A round of tapes lands: only the last round made, asked of this
+    /// store under Usage's hold now (Shady #150 R1 P2-2); else nowhere. A
+    /// miss counts toward its backoff; one had clears it.
     pub(crate) fn land_tapes(&mut self, ask: TapeAsk, got: Vec<(String, Result<Arc<Tape>, String>)>, cx: &mut Context<Self>) {
-        let _ = ask;
+        if ask.round != self.usage.tape_rounds {
+            return;
+        }
         self.usage.tapes_out = false;
+        if ask.epoch != self.dash_epoch() || ask.ticket.is_none() || ask.ticket != self.usage_ticket() {
+            return;
+        }
         for (j, got) in got {
             if let Some(h) = self.usage.tapes.get_mut(&j) {
                 h.got = Some(got);
+                h.misses = if h.missed() { h.misses.saturating_add(1) } else { 0 };
             }
         }
+        // Its next ask on the band's timer.
+        let live = self.live_now();
+        self.arm_usage_tick(&live, cx);
         let pane = self.usage_pane.clone();
         cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
     }
@@ -305,7 +365,17 @@ impl AppView {
                 Some((left, st.warm.as_ref().and_then(|w| w.ping_in(moment))))
             })
             .collect();
-        let Some(due) = usage_live::next_change(live, &caches, unix_ms() / 1000, moment.mono, calm, wide) else { return };
+        // A tape asked again on its own (a miss's backoff, one stale); a
+        // round out, at its landing.
+        let tapes = live
+            .sessions
+            .iter()
+            .filter(|_| !self.usage.tapes_out)
+            .filter_map(|s| self.usage.tapes.get(&s.journal)?.again())
+            .map(|t| t.saturating_duration_since(moment.mono))
+            .min();
+        let next = usage_live::next_change(live, &caches, unix_ms() / 1000, moment.mono, calm, wide);
+        let Some(due) = next.into_iter().chain(tapes).min() else { return };
         // A little after it changes, and never sooner than a fifth of a
         // second: what it says moves by the second at most.
         let due = moment.mono + (due + Duration::from_millis(5)).max(Duration::from_millis(200));
@@ -375,7 +445,7 @@ impl AppView {
             let _ = s;
         };
         said(format!("caption={}", live.caption()));
-        let host = self.live_host();
+        let host = self.live_host_of(&live);
         let mut body = v_flex().w_full();
         let sq = |h: &str, hollow: bool| {
             let c = p.series(usage::host_color(h, 0));
@@ -407,10 +477,11 @@ impl AppView {
         while blocks.peek().is_some() {
             body = body.child(h_flex().w_full().items_start().gap(px(GAP)).children(blocks.by_ref().take(across)));
         }
-        // The other hosts: a line each, from each one's own summary (the
-        // attached one known by its tapes).
-        if let (Some(b), Some(h)) = (self.usage.board.as_ref(), host.as_deref()) {
-            for o in b.hosts_now.iter().filter(|x| x.host != h) {
+        // The other hosts: a line each, from each one's own summary; the
+        // attached one (known by its sessions' tapes) left out, and only
+        // when it is known: unknown, every host's line (Shady #150 R1 P2-5).
+        if let Some(b) = self.usage.board.as_ref() {
+            for o in b.hosts_now.iter().filter(|x| host.as_deref() != Some(x.host.as_str())) {
                 let (word, on) = o.line(now_ms);
                 said(format!("other {}={word}", o.host));
                 let host = o.host.clone();
@@ -505,47 +576,44 @@ impl AppView {
         };
         let (lit, hot) = (c.lit, c.hot);
         let ink = crate::usage_view::ink(p);
-        out = out.child(
-            h_flex()
-                .pl(px(INSET))
-                .gap(px(10.))
-                .items_start()
-                .child(display("C A C H E", 12., p.dim).line_height(px(20.)).flex_none())
-                .child(
-                    div()
-                        .w(px(TICKS_W))
-                        .h(px(8.))
-                        .mt(px(6.))
-                        .flex_none()
-                        .when(!ghost, |d| d.child(chart::plot(move |a| chart::plot_expiry(a, lit, hot), ink, None))),
-                )
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_wrap()
-                        .gap_x(px(12.))
-                        .child(mono(c.text.clone(), 12.5, tone).line_height(px(20.)).debug_selector({
-                            let id = id.clone();
-                            move || format!("usage-live-cache-text {id}")
-                        }))
-                        .when_some(c.keep.clone(), |d, k| {
-                            d.child(mono(k, 12.5, p.dim).line_height(px(20.)).debug_selector({
-                                let id = id.clone();
-                                move || format!("usage-live-keep {id}")
-                            }))
-                        }),
-                )
-                .debug_selector({
-                    let id = id.clone();
-                    move || format!("usage-live-cache {id}")
-                }),
-        );
+        // Its words wrap in the block (a reason in full, never past its
+        // edge); a block too narrow for them beside the ticks has them under
+        // (Shady #150 R1 P2-6).
+        let words = |t: String, c: Hsla, sel: String| {
+            mono(t, 12.5, c).line_height(px(20.)).whitespace_normal().min_w_0().max_w_full().debug_selector(move || sel)
+        };
+        let text = h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .gap_x(px(12.))
+            .child(words(c.text.clone(), tone, format!("usage-live-cache-text {id}")))
+            .when_some(c.keep.clone(), |d, k| d.child(words(k, p.dim, format!("usage-live-keep {id}"))));
+        let head =
+            h_flex().gap(px(10.)).items_start().flex_none().child(display("C A C H E", 12., p.dim).line_height(px(20.)).flex_none()).child(
+                div()
+                    .w(px(TICKS_W))
+                    .h(px(8.))
+                    .mt(px(6.))
+                    .flex_none()
+                    .when(!ghost, |d| d.child(chart::plot(move |a| chart::plot_expiry(a, lit, hot), ink, None))),
+            );
+        let row = if w < STACK_W {
+            v_flex().pl(px(INSET)).gap(px(2.)).child(head).child(text.w_full())
+        } else {
+            h_flex().pl(px(INSET)).gap(px(10.)).items_start().child(head).child(text)
+        };
+        out = out.child(row.debug_selector({
+            let id = id.clone();
+            move || format!("usage-live-cache {id}")
+        }));
         // Its workers.
         if s.workers.is_empty() && s.running == 0 && s.more == 0 {
             return out.debug_selector(move || format!("usage-live-session {id}"));
         }
-        if narrow {
+        // Under 900 px, or no rows to list (an older daemon's count only,
+        // at any width: Shady #150 R1 P3-2): one line.
+        if narrow || (s.workers.is_empty() && s.more == 0) {
             let parts = usage_live::workers_line(&s.workers, s.more, s.running);
             said(format!("workers {id}={}", parts.iter().map(|x| x.0.as_str()).collect::<String>()));
             let alive = s.running > 0 || s.workers.iter().any(|w| !w.life.ended());
@@ -676,12 +744,6 @@ impl Place {
     /// page's view: kept, but drawn by nothing).
     pub(crate) fn shown(&self) -> bool {
         self.at.get().is_some_and(|(b, m)| b.intersects(&m.bounds))
-    }
-
-    /// Tests: where it was laid out.
-    #[cfg(test)]
-    pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
-        self.at.get().map(|(b, _)| b)
     }
 }
 
