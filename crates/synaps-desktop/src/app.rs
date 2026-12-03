@@ -2549,6 +2549,10 @@ pub struct AppView {
     /// and for which store and attachment, armed only while the panel shows
     /// a countdown ([`AppView::arm_warm_tick`]).
     warm_tick: Option<(WarmTick, Task<()>)>,
+    /// Usage's Live now draws again when what it says next changes (an
+    /// age, a countdown: [`crate::usage_live::next_change`]): when, and its
+    /// timer. One for the band, never one a row.
+    pub(crate) usage_tick: Option<(Instant, Task<()>)>,
     /// Frames drawn for the window are shown (GPUI's visibility: mapped and
     /// not wholly covered, not minimized). Nothing polls while it is not.
     pub(crate) visible: bool,
@@ -3312,6 +3316,7 @@ impl AppView {
             lookout: Default::default(),
             watch_poll: None,
             warm_tick: None,
+            usage_tick: None,
             visible: i.visible,
             fx: Rc::default(),
             receipts: HashMap::new(),

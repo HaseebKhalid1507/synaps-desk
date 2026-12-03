@@ -116,6 +116,15 @@ pub(crate) struct UsageUi {
     /// its charts' reveal began (motion.md §6.8).
     revealed: std::cell::Cell<Option<(usize, u64, Option<Instant>)>>,
     spots: [Spot; 5],
+    /// Live now's tapes, by journal: what the store said, when it was
+    /// asked and what the list said of the session then.
+    pub tapes: std::collections::HashMap<String, crate::usage_live_view::Held>,
+    /// Tapes asked for, rounds: one at a time.
+    pub tapes_asked: u64,
+    pub tapes_out: bool,
+    /// Tests: what Live now drew, said (`l2 <id>=…`).
+    #[cfg(test)]
+    pub said: std::cell::RefCell<Vec<String>>,
 }
 
 impl UsageUi {
@@ -151,6 +160,11 @@ impl UsageUi {
             live: false,
             revealed: Default::default(),
             spots: Default::default(),
+            tapes: Default::default(),
+            tapes_asked: 0,
+            tapes_out: false,
+            #[cfg(test)]
+            said: Default::default(),
         }
     }
 
@@ -539,6 +553,7 @@ fn ink(p: &Palette) -> Ink {
         frame: p.frame,
         warn: p.warn_mark,
         mark: p.ink,
+        err: p.err,
         reveal: chart::Reveal::default(),
     }
 }

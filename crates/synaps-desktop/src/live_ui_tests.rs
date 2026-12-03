@@ -1,0 +1,329 @@
+//! Usage's Live now band (Ledger, `telemetry-native/mock/NOTES.md` port
+//! spec §2 `live`, build step 7): the third band, after Budget and
+//! Accounts, never folded; each session the daemon this window is attached
+//! to holds that is not at rest, from what desk already holds (the session
+//! list and its worker rows, the right panel's cache answers, the agent
+//! rail's NOW, `telemetry.session` for the tape); the other hosts a line
+//! each. Under 900 px a session is its header, its cache line and a line
+//! counting its workers.
+
+use gpui_kit::{TestAppContext, VisualTestContext};
+
+use super::settings_continuity_tests::{Page, click};
+use super::usage_ui_tests::{height, pane_at, seen, state, usage, usage_at};
+use crate::motion::Level;
+use crate::rail::State;
+use crate::usage::Band;
+
+/// The demo's sessions not at rest, in the list's order: its live id and
+/// state.
+fn live(cx: &mut TestAppContext, pg: &Page) -> Vec<(String, State)> {
+    pg.view.read_with(cx, |v, _| {
+        v.model
+            .sessions
+            .iter()
+            .map(|s| (s.id.clone(), v.model.fact(s)))
+            .filter(|(_, st)| matches!(st, State::NeedsYou | State::Running | State::Asked | State::Workers))
+            .collect()
+    })
+}
+
+/// The text a selector `pre=` names, drawn: what follows the `=`.
+fn said(cx: &mut TestAppContext, pg: &Page, pre: &str) -> Option<String> {
+    pg.view.read_with(cx, |v, _| v.live_said().into_iter().find_map(|s| s.strip_prefix(pre).map(str::to_string)))
+}
+
+/// Live is the third band, after Budget and Accounts and before Spend,
+/// at every width; its title is no button, FOLD ALL leaves it open, and a
+/// fold saved for it is not read.
+#[gpui_kit::test]
+fn live_is_the_third_band_and_never_folds(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-third", 1640.);
+    let w = pg.w;
+    for pane in [1640., 760.] {
+        pane_at(cx, &pg, pane);
+        let top = |cx: &mut TestAppContext, b: Band| {
+            ["open", "folded"].into_iter().find_map(|s| seen(cx, w, &format!("usage-band {} {s}", b.key()))).map(|r| f32::from(r.origin.y))
+        };
+        let (budget, accounts, live, spend) = (top(cx, Band::Budget), top(cx, Band::Accounts), top(cx, Band::Live), top(cx, Band::Spend));
+        let live = live.unwrap_or_else(|| panic!("{pane} px: Live drawn"));
+        assert!(budget.unwrap() < accounts.unwrap() && accounts.unwrap() < live && live < spend.unwrap(), "{pane} px: third");
+        assert_eq!(state(cx, w, Band::Live), Some("open"), "{pane} px");
+        assert!(seen(cx, w, "usage-fold live").is_none(), "{pane} px: its title is no button");
+        assert!(seen(cx, w, "usage-live-title L I V E   N O W").is_some(), "{pane} px: its title");
+    }
+    click(cx, w, "usage-fold-all F O L D   A L L");
+    assert_eq!(state(cx, w, Band::Live), Some("open"), "FOLD ALL leaves it open");
+    let folds = crate::usage::Folds::from_json(Some(&serde_json::json!({"live": true})));
+    pg.view.update(cx, |v, cx| {
+        let mut p = v.panels;
+        p.usage_folds = folds;
+        v.set_panels_pub(p, cx);
+        v.views_changed(cx);
+    });
+    super::settle(cx, w, 8);
+    assert_eq!(state(cx, w, Band::Live), Some("open"), "a fold saved for it is not read");
+}
+
+/// At 1,640 px each session not at rest is drawn, in the list's order,
+/// two across: its title and word, its model, age, spend and context
+/// fill, what it is doing, its tape and its cache line, then its workers
+/// (agent, doing, age, spend); the attached daemon's host over them and
+/// each other host on a line under them. A session at rest is not drawn.
+#[gpui_kit::test]
+fn live_draws_each_session_not_at_rest(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-wide", 1640.);
+    let w = pg.w;
+    let live = live(cx, &pg);
+    assert_eq!(
+        live.iter().map(|(id, st)| (id.as_str(), *st)).collect::<Vec<_>>(),
+        [
+            (crate::demo::FLAKY, State::Running),
+            (crate::demo::SID, State::NeedsYou),
+            ("20261113-035512-77c2", State::NeedsYou),
+            ("20261112-224410-9f00", State::Workers),
+        ],
+        "the demo's"
+    );
+    let mut last = (f32::MIN, f32::MIN);
+    let mut lefts = Vec::new();
+    for (i, (id, st)) in live.iter().enumerate() {
+        let at = seen(cx, w, &format!("usage-live-session {id}")).unwrap_or_else(|| panic!("{id}: drawn"));
+        let (x, y) = (f32::from(at.origin.x), f32::from(at.origin.y));
+        if i % 2 == 1 {
+            assert!(x > last.0 && (y - last.1).abs() < 0.5, "{id}: beside the one before");
+        } else {
+            assert!(y > last.1, "{id}: under the one before");
+        }
+        last = (x, y);
+        lefts.push(x);
+        let word = st.word().unwrap();
+        assert!(said(cx, &pg, &format!("word {id}=")).is_some_and(|s| s.starts_with(word)), "{id}: {word}");
+        let l2 = said(cx, &pg, &format!("l2 {id}=")).unwrap_or_else(|| panic!("{id}: line 2"));
+        let (model, cost) = pg.view.read_with(cx, |v, _| {
+            let s = v.model.sessions.iter().find(|s| s.id == *id).unwrap();
+            (crate::named::short_model(&s.model), v.model.cost(s))
+        });
+        assert!(l2.starts_with(&format!("{model} · ")) && l2.contains(&crate::usage::money(cost)), "{id}: {l2}");
+        assert!(said(cx, &pg, &format!("doing {id}=")).is_some_and(|d| !d.is_empty()), "{id}: what it is doing");
+        assert!(seen(cx, w, &format!("usage-live-tape {id}")).is_some(), "{id}: its tape");
+        assert!(said(cx, &pg, &format!("cache {id}=")).is_some(), "{id}: its cache line");
+    }
+    assert!(seen(cx, w, "usage-live-session 20261113-151233-8f70").is_none(), "settled: at rest, not drawn");
+    assert!(seen(cx, w, "usage-live-session 20261101-030919-c3d4").is_none(), "idle, not drawn");
+    // The attached session: what it is doing is the agent rail's NOW, its
+    // fill its store's; another: the list's words, a dash for the fill.
+    let now = pg.view.read_with(cx, |v, _| v.now_for(v.panes.cur.live).text());
+    assert_eq!(said(cx, &pg, &format!("doing {}=", crate::demo::SID)), Some(now));
+    assert_eq!(said(cx, &pg, &format!("doing {}=", crate::demo::FLAKY)).as_deref(), Some("a turn is running"));
+    assert!(said(cx, &pg, &format!("l2 {}=", crate::demo::FLAKY)).unwrap().ends_with("— full"));
+    assert_eq!(said(cx, &pg, &format!("cache {}=", crate::demo::FLAKY)), Some(format!("— {}", crate::usage_live::NOT_HERE)));
+    // Its workers: the list's rows, their spend the store's.
+    let drift = "20261112-224410-9f00";
+    let workers =
+        pg.view.read_with(cx, |v, _| v.live_said().into_iter().filter(|s| s.starts_with(&format!("worker {drift} "))).collect::<Vec<_>>());
+    assert_eq!(workers.len(), 3, "{workers:?}");
+    assert!(workers[0].starts_with(&format!("worker {drift} sa_11 sentry=")), "{workers:?}");
+    assert!(workers.iter().any(|w| w.ends_with("|$1.84")), "a worker's spend, from the store: {workers:?}");
+    assert!(workers.iter().any(|w| w.ends_with("|—")), "one the store has no spend for yet: {workers:?}");
+    assert!(seen(cx, w, &format!("usage-live-workers {drift}")).is_none(), "wide: the rows, not the count");
+    // The hosts: the attached one over the sessions, each other one a line
+    // under them, its state the source line's.
+    let host = seen(cx, w, "usage-live-host avante attached").expect("the attached host");
+    let first = seen(cx, w, &format!("usage-live-session {}", live[0].0)).unwrap();
+    assert!(host.origin.y < first.origin.y);
+    for h in ["bella", "jade"] {
+        let other = said(cx, &pg, &format!("other {h}=")).unwrap_or_else(|| panic!("{h}: a line"));
+        assert!(!other.is_empty(), "{h}");
+        let at = seen(cx, w, &format!("usage-live-other {h}")).unwrap();
+        assert!(f32::from(at.origin.y) > last.1, "{h}: under the sessions");
+    }
+    assert!(said(cx, &pg, "other avante=").is_none(), "the attached host is not another");
+    assert_eq!(said(cx, &pg, "caption=").as_deref(), Some("4   S E S S I O N S   ·   2   W O R K E R S"));
+    assert!(lefts[0] < lefts[1], "two across");
+}
+
+/// Under 900 px a session is its header (title, word, line 2), its cache
+/// line and one line counting its workers, one across: no doing, no tape,
+/// no worker rows.
+#[gpui_kit::test]
+fn under_900_a_session_is_its_header_cache_and_a_worker_count(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-narrow", 760.);
+    let w = pg.w;
+    let live = live(cx, &pg);
+    let mut x = None;
+    for (id, _) in &live {
+        let at = seen(cx, w, &format!("usage-live-session {id}")).unwrap_or_else(|| panic!("{id}: drawn"));
+        assert!(x.is_none_or(|x| x == at.origin.x), "{id}: one across");
+        x = Some(at.origin.x);
+        assert!(said(cx, &pg, &format!("l2 {id}=")).is_some() && said(cx, &pg, &format!("cache {id}=")).is_some(), "{id}");
+        assert!(said(cx, &pg, &format!("doing {id}=")).is_none(), "{id}: no doing");
+        assert!(seen(cx, w, &format!("usage-live-tape {id}")).is_none(), "{id}: no tape");
+    }
+    let drift = "20261112-224410-9f00";
+    assert_eq!(said(cx, &pg, &format!("workers {drift}=")).as_deref(), Some("3 workers: 2 running · 1 failed"));
+    assert!(pg.view.read_with(cx, |v, _| v.live_said().iter().all(|s| !s.starts_with("worker "))), "no worker rows");
+    assert!(seen(cx, w, &format!("usage-live-workers {}", crate::demo::FLAKY)).is_none(), "no workers, no line");
+}
+
+/// The cache line is the right panel's answer, from the attached
+/// session's store (its `cache_expiry` and keep-warm, never asked again
+/// here): what is left, the ticks lit for it, the keep-warm's next ping;
+/// a daemon that can't say, said; a session not attached, a dash and why.
+#[gpui_kit::test]
+fn the_cache_line_is_the_right_panels(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-cache", 1640.);
+    let sid = crate::demo::SID;
+    let asks = pg.view.read_with(cx, |v, _| v.panel_asks.len());
+    pg.view.update(cx, |v, cx| {
+        let now = crate::warm::Moment::now();
+        (v.model.cache_expiry, v.model.expiry_query) = (true, true);
+        let stats = &mut v.model.lives[v.panes.cur.live].stats;
+        let kw = serde_json::json!({"keepwarm": {"mode": "auto", "period": {"next_ping_in_secs": 240}}});
+        stats.warm = Some(crate::warm::Warm::from_status(&kw, now, None, &Default::default()));
+        let e = serde_json::json!({"state": "warm", "warm_for_secs": 268, "proof_ttl_secs": 300});
+        stats.expiry = Some(crate::warm::Expiry::new(synaps_client::decode_query_reply(&e), now));
+        cx.notify();
+    });
+    super::settle(cx, pg.w, 8);
+    assert_eq!(said(cx, &pg, &format!("cache {sid}=")).as_deref(), Some("about 4m left of 5m|keep-warm in 4m"));
+    assert_eq!(said(cx, &pg, &format!("ticks {sid}=")).as_deref(), Some("27"));
+    assert_eq!(pg.view.read_with(cx, |v, _| v.panel_asks.len()), asks, "the band asks the daemon nothing");
+    pg.view.update(cx, |v, cx| {
+        v.model.expiry_query = false;
+        cx.notify();
+    });
+    super::settle(cx, pg.w, 8);
+    assert_eq!(said(cx, &pg, &format!("cache {sid}=")), Some(format!("— {}", crate::usage_live::NO_CACHE)));
+    assert_eq!(said(cx, &pg, "cache 20261113-035512-77c2="), Some(format!("— {}", crate::usage_live::NOT_HERE)));
+}
+
+/// Each session's glyph is the rail row's, at 16 px, on the session's own
+/// clock (its rail key: the same on every surface), and each worker's at
+/// 10 px on its handle's: at Full, a running one is the shared grid's
+/// (the beat layer's site, or its next tick), never a timer of its own;
+/// at Off, still. The band asks one draw a time for its ages and
+/// countdowns: at Full each second while one counts in seconds, at Off at
+/// the minute.
+#[gpui_kit::test]
+fn the_glyphs_ride_the_shared_clock(cx: &mut TestAppContext) {
+    for level in [Level::Full, Level::Off] {
+        let pg = usage_at(cx, &format!("live-clock-{level:?}"), 1640., level);
+        let w = pg.w;
+        let built = |cx: &mut TestAppContext| {
+            crate::glyph::BUILT.with(|b| *b.borrow_mut() = Some(Vec::new()));
+            pg.view.update(cx, |v, cx| v.views_changed(cx));
+            super::settle(cx, w, 8);
+            crate::glyph::BUILT.with(|b| b.borrow_mut().take()).unwrap_or_default()
+        };
+        let asks = built(cx);
+        let running = [crate::demo::FLAKY, "20261112-224410-9f00"];
+        for id in running {
+            let key = crate::rail::key_of(id);
+            let a: Vec<_> = asks.iter().filter(|(k, _)| *k == key).map(|(_, a)| *a).collect();
+            let want: &[&str] = if level == Level::Full { &["site", "tick"] } else { &["none"] };
+            assert!(!a.is_empty() && a.iter().all(|x| want.contains(x)), "{level:?} {id}: {a:?}");
+            assert!(seen(cx, w, &format!("usage-live-glyph {id}")).is_some(), "{level:?} {id}: drawn");
+        }
+        let worker = crate::glyph::worker_key("sa_11");
+        let a: Vec<_> = asks.iter().filter(|(k, _)| *k == worker).map(|(_, a)| *a).collect();
+        assert!(!a.is_empty(), "{level:?}: a running worker's glyph");
+        assert!(a.iter().all(|x| if level == Level::Full { *x == "site" || *x == "tick" } else { *x == "none" }), "{level:?}: {a:?}");
+        let due = pg.view.read_with(cx, |v, _| v.usage_tick.as_ref().map(|t| t.0.saturating_duration_since(std::time::Instant::now())));
+        let due = due.expect("one draw asked for");
+        // FLAKY began 30 minutes ago: `30m 05s` at Full, `30m` calm.
+        let l2 = said(cx, &pg, &format!("l2 {}=", crate::demo::FLAKY)).unwrap();
+        let age = l2.split(" · ").nth(1).unwrap().to_string();
+        if level == Level::Full {
+            assert!(due <= std::time::Duration::from_secs(1), "{level:?}: each second ({due:?})");
+            assert!(age.starts_with("30m ") && age.ends_with('s'), "{level:?}: {age}");
+        } else {
+            assert!(due <= std::time::Duration::from_secs(60), "{level:?}: at the minute ({due:?})");
+            assert_eq!(age, "30m", "{level:?}: to the minute");
+        }
+    }
+}
+
+/// Each session's tape is its `telemetry.session` timeline, asked of the
+/// store by its journal id when Usage shows it (never for a session at
+/// rest), each request a tick; asked again when its turn ends, or when it
+/// has sent more since and its tape is [`crate::usage_live_view::TAPE_EVERY`]
+/// old.
+#[gpui_kit::test]
+fn each_tape_is_asked_of_the_store(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-tape", 1640.);
+    let journals = pg.view.read_with(cx, |v, _| {
+        let mut j: Vec<String> = v.usage.tapes.keys().cloned().collect();
+        j.sort();
+        j
+    });
+    let mut want: Vec<String> = live(cx, &pg)
+        .into_iter()
+        .map(|(id, _)| {
+            pg.view.read_with(cx, |v, _| {
+                v.model
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| if s.journal_id.is_empty() { s.id.clone() } else { s.journal_id.clone() })
+                    .unwrap()
+            })
+        })
+        .collect();
+    want.sort();
+    assert_eq!(journals, want, "each live session's, by its journal");
+    let marks = said(cx, &pg, &format!("tape {}=", crate::demo::FLAKY)).expect("its tape");
+    assert!(marks.parse::<usize>().is_ok_and(|n| n > 0 && n <= crate::usage::TAPE_ROWS), "{marks}");
+    let journal = |id: &str| id.to_string();
+    let asked = || pg.view.read_with(cx, |v, _| v.usage.tapes_asked);
+    let n = asked();
+    // It sends more (the list's next poll says so): not asked again yet.
+    let more = |cx: &mut TestAppContext, busy: bool| {
+        pg.view.update(cx, |v, cx| {
+            if let Some(s) = v.model.sessions.iter_mut().find(|s| s.id == crate::demo::FLAKY) {
+                s.busy = busy;
+                s.messages += 2;
+            }
+            v.model.view_dirty = true;
+            cx.notify();
+        });
+        super::settle(cx, pg.w, 8);
+    };
+    more(cx, true);
+    assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes_asked), n, "more, its tape fresh: not yet");
+    // Its tape old enough: asked again.
+    pg.view.update(cx, |v, cx| {
+        let h = v.usage.tapes.get_mut(&journal(crate::demo::FLAKY)).expect("held");
+        h.at -= crate::usage_live_view::TAPE_EVERY;
+        cx.notify();
+    });
+    super::settle(cx, pg.w, 8);
+    assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes_asked), n + 1, "more, its tape old: again");
+    // A turn ends (busy no more, still waiting on workers here): at once.
+    pg.view.update(cx, |v, _| {
+        if let Some(s) = v.model.sessions.iter_mut().find(|s| s.id == crate::demo::FLAKY) {
+            s.workers = serde_json::from_value(serde_json::json!({"running": 1})).unwrap();
+        }
+    });
+    more(cx, false);
+    assert_eq!(live(cx, &pg).iter().find(|l| l.0 == crate::demo::FLAKY).map(|l| l.1), Some(State::Workers));
+    assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes_asked), n + 2, "its turn ended: at once");
+}
+
+/// The 760 px pane with Live drawn (port spec step 3's check, again):
+/// it arrives under 2,700 px, Live on the first screen, where Spend was.
+#[gpui_kit::test]
+fn a_760_pane_with_live_arrives_under_2700_px(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-height", 760.);
+    let w = pg.w;
+    let arrives = height(cx, w);
+    let head = seen(cx, w, "usage-header").unwrap();
+    let live = seen(cx, w, "usage-band live open").expect("Live open");
+    let begins = f32::from(live.origin.y - head.origin.y);
+    let screen = pg.view.read_with(cx, |v, _| v.height);
+    let tall = f32::from(live.size.height);
+    println!("LIVE-HEIGHT 760 px: arrives {arrives:.0}, Live begins at {begins:.0}, {tall:.0} tall");
+    assert!(begins < screen, "Live begins at {begins} of a {screen} px window");
+    assert!(arrives < 2_700., "760 px arrives {arrives} px tall");
+    let _ = VisualTestContext::from_window(w, cx);
+}
