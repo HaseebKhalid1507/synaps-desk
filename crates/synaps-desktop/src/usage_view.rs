@@ -67,10 +67,11 @@ impl Chart {
     }
 }
 
-/// The bands drawn, in order (Live and Hosts are not drawn yet).
-pub(crate) const DRAWN: [Band; 10] = [
+/// The bands drawn, in order (Hosts is not drawn yet).
+pub(crate) const DRAWN: [Band; 11] = [
     Band::Budget,
     Band::Accounts,
+    Band::Live,
     Band::Spend,
     Band::Tokens,
     Band::Cache,
@@ -427,11 +428,11 @@ impl Lay {
 }
 
 /// One band's open parts.
-struct Parts {
-    controls: Option<AnyElement>,
-    note: Option<SharedString>,
-    body: AnyElement,
-    aside: Option<AnyElement>,
+pub(crate) struct Parts {
+    pub controls: Option<AnyElement>,
+    pub note: Option<SharedString>,
+    pub body: AnyElement,
+    pub aside: Option<AnyElement>,
 }
 
 fn sans(text: impl Into<SharedString>, size: f32, line: f32, color: Hsla) -> Div {
@@ -542,7 +543,7 @@ fn rule_color(p: &Palette) -> Hsla {
     crate::theme::mix_hsla(p.canvas, p.line, 0.62)
 }
 
-fn ink(p: &Palette) -> Ink {
+pub(crate) fn ink(p: &Palette) -> Ink {
     Ink {
         series: [p.s1, p.s2, p.s3, p.s4, p.s5, p.s_rest],
         grid: p.line,
@@ -915,6 +916,7 @@ impl AppView {
         }
         let accounts = if shut(Band::Accounts) { Err(self.accounts_folded(p)) } else { Ok(self.accounts_parts(lay, p)) };
         out.push((Band::Accounts, "A C C O U N T S", accounts));
+        out.push((Band::Live, "L I V E   N O W", Ok(self.live_parts(lay, p))));
         let Some(b) = board else { return out };
         let range = b.range.label();
         let f = &b.folded;
@@ -993,7 +995,7 @@ impl AppView {
         let rule = rule_color(p);
         if lay.narrow {
             // Title row (controls at its right), instrument, note, aside.
-            let quiet = matches!(id, Band::Budget | Band::Accounts);
+            let quiet = matches!(id, Band::Budget | Band::Accounts | Band::Live);
             out.child(
                 v_flex()
                     .gap(px(12.))

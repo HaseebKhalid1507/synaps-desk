@@ -401,6 +401,12 @@ impl Conn {
 /// percent-encoded.
 pub fn dash_path(method: &str, params: &[(&str, Value)]) -> String {
     let name = method.strip_prefix("telemetry.").unwrap_or(method);
+    // A session is a path segment (`/api/telemetry/session/:id`).
+    let seg = (name == "session").then(|| params.iter().find(|(k, _)| *k == "id")).flatten();
+    if let Some((_, id)) = seg {
+        let id = id.as_str().map_or_else(|| id.to_string(), str::to_string);
+        return format!("/api/telemetry/session/{}", crate::usage::query_value(&id));
+    }
     let q: Vec<String> = params
         .iter()
         .map(|(k, v)| match v {

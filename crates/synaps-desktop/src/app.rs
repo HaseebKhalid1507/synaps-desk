@@ -10758,6 +10758,11 @@ impl Render for AppView {
                     let pane = self.pane(k).clone();
                     cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
                 }
+                // Live now: a turn ended, a session came or went: its tapes
+                // due, its next draw.
+                if k == crate::tabs::Kind::Usage {
+                    self.usage_live_due(cx);
+                }
             }
         }
         // A drag released outside the window has no drop: it ends here.

@@ -15,8 +15,8 @@
 //! - **Its workers**: the list's worker rows (SynapsCLI #416), what an
 //!   attached store has heard of them over them; their spend the store's
 //!   (`telemetry.session`), a dash until it arrives.
-//! - **The tape**: `telemetry.session`'s timeline, the last [`TAPE_ROWS`]
-//!   requests ([`crate::usage::Tape`]).
+//! - **The tape**: `telemetry.session`'s timeline, the last
+//!   [`crate::usage::TAPE_ROWS`] requests ([`crate::usage::Tape`]).
 //!
 //! Nothing here ticks: an age or a countdown is read at the draw, and the
 //! next draw is asked for when the first of them changes
@@ -28,14 +28,12 @@ use std::time::{Duration, Instant};
 use synaps_client::protocol::WorkerRow;
 
 use crate::rail::State;
-#[allow(unused_imports)]
 use crate::subagents::{Liveness, Status, Tick};
+use crate::usage::NONE;
 use crate::warm::{Expiry, Moment, Tone, Warm};
 
 /// A cache line's ticks (port spec §2 `expiry_ticks`).
 pub(crate) const TICKS: usize = 30;
-/// The requests a tape keeps (port spec §2 `live`).
-pub(crate) const TAPE_ROWS: usize = 80;
 /// Why a session shows a dash for what only an attachment holds.
 pub(crate) const NOT_HERE: &str = "not attached in this window";
 /// The daemon doesn't answer the cache query.
@@ -51,7 +49,8 @@ pub(crate) struct Live {
 impl Live {
     /// The margin's caption: `4 SESSIONS · 7 WORKERS`.
     pub(crate) fn caption(&self) -> String {
-        String::new()
+        let n = self.sessions.len();
+        crate::usage::tracked(&format!("{n} {} · {} {}", plural(n, "session"), self.running, plural(self.running, "worker")))
     }
 }
 
@@ -91,8 +90,10 @@ pub(crate) struct Session {
 impl Session {
     /// Line 2: `opus-4-1 · 1h 12m · $41.20 · 74% full`.
     pub(crate) fn line2(&self, now: i64, calm: bool) -> String {
-        let _ = (now, calm);
-        String::new()
+        let age = self.created.map_or_else(|| NONE.to_string(), |c| dur((now - c).max(0) as u64, calm));
+        let spend = self.spend.map_or_else(|| NONE.to_string(), crate::usage::money);
+        let fill = self.fill.map_or_else(|_| NONE.to_string(), |f| format!("{:.0}%", f * 100.));
+        format!("{} · {age} · {spend} · {fill} full", self.model)
     }
 }
 
@@ -140,15 +141,39 @@ impl Age {
 /// An age or a run: `41s`, `2m 14s`, `1h 02m`; to the minute when `calm`
 /// (Reduced and Off): `under 1m`, `2m`, `1h 02m`.
 pub(crate) fn dur(s: u64, calm: bool) -> String {
-    let _ = (s, calm);
-    String::new()
+    match s {
+        s if s >= 3600 => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+        s if calm && s < 60 => "under 1m".into(),
+        s if calm => format!("{}m", s / 60),
+        s if s >= 60 => format!("{}m {:02}s", s / 60, s % 60),
+        s => format!("{s}s"),
+    }
 }
 
 /// The worker count line under 900 px: `5 workers: 3 running · 1 queued ·
 /// 1 failed`, each part and whether it is a failure's (drawn in `err`).
 pub(crate) fn workers_line(ws: &[Worker], more: usize, running: usize) -> Vec<(String, bool)> {
-    let _ = (ws, more, running);
-    Vec::new()
+    if ws.is_empty() && more == 0 {
+        return vec![(format!("{running} {} running", plural(running, "worker")), false)];
+    }
+    let n = |f: fn(Liveness) -> bool| ws.iter().filter(|w| f(w.life)).count();
+    let parts = [
+        (n(|l| matches!(l, Liveness::Running | Liveness::Cancelling | Liveness::LastSeen)), "running", false),
+        (n(|l| l == Liveness::Started), "queued", false),
+        (n(|l| l == Liveness::Done), "done", false),
+        (n(|l| matches!(l, Liveness::Cancelled | Liveness::Gone)), "cancelled", false),
+        (n(|l| matches!(l, Liveness::Failed | Liveness::TimedOut)), "failed", true),
+        (more, "more", false),
+    ];
+    let total = ws.len() + more;
+    let mut out = vec![(format!("{total} {}: ", plural(total, "worker")), false)];
+    for (i, (k, word, bad)) in parts.into_iter().filter(|p| p.0 > 0).enumerate() {
+        if i > 0 {
+            out.push((" · ".into(), false));
+        }
+        out.push((format!("{k} {word}"), bad));
+    }
+    out
 }
 
 /// A session's workers: the list's rows, in its order (running oldest
@@ -157,15 +182,82 @@ pub(crate) fn workers_line(ws: &[Worker], more: usize, running: usize) -> Vec<(S
 /// sampled); then the store's own running workers the list has no row of
 /// yet. `now`: this clock's.
 pub(crate) fn workers(rows: &[WorkerRow], heard: Option<&[crate::subagents::Live]>) -> Vec<Worker> {
-    let _ = (rows, heard);
-    Vec::new()
+    let heard = heard.unwrap_or_default();
+    let of = |id: u64| heard.iter().find(|h| h.id == id && h.watchable);
+    let at = |t: &str| crate::named::parse_rfc3339(t);
+    let mut out: Vec<Worker> = rows
+        .iter()
+        .map(|r| {
+            let life = match r.status.as_str() {
+                "running" => Liveness::Running,
+                "completed" => Liveness::Done,
+                "failed" => Liveness::Failed,
+                "cancelled" => Liveness::Cancelled,
+                "timed_out" => Liveness::TimedOut,
+                _ => Liveness::Started,
+            }
+            .cancelling(r.cancel_requested && r.status == "running");
+            let doing = (!r.step.trim().is_empty()).then(|| crate::subagents::tray_step(&r.step));
+            let age = match (at(&r.started_at), r.finished_at.as_deref().and_then(at)) {
+                (Some(s), Some(f)) => Age::Ran((f - s).max(0) as u64),
+                (Some(s), None) if !life.ended() => Age::Since(s),
+                _ => Age::Unknown,
+            };
+            let w = Worker {
+                handle: r.handle_id.clone(),
+                key: crate::glyph::worker_key(&r.handle_id),
+                agent: r.agent_name.clone(),
+                life,
+                doing,
+                age,
+            };
+            match of(r.subagent_id) {
+                Some(h) => heard_over(w, h),
+                None => w,
+            }
+        })
+        .collect();
+    for h in heard.iter().filter(|h| h.watchable && h.status == Status::Running) {
+        let handle = format!("sa_{}", h.id);
+        if rows.iter().any(|r| r.subagent_id == h.id) {
+            continue;
+        }
+        let w = Worker {
+            key: crate::glyph::worker_key(&handle),
+            handle,
+            agent: h.name.clone(),
+            life: Liveness::Running,
+            doing: None,
+            age: Age::Unknown,
+        };
+        out.push(heard_over(w, h));
+    }
+    out
+}
+
+/// What an attached store heard of a worker, over its row: its state, its
+/// line, its clock (running) or its run (ended).
+fn heard_over(w: Worker, h: &crate::subagents::Live) -> Worker {
+    let life = Liveness::of(Some(h.status), true, true);
+    let age = match (h.tick, h.elapsed) {
+        (Some(t), _) if !life.ended() => Age::Tick(t),
+        (_, Some(e)) if life.ended() => Age::Ran(e.max(0.).round() as u64),
+        _ => w.age,
+    };
+    let doing = Some(h.line.clone()).filter(|l| !l.is_empty()).or(w.doing);
+    Worker { life, age, doing, ..w }
 }
 
 /// What a session this window is not attached to is doing, as the list
 /// says it.
 pub(crate) fn listed_doing(state: State, waiting: usize, workers: usize) -> String {
-    let _ = (state, waiting, workers);
-    String::new()
+    match state {
+        State::NeedsYou if waiting > 1 => format!("waiting for you · {waiting} prompts"),
+        State::NeedsYou => "waiting for you".into(),
+        State::Asked => "a card is open".into(),
+        State::Workers => format!("waiting on {workers} {}", plural(workers, "worker")),
+        _ => "a turn is running".into(),
+    }
 }
 
 /// A session's cache line (port spec §2 `expiry_ticks` and its words).
@@ -185,8 +277,46 @@ pub(crate) struct Cache {
 /// right panel's answers ([`crate::warm`]); `asked`: the daemon answers the
 /// query. Not attached, or a daemon that doesn't answer: a dash and why.
 pub(crate) fn cache(e: Option<&Expiry>, w: Option<&Warm>, asked: bool, attached: bool, now: Moment, calm: bool) -> Cache {
-    let _ = (e, w, asked, attached, now, calm);
-    Cache { lit: None, hot: false, text: String::new(), keep: None, tone: Tone::Dim }
+    let dash = |why: &str| Cache { lit: None, hot: false, text: format!("{NONE} {why}"), keep: None, tone: Tone::Dim };
+    if !attached {
+        return dash(NOT_HERE);
+    }
+    if !asked {
+        return dash(NO_CACHE);
+    }
+    // In whole minutes, up: `1m` its last minute.
+    let keep = w.and_then(|w| w.ping_in(now)).map(|d| format!("keep-warm in {}m", (d.as_secs_f64() / 60.).ceil().max(1.) as u64));
+    let h = crate::warm::headline(e, true, now);
+    let left = e.and_then(|e| e.warm_left(now));
+    let ttl = e.and_then(|e| e.answer.as_ref().ok()?.proof_ttl_secs).filter(|t| *t > 0);
+    let lit = |l: Duration| match ttl {
+        _ if l.is_zero() => Some(0),
+        Some(t) => Some(((l.as_secs_f64() / t as f64 * TICKS as f64).ceil() as usize).min(TICKS)),
+        None => None,
+    };
+    let c = |text: String, lit, hot, tone| Cache { lit, hot, text, keep: keep.clone(), tone };
+    match (h.word, left) {
+        (crate::warm::Word::Warm, Some(l)) if !l.is_zero() => {
+            let hot = l < Duration::from_secs(60);
+            let words = match l.as_secs() {
+                _ if !hot => format!("about {}m", l.as_secs() / 60),
+                _ if calm => "under 1m".into(),
+                s => format!("{s}s"),
+            };
+            let of = match e.and_then(crate::warm::ttl_line) {
+                Some(t) if t.contains(" of ") => format!(" left · ttl {t}"),
+                Some(t) => format!(" left of {t}"),
+                None => " left".into(),
+            };
+            c(format!("{words}{of}"), lit(l), hot, if hot { Tone::Warn } else { Tone::Dim })
+        }
+        (crate::warm::Word::Warm, _) => c("warm".into(), None, false, Tone::Dim),
+        (crate::warm::Word::Cold, _) => c(h.lead.or(h.why.map(|w| w.0)).unwrap_or_else(|| "cold".into()), Some(0), false, Tone::Dim),
+        (crate::warm::Word::Unknown, _) => {
+            let (why, tone) = h.why.unwrap_or_else(|| ("no reading yet".into(), Tone::Dim));
+            c(why, left.and_then(lit), false, tone)
+        }
+    }
 }
 
 /// When the first thing the band says changes, from `now` (unix seconds)
@@ -202,8 +332,35 @@ pub(crate) fn next_change(
     calm: bool,
     workers: bool,
 ) -> Option<Duration> {
-    let _ = (live, caches, now, mono, calm, workers);
-    None
+    let minute = |s: u64| Duration::from_secs(60 - s % 60);
+    // An age: each second at Full under an hour, else at its next minute.
+    let age = |s: u64| if !calm && s < 3600 { Duration::from_secs(1) } else { minute(s) };
+    let ages = live.sessions.iter().flat_map(|s| {
+        let own = s.created.map(|c| age((now - c).max(0) as u64));
+        let theirs = s
+            .workers
+            .iter()
+            .filter(|w| workers && w.age.counting() && w.life != Liveness::Started)
+            .filter_map(|w| w.age.secs(now, mono).map(age));
+        own.into_iter().chain(theirs)
+    });
+    // A countdown: each second at Full under a minute (calm: `under 1m`
+    // till zero), else at its next whole minute down; a keep-warm's (in
+    // minutes, up) at its next whole minute down.
+    let down = |l: Duration, keep: bool| {
+        let whole = Duration::from_secs(l.as_secs() / 60 * 60);
+        match l.as_secs() {
+            s if keep || s >= 60 => Some(l - whole).filter(|r| !r.is_zero()).unwrap_or(Duration::from_millis(1)),
+            _ if calm => l,
+            _ => Some(l - Duration::from_secs(l.as_secs())).filter(|f| !f.is_zero()).unwrap_or(Duration::from_secs(1)),
+        }
+    };
+    let counts = caches.iter().flatten().flat_map(|(left, ping)| {
+        let left = Some(*left).filter(|l| !l.is_zero()).map(|l| down(l, false));
+        let ping = ping.filter(|p| !p.is_zero()).map(|p| down(p, true));
+        left.into_iter().chain(ping)
+    });
+    ages.chain(counts).min()
 }
 
 #[cfg(test)]

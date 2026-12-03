@@ -753,6 +753,19 @@ fn demo_board(host: Option<&str>, range: crate::usage::Range) -> Option<crate::u
     let path = format!("{}/fixtures/usage/{}.json", env!("CARGO_MANIFEST_DIR"), host.unwrap_or("all"));
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let mut raw = crate::usage::Raw::from_fixture(&v).ok()?;
+    // Live now's other hosts: each host's own summary.
+    for h in ["avante", "bella", "jade"] {
+        let path = format!("{}/fixtures/usage/{h}.json", env!("CARGO_MANIFEST_DIR"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        let s: crate::usage::Summary = serde_json::from_value(v["summary"].clone()).ok()?;
+        let n = &s.now;
+        raw.hosts_now.push(crate::usage::HostNow {
+            host: h.into(),
+            last: s.all.last_ts,
+            live_sessions: n.live_sessions,
+            live_workers: n.live_workers,
+        });
+    }
     // Budget's month is every host's, whatever the filter.
     if host.is_some() {
         let all = format!("{}/fixtures/usage/all.json", env!("CARGO_MANIFEST_DIR"));
@@ -795,6 +808,13 @@ pub(crate) fn load_usage(ch: &Channel, host: Option<&str>, range: Range, now_ms:
     for h in hosts {
         let (method, params) = usage::source_query(&h, from);
         let s: usage::Summary = c.call(method, &params)?;
+        let n = &s.now;
+        raw.hosts_now.push(usage::HostNow {
+            host: h.clone(),
+            last: s.all.last_ts,
+            live_sessions: n.live_sessions,
+            live_workers: n.live_workers,
+        });
         raw.sources.push((h, s.all.last_ts));
     }
     // Every host's `now`, for Budget's burn and the rail's today: with a
@@ -1244,7 +1264,10 @@ impl AppView {
                 self.model.lives[live].stats.warm.as_ref().map(|w| &w.mode).hash(&mut h);
                 (self.panels, self.theme_source, self.accent_source, self.theme_follows_config).hash(&mut h);
             }
-            Kind::Usage => self.model.sessions.iter().for_each(|s| s.id.hash(&mut h)),
+            Kind::Usage => {
+                self.model.sessions.iter().for_each(|s| s.id.hash(&mut h));
+                self.usage_live_key(&mut h);
+            }
             Kind::Session | Kind::Worker => {}
         }
         h.finish()
@@ -1306,6 +1329,9 @@ impl AppView {
             if stale || self.usage.board.is_none() {
                 self.usage_load(cx);
             }
+            self.usage_live_due(cx);
+        } else {
+            self.usage_tick = None;
         }
         self.accounts_follow(cx);
         self.views_changed(cx);

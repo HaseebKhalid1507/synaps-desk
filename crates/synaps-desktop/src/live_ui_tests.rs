@@ -10,7 +10,7 @@
 use gpui_kit::{TestAppContext, VisualTestContext};
 
 use super::settings_continuity_tests::{Page, click};
-use super::usage_ui_tests::{height, pane_at, seen, state, usage, usage_at};
+use super::usage_ui_tests::{SCREEN, height, pane_at, seen, state, usage, usage_at};
 use crate::motion::Level;
 use crate::rail::State;
 use crate::usage::Band;
@@ -139,7 +139,13 @@ fn live_draws_each_session_not_at_rest(cx: &mut TestAppContext) {
         assert!(f32::from(at.origin.y) > last.1, "{h}: under the sessions");
     }
     assert!(said(cx, &pg, "other avante=").is_none(), "the attached host is not another");
-    assert_eq!(said(cx, &pg, "caption=").as_deref(), Some("4   S E S S I O N S   ·   2   W O R K E R S"));
+    // The workers running: the drift session's two, and what the attached
+    // one's store has heard of its own.
+    let running: usize = pg
+        .view
+        .read_with(cx, |v, _| v.model.sessions.iter().filter(|s| live.iter().any(|l| l.0 == s.id)).map(|s| v.model.workers(s)).sum());
+    assert!(running >= 2, "{running}");
+    assert_eq!(said(cx, &pg, "caption="), Some(crate::usage::tracked(&format!("4 sessions · {running} workers"))));
     assert!(lefts[0] < lefts[1], "two across");
 }
 
@@ -189,6 +195,15 @@ fn the_cache_line_is_the_right_panels(cx: &mut TestAppContext) {
     assert_eq!(said(cx, &pg, &format!("cache {sid}=")).as_deref(), Some("about 4m left of 5m|keep-warm in 4m"));
     assert_eq!(said(cx, &pg, &format!("ticks {sid}=")).as_deref(), Some("27"));
     assert_eq!(pg.view.read_with(cx, |v, _| v.panel_asks.len()), asks, "the band asks the daemon nothing");
+    // What the pane reads of them is the same at the next draw: an age's
+    // read moves with each one, and is not in it (else the pane draws
+    // every frame).
+    let key = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.view_inputs(crate::tabs::Kind::Usage));
+    let k = key(cx);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    pg.view.update(cx, |_, cx| cx.notify());
+    super::settle(cx, pg.w, 8);
+    assert_eq!(key(cx), k, "nothing new: the same key");
     pg.view.update(cx, |v, cx| {
         v.model.expiry_query = false;
         cx.notify();
@@ -291,11 +306,14 @@ fn each_tape_is_asked_of_the_store(cx: &mut TestAppContext) {
     };
     more(cx, true);
     assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes_asked), n, "more, its tape fresh: not yet");
-    // Its tape old enough: asked again.
+    // Its tape old enough, at the band's next draw (its timer, armed
+    // within a minute): asked again.
+    let due = pg.view.read_with(cx, |v, _| v.usage_tick.as_ref().map(|t| t.0.saturating_duration_since(std::time::Instant::now())));
+    assert!(due.is_some_and(|d| d <= std::time::Duration::from_secs(60)), "{due:?}");
     pg.view.update(cx, |v, cx| {
         let h = v.usage.tapes.get_mut(&journal(crate::demo::FLAKY)).expect("held");
         h.at -= crate::usage_live_view::TAPE_EVERY;
-        cx.notify();
+        v.usage_live_due(cx);
     });
     super::settle(cx, pg.w, 8);
     assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes_asked), n + 1, "more, its tape old: again");
@@ -320,10 +338,9 @@ fn a_760_pane_with_live_arrives_under_2700_px(cx: &mut TestAppContext) {
     let head = seen(cx, w, "usage-header").unwrap();
     let live = seen(cx, w, "usage-band live open").expect("Live open");
     let begins = f32::from(live.origin.y - head.origin.y);
-    let screen = pg.view.read_with(cx, |v, _| v.height);
     let tall = f32::from(live.size.height);
     println!("LIVE-HEIGHT 760 px: arrives {arrives:.0}, Live begins at {begins:.0}, {tall:.0} tall");
-    assert!(begins < screen, "Live begins at {begins} of a {screen} px window");
+    assert!(begins < SCREEN, "Live begins at {begins} of a {SCREEN} px screen");
     assert!(arrives < 2_700., "760 px arrives {arrives} px tall");
     let _ = VisualTestContext::from_window(w, cx);
 }

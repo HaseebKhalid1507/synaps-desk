@@ -1035,10 +1035,10 @@ pub struct SessionWorkers {
     /// collected yet (newest first): at most eight (the daemon's
     /// `SESSION_WORKER_ROWS`). A row this client can't read is dropped, the
     /// others kept.
-    #[serde(skip)]
+    #[serde(default, deserialize_with = "lenient_rows")]
     pub rows: Vec<WorkerRow>,
     /// The workers that did not fit in `rows`.
-    #[serde(skip)]
+    #[serde(default)]
     pub more: usize,
 }
 
@@ -1074,6 +1074,11 @@ fn lenient_workers<'de, D: Deserializer<'de>>(d: D) -> Result<SessionWorkers, D:
         v @ Value::Object(_) => serde_json::from_value(v).unwrap_or_default(),
         _ => SessionWorkers::default(),
     })
+}
+
+/// `SessionWorkers.rows`: missing or `null` is empty, a bad row is dropped.
+fn lenient_rows<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<WorkerRow>, D::Error> {
+    Ok(lenient(null_vec(d)?).0)
 }
 
 /// `SessionMeta.roster`: missing or `null` is empty, a bad entry is dropped.

@@ -266,6 +266,9 @@ pub struct Raw {
     pub health: Health,
     /// `summary?host=<h>` per host chip: its last data in the range.
     pub sources: Vec<(String, Option<i64>)>,
+    /// The same summaries' `now`: each host's live counts (Live now's
+    /// other hosts).
+    pub hosts_now: Vec<HostNow>,
     /// The month's spend by host, every host ([`month_query`]).
     pub month: Spend,
     /// With a host chosen, every host's `now` (Budget's burn); with none,
@@ -295,6 +298,7 @@ impl Raw {
             heatmap: de!("heatmap"),
             health: de!("health"),
             sources: Vec::new(),
+            hosts_now: Vec::new(),
             month: de!("spend_host"),
             all_now: None,
         })
@@ -363,18 +367,33 @@ pub struct Tape {
 }
 
 impl Tape {
-    pub fn of(_f: &SessionFile) -> Tape {
-        Tape::default()
+    pub fn of(f: &SessionFile) -> Tape {
+        let from = f.timeline.len().saturating_sub(TAPE_ROWS);
+        let marks = f.timeline[from..]
+            .iter()
+            .map(|r| Mark {
+                context: r.context_tokens.unwrap_or(0),
+                cold: r.hit_pct.is_some_and(|h| h < 90.),
+                cut: r.stop.as_deref() == Some("max_tokens"),
+                worker: r.worker,
+                compaction: r.compaction,
+            })
+            .collect();
+        Tape {
+            marks,
+            host: f.session.host.clone().filter(|h| !h.is_empty() && h != "unknown"),
+            spend: f.workers.iter().filter_map(|w| Some((w.handle.clone(), w.spend?))).collect(),
+        }
     }
 
     /// Its tallest context (its scale when the window is not known).
     pub fn top(&self) -> u64 {
-        0
+        self.marks.iter().map(|m| m.context).max().unwrap_or(0)
     }
 
     /// Worker `handle`'s spend, if the store has it.
-    pub fn spent(&self, _handle: &str) -> Option<f64> {
-        None
+    pub fn spent(&self, handle: &str) -> Option<f64> {
+        self.spend.iter().find(|(h, _)| h == handle).map(|(_, s)| *s)
     }
 }
 
@@ -1009,10 +1028,38 @@ impl Stack {
     }
 }
 
+/// A host as its own summary has it now (Live now's other hosts).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostNow {
+    pub host: String,
+    /// Its last request (ms).
+    pub last: Option<i64>,
+    pub live_sessions: Option<u64>,
+    pub live_workers: Option<u64>,
+}
+
+impl HostNow {
+    /// Its line in Live now: the sessions and workers the store counts
+    /// live on it, else its last request as the source line says it; and
+    /// whether it is live (a request in the last 15 minutes).
+    pub fn line(&self, now_ms: i64) -> (String, bool) {
+        let live = self.last.is_some_and(|t| now_ms - t < 15 * 60_000);
+        let text = match (self.live_sessions, self.last) {
+            (Some(n), _) => {
+                let w = self.live_workers.map_or_else(|| NONE.to_string(), |w| w.to_string());
+                format!("{n} session{} · {w} workers", if n == 1 { "" } else { "s" })
+            }
+            (None, None) => "no data".into(),
+            (None, Some(_)) if live => "live".into(),
+            (None, Some(t)) => format!("to {}", stamp(t)),
+        };
+        (text, live)
+    }
+}
+
 /// A host's line under the header.
 #[derive(Clone, Debug)]
 pub struct SourceLine {
-    pub host: String,
     pub text: String,
     pub color: usize,
     pub empty: bool,
@@ -1037,6 +1084,8 @@ pub struct Board {
     pub generated_at: Option<i64>,
     pub hosts: Vec<String>,
     pub sources: Vec<SourceLine>,
+    /// Each host's summary now (Live now's other hosts).
+    pub hosts_now: Vec<HostNow>,
     /// The range's figures (spend, requests, sessions, tokens, cache hit;
     /// first token in the last hour), as the bands and fold lines give
     /// them; the cache band says its hit rate.
@@ -1554,7 +1603,7 @@ impl Board {
                     Some(t) if now_ms - t < 15 * 60_000 => (format!("{h} live"), false),
                     Some(t) => (format!("{h} to {}", stamp(*t)), false),
                 };
-                SourceLine { host: h.clone(), text, color: host_color(h, rank(h).saturating_sub(3)), empty }
+                SourceLine { text, color: host_color(h, rank(h).saturating_sub(3)), empty }
             })
             .collect();
         // Agents, sessions, data.
@@ -1608,6 +1657,7 @@ impl Board {
             generated_at: raw.summary.generated_at,
             hosts,
             sources,
+            hosts_now: raw.hosts_now.clone(),
             cells,
             spend_axes: [Axes::linear(&by_host, money), Axes::linear(&by_model, money), Axes::linear(&by_role, money)],
             spend: [Arc::new(by_host), Arc::new(by_model), Arc::new(by_role)],

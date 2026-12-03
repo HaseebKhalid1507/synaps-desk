@@ -641,16 +641,50 @@ pub const TAPE_H: f32 = 30.;
 /// one cut off at the output limit, a 1 px `frame` line through a
 /// compaction; a worker's request a 3×4 `frame` mark under the baseline,
 /// which is `line`, 7 px above the bottom. As many as fit, the newest.
-pub fn plot_tape(_a: Area, _marks: &[crate::usage::Mark], _window: u64) -> Vec<Quad> {
-    Vec::new()
+pub fn plot_tape(a: Area, marks: &[crate::usage::Mark], window: u64) -> Vec<Quad> {
+    let base = a.y + a.h - 7.;
+    let mut out = vec![quad(a.x, base, a.w, 1., Pen::Grid)];
+    let fit = (a.w / TAPE_STEP).floor().max(0.) as usize;
+    let shown = &marks[marks.len().saturating_sub(fit)..];
+    let full = (base - a.y - 6.).max(2.);
+    let left = a.x + a.w - TAPE_STEP * shown.len() as f32;
+    for (i, m) in shown.iter().enumerate() {
+        let x = left + TAPE_STEP * i as f32;
+        if m.compaction {
+            out.push(quad(x + 1., a.y, 1., base - a.y, Pen::Frame));
+        }
+        if m.worker {
+            out.push(quad(x, base + 2., 3., 4., Pen::Frame));
+            continue;
+        }
+        let share = m.context as f32 / window.max(1) as f32;
+        let h = (full * share).round().clamp(2., full);
+        out.push(quad(x, base - h, 3., h, if m.cold { Pen::Warn } else { Pen::Series(0) }));
+        if m.cut {
+            out.push(quad(x, base - h - 4., 3., 2., Pen::Err));
+        }
+    }
+    out
 }
 
 /// A cache line's ticks (port spec §2 `expiry_ticks`): 30 across with a
 /// 1 px gap, each `(w - 29) / 30` px (2 at least) and the area's height;
 /// the first `lit` (what is left) `s1`, `warn` under a minute (`hot`), the
 /// rest `line` at 0.7.
-pub fn plot_expiry(_a: Area, _lit: Option<usize>, _hot: bool) -> Vec<Quad> {
-    Vec::new()
+pub fn plot_expiry(a: Area, lit: Option<usize>, hot: bool) -> Vec<Quad> {
+    const N: usize = crate::usage_live::TICKS;
+    let tw = ((a.w - (N - 1) as f32) / N as f32).floor().max(2.);
+    let lit = lit.unwrap_or(0).min(N);
+    (0..N)
+        .map(|i| {
+            let x = a.x + (tw + 1.) * i as f32;
+            if i < lit {
+                quad(x, a.y, tw, a.h, if hot { Pen::Warn } else { Pen::Series(0) })
+            } else {
+                faded(quad(x, a.y, tw, a.h, Pen::Grid), 0.7)
+            }
+        })
+        .collect()
 }
 
 /// [`plot`] of [`plot_bars`].

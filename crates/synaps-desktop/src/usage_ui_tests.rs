@@ -25,8 +25,16 @@ pub(super) fn usage(cx: &mut TestAppContext, name: &str, pane: f32) -> Page {
 }
 
 /// [`usage`], its motion at `level` from before Usage opens.
+/// The test window's height: Live now (B2a) arrives about 500 px tall at
+/// 1,640 px, so what the B1 tests click on arrival (Spend and under it)
+/// still is on the first screen.
+pub(super) const TALL: f32 = 1500.;
+
+/// The screen a 760 px pane is checked against (port spec step 3).
+pub(super) const SCREEN: f32 = 900.;
+
 pub(super) fn usage_at(cx: &mut TestAppContext, name: &str, pane: f32, level: Level) -> Page {
-    let pg = window(cx, name, (1440., 900.));
+    let pg = window(cx, name, (1440., TALL));
     motion_level(cx, &pg.view, level);
     settle(cx, pg.w, 8);
     // The synthetic daemon answers Accounts (the kit's client reaches none).
@@ -47,7 +55,7 @@ fn pane_of(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, 
     let mut win = pane + 400.;
     let mut got = 0.;
     for _ in 0..6 {
-        VisualTestContext::from_window(w, cx).simulate_resize(size(px(win), px(900.)));
+        VisualTestContext::from_window(w, cx).simulate_resize(size(px(win), px(TALL)));
         settle(cx, w, 8);
         got = view.read_with(cx, |v, _| v.view_width[crate::views::pane_slot(Kind::Usage)]);
         if (got - pane).abs() < 0.5 {
@@ -117,13 +125,11 @@ fn a_760_pane_arrives_under_2700_px(cx: &mut TestAppContext) {
     let pg = usage(cx, "ledger-height", 760.);
     let w = pg.w;
     let arrives = height(cx, w);
-    // Live's place (not drawn until PR B): under Budget and Accounts, where
-    // Spend begins; on the first screen.
+    // Live (B2a): under Budget and Accounts, on the first screen.
     let head = seen(cx, w, "usage-header").unwrap();
-    let live = seen(cx, w, "usage-band spend open").expect("Spend open");
+    let live = seen(cx, w, "usage-band live open").expect("Live open");
     let begins = f32::from(live.origin.y - head.origin.y);
-    let screen = pg.view.read_with(cx, |v, _| v.height);
-    assert!(begins < screen, "Live's place begins at {begins} of a {screen} px window");
+    assert!(begins < SCREEN, "Live begins at {begins} of a {SCREEN} px screen");
     click(cx, w, "usage-fold-all F O L D   A L L");
     let shut = height(cx, w);
     click(cx, w, "usage-fold-all O P E N   A L L");
@@ -216,7 +222,7 @@ fn accounts_fold_to_a_line_a_login(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn another_windows_fold_is_kept(cx: &mut TestAppContext) {
     let pg = usage(cx, "ledger-two", 1640.);
-    let (w2, view2, _events2) = open_at(cx, (1440., 900.), crate::theme::Panels::default().text_size);
+    let (w2, view2, _events2) = open_at(cx, (1440., TALL), crate::theme::Panels::default().text_size);
     cx.update_window(w2, |_, window, _| window.activate_window()).expect("the second window");
     motion_level(cx, &view2, crate::motion::Level::Reduced);
     view2.update(cx, |v, cx| {
