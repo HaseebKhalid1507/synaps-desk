@@ -311,10 +311,15 @@ fn a_grid_click_applies_and_saves_through_the_app_writer(cx: &mut TestAppContext
 fn the_accent_row_has_the_themes_own_and_six_presets_at_20(cx: &mut TestAppContext) {
     let pg = page(cx, "swatches", NARROW);
     let w = pg.w;
-    config_says(cx, &pg, "dracula");
+    // Monokai: the accent replaces its `prompt_fg` and `border_active`,
+    // and they differ; the theme's own swatch is the "you" colour,
+    // `prompt_fg` (dracula's are one colour: `theme-11a` S1).
+    config_says(cx, &pg, "monokai");
     find(cx, w, "accent");
     assert!(drawn(cx, w, "accent-swatches"), "the swatches");
-    let own = crate::theme::builtin("dracula").expect("built in").1.prompt_fg;
+    let raw = crate::theme::builtin("monokai").expect("built in").1;
+    assert_ne!(raw.prompt_fg, raw.border_active, "two colours to tell apart");
+    let own = raw.prompt_fg;
     let all: Vec<(&str, u32)> = std::iter::once(("theme", own)).chain(PRESETS.iter().copied()).collect();
     assert_eq!(all.len(), 7);
     let mut xs = Vec::new();
@@ -630,6 +635,7 @@ fn a_preview_leaves_the_rows_value_the_binding(cx: &mut TestAppContext) {
     press(cx, w, "down");
     assert_eq!(scheme(cx).0, crate::palettes::THEMES[0].0, "the window previews");
     assert!(drawn(cx, w, "value theme = dracula · follows the Synaps config"), "the row: what is chosen");
+    assert!(drawn(cx, w, &format!("theme-chips = {}", chips("dracula"))), "its colours: the binding's");
     assert!(painted(cx, w, "theme-on follow").is_some(), "the grid marks it");
     wait(cx, w, &pg.view, 1_000);
     press(cx, w, "escape");

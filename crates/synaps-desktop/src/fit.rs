@@ -729,6 +729,23 @@ mod tests {
     pub(crate) const WORDS: TopWords =
         TopWords { word: 58., word2: 66., need: 76., digit: 7., jump: 37., systems: 63., cell: 7.2, cell_conn: 7.2, cell_badge: 7.2 };
 
+    /// The right side's room is what `render_top` draws there: the
+    /// connection text, 18 px, SYSTEMS, 10 px and the badge. THEME and its
+    /// swatch went to Settings (PR 11a), and none of their room is kept.
+    /// Added with the mutations (`theme-11a` A1): the order test reads
+    /// `width` back, so room kept for nothing passed it.
+    #[test]
+    fn the_right_side_is_the_connection_systems_and_the_badge() {
+        let i = TopIn { width: 2560., brand: 260., conn: 20, badge: 1, ..TopIn::default() };
+        let f = fit_top(&WORDS, &i);
+        assert!(f.systems && (f.conn - 20. * WORDS.cell_conn).abs() < 0.01, "everything, uncut: {f:?}");
+        // The count's one digit and NEED YOU: nothing else is asked for.
+        let ticker = 10. + 12. + WORDS.need + WORDS.digit;
+        let right = f.conn + 18. + WORDS.systems + 10. + 18.;
+        let want = f.brand + 2. * TOP_SPACE + ticker + right;
+        assert!((f.width(&WORDS, &i) - want).abs() < 0.01, "{} != {want}", f.width(&WORDS, &i));
+    }
+
     /// The top bar never overflows, from the smallest window up; what it
     /// drops goes in its order and never comes back as the window narrows;
     /// a shortened text grows into what a later drop frees. Every mix of
