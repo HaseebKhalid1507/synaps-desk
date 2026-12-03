@@ -1659,11 +1659,14 @@ pub struct Pace {
 }
 
 impl Pace {
-    /// What the allowance's figure is said to be.
+    /// What the allowance's figure is said to be: at the limit or past it
+    /// none is left, and nothing ends under it.
     pub fn allowance_said(&self) -> &'static str {
         match self.allowance {
-            Some(_) => "to end under the limit",
             None => "spend not known",
+            Some(_) if self.state == PaceState::Over => "limit passed",
+            Some(a) if a <= 0. => "limit reached",
+            Some(_) => "to end under the limit",
         }
     }
 }
@@ -1761,9 +1764,15 @@ impl Month {
         }
     }
 
-    /// What the projection goes on, for Budget's note.
+    /// What the projection goes on, for Budget's note: the full days
+    /// there are (as `pace_said`), or why there is none.
     pub fn basis(&self) -> String {
-        "the projection carries the last seven full days on.".into()
+        match self.projected {
+            Some(_) => format!("the projection runs at {}.", self.pace_said()),
+            None if self.spent.is_none() => "spend not known, so no projection.".into(),
+            None if !self.whole => "some spend not known, so no projection.".into(),
+            None => "no full day yet, so no projection.".into(),
+        }
     }
 
     /// Its title on Budget's band.
