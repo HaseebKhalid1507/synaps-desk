@@ -73,11 +73,13 @@ const STACK_W: f32 = 420.;
 /// The space of the under-900 worker count's glyph clocks, by session.
 const COUNT_KEYS: u64 = 0x11FE << 48;
 
-/// What a round of tapes was asked under ([`AppView::tape_ask`]).
+/// What a round of tapes was asked under ([`AppView::tape_ask`]): its
+/// round, its source (the store's epoch and the daemon's generation, as
+/// #135's fences) and Usage's hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TapeAsk {
     pub round: u64,
-    epoch: u64,
+    source: (u64, u64),
     ticket: Option<u64>,
 }
 
@@ -320,18 +322,18 @@ impl AppView {
     /// epoch) and Usage's hold.
     pub(crate) fn tape_ask(&mut self) -> TapeAsk {
         self.usage.tape_rounds += 1;
-        TapeAsk { round: self.usage.tape_rounds, epoch: self.dash_epoch(), ticket: self.usage_ticket() }
+        TapeAsk { round: self.usage.tape_rounds, source: (self.dash_epoch(), self.model.daemon_gen), ticket: self.usage_ticket() }
     }
 
     /// A round of tapes lands: only the last round made, asked of this
-    /// store under Usage's hold now (Shady #150 R1 P2-2); else nowhere. A
-    /// miss counts toward its backoff; one had clears it.
+    /// store and daemon under Usage's hold now (Shady #150 R1 P2-2); else
+    /// nowhere. A miss counts toward its backoff; one had clears it.
     pub(crate) fn land_tapes(&mut self, ask: TapeAsk, got: Vec<(String, Result<Arc<Tape>, String>)>, cx: &mut Context<Self>) {
         if ask.round != self.usage.tape_rounds {
             return;
         }
         self.usage.tapes_out = false;
-        if ask.epoch != self.dash_epoch() || ask.ticket.is_none() || ask.ticket != self.usage_ticket() {
+        if ask.source != (self.dash_epoch(), self.model.daemon_gen) || ask.ticket.is_none() || ask.ticket != self.usage_ticket() {
             return;
         }
         for (j, got) in got {

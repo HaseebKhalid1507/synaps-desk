@@ -536,13 +536,16 @@ fn a_tape_from_before_lands_nowhere(cx: &mut TestAppContext) {
         pg.view.read_with(cx, |v, _| v.usage.tapes.get(&j).and_then(|h| h.got.as_ref()?.as_ref().ok()?.host.clone()))
     };
     // Asked of the store before: it changed (another socket, another dash).
+    let asked = pg.view.read_with(cx, |v, _| v.usage.tapes_asked);
     pg.view.update(cx, |v, cx| {
         let ask = v.tape_ask();
         v.usage_store_moved();
         v.land_tapes(ask, vec![(j.clone(), Ok(jade.clone()))], cx);
+        v.usage_live_due(cx);
     });
     super::settle(cx, w, 8);
     assert_ne!(host(cx, &pg).as_deref(), Some("jade"), "another store's tape: not landed");
+    assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes_asked), asked + 1, "the new store's: every tape asked of it");
     assert!(seen(cx, w, "usage-live-host jade attached").is_none(), "nor its host");
     // Asked of the daemon before: another since (#135's fence: the store
     // and the daemon).
