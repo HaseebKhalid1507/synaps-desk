@@ -752,7 +752,14 @@ pub(crate) type Loaded = Result<(Arc<Board>, Option<f64>), Fail>;
 fn demo_board(host: Option<&str>, range: crate::usage::Range) -> Option<crate::usage::Board> {
     let path = format!("{}/fixtures/usage/{}.json", env!("CARGO_MANIFEST_DIR"), host.unwrap_or("all"));
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    let raw = crate::usage::Raw::from_fixture(&v).ok()?;
+    let mut raw = crate::usage::Raw::from_fixture(&v).ok()?;
+    // Budget's month is every host's, whatever the filter.
+    if host.is_some() {
+        let all = format!("{}/fixtures/usage/all.json", env!("CARGO_MANIFEST_DIR"));
+        let all: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(all).ok()?).ok()?;
+        raw.month = serde_json::from_value(all["spend_host"].clone()).ok()?;
+        raw.all_now = serde_json::from_value::<crate::usage::Summary>(all["summary"].clone()).ok().map(|s| s.now);
+    }
     Some(crate::usage::Board::build(&raw, host, range, 1_794_654_869_189))
 }
 
@@ -776,6 +783,9 @@ pub(crate) fn load_usage(ch: &Channel, host: Option<&str>, range: Range, now_ms:
             _ => {}
         }
     }
+    // Budget's month: every host's, from New York's midnight on the 1st.
+    let (method, params) = usage::month_query(usage::month_from(now_ms));
+    raw.month = c.call(method, &params)?;
     // The chips: this load's host series, else the last ones known.
     let mut hosts: Vec<String> = raw.spend_host.series.iter().map(|s| s.key.clone()).filter(|k| k != "unknown").collect();
     if hosts.is_empty() {
@@ -787,12 +797,12 @@ pub(crate) fn load_usage(ch: &Channel, host: Option<&str>, range: Range, now_ms:
         let s: usage::Summary = c.call(method, &params)?;
         raw.sources.push((h, s.all.last_ts));
     }
-    // Today's spend for the rail: an unfiltered summary has it.
-    let today = if host.is_none() {
-        raw.summary.now.spend_today
-    } else {
-        c.call::<usage::Summary>("telemetry.summary", &[]).ok().and_then(|s| s.now.spend_today)
-    };
+    // Every host's `now`, for Budget's burn and the rail's today: with a
+    // host chosen, an unfiltered summary's.
+    if host.is_some() {
+        raw.all_now = c.call::<usage::Summary>("telemetry.summary", &[]).ok().map(|s| s.now);
+    }
+    let today = if host.is_none() { raw.summary.now.spend_today } else { raw.all_now.as_ref().and_then(|n| n.spend_today) };
     Ok((Arc::new(Board::build(&raw, host, range, now_ms)), today))
 }
 
@@ -1885,7 +1895,7 @@ impl AppView {
                 Some(board) => {
                     self.usage.error = None;
                     self.usage.clear_paths();
-                    self.usage.board = Some(std::sync::Arc::new(board));
+                    self.set_usage_board(std::sync::Arc::new(board), cx);
                 }
                 None => self.usage.error = Some("offline: no synaps-dash".into()),
             }
@@ -1937,9 +1947,8 @@ impl AppView {
                                         }
                                     }
                                     v.usage.error = None;
-                                    v.usage.hover = None;
                                     v.usage.clear_paths();
-                                    v.usage.board = Some(board);
+                                    v.set_usage_board(board, cx);
                                     v.dash.today = today;
                                 }
                                 Err(e) => {

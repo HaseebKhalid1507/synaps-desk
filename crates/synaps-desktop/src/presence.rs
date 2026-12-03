@@ -744,8 +744,15 @@ impl AppView {
     /// fields (D2a's drafts, any pane's). What a global chord asks
     /// ([`AppView::composing_now`]).
     pub(crate) fn text_fields(&self) -> (Vec<&Entity<InputState>>, Vec<&Entity<TextareaState>>) {
-        let mut lines =
-            vec![&self.find_input, &self.palette_input, &self.name_input, &self.hex_input, &self.settings_find, &self.settings_input];
+        let mut lines = vec![
+            &self.find_input,
+            &self.palette_input,
+            &self.name_input,
+            &self.hex_input,
+            &self.limit_input,
+            &self.settings_find,
+            &self.settings_input,
+        ];
         let mut areas = Vec::new();
         for p in self.panes.iter() {
             areas.push(&p.composer);

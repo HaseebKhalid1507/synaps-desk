@@ -200,6 +200,21 @@ pub fn contrast(a: u32, b: u32) -> f64 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// The keyboard's ring over `on`: `focus` at 60 % over it, or where that
+/// stands short of [`MARK`] off it, the least mix further on that does;
+/// where `focus` itself does not (a light accent on a light surface), the
+/// least on from it toward `ink`.
+pub fn ring(on: Hsla, focus: Hsla, ink: Hsla) -> Hsla {
+    let hex = |c: Hsla| {
+        let c = Rgba::from(c);
+        let b = |x: f32| (x.clamp(0., 1.) * 255.).round() as u32;
+        (b(c.r) << 16) | (b(c.g) << 8) | b(c.b)
+    };
+    let (on, focus, ink) = (hex(on), hex(focus), hex(ink));
+    let c = lift(mix(on, focus, 0.6), focus, &[on], MARK);
+    hsla(if contrast(c, on) >= MARK { c } else { lift(focus, ink, &[on], MARK) })
+}
+
 /// `b` over `a` at `t` (0: `a`, 1: `b`), opaque: a state's colour between
 /// two roles (never an opacity, design.md §5).
 pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
@@ -1858,6 +1873,9 @@ pub struct Panels {
     pub text_size: u8,
     /// Usage's bands folded or opened by hand ([`crate::usage::Folds`]).
     pub usage_folds: crate::usage::Folds,
+    /// Usage's monthly limit, whole dollars for every host together
+    /// (`usage_limit`); `None`: unset.
+    pub usage_limit: Option<u32>,
 }
 
 /// The widths a drag can give the sessions rail and the right panel (px).
@@ -1875,6 +1893,7 @@ impl Default for Panels {
             favs_closed: false,
             text_size: DEFAULT_TEXT,
             usage_folds: crate::usage::Folds::default(),
+            usage_limit: None,
         }
     }
 }
@@ -1888,6 +1907,7 @@ impl Panels {
     pub(crate) const FAVS: &str = "favourites_closed";
     pub(crate) const TEXT_SIZE: &str = "text_size";
     pub(crate) const USAGE_FOLDS: &str = "usage_folds";
+    pub(crate) const USAGE_LIMIT: &str = "usage_limit";
 }
 
 /// Which of the panel keys a window changed (and so writes).
@@ -1904,6 +1924,8 @@ pub struct PanelKeys {
     /// each written alone into the saved folds, so another window's choices
     /// stay ([`crate::usage::Folds::merged_into`]).
     pub usage_folds: u16,
+    /// Usage's monthly limit.
+    pub usage_limit: bool,
     /// Of the Settings rows' keys written, those written `null` (a reset,
     /// PLAN §2.3): [`crate::settings_saved::AppKeySet`]'s bits.
     pub reset: u16,
@@ -1921,6 +1943,7 @@ impl PanelKeys {
             favs: a.favs_closed != b.favs_closed,
             text_size: a.text_size != b.text_size,
             usage_folds: a.usage_folds.changed(b.usage_folds),
+            usage_limit: a.usage_limit != b.usage_limit,
             reset: 0,
         }
     }
@@ -1972,6 +1995,7 @@ impl PanelKeys {
             (self.favs, Panels::FAVS),
             (self.text_size, Panels::TEXT_SIZE),
             (self.usage_folds != 0, Panels::USAGE_FOLDS),
+            (self.usage_limit, Panels::USAGE_LIMIT),
         ]
         .into_iter()
         .filter_map(|(on, k)| on.then_some(k))
@@ -1993,6 +2017,7 @@ impl PanelKeys {
             favs: self.favs || later.favs,
             text_size: self.text_size || later.text_size,
             usage_folds: self.usage_folds | later.usage_folds,
+            usage_limit: self.usage_limit || later.usage_limit,
         }
     }
 }
@@ -2022,6 +2047,7 @@ pub fn load_panels(path: &Path) -> Panels {
             .filter(|s| TEXT_STEPS.contains(s))
             .unwrap_or(DEFAULT_TEXT),
         usage_folds: crate::usage::Folds::from_json(v.get(Panels::USAGE_FOLDS)),
+        usage_limit: v.get(Panels::USAGE_LIMIT).and_then(serde_json::Value::as_u64).filter(|l| *l > 0).and_then(|l| u32::try_from(l).ok()),
     }
 }
 
@@ -2066,6 +2092,9 @@ pub fn save_panels_if(
     }
     if keys.text_size {
         kv.push((Panels::TEXT_SIZE, or_null(AppKey::TextSize, p.text_size.into())));
+    }
+    if keys.usage_limit {
+        kv.push((Panels::USAGE_LIMIT, p.usage_limit.into()));
     }
     if kv.is_empty() && keys.usage_folds == 0 {
         return Ok(Some(Vec::new()));
@@ -4293,6 +4322,33 @@ mod tests {
         for bad in [r#"{"text_size": 19}"#, r#"{"text_size": "big"}"#, r#"{"text_size": -1}"#, r#"{"text_size": 1e9}"#] {
             std::fs::write(&path, bad).unwrap();
             assert_eq!(load_panels(&path).text_size, DEFAULT_TEXT, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Usage's limit is saved with the panels as whole dollars, read back;
+    /// unset, `null`; anything not a whole number over 0, none.
+    #[test]
+    fn usage_limit_round_trip() {
+        let dir = std::env::temp_dir().join(format!("synaps-desktop-limit-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_panels(&path).usage_limit, None);
+        let p0 = Panels::default();
+        let p = Panels { usage_limit: Some(7000), ..p0 };
+        let keys = PanelKeys::changed(p0, p);
+        assert_eq!(keys.names(), ["usage_limit"], "only the limit is written");
+        save_panels(&path, p, keys).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(without_receipts(v), serde_json::json!({"usage_limit": 7000}));
+        assert_eq!(load_panels(&path), p);
+        save_panels(&path, p0, PanelKeys::changed(p, p0)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(without_receipts(v), serde_json::json!({"usage_limit": null}), "unset: null");
+        assert_eq!(load_panels(&path).usage_limit, None);
+        for bad in [serde_json::json!(0), serde_json::json!(-3), serde_json::json!("7000"), serde_json::json!(1.5)] {
+            std::fs::write(&path, serde_json::json!({ "usage_limit": bad }).to_string()).unwrap();
+            assert_eq!(load_panels(&path).usage_limit, None, "{bad}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

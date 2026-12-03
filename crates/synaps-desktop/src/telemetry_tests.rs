@@ -418,8 +418,14 @@ mod wire {
             let s = Server::new(&format!("usage-{}", host.unwrap_or("all")), fake::hello(7, None, "0.13.0", "off"), json!({}));
             let (board, today) = crate::views::load_usage(&Channel::Socket(s.path.clone()), host, range, now, &[], soon()).unwrap();
             let mut raw = Raw::from_fixture(&fixture(host.unwrap_or("all"))).unwrap();
-            // The chips' series is every host's, whatever the filter.
+            // The chips' series is every host's, whatever the filter; so
+            // is Budget's month.
             raw.spend_host = serde_json::from_value(fixture("all")["spend_host"].clone()).unwrap();
+            raw.month = raw.spend_host.clone();
+            let all: Summary = serde_json::from_value(fixture("all")["summary"].clone()).unwrap();
+            if host.is_some() {
+                raw.all_now = Some(all.now.clone());
+            }
             let chips = ["avante", "bella", "jade"];
             for h in chips {
                 let sum: Summary = serde_json::from_value(fixture(h)["summary"].clone()).unwrap();
@@ -428,13 +434,14 @@ mod wire {
             let want = Board::build(&raw, host, range, now);
             assert_eq!(format!("{board:?}"), format!("{want:?}"), "{host:?} {range:?}");
             assert!(!board.cells.is_empty() && board.hosts == chips, "{host:?}: a board");
-            let all: Summary = serde_json::from_value(fixture("all")["summary"].clone()).unwrap();
             assert_eq!(today, all.now.spend_today, "{host:?}: today's spend, every host's");
+            assert_eq!(board.budget_burn, all.now.burn_rate_per_hour, "{host:?}: Budget's burn, every host's");
             assert_eq!(s.with(|s| s.conns), 1, "one connection");
             let methods = s.methods();
             let from = range.from(now);
             let mut want_methods = vec!["info".to_string()];
             want_methods.extend(crate::usage::queries(host, from).into_iter().map(|(_, m, _)| m.to_string()));
+            want_methods.push("telemetry.spend".into());
             want_methods.extend(chips.iter().map(|_| "telemetry.summary".to_string()));
             if host.is_some() {
                 want_methods.push("telemetry.summary".into());
@@ -446,6 +453,12 @@ mod wire {
                 let want = if p.is_empty() { Value::Null } else { Value::Object(p.into_iter().map(|(k, v)| (k.to_string(), v)).collect()) };
                 assert_eq!(asked[i + 1], (m.to_string(), want));
             }
+            // Then Budget's month, every host's, from the 1st.
+            let n = crate::usage::queries(host, from).len();
+            assert_eq!(
+                asked[n + 1],
+                ("telemetry.spend".to_string(), json!({"bucket": "day", "group": "host", "from": 1_793_505_600_000i64}))
+            );
         }
     }
 
@@ -487,6 +500,7 @@ mod wire {
             let over_socket = crate::views::load_usage(&Channel::Socket(s.path.clone()), host, range, now, &[], soon()).unwrap();
             let over_http = crate::views::load_usage(&dash, host, range, now, &[], soon()).unwrap();
             assert_eq!(format!("{over_http:?}"), format!("{over_socket:?}"), "{host:?} {range:?}");
+            assert_eq!(over_http.0.budget_burn, Some(97.6877), "{host:?}: Budget's burn, every host's, over HTTP too");
         }
     }
 

@@ -25,7 +25,7 @@ use crate::chart::{self, Ink, Spot};
 use crate::fonts::TextPx as _;
 use crate::tabs::Place;
 use crate::theme::Palette;
-use crate::usage::{self, Axes, Band, Board, Folds, NONE, Pair, Range, SpendBy, Stack};
+use crate::usage::{self, Axes, Band, Board, Folds, NONE, PaceState, Pair, Range, SpendBy, Stack};
 use crate::views::ViewCx;
 
 /// The column at most (px), centred.
@@ -52,6 +52,19 @@ pub(crate) enum Chart {
     Hit,
     Ttft,
     Total,
+}
+
+impl Chart {
+    /// Its name in debug selectors.
+    pub fn key(self) -> &'static str {
+        match self {
+            Chart::Spend => "spend",
+            Chart::Prompt => "prompt",
+            Chart::Hit => "hit",
+            Chart::Ttft => "ttft",
+            Chart::Total => "total",
+        }
+    }
 }
 
 /// The bands drawn, in order (Live and Hosts are not drawn yet).
@@ -81,7 +94,15 @@ pub(crate) struct UsageUi {
     /// The host chips last seen.
     pub chips: Vec<String>,
     pub fetched: Option<Instant>,
-    pub hover: Option<(Chart, usize)>,
+    /// The day under the pointer (a date on the page's one day axis), and
+    /// the chart it is over (leaving that chart clears it).
+    pub hover: Option<(Chart, String)>,
+    /// The day locked, and when its brackets began to land.
+    pub lock: Option<String>,
+    pub locked_at: Option<Instant>,
+    /// Budget's limit being edited; the figure typed refused.
+    pub limit_edit: bool,
+    pub limit_refused: bool,
     pub scroll: ScrollHandle,
     /// A selection made while a load ran: loaded after it.
     pub queued: bool,
@@ -118,6 +139,10 @@ impl UsageUi {
             chips: Vec::new(),
             fetched: None,
             hover: None,
+            lock: None,
+            locked_at: None,
+            limit_edit: false,
+            limit_refused: false,
             scroll: ScrollHandle::new(),
             queued: false,
             #[cfg(test)]
@@ -138,13 +163,67 @@ impl UsageUi {
     pub fn clear_paths(&mut self) {}
 }
 
-/// The fold titles' keyboard focus, each a tab stop, and where each was
-/// last laid out (its window bounds, and the scroll's offset then): a title
-/// keyboard focus reaches is scrolled into view
-/// ([`AppView::usage_show_title`]). Kept with the window, not with [`UsageUi`],
+/// A tab stop in Usage's scroll, in the page's order: a fold title, a
+/// button of Spend's switch, a Sessions row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Title(Band),
+    By(SpendBy),
+    Row(usize),
+    /// Budget's limit button.
+    Limit,
+}
+
+impl Stop {
+    /// Every stop there can be.
+    pub const N: usize = Band::ALL.len() + SpendBy::ALL.len() + usage::SESSION_ROWS + 1;
+
+    fn ix(self) -> usize {
+        match self {
+            Stop::Title(b) => b as usize,
+            Stop::By(by) => Band::ALL.len() + by as usize,
+            Stop::Row(i) => Band::ALL.len() + SpendBy::ALL.len() + i.min(usage::SESSION_ROWS - 1),
+            Stop::Limit => Self::N - 1,
+        }
+    }
+
+    /// Each stop that can be drawn (the titles of the bands that fold).
+    pub fn all() -> impl Iterator<Item = Stop> {
+        std::iter::once(Stop::Limit).chain(
+            Band::ALL
+                .into_iter()
+                .filter(|b| b.folds())
+                .map(Stop::Title)
+                .chain(SpendBy::ALL.map(Stop::By))
+                .chain((0..usage::SESSION_ROWS).map(Stop::Row)),
+        )
+    }
+
+    /// Its debug selector.
+    #[cfg(test)]
+    pub fn sel(self) -> String {
+        match self {
+            Stop::Title(b) => format!("usage-fold {}", b.key()),
+            Stop::By(by) => format!("spend-by {}", by.label()),
+            Stop::Row(i) => format!("usage-session {i}"),
+            Stop::Limit => "usage-limit".into(),
+        }
+    }
+}
+
+/// The header's chips a window can focus: ALL and the host chips, then the
+/// ranges.
+const HOST_CHIPS: usize = 16;
+
+/// Usage's keyboard focus, each a tab stop, and where each stop in the
+/// scroll was last laid out (its window bounds, and the scroll's offset
+/// then): a stop keyboard focus reaches is scrolled into view
+/// ([`AppView::usage_show`]). Kept with the window, not with [`UsageUi`],
 /// which the settings' load replaces.
 pub(crate) struct Stops {
     focus: Vec<FocusHandle>,
+    /// The header's chips: [`HOST_CHIPS`] hosts (ALL first), then the ranges.
+    chips: Vec<FocusHandle>,
     at: Rc<[Cell<Option<Laid>>]>,
     /// A fold toggled from the keyboard, until the frame that draws it
     /// ([`KeepTitle`]); the title's layout this frame.
@@ -169,15 +248,35 @@ type Laid = (Bounds<Pixels>, Pixels);
 impl Stops {
     pub fn new(cx: &App) -> Self {
         Stops {
-            focus: Band::ALL.map(|_| cx.focus_handle().tab_stop(true)).to_vec(),
-            at: Band::ALL.map(|_| Cell::new(None)).into(),
+            focus: (0..Stop::N).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            chips: (0..HOST_CHIPS + Range::ALL.len()).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            at: (0..Stop::N).map(|_| Cell::new(None)).collect(),
             keep: Rc::default(),
             mark: Rc::default(),
         }
     }
 
     pub fn focus(&self, b: Band) -> &FocusHandle {
-        &self.focus[b as usize]
+        self.stop(Stop::Title(b))
+    }
+
+    pub fn stop(&self, s: Stop) -> &FocusHandle {
+        &self.focus[s.ix()]
+    }
+
+    /// Host chip `i` (ALL is 0); none past [`HOST_CHIPS`].
+    pub fn host_chip(&self, i: usize) -> Option<&FocusHandle> {
+        self.chips.get(i).filter(|_| i < HOST_CHIPS)
+    }
+
+    pub fn range_chip(&self, r: Range) -> &FocusHandle {
+        &self.chips[HOST_CHIPS + Range::ALL.iter().position(|x| *x == r).unwrap_or(0)]
+    }
+
+    /// The stop in the scroll that has keyboard focus.
+    #[cfg(test)]
+    pub fn focused(&self, window: &Window) -> Option<Stop> {
+        Stop::all().find(|s| self.stop(*s).is_focused(window))
     }
 }
 
@@ -339,6 +438,11 @@ fn note(t: impl Into<SharedString>, p: &Palette) -> Div {
     sans(t, 13., 20., p.dim).whitespace_normal()
 }
 
+/// Tokens, or a dash for none known.
+fn tokens_or(v: Option<u64>) -> String {
+    v.map(usage::tokens).unwrap_or_else(|| NONE.into())
+}
+
 fn swatch(c: Hsla) -> Div {
     div().size(px(8.)).flex_none().bg(c)
 }
@@ -346,6 +450,77 @@ fn swatch(c: Hsla) -> Div {
 /// An 8 px square drawn hollow: nothing known.
 fn hollow(p: &Palette) -> Div {
     div().size(px(8.)).flex_none().border_2().border_color(p.frame)
+}
+
+/// The keyboard's focus on a chip, a switch button or a row (`on`: the
+/// canvas) or the limit button (`raised`): a 1 px ring inside its box, the
+/// accent at 60 % over it, more where that would not stand 3:1 off it,
+/// on toward the ink where the accent itself would not (the selection
+/// keeps its 2 px `focus` mark).
+pub(crate) fn ring_color(p: &Palette, on: Hsla) -> Hsla {
+    crate::theme::ring(on, p.focus, p.ink)
+}
+
+/// Where a stop records its layout: the stops' places, its own, the scroll.
+type Record = (Rc<[Cell<Option<Laid>>]>, usize, ScrollHandle);
+
+/// The keyboard's ring on a chip, a switch button or a row: a canvas over
+/// its box (`out`: how far its borders reach past its padding box, top,
+/// left, bottom), painting a 1 px outline inside the box while `focus`
+/// has the keyboard's focus (a click's focus shows none). Out of the flow:
+/// nothing moves. A stop in the scroll records where it was laid out
+/// (`at`: its reveal reads it).
+fn ring(focus: FocusHandle, color: Hsla, out: (f32, f32, f32), at: Option<Record>) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(-out.0))
+        .left(px(-out.1))
+        .right_0()
+        .bottom(px(-out.2))
+        .child(
+            canvas(
+                move |b, _, _| {
+                    if let Some((at, ix, scroll)) = &at {
+                        at[*ix].set(Some((b, scroll.offset().y)));
+                    }
+                },
+                move |b, _, window, _| {
+                    if focus.is_focused(window) && window.last_input_was_keyboard() {
+                        window.paint_quad(outline(b, color, BorderStyle::Solid));
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// `items` in rows of `across`, each `w` wide, 16 px apart, rows `gap`
+/// apart: explicit rows, so an exact fit never wraps one short.
+fn rows(items: Vec<Div>, across: usize, w: f32, gap: f32) -> Div {
+    let mut out = v_flex().gap(px(gap));
+    let mut items = items.into_iter().peekable();
+    while items.peek().is_some() {
+        out = out.child(h_flex().items_start().gap(px(16.)).children(items.by_ref().take(across.max(1)).map(|i| i.w(px(w)).flex_none())));
+    }
+    out
+}
+
+/// How many across, each at least `min` wide, 16 px apart, in `inner`;
+/// and each one's width.
+fn across(inner: f32, min: f32, most: usize) -> (usize, f32) {
+    let n = (((inner + 16.) / (min + 16.)).floor() as usize).clamp(1, most);
+    (n, ((inner - 16. * (n - 1) as f32) / n as f32).floor())
+}
+
+/// A label cut to its column, with an ellipsis (as the mock's `dt`).
+fn label(text: &str, p: &Palette) -> Div {
+    cap(usage::tracked(text), p).w_full().overflow_hidden().text_ellipsis()
+}
+
+/// Pressed or not, for assistive technology.
+fn toggled(on: bool) -> Toggled {
+    if on { Toggled::True } else { Toggled::False }
 }
 
 /// The aside's rule: `line` at 62 % on the canvas.
@@ -359,6 +534,8 @@ fn ink(p: &Palette) -> Ink {
         grid: p.line,
         rule: p.dim,
         hover: crate::theme::mix_hsla(p.canvas, p.focus, 0.07),
+        locked: crate::theme::mix_hsla(p.canvas, p.focus, 0.12),
+        focus: p.focus,
         frame: p.frame,
         warn: p.warn_mark,
         mark: p.ink,
@@ -381,7 +558,9 @@ fn plus_minus(plus: bool, p: &Palette) -> Div {
 fn fold_line(band: Band, range: Option<&str>, pairs: &[Pair], p: &Palette) -> Div {
     let mut row = h_flex().flex_wrap().gap_x(px(16.)).items_center().min_h(px(20.));
     if let Some(r) = range {
-        row = row.child(display(usage::tracked(r), 12., p.prose).line_height(px(20.)));
+        let r = usage::tracked(r);
+        let said = format!("usage-line {} @{r}", band.key());
+        row = row.child(display(r, 12., p.prose).line_height(px(20.)).debug_selector(move || said.clone()));
     }
     for x in pairs {
         let sq = x.square.map(|i| swatch(if i == usage::WARN { p.warn_mark } else { p.series(i) }));
@@ -447,14 +626,15 @@ impl AppView {
         self.views_changed(cx);
     }
 
-    /// A fold title keyboard focus reached: the page scrolled as little as
-    /// it can to show it whole ([`usage::reveal`]). A click's focus, under
-    /// the pointer already, moves nothing.
-    pub(crate) fn usage_show_title(&mut self, b: Band, window: &mut Window, cx: &mut Context<Self>) {
+    /// A stop in the scroll keyboard focus reached (a fold title, a button
+    /// of Spend's switch, a Sessions row): the page scrolled as little as it
+    /// can to show it whole ([`usage::reveal`]). A click's focus, under the
+    /// pointer already, moves nothing.
+    pub(crate) fn usage_show(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
         if !window.last_input_was_keyboard() {
             return;
         }
-        let Some((at, y0)) = self.usage_stops.at[b as usize].get() else { return };
+        let Some((at, y0)) = self.usage_stops.at[stop.ix()].get() else { return };
         let s = &self.usage.scroll;
         let (view, now) = (s.bounds(), s.offset());
         let top = f32::from(at.top() - view.top() - y0);
@@ -494,16 +674,104 @@ impl AppView {
         chart::Reveal { at: at.filter(|_| t < 1.).map(|a| (a, self.fx.now())) }
     }
 
-    fn usage_hover(&mut self, c: Chart, ix: Option<usize>, cx: &mut Context<Self>) {
-        let h = ix.map(|i| (c, i));
-        if self.usage.hover != h && (h.is_some() || self.usage.hover.is_some_and(|x| x.0 == c)) {
+    /// The pointer over chart `c`'s `day` (none: it left `c`): every chart
+    /// and readout shows that day (port spec §3).
+    fn usage_hover(&mut self, c: Chart, day: Option<String>, cx: &mut Context<Self>) {
+        let h = day.map(|d| (c, d));
+        if self.usage.hover != h && (h.is_some() || self.usage.hover.as_ref().is_some_and(|x| x.0 == c)) {
             self.usage.hover = h;
             self.views_changed(cx);
         }
     }
 
-    fn hovered(&self, c: Chart) -> Option<usize> {
-        self.usage.hover.filter(|h| h.0 == c).map(|h| h.1)
+    /// A day clicked: locked, its brackets landing (at Full); the locked
+    /// day clicked again, released.
+    fn usage_lock(&mut self, day: String, cx: &mut Context<Self>) {
+        let again = self.usage.lock.as_deref() == Some(day.as_str());
+        self.usage.lock = (!again).then_some(day);
+        self.usage.locked_at = (!again).then(|| self.fx.now());
+        self.usage.hover = None;
+        self.views_changed(cx);
+    }
+
+    /// Escape: the lock released. Whether there was one.
+    pub(crate) fn usage_unlock(&mut self, cx: &mut Context<Self>) -> bool {
+        let had = self.usage.lock.take().is_some();
+        if had {
+            self.views_changed(cx);
+        }
+        had
+    }
+
+    /// The day under the pointer, on any day chart.
+    pub(crate) fn usage_pointed(&self) -> Option<&str> {
+        self.usage.hover.as_ref().map(|h| h.1.as_str())
+    }
+
+    /// The day the page shows: the pointer's, else the one locked.
+    fn usage_day(&self) -> Option<&str> {
+        self.usage_pointed().or(self.usage.lock.as_deref())
+    }
+
+    /// The day marked on a chart of `s`'s days: locked (no pointer, or the
+    /// pointer on the lock), its brackets landing; or the pointer's.
+    fn mark(&self, s: &Stack) -> Option<chart::DayMark> {
+        let day = self.usage_day()?;
+        let ix = s.days.iter().position(|d| d == day)?;
+        let locked = self.usage.lock.is_some() && (self.usage.hover.is_none() || self.usage_pointed() == self.usage.lock.as_deref());
+        let land = if locked {
+            self.fx.shot(self.usage.locked_at, std::time::Duration::ZERO, chart::LAND, &chart::LAND_EASE, crate::motion::Kind::Spatial)
+        } else {
+            1.
+        };
+        Some(chart::DayMark { ix, locked, land })
+    }
+
+    /// The limit's button: its field, holding the limit, has the keyboard.
+    fn usage_limit_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.panels.usage_limit.map(|l| l.to_string()).unwrap_or_default();
+        self.limit_input.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.usage.limit_edit = true;
+        self.usage.limit_refused = false;
+        let f = self.limit_input.read(cx).focus_handle(cx);
+        window.focus(&f, cx);
+        self.views_changed(cx);
+    }
+
+    /// Enter in the limit's field: the figure kept (emptied: no limit),
+    /// the field gone, its button focused; a figure that is none refused,
+    /// said, the field kept.
+    pub(crate) fn usage_limit_keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match usage::parse_limit(&self.limit_input.read(cx).value()) {
+            Ok(l) => {
+                self.set_usage_limit(l, cx);
+                self.usage_limit_close(window, cx);
+            }
+            Err(_) => {
+                self.usage.limit_refused = true;
+                self.views_changed(cx);
+            }
+        }
+    }
+
+    /// The limit's field gone (Escape: the limit as it was), its button
+    /// focused.
+    pub(crate) fn usage_limit_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage.limit_edit = false;
+        self.usage.limit_refused = false;
+        window.focus(self.usage_stops.stop(Stop::Limit), cx);
+        self.views_changed(cx);
+    }
+
+    /// A board landed: drawn; a lock whose day it has not got released,
+    /// the pointer's day forgotten.
+    pub(crate) fn set_usage_board(&mut self, board: Arc<Board>, cx: &mut Context<Self>) {
+        if self.usage.lock.as_deref().is_some_and(|d| !board.has_day(d)) {
+            self.usage.lock = None;
+        }
+        self.usage.hover = None;
+        self.usage.board = Some(board);
+        self.views_changed(cx);
     }
 
     /// A plot on the day axis: its y labels in the 52 px gutter, the x
@@ -533,9 +801,18 @@ impl AppView {
     fn pointed(&self, c: Chart, s: &Arc<Stack>, area: Div, cx: &ViewCx) -> Stateful<Div> {
         let (stack, spot) = (s.clone(), self.usage.spot(c));
         area.id(("plot", c as usize))
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                let ix = chart::day_at(&spot, &stack, ev.position.x);
-                this.usage_hover(c, ix, cx);
+            .debug_selector(move || format!("usage-plot {}", c.key()))
+            .on_mouse_move(cx.listener({
+                let (stack, spot) = (stack.clone(), spot.clone());
+                move |this, ev: &MouseMoveEvent, _, cx| {
+                    let day = chart::day_at(&spot, &stack, ev.position.x).map(|i| stack.days[i].clone());
+                    this.usage_hover(c, day, cx);
+                }
+            }))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if let Some(i) = chart::day_at(&spot, &stack, ev.position().x) {
+                    this.usage_lock(stack.days[i].clone(), cx);
+                }
             }))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if !*hovered {
@@ -549,7 +826,7 @@ impl AppView {
     /// not add up its last known day: formatted once per load). It is also
     /// the legend; `extra`: what the hovered day adds (a release).
     fn readout(&self, c: Chart, s: &Stack, fmt: fn(f64) -> String, total_label: &str, extra: Option<&str>, p: &Palette) -> AnyElement {
-        let day = self.hovered(c).filter(|&i| i < s.days.len());
+        let day = self.usage_day().and_then(|d| s.days.iter().position(|x| x == d));
         let mut row = h_flex().flex_wrap().gap_x(px(16.)).items_center().min_h(px(20.));
         row = row.child(display(day.map(|i| usage::day_label(&s.days[i])).unwrap_or_else(|| total_label.to_string()), 12., p.prose));
         for l in &s.series {
@@ -557,8 +834,15 @@ impl AppView {
                 Some(i) => l.values[i].map(fmt).unwrap_or_else(|| NONE.into()),
                 None => l.label.clone(),
             };
+            let said = format!("usage-ro {} {}={v}", c.key(), l.key);
             row = row.child(
-                h_flex().gap(px(6.)).items_center().child(swatch(p.series(l.color))).child(ro(l.key.clone(), p.dim)).child(ro(v, p.ink)),
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(swatch(p.series(l.color)))
+                    .child(ro(l.key.clone(), p.dim))
+                    .child(ro(v, p.ink))
+                    .debug_selector(move || said.clone()),
             );
         }
         if let Some(e) = extra.filter(|_| day.is_some()) {
@@ -604,14 +888,14 @@ impl AppView {
         let mut out = Vec::new();
         let board = self.usage.board.clone();
         match &board {
-            Some(b) => out.push((Band::Budget, "T O T A L S", Ok(self.totals(b, lay, p)))),
+            Some(b) => out.push((Band::Budget, b.month.title(), Ok(self.budget(b, lay, p, cx)))),
             None => {
                 let (text, color) = match &self.usage.error {
                     Some(e) => (e.clone(), p.err),
                     None => ((if self.usage.loading { "Reading the telemetry store…" } else { NONE }).to_string(), p.dim),
                 };
                 let body = sans(text, 14., 22., color).whitespace_normal().into_any_element();
-                out.push((Band::Budget, "T O T A L S", Ok(Parts { controls: None, note: None, body, aside: None })));
+                out.push((Band::Budget, "B U D G E T", Ok(Parts { controls: None, note: None, body, aside: None })));
             }
         }
         let accounts = if shut(Band::Accounts) { Err(self.accounts_folded(p)) } else { Ok(self.accounts_parts(lay, p)) };
@@ -628,9 +912,16 @@ impl AppView {
             (Band::Who, "W H O   S P E N T   I T", &f.who, true),
             (Band::Sessions, "S E S S I O N S", &f.sessions, true),
         ];
+        // Spend, Tokens, Cache and Latency folded follow the day shown.
+        let day = self.usage_day().map(|d| (d, usage::day_label(d)));
         for (id, title, pairs, ranged) in history {
+            let on = day.as_ref().and_then(|(d, label)| Some((b.folded_on(id, d)?, label.as_str())));
             let parts = if shut(id) {
-                Err(fold_line(id, ranged.then_some(range), pairs, p).into_any_element())
+                Err(match &on {
+                    Some((pairs, label)) => fold_line(id, Some(label), pairs, p),
+                    None => fold_line(id, ranged.then_some(range), pairs, p),
+                }
+                .into_any_element())
             } else {
                 Ok(match id {
                     Band::Spend => self.spend(&b, lay, p, cx),
@@ -713,7 +1004,7 @@ impl AppView {
                 .gap(px(12.))
                 .child(head)
                 .when_some(parts.controls, |d, c| d.child(c))
-                .when_some(parts.note, |d, n| d.child(note(n, p)));
+                .when_some(parts.note, |d, n| d.child(note(n.clone(), p).debug_selector(move || format!("usage-note {}={n}", id.key()))));
             out.child(
                 h_flex()
                     .w_full()
@@ -734,7 +1025,7 @@ impl AppView {
     fn band_title(&self, id: Band, title: &'static str, shut: bool, lay: &Lay, p: &Palette, cx: &ViewCx) -> AnyElement {
         let t = display(title, crate::fonts::size::D_L, if shut { p.prose } else { p.header }).line_height(px(20.));
         if !id.folds() {
-            return t.into_any_element();
+            return t.debug_selector(move || format!("usage-{}-title {title}", id.key())).into_any_element();
         }
         let narrow = lay.narrow;
         // Where it is laid out (its box, the underline in it), for a
@@ -774,19 +1065,29 @@ impl AppView {
     /// `focus` bar at its left; under 900 px a row, underlined.
     fn spend_switch(&self, lay: &Lay, p: &Palette, cx: &ViewCx) -> AnyElement {
         let mut out = if lay.narrow { h_flex().gap(px(14.)).items_center() } else { v_flex().gap(px(6.)) };
+        let s = &self.usage_stops;
         for (i, by) in SpendBy::ALL.into_iter().enumerate() {
             let (pressed, label) = (self.usage.by == by, by.label());
             let bar = if pressed { p.focus } else { gpui_kit::transparent_black() };
+            let stop = Stop::By(by);
+            let at = (s.at.clone(), stop.ix(), self.usage.scroll.clone());
             let item = div()
                 .id(("spend-by", i))
+                .track_focus(s.stop(stop))
+                .role(Role::Button)
+                .aria_label(format!("Stack by {}", usage::untracked(label).to_lowercase()))
+                .aria_toggled(toggled(pressed))
                 .cursor_pointer()
                 .child(display(label, 12., if pressed { p.ink } else { p.dim }).line_height(px(16.)));
-            let item =
-                if lay.narrow { item.pb(px(3.)).border_b_2().border_color(bar) } else { item.pl(px(10.)).border_l_2().border_color(bar) };
+            let (item, out_by) = if lay.narrow {
+                (item.pb(px(3.)).border_b_2().border_color(bar), (0., 0., 2.))
+            } else {
+                (item.pl(px(10.)).border_l_2().border_color(bar), (0., 2., 0.))
+            };
+            let item = item.child(ring(s.stop(stop).clone(), ring_color(p, p.canvas), out_by, Some(at)));
             out = out.child(item.hover(|d| d.text_color(p.ink)).debug_selector(move || format!("spend-by {label}")).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.usage.by = by;
-                    this.usage.hover = None;
                     this.views_changed(cx);
                 },
             )));
@@ -795,33 +1096,43 @@ impl AppView {
     }
 
     fn usage_header(&self, left: f32, lay: &Lay, p: &Palette, cx: &ViewCx) -> impl IntoElement {
-        let chip = |id: (&'static str, usize), label: SharedString, on: bool| {
+        // A chip: a button for the keyboard too (a stop, while there are
+        // handles for it), its focus the ring, its selection the underline.
+        let chip = |id: (&'static str, usize), label: SharedString, on: bool, focus: Option<&FocusHandle>, aria: String| {
+            let said = label.clone();
             div()
                 .id(id)
+                .debug_selector(move || format!("{} {said}", id.0))
+                .when_some(focus, |d, f| d.track_focus(f))
+                .role(Role::Button)
+                .aria_label(aria)
+                .aria_toggled(toggled(on))
                 .pb(px(3.))
                 .border_b_2()
                 .border_color(if on { p.focus } else { gpui_kit::transparent_black() })
                 .cursor_pointer()
                 .child(display(label, 12., if on { p.ink } else { p.dim }))
+                .when_some(focus, |d, f| d.child(ring(f.clone(), ring_color(p, p.canvas), (0., 0., 2.), None)))
                 .hover(|d| d.text_color(p.ink))
         };
+        let stops = &self.usage_stops;
         let mut hosts = h_flex().gap(px(16.)).items_baseline();
         hosts = hosts.child(
-            chip(("usage-host", 0), "A L L".into(), self.usage.host.is_none())
+            chip(("usage-host", 0), "A L L".into(), self.usage.host.is_none(), stops.host_chip(0), "All hosts".into())
                 .on_click(cx.listener(|this, _, _, cx| this.usage_chip(None, cx))),
         );
         for (i, h) in self.usage.chips.iter().enumerate() {
             let on = self.usage.host.as_deref() == Some(h.as_str());
             let host = h.clone();
             hosts = hosts.child(
-                chip(("usage-host", i + 1), usage::tracked(h).into(), on)
+                chip(("usage-host", i + 1), usage::tracked(h).into(), on, stops.host_chip(i + 1), format!("Host {h}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.usage_chip(Some(host.clone()), cx))),
             );
         }
         let mut ranges = h_flex().gap(px(14.)).items_baseline();
         for (i, r) in Range::ALL.into_iter().enumerate() {
             ranges = ranges.child(
-                chip(("usage-range", i), r.label().into(), self.usage.range == r)
+                chip(("usage-range", i), r.label().into(), self.usage.range == r, Some(stops.range_chip(r)), r.words().into())
                     .on_click(cx.listener(move |this, _, _, cx| this.usage_range(r, cx))),
             );
         }
@@ -902,32 +1213,6 @@ impl AppView {
 
     // ── the bands ──────────────────────────────────────────────────────
 
-    /// Budget's place: until a limit can be set, the range's totals.
-    fn totals(&self, b: &Board, lay: &Lay, p: &Palette) -> Parts {
-        let w = lay.instrument(false);
-        let n = if w >= 1080. {
-            6.
-        } else if w >= 540. {
-            3.
-        } else {
-            2.
-        };
-        let cell = ((w - (n - 1.) * lay.gap) / n).floor() - 1.;
-        let mut cells = h_flex().flex_wrap().items_start().gap_x(px(lay.gap)).gap_y(px(16.));
-        for c in &b.cells {
-            cells = cells.child(
-                v_flex()
-                    .w(px(cell))
-                    .gap(px(4.))
-                    .child(cap(c.label, p))
-                    .child(display(c.number.clone(), 22., if c.money { p.cost } else { p.ink }).line_height(px(26.)))
-                    .child(mono(c.second.clone(), 12., p.dim).line_height(px(16.)).whitespace_normal()),
-            );
-        }
-        let body = v_flex().gap(px(16.)).child(cells).when(!lay.narrow, |d| d.child(note(b.notes.headline.clone(), p))).into_any_element();
-        Parts { controls: None, note: None, body, aside: None }
-    }
-
     fn accounts_parts(&self, lay: &Lay, p: &Palette) -> Parts {
         Parts {
             controls: None,
@@ -991,17 +1276,256 @@ impl AppView {
             SpendBy::Model => 1,
             SpendBy::Role => 2,
         };
-        let (s, axes) = (&b.spend[by], &b.spend_axes[by]);
+        let s = &b.spend[by];
+        // The allowance a day ruled across, on a scale that reaches it.
+        let allowance = b.month.pace(self.panels.usage_limit.map(f64::from)).and_then(|x| x.allowance);
+        let rule = usage::spend_rule(self.usage.host.is_none(), b.range, allowance);
+        let ruled;
+        let (axes, top) = match rule {
+            Some(a) => {
+                let top = s.max.max(a * 1.08);
+                ruled = usage::Axes::linear_to(s, top, usage::money);
+                (&ruled, top)
+            }
+            None => (&b.spend_axes[by], s.max),
+        };
+        let sc = chart::BarScale { top, ticks: axes.fracs(), rule: rule.map(|a| (a / top) as f32) };
         let controls = self.spend_switch(lay, p, cx);
-        let bars = chart::bars(s.clone(), ink, axes.fracs(), self.hovered(Chart::Spend), b.request_ix[by], self.usage.spot(Chart::Spend));
+        let bars = chart::bars(s.clone(), ink, sc, self.mark(s), b.request_ix[by], self.usage.spot(Chart::Spend));
         let range_label = format!("{} total", b.range.label());
+        let key = rule.map(|a| {
+            let text = format!("ALLOWANCE {} A DAY", usage::money(a));
+            let said = text.clone();
+            h_flex()
+                .flex_none()
+                .gap(px(8.))
+                .items_center()
+                .h(px(20.))
+                .child(div().w(px(14.)).h(px(1.)).bg(p.warn_mark))
+                .child(mono(text, 12., p.warn).line_height(px(16.)))
+                .debug_selector(move || format!("usage-spend-allowance {said}"))
+        });
+        let head = h_flex()
+            .items_start()
+            .gap(px(16.))
+            .child(div().flex_1().min_w_0().child(self.readout(Chart::Spend, s, usage::money, &range_label, None, p)))
+            .children(key);
         let body = v_flex()
             .gap(px(8.))
-            .child(self.readout(Chart::Spend, s, usage::money, &range_label, None, p))
+            .child(head)
             .child(self.plot(Chart::Spend, s, H_SPEND, axes, bars.into_any_element(), p, cx))
             .when(b.request_ix[by].is_some(), |d| d.child(mono("┊ request-level from here (the dotted rule)", 12., p.dim)))
             .into_any_element();
-        Parts { controls: Some(controls), note: (!b.notes.spend.is_empty()).then(|| b.notes.spend.clone().into()), body, aside: None }
+        let aside = self.now_figures(b, lay, p);
+        Parts {
+            controls: Some(controls),
+            note: (!b.notes.spend.is_empty()).then(|| b.notes.spend.clone().into()),
+            body,
+            aside: Some(aside),
+        }
+    }
+
+    /// Spend's aside (port spec §2 `spend`): the now figures two across,
+    /// each over its last 14 days.
+    fn now_figures(&self, b: &Board, lay: &Lay, p: &Palette) -> AnyElement {
+        let (n, w) = if lay.narrow { across(lay.aside_inner(), 128., 6) } else { across(lay.aside_inner(), 0., 2) };
+        let allowance = b.month.pace(self.panels.usage_limit.map(f64::from)).and_then(|x| x.allowance).filter(|a| *a > 0.);
+        let mut figures = Vec::new();
+        for f in &b.now {
+            let note = match (f.label, f.n, allowance) {
+                ("burn", Some(burn), Some(a)) => format!("{:.1}× allowance", burn / (a / 24.)),
+                _ => f.note.clone(),
+            };
+            let said = format!("usage-now {}={}", f.label, f.value);
+            let top = f.strip.iter().flatten().copied().fold(0., f64::max).max(1e-9);
+            let mut strip = h_flex().items_end().gap(px(1.)).h(px(18.)).max_w(px(132.)).border_b_1().border_color(p.line);
+            for v in &f.strip {
+                let h = v.filter(|v| *v > 0.).map_or(0., |v| (v / top * 18.).round().max(2.) as f32);
+                strip = strip.child(div().flex_1().min_w(px(2.)).h(px(h)).bg(p.s1));
+            }
+            figures.push(
+                v_flex()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(label(f.label, p))
+                    .child(display(f.value.clone(), 22., p.ink).line_height(px(26.)).debug_selector(move || said.clone()))
+                    .when(!f.strip.is_empty(), |d| d.child(strip))
+                    .child(mono(note, 12., p.dim).line_height(px(16.))),
+            );
+        }
+        rows(figures, n, w, 16.).into_any_element()
+    }
+
+    /// Budget (port spec §2 `budget`): the month to date against the
+    /// limit, every host whatever the filter. In the margin its state and
+    /// the limit's button (or its field); the month's figure and the pace
+    /// plot; the aside's facts.
+    fn budget(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
+        let m = &b.month;
+        let pace = m.pace(self.panels.usage_limit.map(f64::from));
+        let (state, color) = match pace.as_ref().map(|x| x.state) {
+            None => ("no limit set", p.dim),
+            Some(PaceState::Under) => ("under pace", p.ok),
+            Some(PaceState::Heading) => ("on course to go over", p.warn),
+            Some(PaceState::Over) => ("over the limit", p.err),
+            Some(PaceState::Unknown) => ("pace not known", p.dim),
+        };
+        let state = h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(div().size(px(8.)).flex_none().bg(color))
+            .child(display(usage::tracked(state), 12., color).line_height(px(16.)))
+            .debug_selector(move || format!("usage-budget-state {state}"));
+        let edit = self.limit_edit(pace.is_some(), p, cx);
+        let controls = if lay.narrow {
+            h_flex().gap(px(16.)).items_center().child(state).child(edit).into_any_element()
+        } else {
+            v_flex().gap(px(12.)).items_start().child(state).child(edit).into_any_element()
+        };
+        // The month's figure, then the pace plot.
+        let spent = m.spent.map_or_else(|| NONE.to_string(), usage::money);
+        // Some of it not known: what is, said to be part.
+        let part = if m.whole || m.spent.is_none() { "" } else { " · some spend not known" };
+        let (sub, said) = match &pace {
+            Some(x) => (
+                format!(
+                    "of {} · {} · day {} of {} · all hosts{part}",
+                    usage::money(x.limit),
+                    m.spent.map_or_else(|| NONE.to_string(), |s| usage::pct(s / x.limit * 100.)),
+                    m.dom,
+                    m.days
+                ),
+                format!("usage-budget limit={}", usage::money(x.limit)),
+            ),
+            None => (format!("day {} of {} · all hosts{part}", m.dom, m.days), "usage-budget day".to_string()),
+        };
+        let big = h_flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .child(display(spent.clone(), 30., p.cost).line_height(px(32.)).debug_selector(move || format!("usage-budget spent={spent}")))
+            .child(ro(sub, p.dim).debug_selector(move || said.clone()));
+        let w = lay.instrument(true).floor();
+        let pin = chart::PaceIn {
+            bricks: m.bricks.iter().map(|x| x.parts.clone()).collect(),
+            spent: m.spent.unwrap_or(0.),
+            projected: m.projected,
+            limit: pace.as_ref().map(|x| (x.limit, x.even)),
+        };
+        let (_, labels) = chart::pace(w, &pin);
+        let mut plot = div().relative().w(px(w)).h(px(chart::PACE_H)).debug_selector(|| "usage-plot budget".into()).child(chart::plot(
+            move |a| chart::placed(chart::pace(a.w, &pin).0, &a),
+            ink(p),
+            None,
+        ));
+        for l in labels {
+            let color = match l.pen {
+                chart::Pen::Mark => p.ink,
+                chart::Pen::Warn => p.warn,
+                _ => p.dim,
+            };
+            let t = mono(l.text, 12., color).line_height(px(16.)).whitespace_nowrap().absolute().top(px(l.y));
+            plot = plot.child(if l.ends { t.right(px(w - l.x)) } else { t.left(px(l.x)) });
+        }
+        let body = v_flex().gap(px(12.)).child(big).child(plot).into_any_element();
+        // The aside: every host's burn, today, the allowance, where it ends.
+        let burn = b.budget_burn;
+        let fact = |label: &'static str, value: String, note: String, warn: bool| {
+            let (v, n) = (value.clone(), note.clone());
+            v_flex()
+                .gap(px(2.))
+                .min_w_0()
+                .child(self::label(label, p))
+                .child(
+                    display(value, 18., if warn { p.warn } else { p.ink })
+                        .line_height(px(24.))
+                        .debug_selector(move || format!("usage-fact {label}={v}")),
+                )
+                .when(!note.is_empty(), |d| {
+                    d.child(
+                        mono(note, 12., p.dim)
+                            .line_height(px(16.))
+                            .whitespace_normal()
+                            .debug_selector(move || format!("usage-fact-note {label}={n}")),
+                    )
+                })
+        };
+        let burn_note = match (burn, pace.as_ref().and_then(|x| x.allowance).filter(|a| *a > 0.)) {
+            (Some(v), Some(a)) => format!("{:.1}× the allowance", v / (a / 24.)),
+            _ => String::new(),
+        };
+        let mut facts = vec![
+            fact("burn, last hour", burn.map_or_else(|| NONE.into(), |v| format!("{}/h", usage::money(v))), burn_note, false),
+            fact("today so far", m.bricks.last().and_then(|x| x.v).map_or_else(|| NONE.into(), usage::money), String::new(), false),
+        ];
+        let over = pace.as_ref().zip(m.projected).is_some_and(|(x, v)| v > x.limit);
+        if let Some(x) = &pace {
+            let value = x.allowance.map_or_else(|| NONE.into(), |a| format!("{}/day", usage::money(a)));
+            facts.push(fact("allowance", value, x.allowance_said().into(), false));
+        }
+        let ends = match (&pace, m.projected) {
+            (_, None) if m.spent.is_none() => "spend not known".into(),
+            (_, None) if !m.whole => "some spend not known".into(),
+            (_, None) => "no full day yet".into(),
+            (Some(x), Some(v)) if over => {
+                let day = x.limit_day.as_ref().map_or_else(String::new, |d| format!(" · limit hit {d}"));
+                format!("{} over{day}", usage::dollars(v - x.limit))
+            }
+            (Some(x), Some(v)) => format!("{} to spare", usage::dollars(x.limit - v)),
+            (None, Some(_)) => m.pace_said(),
+        };
+        let projected = m.projected.map_or_else(|| NONE.into(), usage::money);
+        facts.push(fact(if over { "projected" } else { "on course for" }, projected, ends, over));
+        let (n, w) = if lay.narrow { across(lay.aside_inner(), 118., 4) } else { across(lay.aside_inner(), 0., 2) };
+        let aside = rows(facts, n, w, 12.);
+        let note = format!(
+            "For all hosts, at list price (compaction calls are not in the api-log). A brick is a day, split by host; {}",
+            m.basis()
+        );
+
+        Parts { controls: Some(controls), note: Some(note.into()), body, aside: Some(aside.into_any_element()) }
+    }
+
+    /// The limit's button (a stop: its ring the keyboard's), or its field
+    /// with what was refused.
+    fn limit_edit(&self, set: bool, p: &Palette, cx: &ViewCx) -> AnyElement {
+        if self.usage.limit_edit {
+            return v_flex()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .w(px(136.))
+                        .font_family(crate::fonts::MONO)
+                        .debug_selector(|| "usage-limit-field".into())
+                        .child(gpui_kit::component::input::Input::new(&self.limit_input)),
+                )
+                .when(self.usage.limit_refused, |d| {
+                    d.child(sans(usage::LIMIT_REFUSED, 12., 16., p.err).whitespace_normal().debug_selector(|| "usage-limit-refused".into()))
+                })
+                .into_any_element();
+        }
+        let label = if set { "E D I T   L I M I T" } else { "S E T   A   L I M I T" };
+        let s = &self.usage_stops;
+        let at = (s.at.clone(), Stop::Limit.ix(), self.usage.scroll.clone());
+        div()
+            .id("usage-limit")
+            .debug_selector(|| "usage-limit".into())
+            .track_focus(s.stop(Stop::Limit))
+            .role(Role::Button)
+            .aria_label(if set { "Edit the monthly limit" } else { "Set a monthly limit" })
+            .relative()
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .bg(p.raised)
+            .cursor_pointer()
+            .child(display(label, 12., p.prose).debug_selector(move || format!("usage-budget-edit {label}")))
+            .child(ring(s.stop(Stop::Limit).clone(), ring_color(p, p.raised), (0., 0., 0.), Some(at)))
+            .hover(|d| d.bg(p.press_ch))
+            .on_click(cx.listener(|this, _, window, cx| this.usage_limit_open(window, cx)))
+            .into_any_element()
     }
 
     /// Tokens: a lane a quantity, each on its own scale; the aside what
@@ -1009,7 +1533,7 @@ impl AppView {
     fn tokens(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         let reveal = self.usage_reveal();
         let s = b.prompt.clone();
-        let hovered = self.hovered(Chart::Prompt);
+        let hovered = self.mark(&s);
         let lanes = {
             let s = s.clone();
             chart::plot(
@@ -1054,9 +1578,9 @@ impl AppView {
             .child(kv("gross", usage::money_or(b.saved.0)))
             .child(kv("net", usage::money_or(b.saved.1)))
             .child(cap("W R I T E S", p).mt(px(8.)))
-            .child(kv("5 min", usage::tokens(b.writes.0)))
-            .child(kv("1 hour", usage::tokens(b.writes.1)))
-            .child(kv("unknown", usage::tokens(b.writes.2)))
+            .child(kv("5 min", tokens_or(b.writes.0)))
+            .child(kv("1 hour", tokens_or(b.writes.1)))
+            .child(kv("unknown", tokens_or(b.writes.2)))
             .into_any_element();
         let note = format!("Each lane has its own scale: cache reads run a hundred times the rest. {}", b.notes.tokens);
         let _ = lay;
@@ -1068,7 +1592,7 @@ impl AppView {
     fn cache(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
         let hit = b.hit.clone();
-        let hovered = self.hovered(Chart::Hit);
+        let hovered = self.mark(&hit);
         let (scale, ticks, legacy) = (b.hit_axes.scale, b.hit_axes.fracs(), b.legacy_until);
         let marks: Vec<usize> = b.releases.iter().map(|r| r.0).collect();
         let plot = {
@@ -1080,8 +1604,8 @@ impl AppView {
                 Some(self.usage.spot(Chart::Hit)),
             )
         };
-        let release = hovered.and_then(|h| b.releases.iter().find(|r| r.0 == h)).map(|r| format!("release {}", r.1));
-        let hit_total = b.cells.get(4).map(|c| c.number.clone()).unwrap_or_default();
+        let release = hovered.and_then(|h| b.releases.iter().find(|r| r.0 == h.ix)).map(|r| format!("release {}", r.1));
+        let hit_total = b.cells.get(4).cloned().unwrap_or_default();
         let body = v_flex()
             .gap(px(8.))
             .child(self.readout(
@@ -1152,7 +1676,7 @@ impl AppView {
     fn latency(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
         let one = |c: Chart, s: &Arc<Stack>, axes: &Axes, hot: f64, label: &'static str| {
-            let (stack, scale, ticks, hovered, reveal) = (s.clone(), axes.scale, axes.fracs(), self.hovered(c), ink.reveal);
+            let (stack, scale, ticks, hovered, reveal) = (s.clone(), axes.scale, axes.fracs(), self.mark(s), ink.reveal);
             let body =
                 chart::plot(move |a| chart::plot_whisk(a, &stack, scale, &ticks, hot, hovered, reveal), ink, Some(self.usage.spot(c)));
             v_flex()
@@ -1354,9 +1878,20 @@ impl AppView {
         for (i, s) in b.sessions.iter().enumerate() {
             let live = self.model.sessions.iter().find(|m| m.is(&s.id)).map(|m| m.id.clone());
             let title: SharedString = s.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| s.id.clone()).into();
+            // A stop for the keyboard (Enter on a live one opens it, as a
+            // click does), its focus the ring.
+            let stop = (i < usage::SESSION_ROWS).then_some(Stop::Row(i));
+            let focus =
+                stop.map(|st| (self.usage_stops.stop(st).clone(), (self.usage_stops.at.clone(), st.ix(), self.usage.scroll.clone())));
+            let live_row = live.is_some();
+            let aria = if live_row { format!("Open {title} in a tab") } else { title.to_string() };
             sessions = sessions.child(
                 h_flex()
                     .id(("usage-session", i))
+                    .debug_selector(move || format!("usage-session {i}"))
+                    .when_some(focus.as_ref(), |d, (f, _)| d.track_focus(f))
+                    .role(if live_row { Role::Button } else { Role::Row })
+                    .aria_label(aria)
                     .h(px(26.))
                     .gap(px(12.))
                     .items_center()
@@ -1386,7 +1921,11 @@ impl AppView {
                             this.open_tab(Open::Attach { session_id: id.clone(), fallback, open: false }, Place::New);
                             cx.notify();
                         }))
-                    }),
+                    })
+                    // Not live here: a stop that Enter and Space leave as it
+                    // is (nothing under them hears the key).
+                    .when(!live_row, |d| d.on_click(|_, _, _| {}))
+                    .when_some(focus, |d, (f, at)| d.child(ring(f, ring_color(p, p.canvas), (1., 0., 0.), Some(at)))),
             );
         }
         let head =

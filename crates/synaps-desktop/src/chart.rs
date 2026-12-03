@@ -23,7 +23,7 @@ pub type Spot = Rc<Cell<Option<Bounds<Pixels>>>>;
 /// opacity is for data only, so it lives here, and only here (design.md
 /// §5; clippy's `disallowed-methods` holds the rest).
 #[allow(clippy::disallowed_methods)]
-fn fade(c: Hsla, alpha: f32) -> Hsla {
+pub(crate) fn fade(c: Hsla, alpha: f32) -> Hsla {
     c.opacity(alpha)
 }
 
@@ -51,7 +51,69 @@ pub struct Ink {
     pub warn: Hsla,
     /// A column's median (`ink`).
     pub mark: Hsla,
+    /// The locked day's wash (`focus` at 0.12 on the canvas) and its
+    /// brackets (`focus`).
+    pub locked: Hsla,
+    pub focus: Hsla,
     pub reveal: Reveal,
+}
+
+/// The day the pointer is over or the one locked, on a plot (port spec
+/// §2 `day_lock`): its column, whether it is the lock, and how far its
+/// brackets have landed (0..1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DayMark {
+    pub ix: usize,
+    pub locked: bool,
+    pub land: f32,
+}
+
+/// The brackets' landing on a lock (port spec §3, Full only): from 5 px
+/// out, closing in 180 ms on `cubic-bezier(.2, .7, .2, 1)`, one play.
+pub const LAND: Duration = Duration::from_millis(180);
+pub const LAND_EASE: gpui_kit::base::motion::Easing = gpui_kit::base::motion::Easing::CubicBezier { x1: 0.2, y1: 0.7, x2: 0.2, y2: 1. };
+const LAND_FROM: f32 = 5.;
+
+/// The marked day's box on a plot of `n` days (left, width, top,
+/// height): its column and 2 px either side, 9 px at least, from 3 px
+/// above the plot to 4 below.
+pub fn day_box(a: &Area, n: usize, i: usize) -> (f32, f32, f32, f32) {
+    let col = a.col(n);
+    let w = (col.round() + 4.).max(9.);
+    ((a.x + col * i as f32 + col / 2. - w / 2.).round(), w, a.y - 3., a.h + 7.)
+}
+
+/// The marked day's wash, under the data: `focus` at 0.12 locked, at 0.07
+/// the pointer's.
+fn wash(a: &Area, n: usize, mark: Option<DayMark>, out: &mut Vec<Quad>) {
+    if let Some(m) = mark.filter(|m| m.ix < n) {
+        let (x, w, y, h) = day_box(a, n, m.ix);
+        out.push(quad(x, y, w, h, if m.locked { Pen::Locked } else { Pen::Hover }));
+    }
+}
+
+/// Its four corner brackets, over the data: 6 px arms 2 px thick, 2 px
+/// outside the box; `focus` locked (landing: from 5 px out, fading in),
+/// `frame` the pointer's.
+fn brackets(a: &Area, n: usize, mark: Option<DayMark>, out: &mut Vec<Quad>) {
+    let Some(m) = mark.filter(|m| m.ix < n) else { return };
+    let (x, w, y, h) = day_box(a, n, m.ix);
+    let land = m.land.clamp(0., 1.);
+    let d = LAND_FROM * (1. - land);
+    let pen = if m.locked { Pen::Focus } else { Pen::Frame };
+    let (l, r, t, b) = (x - 2. - d, x + w + d, y - 2. - d, y + h + d);
+    for q in [
+        quad(l, t, 6., 2., pen),
+        quad(l, t, 2., 6., pen),
+        quad(r - 4., t, 6., 2., pen),
+        quad(r, t, 2., 6., pen),
+        quad(l, b - 4., 2., 6., pen),
+        quad(l, b, 6., 2., pen),
+        quad(r, b - 4., 2., 6., pen),
+        quad(r - 4., b, 6., 2., pen),
+    ] {
+        out.push(if land < 1. { faded(q, land) } else { q });
+    }
 }
 
 /// What a quad is painted with, resolved through [`Ink`] at paint.
@@ -61,6 +123,8 @@ pub enum Pen {
     Grid,
     Rule,
     Hover,
+    Locked,
+    Focus,
     Frame,
     Warn,
     Mark,
@@ -169,25 +233,25 @@ fn grid(a: &Area, ticks: &[f32], out: &mut Vec<Quad>) {
     out.push(quad(a.x, a.bottom() - 1., a.w, 1., Pen::Grid));
 }
 
-/// The pointer's day: a wash over its column.
-fn hover(a: &Area, n: usize, ix: Option<usize>, out: &mut Vec<Quad>) {
-    if let Some(i) = ix.filter(|&i| i < n) {
-        let col = a.col(n);
-        let x = (a.x + col * i as f32).round();
-        out.push(quad(x, a.y, ((a.x + col * (i + 1) as f32).round() - x).max(1.), a.h, Pen::Hover));
-    }
+/// A bar plot's scale: its top (from 0), its y rules (0..1) and a rule
+/// across (0..1: Spend's allowance).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BarScale {
+    pub top: f64,
+    pub ticks: Vec<f32>,
+    pub rule: Option<f32>,
 }
 
-/// Stacked daily bars from 0 to `s.max`; `ticks`: the y rules (0..1);
-/// `request_ix`: a dotted rule where request-level data starts.
-pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], hovered: Option<usize>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
+/// Stacked daily bars on `sc`; `request_ix`: a dotted rule where
+/// request-level data starts.
+pub fn plot_bars(a: Area, s: &Stack, sc: &BarScale, mark: Option<DayMark>, request_ix: Option<usize>, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let mut out = Vec::new();
-    grid(&a, ticks, &mut out);
-    if n == 0 || s.max <= 0. {
+    grid(&a, &sc.ticks, &mut out);
+    if n == 0 {
         return out;
     }
-    hover(&a, n, hovered, &mut out);
+    wash(&a, n, mark, &mut out);
     let col = a.col(n);
     let bw = bar_w(col);
     for i in 0..n {
@@ -202,7 +266,7 @@ pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], hovered: Option<usize>, requ
             if v <= 0. {
                 continue;
             }
-            let h = ((v / s.max) as f32 * a.h * grown).round().max(1.);
+            let h = ((v / sc.top) as f32 * a.h * grown).round().max(1.);
             y -= h;
             // A 1 px seam between stacked parts taller than 2 px.
             let seam = if h > 2. { 1. } else { 0. };
@@ -217,6 +281,10 @@ pub fn plot_bars(a: Area, s: &Stack, ticks: &[f32], hovered: Option<usize>, requ
             y += 5.;
         }
     }
+    if let Some(r) = sc.rule.filter(|r| (0. ..=1.).contains(r)) {
+        out.push(faded(quad(a.x, a.y + a.h * (1. - r), a.w, 1., Pen::Warn), 0.75));
+    }
+    brackets(&a, n, mark, &mut out);
     out
 }
 
@@ -232,7 +300,7 @@ pub fn plot_miss(
     ticks: &[f32],
     dim_until: Option<usize>,
     marks: &[usize],
-    hovered: Option<usize>,
+    mark: Option<DayMark>,
     reveal: Reveal,
 ) -> Vec<Quad> {
     let n = s.days.len();
@@ -242,7 +310,7 @@ pub fn plot_miss(
     }
     out.push(quad(a.x, a.y, a.w, 1., Pen::Frame));
     let Some(line) = s.series.first().filter(|_| n > 0) else { return out };
-    hover(&a, n, hovered, &mut out);
+    wash(&a, n, mark, &mut out);
     let col = a.col(n);
     let bw = bar_w(col);
     for &m in marks.iter().filter(|&&m| m < n) {
@@ -264,6 +332,7 @@ pub fn plot_miss(
         };
         out.push(quad(bar_x(&a, col, i, bw), a.y + 1., bw, h, pen));
     }
+    brackets(&a, n, mark, &mut out);
     out
 }
 
@@ -273,12 +342,12 @@ pub const MISS_WARN: f64 = 5.;
 /// Percentiles a day on `scale` (log): a 3 px block at p50 (series 0), a
 /// 1 px stem to a cap at p95 (series 1), a 2 px point at p99 (series 2, if
 /// there is one). A day whose p95 is over `hot` is `warn`.
-pub fn plot_whisk(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, hovered: Option<usize>, reveal: Reveal) -> Vec<Quad> {
+pub fn plot_whisk(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, mark: Option<DayMark>, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let mut out = Vec::new();
     grid(&a, ticks, &mut out);
     let Some(p50) = s.series.first().filter(|_| n > 0) else { return out };
-    hover(&a, n, hovered, &mut out);
+    wash(&a, n, mark, &mut out);
     let (p95, p99) = (s.series.get(1), s.series.get(2));
     let col = a.col(n);
     let bw = (col * 0.56).round().clamp(3., 13.);
@@ -303,6 +372,7 @@ pub fn plot_whisk(a: Area, s: &Stack, scale: Scale, ticks: &[f32], hot: f64, hov
         }
         out.push(quad(x, y50 - 1., bw, 3., pen));
     }
+    brackets(&a, n, mark, &mut out);
     out
 }
 
@@ -317,14 +387,14 @@ pub fn lane_h(h: f32, k: usize) -> f32 {
 /// One lane of bars a series, each on its own scale (they differ a
 /// thousandfold): `pad` px for its label row, then its bars down to its
 /// baseline, a 4 px tick at its top right.
-pub fn plot_lanes(a: Area, s: &Stack, hovered: Option<usize>, pad: f32, reveal: Reveal) -> Vec<Quad> {
+pub fn plot_lanes(a: Area, s: &Stack, mark: Option<DayMark>, pad: f32, reveal: Reveal) -> Vec<Quad> {
     let n = s.days.len();
     let k = s.series.len();
     let mut out = Vec::new();
     if k == 0 {
         return out;
     }
-    hover(&a, n, hovered, &mut out);
+    wash(&a, n, mark, &mut out);
     let lh = lane_h(a.h, k);
     let col = a.col(n);
     let bw = bar_w(col);
@@ -347,6 +417,7 @@ pub fn plot_lanes(a: Area, s: &Stack, hovered: Option<usize>, pad: f32, reveal: 
             out.push(quad(bar_x(&a, col, i, bw), base - h, bw, h, Pen::Series(l.color.min(5))));
         }
     }
+    brackets(&a, n, mark, &mut out);
     out
 }
 
@@ -385,6 +456,8 @@ fn color(ink: &Ink, q: &Quad) -> Hsla {
         Pen::Grid => ink.grid,
         Pen::Rule => ink.rule,
         Pen::Hover => ink.hover,
+        Pen::Locked => ink.locked,
+        Pen::Focus => ink.focus,
         Pen::Frame => ink.frame,
         Pen::Warn => ink.warn,
         Pen::Mark => ink.mark,
@@ -412,10 +485,150 @@ pub fn plot(quads: impl Fn(Area) -> Vec<Quad> + 'static, ink: Ink, spot: Option<
     .size_full()
 }
 
+/// Budget's pace plot's height (px).
+pub const PACE_H: f32 = 88.;
+
+/// The month for the pace plot: a brick a day (each host's part: its
+/// colour, dollars), what is spent, the projection, and against a limit,
+/// the limit and the even pace.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaceIn {
+    pub bricks: Vec<Vec<(usize, f64)>>,
+    pub spent: f64,
+    /// None: no projection drawn.
+    pub projected: Option<f64>,
+    pub limit: Option<(f64, f64)>,
+}
+
+/// A label on the pace plot: its text, its anchor's x and its top (local
+/// px), whether it ends at the anchor (else starts there), its pen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub ends: bool,
+    pub pen: Pen,
+}
+
+/// 12 px mono's advance: which side of its mark a label fits.
+const MONO_ADV: f32 = 7.3;
+
+fn text_w(s: &str) -> f32 {
+    s.chars().count() as f32 * MONO_ADV
+}
+
+/// The ruler's step: 1, 2 or 5 a power of ten, at most 8 across `top`;
+/// and its minor step.
+fn ruler_steps(top: f64) -> (f64, f64) {
+    let mut p = 1.;
+    loop {
+        for m in [1., 2., 5.] {
+            if top / (m * p) <= 8. {
+                return (m * p, m * p / if m == 5. { 5. } else { 4. });
+            }
+        }
+        p *= 10.;
+    }
+}
+
+/// The month against its limit (port spec §2 `budget`), `w` px wide, in
+/// local px: a dollar ruler, a brick a day split by host (today's at 0.6),
+/// the limit's 2 px mark, the even-pace tick, a dotted run from what is
+/// spent to the projection (past the limit `warn`); and their labels.
+pub fn pace(w: f32, m: &PaceIn) -> (Vec<Quad>, Vec<Label>) {
+    let (mut out, mut labels) = (Vec::new(), Vec::new());
+    let top = m.limit.map_or(0., |l| l.0).max(m.projected.unwrap_or(0.)).max(m.spent).max(1.) * 1.035;
+    let sx = |v: f64| ((v / top) as f32 * (w - 2.)).round();
+    let (by, bh) = (24., 24.);
+    let label = |text: String, x: f32, y: f32, ends: bool, pen: Pen| Label { text, x, y, ends, pen };
+    // The limit's label first: the ruler's give way to it.
+    let lim = m.limit.map(|(l, _)| {
+        let (x, text) = (sx(l), format!("LIMIT {}", crate::usage::money(l)));
+        let ends = x - 6. - text_w(&text) > 0.;
+        (x, text_w(&text), ends, text)
+    });
+    let (step, minor) = ruler_steps(top);
+    let mut i = 0.;
+    while i * minor <= top {
+        let v = i * minor;
+        let major = ((v / step).round() * step - v).abs() < 1e-6;
+        let x = sx(v);
+        out.push(quad(x, if major { 10. } else { 14. }, 1., if major { 8. } else { 4. }, if major { Pen::Frame } else { Pen::Grid }));
+        let clash =
+            lim.as_ref().is_some_and(
+                |(xl, lw, ends, _)| {
+                    if *ends { x + 40. > xl - 12. - lw && x < xl + 6. } else { x + 40. > *xl && x < xl + 12. + lw }
+                },
+            );
+        if major && x < w - 30. && !clash && (w > 520. || ((v / step).round() as u64).is_multiple_of(2)) {
+            labels.push(label(crate::usage::money(v), x + 4., 0., false, Pen::Rule));
+        }
+        i += 1.;
+    }
+    if let Some((x, _, ends, text)) = lim.clone() {
+        labels.push(label(text, if ends { x - 6. } else { x + 8. }, 0., ends, Pen::Mark));
+    }
+    // The track, then the bricks.
+    out.push(faded(quad(0., by, w, bh, Pen::Grid), 0.3));
+    let mut cum = 0.;
+    let n = m.bricks.len();
+    for (i, parts) in m.bricks.iter().enumerate() {
+        let v: f64 = parts.iter().map(|p| p.1).sum();
+        let (x0, x1) = (sx(cum), sx(cum + v));
+        cum += v;
+        if x1 - x0 < 1. {
+            continue;
+        }
+        let (bw, alpha) = ((x1 - x0 - 1.).max(1.), if i + 1 == n { 0.6 } else { 1. });
+        let mut y = by;
+        for (k, &(c, pv)) in parts.iter().enumerate() {
+            let last = k + 1 == parts.len();
+            let h = if last { by + bh - y } else { ((pv / v) as f32 * bh).round() };
+            if h > 0. {
+                out.push(faded(quad(x0, y, bw, h - if !last && h > 2. { 1. } else { 0. }, Pen::Series(c)), alpha));
+            }
+            y += h;
+        }
+    }
+    // The run to the projection (one known), the limit, the even pace,
+    // the projection.
+    let over = m.limit.zip(m.projected).is_some_and(|((l, _), p)| p > l);
+    let xl = lim.as_ref().map_or(f32::INFINITY, |l| l.0);
+    if let Some(p) = m.projected {
+        let (xs, xp) = (sx(m.spent), sx(p));
+        let mut x = xs + 3.;
+        while x < xp - 1. {
+            out.push(quad(x, by + 9., 3., 6., if over && x >= xl { Pen::Warn } else { Pen::Frame }));
+            x += 6.;
+        }
+    }
+    if let Some((_, even)) = m.limit {
+        out.push(quad(xl, 8., 2., by + bh - 2., Pen::Mark));
+        let (xe, text) = (sx(even), format!("EVEN PACE {}", crate::usage::money(even)));
+        out.push(quad(xe, by + bh + 2., 1., 8., Pen::Frame));
+        let ends = xe - 6. - text_w(&text) > 0.;
+        labels.push(label(text, if ends { xe - 6. } else { xe + 6. }, by + bh + 6., ends, Pen::Rule));
+    }
+    let Some(p) = m.projected else { return (out, labels) };
+    let (xp, pen) = (sx(p), if over { Pen::Warn } else { Pen::Frame });
+    out.push(quad(xp, by - 3., 1., bh + 6., pen));
+    out.push(faded(quad(xp, by + bh + 3., 1., 22., pen), 0.6));
+    let text = format!("{}{}", if over { "PROJECTED " } else { "ON COURSE FOR " }, crate::usage::money(p));
+    let ends = xp - 6. - text_w(&text) > 0.;
+    labels.push(label(text, if ends { xp - 6. } else { xp + 6. }, by + bh + 22., ends, if over { Pen::Warn } else { Pen::Rule }));
+    (out, labels)
+}
+
+/// Quads in local px, placed in `a`.
+pub fn placed(qs: Vec<Quad>, a: &Area) -> Vec<Quad> {
+    qs.into_iter().map(|q| Quad { x: q.x + a.x, y: q.y + a.y, ..q }).collect()
+}
+
 /// [`plot`] of [`plot_bars`].
-pub fn bars(s: Arc<Stack>, ink: Ink, ticks: Vec<f32>, hovered: Option<usize>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
+pub fn bars(s: Arc<Stack>, ink: Ink, sc: BarScale, mark: Option<DayMark>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
     let reveal = ink.reveal;
-    plot(move |a| plot_bars(a, &s, &ticks, hovered, request_ix, reveal), ink, Some(spot))
+    plot(move |a| plot_bars(a, &s, &sc, mark, request_ix, reveal), ink, Some(spot))
 }
 
 #[cfg(test)]
@@ -423,11 +636,17 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        Area, LANE_GAP, Pen, Quad, Reveal, STEPS, bar_w, fade, heat, lane_h, plot_bars, plot_density, plot_lanes, plot_miss, plot_whisk,
+        Area, BarScale, DayMark, LANE_GAP, Pen, Quad, Reveal, STEPS, Scale, bar_w, day_box, fade, heat, lane_h, plot_bars, plot_density,
+        plot_lanes, plot_miss, plot_whisk,
     };
-    use crate::usage::{Density, Line, Scale, Stack};
+    use crate::usage::{Density, Line, Stack};
 
     const A: Area = Area { x: 10., y: 20., w: 300., h: 120. };
+
+    /// `s` on its own max, `ticks` its rules, no rule across.
+    fn sc(s: &Stack, ticks: &[f32]) -> BarScale {
+        BarScale { top: s.max, ticks: ticks.to_vec(), rule: None }
+    }
 
     fn stack(series: Vec<Vec<Option<f64>>>) -> Stack {
         let n = series.first().map_or(0, Vec::len);
@@ -466,7 +685,7 @@ mod tests {
     fn a_bar_is_a_rounded_share_of_its_column() {
         assert_eq!((bar_w(0.5), bar_w(10.), bar_w(30.), bar_w(100.)), (1., 6., 14., 14.));
         let s = stack(vec![vec![Some(1.), Some(2.), None, Some(4.)]]);
-        let qs = plot_bars(A, &s, &[0.5], None, None, Reveal::default());
+        let qs = plot_bars(A, &s, &sc(&s, &[0.5]), None, None, Reveal::default());
         whole(&qs);
         let b = of(&qs, Pen::Series(0));
         assert_eq!(b.len(), 3, "a bar a day with spend");
@@ -483,7 +702,7 @@ mod tests {
     #[test]
     fn stacks_seam_and_the_request_rule_is_dotted() {
         let s = stack(vec![vec![Some(3.), Some(1.)], vec![Some(1.), Some(0.)]]);
-        let qs = plot_bars(A, &s, &[], Some(1), Some(1), Reveal::default());
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(DayMark { ix: 1, locked: false, land: 1. }), Some(1), Reveal::default());
         whole(&qs);
         let (a, b) = (of(&qs, Pen::Series(0))[0], of(&qs, Pen::Series(1))[0]);
         assert_eq!(a.y + a.h, A.y + A.h, "the first series sits on the baseline");
@@ -492,7 +711,11 @@ mod tests {
         assert_eq!(dots.len(), 24, "a 2 px dot every 5 px down 120 px");
         assert!(dots.iter().all(|d| d.x == 160. && d.w == 1. && d.h == 2.));
         let wash = of(&qs, Pen::Hover);
-        assert_eq!(wash.iter().map(|q| (q.x, q.w, q.h)).collect::<Vec<_>>(), [(160., 150., 120.)], "the hovered day's column");
+        assert_eq!(
+            wash.iter().map(|q| (q.x, q.y, q.w, q.h)).collect::<Vec<_>>(),
+            [(158., 17., 154., 127.)],
+            "the pointer's day: its column and 2 px either side, 3 px above the plot to 4 below"
+        );
     }
 
     /// The hit rate hangs from 100 %: a bar a day as long as what missed;
@@ -581,13 +804,128 @@ mod tests {
     fn the_reveal_starts_from_nothing() {
         let s = stack(vec![vec![Some(1.); 4]]);
         let t = Instant::now();
-        let qs = plot_bars(A, &s, &[], None, None, Reveal { at: Some((t, t)) });
+        let qs = plot_bars(A, &s, &sc(&s, &[]), None, None, Reveal { at: Some((t, t)) });
         assert!(of(&qs, Pen::Series(0)).is_empty(), "at its start nothing has grown");
         assert_eq!(of(&qs, Pen::Grid).len(), 1, "the baseline is there at once");
     }
 
     /// No paths: every chart is quads (port spec §5 step 1). The Usage
     /// view's files name no path call.
+    /// The marked day (port spec §2 `day_lock`): a wash over its box (the
+    /// column and 2 px either side, 9 px at least, 3 px above the plot to 4
+    /// below), then four corner brackets, 6 px arms 2 px thick just outside
+    /// it; `focus` and a deeper wash locked, `frame` and the light one the
+    /// pointer's. Landing, the brackets start 5 px out.
+    #[test]
+    fn a_marked_day_is_a_wash_and_four_brackets() {
+        let s = stack(vec![vec![Some(1.), Some(2.), Some(3.), Some(4.)]]);
+        let locked = DayMark { ix: 1, locked: true, land: 1. };
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(locked), None, Reveal::default());
+        whole(&qs);
+        let (x, w, y, h) = day_box(&A, 4, 1);
+        let col = A.w / 4.;
+        let bw = (col.round() + 4.).max(9.);
+        assert_eq!((x, w, y, h), ((A.x + col + col / 2. - bw / 2.).round(), bw, A.y - 3., A.h + 7.));
+        assert_eq!(of(&qs, Pen::Locked).iter().map(|q| (q.x, q.y, q.w, q.h)).collect::<Vec<_>>(), [(x, y, w, h)]);
+        let arms = of(&qs, Pen::Focus);
+        assert_eq!(arms.len(), 8, "four corners, two arms each");
+        assert!(arms.iter().all(|q| (q.w, q.h) == (6., 2.) || (q.w, q.h) == (2., 6.)));
+        let (l, r, t, b) = (x - 2., x + w + 2., y - 2., y + h + 2.);
+        assert_eq!(arms.iter().map(|q| q.x).fold(f32::MAX, f32::min), l);
+        assert_eq!(arms.iter().map(|q| q.x + q.w).fold(0., f32::max), r);
+        assert_eq!(arms.iter().map(|q| q.y).fold(f32::MAX, f32::min), t);
+        assert_eq!(arms.iter().map(|q| q.y + q.h).fold(0., f32::max), b);
+        // The wash under the bars, the brackets over them.
+        let at = |p: Pen| qs.iter().position(|q| q.pen == p).unwrap();
+        assert!(at(Pen::Locked) < at(Pen::Series(0)) && at(Pen::Series(0)) < at(Pen::Focus));
+        // The pointer's day: the light wash, `frame` brackets.
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(DayMark { locked: false, ..locked }), None, Reveal::default());
+        assert_eq!((of(&qs, Pen::Hover).len(), of(&qs, Pen::Frame).len(), of(&qs, Pen::Focus).len()), (1, 8, 0));
+        // Landing: 5 px out at its start.
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(DayMark { land: 0., ..locked }), None, Reveal::default());
+        let arms = of(&qs, Pen::Focus);
+        assert_eq!(arms.iter().map(|q| q.x).fold(f32::MAX, f32::min), l - 5.);
+        assert_eq!(arms.iter().map(|q| q.y + q.h).fold(0., f32::max), b + 5.);
+        // A day off this plot: nothing.
+        let qs = plot_bars(A, &s, &sc(&s, &[]), Some(DayMark { ix: 9, ..locked }), None, Reveal::default());
+        assert!(of(&qs, Pen::Locked).is_empty() && of(&qs, Pen::Focus).is_empty());
+    }
+
+    /// Every day plot marks a day in the same box: on one day axis and the
+    /// same gutters, a locked day is one line down the page.
+    #[test]
+    fn every_plot_marks_the_same_box() {
+        let s = stack(vec![vec![Some(90.), Some(95.), None, Some(99.)], vec![Some(120.), Some(140.), None, Some(160.)]]);
+        let m = Some(DayMark { ix: 3, locked: true, land: 1. });
+        let scale = Scale::Log(1f64.ln(), 1000f64.ln());
+        let boxes: Vec<Vec<Quad>> = vec![
+            plot_bars(A, &s, &sc(&s, &[]), m, None, Reveal::default()),
+            plot_miss(A, &s, Scale::Linear(50., 100.), &[], None, &[], m, Reveal::default()),
+            plot_whisk(A, &s, scale, &[], f64::INFINITY, m, Reveal::default()),
+            plot_lanes(A, &s, m, 9., Reveal::default()),
+        ]
+        .into_iter()
+        .map(|qs| of(&qs, Pen::Locked).into_iter().chain(of(&qs, Pen::Focus)).collect())
+        .collect();
+        for b in &boxes[1..] {
+            assert_eq!(b, &boxes[0]);
+        }
+        assert_eq!(boxes[0].len(), 9);
+    }
+
+    /// A mark on a stack with no bar to draw (B1-10): all 0, all unknown,
+    /// or no series on another source's days; the same wash and brackets
+    /// as over bars.
+    #[test]
+    fn a_mark_needs_no_bars() {
+        let m = Some(DayMark { ix: 1, locked: true, land: 1. });
+        let marks = |s: &Stack| {
+            let qs = plot_bars(A, s, &sc(s, &[]), m, None, Reveal::default());
+            [of(&qs, Pen::Locked), of(&qs, Pen::Focus)]
+        };
+        let want = marks(&stack(vec![vec![Some(1.), Some(2.), Some(3.)]]));
+        assert_eq!((want[0].len(), want[1].len()), (1, 8));
+        let none = Stack { days: stack(vec![vec![None; 3]]).days, series: Vec::new(), max: 0. };
+        for (what, s) in [("all 0", stack(vec![vec![Some(0.); 3]])), ("all unknown", stack(vec![vec![None; 3]])), ("no series", none)] {
+            assert_eq!(marks(&s), want, "{what}");
+        }
+    }
+
+    /// Spend's allowance rule (port spec §2 `spend`): 1 px across the plot
+    /// at its height on the scale, `warn` at 0.75; the bars on the same
+    /// scale's top; none without one.
+    #[test]
+    fn the_allowance_is_ruled_across() {
+        let s = stack(vec![vec![Some(1.), Some(2.)]]);
+        let qs = plot_bars(A, &s, &BarScale { top: 4., ticks: Vec::new(), rule: Some(0.25) }, None, None, Reveal::default());
+        let rule = of(&qs, Pen::Warn);
+        assert_eq!(rule.len(), 1, "{qs:?}");
+        let q = rule[0];
+        assert_eq!((q.x, q.y, q.w, q.h, q.alpha), (A.x, (A.y + A.h * 0.75).round(), A.w, 1., 0.75));
+        let bars = of(&qs, Pen::Series(0));
+        assert_eq!(bars.iter().map(|b| b.h + 1.).collect::<Vec<_>>(), [30., 60.], "a quarter and half the plot, seam and all");
+        let qs = plot_bars(A, &s, &sc(&s, &[]), None, None, Reveal::default());
+        assert!(of(&qs, Pen::Warn).is_empty(), "no rule");
+    }
+
+    /// The pace plot with no projection known (B1-01, B1-05): the bricks,
+    /// the limit and the even pace, and no run, mark or label to a month's
+    /// end.
+    #[test]
+    fn no_projection_is_drawn_unknown() {
+        let m =
+            |projected| super::PaceIn { bricks: vec![vec![(0, 40.)], vec![(1, 60.)]], spent: 100., projected, limit: Some((300., 80.)) };
+        let (qs, labels) = super::pace(600., &m(Some(250.)));
+        let said = |l: &[super::Label]| l.iter().any(|l| l.text.starts_with("ON COURSE FOR") || l.text.starts_with("PROJECTED"));
+        assert!(said(&labels) && !of(&qs, Pen::Frame).is_empty());
+        let (none, labels) = super::pace(600., &m(None));
+        assert!(!said(&labels), "{labels:?}");
+        assert!(labels.iter().any(|l| l.text.starts_with("LIMIT")) && labels.iter().any(|l| l.text.starts_with("EVEN PACE")));
+        let runs = |qs: &[Quad]| qs.iter().filter(|q| (q.w, q.h) == (3., 6.)).count();
+        assert!(runs(&qs) > 0 && runs(&none) == 0, "no run to it");
+        assert_eq!(of(&none, Pen::Series(0)).len() + of(&none, Pen::Series(1)).len(), 2, "the bricks");
+    }
+
     #[test]
     fn no_paths_in_usage() {
         let (path, builder) = (concat!("paint", "_path"), concat!("Path", "Builder"));

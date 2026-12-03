@@ -59,6 +59,8 @@ mod key_clock_tests;
 #[path = "keys_tests.rs"]
 mod keys_tests;
 // The two readers of the OS's motion word: Linux's portal alone.
+#[path = "ledger_ui_tests.rs"]
+mod ledger_ui_tests;
 #[cfg(target_os = "linux")]
 #[path = "motion_owner_tests.rs"]
 mod motion_owner_tests;
