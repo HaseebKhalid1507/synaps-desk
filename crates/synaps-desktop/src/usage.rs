@@ -868,11 +868,16 @@ pub struct Line {
 }
 
 impl Stack {
-    /// Each line's readout label: its total, or (`latest`) its last day.
+    /// Each line's readout label: its total (of the days known; nothing
+    /// known, a dash), or (`latest`) its last known day.
     fn labeled(mut self, fmt: fn(f64) -> String, latest: bool) -> Self {
         for l in &mut self.series {
-            l.label =
-                if latest { l.values.iter().rev().flatten().next().map_or_else(|| NONE.to_string(), |v| fmt(*v)) } else { fmt(l.total) };
+            let last = l.values.iter().rev().flatten().next();
+            l.label = match last {
+                None => NONE.to_string(),
+                Some(v) if latest => fmt(*v),
+                Some(_) => fmt(l.total),
+            };
         }
         self
     }
@@ -1081,10 +1086,12 @@ impl Folded {
                 ..out
             };
         }
-        out.spend = f.by_host.series.iter().map(|l| pair(Some(l.color), l.key.clone(), money(l.total))).collect();
-        let total = (!f.by_host.series.is_empty()).then(|| f.by_host.series.iter().map(|l| l.total).sum());
+        out.spend = f.by_host.series.iter().map(|l| pair(Some(l.color), l.key.clone(), l.label.clone())).collect();
+        // Of the days known; nothing known (or no series): a dash.
+        let known = f.by_host.series.iter().any(|l| l.values.iter().any(Option::is_some));
+        let total = known.then(|| f.by_host.series.iter().map(|l| l.total).sum());
         out.spend.push(pair(None, "total", money_or(total)));
-        out.tokens = f.prompt.series.iter().map(|l| pair(Some(l.color), l.key.clone(), tokens(l.total as u64))).collect();
+        out.tokens = f.prompt.series.iter().map(|l| pair(Some(l.color), l.key.clone(), l.label.clone())).collect();
         out.tokens.push(pair(None, "output", s.tokens.output.map(tokens).unwrap_or_else(|| NONE.into())));
         out.cache = vec![pair(Some(0), "hit rate", f.hit.map(pct).unwrap_or_else(|| NONE.into()))];
         if let Some(n) = f.raw.cache.keepwarm.pings {
@@ -1204,8 +1211,9 @@ fn stack_of(spend: &Spend, keep: impl Fn(&str) -> bool, top: Option<usize>, colo
         .filter(|s| keep(&s.key))
         .map(|s| {
             let mut values = vec![None; days.len()];
+            // An explicit null stays unknown (a gap, a dash), never 0.
             for (d, v) in &s.points {
-                values[ix[d.as_str()]] = Some(v.unwrap_or(0.));
+                values[ix[d.as_str()]] = *v;
             }
             let total = values.iter().map(|v| v.unwrap_or(0.)).sum();
             Line { key: s.key.clone(), color: 0, values, total, label: String::new() }
@@ -1262,12 +1270,21 @@ impl Board {
         let role_total = |k: &str| by_role.series.iter().find(|l| l.key == k).map(|l| l.total);
         // Cache.
         let cd = &raw.cache.daily;
-        let sum = |f: fn(&CacheDay) -> Option<u64>| cd.iter().map(|d| f(d).unwrap_or(0)).sum::<u64>();
-        let (read, write, fresh) = (sum(|d| d.read), sum(|d| d.write), sum(|d| d.fresh_input));
-        let hit = (read + write + fresh > 0).then(|| 100. * read as f64 / (read + write + fresh) as f64);
+        // A sum of the days that said (none said: unknown).
+        let sum = |f: fn(&CacheDay) -> Option<u64>| {
+            let said: Vec<u64> = cd.iter().filter_map(f).collect();
+            (!said.is_empty()).then(|| said.iter().sum::<u64>())
+        };
+        // The hit rate of the days whose read, write and fresh input are
+        // all known: an unknown count is no miss.
+        let (read, all) = cd
+            .iter()
+            .filter_map(|d| Some((d.read?, d.read? + d.write? + d.fresh_input?)))
+            .fold((0u64, 0u64), |(r, a), (x, y)| (r + x, a + y));
+        let hit = (all > 0).then(|| 100. * read as f64 / all as f64);
         let cache_days: Vec<String> = cd.iter().map(|d| d.day.clone()).collect();
         let col = |key: &str, color: usize, f: fn(&CacheDay) -> Option<u64>| {
-            let values: Vec<Option<f64>> = cd.iter().map(|d| Some(f(d).unwrap_or(0) as f64)).collect();
+            let values: Vec<Option<f64>> = cd.iter().map(|d| f(d).map(|v| v as f64)).collect();
             Line { key: key.into(), color, total: values.iter().flatten().sum(), values, label: String::new() }
         };
         let prompt = Stack {
@@ -1481,7 +1498,7 @@ impl Board {
             legacy_until,
             releases,
             saved: (s.saved_by_cache, s.saved_by_cache_net),
-            writes: (Some(sum(|d| d.write_5m)), Some(sum(|d| d.write_1h)), Some(sum(|d| d.write_unknown))),
+            writes: (sum(|d| d.write_5m), sum(|d| d.write_1h), sum(|d| d.write_unknown)),
             keepwarm: raw.cache.keepwarm.clone(),
             misses: raw.cache.miss_reasons.iter().map(|m| (m.reason.clone().unwrap_or_else(|| "unknown".into()), m.count)).collect(),
             ttft_axes: Axes::log(&ttft, secs),
@@ -1544,7 +1561,7 @@ fn notes(host: Option<&str>, raw: &Raw, request_day: Option<&str>) -> Notes {
         } else if raw.cache.keepwarm.pings.is_none() {
             format!("{who}: no keep-warm or miss-reason data.")
         } else {
-            "Hit rate from cache.daily: Σ read / Σ (read + write + fresh input).".into()
+            "Hit rate from cache.daily: Σ read / Σ (read + write + fresh input), over the days that report all three.".into()
         },
         latency: if raw.latency.daily.is_empty() {
             format!("{who}: no request-level latency.")
