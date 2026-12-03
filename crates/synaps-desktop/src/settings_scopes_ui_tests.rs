@@ -45,7 +45,7 @@ fn pane(cx: &mut TestAppContext, pg: &Page) -> (f32, f32) {
 }
 
 /// The list's view, in the window.
-fn viewport(cx: &mut TestAppContext, pg: &Page) -> Bounds<Pixels> {
+pub(super) fn viewport(cx: &mut TestAppContext, pg: &Page) -> Bounds<Pixels> {
     pg.view.read_with(cx, |v, _| v.settings.view.borrow().as_ref().map(|s| s.list.viewport_bounds())).expect("Settings' list")
 }
 
@@ -72,13 +72,13 @@ fn scope_of(row: &str) -> &'static str {
 }
 
 /// How far the list is scrolled (px).
-fn scrolled(cx: &mut TestAppContext, pg: &Page) -> f32 {
+pub(super) fn scrolled(cx: &mut TestAppContext, pg: &Page) -> f32 {
     -pg.view.read_with(cx, |v, _| v.settings_scroll_y())
 }
 
 /// One frame drawn, `ms` on the motion clock alone first: a spring moves
 /// that far and holds.
-fn hold_at(cx: &mut TestAppContext, pg: &Page, ms: u64) {
+pub(super) fn hold_at(cx: &mut TestAppContext, pg: &Page, ms: u64) {
     pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + Duration::from_millis(ms)));
     cx.run_until_parked();
     cx.update_window(pg.w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
@@ -98,7 +98,7 @@ fn rest(cx: &mut TestAppContext, pg: &Page) {
 }
 
 /// The list `dy` px further down: one wheel event at `at`, drawn.
-fn wheel(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, dy: f32) {
+pub(super) fn wheel(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, dy: f32) {
     mouse(cx, w, at, false);
     let ev = ScrollEvent {
         position: at,
@@ -1285,7 +1285,7 @@ fn rows_seen(cx: &mut TestAppContext, pg: &Page) -> Vec<(String, Bounds<Pixels>)
 
 /// The jump as the list last laid out: gliding, its landing held, the
 /// room held (not "ready").
-fn jump_state(cx: &mut TestAppContext, pg: &Page) -> (bool, bool, bool) {
+pub(super) fn jump_state(cx: &mut TestAppContext, pg: &Page) -> (bool, bool, bool) {
     pg.view.read_with(cx, |v, _| v.settings.view.borrow().as_ref().expect("the list").jump_state())
 }
 

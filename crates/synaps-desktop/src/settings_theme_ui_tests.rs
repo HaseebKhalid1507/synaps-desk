@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use super::keys_tests::{press, repeat};
+use super::keys_tests::{down, press, repeat, up};
 use super::settings_continuity_tests::{
     NARROW, Page, changed, click, drawn, find, input, open_settings, page, painted, saved, wheel_to, window,
 };
@@ -847,19 +847,43 @@ fn the_grid_keeps_each_entry_in_its_cell_down_to_the_legal_minimum(cx: &mut Test
 }
 
 /// Exact colour… in `pg` (Ctrl K, Change accent…, Exact colour…): the
-/// hex field whole in the list's view, under the band, and what is typed
-/// in it, at each motion level, with nothing found, and with a find and a
-/// scope that hid the Accent row.
+/// hex field whole in the list's view, under the band, within the
+/// reveal's frames with the clock held ([`exact_enter`]) and still 1.5 s
+/// on, and what is typed in it, at each motion level, with nothing found,
+/// with a find and a scope that hid the Accent row, and with the list at
+/// its end, the row above the view: it comes in at the view's top, its
+/// field under it (Round 2's mutants R10 and R14: no case needed the
+/// reveal, the row's own scroll showed the field).
 fn exact_shows_the_field(cx: &mut TestAppContext, pg: &Page, what: &str) {
     let w = pg.w;
     for level in [Level::Off, Level::Reduced, Level::Full] {
         motion_level(cx, &pg.view, level);
-        for hide in ["", "bash", "scope Session"] {
+        for hide in ["", "bash", "scope Session", "below", "theme open"] {
             open_settings(cx, pg);
             match hide {
                 "scope Session" => {
                     find(cx, w, "");
                     click(cx, w, "settings-scope Session");
+                }
+                "below" => {
+                    use super::settings_scopes_ui_tests::{viewport, wheel};
+                    click(cx, w, "settings-scope All");
+                    find(cx, w, "");
+                    let vp = viewport(cx, pg);
+                    wheel(cx, w, vp.center(), 1_000_000.);
+                    assert!(!drawn(cx, w, "row app-accent"), "{what}, {level:?}: Accent's row above the view");
+                }
+                "theme open" => {
+                    // Theme's grid open above Accent, the list scrolled into
+                    // it: opening Accent closes it, so what the row's
+                    // scroll measured above Accent is gone as it lays out.
+                    click(cx, w, "settings-scope All");
+                    find(cx, w, "");
+                    wheel_to(cx, w, "theme-button");
+                    click(cx, w, "theme-button");
+                    let last = crate::palettes::THEMES[crate::palettes::THEMES.len() - 1].0;
+                    wheel_to(cx, w, &format!("theme-option {last}"));
+                    assert!(!drawn(cx, w, "theme-button"), "{what}, {level:?}: into Theme's grid, its button above the view");
                 }
                 q => {
                     click(cx, w, "settings-scope All");
@@ -868,16 +892,12 @@ fn exact_shows_the_field(cx: &mut TestAppContext, pg: &Page, what: &str) {
             }
             command(cx, pg, "Change accent…");
             type_in(cx, w, "exact");
-            press(cx, w, "enter");
-            wait(cx, w, &pg.view, 1_500);
             let case = format!("{what}, {level:?}, “{hide}”");
-            let view = super::settings_continuity_tests::in_view(cx, w).expect("the Settings list");
-            let field = painted(cx, w, "field-accent").unwrap_or_else(|| panic!("{case}: the hex field drawn"));
-            let shown = field.top() >= view.top() - px(0.5) && field.bottom() <= view.bottom() + px(0.5);
-            assert!(shown, "{case}: the field whole in the list's view, under the band: {field:?} in {view:?}");
+            exact_enter(cx, pg, &case);
+            wait(cx, w, &pg.view, 1_500);
+            field_in_view(cx, w, &format!("{case}, 1.5 s on"));
             type_in(cx, w, "#2bd47d");
-            let field = painted(cx, w, "field-accent").expect("the hex field");
-            assert!(field.top() >= view.top() - px(0.5) && field.bottom() <= view.bottom() + px(0.5), "{case}: typed, still in view");
+            field_in_view(cx, w, &format!("{case}, typed"));
             let typed = pg.view.read_with(cx, |v, cx| v.settings_input.read(cx).value().to_string());
             assert_eq!(typed, "#2bd47d", "{case}: what is typed, in it");
             press(cx, w, "escape");
@@ -895,8 +915,15 @@ fn exact_shows_the_field(cx: &mut TestAppContext, pg: &Page, what: &str) {
 /// head held at the top, the field under the view's foot.
 #[gpui_kit::test]
 fn exact_colour_shows_the_field_in_the_shortest_legal_pane(cx: &mut TestAppContext) {
+    let pg = shortest_pane(cx, "exact-short-pane");
+    exact_shows_the_field(cx, &pg, "320 × 240");
+}
+
+/// Two panes, the first the shortest legal one (320 × 240) and focused;
+/// Settings not open in either.
+fn shortest_pane(cx: &mut TestAppContext, name: &str) -> Page {
     use super::settings_scopes_ui_tests::{resize, split_page, split_to};
-    let pg = split_page(cx, "exact-short-pane", (1920., 1080.));
+    let pg = split_page(cx, name, (1920., 1080.));
     // The window as short as leaves the pane its legal least, 240.
     let mut h = crate::split::PANE_MIN_H + crate::chrome::TOP;
     for _ in 0..6 {
@@ -909,7 +936,140 @@ fn exact_colour_shows_the_field_in_the_shortest_legal_pane(cx: &mut TestAppConte
         h += crate::split::PANE_MIN_H - got;
     }
     assert_eq!(pg.view.read_with(cx, |v, _| v.view_height[0]), crate::split::PANE_MIN_H, "the shortest legal pane");
-    exact_shows_the_field(cx, &pg, "320 × 240");
+    pg
+}
+
+/// Enter on Exact colour…: the field laid out in the frame that draws it;
+/// then frames alone, the clock held, and the field whole in view under
+/// the band within the reveal's passes, each a frame
+/// ([`crate::settings_view::REVEAL_PASSES`]), never waiting on a frame
+/// something else asks for. Added with Round 2's mutants (R10, R14).
+fn exact_enter(cx: &mut TestAppContext, pg: &Page, case: &str) {
+    down(cx, pg.w, "enter");
+    // In the frame Exact colour… draws, the field laid out: the row's own
+    // scroll brought it in, on every route (what the reveal measures from;
+    // none needs the row brought in again, Round 2's R11).
+    assert!(painted(cx, pg.w, "field-accent").is_some(), "{case}: the field laid out in Exact colour…'s own frame");
+    up(cx, pg.w, "enter");
+    settle(cx, pg.w, usize::from(crate::settings_view::REVEAL_PASSES));
+    crate::app::next_press();
+    field_in_view(cx, pg.w, &format!("{case}, its frames"));
+}
+
+/// The hex field drawn whole in the list's view, under the band.
+fn field_in_view(cx: &mut TestAppContext, w: AnyWindowHandle, case: &str) {
+    let view = super::settings_continuity_tests::in_view(cx, w).expect("the Settings list");
+    let field = painted(cx, w, "field-accent").unwrap_or_else(|| panic!("{case}: the hex field drawn"));
+    let shown = field.top() >= view.top() - px(0.5) && field.bottom() <= view.bottom() + px(0.5);
+    assert!(shown, "{case}: the field whole in the list's view, under the band: {field:?} in {view:?}");
+}
+
+/// Exact colour… where the list measured nothing of what is between its
+/// view and the Accent row, so the row's scroll is a guess: Settings never
+/// drawn (its list never laid out, no height), in the shortest pane and a
+/// short window; and drawn, then the window narrowed (GPUI forgets every
+/// height at a new width, the rows off the view then a mean). The field is
+/// laid out in the frame Exact colour… draws, and in view ([`exact_enter`]).
+/// Added with Round 2's mutants (R11: no route needs the row brought in
+/// again).
+#[gpui_kit::test]
+fn exact_colour_shows_the_field_where_the_list_measured_nothing(cx: &mut TestAppContext) {
+    use super::settings_scopes_ui_tests::resize;
+    for (what, pane) in [("320 × 240, never drawn", Some(true)), ("1440 × 480, never drawn", Some(false)), ("1440 → 820, narrowed", None)]
+    {
+        let pg = if pane == Some(true) {
+            // Sized with Settings in it; its tab closed, its view goes
+            // with it (no Settings tab, no view: PLAN §3.6).
+            let pg = shortest_pane(cx, "exact-cold-pane");
+            pg.view.update(cx, |v, cx| v.tab_act(crate::app::TabKey::Close, cx));
+            settle(cx, pg.w, 8);
+            assert_eq!(pg.view.read_with(cx, |v, _| v.reading_order().len()), 2, "{what}: still two panes");
+            pg
+        } else {
+            window(cx, if pane.is_some() { "exact-cold-window" } else { "exact-narrowed" }, (1440., 480.))
+        };
+        motion_level(cx, &pg.view, Level::Off);
+        if pane.is_some() {
+            let cold = pg
+                .view
+                .read_with(cx, |v, _| v.settings.view.borrow().as_ref().is_none_or(|s| s.list.viewport_bounds().size.height == px(0.)));
+            assert!(cold, "{what}: Settings' list never laid out");
+        } else {
+            open_settings(cx, &pg);
+            resize(cx, &pg, (820., 480.));
+        }
+        command(cx, &pg, "Change accent…");
+        type_in(cx, pg.w, "exact");
+        exact_enter(cx, &pg, what);
+        if pane == Some(true) {
+            let h = pg.view.read_with(cx, |v, _| v.view_height[0]);
+            assert_eq!(h, crate::split::PANE_MIN_H, "{what}: Settings in the short pane");
+        }
+        type_in(cx, pg.w, "#2bd47d");
+        let typed = pg.view.read_with(cx, |v, cx| v.settings_input.read(cx).value().to_string());
+        assert_eq!(typed, "#2bd47d", "{what}: what is typed, in it");
+    }
+}
+
+/// Exact colour… while a jump is on its way (Full: a click on Plugins in
+/// the tree, far past Look, just started) stops it, and a jump landed
+/// (Off: on Look, its landing held) lets it go: nothing of the jump left,
+/// and the field in view once the glide would have landed. Accent's row
+/// on the view as it is chosen, so bringing the row in moves nothing, and
+/// nothing but the stop ends the jump (the list moved off a glide's step
+/// or a landing's head would). Added with Round 2's mutants (R12: the
+/// glide went on and carried the list to Plugins).
+#[gpui_kit::test]
+fn exact_colour_stops_a_jump_on_its_way(cx: &mut TestAppContext) {
+    use super::settings_scopes_ui_tests::{hold_at, jump_state, scrolled};
+    let pg = window(cx, "exact-glide", (1440., 1080.));
+    let w = pg.w;
+    for (level, to) in [(Level::Full, "Connection › Plugins"), (Level::Off, "This app › Look")] {
+        motion_level(cx, &pg.view, level);
+        open_settings(cx, &pg);
+        click(cx, w, "settings-scope All");
+        find(cx, w, "");
+        let from = scrolled(cx, &pg);
+        click(cx, w, &format!("settings-tree {to}"));
+        if level == Level::Full {
+            // A millisecond at a time until the list's top is past its
+            // first item, Accent still on the view.
+            let top = |cx: &mut TestAppContext| {
+                pg.view.read_with(cx, |v, _| v.settings.view.borrow().as_ref().map_or(0, |s| s.list.logical_scroll_top().item_ix))
+            };
+            for _ in 0..400 {
+                if top(cx) >= 1 {
+                    break;
+                }
+                hold_at(cx, &pg, 1);
+            }
+            assert!(top(cx) >= 1 && scrolled(cx, &pg) > from, "{level:?}: on its way to {to}, past the list's first item");
+        }
+        let jump = (level == Level::Full, true, true);
+        assert_eq!(jump_state(cx, &pg), jump, "{level:?}: the jump, before Ctrl K");
+        command(cx, &pg, "Change accent…");
+        type_in(cx, w, "exact");
+        assert_eq!(jump_state(cx, &pg), jump, "{level:?}: the jump, as Exact colour… is chosen");
+        // Accent's row whole on the view: bringing it in moves nothing, so
+        // nothing but Exact colour…'s own stop ends the jump.
+        let view = super::settings_continuity_tests::in_view(cx, w).expect("the Settings list");
+        let row = painted(cx, w, "row app-accent").expect("Accent's row drawn");
+        assert!(row.top() >= view.top() && row.bottom() <= view.bottom(), "{level:?}: Accent's row whole on the view: {row:?} in {view:?}");
+        let at = scrolled(cx, &pg);
+        exact_enter(cx, &pg, &format!("{level:?}, a jump to {to}"));
+        assert!((scrolled(cx, &pg) - at).abs() < 0.5, "{level:?}: the list where it was: {at} → {}", scrolled(cx, &pg));
+        // Past when the glide would have landed.
+        wait(cx, w, &pg.view, 1_500);
+        field_in_view(cx, w, &format!("{level:?}, a jump to {to}, 1.5 s on"));
+        assert!((scrolled(cx, &pg) - at).abs() < 0.5, "{level:?}: 1.5 s on, still where it was: {at} → {}", scrolled(cx, &pg));
+        assert_eq!(jump_state(cx, &pg), (false, false, false), "{level:?}: nothing of the jump left");
+        press(cx, w, "escape");
+        pg.view.update(cx, |v, cx| {
+            v.settings_close();
+            cx.notify();
+        });
+        settle(cx, w, 8);
+    }
 }
 
 /// Shady #151 R1 11a-02: and in a short window, one pane.

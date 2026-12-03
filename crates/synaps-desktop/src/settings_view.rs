@@ -70,7 +70,7 @@ fn band_pins(h: f32) -> bool {
 }
 
 /// Exact colour…'s reveal: how many frames it may take ([`SettingsView::reveal_field`]).
-const REVEAL_PASSES: u8 = 6;
+pub(crate) const REVEAL_PASSES: u8 = 6;
 /// What the list lays out past its viewport, each way.
 const OVERDRAW: f32 = 120.;
 
