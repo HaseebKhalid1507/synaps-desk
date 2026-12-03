@@ -25,6 +25,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::AppView;
@@ -38,7 +39,6 @@ pub(crate) struct Shell {
     beat: Entity<BeatLayer>,
     stats: Entity<crate::rail_stats::RailStats>,
     slot: Rc<crate::rail_stats::Slot>,
-    live: Entity<crate::usage_live_view::LiveBand>,
     fx: Rc<Motion>,
 }
 
@@ -76,6 +76,10 @@ impl Render for Shell {
         )
         .absolute()
         .size_0();
+        let live = {
+            let a = self.app.read(cx);
+            a.usage_live.clone().filter(|_| a.visible_on_screen(crate::tabs::Kind::Usage))
+        };
         let shell = div()
             .relative()
             .size_full()
@@ -86,8 +90,9 @@ impl Render for Shell {
             .child(crate::rail_stats::port(&self.stats, &self.slot))
             // Usage's Live now, over the place its pane keeps: a deferred
             // draw after the pane's own ([`z::APART`], in the order
-            // deferred), under the beat layer.
-            .child(deferred(crate::usage_live_view::port(&self.live, &self.fx)).with_priority(z::APART));
+            // deferred), under the beat layer; only while Usage is on
+            // screen (its view made when Usage first shows).
+            .when_some(live, |d, live| d.child(deferred(crate::usage_live_view::port(&live, &self.fx)).with_priority(z::APART)));
         // Tests: an element's handler, painted after the meter's
         // (`motion::probe_input`).
         #[cfg(test)]
@@ -171,10 +176,7 @@ pub(crate) fn open_window(
         let slot = app.read(cx).stats_slot.clone();
         let stats = cx.new(|cx| crate::rail_stats::RailStats::new(&app, slot.clone(), cx));
         app.update(cx, |v, _| v.rail_stats = Some(stats.clone()));
-        let place = app.read(cx).live_place.clone();
-        let live = cx.new(|_| crate::usage_live_view::LiveBand::new(app.downgrade(), place));
-        app.update(cx, |v, _| v.usage_live = Some(live.clone()));
-        cx.new(|_| Shell { app, beat, stats, slot, live, fx })
+        cx.new(|_| Shell { app, beat, stats, slot, fx })
     })?;
     Ok((window, built.expect("open_window ran its build closure")))
 }

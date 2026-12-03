@@ -2513,8 +2513,9 @@ pub struct AppView {
     pub(crate) stats_slot: Rc<crate::rail_stats::Slot>,
     pub(crate) stats_ui: crate::rail_stats::Ui,
     /// Usage's Live now ([`crate::usage_live_view::LiveBand`]): its view,
-    /// drawn by the window's root (`None` until the window has one), and
-    /// the place the Usage pane keeps for it.
+    /// drawn by the window's root while Usage is on screen (`None` until
+    /// Usage first shows: `AppView::view_shown`), and the place the Usage
+    /// pane keeps for it.
     pub(crate) usage_live: Option<Entity<crate::usage_live_view::LiveBand>>,
     pub(crate) live_place: Rc<crate::usage_live_view::Place>,
     /// The Prompt cache section's state as last drawn, for its store, the
@@ -10645,6 +10646,9 @@ impl Render for AppView {
         // Usage on screen, none.
         if !self.visible_on_screen(crate::tabs::Kind::Usage) {
             self.live_place.clear();
+            // Not drawn (the root draws it only with Usage on screen): none
+            // of its glyphs for the layer.
+            self.fx.apart_gone();
         }
         self.display_w(fonts::label::NOW, fonts::size::D_S, window);
         // Tests: every change to the rail's stores asked for its write

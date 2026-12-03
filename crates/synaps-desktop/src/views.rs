@@ -1325,6 +1325,12 @@ impl AppView {
             }
         }
         if self.visible_on_screen(Kind::Usage) {
+            // Live now's view, made as Usage first shows (a window that
+            // never shows Usage has none: the root draws it only then).
+            if self.usage_live.is_none() {
+                let (me, place) = (cx.entity().downgrade(), self.live_place.clone());
+                self.usage_live = Some(cx.new(|_| crate::usage_live_view::LiveBand::new(me, place)));
+            }
             let stale = self.usage.fetched.is_none_or(|t| t.elapsed() >= POLL);
             if stale || self.usage.board.is_none() {
                 self.usage_load(cx);
