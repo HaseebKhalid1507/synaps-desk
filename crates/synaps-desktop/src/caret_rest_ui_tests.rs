@@ -237,6 +237,34 @@ fn settings_hex_caret_rests_then_wakes(cx: &mut TestAppContext) {
     blinks_then_rests(cx, w, view, Wake::Edit, 0, "the accent's hex field, a key");
 }
 
+/// Usage's limit field, opened by Budget's button. (Each case its own
+/// window: Usage reads the store again every minute it is on screen, a
+/// frame of its own, so a case ends inside the window's first minute.)
+fn usage_limit(cx: &mut TestAppContext, name: &str) -> super::settings_continuity_tests::Page {
+    let pg = super::usage_ui_tests::usage(cx, name, 1640.);
+    click(cx, pg.w, "usage-budget-edit S E T   A   L I M I T");
+    let limit = pg.view.read_with(cx, |v, _| v.limit_input.clone());
+    assert!(keys(cx, pg.w, &limit), "the limit field has the keys");
+    pg
+}
+
+/// Usage's limit field: opened (clicked, under the pointer: the frames the
+/// accent's hex field draws as its focus comes, clicked).
+#[gpui_kit::test]
+fn usage_limit_caret_rests_then_wakes(cx: &mut TestAppContext) {
+    let pg = usage_limit(cx, "caret-limit");
+    blinks_then_rests(cx, pg.w, &pg.view, Wake::Focus, SETTINGS_EXTRA, "Usage's limit field, opened");
+}
+
+/// Usage's limit field: a key, as it opens (the click's frames still to
+/// draw).
+#[gpui_kit::test]
+fn usage_limit_typed_caret_rests_then_wakes(cx: &mut TestAppContext) {
+    let pg = usage_limit(cx, "caret-limit-typed");
+    type_in(cx, pg.w, "7");
+    blinks_then_rests(cx, pg.w, &pg.view, Wake::Edit, SETTINGS_EXTRA, "Usage's limit field, a key");
+}
+
 // ── the window's own fields ───────────────────────────────────────────
 
 /// The composer: focused, a key typed.
@@ -535,12 +563,14 @@ const FIELDS: &[(&str, &str, &str, usize, Shown)] = &[
         "app.rs",
         "new",
         "InputState::new(",
-        6,
+        7,
         Shown::By(&[
             "the_rails_find_caret_rests_then_wakes",
             "the_palettes_caret_rests_then_wakes",
             "the_rename_rows_caret_rests_then_wakes",
             "settings_hex_caret_rests_then_wakes",
+            "usage_limit_caret_rests_then_wakes",
+            "usage_limit_typed_caret_rests_then_wakes",
             "settings_find_caret_rests_then_wakes",
             "settings_value_caret_rests_then_wakes",
         ]),
@@ -591,6 +621,13 @@ const FIELDS: &[(&str, &str, &str, usize, Shown)] = &[
     ),
     ("settings_controls.rs", "field", "Input::new(", 1, Shown::By(&["settings_value_caret_rests_then_wakes"])),
     ("settings_view.rs", "settings_head", "Input::new(", 1, Shown::By(&["settings_find_caret_rests_then_wakes"])),
+    (
+        "usage_view.rs",
+        "limit_edit",
+        "Input::new(",
+        1,
+        Shown::By(&["usage_limit_caret_rests_then_wakes", "usage_limit_typed_caret_rests_then_wakes"]),
+    ),
 ];
 
 /// The kit's modules and items the desk names (`gpui_kit::component::…`,
