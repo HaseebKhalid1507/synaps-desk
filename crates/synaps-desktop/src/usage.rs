@@ -1658,6 +1658,16 @@ pub struct Pace {
     pub state: PaceState,
 }
 
+impl Pace {
+    /// What the allowance's figure is said to be.
+    pub fn allowance_said(&self) -> &'static str {
+        match self.allowance {
+            Some(_) => "to end under the limit",
+            None => "spend not known",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaceState {
     Under,
@@ -1749,6 +1759,11 @@ impl Month {
             1 => "the last day's pace".into(),
             n => format!("the last {n} days' pace"),
         }
+    }
+
+    /// What the projection goes on, for Budget's note.
+    pub fn basis(&self) -> String {
+        "the projection carries the last seven full days on.".into()
     }
 
     /// Its title on Budget's band.
@@ -2720,6 +2735,66 @@ mod tests {
         }
         let m = at(2027, 1, 1);
         assert_eq!((m.name, m.dom, m.sample, m.projected), ("January", 1, 0, None), "December's days are not January's");
+    }
+
+    /// Budget's note says what the projection goes on (Shady R2 P3): the
+    /// full days there are, as the forecast says them, or why there is
+    /// none.
+    #[test]
+    fn the_note_says_the_days_the_projection_goes_on() {
+        let spend = |today: &str, null: Option<&str>| -> Spend {
+            let mut points = Vec::new();
+            let mut d = days_from_civil(2026, 12, 1);
+            loop {
+                let (y, m, dd) = civil(d);
+                let day = format!("{y:04}-{m:02}-{dd:02}");
+                if day.as_str() > today {
+                    break;
+                }
+                let v = if Some(day.as_str()) == null { None } else { Some(100.) };
+                points.push((day.clone(), v));
+                d += 1;
+            }
+            serde_json::from_value(serde_json::json!({"series": [{"key": "avante", "points": points}]})).unwrap()
+        };
+        let at = |d: u32, null: Option<&str>| {
+            let today = format!("2026-12-{d:02}");
+            Month::of(&spend(&today, null), (days_from_civil(2026, 12, d) * 86_400 + 17 * 3600) * 1000, |_| 0)
+        };
+        for (d, said) in [
+            (1, "no full day yet, so no projection."),
+            (2, "the projection runs at the last day's pace."),
+            (4, "the projection runs at the last 3 days' pace."),
+            (7, "the projection runs at the last 6 days' pace."),
+            (20, "the projection runs at the last 7 days' pace."),
+        ] {
+            assert_eq!(at(d, None).basis(), said, "Dec {d}");
+        }
+        assert_eq!(at(20, Some("2026-12-03")).basis(), "some spend not known, so no projection.");
+        assert_eq!(at(1, Some("2026-12-01")).basis(), "spend not known, so no projection.");
+    }
+
+    /// The allowance says what it is (Shady R2 P3): what a day may cost to
+    /// end under the limit; once the month is at the limit or past it, no
+    /// promise.
+    #[test]
+    fn the_allowance_says_what_it_is() {
+        let points: Vec<(String, Option<f64>)> = (1..=14).map(|d| (format!("2026-11-{d:02}"), Some(100.))).collect();
+        let spend: Spend = serde_json::from_value(serde_json::json!({"series": [{"key": "avante", "points": points}]})).unwrap();
+        let m = Month::of(&spend, (days_from_civil(2026, 11, 14) * 86_400 + 17 * 3600) * 1000, |_| 0);
+        assert_eq!(m.spent, Some(1400.));
+        let p = m.pace(Some(7000.)).unwrap();
+        assert!(p.allowance.unwrap() > 0.);
+        assert_eq!(p.allowance_said(), "to end under the limit");
+        let p = m.pace(Some(1000.)).unwrap();
+        assert_eq!((p.state, p.allowance), (PaceState::Over, Some(0.)));
+        assert_eq!(p.allowance_said(), "limit passed", "past it: no promise");
+        let p = m.pace(Some(1400.)).unwrap();
+        assert_eq!(p.allowance, Some(0.));
+        assert_eq!(p.allowance_said(), "limit reached", "at it: none left, and not under");
+        let mut p = m.pace(Some(7000.)).unwrap();
+        p.allowance = None;
+        assert_eq!(p.allowance_said(), "spend not known");
     }
 
     /// How much of today has gone runs on with the clock across a change of

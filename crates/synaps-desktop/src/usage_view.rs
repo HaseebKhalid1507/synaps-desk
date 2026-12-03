@@ -1004,7 +1004,7 @@ impl AppView {
                 .gap(px(12.))
                 .child(head)
                 .when_some(parts.controls, |d, c| d.child(c))
-                .when_some(parts.note, |d, n| d.child(note(n, p)));
+                .when_some(parts.note, |d, n| d.child(note(n.clone(), p).debug_selector(move || format!("usage-note {}={n}", id.key()))));
             out.child(
                 h_flex()
                     .w_full()
@@ -1461,11 +1461,8 @@ impl AppView {
         ];
         let over = pace.as_ref().zip(m.projected).is_some_and(|(x, v)| v > x.limit);
         if let Some(x) = &pace {
-            let (value, note) = match x.allowance {
-                Some(a) => (format!("{}/day", usage::money(a)), "to end under the limit"),
-                None => (NONE.into(), "spend not known"),
-            };
-            facts.push(fact("allowance", value, note.into(), false));
+            let value = x.allowance.map_or_else(|| NONE.into(), |a| format!("{}/day", usage::money(a)));
+            facts.push(fact("allowance", value, x.allowance_said().into(), false));
         }
         let ends = match (&pace, m.projected) {
             (_, None) if m.spent.is_none() => "spend not known".into(),
@@ -1482,8 +1479,10 @@ impl AppView {
         facts.push(fact(if over { "projected" } else { "on course for" }, projected, ends, over));
         let (n, w) = if lay.narrow { across(lay.aside_inner(), 118., 4) } else { across(lay.aside_inner(), 0., 2) };
         let aside = rows(facts, n, w, 12.);
-        let note = "For all hosts, at list price (compaction calls are not in the api-log). A brick is a day, split by host; \
-                    the projection carries the last seven full days on.";
+        let note = format!(
+            "For all hosts, at list price (compaction calls are not in the api-log). A brick is a day, split by host; {}",
+            m.basis()
+        );
 
         Parts { controls: Some(controls), note: Some(note.into()), body, aside: Some(aside.into_any_element()) }
     }

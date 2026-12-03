@@ -829,6 +829,36 @@ fn an_unknown_month_reads_as_dashes(cx: &mut TestAppContext) {
     }
 }
 
+/// Budget's note says the full days the projection goes on, as many as
+/// there are, or why there is none (Shady R2 P3); past the limit the
+/// allowance makes no promise.
+#[gpui_kit::test]
+fn budget_says_what_its_figures_go_on(cx: &mut TestAppContext) {
+    let pg = usage(cx, "r3-budget-words", 1640.);
+    let w = pg.w;
+    let note = |end: &str| {
+        format!(
+            "usage-note budget=For all hosts, at list price (compaction calls are not in the api-log). A brick is a day, split by host; {end}"
+        )
+    };
+    assert!(seen(cx, w, &note("the projection runs at the last 7 days' pace.")).is_some(), "the 14th: seven full days");
+    let day = |d: i64| crate::usage::month_from(NOW) + (d - 1) * 86_400_000 + 17 * 3_600_000;
+    set_board(cx, &pg, crate::usage::Board::build(&fixture_raw(), None, Range::D30, day(4)));
+    assert!(seen(cx, w, &note("the projection runs at the last 3 days' pace.")).is_some(), "the 4th: three");
+    assert!(seen(cx, w, &note("the projection carries the last seven full days on.")).is_none());
+    set_board(cx, &pg, crate::usage::Board::build(&fixture_raw(), None, Range::D30, day(1)));
+    assert!(seen(cx, w, &note("no full day yet, so no projection.")).is_some(), "the 1st: none");
+    // Past the limit: $0 a day, and no promise of ending under it.
+    set_board(cx, &pg, crate::usage::Board::build(&fixture_raw(), None, Range::D30, NOW));
+    set_limit(cx, &pg, Some(500));
+    assert!(seen(cx, w, "usage-budget-state over the limit").is_some());
+    assert!(seen(cx, w, "usage-fact allowance=$0.00/day").is_some());
+    assert!(seen(cx, w, "usage-fact-note allowance=limit passed").is_some(), "past it");
+    assert!(seen(cx, w, "usage-fact-note allowance=to end under the limit").is_none(), "no promise");
+    set_limit(cx, &pg, Some(7000));
+    assert!(seen(cx, w, "usage-fact-note allowance=to end under the limit").is_some(), "under it, the promise holds");
+}
+
 /// Budget's burn is every host's whatever the host chosen (B1-02), as its
 /// month is; Spend's is the host's. ALL, then bella, then jade (whose own
 /// burn is not known), each the demo's load.
