@@ -131,6 +131,9 @@ pub(crate) enum Choose {
     /// Follow the Synaps config (no theme picked).
     Follow,
     Theme(&'static str),
+    /// The theme bound now, picked and none of the 20 (a `themes/` file):
+    /// its own row, kept as it is (Shady #151 R1 11a-03).
+    Kept,
     /// An accent; `None`: the theme's own.
     Accent(Option<u32>),
     /// Exact colour…: Settings › Accent, its hex field focused.
@@ -157,6 +160,9 @@ pub(crate) struct Preview {
     pub follows: bool,
     pub accent: Option<u32>,
     pub tab: Option<u64>,
+    /// The row that is the binding (`current`): Enter on it keeps it and
+    /// writes nothing (Shady #151 R1 11a-03).
+    pub on: Choose,
 }
 
 /// A row's lead glyph: a session's state, a worker's, or none.
@@ -756,7 +762,7 @@ pub(crate) fn chips(raw: &crate::palettes::Raw) -> [u32; 3] {
 /// Change theme…'s rows: Follow the Synaps config (the theme it shows,
 /// `config`), then the 20, each with its three colours; `on`, the current
 /// choice, says so.
-fn theme_rows(config: &str, raw: &crate::palettes::Raw, on: Choose) -> Vec<Entry> {
+fn theme_rows(config: &str, raw: &crate::palettes::Raw, on: Choose, kept: Option<(&str, &crate::palettes::Raw)>) -> Vec<Entry> {
     let mut e = Entry::new(Group::Themes, Act::Choose(Choose::Follow), "Follow the Synaps config");
     e.meta = format!("now {config}").into();
     e.lead = Lead::Chips(chips(raw));
@@ -766,6 +772,13 @@ fn theme_rows(config: &str, raw: &crate::palettes::Raw, on: Choose) -> Vec<Entry
         e.mono = true;
         e.lead = Lead::Chips(chips(raw));
         e.rank = 1 + i as u32;
+        rows.push(e);
+    }
+    // The theme bound now, none of the 20: its own row after them, as an
+    // exact accent's after the presets.
+    if let Some((name, raw)) = kept {
+        let mut e = Entry::new(Group::Themes, Act::Choose(Choose::Kept), SharedString::from(name.to_string()));
+        (e.mono, e.lead, e.rank) = (true, Lead::Chips(chips(raw)), 1 + crate::palettes::THEMES.len() as u32);
         rows.push(e);
     }
     current(rows, on)
@@ -1113,9 +1126,14 @@ impl AppView {
             return;
         }
         // A pick in one commits (not Exact colour…, which puts it back):
-        // the binding is no longer to be put back as it closes.
+        // the binding is no longer to be put back as it closes. The row
+        // that is the binding commits nothing: it is put back as it closes,
+        // and nothing is written (Shady #151 R1 11a-03).
+        let current = self.preview.as_ref().map(|pv| Act::Choose(pv.on));
+        let kept = current.as_ref() == Some(&e.act);
         if let Act::Choose(c) = e.act
             && c != Choose::Exact
+            && !kept
         {
             self.preview = None;
         }
@@ -1181,6 +1199,7 @@ impl AppView {
             Act::Engine(name) => {
                 self.run_command(name, arg);
             }
+            Act::Choose(_) if kept => {}
             Act::Choose(c) => self.choose(c, window, cx),
         }
         cx.notify();
@@ -1191,26 +1210,30 @@ impl AppView {
     /// back (PLAN §1.10). A preview starts as the selection moves.
     fn palette_choose(&mut self, what: Previewing, window: &mut Window, cx: &mut Context<Self>) {
         let c = &cx.global::<crate::theme::Scheme>().choice;
-        let pv = Preview {
+        let mut pv = Preview {
             what,
             theme: c.theme.clone(),
             raw: c.raw,
             follows: self.theme_follows_config,
             accent: c.accent,
             tab: self.model.tabs.visible().map(|t| t.id),
+            on: Choose::Follow,
         };
         let (rows, on) = match what {
             Previewing::Theme => {
-                let (name, raw) = self.config_choice();
-                self.config_theme = name.clone().into();
+                let (name, raw) = self.read_config_choice();
+                // The binding, never collapsed into Follow: a picked theme
+                // none of the 20 is its own row (Shady #151 R1 11a-03).
                 let on = match pv.follows {
                     true => Choose::Follow,
-                    false => crate::palettes::THEMES.iter().find(|t| t.0 == pv.theme).map_or(Choose::Follow, |t| Choose::Theme(t.0)),
+                    false => crate::palettes::THEMES.iter().find(|t| t.0 == pv.theme).map_or(Choose::Kept, |t| Choose::Theme(t.0)),
                 };
-                (theme_rows(&name, &raw, on), on)
+                let kept = (on == Choose::Kept).then_some((pv.theme.as_str(), &pv.raw));
+                (theme_rows(&name, &raw, on, kept), on)
             }
             Previewing::Accent => (accent_rows(pv.raw.prompt_fg, pv.accent), Choose::Accent(pv.accent)),
         };
+        pv.on = on;
         self.preview = Some(pv);
         if let Some(p) = self.palette.as_mut() {
             p.open_sub(rows, &Act::Choose(on));
@@ -1239,9 +1262,10 @@ impl AppView {
     /// shown across the window: painted, not chosen or saved.
     pub(crate) fn preview_selected(&mut self, cx: &mut Context<Self>) {
         let Some(pv) = self.preview.as_ref() else { return };
-        let accent = pv.accent;
+        let (accent, kept) = (pv.accent, (pv.theme.clone(), pv.raw));
         let Some(Act::Choose(c)) = self.palette.as_ref().and_then(|p| p.selected()).map(|e| e.act.clone()) else { return };
         match c {
+            Choose::Kept => crate::app::paint_theme(kept.0, kept.1, cx),
             Choose::Follow => {
                 let (name, raw) = self.config_choice();
                 crate::app::paint_theme(name, raw, cx);
@@ -1262,8 +1286,7 @@ impl AppView {
     fn put_back(&mut self, pv: Preview, cx: &mut Context<Self>) {
         match pv.what {
             Previewing::Theme if pv.follows => {
-                let (name, raw) = self.config_choice();
-                self.config_theme = name.clone().into();
+                let (name, raw) = self.read_config_choice();
                 crate::app::paint_theme(name, raw, cx);
             }
             Previewing::Theme => crate::app::paint_theme(pv.theme, pv.raw, cx),
@@ -1279,6 +1302,8 @@ impl AppView {
         match c {
             Choose::Follow => self.follow_config(cx),
             Choose::Theme(name) => self.set_theme(name, cx),
+            // The binding as it is: nothing to write.
+            Choose::Kept => {}
             Choose::Accent(a) => self.set_accent(a, cx),
             Choose::Exact => self.settings_accent_field(window, cx),
         }

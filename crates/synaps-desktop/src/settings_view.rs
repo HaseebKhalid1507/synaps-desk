@@ -59,6 +59,18 @@ pub(crate) const CONTROL: f32 = 240.;
 const BAND: f32 = 36.;
 /// A tree entry's height.
 const ENTRY: f32 = 28.;
+/// A row's least height.
+const ROW_MIN: f32 = 56.;
+/// The sticky band pins only over a list `h` px tall that shows a row's
+/// least height under it. Shorter (the shortest legal pane: 58 px of list
+/// at 320 × 240), it would leave 22 px of a 28 px field (Shady #151 R1
+/// 11a-02); the head's crumb menu, or the tree, says where the list is.
+fn band_pins(h: f32) -> bool {
+    h >= BAND + ROW_MIN
+}
+
+/// Exact colour…'s reveal: how many frames it may take ([`SettingsView::reveal_field`]).
+const REVEAL_PASSES: u8 = 6;
 /// What the list lays out past its viewport, each way.
 const OVERDRAW: f32 = 120.;
 
@@ -85,6 +97,8 @@ const ACCENT_REFUSED: &str = "not a colour: use #RRGGBB";
 
 /// Theme's grid (PR 11a): two columns, each at most this wide.
 const GRID_CELL: f32 = 220.;
+/// Follow's words in the grid, whole in its tooltip.
+const FOLLOW_WORDS: &str = "Follow the Synaps config";
 
 /// A write's words (a value on its way, or the refusal) are cut past this.
 pub(crate) const WRITE_MAX: usize = 256;
@@ -312,6 +326,12 @@ pub(crate) struct SettingsView {
     hint: Cell<(f32, f32)>,
     /// A row's guess in the form last drawn ([`Geo::row_guess`]).
     row: Cell<f32>,
+    /// Exact colour…'s reveal ([`SettingsView::reveal_field`]): the
+    /// passes left (0: none), the row's item, and where the field being
+    /// edited was laid out in this frame (its own prepaint sets it).
+    reveal: Cell<u8>,
+    reveal_row: Cell<usize>,
+    pub(crate) field_at: Cell<Option<Bounds<Pixels>>>,
     /// Tests: each row's help as it was last drawn, its text and its hit
     /// runs, by key; kept once a test asks (`Some`).
     #[cfg(test)]
@@ -398,6 +418,9 @@ impl SettingsView {
             held,
             hint: Cell::new((0., f32::NAN)),
             row: Cell::new(88.),
+            reveal: Cell::new(0),
+            reveal_row: Cell::new(usize::MAX),
+            field_at: Cell::new(None),
             #[cfg(test)]
             helps: RefCell::default(),
         }
@@ -504,6 +527,42 @@ impl SettingsView {
         changed
     }
 
+    /// Exact colour…'s reveal (Shady #151 R1 11a-02), after the list's
+    /// layout: the field being edited, laid out in this frame, scrolled to
+    /// as little as shows it whole in the list's view under the band (as
+    /// the Ledger's [`crate::usage::reveal`], #147 Round 3); its row not
+    /// laid out (far off), the row brought into view first. A few passes
+    /// at most, each in a frame of its own. `true`: the list moved, to be
+    /// drawn again.
+    fn reveal_field(&self) -> bool {
+        let left = self.reveal.get();
+        if left == 0 {
+            return false;
+        }
+        self.reveal.set(left - 1);
+        let view = self.list.viewport_bounds();
+        let Some(at) = self.field_at.take() else {
+            let ix = self.reveal_row.get();
+            if ix < self.list.item_count() {
+                self.list.scroll_to_reveal_item(ix);
+            }
+            return left > 1;
+        };
+        // From the view's top, under the band (where it pins), and its
+        // height there.
+        let band = if band_pins(f32::from(view.size.height)) { BAND } else { 0. };
+        let top = f32::from(at.top() - view.top()) - band;
+        let bottom = f32::from(at.bottom() - view.top()) - band;
+        let room = f32::from(view.size.height) - band;
+        let by = if top < 0. { top } else { (bottom - room).max(0.).min(top) };
+        if by.abs() < 0.5 {
+            self.reveal.set(0);
+            return false;
+        }
+        self.list.scroll_by(px(by));
+        true
+    }
+
     /// A jump stopped on its way (the wheel, the bar, its items changed):
     /// it ends there, in the frame that draws the stop, before the list's
     /// layout (Shady #122 R3-P2-1). Its landing with it, so the room is a
@@ -571,6 +630,9 @@ impl SettingsView {
             held: _,
             hint: _,
             row: _,
+            reveal: _,
+            reveal_row: _,
+            field_at: _,
             helps: _,
         } = self;
         size_of::<Self>() - size_of::<Inventory>() - size_of::<Results>() - size_of::<Search>() - size_of::<Writes>()
@@ -829,6 +891,13 @@ fn closed_help(help: &str, hits: &[Hit], fit: usize) -> (SharedString, Runs) {
         _ => start,
     };
     (format!("… {}", &help[at..to]).into(), Runs::of(hits, find::HELP, at, to, "… ".len()))
+}
+
+/// `text` (13 px sans) as it shows in `width` px: whole, or cut with `…`,
+/// measured as GPUI cuts ([`cut_line`]'s wrapper).
+fn cut_words(text: &'static str, width: f32, cx: &App) -> SharedString {
+    let mut wrapper = cx.text_system().line_wrapper(font(fonts::SANS), px(13.));
+    wrapper.truncate_line(text.into(), px(width), "…", &[], TruncateFrom::End).0
 }
 
 /// What a closed row's line shows of its help `text` (Shady #122 P2-4):
@@ -1286,10 +1355,27 @@ impl AppView {
             self.settings_scope(ScopeTab::All, cx);
             self.settings_sync(cx);
         }
-        self.settings_tree_jump(Node::Sub(crate::settings_rows::Sub::Look), cx);
-        let slot = self.settings.view().inv.rows.iter().find(|r| r.id == id).map(RowState::slot);
-        self.settings.view().open = slot;
+        // The row itself brought into view, then its field as it lays out
+        // ([`SettingsView::reveal_field`]): no jump to Look's head and no
+        // landing held there, nothing to pull the field back out of view
+        // (Shady #151 R1 11a-02).
+        let v = self.settings.view();
+        v.menu = false;
+        v.stop();
+        let row = v
+            .results
+            .items
+            .iter()
+            .position(|e| matches!(e.item, Item::Row(i) if v.inv.rows.get(usize::from(i)).is_some_and(|r| r.id == id)));
+        v.open = v.inv.rows.iter().find(|r| r.id == id).map(RowState::slot);
+        if let Some(ix) = row {
+            v.list.scroll_to_reveal_item(ix);
+            v.reveal_row.set(ix);
+            v.field_at.set(None);
+            v.reveal.set(REVEAL_PASSES);
+        }
         self.settings_edit(Edit::Accent, window, cx);
+        self.views_changed(cx);
     }
 
     /// The open row closed (its caller draws).
@@ -1824,7 +1910,8 @@ impl AppView {
                     if let Some(v) = app.read(cx).settings.view.borrow().as_ref() {
                         let changed = v.room_after_layout();
                         v.hint(Some(f32::from(v.list.viewport_bounds().size.width)));
-                        if changed {
+                        let moved = v.reveal_field();
+                        if changed || moved {
                             window.request_animation_frame();
                         }
                     }
@@ -2298,6 +2385,9 @@ impl AppView {
     /// pointer but not the wheel. Placed after the list's layout, in the
     /// same frame: placement, not motion.
     fn settings_crumb(&self, b: Bounds<Pixels>, g: Geo, p: &Palette) -> Option<crate::sticky::Pinned> {
+        if !band_pins(f32::from(b.size.height)) {
+            return None;
+        }
         let (crumb, section, y) = self.crumb_at(b.top())?;
         let line = self.settings.view.borrow().as_ref()?.inv.lines[section.ix()].clone();
         let said = crumb.clone();
@@ -2469,7 +2559,7 @@ impl AppView {
         }
         let d_open = d.open;
         let (control_el, under, open, at) = match r.id.scope {
-            Scope::App => self.app_row(r, d.open, p, cx),
+            Scope::App => self.app_row(r, d.open, g, p, cx),
             Scope::Session => self.session_row(r, p),
             _ if r.section == Section::More => (self.reference_control(r, p), Vec::new(), Vec::new(), None),
             _ => self.config_row(r, d.open, p, cx),
@@ -2641,7 +2731,7 @@ impl AppView {
             .group(crate::settings_changed::ROW_GROUP)
             .relative()
             .w_full()
-            .min_h(px(56.))
+            .min_h(px(ROW_MIN))
             .py(px(10.))
             .items_start()
             .when(!d.first, |d| d.border_t_1().border_color(p.hair))
@@ -2825,6 +2915,7 @@ impl AppView {
         &self,
         r: &RowState,
         open: bool,
+        g: Geo,
         p: &Palette,
         cx: &ViewCx,
     ) -> (AnyElement, Vec<AnyElement>, Vec<AnyElement>, Option<SharedString>) {
@@ -2839,7 +2930,7 @@ impl AppView {
                 // Closed, a value button with the theme's colours; open,
                 // the grid (PLAN §1.6.2–§1.6.3).
                 if open {
-                    extras.push(self.theme_grid(p, cx));
+                    extras.push(self.theme_grid(g, p, cx));
                 }
                 let k = self.saved_glow(r.id, &shown, false);
                 self.theme_button(r.slot(), shown.clone(), k, p, cx)
@@ -3042,7 +3133,7 @@ impl AppView {
             .child(mono("▾", 12., p.ctl_dim).flex_none())
             .on_click(cx.listener(move |this, _, _, cx| {
                 // What following the config would show, read as it opens.
-                this.config_theme = this.config_choice().0.into();
+                this.read_config_choice();
                 this.settings_open(slot, cx);
             }))
             .into_any_element()
@@ -3058,52 +3149,74 @@ impl AppView {
     /// option <entry>`); the current choice on `raised` with its 2 px
     /// `you_bar` (`theme-on <entry>`), as bound (never what Ctrl K's
     /// picker previews). A click applies at once and saves; the grid stays
-    /// open, to try another.
-    fn theme_grid(&self, p: &Palette, cx: &ViewCx) -> AnyElement {
+    /// open, to try another. A picked theme none of the 20 (a `themes/`
+    /// file) is a cell of its own after them, marked; a click on it keeps
+    /// it (Shady #151 R1 11a-03).
+    ///
+    /// Every cell holds its colours and words, down to the legal pane
+    /// (Shady #151 R1 11a-01): a theme's name cut with `…`; Follow's label
+    /// cut to what its cell leaves it, measured as GPUI cuts, its whole
+    /// words and the theme it follows in its tooltip. Its colours are the
+    /// palette following resolves to, kept as the row opened (11a-04).
+    fn theme_grid(&self, g: Geo, p: &Palette, cx: &ViewCx) -> AnyElement {
         use crate::settings_controls::{Under, ground};
         let (name, raw, _) = self.bound_look(cx);
-        let on = if self.theme_follows_config { "follow" } else { name };
-        // Following: what it shows; else what the config names, read as
-        // the row opened.
-        let config = match self.theme_follows_config {
+        let follows = self.theme_follows_config;
+        let on: SharedString = if follows { "follow".into() } else { name.to_string().into() };
+        // Following: what it shows; else what following resolves to, read
+        // as the row opened.
+        let config = match follows {
             true => Some(*raw),
-            false => theme::builtin(&self.config_theme).map(|t| t.1),
+            false => self.config_raw.or_else(|| theme::builtin(&self.config_theme).map(|t| t.1)),
         };
+        // A cell's words get what its padding (10 a side), its colours (3
+        // of 10 and 2 gaps of 2) and their gap (8) leave of its column.
+        let grid_w = (g.col - g.gutter).min(2. * GRID_CELL + 4.);
+        let words = ((grid_w - 4.) / 2. - 20. - 34. - 8.).max(0.);
+        let follow_said = cut_words(FOLLOW_WORDS, words, cx);
         let follow = (
-            "follow",
+            SharedString::from("follow"),
             config.map(|r| crate::palette::chips(&r)),
             h_flex()
                 .min_w_0()
-                .gap(px(8.))
+                .overflow_hidden()
+                // At its own width: cut to the cell, it fits it (the box
+                // round it clips, should a font measure otherwise).
                 .child(
                     sans_in(13., 20., p.ctl_fg)
                         .flex_none()
                         .whitespace_nowrap()
-                        .child("Follow the Synaps config")
+                        .child(follow_said)
                         .debug_selector(|| "theme-said follow".into()),
                 )
-                .child(mono(self.config_theme.clone(), 12., p.dim).min_w_0().overflow_hidden().text_ellipsis())
                 .debug_selector(|| "theme-label follow".into())
                 .into_any_element(),
         );
-        let themes = crate::palettes::THEMES.iter().map(|(t, r)| {
-            let words = mono(*t, 13., p.ctl_fg).min_w_0().overflow_hidden().text_ellipsis();
-            (*t, Some(crate::palette::chips(r)), words.debug_selector(move || format!("theme-label {t}")).into_any_element())
-        });
+        let named = |t: SharedString, r: &crate::palettes::Raw| {
+            let words = mono(t.clone(), 13., p.ctl_fg).min_w_0().overflow_hidden().text_ellipsis();
+            let said = t.clone();
+            (t, Some(crate::palette::chips(r)), words.debug_selector(move || format!("theme-label {said}")).into_any_element())
+        };
+        let themes = crate::palettes::THEMES.iter().map(|(t, r)| named(SharedString::from(*t), r));
+        let kept = (!follows && !crate::palettes::THEMES.iter().any(|t| t.0 == name)).then(|| named(on.clone(), raw));
+        let tip: SharedString = format!("{FOLLOW_WORDS} · {}", self.config_theme).into();
         let mut cells: Vec<AnyElement> = Vec::with_capacity(22);
-        for (i, (entry, c, label)) in std::iter::once(follow).chain(themes).enumerate() {
+        for (i, (entry, c, label)) in std::iter::once(follow).chain(themes).chain(kept).enumerate() {
             let is = entry == on;
             let chips = c.map(|c| {
-                let said = c.map(theme::to_hex).join(" ");
+                let (said, entry) = (c.map(theme::to_hex).join(" "), entry.clone());
                 Self::chips(c, p).debug_selector(move || format!("theme-chips {entry} = {said}"))
             });
+            let (sel, bar) = (entry.clone(), entry.clone());
+            let tip = (entry == "follow").then(|| tip.clone());
             cells.push(
                 h_flex()
                     .id(("theme-option", i))
-                    .debug_selector(move || format!("theme-option {entry}"))
+                    .debug_selector(move || format!("theme-option {sel}"))
                     .relative()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .h(px(28.))
                     .px(px(10.))
                     .gap(px(8.))
@@ -3118,7 +3231,7 @@ impl AppView {
                                 .right_0()
                                 .h(px(2.))
                                 .bg(p.you_bar)
-                                .debug_selector(move || format!("theme-on {entry}")),
+                                .debug_selector(move || format!("theme-on {bar}")),
                         )
                     })
                     .cursor_pointer()
@@ -3126,9 +3239,31 @@ impl AppView {
                     .active(|d| d.bg(ground(p, is, Under::Press)))
                     .children(chips)
                     .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| match entry {
+                    .when_some(tip, |d, tip| {
+                        d.tooltip(move |window, cx| {
+                            let tip = tip.clone();
+                            crate::overlay::element(
+                                move |_, cx| {
+                                    let (p, said) = (theme::palette(cx), tip.clone());
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .font_family(fonts::SANS)
+                                        .text_px(13.)
+                                        .line_height(px(18.))
+                                        .text_color(p.prose_k)
+                                        .debug_selector(move || format!("theme-tip follow = {said}"))
+                                        .child(tip.clone())
+                                },
+                                window,
+                                cx,
+                            )
+                        })
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| match entry.as_ref() {
                         "follow" => this.follow_config(cx),
                         t => {
+                            // One of the 20; the kept one is kept.
                             if let Some(t) = crate::palettes::THEMES.iter().find(|x| x.0 == t) {
                                 this.set_theme(t.0, cx);
                             }

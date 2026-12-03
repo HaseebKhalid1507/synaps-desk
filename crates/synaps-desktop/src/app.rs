@@ -2333,8 +2333,10 @@ pub struct AppView {
     pub theme_follows_config: bool,
     pub theme_profile: Option<String>,
     /// What following the config shows now (read as Settings' Theme row
-    /// or Ctrl K's theme picker opens).
+    /// or Ctrl K's theme picker opens), and the palette it resolves to
+    /// there: Follow's colours (Shady #151 R1 11a-04).
     pub(crate) config_theme: SharedString,
+    pub(crate) config_raw: Option<crate::palettes::Raw>,
     /// Ctrl K's theme or accent picker while it is open (PLAN §1.10): the
     /// raw binding it opened on, which a cancel puts back.
     pub(crate) preview: Option<crate::palette::Preview>,
@@ -3203,6 +3205,7 @@ impl AppView {
             theme_follows_config: true,
             theme_profile: None,
             config_theme: SharedString::default(),
+            config_raw: None,
             preview: None,
             rail: Default::default(),
             focus: i.focus,
@@ -6939,9 +6942,17 @@ impl AppView {
     /// Follow the Synaps config: no picked theme any more (`"theme":
     /// null`); the theme the TUI's config names, read now, as at launch.
     pub(crate) fn follow_config(&mut self, cx: &mut Context<Self>) {
-        let (name, raw) = self.config_choice();
-        self.config_theme = name.clone().into();
+        let (name, raw) = self.read_config_choice();
         self.show_theme(name, raw, None, cx);
+    }
+
+    /// [`Self::config_choice`], read now and kept (`config_theme`,
+    /// `config_raw`): what Settings' grid and Ctrl K's list say Follow is,
+    /// by the resolver following uses, never per frame.
+    pub(crate) fn read_config_choice(&mut self) -> (String, crate::palettes::Raw) {
+        let (name, raw) = self.config_choice();
+        (self.config_theme, self.config_raw) = (name.clone().into(), Some(raw));
+        (name, raw)
     }
 
     /// What following the Synaps config shows: `$SYNAPS_THEME`, else the
