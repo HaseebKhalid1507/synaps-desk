@@ -651,7 +651,8 @@ struct Kept {
 /// A caption's key: its slot's key, its image's hash, its size.
 type CaptionKey = (Arc<str>, u64, Option<(u32, u32)>);
 
-/// A box: width and height (device px).
+/// Tests: a box (device px).
+#[cfg(test)]
 pub(crate) type Px = (u32, u32);
 
 /// What this desk keeps of the images it drew (one per window: [`crate::app::AppView`]).
