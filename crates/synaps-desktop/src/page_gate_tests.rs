@@ -1470,10 +1470,11 @@ fn keys_the_focus_holds_through_values_a_scroll_and_a_hide(cx: &mut TestAppConte
 /// The app's keys follow (`pane::keys_at`): a page's fields are its pane's,
 /// as Settings' are on main. Each leg, a view's field focused in pane A,
 /// then: the app asks for the keys quietly (a view opened again, a find);
-/// the other pane is focused, the keys following; A shows a session and
-/// the app asks quietly in the same frame (the field still has the keys as
-/// it goes). Where the keys end, for Settings' find on main and for a
-/// page's field: the same in every leg.
+/// the other pane is focused, the keys following; A's strip turns to a
+/// session (the model alone, no key asked) and the app asks quietly in the
+/// same frame, the field still focused, no pane showing its view: the
+/// window's, it keeps them. Where the keys end, for Settings' find on main
+/// and for a page's field: the same in every leg.
 #[gpui_kit::test]
 fn keys_a_page_field_keeps_the_keys_as_a_views_field(cx: &mut TestAppContext) {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1502,7 +1503,7 @@ fn keys_a_page_field_keeps_the_keys_as_a_views_field(cx: &mut TestAppContext) {
             Leg::OtherPane => p.view().update(cx, |v, cx| v.focus_pane(other, KeysTo::Follow, cx)),
             Leg::Hidden => {
                 let s = p.view().read_with(cx, |v, _| v.model.tabs.iter().position(|t| t.kind == Kind::Session)).expect("a session tab");
-                p.view().update(cx, |v, cx| v.tab_key(crate::app::TabKey::Nth(s), cx));
+                p.view().update(cx, |v, _| v.model.tabs.focus(s));
             }
         }
         p.view().update(cx, |v, cx| {
@@ -1534,6 +1535,7 @@ fn keys_a_page_field_keeps_the_keys_as_a_views_field(cx: &mut TestAppContext) {
     num("keys follow", &legs);
     assert!(legs.iter().all(|(_, main, page)| main == page), "(leg, where the keys end from Settings' field, from the page's): {legs:?}");
     assert_eq!(legs[0], (Leg::Quiet, "the field", "the field"), "asked quietly, the field keeps them");
+    assert_eq!(legs[2], (Leg::Hidden, "the field", "the field"), "no pane showing its view, the field is the window's: it keeps them");
 }
 
 // ── I8: reach under an overlay ────────────────────────────────────────
