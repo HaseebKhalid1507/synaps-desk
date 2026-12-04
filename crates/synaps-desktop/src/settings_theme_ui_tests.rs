@@ -1949,10 +1949,11 @@ fn listed(cx: &mut TestAppContext, view: &Entity<AppView>) -> Listed {
 /// Let go, the reading lands: nord's cell shows its file, and the window
 /// still paints dracula (nord's late colours never over the newer choice).
 /// nord picked then paints what its cell shows, its file's. Its file
-/// changed, nord picked: its cell's colours at once, and the reading that
-/// pick asked for lands on its cell and the window together, nord still
-/// the choice; picked then left for dracula before it lands, the window
-/// stays dracula. Red on `d9c5b5d`: the grid's picks, the cancel back to
+/// changed (written through its own path: on Unix the link's, so what
+/// changes is the file elsewhere; on Windows the copy's), nord picked: its
+/// cell's colours at once, and the reading that pick asked for lands on
+/// its cell and the window together, nord still the choice; picked then
+/// left for dracula before it lands, the window stays dracula. Red on `d9c5b5d`: the grid's picks, the cancel back to
 /// Follow and Next theme each read their files on the UI thread, and
 /// painted what they said, not what the row showed.
 #[gpui_kit::test]
@@ -2020,7 +2021,7 @@ fn no_picker_action_reads_a_file_on_the_ui_thread(cx: &mut TestAppContext) {
     // Its file changed, nord picked: its cell's colours at once; what that
     // pick's reading read, on its cell and the window together.
     held.hold();
-    std::fs::write(&source, palette_text(6)).expect("nord's colours, changed");
+    std::fs::write(&nord, palette_text(6)).expect("nord's colours, changed (through its link, on Unix)");
     let before = held.begun();
     grid_pick(cx, w, "nord");
     let painted = (chips_of(&raw_now(cx)), ui_reads(&base));
@@ -2037,7 +2038,7 @@ fn no_picker_action_reads_a_file_on_the_ui_thread(cx: &mut TestAppContext) {
     assert_eq!((scheme(cx).0, chips_of(&raw_now(cx))), ("nord".to_string(), text(6)), "and the window, nord still the choice");
     // Picked, then left for dracula before its reading lands.
     held.hold();
-    std::fs::write(&source, palette_text(7)).expect("nord's colours, changed again");
+    std::fs::write(&nord, palette_text(7)).expect("nord's colours, changed again");
     grid_pick(cx, w, "nord");
     grid_pick(cx, w, "dracula");
     held.go();
