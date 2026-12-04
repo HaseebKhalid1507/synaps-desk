@@ -69,6 +69,16 @@ fn app_theme(cx: &mut TestAppContext, w: AnyWindowHandle) {
     click(cx, w, "settings-scope App");
 }
 
+/// `theme` picked in the Theme row's grid (PR 11a; the picker its door
+/// opened before): the row opened by its button, the theme brought into
+/// view and clicked.
+fn pick_theme(cx: &mut TestAppContext, w: AnyWindowHandle, theme: &str) {
+    click(cx, w, "theme-button");
+    let sel = format!("theme-option {theme}");
+    super::settings_continuity_tests::wheel_to(cx, w, &sel);
+    click(cx, w, &sel);
+}
+
 /// The view's daemon version, for the 0.13.0 rules.
 fn version(cx: &mut TestAppContext, pg: &Page, v: &str) {
     let v = v.to_string();
@@ -104,8 +114,7 @@ fn explicit_theme_equal_to_the_followed_one_is_changed_and_resets_to_follow(cx: 
     let followed = pg.view.read_with(cx, |v, _| v.config_choice().0);
     assert!(!drawn(cx, w, "changed theme"), "following: not changed");
     assert!(drawn(cx, w, "default theme = default follows the Synaps config"), "its default says so");
-    click(cx, w, "app-theme-pick");
-    click(cx, w, &format!("picker-theme {followed}"));
+    pick_theme(cx, w, &followed);
     saved(cx, &pg);
     assert_eq!(file(&pg)["theme"], json!(followed), "written as a name");
     assert!(!pg.view.read_with(cx, |v, _| v.theme_follows_config), "picked, not followed");
@@ -134,8 +143,7 @@ fn after_reset_theme_follows_a_later_config_change(cx: &mut TestAppContext) {
     let pg = page(cx, "theme-later", NARROW);
     let w = pg.w;
     app_theme(cx, w);
-    click(cx, w, "app-theme-pick");
-    click(cx, w, "picker-theme paper");
+    pick_theme(cx, w, "paper");
     saved(cx, &pg);
     press_escape(cx, w);
     app_theme(cx, w);
@@ -210,8 +218,7 @@ fn a_binding_read_older_than_a_write_keeps_the_write(cx: &mut TestAppContext) {
     let held = crate::settings_saved::gate::hold_read();
     open_settings(cx, &pg);
     app_theme(cx, w);
-    click(cx, w, "app-theme-pick");
-    click(cx, w, "picker-theme paper");
+    pick_theme(cx, w, "paper");
     saved(cx, &pg);
     press_escape(cx, w);
     assert!(set_in_file(&pg, "theme"), "saved: {}", file(&pg));
@@ -364,8 +371,7 @@ fn write_line_shows_the_keys_a_reset_writes(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, "reset-line rail_collapsed = \"rail_collapsed\": null"), "the fold's key, null");
     assert!(!drawn(cx, w, "reset-line rail_collapsed = \"rail_collapsed\": null, \"rail_width\": null"), "never the width");
     app_theme(cx, w);
-    click(cx, w, "app-theme-pick");
-    click(cx, w, "picker-theme paper");
+    pick_theme(cx, w, "paper");
     saved(cx, &pg);
     press_escape(cx, w);
     app_theme(cx, w);
@@ -638,11 +644,10 @@ fn reopen_settings(cx: &mut TestAppContext, pg: &Page) {
     open_settings(cx, pg);
 }
 
-/// Theme picked `paper` in its picker, and saved.
+/// Theme picked `paper` in its grid, and saved.
 fn theme_paper(cx: &mut TestAppContext, pg: &Page) {
     app_theme(cx, pg.w);
-    click(cx, pg.w, "app-theme-pick");
-    click(cx, pg.w, "picker-theme paper");
+    pick_theme(cx, pg.w, "paper");
     saved(cx, pg);
     press_escape(cx, pg.w);
 }

@@ -17,7 +17,7 @@
 //! view recorded holds only while nothing painted before it changes length,
 //! as the layer does from one pose to the next: GPUI keeps that range as it
 //! was, and merging #118 its view panes' replays ran past the scene); and
-//! under what is drawn over the panes, every menu, the picker, the palette,
+//! under what is drawn over the panes, every menu, the palette,
 //! tooltips and drags, as the glyphs are. A rail row sliding over the rail
 //! is drawn under it too, so the lead's own glyph is over its row; what the
 //! row passes over is cut from the layer's sites as its ground is painted
@@ -78,7 +78,10 @@ impl Render for Shell {
         .size_0();
         let live = {
             let a = self.app.read(cx);
-            a.usage_live.clone().filter(|_| a.visible_on_screen(crate::tabs::Kind::Usage))
+            let usage = a.visible_on_screen(crate::tabs::Kind::Usage);
+            // Usage's effects paint only while its pane is on screen.
+            self.fx.usage.set_shown(usage);
+            a.usage_live.clone().filter(|_| usage)
         };
         let shell = div()
             .relative()
@@ -114,8 +117,6 @@ pub(crate) mod z {
     /// the side panels' and dividers' grabs ([`crate::views::over_panes`]),
     /// the settle pass on the composer's edge.
     pub(crate) const OVER: usize = 2;
-    /// The model picker and its scrollbar.
-    pub(crate) const PICKER: usize = 3;
     /// The gear menu; the rail's readout card.
     pub(crate) const GEAR: usize = 4;
     /// Context menus and hover cards.

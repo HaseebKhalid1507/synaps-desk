@@ -149,6 +149,9 @@ pub struct Stats {
     /// call that ended with its own `Usage` ([`crate::pace`]): what the
     /// context window holds, as last measured.
     pub context: Option<u64>,
+    /// The context as last measured before a compaction cleared it (the
+    /// meter's mark where it stood), until a call measures it again.
+    pub context_before: Option<u64>,
     /// The attached session's folder (`Attached.meta.cwd`).
     pub cwd: Option<String>,
     pub files: Ledger,
@@ -258,6 +261,7 @@ impl Stats {
             tokens,
             cost: known_cost(a.conversation.cost, tokens),
             context: None,
+            context_before: None,
             cwd,
             files,
             subagents,
@@ -310,6 +314,7 @@ impl Stats {
             && let Some(total) = self.pace.confirmed.map(prompt).filter(|&t| t > 0)
         {
             self.context = Some(total);
+            self.context_before = None;
             if let Some((contents, system)) = self.pending.take() {
                 self.measured = Some(Measured { contents, system, total });
                 self.measured_rev += 1;
@@ -374,13 +379,18 @@ impl Stats {
                     self.cost = Some(c);
                 }
                 if digest.messages_len == 0 {
-                    self.context = None;
+                    (self.context, self.context_before) = (None, None);
                 }
             }
             SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolUse { tool_name, tool_id, input }) } => {
                 self.files.tool_use(tool_name, tool_id, input);
             }
             SessionEvent::Cleared { .. } | SessionEvent::Resumed { .. } | SessionEvent::CompactionApplied { .. } => {
+                // A compaction: where it stood is kept (the meter's mark).
+                self.context_before = match ev {
+                    SessionEvent::CompactionApplied { .. } => self.context.or(self.context_before),
+                    _ => None,
+                };
                 self.context = None;
                 new_cache = true;
             }

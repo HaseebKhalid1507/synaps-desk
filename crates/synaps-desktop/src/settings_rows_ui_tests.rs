@@ -387,14 +387,14 @@ fn settings_has_no_tracked_caps() {
 
 /// The meters: window paints, the app's frames, the beat layer's paints,
 /// Settings pane renders and list item builds.
-fn meters(cx: &mut TestAppContext, view: &Entity<AppView>) -> [u64; 5] {
+pub(super) fn meters(cx: &mut TestAppContext, view: &Entity<AppView>) -> [u64; 5] {
     view.read_with(cx, |v, _| {
         let fx = &v.fx;
         [fx.window_paints.get(), fx.frames(), fx.layer_paints.get(), fx.pane_renders.get(), fx.item_builds.get()]
     })
 }
 
-fn delta(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+pub(super) fn delta(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
     std::array::from_fn(|i| b[i] - a[i])
 }
 
@@ -435,7 +435,7 @@ fn shell(cx: &mut TestAppContext, w: AnyWindowHandle) -> Entity<crate::beat::She
 
 /// `ms` on the test's clocks (the executor's and the motion clock), 100 ms
 /// at a time, with no frame drawn but those the app asks for.
-fn idle_for(cx: &mut TestAppContext, view: &Entity<AppView>, ms: u64) {
+pub(super) fn idle_for(cx: &mut TestAppContext, view: &Entity<AppView>, ms: u64) {
     let step = std::time::Duration::from_millis(100);
     for _ in 0..ms / 100 {
         view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + step));

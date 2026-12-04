@@ -931,8 +931,8 @@ impl Render for ViewPane {
 /// and actions go through the AppView as before.
 ///
 /// Deferred, it paints after the whole tree, as a menu does, first of all
-/// ([`crate::beat::z::APART`]): under the beat layer, every menu, the picker
-/// and the palette. What the AppView draws over a pane (the side panels'
+/// ([`crate::beat::z::APART`]): under the beat layer, every menu and the
+/// palette. What the AppView draws over a pane (the side panels'
 /// and dividers' grabs, the drop layer) is deferred over the beat layer
 /// ([`over_panes`]), so it stays on top of the pane and the glyphs.
 ///

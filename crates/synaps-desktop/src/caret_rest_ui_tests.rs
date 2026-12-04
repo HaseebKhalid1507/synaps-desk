@@ -222,15 +222,16 @@ fn settings_value_caret_rests_then_wakes(cx: &mut TestAppContext) {
     blinks_then_rests(cx, w, view, Wake::Edit, 0, "a value field, clicked in");
 }
 
-/// The accent's hex field: clicked in the picker, a key.
+/// The accent's hex field: clicked in its open row (PR 11a; in the picker
+/// before), a key. Settings' own value field now, made as it opens.
 #[gpui_kit::test]
 fn settings_hex_caret_rests_then_wakes(cx: &mut TestAppContext) {
     let pg = page(cx, "caret-hex", NARROW);
     let (w, view) = (pg.w, &pg.view);
     find(cx, w, "accent");
-    click(cx, w, "app-accent-pick");
-    click(cx, w, "picker-hex");
-    let hex = view.read_with(cx, |v, _| v.hex_input.clone());
+    click(cx, w, "help accent");
+    click(cx, w, "field-accent");
+    let hex = view.read_with(cx, |v, _| v.settings_input.clone());
     assert!(keys(cx, w, &hex), "the hex field has the keys");
     blinks_then_rests(cx, w, view, Wake::Focus, SETTINGS_EXTRA, "the accent's hex field, clicked");
     type_in(cx, w, "#35");
@@ -567,12 +568,11 @@ const FIELDS: &[(&str, &str, &str, usize, Shown)] = &[
         "app.rs",
         "new",
         "InputState::new(",
-        7,
+        6,
         Shown::By(&[
             "the_rails_find_caret_rests_then_wakes",
             "the_palettes_caret_rests_then_wakes",
             "the_rename_rows_caret_rests_then_wakes",
-            "settings_hex_caret_rests_then_wakes",
             "usage_limit_caret_rests_then_wakes",
             "usage_limit_typed_caret_rests_then_wakes",
             "settings_find_caret_rests_then_wakes",
@@ -596,7 +596,6 @@ const FIELDS: &[(&str, &str, &str, usize, Shown)] = &[
     ),
     ("ask.rs", "card", "Textarea::new(", 1, Shown::By(&["a_cards_long_field_caret_rests_then_wakes"])),
     ("authorize.rs", "render_card", "Input::new(", 1, Shown::By(&["the_secret_fields_caret_rests_then_wakes"])),
-    ("chrome.rs", "render_picker", "Input::new(", 1, Shown::By(&["settings_hex_caret_rests_then_wakes"])),
     ("chrome.rs", "render_rail", "Input::new(", 1, Shown::By(&["the_rails_find_caret_rests_then_wakes"])),
     (
         "draft_view.rs",
@@ -615,7 +614,13 @@ const FIELDS: &[(&str, &str, &str, usize, Shown)] = &[
     ),
     ("draft_view.rs", "render_draft", "Textarea::new(", 1, Shown::By(&["a_drafts_note_text_caret_rests_then_wakes"])),
     ("palette.rs", "render_palette", "Input::new(", 1, Shown::By(&["the_palettes_caret_rests_then_wakes"])),
-    ("settings_editor.rs", "new_field", "InputState::new(", 1, Shown::By(&["settings_value_caret_rests_then_wakes"])),
+    (
+        "settings_editor.rs",
+        "new_field",
+        "InputState::new(",
+        1,
+        Shown::By(&["settings_value_caret_rests_then_wakes", "settings_hex_caret_rests_then_wakes"]),
+    ),
     (
         "settings_editor.rs",
         "render_retired",
@@ -623,7 +628,13 @@ const FIELDS: &[(&str, &str, &str, usize, Shown)] = &[
         1,
         Shown::Not("a field replaced, drawn hidden (size 0) for one last frame, unfocused, then dropped"),
     ),
-    ("settings_controls.rs", "field", "Input::new(", 1, Shown::By(&["settings_value_caret_rests_then_wakes"])),
+    (
+        "settings_controls.rs",
+        "field",
+        "Input::new(",
+        1,
+        Shown::By(&["settings_value_caret_rests_then_wakes", "settings_hex_caret_rests_then_wakes"]),
+    ),
     ("settings_view.rs", "settings_head", "Input::new(", 1, Shown::By(&["settings_find_caret_rests_then_wakes"])),
     (
         "usage_view.rs",

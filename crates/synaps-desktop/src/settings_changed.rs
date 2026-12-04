@@ -73,7 +73,8 @@ impl AppView {
     fn app_is_default(&self, k: AppKey, cx: &App) -> bool {
         let s = &self.app_settings;
         match k {
-            AppKey::Theme => cx.global::<theme::Scheme>().choice.theme.as_str() == self.config_theme.as_ref(),
+            // As bound: under Ctrl K's picker, what it opened on.
+            AppKey::Theme => self.bound_look(cx).0 == self.config_theme.as_ref(),
             AppKey::Accent | AppKey::PickersSource => false,
             AppKey::TextSize => self.panels.text_size == theme::DEFAULT_TEXT,
             AppKey::Motion => cx.try_global::<crate::motion::Setting>().and_then(|s| s.level) == Some(os_level(cx)),

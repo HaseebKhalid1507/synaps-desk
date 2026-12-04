@@ -124,7 +124,6 @@ pub mod label {
     pub const SYNAPS: &str = "S Y N A P S";
     pub const READY: &str = "R E A D Y";
     pub const THEME: &str = "T H E M E";
-    pub const SYNAPS_CONFIG: &str = "S Y N A P S   C O N F I G";
     pub const HALT: &str = "H A L T";
     pub const NAME: &str = "N A M E";
     pub const SEND: &str = "S E N D";
@@ -137,9 +136,6 @@ pub mod label {
     pub const AUTHORIZE: &str = "A U T H O R I Z E";
     pub const CANCEL: &str = "C A N C E L";
     pub const ACCENT: &str = "A C C E N T";
-    pub const CUSTOM: &str = "C U S T O M";
-    pub const APPLY: &str = "A P P L Y";
-    pub const CLOSE: &str = "C L O S E";
     pub const SAVE: &str = "S A V E";
     pub const REPLACE: &str = "R E P L A C E";
     pub const RUNNING: &str = "R U N N I N G";

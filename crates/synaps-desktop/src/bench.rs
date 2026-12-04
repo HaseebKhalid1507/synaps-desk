@@ -644,16 +644,25 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
             if opts.motion {
                 // The app's own frames and the beat layer's (a beat that
                 // repaints only the layer is not an app frame), and how late
-                // the layer's wakes fired (its worst since the last read).
-                let counts = |cx: &mut AsyncWindowContext| {
+                // the layer's wakes fired (its worst since the last read);
+                // the dial's and the meter's layer paints and their time.
+                type Counts = (u64, u64, crate::motion::Lag, (u64, u64, u64), (u64, u64, u64));
+                let counts = |cx: &mut AsyncWindowContext| -> Counts {
                     view.update(cx, |v, _| {
                         let lag = v.fx.lag.get();
                         v.fx.lag.set(crate::motion::Lag { worst_us: 0, ..lag });
-                        (v.fx.frames(), v.fx.layer_paints.get(), lag)
+                        let (worst, mworst) = (v.fx.dial_worst_ns.replace(0), v.fx.meter_worst_ns.replace(0));
+                        (
+                            v.fx.frames(),
+                            v.fx.layer_paints.get(),
+                            lag,
+                            (v.fx.dial_paints.get(), v.fx.dial_ns.get(), worst),
+                            (v.fx.meter_paints.get(), v.fx.meter_ns.get(), mworst),
+                        )
                     })
                     .unwrap_or_default()
                 };
-                let stats = |cx: &mut AsyncWindowContext, t0: Instant, t1: Instant, c0: u64, f0: (u64, u64, crate::motion::Lag)| {
+                let stats = |cx: &mut AsyncWindowContext, t0: Instant, t1: Instant, c0: u64, f0: Counts| {
                     let cpu = cpu_ns().saturating_sub(c0) as f64 / 1e6;
                     let f1 = counts(cx);
                     let mut v = view
@@ -677,6 +686,17 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                     v["layer_late_ms_mean"] = json!((wakes > 0).then(|| round((f1.2.late_us - f0.2.late_us) as f64 / wakes as f64 / 1e3, 3)));
                     v["layer_late_ms_worst"] = json!(round(f1.2.worst_us as f64 / 1e3, 3));
                     v["layer_skips"] = json!(f1.2.skips - f0.2.skips);
+                    // The dial's paints on the layer (the NOW section's
+                    // speedometer): how many, and their CPU time, mean and worst.
+                    let dials = f1.3.0 - f0.3.0;
+                    v["dial_paints"] = json!(dials);
+                    v["dial_paint_us_mean"] = json!((dials > 0).then(|| round((f1.3.1 - f0.3.1) as f64 / dials as f64 / 1e3, 1)));
+                    v["dial_paint_us_worst"] = json!(round(f1.3.2 as f64 / 1e3, 1));
+                    // The CONTEXT meter's moving cells on the layer, the same.
+                    let meters = f1.4.0 - f0.4.0;
+                    v["meter_paints"] = json!(meters);
+                    v["meter_paint_us_mean"] = json!((meters > 0).then(|| round((f1.4.1 - f0.4.1) as f64 / meters as f64 / 1e3, 1)));
+                    v["meter_paint_us_worst"] = json!(round(f1.4.2 as f64 / 1e3, 1));
                     v
                 };
                 out["spinner"] = json!(crate::spinner::style().key());

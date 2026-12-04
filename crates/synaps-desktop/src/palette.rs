@@ -2,8 +2,11 @@
 //! (open sessions, the attached session's workers, history, Settings and
 //! Usage); Ctrl+K opens COMMANDS (the app's actions, each with its key,
 //! and the engine's slash commands). The other key, or Tab, flips the mode;
-//! Esc closes it and gives the focus back. Opened by key, so it is there at
-//! once; the selection quad and the list height spring on `snap`. No GPUI
+//! Esc closes it and gives the focus back. Change theme… and Change
+//! accent… open their lists in place, each row shown across the window as
+//! the selection moves (PLAN §1.10's pickers with live preview): Enter
+//! keeps it, a cancel puts back what it opened on. Opened by key, so it is
+//! there at once; the selection quad and the list height spring on `snap`. No GPUI
 //! in the logic ([`Palette`], [`score`]); [`AppView::render_palette`] draws
 //! it on the overlay box.
 
@@ -38,11 +41,18 @@ pub(crate) enum Group {
     Views,
     History,
     Commands,
+    /// Change theme…'s list (PLAN §1.10's pickers): Follow the Synaps
+    /// config, then the 20.
+    Themes,
+    /// Change accent…'s: the theme's own, the 6 presets, Exact colour….
+    Accents,
 }
 
 impl Group {
     fn head(self) -> &'static str {
         match self {
+            Group::Themes => label::THEME,
+            Group::Accents => label::ACCENT,
             Group::Waiting => label::WAITING,
             Group::Sessions => label::SESSIONS,
             Group::Workers => label::WORKERS,
@@ -67,7 +77,10 @@ pub(crate) enum AppAct {
     Usage,
     ThemeNext,
     ThemePrev,
-    Accent,
+    /// Change theme… and Change accent…: their lists in place, each
+    /// previewed across the window as the selection moves.
+    ChangeTheme,
+    ChangeAccent,
     Motion,
     FoldAll,
     UnfoldAll,
@@ -108,6 +121,51 @@ pub(crate) enum Act {
     /// An open agent card: the binding its row shows (session, call, card
     /// id; D3), the one a pick goes to.
     Card(crate::presence::Key),
+    /// A row of Change theme…'s or Change accent…'s list.
+    Choose(Choose),
+}
+
+/// What a row of Change theme…'s or Change accent…'s list chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Choose {
+    /// Follow the Synaps config (no theme picked).
+    Follow,
+    Theme(&'static str),
+    /// The theme bound now, picked and none of the 20 (a `themes/` file):
+    /// its own row, kept as it is (Shady #151 R1 11a-03).
+    Kept,
+    /// An accent; `None`: the theme's own.
+    Accent(Option<u32>),
+    /// Exact colour…: Settings › Accent, its hex field focused.
+    Exact,
+}
+
+/// Which list a preview is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Previewing {
+    Theme,
+    Accent,
+}
+
+/// Ctrl K's theme or accent picker, open: the raw binding it opened on
+/// (the theme shown and whether it followed the Synaps config, the accent
+/// override), which a cancel puts back (PLAN §1.10: never the resolved
+/// value; a theme that followed the config follows it again), and the tab
+/// it opened over.
+#[derive(Clone, Debug)]
+pub(crate) struct Preview {
+    pub what: Previewing,
+    pub theme: String,
+    pub raw: crate::palettes::Raw,
+    pub follows: bool,
+    pub accent: Option<u32>,
+    pub tab: Option<u64>,
+    /// The row that is the binding (`current`): Enter on it keeps it and
+    /// writes nothing (Shady #151 R1 11a-03).
+    pub on: Choose,
+    /// A row of Change theme…'s previewed since it opened: what the
+    /// pickers' reading lands is previewed again (Shady #151 R3-02).
+    pub shown: bool,
 }
 
 /// A row's lead glyph: a session's state, a worker's, or none.
@@ -116,6 +174,10 @@ pub(crate) enum Lead {
     None,
     Session(State),
     Worker(Liveness),
+    /// A theme's three colours (its canvas, `prompt_fg`, `claude_label`).
+    Chips([u32; 3]),
+    /// An accent's colour.
+    Swatch(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -406,6 +468,9 @@ pub(crate) struct Palette {
     /// The selection was moved by a key since the rows were filtered: a
     /// rebuild keeps it on its row; else it stays on the first.
     pub moved: bool,
+    /// Change theme…'s or Change accent…'s rows, in place of the mode's
+    /// while its list is open.
+    pub sub: Option<Vec<Entry>>,
 }
 
 impl Palette {
@@ -421,25 +486,67 @@ impl Palette {
             sel: 0,
             arg: None,
             moved: false,
+            sub: None,
         };
         p.filter();
         p
     }
 
     pub fn entries(&self) -> &[Entry] {
+        if let Some(sub) = &self.sub {
+            return sub;
+        }
         match self.mode {
             Mode::GoTo => &self.goto,
             Mode::Commands => &self.commands,
         }
     }
 
-    /// Tab, or the other mode's key: the other mode, its first row.
+    /// A list in place of the mode's (Change theme…'s): nothing typed, the
+    /// row that acts as `on` selected.
+    pub fn open_sub(&mut self, rows: Vec<Entry>, on: &Act) {
+        self.sub = Some(rows);
+        (self.query, self.raw) = (String::new(), String::new());
+        self.filter();
+        if let Some(k) = self.shown.iter().position(|&i| self.entries()[i].act == *on) {
+            self.sel = k;
+        }
+    }
+
+    /// The open list's rows anew (Change theme…'s, as a reading lands):
+    /// matched, ranked and marked again against what is typed; the
+    /// selection stays on its row (its action) while that still matches,
+    /// moved or not, else it is on the first match, as typing leaves it.
+    pub fn set_sub(&mut self, rows: Vec<Entry>) {
+        if self.sub.as_ref() == Some(&rows) {
+            return;
+        }
+        let (was, moved) = (self.selected().map(|e| e.act.clone()), self.moved);
+        self.sub = Some(rows);
+        self.filter();
+        if let Some(k) = was.and_then(|a| self.shown.iter().position(|&i| self.entries()[i].act == a)) {
+            (self.sel, self.moved) = (k, moved);
+        }
+    }
+
+    /// The mode's rows again, nothing typed.
+    pub fn close_sub(&mut self) {
+        self.sub = None;
+        (self.query, self.raw) = (String::new(), String::new());
+        self.filter();
+    }
+
+    /// Tab, or the other mode's key: the other mode, its first row (none
+    /// while a list is open in place of the mode's).
     pub fn flip(&mut self) {
+        if self.sub.is_some() {
+            return;
+        }
         self.set_mode(if self.mode == Mode::GoTo { Mode::Commands } else { Mode::GoTo });
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
-        if self.mode != mode {
+        if self.mode != mode && self.sub.is_none() {
             self.mode = mode;
             self.filter();
         }
@@ -459,6 +566,11 @@ impl Palette {
         if goto == self.goto && commands == self.commands {
             return;
         }
+        // A list open in place of the mode's: its rows are its own.
+        if self.sub.is_some() {
+            (self.goto, self.commands) = (goto, commands);
+            return;
+        }
         let was = self.selected().map(|e| e.act.clone()).filter(|_| self.moved);
         (self.goto, self.commands) = (goto, commands);
         self.filter();
@@ -476,6 +588,7 @@ impl Palette {
         // Commands: `model provider/x` is /model with that argument.
         self.arg = None;
         if self.mode == Mode::Commands
+            && self.sub.is_none()
             && let Some((name, arg)) = engine_of(&self.raw).filter(|(_, a)| !a.is_empty())
         {
             self.arg = Some((name, arg.to_string()));
@@ -566,6 +679,8 @@ pub(crate) fn line_y(lines: &[Line]) -> (Vec<f32>, f32) {
 
 /// The query field's placeholder.
 pub(crate) const PLACEHOLDER: &str = "go to a session, worker or view · Tab: commands";
+const PLACEHOLDER_THEME: &str = "a theme · Enter keeps it · Esc puts it back";
+const PLACEHOLDER_ACCENT: &str = "an accent · Enter keeps it · Esc puts it back";
 const PLACEHOLDER_COMMANDS: &str = "run a command, or /compact, /model provider/name · Tab: go to";
 
 /// The palette's keys while it is open, on the root ahead of its query
@@ -657,11 +772,87 @@ type AppRow = (AppAct, &'static str, Option<SharedString>, SharedString, Option<
 /// PageUp / PageDown's step.
 const PAGE: isize = 8;
 
+/// A theme's three colours, as Settings' grid shows them: its canvas,
+/// its "you" (`prompt_fg`) and the agent's label.
+pub(crate) fn chips(raw: &crate::palettes::Raw) -> [u32; 3] {
+    [raw.message_bg, raw.prompt_fg, raw.claude_label]
+}
+
+/// Change theme…'s rows: Follow the Synaps config (the theme it shows,
+/// `config`), then the 20, each with its three colours, what choosing it
+/// paints (`named`, as [`crate::app::AppView::read_theme_choices`] last
+/// read them); `on`, the current choice, says so.
+fn theme_rows(
+    config: &str,
+    raw: &crate::palettes::Raw,
+    on: Choose,
+    kept: Option<(&str, &crate::palettes::Raw)>,
+    named: &[crate::palettes::Raw; crate::palettes::THEMES.len()],
+) -> Vec<Entry> {
+    let mut e = Entry::new(Group::Themes, Act::Choose(Choose::Follow), "Follow the Synaps config");
+    e.meta = format!("now {config}").into();
+    e.lead = Lead::Chips(chips(raw));
+    let mut rows = vec![e];
+    for (i, ((name, _), raw)) in crate::palettes::THEMES.iter().zip(named).enumerate() {
+        let mut e = Entry::new(Group::Themes, Act::Choose(Choose::Theme(name)), *name);
+        e.mono = true;
+        e.lead = Lead::Chips(chips(raw));
+        e.rank = 1 + i as u32;
+        rows.push(e);
+    }
+    // The theme bound now, none of the 20: its own row after them, as an
+    // exact accent's after the presets.
+    if let Some((name, raw)) = kept {
+        let mut e = Entry::new(Group::Themes, Act::Choose(Choose::Kept), SharedString::from(name.to_string()));
+        (e.mono, e.lead, e.rank) = (true, Lead::Chips(chips(raw)), 1 + crate::palettes::THEMES.len() as u32);
+        rows.push(e);
+    }
+    current(rows, on)
+}
+
+/// Change accent…'s rows: the theme's own (`own`), the 6 presets, the
+/// accent set now if it is none of them, and Exact colour….
+fn accent_rows(own: u32, now: Option<u32>) -> Vec<Entry> {
+    let hex = |c: u32| SharedString::from(crate::theme::to_hex(c));
+    let mut e = Entry::new(Group::Accents, Act::Choose(Choose::Accent(None)), "The theme's own");
+    (e.meta, e.lead) = (hex(own), Lead::Swatch(own));
+    let mut rows = vec![e];
+    for &(name, c) in crate::theme::PRESETS {
+        let mut e = Entry::new(Group::Accents, Act::Choose(Choose::Accent(Some(c))), name);
+        (e.meta, e.lead) = (hex(c), Lead::Swatch(c));
+        rows.push(e);
+    }
+    if let Some(c) = now.filter(|c| !crate::theme::PRESETS.iter().any(|p| p.1 == *c)) {
+        let mut e = Entry::new(Group::Accents, Act::Choose(Choose::Accent(Some(c))), hex(c));
+        (e.mono, e.lead) = (true, Lead::Swatch(c));
+        rows.push(e);
+    }
+    let mut e = Entry::new(Group::Accents, Act::Choose(Choose::Exact), "Exact colour…");
+    e.meta = "a hex code, in Settings › Accent".into();
+    rows.push(e);
+    for (i, e) in rows.iter_mut().enumerate() {
+        e.rank = i as u32;
+    }
+    current(rows, Choose::Accent(now))
+}
+
+/// `rows`, the one that chooses `on` saying it is the current choice.
+fn current(mut rows: Vec<Entry>, on: Choose) -> Vec<Entry> {
+    if let Some(e) = rows.iter_mut().find(|e| e.act == Act::Choose(on)) {
+        e.meta = if e.meta.is_empty() { "current".into() } else { format!("{} · current", e.meta).into() };
+    }
+    rows
+}
+
 impl AppView {
     /// Ctrl+P (`GoTo`) or Ctrl+K (`Commands`): the palette opens in that
-    /// mode, at once, its query empty and focused; open, it switches to it.
-    /// A menu or the theme picker closes first.
+    /// mode, at once, its query empty and focused; open, it switches to it
+    /// (out of Change theme…'s list, which puts back what it previewed). A
+    /// menu closes first.
     pub(crate) fn open_palette(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.as_ref().is_some_and(|p| p.sub.is_some()) {
+            self.leave_choice(window, cx);
+        }
         if let Some(p) = self.palette.as_mut() {
             if p.mode != mode {
                 p.set_mode(mode);
@@ -673,9 +864,6 @@ impl AppView {
         }
         self.close_menu();
         self.gear_menu = false;
-        if self.picker_open {
-            self.close_picker(window, cx);
-        }
         self.palette_back = window.focused(cx).filter(|f| *f != self.palette_input.focus_handle(cx));
         // The block walked now: the walk ends as the keys go to the
         // palette, its commands act on it as painted.
@@ -695,16 +883,23 @@ impl AppView {
     }
 
     fn palette_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = match self.palette.as_ref().map(|p| p.mode) {
-            Some(Mode::Commands) => PLACEHOLDER_COMMANDS,
+        let text = match (self.palette.as_ref().map(|p| p.mode), self.preview.as_ref().map(|p| p.what)) {
+            (_, Some(Previewing::Theme)) => PLACEHOLDER_THEME,
+            (_, Some(Previewing::Accent)) => PLACEHOLDER_ACCENT,
+            (Some(Mode::Commands), None) => PLACEHOLDER_COMMANDS,
             _ => PLACEHOLDER,
         };
         self.palette_input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
     }
 
     /// Esc, a click outside, or a pick: it closes, and the focus goes back
-    /// where it was (the composer, usually).
+    /// where it was (the composer, usually). Change theme…'s or Change
+    /// accent…'s list closed so (not by a pick in it, which took the
+    /// binding first) cancels: what it opened on is put back.
     pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pv) = self.preview.take() {
+            self.put_back(pv, cx);
+        }
         if self.palette.take().is_none() {
             return;
         }
@@ -728,6 +923,14 @@ impl AppView {
     fn palette_step(&mut self, by: isize, wrap: bool, cx: &mut Context<Self>) {
         let Some(p) = self.palette.as_mut() else { return };
         p.step(by, wrap);
+        self.preview_selected(cx);
+        self.palette_scroll_sel();
+        cx.notify();
+    }
+
+    /// The selected row brought into view.
+    fn palette_scroll_sel(&self) {
+        let Some(p) = self.palette.as_ref() else { return };
         // The quad is the list's first child: a line's is one on.
         let lines = p.lines();
         if let Some(k) = lines.iter().position(|l| *l == Line::Row(p.sel)) {
@@ -736,7 +939,6 @@ impl AppView {
             let head = k > 0 && matches!(lines[k - 1], Line::Head(_));
             self.palette_scroll.scroll_to_item(if head { k } else { k + 1 });
         }
-        cx.notify();
     }
 
     /// What the rows are built from: rebuilt (selection kept) when it changes.
@@ -754,9 +956,14 @@ impl AppView {
     }
 
     /// The open palette follows the lists (a session's state, a worker
-    /// ending), each frame they changed.
-    pub(crate) fn refresh_palette(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// ending), each frame they changed. The tab under Change theme…'s
+    /// list gone (closed, or another one shown), it cancels.
+    pub(crate) fn refresh_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.is_none() {
+            return;
+        }
+        if self.preview.as_ref().is_some_and(|pv| pv.tab != self.model.tabs.visible().map(|t| t.id)) {
+            self.close_palette(window, cx);
             return;
         }
         let sig = self.palette_sig(cx);
@@ -852,7 +1059,7 @@ impl AppView {
         let on_session = m.tabs.current().is_some_and(|t| t.kind == crate::tabs::Kind::Session && t.session.is_some());
         let level = crate::motion::Level::current(cx);
         let theme = cx.global::<crate::theme::Scheme>().choice.theme.clone();
-        let apps: [AppRow; 18] = [
+        let apps: [AppRow; 19] = [
             (AppAct::NewSession, "New session", k("Ctrl+T", "⌘T"), "in a new tab".into(), None),
             (AppAct::ToggleRail, "Toggle sessions rail", k("Ctrl+B", "⌘B"), "".into(), None),
             (AppAct::ToggleRight, "Toggle right panel", k("Ctrl+Alt+B", "⌘⌥B"), "".into(), None),
@@ -860,7 +1067,8 @@ impl AppView {
             (AppAct::Usage, "Usage", k("Ctrl+Shift+U", "⌘⇧U"), "".into(), None),
             (AppAct::ThemeNext, "Next theme", None, format!("now {theme}").into(), None),
             (AppAct::ThemePrev, "Previous theme", None, format!("now {theme}").into(), None),
-            (AppAct::Accent, "Accent colour…", None, "the theme picker".into(), None),
+            (AppAct::ChangeTheme, "Change theme…", None, "previews as you move".into(), self.theme_pin()),
+            (AppAct::ChangeAccent, "Change accent…", None, "previews as you move".into(), self.accent_pin()),
             (AppAct::Motion, "Motion level", None, format!("now {}, next {}", level.key(), next_level(level).key()).into(), None),
             (AppAct::FoldAll, "Fold all runs", None, "".into(), (!attached).then_some("no session on screen")),
             (AppAct::UnfoldAll, "Unfold all runs", None, "".into(), (!attached).then_some("no session on screen")),
@@ -937,6 +1145,31 @@ impl AppView {
     pub(crate) fn palette_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.palette.as_ref() else { return };
         let Some(e) = p.selected().cloned() else { return };
+        // Change theme… and Change accent…: their lists, in place.
+        if let (Act::App(a @ (AppAct::ChangeTheme | AppAct::ChangeAccent)), None) = (&e.act, &e.off) {
+            let what = if *a == AppAct::ChangeTheme { Previewing::Theme } else { Previewing::Accent };
+            self.palette_choose(what, window, cx);
+            return;
+        }
+        // A pick in one commits (not Exact colour…, which puts it back):
+        // the binding is no longer to be put back as it closes. The row
+        // that is the binding writes nothing (Shady #151 R1 11a-03): a
+        // theme's (Follow, one of the 20, the kept one) keeps what it and
+        // its preview show, whatever was on screen as it opened (R3-03), and
+        // reads nothing: Follow's config is not read again, as a cancel
+        // does (R4-02). An accent's is put back as it closes, the same.
+        let current = self.preview.as_ref().map(|pv| Act::Choose(pv.on));
+        let same = current.as_ref() == Some(&e.act);
+        let shown = match &e.act {
+            Act::Choose(c @ (Choose::Follow | Choose::Theme(_) | Choose::Kept)) if same => self.choice_shown(*c),
+            _ => None,
+        };
+        if let Act::Choose(c) = e.act
+            && c != Choose::Exact
+            && (!same || shown.is_some())
+        {
+            self.preview = None;
+        }
         // An engine command that needs its argument: the field asks for it.
         if let Act::Engine(name) = e.act
             && e.off.is_none()
@@ -999,8 +1232,169 @@ impl AppView {
             Act::Engine(name) => {
                 self.run_command(name, arg);
             }
+            Act::Choose(_) if same => {
+                if let Some((name, raw)) = shown {
+                    crate::app::paint_theme(name, raw, cx);
+                    self.views_changed(cx);
+                }
+            }
+            Act::Choose(c) => self.choose(c, window, cx),
         }
         cx.notify();
+    }
+
+    /// Change theme…'s (or Change accent…'s) list in place of the commands:
+    /// nothing typed, the current choice selected, the binding kept to put
+    /// back (PLAN §1.10). A preview starts as the selection moves.
+    fn palette_choose(&mut self, what: Previewing, window: &mut Window, cx: &mut Context<Self>) {
+        let c = &cx.global::<crate::theme::Scheme>().choice;
+        let mut pv = Preview {
+            what,
+            theme: c.theme.clone(),
+            raw: c.raw,
+            follows: self.theme_follows_config,
+            accent: c.accent,
+            tab: self.model.tabs.visible().map(|t| t.id),
+            on: Choose::Follow,
+            shown: false,
+        };
+        let (rows, on) = match what {
+            Previewing::Theme => {
+                // Each row's colours, what choosing it paints: read now, off
+                // the UI thread; what was read last until it lands, in place
+                // ([`AppView::theme_choices_shown`], Shady #151 R3-02).
+                self.read_theme_choices(cx);
+                let (name, raw) = self.follow_read();
+                // The binding, never collapsed into Follow: a picked theme
+                // none of the 20 is its own row (Shady #151 R1 11a-03).
+                let on = match pv.follows {
+                    true => Choose::Follow,
+                    false => crate::palettes::THEMES.iter().find(|t| t.0 == pv.theme).map_or(Choose::Kept, |t| Choose::Theme(t.0)),
+                };
+                let kept = (on == Choose::Kept).then_some((pv.theme.as_str(), &pv.raw));
+                (theme_rows(&name, &raw, on, kept, &self.named_raw), on)
+            }
+            Previewing::Accent => (accent_rows(pv.raw.prompt_fg, pv.accent), Choose::Accent(pv.accent)),
+        };
+        pv.on = on;
+        self.preview = Some(pv);
+        if let Some(p) = self.palette.as_mut() {
+            p.open_sub(rows, &Act::Choose(on));
+        }
+        self.palette_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.palette_placeholder(window, cx);
+        self.palette_scroll.set_offset(Point::default());
+        self.palette_scroll_sel();
+        cx.notify();
+    }
+
+    /// Out of Change theme…'s list, the palette still open: what it
+    /// previewed put back, the commands again.
+    fn leave_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pv) = self.preview.take() {
+            self.put_back(pv, cx);
+        }
+        if let Some(p) = self.palette.as_mut() {
+            p.close_sub();
+        }
+        self.palette_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.palette_placeholder(window, cx);
+    }
+
+    /// What choosing a row of Change theme…'s paints, as its colours say:
+    /// what the pickers' reading read last (a theme's, Follow's), or the
+    /// binding kept. No file is read for it (Shady #151 R3-02, R3-03).
+    fn choice_shown(&self, c: Choose) -> Option<(String, crate::palettes::Raw)> {
+        match c {
+            Choose::Follow => Some(self.follow_read()),
+            Choose::Theme(name) => crate::palettes::THEMES.iter().position(|t| t.0 == name).map(|i| (name.to_string(), self.named_raw[i])),
+            Choose::Kept => self.preview.as_ref().map(|pv| (pv.theme.clone(), pv.raw)),
+            Choose::Accent(_) | Choose::Exact => None,
+        }
+    }
+
+    /// The selected row of Change theme…'s (or Change accent…'s) list,
+    /// shown across the window: painted, not chosen or saved. A theme's
+    /// row paints what its colours say ([`Self::choice_shown`]).
+    pub(crate) fn preview_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(pv) = self.preview.as_ref() else { return };
+        let accent = pv.accent;
+        let Some(Act::Choose(c)) = self.palette.as_ref().and_then(|p| p.selected()).map(|e| e.act.clone()) else { return };
+        match c {
+            Choose::Kept | Choose::Follow | Choose::Theme(_) => {
+                if let Some((name, raw)) = self.choice_shown(c) {
+                    crate::app::paint_theme(name, raw, cx);
+                }
+                if let Some(pv) = self.preview.as_mut() {
+                    pv.shown = true;
+                }
+            }
+            Choose::Accent(a) => crate::theme::update(cx, |c| c.accent = a),
+            Choose::Exact => crate::theme::update(cx, |c| c.accent = accent),
+        }
+    }
+
+    /// The pickers' reading landed: Change theme…'s rows, open, show what
+    /// it read, matched again against what is typed (Shady #151 R4-03:
+    /// Follow's words are its theme's), the selection on its row while it
+    /// still matches, else on the first match, as typing leaves it
+    /// ([`Palette::set_sub`]); a preview running paints the row selected as
+    /// read now, so what Enter keeps is still what it shows (R3-02).
+    pub(crate) fn theme_choices_shown(&mut self, cx: &mut Context<Self>) {
+        let Some(pv) = self.preview.as_ref().filter(|pv| pv.what == Previewing::Theme) else { return };
+        let kept = (pv.on == Choose::Kept).then_some((pv.theme.as_str(), &pv.raw));
+        let (name, raw) = self.follow_read();
+        let rows = theme_rows(&name, &raw, pv.on, kept, &self.named_raw);
+        let shown = pv.shown;
+        if let Some(p) = self.palette.as_mut().filter(|p| p.sub.is_some()) {
+            p.set_sub(rows);
+        }
+        if shown {
+            self.preview_selected(cx);
+        }
+        self.palette_scroll_sel();
+        cx.notify();
+    }
+
+    /// A preview cancelled: the binding it opened on, painted again, never
+    /// saved. A theme that followed the Synaps config follows it again:
+    /// Follow's entry as last read, painted now, and a reading asked for
+    /// (off the UI thread, Shady #151 R4-01), which lands on the window
+    /// while it still follows ([`AppView::theme_choices_read`]).
+    fn put_back(&mut self, pv: Preview, cx: &mut Context<Self>) {
+        match pv.what {
+            Previewing::Theme if pv.follows => {
+                let (name, raw) = self.follow_read();
+                crate::app::paint_theme(name, raw, cx);
+                self.read_theme_choices(cx);
+            }
+            Previewing::Theme => crate::app::paint_theme(pv.theme, pv.raw, cx),
+            Previewing::Accent => crate::theme::update(cx, |c| c.accent = pv.accent),
+        }
+        self.views_changed(cx);
+    }
+
+    /// A row of Change theme…'s or Change accent…'s list picked: committed
+    /// through Settings' writer (saved once, its time stamped), or Exact
+    /// colour…: Settings › Accent, its hex field focused. A theme's row
+    /// paints what its colours say, what its preview painted
+    /// ([`Self::choice_shown`]: no file read, Shady #151 R3-02, R3-03).
+    fn choose(&mut self, c: Choose, window: &mut Window, cx: &mut Context<Self>) {
+        match c {
+            Choose::Follow | Choose::Theme(_) => {
+                if let Some((name, raw)) = self.choice_shown(c) {
+                    let saved = match c {
+                        Choose::Theme(t) => Some(t),
+                        _ => None,
+                    };
+                    self.show_theme(name, raw, saved, cx);
+                }
+            }
+            // The binding as it is: nothing to write.
+            Choose::Kept => {}
+            Choose::Accent(a) => self.set_accent(a, cx),
+            Choose::Exact => self.settings_accent_field(window, cx),
+        }
     }
 
     /// Slash command `name` with `arg`, on the composer's path and the
@@ -1051,7 +1445,8 @@ impl AppView {
                 let to = if a == AppAct::ThemeNext { (at + 1) % n } else { (at + n - 1) % n };
                 self.set_theme(themes[to].0, cx);
             }
-            AppAct::Accent => self.open_picker(window, cx),
+            // In place, from the palette ([`AppView::palette_choose`]).
+            AppAct::ChangeTheme | AppAct::ChangeAccent => {}
             AppAct::Motion => {
                 let next = next_level(crate::motion::Level::current(cx));
                 self.settings_pick(crate::settings_view::Pick::Motion, next.key(), cx);
@@ -1377,6 +1772,12 @@ impl AppView {
                                 .into_any_element()
                         }
                         Lead::None => div().flex_none().size(px(10.)).into_any_element(),
+                        Lead::Chips(c) => h_flex()
+                            .flex_none()
+                            .gap(px(2.))
+                            .children(c.map(|c| div().size(px(10.)).bg(rgb(c)).border_1().border_color(p.hair)))
+                            .into_any_element(),
+                        Lead::Swatch(c) => div().flex_none().size(px(10.)).bg(rgb(c)).into_any_element(),
                     };
                     let title = if e.off.is_some() { p.dim_k } else { p.prose_k };
                     // Matched letters: the accent as card text; on a row that
@@ -1475,7 +1876,7 @@ impl AppView {
                     .child(seg(Mode::Commands, label::COMMANDS)),
             )
             .child(div().flex_1())
-            .child(mono("Tab", size::META, p.dim_k));
+            .child(mono(if pal.sub.is_some() { "Esc: as it was" } else { "Tab" }, size::META, p.dim_k));
         let input = h_flex()
             .mx(px(16.))
             .mb(px(8.))
