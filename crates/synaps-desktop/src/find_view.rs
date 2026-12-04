@@ -1432,6 +1432,13 @@ impl AppView {
         };
         let list = self.panes.cur.list.clone();
         let Some(row) = list.bounds_for_item(ix) else {
+            // A markdown row whose parse is pending is measured once it
+            // lands: its view's notify draws the frame that tries again (for
+            // at most [`MD_WAIT`]); no try is spent meanwhile.
+            let s = &self.panes.cur.search;
+            if s.reveal_at.is_some_and(|at| at.elapsed() < MD_WAIT) && self.find_md_parsing(m, cx) {
+                return;
+            }
             reveal_row(&list, ix);
             self.panes.cur.search.reveal = (tries < 4).then_some(tries + 1);
             window.request_animation_frame();
@@ -1498,6 +1505,17 @@ impl AppView {
             return;
         }
         self.find_show(top, bottom, window, cx);
+    }
+
+    /// Match `m`'s markdown row has its view, and the view's parse is not
+    /// yet of the text searched (it has not the match).
+    fn find_md_parsing(&self, m: Mark, cx: &App) -> bool {
+        let s = &self.panes.cur.search;
+        let Some(&e) = s.ids.get(&m.id) else { return false };
+        let Some((Slot::Body, text)) = s.corpus.get(e).and_then(|e| e.fields.get(m.field as usize)) else { return false };
+        let Some(view) = self.markdown_row(m.id) else { return false };
+        let hit = s.hits.per.get(e).and_then(|f| f.hits().iter().find(|h| h.field == m.field && h.range.start == m.start).cloned());
+        hit.is_some_and(|h| rendered_range(&view.read(cx).rendered_text(), text, h.range.start as usize..h.range.end as usize).is_none())
     }
 
     /// The current match's line, drawn from `top` to `bottom` (window y),
