@@ -54,6 +54,11 @@ impl Shell {
     pub(crate) fn beat(&self) -> Entity<BeatLayer> {
         self.beat.clone()
     }
+
+    /// The right panel's LIVE section (tests: a rail-only frame).
+    pub(crate) fn stats(&self) -> Entity<crate::rail_stats::RailStats> {
+        self.stats.clone()
+    }
 }
 
 impl Render for Shell {
@@ -81,6 +86,11 @@ impl Render for Shell {
             let a = self.app.read(cx);
             a.usage_live.clone().filter(|_| a.visible_on_screen(crate::tabs::Kind::Usage))
         };
+        let page = {
+            let a = self.app.read(cx);
+            a.page.clone().map(|page| (page, a.page_key_context()))
+        };
+        let page = page.map(|(page, ctx)| crate::page::ports(&page, &crate::app::Keys(self.app.downgrade()), ctx, cx)).unwrap_or_default();
         let app = self.app.clone().cached(StyleRefinement::default().size_full()).into_any_element();
         // Tests: the app's own render, layout and prepaint, timed (agent
         // pages' I5).
@@ -101,7 +111,11 @@ impl Render for Shell {
             // draw after the pane's own ([`z::APART`], in the order
             // deferred), under the beat layer; only while Usage is on
             // screen (its view made when Usage first shows).
-            .when_some(live, |d, live| d.child(crate::beat::layer(crate::usage_live_view::port(&live, &self.fx), z::APART)));
+            .when_some(live, |d, live| d.child(crate::beat::layer(crate::usage_live_view::port(&live, &self.fx), z::APART)))
+            // A page's views, over the place its pane keeps (agent pages:
+            // [`crate::page`]): drawn from here, where nothing above them
+            // is ever replayed, with the app's keys.
+            .children(page);
         // Tests: an element's handler, painted after the meter's
         // (`motion::probe_input`).
         #[cfg(test)]
@@ -133,12 +147,7 @@ pub(crate) mod z {
     pub(crate) const TOP: usize = 7;
 }
 
-// ── The round rule (agent pages, SPEC §8.2) ──────────────────────────
-
-/// The rounds a page draws in past its pane's slot: its shell; its head,
-/// blocks and dock; a block's overlay (SPEC §8.2). Every overlay is moved
-/// past them ([`over`]), in every window, with a page or without.
-pub(crate) const PAGE_ROUNDS: usize = 3;
+// ── One door for deferred draws (agent pages, SPEC §8.2) ─────────────
 
 /// GPUI prepaints at most this many rounds of deferred draws; the next
 /// panics (gpui-pre 0.3.12 `window.rs:4124-4125`).
@@ -147,17 +156,15 @@ pub(crate) const MAX_ROUNDS: usize = 10;
 
 /// Where the draw being prepainted stands: its round of deferred draws (0:
 /// the window's tree; GPUI prepaints round `n + 1` after all of round `n`,
-/// `window.rs:4104-4181`), and whether it is in an overlay ([`over`]).
-/// Every deferral is ours ([`defer`]), and each sets it for what it
-/// prepaints.
+/// `window.rs:4104-4181`). Every deferral is ours ([`defer`]), and each
+/// sets it for what it prepaints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct At {
     pub(crate) round: usize,
-    pub(crate) over: bool,
 }
 
 thread_local! {
-    static AT: Cell<At> = const { Cell::new(At { round: 0, over: false }) };
+    static AT: Cell<At> = const { Cell::new(At { round: 0 }) };
 }
 
 /// Where the draw being prepainted now stands ([`At`]).
@@ -173,29 +180,6 @@ pub(crate) fn within<R>(at: At, f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// The rounds every overlay is moved by ([`over`]): [`PAGE_ROUNDS`]; a test
-/// sets 0 to see main's rounds.
-#[cfg(not(test))]
-fn shift() -> usize {
-    PAGE_ROUNDS
-}
-
-#[cfg(test)]
-thread_local! {
-    static SHIFT: Cell<usize> = const { Cell::new(PAGE_ROUNDS) };
-}
-
-#[cfg(test)]
-fn shift() -> usize {
-    SHIFT.with(Cell::get)
-}
-
-/// Tests: overlays moved by `n` rounds from here on (0: main's rounds).
-#[cfg(test)]
-pub(crate) fn set_shift(n: usize) {
-    SHIFT.with(|c| c.set(n));
-}
-
 /// The one place the app defers a draw (GPUI's `defer_draw`): `child`,
 /// prepainted from the window's root in the round after the one being
 /// prepainted now, painted at `priority`, clipped to `mask` (GPUI's own
@@ -207,68 +191,51 @@ pub(crate) fn defer(window: &mut Window, child: AnyElement, priority: usize, mas
     window.defer_draw(child, offset, priority, mask);
 }
 
-/// The round rule's helper (SPEC §8.2): an overlay, over the panes and
-/// whatever a page draws. Prepainted [`PAGE_ROUNDS`] rounds after the one
-/// GPUI's `deferred` gives it (the round after its own), in every window,
-/// a page in it or not: past a page's last round, so the pointer reaches
-/// it before any of the page (GPUI hit-tests the last prepainted first)
-/// as the eye sees it over the page (GPUI paints by `priority`, main's).
-/// An overlay in an overlay (a choice in a menu) is one round behind it,
-/// as on main: every overlay moves by the same rounds, so overlays keep
-/// main's order among themselves.
+/// An overlay: over the panes and whatever a page draws, at `priority`
+/// ([`z`]), in the round after the draw it stands in, as GPUI's `deferred`
+/// (a page is one round deep, as a pane is: its views are drawn at
+/// [`z::APART`] in round one, so prepainted before every overlay of that
+/// round, which GPUI sorts by priority, and before every later round's).
 #[track_caller]
 pub(crate) fn over(child: impl IntoElement, priority: usize) -> AnyElement {
-    later(child.into_any_element(), priority, 1 + shift(), true, std::panic::Location::caller())
+    later(child.into_any_element(), priority, std::panic::Location::caller())
 }
 
-/// A draw at a pane's level ([`z::APART`]): deferred one round, as GPUI's
-/// `deferred` does, never moved (a rail row's lead, Usage's Live). Under
-/// every overlay.
+/// A draw at a pane's level ([`z::APART`]): a rail row's lead, Usage's
+/// Live, a page's views. Under every overlay.
 #[track_caller]
 pub(crate) fn layer(child: impl IntoElement, priority: usize) -> AnyElement {
-    later(child.into_any_element(), priority, 1, false, std::panic::Location::caller())
+    later(child.into_any_element(), priority, std::panic::Location::caller())
 }
 
-/// `child` deferred `hops` rounds on (one, in an overlay): a chain of
-/// `hops + 1` [`Hop`]s round it, each but the last deferring the next or,
-/// with no round left to defer, prepainting it where it is; the last
-/// prepaints `child`. Each goes through layout in the tree (a hop is its
-/// child's layout) so GPUI may prepaint it in a later round.
-fn later(child: AnyElement, priority: usize, hops: usize, over: bool, site: &'static std::panic::Location<'static>) -> AnyElement {
-    let left = Rc::new(Cell::new(None));
-    let mut at = Rc::new(Cell::new(None));
-    let mut el = child;
-    for n in 0..=hops {
-        let mine = Rc::new(Cell::new(None));
-        let first = n == hops;
-        el = Hop { child: Some(el), next: at, at: mine.clone(), left: left.clone(), hops, over, first, priority, site, last: n == 0 }
-            .into_any_element();
-        at = mine;
-    }
-    el
+/// `child` deferred a round on: its [`Door`] in the tree (laid out there,
+/// as GPUI's `deferred` lays its child out) defers its [`Landing`], which
+/// prepaints `child` in its round.
+fn later(child: AnyElement, priority: usize, site: &'static std::panic::Location<'static>) -> AnyElement {
+    let at = Rc::new(Cell::new(At::default()));
+    let landing = Landing { child, at: at.clone(), priority, site }.into_any_element();
+    Door { landing: Some(landing), at, priority }.into_any_element()
 }
 
-/// One round of a deferral ([`later`]).
-struct Hop {
-    child: Option<AnyElement>,
-    /// Where its child is prepainted, set as it defers it (or prepaints it).
-    next: Rc<Cell<Option<At>>>,
-    /// Where it is prepainted (`None`: the first, where it stands).
-    at: Rc<Cell<Option<At>>>,
-    /// The rounds still to defer, the chain's; set by the first.
-    left: Rc<Cell<Option<usize>>>,
-    hops: usize,
-    /// An overlay's ([`over`]), else a layer's.
-    over: bool,
-    first: bool,
-    /// Its child is the drawn element.
-    last: bool,
+/// Where a deferral stands in the tree ([`later`]).
+struct Door {
+    landing: Option<AnyElement>,
+    /// The round its landing is prepainted in, set as it defers it.
+    at: Rc<Cell<At>>,
+    priority: usize,
+}
+
+/// What a [`Door`] deferred: its child, prepainted in its round.
+struct Landing {
+    child: AnyElement,
+    at: Rc<Cell<At>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     priority: usize,
     #[cfg_attr(not(test), allow(dead_code))]
     site: &'static std::panic::Location<'static>,
 }
 
-impl IntoElement for Hop {
+impl IntoElement for Door {
     type Element = Self;
 
     fn into_element(self) -> Self {
@@ -276,7 +243,7 @@ impl IntoElement for Hop {
     }
 }
 
-impl Element for Hop {
+impl Element for Door {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -295,7 +262,64 @@ impl Element for Hop {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        (self.child.as_mut().expect("laid out before it is deferred").request_layout(window, cx), ())
+        (self.landing.as_mut().expect("laid out before it is deferred").request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        self.at.set(At { round: at().round + 1 });
+        let landing = self.landing.take().expect("an element is prepainted once");
+        defer(window, landing, self.priority, None);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+impl IntoElement for Landing {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Landing {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
     }
 
     fn prepaint(
@@ -307,29 +331,10 @@ impl Element for Hop {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let here = self.at.get().unwrap_or_else(at);
-        if self.first {
-            // In an overlay already: one round, as on main.
-            self.left.set(Some(if here.over && self.over { 1 } else { self.hops }));
-        }
-        within(here, || {
-            let left = self.left.get().unwrap_or(0);
-            if left > 0 && !self.last {
-                self.left.set(Some(left - 1));
-                self.next.set(Some(At { round: here.round + 1, over: here.over || self.over }));
-                let child = self.child.take().expect("an element is prepainted once");
-                defer(window, child, self.priority, None);
-            } else {
-                self.next.set(Some(here));
-                #[cfg(test)]
-                if self.last {
-                    rounds::note(self.site, here.round, self.priority);
-                }
-                if let Some(child) = self.child.as_mut() {
-                    child.prepaint(window, cx);
-                }
-            }
-        });
+        let at = self.at.get();
+        #[cfg(test)]
+        rounds::note(self.site, at.round, self.priority);
+        within(at, || self.child.prepaint(window, cx));
     }
 
     fn paint(
@@ -342,9 +347,7 @@ impl Element for Hop {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(child) = self.child.as_mut() {
-            child.paint(window, cx);
-        }
+        self.child.paint(window, cx);
     }
 }
 

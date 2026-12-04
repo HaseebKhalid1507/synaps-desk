@@ -1090,7 +1090,7 @@ impl Element for Apart {
         let mask = window.content_mask();
         self.mask.set(Some(mask));
         let here = crate::beat::at();
-        self.at.set(crate::beat::At { round: here.round + 1, ..here });
+        self.at.set(crate::beat::At { round: here.round + 1 });
         crate::beat::defer(window, child, crate::beat::z::APART, Some(mask));
     }
 
@@ -1239,12 +1239,12 @@ impl AppView {
         cx.notify();
     }
 
-    /// Open (or focus) the window's page tab, its shell made as it first
-    /// opens: a stand-in page of `blocks` blocks (agent pages R3 step 1).
+    /// Open (or focus) the window's page tab, its page made as it first
+    /// opens: a stand-in page of `blocks` blocks (agent pages R3 step 1b).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_page(&mut self, blocks: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.page.is_none() {
-            self.page = Some(crate::page::Shell::make(self.fx.clone(), blocks, window, cx));
+            self.page = Some(crate::page::Page::make(self.fx.clone(), blocks, window, cx));
         }
         self.open_view(Kind::Page, cx);
     }

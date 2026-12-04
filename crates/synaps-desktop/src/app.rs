@@ -450,7 +450,7 @@ const MENU_CTX: &str = "Menu";
 
 /// The root's key context with split panes on: the pane keys
 /// ([`pane_keys`]) are bound in it only.
-const PANES_CTX: &str = "Panes";
+pub(crate) const PANES_CTX: &str = "Panes";
 /// The keys that move the focus between panes: only with two or more
 /// (Shady #36 r2 n9: one pane is main's window, Alt+1 included).
 const PANE_FOCUS_CTX: &str = "PaneFocus";
@@ -1159,7 +1159,7 @@ pub(crate) fn dispatching(window: AnyWindowHandle, cx: &mut App) -> bool {
 
 /// The tab keys' actions on the window's root (the composer, find and
 /// the other inputs bind none of them, so they act wherever the focus is).
-fn tab_actions(d: Stateful<Div>, cx: &mut Context<AppView>) -> Stateful<Div> {
+fn tab_actions(d: Stateful<Div>, cx: &Keys) -> Stateful<Div> {
     macro_rules! on {
         ($d:expr, $($a:ident => $k:expr),* $(,)?) => {
             $d$(.on_action(cx.listener(|this, _: &$a, _, cx| this.tab_key($k, cx))))*
@@ -2565,9 +2565,9 @@ pub struct AppView {
     /// in front (the dash poll waits while it is not).
     pub(crate) settings_pane: Entity<crate::views::ViewPane>,
     pub(crate) usage_pane: Entity<crate::views::ViewPane>,
-    /// A page tab's shell (agent pages R3 step 1: one stand-in page a
+    /// A page tab's page (agent pages R3 step 1b: one stand-in page a
     /// window, made as its tab first opens, [`AppView::open_page`]).
-    pub(crate) page: Option<Entity<crate::page::Shell>>,
+    pub(crate) page: Option<Entity<crate::page::Page>>,
     /// Tests: the keys the AppView's own key-down listener heard.
     #[cfg(test)]
     pub(crate) keys_heard: RefCell<Vec<String>>,
@@ -10055,26 +10055,23 @@ impl AppView {
         // cover (no pointer gets to it).
         let closing = self.panes.flight.as_ref().is_some_and(|f| f.ghosts.contains(&self.panes.cur.id));
         let shown_view = view.filter(|k| *k != crate::tabs::Kind::Session).map(|k| {
-            if k != crate::tabs::Kind::Page {
-                self.view_width[crate::views::pane_slot(k)] = view_pane;
-                self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;
+            if k == crate::tabs::Kind::Page {
+                // A page: its slot; the window's root draws its views there
+                // ([`crate::page`]). Closing, drawn in place.
+                return self.page.as_ref().map_or_else(|| div().into_any_element(), |page| crate::page::in_pane(page, closing, cx));
             }
+            self.view_width[crate::views::pane_slot(k)] = view_pane;
+            self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;
             // Cached, unless a draw replayed the app's view since its last
             // frame (a beat's): GPUI would replay the pane by a record from
             // before it ([`crate::motion::Motion::pane_cache_holds`]).
-            let keep = self.fx.pane_cache_holds();
-            #[cfg(test)]
-            if !keep {
+            let pane = AnyView::from(self.pane(k).clone());
+            let pane = if self.fx.pane_cache_holds() {
+                pane.cached(StyleRefinement::default().size_full()).into_any_element()
+            } else {
+                #[cfg(test)]
                 self.fx.pane_uncached.set(self.fx.pane_uncached.get() + 1);
-            }
-            let pane = match (k, &self.page) {
-                // A page: its shell ([`crate::page`]), timed.
-                (crate::tabs::Kind::Page, Some(page)) => crate::page::slot(page, keep, cx),
-                (crate::tabs::Kind::Page, None) => div().into_any_element(),
-                _ => {
-                    let pane = AnyView::from(self.pane(k).clone());
-                    if keep { pane.cached(StyleRefinement::default().size_full()).into_any_element() } else { pane.into_any_element() }
-                }
+                pane.into_any_element()
             };
             if closing { pane } else { crate::views::apart(pane).into_any_element() }
         });
@@ -10808,6 +10805,393 @@ fn span(node: &crate::split::Node, rects: &[(PaneId, crate::split::Rect)]) -> (f
     ((x1 - x0).max(0.), (y1 - y0).max(0.))
 }
 
+/// A listener on the app's view, from its handle: what `cx.listener`
+/// makes (gpui-pre 0.3.12 `app/context.rs:241-251`), wherever the app's
+/// keys are routed from ([`key_routing`]).
+#[derive(Clone)]
+pub(crate) struct Keys(pub(crate) WeakEntity<AppView>);
+
+impl Keys {
+    pub(crate) fn listener<E: ?Sized>(
+        &self,
+        f: impl Fn(&mut AppView, &E, &mut Window, &mut Context<AppView>) + 'static,
+    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+        let view = self.0.clone();
+        move |e: &E, window: &mut Window, cx: &mut App| {
+            view.update(cx, |v, cx| f(v, e, window, cx)).ok();
+        }
+    }
+}
+
+/// The app's keys on `d`: its key context (`ctx`), its actions and its key
+/// listeners, all the app's view's own. On the app's root, for its focus
+/// and every field in its tree; and on a page's port (agent pages R3 step
+/// 1b, [`crate::page`]): the window's root draws a page, so the root and
+/// not the app is above a page's fields, and their keys come here as a
+/// pane's field's come to the app's root.
+pub(crate) fn key_routing(d: Stateful<Div>, cx: &Keys, ctx: Option<KeyContext>) -> Stateful<Div> {
+    d.when_some(ctx, |d, c| d.key_context(c))
+        .on_action(cx.listener(|this, _: &CardTab, window, cx| this.card_tab(window, cx)))
+        .on_action(cx.listener(|this, _: &MenuTab, _, cx| this.menu_tab(false, cx)))
+        .on_action(cx.listener(|this, _: &MenuTabBack, _, cx| this.menu_tab(true, cx)))
+        .on_action(cx.listener(|this, _: &OpenGoTo, window, cx| this.open_palette(crate::palette::Mode::GoTo, window, cx)))
+        .on_action(cx.listener(|this, _: &OpenCommands, window, cx| this.open_palette(crate::palette::Mode::Commands, window, cx)))
+        .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split_pane(None, window, cx)))
+        .on_action(cx.listener(|this, _: &SplitDown, window, cx| this.split_pane(Some(crate::split::Side::Down), window, cx)))
+        .on_action(cx.listener(|this, _: &FocusPane1, _, cx| this.focus_nth(0, cx)))
+        .on_action(cx.listener(|this, _: &FocusPane2, _, cx| this.focus_nth(1, cx)))
+        .on_action(cx.listener(|this, _: &FocusPane3, _, cx| this.focus_nth(2, cx)))
+        .on_action(cx.listener(|this, _: &FocusPane4, _, cx| this.focus_nth(3, cx)))
+        .on_action(cx.listener(|this, _: &FocusPane5, _, cx| this.focus_nth(4, cx)))
+        .on_action(cx.listener(|this, _: &FocusPane6, _, cx| this.focus_nth(5, cx)))
+        .on_action(cx.listener(|this, _: &FocusPane7, _, cx| this.focus_nth(6, cx)))
+        .on_action(cx.listener(|this, _: &FocusPane8, _, cx| this.focus_nth(7, cx)))
+        .on_action(cx.listener(|this, _: &FocusPane9, _, cx| this.focus_nth(8, cx)))
+        .on_action(cx.listener(|this, _: &FocusNextPane, _, cx| this.focus_step(false, cx)))
+        .on_action(cx.listener(|this, _: &FocusPrevPane, _, cx| this.focus_step(true, cx)))
+        // Once a press: the key-down decides ([`OnceKey`]).
+        .on_action(cx.listener(|this, _: &MoveTabNextPane, _, cx| {
+            this.once = Some(OnceKey::MovePane(false));
+            cx.propagate();
+        }))
+        .on_action(cx.listener(|this, _: &MoveTabPrevPane, _, cx| {
+            this.once = Some(OnceKey::MovePane(true));
+            cx.propagate();
+        }))
+        .map(|d| crate::palette::capture_keys(d, cx))
+        // The kit's `Escape` (the key bindings run before any key
+        // listener) ends an IME composition: whether there was one is
+        // read here first, for HALT's Esc below.
+        .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
+            this.panes.cur.esc_composing = this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
+                && this.panes.cur.composer.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some();
+        }))
+        // Esc closes Settings' open menu, wherever the focus is; in find
+        // it clears it and leaves it.
+        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            // A key releases the pointer lease (blocks.md §6.2), after
+            // it acts.
+            if this.panes.iter().any(|p| p.lease.moved.is_some() || p.lease.note.is_some())
+                || this.agent_rail.lease.moved.is_some()
+                || this.agent_rail.lease.note.is_some()
+            {
+                cx.defer_in(window, |this, _, cx| this.lease_key(cx));
+            }
+            // Esc while a tab or a row is dragged: the drag ends, and
+            // nothing drops (split.md §3); nothing else hears it.
+            if ev.keystroke.key == "escape" && this.cancel_drag(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            // One stamp, the input clock's, for both gates below: they
+            // never disagree on whether a key-down is a press.
+            let now = input_now();
+            // Every Enter, Esc and Space, whoever takes it ([`CardChord`]).
+            this.panes.cur.chord_press = this.panes.cur.chord.down(&ev.keystroke.key, now, ev.is_held);
+            // Every key: an entered agent card's act on new presses only
+            // (stamped before its bindings ran: `Presses::intercept`).
+            this.ask_presses.down(&ev.keystroke, now, ev.is_held);
+            // Ctrl+Shift+J: the first waiting card in any open session (D3),
+            // entered (`card_landed`); on a new press only, as Ctrl+J (a
+            // repeat X11 never says is one: `Presses`); not while a field
+            // composes (the IME's keys).
+            if crate::presence::is_jump(&ev.keystroke)
+                && this.ask_presses.last
+                && !this.composing_now(window, cx)
+                && this.jump_waiting(window, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
+            // Ctrl+J: to the card, wherever the focus is (polish.md §2.6),
+            // or another pane's (split.md §7). Not mid IME composition,
+            // which owns every key (D2b).
+            let m = &ev.keystroke.modifiers;
+            if ev.keystroke.key == "j"
+                && m.control
+                && !(m.alt || m.shift || m.platform || m.function)
+                && !this.composing_now(window, cx)
+                && (!this.model.lives[this.panes.cur.live].transcript.pending_prompts().is_empty()
+                    || this.waiting_pane().is_some()
+                    || this.ask_waits()
+                    || this.jump_elsewhere().is_some()
+                    || this.ask_changes())
+            {
+                cx.stop_propagation();
+                // Held, one jump: its repeats go nowhere (never on from
+                // the prompt to a card, nor a batch frozen again).
+                if !this.ask_presses.last {
+                    log::debug!(target: "synaps_desktop::card", "Ctrl+J: not a new press");
+                    return;
+                }
+                if this.palette.is_some() {
+                    this.close_palette(window, cx);
+                }
+                this.jump_to_card(window, cx);
+                return;
+            }
+            // Ctrl+G (Cmd+G): block walk in the focused pane; Ctrl+O
+            // (Cmd+O): the op log (blocks.md §3.8, D7). New presses
+            // only (a held one, once), never mid IME composition.
+            let mac = cfg!(target_os = "macos");
+            if crate::walk::chord(&ev.keystroke, "g", mac) && !this.composing_now(window, cx) {
+                cx.stop_propagation();
+                if this.ask_presses.last {
+                    if this.oplog.is_some() {
+                        this.oplog_close(window, cx);
+                    }
+                    if this.palette.is_some() {
+                        this.close_palette(window, cx);
+                    }
+                    this.walk_enter(window, cx);
+                }
+                return;
+            }
+            if crate::walk::chord(&ev.keystroke, "o", mac) && !this.composing_now(window, cx) {
+                cx.stop_propagation();
+                if this.ask_presses.last {
+                    this.oplog_toggle(window, cx);
+                }
+                return;
+            }
+            // A menu item picked from the keyboard: that key's repeats
+            // go nowhere (a held Enter on Steer… would send the draft).
+            // A focused input's Enter binding has run already: its
+            // `PressEnter` checks the flag ([`AppView::enter_is_the_picks`]).
+            if std::mem::take(&mut this.menu_picked)
+                && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                && !this.panes.cur.chord_press
+            {
+                this.menu_picked = true;
+                cx.stop_propagation();
+                return;
+            }
+            // The letter as the key or as what it types: a binding matches
+            // either (a "Dvorak – QWERTY ⌘" layout on macOS).
+            let k_is = |k: OnceKey| {
+                let ks = &ev.keystroke;
+                ks.key.eq_ignore_ascii_case(k.letter()) || ks.key_char.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(k.letter()))
+            };
+            if let Some(k) = this.once.take()
+                && k_is(k)
+            {
+                cx.stop_propagation();
+                return this.once_key(k, ev.is_held, window, cx);
+            }
+            // A worker's context menu takes the keys while it is open.
+            if this.menu.is_some() && this.menu_keydown(&ev.keystroke, this.panes.cur.chord_press, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if this.smenu.is_some() && this.session_menu_keydown(&ev.keystroke, this.panes.cur.chord_press, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if this.wmenu.is_some() && this.workers_menu_keydown(&ev.keystroke, this.panes.cur.chord_press, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if this.choice.menu.is_some() && this.choice_keydown(&ev.keystroke, this.panes.cur.chord_press, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            // The worker menu from the keyboard: from the session's
+            // thread or a worker's (the composer, the view), never over
+            // the find field.
+            if crate::wtabs::is_menu_key(&ev.keystroke)
+                && this.model.tabs.view().is_none()
+                && (this.focus.is_focused(window) || this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window))
+            {
+                cx.stop_propagation();
+                this.menu_key(window, cx);
+                return;
+            }
+            if ev.keystroke.key == "escape" && !this.esc_ime && this.settings_menu_close(cx) {
+                // Settings' crumb menu, over an open row or a field
+                // being edited: the menu alone (Shady #122 P2-3). Not
+                // an Esc that came in mid composition, in any text field
+                // ([`AppView::esc_ime`]): the IME's. Neither the menu
+                // nor what is under it hears that one; the next Esc, the
+                // composition over, is theirs, in this order (R2-P2-2).
+                cx.stop_propagation();
+            } else if ev.keystroke.key == "escape"
+                && !this.esc_ime
+                && (this.gear_menu || this.settings.editing.is_some() || this.settings_opened().is_some())
+            {
+                // The gear's menu, a settings field (left as it was) or an open row.
+                this.gear_menu = false;
+                this.settings_close();
+                if this.settings.editing.take().is_some() {
+                    window.focus(&this.focus, cx);
+                }
+                cx.stop_propagation();
+                this.views_changed(cx);
+            } else if ev.keystroke.key == "escape"
+                && !this.esc_ime
+                && this.usage.limit_edit
+                && this.limit_input.read(cx).focus_handle(cx).is_focused(window)
+            {
+                // Usage's limit field: left, the limit as it was.
+                this.usage_limit_close(window, cx);
+                cx.stop_propagation();
+            } else if ev.keystroke.key == "escape"
+                && !this.esc_ime
+                && this.model.tabs.view() == Some(crate::tabs::Kind::Usage)
+                && this.usage_unlock(cx)
+            {
+                // Usage's locked day released (port spec §3).
+                cx.stop_propagation();
+            } else if ev.keystroke.key == "escape" && this.find_input.read(cx).focus_handle(cx).is_focused(window) {
+                this.find_input.update(cx, |s, cx| s.set_value("", window, cx));
+                this.find.clear();
+                window.focus(&this.focus, cx);
+                cx.stop_propagation();
+                cx.notify();
+            } else if ev.keystroke.key == "escape"
+                && this.model.lives[this.panes.cur.live].watch.focus().is_some()
+                && !this.model.lives[this.panes.cur.live].watch.in_tab()
+                && this.model.tabs.view().is_none()
+            {
+                // A worker's view: back to the session (a held Esc once).
+                cx.stop_propagation();
+                log::debug!(target: "synaps_desktop::watch", "esc (new press: {})", this.panes.cur.chord_press);
+                if this.panes.cur.chord_press {
+                    this.leave_worker(true, cx);
+                }
+            } else if ev.keystroke.key == "escape" && this.card_up() {
+                if this.card_keys_live(window, cx) == Some(true) {
+                    // A secret prompt's field: CANCEL, once armed.
+                    cx.stop_propagation();
+                    if this.card_key_armed(cx) {
+                        this.card_escape(window, cx);
+                    }
+                } else if this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window) {
+                    // Out of the composer: the card's keys act, after
+                    // their wait (a second Esc right after is not a DENY).
+                    cx.stop_propagation();
+                    window.focus(&this.focus, cx);
+                    this.restart_card_keys(cx);
+                    cx.notify();
+                }
+            } else if ev.keystroke.key == "escape"
+                    && this.panes.cur.chord_press
+                    && !{
+                        let m = &ev.keystroke.modifiers;
+                        m.control || m.alt || m.shift || m.platform
+                    }
+                    && this.model.lives[this.panes.cur.live].watch.focus().is_none()
+                    && this.model.tabs.view().is_none()
+                    && this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
+                    // An IME composition's Esc is the IME's (seen before
+                    // the kit's `Escape` ended it).
+                    && !std::mem::take(&mut this.panes.cur.esc_composing)
+                    && this.halt_escape(Instant::now(), cx)
+            {
+                // Esc, Esc in the composer (no card up, the session's
+                // thread, no IME composition): HALT.
+                cx.stop_propagation();
+            }
+        }))
+        // `/` (nothing else focused) goes to find, but not under a
+        // secret ([`AppView::text_keys_blocked`]). With a card's keys
+        // live, Ctrl/Cmd+Enter answers yes and Esc no, once armed.
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            #[cfg(test)]
+            this.keys_heard.borrow_mut().push(ev.keystroke.key.clone());
+            let m = &ev.keystroke.modifiers;
+            let blocked = this.focus.is_focused(window) && this.text_keys_blocked(Instant::now());
+            let card = card_key(&ev.keystroke).filter(|_| this.card_keys_live(window, cx) == Some(false));
+            let bare = !(m.control || m.alt || m.shift || m.platform || m.function);
+            if ev.keystroke.key == "space"
+                && bare
+                && this.panes.cur.allow_all_focus.is_focused(window)
+                && this.card_keys_live(window, cx) == Some(false)
+            {
+                // Space toggles Allow all only with its box focused: a new
+                // press, once the keys are armed (the toggle re-arms them).
+                // Too early or held, it waits again, like Ctrl+Enter and
+                // Esc ([`Arm`], Shady L3).
+                cx.stop_propagation();
+                if this.allow_all_offered() && this.card_key_armed(cx) {
+                    this.toggle_allow_all(cx);
+                }
+            } else if let Some(c) = card {
+                cx.stop_propagation();
+                match c {
+                    CardKey::Scroll { down, page } => this.card_scroll(down, page, cx),
+                    // Too early, or held: it waits again ([`Arm`]).
+                    _ if !this.card_key_armed(cx) => {}
+                    CardKey::Yes => this.card_enter(window, cx),
+                    CardKey::No => this.card_escape(window, cx),
+                }
+            } else if ev.keystroke.key == "/" && !(m.control || m.alt || m.platform) && this.focus.is_focused(window) && !blocked {
+                cx.stop_propagation();
+                let input = this.find_input.clone();
+                if !matches!(sides(this.width, this.panels, crate::chrome::MARK).0, Side::Open(_)) {
+                    // Folded: the input is not drawn yet, and a focus on
+                    // something not drawn is lost. Focus it once the
+                    // frame that unfolds the rail has been drawn.
+                    this.toggle_panel(true, cx);
+                    window.on_next_frame(move |window, _| {
+                        window.on_next_frame(move |window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
+                    });
+                } else {
+                    input.update(cx, |s, cx| s.focus(window, cx));
+                }
+            }
+        }))
+        .on_action(cx.listener(|this, _: &ToggleRail, _, cx| this.fold_key(true, cx)))
+        .on_action(cx.listener(|this, _: &ToggleRight, _, cx| this.fold_key(false, cx)))
+        .on_action(cx.listener(|this, _: &TextBigger, _, cx| this.step_text(Some(1), cx)))
+        .on_action(cx.listener(|this, _: &TextSmaller, _, cx| this.step_text(Some(-1), cx)))
+        .on_action(cx.listener(|this, _: &TextReset, _, cx| this.step_text(None, cx)))
+        .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_view(crate::tabs::Kind::Settings, cx)))
+        .on_action(cx.listener(|this, _: &OpenUsage, _, cx| this.open_view(crate::tabs::Kind::Usage, cx)))
+        .on_action(cx.listener(|this, _: &WorkerUp, _, cx| this.worker_key(Step::Up, cx)))
+        .on_action(cx.listener(|this, _: &WorkerDown, _, cx| this.worker_key(Step::Down, cx)))
+        .on_action(cx.listener(|this, _: &WorkerTab, _, cx| this.worker_tab_key(cx)))
+        .on_action(cx.listener(|this, _: &RenameSession, window, cx| this.rename_session(window, cx)))
+        .on_action(cx.listener(|this, _: &ToggleFavourite, window, cx| this.fav_key_pressed(window, cx)))
+        .map(|d| tab_actions(d, cx))
+        .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
+            let (k, now) = (&ev.keystroke.key, input_now());
+            this.panes.cur.chord.up(k, now);
+            this.ask_presses.up(k, now);
+            if k.eq_ignore_ascii_case("b") {
+                this.fold_keys.release(now);
+            } else if k.eq_ignore_ascii_case("t") || k.eq_ignore_ascii_case("w") {
+                this.tab_keys.release(now);
+            } else if k == "left" || k == "right" {
+                this.move_keys.release(now);
+            }
+            if is_tab_key(k) {
+                this.tab_key_up(cx);
+            }
+        }))
+        // Ctrl / Cmd let go ends a held tab key too (macOS drops the
+        // key-up of a key let go while Cmd is down).
+        .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+            if !(ev.modifiers.control || ev.modifiers.platform) {
+                this.tab_key_up(cx);
+            }
+            // Mid-drag, Ctrl (Alt) changes the drop: its preview too.
+            this.drag_modifiers(ev.modifiers, cx);
+        }))
+}
+
+impl AppView {
+    /// The app's key context for a page's port ([`key_routing`]): its
+    /// root's, but a card's Tab (a page's Tab is the page's).
+    pub(crate) fn page_key_context(&self) -> Option<KeyContext> {
+        root_context(
+            false,
+            self.menu.is_some() || self.smenu.is_some() || self.wmenu.is_some() || self.choice.menu.is_some(),
+            self.split_on(),
+            self.panes.split(),
+        )
+    }
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::diag::mark("first_render");
@@ -10816,6 +11200,11 @@ impl Render for AppView {
         self.stats_slot.clear();
         // Live now's place is the Usage pane's, kept while it replays; no
         // Usage on screen, none.
+        // A page's place is its pane's, kept while it replays; no page on
+        // screen, none (the root draws no port for it).
+        if let Some(page) = self.page.as_ref().filter(|_| !self.visible_on_screen(crate::tabs::Kind::Page)) {
+            page.read(cx).slot.clear();
+        }
         if !self.visible_on_screen(crate::tabs::Kind::Usage) {
             self.live_place.clear();
             // Not drawn (the root draws it only with Usage on screen): none
@@ -11287,488 +11676,143 @@ impl Render for AppView {
         let card_tab = self.panes.cur.card_keys.get() == Some(false) && self.allow_all_offered();
         let drop_layer = self.render_drop_layer(&p, cx);
         let retired = crate::settings_editor::render_retired(&mut self.settings_retired);
-        let root = h_flex()
-            .id("root")
-            .track_focus(&self.focus)
-            // A divider dragged: its resize cursor wherever the pointer
-            // goes, as it stays on the handle (split.md §4).
-            .when_some(self.panes.grab.as_ref().filter(|g| g.moved).map(|g| g.divider.axis), |d, axis| {
-                d.cursor(if axis == crate::split::Axis::Row { CursorStyle::ResizeLeftRight } else { CursorStyle::ResizeUpDown })
-            })
-            .when_some(
-                root_context(
-                    card_tab,
-                    self.menu.is_some() || self.smenu.is_some() || self.wmenu.is_some() || self.choice.menu.is_some(),
-                    self.split_on(),
-                    self.panes.split(),
-                ),
-                |d, c| d.key_context(c),
-            )
-            .on_action(cx.listener(|this, _: &CardTab, window, cx| this.card_tab(window, cx)))
-            .on_action(cx.listener(|this, _: &MenuTab, _, cx| this.menu_tab(false, cx)))
-            .on_action(cx.listener(|this, _: &MenuTabBack, _, cx| this.menu_tab(true, cx)))
-            .on_action(cx.listener(|this, _: &OpenGoTo, window, cx| this.open_palette(crate::palette::Mode::GoTo, window, cx)))
-            .on_action(cx.listener(|this, _: &OpenCommands, window, cx| this.open_palette(crate::palette::Mode::Commands, window, cx)))
-            .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split_pane(None, window, cx)))
-            .on_action(cx.listener(|this, _: &SplitDown, window, cx| this.split_pane(Some(crate::split::Side::Down), window, cx)))
-            .on_action(cx.listener(|this, _: &FocusPane1, _, cx| this.focus_nth(0, cx)))
-            .on_action(cx.listener(|this, _: &FocusPane2, _, cx| this.focus_nth(1, cx)))
-            .on_action(cx.listener(|this, _: &FocusPane3, _, cx| this.focus_nth(2, cx)))
-            .on_action(cx.listener(|this, _: &FocusPane4, _, cx| this.focus_nth(3, cx)))
-            .on_action(cx.listener(|this, _: &FocusPane5, _, cx| this.focus_nth(4, cx)))
-            .on_action(cx.listener(|this, _: &FocusPane6, _, cx| this.focus_nth(5, cx)))
-            .on_action(cx.listener(|this, _: &FocusPane7, _, cx| this.focus_nth(6, cx)))
-            .on_action(cx.listener(|this, _: &FocusPane8, _, cx| this.focus_nth(7, cx)))
-            .on_action(cx.listener(|this, _: &FocusPane9, _, cx| this.focus_nth(8, cx)))
-            .on_action(cx.listener(|this, _: &FocusNextPane, _, cx| this.focus_step(false, cx)))
-            .on_action(cx.listener(|this, _: &FocusPrevPane, _, cx| this.focus_step(true, cx)))
-            // Once a press: the key-down decides ([`OnceKey`]).
-            .on_action(cx.listener(|this, _: &MoveTabNextPane, _, cx| {
-                this.once = Some(OnceKey::MovePane(false));
-                cx.propagate();
-            }))
-            .on_action(cx.listener(|this, _: &MoveTabPrevPane, _, cx| {
-                this.once = Some(OnceKey::MovePane(true));
-                cx.propagate();
-            }))
-            .map(|d| crate::palette::capture_keys(d, cx))
-            // A click opened a worker's tab: the rest of its double-click
-            // is not the tab's (it would fold a row there, say).
-            // A release that isn't on its press's target, in the window or
-            // outside it, ends the press after the target's own up has
-            // acted (§6.2 "Down and up"; Shady #101 P2-7).
-            .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, window, cx| {
+        let ctx = root_context(
+            card_tab,
+            self.menu.is_some() || self.smenu.is_some() || self.wmenu.is_some() || self.choice.menu.is_some(),
+            self.split_on(),
+            self.panes.split(),
+        );
+        let root = key_routing(
+            h_flex()
+                .id("root")
+                .track_focus(&self.focus)
+                // A divider dragged: its resize cursor wherever the pointer
+                // goes, as it stays on the handle (split.md §4).
+                .when_some(self.panes.grab.as_ref().filter(|g| g.moved).map(|g| g.divider.axis), |d, axis| {
+                    d.cursor(if axis == crate::split::Axis::Row { CursorStyle::ResizeLeftRight } else { CursorStyle::ResizeUpDown })
+                }),
+            &Keys(cx.weak_entity()),
+            ctx,
+        )
+        // A click opened a worker's tab: the rest of its double-click
+        // is not the tab's (it would fold a row there, say).
+        // A release that isn't on its press's target, in the window or
+        // outside it, ends the press after the target's own up has
+        // acted (§6.2 "Down and up"; Shady #101 P2-7).
+        .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, window, cx| {
+            if this.panes.iter().any(|p| p.lease.pressed) || this.agent_rail.lease.pressed {
+                cx.defer_in(window, |this, _, cx| this.lease_unpress(cx));
+            }
+        }))
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, window, cx| {
                 if this.panes.iter().any(|p| p.lease.pressed) || this.agent_rail.lease.pressed {
                     cx.defer_in(window, |this, _, cx| this.lease_unpress(cx));
                 }
-            }))
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, window, cx| {
-                    if this.panes.iter().any(|p| p.lease.pressed) || this.agent_rail.lease.pressed {
-                        cx.defer_in(window, |this, _, cx| this.lease_unpress(cx));
-                    }
-                }),
-            )
-            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| match this.swallow_clicks {
-                Some(until) if ev.click_count > 1 && Instant::now() < until => cx.stop_propagation(),
-                Some(_) => this.swallow_clicks = None,
-                None => {}
-            }))
-            // The kit's `Escape` (the key bindings run before any key
-            // listener) ends an IME composition: whether there was one is
-            // read here first, for HALT's Esc below.
-            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
-                this.panes.cur.esc_composing = this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
-                    && this.panes.cur.composer.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some();
-            }))
-            // Esc closes Settings' open menu, wherever the focus is; in find
-            // it clears it and leaves it.
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                // A key releases the pointer lease (blocks.md §6.2), after
-                // it acts.
-                if this.panes.iter().any(|p| p.lease.moved.is_some() || p.lease.note.is_some())
-                    || this.agent_rail.lease.moved.is_some()
-                    || this.agent_rail.lease.note.is_some()
-                {
-                    cx.defer_in(window, |this, _, cx| this.lease_key(cx));
-                }
-                // Esc while a tab or a row is dragged: the drag ends, and
-                // nothing drops (split.md §3); nothing else hears it.
-                if ev.keystroke.key == "escape" && this.cancel_drag(window, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                // One stamp, the input clock's, for both gates below: they
-                // never disagree on whether a key-down is a press.
-                let now = input_now();
-                // Every Enter, Esc and Space, whoever takes it ([`CardChord`]).
-                this.panes.cur.chord_press = this.panes.cur.chord.down(&ev.keystroke.key, now, ev.is_held);
-                // Every key: an entered agent card's act on new presses only
-                // (stamped before its bindings ran: `Presses::intercept`).
-                this.ask_presses.down(&ev.keystroke, now, ev.is_held);
-                // Ctrl+Shift+J: the first waiting card in any open session (D3),
-                // entered (`card_landed`); on a new press only, as Ctrl+J (a
-                // repeat X11 never says is one: `Presses`); not while a field
-                // composes (the IME's keys).
-                if crate::presence::is_jump(&ev.keystroke)
-                    && this.ask_presses.last
-                    && !this.composing_now(window, cx)
-                    && this.jump_waiting(window, cx)
-                {
-                    cx.stop_propagation();
-                    return;
-                }
-                // Ctrl+J: to the card, wherever the focus is (polish.md §2.6),
-                // or another pane's (split.md §7). Not mid IME composition,
-                // which owns every key (D2b).
-                let m = &ev.keystroke.modifiers;
-                if ev.keystroke.key == "j"
-                    && m.control
-                    && !(m.alt || m.shift || m.platform || m.function)
-                    && !this.composing_now(window, cx)
-                    && (!this.model.lives[this.panes.cur.live].transcript.pending_prompts().is_empty()
-                        || this.waiting_pane().is_some()
-                        || this.ask_waits()
-                        || this.jump_elsewhere().is_some()
-                        || this.ask_changes())
-                {
-                    cx.stop_propagation();
-                    // Held, one jump: its repeats go nowhere (never on from
-                    // the prompt to a card, nor a batch frozen again).
-                    if !this.ask_presses.last {
-                        log::debug!(target: "synaps_desktop::card", "Ctrl+J: not a new press");
-                        return;
-                    }
-                    if this.palette.is_some() {
-                        this.close_palette(window, cx);
-                    }
-                    this.jump_to_card(window, cx);
-                    return;
-                }
-                // Ctrl+G (Cmd+G): block walk in the focused pane; Ctrl+O
-                // (Cmd+O): the op log (blocks.md §3.8, D7). New presses
-                // only (a held one, once), never mid IME composition.
-                let mac = cfg!(target_os = "macos");
-                if crate::walk::chord(&ev.keystroke, "g", mac) && !this.composing_now(window, cx) {
-                    cx.stop_propagation();
-                    if this.ask_presses.last {
-                        if this.oplog.is_some() {
-                            this.oplog_close(window, cx);
-                        }
-                        if this.palette.is_some() {
-                            this.close_palette(window, cx);
-                        }
-                        this.walk_enter(window, cx);
-                    }
-                    return;
-                }
-                if crate::walk::chord(&ev.keystroke, "o", mac) && !this.composing_now(window, cx) {
-                    cx.stop_propagation();
-                    if this.ask_presses.last {
-                        this.oplog_toggle(window, cx);
-                    }
-                    return;
-                }
-                // A menu item picked from the keyboard: that key's repeats
-                // go nowhere (a held Enter on Steer… would send the draft).
-                // A focused input's Enter binding has run already: its
-                // `PressEnter` checks the flag ([`AppView::enter_is_the_picks`]).
-                if std::mem::take(&mut this.menu_picked)
-                    && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                    && !this.panes.cur.chord_press
-                {
-                    this.menu_picked = true;
-                    cx.stop_propagation();
-                    return;
-                }
-                // The letter as the key or as what it types: a binding matches
-                // either (a "Dvorak – QWERTY ⌘" layout on macOS).
-                let k_is = |k: OnceKey| {
-                    let ks = &ev.keystroke;
-                    ks.key.eq_ignore_ascii_case(k.letter()) || ks.key_char.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(k.letter()))
-                };
-                if let Some(k) = this.once.take()
-                    && k_is(k)
-                {
-                    cx.stop_propagation();
-                    return this.once_key(k, ev.is_held, window, cx);
-                }
-                // A worker's context menu takes the keys while it is open.
-                if this.menu.is_some() && this.menu_keydown(&ev.keystroke, this.panes.cur.chord_press, window, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.smenu.is_some() && this.session_menu_keydown(&ev.keystroke, this.panes.cur.chord_press, window, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.wmenu.is_some() && this.workers_menu_keydown(&ev.keystroke, this.panes.cur.chord_press, window, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.choice.menu.is_some() && this.choice_keydown(&ev.keystroke, this.panes.cur.chord_press, window, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                // The worker menu from the keyboard: from the session's
-                // thread or a worker's (the composer, the view), never over
-                // the find field.
-                if crate::wtabs::is_menu_key(&ev.keystroke)
-                    && this.model.tabs.view().is_none()
-                    && (this.focus.is_focused(window) || this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window))
-                {
-                    cx.stop_propagation();
-                    this.menu_key(window, cx);
-                    return;
-                }
-                if ev.keystroke.key == "escape" && !this.esc_ime && this.settings_menu_close(cx) {
-                    // Settings' crumb menu, over an open row or a field
-                    // being edited: the menu alone (Shady #122 P2-3). Not
-                    // an Esc that came in mid composition, in any text field
-                    // ([`AppView::esc_ime`]): the IME's. Neither the menu
-                    // nor what is under it hears that one; the next Esc, the
-                    // composition over, is theirs, in this order (R2-P2-2).
-                    cx.stop_propagation();
-                } else if ev.keystroke.key == "escape"
-                    && !this.esc_ime
-                    && (this.gear_menu || this.settings.editing.is_some() || this.settings_opened().is_some())
-                {
-                    // The gear's menu, a settings field (left as it was) or an open row.
-                    this.gear_menu = false;
-                    this.settings_close();
-                    if this.settings.editing.take().is_some() {
-                        window.focus(&this.focus, cx);
-                    }
-                    cx.stop_propagation();
-                    this.views_changed(cx);
-                } else if ev.keystroke.key == "escape"
-                    && !this.esc_ime
-                    && this.usage.limit_edit
-                    && this.limit_input.read(cx).focus_handle(cx).is_focused(window)
-                {
-                    // Usage's limit field: left, the limit as it was.
-                    this.usage_limit_close(window, cx);
-                    cx.stop_propagation();
-                } else if ev.keystroke.key == "escape"
-                    && !this.esc_ime
-                    && this.model.tabs.view() == Some(crate::tabs::Kind::Usage)
-                    && this.usage_unlock(cx)
-                {
-                    // Usage's locked day released (port spec §3).
-                    cx.stop_propagation();
-                } else if ev.keystroke.key == "escape" && this.find_input.read(cx).focus_handle(cx).is_focused(window) {
-                    this.find_input.update(cx, |s, cx| s.set_value("", window, cx));
-                    this.find.clear();
-                    window.focus(&this.focus, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                } else if ev.keystroke.key == "escape"
-                    && this.model.lives[this.panes.cur.live].watch.focus().is_some()
-                    && !this.model.lives[this.panes.cur.live].watch.in_tab()
-                    && this.model.tabs.view().is_none()
-                {
-                    // A worker's view: back to the session (a held Esc once).
-                    cx.stop_propagation();
-                    log::debug!(target: "synaps_desktop::watch", "esc (new press: {})", this.panes.cur.chord_press);
-                    if this.panes.cur.chord_press {
-                        this.leave_worker(true, cx);
-                    }
-                } else if ev.keystroke.key == "escape" && this.card_up() {
-                    if this.card_keys_live(window, cx) == Some(true) {
-                        // A secret prompt's field: CANCEL, once armed.
-                        cx.stop_propagation();
-                        if this.card_key_armed(cx) {
-                            this.card_escape(window, cx);
-                        }
-                    } else if this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window) {
-                        // Out of the composer: the card's keys act, after
-                        // their wait (a second Esc right after is not a DENY).
-                        cx.stop_propagation();
-                        window.focus(&this.focus, cx);
-                        this.restart_card_keys(cx);
-                        cx.notify();
-                    }
-                } else if ev.keystroke.key == "escape"
-                    && this.panes.cur.chord_press
-                    && !{
-                        let m = &ev.keystroke.modifiers;
-                        m.control || m.alt || m.shift || m.platform
-                    }
-                    && this.model.lives[this.panes.cur.live].watch.focus().is_none()
-                    && this.model.tabs.view().is_none()
-                    && this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
-                    // An IME composition's Esc is the IME's (seen before
-                    // the kit's `Escape` ended it).
-                    && !std::mem::take(&mut this.panes.cur.esc_composing)
-                    && this.halt_escape(Instant::now(), cx)
-                {
-                    // Esc, Esc in the composer (no card up, the session's
-                    // thread, no IME composition): HALT.
-                    cx.stop_propagation();
-                }
-            }))
-            // `/` (nothing else focused) goes to find, but not under a
-            // secret ([`AppView::text_keys_blocked`]). With a card's keys
-            // live, Ctrl/Cmd+Enter answers yes and Esc no, once armed.
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                #[cfg(test)]
-                this.keys_heard.borrow_mut().push(ev.keystroke.key.clone());
-                let m = &ev.keystroke.modifiers;
-                let blocked = this.focus.is_focused(window) && this.text_keys_blocked(Instant::now());
-                let card = card_key(&ev.keystroke).filter(|_| this.card_keys_live(window, cx) == Some(false));
-                let bare = !(m.control || m.alt || m.shift || m.platform || m.function);
-                if ev.keystroke.key == "space"
-                    && bare
-                    && this.panes.cur.allow_all_focus.is_focused(window)
-                    && this.card_keys_live(window, cx) == Some(false)
-                {
-                    // Space toggles Allow all only with its box focused: a new
-                    // press, once the keys are armed (the toggle re-arms them).
-                    // Too early or held, it waits again, like Ctrl+Enter and
-                    // Esc ([`Arm`], Shady L3).
-                    cx.stop_propagation();
-                    if this.allow_all_offered() && this.card_key_armed(cx) {
-                        this.toggle_allow_all(cx);
-                    }
-                } else if let Some(c) = card {
-                    cx.stop_propagation();
-                    match c {
-                        CardKey::Scroll { down, page } => this.card_scroll(down, page, cx),
-                        // Too early, or held: it waits again ([`Arm`]).
-                        _ if !this.card_key_armed(cx) => {}
-                        CardKey::Yes => this.card_enter(window, cx),
-                        CardKey::No => this.card_escape(window, cx),
-                    }
-                } else if ev.keystroke.key == "/" && !(m.control || m.alt || m.platform) && this.focus.is_focused(window) && !blocked {
-                    cx.stop_propagation();
-                    let input = this.find_input.clone();
-                    if !matches!(sides(this.width, this.panels, crate::chrome::MARK).0, Side::Open(_)) {
-                        // Folded: the input is not drawn yet, and a focus on
-                        // something not drawn is lost. Focus it once the
-                        // frame that unfolds the rail has been drawn.
-                        this.toggle_panel(true, cx);
-                        window.on_next_frame(move |window, _| {
-                            window.on_next_frame(move |window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
-                        });
-                    } else {
-                        input.update(cx, |s, cx| s.focus(window, cx));
-                    }
-                }
-            }))
-            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<EdgeDrag>, window, cx| {
-                if ev.event.pressed_button == Some(MouseButton::Left) {
-                    this.drag_edge(ev.event.position.x.into(), cx);
-                } else {
-                    // The release went elsewhere (a workspace switch, a broken
-                    // grab, Alt+Tab): GPUI never ends the drag, so end it here.
-                    cx.stop_active_drag(window);
-                    this.end_drag(cx);
-                }
-            }))
-            .on_drop(cx.listener(|this, _: &EdgeDrag, _, cx| this.end_drag(cx)))
-            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<PaneDrag>, window, cx| {
-                if ev.event.pressed_button == Some(MouseButton::Left) {
-                    this.drag_divider(ev.event.position, cx);
-                } else {
-                    // The release went elsewhere: as an edge's drag.
-                    cx.stop_active_drag(window);
-                    this.release_divider(cx);
-                }
-            }))
-            .on_drop(cx.listener(|this, _: &PaneDrag, _, cx| this.release_divider(cx)))
-            .on_action(cx.listener(|this, _: &ToggleRail, _, cx| this.fold_key(true, cx)))
-            .on_action(cx.listener(|this, _: &ToggleRight, _, cx| this.fold_key(false, cx)))
-            .on_action(cx.listener(|this, _: &TextBigger, _, cx| this.step_text(Some(1), cx)))
-            .on_action(cx.listener(|this, _: &TextSmaller, _, cx| this.step_text(Some(-1), cx)))
-            .on_action(cx.listener(|this, _: &TextReset, _, cx| this.step_text(None, cx)))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_view(crate::tabs::Kind::Settings, cx)))
-            .on_action(cx.listener(|this, _: &OpenUsage, _, cx| this.open_view(crate::tabs::Kind::Usage, cx)))
-            .on_action(cx.listener(|this, _: &WorkerUp, _, cx| this.worker_key(Step::Up, cx)))
-            .on_action(cx.listener(|this, _: &WorkerDown, _, cx| this.worker_key(Step::Down, cx)))
-            .on_action(cx.listener(|this, _: &WorkerTab, _, cx| this.worker_tab_key(cx)))
-            .on_action(cx.listener(|this, _: &RenameSession, window, cx| this.rename_session(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleFavourite, window, cx| this.fav_key_pressed(window, cx)))
-            .map(|d| tab_actions(d, cx))
-            .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
-                let (k, now) = (&ev.keystroke.key, input_now());
-                this.panes.cur.chord.up(k, now);
-                this.ask_presses.up(k, now);
-                if k.eq_ignore_ascii_case("b") {
-                    this.fold_keys.release(now);
-                } else if k.eq_ignore_ascii_case("t") || k.eq_ignore_ascii_case("w") {
-                    this.tab_keys.release(now);
-                } else if k == "left" || k == "right" {
-                    this.move_keys.release(now);
-                }
-                if is_tab_key(k) {
-                    this.tab_key_up(cx);
-                }
-            }))
-            // Ctrl / Cmd let go ends a held tab key too (macOS drops the
-            // key-up of a key let go while Cmd is down).
-            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
-                if !(ev.modifiers.control || ev.modifiers.platform) {
-                    this.tab_key_up(cx);
-                }
-                // Mid-drag, Ctrl (Alt) changes the drop: its preview too.
-                this.drag_modifiers(ev.modifiers, cx);
-            }))
-            .relative()
-            .size_full()
-            .bg(p.chrome)
-            .text_color(p.ink)
-            .font_family(fonts::SANS)
-            .text_px(13.)
-            .child(
-                v_flex().flex_1().h_full().min_w_0().child(self.render_top(&p, rail, cx)).child(
-                    self.probe(h_flex().flex_1().min_h_0(), "body")
-                        .child(self.render_side(true, rail, &p, cx))
-                        .child(main)
-                        .when(view.is_none() || self.panes.split(), |d| d.child(self.render_side(false, right, &p, cx))),
-                ),
-            )
-            // The side panels' grabs reach into the centre, and the drop
-            // layer is over it: deferred after a view's pane, drawn apart
-            // ([`crate::views::Apart`]).
-            .children(self.render_edge(true, rail, rail_w, &p, cx).map(crate::views::over_panes))
-            .children(
-                (view.is_none() || self.panes.split())
-                    .then(|| self.render_edge(false, right, right_w, &p, cx))
-                    .flatten()
-                    .map(crate::views::over_panes),
-            )
-            // Drag and drop's targets and preview (split panes step 4).
-            .children(drop_layer.into_iter().map(crate::views::over_panes))
-            .children(retired)
-            .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
-                d.child(crate::beat::over(self.render_gear_menu(rail == Side::Strip, &p, cx), crate::beat::z::GEAR))
-            })
-            .children(self.render_menu_at_point(&p, cx))
-            .children(self.render_session_menu(&p, cx))
-            .children(self.render_workers_menu(&p, cx))
-            .children(self.render_choice_menu(&p, cx))
-            .children(self.render_palette(
-                crate::chrome::MARK + rail_w + self.panes.cur.rect.get().x,
-                if self.panes.split() {
-                    self.panes.cur.rect.get().w
-                } else if view.is_some() {
-                    view_pane
-                } else {
-                    pane
+            }),
+        )
+        .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| match this.swallow_clicks {
+            Some(until) if ev.click_count > 1 && Instant::now() < until => cx.stop_propagation(),
+            Some(_) => this.swallow_clicks = None,
+            None => {}
+        }))
+        .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<EdgeDrag>, window, cx| {
+            if ev.event.pressed_button == Some(MouseButton::Left) {
+                this.drag_edge(ev.event.position.x.into(), cx);
+            } else {
+                // The release went elsewhere (a workspace switch, a broken
+                // grab, Alt+Tab): GPUI never ends the drag, so end it here.
+                cx.stop_active_drag(window);
+                this.end_drag(cx);
+            }
+        }))
+        .on_drop(cx.listener(|this, _: &EdgeDrag, _, cx| this.end_drag(cx)))
+        .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<PaneDrag>, window, cx| {
+            if ev.event.pressed_button == Some(MouseButton::Left) {
+                this.drag_divider(ev.event.position, cx);
+            } else {
+                // The release went elsewhere: as an edge's drag.
+                cx.stop_active_drag(window);
+                this.release_divider(cx);
+            }
+        }))
+        .on_drop(cx.listener(|this, _: &PaneDrag, _, cx| this.release_divider(cx)))
+        .relative()
+        .size_full()
+        .bg(p.chrome)
+        .text_color(p.ink)
+        .font_family(fonts::SANS)
+        .text_px(13.)
+        .child(
+            v_flex().flex_1().h_full().min_w_0().child(self.render_top(&p, rail, cx)).child(
+                self.probe(h_flex().flex_1().min_h_0(), "body")
+                    .child(self.render_side(true, rail, &p, cx))
+                    .child(main)
+                    .when(view.is_none() || self.panes.split(), |d| d.child(self.render_side(false, right, &p, cx))),
+            ),
+        )
+        // The side panels' grabs reach into the centre, and the drop
+        // layer is over it: deferred after a view's pane, drawn apart
+        // ([`crate::views::Apart`]).
+        .children(self.render_edge(true, rail, rail_w, &p, cx).map(crate::views::over_panes))
+        .children(
+            (view.is_none() || self.panes.split())
+                .then(|| self.render_edge(false, right, right_w, &p, cx))
+                .flatten()
+                .map(crate::views::over_panes),
+        )
+        // Drag and drop's targets and preview (split panes step 4).
+        .children(drop_layer.into_iter().map(crate::views::over_panes))
+        .children(retired)
+        .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
+            d.child(crate::beat::over(self.render_gear_menu(rail == Side::Strip, &p, cx), crate::beat::z::GEAR))
+        })
+        .children(self.render_menu_at_point(&p, cx))
+        .children(self.render_session_menu(&p, cx))
+        .children(self.render_workers_menu(&p, cx))
+        .children(self.render_choice_menu(&p, cx))
+        .children(self.render_palette(
+            crate::chrome::MARK + rail_w + self.panes.cur.rect.get().x,
+            if self.panes.split() {
+                self.panes.cur.rect.get().w
+            } else if view.is_some() {
+                view_pane
+            } else {
+                pane
+            },
+            // Over a view there is no composer: the window's end.
+            if view.is_some() { self.height } else { self.panes.cur.composer_top.get().min(self.panes.cur.over_composer.get()) },
+            &p,
+            cx,
+        ))
+        // The op log (D7), over the focused pane.
+        .children(self.render_oplog(
+            crate::chrome::MARK + rail_w + self.panes.cur.rect.get().x,
+            if self.panes.split() { self.panes.cur.rect.get().w } else { pane },
+            self.panes.cur.composer_top.get().min(self.panes.cur.over_composer.get()),
+            &p,
+            cx,
+        ))
+        .children(self.render_link(tear, &p, &theme::live_palette(cx)))
+        .children(self.render_tracer(&p))
+        // Painted last, after every row was rendered: what the frame's
+        // motion asked for (a frame, the one timer, or nothing; with a
+        // beat layer, it arms the timer after painting the beat).
+        .child({
+            let (fx, me) = (self.fx.clone(), cx.entity_id());
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    #[cfg(test)]
+                    fx.painted("end-frame");
+                    fx.end_frame(window, cx, me)
                 },
-                // Over a view there is no composer: the window's end.
-                if view.is_some() { self.height } else { self.panes.cur.composer_top.get().min(self.panes.cur.over_composer.get()) },
-                &p,
-                cx,
-            ))
-            // The op log (D7), over the focused pane.
-            .children(self.render_oplog(
-                crate::chrome::MARK + rail_w + self.panes.cur.rect.get().x,
-                if self.panes.split() { self.panes.cur.rect.get().w } else { pane },
-                self.panes.cur.composer_top.get().min(self.panes.cur.over_composer.get()),
-                &p,
-                cx,
-            ))
-            .children(self.render_link(tear, &p, &theme::live_palette(cx)))
-            .children(self.render_tracer(&p))
-            // Painted last, after every row was rendered: what the frame's
-            // motion asked for (a frame, the one timer, or nothing; with a
-            // beat layer, it arms the timer after painting the beat).
-            .child({
-                let (fx, me) = (self.fx.clone(), cx.entity_id());
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, window, cx| {
-                        #[cfg(test)]
-                        fx.painted("end-frame");
-                        fx.end_frame(window, cx, me)
-                    },
-                )
-                .absolute()
-                .size_0()
-            })
-            .children(self.draw_probe(cx));
+            )
+            .absolute()
+            .size_0()
+        })
+        .children(self.draw_probe(cx));
         // A rail this frame did not draw keeps nothing (D6a).
         self.rail_unseen();
         root

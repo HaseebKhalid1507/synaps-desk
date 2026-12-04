@@ -690,11 +690,11 @@ const PLACEHOLDER_COMMANDS: &str = "run a command, or /compact, /model provider/
 /// nothing (the tabs, the panels, the text size, F2, Ctrl+D, the workers'
 /// keys): only Ctrl+P / Ctrl+K and Ctrl+J (the card, which closes it) act.
 /// Closed, they go on to whatever has the focus.
-pub(crate) fn capture_keys(d: Stateful<Div>, cx: &Context<AppView>) -> Stateful<Div> {
+pub(crate) fn capture_keys(d: Stateful<Div>, cx: &crate::app::Keys) -> Stateful<Div> {
     use gpui_kit::base::input::{Enter, Escape, IndentInline, MoveDown, MovePageDown, MovePageUp, MoveUp, OutdentInline};
     fn on<A: Action>(
         d: Stateful<Div>,
-        cx: &Context<AppView>,
+        cx: &crate::app::Keys,
         f: impl Fn(&mut AppView, &A, &mut Window, &mut Context<AppView>) + 'static,
     ) -> Stateful<Div> {
         d.capture_action(cx.listener(move |this: &mut AppView, a: &A, window, cx| {
