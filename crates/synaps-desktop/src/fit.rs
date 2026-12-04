@@ -358,9 +358,8 @@ pub(crate) struct TopWords {
     /// "   NEED YOU" after the count, and one digit of it (display, 12 px).
     pub(crate) need: f32,
     pub(crate) digit: f32,
-    /// JUMP, THEME and SYSTEMS (display, 12 px).
+    /// JUMP and SYSTEMS (display, 12 px).
     pub(crate) jump: f32,
-    pub(crate) theme: f32,
     pub(crate) systems: f32,
     /// A mono cell at 12 px: the ticker, the connection, the SYSTEMS
     /// badge.
@@ -397,7 +396,6 @@ pub(crate) struct TopFit {
     pub(crate) label: f32,
     pub(crate) gist: f32,
     pub(crate) conn: f32,
-    pub(crate) theme: bool,
     pub(crate) systems: bool,
 }
 
@@ -431,7 +429,7 @@ impl TopFit {
             + on(i.more > 0, 12. + (1 + i.more) as f32 * w.cell)
             + on(i.jump, 12. + 8. + w.jump + 6. + w.cell);
         let badge = (10. + i.badge as f32 * w.cell_badge).max(18.);
-        let right = text(self.conn, 18.) + 10. + on(self.theme, 8. + w.theme) + 18. + on(self.systems, w.systems + 10.) + badge;
+        let right = text(self.conn, 18.) + on(self.systems, w.systems + 10.) + badge;
         self.brand + TOP_SPACE + ticker + TOP_SPACE + right
     }
 
@@ -443,14 +441,13 @@ impl TopFit {
 /// The top bar fitted to the window: as it narrows, these give way in
 /// this order, each only as far as needed: the brand block stops lining up
 /// with the rail; DESKTOP; the prompt's gist and the connection text
-/// shorten (ellipsized); the gist goes; the session label shortens; THEME
-/// goes; SYSTEMS goes, THEME back in its place if it fits there, then
-/// THEME again (the swatch and the count stay); the connection text goes
-/// (the disc keeps its colour); SYNAPS; the label. The count, NEED YOU,
-/// "+N", JUMP, the swatch and the badge always show. Then a shortened
-/// text grows into what a later step freed. Nothing else comes back: a
-/// narrower window never shows a word or a text a wider one did not
-/// (THEME in place of SYSTEMS is one word for another).
+/// shorten (ellipsized); the gist goes; the session label shortens;
+/// SYSTEMS goes (its count stays); the connection text goes (the disc
+/// keeps its colour); SYNAPS; the label. The count, NEED YOU, "+N", JUMP
+/// and the badge always show. Then a shortened text grows into what a
+/// later step freed. Nothing else comes back: a narrower window never
+/// shows a word or a text a wider one did not. (THEME and its swatch, the
+/// theme picker's control, went to Settings with PR 11a.)
 pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
     let room = i.width - TOP_PAD;
     let mut f = TopFit {
@@ -460,7 +457,6 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
         label: i.label as f32 * w.cell,
         gist: (i.gist as f32 * w.cell).min(GIST_MAX),
         conn: (i.conn as f32 * w.cell_conn).min(CONN_MAX),
-        theme: true,
         systems: true,
     };
     f.brand = f.brand.max(f.brand_content(w));
@@ -470,7 +466,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
             *v = (*v - over).max(min);
         }
     }
-    let steps: [Step; 12] = [
+    let steps: [Step; 10] = [
         |f, w, _| f.brand = f.brand_content(w),
         |f, w, _| {
             f.word2 = false;
@@ -480,12 +476,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
         |f, _, over| shrink(&mut f.conn, CONN_MIN, over),
         |f, _, _| f.gist = 0.,
         |f, _, over| shrink(&mut f.label, LABEL_MIN, over),
-        |f, _, _| f.theme = false,
-        |f, w, over| {
-            f.systems = false;
-            f.theme = over - (w.systems + 10.) + 8. + w.theme <= 0.;
-        },
-        |f, _, _| f.theme = false,
+        |f, _, _| f.systems = false,
         |f, _, _| f.conn = 0.,
         |f, w, _| {
             f.word = false;
@@ -494,7 +485,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
         |f, _, _| f.label = 0.,
     ];
     // Each step taken: what it changed from.
-    let mut taken: [Option<TopFit>; 12] = [None; 12];
+    let mut taken: [Option<TopFit>; 10] = [None; 10];
     for (k, step) in steps.iter().enumerate() {
         let over = f.width(w, i) - room;
         if over <= 0. {
@@ -735,23 +726,30 @@ mod tests {
 
     /// The words as the embedded faces draw them (measured on Linux at
     /// 12 px: `SYNAPS_DESKTOP_LOG=debug`'s `synaps_desktop::words` line).
-    pub(crate) const WORDS: TopWords = TopWords {
-        word: 58.,
-        word2: 66.,
-        need: 76.,
-        digit: 7.,
-        jump: 37.,
-        theme: 44.,
-        systems: 63.,
-        cell: 7.2,
-        cell_conn: 7.2,
-        cell_badge: 7.2,
-    };
+    pub(crate) const WORDS: TopWords =
+        TopWords { word: 58., word2: 66., need: 76., digit: 7., jump: 37., systems: 63., cell: 7.2, cell_conn: 7.2, cell_badge: 7.2 };
+
+    /// The right side's room is what `render_top` draws there: the
+    /// connection text, 18 px, SYSTEMS, 10 px and the badge. THEME and its
+    /// swatch went to Settings (PR 11a), and none of their room is kept.
+    /// Added with the mutations (`theme-11a` A1): the order test reads
+    /// `width` back, so room kept for nothing passed it.
+    #[test]
+    fn the_right_side_is_the_connection_systems_and_the_badge() {
+        let i = TopIn { width: 2560., brand: 260., conn: 20, badge: 1, ..TopIn::default() };
+        let f = fit_top(&WORDS, &i);
+        assert!(f.systems && (f.conn - 20. * WORDS.cell_conn).abs() < 0.01, "everything, uncut: {f:?}");
+        // The count's one digit and NEED YOU: nothing else is asked for.
+        let ticker = 10. + 12. + WORDS.need + WORDS.digit;
+        let right = f.conn + 18. + WORDS.systems + 10. + 18.;
+        let want = f.brand + 2. * TOP_SPACE + ticker + right;
+        assert!((f.width(&WORDS, &i) - want).abs() < 0.01, "{} != {want}", f.width(&WORDS, &i));
+    }
 
     /// The top bar never overflows, from the smallest window up; what it
-    /// drops goes in its order and never comes back as the window narrows
-    /// (only THEME, in place of SYSTEMS); a shortened text grows into what
-    /// a later drop frees. Every mix of counts and text lengths.
+    /// drops goes in its order and never comes back as the window narrows;
+    /// a shortened text grows into what a later drop frees. Every mix of
+    /// counts and text lengths.
     #[test]
     fn the_top_bar_degrades_in_order() {
         let busy = TopIn { brand: 260., need: 12, label: 24, gist: 60, more: 2, jump: true, conn: 60, badge: 2, ..TopIn::default() };
@@ -779,10 +777,9 @@ mod tests {
                 let f = fit_top(&WORDS, &i);
                 assert!(f.width(&WORDS, &i) <= i.width - TOP_PAD + 0.01, "{width}: {f:?}");
                 // L2 (re-review): narrower never shows more: the brand
-                // block, SYNAPS, DESKTOP, a text that went; THEME and
-                // SYSTEMS no more words between them.
+                // block, SYNAPS, DESKTOP, a text that went, SYSTEMS.
                 if let Some(o) = wider {
-                    let words = |t: &TopFit| u8::from(t.theme) + u8::from(t.systems);
+                    let words = |t: &TopFit| u8::from(t.systems);
                     assert!(f.brand <= o.brand && (!f.word || o.word) && (!f.word2 || o.word2), "{width} {i:?}: {f:?} after {o:?}");
                     assert!(
                         (f.gist == 0. || o.gist > 0.) && (f.conn == 0. || o.conn > 0.) && (f.label == 0. || o.label > 0.),
@@ -803,52 +800,23 @@ mod tests {
                 wider = Some(f);
             }
         }
-        // Wide: everything, over the rail. 860 busy: DESKTOP and the gist
-        // went, THEME and SYSTEMS are still there.
+        // Wide: everything, over the rail. 820 busy: DESKTOP and the gist
+        // went, SYSTEMS is still there (860 before THEME and its swatch,
+        // 62 px, went to Settings: PR 11a).
         let f = fit_top(&WORDS, &TopIn { width: 2560., ..busy });
-        assert_eq!((f.brand, f.word2, f.theme, f.systems), (260., true, true, true));
+        assert_eq!((f.brand, f.word2, f.systems), (260., true, true));
         assert!(f.gist > 0. && f.conn > 0. && f.label > 0.);
-        let f = fit_top(&WORDS, &TopIn { width: 860., ..busy });
-        assert!(!f.word2 && f.gist == 0. && f.word);
-        // The smallest window keeps the count, JUMP, the swatch and the badge (in `width`).
+        let f = fit_top(&WORDS, &TopIn { width: 820., ..busy });
+        assert!(!f.word2 && f.gist == 0. && f.word && f.systems);
+        // The smallest window keeps the count, JUMP and the badge (in `width`).
         let f = fit_top(&WORDS, &TopIn { width: 640., ..busy });
         assert!(f.width(&WORDS, &TopIn { width: 640., ..busy }) <= 640. - TOP_PAD);
-        // L3, the review's cases: at 888 the connection text is not cut to
-        // its floor with 107 px to spare; with 123 waiting and a 3-digit
-        // badge, a width where dropping SYSTEMS leaves room for THEME has
-        // THEME in its place (640 at the old 10.5–11 px words; wider at 12).
-        // The re-review's (L2): DESKTOP, gone, does not come back where the
-        // gist goes.
+        // L3, the review's case: at 888 the connection text is not cut to
+        // its floor with 107 px to spare. The re-review's (L2): DESKTOP,
+        // gone, does not come back where the gist goes.
         let i = TopIn { width: 888., ..busy };
         let f = fit_top(&WORDS, &i);
         assert!(f.conn > CONN_MIN && i.width - TOP_PAD - f.width(&WORDS, &i) < 0.02, "{f:?}");
-        let swapped = (640..1000).find(|&w| {
-            let f = fit_top(&WORDS, &TopIn { width: w as f32, need: 123, badge: 3, ..busy });
-            f.theme && !f.systems
-        });
-        assert!(swapped.is_some(), "THEME never takes SYSTEMS' place");
-        // Its rule, at every width of every mix: where SYSTEMS went and
-        // nothing after it did (the connection text, SYNAPS, the label),
-        // THEME is in its place whenever it fits there.
-        for b in 0..128u32 {
-            let i = TopIn {
-                width: 0.,
-                need: [0, 1, 12, 123][(b & 3) as usize],
-                badge: 1 + (b >> 2 & 3) as usize,
-                more: (b >> 4 & 1) as usize,
-                ..busy
-            };
-            let whole = fit_top(&WORDS, &TopIn { width: 1e5, ..i });
-            for width in 560..2000 {
-                let i = TopIn { width: width as f32, jump: i.need > 0, ..i };
-                let f = fit_top(&WORDS, &i);
-                let later = (f.conn == 0. && whole.conn > 0.) || !f.word || (f.label == 0. && whole.label > 0.);
-                let fits = TopFit { theme: true, ..f }.width(&WORDS, &i) <= i.width - TOP_PAD + 0.01;
-                if !f.systems && !later && fits {
-                    assert!(f.theme, "{width} {i:?}: THEME fits in SYSTEMS' place: {f:?}");
-                }
-            }
-        }
         let one = TopIn { need: 1, more: 0, conn: 12, ..busy };
         assert!(!fit_top(&WORDS, &TopIn { width: 1099., ..one }).word2);
         assert!((757..1099).all(|w| !fit_top(&WORDS, &TopIn { width: w as f32, ..one }).word2));

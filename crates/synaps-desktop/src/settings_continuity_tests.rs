@@ -100,7 +100,7 @@ pub(super) fn app_of(cx: &mut TestAppContext, w: AnyWindowHandle) -> Entity<AppV
 
 /// What of the Settings list a user sees, in the window: its view below
 /// the sticky band (none: no Settings list on screen).
-fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle) -> Option<Bounds<Pixels>> {
+pub(super) fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle) -> Option<Bounds<Pixels>> {
     let view = app_of(cx, w);
     let (vp, crumb) = view.read_with(cx, |v, _| {
         let vp = v.settings.view.borrow().as_ref().map(|s| s.list.viewport_bounds())?;
@@ -111,9 +111,10 @@ fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle) -> Option<Bounds<Pixels>
 }
 
 /// What isn't in the Settings list: the page's own head, foot, index and
-/// crumb (`settings-…`), and the chrome's (`chrome.rs`: the theme picker
-/// over the page, the rail, the right panel, the top bar).
-const NOT_THE_LIST: [&str; 10] = ["settings-", "picker", "fav", "star", "pin-mark", "rail-", "right-", "strip-", "top-bar", "attention"];
+/// crumb (`settings-…`), and the chrome's (`chrome.rs`: the rail, the
+/// right panel, the top bar). (The theme picker that opened over the page
+/// went with PR 11a: its grid and swatches are rows'.)
+const NOT_THE_LIST: [&str; 9] = ["settings-", "fav", "star", "pin-mark", "rail-", "right-", "strip-", "top-bar", "attention"];
 
 /// What `sel` names, as a user sees it in this frame, at the window's own
 /// size: painted, and for what the Settings list draws (every selector but
@@ -876,23 +877,36 @@ fn scheme(cx: &mut TestAppContext) -> (String, Option<u32>) {
     })
 }
 
-/// 16. Theme's door, then `nord`: the app's theme, the row, `theme:
-/// "nord"` read back. Then Follow the Synaps config: the config's theme,
-/// and no theme saved. Red (two runs): `show_theme` skips `save_theme`;
-/// `follow_config` skips it.
+/// The Theme row's grid (PR 11a; the door to the picker before it), and
+/// `entry` in it (`follow`, or a theme's name) brought into view and
+/// clicked; then the row's own value brought back into view (the wheel
+/// took it under the band on the way to the entry).
+fn theme_grid_pick(cx: &mut TestAppContext, w: AnyWindowHandle, entry: &str) {
+    if !drawn(cx, w, "theme-grid") {
+        click(cx, w, "theme-button");
+    }
+    let sel = format!("theme-option {entry}");
+    wheel_to(cx, w, &sel);
+    click(cx, w, &sel);
+    wheel_to(cx, w, "theme-button");
+}
+
+/// 16. Theme's grid (PR 11a; the door before it), then `nord`: the app's
+/// theme, the row, `theme: "nord"` read back. Then Follow the Synaps
+/// config: the config's theme, and no theme saved. Red (two runs):
+/// `show_theme` skips `save_theme`; `follow_config` skips it.
 #[gpui_kit::test]
 fn theme_pick_and_follow_save(cx: &mut TestAppContext) {
     let pg = page(cx, "theme", NARROW);
     let w = pg.w;
     find(cx, w, "theme");
-    click(cx, w, "app-theme-pick");
-    click(cx, w, "picker-theme nord");
+    theme_grid_pick(cx, w, "nord");
     assert_eq!(scheme(cx).0, "nord", "picked");
     assert!(!pg.view.read_with(cx, |v, _| v.theme_follows_config));
     assert!(drawn(cx, w, "value theme = nord"), "the row says so");
     saved(cx, &pg);
     assert_eq!(relaunch(&pg).theme.as_deref(), Some("nord"), "read back");
-    click(cx, w, "picker-follow");
+    theme_grid_pick(cx, w, "@follow");
     let config = pg.view.read_with(cx, |v, _| v.config_choice().0);
     assert_eq!(scheme(cx).0, config, "the config's theme");
     assert!(pg.view.read_with(cx, |v, _| v.theme_follows_config));
@@ -902,17 +916,18 @@ fn theme_pick_and_follow_save(cx: &mut TestAppContext) {
     assert!(!file_keys(&pg).contains(&"theme".to_string()), "removed");
 }
 
-/// 17. Accent's door, its hex field, `#35f2ff`, Enter: the app's accent,
-/// the row, the file; then a preset, the same. Red: `set_accent` skips
-/// `save_accent`.
+/// 17. Accent's hex field (PR 11a: in its open row; through the door to
+/// the picker before), `#35f2ff`, Enter: the app's accent, the row, the
+/// file; then a preset's swatch (the picker's preset before), the same.
+/// Red: `set_accent` skips `save_accent`.
 #[gpui_kit::test]
 fn accent_hex_through_the_door_applies_and_persists(cx: &mut TestAppContext) {
     let pg = page(cx, "accent", NARROW);
     let w = pg.w;
     find(cx, w, "accent");
     assert!(drawn(cx, w, "value accent = none (the theme's)"));
-    click(cx, w, "app-accent-pick");
-    click(cx, w, "picker-hex");
+    click(cx, w, "help accent");
+    click(cx, w, "field-accent");
     type_over(cx, w, "#35f2ff");
     press(cx, w, "enter");
     assert_eq!(scheme(cx).1, Some(0x35f2ff), "applied");
@@ -920,7 +935,7 @@ fn accent_hex_through_the_door_applies_and_persists(cx: &mut TestAppContext) {
     saved(cx, &pg);
     assert_eq!(relaunch(&pg).accent.as_deref(), Some("#35f2ff"), "read back");
     let (name, hex) = crate::theme::PRESETS[1];
-    click(cx, w, &format!("picker-preset {name}"));
+    click(cx, w, &format!("accent-swatch {name}"));
     assert_eq!(scheme(cx).1, Some(hex), "a preset");
     assert!(drawn(cx, w, &format!("value accent = {}", crate::theme::to_hex(hex))));
     saved(cx, &pg);
@@ -928,8 +943,8 @@ fn accent_hex_through_the_door_applies_and_persists(cx: &mut TestAppContext) {
 }
 
 /// 18. A theme pinned by `--theme` (the accent by its variable, motion by
-/// its flag): read-only, with what pinned it, no door, nothing saved.
-/// Red: `pinned()` returns None.
+/// its flag): read-only, with what pinned it, no door (PR 11a: no grid, no
+/// swatches), nothing saved. Red: `pinned()` returns None.
 #[gpui_kit::test]
 fn pinned_theme_is_read_only_with_its_reason(cx: &mut TestAppContext) {
     let pg = page(cx, "pinned", NARROW);
@@ -947,12 +962,14 @@ fn pinned_theme_is_read_only_with_its_reason(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, &format!("locked theme = {theme} · set by --theme for this run")), "the theme, by its flag");
     assert!(drawn(cx, w, &format!("locked accent = none (the theme's) · set by ${}", crate::theme::ENV_ACCENT)), "the accent");
     // Their doors looked for with their rows in view (Shady #118 R2-B4).
+    // PR 11a: the doors are the grid's button and the swatches.
     assert!(drawn(cx, w, "row app-theme") && drawn(cx, w, "row app-accent"), "Theme's and Accent's rows in view");
-    assert!(!drawn(cx, w, "app-theme-pick") && !drawn(cx, w, "app-accent-pick"), "no door");
+    assert!(!drawn(cx, w, "theme-button") && !drawn(cx, w, "accent-swatches"), "no door");
     wheel_to(cx, w, "locked motion = reduced · set by --motion for this run");
     assert!(drawn(cx, w, "locked motion = reduced · set by --motion for this run"), "motion");
     assert!(!drawn(cx, w, "choice motion full"), "no choice");
-    assert!(pg.view.read_with(cx, |v, _| !v.picker_open), "no picker");
+    // PR 11a: no picker to open; the grid it became is a row's, not this one's.
+    assert!(!drawn(cx, w, "theme-grid"), "no picker");
     let r = relaunch(&pg);
     assert_eq!((r.theme, r.accent), (None, None), "nothing saved");
 }
