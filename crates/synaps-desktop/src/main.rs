@@ -165,6 +165,8 @@ mod usage_live_view;
 mod usage_view;
 mod views;
 mod waiting;
+#[cfg(test)]
+mod wakes;
 mod walk;
 mod warm;
 mod watch;

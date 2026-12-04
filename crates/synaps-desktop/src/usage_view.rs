@@ -931,7 +931,11 @@ impl AppView {
     /// The Usage view, `pane` px wide.
     pub(crate) fn render_usage(&self, pane: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
         #[cfg(test)]
-        self.usage.pane_draws.set(self.usage.pane_draws.get() + 1);
+        {
+            self.usage.pane_draws.set(self.usage.pane_draws.get() + 1);
+            let (n, frame) = (self.usage.pane_draws.get(), self.fx.frames());
+            crate::wakes::note(|| format!("USAGE PANE DRAWS (#{n}, in app frame {frame})"));
+        }
         self.fx.usage.pane_render(self.usage_landed(), self.usage.loading, self.fx.now(), self.fx.level());
         let lay = Lay::of(pane);
         let left = ((pane - lay.w) / 2.).floor().max(0.);

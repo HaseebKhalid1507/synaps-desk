@@ -1699,6 +1699,8 @@ pub fn apply(choice: Choice, cx: &mut App) {
         settle_fade(cx);
     }
     // A global: cached views (the app's) don't see it change.
+    #[cfg(test)]
+    crate::wakes::note(|| "refresh: a theme applied".into());
     cx.refresh_windows();
 }
 
