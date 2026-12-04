@@ -1,7 +1,7 @@
 //! Synaps Desktop (GPUI spike): a thin client for the Synaps daemon.
 //!
 //! ```text
-//! synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--accent-picker] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off]
+//! synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off]
 //! synaps-desktop --bench [--profile P --prompt TEXT] [--refresh-hz HZ]
 //! synaps-desktop --bench-tabs [--bench-history FILE] [--refresh-hz HZ]
 //! synaps-desktop --bench-motion [--refresh-hz HZ]
@@ -12,7 +12,7 @@
 //! given (never the default daemon), runs the synthetic scenarios, prints
 //! JSON and exits (watchdog: 30 s). `--offline` shows the synthetic
 //! transport's sessions ([`demo`]). The theme (one of the Synaps TUI's):
-//! `--theme`, else `$SYNAPS_THEME`, else the settings file the in-app picker
+//! `--theme`, else `$SYNAPS_THEME`, else the settings file Settings' Theme row
 //! writes ([`theme::settings_path`]), else `theme =` in the Synaps config,
 //! else nord. The accent override: `--accent`, else
 //! `$SYNAPS_DESKTOP_ACCENT`, else the settings file, else none. The same
@@ -196,7 +196,6 @@ fn main() {
     let mut accent: Option<String> = None;
     let mut theme_flag: Option<String> = None;
     let mut start_session: Option<String> = None;
-    let mut open_picker = false;
     let mut open_palette = None;
     let mut window_size: Option<(f32, f32)> = None;
     let mut dash_flag: Option<String> = None;
@@ -241,7 +240,6 @@ fn main() {
             "--theme" => theme_flag = Some(value(&mut args, "--theme")),
             "--motion" => motion_flag = Some(value(&mut args, "--motion")),
             "--session" => start_session = Some(value(&mut args, "--session")),
-            "--accent-picker" => open_picker = true,
             "--palette" => {
                 open_palette = Some(match value(&mut args, "--palette").as_str() {
                     "goto" => palette::Mode::GoTo,
@@ -277,8 +275,8 @@ fn main() {
             "-h" | "--help" => {
                 let names: Vec<&str> = palettes::THEMES.iter().map(|t| t.0).collect();
                 println!(
-                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--accent-picker] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels]\n\
-                     theme: --theme, else ${}, else the picker's settings file ({}), else `theme =` in the Synaps config, else {}\n\
+                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels]\n\
+                     theme: --theme, else ${}, else the app's settings file ({}), else `theme =` in the Synaps config, else {}\n\
                      themes: {}\n\
                      accent (overrides the theme's \"you\" and focus colours): --accent, else ${}, else the settings file, else none",
                     theme::ENV_THEME,
@@ -307,16 +305,10 @@ fn main() {
     // The theme: the Synaps config this profile reads, as the TUI does.
     let base = synaps_client::discovery::base_dir();
     let profile_name = profile.clone().or_else(|| std::env::var("SYNAPS_PROFILE").ok());
-    let (config, config_skipped) = theme::synaps_theme(&base, profile_name.as_deref());
     let env_theme = std::env::var(theme::ENV_THEME).ok();
     let saved_theme = settings.as_deref().and_then(theme::load_theme);
-    let (theme_name, raw, theme_source, theme_warnings) =
-        theme::resolve_theme(theme_flag.as_deref(), env_theme.as_deref(), saved_theme.as_deref(), config, Some(&base));
-    warnings.extend(theme_warnings);
-    let follows_config = matches!(theme_source, theme::Source::Config | theme::Source::Default);
-    if follows_config {
-        warnings.extend(config_skipped);
-    }
+    let looks = theme::launch(theme_flag.as_deref(), env_theme.as_deref(), saved_theme.as_deref(), &base, profile_name.as_deref());
+    warnings.extend(looks.warnings.iter().cloned());
     // Motion: the TUI's switch, the flag, the saved choice; a bench reads
     // no saved setting (it measures the default).
     let saved_motion = if bench { None } else { settings.as_deref().and_then(|p| theme::load_str(p, "motion")) };
@@ -336,7 +328,7 @@ fn main() {
     for w in warnings {
         eprintln!("synaps-desktop: {w}");
     }
-    let choice = theme::Choice { theme: theme_name, raw, accent, text: panels.text_size };
+    let choice = theme::Choice { theme: looks.name.clone(), raw: looks.raw, accent, text: panels.text_size };
     // `--agent-surface`: a bounded local fixture, read only, on the desk's
     // theme, fonts and text size (the settings and the config above are
     // only read). Never the daemon, never a settings write.
@@ -444,7 +436,6 @@ fn main() {
                 v.restore_tabs = restore_tabs;
                 v.restore_layout = restore_layout;
                 v.model.favs = favourites::Favourites::new(favs);
-                v.picker_open = open_picker;
                 if let Some(mode) = open_palette {
                     v.open_palette(mode, window, cx);
                 }
@@ -453,10 +444,7 @@ fn main() {
                 v.model.named.deep = panels.history_open & rail::Bucket::Older.bit() != 0;
                 v.model.named.deep_wanted = v.model.named.deep;
                 v.accent_source = accent_source;
-                v.theme_source = theme_source;
-                v.theme_follows_config = follows_config;
-                v.theme_profile = profile_name.clone();
-                v.config_theme = v.config_choice().0.into();
+                v.launched(&looks, profile_name.clone());
                 v.app_settings = settings_view::AppSettings::load(theme::settings_path().as_deref());
                 // Usage's percents: the auth broker, read directly, for a
                 // daemon's accounts (the demo has no broker).

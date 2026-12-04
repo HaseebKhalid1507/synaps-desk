@@ -1084,11 +1084,7 @@ impl crate::app::AppView {
                     KeysAt::Root
                 }
             }
-            Some(f)
-                if [&self.find_input, &self.palette_input, &self.name_input, &self.hex_input]
-                    .iter()
-                    .any(|i| i.read(cx).focus_handle(cx) == f) =>
-            {
+            Some(f) if [&self.find_input, &self.palette_input, &self.name_input].iter().any(|i| i.read(cx).focus_handle(cx) == f) => {
                 KeysAt::Window
             }
             Some(_) if view_field => KeysAt::Window,
