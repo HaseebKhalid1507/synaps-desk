@@ -35,6 +35,11 @@ jobs:
       - name: Toolchain (rust-toolchain.toml)
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
+      # Formatting (`rustfmt.toml`), first: it needs no build. Linux only,
+      # the same on every platform.
+      - name: Format (cargo fmt --check)
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: lint
