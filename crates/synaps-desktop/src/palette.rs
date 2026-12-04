@@ -513,6 +513,22 @@ impl Palette {
         }
     }
 
+    /// The open list's rows anew (Change theme…'s, as a reading lands):
+    /// matched, ranked and marked again against what is typed; the
+    /// selection stays on its row (its action) while that still matches,
+    /// moved or not, else it is on the first match, as typing leaves it.
+    pub fn set_sub(&mut self, rows: Vec<Entry>) {
+        if self.sub.as_ref() == Some(&rows) {
+            return;
+        }
+        let (was, moved) = (self.selected().map(|e| e.act.clone()), self.moved);
+        self.sub = Some(rows);
+        self.filter();
+        if let Some(k) = was.and_then(|a| self.shown.iter().position(|&i| self.entries()[i].act == a)) {
+            (self.sel, self.moved) = (k, moved);
+        }
+    }
+
     /// The mode's rows again, nothing typed.
     pub fn close_sub(&mut self) {
         self.sub = None;
@@ -1137,23 +1153,20 @@ impl AppView {
         }
         // A pick in one commits (not Exact colour…, which puts it back):
         // the binding is no longer to be put back as it closes. The row
-        // that is the binding commits nothing: it is put back as it closes,
-        // and nothing is written (Shady #151 R1 11a-03). Unless its colours
-        // aren't the ones on screen as it opened (its file changed, or
-        // went): then Enter keeps what the row and its preview show, still
-        // writing nothing, the binding (a name) the same (R3-03).
+        // that is the binding writes nothing (Shady #151 R1 11a-03): a
+        // theme's (Follow, one of the 20, the kept one) keeps what it and
+        // its preview show, whatever was on screen as it opened (R3-03), and
+        // reads nothing: Follow's config is not read again, as a cancel
+        // does (R4-02). An accent's is put back as it closes, the same.
         let current = self.preview.as_ref().map(|pv| Act::Choose(pv.on));
         let same = current.as_ref() == Some(&e.act);
-        let moved = match (&e.act, self.preview.as_ref()) {
-            (Act::Choose(c @ (Choose::Follow | Choose::Theme(_))), Some(pv)) if same => {
-                self.choice_shown(*c).is_some_and(|(_, raw)| raw != pv.raw)
-            }
-            _ => false,
+        let shown = match &e.act {
+            Act::Choose(c @ (Choose::Follow | Choose::Theme(_) | Choose::Kept)) if same => self.choice_shown(*c),
+            _ => None,
         };
-        let kept = same && !moved;
         if let Act::Choose(c) = e.act
             && c != Choose::Exact
-            && !kept
+            && (!same || shown.is_some())
         {
             self.preview = None;
         }
@@ -1219,9 +1232,8 @@ impl AppView {
             Act::Engine(name) => {
                 self.run_command(name, arg);
             }
-            Act::Choose(_) if kept => {}
-            Act::Choose(c) if moved => {
-                if let Some((name, raw)) = self.choice_shown(c) {
+            Act::Choose(_) if same => {
+                if let Some((name, raw)) = shown {
                     crate::app::paint_theme(name, raw, cx);
                     self.views_changed(cx);
                 }
@@ -1323,34 +1335,38 @@ impl AppView {
     }
 
     /// The pickers' reading landed: Change theme…'s rows, open, show what
-    /// it read, in place (the same rows, the selection where it was), and
-    /// a preview running paints its row as read now, so what Enter keeps is
-    /// still what it shows (Shady #151 R3-02).
+    /// it read, matched again against what is typed (Shady #151 R4-03:
+    /// Follow's words are its theme's), the selection on its row while it
+    /// still matches, else on the first match, as typing leaves it
+    /// ([`Palette::set_sub`]); a preview running paints the row selected as
+    /// read now, so what Enter keeps is still what it shows (R3-02).
     pub(crate) fn theme_choices_shown(&mut self, cx: &mut Context<Self>) {
         let Some(pv) = self.preview.as_ref().filter(|pv| pv.what == Previewing::Theme) else { return };
         let kept = (pv.on == Choose::Kept).then_some((pv.theme.as_str(), &pv.raw));
         let (name, raw) = self.follow_read();
         let rows = theme_rows(&name, &raw, pv.on, kept, &self.named_raw);
         let shown = pv.shown;
-        if let Some(sub) = self.palette.as_mut().and_then(|p| p.sub.as_mut()).filter(|s| s.len() == rows.len()) {
-            for (e, r) in sub.iter_mut().zip(rows) {
-                (e.lead, e.meta) = (r.lead, r.meta);
-            }
+        if let Some(p) = self.palette.as_mut().filter(|p| p.sub.is_some()) {
+            p.set_sub(rows);
         }
         if shown {
             self.preview_selected(cx);
         }
+        self.palette_scroll_sel();
         cx.notify();
     }
 
     /// A preview cancelled: the binding it opened on, painted again, never
-    /// saved. A theme that followed the Synaps config follows it again
-    /// (read now), not the theme it showed then.
+    /// saved. A theme that followed the Synaps config follows it again:
+    /// Follow's entry as last read, painted now, and a reading asked for
+    /// (off the UI thread, Shady #151 R4-01), which lands on the window
+    /// while it still follows ([`AppView::theme_choices_read`]).
     fn put_back(&mut self, pv: Preview, cx: &mut Context<Self>) {
         match pv.what {
             Previewing::Theme if pv.follows => {
-                let (name, raw) = self.read_config_choice();
+                let (name, raw) = self.follow_read();
                 crate::app::paint_theme(name, raw, cx);
+                self.read_theme_choices(cx);
             }
             Previewing::Theme => crate::app::paint_theme(pv.theme, pv.raw, cx),
             Previewing::Accent => crate::theme::update(cx, |c| c.accent = pv.accent),

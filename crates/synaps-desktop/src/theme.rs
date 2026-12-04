@@ -506,12 +506,19 @@ impl Unread {
 /// over it, or a test's.
 pub type Read<'a> = &'a mut dyn FnMut(&Path) -> Result<String, Unread>;
 
-/// A theme or config file's text, read so that no file can stall whoever
-/// reads it (Shady #151 R3-02): its metadata first, and only a regular file
-/// is opened (a FIFO with no writer, a device or a socket can hold an open
-/// or a read for ever); opened without blocking and checked again as
-/// opened (it may have been swapped since); at most [`FILE_CAP`] bytes, in
-/// UTF-8. Anything else is not read, and says why ([`Unread`]).
+/// A theme or config file's text, its kind and its bytes bounded (Shady
+/// #151 R3-02): its metadata first, and only a regular file is opened (a
+/// FIFO with no writer, a device or a socket can hold an open or a read for
+/// ever); on Unix opened without blocking, so a FIFO swapped in since opens
+/// at once, and checked again as opened; at most [`FILE_CAP`] bytes taken
+/// (one more read, to see a file that grew), in UTF-8. Anything else is
+/// not read, and says why ([`Unread`]). Symlinks are followed.
+///
+/// Not bounded in time (Shady #151 R4-01): its look, its open and its read
+/// wait as long as the file system does (a stalled network or FUSE mount,
+/// an automount, a symlink to one). So the app reads with it only off the
+/// UI thread ([`crate::app::ThemeFiles`]), except at launch, before the
+/// window opens (`main.rs`, [`launch`]; #152).
 pub fn read_bounded(path: &Path) -> Result<String, Unread> {
     use std::io::Read as _;
     #[cfg(test)]
@@ -583,8 +590,8 @@ impl FileCache {
 }
 
 /// What the theme pickers' entries paint if chosen, read together
-/// ([`resolve_choices`]): each of the 20 by [`lookup`], Follow the Synaps
-/// config by [`follow_config`]; and what that reading skipped, and why.
+/// ([`resolve_choices`]): each of the 20 by [`lookup_in`], Follow the Synaps
+/// config by [`follow_config_in`]; and what that reading skipped, and why.
 #[derive(Clone, Debug)]
 pub struct Choices {
     pub named: [Raw; palettes::THEMES.len()],
@@ -616,7 +623,9 @@ pub fn resolve_choices(
 
 /// The theme a name stands for: `<base>/themes/<name>`, else a built-in.
 /// Its file is read by [`read_bounded`]: one not read (a FIFO, longer than
-/// 64 KiB) is as if not there.
+/// 64 KiB) is as if not there. Tests' (the app resolves a name by
+/// [`lookup_in`], in launch and in its pickers' reading).
+#[cfg(test)]
 pub fn lookup(name: &str, base: Option<&Path>) -> Option<Raw> {
     lookup_in(name, base, &mut read_bounded, &mut Vec::new())
 }
@@ -774,6 +783,8 @@ pub fn launch(flag: Option<&str>, env: Option<&str>, saved: Option<&str>, base: 
 
 /// The theme when the desktop follows the Synaps config (no `--theme`, no
 /// saved choice): `$SYNAPS_THEME`, else [`synaps_theme`], else nord.
+/// Tests' (the app's is [`follow_config_in`], in its pickers' reading).
+#[cfg(test)]
 pub fn follow_config(env: Option<&str>, base: &Path, profile: Option<&str>) -> (String, Raw, Source, Vec<String>) {
     let mut notes = Vec::new();
     let (name, raw, src, mut skipped) = follow_config_in(env, base, profile, &mut read_bounded, &mut notes);
