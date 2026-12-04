@@ -514,6 +514,8 @@ pub type Read<'a> = &'a mut dyn FnMut(&Path) -> Result<String, Unread>;
 /// UTF-8. Anything else is not read, and says why ([`Unread`]).
 pub fn read_bounded(path: &Path) -> Result<String, Unread> {
     use std::io::Read as _;
+    #[cfg(test)]
+    test_looks::looking(path);
     let meta = std::fs::metadata(path).map_err(|e| Unread::of(&e))?;
     if !meta.is_file() {
         return Err(Unread::Special);
@@ -1928,6 +1930,29 @@ fn settings_path_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<
         env_dir("XDG_CONFIG_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".config")))?
     };
     Some(dir.join("synaps-desktop").join("settings.json"))
+}
+
+/// Tests: the files [`read_bounded`] was asked for on this thread, each
+/// before anything is asked of the file system. A test's own thread is its
+/// window's UI thread: what a picker's action reads there (none, Shady #151
+/// R4-01), while its readings run on threads of their own.
+#[cfg(test)]
+pub(crate) mod test_looks {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static LOOKED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// What was asked for on this thread since the last call, taken.
+    pub fn taken() -> Vec<PathBuf> {
+        LOOKED.take()
+    }
+
+    pub(super) fn looking(path: &Path) {
+        LOOKED.with_borrow_mut(|l| l.push(path.to_path_buf()));
+    }
 }
 
 /// Tests: the files [`read_bounded`] opened on this thread, counted, and

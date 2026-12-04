@@ -586,13 +586,17 @@ pub(crate) fn paint_theme(name: String, raw: crate::palettes::Raw, cx: &mut App)
 }
 
 /// The Synaps base folder (`<base>/config`, `<base>/themes/`) that
-/// following the Synaps config reads (tests: their own, while one is set).
+/// following the Synaps config reads (tests: their own, while one is set;
+/// else an empty one, never the user's `~/.synaps-cli`).
 pub(crate) fn synaps_base() -> std::path::PathBuf {
     #[cfg(test)]
-    if let Some(b) = theme::test_home::synaps_base() {
-        return b;
+    {
+        theme::test_home::synaps_base().unwrap_or_else(|| theme::test_home::root().join("synaps-base-none"))
     }
-    synaps_client::discovery::base_dir()
+    #[cfg(not(test))]
+    {
+        synaps_client::discovery::base_dir()
+    }
 }
 
 /// Favourites the session on screen, or unfavourites it (as a browser's

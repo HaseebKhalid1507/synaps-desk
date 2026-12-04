@@ -1343,9 +1343,10 @@ fn follows_colours_are_read_on_every_route_that_opens_a_picker(cx: &mut TestAppC
 /// it shows the file's colours in Ctrl K's list and Settings' grid, each
 /// read as it opens, what previewing and picking it paint; the file
 /// changed, or gone, the next opening shows that. A file changed while the
-/// grid is open: picking paints the new one, and its cell says so. Red on
-/// `9ed0af6`: the compiled nord's colours while the pick and the preview
-/// painted the file's.
+/// grid is open: picking paints what its cell shows and asks for a reading
+/// (Shady #151 R4-01), which lands within the pick's frames, on the cell
+/// and the window: the new file's colours. Red on `9ed0af6`: the compiled
+/// nord's colours while the pick and the preview painted the file's.
 #[gpui_kit::test]
 fn named_entries_show_what_their_name_resolves_to(cx: &mut TestAppContext) {
     let pg = page(cx, "named-files", NARROW);
@@ -1703,9 +1704,10 @@ fn until_landed(cx: &mut TestAppContext, what: &str, landed: impl Fn(&mut TestAp
 /// - Opened again while that reading runs, no second one starts; let go,
 ///   the first lands and the one asked for then follows it: nord's cell
 ///   shows the file as it is now, in the open grid.
-/// - A pick of nord while a reading runs reads nord now and paints that;
-///   the reading, begun before, lands and leaves nord's cell what was
-///   picked.
+/// - A pick of nord while a reading runs paints at once what nord's cell
+///   shows, reading nothing (Shady #151 R4-01); the reading it asked for
+///   follows the one running and lands with nord's file as it is now, on
+///   its cell and on the window together, nord still the choice.
 /// - Ctrl K's Change theme…: its nord row, and its preview, show what was
 ///   read last until the new reading lands, then both what it read; the
 ///   file changed again, Enter paints what the preview showed.
@@ -1753,18 +1755,20 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     assert_eq!(held.begun(), 2, "the reading asked for meanwhile, after the first");
     assert!(drawn(cx, w, "theme-grid"), "the grid still open");
     cell(cx, &text(5), "the file as it is now, in place");
-    // A pick while a reading runs: what it read now stays.
+    // A pick while a reading runs: what nord's cell shows, at once; the
+    // reading it asked for, after the one running, lands on both.
     held.hold();
     close(cx);
     grid(cx, w);
     std::fs::write(&over, palette_text(9)).expect("nord's file, changed again");
     grid_pick(cx, w, "nord");
-    assert_eq!(chips_of(&raw_now(cx)), text(9), "picked: nord read now");
+    assert_eq!(chips_of(&raw_now(cx)), text(5), "picked: what nord's cell shows, at once");
     held.go();
-    until_landed(cx, "the reading begun before the pick", |cx| pg.view.read_with(cx, |v, _| !v.theme_files.reading()));
-    assert_eq!(held.done(), 3, "that reading handed back");
+    until_landed(cx, "the reading the pick asked for", |cx| pg.view.read_with(cx, |v, _| !v.theme_files.reading()));
+    assert_eq!(held.done(), 4, "the reading running, then the one the pick asked for");
     settle(cx, w, 8);
-    cell(cx, &text(9), "the reading begun before the pick landed: what was picked");
+    cell(cx, &text(9), "landed: nord's file as it is now");
+    assert_eq!(chips_of(&raw_now(cx)), text(9), "and the window, nord still the choice");
     close(cx);
     // Ctrl K: what was read last, until the new reading lands.
     pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
@@ -1785,16 +1789,16 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     readings_on_threads(cx, false);
 }
 
-/// Shady #151 R3-02: Follow picked while a reading runs that read the
-/// Synaps config before it changed keeps what the pick read. The config
-/// names paper; a reading (the test's reader holding it at the config,
-/// read) waits; the config then names dracula, and Follow clicked in the
-/// grid reads it now and paints dracula. Let go, the reading lands with
-/// paper, and Follow's cell still says dracula. Red on `0bfc9fc`: the
-/// opening read the config on the UI thread, never through the pickers'
-/// reader.
+/// Shady #151 R3-02, R4-01: Follow picked while a reading runs that read
+/// the Synaps config before it changed. The config names paper; a reading
+/// (the test's reader holding it at the config, read) waits; the config
+/// then names dracula, and Follow clicked in the grid paints at once what
+/// its cell shows, paper, reading nothing. Let go, the reading lands, then
+/// the one the pick asked for, with dracula: Follow's cell and the window
+/// both dracula, still following. Red on `0bfc9fc`: the opening read the
+/// config on the UI thread, never through the pickers' reader.
 #[gpui_kit::test]
-fn following_while_a_reading_runs_keeps_what_it_read(cx: &mut TestAppContext) {
+fn following_while_a_reading_runs_lands_the_config_as_it_is(cx: &mut TestAppContext) {
     let pg = page(cx, "theme-follow-held", NARROW);
     let w = pg.w;
     let base = base_of(&pg);
@@ -1809,13 +1813,17 @@ fn following_while_a_reading_runs_keeps_what_it_read(cx: &mut TestAppContext) {
     assert_eq!((held.begun(), held.done(), held.ran_on(ui)), (1, 0, false), "a reading at the config, off the UI thread, waiting");
     std::fs::write(base.join("config"), "theme = dracula\n").expect("its config, changed");
     grid_pick(cx, w, "@follow");
-    assert_eq!((follows(cx, &pg), scheme(cx).0), (true, "dracula".to_string()), "Follow: the config read now");
+    assert_eq!((follows(cx, &pg), scheme(cx).0), (true, "paper".to_string()), "Follow: what its cell shows, at once");
     held.go();
-    until_landed(cx, "the reading", |cx| pg.view.read_with(cx, |v, _| !v.theme_files.reading()));
-    assert_eq!(held.done(), 1, "that reading handed back");
+    until_landed(cx, "the readings", |cx| pg.view.read_with(cx, |v, _| !v.theme_files.reading()));
+    assert_eq!(held.done(), 2, "the reading running, then the one the pick asked for");
     settle(cx, w, 8);
     let follow = pg.view.read_with(cx, |v, _| v.config_theme.to_string());
-    assert_eq!(follow, "dracula", "Follow's, what the pick read");
+    assert_eq!(
+        (follow.as_str(), scheme(cx).0.as_str(), follows(cx, &pg)),
+        ("dracula", "dracula", true),
+        "Follow's and the window's: the config as it is now"
+    );
     wheel_to(cx, w, "theme-option @follow");
     let want = chips("dracula");
     assert!(drawn(cx, w, &format!("theme-chips @follow = {want}")), "Follow's cell: {want}");
@@ -1875,4 +1883,364 @@ fn the_pickers_read_again_only_what_changed(cx: &mut TestAppContext) {
     assert_eq!(count(&nord), 3, "nord, the same length, another mtime: read again");
     open(cx, &same);
     assert_eq!(count(&nord), 3, "and then kept");
+}
+
+// ── Round 5 (Shady #151 R4 at d9c5b5d) ────────────────────────────────
+
+/// The files read on the UI thread (this test's own) since the last look,
+/// each by its path under `base` ([`crate::theme::test_looks`]).
+fn ui_reads(base: &std::path::Path) -> Vec<String> {
+    crate::theme::test_looks::taken().iter().map(|p| p.strip_prefix(base).unwrap_or(p).display().to_string()).collect()
+}
+
+/// The window launched following this test's Synaps config, as `main.rs`
+/// resolves it ([`crate::theme::launch`]): its theme painted, Follow's
+/// entry what launch read.
+fn launched_following(cx: &mut TestAppContext, pg: &Page, base: &std::path::Path) {
+    let l = crate::theme::launch(None, None, None, base, None);
+    assert!(l.follows, "launch follows the config");
+    pg.view.update(cx, |v, cx| {
+        v.launched(&l, None);
+        crate::app::paint_theme(l.name.clone(), l.raw, cx);
+        v.views_changed(cx);
+    });
+    settle(cx, pg.w, 8);
+}
+
+/// Change theme…'s list as shown: each row's title and where the query
+/// marks it (its title's chars, its meta's), the row selected, and what
+/// the window paints.
+type Listed = (Vec<(String, Vec<usize>, Vec<usize>)>, Option<String>, String);
+fn listed(cx: &mut TestAppContext, view: &Entity<AppView>) -> Listed {
+    let rows = view.read_with(cx, |v, _| {
+        let Some(p) = v.palette.as_ref() else { return Vec::new() };
+        p.shown.iter().zip(&p.marks).map(|(&i, (t, m))| (p.entries()[i].title.to_string(), t.clone(), m.clone())).collect()
+    });
+    (rows, selected(cx, view), chips_of(&raw_now(cx)))
+}
+
+/// Shady #151 R4-01, as Haseeb scoped it: no picker action reads a file on
+/// the UI thread. The window follows the config (paper); nord's file (a
+/// link to one elsewhere, where Unix has links) is read by the pickers'
+/// reading, which waits there (on a thread of its own) until let go.
+/// While it waits, each of these paints at once, as its handler returns,
+/// what its row shows, and no file is read on the UI thread
+/// ([`crate::theme::test_looks`]):
+///
+/// - the grid's nord (the compiled colours: nothing read yet), its Follow
+///   (paper, as launch read it);
+/// - Ctrl K's Change theme…, nord previewed, then Esc: Follow again;
+/// - Next theme, from paper: default;
+/// - nord picked again, then dracula.
+///
+/// Let go, the reading lands: nord's cell shows its file, and the window
+/// still paints dracula (nord's late colours never over the newer choice).
+/// nord picked then paints what its cell shows, its file's. Its file
+/// changed, nord picked: its cell's colours at once, and the reading that
+/// pick asked for lands on its cell and the window together, nord still
+/// the choice; picked then left for dracula before it lands, the window
+/// stays dracula. Red on `d9c5b5d`: the grid's picks, the cancel back to
+/// Follow and Next theme each read their files on the UI thread, and
+/// painted what they said, not what the row showed.
+#[gpui_kit::test]
+fn no_picker_action_reads_a_file_on_the_ui_thread(cx: &mut TestAppContext) {
+    let pg = page(cx, "theme-ui-thread", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    std::fs::write(base.join("config"), "theme = paper\n").expect("its config");
+    let source = base.join("nord-elsewhere");
+    std::fs::write(&source, palette_text(4)).expect("nord's colours");
+    let nord = base.join("themes").join("nord");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&source, &nord).expect("nord's file, a link");
+    #[cfg(not(unix))]
+    std::fs::copy(&source, &nord).expect("nord's file");
+    let text = |k: u32| chips_of(&crate::theme::parse_theme_file(&palette_text(k)));
+    launched_following(cx, &pg, &base);
+    let held = std::sync::Arc::new(Held::default());
+    pg.view.update(cx, |v, _| v.theme_files.reader = held.reader("themes/nord"));
+    readings_on_threads(cx, true);
+    let idle = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| !v.theme_files.reading());
+    grid(cx, w);
+    assert_eq!((held.begun(), held.done()), (1, 0), "a reading, waiting at nord's file");
+    let _ = ui_reads(&base);
+    let mut log: Vec<(String, String)> = Vec::new();
+    let mut step = |cx: &mut TestAppContext, what: &str, shown: String| {
+        let got = format!("{what}: {} · read on the UI thread {:?}", chips_of(&raw_now(cx)), ui_reads(&base));
+        log.push((got, format!("{what}: {shown} · read on the UI thread []")));
+    };
+    grid_pick(cx, w, "nord");
+    step(cx, "the grid's nord", chips("nord"));
+    grid_pick(cx, w, "@follow");
+    step(cx, "the grid's Follow", chips("paper"));
+    command(cx, &pg, "Change theme…");
+    type_in(cx, w, "nord");
+    step(cx, "Ctrl K's nord, previewed", chips("nord"));
+    press(cx, w, "escape");
+    step(cx, "Esc, back to Follow", chips("paper"));
+    command(cx, &pg, "Next theme");
+    step(cx, "Next theme, from paper", chips("default"));
+    grid_pick(cx, w, "nord");
+    grid_pick(cx, w, "dracula");
+    step(cx, "nord, then dracula", chips("dracula"));
+    let (got, want): (Vec<_>, Vec<_>) = log.into_iter().unzip();
+    assert_eq!(got, want, "each, at once, what its row shows; no file read on the UI thread");
+    assert_eq!((held.begun(), held.done()), (1, 0), "all while the reading waited at nord's file");
+    // Let go: the late reading lands on the cells, not over the newer choice.
+    held.go();
+    until_landed(cx, "the readings", idle);
+    settle(cx, w, 8);
+    wheel_to(cx, w, "theme-option nord");
+    assert!(drawn(cx, w, &format!("theme-chips nord = {}", text(4))), "landed: nord's cell, its file's colours");
+    assert_eq!(
+        (scheme(cx).0, chips_of(&raw_now(cx))),
+        ("dracula".to_string(), chips("dracula")),
+        "nord's late colours, never over dracula"
+    );
+    grid_pick(cx, w, "nord");
+    assert_eq!(
+        (chips_of(&raw_now(cx)), ui_reads(&base)),
+        (text(4), Vec::<String>::new()),
+        "nord now: what its cell shows, read on no UI thread"
+    );
+    until_landed(cx, "nord's reading", idle);
+    // Its file changed, nord picked: its cell's colours at once; what that
+    // pick's reading read, on its cell and the window together.
+    held.hold();
+    std::fs::write(&source, palette_text(6)).expect("nord's colours, changed");
+    grid_pick(cx, w, "nord");
+    let begun = held.begun();
+    assert_eq!(
+        (chips_of(&raw_now(cx)), ui_reads(&base), held.done() < begun),
+        (text(4), Vec::<String>::new(), true),
+        "its cell's colours, its reading waiting"
+    );
+    held.go();
+    until_landed(cx, "the pick's reading", idle);
+    settle(cx, w, 8);
+    wheel_to(cx, w, "theme-option nord");
+    assert!(drawn(cx, w, &format!("theme-chips nord = {}", text(6))), "landed: nord's cell, its file's colours now");
+    assert_eq!((scheme(cx).0, chips_of(&raw_now(cx))), ("nord".to_string(), text(6)), "and the window, nord still the choice");
+    // Picked, then left for dracula before its reading lands.
+    held.hold();
+    std::fs::write(&source, palette_text(7)).expect("nord's colours, changed again");
+    grid_pick(cx, w, "nord");
+    grid_pick(cx, w, "dracula");
+    held.go();
+    until_landed(cx, "the last readings", idle);
+    settle(cx, w, 8);
+    wheel_to(cx, w, "theme-option nord");
+    assert!(drawn(cx, w, &format!("theme-chips nord = {}", text(7))), "landed: nord's cell");
+    assert_eq!((scheme(cx).0, chips_of(&raw_now(cx))), ("dracula".to_string(), chips("dracula")), "the window: dracula, the newer choice");
+    assert!(ui_reads(&base).is_empty(), "no file read on the UI thread");
+    readings_on_threads(cx, false);
+}
+
+/// Shady #151 R4-02: the window follows the config, which names paper,
+/// and Change theme…'s reading has landed: Follow's row says `now paper`,
+/// its chips paper's, current. The config then names dracula (after that
+/// reading; nothing watches it). Enter on Follow, unmoved or after its
+/// preview, keeps what its row and its preview show: paper, still
+/// following, no file read on the UI thread, no reading asked for, nothing
+/// asked of the writer, the settings file as it was. Esc after its
+/// preview follows the config again: paper at once (what its row shows),
+/// no file read on the UI thread, then the reading it asked for, which
+/// lands with dracula, painted; nothing written either. Red on `d9c5b5d`:
+/// Enter put the binding back as a cancel does, reading the config on the
+/// UI thread, and painted dracula, which nothing had shown.
+#[gpui_kit::test]
+fn enter_on_the_current_follow_row_keeps_what_it_shows(cx: &mut TestAppContext) {
+    let pg = window(cx, "current-follow", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    std::fs::write(base.join("config"), "theme = paper\n").expect("its config");
+    launched_following(cx, &pg, &base);
+    let held = std::sync::Arc::new(Held::default());
+    held.go();
+    pg.view.update(cx, |v, _| v.theme_files.reader = held.reader("config"));
+    readings_on_threads(cx, true);
+    let idle = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| !v.theme_files.reading());
+    let follow = "Follow the Synaps config";
+    let mut log: Vec<(String, String)> = Vec::new();
+    for how in ["Enter, unmoved", "Enter after its preview", "Esc after its preview"] {
+        std::fs::write(base.join("config"), "theme = paper\n").expect("its config, paper");
+        command(cx, &pg, "Change theme…");
+        until_landed(cx, how, idle);
+        settle(cx, w, 8);
+        assert_eq!(list_chips(cx, &pg.view, follow), Some(chips("paper")), "{how}: Follow's row, as read: paper");
+        assert_eq!(current_rows(cx, &pg.view), [follow], "{how}: Follow, current");
+        std::fs::write(base.join("config"), "theme = dracula\n").expect("its config, dracula");
+        let _ = ui_reads(&base);
+        let (gen0, before, read0) = (app_gen(cx, &pg), bytes(&pg), held.begun());
+        if how != "Enter, unmoved" {
+            type_in(cx, w, "follow");
+            assert_eq!(selected(cx, &pg.view).as_deref(), Some(follow), "{how}: Follow selected");
+            assert_eq!(chips_of(&raw_now(cx)), chips("paper"), "{how}: its preview, paper");
+        }
+        let esc = how.starts_with("Esc");
+        press(cx, w, if esc { "escape" } else { "enter" });
+        assert!(!palette_open(cx, &pg.view), "{how}: closed");
+        let at_once = format!("{} following {} read on the UI thread {:?}", chips_of(&raw_now(cx)), follows(cx, &pg), ui_reads(&base));
+        until_landed(cx, how, idle);
+        settle(cx, w, 8);
+        saved(cx, &pg);
+        let then = format!(
+            "{} following {}, readings asked {}, writes {}, the settings file as it was {}",
+            chips_of(&raw_now(cx)),
+            follows(cx, &pg),
+            held.begun() - read0,
+            app_gen(cx, &pg) - gen0,
+            bytes(&pg) == before
+        );
+        let (paper, dracula) = (chips("paper"), chips("dracula"));
+        let want = match esc {
+            false => format!(
+                "{how}: {paper} following true read on the UI thread []; then {paper} following true, readings asked 0, writes 0, the settings file as it was true"
+            ),
+            true => format!(
+                "{how}: {paper} following true read on the UI thread []; then {dracula} following true, readings asked 1, writes 0, the settings file as it was true"
+            ),
+        };
+        log.push((format!("{how}: {at_once}; then {then}"), want));
+    }
+    let (got, want): (Vec<_>, Vec<_>) = log.into_iter().unzip();
+    assert_eq!(got, want);
+    readings_on_threads(cx, false);
+}
+
+/// Shady #151 R4-03: a reading that lands under a query matches the list
+/// again. A theme of the test's own, `sea`, is a file; the config names
+/// it, and a reading has landed: Follow's row says `now sea`.
+///
+/// - The config then names dracula, and Change theme… opens with its
+///   reading waiting at the config. `sea` typed: Follow's row (by its `now
+///   sea`), then solarized-dark's (s…e…a); Follow selected, previewed.
+///   Landed, Follow says `now dracula` and matches no more: the list is
+///   solarized-dark's row alone, marked at s, e, a, selected and
+///   previewed (the first match, as typing leaves it).
+/// - The config names sea again; opened, its reading waiting, `sea`
+///   typed: solarized-dark's row alone (Follow says `now dracula`),
+///   selected, previewed. Landed, Follow's row comes in ahead of it,
+///   marked at `sea` in its meta; solarized-dark still selected and
+///   previewed.
+///
+/// Red on `d9c5b5d`: the rows took the reading's words, not its matches:
+/// Follow stayed under `sea`, selected, its marks on `now dracula`, and
+/// its preview dracula; with `sea` matched anew it never came in.
+#[gpui_kit::test]
+fn a_reading_landing_under_a_query_matches_the_list_again(cx: &mut TestAppContext) {
+    let pg = window(cx, "theme-query", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    std::fs::write(base.join("themes").join("sea"), palette_text(3)).expect("a theme of its own, sea");
+    std::fs::write(base.join("config"), "theme = sea\n").expect("its config, sea");
+    let held = std::sync::Arc::new(Held::default());
+    held.go();
+    pg.view.update(cx, |v, _| v.theme_files.reader = held.reader("config"));
+    readings_on_threads(cx, true);
+    let idle = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| !v.theme_files.reading());
+    let (follow, solar) = ("Follow the Synaps config", "solarized-dark");
+    let sea = chips_of(&crate::theme::parse_theme_file(&palette_text(3)));
+    command(cx, &pg, "Change theme…");
+    until_landed(cx, "the first reading", idle);
+    settle(cx, w, 8);
+    assert_eq!(list_chips(cx, &pg.view, follow), Some(sea.clone()), "Follow's row, as read: sea");
+    press(cx, w, "escape");
+    until_landed(cx, "Esc", idle);
+    let mut log: Vec<(Listed, Listed)> = Vec::new();
+    // Matched by its old words.
+    std::fs::write(base.join("config"), "theme = dracula\n").expect("its config, dracula");
+    held.hold();
+    command(cx, &pg, "Change theme…");
+    type_in(cx, w, "sea");
+    assert_eq!(rows(cx, &pg.view), [follow, solar], "`sea`: Follow's row by its `now sea`, then solarized-dark's");
+    assert_eq!((selected(cx, &pg.view).as_deref(), chips_of(&raw_now(cx))), (Some(follow), sea.clone()), "Follow selected, previewed");
+    held.go();
+    until_landed(cx, "Follow, dracula", idle);
+    settle(cx, w, 8);
+    log.push((listed(cx, &pg.view), (vec![(solar.to_string(), vec![0, 7, 11], vec![])], Some(solar.to_string()), chips(solar))));
+    press(cx, w, "escape");
+    until_landed(cx, "Esc", idle);
+    // Matched by its new words.
+    std::fs::write(base.join("config"), "theme = sea\n").expect("its config, sea again");
+    held.hold();
+    command(cx, &pg, "Change theme…");
+    type_in(cx, w, "sea");
+    assert_eq!(rows(cx, &pg.view), [solar], "`sea`: solarized-dark's row alone, Follow saying `now dracula`");
+    assert_eq!(
+        (selected(cx, &pg.view).as_deref(), chips_of(&raw_now(cx))),
+        (Some(solar), chips(solar)),
+        "solarized-dark selected, previewed"
+    );
+    held.go();
+    until_landed(cx, "Follow, sea", idle);
+    settle(cx, w, 8);
+    log.push((
+        listed(cx, &pg.view),
+        (
+            vec![(follow.to_string(), vec![], vec![4, 5, 6]), (solar.to_string(), vec![0, 7, 11], vec![])],
+            Some(solar.to_string()),
+            chips(solar),
+        ),
+    ));
+    let (got, want): (Vec<_>, Vec<_>) = log.into_iter().unzip();
+    assert_eq!(got, want, "each landing: the list matched again, its selection and its preview");
+    press(cx, w, "escape");
+    until_landed(cx, "Esc", idle);
+    readings_on_threads(cx, false);
+}
+
+/// Shady #151 R4-03: the row a landing selects is in view. A short window,
+/// its list a few rows tall; the config names rose-pine, and a reading has
+/// landed: Follow says `now rose-pine`. The config then names dracula, and
+/// Change theme… opens with its reading waiting at the config. `r` typed:
+/// eleven themes, then Follow (by its `now rose-pine`), last, out of view;
+/// ↑ selects it, the list scrolled down to it. Landed, Follow matches `r`
+/// no more (`now dracula`: an r, not at a word's start): rose-pine, the
+/// first match, selected, previewed, and in view, the list at its top.
+/// Red on `d9c5b5d`: Follow stayed, selected, the list where it was.
+#[gpui_kit::test]
+fn a_reading_landing_under_a_query_keeps_the_selection_in_view(cx: &mut TestAppContext) {
+    let pg = window(cx, "theme-query-view", (1440., 560.));
+    let w = pg.w;
+    let base = base_of(&pg);
+    std::fs::write(base.join("config"), "theme = rose-pine\n").expect("its config, rose-pine");
+    let held = std::sync::Arc::new(Held::default());
+    held.go();
+    pg.view.update(cx, |v, _| v.theme_files.reader = held.reader("config"));
+    readings_on_threads(cx, true);
+    let idle = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| !v.theme_files.reading());
+    let y = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| f32::from(v.palette_scroll.offset().y));
+    let follow = "Follow the Synaps config";
+    command(cx, &pg, "Change theme…");
+    until_landed(cx, "the first reading", idle);
+    settle(cx, w, 8);
+    assert_eq!(list_chips(cx, &pg.view, follow), Some(chips("rose-pine")), "Follow's row, as read: rose-pine");
+    press(cx, w, "escape");
+    until_landed(cx, "Esc", idle);
+    std::fs::write(base.join("config"), "theme = dracula\n").expect("its config, dracula");
+    held.hold();
+    command(cx, &pg, "Change theme…");
+    type_in(cx, w, "r");
+    let shown = rows(cx, &pg.view);
+    assert_eq!(
+        (shown.len(), shown.first().map(String::as_str), shown.last().map(String::as_str)),
+        (12, Some("rose-pine"), Some(follow)),
+        "`r`: {shown:?}"
+    );
+    assert_eq!(y(cx), 0., "the list at its top");
+    press(cx, w, "up");
+    assert_eq!(selected(cx, &pg.view).as_deref(), Some(follow), "↑: Follow, the last");
+    assert!(y(cx) < 0., "the list scrolled down to it");
+    held.go();
+    until_landed(cx, "Follow, dracula", idle);
+    settle(cx, w, 8);
+    assert_eq!(
+        (rows(cx, &pg.view).len(), selected(cx, &pg.view), chips_of(&raw_now(cx)), y(cx)),
+        (11, Some("rose-pine".to_string()), chips("rose-pine"), 0.),
+        "landed: Follow gone, rose-pine selected, previewed, in view"
+    );
+    press(cx, w, "escape");
+    until_landed(cx, "Esc", idle);
+    readings_on_threads(cx, false);
 }
