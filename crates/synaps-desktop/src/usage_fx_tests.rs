@@ -19,13 +19,17 @@ use crate::usage_fx::{FigKey, FxPaint};
 const FRAME: Duration = Duration::from_micros(6944);
 
 /// Usage open at `level`, `pane` px wide, its clock pinned, at rest (what
-/// its opening played is over), the sessions all at rest (no Live glyph
-/// beats), the layer's paints logged.
+/// its opening played is over), no sessions (no Live glyph beats), the
+/// layer's paints logged. The rail is built again without them here, as
+/// the app's own changes to the sessions build it (a new generation), not
+/// at the next minute's turn mid-test, its rows flipping
+/// ([`a_new_minute_through_the_range_is_one_pane_draw`]).
 fn page(cx: &mut TestAppContext, name: &str, pane: f32, level: Level) -> Page {
     let pg = usage_at(cx, name, pane, level);
     pg.view.update(cx, |v, cx| {
         v.fx.pin_clock();
         v.model.sessions.clear();
+        v.model.rail_gen += 1;
         v.model.view_dirty = true;
         v.views_changed(cx);
     });
