@@ -352,6 +352,15 @@ fn a_place_gone_or_a_conversation_swapped_forgets_its_image() {
     t.apply(&ev(json!({"ev": "compaction_applied", "session_id": "j-1", "msg_count": 2})));
     replace(&mut t, vec![json!({"role": "user", "content": "Summary."}), read_call("r"), read_result("r", retired())]);
     assert_eq!(was(&t), Some(image_hash("AAAA")), "a compaction keeps the call's own");
+    // Gone, then gone again: still its own.
+    replace(&mut t, vec![json!({"role": "user", "content": "Summary."}), read_call("r"), read_result("r", retired())]);
+    assert_eq!(was(&t), Some(image_hash("AAAA")), "gone twice");
+    // Its place gone, then back by an append, gone: none.
+    let mut t = Transcript::new();
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("AAAA"))]);
+    replace(&mut t, vec![ask.clone()]);
+    t.apply_update(&HistoryUpdate::Append { base_len: 1, messages: vec![read_call("r"), read_result("r", retired())] }).unwrap();
+    assert_eq!(was(&t), None, "back by an append");
     // Cleared or resumed here: the next conversation's call `r`, gone, was none.
     for swap in [
         json!({"ev": "cleared", "session_id": "j-2"}),

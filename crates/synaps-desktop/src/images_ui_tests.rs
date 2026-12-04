@@ -1026,3 +1026,50 @@ fn an_image_tabs_source_is_freed_with_its_tab_open(cx: &mut TestAppContext) {
     let left = crate::heap::held_by(first);
     assert!(left < size / 4, "its source's {size} B freed with its tab open: {left} B left");
 }
+
+/// Shady #155 R2-04: a window drawing more than the decoded images' cap
+/// holds draws them all, smaller, under it: what it decoded before over the
+/// cap goes at the next frame with no decode landing, and it settles with
+/// nothing more to decode.
+#[gpui_kit::test]
+fn a_window_drawing_more_than_the_cap_draws_them_all_smaller(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    decoded(cx, w, &view);
+    let shown = |cx: &mut TestAppContext| {
+        let keys: Vec<String> = view.read_with(cx, |v, _| {
+            v.panes
+                .cur
+                .rows
+                .iter()
+                .flat_map(|r| r.images.as_deref().unwrap_or_default())
+                .filter(|s| s.data().is_some())
+                .map(|s| s.key.to_string())
+                .collect()
+        });
+        keys.into_iter().filter(|k| bounds(cx, w, format!("image {k}")).is_some()).count()
+    };
+    let all = shown(cx);
+    let held = view.read_with(cx, |v, _| v.images.borrow().sizes().0);
+    assert!(all >= 4 && held > 1 << 20, "{all} images, {held} B");
+    // A cap a third of what they take: the next frame, under it, with no decode landing.
+    let cap = held / 3;
+    view.update(cx, |v, cx| {
+        v.images.borrow_mut().cap_thumbs(cap);
+        cx.notify();
+    });
+    // One frame, nothing else run: no decode can land.
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    let now = view.read_with(cx, |v, _| v.images.borrow().sizes());
+    assert!(now.0 <= cap, "{} B of {cap}", now.0);
+    // Drawn again, smaller: all of them, under it, settled.
+    decoded(cx, w, &view);
+    settle(cx, w, 8);
+    assert_eq!(shown(cx), all, "every image drawn");
+    assert!(view.read_with(cx, |v, _| v.images.borrow().sizes().0) <= cap);
+    let asked = counts(cx, &view).0;
+    for _ in 0..3 {
+        view.update(cx, |_, cx| cx.notify());
+        settle(cx, w, 8);
+    }
+    assert_eq!(counts(cx, &view).0, asked, "nothing more to decode");
+}

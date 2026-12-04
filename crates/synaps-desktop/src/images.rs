@@ -687,6 +687,8 @@ pub(crate) struct Store {
     viewing: HashSet<(u64, (u32, u32))>,
     /// The viewers' cap, if not [`VIEWER_BYTES`] (tests: a small one).
     viewer_cap: Option<usize>,
+    /// The inline images' cap, if not [`THUMB_BYTES`] (tests: a small one).
+    thumb_cap: Option<usize>,
     /// Sources of images drawn, by content hash.
     kept: HashMap<u64, Kept>,
     kept_bytes: usize,
@@ -740,6 +742,17 @@ impl Store {
         (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
     }
 
+    /// The inline images' cap ([`THUMB_BYTES`]).
+    pub(crate) fn thumb_cap(&self) -> usize {
+        self.thumb_cap.unwrap_or(THUMB_BYTES)
+    }
+
+    /// Tests: the inline images' cap made `cap`.
+    #[cfg(test)]
+    pub(crate) fn cap_thumbs(&mut self, cap: usize) {
+        self.thumb_cap = Some(cap);
+    }
+
     /// The viewers' cap ([`VIEWER_BYTES`]).
     pub(crate) fn viewer_cap(&self) -> usize {
         self.viewer_cap.unwrap_or(VIEWER_BYTES)
@@ -760,10 +773,10 @@ impl Store {
     /// last frame drew stays unless it is bigger than its place now asks.
     pub(crate) fn frame(&mut self) {
         if !self.drawn.is_empty() {
-            while self.level < LEVELS && self.need(self.level) > THUMB_BYTES {
+            while self.level < LEVELS && self.need(self.level) > self.thumb_cap() {
                 self.level += 1;
             }
-            while self.level > 0 && self.need(self.level - 1) <= THUMB_BYTES / 2 {
+            while self.level > 0 && self.need(self.level - 1) <= self.thumb_cap() / 2 {
                 self.level -= 1;
             }
         }
@@ -803,7 +816,7 @@ impl Store {
     /// place asks (asked again at its size). Whether there is room.
     fn make_room(&mut self, extra: usize, except: Option<u64>) -> bool {
         let frame = self.frame;
-        while self.thumb_bytes + extra > THUMB_BYTES {
+        while self.thumb_bytes + extra > self.thumb_cap() {
             let others = || self.thumbs.iter().filter(|(h, _)| Some(**h) != except);
             let old = others()
                 .filter(|(_, t)| t.frame < frame)
@@ -1934,6 +1947,54 @@ mod tests {
         assert_eq!(s.sizes().0, 48 << 20, "twelve at full size");
         let mixed: Vec<(u64, (u32, u32))> = (0..12).map(|h| (h, (512, 512))).chain((12..20).map(|h| (h, full))).collect();
         settles(&mut s, &mixed, src);
+        // The level falls once fewer are drawn, but not while what is drawn
+        // stays near the cap's edge; a frame that draws none keeps it.
+        let mut s = Store::default();
+        settles(&mut s, &many, src);
+        assert_eq!(s.decode_box(full), (512, 512), "24 at 4 MiB: halved");
+        let asked = s.asked;
+        draw(&mut s, &[], src);
+        draw(&mut s, &many, src);
+        assert_eq!((s.decode_box(full), s.asked), ((512, 512), asked), "a frame of none: the same level, nothing decoded again");
+        let fourteen: Vec<(u64, (u32, u32))> = (0..14).map(|h| (h, full)).collect();
+        settles(&mut s, &fourteen, src);
+        assert_eq!(s.decode_box(full), (512, 512), "14 at 4 MiB fit, but not in half: the level stays");
+        let four: Vec<(u64, (u32, u32))> = (0..4).map(|h| (h, full)).collect();
+        settles(&mut s, &four, src);
+        assert_eq!(s.decode_box(full), full, "four: whole again");
+        for h in 0..4 {
+            assert_eq!(s.thumbs.get(&h).map(|t| t.size), Some(full), "{h} decoded whole again");
+        }
+        // Small sources in big places: they take their own size, not their places'.
+        let mut s = Store::default();
+        let small: Vec<(u64, (u32, u32))> = (100..140).map(|h| (h, full)).collect();
+        settles(&mut s, &small, (64, 64));
+        assert_eq!(s.decode_box(full), full, "40 of 64 × 64: nowhere near the cap");
+        // Drawn at full size, then more: the level rises, and the room is made
+        // from those decoded bigger than it now asks.
+        let mut s = Store::default();
+        let fifteen: Vec<(u64, (u32, u32))> = (0..15).map(|h| (h, full)).collect();
+        settles(&mut s, &fifteen, src);
+        assert_eq!(s.sizes().0, 60 << 20);
+        let more: Vec<(u64, (u32, u32))> = (0..24).map(|h| (h, full)).collect();
+        settles(&mut s, &more, src);
+        // Of those bigger than asked, the biggest goes first.
+        let mut s = Store::default();
+        s.frame();
+        s.thumb(1, (2048, 2048));
+        s.landed(1, true, Ok(fake_of(2048, 2048, src)));
+        for h in 2..14u64 {
+            s.thumb(h, full);
+            s.landed(h, true, Ok(fake_of(1024, 1024, src)));
+        }
+        assert_eq!(s.sizes().0, 64 << 20);
+        s.frame();
+        for h in 1..14u64 {
+            s.thumb(h, (512, 512));
+        }
+        s.thumb(14, full);
+        s.landed(14, true, Ok(fake_of(1024, 1024, src)));
+        assert!(!s.thumbs.contains_key(&1) && s.thumbs.len() == 13, "the 16 MiB one made the room");
         // Seventeen at full size landing in the frame that drew them all: never over.
         let mut s = Store::default();
         s.frame();
