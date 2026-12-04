@@ -1692,8 +1692,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        BAR, DASH, ENDED_OPEN, Fit, LAST, LINE, LIVE, Line, NO_BOUNDS, NO_WINDOW, NONE_TIMED, NOT_MEASURED, PAD_B, PAD_T, PART, ROW,
-        SPEED_NOTES, STACK, STREAM, Shown, State, TOGGLE, Ui, avg, calls_note, fill, height, plan, rate, secs, statement,
+        DASH, ENDED_OPEN, Fit, HERO, HERO_PX, LAST, LINE, LIVE, Line, NO_BOUNDS, NO_WINDOW, NONE_TIMED, NOT_MEASURED, PAD_B, PAD_T, PART,
+        ROW, SPEED_NOTES, STREAM, Shown, State, TOGGLE, Ui, avg, calls_note, height, meter_grid, plan, rate, secs, statement,
     };
     use crate::contents::breakdown;
     use crate::dial::{self, Geo};
@@ -1722,14 +1722,6 @@ mod tests {
         assert_eq!((avg(99_999.4), avg(200_000.)), ("99999.4 tok/s".into(), ">99k tok/s".into()));
     }
 
-    /// The bar fills to its share, and no further: a share past the window
-    /// is a full bar (its text says how far past).
-    #[test]
-    fn the_bar_fills_no_further_than_full() {
-        assert_eq!([fill(None), fill(Some(0.25)), fill(Some(1.0)), fill(Some(2.0))], [0., 0.25, 1., 1.]);
-    }
-
-    /// Calls is a note beside THIS TURN: `1 call`, `2 calls`, `—`.
     #[test]
     fn calls_is_a_note() {
         assert_eq!([calls_note("1"), calls_note("2"), calls_note("—")], ["1 call".to_string(), "2 calls".into(), "—".into()]);
@@ -1741,39 +1733,37 @@ mod tests {
     #[test]
     fn the_plan_is_the_height() {
         for w in [240., 320., 420.] {
-            let open = plan(Ui::default(), true, None, w, Fit::default());
+            let open = plan(Ui::default(), None, w, Fit::default());
             let turn = if w >= 380. { 2. } else { 4. } * ROW;
-            let ctx = 12. + BAR + 8. + LINE + 6. + TOGGLE;
+            let ctx = 8. + HERO + 12. + meter_grid(w).h + 6. + TOGGLE;
             let want = LINE + 12. + Geo::of(w).h + 10. + ROW + 14. + LINE + 6. + turn + PAD_B + 1. + PAD_T + LINE + ctx;
             assert_eq!(height(&open), PAD_T + PAD_B + want, "{w}");
-            let no_window = plan(Ui::default(), false, None, w, Fit::default());
-            assert_eq!(height(&open) - height(&no_window), 12. + BAR, "{w}: no window size: no bar");
-            let now_shut = plan(Ui { open: false, ..Ui::default() }, true, None, w, Fit::default());
+            let now_shut = plan(Ui { open: false, ..Ui::default() }, None, w, Fit::default());
             assert_eq!(height(&open) - height(&now_shut), 12. + Geo::of(w).h + 10. + ROW + 14. + LINE + 6. + turn, "{w}");
-            let both = plan(Ui { open: false, ctx: false, parts: true }, true, None, w, Fit::default());
+            let both = plan(Ui { open: false, ctx: false, parts: true }, None, w, Fit::default());
             assert_eq!(height(&both), PAD_T + PAD_B + LINE + PAD_B + 1. + PAD_T + LINE, "{w}: two titles");
+            // NOW, then CONTEXT: the dial over the meter (main's order,
+            // Haseeb 12-04 04:06), the hero over the meter.
+            let at = |l: Line| open.iter().position(|(x, ..)| *x == l).unwrap();
+            assert!(at(Line::Head) < at(Line::Dial) && at(Line::Dial) < at(Line::Rule) && at(Line::Rule) < at(Line::CtxHead));
+            assert!(at(Line::CtxHead) < at(Line::Hero) && at(Line::Hero) + 1 == at(Line::Meter) && at(Line::Meter) + 1 == at(Line::Toggle));
             // What is said and how wide: a running turn's scope a line under
-            // THIS TURN; the folded summary a line under the title; the
-            // context's words two lines.
-            let all = Fit { scope: true, summary_below: true, ctx_split: true };
-            let scoped = plan(Ui::default(), true, None, w, Fit { scope: true, ..Fit::default() });
+            // THIS TURN; the folded summary a line under the title.
+            let all = Fit { scope: true, summary_below: true };
+            let scoped = plan(Ui::default(), None, w, Fit { scope: true, ..Fit::default() });
             assert_eq!(height(&scoped) - height(&open), LINE, "{w}: the turn's scope");
             let i = scoped.iter().position(|(l, ..)| *l == Line::TurnScope).expect("scoped");
             assert_eq!((scoped[i - 1].0, scoped[i + 1].0), (Line::TurnHead, Line::Turn(0)), "{w}: under THIS TURN");
-            let split = plan(Ui::default(), true, None, w, Fit { ctx_split: true, ..Fit::default() });
-            assert_eq!(height(&split) - height(&open), LINE, "{w}: the context's words, two lines");
-            let i = split.iter().position(|(l, ..)| *l == Line::ScaleWhy).expect("split");
-            assert_eq!(split[i - 1].0, Line::Scale, "{w}: why under the count");
             assert_eq!(
-                height(&plan(Ui::default(), true, None, w, Fit { summary_below: true, ..Fit::default() })),
+                height(&plan(Ui::default(), None, w, Fit { summary_below: true, ..Fit::default() })),
                 height(&open),
                 "open: no summary"
             );
-            let below = plan(Ui { open: false, ..Ui::default() }, true, None, w, Fit { summary_below: true, ..Fit::default() });
+            let below = plan(Ui { open: false, ..Ui::default() }, None, w, Fit { summary_below: true, ..Fit::default() });
             assert_eq!(height(&below) - height(&now_shut), 4. + LINE, "{w}: the summary under the title");
             assert_eq!(below[1].0, Line::Summary);
-            let shut_all = plan(Ui { open: false, ctx: false, parts: false }, false, None, w, all);
-            assert_eq!(height(&shut_all) - height(&both), 4. + LINE, "{w}: folded: no scope, no split");
+            let shut_all = plan(Ui { open: false, ctx: false, parts: false }, None, w, all);
+            assert_eq!(height(&shut_all) - height(&both), 4. + LINE, "{w}: folded: no scope");
         }
         let mut c = crate::contents::Contents::default();
         c.reset(&[
@@ -1782,34 +1772,55 @@ mod tests {
             json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x".repeat(99)}]}),
         ]);
         let b = breakdown(&c, Some(100), Some(1000));
-        let open = plan(Ui::default(), true, None, 320., Fit::default());
-        let parts = plan(Ui { parts: true, ..Ui::default() }, true, Some(&b), 320., Fit::default());
+        let open = plan(Ui::default(), None, 320., Fit::default());
+        let parts = plan(Ui { parts: true, ..Ui::default() }, Some(&b), 320., Fit::default());
         let rows = b.rows.len() + b.top.len();
-        assert_eq!(height(&parts) - height(&open), 8. + STACK + 8. + PART * rows as f32 + 6. + LINE);
+        assert_eq!(height(&parts) - height(&open), 8. + PART * rows as f32 + 6. + LINE, "no stack bar: the meter is it");
         assert!(parts.contains(&(Line::Top(0), 0., PART)));
         // CONTEXT folded with its breakdown open: folded.
-        let shut = plan(Ui { open: true, ctx: false, parts: true }, true, Some(&b), 320., Fit::default());
-        assert!(!shut.iter().any(|(l, ..)| matches!(l, Line::Toggle | Line::Stack | Line::Part(_))));
+        let shut = plan(Ui { open: true, ctx: false, parts: true }, Some(&b), 320., Fit::default());
+        assert!(!shut.iter().any(|(l, ..)| matches!(l, Line::Hero | Line::Meter | Line::Toggle | Line::Part(_))));
+    }
+
+    /// The hero fits at every width: the share at 28 px (to `1000.0%`, a
+    /// prompt past the window) or `—`, 12 apart from the count (13 px)
+    /// over the window (12 px; under 280 px without its unit), whatever
+    /// is said.
+    #[test]
+    fn the_hero_fits_at_every_width() {
+        for w in [240., 279., 280., 320., 420.] {
+            let room = w - 2. * statement::pad(w);
+            let cut = |t: &str| if w < 280. { t.trim_end_matches(" tokens").to_string() } else { t.to_string() };
+            for (pct, n, of) in [
+                ("1000.0%", "999.9k", "of 2.00M tokens"),
+                ("100.0%", "200k", "of 200k tokens"),
+                (DASH, NOT_MEASURED, "of 200k tokens"),
+                (DASH, "153.8k", "tokens · no window size"),
+                (DASH, NOT_MEASURED, NO_WINDOW),
+            ] {
+                let right = statement::value_w(n, statement::VALUE).max(statement::value_w(&cut(of), size::META));
+                let need = statement::value_w(pct, HERO_PX) + 12. + right;
+                assert!(need <= room, "{w}: {pct} {n} / {of}: {need} of {room}");
+            }
+        }
     }
 
     /// What takes a line of its own, by width: the folded summary beside
     /// NOW while its widest fits (the rate at five places: its digits never
     /// move a line), under it for the rateless notes at 240 and 280 px;
-    /// the context's qualified words two lines under 280 px; a running
-    /// turn's scope always. The odometer's caption takes every note whole.
+    /// a running turn's scope always. The odometer's caption takes every note whole.
     /// NOW's title in the embedded display face at 12 px (its advances).
     const NOW_W: f32 = 28.96;
 
     #[test]
     fn what_takes_a_line_by_width() {
         let shown = |note: &'static str, ctx: (Option<u64>, Option<u64>), running: bool| {
-            let (ctx_count, ctx_why) = match ctx {
-                (Some(c), Some(w)) => (format!("{} of {} tokens", compact(c), compact(w)), None),
-                (Some(c), None) => (format!("{} tokens", compact(c)), Some(NO_WINDOW)),
-                (None, Some(w)) => (format!("{DASH} of {} tokens", compact(w)), Some(NOT_MEASURED)),
-                (None, None) => (NOT_MEASURED.to_string(), Some(NO_WINDOW)),
+            let (ctx_n, ctx_of) = match ctx {
+                (Some(c), Some(w)) => (compact(c), format!("of {} tokens", compact(w))),
+                (Some(c), None) => (compact(c), format!("tokens · {NO_WINDOW}")),
+                (None, Some(w)) => (NOT_MEASURED.to_string(), format!("of {} tokens", compact(w))),
+                (None, None) => (NOT_MEASURED.to_string(), NO_WINDOW.to_string()),
             };
-            let ctx = ctx_why.map_or_else(|| ctx_count.clone(), |why| format!("{ctx_count} · {why}"));
             Shown {
                 state: State::Idle,
                 speed: rate(None),
@@ -1824,9 +1835,9 @@ mod tests {
                 turn_label: crate::fonts::label::LAST_TURN,
                 turn_note: if running { ENDED_OPEN } else { "" },
                 turn: std::array::from_fn(|_| DASH.into()),
-                ctx,
-                ctx_count,
-                ctx_why,
+                ctx: String::new(),
+                ctx_n,
+                ctx_of,
                 ratio: None,
                 summary: String::new(),
             }
@@ -1842,20 +1853,7 @@ mod tests {
             assert_eq!(Fit::of(&shown(NO_BOUNDS, (None, None), false), w, NOW_W).summary_below, bounds, "{w} {NO_BOUNDS}");
             assert_eq!(Fit::of(&shown(NONE_TIMED, (None, None), false), w, NOW_W).summary_below, timed, "{w} {NONE_TIMED}");
         }
-        // The widest qualified words: 29 characters (no window size: 209 px)
-        // and 32 (not measured: 231 px), whatever the count's digits.
-        for (w, no_window, unmeasured) in
-            [(240., true, true), (241., false, true), (262., false, true), (263., false, false), (280., false, false), (420., false, false)]
-        {
-            for ctx in [(Some(185_000), None), (Some(18_500), None), (None, None)] {
-                assert_eq!(Fit::of(&shown(LAST, ctx, false), w, NOW_W).ctx_split, no_window, "{w} {ctx:?}");
-            }
-            for ctx in [(None, Some(200_000)), (None, Some(1_000_000))] {
-                assert_eq!(Fit::of(&shown(LAST, ctx, false), w, NOW_W).ctx_split, unmeasured, "{w} {ctx:?}");
-            }
-        }
         for w in [240., 420.] {
-            assert!(!Fit::of(&shown(LAST, (Some(1_850_000), Some(2_000_000)), false), w, NOW_W).ctx_split, "{w}: a count alone, one line");
             assert!(
                 Fit::of(&shown(LAST, (None, None), true), w, NOW_W).scope && !Fit::of(&shown(LAST, (None, None), false), w, NOW_W).scope
             );

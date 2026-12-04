@@ -397,13 +397,13 @@ fn the_breakdown_is_not_made_per_delta(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_unmeasured_context_says_so(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Off);
-    assert!(has(cx, w, "context-scale 92.2k of 200k tokens".into()), "the demo's call measured it");
+    assert!(has(cx, w, "context-count 92.2k".into()) && has(cx, w, "context-of of 200k tokens".into()), "the demo's call measured it");
+    assert!(has(cx, w, "context-meter 46".into()), "46 cells lit");
     reattached(cx, w, &view);
     let unmeasured = |cx: &mut TestAppContext, what: &str| {
-        for sel in ["context-scale — of 200k tokens · not measured", "context-pct —"] {
+        for sel in ["context-count not measured", "context-of of 200k tokens", "context-pct —", "context-meter 0"] {
             assert!(has(cx, w, sel.into()), "{what}: {sel}");
         }
-        assert!(!has(cx, w, "context-scale no model call seen yet".into()), "{what}: a call was seen");
     };
     unmeasured(cx, "a reconnect, no call in its replay");
     heard(cx, w, &view, vec![started(), response_start(), text(400)]);
@@ -793,13 +793,13 @@ fn place(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
 /// it, from the store and the clock as they stand (whose numbers, faded,
 /// and the width as the app's last frame laid it out).
 fn need(cx: &mut TestAppContext, view: &Entity<AppView>) -> f32 {
-    use crate::rail_stats::{Fit, Shown, height, now_w, plan, window_known};
+    use crate::rail_stats::{Fit, Shown, height, now_w, plan};
     view.read_with(cx, |v, _| {
         let (live, faded, width) = v.stats_slot.of().expect("laid out");
         let s = &v.model.lives[live].stats;
         let parts = (v.stats_ui.ctx && v.stats_ui.parts).then(|| s.breakdown());
         let fit = Fit::of(&Shown::of(s, crate::rail_stats::seen_at(s, v), faded), width, now_w(v));
-        height(&plan(v.stats_ui, window_known(s), parts.as_deref(), width, fit))
+        height(&plan(v.stats_ui, parts.as_deref(), width, fit))
     })
 }
 
@@ -1144,13 +1144,8 @@ fn the_unknown_states_fit_every_width(cx: &mut TestAppContext) {
     for width in [240., 262., 263., 280., 320., 420.] {
         at_width(cx, w, &view, width);
         says(cx, w, &view, "odometer-scope", "no call timed yet", META);
-        if width < 263. {
-            says(cx, w, &view, "context-scale", "— of 200k tokens", META);
-            says(cx, w, &view, "context-scale-why", "not measured", META);
-        } else {
-            says(cx, w, &view, "context-scale", "— of 200k tokens · not measured", META);
-            assert!(!has(cx, w, "context-scale-why not measured".into()), "{width}: one line");
-        }
+        says(cx, w, &view, "context-count", "not measured", crate::rail_stats::statement::VALUE);
+        says(cx, w, &view, "context-of", if width < 280. { "of 200k" } else { "of 200k tokens" }, META);
         inside(cx, w, &view, width, "open, nothing timed or measured");
     }
     click(cx, w, "live-head");
@@ -1177,12 +1172,9 @@ fn the_unknown_states_fit_every_width(cx: &mut TestAppContext) {
     heard(cx, w, &view, vec![no_window]);
     for width in [240., 420.] {
         at_width(cx, w, &view, width);
-        if width < 241. {
-            says(cx, w, &view, "context-scale", "not measured", META);
-            says(cx, w, &view, "context-scale-why", "no window size", META);
-        } else {
-            says(cx, w, &view, "context-scale", "not measured · no window size", META);
-        }
+        says(cx, w, &view, "context-count", "not measured", crate::rail_stats::statement::VALUE);
+        says(cx, w, &view, "context-of", "no window size", META);
+        assert!(has(cx, w, "context-meter 0".into()) && !has(cx, w, "context-numeral 0".into()), "{width}: nothing lit, no numerals");
         inside(cx, w, &view, width, "no window size");
     }
 }
@@ -1240,11 +1232,10 @@ fn a_prompt_past_the_window_reads_its_share_everywhere(cx: &mut TestAppContext) 
     );
     let pct = c as f64 / 50_000. * 100.;
     assert!(pct > 150., "{pct}");
-    let ctx = format!("context-scale {} of 50.0k tokens", crate::stats::compact(c));
-    assert!(has(cx, w, ctx.clone()), "{ctx}");
+    let ctx = format!("context-count {}", crate::stats::compact(c));
+    assert!(has(cx, w, ctx.clone()) && has(cx, w, "context-of of 50.0k tokens".into()), "{ctx}");
     assert!(has(cx, w, format!("context-pct {pct:.1}")), "the CONTEXT section's");
-    let (bar, fill) = (bounds(cx, w, "live-bar").expect("the bar"), bounds(cx, w, "live-bar-fill").expect("its fill"));
-    assert_eq!((fill.origin, fill.size.width), (bar.origin, bar.size.width), "full, no further");
+    assert!(has(cx, w, "context-meter 100".into()), "every cell, no further");
     view.update(cx, |v, cx| v.toggle_panel(false, cx));
     settle(cx, w, 8);
     assert!(has(cx, w, format!("strip-pct {pct:.0}")), "the folded panel's strip");
@@ -2593,4 +2584,96 @@ fn the_odometer_rolls_when_its_source_changes_full(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_odometer_rolls_when_its_source_changes_off(cx: &mut TestAppContext) {
     the_odometer_rolls_when_its_source_changes(cx, Level::Off);
+}
+
+// ── Grid: the CONTEXT meter ─────────────────────────────────────────
+
+/// The Grid context meter under the dial (main's order, Haseeb 12-04
+/// 04:06): NOW's title, the dial, then CONTEXT's title, its hero, the
+/// grid (one cell a per cent: the demo's 92.2k of 200k lights 46), its
+/// numerals and the breakdown's toggle.
+#[gpui_kit::test]
+fn the_meter_is_under_the_dial(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Off);
+    let b = |cx: &mut TestAppContext, sel: &str| bounds(cx, w, sel).unwrap_or_else(|| panic!("{sel} drawn"));
+    let width = view.read_with(cx, |v, _| v.stats_slot.of().expect("laid out").2);
+    let r = crate::dial::Geo::of(width).r;
+    let dial = format!("live-dial top {} r {r}", dial_top(cx, &view));
+    let (now, odo, ctx) = (b(cx, "live-head"), b(cx, &dial), b(cx, "context-head"));
+    let (hero, meter, toggle) = (b(cx, "context-hero"), b(cx, "context-meter 46"), b(cx, "live-parts-toggle"));
+    assert!(now.bottom() <= odo.top() && odo.bottom() < ctx.top(), "NOW and its dial first: {now:?} {odo:?} {ctx:?}");
+    assert!(ctx.bottom() <= hero.top() && hero.bottom() <= meter.top() && meter.bottom() <= toggle.top(), "{hero:?} {meter:?}");
+    for n in ["0", "50k", "100k", "150k", "200k"] {
+        let x = b(cx, &format!("context-numeral {n}"));
+        assert!(x.top() >= meter.top() && x.bottom() <= meter.bottom() + px(0.5), "{n}: in the meter's box");
+    }
+    let g = crate::rail_stats::meter_grid(width);
+    assert_eq!((f32::from(meter.size.width), f32::from(meter.size.height)), (g.span, g.h));
+}
+
+/// A compaction: the context not measured, the meter reads `—` and
+/// `not measured`, nothing lit, the history's estimate outlined, an ink
+/// mark where it stood (46 cells); the next measured call lights real
+/// cells and the mark goes.
+#[gpui_kit::test]
+fn a_compaction_empties_the_meter_and_marks_where_it_stood(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Off);
+    let fill = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).meter_fill().0.expect("drawn"));
+    assert_eq!((fill(cx).lit, fill(cx).est, fill(cx).stood), (46, 0, None));
+    let (_, sid) = attachment(cx, &view);
+    heard(
+        cx,
+        w,
+        &view,
+        vec![json!({"ev": "compaction_applied", "previous_session_id": sid, "session_id": sid, "chains_advanced": [], "msg_count": 3})],
+    );
+    for sel in ["context-pct —", "context-count not measured", "context-meter 0"] {
+        assert!(has(cx, w, sel.into()), "{sel}");
+    }
+    let f = fill(cx);
+    assert!(f.lit == 0 && f.est > 0 && f.stood == Some(46), "{f:?}");
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    wait(cx, w, &view, 600);
+    heard(cx, w, &view, vec![text(400), usage(300), idle()]);
+    let f = fill(cx);
+    assert!(f.lit == 47 && f.est == 0 && f.stood.is_none(), "measured again: {f:?}");
+    assert!(has(cx, w, "context-meter 47".into()));
+}
+
+/// The meter's layer at Full: a call streaming with no context change
+/// wakes nothing; the call's end (its prompt measured: 47 cells for 46)
+/// prints the new cell in one short burst (under 1.4 s), then still: no
+/// wake at rest or into the next turn.
+#[gpui_kit::test]
+fn the_meter_wakes_only_in_its_burst(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Full);
+    let wakes = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.meter_wakes.get());
+    let w0 = wakes(cx);
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    for _ in 0..12 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    assert_eq!(wakes(cx), w0, "streaming, the context the same: no wake");
+    let fill = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, cx| {
+            let (f, m) = v.rail_stats.as_ref().unwrap().read(cx).meter_fill();
+            (f.map(|f| (f.lit, f.est)), m, v.model.lives[v.panes.cur.live].stats.context)
+        })
+    };
+    let (f0, m0) = (fill(cx), meters(cx, &view));
+    // Its Usage plausible for what streamed (5,200 bytes): its prompt measured.
+    heard(cx, w, &view, vec![usage(1300), tool_result()]);
+    let (f1, d) = (fill(cx), since(m0, meters(cx, &view)));
+    assert!(f1.1, "a print: {f0:?} → {f1:?}, {d:?}");
+    wait(cx, w, &view, 1400);
+    let burst = wakes(cx) - w0;
+    assert!((4..=45).contains(&burst), "one short burst: {burst} wakes");
+    let w1 = wakes(cx);
+    for _ in 0..12 {
+        wait(cx, w, &view, 250);
+    }
+    heard(cx, w, &view, vec![idle()]);
+    wait(cx, w, &view, 3000);
+    assert_eq!(wakes(cx), w1, "then still");
 }

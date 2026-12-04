@@ -1678,7 +1678,6 @@ fn a_prompt_over_the_window_reads_its_real_share() {
     );
     let s = r.shown(3100);
     assert_eq!((s.ctx.as_str(), s.ratio), ("100k of 50.0k tokens", Some(2.0)), "{s:?}");
-    assert_eq!((crate::rail_stats::fill(s.ratio), crate::rail_stats::fill(Some(0.5))), (1.0, 0.5), "the bar's fill, bounded");
     assert_eq!(r.m.lives[L].stats.context_ratio(), Some(2.0), "the main section's and the strip's share");
 }
 

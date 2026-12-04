@@ -907,3 +907,299 @@ fn a_turns_worst_paint_is_bounded() {
         assert!(c.last_paint < 16.75 + 2.6, "{w}: still after the turn: {}", c.last_paint);
     }
 }
+
+// ── stills: what the pen draws, as SVG (no GPU) ─────────────────────────
+
+/// `c` as an SVG colour and opacity.
+fn css(c: Hsla) -> (String, f32) {
+    let r = gpui_kit::Rgba::from(c);
+    let b = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    (format!("#{:02x}{:02x}{:02x}", b(r.r), b(r.g), b(r.b)), r.a)
+}
+
+/// The prims at `(dx, dy)`, as SVG: quads as rects, sprites as their tile
+/// (the app's own SVG) turned, scaled and tinted.
+fn svg_of(prims: &[Prim], (dx, dy): (f32, f32)) -> String {
+    let mut out = String::new();
+    for q in prims {
+        match q {
+            Prim::Quad(x, y, w, h, c) => {
+                let (f, a) = css(*c);
+                out += &format!(r#"<rect x="{}" y="{}" width="{w}" height="{h}" fill="{f}" fill-opacity="{a}"/>"#, x + dx, y + dy);
+            }
+            Prim::At(path, s, at, c) => {
+                let (f, a) = css(*c);
+                let tile = svg(path).unwrap_or_default().replace("#000", &f);
+                out += &format!(
+                    r#"<g opacity="{a}" transform="translate({} {}) rotate({}) scale({}) translate({} {})">{tile}</g>"#,
+                    at.cx + dx,
+                    at.cy + dy,
+                    at.rot.to_degrees(),
+                    at.sc,
+                    -s / 2.,
+                    -s / 2.
+                );
+            }
+            Prim::Sprite(..) => {}
+        }
+    }
+    out
+}
+
+fn text(x: f32, y: f32, px: f32, c: Hsla, anchor: &str, t: &str) -> String {
+    let (f, a) = css(c);
+    format!(
+        r#"<text x="{x}" y="{y}" font-family="DejaVu Sans Mono, monospace" font-size="{px}" fill="{f}" fill-opacity="{a}" text-anchor="{anchor}" dominant-baseline="central">{t}</text>"#
+    )
+}
+
+/// One moment of a turn: the dial (its face, its numerals and plates, the
+/// layer over it at `t`) and the Grid meter under it, as the 320 px rail
+/// draws them.
+struct Still<'a> {
+    name: &'a str,
+    drive: Drive,
+    t: Instant,
+    peak: Option<f64>,
+    plate: Option<f64>,
+    odo: (&'a str, bool, &'a str),
+    meter: (crate::meter::Fill, Option<(crate::meter::Fill, crate::meter::Move, Instant)>),
+    hero: (&'a str, &'a str, &'a str),
+}
+
+fn still_svg(st: &Still, p: &crate::theme::Palette) -> String {
+    let (w, pad) = (320., 20.);
+    let (g, s, look) = (Geo::of(w), scale(200., false), Look::of(p));
+    let l = Layer::of(g, st.drive, look, &s, st.peak, st.t);
+    let on = l.bake.on;
+    let mut face_r = Recorder::new(1.);
+    face(&mut face_r, &g, &s, st.peak, Some(131.3), &look, &l.bake);
+    let mut layer_r = Recorder::new(1.);
+    if st.drive.still {
+        l.still(&mut layer_r, st.t);
+    } else {
+        l.paint(&mut layer_r, st.t);
+    }
+    let dx = (w - g.w) / 2.;
+    let mut body = format!(r#"<rect width="{w}" height="560" fill="{}"/>"#, css(p.chrome).0);
+    body += &text(pad, 18., 12., p.header, "start", "N O W");
+    let top = 40.;
+    body += &svg_of(&face_r.prims, (dx, top));
+    for (f, t) in &s.labels {
+        let (x, y) = g.at(*f, g.numeral_r());
+        body += &text(x + dx, y + top, g.numeral_px(), if on { p.ink } else { p.dim_ch }, "middle", t);
+    }
+    let (ux, uy) = g.unit_at();
+    let unit = st.plate.map_or_else(|| s.unit_text(), |v| format!("PEAK {v:.1}"));
+    body += &text(ux + dx, uy + top, 12., if st.plate.is_some() { p.err_ch } else { p.dim_ch }, "middle", &unit);
+    let (ow, oh, opx) = g.odo();
+    let (cx, _) = g.centre();
+    body += &svg_of(&[Prim::Quad(cx - ow / 2., g.odo_y() - oh / 2., ow, oh, p.raised)], (dx, top));
+    let digits = if st.odo.1 {
+        p.acc
+    } else if on {
+        p.ink
+    } else {
+        p.dim_ch
+    };
+    body += &text(cx + ow / 2. - 6. + dx, g.odo_y() + top, opx, digits, "end", st.odo.0);
+    if st.odo.1 {
+        body += &text(cx - ow / 2. + 6. + dx, g.odo_y() + top, 12., p.dim_ch, "start", "≈");
+    }
+    body += &text(cx + dx, g.cap_y() + 8. + top, 12., digits, "middle", st.odo.2);
+    body += &svg_of(&layer_r.prims, (dx, top));
+    // CONTEXT, under the dial.
+    let y0 = top + g.h + 30.;
+    body += &svg_of(&[Prim::Quad(0., y0 - 18., w, 1., p.edge)], (0., 0.));
+    body += &text(pad, y0, 12., p.header, "start", "C O N T E X T");
+    let hy = y0 + 36.;
+    body += &text(
+        pad,
+        hy,
+        28.,
+        if st.hero.0 == "—" {
+            p.dim_ch
+        } else if on {
+            p.ink
+        } else {
+            p.prose_ch
+        },
+        "start",
+        st.hero.0,
+    );
+    body += &text(w - pad, hy - 8., 13., if on { p.ink } else { p.prose_ch }, "end", st.hero.1);
+    body += &text(w - pad, hy + 9., 12., p.dim_ch, "end", st.hero.2);
+    let (grid, mlook) = (crate::rail_stats::meter_grid(w), crate::meter::Look::of(p, on));
+    let my = hy + 26.;
+    let mut mr = Recorder::new(1.);
+    crate::meter::face(&mut mr, &grid, &mlook, &st.meter.0, st.meter.1.as_ref().map(|(a, m, _)| (a, m)));
+    if let Some((a, m, at)) = st.meter.1 {
+        crate::meter::layer(&mut mr, &grid, &mlook, (&a, &st.meter.0, &m), st.t.saturating_duration_since(at).as_secs_f64());
+    }
+    body += &svg_of(&mr.prims, (pad, my));
+    for (i, n) in ["0", "50k", "100k", "150k", "200k"].into_iter().enumerate() {
+        let x = pad + grid.x(i as f32 / 4.);
+        let anchor = ["start", "middle", "middle", "middle", "end"][i];
+        body += &text(x, my + grid.label_y(), 12., p.dim_ch, anchor, n);
+    }
+    body += &text(w / 2., 548., 11., p.dim_ch, "middle", st.name);
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="560" viewBox="0 0 {w} 560">{body}</svg>"#)
+}
+
+/// Stills of a turn from the test kit's pen (the prims the GPU would
+/// draw, no GPU): the self-test, streaming, over the peak, a tool's run at
+/// idle revs, a new peak at the turn's end, the turn done, a compaction,
+/// Reduced; on default, ocean and paper. `SYNAPS_STILLS=<dir>` writes
+/// `<theme>-<n>-<moment>.svg` there (rsvg-convert makes the PNGs).
+#[test]
+#[ignore]
+fn stills() {
+    use crate::meter::{Fill, Move};
+    let dir = std::env::var("SYNAPS_STILLS").expect("SYNAPS_STILLS=<dir>");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t0 = Instant::now();
+    let b = |n: u64| {
+        let rows = [(crate::contents::Part::System, 4_200), (crate::contents::Part::Rest, 14_600), (crate::contents::Part::User, 3_900)]
+            .into_iter()
+            .chain([
+                (crate::contents::Part::Assistant, 16_800),
+                (crate::contents::Part::Thinking, 11_300),
+                (crate::contents::Part::ToolCalls, 9_400),
+            ])
+            .chain([(crate::contents::Part::ToolResults, 52_600), (crate::contents::Part::Images, 5_600)]);
+        let rows: Vec<crate::contents::Row> = rows.map(|(part, tokens)| crate::contents::Row { part, tokens, share: 0. }).collect();
+        crate::contents::Breakdown { total: Some(n), sum: n, rows, top: Vec::new(), system_known: true, scale: 1., unpaired: None }
+    };
+    let fill = |n: u64| Fill::of(Some(n), Some(200_000), &b(n), None);
+    let (f118, f128) = (fill(118_400), fill(128_400));
+    let print = Move::of(&f118, &f128).map(|m| (f118, m, ms(t0, 0)));
+    let compacted = Fill::of(None, Some(200_000), &crate::contents::Breakdown { sum: 7_900, total: None, ..b(7_900) }, Some(154_000));
+    let drain = Move::of(&fill(154_000), &compacted).map(|m| (fill(154_000), m, ms(t0, 0)));
+    // The turn, as the section would aim it.
+    let mut d = Drive::rest(&read(Needle::Off, 200.), t0, false);
+    d.aim(&Reading { start: Some(t0), ..read(Needle::Idle, 200.) }, t0, false);
+    let selftest = d;
+    let live = |r: f64, spread: f64, red: bool| Reading { start: Some(t0), spread, red, ..read(Needle::Live(r), 200.) };
+    d.aim(&live(108., 0., false), ms(t0, 1750), false);
+    d.aim(&live(131., 6., false), ms(t0, 3000), false);
+    d.aim(&live(136.4, -4., false), ms(t0, 3250), false);
+    let streaming = d;
+    d.aim(&Reading { ended: true, ..read(Needle::Held(136.2), 200.) }, ms(t0, 4500), false);
+    d.aim(&Reading { start: Some(t0), ended: true, ..read(Needle::Idle, 200.) }, ms(t0, 6500), false);
+    let idle = d;
+    d.aim(&Reading { ended: true, ..live(171., 5., true) }, ms(t0, 9000), false);
+    d.aim(&Reading { ended: true, ..live(176., 8., true) }, ms(t0, 9250), false);
+    let over = d;
+    d.aim(&Reading { flash: Some(ms(t0, 10_000)), ..read(Needle::Off, 200.) }, ms(t0, 10_000), false);
+    let new_peak = d;
+    let mut still = Drive::rest(&read(Needle::Off, 200.), t0, true);
+    still.aim(&live(136.4, 0., false), ms(t0, 3250), true);
+    let stills = [
+        Still {
+            name: "self-test (0.3 s into the turn)",
+            drive: selftest,
+            t: ms(t0, 300),
+            peak: Some(150.),
+            plate: None,
+            odo: ("131.2", false, "last call"),
+            meter: (f118, None),
+            hero: ("59.2%", "118.4k", "of 200k tokens"),
+        },
+        Still {
+            name: "streaming (a quarter second after a reading)",
+            drive: streaming,
+            t: ms(t0, 3500),
+            peak: Some(150.),
+            plate: None,
+            odo: ("136.4", true, "live"),
+            meter: (f118, None),
+            hero: ("59.2%", "118.4k", "of 200k tokens"),
+        },
+        Still {
+            name: "a call ends: the meter prints",
+            drive: idle,
+            t: ms(t0, 4700),
+            peak: Some(150.),
+            plate: None,
+            odo: ("136.2", false, "last call"),
+            meter: (f128, print.map(|(a, m, _)| (a, m, ms(t0, 4500)))),
+            hero: ("64.2%", "128.4k", "of 200k tokens"),
+        },
+        Still {
+            name: "a tool runs: idle revs, still bright",
+            drive: idle,
+            t: ms(t0, 8500),
+            peak: Some(150.),
+            plate: None,
+            odo: ("136.2", false, "last call"),
+            meter: (f128, None),
+            hero: ("64.2%", "128.4k", "of 200k tokens"),
+        },
+        Still {
+            name: "over the peak: the band breathes, the lamp",
+            drive: over,
+            t: ms(t0, 9500),
+            peak: Some(150.),
+            plate: None,
+            odo: ("176.0", true, "live"),
+            meter: (f128, None),
+            hero: ("64.2%", "128.4k", "of 200k tokens"),
+        },
+        Still {
+            name: "a new peak at the turn's end",
+            drive: new_peak,
+            t: ms(t0, 10_300),
+            peak: Some(176.),
+            plate: Some(176.4),
+            odo: ("176.4", false, "last call"),
+            meter: (f128, None),
+            hero: ("64.2%", "128.4k", "of 200k tokens"),
+        },
+        Still {
+            name: "the turn done: one step down",
+            drive: new_peak,
+            t: ms(t0, 16_000),
+            peak: Some(176.),
+            plate: None,
+            odo: ("176.4", false, "last call"),
+            meter: (f128, None),
+            hero: ("64.2%", "128.4k", "of 200k tokens"),
+        },
+        Still {
+            name: "a compaction: the grid drains",
+            drive: new_peak,
+            t: ms(t0, 16_000),
+            peak: Some(176.),
+            plate: None,
+            odo: ("176.4", false, "last call"),
+            meter: (compacted, drain.map(|(a, m, _)| (a, m, ms(t0, 15_750)))),
+            hero: ("—", "not measured", "of 200k tokens"),
+        },
+        Still {
+            name: "after it: outlined estimate, where it stood",
+            drive: new_peak,
+            t: ms(t0, 18_000),
+            peak: Some(176.),
+            plate: None,
+            odo: ("176.4", false, "last call"),
+            meter: (compacted, None),
+            hero: ("—", "not measured", "of 200k tokens"),
+        },
+        Still {
+            name: "Reduced: streaming, no motion",
+            drive: still,
+            t: ms(t0, 3500),
+            peak: Some(150.),
+            plate: None,
+            odo: ("136.4", true, "live"),
+            meter: (f118, None),
+            hero: ("59.2%", "118.4k", "of 200k tokens"),
+        },
+    ];
+    for (theme, p) in themes() {
+        for (i, st) in stills.iter().enumerate() {
+            let slug: String = st.name.split(':').next().unwrap().replace([' ', '(', ')', '.', '\''], "-").replace("--", "-");
+            std::fs::write(format!("{dir}/{theme}-{:02}-{}.svg", i + 1, slug.trim_matches('-')), still_svg(st, &p)).unwrap();
+        }
+    }
+}
