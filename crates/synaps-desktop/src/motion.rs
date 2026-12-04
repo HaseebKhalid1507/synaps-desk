@@ -1282,6 +1282,8 @@ pub(crate) struct Motion {
     pub(crate) pane_uncached: Cell<u64>,
     /// Settings pane renders, and the list items it built (tests).
     pub(crate) pane_renders: Cell<u64>,
+    /// Usage's effects, painted by the beat layer ([`crate::usage_fx`]).
+    pub(crate) usage: crate::usage_fx::UsageFx,
     pub(crate) item_builds: Cell<u64>,
     /// The bench: nanoseconds in the Settings pane's renders, and in its
     /// list's lazy builds (its items and its sticky crumb).
@@ -1666,6 +1668,7 @@ impl Motion {
             #[cfg(test)]
             pane_uncached: Cell::new(0),
             pane_renders: Cell::new(0),
+            usage: Default::default(),
             item_builds: Cell::new(0),
             #[cfg(test)]
             pane_ns: Cell::new(0),
@@ -1841,6 +1844,12 @@ impl Motion {
         let gap = std::env::var("SYNAPS_TEST_PIN_GAP_US").ok().and_then(|g| g.parse().ok()).map(Duration::from_micros);
         let now = self.clock();
         self.pin.set(Some(gap.map_or(now, |g| now.max(self.epoch + g))));
+    }
+
+    /// Tests: the timer Usage's effects asked for (none at rest).
+    #[cfg(test)]
+    pub(crate) fn usage_due(&self) -> Option<Instant> {
+        None
     }
 
     /// Tests: the last frame's instant (what its timer was armed from).

@@ -138,6 +138,9 @@ pub(crate) struct UsageUi {
     pub band_draws: std::cell::Cell<u64>,
     #[cfg(test)]
     pub live_draws: std::cell::Cell<u64>,
+    /// Tests: the pane's draws (its renders).
+    #[cfg(test)]
+    pub pane_draws: std::cell::Cell<u64>,
     /// Tests: Live's timer armed, and woken.
     #[cfg(test)]
     pub tick_arms: u64,
@@ -190,6 +193,8 @@ impl UsageUi {
             band_draws: Default::default(),
             #[cfg(test)]
             live_draws: Default::default(),
+            #[cfg(test)]
+            pane_draws: Default::default(),
             #[cfg(test)]
             tick_arms: 0,
             #[cfg(test)]
@@ -897,6 +902,8 @@ impl AppView {
 
     /// The Usage view, `pane` px wide.
     pub(crate) fn render_usage(&self, pane: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
+        #[cfg(test)]
+        self.usage.pane_draws.set(self.usage.pane_draws.get() + 1);
         let lay = Lay::of(pane);
         let left = ((pane - lay.w) / 2.).floor().max(0.);
         let header = self.usage_header(left, &lay, p, cx);
