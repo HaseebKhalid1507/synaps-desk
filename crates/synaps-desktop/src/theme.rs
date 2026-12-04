@@ -1730,12 +1730,42 @@ pub(crate) mod test_home {
     fn no_hook(_: &Path) {}
     fn no_wait() {}
 
-    /// A test home for a process of id `pid` under `tmp`: the homes of
-    /// exited processes there swept ([`sweep`]), then its own made
-    /// ([`home_for`]).
+    /// A test home for a process of id `pid` under `tmp`, under the temp
+    /// root's lock ([`locked`]): the homes of exited processes there swept
+    /// ([`sweep`]), then its own made ([`home_for`]). A sweep decides and
+    /// removes, and a home is made, only while the lock is held, so no
+    /// process makes a home under a name a sweep has decided on until that
+    /// sweep has removed it (Shady #154 R1 P2-01: else a late sweep
+    /// removes a new process's home, its id given again). Without the lock
+    /// nothing is swept: the home is made all the same, as only a sweep
+    /// removes another's home. So does a binary from before the sweep (it
+    /// never takes the lock): a home it makes is never under a name a
+    /// sweep has decided on and not yet removed, which is still there.
     fn claim(tmp: &Path, pid: u32, steps: &Steps) -> PathBuf {
-        sweep(tmp, steps);
+        let _ = std::fs::create_dir_all(tmp);
+        let lock = locked(tmp, steps);
+        if lock.is_some() {
+            sweep(tmp, steps);
+        }
         home_for(tmp, pid)
+    }
+
+    /// The temp root's lock file: kept, never a home ([`owner`] names none).
+    const LOCK_FILE: &str = "synaps-desktop-test-home.lock";
+
+    /// The temp root's lock, held until the file is dropped: waited for
+    /// when another holds it. `None` where it can't be had.
+    fn locked(tmp: &Path, steps: &Steps) -> Option<std::fs::File> {
+        let file = std::fs::File::options().read(true).write(true).create(true).truncate(false).open(tmp.join(LOCK_FILE)).ok()?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                (steps.waiting)();
+                file.lock().ok()?;
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
+        }
+        Some(file)
     }
 
     unsafe extern "C" {
@@ -1779,7 +1809,8 @@ pub(crate) mod test_home {
     }
 
     /// The test homes under `tmp` whose process has exited, removed: those
-    /// a process left that never ran its exit ([`atexit`]). A folder is
+    /// a process left that never ran its exit ([`atexit`]). Only under the
+    /// temp root's lock ([`claim`]). A folder is
     /// one only by a name [`home_for`] gives, and only a folder (never
     /// followed, if a link); one of a live process, or of one that can't
     /// be told, is kept.
