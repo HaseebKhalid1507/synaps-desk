@@ -1473,8 +1473,9 @@ fn keys_the_focus_holds_through_values_a_scroll_and_a_hide(cx: &mut TestAppConte
 /// the other pane is focused, the keys following; A's strip turns to a
 /// session (the model alone, no key asked) and the app asks quietly in the
 /// same frame, the field still focused, no pane showing its view: the
-/// window's, it keeps them. Where the keys end, for Settings' find on main
-/// and for a page's field: the same in every leg.
+/// window's, the quiet ask leaves it, and as the frame draws without it the
+/// keys go to the app's root (M1), not to a composer. Where the keys end,
+/// for Settings' find on main and for a page's field: the same in every leg.
 #[gpui_kit::test]
 fn keys_a_page_field_keeps_the_keys_as_a_views_field(cx: &mut TestAppContext) {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1535,7 +1536,7 @@ fn keys_a_page_field_keeps_the_keys_as_a_views_field(cx: &mut TestAppContext) {
     num("keys follow", &legs);
     assert!(legs.iter().all(|(_, main, page)| main == page), "(leg, where the keys end from Settings' field, from the page's): {legs:?}");
     assert_eq!(legs[0], (Leg::Quiet, "the field", "the field"), "asked quietly, the field keeps them");
-    assert_eq!(legs[2], (Leg::Hidden, "the field", "the field"), "no pane showing its view, the field is the window's: it keeps them");
+    assert_eq!(legs[2], (Leg::Hidden, "the app's root", "the app's root"), "no pane showing its view: the window's field, left to M1");
 }
 
 // ── I8: reach under an overlay ────────────────────────────────────────
