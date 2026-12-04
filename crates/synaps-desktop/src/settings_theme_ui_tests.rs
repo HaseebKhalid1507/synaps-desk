@@ -1629,6 +1629,7 @@ struct Held {
     go: std::sync::Mutex<bool>,
     cv: std::sync::Condvar,
     on: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    came: std::sync::Condvar,
     done: std::sync::atomic::AtomicUsize,
 }
 
@@ -1639,6 +1640,7 @@ impl Held {
             let got = crate::theme::read_bounded(p);
             if p.ends_with(tail) {
                 me.on.lock().expect("its threads").push(std::thread::current().id());
+                me.came.notify_all();
                 let go = me.go.lock().expect("its gate");
                 drop(me.cv.wait_timeout_while(go, std::time::Duration::from_secs(5), |go| !*go).expect("its gate"));
                 me.done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1654,6 +1656,16 @@ impl Held {
 
     fn hold(&self) {
         *self.go.lock().expect("its gate") = false;
+    }
+
+    /// Waits until `n` readings have come to the file, and says how many
+    /// have. A reading runs on a thread of its own, which gets there in its
+    /// own time, not the test's: a count read without waiting races it (at
+    /// most 10 s, then whatever count it is, for the assert to report).
+    fn arrived(&self, n: usize) -> usize {
+        let on = self.on.lock().expect("its threads");
+        let (on, _) = self.came.wait_timeout_while(on, std::time::Duration::from_secs(10), |on| on.len() < n).expect("its threads");
+        on.len()
     }
 
     /// Readings at the file begun, and handed back.
@@ -1741,6 +1753,7 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     // At once, the compiled colours while the file is read.
     std::fs::write(&over, palette_text(4)).expect("nord's file");
     grid(cx, w);
+    assert_eq!(held.arrived(1), 1, "a reading at nord's file");
     assert!(!held.ran_on(ui), "the reader never on the UI thread");
     cell(cx, &chips("nord"), "while its file is read, the compiled colours");
     assert_eq!((held.begun(), held.done()), (1, 0), "its reading still waiting");
@@ -1810,7 +1823,7 @@ fn following_while_a_reading_runs_lands_the_config_as_it_is(cx: &mut TestAppCont
     readings_on_threads(cx, true);
     let ui = std::thread::current().id();
     grid(cx, w);
-    assert_eq!((held.begun(), held.done(), held.ran_on(ui)), (1, 0, false), "a reading at the config, off the UI thread, waiting");
+    assert_eq!((held.arrived(1), held.done(), held.ran_on(ui)), (1, 0, false), "a reading at the config, off the UI thread, waiting");
     std::fs::write(base.join("config"), "theme = dracula\n").expect("its config, changed");
     grid_pick(cx, w, "@follow");
     assert_eq!((follows(cx, &pg), scheme(cx).0), (true, "paper".to_string()), "Follow: what its cell shows, at once");
@@ -1962,7 +1975,7 @@ fn no_picker_action_reads_a_file_on_the_ui_thread(cx: &mut TestAppContext) {
     readings_on_threads(cx, true);
     let idle = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| !v.theme_files.reading());
     grid(cx, w);
-    assert_eq!((held.begun(), held.done()), (1, 0), "a reading, waiting at nord's file");
+    assert_eq!((held.arrived(1), held.done()), (1, 0), "a reading, waiting at nord's file");
     let _ = ui_reads(&base);
     let mut log: Vec<(String, String)> = Vec::new();
     let mut step = |cx: &mut TestAppContext, what: &str, shown: String| {
@@ -2008,12 +2021,13 @@ fn no_picker_action_reads_a_file_on_the_ui_thread(cx: &mut TestAppContext) {
     // pick's reading read, on its cell and the window together.
     held.hold();
     std::fs::write(&source, palette_text(6)).expect("nord's colours, changed");
+    let before = held.begun();
     grid_pick(cx, w, "nord");
-    let begun = held.begun();
+    let painted = (chips_of(&raw_now(cx)), ui_reads(&base));
     assert_eq!(
-        (chips_of(&raw_now(cx)), ui_reads(&base), held.done() < begun),
-        (text(4), Vec::<String>::new(), true),
-        "its cell's colours, its reading waiting"
+        (painted, held.arrived(before + 1), held.done()),
+        ((text(4), Vec::<String>::new()), before + 1, before),
+        "its cell's colours at once; its reading at nord's file, waiting"
     );
     held.go();
     until_landed(cx, "the pick's reading", idle);
