@@ -111,6 +111,8 @@ impl AppView {
 
     /// What the block shows changed: the Usage pane draws again, alone.
     fn accounts_drawn(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        crate::wakes::note(|| "accounts: Usage's pane told".into());
         self.usage_pane.update(cx, |_, cx| cx.notify());
     }
 

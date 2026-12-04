@@ -937,6 +937,8 @@ impl<S: Scrolled> Frame<S> {
             window.with_content_mask(Some(ContentMask { bounds: vp }), |window| {
                 window.paint_quad(fill(rect, crate::motion::mix(base, thin, k)));
             });
+            #[cfg(test)]
+            crate::wakes::note(|| format!("a scrollbar hiding ({k:.2}): its view told at the next tick"));
             hiding(view, window, cx);
         }
         if look.0 {
@@ -959,6 +961,8 @@ impl<S: Scrolled> Frame<S> {
             // Showing: from its ground, at display rate.
             let color = match fade {
                 Some((true, k)) => {
+                    #[cfg(test)]
+                    crate::wakes::note(|| format!("a scrollbar showing ({k:.2}): its view's next frame asked"));
                     window.request_animation_frame();
                     let base = match ground {
                         Ground::Canvas => p.canvas,

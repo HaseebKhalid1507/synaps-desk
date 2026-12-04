@@ -301,6 +301,8 @@ fn measured(el: Div, sink: &std::rc::Rc<std::cell::Cell<f32>>, full: bool) -> Di
                 let h = f32::from(b.size.height);
                 let was = sink.replace(h);
                 if full && was.is_finite() && was != h {
+                    #[cfg(test)]
+                    crate::wakes::note(|| format!("a measured height ({was} to {h}) asked its next frame"));
                     window.request_animation_frame();
                 }
             },
@@ -10081,7 +10083,10 @@ impl AppView {
                 pane.cached(StyleRefinement::default().size_full()).into_any_element()
             } else {
                 #[cfg(test)]
-                self.fx.pane_uncached.set(self.fx.pane_uncached.get() + 1);
+                {
+                    self.fx.pane_uncached.set(self.fx.pane_uncached.get() + 1);
+                    crate::wakes::note(|| format!("pane {k:?} drawn uncached (a replay since the app's last frame)"));
+                }
                 pane.into_any_element()
             };
             if closing { pane } else { crate::views::apart(pane).into_any_element() }
@@ -10909,12 +10914,16 @@ impl Render for AppView {
         let due = self.fx.panes_due();
         for (due, k) in due.into_iter().zip([crate::tabs::Kind::Settings, crate::tabs::Kind::Usage]) {
             if due {
+                #[cfg(test)]
+                crate::wakes::note(|| format!("pane {k:?} due by the frame, told"));
                 let pane = self.pane(k).clone();
                 cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
             }
         }
         // Live now's, drawn apart from its pane.
         if let Some(live) = self.usage_live.clone().filter(|_| due[crate::motion::LIVE_PANE]) {
+            #[cfg(test)]
+            crate::wakes::note(|| "Live now due by the frame, told".into());
             cx.defer(move |cx| live.update(cx, |_, cx| cx.notify()));
         }
         // The link (motion.md §5.1, §5.3; never offline): up, it scans;
@@ -10941,6 +10950,8 @@ impl Render for AppView {
         if scheme.drain.replace(drain) != drain
             && let Some(k) = self.model.tabs.view()
         {
+            #[cfg(test)]
+            crate::wakes::note(|| format!("pane {k:?}: the link's drain moved, told"));
             let pane = self.pane(k).clone();
             cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
         }
@@ -10966,12 +10977,16 @@ impl Render for AppView {
             if cx.global::<theme::Scheme>().fade(at, t) {
                 cx.defer(|cx| {
                     theme::settle_fade(cx);
+                    #[cfg(test)]
+                    crate::wakes::note(|| "refresh: a theme's fade ended".into());
                     cx.refresh_windows();
                 });
             } else if t < 1. && moved {
                 cx.defer(theme::blend_text);
             }
             if let Some(k) = self.model.tabs.view().filter(|_| moved) {
+                #[cfg(test)]
+                crate::wakes::note(|| format!("pane {k:?}: a theme's fade moved, told"));
                 let pane = self.pane(k).clone();
                 cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
             }
@@ -10995,6 +11010,8 @@ impl Render for AppView {
                 let first = seen.is_none();
                 *seen = Some((key, scheme.clone()));
                 if !first {
+                    #[cfg(test)]
+                    crate::wakes::note(|| format!("pane {k:?}: what it reads of the app changed, told"));
                     self.settings.touch();
                     let pane = self.pane(k).clone();
                     cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
