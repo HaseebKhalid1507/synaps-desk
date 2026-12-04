@@ -1786,6 +1786,127 @@ pub(crate) mod test_home {
         assert!(kept.is_empty(), "the new process's home holds what the exited one left: {kept:?}");
     }
 
+    /// [`child_home`]'s mode: what it does once its home is made.
+    const CHILD: &str = "SYNAPS_TEST_HOME_CHILD";
+    const NAME: &str = "synaps-desktop-test-home-";
+
+    /// This test binary again, as [`child_home`] in `mode`, its temp folder
+    /// `tmp`; its stdout, a line at a time.
+    fn child(tmp: &Path, mode: &str) -> (std::process::Child, std::io::Lines<std::io::BufReader<std::process::ChildStdout>>) {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(crate::test_exe::this_binary())
+            .args(["--exact", "theme::test_home::child_home", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD, mode)
+            .env("TMPDIR", tmp)
+            .env("TMP", tmp)
+            .env("TEMP", tmp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the child");
+        let lines = std::io::BufReader::new(child.stdout.take().expect("its stdout")).lines();
+        (child, lines)
+    }
+
+    /// The home a child said it made. Its line may begin with libtest's
+    /// `test … ... ` (one test thread, nothing captured).
+    fn said(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> PathBuf {
+        for l in lines.by_ref() {
+            if let Some((_, home)) = l.expect("its stdout").split_once("test home: ") {
+                return PathBuf::from(home);
+            }
+        }
+        panic!("the child said no home");
+    }
+
+    /// What is in `tmp`, by name.
+    fn names(tmp: &Path) -> Vec<String> {
+        let mut v: Vec<_> =
+            std::fs::read_dir(tmp).expect("the folder").flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    /// Tests: [`a_test_home_goes_with_its_process`]'s child. Its test home
+    /// made and a file in it, it says where; then it passes, fails, or
+    /// waits on its stdin to be killed, as [`CHILD`] says. Run without
+    /// [`CHILD`], it does nothing.
+    #[test]
+    #[ignore = "a child of a_test_home_goes_with_its_process"]
+    fn child_home() {
+        let Some(mode) = std::env::var_os(CHILD) else { return };
+        std::fs::write(root().join("left"), "what a test leaves").expect("a file in its home");
+        println!("test home: {}", root().display());
+        match mode.to_str() {
+            Some("fail") => panic!("failing, as asked"),
+            Some("killed") => drop(std::io::stdin().read_line(&mut String::new())),
+            _ => {}
+        }
+    }
+
+    /// A test home goes with its process. It is removed as the process
+    /// exits, its tests passed or failed (on Windows only passed: a failed
+    /// run's `exit` is `ExitProcess`, which skips the C runtime's exit
+    /// handlers). One a process left (killed, so it never ran its exit;
+    /// on Windows a failed run) is removed as the next process makes its
+    /// own, as is any other whose process has exited; a live process's
+    /// home, and what isn't named as a test home is, are kept.
+    #[test]
+    fn a_test_home_goes_with_its_process() {
+        let tmp = root().join("homes-gone");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("the folder");
+
+        let (mut passed, mut lines) = child(&tmp, "pass");
+        let home = said(&mut lines);
+        assert!(home.starts_with(&tmp), "{}", home.display());
+        assert!(passed.wait().expect("it exits").success(), "the child passed");
+        assert!(!home.exists(), "passed: its home removed as it exited");
+
+        let (mut failed, mut lines) = child(&tmp, "fail");
+        let failed_home = said(&mut lines);
+        assert!(!failed.wait().expect("it exits").success(), "the child failed");
+        if cfg!(unix) {
+            assert!(!failed_home.exists(), "failed: its home removed as it exited");
+        }
+
+        // Killed: its exit never runs, and its home stays. Its handle kept
+        // to the end, so Windows gives its id to no other process
+        // meanwhile; on Unix ids are given in turn.
+        let (mut killed, mut lines) = child(&tmp, "killed");
+        let killed_home = said(&mut lines);
+        killed.kill().expect("killed");
+        let _ = killed.wait();
+        assert!(killed_home.join("left").exists(), "killed: its home stays");
+        let dead = killed.id();
+        std::fs::create_dir_all(tmp.join(format!("{NAME}{dead}-1")).join("own")).expect("another home of the dead id");
+        // Kept: this live process's, names not a test home's, a file.
+        let me = std::process::id();
+        let mut kept = [
+            format!("{NAME}{me}-7"),
+            format!("{NAME}{dead}-x"),
+            format!("{NAME}{dead}-1-2"),
+            format!("{NAME}0{dead}"),
+            format!("notes-{dead}"),
+        ]
+        .to_vec();
+        for keep in &kept {
+            std::fs::create_dir_all(tmp.join(keep).join("own")).expect("a folder to keep");
+        }
+        kept.push(format!("{NAME}{dead}-9"));
+        std::fs::write(tmp.join(&kept[5]), "a file").expect("a file to keep");
+        kept.sort();
+
+        let (mut next, mut lines) = child(&tmp, "pass");
+        let next_home = said(&mut lines);
+        assert!(next.wait().expect("it exits").success(), "the next child passed");
+        assert!(!next_home.exists(), "the next: its home removed as it exited");
+        assert_eq!(names(&tmp), kept, "the next process swept the exited's homes (the killed one's, its numbered one, the failed one's)");
+        drop(killed);
+    }
+
     #[test]
     fn tests_never_resolve_the_real_settings() {
         let path = super::settings_path().unwrap();
