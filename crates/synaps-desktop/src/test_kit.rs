@@ -166,8 +166,15 @@ fn open_with(
     wait(cx, window, &view, 1000);
     (window, view, events)
 }
-/// The theme a test window opens with: the launch's, at text step `text`.
+/// The theme a test window opens with: the launch's, at text step `text`,
+/// at once, as the app's start applies it (no scheme before it, so no
+/// cross-fade). Else a window a test opens after another in the same `App`
+/// cross-fades from the theme the last one left, on clocks that never pass
+/// the fade's start (each test window's is its own, and stopped).
 fn launch_theme(cx: &mut gpui_kit::App, text: u8) {
+    if cx.has_global::<crate::theme::Scheme>() {
+        cx.remove_global::<crate::theme::Scheme>();
+    }
     let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
     crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
 }
