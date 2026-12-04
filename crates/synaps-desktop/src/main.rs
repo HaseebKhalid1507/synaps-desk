@@ -79,7 +79,7 @@ mod favourites;
 mod files;
 mod find;
 mod find_view;
-#[cfg(test)]
+#[cfg(all(test, feature = "stills"))]
 mod find_stills;
 mod fit;
 mod fonts;

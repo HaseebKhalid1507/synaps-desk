@@ -24,6 +24,11 @@ path = "src/main.rs"
 # default. `cargo test -p synaps-desktop --features split-on-tests` runs the
 # unchanged suites so; without it they start off, as before.
 split-on-tests = []
+# Tests only: find's stills (`src/find_stills.rs`), drawn by GPUI's headless
+# renderer on this machine's GPU (no display). It links the real platform,
+# so default test builds leave it out:
+# `cargo test -p synaps-desktop --features stills -- find_stills::`.
+stills = ["dep:gpui-pre-platform"]
 
 [dependencies]
 synaps-client.workspace = true
@@ -43,6 +48,10 @@ sha2 = "0.10"
 # Find in a pane's regular expressions (`src/find.rs`): already in the tree
 # through the kit and GPUI, the same version.
 regex = "1.13"
+# The `stills` feature's (tests only): GPUI's platform with its headless
+# renderer (`current_headless_renderer`, wgpu on Linux). Already in the tree
+# through the kit, the same version: the lock gains edges, no package.
+gpui-pre-platform = { version = "=0.3.12", features = ["test-support"], optional = true }
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the
@@ -73,10 +82,5 @@ windows-sys = { version = "0.61", features = [
 # GPUI's headless test window (`TestAppContext`) for the UI tests
 # (`src/ui_tests.rs`), tests only: the GPUI the Kit pins, its feature on.
 gpui-pre = { version = "=0.3.12", features = ["test-support"] }
-# Its platform's headless renderer (`current_headless_renderer`, wgpu on
-# Linux) for find's stills (`src/find_stills.rs`, ignored: run by hand),
-# tests only: the same version, already in the tree (the lock gains edges,
-# no package).
-gpui-pre-platform = { version = "=0.3.12", features = ["test-support"] }
 # The disposer's test controls (`synaps_client::blocks::dispose`), tests only.
 synaps-client = { workspace = true, features = ["test-support"] }

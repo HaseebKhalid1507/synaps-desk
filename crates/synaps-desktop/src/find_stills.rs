@@ -10,8 +10,9 @@
 //! - `find-in-collapsed-card`: `cpu_ticks=46`, in a call's output, its run
 //!   folded and the call closed: both opened for it.
 //!
-//! `cargo test -p synaps-desktop -- --ignored find_stills::` (a GPU, no
-//! display needed).
+//! `cargo test -p synaps-desktop --features stills -- find_stills::` (a GPU,
+//! no display needed; the feature links the real platform, which default
+//! test builds leave out).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -107,7 +108,6 @@ fn shot(cx: &mut HeadlessAppContext, w: AnyWindowHandle, name: &str) -> PathBuf 
 }
 
 #[test]
-#[ignore = "draws on the GPU: run by hand, `-- --ignored find_stills::`"]
 fn find_stills() {
     let mut cx = app();
     let (w, view) = open(&mut cx);

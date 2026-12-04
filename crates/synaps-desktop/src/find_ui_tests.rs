@@ -531,20 +531,34 @@ fn find_bench(cx: &mut TestAppContext) {
     press(cx, w, find_key());
     settle(cx, w, 8);
     let typed = "quick brown fox";
-    let (mut keys, mut searches, mut frames) = (Vec::new(), Vec::new(), Vec::new());
-    for k in 0..typed.len() {
+    let input = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the bar's field");
+    let (mut keys, mut searches, mut alone, mut frames) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for k in 1..=typed.len() {
+        // The key on the UI thread: the field's change and its requery (the
+        // search is spawned, not run: the test executor runs it when parked).
         let t = Instant::now();
-        VisualTestContext::from_window(w, cx).simulate_input(&typed[k..k + 1]);
+        cx.update_window(w, |_, window, cx| input.update(cx, |i, cx| i.set_value(typed[..k].to_string(), window, cx))).expect("the window");
         keys.push(t.elapsed());
+        // Its search and its parts' landings (on the UI thread in the app).
         let t = Instant::now();
         cx.run_until_parked();
         searches.push(t.elapsed());
+        // The search alone, as the background runs it: every entry.
+        let (m, corpus) = view.read_with(cx, |v, _| (v.panes.cur.search.query.matcher().cloned(), v.panes.cur.search.corpus.clone()));
+        let m = m.expect("a query");
+        let t = Instant::now();
+        let mut out = Vec::new();
+        for e in &corpus {
+            crate::find::search_entry(&m, e, &mut out, usize::MAX);
+        }
+        alone.push(t.elapsed());
         frames.push(frame(cx));
         settle(cx, w, 8);
     }
     println!("find_bench typed {typed:?}: {}", count(cx, &view));
-    line("typing, a key's handling (its requery)", &mut keys);
-    line("typing, a key's search (5,000 messages, off the UI thread in the app)", &mut searches);
+    line("typing, a key on the UI thread (its change and requery)", &mut keys);
+    line("typing, a key's search and its landings (test executor: one thread)", &mut searches);
+    line("typing, the search alone over 5,000 messages (the background's work)", &mut alone);
     line("typing, a key's frame", &mut frames);
     query(cx, w, &view, "quick");
     println!("find_bench lit {:?}: {}", "quick", count(cx, &view));
