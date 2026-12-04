@@ -25,10 +25,14 @@
 //! call's end prints the new cells in order, each from ink to its colour;
 //! crossing 75 % flashes the rail once; a compaction drains the grid from
 //! the top down, last column first, then prints the estimate's outlines.
+//! A run of cells, lit or outlined, is 30 ms a cell, closer past 14 (all
+//! under way by [`RUN`]); a drain is out by [`DRAIN`], before the outlines.
 //! The section's frame holds what stays put; the beat layer paints only
 //! what moves, for at most [`Move::dur`] (under 1.4 s) after the context
 //! changed: it never wakes while a call streams with no change, at rest or
-//! between turns. Reduced motion / Off: no layer, the section draws it all.
+//! between turns. At its end (and after, and still) it paints where the
+//! meter went and nothing else, so the frame under it needs no new draw.
+//! Reduced motion / Off: no layer, the section draws it all.
 //! Quads and sprites only (the soft tile is the dial's [`GLOW`] tile,
 //! tinted), never a path; square, no radius.
 
@@ -183,6 +187,17 @@ impl Fill {
     }
 }
 
+/// A run of cells, lit or outlined: all under way by this.
+pub(crate) const RUN: f64 = 0.42;
+/// A drain: its last cell's four steps done by this.
+pub(crate) const DRAIN: f64 = 0.5;
+
+/// A run of `n` cells' spacing: 30 ms, closer if `n` would take longer
+/// than [`RUN`].
+fn spacing(n: usize) -> f64 {
+    0.03f64.min(RUN / n.max(1) as f64)
+}
+
 /// What moves when the meter goes from `a` to `b`, and how long.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Move {
@@ -198,8 +213,9 @@ pub(crate) enum Kind {
     /// apart, each from ink to its colour.
     Print { from: usize, step: f64 },
     /// The lit cells go out from the last down to the first, `step` apart,
-    /// the head ink; at [`EST_AT`] the estimate's outlines print.
-    Drain { step: f64 },
+    /// the head ink (out by [`DRAIN`]); at [`EST_AT`] the estimate's
+    /// outlines print, `out` apart.
+    Drain { step: f64, out: f64 },
 }
 
 /// A drain's outlines print from this far in.
@@ -212,10 +228,13 @@ impl Move {
     pub(crate) fn of(a: &Fill, b: &Fill) -> Option<Move> {
         let crossed = b.hot && !a.hot;
         let (kind, dur) = if b.lit > a.lit {
-            let step = 0.03f64.min(0.42 / (b.lit - a.lit) as f64);
+            let step = spacing(b.lit - a.lit);
             (Kind::Print { from: a.lit, step }, (b.lit - a.lit) as f64 * step + 0.5)
         } else if a.lit > 0 && b.lit == 0 {
-            (Kind::Drain { step: 0.5 / a.lit as f64 }, EST_AT + b.est as f64 * 0.03 + 0.2)
+            // The first cell's last step ends at DRAIN: it starts `a.lit - 1`
+            // steps in and takes four.
+            let (step, out) = (DRAIN / (a.lit + SWEEP.len() - 1) as f64, spacing(b.est));
+            (Kind::Drain { step, out }, EST_AT + b.est as f64 * out + 0.2)
         } else {
             return None;
         };
@@ -352,8 +371,9 @@ pub(crate) fn layer(pen: &mut dyn Pen, g: &Grid, lk: &Look, (a, b, mv): (&Fill, 
                 bloom(pen, g, j, col(b, j), 0.4 + 0.2 * k);
             }
         }
-        Kind::Drain { step } => {
-            let gone = t / step;
+        Kind::Drain { step, out } => {
+            // Over: where it went, the old cells none of it.
+            let gone = if since < end { t / step } else { f64::INFINITY };
             for j in 0..a.lit {
                 let (x, y, s) = g.cell(j);
                 let d = gone - (a.lit - 1 - j) as f64;
@@ -364,7 +384,7 @@ pub(crate) fn layer(pen: &mut dyn Pen, g: &Grid, lk: &Look, (a, b, mv): (&Fill, 
                 }
             }
             for j in 0..b.est {
-                let tj = t - EST_AT - j as f64 * 0.03;
+                let tj = t - EST_AT - j as f64 * out;
                 if tj < 0. {
                     break;
                 }
