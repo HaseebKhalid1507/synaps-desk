@@ -44,7 +44,7 @@ use crate::motion::{Level, SWEEP_LEVELS, ease, mix};
 use crate::usage::Band;
 
 /// A band's sweep, and how far behind the band above each starts (the
-/// ninth on with the eighth), after the board's draw.
+/// tenth on with the ninth), after the board's draw.
 pub(crate) const SWEEP: Duration = Duration::from_millis(440);
 const BAND_STAGGER: Duration = Duration::from_millis(64);
 const STAGGER_MOST: u32 = 8;

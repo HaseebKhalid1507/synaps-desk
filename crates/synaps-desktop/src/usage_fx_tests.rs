@@ -171,6 +171,22 @@ fn the_arrival_is_one_pane_draw_and_a_sweep(cx: &mut TestAppContext) {
         assert!(between(*c, p.canvas, p.focus), "the head is the accent on the canvas: {c:?}");
         assert!(ms(&pg, cx, f, t0) <= 50. + 440. + 241., "the head goes out by 240 ms after: {}", ms(&pg, cx, f, t0));
     }
+    // Past its band's sweep the head fades: its front dimmer each frame.
+    let front = |f: &FxPaint| f.heads.iter().filter(|h| h.0 == Band::Budget).max_by(|a, b| a.1.total_cmp(&b.1)).map(|h| h.2);
+    let out: Vec<_> = heads.iter().filter(|(f, _)| ms(&pg, cx, f, t0) > 50. + 440. + 1.).filter_map(|(f, _)| front(f)).collect();
+    assert!(out.len() >= 3, "the head goes out over frames: {}", out.len());
+    let k = |c: Hsla| (c.l - p.canvas.l).abs() + (c.h - p.canvas.h).abs() + (c.s - p.canvas.s).abs();
+    assert!(out.windows(2).all(|w| k(w[1]) <= k(w[0]) + 1e-4), "dimmer each frame: {out:?}");
+    assert!(out.last().is_some_and(|c| k(*c) < k(mix(p.canvas, p.focus, SWEEP_LEVELS[0])) * 0.5), "near gone at its end: {out:?}");
+    // The curtain's lip: at its front, the frame on the canvas.
+    let lips: Vec<_> = log.iter().flat_map(|f| f.lips.iter().filter(|l| l.0 == Band::Budget)).collect();
+    assert!(!lips.is_empty(), "a lip at the curtain's front");
+    assert!(lips.iter().all(|l| close(l.2, mix(p.canvas, p.frame, 0.55))), "the lip: the frame on the canvas");
+    for f in &log {
+        if let (Some(l), Some(c)) = (f.lips.iter().find(|l| l.0 == Band::Budget), f.curtains.iter().find(|c| c.0 == Band::Budget)) {
+            assert_eq!(l.1, c.1, "the lip on the curtain's edge");
+        }
+    }
     let lit = log.iter().find(|f| f.heads.iter().filter(|h| h.0 == Band::Budget).count() == 4).expect("all four bands at once");
     let mut levels: Vec<_> = lit.heads.iter().filter(|h| h.0 == Band::Budget).map(|h| (h.1, h.2)).collect();
     levels.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -236,6 +252,16 @@ fn another_range_regrows_the_charts_on_the_layer(cx: &mut TestAppContext) {
         assert!(spend.windows(2).all(|w| w[1].1 >= w[0].1 - 1e-4), "growing, never back");
         let last = spend.last().map(|s| s.0).unwrap();
         assert!((600. ..=900.).contains(&last), "40 ms in, 340 across, then each column's chase: done by {last:.0} ms");
+        // Only the charts on screen: a growing chart's band below the
+        // screen paints nothing.
+        let below: Vec<Band> = [Band::Spend, Band::Tokens, Band::Cache, Band::Latency]
+            .into_iter()
+            .filter(|b| {
+                seen(cx, pg.w, &format!("usage-band {} open", b.key())).is_some_and(|r| f32::from(r.origin.y) > super::usage_ui_tests::TALL)
+            })
+            .collect();
+        assert!(!below.is_empty(), "a chart's band below the screen");
+        assert!(log.iter().all(|f| f.charts.iter().all(|c| !below.contains(&c.0))), "below the screen: not painted ({below:?})");
         let a0 = asked(cx, &pg);
         frames(cx, &pg, 800);
         assert!(taken(cx, &pg).is_empty(), "nothing painted at rest");
@@ -394,13 +420,35 @@ fn a_read_lights_what_changed(cx: &mut TestAppContext) {
         let first = lit.iter().map(|(f, _)| ms(&pg, cx, f, t0)).fold(f32::MAX, f32::min);
         let last = lit.iter().map(|(f, _)| ms(&pg, cx, f, t0)).fold(0., f32::max);
         assert!(first <= if level == Level::Full { 267. } else { 7. }, "{level:?}: lit by its place down the page: {first}");
+        if level == Level::Full {
+            // Spend's figure is under Budget, Accounts and Live: hundreds
+            // of px down, so the ripple reaches it well after the read.
+            let top = seen(cx, pg.w, "usage-band spend open").map(|b| f32::from(b.origin.y)).unwrap();
+            assert!(top > 300. && first >= 30., "Full: the ripple reaches it {first} ms in ({top} px down)");
+        }
         assert!(last - first <= gone, "{level:?}: gone by {gone} ms: {first}..{last}");
         assert_eq!(asked(cx, &pg).0, f0, "{level:?}: a light alone asks no display frame, only the decay tick");
         // The pointer over Spend's plot: its readout shows a day, nothing lit.
         let plot = seen(cx, pg.w, "usage-plot spend").unwrap();
         mouse(cx, pg.w, plot.center(), false);
         frames(cx, &pg, 300);
-        assert!(taken(cx, &pg).iter().all(|f| f.lights.is_empty()), "{level:?}: the pointer lights nothing");
+        let lit: Vec<_> = taken(cx, &pg).into_iter().flat_map(|f| f.lights).map(|l| (l.0, l.1, l.2)).collect();
+        assert!(lit.is_empty(), "{level:?}: the pointer lights nothing: {:?}", &lit[..lit.len().min(6)]);
+        // A figure lost (a figure become a dash): lit in the warning's colour.
+        let mut b = pg.view.read_with(cx, |v, _| (**v.usage.board.as_ref().unwrap()).clone());
+        b.now[0].value = crate::usage::NONE.into();
+        mouse(cx, pg.w, gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.)), false);
+        frames(cx, &pg, 1000);
+        taken(cx, &pg);
+        land(cx, &pg, std::sync::Arc::new(b));
+        frames(cx, &pg, 600);
+        let p = palette(cx);
+        let lost: Vec<_> = taken(cx, &pg).into_iter().flat_map(|f| f.lights).filter(|l| l.1 == crate::usage::NONE).collect();
+        assert!(!lost.is_empty(), "{level:?}: a figure lost is lit");
+        for l in &lost {
+            assert!(between(l.3, p.canvas, p.warn), "{level:?}: its wash the warning on the canvas: {:?}", l.3);
+        }
+        assert!(close(lost[0].3, mix(p.canvas, p.warn, 0.24 * lost[0].2)), "{level:?}: the warning's wash at 0.24 · k");
     }
 }
 
@@ -473,16 +521,30 @@ fn the_comet_runs_the_header_while_reading(cx: &mut TestAppContext) {
         // A lap every 620 ms across the column and 80 px past it.
         let wraps = xs.windows(2).filter(|w| w[1].1 < w[0].1 - 100.).count();
         assert!(wraps == 1 || wraps == 2, "about 1.6 laps in a second: {wraps}");
-        // Its lead at t: (w + 80) of the way per 620 ms, from where it began.
-        let lead = |t: f32| (w + 80.) * ((t % 620.) / 620.);
-        let (t1, x1) = xs[xs.len() / 2];
-        let (t2, x2) = xs[xs.len() / 2 + 3];
-        if x2 > x1 {
-            let speed = (x2 - x1) / (t2 - t1);
-            assert!((speed - (w + 80.) / 620.).abs() < 0.2, "a lap a 620 ms: {speed} px/ms");
+        // Its lead runs (w + 80) px per 620 ms: frame to frame, on the
+        // column.
+        let speed = (w + 80.) / 620.;
+        let on: Vec<_> = xs.iter().filter(|(_, x)| *x > 0. && *x < w - 1.).copied().collect();
+        let mut checked = 0;
+        for p2 in on.windows(2) {
+            let ((t1, x1), (t2, x2)) = (p2[0], p2[1]);
+            if t2 - t1 > 1. && t2 - t1 < 10. && x2 > x1 {
+                let v = (x2 - x1) / (t2 - t1);
+                assert!((v - speed).abs() < 0.03, "a lap a 620 ms: {v} px/ms (want {speed}); {:?}", &on[..on.len().min(8)]);
+                checked += 1;
+            }
         }
-        let _ = lead;
-        // The read lands: the lap finishes, then nothing.
+        assert!(checked > 50, "the lead checked: {checked}");
+        // The read lands: the lap under way finishes (at the next whole
+        // lap from when the read began), then nothing.
+        // Where this lap ends: from its last lead on the column.
+        let landed = clock(cx, &pg).duration_since(t0).as_secs_f32() * 1e3;
+        let (te, xe) = *on.last().expect("a lead");
+        let mut end = te + (w + 80. - xe) / speed;
+        while end < landed {
+            end += 620.;
+        }
+        assert!(end - landed > 40., "the test lands mid-lap: {landed} .. {end}");
         pg.view.update(cx, |v, cx| {
             v.usage.loading = false;
             v.views_changed(cx);
@@ -490,7 +552,8 @@ fn the_comet_runs_the_header_while_reading(cx: &mut TestAppContext) {
         cx.run_until_parked();
         frames(cx, &pg, 700);
         let after = taken(cx, &pg);
-        assert!(after.iter().any(|f| !f.comet.is_empty()), "the lap finishes");
+        let last = after.iter().filter(|f| !f.comet.is_empty()).map(|f| ms(&pg, cx, f, t0)).fold(f32::MIN, f32::max);
+        assert!(last + 10. >= end, "the comet runs to its lap's end ({end:.0} ms): its last at {last:.0}");
         let a0 = asked(cx, &pg);
         frames(cx, &pg, 600);
         assert!(taken(cx, &pg).iter().all(|f| f.comet.is_empty()), "then no comet");
@@ -611,4 +674,79 @@ fn usage_behind_another_tab_asks_nothing(cx: &mut TestAppContext) {
     frames(cx, &pg, 1000);
     assert!(taken(cx, &pg).is_empty(), "behind Settings: nothing painted");
     assert_eq!(asked(cx, &pg), a0, "behind Settings: nothing asked");
+}
+
+/// The stagger stops at the ninth band (#1): with every band folded ten
+/// or more are on screen, and the tenth on start with the ninth.
+#[gpui_kit::test]
+fn the_tenth_band_on_sweeps_with_the_ninth(cx: &mut TestAppContext) {
+    let pg = page(cx, "fx-stagger-cap", 1640., Level::Full);
+    pg.view.update(cx, |v, cx| v.usage_fold_all(false, cx));
+    cx.run_until_parked();
+    frames(cx, &pg, 900);
+    let board = unload(cx, &pg);
+    let t0 = clock(cx, &pg);
+    land(cx, &pg, board);
+    frames(cx, &pg, 2000);
+    let log = taken(cx, &pg);
+    let order = swept(&log);
+    assert!(order.len() >= 10, "ten bands on screen: {order:?}");
+    // When each band's curtain first moves off its left edge.
+    let starts: Vec<f32> = order
+        .iter()
+        .map(|b| curtain(&pg, cx, &log, *b, t0).into_iter().find(|(_, x)| *x > 0.).map(|(t, _)| t).expect("drawn back"))
+        .collect();
+    for k in 1..8 {
+        let lag = starts[k] - starts[k - 1];
+        assert!((lag - 64.).abs() <= 8., "band {k} 64 ms after the one above: {lag:.1} ({starts:?})");
+    }
+    for k in 9..order.len() {
+        assert!((starts[k] - starts[8]).abs() <= 1., "band {k} starts with the ninth: {starts:?}");
+    }
+}
+
+/// A light steps on the decay tick (33 ms), not each frame: with the
+/// comet driving frames at the display's rate, a folded line's light holds
+/// its k from one tick to the next.
+#[gpui_kit::test]
+fn a_light_steps_on_the_decay_tick(cx: &mut TestAppContext) {
+    let pg = page(cx, "fx-light-tick", 1640., Level::Full);
+    pg.view.update(cx, |v, cx| {
+        v.usage.loading = true;
+        v.views_changed(cx);
+    });
+    cx.run_until_parked();
+    frames(cx, &pg, 100);
+    taken(cx, &pg);
+    fold(cx, &pg, Band::Spend);
+    frames(cx, &pg, 400);
+    let log = taken(cx, &pg);
+    let key = lights(&log, Band::Spend).first().map(|l| l.0).expect("the line lit");
+    let ks: Vec<f32> = log.iter().filter_map(|f| f.lights.iter().find(|l| l.0 == key).map(|l| l.2)).collect();
+    let mut steps = ks.clone();
+    steps.dedup();
+    assert!(ks.len() >= 40, "painted each frame (the comet's): {}", ks.len());
+    assert!(steps.len() <= 400 / 33 + 2, "{} paints, {} values of k: on the tick only", ks.len(), steps.len());
+}
+
+/// Off while an effect runs: it is let go at once (the arrival's sweep
+/// cut mid-band), nothing painted after, nothing asked.
+#[gpui_kit::test]
+fn off_mid_effect_lets_it_go(cx: &mut TestAppContext) {
+    let pg = page(cx, "fx-off-mid", 1640., Level::Full);
+    let board = unload(cx, &pg);
+    land(cx, &pg, board);
+    frames(cx, &pg, 150);
+    assert!(taken(cx, &pg).iter().any(|f| !f.curtains.is_empty()), "the sweep under way");
+    motion_level(cx, &pg.view, Level::Off);
+    frames(cx, &pg, 50);
+    taken(cx, &pg);
+    let a0 = asked(cx, &pg);
+    frames(cx, &pg, 1500);
+    assert!(taken(cx, &pg).is_empty(), "Off: nothing painted after");
+    assert_eq!(asked(cx, &pg), a0, "Off: nothing asked");
+    // Back at Full, the sweep it was is not resumed.
+    motion_level(cx, &pg.view, Level::Full);
+    frames(cx, &pg, 600);
+    assert!(taken(cx, &pg).iter().all(|f| f.curtains.is_empty()), "not resumed");
 }
