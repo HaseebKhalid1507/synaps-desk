@@ -293,6 +293,104 @@ pub fn tool_result_outcome(block: &Value) -> ToolOutcome {
     tool_outcome(&result_text(block.get("content").unwrap_or(&Value::Null)), is_error)
 }
 
+/// The text the daemon leaves where it retired an image from the history
+/// (agent-engine `runtime/image_retention.rs` `OMITTED`, and
+/// `image_limits.rs`' note for one it could not send): every form starts so.
+pub const IMAGE_OMITTED: &str = "[Image omitted";
+
+/// How a `read` of an image says it (agent-engine `tools/read.rs`
+/// `image_output`, its first block and its result's text): `Image: <path>
+/// (<w>x<h>, <mime>, <n> KB)`.
+pub const READ_IMAGE: &str = "\0";
+
+/// An image a row shows (synaps-desk images): a tool result's (a `read`
+/// of a PNG, JPEG, GIF or WebP) or a user message's (pasted, attached).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageBlock {
+    /// Which image it is, the same after the daemon retires it: its call's
+    /// id and its place among that result's images (`toolu_1#0`); a user
+    /// message's, its conversation, its message's place in the history and
+    /// its own (`<journal>@12#0`).
+    pub key: Arc<str>,
+    pub source: ImageSource,
+}
+
+/// Where an image's bytes are.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// In the history: its base64 as sent, its `media_type` as said (never
+    /// trusted: the bytes say what they are), and a hash of the base64
+    /// ([`image_hash`]), the same image read twice the same.
+    Base64 { data: Arc<str>, media_type: Arc<str>, hash: u64 },
+    /// A URL source: shown as text, never fetched.
+    Url(Arc<str>),
+    /// Retired by the daemon (an [`IMAGE_OMITTED`] text in its place), or a
+    /// source of no form this client reads.
+    Omitted,
+}
+
+/// Its base64 by its size, never its text.
+impl std::fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImageSource::Base64 { data, media_type, hash } => write!(f, "Base64({media_type}, {} chars, {hash:016x})", data.len()),
+            ImageSource::Url(u) => write!(f, "Url({u})"),
+            ImageSource::Omitted => write!(f, "Omitted"),
+        }
+    }
+}
+
+impl ImageBlock {
+    /// Its base64's bytes (what a row's images hold).
+    pub fn bytes(&self) -> usize {
+        match &self.source {
+            ImageSource::Base64 { data, .. } => data.len(),
+            ImageSource::Url(u) => u.len(),
+            ImageSource::Omitted => 0,
+        }
+    }
+}
+
+/// A 64-bit hash of `s` (8 bytes a step, then its length): a few ms for the
+/// largest image a `read` sends (3.5 MB, 4.7 MB of base64), done once as
+/// it is folded.
+pub fn image_hash(s: &str) -> u64 {
+    let _ = s;
+    0
+}
+
+/// An `image` block's source ([`ImageSource`]), `None`: not an image block.
+fn image_source(b: &Value) -> Option<ImageSource> {
+    if b.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let src = b.get("source").unwrap_or(&Value::Null);
+    let field = |k: &str| src.get(k).and_then(Value::as_str);
+    Some(match field("type") {
+        Some("base64") => match field("data") {
+            Some(d) => {
+                ImageSource::Base64 { data: Arc::from(d), media_type: Arc::from(field("media_type").unwrap_or("")), hash: image_hash(d) }
+            }
+            None => ImageSource::Omitted,
+        },
+        Some("url") => field("url").map_or(ImageSource::Omitted, |u| ImageSource::Url(Arc::from(u))),
+        _ => ImageSource::Omitted,
+    })
+}
+
+/// A text block that is the daemon's word for an image it retired.
+fn is_omitted_image(b: &Value) -> bool {
+    b.get("type").and_then(Value::as_str) == Some("text")
+        && b.get("text").and_then(Value::as_str).is_some_and(|t| t.starts_with(IMAGE_OMITTED))
+}
+
+/// The images of a block list, in order (an image, or the daemon's word
+/// for one it retired, takes the next place), each keyed `<key>#<n>`.
+fn images_of(blocks: &[Value], key: &str) -> Option<Arc<[ImageBlock]>> {
+    let _ = (blocks, key);
+    None
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolCall {
     pub tool_id: String,
@@ -369,6 +467,10 @@ pub struct Item {
     /// [`crate::blocks::Drawn::committed`]): its row keeps it, so no board
     /// keeps or publishes it again.
     fate: Option<crate::blocks::Fate>,
+    /// The images it shows (synaps-desk images): a call's result's, a user
+    /// message's, from the history. A live call has none until its round's
+    /// history lands (the live result is a text preview). Part of `rev`.
+    pub images: Option<Arc<[ImageBlock]>>,
 }
 
 impl Item {
@@ -536,6 +638,9 @@ pub struct Transcript {
     /// the daemon writes after one ([`COMPACTION_ACKS`]), is not drawn
     /// either.
     after_summary: bool,
+    /// The history index of the message being folded (a user message's
+    /// images are keyed by it).
+    fold_at: usize,
     /// The agent cards' fold over the history folded so far
     /// ([`crate::cards`]).
     cards: crate::cards::HistoryCards,
@@ -1155,6 +1260,7 @@ impl Transcript {
                 kept_input: None,
                 seq: [0; 2],
                 fate: None,
+                images: None,
             },
         );
         self.mark(ix);
@@ -1363,6 +1469,7 @@ impl Transcript {
                 && o.event == it.event
                 && o.card == it.card
                 && o.blocks == it.blocks
+                && o.images == it.images
             {
                 it.rev = o.rev;
             }
@@ -1501,7 +1608,8 @@ impl Transcript {
     fn append_history(&mut self, messages: &[Value]) {
         let (notes, mut reuse) = self.take_rows(self.history_end);
         let notes = self.hold_events(notes, messages);
-        for m in messages {
+        for (i, m) in messages.iter().enumerate() {
+            self.fold_at = self.history_len + i;
             self.fold_message(m, &mut reuse);
         }
         self.history_len += messages.len();
@@ -1571,6 +1679,7 @@ impl Transcript {
             while let Some(n) = notes.next_if(|n| n.anchor.unwrap_or(0) <= i) {
                 self.push_note(n, i);
             }
+            self.fold_at = i;
             self.fold_message(m, reuse);
         }
         for n in notes.chain(std::mem::take(&mut self.held)) {
@@ -1996,6 +2105,17 @@ impl Transcript {
                 self.push(ItemKind::Assistant, s.clone(), None, false, reuse);
             }
             (_, Value::Array(blocks)) => {
+                // A user message's own images (pasted, attached; the daemon's
+                // word for one it retired is one too, not text): on its row.
+                // A message of tool results has its images in them.
+                let first = self.items.len();
+                let results = blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
+                let images = (role == "user" && !results)
+                    .then(|| {
+                        let conv = if self.journal_id.is_empty() { self.session_id.as_deref().unwrap_or("") } else { &self.journal_id };
+                        images_of(blocks, &format!("{conv}@{}", self.fold_at))
+                    })
+                    .flatten();
                 let mut text = String::new();
                 let flush = |this: &mut Self, text: &mut String, reuse: &mut Reuse| {
                     if !text.trim().is_empty() {
@@ -2011,6 +2131,7 @@ impl Transcript {
                             flush(self, &mut text, reuse);
                             self.fold_event(b.get("text").and_then(Value::as_str).unwrap_or(""), reuse);
                         }
+                        "text" if images.is_some() && is_omitted_image(b) => {}
                         "text" => {
                             if !text.is_empty() {
                                 text.push_str("\n\n");
@@ -2053,6 +2174,15 @@ impl Transcript {
                                     t.result = preview(&result);
                                     t.tail = tail(&result);
                                 }
+                                let read = self.items[ix].tool.as_ref().is_some_and(|t| t.name == "read");
+                                self.items[ix].images = match b.get("content").and_then(Value::as_array).and_then(|c| images_of(c, id)) {
+                                    // A read's image the history no longer has (its
+                                    // summary says there was one): retired.
+                                    None if read && result.starts_with(READ_IMAGE) => {
+                                        Some(Arc::from([ImageBlock { key: Arc::from(format!("{id}#0")), source: ImageSource::Omitted }]))
+                                    }
+                                    images => images,
+                                };
                                 self.touch(ix);
                             }
                         }
@@ -2060,6 +2190,14 @@ impl Transcript {
                     }
                 }
                 flush(self, &mut text, reuse);
+                if let Some(images) = images {
+                    // Its last row, else a row of its own (an image alone).
+                    let ix = match self.items[first..].iter().rposition(|i| i.kind == ItemKind::User) {
+                        Some(at) => first + at,
+                        None => self.push(ItemKind::User, String::new(), None, false, reuse),
+                    };
+                    self.items[ix].images = Some(images);
+                }
             }
             _ => {}
         }

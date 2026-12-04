@@ -88,6 +88,7 @@ mod handback_view;
 #[cfg(test)]
 #[path = "../../synaps-client/tests/heap/mod.rs"]
 mod heap;
+mod images;
 mod lease;
 mod live;
 mod lock;

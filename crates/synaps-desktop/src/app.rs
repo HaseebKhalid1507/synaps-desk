@@ -65,6 +65,8 @@ pub(crate) struct RowCache {
     pub(crate) started: Option<Instant>,
     /// An event row's words ([`crate::events::EventView`]).
     pub(crate) event: Option<Arc<crate::events::EventView>>,
+    /// The images it shows ([`crate::images::slots`]).
+    pub(crate) images: Option<Arc<[crate::images::Slot]>>,
 }
 
 impl RowCache {
@@ -215,8 +217,17 @@ impl TabCache {
                     .as_ref()
                     .map_or(0, |t| t.tool_id.capacity() + t.name.capacity() + t.input.capacity() + t.result.capacity() + t.tail.capacity())
                 + i.kept_bytes()
+                + i.images.as_deref().map_or(0, |v| v.iter().map(synaps_client::transcript::ImageBlock::bytes).sum())
         };
-        let row = |r: &RowCache| std::mem::size_of::<RowCache>() + r.text.len() + r.arg.len() + r.result.len() + r.card.bytes();
+        // A row's images' sources are its item's (counted there).
+        let row = |r: &RowCache| {
+            std::mem::size_of::<RowCache>()
+                + r.text.len()
+                + r.arg.len()
+                + r.result.len()
+                + r.card.bytes()
+                + r.images.as_deref().map_or(0, |v| v.iter().map(|s| std::mem::size_of_val(s) + s.name.len()).sum())
+        };
         self.transcript.items().iter().map(item).sum::<usize>()
             + self.transcript.len() * ITEM_OVERHEAD
             + self.rows.iter().map(row).sum::<usize>()
@@ -2583,6 +2594,8 @@ pub struct AppView {
     /// Cards D: how long each call that finished while watched took (its
     /// row's facts; a call from history has no measured duration), by item id.
     pub(crate) took: std::cell::RefCell<HashMap<u64, Duration>>,
+    /// The transcript's images, decoded and kept ([`crate::images`]).
+    pub(crate) images: std::cell::RefCell<crate::images::Store>,
     /// Calls drawn running in this session (the finish gate of #23, item 6):
     /// a call that has started never steps back to Queued (a `tool_queued`
     /// after its `tool_use` put it running).
@@ -3335,6 +3348,7 @@ impl AppView {
             #[cfg(test)]
             card_presses: 0,
             took: Default::default(),
+            images: Default::default(),
             ran: Default::default(),
             tray: crate::tray::TrayCache::default(),
             tray_due: None,
@@ -9376,6 +9390,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         time: None,
         started: None,
         event: None,
+        images: None,
     };
     r.retime(item);
     match item.kind {
@@ -9416,6 +9431,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
                 r.card.path = None;
                 r.arg = r.card.target.clone();
             }
+            r.images = crate::images::slots(item, &r.card.target);
         }
         ItemKind::Thinking => {
             r.text = item.text.clone().into();
@@ -9428,6 +9444,10 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         }
         // A subagent's completion event: as the TUI says it.
         ItemKind::Notice => r.text = crate::subagents::completion_note(&item.text).unwrap_or_else(|| item.text.clone()).into(),
+        ItemKind::User => {
+            r.text = item.text.clone().into();
+            r.images = crate::images::slots(item, "");
+        }
         _ => r.text = item.text.clone().into(),
     }
     r
@@ -9902,6 +9922,10 @@ impl AppView {
         // cover (no pointer gets to it).
         let closing = self.panes.flight.as_ref().is_some_and(|f| f.ghosts.contains(&self.panes.cur.id));
         let shown_view = view.filter(|k| *k != crate::tabs::Kind::Session).map(|k| {
+            // An image tab: its image, drawn here (nothing in it moves).
+            if k == crate::tabs::Kind::Image {
+                return self.render_viewer(view_pane, g.win_h - crate::chrome::TOP - crate::tabstrip::TAB_H, &p, &m, cx);
+            }
             self.view_width[crate::views::pane_slot(k)] = view_pane;
             self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;
             // Cached, unless a draw replayed the app's view since its last
@@ -10877,6 +10901,7 @@ impl Render for AppView {
             cx.defer_in(window, move |v, window, cx| {
                 v.view_shown(opened, cx);
                 v.settings_tab_closed(window, cx);
+                v.release_viewer(Some(window), cx);
             });
         }
         let with_panes = self.yield_on_flight(yielded, resized);

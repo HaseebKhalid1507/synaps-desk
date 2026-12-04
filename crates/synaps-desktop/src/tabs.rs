@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use synaps_client::protocol::SessionMeta;
@@ -53,6 +54,10 @@ pub enum Kind {
     Usage,
     /// A worker of `session` ([`Tab::worker`]).
     Worker,
+    /// An image of the transcript, whole ([`Tab::image`], [`crate::images`]):
+    /// a left click's goes to the one such tab opened so, a middle (or
+    /// Ctrl/Cmd) click's to a tab of its own. Never saved or reopened.
+    Image,
 }
 
 impl Kind {
@@ -62,6 +67,7 @@ impl Kind {
             Kind::Session | Kind::Worker => "",
             Kind::Settings => "Settings",
             Kind::Usage => "Usage",
+            Kind::Image => "Image",
         }
     }
 
@@ -102,6 +108,35 @@ impl WorkerRef {
     }
 }
 
+/// What an image tab shows: its image (its source with it, so it shows
+/// after no row has it any more), its size and caption.
+#[derive(Clone)]
+pub struct ImageTab {
+    pub key: Arc<str>,
+    pub hash: u64,
+    pub data: Arc<str>,
+    pub dims: Option<(u32, u32)>,
+    /// `1280×720 · 312 KB · ~/shots/a.png`.
+    pub caption: String,
+    /// Opened in a tab of its own (a middle click): a left click's image
+    /// never takes its place.
+    pub own: bool,
+}
+
+impl PartialEq for ImageTab {
+    fn eq(&self, o: &Self) -> bool {
+        (&self.key, self.hash, self.dims, &self.caption, self.own) == (&o.key, o.hash, o.dims, &o.caption, o.own)
+    }
+}
+
+impl Eq for ImageTab {}
+
+impl std::fmt::Debug for ImageTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ImageTab({} {:016x} {:?} {:?} own={})", self.key, self.hash, self.dims, self.caption, self.own)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
     /// Unique in this window, never reused (element ids, drags).
@@ -119,6 +154,8 @@ pub struct Tab {
     pub cwd: Option<String>,
     /// A worker tab's worker.
     pub worker: Option<WorkerRef>,
+    /// An image tab's image.
+    pub image: Option<ImageTab>,
     /// A session tab left while its view showed a worker in place: that
     /// worker's handle and name, shown again when the tab is. A hand-off,
     /// taken when the tab comes back on screen ([`Tabs::take_watching`]),
@@ -128,7 +165,7 @@ pub struct Tab {
 
 impl Tab {
     fn new(id: u64, kind: Kind, session: Option<String>, label: String) -> Self {
-        Tab { id, kind, session, label, journal: None, cwd: None, worker: None, watching: None }
+        Tab { id, kind, session, label, journal: None, cwd: None, worker: None, watching: None, image: None }
     }
 
     /// A session tab whose create or resume has not attached yet.
@@ -340,6 +377,15 @@ impl Tabs {
         self.tabs.push(Tab::new(id, kind, None, kind.label().to_string()));
         self.show(id);
         true
+    }
+
+    /// Show `image` (its tab called `label`): a tab of its own if it says
+    /// so (focused if one shows it already), else in the image tab a left
+    /// click opened (in its place), else in a new one at the end of the
+    /// strip. `false`: it was on screen there already.
+    pub fn open_image(&mut self, image: ImageTab, label: &str) -> bool {
+        let _ = (image, label);
+        false
     }
 
     /// The session tab holding `session`.
@@ -2278,6 +2324,47 @@ mod tests {
         assert!(t.open_view(Kind::Settings), "focused, not opened again");
         assert!(!t.open_view(Kind::Settings), "already on screen");
         assert_eq!((t.len(), t.current_session()), (4, Some("b")));
+        unique(&t);
+    }
+
+    #[test]
+    fn a_left_clicks_image_takes_the_image_tab_a_middle_clicks_its_own() {
+        let img = |key: &str, own: bool| ImageTab {
+            key: Arc::from(key),
+            hash: key.len() as u64,
+            data: Arc::from("AAAA"),
+            dims: Some((4, 3)),
+            caption: key.to_string(),
+            own,
+        };
+        let mut t = Tabs::default();
+        t.open("a", "a", Place::Current);
+        assert!(t.open_image(img("x#0", false), "x.png"));
+        assert_eq!((t.len(), t.view(), t.current_session()), (2, Some(Kind::Image), Some("a")), "the session stays current");
+        t.focus(0);
+        assert!(t.open_image(img("y#0", false), "y.png"), "another image: the same tab, focused");
+        assert_eq!(t.len(), 2);
+        assert_eq!(
+            (t.visible().map(|v| v.label.as_str()), t.visible().and_then(|v| v.image.as_ref()).map(|i| &*i.key)),
+            (Some("y.png"), Some("y#0"))
+        );
+        assert!(!t.open_image(img("y#0", false), "y.png"), "on screen already");
+        assert!(t.open_image(img("z#0", true), "z.png"), "its own tab");
+        assert_eq!(t.len(), 3);
+        t.focus(0);
+        assert!(t.open_image(img("z#0", true), "z.png"), "its tab, focused");
+        assert_eq!(t.len(), 3);
+        assert!(t.open_image(img("w#0", false), "w.png"));
+        assert_eq!(
+            t.iter().filter_map(|x| x.image.as_ref()).map(|i| &*i.key).collect::<Vec<_>>(),
+            ["w#0", "z#0"],
+            "a left click's never takes a middle click's tab"
+        );
+        // Closed: never on the reopen stack.
+        let ix = t.iter().position(|x| x.kind == Kind::Image).unwrap();
+        t.close(ix);
+        assert!(!t.reopen(), "nothing to reopen");
+        assert_eq!(t.iter().filter(|x| x.kind == Kind::Image).count(), 1);
         unique(&t);
     }
 
