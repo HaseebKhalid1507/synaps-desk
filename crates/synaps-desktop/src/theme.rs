@@ -1699,11 +1699,40 @@ pub(crate) mod test_home {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
-    /// This process's test home ([`home_for`] its id), taken once.
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+    /// This process's test home ([`home_for`] its id), taken once. The
+    /// homes exited processes left are swept first ([`sweep`]), and this
+    /// one is removed as the process exits ([`remove_root`]).
     pub fn root() -> &'static Path {
-        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        ROOT.get_or_init(|| home_for(&std::env::temp_dir(), std::process::id()))
+        ROOT.get_or_init(|| {
+            let tmp = std::env::temp_dir();
+            sweep(&tmp);
+            let dir = home_for(&tmp, std::process::id());
+            // SAFETY: `remove_root` is a plain function that never unwinds.
+            unsafe { atexit(remove_root) };
+            dir
+        })
     }
+
+    unsafe extern "C" {
+        /// The C runtime's: `f` runs as the process exits through `exit`.
+        /// A test binary does when its tests have passed (`main` returns)
+        /// or failed (libtest's `process::exit`, which is `exit` on Unix;
+        /// on Windows it is `ExitProcess`, which runs none). Never when it
+        /// is killed or aborts: [`sweep`] takes that home later.
+        fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+    }
+
+    /// This process's test home removed, at its exit. What a thread still
+    /// running writes there meanwhile may be left; [`sweep`] takes it.
+    extern "C" fn remove_root() {
+        if let Some(dir) = ROOT.get() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    const PREFIX: &str = "synaps-desktop-test-home-";
 
     /// A new test home under `tmp` for a process whose id is `pid`: the
     /// first of `synaps-desktop-test-home-{pid}`, `…-{pid}-1`, `…-{pid}-2`
@@ -1715,8 +1744,8 @@ pub(crate) mod test_home {
         let mut n = 0u32;
         loop {
             let dir = match n {
-                0 => tmp.join(format!("synaps-desktop-test-home-{pid}")),
-                n => tmp.join(format!("synaps-desktop-test-home-{pid}-{n}")),
+                0 => tmp.join(format!("{PREFIX}{pid}")),
+                n => tmp.join(format!("{PREFIX}{pid}-{n}")),
             };
             match std::fs::create_dir(&dir) {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
@@ -1724,6 +1753,68 @@ pub(crate) mod test_home {
                 _ => return dir,
             }
         }
+    }
+
+    /// The test homes under `tmp` whose process has exited, removed: those
+    /// a process left that never ran its exit ([`atexit`]). A folder is
+    /// one only by a name [`home_for`] gives, and only a folder (never
+    /// followed, if a link); one of a live process, or of one that can't
+    /// be told, is kept.
+    fn sweep(tmp: &Path) {
+        let Ok(entries) = std::fs::read_dir(tmp) else { return };
+        for e in entries.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(owner) else { continue };
+            if e.file_type().is_ok_and(|t| t.is_dir()) && !alive(pid) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    /// The id of the process a test home's name says made it: `{pid}` or
+    /// `{pid}-{n}` after [`PREFIX`], exactly as [`home_for`] writes them.
+    fn owner(name: &str) -> Option<u32> {
+        let rest = name.strip_prefix(PREFIX)?;
+        let (pid, n) = rest.split_once('-').map_or((rest, None), |(p, n)| (p, Some(n)));
+        let pid: u32 = pid.parse().ok()?;
+        let n: Option<u32> = n.map(str::parse).transpose().ok()?;
+        let again = match n {
+            None => format!("{PREFIX}{pid}"),
+            Some(n) => format!("{PREFIX}{pid}-{n}"),
+        };
+        (again == name && pid != 0 && n != Some(0)).then_some(pid)
+    }
+
+    /// Whether a process of id `pid` runs. One that can't be told (no
+    /// right to ask) counts as running.
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        let Ok(pid @ 1..) = libc::pid_t::try_from(pid) else { return true };
+        // SAFETY: signal 0 sends nothing; it asks whether `pid` is a process.
+        let asked = unsafe { libc::kill(pid, 0) };
+        asked == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    /// Whether a process of id `pid` runs. One that can't be told (no
+    /// right to open it) counts as running; one whose handle another holds
+    /// after it exited doesn't.
+    #[cfg(windows)]
+    fn alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        // SAFETY: a handle opened to read its exit code, closed below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            // No process of that id is `ERROR_INVALID_PARAMETER`.
+            return std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+        }
+        let mut code = 0u32;
+        // SAFETY: the handle just opened; `code` is ours.
+        let read = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
+        // SAFETY: opened above, closed once.
+        unsafe { CloseHandle(process) };
+        !read || code == STILL_ACTIVE
     }
 
     pub fn var(k: &str) -> Option<OsString> {
