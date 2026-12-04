@@ -10675,6 +10675,8 @@ fn span(node: &crate::split::Node, rects: &[(PaneId, crate::split::Rect)]) -> (f
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::diag::mark("first_render");
+        // The images this frame draws are this frame's (`images::Store::frame`).
+        self.images.get_mut().frame();
         // The LIVE section's place is this frame's panel's, if it draws one;
         // its folded line fitted beside NOW's title as drawn.
         self.stats_slot.clear();

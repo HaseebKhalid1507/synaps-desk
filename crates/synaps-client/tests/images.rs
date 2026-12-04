@@ -1,14 +1,25 @@
 //! A transcript's images (synaps-desk images): a read's image and a user
 //! message's are on their rows, from the history, keyed so that the daemon
-//! retiring one (`[Image omitted…]`) leaves the same key; a live result
-//! has none until its round's history lands.
+//! retiring one (its exact words in its place) leaves the same key, and
+//! what was there is the image last seen in that place, never another; a
+//! source this client cannot read is unavailable, never retired; a live
+//! result has none until its round's history lands.
 
 use serde_json::{Value, json};
 use synaps_client::HistoryUpdate;
 use synaps_client::protocol::decode_event;
-use synaps_client::transcript::{IMAGE_OMITTED, ImageSource, Item, ItemKind, Transcript, image_hash};
+use synaps_client::transcript::{Gone, IMAGE_RETIRED, IMAGE_UNSENDABLE, ImageSource, Item, ItemKind, Transcript, image_hash};
 
 const OMITTED: &str = "[Image omitted from this request by history retention. Re-read the file if needed.]";
+
+/// A user message's image key: no journal or session here, its place, its words' hash, its own place.
+fn user_key(at: usize, words: &str, n: usize) -> String {
+    format!("@{at}:{:08x}#{n}", image_hash(words) as u32)
+}
+
+fn source(i: &Item, n: usize) -> ImageSource {
+    i.images.as_deref().expect("its images")[n].source.clone()
+}
 
 fn image(data: &str) -> Value {
     json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}})
@@ -72,24 +83,24 @@ fn a_retired_image_keeps_its_key_and_its_row_changes() {
     t.apply_update(&HistoryUpdate::Replace { messages: retired.clone() }).unwrap();
     let after = tool_row(&t, "toolu_1").clone();
     assert_eq!(keys(&after), ["toolu_1#0"]);
-    assert!(matches!(after.images.as_deref().unwrap()[0].source, ImageSource::Omitted));
+    assert_eq!(source(&after, 0), ImageSource::Gone { why: Gone::Retired, was: Some(image_hash("AAAA")) }, "what was there");
     assert_eq!(after.id, before.id);
     assert_ne!(after.rev, before.rev, "its image went: changed");
     // Folded again as it is: the same rev (nothing to draw again).
     t.apply_update(&HistoryUpdate::Replace { messages: retired }).unwrap();
     assert_eq!(tool_row(&t, "toolu_1").rev, after.rev);
-    assert!(OMITTED.starts_with(IMAGE_OMITTED));
+    assert_eq!(OMITTED, IMAGE_RETIRED);
 }
 
 #[test]
-fn a_reads_summary_with_no_image_left_is_retired() {
+fn a_reads_summary_with_no_image_is_missing() {
     let mut t = Transcript::new();
     let gone = json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
         "content": "Image: /w/shot.png (800x600, image/png, 12 KB)"}]});
     t.apply_history(&[read_call("toolu_1"), gone]);
     let row = tool_row(&t, "toolu_1");
     assert_eq!(keys(row), ["toolu_1#0"]);
-    assert!(matches!(row.images.as_deref().unwrap()[0].source, ImageSource::Omitted));
+    assert_eq!(source(row, 0), ImageSource::Gone { why: Gone::Missing, was: None }, "missing, never said retired");
     // Another tool's text saying so is not an image.
     let mut t = Transcript::new();
     let bash = json!({"role": "assistant", "content": [{"type": "tool_use", "id": "b", "name": "bash", "input": {"command": "echo"}}]});
@@ -115,10 +126,11 @@ fn a_users_images_are_on_its_row_and_never_its_text() {
     let users: Vec<&Item> = t.items().iter().filter(|i| i.kind == ItemKind::User).collect();
     assert_eq!(users.len(), 4);
     assert_eq!(users[0].text, "this one");
-    assert_eq!(keys(users[0]), ["@0#0", "@0#1"], "keyed by its message's place (no journal, no session here)");
-    assert_eq!((users[1].text.as_str(), keys(users[1])), ("", vec!["@2#0".to_string()]));
+    assert_eq!(keys(users[0]), [user_key(0, "this one", 0), user_key(0, "this one", 1)], "keyed by its message's place and words");
+    assert_eq!((users[1].text.as_str(), keys(users[1])), ("", vec![user_key(2, "", 0)]));
     assert_eq!(users[2].text, "and this", "the retired image's words are not the message's");
-    assert!(matches!(users[2].images.as_deref().unwrap()[0].source, ImageSource::Omitted));
+    assert_eq!(keys(users[2]), [user_key(4, "and this", 0)], "the daemon's words are not its words either");
+    assert_eq!(source(users[2], 0), ImageSource::Gone { why: Gone::Retired, was: None });
     match &users[3].images.as_deref().unwrap()[0].source {
         ImageSource::Url(u) => assert_eq!(&**u, "https://x/y.png"),
         other => panic!("{other:?}"),
@@ -144,7 +156,7 @@ fn a_users_image_is_keyed_by_its_place_in_the_whole_history() {
     t.apply_update(&HistoryUpdate::Append { base_len: 2, messages: round("BBBB") }).unwrap();
     t.apply_update(&HistoryUpdate::Append { base_len: 4, messages: round("CCCC") }).unwrap();
     let users: Vec<Vec<String>> = t.items().iter().filter(|i| i.kind == ItemKind::User).map(keys).collect();
-    assert_eq!(users, [["@0#0"], ["@2#0"], ["@4#0"]]);
+    assert_eq!(users, [[user_key(0, "", 0)], [user_key(2, "", 0)], [user_key(4, "", 0)]]);
 }
 
 #[test]
@@ -157,7 +169,7 @@ fn every_image_of_a_result_in_order() {
     ]);
     let row = tool_row(&t, "s");
     assert_eq!(keys(row), ["s#0", "s#1", "s#2"]);
-    let kinds: Vec<bool> = row.images.as_deref().unwrap().iter().map(|b| matches!(b.source, ImageSource::Omitted)).collect();
+    let kinds: Vec<bool> = row.images.as_deref().unwrap().iter().map(|b| matches!(b.source, ImageSource::Gone { .. })).collect();
     assert_eq!(kinds, [false, true, false]);
     // Its text is the result's, as before.
     assert!(row.tool.as_ref().unwrap().result.starts_with("2 shots"));
@@ -172,4 +184,102 @@ fn the_hash_is_of_the_whole_source() {
     assert_ne!(image_hash(&a), image_hash(&b), "one character in the middle");
     assert_ne!(image_hash("AAAA"), image_hash("AAAAAAAA"), "its length");
     assert_ne!(image_hash("AAAAAAAAB"), image_hash("AAAAAAAAC"), "its tail");
+}
+
+/// Shady #155 P2-06: only the daemon's exact words are an image gone, each
+/// its reason; a source this client cannot read is unavailable, said why;
+/// a person's words that merely start so are their words.
+#[test]
+fn only_the_daemons_exact_words_are_an_image_gone() {
+    let mut t = Transcript::new();
+    let said = "[Image omitted because I cropped it; see the second one]";
+    t.apply_history(&[
+        json!({"role": "user", "content": [{"type": "text", "text": said}, image("AAAA")]}),
+        json!({"role": "assistant", "content": "ok"}),
+        json!({"role": "user", "content": [
+            {"type": "image", "source": {"type": "file", "file_id": "f_1"}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png"}},
+            {"type": "image", "source": {"type": "url"}},
+            {"type": "image", "source": {"type": "a\u{7}very-long-kind-of-source-nobody-has-heard-of-yet"}},
+            {"type": "text", "text": IMAGE_UNSENDABLE},
+            {"type": "text", "text": "four"}]}),
+    ]);
+    let users: Vec<&Item> = t.items().iter().filter(|i| i.kind == ItemKind::User).collect();
+    assert_eq!(users[0].text, said, "a person's words stay theirs");
+    assert_eq!(keys(users[0]), [user_key(0, said, 0)], "and take no image's place");
+    let kinds: Vec<ImageSource> = users[1].images.as_deref().unwrap().iter().map(|b| b.source.clone()).collect();
+    assert_eq!(
+        kinds,
+        [
+            ImageSource::Gone { why: Gone::Unsupported("file".into()), was: None },
+            ImageSource::Gone { why: Gone::NoData, was: None },
+            ImageSource::Gone { why: Gone::NoData, was: None },
+            ImageSource::Gone { why: Gone::Unsupported("avery-long-kind-of-source-nobody".into()), was: None },
+            ImageSource::Gone { why: Gone::Unsendable, was: None },
+        ]
+    );
+    assert_eq!(users[1].text, "four");
+    // A tool's text that starts so is its text.
+    let mut t = Transcript::new();
+    t.apply_history(&[
+        read_call("s"),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "s", "content": [
+            {"type": "text", "text": "[Image omitted"}, {"type": "text", "text": "done"}]}]}),
+    ]);
+    assert!(tool_row(&t, "s").images.is_none());
+}
+
+/// Shady #155 P2-03: an image gone was the image last seen in its place,
+/// and only that one: another image in between, a URL in between, another
+/// message in its place (a rewind, a compaction), a new transcript (a
+/// resume after a restart): never the first.
+#[test]
+fn an_image_gone_was_the_last_image_seen_in_its_place() {
+    let retired = || json!({"type": "text", "text": OMITTED});
+    let replace = |t: &mut Transcript, m: Vec<Value>| t.apply_update(&HistoryUpdate::Replace { messages: m }).unwrap();
+    let ask = json!({"role": "user", "content": "look"});
+    let was = |t: &Transcript| match source(tool_row(t, "r"), 0) {
+        ImageSource::Gone { was, .. } => was,
+        other => panic!("{other:?}"),
+    };
+    // A, then B in its place (never drawn), then gone: B.
+    let mut t = Transcript::new();
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("AAAA"))]);
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("BBBB"))]);
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", retired())]);
+    assert_eq!(was(&t), Some(image_hash("BBBB")));
+    // A, then a URL in its place, then gone: none.
+    let url = json!({"type": "image", "source": {"type": "url", "url": "https://x/y.png"}});
+    let mut t = Transcript::new();
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("AAAA"))]);
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", url)]);
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", retired())]);
+    assert_eq!(was(&t), None);
+    // A compaction: the same call's image, gone, was its own.
+    let mut t = Transcript::new();
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("AAAA"))]);
+    replace(&mut t, vec![json!({"role": "user", "content": "Summary of the earlier talk."}), read_call("r"), read_result("r", retired())]);
+    assert_eq!(was(&t), Some(image_hash("AAAA")));
+    // A resume in a new transcript: nothing seen, nothing was.
+    let mut t = Transcript::new();
+    t.apply_history(&[ask.clone(), read_call("r"), read_result("r", retired())]);
+    assert_eq!(was(&t), None);
+    // A user's image: a rewind puts another message in its place, gone at once: not the first.
+    let user_was = |t: &Transcript| {
+        let u = t.items().iter().rev().find(|i| i.kind == ItemKind::User && i.images.is_some()).expect("a user's image");
+        (keys(u), source(u, 0))
+    };
+    let mut t = Transcript::new();
+    let ok = json!({"role": "assistant", "content": "ok"});
+    replace(&mut t, vec![ask.clone(), ok.clone(), json!({"role": "user", "content": [image("AAAA"), {"type": "text", "text": "this"}]})]);
+    replace(&mut t, vec![ask.clone(), ok.clone(), json!({"role": "user", "content": [retired(), {"type": "text", "text": "another"}]})]);
+    assert_eq!(user_was(&t), (vec![user_key(2, "another", 0)], ImageSource::Gone { why: Gone::Retired, was: None }));
+    // The same message retired in its place: its own image.
+    let mut t = Transcript::new();
+    replace(&mut t, vec![ask.clone(), ok.clone(), json!({"role": "user", "content": [image("AAAA"), {"type": "text", "text": "this"}]})]);
+    replace(&mut t, vec![ask.clone(), ok.clone(), json!({"role": "user", "content": [retired(), {"type": "text", "text": "this"}]})]);
+    assert_eq!(user_was(&t).1, ImageSource::Gone { why: Gone::Retired, was: Some(image_hash("AAAA")) });
+    // A compaction moves a user's message: another place, nothing was.
+    replace(&mut t, vec![json!({"role": "user", "content": [retired(), {"type": "text", "text": "this"}]})]);
+    assert_eq!(user_was(&t), (vec![user_key(0, "this", 0)], ImageSource::Gone { why: Gone::Retired, was: None }));
 }

@@ -27,6 +27,8 @@ static NEXT: AtomicUsize = AtomicUsize::new(1);
 thread_local! {
     static ACCOUNT: Cell<usize> = const { Cell::new(0) };
     static HERE: Cell<isize> = const { Cell::new(0) };
+    /// The most [`HERE`] was since [`rise`] began.
+    static PEAK: Cell<isize> = const { Cell::new(0) };
 }
 
 /// A block of `l` and its account before it: the block's alignment (a
@@ -80,6 +82,7 @@ unsafe fn opened(base: *mut u8, l: Layout, room: usize) -> *mut u8 {
     if account != 0 {
         HELD[account].fetch_add(l.size() as isize, Ordering::Relaxed);
         HERE.set(HERE.get() + l.size() as isize);
+        PEAK.set(PEAK.get().max(HERE.get()));
     }
     unsafe { base.add(room) }
 }
@@ -89,6 +92,7 @@ unsafe fn opened(base: *mut u8, l: Layout, room: usize) -> *mut u8 {
 fn here_moves(n: isize) {
     if ACCOUNT.get() != 0 {
         HERE.set(HERE.get() + n);
+        PEAK.set(PEAK.get().max(HERE.get()));
     }
 }
 
@@ -172,6 +176,16 @@ pub fn held() -> isize {
 /// it measured (since its first [`mine`]).
 pub fn here() -> isize {
     HERE.get()
+}
+
+/// What `f` returned, and the most this thread's [`here`] rose above where
+/// it was while `f` ran: the largest it held at once (it must measure:
+/// [`mine`]).
+pub fn rise<T>(f: impl FnOnce() -> T) -> (T, isize) {
+    let base = HERE.get();
+    PEAK.set(base);
+    let out = f();
+    (out, PEAK.get() - base)
 }
 
 /// The bytes account `a` holds.

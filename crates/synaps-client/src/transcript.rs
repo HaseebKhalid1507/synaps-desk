@@ -293,10 +293,13 @@ pub fn tool_result_outcome(block: &Value) -> ToolOutcome {
     tool_outcome(&result_text(block.get("content").unwrap_or(&Value::Null)), is_error)
 }
 
-/// The text the daemon leaves where it retired an image from the history
-/// (agent-engine `runtime/image_retention.rs` `OMITTED`, and
-/// `image_limits.rs`' note for one it could not send): every form starts so.
-pub const IMAGE_OMITTED: &str = "[Image omitted";
+/// The words the daemon leaves where it retired an image by history
+/// retention (agent-engine `runtime/image_retention.rs` `OMITTED`), exactly.
+pub const IMAGE_RETIRED: &str = "[Image omitted from this request by history retention. Re-read the file if needed.]";
+
+/// The words it leaves for a history image it could not send within its
+/// image limits (`runtime/image_limits.rs` `UNSENDABLE`), exactly.
+pub const IMAGE_UNSENDABLE: &str = "[Image omitted: it could not be sent within the image limits. Re-export it as a static PNG or JPEG at most 2000 pixels per side and attach or read it again if it is still needed.]";
 
 /// How a `read` of an image says it (agent-engine `tools/read.rs`
 /// `image_output`, its first block and its result's text): `Image: <path>
@@ -309,8 +312,8 @@ pub const READ_IMAGE: &str = "Image: ";
 pub struct ImageBlock {
     /// Which image it is, the same after the daemon retires it: its call's
     /// id and its place among that result's images (`toolu_1#0`); a user
-    /// message's, its conversation, its message's place in the history and
-    /// its own (`<journal>@12#0`).
+    /// message's, its conversation, its message's place in the history, a
+    /// hash of its words, and its own place (`<journal>@12:1a2b3c4d#0`).
     pub key: Arc<str>,
     pub source: ImageSource,
 }
@@ -324,10 +327,32 @@ pub enum ImageSource {
     Base64 { data: Arc<str>, media_type: Arc<str>, hash: u64 },
     /// A URL source: shown as text, never fetched.
     Url(Arc<str>),
-    /// Retired by the daemon (an [`IMAGE_OMITTED`] text in its place), or a
-    /// source of no form this client reads.
-    Omitted,
+    /// No image in its place: why ([`Gone`]). `was`: the hash of the image
+    /// this transcript last saw in that place, if the last thing it saw
+    /// there was one and the daemon's words (or a read's summary) say it
+    /// went; a UI may show that image, and only that one.
+    Gone { why: Gone, was: Option<u64> },
 }
+
+/// Why an image is not in the history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// The daemon retired it by history retention ([`IMAGE_RETIRED`]).
+    Retired,
+    /// It could not be sent within the daemon's image limits
+    /// ([`IMAGE_UNSENDABLE`]).
+    Unsendable,
+    /// A read's summary says it read one, and its result has no image.
+    Missing,
+    /// A base64 source with no data.
+    NoData,
+    /// A source of a kind this client does not read: its `type`, cut to
+    /// [`GONE_KIND_MAX`] characters, controls dropped.
+    Unsupported(Arc<str>),
+}
+
+/// The most of an unsupported source's `type` kept ([`Gone::Unsupported`]).
+pub const GONE_KIND_MAX: usize = 32;
 
 /// Its base64 by its size, never its text.
 impl std::fmt::Debug for ImageSource {
@@ -335,7 +360,7 @@ impl std::fmt::Debug for ImageSource {
         match self {
             ImageSource::Base64 { data, media_type, hash } => write!(f, "Base64({media_type}, {} chars, {hash:016x})", data.len()),
             ImageSource::Url(u) => write!(f, "Url({u})"),
-            ImageSource::Omitted => write!(f, "Omitted"),
+            ImageSource::Gone { why, was } => write!(f, "Gone({why:?}, was {was:016x?})"),
         }
     }
 }
@@ -346,7 +371,8 @@ impl ImageBlock {
         match &self.source {
             ImageSource::Base64 { data, .. } => data.len(),
             ImageSource::Url(u) => u.len(),
-            ImageSource::Omitted => 0,
+            ImageSource::Gone { why: Gone::Unsupported(k), .. } => k.len(),
+            ImageSource::Gone { .. } => 0,
         }
     }
 }
@@ -375,35 +401,45 @@ fn image_source(b: &Value) -> Option<ImageSource> {
     }
     let src = b.get("source").unwrap_or(&Value::Null);
     let field = |k: &str| src.get(k).and_then(Value::as_str);
+    let gone = |why| ImageSource::Gone { why, was: None };
     Some(match field("type") {
         Some("base64") => match field("data") {
             Some(d) => {
                 ImageSource::Base64 { data: Arc::from(d), media_type: Arc::from(field("media_type").unwrap_or("")), hash: image_hash(d) }
             }
-            None => ImageSource::Omitted,
+            None => gone(Gone::Retired),
         },
-        Some("url") => field("url").map_or(ImageSource::Omitted, |u| ImageSource::Url(Arc::from(u))),
-        _ => ImageSource::Omitted,
+        Some("url") => field("url").map_or(gone(Gone::Retired), |u| ImageSource::Url(Arc::from(u))),
+        _ => gone(Gone::Retired),
     })
 }
 
-/// A text block that is the daemon's word for an image it retired.
-fn is_omitted_image(b: &Value) -> bool {
-    b.get("type").and_then(Value::as_str) == Some("text")
-        && b.get("text").and_then(Value::as_str).is_some_and(|t| t.starts_with(IMAGE_OMITTED))
+/// A text block that is exactly the daemon's words for an image it left
+/// out ([`IMAGE_RETIRED`], [`IMAGE_UNSENDABLE`]): why. Any other text,
+/// however it starts, is text.
+fn omitted_image(b: &Value) -> Option<Gone> {
+    if b.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    b.get("text").and_then(Value::as_str)?.starts_with("[Image omitted").then_some(Gone::Retired)
 }
 
-/// The images of a block list, in order (an image, or the daemon's word
-/// for one it retired, takes the next place), each keyed `<key>#<n>`.
+/// The images of a block list, in order (an image, or the daemon's words
+/// for one it left out, takes the next place), each keyed `<key>#<n>`.
 fn images_of(blocks: &[Value], key: &str) -> Option<Arc<[ImageBlock]>> {
     let out: Vec<ImageBlock> = blocks
         .iter()
-        .filter_map(|b| image_source(b).or_else(|| is_omitted_image(b).then_some(ImageSource::Omitted)))
+        .filter_map(|b| image_source(b).or_else(|| omitted_image(b).map(|why| ImageSource::Gone { why, was: None })))
         .enumerate()
         .map(|(n, source)| ImageBlock { key: Arc::from(format!("{key}#{n}")), source })
         .collect();
     (!out.is_empty()).then(|| out.into())
 }
+
+/// The most image places a transcript remembers the last image of
+/// ([`Transcript::image_seen`]): past it, it forgets them all (an image
+/// gone then shows as unavailable, never as another).
+const IMAGES_SEEN_MAX: usize = 4096;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolCall {
@@ -655,6 +691,11 @@ pub struct Transcript {
     /// The history index of the message being folded (a user message's
     /// images are keyed by it).
     fold_at: usize,
+    /// The hash of the image last seen in each image place (by key), while
+    /// the last thing seen there was an image: what an image gone from it
+    /// was ([`ImageSource::Gone`]'s `was`). Any other source there (a URL,
+    /// an unsupported one) forgets it.
+    image_seen: HashMap<Arc<str>, u64>,
     /// The agent cards' fold over the history folded so far
     /// ([`crate::cards`]).
     cards: crate::cards::HistoryCards,
@@ -2124,12 +2165,22 @@ impl Transcript {
                 // A message of tool results has its images in them.
                 let first = self.items.len();
                 let results = blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
+                // Keyed by its conversation, its message's place and its
+                // words: another message in that place (a rewind, a
+                // compaction) is another image's place.
                 let images = (role == "user" && !results)
                     .then(|| {
                         let conv = if self.journal_id.is_empty() { self.session_id.as_deref().unwrap_or("") } else { &self.journal_id };
-                        images_of(blocks, &format!("{conv}@{}", self.fold_at))
+                        let words: String = blocks
+                            .iter()
+                            .filter(|b| omitted_image(b).is_none())
+                            .filter_map(|b| b.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        images_of(blocks, &format!("{conv}@{}:{:08x}", self.fold_at, image_hash(&words) as u32))
                     })
-                    .flatten();
+                    .flatten()
+                    .map(|i| self.remember_images(i));
                 let mut text = String::new();
                 let flush = |this: &mut Self, text: &mut String, reuse: &mut Reuse| {
                     if !text.trim().is_empty() {
@@ -2145,7 +2196,7 @@ impl Transcript {
                             flush(self, &mut text, reuse);
                             self.fold_event(b.get("text").and_then(Value::as_str).unwrap_or(""), reuse);
                         }
-                        "text" if images.is_some() && is_omitted_image(b) => {}
+                        "text" if images.is_some() && omitted_image(b).is_some() => {}
                         "text" => {
                             if !text.is_empty() {
                                 text.push_str("\n\n");
@@ -2189,14 +2240,16 @@ impl Transcript {
                                     t.tail = tail(&result);
                                 }
                                 let read = self.items[ix].tool.as_ref().is_some_and(|t| t.name == "read");
-                                self.items[ix].images = match b.get("content").and_then(Value::as_array).and_then(|c| images_of(c, id)) {
-                                    // A read's image the history no longer has (its
-                                    // summary says there was one): retired.
-                                    None if read && result.starts_with(READ_IMAGE) => {
-                                        Some(Arc::from([ImageBlock { key: Arc::from(format!("{id}#0")), source: ImageSource::Omitted }]))
-                                    }
+                                let images = match b.get("content").and_then(Value::as_array).and_then(|c| images_of(c, id)) {
+                                    // A read's image the history does not have (its
+                                    // summary says there was one): missing.
+                                    None if read && result.starts_with(READ_IMAGE) => Some(Arc::from([ImageBlock {
+                                        key: Arc::from(format!("{id}#0")),
+                                        source: ImageSource::Gone { why: Gone::Retired, was: None },
+                                    }])),
                                     images => images,
                                 };
+                                self.items[ix].images = images.map(|i| self.remember_images(i));
                                 self.touch(ix);
                             }
                         }
@@ -2215,6 +2268,28 @@ impl Transcript {
             }
             _ => {}
         }
+    }
+
+    /// A row's images, each place's last image remembered: an image there
+    /// is; a source of another kind forgets it; one gone (retired, left
+    /// out, missing) was the image last seen there, if any.
+    fn remember_images(&mut self, images: Arc<[ImageBlock]>) -> Arc<[ImageBlock]> {
+        if self.image_seen.len() > IMAGES_SEEN_MAX {
+            self.image_seen.clear();
+        }
+        let mut out = images.to_vec();
+        for b in &mut out {
+            match &mut b.source {
+                ImageSource::Base64 { hash, .. } => {
+                    self.image_seen.entry(b.key.clone()).or_insert(*hash);
+                }
+                ImageSource::Gone { why: Gone::Retired | Gone::Unsendable | Gone::Missing, was } => {
+                    *was = self.image_seen.get(&b.key).copied()
+                }
+                ImageSource::Gone { .. } | ImageSource::Url(_) => {}
+            }
+        }
+        out.into()
     }
 
     fn live_tail(&self, kind: ItemKind) -> Option<usize> {

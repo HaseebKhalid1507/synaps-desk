@@ -15,15 +15,15 @@
 use std::collections::HashSet;
 
 use gpui_kit::{
-    AnyWindowHandle, Bounds, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    TestAppContext, VisualTestContext, px,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, TestAppContext, VisualTestContext, px,
 };
 use serde_json::{Value, json};
 
 use super::answer_tests::{attachment, heard, land, llm, play};
 use super::{open_at, settle};
 use crate::app::AppView;
-use crate::demo::{IMAGES, picture, read_image};
+use crate::demo::{IMAGES, image_block, picture, read_image};
 use crate::images::{self, MAX_H};
 use crate::tabs::Kind;
 
@@ -92,9 +92,10 @@ fn press(cx: &mut TestAppContext, w: AnyWindowHandle, sel: String, button: Mouse
 }
 
 /// The key of the user's image in [`IMAGES`] (no journal in the demo's
-/// header: its session's id).
+/// header: its session's id; its message's place and words).
 fn user_key() -> String {
-    format!("{IMAGES}@0#0")
+    let words = "The dashboard's cards overlap at this width. Screenshot attached.";
+    format!("{IMAGES}@0:{:08x}#0", synaps_client::transcript::image_hash(words) as u32)
 }
 
 #[gpui_kit::test]
@@ -252,6 +253,8 @@ fn what_cannot_be_drawn_is_one_line_and_never_decoded(cx: &mut TestAppContext) {
         ("bad_huge", img(b64(&huge))),
         ("bad_url", json!({"type": "image", "source": {"type": "url", "url": "https://example.com/x.png"}})),
         ("bad_body", img(b64(&broken))),
+        ("bad_file", json!({"type": "image", "source": {"type": "file", "file_id": "f_1"}})),
+        ("bad_none", json!({"type": "image", "source": {"type": "base64", "media_type": "image/png"}})),
     ];
     let mut msgs = vec![json!({"role": "user", "content": "what are these"})];
     for (id, block) in &results {
@@ -274,6 +277,30 @@ fn what_cannot_be_drawn_is_one_line_and_never_decoded(cx: &mut TestAppContext) {
     view.update(cx, |_, cx| cx.notify());
     settle(cx, w, 8);
     assert_eq!(counts(cx, &view).0, asked + 1);
+    // Shady #155 P2-06: a source this desk cannot read says so, never
+    // "retired" or "no longer in context".
+    assert_eq!(line_of(cx, &view, "bad_file#0"), "image unavailable: unsupported source “file” · screenshot");
+    assert_eq!(line_of(cx, &view, "bad_none#0"), "image unavailable: its source has no data · screenshot");
+    assert_eq!(line_of(cx, &view, "bad_url#0"), "image at https://example.com/x.png · not fetched");
+}
+
+/// The one line slot `key` draws in its image's place, as this desk has it.
+fn line_of(cx: &mut TestAppContext, view: &Entity<AppView>, key: &str) -> String {
+    view.read_with(cx, |v, _| {
+        let s = slot_of(v, key);
+        let r = v.images.borrow_mut().resolve(&s);
+        match r {
+            None => s.line(false),
+            Some(r) => r.line(true),
+        }
+        .map(|l| l.to_string())
+        .unwrap_or_default()
+    })
+}
+
+/// Slot `key` of the focused pane's rows.
+fn slot_of(v: &AppView, key: &str) -> images::Slot {
+    v.panes.cur.rows.iter().flat_map(|r| r.images.as_deref().unwrap_or_default()).find(|s| &*s.key == key).cloned().expect("its slot")
 }
 
 /// A session of `n` reads, each its own turn, each its own image.
@@ -342,10 +369,15 @@ fn a_click_opens_the_image_tab_a_middle_click_a_tab_of_its_own(cx: &mut TestAppC
     let pane = bounds(cx, w, "viewer-caption".into()).expect("its caption").size.width;
     assert_eq!(size(full), images::fit((1280, 720), f32::from(pane) - 32., 1e6), "a pixel a pixel, scaled down to fit its pane");
     let hash = tabs[0].hash;
-    let kept_full = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.images.borrow().full(hash).0.is_some());
-    assert!(kept_full(cx), "whole while it is on screen");
-    let px = view.read_with(cx, |v, _| v.images.borrow().full(hash).0.map(|i| i.size(0))).unwrap();
-    assert_eq!((px.width.0, px.height.0), (1280, 720), "decoded whole, not at its inline size");
+    let kept_full = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.images.borrow().fulls().iter().any(|f| f.0 == hash));
+    assert!(kept_full(cx), "kept while it is on screen");
+    let (fulls, scale) = view.read_with(cx, |v, _| (v.images.borrow().fulls(), v.scale));
+    let (_, at, px) = fulls[0];
+    assert_eq!(px, images::inside((1280, 720), at), "decoded for its box");
+    assert!(
+        px == (1280, 720) || (px.0 as f32 >= size(full).0 * scale - 1. && px.1 as f32 >= size(full).1 * scale - 1.),
+        "whole, or at least as it is drawn: never at its inline size: {px:?}"
+    );
     // Back to the session: its whole image goes.
     view.update(cx, |v, cx| {
         let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session && t.session.as_deref() == Some(IMAGES)).unwrap();
@@ -420,4 +452,363 @@ fn a_folded_run_keeps_its_images_in_sight(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| v.panes.cur.disp.iter().any(|d| matches!(d.kind, crate::turns::Kind::Summary { open: false, .. })));
     assert!(folded, "the run of four folded");
     assert_eq!(size(bounds(cx, w, "image toolu_f3#0".into()).expect("its image, under the summary")), (320., 240.));
+}
+
+/// The window split in two, the session in both, the new pane focused and
+/// `wide` of the room (its divider dragged there).
+fn split(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, wide: f32) {
+    view.update(cx, |v, _| v.app_settings.split = true);
+    let _ = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(Some(crate::split::Side::Right), window, cx)));
+    cx.run_until_parked();
+    play(cx, w, view);
+    view.update(cx, |v, cx| {
+        let (aw, ah) = v.centre.get();
+        let ds = v.panes.tree.dividers(crate::split::Rect { x: 0., y: 0., w: aw, h: ah });
+        v.panes.tree.drag(&ds[0], aw * (1. - wide));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    play(cx, w, view);
+    decoded(cx, w, view);
+}
+
+/// Every image tab of the window: its key and whether a left click reuses it.
+fn image_tab_keys(cx: &mut TestAppContext, view: &Entity<AppView>) -> Vec<(String, bool)> {
+    view.read_with(cx, |v, _| {
+        let mut out: Vec<(String, bool)> = v
+            .panes
+            .iter()
+            .flat_map(|p| if p.id == v.panes.cur.id { v.model.tabs.iter() } else { p.parked.tabs.iter() })
+            .filter_map(|t| t.image.as_ref().map(|i| (i.key.to_string(), i.own)))
+            .collect();
+        out.sort();
+        out
+    })
+}
+
+/// Shady #155 P2-01: one image at two sizes, alone and in a strip, then in
+/// two panes of different widths, is decoded for the larger place and then
+/// nothing more: no decode, no frame.
+#[gpui_kit::test]
+fn one_image_at_two_sizes_settles(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let shot = picture(1280, 720, 7);
+    let (read, result) = read_image("toolu_s1", "/w/same.png", 1280, 720, &shot);
+    let pair =
+        json!({"type": "tool_result", "tool_use_id": "toolu_s2", "content": [image_block(&shot), image_block(&picture(400, 900, 1))]});
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        let messages = vec![
+            json!({"role": "user", "content": "compare"}),
+            json!({"role": "assistant", "content": [read]}),
+            json!({"role": "user", "content": [result]}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_s2", "name": "screenshot", "input": {}}]}),
+            json!({"role": "user", "content": [pair]}),
+            json!({"role": "assistant", "content": "The same."}),
+        ];
+        let update = synaps_client::HistoryUpdate::Replace { messages };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+    });
+    cx.run_until_parked();
+    play(cx, w, &view);
+    decoded(cx, w, &view);
+    let alone = size(bounds(cx, w, "image toolu_s1#0".into()).expect("alone"));
+    let in_strip = size(bounds(cx, w, "image toolu_s2#0".into()).expect("in the strip"));
+    assert_ne!(alone, in_strip, "two sizes");
+    let at_rest = |cx: &mut TestAppContext| {
+        let asked = counts(cx, &view).0;
+        for _ in 0..3 {
+            view.update(cx, |_, cx| cx.notify());
+            settle(cx, w, 8);
+        }
+        assert_eq!(counts(cx, &view).0, asked, "nothing more decoded");
+        assert_eq!(settle(cx, w, 8), 0, "no frame asks for another");
+    };
+    at_rest(cx);
+    // Two panes, the session in both, one wider than the other.
+    split(cx, w, &view, 0.3);
+    let widths: Vec<f32> = view.read_with(cx, |v, _| v.panes.iter().map(|p| p.layout.column).collect());
+    assert!(widths.len() == 2 && (widths[0] - widths[1]).abs() > 100., "{widths:?}");
+    at_rest(cx);
+}
+
+/// Shady #155 P2-02: the viewers on screen keep only what they draw, each
+/// under its share of [`images::VIEWER_BYTES`], counted as held.
+#[gpui_kit::test]
+fn viewers_on_screen_share_their_cap(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 1600.);
+    split(cx, w, &view, 0.5);
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, "toolu_i1#0");
+        v.open_image(&s, false, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    view.update(cx, |v, cx| v.focus_nth(0, cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, &user_key());
+        v.open_image(&s, false, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    decoded(cx, w, &view);
+    assert!(bounds(cx, w, "viewer toolu_i1#0".into()).is_some() && bounds(cx, w, format!("viewer {}", user_key())).is_some(), "both drawn");
+    view.read_with(cx, |v, _| {
+        let s = v.images.borrow();
+        let fulls = s.fulls();
+        assert_eq!(fulls.len(), 2, "one each: {fulls:?}");
+        for (_, at, px) in &fulls {
+            assert!(px.0 <= at.0 && px.1 <= at.1 && at.0 as usize * at.1 as usize * 4 <= images::VIEWER_BYTES / 2, "{fulls:?}");
+        }
+        assert_eq!(s.held().1, s.sizes().1, "its count is what it holds");
+        assert!(s.sizes().1 <= images::VIEWER_BYTES);
+    });
+    // One back to its session: its viewer's image goes, the other's stays.
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session).unwrap();
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    view.read_with(cx, |v, _| {
+        let s = v.images.borrow();
+        assert_eq!(s.fulls().len(), 1);
+        assert_eq!(s.held().1, s.sizes().1);
+    });
+}
+
+/// Shady #155 P2-02: an image tab owns no source. Its row's image gone and
+/// this desk's kept sources full, nothing holds it: the tab draws what it
+/// has or one line, never a broken frame, and decodes nothing.
+#[gpui_kit::test]
+fn an_image_tab_owns_no_source(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, "toolu_i1#0");
+        v.open_image(&s, true, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    decoded(cx, w, &view);
+    let weak = view.read_with(cx, |v, _| v.model.tabs.iter().find_map(|t| t.image.as_ref().map(|i| i.data.clone())).expect("its tab"));
+    assert!(weak.upgrade().is_some(), "its row has it");
+    // Back to the session; the daemon retires the image; this desk keeps another source as big as all it keeps.
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session).unwrap();
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let omitted = json!({"type": "text", "text": synaps_client::transcript::IMAGE_RETIRED});
+    let mut msgs = crate::demo::images_history();
+    msgs[2]["content"][0]["content"][1] = omitted;
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        let update = synaps_client::HistoryUpdate::Replace { messages: msgs };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert!(bounds(cx, w, "image toolu_i1#0".into()).is_some(), "the row draws the image it kept");
+    view.update(cx, |v, cx| {
+        let big = images::Slot {
+            key: "big#0".into(),
+            what: images::What::Data { data: std::sync::Arc::from("A".repeat(images::KEEP_BYTES)), hash: 0xb16 },
+            dims: Some((1, 1)),
+            bytes: None,
+            name: "big".into(),
+            caption: "".into(),
+        };
+        let tabs = v.image_tab_hashes();
+        v.images.borrow_mut().keep(&big, || tabs);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    // Two frames on: the frame that drew it kept is gone too.
+    for _ in 0..2 {
+        view.update(cx, |_, cx| cx.notify());
+        settle(cx, w, 8);
+    }
+    assert!(weak.upgrade().is_none(), "nothing holds its source: not the tab, not the row, not the kept");
+    view.read_with(cx, |v, _| {
+        let s = v.images.borrow();
+        assert_eq!(s.held().2, s.sizes().2);
+        assert!(s.sizes().2 <= images::KEEP_BYTES);
+    });
+    assert!(bounds(cx, w, "image-line toolu_i1#0".into()).is_some(), "the row: one line");
+    let asked = counts(cx, &view).0;
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Image).unwrap();
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let drawn = bounds(cx, w, "viewer toolu_i1#0".into()).is_some() || bounds(cx, w, "viewer-line toolu_i1#0".into()).is_some();
+    assert!(drawn, "what it has, or one line");
+    assert!(bounds(cx, w, "viewer-wait toolu_i1#0".into()).is_none(), "never a frame waiting for nothing");
+    assert_eq!(counts(cx, &view).0, asked, "nothing to decode from");
+}
+
+/// Shady #155 P2-03: an image replaced while it was not drawn, then gone,
+/// never comes back as the image drawn before.
+#[gpui_kit::test]
+fn an_image_replaced_unseen_never_comes_back_as_the_old(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    assert!(bounds(cx, w, "image toolu_i1#0".into()).is_some(), "A drawn, kept");
+    let asked = counts(cx, &view).0;
+    let omitted = json!({"type": "text", "text": synaps_client::transcript::IMAGE_RETIRED});
+    let (mut with_b, mut gone) = (crate::demo::images_history(), crate::demo::images_history());
+    with_b[2]["content"][0]["content"][1] = image_block(&picture(1280, 720, 9));
+    gone[2]["content"][0]["content"][1] = omitted;
+    let (seq, sid) = attachment(cx, &view);
+    // B in its place, then the daemon's words, in one batch: B is never drawn.
+    view.update(cx, |v, cx| {
+        let events = [with_b, gone]
+            .into_iter()
+            .map(|messages| synaps_client::Event::History {
+                attach_seq: seq,
+                session_id: sid.clone(),
+                seq: 0,
+                update: synaps_client::HistoryUpdate::Replace { messages },
+            })
+            .collect();
+        v.apply_batch(events, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    decoded(cx, w, &view);
+    assert!(bounds(cx, w, "image toolu_i1#0".into()).is_none(), "never A");
+    assert_eq!(
+        line_of(cx, &view, "toolu_i1#0"),
+        format!("image omitted by history retention · {}/docs/shots/dashboard-ref.png", tilde_cwd())
+    );
+    assert_eq!(counts(cx, &view).0, asked, "nothing decoded");
+}
+
+/// The demo's working directory as a row shows it.
+fn tilde_cwd() -> String {
+    crate::turns::tilde(crate::demo::CWD, false).to_string()
+}
+
+/// Shady #155 P2-04: an image tab moved into a pane with another, and
+/// panes joined, keeps every image: two images are two tabs, and a strip
+/// keeps one tab a left click reuses.
+#[gpui_kit::test]
+fn image_tabs_survive_a_move_and_a_join(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 1600.);
+    split(cx, w, &view, 0.5);
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, "toolu_i1#0");
+        v.open_image(&s, false, cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.focus_nth(0, cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        let (b, c) = (slot_of(v, &user_key()), slot_of(v, "toolu_i2#0"));
+        v.open_image(&b, false, cx);
+        v.open_image(&c, true, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let all = vec![(user_key(), false), ("toolu_i1#0".to_string(), false), ("toolu_i2#0".to_string(), true)];
+    let mut want = all.clone();
+    want.sort();
+    assert_eq!(image_tab_keys(cx, &view), want);
+    // The user's (pane 0's left-click tab) into pane 1, which has its own.
+    view.update(cx, |v, cx| {
+        let from = v.panes.cur.id;
+        let t = v.model.tabs.iter().find(|t| t.image.as_ref().is_some_and(|i| *i.key == *user_key())).cloned().unwrap();
+        v.focus_nth(1, cx);
+        v.bring_tab(from, &t, None, false, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let mut moved: Vec<(String, bool)> = vec![(user_key(), true), ("toolu_i1#0".to_string(), false), ("toolu_i2#0".to_string(), true)];
+    moved.sort();
+    assert_eq!(image_tab_keys(cx, &view), moved, "moved in as a tab of its own; nothing lost");
+    let here: Vec<String> =
+        view.read_with(cx, |v, _| v.model.tabs.iter().filter_map(|t| t.image.as_ref().map(|i| i.key.to_string())).collect());
+    assert_eq!(here.len(), 2, "both in the pane it moved to: {here:?}");
+    // Join all panes: every image tab, one a left click reuses.
+    view.update(cx, |v, cx| v.join_panes(cx));
+    cx.run_until_parked();
+    settle(cx, w, 40);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1);
+    let joined = image_tab_keys(cx, &view);
+    assert_eq!(joined.len(), 3, "every image: {joined:?}");
+    assert_eq!(joined.iter().filter(|k| !k.1).count(), 1, "one tab a left click reuses: {joined:?}");
+}
+
+/// A JPEG `w` × `h` whose size is past the bytes its header is read from:
+/// two 60,000-byte APP15 segments before its frame.
+fn late_jpeg(w: u32, h: u32) -> Vec<u8> {
+    let rgb = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]));
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 80).encode(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8).unwrap();
+    let mut out = jpg[..2].to_vec();
+    for _ in 0..2 {
+        out.extend([0xff, 0xef]);
+        out.extend(60_002u16.to_be_bytes());
+        out.extend(std::iter::repeat_n(0u8, 60_000));
+    }
+    out.extend(&jpg[2..]);
+    out
+}
+
+/// Shady #155 P2-05: a valid JPEG whose size its header read does not
+/// reach is drawn at its aspect once decoded, its caption with its size,
+/// its row measured again as tall as a row whose size was known.
+#[gpui_kit::test]
+fn a_size_past_the_header_is_drawn_once_decoded(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let jpg = late_jpeg(300, 100);
+    assert_eq!(images::head_b64(&images::b64_encode(&jpg)).map(|h| h.1), Ok(None), "its header read says no size");
+    let jpeg = json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": images::b64_encode(&jpg)}});
+    let (known, known_result) = read_image("toolu_k", "/w/known.png", 300, 100, &picture(300, 100, 3));
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        let messages = vec![
+            json!({"role": "user", "content": "this one"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_j", "name": "screenshot", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_j", "content": [jpeg]}]}),
+            json!({"role": "assistant", "content": "One."}),
+            json!({"role": "user", "content": "and that one"}),
+            json!({"role": "assistant", "content": [known]}),
+            json!({"role": "user", "content": [known_result]}),
+            json!({"role": "assistant", "content": "Two."}),
+        ];
+        let update = synaps_client::HistoryUpdate::Replace { messages };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+    });
+    cx.run_until_parked();
+    play(cx, w, &view);
+    decoded(cx, w, &view);
+    settle(cx, w, 8);
+    let late = bounds(cx, w, "image toolu_j#0".into()).expect("drawn");
+    assert_eq!(size(late), (300., 100.), "at its aspect, not a square");
+    let caption = view.read_with(cx, |v, _| {
+        let s = slot_of(v, "toolu_j#0");
+        v.images.borrow_mut().resolve(&s).map(|r| r.caption.to_string()).unwrap_or_default()
+    });
+    assert!(caption.starts_with("300×100 · "), "{caption}");
+    // Its row as tall as the known one's: measured again.
+    let tail = |cx: &mut TestAppContext, key: &str| {
+        let cell = bounds(cx, w, format!("image-cell {key}")).unwrap();
+        let row = view.read_with(cx, |v, _| {
+            let ix = v.panes.cur.disp.iter().position(|d| {
+                v.panes.cur.rows.get(d.item).is_some_and(|r| r.images.as_deref().is_some_and(|s| s.iter().any(|s| &*s.key == key)))
+            });
+            ix.and_then(|ix| v.panes.cur.list.bounds_for_item(ix))
+        });
+        f32::from(row.expect("its row").bottom() - cell.bottom())
+    };
+    let (a, b) = (tail(cx, "toolu_j#0"), tail(cx, "toolu_k#0"));
+    assert!((a - b).abs() < 1., "below its image as below the known one's: {a} vs {b}");
 }

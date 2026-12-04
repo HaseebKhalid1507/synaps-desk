@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use synaps_client::protocol::{DaemonFrame, SessionMeta, decode_event, decode_frame};
 use synaps_client::{AttachMode, CatalogCursor, Event, synthetic};
 
-const CWD: &str = "/home/you/work/relay-gateway";
+pub(crate) const CWD: &str = "/home/you/work/relay-gateway";
 /// The session `--offline` opens: it waits on a tool-call confirmation.
 pub(crate) const SID: &str = "20261113-041207-a1f0";
 /// A parked session whose turns are over: runs that fold (one with a

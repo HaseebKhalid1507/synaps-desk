@@ -108,13 +108,15 @@ impl WorkerRef {
     }
 }
 
-/// What an image tab shows: its image (its source with it, so it shows
-/// after no row has it any more), its size and caption.
+/// What an image tab shows: its image, its size and caption. It owns no
+/// source (`data` is the row's, while a row or this desk's kept sources
+/// hold it: [`crate::images::Store::source`]), so tabs hold nothing past
+/// [`crate::images::KEEP_BYTES`].
 #[derive(Clone)]
 pub struct ImageTab {
     pub key: Arc<str>,
     pub hash: u64,
-    pub data: Arc<str>,
+    pub data: std::sync::Weak<str>,
     pub dims: Option<(u32, u32)>,
     /// `1280×720 · 312 KB · ~/shots/a.png`.
     pub caption: String,
@@ -773,11 +775,13 @@ impl Tabs {
 
     /// Another pane's tab as it was (its kind, its worker view; Join all
     /// panes, Shady #44 M3): at the end, unless the same one is open here
-    /// (a session's tab, a worker's, the one Settings or Usage).
+    /// (a session's tab, a worker's, the one Settings or Usage, an image
+    /// tab of the same image).
     pub fn adopt(&mut self, t: Tab) -> bool {
         if self.same_open(&t).is_some() {
             return false;
         }
+        let t = self.image_kept_apart(t);
         self.tabs.push(t);
         if self.active.is_none() {
             self.active = Some(self.tabs.len() - 1);
@@ -787,7 +791,8 @@ impl Tabs {
     }
 
     /// The tab here that is `t` again: its session's tab, its worker's, the
-    /// one Settings or Usage.
+    /// one Settings or Usage, an image tab of the same image (its place and
+    /// its content: two images are two tabs, Shady #155 P2-04).
     fn same_open(&self, t: &Tab) -> Option<usize> {
         match t.kind {
             Kind::Session => t.session.as_deref().and_then(|s| self.find(s)),
@@ -797,6 +802,21 @@ impl Tabs {
             },
             k => self.tabs.iter().position(|x| x.kind == k),
         }
+    }
+
+    /// An image tab coming in from another pane, kept apart: if this strip
+    /// has its left click's image tab already, the one coming in is a tab
+    /// of its own from now on (a strip has one tab a left click reuses,
+    /// and neither image is lost).
+    fn image_kept_apart(&self, mut t: Tab) -> Tab {
+        if let Some(i) = t.image.as_mut()
+            && !i.own
+            && i.own
+            && self.tabs.iter().any(|x| x.image.as_ref().is_some_and(|o| !o.own))
+        {
+            i.own = true;
+        }
+        t
     }
 
     /// Another pane's tab moved or copied in (split.md §2), any kind: a tab
@@ -813,7 +833,8 @@ impl Tabs {
             None => {
                 self.next_id += 1;
                 let id = self.next_id;
-                self.insert_after_visible(Tab { id, ..t.clone() });
+                let t = self.image_kept_apart(t.clone());
+                self.insert_after_visible(Tab { id, ..t });
                 self.settle_restore();
                 id
             }
@@ -2352,7 +2373,7 @@ mod tests {
         let img = |key: &str, own: bool| ImageTab {
             key: Arc::from(key),
             hash: key.len() as u64,
-            data: Arc::from("AAAA"),
+            data: Arc::downgrade(&Arc::<str>::from("AAAA")),
             dims: Some((4, 3)),
             caption: key.to_string(),
             own,

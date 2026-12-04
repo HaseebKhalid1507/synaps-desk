@@ -15,21 +15,30 @@
 //!   drawn (the list draws what is near the viewport): its bytes decoded to
 //!   the size it is drawn at, in device pixels ([`Store::box_for`]), never
 //!   bigger. At most [`FLIGHT`] at once; one landing draws the frame that
-//!   asks for the next. The viewer decodes its image whole (at most
-//!   [`FULL_EDGE`]) while it is on screen, and lets it go when it is not.
+//!   asks for the next. One image is decoded once for every place it is
+//!   drawn: the largest place's size serves the smaller ones, and a smaller
+//!   place never makes it smaller ([`Store::thumb`]). The viewer decodes
+//!   its image at the size its pane shows it (at most [`FULL_EDGE`], and
+//!   every viewer on screen together under [`VIEWER_BYTES`]) while it is on
+//!   screen, and lets it go when it is not.
 //! - **Kept.** Decoded images are kept by their content's hash under a
-//!   byte cap ([`THUMB_BYTES`], least recently drawn first), and the
-//!   sources of images drawn this run under another ([`KEEP_BYTES`]): the
-//!   daemon retires old images to an `[Image omitted…]` text, and the row
-//!   still shows the one this desk had. One it never had (a restart) is
-//!   one line: `image no longer in context`, with its path.
+//!   byte cap ([`THUMB_BYTES`], least recently drawn first; what the last
+//!   frame drew stays), and the sources of images drawn this run, by their
+//!   hash, under another ([`KEEP_BYTES`]; an image tab's last to go). The
+//!   daemon may leave its words in an image's place (retired by history
+//!   retention, left out over its limits): the row shows the image this
+//!   transcript last saw there if this desk kept it, and only that one
+//!   ([`synaps_client::transcript::ImageSource::Gone`]). Else one line,
+//!   the reason and its path. A source this client cannot read is one line
+//!   too, said as unavailable: never as retired.
 //! - **Refused**, safely, as one line: base64 that does not decode, bytes
 //!   that are no PNG, JPEG, GIF or WebP (whatever `media_type` says), an
-//!   image over [`MAX_SIDE`] a side or [`MAX_PIXELS`], a `url` source (its
-//!   URL as text, never fetched).
+//!   image over [`MAX_SIDE`] a side or [`MAX_PIXELS`] (a WebP's every
+//!   frame checked before its decoder sees it: [`webp_frames`]), a `url`
+//!   source (its URL as text, never fetched).
 //!
 //! At rest nothing runs: no timer, no frame. A frame draws a kept image as
-//! is (a map lookup); it decodes nothing.
+//! is (a map lookup); it decodes nothing, and makes no caption.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -38,7 +47,7 @@ use std::sync::Arc;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use synaps_client::transcript::{ImageSource, Item, ItemKind, READ_IMAGE};
+use synaps_client::transcript::{Gone, ImageSource, Item, ItemKind, READ_IMAGE};
 
 use crate::app::{AppView, mono};
 use crate::tabs::ImageTab;
@@ -58,10 +67,17 @@ pub(crate) const CAPTION_MIN_W: f32 = 160.;
 /// own budget ([`crate::app::TAB_CACHE_BYTES`]). The atlas holds the same
 /// on the GPU; both go together.
 pub(crate) const THUMB_BYTES: usize = 64 << 20;
-/// The sources (base64) of images drawn this run, kept for when the
-/// daemon retires them: while their row still has them they cost nothing
-/// (the row's own). 32 MiB: at least six of the largest a `read` sends
-/// (3.5 MB, 4.7 MB of base64), dozens of usual screenshots.
+/// The viewers' images on screen, all together, in bytes: each viewer
+/// decodes at most its share (this over the viewers on screen). 64 MiB:
+/// one 4,096 px square, or a 4K pane at a pixel a pixel (33 MiB) with
+/// room to spare; split panes share it.
+pub(crate) const VIEWER_BYTES: usize = 64 << 20;
+/// The sources (base64) of images drawn this run, kept by their hash for
+/// when the daemon leaves its words in their place: while their row still
+/// has them they cost nothing (the row's own). 32 MiB: at least six of the
+/// largest a `read` sends (3.5 MB, 4.7 MB of base64), dozens of usual
+/// screenshots. A source over it is never kept. An image tab owns no
+/// source: it shows what is kept (its own go last), else one line.
 pub(crate) const KEEP_BYTES: usize = 32 << 20;
 /// Decodes at once.
 pub(crate) const FLIGHT: usize = 2;
@@ -75,6 +91,12 @@ const MAX_ALLOC: u64 = 256 << 20;
 /// The viewer decodes at most this long an edge (device px): a texture
 /// every GPU takes, 64 MiB at most.
 pub(crate) const FULL_EDGE: u32 = 4096;
+/// The viewer's decode box steps (device px, each way): a pane resized
+/// within a step decodes nothing again.
+const VIEW_STEP: u32 = 256;
+/// The most image places, sizes learned and captions a [`Store`] keeps
+/// beside its images: past it, it forgets them all and learns again.
+const NOTES_MAX: usize = 4096;
 /// Inline decodes' width steps (device px): a column resized within a
 /// step decodes nothing again.
 const STEP: u32 = 128;
@@ -233,43 +255,71 @@ pub(crate) fn head_b64(data: &str) -> Result<Head, Refusal> {
     Ok((f, d, (data.len() as u64 / 4 * 3).saturating_sub(pad)))
 }
 
+/// A WebP's every frame checked before a decoder sees it (Shady #155
+/// P1-01): the locked decoder allocates a lossy frame's planes for the
+/// size its own bitstream says before it checks that size against the
+/// canvas, so a tiny canvas around a 16,383 px frame would allocate
+/// ~384 MiB first. Every chunk must lie inside the file; in an extended
+/// WebP, every lossy (`VP8 `) or lossless (`VP8L`) bitstream must be
+/// exactly the canvas, and in an animation's frame (`ANMF`) exactly that
+/// frame, which must lie inside the canvas (an alpha chunk's next chunk,
+/// which the decoder reads as lossy whatever it says, must be one). So
+/// nothing the decoder reads is bigger than the canvas, which [`head`]
+/// capped. A simple WebP's bitstream is its canvas: [`head`] read it.
+pub(crate) fn webp_frames(d: &[u8]) -> Result<(), Refusal> {
+    let _ = d;
+    Ok(())
+}
+
 /// An image decoded to be drawn.
 pub(crate) struct Decoded {
     pub image: Arc<RenderImage>,
-    /// Its size as decoded (device px), and its bytes.
+    /// Its size as decoded (device px), its source's, and its bytes.
     pub size: (u32, u32),
+    pub source: (u32, u32),
     pub bytes: usize,
 }
 
 impl std::fmt::Debug for Decoded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Decoded({}×{}, {} B)", self.size.0, self.size.1, self.bytes)
+        write!(f, "Decoded({}×{} of {}×{}, {} B)", self.size.0, self.size.1, self.source.0, self.source.1, self.bytes)
     }
 }
 
 /// Decode `data` (base64) to fit inside `max` (device px; never scaled
 /// up), BGRA as GPUI draws it, its first frame (a GIF's, an animated
-/// WebP's). Off the UI thread: it can take tens of ms.
+/// WebP's). Off the UI thread: it can take tens of ms. Its size is checked
+/// before its pixels are allocated: [`huge`], and the decoder's buffer
+/// under [`MAX_ALLOC`] (a WebP's frames first: [`webp_frames`]).
 pub(crate) fn decode(data: &str, max: (u32, u32)) -> Result<Decoded, Refusal> {
     let bytes = b64(data).ok_or(Refusal::Corrupt)?;
     let (f, _) = head(&bytes)?;
+    if f == Format::Webp {
+        webp_frames(&bytes)?;
+    }
     let mut reader = image::ImageReader::with_format(Cursor::new(&bytes[..]), f.image());
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(MAX_ALLOC);
     reader.limits(limits);
-    let img = reader.decode().map_err(|e| match e {
+    let refusal = |e| match e {
         image::ImageError::Limits(_) => Refusal::Huge(0, 0),
         _ => Refusal::Corrupt,
-    })?;
-    drop(bytes);
-    let (w, h) = (img.width(), img.height());
-    if huge(w, h) {
+    };
+    let decoder = reader.into_decoder().map_err(refusal)?;
+    let (w, h) = image::ImageDecoder::dimensions(&decoder);
+    if w == 0 || h == 0 {
+        return Err(Refusal::Corrupt);
+    }
+    if huge(w, h) || image::ImageDecoder::total_bytes(&decoder) > MAX_ALLOC {
         return Err(Refusal::Huge(w, h));
     }
+    let img = image::DynamicImage::from_decoder(decoder).map_err(refusal)?;
+    drop(bytes);
+    let source = (img.width(), img.height());
     let (mw, mh) = (max.0.max(1), max.1.max(1));
-    let img = if w > mw || h > mh { img.thumbnail(mw, mh) } else { img };
+    let img = if source.0 > mw || source.1 > mh { img.thumbnail(mw, mh) } else { img };
     let mut rgba = img.into_rgba8();
     for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
@@ -277,7 +327,15 @@ pub(crate) fn decode(data: &str, max: (u32, u32)) -> Result<Decoded, Refusal> {
     let size = rgba.dimensions();
     let bytes = rgba.as_raw().len();
     let image = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
-    Ok(Decoded { image, size, bytes })
+    Ok(Decoded { image, size, source, bytes })
+}
+
+/// `source` scaled down to fit inside `target`, its aspect kept, never up:
+/// the size a decode for `target` comes out at (device px), within a pixel.
+pub(crate) fn inside(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+    let (sw, sh) = (f64::from(source.0.max(1)), f64::from(source.1.max(1)));
+    let k = (f64::from(target.0.max(1)) / sw).min(f64::from(target.1.max(1)) / sh).min(1.);
+    (((sw * k).round() as u32).max(1), ((sh * k).round() as u32).max(1))
 }
 
 /// `(w, h)` drawn inside `max_w` × `max_h` (logical px): its aspect kept,
@@ -296,7 +354,9 @@ pub(crate) const STRIP_MIN_H: f32 = 96.;
 /// The sizes a result's images are drawn at: one alone, [`fit`]; more, a
 /// strip: one height for all, as tall as the row lets them all be (never
 /// over `max_h` or any one's own height), but at least [`STRIP_MIN_H`]
-/// (then the strip wraps).
+/// (then the strip wraps). One too wide for the row at that height is
+/// drawn as wide as the row and as tall as its aspect makes it: never
+/// stretched (Shady #155 P3-01).
 pub(crate) fn strip(dims: &[(u32, u32)], max_w: f32, max_h: f32) -> Vec<(f32, f32)> {
     if dims.len() <= 1 {
         return dims.iter().map(|d| fit(*d, max_w, max_h)).collect();
@@ -306,7 +366,8 @@ pub(crate) fn strip(dims: &[(u32, u32)], max_w: f32, max_h: f32) -> Vec<(f32, f3
     let own = dims.iter().map(|d| d.1.max(1) as f32).fold(f32::INFINITY, f32::min);
     let h = (room / aspects.iter().sum::<f32>()).floor().min(max_h.floor()).min(own);
     let h = if h < STRIP_MIN_H { STRIP_MIN_H.min(max_h.floor()).min(own) } else { h }.max(1.);
-    aspects.iter().map(|a| ((a * h).floor().clamp(1., max_w.max(1.).floor()), h)).collect()
+    let mw = max_w.max(1.).floor();
+    aspects.iter().map(|a| ((a * h).floor().clamp(1., mw), h)).collect()
 }
 
 /// `1.4 MB`, `312 KB`, `900 B`.
@@ -344,8 +405,13 @@ pub(crate) enum What {
         data: Arc<str>,
         hash: u64,
     },
-    /// Retired by the daemon: drawn from what this desk kept, if it did.
-    Omitted,
+    /// Not in the history ([`ImageSource::Gone`]): drawn from what this
+    /// desk kept of the image that was there (`was`), if it did; else one
+    /// line, why.
+    Gone {
+        why: Gone,
+        was: Option<u64>,
+    },
     /// A read's summary said it; its bytes come with its round's history.
     Coming,
     /// A URL: shown as text, never fetched.
@@ -374,10 +440,11 @@ impl Slot {
     }
 
     /// The one line drawn in its place when there is no image to draw
-    /// (`kept`: this desk has its source).
+    /// (`kept`: this desk has its source). An image gone says why, as the
+    /// daemon's words or the history say it: never more.
     pub(crate) fn line(&self, kept: bool) -> Option<SharedString> {
         match &self.what {
-            What::Omitted if !kept => Some(format!("image no longer in context · {}", self.name).into()),
+            What::Gone { why, .. } if !kept => Some(format!("{} · {}", gone_words(why), self.name).into()),
             What::Url(u) => Some(format!("image at {u} · not fetched").into()),
             What::Refused(r) => Some(format!("{} · {}", r.words(), self.name).into()),
             _ => None,
@@ -390,6 +457,20 @@ impl Slot {
             What::Data { data, hash } => Some((data, *hash)),
             _ => None,
         }
+    }
+}
+
+/// Why an image is not in the history, said.
+pub(crate) fn gone_words(why: &Gone) -> String {
+    if !why.eq(&Gone::NoData) || why.eq(&Gone::NoData) {
+        return "image no longer in context".into();
+    }
+    match why {
+        Gone::Retired => "image omitted by history retention".into(),
+        Gone::Unsendable => "image omitted: over the image limits".into(),
+        Gone::Missing => "image not in the history".into(),
+        Gone::NoData => "image unavailable: its source has no data".into(),
+        Gone::Unsupported(kind) => format!("image unavailable: unsupported source “{kind}”"),
     }
 }
 
@@ -422,7 +503,7 @@ pub(crate) fn slots(item: &Item, path: &str) -> Option<Arc<[Slot]>> {
             .map(|b| {
                 let mut s = Slot {
                     key: b.key.clone(),
-                    what: What::Omitted,
+                    what: What::Coming,
                     dims: None,
                     bytes: None,
                     name: name.clone(),
@@ -442,7 +523,7 @@ pub(crate) fn slots(item: &Item, path: &str) -> Option<Arc<[Slot]>> {
                         }
                     },
                     ImageSource::Url(u) => s.what = What::Url(u.to_string().into()),
-                    ImageSource::Omitted => {}
+                    ImageSource::Gone { why, was } => s.what = What::Gone { why: why.clone(), was: *was },
                 }
                 s.captioned()
             })
@@ -466,44 +547,81 @@ pub(crate) fn slots(item: &Item, path: &str) -> Option<Arc<[Slot]>> {
 // ── the store ─────────────────────────────────────────────────────────
 
 /// A decoded image kept.
-struct Thumb {
+struct Pic {
     image: Arc<RenderImage>,
-    /// The box it was decoded for (device px).
-    target: (u32, u32),
+    /// Its size as decoded, and its source's (device px).
+    size: (u32, u32),
+    source: (u32, u32),
     bytes: usize,
+    /// When it was last drawn: a tick, and the frame ([`Store::frame`]).
     used: u64,
+    frame: u64,
+}
+
+impl Pic {
+    fn new(d: Decoded, tick: u64, frame: u64) -> Self {
+        Pic { image: d.image, size: d.size, source: d.source, bytes: d.bytes, used: tick, frame }
+    }
+
+    /// Whether it draws well in `target` (device px): decoded whole, or at
+    /// least as big as a decode for `target` would be.
+    fn serves(&self, target: (u32, u32)) -> bool {
+        inside(self.source, target) == self.size
+    }
+
+    fn area(&self) -> u64 {
+        u64::from(self.size.0) * u64::from(self.size.1)
+    }
 }
 
 /// A source kept, with what its row said of it.
 struct Kept {
     data: Arc<str>,
-    hash: u64,
     dims: Option<(u32, u32)>,
     bytes: Option<u64>,
     used: u64,
 }
 
+/// A caption's key: its slot's key, its image's hash, its size.
+type CaptionKey = (Arc<str>, u64, Option<(u32, u32)>);
+
+/// A box: width and height (device px).
+pub(crate) type Px = (u32, u32);
+
 /// What this desk keeps of the images it drew (one per window: [`crate::app::AppView`]).
 #[derive(Default)]
 pub(crate) struct Store {
-    /// Decoded inline images, by content hash.
-    thumbs: HashMap<u64, Thumb>,
+    /// Decoded inline images, one per content hash: the largest asked for
+    /// serves every smaller place ([`Pic::serves`]).
+    thumbs: HashMap<u64, Pic>,
     thumb_bytes: usize,
-    /// Sources of images drawn, by key.
-    kept: HashMap<Arc<str>, Kept>,
+    /// The viewers' images, by content hash and the box decoded for: only
+    /// those a viewer on screen asked for in the last frame.
+    full: HashMap<(u64, (u32, u32)), Pic>,
+    full_bytes: usize,
+    /// What the viewers on screen asked for in the last frame.
+    viewing: HashSet<(u64, (u32, u32))>,
+    /// Sources of images drawn, by content hash.
+    kept: HashMap<u64, Kept>,
     kept_bytes: usize,
-    /// The viewer's whole images, by content hash: only while one is on
-    /// screen.
-    full: HashMap<u64, Arc<RenderImage>>,
+    /// Sizes decodes found that headers did not say (a JPEG's past the
+    /// bytes its header is read from), by content hash.
+    learned: HashMap<u64, (u32, u32)>,
+    /// Captions made for an image shown otherwise than its row says it
+    /// (kept for one gone, its size learned), by its key and hash.
+    captions: HashMap<CaptionKey, SharedString>,
     /// Those that would not decode.
     failed: HashMap<u64, Refusal>,
     /// Decodes under way (hash, viewer's).
     flight: HashSet<(u64, bool)>,
     tick: u64,
+    /// The frame being drawn (one a window draw: [`Store::frame`]).
+    frame: u64,
     /// Let go of: their atlas tiles go next ([`Store::take_gone`]).
     gone: Vec<Arc<RenderImage>>,
     /// Tests: decodes asked.
     pub(crate) asked: u64,
+    pins: Vec<Arc<str>>,
 }
 
 impl Store {
@@ -515,52 +633,112 @@ impl Store {
         (w.div_ceil(STEP) * STEP, h.max(1))
     }
 
-    /// Slot `s`'s source kept for when the daemon retires it.
-    pub(crate) fn keep(&mut self, s: &Slot) {
-        let Some((data, hash)) = s.data() else { return };
-        let key = &s.key;
-        self.tick += 1;
-        if let Some(k) = self.kept.get_mut(key) {
-            k.used = self.tick;
-            if k.hash == hash {
-                return;
-            }
-            self.kept_bytes -= k.data.len();
-            (k.data, k.hash, k.dims, k.bytes) = (data.clone(), hash, s.dims, s.bytes);
-            self.kept_bytes += data.len();
-        } else {
-            self.kept.insert(key.clone(), Kept { data: data.clone(), hash, dims: s.dims, bytes: s.bytes, used: self.tick });
-            self.kept_bytes += data.len();
+    /// The box a viewer decodes for: what it draws (`shown`, logical px)
+    /// at `scale`, each way a step up, at most [`FULL_EDGE`], and at most
+    /// its share of [`VIEWER_BYTES`] with `viewers` on screen (made
+    /// smaller, its aspect kept).
+    pub(crate) fn viewer_box(shown: (f32, f32), scale: f32, viewers: usize) -> (u32, u32) {
+        let _ = (shown, scale, viewers);
+        if FULL_EDGE > 0 {
+            return (FULL_EDGE, FULL_EDGE);
         }
+        let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
+        let (w, h) = (step(shown.0), step(shown.1));
+        let share = (VIEWER_BYTES / viewers.max(1)) as f64;
+        let bytes = f64::from(w) * f64::from(h) * 4.;
+        if bytes <= share {
+            return (w, h);
+        }
+        let k = (share / bytes).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    /// A window draw begins: what it draws is drawn in this frame (what the
+    /// last frame drew is never let go: it would decode again next frame).
+    pub(crate) fn frame(&mut self) {
+        self.frame += 1;
+        self.viewing.clear();
+    }
+
+    /// Slot `s`'s source kept for when it goes from the history, by its
+    /// hash (`tabs`: the images image tabs show, asked only if one must go
+    /// to make room: theirs go last). One over [`KEEP_BYTES`] is never kept.
+    pub(crate) fn keep(&mut self, s: &Slot, tabs: impl FnOnce() -> HashSet<u64>) {
+        let Some((data, hash)) = s.data() else { return };
+        self.tick += 1;
+        if let Some(k) = self.kept.get_mut(&hash) {
+            k.used = self.tick;
+            return;
+        }
+        self.pins.push(data.clone());
+        self.kept.insert(hash, Kept { data: data.clone(), dims: s.dims, bytes: s.bytes, used: self.tick });
+        self.kept_bytes += data.len();
+        if self.kept_bytes <= KEEP_BYTES {
+            return;
+        }
+        let tabs = tabs();
         while self.kept_bytes > KEEP_BYTES && self.kept.len() > 1 {
-            let Some(old) = self.kept.iter().filter(|(k, _)| *k != key).min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone()) else { break };
-            if let Some(v) = self.kept.remove(&old) {
-                self.kept_bytes -= v.data.len();
-            }
+            let old =
+                self.kept.iter().filter(|(h, _)| **h != hash).min_by_key(|(h, k)| (tabs.contains(h) && false, k.used)).map(|(h, _)| *h);
+            let Some(v) = old.and_then(|h| self.kept.remove(&h)) else { break };
+            self.kept_bytes -= v.data.len();
         }
     }
 
-    /// Slot `s` as this desk has it: itself if its source is here; a
-    /// retired one with the source kept for it (its size and bytes as its
-    /// row said); `None`: retired and not kept.
-    pub(crate) fn resolve(&self, s: &Slot) -> Option<Slot> {
+    /// Image `hash`'s source, if this desk keeps it (an image tab's).
+    pub(crate) fn source(&self, hash: u64) -> Option<Arc<str>> {
+        self.kept.get(&hash).map(|k| k.data.clone())
+    }
+
+    /// Slot `s` as this desk has it: itself if its source is here (its size
+    /// as a decode found it, if its header did not say); one gone with the
+    /// source of the image that was there kept (its size and bytes as its
+    /// row said); `None`: gone and not kept. A caption it needs is made
+    /// once.
+    pub(crate) fn resolve(&mut self, s: &Slot) -> Option<Slot> {
         match &s.what {
-            What::Omitted => self.kept.get(&s.key).map(|k| {
-                Slot { what: What::Data { data: k.data.clone(), hash: k.hash }, dims: k.dims, bytes: k.bytes, ..s.clone() }.captioned()
-            }),
+            What::Gone { was: Some(h), .. } => {
+                let k = self.kept.get(h)?;
+                let (data, dims, bytes) = (k.data.clone(), k.dims.or_else(|| self.learned.get(h).copied()), k.bytes);
+                let r = Slot { what: What::Data { data, hash: *h }, dims, bytes, ..s.clone() };
+                Some(self.captioned(r))
+            }
+            What::Gone { .. } => None,
+            What::Data { hash, .. } if s.dims.is_none() => match self.learned.get(hash) {
+                Some(d) => Some(self.captioned(Slot { dims: Some(*d), ..s.clone() })),
+                None => Some(s.clone()),
+            },
             _ => Some(s.clone()),
         }
     }
 
-    /// Image `hash` drawn in `target`: the one kept (at whatever size),
-    /// and whether to decode it for `target` (none kept for it, none under
-    /// way, it did not fail).
+    /// `r` with its caption, made once for its key and hash.
+    fn captioned(&mut self, mut r: Slot) -> Slot {
+        let Some((_, hash)) = r.data() else { return r };
+        if self.captions.len() > NOTES_MAX {
+            self.captions.clear();
+        }
+        let key = (r.key.clone(), hash, r.dims);
+        r.caption = match self.captions.get(&key) {
+            Some(c) => c.clone(),
+            None => {
+                let c = r.make_caption();
+                self.captions.insert(key, c.clone());
+                c
+            }
+        };
+        r
+    }
+
+    /// Image `hash` drawn in `target`: the one kept (at whatever size), and
+    /// whether to decode it for `target` (the one kept is too small for it,
+    /// none under way, it did not fail).
     pub(crate) fn thumb(&mut self, hash: u64, target: (u32, u32)) -> (Option<Arc<RenderImage>>, bool) {
         self.tick += 1;
-        let tick = self.tick;
+        let (tick, frame) = (self.tick, self.frame);
         let have = self.thumbs.get_mut(&hash).map(|t| {
-            t.used = tick;
-            (t.image.clone(), t.target == target)
+            (t.used, t.frame) = (tick, frame);
+            (t.image.clone(), t.serves(target))
         });
         let want = !have.as_ref().is_some_and(|h| h.1) && !self.failed.contains_key(&hash) && !self.flight.contains(&(hash, false));
         (have.map(|h| h.0), want)
@@ -580,32 +758,48 @@ impl Store {
         self.flight.insert((hash, full))
     }
 
-    /// An inline decode landed.
-    pub(crate) fn landed(&mut self, hash: u64, target: (u32, u32), r: Result<Decoded, Refusal>) {
+    /// A decode found image `hash`'s size: kept if its header did not say
+    /// it (`sized`). Whether that is news.
+    fn learn(&mut self, hash: u64, source: (u32, u32), sized: bool) -> bool {
+        if sized || source.0 > 0 || self.learned.get(&hash) == Some(&source) {
+            return false;
+        }
+        if self.learned.len() > NOTES_MAX {
+            self.learned.clear();
+        }
+        self.learned.insert(hash, source);
+        true
+    }
+
+    /// An inline decode landed (`sized`: its row knew its size). The larger
+    /// of it and the one kept stays: a smaller place never makes it
+    /// smaller. Whether it found a size its row did not know.
+    pub(crate) fn landed(&mut self, hash: u64, sized: bool, r: Result<Decoded, Refusal>) -> bool {
         self.flight.remove(&(hash, false));
         self.tick += 1;
-        match r {
-            Ok(d) => {
-                if let Some(old) = self.thumbs.remove(&hash) {
-                    self.thumb_bytes -= old.bytes;
-                    self.gone.push(old.image);
-                }
-                self.thumb_bytes += d.bytes;
-                self.thumbs.insert(hash, Thumb { image: d.image, target, bytes: d.bytes, used: self.tick });
-                while self.thumb_bytes > THUMB_BYTES && self.thumbs.len() > 1 {
-                    let Some(old) = self.thumbs.iter().filter(|(h, _)| **h != hash).min_by_key(|(_, t)| t.used).map(|(h, _)| *h) else {
-                        break;
-                    };
-                    if let Some(t) = self.thumbs.remove(&old) {
-                        self.thumb_bytes -= t.bytes;
-                        self.gone.push(t.image);
-                    }
-                }
-            }
+        let d = match r {
+            Ok(d) => d,
             Err(e) => {
                 self.failed.insert(hash, e);
+                return false;
             }
+        };
+        let news = self.learn(hash, d.source, sized);
+        if let Some(old) = self.thumbs.remove(&hash) {
+            self.thumb_bytes -= old.bytes;
+            self.gone.push(old.image);
         }
+        self.thumb_bytes += d.bytes;
+        self.thumbs.insert(hash, Pic::new(d, self.tick, self.frame));
+        // Least recently drawn first; never what the last frame drew.
+        while self.thumb_bytes > THUMB_BYTES {
+            let frame = self.frame;
+            let old = self.thumbs.iter().filter(|(h, t)| **h != hash && t.frame <= frame).min_by_key(|(_, t)| t.used).map(|(h, _)| *h);
+            let Some(t) = old.and_then(|h| self.thumbs.remove(&h)) else { break };
+            self.thumb_bytes -= t.bytes;
+            self.gone.push(t.image);
+        }
+        news
     }
 
     /// Image `hash` decoded for a row, at whatever size (the viewer's
@@ -614,35 +808,55 @@ impl Store {
         self.thumbs.get(&hash).map(|t| t.image.clone())
     }
 
-    /// The viewer's whole image `hash`, and whether to decode it.
-    pub(crate) fn full(&self, hash: u64) -> (Option<Arc<RenderImage>>, bool) {
-        let have = self.full.get(&hash).cloned();
-        let want = have.is_none() && !self.failed.contains_key(&hash) && !self.flight.contains(&(hash, true));
-        (have, want)
+    /// A viewer draws image `hash` in `target` ([`Store::viewer_box`]): the
+    /// one decoded for it, else a stand-in (another viewer's, a row's), and
+    /// whether to decode it for `target`.
+    pub(crate) fn full(&mut self, hash: u64, target: (u32, u32)) -> (Option<Arc<RenderImage>>, bool) {
+        self.viewing.insert((hash, target));
+        let frame = self.frame;
+        if let Some(p) = self.full.get_mut(&(hash, target)) {
+            p.frame = frame;
+            return (Some(p.image.clone()), false);
+        }
+        let stand_in = self.full.iter().filter(|((h, _), _)| *h == hash).max_by_key(|(_, p)| p.area()).map(|(_, p)| p.image.clone());
+        let want = !self.failed.contains_key(&hash) && !self.flight.contains(&(hash, true));
+        (stand_in.or_else(|| self.any_thumb(hash)), want)
     }
 
-    /// The viewer's decode landed (kept only if a viewer still wants it).
-    pub(crate) fn landed_full(&mut self, hash: u64, r: Result<Decoded, Refusal>, wanted: bool) {
+    /// The viewer's decode for `target` landed: kept only if a viewer on
+    /// screen still asks for it, and every other viewer's image no viewer
+    /// asks for goes. Whether it found a size its tab did not know.
+    pub(crate) fn landed_full(&mut self, hash: u64, target: (u32, u32), sized: bool, r: Result<Decoded, Refusal>) -> bool {
         self.flight.remove(&(hash, true));
-        match r {
-            Ok(d) if wanted => {
-                if let Some(old) = self.full.insert(hash, d.image) {
-                    self.gone.push(old);
-                }
-            }
-            Ok(d) => self.gone.push(d.image),
+        self.tick += 1;
+        let d = match r {
+            Ok(d) => d,
             Err(e) => {
                 self.failed.insert(hash, e);
+                return false;
             }
+        };
+        let news = self.learn(hash, d.source, sized);
+        if self.viewing.contains(&(hash, target)) {
+            self.full_bytes += d.bytes;
+            if let Some(old) = self.full.insert((hash, target), Pic::new(d, self.tick, self.frame)) {
+                self.full_bytes -= old.bytes;
+                self.gone.push(old.image);
+            }
+        } else {
+            self.gone.push(d.image);
         }
+        self.retain_full();
+        news
     }
 
-    /// The viewer's images no viewer on screen shows go.
-    pub(crate) fn retain_full(&mut self, shown: &HashSet<u64>) {
-        let drop: Vec<u64> = self.full.keys().filter(|h| !shown.contains(h)).copied().collect();
-        for h in drop {
-            if let Some(i) = self.full.remove(&h) {
-                self.gone.push(i);
+    /// The viewers' images no viewer on screen asked for in the last frame go.
+    pub(crate) fn retain_full(&mut self) {
+        let drop: Vec<(u64, (u32, u32))> = self.full.keys().filter(|k| !self.viewing.contains(k)).copied().collect();
+        for k in drop {
+            if let Some(p) = self.full.remove(&k) {
+                self.full_bytes -= p.bytes;
+                self.gone.push(p.image);
             }
         }
     }
@@ -652,10 +866,24 @@ impl Store {
         std::mem::take(&mut self.gone)
     }
 
-    /// Decoded inline images' bytes, viewer's bytes, sources kept's bytes, and how many decodes are under way.
+    /// Decoded inline images' bytes, viewers' bytes, sources kept's bytes,
+    /// and how many decodes are under way.
     pub(crate) fn sizes(&self) -> (usize, usize, usize, usize) {
-        let full = self.full.values().map(|i| i.as_bytes(0).map_or(0, <[u8]>::len)).sum();
-        (self.thumb_bytes, full, self.kept_bytes, self.flight.len())
+        (self.thumb_bytes, self.full_bytes, self.kept_bytes, self.flight.len())
+    }
+
+    /// Tests: the bytes each map holds, counted again from what it holds
+    /// (its images' pixels, its sources' base64), and its images' sizes.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (usize, usize, usize) {
+        let px = |p: &Pic| p.image.as_bytes(0).map_or(0, <[u8]>::len);
+        (self.thumbs.values().map(px).sum(), self.full.values().map(px).sum(), self.kept.values().map(|k| k.data.len()).sum())
+    }
+
+    /// Tests: the viewers' images kept (hash, box, size decoded).
+    #[cfg(test)]
+    pub(crate) fn fulls(&self) -> Vec<(u64, Px, Px)> {
+        self.full.iter().map(|((h, b), p)| (*h, *b, p.size)).collect()
     }
 
     /// Tests: decoded inline images kept.
@@ -695,7 +923,7 @@ impl AppView {
             .map(|s| {
                 let r = {
                     let mut store = self.images.borrow_mut();
-                    store.keep(s);
+                    store.keep(s, || self.image_tab_hashes());
                     store.resolve(s)
                 };
                 let line = match &r {
@@ -729,7 +957,7 @@ impl AppView {
                 let target = Store::box_for((w, h), self.scale);
                 let (have, want) = self.images.borrow_mut().thumb(hash, target);
                 if want && self.images.borrow_mut().start(hash, false) {
-                    self.decode_thumb(data.clone(), hash, target, cx);
+                    self.decode_thumb(data.clone(), hash, target, r.dims.is_some(), cx);
                 }
                 have
             });
@@ -765,18 +993,57 @@ impl AppView {
         out
     }
 
-    /// Decode image `hash` for `target` off the UI thread; it lands, its
-    /// row draws (and asks for the next).
-    fn decode_thumb(&self, data: Arc<str>, hash: u64, target: (u32, u32), cx: &Context<Self>) {
+    /// Decode image `hash` for `target` off the UI thread (`sized`: its
+    /// row knows its size); it lands, its row draws (and asks for the
+    /// next). A size its row did not know: the rows showing it are
+    /// measured again, once.
+    fn decode_thumb(&self, data: Arc<str>, hash: u64, target: (u32, u32), sized: bool, cx: &Context<Self>) {
         cx.spawn(async move |this, cx| {
             let r = cx.background_spawn(async move { decode(&data, target) }).await;
             let _ = this.update(cx, |v, cx| {
-                v.images.borrow_mut().landed(hash, target, r);
+                if v.images.borrow_mut().landed(hash, sized, r) {
+                    v.remeasure_images(hash);
+                }
                 v.drop_gone(None, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// The rows that draw image `hash` with no size of their own are
+    /// measured again (a decode found it).
+    fn remeasure_images(&mut self, hash: u64) {
+        let shows = |s: &Slot| {
+            s.dims.is_none()
+                && match &s.what {
+                    What::Data { hash: h, .. } => *h == hash,
+                    What::Gone { was, .. } => *was == Some(hash),
+                    _ => false,
+                }
+        };
+        for pane in self.panes.iter_mut() {
+            for (ix, d) in pane.disp.iter().enumerate() {
+                let end = match d.kind {
+                    crate::turns::Kind::Summary { end, .. } => end,
+                    _ => d.item + 1,
+                };
+                let rows = pane.rows.get(d.item..end.max(d.item)).unwrap_or_default();
+                if rows.iter().any(|r| r.images.as_deref().is_some_and(|s| s.iter().any(shows))) {
+                    pane.list.remeasure_items(ix..ix + 1);
+                }
+            }
+        }
+    }
+
+    /// The images every image tab shows (open in any pane, on screen or
+    /// not), by hash.
+    pub(crate) fn image_tab_hashes(&self) -> HashSet<u64> {
+        self.panes
+            .iter()
+            .flat_map(|p| if p.id == self.panes.cur.id { self.model.tabs.iter() } else { p.parked.tabs.iter() })
+            .filter_map(|t| t.image.as_ref().map(|i| i.hash))
+            .collect()
     }
 
     /// The images let go of leave every window's atlas (`window`: the one
@@ -789,11 +1056,13 @@ impl AppView {
     }
 
     /// Open slot `s`'s image in the image tab, or (`own`) a tab of its own.
+    /// The tab owns no source: it shows what this desk keeps of it.
     pub(crate) fn open_image(&mut self, s: &Slot, own: bool, cx: &mut Context<Self>) {
-        let Some(r) = self.images.borrow().resolve(s) else { return };
+        let Some(r) = self.images.borrow_mut().resolve(s) else { return };
         let Some((data, hash)) = r.data() else { return };
+        self.images.borrow_mut().keep(&r, || self.image_tab_hashes());
         let label = r.name.rsplit(['/', '\\']).find(|l| !l.is_empty()).unwrap_or("Image").to_string();
-        let tab = ImageTab { key: r.key.clone(), hash, data: data.clone(), dims: r.dims, caption: r.caption.to_string(), own };
+        let tab = ImageTab { key: r.key.clone(), hash, data: Arc::downgrade(data), dims: r.dims, caption: r.caption.to_string(), own };
         if self.model.tabs.open_image(tab, &label) {
             self.model.rail_gen += 1;
             self.reconcile(None);
@@ -802,36 +1071,37 @@ impl AppView {
     }
 
     /// The image tab on screen in this pane (`w` × `h`, logical px): its
-    /// caption over its image, the image whole (at most [`FULL_EDGE`]),
-    /// a pixel a pixel, scaled down to fit and never up. Until it is
-    /// decoded, its inline image stretched to that size, else a
-    /// placeholder.
+    /// caption over its image, the image a pixel a pixel, scaled down to
+    /// fit and never up, decoded at that size ([`Store::viewer_box`]: at
+    /// most [`FULL_EDGE`], its share of [`VIEWER_BYTES`]). Until it is
+    /// decoded, a stand-in stretched to that size, else a placeholder. Its
+    /// source gone from this desk and never decoded: one line.
     pub(crate) fn render_viewer(&self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
         let Some(t) = self.model.tabs.visible().and_then(|t| t.image.clone()) else { return div().into_any_element() };
         let pad = 16.;
         let cap_h = m.mono_line + 8.;
-        let (full, want) = self.images.borrow().full(t.hash);
-        if want && self.images.borrow_mut().start(t.hash, true) {
-            self.decode_full(t.data.clone(), t.hash, cx);
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), w - 2. * pad, h - cap_h - 2. * pad);
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let target = Store::viewer_box((iw, ih), self.scale, viewers);
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        let source = t.data.upgrade().or_else(|| self.images.borrow().source(t.hash));
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
         }
         let failed = self.images.borrow().failed(t.hash);
-        let pic = full.or_else(|| self.images.borrow().any_thumb(t.hash));
-        let dims = t
-            .dims
-            .or_else(|| {
-                pic.as_ref().map(|i| {
-                    let s = i.size(0);
-                    (s.width.0 as u32, s.height.0 as u32)
-                })
-            })
-            .unwrap_or(UNKNOWN);
-        let (iw, ih) = fit(dims, w - 2. * pad, h - cap_h - 2. * pad);
         let key = t.key.clone();
         let body = match (failed, pic) {
             (Some(e), _) => mono(e.words(), m.meta, p.dim).into_any_element(),
             (None, Some(i)) => {
                 img(i).object_fit(ObjectFit::Fill).w(px(iw)).h(px(ih)).debug_selector(move || format!("viewer {key}")).into_any_element()
             }
+            (None, None) if source.is_none() => mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                .debug_selector(move || format!("viewer-line {key}"))
+                .into_any_element(),
             (None, None) => div().w(px(iw)).h(px(ih)).bg(p.well).debug_selector(move || format!("viewer-wait {key}")).into_any_element(),
         };
         v_flex()
@@ -850,13 +1120,14 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Decode the viewer's image whole, off the UI thread.
-    fn decode_full(&self, data: Arc<str>, hash: u64, cx: &Context<Self>) {
+    /// Decode the viewer's image for `target`, off the UI thread.
+    fn decode_full(&self, data: Arc<str>, hash: u64, target: (u32, u32), sized: bool, cx: &Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let r = cx.background_spawn(async move { decode(&data, (FULL_EDGE, FULL_EDGE)) }).await;
+            let r = cx.background_spawn(async move { decode(&data, target) }).await;
             let _ = this.update(cx, |v, cx| {
-                let wanted = v.image_tabs_shown().contains(&hash);
-                v.images.borrow_mut().landed_full(hash, r, wanted);
+                if v.images.borrow_mut().landed_full(hash, target, sized, r) {
+                    v.remeasure_images(hash);
+                }
                 v.drop_gone(None, cx);
                 cx.notify();
             });
@@ -864,16 +1135,16 @@ impl AppView {
         .detach();
     }
 
-    /// The images the image tabs on screen show (by hash).
+    /// Tests: the images the image tabs on screen show (by hash).
+    #[cfg(test)]
     pub(crate) fn image_tabs_shown(&self) -> HashSet<u64> {
         self.tabs_on_screen().filter_map(|t| t.visible()?.image.as_ref().map(|i| i.hash)).collect()
     }
 
-    /// The viewer's images no image tab on screen shows go (after a frame
-    /// that changed what is on screen: [`AppView::view_shown`]).
+    /// The viewers' images no viewer on screen drew in the last frame go
+    /// (after a frame that changed what is on screen: [`AppView::view_shown`]).
     pub(crate) fn release_viewer(&self, window: Option<&mut Window>, cx: &mut App) {
-        let shown = self.image_tabs_shown();
-        self.images.borrow_mut().retain_full(&shown);
+        self.images.borrow_mut().retain_full();
         self.drop_gone(window, cx);
     }
 }
@@ -886,9 +1157,11 @@ mod tests {
 
     use gpui_kit::RenderImage;
 
+    use synaps_client::transcript::Gone;
+
     use super::{
-        Decoded, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, What, b64, b64_encode, decode, fit, head,
-        head_b64, size_words, slots, strip, summary,
+        Decoded, FULL_EDGE, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, VIEWER_BYTES, What, b64,
+        b64_encode, decode, fit, head, head_b64, inside, size_words, slots, strip, summary,
     };
 
     fn png(w: u32, h: u32) -> Vec<u8> {
@@ -905,8 +1178,95 @@ mod tests {
     }
 
     fn fake(w: u32, h: u32) -> Decoded {
+        fake_of(w, h, (w, h))
+    }
+
+    /// A decode `w` × `h` of a source `source` big.
+    fn fake_of(w: u32, h: u32, source: (u32, u32)) -> Decoded {
         let rgba = image::RgbaImage::new(w, h);
-        Decoded { image: Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])), size: (w, h), bytes: (w * h * 4) as usize }
+        Decoded { image: Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])), size: (w, h), source, bytes: (w * h * 4) as usize }
+    }
+
+    /// A slot of source `data` (its hash `hash`), keyed `key`.
+    fn data_slot(key: &str, hash: u64, data: Arc<str>, dims: Option<(u32, u32)>) -> Slot {
+        let bytes = Some(data.len() as u64);
+        Slot { key: key.into(), what: What::Data { data, hash }, dims, bytes, name: "x".into(), caption: "".into() }.captioned()
+    }
+
+    fn gone_slot(key: &str, why: Gone, was: Option<u64>) -> Slot {
+        Slot { key: key.into(), what: What::Gone { why, was }, dims: None, bytes: None, name: "x".into(), caption: "".into() }
+    }
+
+    // ── WebP's chunks, as the tests build them ──
+
+    fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = tag.to_vec();
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn le24(v: u32) -> [u8; 3] {
+        let b = v.to_le_bytes();
+        [b[0], b[1], b[2]]
+    }
+
+    fn riff(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = chunks.concat();
+        let mut out = b"RIFF".to_vec();
+        out.extend((4 + body.len() as u32).to_le_bytes());
+        out.extend(b"WEBP");
+        out.extend(body);
+        out
+    }
+
+    /// An extended header: `flags` (0x02 animated, 0x10 alpha), its canvas.
+    fn vp8x(flags: u8, w: u32, h: u32) -> Vec<u8> {
+        let mut b = vec![flags, 0, 0, 0];
+        b.extend(le24(w - 1));
+        b.extend(le24(h - 1));
+        chunk(b"VP8X", &b)
+    }
+
+    fn anim() -> Vec<u8> {
+        chunk(b"ANIM", &[0, 0, 0, 0, 0, 0])
+    }
+
+    fn anmf(x: u32, y: u32, w: u32, h: u32, inner: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(le24(x / 2));
+        b.extend(le24(y / 2));
+        b.extend(le24(w - 1));
+        b.extend(le24(h - 1));
+        b.extend(le24(100));
+        b.push(0);
+        b.extend(inner.concat());
+        chunk(b"ANMF", &b)
+    }
+
+    /// A lossy keyframe's first bytes saying `w` × `h` (as `tag`), and no more.
+    fn lossy_as(tag: &[u8; 4], w: u32, h: u32) -> Vec<u8> {
+        let mut b = vec![0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a];
+        b.extend((w as u16).to_le_bytes());
+        b.extend((h as u16).to_le_bytes());
+        chunk(tag, &b)
+    }
+
+    fn lossy(w: u32, h: u32) -> Vec<u8> {
+        lossy_as(b"VP8 ", w, h)
+    }
+
+    /// A real lossless bitstream of a `w` × `h` picture (its `VP8L` chunk).
+    fn lossless(w: u32, h: u32) -> Vec<u8> {
+        let rgba = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 40) as u8, (y * 40) as u8, 90, 255]));
+        let mut out = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut out).encode(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8).unwrap();
+        let at = out.windows(4).position(|c| c == b"VP8L").expect("a lossless chunk");
+        let len = u32::from_le_bytes(out[at + 4..at + 8].try_into().unwrap()) as usize;
+        out[at..at + 8 + len + (len & 1)].to_vec()
     }
 
     #[test]
@@ -1023,24 +1383,84 @@ mod tests {
         assert_eq!(each.bytes, 4 << 20);
         for h in 0..16u64 {
             assert!(s.start(h, false));
-            s.landed(h, (1024, 1024), Ok(fake(1024, 1024)));
+            s.landed(h, true, Ok(fake_of(1024, 1024, (4096, 4096))));
         }
         assert_eq!(s.thumbs(), 16);
         assert!(s.take_gone().is_empty());
-        // Drawn again: 0 is the most recent.
+        // The next frame draws 0 again: it is the most recent.
+        s.frame();
         let (have, want) = s.thumb(0, (1024, 1024));
         assert!(have.is_some() && !want, "kept at its box: nothing to decode");
-        s.landed(16, (1024, 1024), Ok(fake(1024, 1024)));
+        s.landed(16, true, Ok(fake(1024, 1024)));
         assert_eq!(s.thumbs(), 16);
         assert!(s.thumb(1, (1024, 1024)).0.is_none(), "the least recent went");
         assert!(s.thumb(0, (1024, 1024)).0.is_some(), "the one drawn again stayed");
         assert_eq!(s.take_gone().len(), 1, "its atlas tile goes");
         assert!(s.sizes().0 <= THUMB_BYTES);
-        // Another box: what it has is drawn meanwhile, and it decodes again.
+        assert_eq!(s.held().0, s.sizes().0, "its count is what it holds");
+        // A smaller place: the one kept serves it, and nothing decodes.
         let (have, want) = s.thumb(0, (512, 512));
+        assert!(have.is_some() && !want);
+        // A bigger one: drawn meanwhile, decoded again; the old size's tile goes.
+        let (have, want) = s.thumb(0, (2048, 2048));
         assert!(have.is_some() && want);
-        s.landed(0, (512, 512), Ok(fake(512, 512)));
-        assert_eq!(s.take_gone().len(), 1, "the old size's tile goes");
+        s.landed(0, true, Ok(fake_of(2048, 2048, (4096, 4096))));
+        assert_eq!(s.take_gone().len(), 1 + 3, "the old size's tile, and three least recent to make room");
+        assert!(s.sizes().0 <= THUMB_BYTES);
+    }
+
+    /// Shady #155 P2-01: one image in two places at two sizes is decoded
+    /// for the larger, which serves both; a smaller place never makes it
+    /// smaller, so drawing both again asks nothing.
+    #[test]
+    fn one_image_in_two_places_is_decoded_once_for_the_larger() {
+        let mut s = Store::default();
+        let (small, big) = ((256, 144), (640, 360));
+        let src = (1280, 720);
+        assert!(s.thumb(5, small).1);
+        assert!(s.start(5, false));
+        s.landed(5, true, Ok(fake_of(256, 144, src)));
+        assert!(!s.thumb(5, small).1, "the small place is served");
+        assert!(s.thumb(5, big).1, "the big one is not");
+        assert!(s.start(5, false));
+        s.landed(5, true, Ok(fake_of(640, 360, src)));
+        for _ in 0..3 {
+            s.frame();
+            assert!(!s.thumb(5, small).1 && !s.thumb(5, big).1, "both served by the larger: nothing more to decode");
+        }
+        // A smaller decode landing late leaves the larger.
+        s.landed(5, true, Ok(fake_of(256, 144, src)));
+        assert!(!s.thumb(5, big).1);
+        assert_eq!(s.sizes().0, 640 * 360 * 4);
+        // A source smaller than both places: decoded whole, it serves any.
+        s.landed(6, true, Ok(fake_of(40, 30, (40, 30))));
+        assert!(!s.thumb(6, (128, 30)).1 && !s.thumb(6, (4096, 4096)).1);
+        assert_eq!(inside((1280, 720), (640, 320)), (569, 320));
+        assert_eq!(inside((40, 30), (640, 320)), (40, 30), "never up");
+    }
+
+    /// What the last frame drew is never let go to make room: it would be
+    /// asked again next frame.
+    #[test]
+    fn what_the_last_frame_drew_stays() {
+        let mut s = Store::default();
+        s.frame();
+        for h in 0..16u64 {
+            s.landed(h, true, Ok(fake(1024, 1024)));
+            assert!(s.thumb(h, (1024, 1024)).0.is_some());
+        }
+        // All sixteen drawn this frame: a seventeenth goes over the cap
+        // rather than take one of them.
+        s.landed(16, true, Ok(fake(1024, 1024)));
+        assert_eq!(s.thumbs(), 17);
+        assert!(s.take_gone().is_empty());
+        // The next frame draws only 16: the least recent of the rest go.
+        s.frame();
+        assert!(s.thumb(16, (1024, 1024)).0.is_some());
+        s.landed(17, true, Ok(fake(1024, 1024)));
+        assert!(s.sizes().0 <= THUMB_BYTES);
+        assert_eq!(s.take_gone().len(), 2);
+        assert!(s.thumb(16, (1024, 1024)).0.is_some() && s.thumb(17, (1024, 1024)).0.is_some());
     }
 
     #[test]
@@ -1049,75 +1469,169 @@ mod tests {
         assert!(s.start(1, false) && s.start(2, false));
         assert!(!s.start(3, false), "two under way");
         assert!(!s.thumb(1, (64, 64)).1, "under way: not asked again");
-        s.landed(1, (64, 64), Err(Refusal::Corrupt));
+        s.landed(1, true, Err(Refusal::Corrupt));
         assert_eq!(s.failed(1), Some(Refusal::Corrupt));
         assert!(!s.thumb(1, (64, 64)).1, "failed: never asked again");
         assert!(s.start(3, false), "a place freed");
         assert_eq!(s.asked, 3);
     }
 
+    /// Shady #155 P2-02: sources are kept by their hash under their cap,
+    /// strictly: one over it is never kept, and an image tab's go last.
     #[test]
     fn sources_are_kept_under_their_cap() {
         let mut s = Store::default();
-        let slot = |n: u32, len: usize| {
-            let data: Arc<str> = Arc::from("A".repeat(len));
-            Slot {
-                key: format!("t{n}#0").into(),
-                what: What::Data { hash: u64::from(n), data },
-                dims: Some((10, 10)),
-                bytes: Some(len as u64),
-                name: "x".into(),
-                caption: "".into(),
-            }
-        };
-        let omitted = |n: u32| Slot {
-            key: format!("t{n}#0").into(),
-            what: What::Omitted,
-            dims: None,
-            bytes: None,
-            name: "x".into(),
-            caption: "".into(),
-        };
+        let src = |n: u32, len: usize| data_slot(&format!("t{n}#0"), u64::from(n), Arc::from("A".repeat(len)), Some((10, 10)));
+        let none = HashSet::new;
         for n in 0..4 {
-            s.keep(&slot(n, 10 << 20));
+            s.keep(&src(n, 10 << 20), none);
         }
         assert!(s.sizes().2 <= KEEP_BYTES);
-        assert!(s.resolve(&omitted(0)).is_none(), "the least recent went");
-        let r = s.resolve(&omitted(3)).expect("kept");
+        assert_eq!(s.held().2, s.sizes().2);
+        assert!(s.source(0).is_none(), "the least recent went");
+        let r = s.resolve(&gone_slot("t3#0", Gone::Retired, Some(3))).expect("kept");
         assert_eq!((r.data().map(|d| d.1), r.dims, r.bytes), (Some(3), Some((10, 10)), Some(10 << 20)), "as its row said");
         assert_eq!(r.caption.as_ref(), "10×10 · 10.0 MB · x", "its caption, made as it is resolved");
         assert!(r.line(true).is_none());
-        assert_eq!(omitted(9).line(false).as_deref(), Some("image no longer in context · x"));
-        // Kept again unchanged: nothing moves.
+        // Kept again: nothing moves.
         let before = s.sizes().2;
-        s.keep(&slot(3, 10 << 20));
+        s.keep(&src(3, 10 << 20), none);
         assert_eq!(s.sizes().2, before);
-        // Its key with another source (a user's message rewritten in its
-        // place): the new one is kept, never the old.
-        let other = Slot { what: What::Data { hash: 77, data: Arc::from("B".repeat(1 << 20)) }, ..slot(3, 10 << 20) };
-        s.keep(&other);
-        assert_eq!(s.resolve(&omitted(3)).and_then(|r| r.data().map(|d| d.1)), Some(77));
-        assert_eq!(s.sizes().2, before - (10 << 20) + (1 << 20), "its bytes, the new source's");
+        // One over the cap: never kept, and nothing goes for it.
+        let huge = src(9, KEEP_BYTES + 1);
+        s.keep(&huge, none);
+        assert!(s.source(9).is_none());
+        assert_eq!(s.sizes().2, before);
+        // A tab's source goes last: the others first, then it, but never
+        // past the cap.
+        let mut s = Store::default();
+        s.keep(&src(1, 12 << 20), none);
+        s.keep(&src(2, 12 << 20), none);
+        s.keep(&src(3, 12 << 20), || HashSet::from([1]));
+        assert!(s.source(1).is_some() && s.source(2).is_none(), "the tab's stayed though older");
+        s.keep(&src(4, KEEP_BYTES - (12 << 20) + 1), || HashSet::from([1]));
+        assert!(s.source(1).is_none(), "made room for at last");
+        assert!(s.sizes().2 <= KEEP_BYTES);
+        assert_eq!(s.held().2, s.sizes().2);
     }
 
+    /// Shady #155 P2-03: an image gone resolves to the image that was in
+    /// its place (its hash), only: never another kept under its key.
     #[test]
-    fn the_viewers_image_only_while_one_shows_it() {
+    fn an_image_gone_is_only_the_one_that_was_there() {
         let mut s = Store::default();
-        assert!(s.full(7).1);
+        s.keep(&data_slot("t#0", 1, Arc::from("AAAA"), Some((4, 3))), HashSet::new);
+        assert_eq!(s.resolve(&gone_slot("t#0", Gone::Retired, Some(1))).and_then(|r| r.data().map(|d| d.1)), Some(1));
+        assert!(s.resolve(&gone_slot("t#0", Gone::Retired, Some(2))).is_none(), "another image was there: not kept");
+        assert!(s.resolve(&gone_slot("t#0", Gone::Retired, None)).is_none(), "none known: not kept");
+        assert!(s.resolve(&gone_slot("t#0", Gone::Unsupported("file".into()), None)).is_none());
+        assert_eq!(
+            gone_slot("t#0", Gone::Retired, Some(2)).line(false).as_deref(),
+            Some("image omitted by history retention · x"),
+            "the daemon's reason, its words"
+        );
+    }
+
+    /// Shady #155 P2-05: a size a decode found (its header did not say it)
+    /// is the slot's from then on, its caption with it.
+    #[test]
+    fn a_size_past_the_header_is_learned() {
+        let mut s = Store::default();
+        let slot = data_slot("t#0", 4, Arc::from("AAAA"), None);
+        assert_eq!(s.resolve(&slot).unwrap().dims, None);
+        assert!(s.start(4, false));
+        assert!(s.landed(4, false, Ok(fake_of(100, 33, (300, 100)))), "news: its row did not know");
+        let r = s.resolve(&slot).unwrap();
+        assert_eq!(r.dims, Some((300, 100)));
+        assert_eq!(r.caption.as_ref(), "300×100 · 4 B · x");
+        assert!(!s.landed(4, false, Ok(fake_of(100, 33, (300, 100)))), "known: no news");
+        assert!(!s.landed(5, true, Ok(fake(8, 8))), "its row knew: nothing learned");
+        assert_eq!(s.resolve(&data_slot("u#0", 5, Arc::from("BBBB"), None)).unwrap().dims, None);
+    }
+
+    /// Shady #155 P2-02: each viewer decodes at most its share of the
+    /// viewers' cap, at the size it shows its image, a step up.
+    #[test]
+    fn viewers_share_their_cap() {
+        assert_eq!(Store::viewer_box((1280., 720.), 1., 1), (1280, 768), "a step up each way");
+        assert_eq!(Store::viewer_box((1300., 700.), 1., 1), (1536, 768), "within a step: one box");
+        assert_eq!(Store::viewer_box((5000., 5000.), 2., 1), (FULL_EDGE, FULL_EDGE), "at most an edge");
+        for n in 1..=9 {
+            let (w, h) = Store::viewer_box((4000., 2200.), 2., n);
+            assert!(w as usize * h as usize * 4 <= VIEWER_BYTES / n, "{n} viewers: {w}×{h}");
+        }
+        // The store keeps only what viewers on screen asked for last frame.
+        let mut s = Store::default();
+        s.frame();
+        let (a, b) = ((512, 512), (1024, 1024));
+        assert!(s.full(7, a).1);
         assert!(s.start(7, true));
-        assert!(!s.full(7).1, "under way");
-        s.landed_full(7, Ok(fake(64, 64)), true);
-        assert!(s.full(7).0.is_some());
-        s.retain_full(&HashSet::from([7]));
-        assert!(s.full(7).0.is_some());
-        s.retain_full(&HashSet::new());
-        assert!(s.full(7).0.is_none());
-        assert_eq!(s.take_gone().len(), 1, "its tile goes");
+        assert!(!s.full(7, a).1, "under way");
+        s.landed_full(7, a, true, Ok(fake(512, 512)));
+        assert!(s.full(7, a).0.is_some());
+        // Another size for it (its pane grew): its old one stands in until the new lands, then goes.
+        s.frame();
+        let (stand_in, want) = s.full(7, b);
+        assert!(stand_in.is_some() && want);
+        assert!(s.start(7, true));
+        s.landed_full(7, b, true, Ok(fake(1024, 1024)));
+        assert_eq!(s.fulls(), vec![(7, b, (1024, 1024))]);
+        assert_eq!(s.sizes().1, 1024 * 1024 * 4);
+        assert_eq!(s.held().1, s.sizes().1);
+        s.frame();
+        s.retain_full();
+        assert!(s.fulls().is_empty(), "no viewer drew it: it goes");
+        assert_eq!(s.sizes().1, 0);
+        assert_eq!(s.take_gone().len(), 2, "both tiles go");
         // Landed after its viewer went: let go at once.
         assert!(s.start(8, true));
-        s.landed_full(8, Ok(fake(8, 8)), false);
-        assert!(s.full(8).0.is_none());
+        s.landed_full(8, a, true, Ok(fake(8, 8)));
+        assert!(s.fulls().is_empty());
         assert_eq!(s.take_gone().len(), 1);
+    }
+
+    /// Shady #155 P1-01: a WebP whose frame says more than its canvas is
+    /// refused before any decoder sees it: nothing big is allocated.
+    #[test]
+    fn a_webp_frame_bigger_than_its_canvas_is_refused_before_its_decoder() {
+        crate::heap::mine();
+        let refused = |name: &str, file: Vec<u8>| {
+            let data = b64_encode(&file);
+            let (r, rise) = crate::heap::rise(|| decode(&data, (64, 64)));
+            assert_eq!(r.unwrap_err(), Refusal::Corrupt, "{name}");
+            assert!(rise < (1 << 20) as isize, "{name}: {rise} bytes at once");
+        };
+        // A 1×1 canvas round a 16,383 px lossy frame: static, animated, and
+        // as the chunk after an alpha chunk (read as lossy whatever it says).
+        refused("static", riff(&[vp8x(0, 1, 1), lossy(16383, 16383)]));
+        refused("animated", riff(&[vp8x(0x02, 1, 1), anim(), anmf(0, 0, 1, 1, &[lossy(16383, 16383)])]));
+        let alpha = chunk(b"ALPH", &[0, 255]);
+        refused("after alpha", riff(&[vp8x(0x12, 1, 1), anim(), anmf(0, 0, 1, 1, &[alpha, lossy_as(b"XYZW", 16383, 16383)])]));
+        // Small, but not the canvas or the frame: malformed.
+        refused("static lossless", riff(&[vp8x(0x10, 4, 4), lossless(8, 8)]));
+        refused("frame lossless", riff(&[vp8x(0x12, 4, 4), anim(), anmf(0, 0, 4, 4, &[lossless(8, 8)])]));
+        refused("frame outside", riff(&[vp8x(0x12, 4, 4), anim(), anmf(2, 0, 4, 4, &[lossless(4, 4)])]));
+        let mut cut = riff(&[vp8x(0x10, 4, 4), lossless(4, 4)]);
+        cut.truncate(cut.len() - 3);
+        refused("a chunk past the end", cut);
+        // Well formed: drawn, an animation's first frame.
+        let ok = |file: Vec<u8>| decode(&b64_encode(&file), (64, 64)).map(|d| (d.size, d.source));
+        assert_eq!(ok(riff(&[lossless(4, 4)])), Ok(((4, 4), (4, 4))), "simple");
+        assert_eq!(ok(riff(&[vp8x(0x10, 4, 4), lossless(4, 4)])), Ok(((4, 4), (4, 4))), "extended");
+        assert_eq!(ok(riff(&[vp8x(0x12, 4, 4), anim(), anmf(0, 0, 4, 4, &[lossless(4, 4)])])), Ok(((4, 4), (4, 4))), "animated");
+    }
+
+    /// Shady #155 P3-01: a panorama in a strip keeps its aspect.
+    #[test]
+    fn a_panorama_in_a_strip_keeps_its_aspect() {
+        let s = strip(&[(8192, 128), (8192, 128)], 700., MAX_H);
+        for (w, h) in &s {
+            assert!(*w <= 700., "{s:?}");
+            assert!((w / h - 64.).abs() < 64. * 0.1, "its aspect: {s:?}");
+        }
+        assert_eq!(s[0], (700., 11.));
+        let mixed = strip(&[(8192, 128), (400, 300)], 700., MAX_H);
+        assert!((mixed[0].0 / mixed[0].1 - 64.).abs() < 6.4 && (mixed[1].0 / mixed[1].1 - 4. / 3.).abs() < 0.05, "{mixed:?}");
     }
 
     #[test]
@@ -1157,5 +1671,13 @@ mod tests {
         let huge = Slot { what: What::Refused(Refusal::Huge(9000, 10)), ..s.clone() };
         assert_eq!(huge.line(false).as_deref(), Some("image too large to show: 9000×10 · ~/shots/a.png"));
         assert!(s.line(false).is_none(), "coming: its placeholder, no line");
+        // Shady #155 P2-06: an image gone says why, never more.
+        let gone = |why: Gone| Slot { what: What::Gone { why, was: None }, ..s.clone() }.line(false).map(|l| l.to_string());
+        assert_eq!(gone(Gone::Retired).as_deref(), Some("image omitted by history retention · ~/shots/a.png"));
+        assert_eq!(gone(Gone::Unsendable).as_deref(), Some("image omitted: over the image limits · ~/shots/a.png"));
+        assert_eq!(gone(Gone::Missing).as_deref(), Some("image not in the history · ~/shots/a.png"));
+        assert_eq!(gone(Gone::NoData).as_deref(), Some("image unavailable: its source has no data · ~/shots/a.png"));
+        assert_eq!(gone(Gone::Unsupported("file".into())).as_deref(), Some("image unavailable: unsupported source “file” · ~/shots/a.png"));
+        assert!(gone(Gone::Retired).is_some_and(|l| !l.contains("context")), "never a claim on the model's context");
     }
 }
