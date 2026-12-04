@@ -598,6 +598,23 @@ fn an_image_tab_owns_no_source(cx: &mut TestAppContext) {
     decoded(cx, w, &view);
     let hash = view.read_with(cx, |v, _| v.model.tabs.iter().find_map(|t| t.image.as_ref().map(|i| i.hash)).expect("its tab"));
     assert!(view.read_with(cx, |v, _| v.image_source(hash).is_some()), "its row has it");
+    // Not kept (another source as big as all this desk keeps, no frame
+    // between): found in its row's history.
+    let source = view.update(cx, |v, _| {
+        let big = images::Slot {
+            key: "big#0".into(),
+            what: images::What::Data { data: std::sync::Arc::from("B".repeat(images::KEEP_BYTES)), hash: 0xb17 },
+            dims: Some((1, 1)),
+            bytes: None,
+            name: "big".into(),
+            caption: "".into(),
+        };
+        v.images.borrow_mut().keep(&big, HashSet::new);
+        assert!(v.images.borrow().source(hash).is_none(), "not kept");
+        v.image_source(hash)
+    });
+    assert!(source.is_some(), "in its row's history");
+    drop(source);
     // Back to the session; the daemon retires the image; this desk keeps another source as big as all it keeps.
     view.update(cx, |v, cx| {
         let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session).unwrap();
@@ -617,6 +634,7 @@ fn an_image_tab_owns_no_source(cx: &mut TestAppContext) {
     cx.run_until_parked();
     settle(cx, w, 8);
     assert!(bounds(cx, w, "image toolu_i1#0".into()).is_some(), "the row draws the image it kept");
+    assert!(view.read_with(cx, |v, _| v.image_source(hash).is_some()), "kept: the history has it no more");
     view.update(cx, |v, cx| {
         let big = images::Slot {
             key: "big#0".into(),
@@ -1072,4 +1090,31 @@ fn a_window_drawing_more_than_the_cap_draws_them_all_smaller(cx: &mut TestAppCon
         settle(cx, w, 8);
     }
     assert_eq!(counts(cx, &view).0, asked, "nothing more to decode");
+}
+
+/// A viewer waiting for its decode, with no stand-in, draws a placeholder,
+/// never the line for a source this desk does not have: its source is
+/// sought while it has nothing to draw, not only when it asks a decode.
+#[gpui_kit::test]
+fn a_viewer_waiting_for_its_decode_draws_a_placeholder(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    // No inline decodes kept: no stand-in.
+    view.update(cx, |v, cx| {
+        v.images.borrow_mut().cap_thumbs(0);
+        cx.notify();
+    });
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    assert_eq!(view.read_with(cx, |v, _| v.images.borrow().thumbs()), 0);
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, "toolu_i1#0");
+        v.open_image(&s, true, cx);
+    });
+    // Two frames, nothing else run: its decode asked, then under way.
+    for n in 0..2 {
+        view.update(cx, |_, cx| cx.notify());
+        cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+        assert!(bounds(cx, w, "viewer-wait toolu_i1#0".into()).is_some(), "frame {n}: waiting");
+        assert!(bounds(cx, w, "viewer-line toolu_i1#0".into()).is_none(), "frame {n}: never the line");
+    }
+    assert!(view.read_with(cx, |v, _| v.images.borrow().sizes().3) >= 1, "its decode under way");
 }
