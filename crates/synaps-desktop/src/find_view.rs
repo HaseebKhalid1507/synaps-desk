@@ -242,6 +242,9 @@ pub(crate) fn chunk(
 #[derive(Clone, Debug)]
 pub(crate) struct MdReveal {
     id: u64,
+    /// The entry it was asked for in (an entry taken again since is of
+    /// other text: the reveal is asked for again, of it).
+    entry: Arc<Entry>,
     /// The match, in the entry's text.
     source: Range<usize>,
     text: SharedString,
@@ -463,6 +466,18 @@ impl PaneFind {
         self.md = None;
         self.md_check = None;
         self.reveal_seq += 1;
+    }
+
+    /// Whether the current match is still a match (its entry's text may
+    /// have changed under it, or a search left it short). Not one, its
+    /// reveal is dropped ([`PaneFind::unreveal`]); it stays the place
+    /// steps go from.
+    fn live_cur(&mut self) -> bool {
+        let live = self.current().is_some();
+        if !live && (self.reveal.is_some() || self.md.is_some() || self.md_check.is_some()) {
+            self.unreveal();
+        }
+        live
     }
 
     /// Every callback of find's searches made to act on nothing: the job
@@ -878,10 +893,11 @@ impl AppView {
             self.find_requery(cx);
             return;
         }
-        // A markdown reveal asked for last frame: handed over now, before
-        // this frame's layout carries it out.
-        self.find_md_handoff(cx);
+        // The corpus as the transcript is now (a reveal of a match that went
+        // with its text dropped), then a markdown reveal asked for last
+        // frame handed over, before this frame's layout carries it out.
         self.find_fresh();
+        self.find_md_handoff(cx);
         let s = &self.panes.cur.search;
         if !s.stale || s.due.is_some() {
             return;
@@ -980,7 +996,8 @@ impl AppView {
                     let prev = was.and_then(|(o, f)| match f {
                         Found::Done(h) => Some((o.clone(), h.clone())),
                         Found::Pending { was, .. } => was.clone(),
-                        Found::Skipped => None,
+                        // Not all it had: searched again whole.
+                        Found::Partial(_) | Found::Skipped => None,
                     });
                     let e = Arc::new(e);
                     let f = if e.fields.is_empty() {
@@ -1005,6 +1022,8 @@ impl AppView {
         if changed {
             s.epoch += 1;
             s.stale = true;
+            // The current match gone with its text: nothing reveals it.
+            s.live_cur();
         }
         changed
     }
@@ -1033,6 +1052,9 @@ impl AppView {
             .collect();
         if work.is_empty() && compile.is_none() {
             self.find_settle();
+            // Nothing changed is left to search (an entry gone): what the
+            // bound left short may be searched now.
+            self.find_recover(cx);
             return;
         }
         let elsewhere: usize = s.hits.per.iter().filter(|f| !f.pending()).map(|f| f.hits().len()).sum();
@@ -1129,10 +1151,13 @@ impl AppView {
         let s = &mut self.panes.cur.search;
         // The count moved by what changed, not counted again.
         let h = &mut s.hits;
-        for (ix, e, hits) in b.items {
+        let n = b.items.len();
+        for (k, (ix, e, hits)) in b.items.into_iter().enumerate() {
             if s.corpus.get(ix).is_some_and(|c| Arc::ptr_eq(c, &e)) {
                 h.total = h.total + hits.len() - h.per[ix].hits().len();
-                h.per[ix] = Found::Done(hits);
+                // The last of a part that stopped at the bound or its time
+                // was stopped in: what it found so far.
+                h.per[ix] = if (b.full || b.spent) && k + 1 == n { Found::Partial(hits) } else { Found::Done(hits) };
             }
         }
         if b.full || b.spent {
@@ -1150,18 +1175,36 @@ impl AppView {
             s.job = None;
         }
         self.find_settle();
-        // Stopped at the bound, and under it now (matches gone since): what
-        // it never searched is searched now.
-        let s = &mut self.panes.cur.search;
-        if end && s.hits.capped && !s.hits.spent && s.hits.total < find::MAX_HITS && !s.hits.per.iter().any(Found::pending) {
-            s.hits.capped = false;
-            for f in s.hits.per.iter_mut().filter(|f| matches!(f, Found::Skipped)) {
-                *f = Found::waiting();
-            }
-            let start = s.want.map_or(0, |a| a.entry);
-            self.find_launch(start, cx);
+        if end {
+            self.find_recover(cx);
         }
         !end
+    }
+
+    /// Stopped at the bound, and under it now (matches gone since, their
+    /// entries changed or gone): what it stopped in, and what it never
+    /// reached, searched now, the matches found in them so far shown
+    /// meanwhile. The count says it is a bound until a search of all of it
+    /// ends under it.
+    fn find_recover(&mut self, cx: &mut Context<Self>) {
+        let s = &mut self.panes.cur.search;
+        let h = &mut s.hits;
+        if !h.capped || h.spent || h.total >= find::MAX_HITS || h.per.iter().any(Found::pending) {
+            return;
+        }
+        if !h.per.iter().any(Found::short) {
+            h.capped = false;
+            return;
+        }
+        for f in h.per.iter_mut() {
+            match f {
+                Found::Partial(hits) => *f = Found::Pending { was: None, valid: hits.clone() },
+                Found::Skipped => *f = Found::waiting(),
+                _ => {}
+            }
+        }
+        let start = s.want.map_or(0, |a| a.entry);
+        self.find_launch(start, cx);
     }
 
     /// After matches landed: a new query's first match goes current once
@@ -1417,6 +1460,11 @@ impl AppView {
     /// row's by where its line was drawn, a markdown row's by its view.
     pub(crate) fn find_reveal_now(&mut self, window: &mut Window, cx: &mut App) {
         let s = &mut self.panes.cur.search;
+        // Only a match there still: one gone with its text (or left short
+        // by a search) has its reveal dropped, its row never scrolled to.
+        if !s.live_cur() {
+            return;
+        }
         // A markdown reveal handed over at this frame's start: its line,
         // laid out, is shown as a plain row's is. Not laid out (its row was
         // not), its view (holding the request) is let go, so the request
@@ -1506,7 +1554,7 @@ impl AppView {
                 // Its parse has the match: handed over at the next frame's
                 // start ([`Self::find_md_handoff`]).
                 Some(source) if ready => {
-                    s.md = Some(MdReveal { id: m.id, source, text, seq: s.reveal_seq });
+                    s.md = Some(MdReveal { id: m.id, entry: e, source, text, seq: s.reveal_seq });
                     window.request_animation_frame();
                 }
                 // Its parse to land: the view's notify draws the frame that
@@ -1561,7 +1609,8 @@ impl AppView {
     fn find_md_handoff(&mut self, cx: &mut Context<Self>) {
         let s = &mut self.panes.cur.search;
         let Some(md) = s.md.take() else { return };
-        if md.seq != s.reveal_seq || s.cur.map(|c| c.id) != Some(md.id) {
+        let same = s.ids.get(&md.id).and_then(|&e| s.corpus.get(e)).is_some_and(|e| Arc::ptr_eq(e, &md.entry));
+        if !s.live_cur() || md.seq != s.reveal_seq || s.cur.map(|c| c.id) != Some(md.id) || !same {
             return;
         }
         let Some(view) = self.markdown_row(md.id) else { return };

@@ -439,8 +439,9 @@ pub(crate) fn search_again(
     (Ended::Done, read)
 }
 
-/// An entry's matches: searched; waiting for the search; or not searched,
-/// the search having stopped first (its bound or its work).
+/// An entry's matches: searched; waiting for the search; searched part
+/// way, or not searched, the search having stopped there or before (its
+/// bound or its time).
 #[derive(Clone, Debug)]
 pub(crate) enum Found {
     Done(Arc<[Hit]>),
@@ -451,6 +452,11 @@ pub(crate) enum Found {
         was: Option<(Arc<Entry>, Arc<[Hit]>)>,
         valid: Arc<[Hit]>,
     },
+    /// Searched part way: the search stopped in it, these its matches up
+    /// to there. Counted and shown, never taken for all it has (nor for a
+    /// baseline to search it again from): searched again, whole, once
+    /// there is room.
+    Partial(Arc<[Hit]>),
     /// Not searched: the search stopped before it. Never counted as
     /// searched and empty: searched once there is room again.
     Skipped,
@@ -469,7 +475,7 @@ impl Found {
     /// The matches drawn and counted now.
     pub(crate) fn hits(&self) -> &[Hit] {
         match self {
-            Found::Done(h) => h,
+            Found::Done(h) | Found::Partial(h) => h,
             Found::Pending { valid, .. } => valid,
             Found::Skipped => &[],
         }
@@ -478,6 +484,11 @@ impl Found {
     pub(crate) fn pending(&self) -> bool {
         matches!(self, Found::Pending { .. })
     }
+
+    /// Not all of it searched: the search stopped in it, or before it.
+    pub(crate) fn short(&self) -> bool {
+        matches!(self, Found::Partial(_) | Found::Skipped)
+    }
 }
 
 /// The matches of a corpus, entry by entry, and the current one.
@@ -485,8 +496,10 @@ impl Found {
 pub(crate) struct Hits {
     pub per: Vec<Found>,
     pub total: usize,
-    /// [`MAX_HITS`] reached: the search stopped there (the rest
-    /// [`Found::Skipped`]).
+    /// [`MAX_HITS`] reached: the search stopped there (the entry it
+    /// stopped in [`Found::Partial`], the rest [`Found::Skipped`]). Kept
+    /// until a search of every entry left short ends under the bound: the
+    /// count is exact only then.
     pub capped: bool,
     /// [`MAX_SEARCH`] spent: the search stopped there.
     pub spent: bool,
