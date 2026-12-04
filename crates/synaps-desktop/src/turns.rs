@@ -166,6 +166,15 @@ impl<V> TextRows<V> {
         self.kept.get(&id).map(|k| &k.view)
     }
 
+    /// Row `id`'s view let go: made again (from its text) when it is drawn
+    /// next. Find's way to drop a reveal it handed a view that its frame
+    /// never carried out (the kit has no other).
+    pub(crate) fn forget(&mut self, id: u64) {
+        if let Some(k) = self.kept.remove(&id) {
+            self.bytes -= k.text.len();
+        }
+    }
+
     /// Keep `view` for row `id` (its `text`), made `now`. Past [`KEEP`] views
     /// or [`KEEP_BYTES`], the views drawn longest ago go, never one drawn
     /// this frame or the last: rows below this one in the window are not
@@ -1725,14 +1734,14 @@ impl AppView {
                     .line_height(px(m.body_line))
                     .text_color(p.ink)
                     .min_h(min_h)
-                    .children(md.map(|v| v.style(cx.global::<theme::Scheme>().user_text.clone())))
+                    .children(md.map(|v| self.find_catch(d.id, v.style(cx.global::<theme::Scheme>().user_text.clone()))))
                     .child(glyph::bar_at(bar, fx.draw(born, Duration::ZERO, motion::BASE)))
                     .into_any_element()
             }
             Kind::Prose => {
                 let body = div().w_full().min_h(min_h).text_px(m.body).line_height(px(m.body_line)).text_color(p.prose);
                 match md {
-                    Some(v) => body.child(v).into_any_element(),
+                    Some(v) => body.child(self.find_catch(d.id, v)).into_any_element(),
                     None => body.child(self.find_lit(d.id, crate::find::Slot::Body, row.text.clone(), &p)).into_any_element(),
                 }
             }

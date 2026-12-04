@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use gpui_kit::base::TextViewState;
 use gpui_kit::base::text::RangeHighlight;
@@ -47,6 +47,31 @@ actions!(synaps_desktop, [FindInPane, FindNext, FindPrev, FindClose, FindCase, F
 
 /// The bar's key context: its keys act only while it has them.
 pub(crate) const FIND_CTX: &str = "PaneFind";
+
+/// A match in a markdown row whose parse has not landed waits this long
+/// for it to be shown; then the reveal is dropped (the row itself shown).
+const MD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The bar's top, inside the pane's list.
+const BAR_TOP: f32 = 6.;
+
+/// The bar's height.
+fn bar_h(m: &Metrics) -> f32 {
+    (24. * m.r).round().max(22.)
+}
+
+/// How far the bar's right edge is from the pane's: clear of the rows'
+/// times where they end the column (labels inline: a time at the column's
+/// right end), else the scrollbar's room.
+fn bar_right(lay: crate::turns::Layout, m: &Metrics) -> f32 {
+    if lay.hang { 18. } else { (lay.right + crate::turns::text_w(5, 0.6 * m.meta) + 8.).max(18.) }
+}
+
+/// How far down the list the bar reaches, a little room under it: a match
+/// shown is never under it.
+fn bar_clear(m: &Metrics) -> f32 {
+    BAR_TOP + bar_h(m) + 4. + 4.
+}
 
 /// Find: Ctrl+F, Cmd+F on macOS. On Linux and Windows it is the kit
 /// input's Ctrl+F (its search) no more: find wins there, in the composer
@@ -132,6 +157,11 @@ pub(crate) struct Forced {
 /// Where the current match's line was drawn (window y, top and bottom).
 pub(crate) type Spot = Rc<Cell<Option<(f32, f32)>>>;
 
+/// Each pane's find gets a number of its own, never handed out twice: a
+/// search's callbacks know the pane they were for (a pane's id is handed
+/// out again once it closes).
+static TOKENS: AtomicU64 = AtomicU64::new(1);
+
 /// A search in flight: dropped, it stops.
 struct Job {
     cancel: Arc<AtomicBool>,
@@ -149,15 +179,25 @@ impl Drop for Job {
 pub(crate) type Work = (usize, Arc<Entry>, Option<(Arc<Entry>, Arc<[Hit]>)>);
 
 /// A part of a search's answer: entries searched, each with its matches;
-/// whether it filled [`find::MAX_HITS`]; whether it was the last part.
+/// whether it filled [`find::MAX_HITS`], or ran out of [`find::MAX_SEARCH`];
+/// whether it was the last part.
 pub(crate) struct Batch {
     pub(crate) items: Vec<(usize, Arc<Entry>, Arc<[Hit]>)>,
     pub(crate) full: bool,
+    pub(crate) spent: bool,
     pub(crate) done: bool,
+}
+
+/// What a search hands the UI thread: its query compiled, then its parts.
+enum Part {
+    Query(Query),
+    Batch(Batch),
 }
 
 /// The next part of a search over `work` from `*at`: about
 /// [`find::CHUNK_BYTES`] of text, at most `*room` matches (both moved on).
+/// An entry is searched within one part; the budget's cancel is checked at
+/// every try of the pattern, inside it.
 pub(crate) fn chunk(
     m: &find::Matcher,
     work: &[Work],
@@ -166,30 +206,63 @@ pub(crate) fn chunk(
     budget: &find::Budget,
     read: &AtomicUsize,
 ) -> Batch {
-    let cancel = budget.cancel;
     let mut items = Vec::new();
     let mut bytes = 0;
+    let stop = |items, full, spent| Batch { items, full, spent, done: true };
     while *at < work.len() && bytes < find::CHUNK_BYTES {
-        if cancel.load(Ordering::Relaxed) {
-            return Batch { items, full: false, done: true };
+        if budget.cancel.load(Ordering::Relaxed) {
+            return stop(items, false, false);
         }
         let (ix, e, was) = &work[*at];
         *at += 1;
         let mut out = Vec::new();
-        let (full, n) = match was {
+        let (ended, n) = match was {
             Some((old, hits)) => find::search_again(m, old, hits, e, &mut out, *room, budget),
             None => (find::search_entry(m, e, &mut out, *room, budget), e.bytes()),
         };
-        let full = full == find::Ended::Filled;
+        if ended == find::Ended::Cancelled {
+            return stop(items, false, false);
+        }
         bytes += n.max(1);
         read.fetch_add(n, Ordering::Relaxed);
         *room = room.saturating_sub(out.len());
         items.push((*ix, e.clone(), Arc::from(out)));
-        if full {
-            return Batch { items, full: true, done: true };
+        match ended {
+            find::Ended::Filled => return stop(items, true, false),
+            find::Ended::Spent => return stop(items, false, true),
+            _ => {}
         }
     }
-    Batch { items, full: false, done: *at >= work.len() }
+    Batch { items, full: false, spent: false, done: *at >= work.len() }
+}
+
+/// A markdown row's reveal, ready to hand its view: handed at the start of
+/// the next frame ([`AppView::find_sync`]), so the view carries it out in
+/// that same frame's layout and no obsolete one is ever left with it.
+#[derive(Clone, Debug)]
+pub(crate) struct MdReveal {
+    id: u64,
+    /// The match, in the entry's text.
+    source: Range<usize>,
+    text: SharedString,
+    /// The reveal it is of ([`PaneFind::reveal_seq`]).
+    seq: u64,
+}
+
+/// `r`, a range of `text` (the entry's string), in the markdown view's
+/// last parse (`rendered`): only where the text it parsed is the same up
+/// to the range's end (a parse still to land is of other text).
+fn rendered_range(rendered: &gpui_kit::base::text::RenderedText, text: &str, r: Range<usize>) -> Option<Range<usize>> {
+    let common = common_prefix(rendered.source(), text);
+    (r.end <= common).then(|| rendered.range_for_source(r)).flatten()
+}
+
+/// How far the parsed `src` and the searched `text` are the same: all of
+/// the shorter, when the other starts with it (an append still to parse);
+/// else nothing.
+fn common_prefix(src: &str, text: &str) -> usize {
+    let (short, long) = if src.len() <= text.len() { (src, text) } else { (text, src) };
+    if long.as_bytes().starts_with(short.as_bytes()) { short.len() } else { 0 }
 }
 
 /// Where a new query's first match is looked for from: the current
@@ -203,6 +276,13 @@ struct Anchor {
 
 /// A pane's find.
 pub(crate) struct PaneFind {
+    /// This pane's own number ([`TOKENS`]): a callback for another pane
+    /// that got this one's id finds a different number.
+    token: u64,
+    /// Bumped as each search starts and as find's searches are retired (a
+    /// list left, the pane closed): a callback of an earlier one acts on
+    /// nothing.
+    job_gen: u64,
     pub(crate) open: bool,
     pub(crate) input: Option<Entity<InputState>>,
     subs: Vec<Subscription>,
@@ -224,20 +304,23 @@ pub(crate) struct PaneFind {
     pub(crate) painted: RefCell<HashMap<u64, (EntityId, u64)>>,
     /// The list the corpus was taken from ([`crate::pane::Pane::list_gen`]).
     list_gen: u64,
-    /// The transcript changed from this item on since the corpus was
-    /// taken.
+    /// The transcript changed from this item on and the corpus is still to
+    /// be taken again from there (it is, before the next frame draws).
     pub(crate) dirty: Option<usize>,
+    /// Entries changed (taken again, their matches hidden but those they
+    /// still have): a search of them is due, at most every
+    /// [`find::STREAM_WAIT`].
+    stale: bool,
     due: Option<Task<()>>,
     job: Option<Job>,
     /// Tests: the UI thread's time in the parts' landings.
     #[cfg(test)]
     pub(crate) landed: std::time::Duration,
-    /// Tests: each part waits for a message here.
+    /// Tests: each part of this pane's searches waits for a message here
+    /// (all of them once its sender goes): landings in the order a test
+    /// sets.
     #[cfg(test)]
     pub(crate) gate: Option<async_channel::Receiver<()>>,
-    /// Tests: the field's changes search nothing.
-    #[cfg(test)]
-    pub(crate) mute: bool,
     /// A new query: its first match from here goes current, and is shown.
     want: Option<Anchor>,
     /// What had the keys when it opened.
@@ -251,6 +334,24 @@ pub(crate) struct PaneFind {
     /// The current match is to be shown (the user went to it); the frames
     /// tried so far.
     pub(crate) reveal: Option<u8>,
+    /// When it was asked for (a markdown row's parse waited for at most
+    /// [`MD_WAIT`]).
+    reveal_at: Option<std::time::Instant>,
+    /// Bumped whenever the reveal is asked for or dropped: a markdown
+    /// reveal of an earlier one is never handed over.
+    reveal_seq: u64,
+    /// A markdown row's reveal to hand its view at the next frame.
+    md: Option<MdReveal>,
+    /// A markdown reveal handed over this frame (its reveal, its item):
+    /// after the frame's layout, its line shown, or its view let go.
+    md_check: Option<(u64, u64)>,
+    /// Where that reveal's line was laid out this frame (window
+    /// coordinates), as its view asked the list to scroll to it
+    /// ([`LineCatch`]).
+    md_line: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Tests: the field's changes search nothing (the bench's baseline).
+    #[cfg(test)]
+    pub(crate) mute: bool,
     /// Where the current match's line was drawn this frame (window y, top
     /// and bottom), when it is in a row drawn as plain text.
     pub(crate) spot: Spot,
@@ -263,6 +364,8 @@ pub(crate) struct PaneFind {
 impl Default for PaneFind {
     fn default() -> Self {
         PaneFind {
+            token: TOKENS.fetch_add(1, Ordering::Relaxed),
+            job_gen: 0,
             open: false,
             input: None,
             subs: Vec::new(),
@@ -277,20 +380,26 @@ impl Default for PaneFind {
             painted: RefCell::default(),
             list_gen: u64::MAX,
             dirty: None,
+            stale: false,
             due: None,
             job: None,
             #[cfg(test)]
             landed: std::time::Duration::ZERO,
             #[cfg(test)]
             gate: None,
-            #[cfg(test)]
-            mute: false,
             want: None,
             back: None,
             forced: Forced::default(),
             input_shown: None,
             toggling: false,
             reveal: None,
+            reveal_at: None,
+            reveal_seq: 0,
+            md: None,
+            md_check: None,
+            md_line: Rc::default(),
+            #[cfg(test)]
+            mute: false,
             spot: Rc::default(),
             read: Arc::default(),
             jobs: 0,
@@ -309,17 +418,6 @@ impl PaneFind {
         self.job.is_some()
     }
 
-    /// Red: no fence yet: every callback acts.
-    pub(crate) fn owns(&self, _token: u64, _job_gen: u64, _list_gen: u64) -> bool {
-        true
-    }
-
-    /// Red: what a callback would be fenced by.
-    #[cfg(test)]
-    pub(crate) fn fence(&self) -> (u64, u64, u64) {
-        (0, 0, self.list_gen)
-    }
-
     /// Tests: the search in flight's cancel flag.
     #[cfg(test)]
     pub(crate) fn job_cancel(&self) -> Option<Arc<AtomicBool>> {
@@ -336,7 +434,39 @@ impl PaneFind {
     /// The bar's count.
     pub(crate) fn status(&self) -> SharedString {
         let ordinal = self.current().map(|at| self.hits.ordinal(at));
-        find::status(&self.query, self.hits.total, self.hits.capped, ordinal, self.searching())
+        find::status(&self.query, self.hits.total, self.hits.capped || self.hits.spent, ordinal, self.searching())
+    }
+
+    /// The reveal dropped (and any markdown one with it).
+    fn unreveal(&mut self) {
+        self.reveal = None;
+        self.reveal_at = None;
+        self.md = None;
+        self.md_check = None;
+        self.reveal_seq += 1;
+    }
+
+    /// Every callback of find's searches made to act on nothing: the job
+    /// and the wait dropped, the generation moved on, no first match
+    /// wanted, nothing to reveal.
+    fn retire(&mut self) {
+        self.job = None;
+        self.due = None;
+        self.job_gen += 1;
+        self.want = None;
+        self.unreveal();
+    }
+
+    /// A callback of search `job_gen` of this pane (`token`), on the list
+    /// it was for: still the one find has.
+    pub(crate) fn owns(&self, token: u64, job_gen: u64, list_gen: u64) -> bool {
+        self.open && self.token == token && self.job_gen == job_gen && self.list_gen == list_gen
+    }
+
+    /// Tests: what a callback of the search in flight is fenced by.
+    #[cfg(test)]
+    pub(crate) fn fence(&self) -> (u64, u64, u64) {
+        (self.token, self.job_gen, self.list_gen)
     }
 
     /// Row `item`'s matches (its entry's, if it is item `id`'s), lit as
@@ -370,6 +500,7 @@ impl PaneFind {
         self.hits.per = vec![Found::none(); self.corpus.len()];
         self.hits.total = 0;
         self.hits.capped = false;
+        self.hits.spent = false;
     }
 }
 
@@ -629,10 +760,7 @@ impl AppView {
             return;
         }
         s.open = false;
-        s.job = None;
-        s.due = None;
-        s.want = None;
-        s.reveal = None;
+        s.retire();
         s.epoch += 1;
         let back = s.back.take();
         self.find_unforce(None);
@@ -660,28 +788,40 @@ impl AppView {
         if !self.panes.cur.search.open {
             return;
         }
-        if self.panes.cur.search.list_gen != self.panes.cur.list_gen || self.panes.cur.search.dirty.is_some() {
+        if self.panes.cur.search.list_gen != self.panes.cur.list_gen {
             self.find_take_corpus();
+        } else {
+            self.find_fresh();
         }
-        let text = self.panes.cur.search.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        // Its length first: one past the bound is never copied, nor read
+        // as a pattern.
+        let text = self.panes.cur.search.input.as_ref().map(|i| i.read(cx).value()).unwrap_or_default();
+        let long = text.len() > find::MAX_QUERY;
+        let text = if long { String::new() } else { text.to_string() };
         let anchor = self.find_anchor();
         let s = &mut self.panes.cur.search;
+        s.query = if long {
+            Query::Long
+        } else if text.is_empty() {
+            Query::Empty
+        } else {
+            // Compiled by the search, off the UI thread.
+            Query::Compiling
+        };
         s.text = text;
-        s.query = find::compile(&s.text, s.opts);
-        s.job = None;
-        s.due = None;
+        s.retire();
+        s.stale = false;
         s.epoch += 1;
         s.cur = None;
-        s.reveal = None;
-        let ok = s.query.matcher().is_some();
+        let ok = matches!(s.query, Query::Compiling);
         if ok {
-            s.hits.per = vec![Found::Pending { was: None }; s.corpus.len()];
+            s.hits.per = vec![Found::waiting(); s.corpus.len()];
             s.hits.total = 0;
             s.hits.capped = false;
+            s.hits.spent = false;
             s.want = Some(anchor);
         } else {
             s.clear_hits();
-            s.want = None;
         }
         self.find_unforce(None);
         if ok {
@@ -719,31 +859,55 @@ impl AppView {
             self.find_requery(cx);
             return;
         }
-        if s.dirty.is_none() || s.due.is_some() {
+        // A markdown reveal asked for last frame: handed over now, before
+        // this frame's layout carries it out.
+        self.find_md_handoff(cx);
+        self.find_fresh();
+        let s = &self.panes.cur.search;
+        if !s.stale || s.due.is_some() {
             return;
         }
-        let pane = self.panes.cur.id;
+        // Dropped with the search's other callbacks ([`PaneFind::retire`]);
+        // fenced as they are, but for a search started meanwhile.
+        let (pane, token, list_gen) = (self.panes.cur.id, s.token, s.list_gen);
         self.panes.cur.search.due = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(find::STREAM_WAIT).await;
             let _ = this.update(cx, |v, cx| {
                 v.in_drawn(pane, |v| {
-                    v.panes.cur.search.due = None;
-                    v.find_refresh(cx);
+                    let s = &v.panes.cur.search;
+                    if s.open && s.token == token && s.list_gen == list_gen && v.panes.cur.list_gen == list_gen {
+                        v.panes.cur.search.due = None;
+                        v.find_refresh(cx);
+                    }
                 });
             });
         }));
     }
 
-    /// The corpus taken again from the changed items on; those that
-    /// changed are searched again (only their new text, where they grew).
+    /// The corpus as the transcript is now: taken again where it changed
+    /// ([`PaneFind::dirty_from`]), before anything reads its matches (a
+    /// frame, a landing, a step), so a changed entry shows only those it
+    /// still has, and a part for its old text lands on nothing.
+    fn find_fresh(&mut self) {
+        let s = &self.panes.cur.search;
+        if s.open
+            && s.list_gen == self.panes.cur.list_gen
+            && let Some(from) = s.dirty
+        {
+            self.find_retake(from);
+        }
+    }
+
+    /// The entries that changed searched (only their new text, where they
+    /// grew).
     fn find_refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(from) = self.panes.cur.search.dirty else { return };
-        if !self.panes.cur.search.open {
+        let s = &mut self.panes.cur.search;
+        if !s.open || !s.stale {
             return;
         }
-        let changed = self.find_retake(from);
-        if changed && self.panes.cur.search.query.matcher().is_some() {
-            let start = self.panes.cur.search.want.map_or(0, |a| a.entry);
+        s.stale = false;
+        if matches!(s.query, Query::Ok(_) | Query::Compiling) {
+            let start = s.want.map_or(0, |a| a.entry);
             self.find_launch(start, cx);
         }
         cx.notify();
@@ -755,16 +919,17 @@ impl AppView {
         s.corpus.clear();
         s.ids.clear();
         s.hits = Hits::default();
-        s.job = None;
+        s.retire();
         s.list_gen = self.panes.cur.list_gen;
-        s.dirty = Some(0);
         self.find_retake(0);
         let s = &mut self.panes.cur.search;
+        s.stale = false;
         s.clear_hits();
     }
 
     /// The corpus from item `from` on taken again: whether an entry
-    /// changed. A changed entry's matches wait, showing what it had.
+    /// changed. A changed entry waits for the search, showing only the
+    /// matches it still has ([`find::still_valid`]).
     fn find_retake(&mut self, from: usize) -> bool {
         let live = &self.model.lives[self.panes.cur.live];
         let shown = live.shown();
@@ -795,10 +960,20 @@ impl AppView {
                     // land keeps the entry its matches are of.
                     let prev = was.and_then(|(o, f)| match f {
                         Found::Done(h) => Some((o.clone(), h.clone())),
-                        Found::Pending { was } => was.clone(),
+                        Found::Pending { was, .. } => was.clone(),
+                        Found::Skipped => None,
                     });
                     let e = Arc::new(e);
-                    let f = if e.fields.is_empty() { Found::none() } else { Found::Pending { was: prev } };
+                    let f = if e.fields.is_empty() {
+                        Found::none()
+                    } else {
+                        // Shown meanwhile: only what it still has.
+                        let valid = match (&prev, s.query.matcher()) {
+                            (Some((o, h)), Some(m)) => Arc::from(find::still_valid(m, o, h, &e)),
+                            _ => Arc::from([]),
+                        };
+                        Found::Pending { was: prev, valid }
+                    };
                     (e, f)
                 }
             };
@@ -810,38 +985,62 @@ impl AppView {
         s.hits.recount();
         if changed {
             s.epoch += 1;
+            s.stale = true;
         }
         changed
     }
 
     /// Every waiting entry searched, off the UI thread, from entry
-    /// `start` round: a running search gives way (what it found stays).
+    /// `start` round, the query compiled there first if it is to be: a
+    /// running search gives way (what it found stays). Its callbacks act
+    /// only while it is this pane's search on this list ([`PaneFind::owns`]).
     fn find_launch(&mut self, start: usize, cx: &mut Context<Self>) {
         let s = &mut self.panes.cur.search;
-        let Some(m) = s.query.matcher().cloned() else { return };
+        // What to search with: the query compiled, or to be compiled.
+        let (known, compile) = match &s.query {
+            Query::Ok(m) => (Some(m.clone()), None),
+            Query::Compiling => (None, Some((s.text.clone(), s.opts))),
+            _ => return,
+        };
         s.job = None;
+        s.job_gen += 1;
         let n = s.corpus.len();
         let work: Vec<Work> = (0..n)
             .map(|d| (start + d) % n.max(1))
             .filter_map(|ix| match &s.hits.per[ix] {
-                Found::Pending { was } => Some((ix, s.corpus[ix].clone(), was.clone())),
-                Found::Done(_) => None,
+                Found::Pending { was, .. } => Some((ix, s.corpus[ix].clone(), was.clone())),
+                _ => None,
             })
             .collect();
-        if work.is_empty() {
+        if work.is_empty() && compile.is_none() {
             self.find_settle();
             return;
         }
         let elsewhere: usize = s.hits.per.iter().filter(|f| !f.pending()).map(|f| f.hits().len()).sum();
         let mut room = find::MAX_HITS.saturating_sub(elsewhere);
         s.jobs += 1;
-        let pane = self.panes.cur.id;
+        let (pane, token, job_gen, list_gen) = (self.panes.cur.id, s.token, s.job_gen, s.list_gen);
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, read) = (cancel.clone(), s.read.clone());
-        let (tx, rx) = async_channel::unbounded::<Batch>();
         #[cfg(test)]
         let gate = s.gate.clone();
+        let (tx, rx) = async_channel::unbounded::<Part>();
         let search = cx.background_spawn(async move {
+            let m = match (known, compile) {
+                (Some(m), _) => m,
+                (None, Some((text, opts))) => {
+                    let q = find::compile(&text, opts);
+                    let m = q.matcher().cloned();
+                    if tx.send(Part::Query(q)).await.is_err() {
+                        return;
+                    }
+                    match m {
+                        Some(m) => m,
+                        None => return,
+                    }
+                }
+                (None, None) => return,
+            };
             let budget = find::Budget::new(&stop);
             let mut at = 0;
             loop {
@@ -850,29 +1049,38 @@ impl AppView {
                     let _ = g.recv().await;
                 }
                 let b = chunk(&m, &work, &mut at, &mut room, &budget, &read);
-                let end = b.done || b.full;
-                if tx.send(b).await.is_err() || end {
+                let end = b.done || b.full || b.spent;
+                if tx.send(Part::Batch(b)).await.is_err() || end {
                     break;
                 }
             }
         });
         let task = cx.spawn(async move |this, cx| {
             let _search = search;
-            while let Ok(b) = rx.recv().await {
-                let end = b.done || b.full;
-                let kept = this.update(cx, |v, cx| {
-                    v.in_drawn(pane, |v| {
+            while let Ok(part) = rx.recv().await {
+                let go = this.update(cx, |v, cx| {
+                    let go = v.in_drawn(pane, |v| {
+                        // Another pane's (one that had this id), an earlier
+                        // search's, another list's: nothing of it lands.
+                        if !v.panes.cur.search.owns(token, job_gen, list_gen) || v.panes.cur.list_gen != list_gen {
+                            return false;
+                        }
                         #[cfg(test)]
                         let t = std::time::Instant::now();
-                        v.find_take(b);
+                        let go = match part {
+                            Part::Query(q) => v.find_compiled(q),
+                            Part::Batch(b) => v.find_take(b, cx),
+                        };
                         #[cfg(test)]
                         {
                             v.panes.cur.search.landed += t.elapsed();
                         }
+                        go
                     });
                     cx.notify();
+                    go.unwrap_or(false)
                 });
-                if kept.is_err() || end {
+                if !go.unwrap_or(false) {
                     break;
                 }
             }
@@ -880,29 +1088,61 @@ impl AppView {
         self.panes.cur.search.job = Some(Job { cancel, _task: task });
     }
 
-    /// A part of the search in flight lands: each entry's matches, if it is
-    /// still the entry searched. (A search given way, or closed, never
-    /// lands: its job is dropped, its task and the channel with it.)
-    fn find_take(&mut self, b: Batch) {
+    /// The query compiled, off the UI thread: a bad one said, its search
+    /// stopped. Whether the search goes on.
+    fn find_compiled(&mut self, q: Query) -> bool {
         let s = &mut self.panes.cur.search;
+        let ok = q.matcher().is_some();
+        s.query = q;
+        if !ok {
+            s.retire();
+            s.clear_hits();
+        }
+        s.epoch += 1;
+        ok
+    }
+
+    /// A part of this search lands: each entry's matches, if it is still
+    /// the entry searched (one taken again since is of other text). Whether
+    /// the search goes on.
+    fn find_take(&mut self, b: Batch, cx: &mut Context<Self>) -> bool {
+        self.find_fresh();
+        let s = &mut self.panes.cur.search;
+        // The count moved by what changed, not counted again.
+        let h = &mut s.hits;
         for (ix, e, hits) in b.items {
             if s.corpus.get(ix).is_some_and(|c| Arc::ptr_eq(c, &e)) {
-                s.hits.per[ix] = Found::Done(hits);
+                h.total = h.total + hits.len() - h.per[ix].hits().len();
+                h.per[ix] = Found::Done(hits);
             }
         }
-        if b.full {
-            s.hits.capped = true;
-            // Full: the rest is not searched (none of it is counted).
-            for f in s.hits.per.iter_mut().filter(|f| f.pending()) {
-                *f = Found::none();
+        if b.full || b.spent {
+            h.capped |= b.full;
+            h.spent |= b.spent;
+            // Stopped: the rest not searched, and never taken for searched.
+            for f in h.per.iter_mut().filter(|f| f.pending()) {
+                h.total -= f.hits().len();
+                *f = Found::Skipped;
             }
         }
-        s.hits.recount();
         s.epoch += 1;
-        if b.done || b.full {
+        let end = b.done || b.full || b.spent;
+        if end {
             s.job = None;
         }
         self.find_settle();
+        // Stopped at the bound, and under it now (matches gone since): what
+        // it never searched is searched now.
+        let s = &mut self.panes.cur.search;
+        if end && s.hits.capped && !s.hits.spent && s.hits.total < find::MAX_HITS && !s.hits.per.iter().any(Found::pending) {
+            s.hits.capped = false;
+            for f in s.hits.per.iter_mut().filter(|f| matches!(f, Found::Skipped)) {
+                *f = Found::waiting();
+            }
+            let start = s.want.map_or(0, |a| a.entry);
+            self.find_launch(start, cx);
+        }
+        !end
     }
 
     /// After matches landed: a new query's first match goes current once
@@ -947,6 +1187,7 @@ impl AppView {
     /// Enter / F3 (`back`: Shift): the next match (or the previous one),
     /// round the ends, current and shown.
     pub(crate) fn find_step(&mut self, back: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        self.find_fresh();
         let s = &self.panes.cur.search;
         if !s.open || s.hits.total == 0 {
             return;
@@ -1037,7 +1278,10 @@ impl AppView {
         }
         if reveal {
             self.panes.cur.scroller.cancel();
-            self.panes.cur.search.reveal = Some(0);
+            let s = &mut self.panes.cur.search;
+            s.unreveal();
+            s.reveal = Some(0);
+            s.reveal_at = Some(std::time::Instant::now());
             if let Some(dix) = self.find_row(m.id)
                 && self.panes.cur.list.bounds_for_item(dix).is_none()
             {
@@ -1115,7 +1359,9 @@ impl AppView {
     }
 
     /// A list goes (a tab, a worker's view): what find opened in it folds
-    /// again, there and then.
+    /// again, there and then, and its search is retired with it: nothing
+    /// of it reaches the next list (the query and toggles stay, searched
+    /// over the next list as it is drawn).
     pub(crate) fn find_release(&mut self) {
         let f = std::mem::take(&mut self.panes.cur.search.forced);
         if let Some((id, was)) = f.body {
@@ -1124,16 +1370,54 @@ impl AppView {
         if let Some(run) = f.run {
             self.panes.cur.open_runs.remove(&run);
         }
-        self.panes.cur.search.cur = None;
-        self.panes.cur.search.input_shown = None;
-        self.panes.cur.search.reveal = None;
+        let s = &mut self.panes.cur.search;
+        s.retire();
+        s.cur = None;
+        s.input_shown = None;
+        s.corpus.clear();
+        s.ids.clear();
+        s.hits = Hits::default();
+        s.dirty = None;
+        s.stale = false;
+        s.list_gen = u64::MAX;
+        s.epoch += 1;
+        s.painted.borrow_mut().clear();
+    }
+
+    /// The pane closes: its searches retired there and then (it is drawn
+    /// as it closes, its bar gone).
+    pub(crate) fn find_closing(&mut self) {
+        let s = &mut self.panes.cur.search;
+        s.retire();
+        s.open = false;
+        s.epoch += 1;
     }
 
     /// After the list's layout: the current match the user went to, shown
-    /// with the least scroll (a line's margin): a plain row's by where its
-    /// line was drawn, a markdown row's by its view.
+    /// with the least scroll (a line's margin, clear of the bar): a plain
+    /// row's by where its line was drawn, a markdown row's by its view.
     pub(crate) fn find_reveal_now(&mut self, window: &mut Window, cx: &mut App) {
-        let s = &self.panes.cur.search;
+        let s = &mut self.panes.cur.search;
+        // A markdown reveal handed over at this frame's start: its line,
+        // laid out, is shown as a plain row's is. Not laid out (its row was
+        // not), its view (holding the request) is let go, so the request
+        // never outlives this frame; the reveal is tried again.
+        if let Some((seq, id)) = s.md_check.take() {
+            let line = s.md_line.take();
+            if seq != s.reveal_seq {
+                return;
+            }
+            match line {
+                Some(line) => self.find_show(f32::from(line.top()), f32::from(line.bottom()), window, cx),
+                None => {
+                    self.panes.cur.texts.borrow_mut().forget(id);
+                    let s = &mut self.panes.cur.search;
+                    s.reveal = s.reveal.and_then(|t| (t < 4).then_some(t + 1));
+                    window.request_animation_frame();
+                }
+            }
+            return;
+        }
         let (Some(tries), Some(m)) = (s.reveal, s.cur) else { return };
         let Some(ix) = self.find_row(m.id) else {
             self.panes.cur.search.reveal = (tries < 4).then_some(tries + 1);
@@ -1148,41 +1432,75 @@ impl AppView {
         };
         let vb = list.viewport_bounds();
         let m_line = self.panes.cur.body_line.max(16.);
-        let (lo, hi) = (f32::from(vb.top()) + self.sticky_inset(cx) + 4., f32::from(vb.bottom()) - 8.);
+        let (lo, hi) = (f32::from(vb.top()), f32::from(vb.bottom()));
         let spot = self.panes.cur.search.spot.get();
         // A markdown row: its view scrolls the list to the line.
         let entry = self.panes.cur.search.corpus.get(self.panes.cur.search.ids.get(&m.id).copied().unwrap_or(usize::MAX)).cloned();
         let slot = entry.as_ref().and_then(|e| e.fields.get(m.field as usize)).map(|f| f.0);
-        let markdown = slot == Some(Slot::Body) && self.markdown_row(m.id).is_some() && spot.is_none();
+        // A row drawn as markdown (its view made as it is drawn).
+        let md_kind = match self.panes.cur.disp[ix].kind {
+            Kind::User => true,
+            Kind::Prose => !self.plain_rows,
+            _ => false,
+        };
+        let markdown = slot == Some(Slot::Body) && md_kind && spot.is_none();
         let (top, bottom) = match spot {
             Some(s) => s,
             None => (f32::from(row.top()), f32::from(row.top()) + m_line),
         };
-        if markdown && let (Some(view), Some(e)) = (self.markdown_row(m.id), entry) {
+        if markdown && let Some(e) = entry {
+            if f32::from(row.top()) > hi || f32::from(row.bottom()) < lo {
+                // Its row off screen: brought in first.
+                reveal_row(&list, ix);
+                self.panes.cur.search.reveal = (tries < 4).then_some(tries + 1);
+                window.request_animation_frame();
+                return;
+            }
+            let Some(view) = self.markdown_row(m.id) else {
+                // On screen, its view made as it is drawn: the next frame's
+                // (for at most [`MD_WAIT`]).
+                let s = &mut self.panes.cur.search;
+                if s.reveal_at.is_some_and(|at| at.elapsed() < MD_WAIT) {
+                    window.request_animation_frame();
+                } else {
+                    s.unreveal();
+                }
+                return;
+            };
             let text = e.fields[m.field as usize].1.clone();
-            let hit = self.panes.cur.search.hits.per.get(self.panes.cur.search.ids[&m.id]).and_then(|f| {
+            let s = &mut self.panes.cur.search;
+            let hit = s.hits.per.get(s.ids[&m.id]).and_then(|f| {
                 f.hits()
                     .iter()
                     .find(|h| h.field == m.field && h.range.start == m.start)
                     .map(|h| h.range.start as usize..h.range.end as usize)
             });
-            if let Some(r) = hit {
-                view.update(cx, |v, cx| {
-                    let rendered = v.rendered_text();
-                    if rendered.source() == text.as_str()
-                        && let Some(r) = rendered.range_for_source(r)
-                    {
-                        let _ = v.reveal_range(r, cx);
-                    }
-                });
+            let ready = hit.clone().is_some_and(|r| rendered_range(&view.read(cx).rendered_text(), &text, r).is_some());
+            match hit {
+                // Its parse has the match: handed over at the next frame's
+                // start ([`Self::find_md_handoff`]).
+                Some(source) if ready => {
+                    s.md = Some(MdReveal { id: m.id, source, text, seq: s.reveal_seq });
+                    window.request_animation_frame();
+                }
+                // Its parse to land: the view's notify draws the frame that
+                // tries again, for at most [`MD_WAIT`].
+                Some(_) if s.reveal_at.is_some_and(|at| at.elapsed() < MD_WAIT) => {}
+                _ => s.unreveal(),
             }
-            if f32::from(row.top()) > hi || f32::from(row.bottom()) < lo {
-                reveal_row(&list, ix);
-            }
-            self.panes.cur.search.reveal = None;
-            window.request_animation_frame();
             return;
         }
+        self.find_show(top, bottom, window, cx);
+    }
+
+    /// The current match's line, drawn from `top` to `bottom` (window y),
+    /// shown with the least scroll: a margin under the bar (and the sticky
+    /// label) above, a little room below. The reveal is done.
+    fn find_show(&mut self, top: f32, bottom: f32, window: &mut Window, cx: &mut App) {
+        let list = self.panes.cur.list.clone();
+        let vb = list.viewport_bounds();
+        let clear = (self.sticky_inset(cx) + 4.).max(bar_clear(&theme::metrics(cx)));
+        let (lo, hi) = (f32::from(vb.top()) + clear, f32::from(vb.bottom()) - 8.);
         let delta = if top < lo {
             top - lo
         } else if bottom > hi {
@@ -1197,7 +1515,36 @@ impl AppView {
             list.scroll_by(px(delta));
             window.request_animation_frame();
         }
-        self.panes.cur.search.reveal = None;
+        self.panes.cur.search.unreveal();
+    }
+
+    /// At a frame's start, before the list's layout: a markdown reveal
+    /// asked for (of the current reveal, its parse still having the match)
+    /// handed to its view, which carries it out in this frame's layout.
+    fn find_md_handoff(&mut self, cx: &mut Context<Self>) {
+        let s = &mut self.panes.cur.search;
+        let Some(md) = s.md.take() else { return };
+        if md.seq != s.reveal_seq || s.cur.map(|c| c.id) != Some(md.id) {
+            return;
+        }
+        let Some(view) = self.markdown_row(md.id) else { return };
+        self.panes.cur.search.md_line.set(None);
+        let ok = view.update(cx, |v, cx| {
+            let r = rendered_range(&v.rendered_text(), &md.text, md.source.clone())?;
+            v.reveal_range(r, cx).ok()
+        });
+        if ok.is_some() {
+            self.panes.cur.search.md_check = Some((md.seq, md.id));
+        }
+    }
+
+    /// Markdown row `id`'s view as drawn, in a [`LineCatch`]: the line its
+    /// view asks the list to scroll to is find's to show (this frame's
+    /// reveal's), or nobody's (one find dropped).
+    pub(crate) fn find_catch(&self, id: u64, el: impl IntoElement) -> AnyElement {
+        let s = &self.panes.cur.search;
+        let sink = s.md_check.filter(|&(_, at)| at == id).map(|_| s.md_line.clone());
+        LineCatch { child: el.into_any_element(), sink }.into_any_element()
     }
 
     /// Item `id`'s matches in its slot `slot`, as drawn.
@@ -1260,13 +1607,16 @@ impl AppView {
         }
         let p = theme::palette(cx);
         let (other, cur) = washes(&p);
+        let text = marks.as_ref().and_then(|m| m.entry.field(Slot::Body)).map(|(_, t)| t.clone()).unwrap_or_default();
         let ranges: Vec<(Range<usize>, bool)> = marks.map(|m| m.of(Slot::Body)).unwrap_or_default();
         view.update(cx, |v, cx| {
             let rendered = v.rendered_text();
+            // Only where its parse is of the text searched: a parse still to
+            // land is of other text.
             let lit: Vec<RangeHighlight> = ranges
                 .iter()
                 .filter_map(|(r, c)| {
-                    let r = rendered.range_for_source(r.clone())?;
+                    let r = rendered_range(&rendered, &text, r.clone())?;
                     Some(RangeHighlight::new(r, if *c { cur } else { other }))
                 })
                 .collect();
@@ -1290,13 +1640,13 @@ impl AppView {
         let input = s.input.as_ref().filter(|_| s.open)?;
         let pane: PaneId = self.panes.cur.id;
         let status = s.status();
-        let bad = matches!(s.query, Query::Bad(_));
+        let bad = matches!(s.query, Query::Bad(_) | Query::Long);
         let none = matches!(s.query, Query::Ok(_)) && s.hits.total == 0 && !s.searching();
         let why = match &s.query {
             Query::Bad(w) => Some(w.clone()),
             _ => None,
         };
-        let h = (24. * m.r).round().max(22.);
+        let h = bar_h(m);
         let toggle = |t: Toggle, glyph: &'static str, tip: &'static str| {
             let on = s.opts.get(t);
             let id = match t {
@@ -1388,14 +1738,15 @@ impl AppView {
         let close = button("find-close", "×", "Close (Esc)", true).on_click(
             cx.listener(move |this, _: &ClickEvent, window, cx| this.in_pane(pane, |this| this.find_close(window, cx)).unwrap_or(())),
         );
-        let w = (f32::from(self.panes.cur.list.viewport_bounds().size.width) - 24.).clamp(200., 420.);
+        let right = bar_right(self.panes.cur.layout, m);
+        let w = (f32::from(self.panes.cur.list.viewport_bounds().size.width) - right - 6.).clamp(200., 420.);
         let bar = crate::overlay::frame(h_flex(), p)
             .id(("find-bar", pane.index()))
             .debug_selector(move || format!("find-bar {}", pane.index()))
             .key_context(FIND_CTX)
             .absolute()
-            .top(px(6.))
-            .right(px(18.))
+            .top(px(BAR_TOP))
+            .right(px(right))
             .w(px(w))
             .h(px(h + 4.))
             .px(px(3.))
@@ -1447,6 +1798,75 @@ impl AppView {
             .size_0()
             .into_any_element(),
         )
+    }
+}
+
+/// A markdown row's view: the line its view asks the list to scroll to
+/// ([`Window::request_autoscroll`], only ever for find's reveals) is taken
+/// here, never the list's: kept in `sink` for find to show clear of its
+/// bar (this frame's reveal's), or dropped (a reveal find gave up), so no
+/// reveal of the view's own ever scrolls.
+struct LineCatch {
+    child: AnyElement,
+    sink: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
+}
+
+impl IntoElement for LineCatch {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for LineCatch {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+        if let (Some(line), Some(sink)) = (window.take_autoscroll(), &self.sink) {
+            sink.set(Some(line));
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
     }
 }
 

@@ -15,7 +15,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::SharedString;
@@ -27,45 +27,18 @@ pub(crate) const MAX_HITS: usize = 10_000;
 /// The search hands its matches back after about this much text.
 pub(crate) const CHUNK_BYTES: usize = 256 * 1024;
 
-/// Red: the bound the tests name (not enforced yet).
+/// A query longer than this (bytes) is refused before it is read as a
+/// pattern: the bar says so (`Query too long`). The regex crate's own
+/// limits bound what it compiles, not what it parses first.
 pub(crate) const MAX_QUERY: usize = 4096;
 
-/// Red: the time the tests name (not enforced yet).
+/// A search stops after this long (its own thread's time, past what any
+/// transcript takes: 5,000 messages take milliseconds). A regular
+/// expression iterated over a long field can take time quadratic in it
+/// (the regex crate's documented worst case, worse with whole word, which
+/// rejects matches and goes on a character later). The count then says
+/// `N+`.
 pub(crate) const MAX_SEARCH: Duration = Duration::from_secs(5);
-
-/// Red: how a search ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Ended {
-    Done,
-    Filled,
-    Spent,
-    Cancelled,
-}
-
-/// Red: a search's budget (not checked yet).
-pub(crate) struct Budget<'a> {
-    pub cancel: &'a AtomicBool,
-    pub until: Instant,
-}
-
-impl<'a> Budget<'a> {
-    pub(crate) fn new(cancel: &'a AtomicBool) -> Self {
-        Self::until(cancel, Instant::now() + MAX_SEARCH)
-    }
-
-    pub(crate) fn until(cancel: &'a AtomicBool, until: Instant) -> Self {
-        Budget { cancel, until }
-    }
-}
-
-fn ended(full: bool) -> Ended {
-    if full { Ended::Filled } else { Ended::Done }
-}
-
-/// Red: what a changed entry shows meanwhile (all it had, as before).
-pub(crate) fn still_valid(_m: &Matcher, _old: &Entry, old_hits: &[Hit], _new: &Entry) -> Vec<Hit> {
-    old_hits.to_vec()
-}
 
 /// While text streams in, the entries that changed are searched again at
 /// most this often.
@@ -115,14 +88,63 @@ pub(crate) struct Matcher {
     lines: bool,
 }
 
+/// How a search (or part of one) ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// Every match found.
+    Done,
+    /// It filled its room ([`MAX_HITS`]).
+    Filled,
+    /// Its time ran out ([`MAX_SEARCH`]).
+    Spent,
+    /// Cancelled: given way to another, or closed.
+    Cancelled,
+}
+
+/// What a search may still do: checked before every try of the pattern,
+/// so a cancel stops it inside a long field, not after it.
+pub(crate) struct Budget<'a> {
+    pub cancel: &'a AtomicBool,
+    /// When its time is up ([`MAX_SEARCH`]).
+    pub until: Instant,
+    /// Tries so far: the clock is read every 64th.
+    tries: std::cell::Cell<u32>,
+    /// Its time was up: it stays up.
+    spent: std::cell::Cell<bool>,
+}
+
+impl<'a> Budget<'a> {
+    /// A search's budget from now.
+    pub(crate) fn new(cancel: &'a AtomicBool) -> Self {
+        Self::until(cancel, Instant::now() + MAX_SEARCH)
+    }
+
+    pub(crate) fn until(cancel: &'a AtomicBool, until: Instant) -> Self {
+        Budget { cancel, until, tries: std::cell::Cell::new(0), spent: std::cell::Cell::new(false) }
+    }
+
+    /// Whether the next try may go.
+    fn check(&self) -> Result<(), Ended> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Ended::Cancelled);
+        }
+        let n = self.tries.get();
+        self.tries.set(n.wrapping_add(1));
+        if n.is_multiple_of(64) && Instant::now() >= self.until {
+            self.spent.set(true);
+        }
+        if self.spent.get() { Err(Ended::Spent) } else { Ok(()) }
+    }
+}
+
 /// The query as the bar has it.
 #[derive(Clone, Debug)]
 pub(crate) enum Query {
     /// Nothing typed: no search, no count.
     Empty,
-    /// Red: never made yet.
+    /// Past [`MAX_QUERY`]: refused, said quietly.
     Long,
-    /// Red: never made yet.
+    /// Being compiled, off the UI thread, by the search that follows.
     Compiling,
     /// A regular expression that doesn't compile: the bar says so, quietly.
     Bad(SharedString),
@@ -138,10 +160,14 @@ impl Query {
     }
 }
 
-/// `text` with `opts`, compiled.
+/// `text` with `opts`, compiled (off the UI thread: [`Query::Compiling`]
+/// until it lands).
 pub(crate) fn compile(text: &str, opts: Opts) -> Query {
     if text.is_empty() {
         return Query::Empty;
+    }
+    if text.len() > MAX_QUERY {
+        return Query::Long;
     }
     let pattern = if opts.regex { text.to_string() } else { regex::escape(text) };
     let built = regex::RegexBuilder::new(&pattern)
@@ -180,17 +206,15 @@ fn next_char(text: &str, i: usize) -> usize {
 
 impl Matcher {
     /// Every match in `text` from byte `from` on, pushed to `out` until it
-    /// holds `room`: whether it filled. Empty matches are skipped; with
-    /// whole word, a match a word character touches is skipped and the
-    /// search goes on from its next character.
+    /// holds `room`. Empty matches are skipped; with whole word, a match a
+    /// word character touches is skipped and the search goes on from its
+    /// next character. `budget` is checked before each try.
     pub(crate) fn find_all(&self, text: &str, from: usize, out: &mut Vec<Range<u32>>, room: usize, budget: &Budget) -> Ended {
-        let _ = budget;
-        ended(self.find_all_old(text, from, out, room))
-    }
-
-    fn find_all_old(&self, text: &str, from: usize, out: &mut Vec<Range<u32>>, room: usize) -> bool {
         let mut at = from;
         while at <= text.len() {
+            if let Err(end) = budget.check() {
+                return end;
+            }
             let Some(m) = self.re.find_at(text, at) else { break };
             let (s, e) = (m.start(), m.end());
             if s == e {
@@ -203,11 +227,11 @@ impl Matcher {
             }
             out.push(s as u32..e as u32);
             if out.len() >= room {
-                return true;
+                return Ended::Filled;
             }
             at = e;
         }
-        false
+        Ended::Done
     }
 }
 
@@ -294,10 +318,20 @@ pub(crate) struct Mark {
     pub start: u32,
 }
 
-fn field_hits(m: &Matcher, e: &Entry, k: usize, from: usize, out: &mut Vec<Hit>, room: usize, scratch: &mut Vec<Range<u32>>) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn field_hits(
+    m: &Matcher,
+    e: &Entry,
+    k: usize,
+    from: usize,
+    out: &mut Vec<Hit>,
+    room: usize,
+    scratch: &mut Vec<Range<u32>>,
+    budget: &Budget,
+) -> Ended {
     scratch.clear();
     let text = e.fields[k].1.as_str();
-    let full = m.find_all_old(text, from, scratch, room);
+    let end = m.find_all(text, from, scratch, room, budget);
     let skip = e.skip.as_ref().filter(|(f, _)| *f as usize == k).map(|(_, r)| r.clone());
     for r in scratch.drain(..) {
         if skip.as_ref().is_some_and(|s| s.start <= r.start && r.end <= s.end) {
@@ -305,32 +339,64 @@ fn field_hits(m: &Matcher, e: &Entry, k: usize, from: usize, out: &mut Vec<Hit>,
         }
         out.push(Hit { field: k as u8, range: r });
     }
-    full
+    end
 }
 
-/// Every match in `e`, in its fields' order, at most `room`: whether it
-/// filled.
+/// Every match in `e`, in its fields' order, at most `room`.
 pub(crate) fn search_entry(m: &Matcher, e: &Entry, out: &mut Vec<Hit>, room: usize, budget: &Budget) -> Ended {
-    let _ = budget;
-    ended(search_entry_old(m, e, out, room))
-}
-
-fn search_entry_old(m: &Matcher, e: &Entry, out: &mut Vec<Hit>, room: usize) -> bool {
     let mut scratch = Vec::new();
     for k in 0..e.fields.len() {
         let left = room.saturating_sub(out.len());
-        if left == 0 || field_hits(m, e, k, 0, out, left, &mut scratch) {
-            return true;
+        if left == 0 {
+            return Ended::Filled;
+        }
+        match field_hits(m, e, k, 0, out, left, &mut scratch, budget) {
+            Ended::Done => {}
+            end => return end,
         }
     }
-    false
+    Ended::Done
+}
+
+/// The line `text` (what `was` grew into, or `was` itself) may be searched
+/// again from, its matches before it kept: all of them (the same string),
+/// those before `was`'s last line (an append, when no match crosses a line
+/// end), or none (`None`: searched whole).
+fn kept_before(m: &Matcher, was: &SharedString, text: &SharedString) -> Option<u32> {
+    if same_str(was, text) {
+        return Some(u32::MAX);
+    }
+    if m.lines && text.len() >= was.len() && text.as_bytes().starts_with(was.as_bytes()) {
+        // The line the old text ended in, from its start: a match that ran
+        // to the old end may run on now.
+        return Some(was.rfind('\n').map_or(0, |i| i + 1) as u32);
+    }
+    None
+}
+
+/// The matches of `old` (`old_hits`) that are still matches in `new`, its
+/// text since: those [`kept_before`] keeps. What a changed entry shows
+/// until it is searched again: nothing that may have gone.
+pub(crate) fn still_valid(m: &Matcher, old: &Entry, old_hits: &[Hit], new: &Entry) -> Vec<Hit> {
+    let mut out = Vec::new();
+    if old.skip != new.skip {
+        return out;
+    }
+    for (k, (slot, text)) in new.fields.iter().enumerate() {
+        let Some(was) = old.fields.get(k).filter(|(s, _)| s == slot).map(|(_, t)| t) else { continue };
+        if let Some(before) = kept_before(m, was, text) {
+            out.extend(old_hits.iter().filter(|h| h.field as usize == k && h.range.start < before).cloned());
+        }
+    }
+    out
 }
 
 /// [`search_entry`] for `new`, which was `old` with `old_hits`: a field
 /// that is the same string keeps its matches; one that grew by an append
 /// (a reply streaming in) keeps those before its old last line and is
-/// searched from there on, when no match can cross a line end. Returns
-/// whether it filled, and the bytes it read (the test's measure).
+/// searched from there on, when no match can cross a line end
+/// ([`kept_before`]). Returns how it ended, and the bytes it read (the
+/// test's measure).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn search_again(
     m: &Matcher,
@@ -341,53 +407,53 @@ pub(crate) fn search_again(
     room: usize,
     budget: &Budget,
 ) -> (Ended, usize) {
-    let _ = budget;
-    let (full, read) = search_again_old(m, old, old_hits, new, out, room);
-    (ended(full), read)
-}
-
-fn search_again_old(m: &Matcher, old: &Entry, old_hits: &[Hit], new: &Entry, out: &mut Vec<Hit>, room: usize) -> (bool, usize) {
     let mut scratch = Vec::new();
     let mut read = 0;
+    let same_skip = old.skip == new.skip;
     for (k, (slot, text)) in new.fields.iter().enumerate() {
         let left = room.saturating_sub(out.len());
         if left == 0 {
-            return (true, read);
+            return (Ended::Filled, read);
         }
-        let was = old.fields.get(k).filter(|(s, _)| s == slot).map(|(_, t)| t);
-        let kept = |out: &mut Vec<Hit>, before: u32| {
-            out.extend(old_hits.iter().filter(|h| h.field as usize == k && h.range.start < before).take(left).cloned());
-        };
-        let same_skip = old.skip == new.skip;
-        let from = match was {
-            Some(w) if same_skip && same_str(w, text) => {
-                kept(out, u32::MAX);
-                continue;
+        let was = old.fields.get(k).filter(|(s, _)| s == slot && same_skip).map(|(_, t)| t);
+        let from = match was.and_then(|w| kept_before(m, w, text)) {
+            Some(before) => {
+                out.extend(old_hits.iter().filter(|h| h.field as usize == k && h.range.start < before).take(left).cloned());
+                if before == u32::MAX {
+                    continue;
+                }
+                before as usize
             }
-            Some(w) if same_skip && m.lines && text.len() >= w.len() && text.as_bytes().starts_with(w.as_bytes()) => {
-                // The line the old text ended in, from its start: a match
-                // that ran to the old end may run on now.
-                let from = w[..w.len()].rfind('\n').map_or(0, |i| i + 1);
-                kept(out, from as u32);
-                from
-            }
-            _ => 0,
+            None => 0,
         };
         read += text.len() - from;
         let left = room.saturating_sub(out.len());
-        if left == 0 || field_hits(m, new, k, from, out, left, &mut scratch) {
-            return (true, read);
+        if left == 0 {
+            return (Ended::Filled, read);
+        }
+        match field_hits(m, new, k, from, out, left, &mut scratch, budget) {
+            Ended::Done => {}
+            end => return (end, read),
         }
     }
-    (false, read)
+    (Ended::Done, read)
 }
 
-/// An entry's matches: searched, or waiting for the search (showing
-/// what it had, while that still fits its text).
+/// An entry's matches: searched; waiting for the search; or not searched,
+/// the search having stopped first (its bound or its work).
 #[derive(Clone, Debug)]
 pub(crate) enum Found {
     Done(Arc<[Hit]>),
-    Pending { was: Option<(Arc<Entry>, Arc<[Hit]>)> },
+    /// Waiting: `was`, what it was when last searched (its matches then),
+    /// the search's baseline; `valid`, those of them it still has
+    /// ([`still_valid`]), all it shows and counts meanwhile.
+    Pending {
+        was: Option<(Arc<Entry>, Arc<[Hit]>)>,
+        valid: Arc<[Hit]>,
+    },
+    /// Not searched: the search stopped before it. Never counted as
+    /// searched and empty: searched once there is room again.
+    Skipped,
 }
 
 impl Found {
@@ -395,12 +461,17 @@ impl Found {
         Found::Done(Arc::from([]))
     }
 
+    /// Waiting, with nothing to show.
+    pub(crate) fn waiting() -> Self {
+        Found::Pending { was: None, valid: Arc::from([]) }
+    }
+
     /// The matches drawn and counted now.
     pub(crate) fn hits(&self) -> &[Hit] {
         match self {
             Found::Done(h) => h,
-            Found::Pending { was: Some((_, h)) } => h,
-            Found::Pending { was: None } => &[],
+            Found::Pending { valid, .. } => valid,
+            Found::Skipped => &[],
         }
     }
 
@@ -414,8 +485,11 @@ impl Found {
 pub(crate) struct Hits {
     pub per: Vec<Found>,
     pub total: usize,
-    /// [`MAX_HITS`] reached: the search stopped there.
+    /// [`MAX_HITS`] reached: the search stopped there (the rest
+    /// [`Found::Skipped`]).
     pub capped: bool,
+    /// [`MAX_SEARCH`] spent: the search stopped there.
+    pub spent: bool,
 }
 
 impl Hits {
@@ -476,7 +550,7 @@ impl Hits {
 }
 
 /// The bar's count: `3 of 17`, `? of 17` (no current match), `No
-/// results`; `10000+` past the bound.
+/// results`; `10000+` past the bound (or its work: `37+`).
 pub(crate) fn status(query: &Query, total: usize, capped: bool, ordinal: Option<usize>, searching: bool) -> SharedString {
     match query {
         Query::Empty => SharedString::default(),

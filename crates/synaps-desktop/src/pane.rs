@@ -1678,6 +1678,9 @@ impl crate::app::AppView {
     pub(crate) fn close_pane(&mut self) {
         let id = self.panes.cur.id;
         let (Some(to), Some(tree)) = (self.panes.tree.neighbour(id), self.panes.tree.remove(id)) else { return };
+        // Its find's searches end here: nothing of them reaches the pane
+        // its id is handed to next.
+        self.find_closing();
         // It leaves its store at once (its session let go, its attachment
         // detached, as before), its rows kept to draw as its share closes
         // (finish gate #42 F2): laid out where it was, its share clipping
