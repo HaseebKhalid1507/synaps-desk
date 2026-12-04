@@ -21,8 +21,9 @@ use crate::tabs::Place;
 
 type W = (AnyWindowHandle, Entity<AppView>);
 
-/// Tall enough for the whole panel unscrolled.
-const TALL: f32 = 2400.;
+/// Tall enough for the whole panel unscrolled (2400 until the GT dial and
+/// the Grid meter made NOW and CONTEXT taller).
+const TALL: f32 = 2800.;
 
 /// The rail demo session (`synthetic::rail_history`) in a window `w` px
 /// wide, its board drawn.

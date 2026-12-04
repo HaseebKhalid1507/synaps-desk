@@ -93,6 +93,7 @@ mod live;
 mod lock;
 mod mem;
 mod menu;
+mod meter;
 mod model;
 mod model_list;
 mod motion;
