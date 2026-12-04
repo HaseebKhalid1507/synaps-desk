@@ -32,12 +32,14 @@ pub(crate) const CHUNK_BYTES: usize = 256 * 1024;
 /// limits bound what it compiles, not what it parses first.
 pub(crate) const MAX_QUERY: usize = 4096;
 
-/// A search stops after this long (its own thread's time, past what any
+/// A search's time, from when its query is compiled (past what any
 /// transcript takes: 5,000 messages take milliseconds). A regular
 /// expression iterated over a long field can take time quadratic in it
 /// (the regex crate's documented worst case, worse with whole word, which
-/// rejects matches and goes on a character later). The count then says
-/// `N+`.
+/// rejects matches and goes on a character later). It is checked between
+/// tries of the pattern (the clock read every 64th): past it, the search
+/// stops at its next check, and the count says `N+`. Not a hard ceiling:
+/// a try under way runs to its end.
 pub(crate) const MAX_SEARCH: Duration = Duration::from_secs(5);
 
 /// While text streams in, the entries that changed are searched again at

@@ -355,6 +355,10 @@ pub(crate) struct PaneFind {
     /// Tests: the field's changes search nothing (the bench's baseline).
     #[cfg(test)]
     pub(crate) mute: bool,
+    /// Tests: the next search's time, for it alone (then
+    /// [`find::MAX_SEARCH`]'s).
+    #[cfg(test)]
+    pub(crate) spend: Option<std::time::Duration>,
     /// Where the current match's line was drawn this frame (window y, top
     /// and bottom), when it is in a row drawn as plain text.
     pub(crate) spot: Spot,
@@ -403,6 +407,8 @@ impl Default for PaneFind {
             md_line: Rc::default(),
             #[cfg(test)]
             mute: false,
+            #[cfg(test)]
+            spend: None,
             spot: Rc::default(),
             read: Arc::default(),
             jobs: 0,
@@ -1065,6 +1071,8 @@ impl AppView {
         let (stop, read) = (cancel.clone(), s.read.clone());
         #[cfg(test)]
         let gate = s.gate.clone();
+        #[cfg(test)]
+        let spend = s.spend.take();
         let (tx, rx) = async_channel::unbounded::<Part>();
         let search = cx.background_spawn(async move {
             let m = match (known, compile) {
@@ -1082,6 +1090,9 @@ impl AppView {
                 }
                 (None, None) => return,
             };
+            #[cfg(test)]
+            let budget = spend.map_or_else(|| find::Budget::new(&stop), |d| find::Budget::until(&stop, std::time::Instant::now() + d));
+            #[cfg(not(test))]
             let budget = find::Budget::new(&stop);
             let mut at = 0;
             loop {
