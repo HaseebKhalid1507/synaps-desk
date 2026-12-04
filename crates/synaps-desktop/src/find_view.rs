@@ -355,8 +355,8 @@ pub(crate) struct PaneFind {
     /// Tests: the field's changes search nothing (the bench's baseline).
     #[cfg(test)]
     pub(crate) mute: bool,
-    /// Tests: the next search's time, for it alone (then
-    /// [`find::MAX_SEARCH`]'s).
+    /// Tests: the time of the searches started while it is set (else
+    /// [`find::MAX_SEARCH`]).
     #[cfg(test)]
     pub(crate) spend: Option<std::time::Duration>,
     /// Where the current match's line was drawn this frame (window y, top
@@ -1072,7 +1072,7 @@ impl AppView {
         #[cfg(test)]
         let gate = s.gate.clone();
         #[cfg(test)]
-        let spend = s.spend.take();
+        let spend = s.spend;
         let (tx, rx) = async_channel::unbounded::<Part>();
         let search = cx.background_spawn(async move {
             let m = match (known, compile) {

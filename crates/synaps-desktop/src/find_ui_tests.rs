@@ -1568,7 +1568,8 @@ fn the_entry_the_time_ran_out_in_is_searched_whole_when_it_grows(cx: &mut TestAp
     let (w, view) = idle(cx);
     land(cx, w, &view, vec![json!({"role": "assistant", "content": [{"type": "text", "text": "qq first\n\nqq second\n\nthe end"}]})]);
     let b = id_of(cx, &view, "qq first");
-    // The search from B on, its time out at its first try.
+    // The search from B on, its time out at its first try (each search
+    // the keys start).
     let row = row_of(cx, &view, b);
     scroll_into(cx, w, &view, row, 0.);
     press(cx, w, find_key());
@@ -1576,6 +1577,7 @@ fn the_entry_the_time_ran_out_in_is_searched_whole_when_it_grows(cx: &mut TestAp
     query(cx, w, &view, "qq");
     assert!(view.read_with(cx, |v, _| v.panes.cur.search.hits.spent), "the time ran out");
     assert_eq!(found(cx, &view, b), 0, "in B, before its first match");
+    view.update(cx, |v, _| v.panes.cur.search.spend = None);
     retext(cx, &view, b, "qq first\n\nqq second\n\nthe end, and more");
     wait(cx, w, &view, 400);
     assert_eq!(found(cx, &view, b), 2, "B searched whole: {}", count(cx, &view));
