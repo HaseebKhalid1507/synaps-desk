@@ -73,5 +73,10 @@ windows-sys = { version = "0.61", features = [
 # GPUI's headless test window (`TestAppContext`) for the UI tests
 # (`src/ui_tests.rs`), tests only: the GPUI the Kit pins, its feature on.
 gpui-pre = { version = "=0.3.12", features = ["test-support"] }
+# Its platform's headless renderer (`current_headless_renderer`, wgpu on
+# Linux) for find's stills (`src/find_stills.rs`, ignored: run by hand),
+# tests only: the same version, already in the tree (the lock gains edges,
+# no package).
+gpui-pre-platform = { version = "=0.3.12", features = ["test-support"] }
 # The disposer's test controls (`synaps_client::blocks::dispose`), tests only.
 synaps-client = { workspace = true, features = ["test-support"] }

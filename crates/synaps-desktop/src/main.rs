@@ -79,6 +79,8 @@ mod favourites;
 mod files;
 mod find;
 mod find_view;
+#[cfg(test)]
+mod find_stills;
 mod fit;
 mod fonts;
 mod forms;
