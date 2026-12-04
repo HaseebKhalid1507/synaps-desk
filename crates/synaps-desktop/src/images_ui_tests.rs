@@ -1144,3 +1144,106 @@ fn a_viewer_waiting_for_its_decode_draws_a_placeholder(cx: &mut TestAppContext) 
     }
     assert_eq!(view.read_with(cx, |v, _| v.images.borrow().sizes().3), 1, "its decode under way, the only one");
 }
+
+/// Shady #155 R3-01: an image tab's source is found where its session is
+/// cached. Its session left for another (cached, still owning the image),
+/// the kept source and the inline decodes gone, its tab shown with the
+/// other session the last one decodes it at the viewer's size, from that
+/// cache. With the cache gone too nothing owns it, the tab included: one
+/// line.
+#[gpui_kit::test]
+fn an_image_tabs_source_is_found_in_its_cached_session(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, "toolu_i1#0");
+        v.open_image(&s, true, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    decoded(cx, w, &view);
+    let hash = view.read_with(cx, |v, _| v.model.tabs.iter().find_map(|t| t.image.as_ref().map(|i| i.hash)).expect("its tab"));
+    // The tab of `session` (`None`: the image's).
+    let focus = |cx: &mut TestAppContext, session: Option<&str>| {
+        view.update(cx, |v, cx| {
+            let ix = v
+                .model
+                .tabs
+                .iter()
+                .position(|t| match session {
+                    Some(sid) => t.kind == Kind::Session && t.session.as_deref() == Some(sid),
+                    None => t.kind == Kind::Image,
+                })
+                .unwrap();
+            v.focus_tab(ix);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        settle(cx, w, 8);
+        decoded(cx, w, &view);
+    };
+    // Back to its session, then another in a tab of its own: its session cached.
+    focus(cx, Some(IMAGES));
+    view.update(cx, |v, cx| {
+        v.open_tab(crate::app::Open::Attach { session_id: crate::demo::SID.into(), fallback: None, open: false }, crate::tabs::Place::New);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let owned = |v: &AppView| {
+        let a = v.tab_cache.peek(IMAGES)?;
+        a.transcript.items().iter().flat_map(|i| i.images.as_deref().unwrap_or_default()).find_map(|b| match &b.source {
+            synaps_client::transcript::ImageSource::Base64 { data, hash: h, .. } if *h == hash => Some(data.clone()),
+            _ => None,
+        })
+    };
+    let ours = view.read_with(cx, |v, _| {
+        assert!(v.model.lives.iter().all(|l| l.transcript.session_id() != Some(IMAGES)), "not live");
+        owned(v).expect("its session cached, owning it")
+    });
+    // Not kept (another source as big as all this desk keeps), no inline
+    // decode to stand in.
+    view.update(cx, |v, cx| {
+        let big = images::Slot {
+            key: "big#0".into(),
+            what: images::What::Data { data: std::sync::Arc::from("B".repeat(images::KEEP_BYTES)), hash: 0xb17 },
+            dims: Some((1, 1)),
+            bytes: None,
+            name: "big".into(),
+            caption: "".into(),
+        };
+        let mut s = v.images.borrow_mut();
+        s.keep(&big, HashSet::new);
+        s.cap_thumbs(0);
+        assert!(s.source(hash).is_none(), "not kept");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    view.read_with(cx, |v, _| {
+        let s = v.images.borrow();
+        assert_eq!((s.thumbs(), s.fulls().len()), (0, 0), "nothing decoded to stand in");
+    });
+    // Its tab, the other session the last one: its source found in the cache, decoded at the viewer's size.
+    focus(cx, None);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.lives[v.panes.cur.live].transcript.session_id(), Some(crate::demo::SID), "the other session the last");
+        assert!(owned(v).is_some(), "still cached");
+        let found = v.image_source(hash).expect("found where its session is cached");
+        assert!(std::sync::Arc::ptr_eq(&found, &ours), "its own source, not a copy or another's");
+        assert!(v.images.borrow().fulls().iter().any(|f| f.0 == hash), "decoded for the viewer");
+    });
+    assert!(bounds(cx, w, "viewer toolu_i1#0".into()).is_some(), "drawn");
+    assert!(bounds(cx, w, "viewer-line toolu_i1#0".into()).is_none(), "not the line");
+    drop(ours);
+    // Its session's cache gone: nothing owns it, the tab included. Away and
+    // back (its decode gone with it): one line.
+    view.update(cx, |v, _| {
+        let _ = v.tab_cache.take(&IMAGES.to_string());
+        assert!(v.image_source(hash).is_none(), "no owner: none");
+    });
+    focus(cx, Some(crate::demo::SID));
+    assert_eq!(view.read_with(cx, |v, _| v.images.borrow().fulls().len()), 0);
+    focus(cx, None);
+    assert!(bounds(cx, w, "viewer-line toolu_i1#0".into()).is_some(), "one line");
+    assert!(bounds(cx, w, "viewer toolu_i1#0".into()).is_none(), "never a broken frame");
+}
