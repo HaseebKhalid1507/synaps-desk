@@ -701,8 +701,13 @@ pub struct Transcript {
     /// The hash of the image last seen in each image place (by key), while
     /// the last thing seen there was an image: what an image gone from it
     /// was ([`ImageSource::Gone`]'s `was`). Any other source there (a URL,
-    /// an unsupported one) forgets it.
+    /// an unsupported one) forgets it. A whole history folded again keeps
+    /// only the places it still has (Shady #155 R2-03); a conversation
+    /// cleared or resumed here forgets them all.
     image_seen: HashMap<Arc<str>, u64>,
+    /// While a whole history is folded again: the places remembered before
+    /// it (those it still has are remembered again; the rest are not).
+    image_before: Option<HashMap<Arc<str>, u64>>,
     /// The agent cards' fold over the history folded so far
     /// ([`crate::cards`]).
     cards: crate::cards::HistoryCards,
@@ -1713,7 +1718,11 @@ impl Transcript {
         if swapped {
             notes.retain(|n| n.anchor == Some(usize::MAX));
         }
+        // Only the image places this history still has are remembered.
+        let before = std::mem::take(&mut self.image_seen);
+        self.image_before = (before.len() <= IMAGES_SEEN_MAX).then_some(before);
         self.fold_with_notes(messages, notes, &mut reuse);
+        self.image_before = None;
         self.response_start = None;
         if !self.busy {
             self.settle();
@@ -2291,7 +2300,10 @@ impl Transcript {
                     self.image_seen.insert(b.key.clone(), *hash);
                 }
                 ImageSource::Gone { why: Gone::Retired | Gone::Unsendable | Gone::Missing, was } => {
-                    *was = self.image_seen.get(&b.key).copied()
+                    *was = self.image_seen.get(&b.key).or_else(|| self.image_before.as_ref()?.get(&b.key)).copied();
+                    if let Some(h) = *was {
+                        self.image_seen.insert(b.key.clone(), h);
+                    }
                 }
                 ImageSource::Gone { .. } | ImageSource::Url(_) => {
                     self.image_seen.remove(&b.key);
@@ -2559,6 +2571,8 @@ impl Transcript {
             SessionEvent::Ended { reason } => self.notice(ItemKind::Notice, format!("session ended ({reason})")),
             SessionEvent::Cleared { session_id } => {
                 self.drop_held();
+                // Another conversation: no image place carries over.
+                self.image_seen.clear();
                 self.journal_id.clone_from(session_id);
                 // Clearing an empty conversation changes nothing: its digest
                 // matches, no replacement follows to consume the flag, and
@@ -2569,6 +2583,7 @@ impl Transcript {
             SessionEvent::Resumed { new_id, clamp_notice, .. } => {
                 self.swap_pending = true;
                 self.drop_held();
+                self.image_seen.clear();
                 self.swapped = true;
                 self.journal_id.clone_from(new_id);
                 self.notice(ItemKind::Notice, format!("resumed {new_id}"));

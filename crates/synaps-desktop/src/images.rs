@@ -67,6 +67,15 @@ pub(crate) const CAPTION_MIN_W: f32 = 160.;
 /// own budget ([`crate::app::TAB_CACHE_BYTES`]). The atlas holds the same
 /// on the GPU; both go together.
 pub(crate) const THUMB_BYTES: usize = 64 << 20;
+
+/// The most times decodes' boxes are halved each way to fit what a frame
+/// draws in [`THUMB_BYTES`] ([`Store::frame`]): at 16, a box is a pixel.
+const LEVELS: u32 = 16;
+
+/// `b` halved each way `level` times (a pixel at least).
+fn halved(b: (u32, u32), level: u32) -> (u32, u32) {
+    ((b.0 >> level).max(1), (b.1 >> level).max(1))
+}
 /// The viewers' images on screen, all together, in bytes: each viewer
 /// decodes at most its share (this over the viewers on screen). 64 MiB:
 /// one 4,096 px square, or a 4K pane at a pixel a pixel (33 MiB) with
@@ -265,7 +274,13 @@ pub(crate) fn head_b64(data: &str) -> Result<Head, Refusal> {
 /// frame, which must lie inside the canvas (an alpha chunk's next chunk,
 /// which the decoder reads as lossy whatever it says, must be one). So
 /// nothing the decoder reads is bigger than the canvas, which [`head`]
-/// capped. A simple WebP's bitstream is its canvas: [`head`] read it.
+/// capped. A simple WebP's bitstream is its canvas: [`head`] read it. An
+/// extended one must have an image (a bitstream, or an animation's frame).
+///
+/// What it checked is the file as far as its RIFF says it goes: those
+/// bytes are what it returns, and all a decoder is given (Shady #155
+/// R2-01: the locked decoder looks for chunks up to a VP8X's own length
+/// past the RIFF's end, and would read a bitstream there).
 pub(crate) fn webp_frames(d: &[u8]) -> Result<&[u8], Refusal> {
     let le24 = |b: &[u8], i: usize| Some(u32::from_le_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, 0]));
     let le32 = |b: &[u8], i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
@@ -298,13 +313,16 @@ pub(crate) fn webp_frames(d: &[u8]) -> Result<&[u8], Refusal> {
         let h = le32(b, 1)?;
         (*b.first()? == 0x2f).then_some(((h & 0x3fff) + 1, ((h >> 14) & 0x3fff) + 1))
     };
+    let end = le32(d, 4).and_then(|riff| 8usize.checked_add(riff as usize)).map_or(d.len(), |e| e.min(d.len()));
+    let file = &d[..end];
     let check = || -> Option<bool> {
-        let riff = le32(d, 4)? as usize;
-        let body = d.get(12..(8usize.checked_add(riff)?).min(d.len()))?;
-        let top = chunks(body)?;
+        let top = chunks(file.get(12..)?)?;
         let (first, vp8x) = top.first()?;
         if first != b"VP8X" {
             return Some(true);
+        }
+        if !top[1..].iter().any(|(tag, _)| matches!(tag, b"VP8 " | b"VP8L" | b"ANMF")) {
+            return Some(false);
         }
         let canvas = (le24(vp8x, 4)? + 1, le24(vp8x, 7)? + 1);
         for (tag, b) in &top[1..] {
@@ -333,7 +351,7 @@ pub(crate) fn webp_frames(d: &[u8]) -> Result<&[u8], Refusal> {
         Some(true)
     };
     match check() {
-        Some(true) => Ok(d),
+        Some(true) => Ok(file),
         _ => Err(Refusal::Corrupt),
     }
 }
@@ -361,10 +379,9 @@ impl std::fmt::Debug for Decoded {
 pub(crate) fn decode(data: &str, max: (u32, u32)) -> Result<Decoded, Refusal> {
     let bytes = b64(data).ok_or(Refusal::Corrupt)?;
     let (f, _) = head(&bytes)?;
-    if f == Format::Webp {
-        webp_frames(&bytes)?;
-    }
-    let mut reader = image::ImageReader::with_format(Cursor::new(&bytes[..]), f.image());
+    // A WebP's decoder sees only what was checked.
+    let file = if f == Format::Webp { webp_frames(&bytes)? } else { &bytes[..] };
+    let mut reader = image::ImageReader::with_format(Cursor::new(file), f.image());
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
@@ -686,6 +703,12 @@ pub(crate) struct Store {
     tick: u64,
     /// The frame being drawn (one a window draw: [`Store::frame`]).
     frame: u64,
+    /// What it draws: each inline image's largest box (device px).
+    drawn: HashMap<u64, (u32, u32)>,
+    /// How many times each way inline decodes' boxes are halved: the
+    /// fewest that fit what the last frame drew in [`THUMB_BYTES`] (Shady
+    /// #155 R2-04). 0 but for a window drawing more than the cap holds.
+    level: u32,
     /// Let go of: their atlas tiles go next ([`Store::take_gone`]).
     gone: Vec<Arc<RenderImage>>,
     /// Tests: decodes asked.
@@ -729,11 +752,69 @@ impl Store {
         self.viewer_cap = Some(cap);
     }
 
-    /// A window draw begins: what it draws is drawn in this frame (what the
-    /// last frame drew is never let go: it would decode again next frame).
+    /// A window draw begins: what it draws is drawn in this frame. Before
+    /// it, the decodes' level is made the fewest halvings that fit what the
+    /// last frame drew in [`THUMB_BYTES`] (fewer only once they fit in half
+    /// of it: a level stays while what is drawn stays near its edge), and
+    /// what is held is brought under it ([`Store::make_room`]): what the
+    /// last frame drew stays unless it is bigger than its place now asks.
     pub(crate) fn frame(&mut self) {
+        if !self.drawn.is_empty() {
+            while self.level < LEVELS && self.need(self.level) > THUMB_BYTES {
+                self.level += 1;
+            }
+            while self.level > 0 && self.need(self.level - 1) <= THUMB_BYTES / 2 {
+                self.level -= 1;
+            }
+        }
+        self.make_room(0, None);
+        self.drawn.clear();
         self.frame += 1;
         self.viewing.clear();
+    }
+
+    /// The most bytes what this frame drew takes, decoded at `level`: each
+    /// image once, for its largest box, a pixel's play each way (a decode
+    /// may round up).
+    fn need(&self, level: u32) -> usize {
+        self.drawn
+            .iter()
+            .map(|(h, b)| {
+                let b = halved(*b, level);
+                let source = self.thumbs.get(h).map(|t| t.source).or_else(|| self.learned.get(h).copied());
+                let (w, h) = source.map_or(b, |s| inside(s, b));
+                (w as usize + 1) * (h as usize + 1) * 4
+            })
+            .sum()
+    }
+
+    /// Whether `t`, image `hash`'s decode, is bigger than its largest place
+    /// in this frame asks at this level.
+    fn oversized(&self, hash: u64, t: &Pic) -> bool {
+        self.drawn.get(&hash).is_some_and(|b| {
+            let want = inside(t.source, halved(*b, self.level));
+            t.size.0 > want.0 + 1 || t.size.1 > want.1 + 1
+        })
+    }
+
+    /// Room for `extra` more bytes of decoded inline images under
+    /// [`THUMB_BYTES`] (`except`'s aside): the least recently drawn go
+    /// first, never what this frame drew; then what it drew bigger than its
+    /// place asks (asked again at its size). Whether there is room.
+    fn make_room(&mut self, extra: usize, except: Option<u64>) -> bool {
+        let frame = self.frame;
+        while self.thumb_bytes + extra > THUMB_BYTES {
+            let others = || self.thumbs.iter().filter(|(h, _)| Some(**h) != except);
+            let old = others()
+                .filter(|(_, t)| t.frame < frame)
+                .min_by_key(|(_, t)| t.used)
+                .or_else(|| others().filter(|(h, t)| self.oversized(**h, t)).max_by_key(|(_, t)| t.bytes))
+                .map(|(h, _)| *h);
+            let Some(t) = old.and_then(|h| self.thumbs.remove(&h)) else { return false };
+            self.thumb_bytes -= t.bytes;
+            self.gone.push(t.image);
+        }
+        true
     }
 
     /// Slot `s`'s source kept for when it goes from the history, by its
@@ -813,6 +894,9 @@ impl Store {
     pub(crate) fn thumb(&mut self, hash: u64, target: (u32, u32)) -> (Option<Arc<RenderImage>>, bool) {
         self.tick += 1;
         let (tick, frame) = (self.tick, self.frame);
+        let b = self.drawn.entry(hash).or_insert(target);
+        *b = (b.0.max(target.0), b.1.max(target.1));
+        let target = self.decode_box(target);
         let have = self.thumbs.get_mut(&hash).map(|t| {
             (t.used, t.frame) = (tick, frame);
             (t.image.clone(), t.serves(target))
@@ -821,9 +905,10 @@ impl Store {
         (have.map(|h| h.0), want)
     }
 
-    /// The box to decode image a place draws in `target` for (red stub: `target`).
+    /// The box an image drawn in `target` is decoded for: halved each way
+    /// as this frame's level says.
     pub(crate) fn decode_box(&self, target: (u32, u32)) -> (u32, u32) {
-        target
+        halved(target, self.level)
     }
 
     /// Why image `hash` would not decode, if it did not.
@@ -855,7 +940,9 @@ impl Store {
 
     /// An inline decode landed (`sized`: its row knew its size). The larger
     /// of it and the one kept stays: a smaller place never makes it
-    /// smaller. Whether it found a size its row did not know.
+    /// smaller. Kept only if there is room under [`THUMB_BYTES`]
+    /// ([`Store::make_room`]); else it goes, asked again next frame at the
+    /// level that fits it. Whether it found a size its row did not know.
     pub(crate) fn landed(&mut self, hash: u64, sized: bool, r: Result<Decoded, Refusal>) -> bool {
         self.flight.remove(&(hash, false));
         self.tick += 1;
@@ -867,7 +954,12 @@ impl Store {
             }
         };
         let news = self.learn(hash, d.source, sized);
-        if self.thumbs.get(&hash).is_some_and(|t| t.area() >= u64::from(d.size.0) * u64::from(d.size.1)) {
+        let own = self.thumbs.get(&hash).map(|t| (t.area(), t.bytes));
+        if own.is_some_and(|(area, _)| area >= u64::from(d.size.0) * u64::from(d.size.1)) {
+            self.gone.push(d.image);
+            return news;
+        }
+        if !self.make_room(d.bytes.saturating_sub(own.map_or(0, |o| o.1)), Some(hash)) {
             self.gone.push(d.image);
             return news;
         }
@@ -877,14 +969,6 @@ impl Store {
         }
         self.thumb_bytes += d.bytes;
         self.thumbs.insert(hash, Pic::new(d, self.tick, self.frame));
-        // Least recently drawn first; never what the last frame drew.
-        while self.thumb_bytes > THUMB_BYTES {
-            let frame = self.frame;
-            let old = self.thumbs.iter().filter(|(h, t)| **h != hash && t.frame < frame).min_by_key(|(_, t)| t.used).map(|(h, _)| *h);
-            let Some(t) = old.and_then(|h| self.thumbs.remove(&h)) else { break };
-            self.thumb_bytes -= t.bytes;
-            self.gone.push(t.image);
-        }
         news
     }
 
@@ -1040,7 +1124,8 @@ impl AppView {
                 let target = Store::box_for((w, h), self.scale);
                 let (have, want) = self.images.borrow_mut().thumb(hash, target);
                 if want && self.images.borrow_mut().start(hash, false) {
-                    self.decode_thumb(data.clone(), hash, target, r.dims.is_some(), cx);
+                    let at = self.images.borrow().decode_box(target);
+                    self.decode_thumb(data.clone(), hash, at, r.dims.is_some(), cx);
                 }
                 have
             });
@@ -1142,9 +1227,9 @@ impl AppView {
     /// The tab owns no source: it shows what this desk keeps of it.
     pub(crate) fn open_image(&mut self, s: &Slot, own: bool, cx: &mut Context<Self>) {
         let Some(r) = self.images.borrow_mut().resolve(s) else { return };
-        let Some((data, hash)) = r.data() else { return };
+        let Some((_, hash)) = r.data() else { return };
         let label = r.name.rsplit(['/', '\\']).find(|l| !l.is_empty()).unwrap_or("Image").to_string();
-        let tab = ImageTab { key: r.key.clone(), hash, data: Arc::downgrade(data), dims: r.dims, caption: r.caption.to_string(), own };
+        let tab = ImageTab { key: r.key.clone(), hash, dims: r.dims, caption: r.caption.to_string(), own };
         if self.model.tabs.open_image(tab, &label) {
             self.model.rail_gen += 1;
             self.reconcile(None);
@@ -1168,7 +1253,9 @@ impl AppView {
         let cap = self.images.borrow().viewer_cap();
         let target = Store::viewer_box((iw, ih), self.scale, viewers, cap);
         let (pic, want) = self.images.borrow_mut().full(t.hash, target);
-        let source = t.data.upgrade().or_else(|| self.images.borrow().source(t.hash));
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
         if want
             && let Some(data) = source.clone()
             && self.images.borrow_mut().start(t.hash, true)
@@ -1201,6 +1288,19 @@ impl AppView {
             )
             .child(div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body))
             .into_any_element()
+    }
+
+    /// Image `hash`'s source while this desk has it: kept, else in a
+    /// transcript's history (a row's).
+    pub(crate) fn image_source(&self, hash: u64) -> Option<Arc<str>> {
+        self.images.borrow().source(hash).or_else(|| {
+            self.model.lives.iter().flat_map(|l| l.transcript.items()).flat_map(|i| i.images.as_deref().unwrap_or_default()).find_map(|b| {
+                match &b.source {
+                    synaps_client::transcript::ImageSource::Base64 { data, hash: h, .. } if *h == hash => Some(data.clone()),
+                    _ => None,
+                }
+            })
+        })
     }
 
     /// Decode the viewer's image for `target`, off the UI thread.
@@ -1557,8 +1657,8 @@ mod tests {
         assert_eq!(inside((40, 30), (640, 320)), (40, 30), "never up");
     }
 
-    /// What the last frame drew is never let go to make room: it would be
-    /// asked again next frame.
+    /// What the last frame drew is never let go to make room for another
+    /// (it would be asked again next frame), nor is the cap gone over.
     #[test]
     fn what_the_last_frame_drew_stays() {
         let mut s = Store::default();
@@ -1567,14 +1667,14 @@ mod tests {
             s.landed(h, true, Ok(fake(1024, 1024)));
             assert!(s.thumb(h, (1024, 1024)).0.is_some());
         }
-        // All sixteen drawn this frame: a seventeenth goes over the cap
-        // rather than take one of them.
+        // All sixteen drawn this frame: a seventeenth is not taken in.
         s.landed(16, true, Ok(fake(1024, 1024)));
-        assert_eq!(s.thumbs(), 17);
-        assert!(s.take_gone().is_empty());
-        // The next frame draws only 16: the least recent of the rest go.
+        assert_eq!(s.thumbs(), 16);
+        assert_eq!(s.take_gone().len(), 1, "its own tile goes");
+        // The next frame draws only 16 and 17: the least recent of the rest go.
         s.frame();
-        assert!(s.thumb(16, (1024, 1024)).0.is_some());
+        assert!(s.thumb(16, (1024, 1024)).1 && s.thumb(17, (1024, 1024)).1);
+        s.landed(16, true, Ok(fake(1024, 1024)));
         s.landed(17, true, Ok(fake(1024, 1024)));
         assert!(s.sizes().0 <= THUMB_BYTES);
         assert_eq!(s.take_gone().len(), 2);
@@ -1829,10 +1929,10 @@ mod tests {
         // Drawn smaller now, and others at full size: the smaller ones' big
         // decodes make the room, never a new one dropped for good.
         let mut s = Store::default();
-        let first: Vec<(u64, (u32, u32))> = (0..16).map(|h| (h, full)).collect();
+        let first: Vec<(u64, (u32, u32))> = (0..12).map(|h| (h, full)).collect();
         settles(&mut s, &first, src);
-        assert_eq!(s.sizes().0, THUMB_BYTES, "sixteen at full size fill it");
-        let mixed: Vec<(u64, (u32, u32))> = (0..16).map(|h| (h, (512, 512))).chain((16..24).map(|h| (h, full))).collect();
+        assert_eq!(s.sizes().0, 48 << 20, "twelve at full size");
+        let mixed: Vec<(u64, (u32, u32))> = (0..12).map(|h| (h, (512, 512))).chain((12..20).map(|h| (h, full))).collect();
         settles(&mut s, &mixed, src);
         // Seventeen at full size landing in the frame that drew them all: never over.
         let mut s = Store::default();

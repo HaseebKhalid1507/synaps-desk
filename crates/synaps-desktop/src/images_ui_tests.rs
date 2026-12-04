@@ -596,8 +596,8 @@ fn an_image_tab_owns_no_source(cx: &mut TestAppContext) {
     cx.run_until_parked();
     settle(cx, w, 8);
     decoded(cx, w, &view);
-    let weak = view.read_with(cx, |v, _| v.model.tabs.iter().find_map(|t| t.image.as_ref().map(|i| i.data.clone())).expect("its tab"));
-    assert!(weak.upgrade().is_some(), "its row has it");
+    let hash = view.read_with(cx, |v, _| v.model.tabs.iter().find_map(|t| t.image.as_ref().map(|i| i.hash)).expect("its tab"));
+    assert!(view.read_with(cx, |v, _| v.image_source(hash).is_some()), "its row has it");
     // Back to the session; the daemon retires the image; this desk keeps another source as big as all it keeps.
     view.update(cx, |v, cx| {
         let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session).unwrap();
@@ -637,7 +637,7 @@ fn an_image_tab_owns_no_source(cx: &mut TestAppContext) {
         view.update(cx, |_, cx| cx.notify());
         settle(cx, w, 8);
     }
-    assert!(weak.upgrade().is_none(), "nothing holds its source: not the tab, not the row, not the kept");
+    assert!(view.read_with(cx, |v, _| v.image_source(hash).is_none()), "nothing has its source: not the row, not the kept");
     view.read_with(cx, |v, _| {
         let s = v.images.borrow();
         assert_eq!(s.held().2, s.sizes().2);
@@ -850,7 +850,7 @@ fn an_image_tab_draws_its_image_kept_from_another_row(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     settle(cx, w, 8);
-    let weak = view.read_with(cx, |v, _| v.model.tabs.iter().find_map(|t| t.image.as_ref().map(|i| i.data.clone())).expect("its tab"));
+
     let to = |cx: &mut TestAppContext, kind: Kind| {
         view.update(cx, |v, cx| {
             let ix = v.model.tabs.iter().position(|t| t.kind == kind).unwrap();
@@ -869,7 +869,7 @@ fn an_image_tab_draws_its_image_kept_from_another_row(cx: &mut TestAppContext) {
         view.update(cx, |_, cx| cx.notify());
         settle(cx, w, 8);
     }
-    assert!(weak.upgrade().is_none(), "its own row's source is gone");
+    assert!(view.read_with(cx, |v, _| slot_of(v, "toolu_dup#0").data().is_none()), "its own row's source is gone");
     to(cx, Kind::Image);
     decoded(cx, w, &view);
     assert!(view.read_with(cx, |v, _| v.images.borrow().fulls().iter().any(|f| f.0 == hash)), "decoded for its box from what is kept");

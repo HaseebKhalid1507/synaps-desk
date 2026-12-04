@@ -108,15 +108,15 @@ impl WorkerRef {
     }
 }
 
-/// What an image tab shows: its image, its size and caption. It owns no
-/// source (`data` is the row's, while a row or this desk's kept sources
-/// hold it: [`crate::images::Store::source`]), so tabs hold nothing past
-/// [`crate::images::KEEP_BYTES`].
+/// What an image tab shows: its image (by content hash), its size and
+/// caption. It holds no source, not even a weak pointer (a `Weak<str>`
+/// keeps the bytes it points at: Shady #155 R2-02): it finds one by hash
+/// while this desk has it ([`crate::app::AppView::image_source`]), so tabs
+/// hold nothing past [`crate::images::KEEP_BYTES`].
 #[derive(Clone)]
 pub struct ImageTab {
     pub key: Arc<str>,
     pub hash: u64,
-    pub data: std::sync::Weak<str>,
     pub dims: Option<(u32, u32)>,
     /// `1280×720 · 312 KB · ~/shots/a.png`.
     pub caption: String,
@@ -2376,14 +2376,7 @@ mod tests {
     /// as a tab of its own if this strip has its left click's tab already.
     #[test]
     fn an_image_tab_coming_in_is_kept_apart_unless_its_image_is_here() {
-        let img = |key: &str, hash: u64, own: bool| ImageTab {
-            key: Arc::from(key),
-            hash,
-            data: Arc::downgrade(&Arc::<str>::from("A")),
-            dims: None,
-            caption: key.to_string(),
-            own,
-        };
+        let img = |key: &str, hash: u64, own: bool| ImageTab { key: Arc::from(key), hash, dims: None, caption: key.to_string(), own };
         let tab = |id: u64, i: ImageTab| {
             let mut t = Tab::new(id, Kind::Image, None, i.key.to_string());
             t.image = Some(i);
@@ -2416,7 +2409,6 @@ mod tests {
         let img = |key: &str, own: bool| ImageTab {
             key: Arc::from(key),
             hash: key.len() as u64,
-            data: Arc::downgrade(&Arc::<str>::from("AAAA")),
             dims: Some((4, 3)),
             caption: key.to_string(),
             own,
