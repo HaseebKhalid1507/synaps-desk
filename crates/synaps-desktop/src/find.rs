@@ -95,8 +95,20 @@ impl Query {
 
 /// `text` with `opts`, compiled.
 pub(crate) fn compile(text: &str, opts: Opts) -> Query {
-    let _ = (text, opts, why, regex::escape);
-    Query::Empty
+    if text.is_empty() {
+        return Query::Empty;
+    }
+    let pattern = if opts.regex { text.to_string() } else { regex::escape(text) };
+    let built = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!opts.case)
+        .multi_line(true)
+        .size_limit(1 << 22)
+        .dfa_size_limit(1 << 22)
+        .build();
+    match built {
+        Ok(re) => Query::Ok(Arc::new(Matcher { re, word: opts.word, lines: !opts.regex && !text.contains('\n') })),
+        Err(e) => Query::Bad(why(&e).into()),
+    }
 }
 
 /// A compile error in one short line: its last line (`error: unclosed
@@ -127,7 +139,24 @@ impl Matcher {
     /// whole word, a match a word character touches is skipped and the
     /// search goes on from its next character.
     pub(crate) fn find_all(&self, text: &str, from: usize, out: &mut Vec<Range<u32>>, room: usize) -> bool {
-        let _ = (text, from, out, room, &self.re, self.word, self.lines, whole, next_char);
+        let mut at = from;
+        while at <= text.len() {
+            let Some(m) = self.re.find_at(text, at) else { break };
+            let (s, e) = (m.start(), m.end());
+            if s == e {
+                at = next_char(text, e);
+                continue;
+            }
+            if self.word && !whole(text, s, e) {
+                at = next_char(text, s);
+                continue;
+            }
+            out.push(s as u32..e as u32);
+            if out.len() >= room {
+                return true;
+            }
+            at = e;
+        }
         false
     }
 }
@@ -228,7 +257,13 @@ fn field_hits(m: &Matcher, e: &Entry, k: usize, from: usize, out: &mut Vec<Hit>,
 /// Every match in `e`, in its fields' order, at most `room`: whether it
 /// filled.
 pub(crate) fn search_entry(m: &Matcher, e: &Entry, out: &mut Vec<Hit>, room: usize) -> bool {
-    let _ = (m, e, out, room, field_hits);
+    let mut scratch = Vec::new();
+    for k in 0..e.fields.len() {
+        let left = room.saturating_sub(out.len());
+        if left == 0 || field_hits(m, e, k, 0, out, left, &mut scratch) {
+            return true;
+        }
+    }
     false
 }
 
@@ -238,8 +273,39 @@ pub(crate) fn search_entry(m: &Matcher, e: &Entry, out: &mut Vec<Hit>, room: usi
 /// searched from there on, when no match can cross a line end. Returns
 /// whether it filled, and the bytes it read (the test's measure).
 pub(crate) fn search_again(m: &Matcher, old: &Entry, old_hits: &[Hit], new: &Entry, out: &mut Vec<Hit>, room: usize) -> (bool, usize) {
-    let _ = (m, old, old_hits, new, out, room);
-    (false, 0)
+    let mut scratch = Vec::new();
+    let mut read = 0;
+    for (k, (slot, text)) in new.fields.iter().enumerate() {
+        let left = room.saturating_sub(out.len());
+        if left == 0 {
+            return (true, read);
+        }
+        let was = old.fields.get(k).filter(|(s, _)| s == slot).map(|(_, t)| t);
+        let kept = |out: &mut Vec<Hit>, before: u32| {
+            out.extend(old_hits.iter().filter(|h| h.field as usize == k && h.range.start < before).take(left).cloned());
+        };
+        let same_skip = old.skip == new.skip;
+        let from = match was {
+            Some(w) if same_skip && same_str(w, text) => {
+                kept(out, u32::MAX);
+                continue;
+            }
+            Some(w) if same_skip && m.lines && text.len() >= w.len() && text.as_bytes().starts_with(w.as_bytes()) => {
+                // The line the old text ended in, from its start: a match
+                // that ran to the old end may run on now.
+                let from = w[..w.len()].rfind('\n').map_or(0, |i| i + 1);
+                kept(out, from as u32);
+                from
+            }
+            _ => 0,
+        };
+        read += text.len() - from;
+        let left = room.saturating_sub(out.len());
+        if left == 0 || field_hits(m, new, k, from, out, left, &mut scratch) {
+            return (true, read);
+        }
+    }
+    (false, read)
 }
 
 /// An entry's matches: searched, or waiting for the search (showing
@@ -285,8 +351,8 @@ impl Hits {
 
     /// The hit at `(entry, k)` as a mark.
     pub(crate) fn mark(&self, corpus: &[Arc<Entry>], at: (usize, usize)) -> Option<Mark> {
-        let _ = (corpus, at);
-        None
+        let h = self.per.get(at.0)?.hits().get(at.1)?;
+        Some(Mark { id: corpus.get(at.0)?.id, field: h.field, start: h.range.start })
     }
 
     /// Where `mark` is: its entry, and its hit there, or (`Err`) the place
@@ -302,15 +368,31 @@ impl Hits {
 
     /// The first hit at or after `(entry, k)`, going round past the end.
     pub(crate) fn first_from(&self, entry: usize, k: usize) -> Option<(usize, usize)> {
-        let _ = (entry, k);
-        None
+        let n = self.per.len();
+        if n == 0 {
+            return None;
+        }
+        if k < self.per.get(entry).map_or(0, |f| f.hits().len()) {
+            return Some((entry, k));
+        }
+        (1..=n).map(|d| (entry + d) % n).find(|&e| !self.per[e].hits().is_empty()).map(|e| (e, 0))
     }
 
     /// The hit after `at` (or, `back`, before it), going round. `exact`:
     /// `at` is a hit; else it is the place one would take.
     pub(crate) fn step(&self, at: (usize, usize), exact: bool, back: bool) -> Option<(usize, usize)> {
-        let _ = (at, exact, back);
-        None
+        let n = self.per.len();
+        if self.total == 0 || n == 0 {
+            return None;
+        }
+        let (e, k) = at;
+        if !back {
+            return self.first_from(e, if exact { k + 1 } else { k });
+        }
+        if k > 0 && k <= self.per.get(e).map_or(0, |f| f.hits().len()) {
+            return Some((e, k - 1));
+        }
+        (1..=n).map(|d| (e + n - d) % n).find(|&e| !self.per[e].hits().is_empty()).map(|e| (e, self.per[e].hits().len() - 1))
     }
 
     /// The 0-based place of hit `(entry, k)` among all of them.
@@ -322,8 +404,19 @@ impl Hits {
 /// The bar's count: `3 of 17`, `? of 17` (no current match), `No
 /// results`; `10000+` past the bound.
 pub(crate) fn status(query: &Query, total: usize, capped: bool, ordinal: Option<usize>, searching: bool) -> SharedString {
-    let _ = (query, total, capped, ordinal, searching);
-    SharedString::default()
+    match query {
+        Query::Empty => SharedString::default(),
+        Query::Bad(_) => "Invalid regex".into(),
+        Query::Ok(_) if total == 0 && searching => "Searching…".into(),
+        Query::Ok(_) if total == 0 => "No results".into(),
+        Query::Ok(_) => {
+            let n = if capped { format!("{total}+") } else { total.to_string() };
+            match ordinal {
+                Some(i) => format!("{} of {n}", i + 1).into(),
+                None => format!("? of {n}").into(),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -106,7 +106,19 @@ const fn toggle_key(t: Toggle) -> &'static str {
 /// binding of the same context bound later wins), so the composer and
 /// every field open find too; the bar's keys in [`FIND_CTX`].
 pub(crate) fn bind(keys: &mut Vec<KeyBinding>, mac: bool) {
-    let _ = (keys, mac);
+    keys.push(KeyBinding::new(find_key(mac), FindInPane, None));
+    keys.push(KeyBinding::new(find_key(mac), FindInPane, Some("Input")));
+    for (k, what) in bar_keys(mac) {
+        let ctx = Some(FIND_CTX);
+        keys.push(match what {
+            BarKey::Next => KeyBinding::new(k, FindNext, ctx),
+            BarKey::Prev => KeyBinding::new(k, FindPrev, ctx),
+            BarKey::Close => KeyBinding::new(k, FindClose, ctx),
+            BarKey::Flip(Toggle::Case) => KeyBinding::new(k, FindCase, ctx),
+            BarKey::Flip(Toggle::Word) => KeyBinding::new(k, FindWord, ctx),
+            BarKey::Flip(Toggle::Regex) => KeyBinding::new(k, FindRegex, ctx),
+        });
+    }
 }
 
 /// What find opened for the current match, to fold again once it moves
@@ -513,7 +525,9 @@ impl AppView {
     /// Ctrl+F: find in the focused pane (a session's transcript: Settings
     /// and Usage are not searched). Open, it selects the query.
     pub(crate) fn find_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = (window, cx);
+        let pane = self.panes.focused;
+        self.in_pane(pane, |this| this.find_open_here(window, cx));
+        cx.notify();
     }
 
     fn find_open_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
