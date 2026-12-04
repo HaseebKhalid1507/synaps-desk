@@ -384,8 +384,28 @@ impl Tabs {
     /// click opened (in its place), else in a new one at the end of the
     /// strip. `false`: it was on screen there already.
     pub fn open_image(&mut self, image: ImageTab, label: &str) -> bool {
-        let _ = (image, label);
-        false
+        let at = if image.own {
+            self.tabs.iter().position(|t| t.image.as_ref().is_some_and(|i| i.key == image.key))
+        } else {
+            self.tabs.iter().position(|t| t.image.as_ref().is_some_and(|i| !i.own))
+        };
+        if let Some(ix) = at {
+            let t = &mut self.tabs[ix];
+            let same = t.image.as_ref() == Some(&image);
+            if !same {
+                t.image = Some(image);
+                t.label = label.to_string();
+                self.changed();
+            }
+            return self.focus(ix) || !same;
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut t = Tab::new(id, Kind::Image, None, label.to_string());
+        t.image = Some(image);
+        self.tabs.push(t);
+        self.show(id);
+        true
     }
 
     /// The session tab holding `session`.

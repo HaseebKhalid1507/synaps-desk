@@ -148,8 +148,37 @@ pub(crate) fn b64(s: &str) -> Option<Vec<u8>> {
 /// [`b64`]; `partial`: a cut source (its head), whose last bits make no
 /// byte, decodes too.
 fn b64_with(s: &str, partial: bool) -> Option<Vec<u8>> {
-    let _ = (s, partial);
-    None
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(s.len() / 4 * 3 + 3);
+    let (mut acc, mut n, mut pad) = (0u32, 0u32, 0usize);
+    for c in s.bytes() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if c == b'=' {
+            pad += 1;
+            continue;
+        }
+        if pad > 0 {
+            return None;
+        }
+        acc = (acc << 6) | u32::from(val(c)?);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((acc >> n) as u8);
+            acc &= (1 << n) - 1;
+        }
+    }
+    // A lone character (6 bits) is no byte; more than two `=` is no padding.
+    ((n < 6 || partial) && pad <= 2).then_some(out)
 }
 
 /// Standard base64, padded (the demo's and the bench's images).
@@ -178,8 +207,13 @@ fn b64_head(data: &str, max: usize) -> Option<Vec<u8>> {
 /// drawn (format, size; `None`: no size in its first bytes, the decode
 /// will say).
 pub(crate) fn head(bytes: &[u8]) -> Result<(Format, Option<(u32, u32)>), Refusal> {
-    let _ = bytes;
-    Err(Refusal::Unknown)
+    let f = Format::sniff(bytes).ok_or(Refusal::Unknown)?;
+    let dims = crate::contents::dims(bytes);
+    match dims {
+        Some((0, _) | (_, 0)) => Err(Refusal::Corrupt),
+        Some((w, h)) if huge(w, h) => Err(Refusal::Huge(w, h)),
+        d => Ok((f, d)),
+    }
 }
 
 fn huge(w: u32, h: u32) -> bool {
@@ -217,15 +251,42 @@ impl std::fmt::Debug for Decoded {
 /// up), BGRA as GPUI draws it, its first frame (a GIF's, an animated
 /// WebP's). Off the UI thread: it can take tens of ms.
 pub(crate) fn decode(data: &str, max: (u32, u32)) -> Result<Decoded, Refusal> {
-    let _ = (data, max);
-    Err(Refusal::Corrupt)
+    let bytes = b64(data).ok_or(Refusal::Corrupt)?;
+    let (f, _) = head(&bytes)?;
+    let mut reader = image::ImageReader::with_format(Cursor::new(&bytes[..]), f.image());
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| match e {
+        image::ImageError::Limits(_) => Refusal::Huge(0, 0),
+        _ => Refusal::Corrupt,
+    })?;
+    drop(bytes);
+    let (w, h) = (img.width(), img.height());
+    if huge(w, h) {
+        return Err(Refusal::Huge(w, h));
+    }
+    let (mw, mh) = (max.0.max(1), max.1.max(1));
+    let img = if w > mw || h > mh { img.thumbnail(mw, mh) } else { img };
+    let mut rgba = img.into_rgba8();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let size = rgba.dimensions();
+    let bytes = rgba.as_raw().len();
+    let image = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+    Ok(Decoded { image, size, bytes })
 }
 
 /// `(w, h)` drawn inside `max_w` × `max_h` (logical px): its aspect kept,
 /// never scaled up, whole pixels (rounded), at least 1.
 pub(crate) fn fit(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
-    let _ = (dims, max_w, max_h);
-    (1., 1.)
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    let k = (mw / w).min(mh / h).min(1.);
+    ((w * k).round().clamp(1., mw), (h * k).round().clamp(1., mh))
 }
 
 /// A strip's images are at least this tall (logical px): more than fit
@@ -237,8 +298,15 @@ pub(crate) const STRIP_MIN_H: f32 = 96.;
 /// over `max_h` or any one's own height), but at least [`STRIP_MIN_H`]
 /// (then the strip wraps).
 pub(crate) fn strip(dims: &[(u32, u32)], max_w: f32, max_h: f32) -> Vec<(f32, f32)> {
-    let _ = (dims, max_w, max_h);
-    Vec::new()
+    if dims.len() <= 1 {
+        return dims.iter().map(|d| fit(*d, max_w, max_h)).collect();
+    }
+    let aspects: Vec<f32> = dims.iter().map(|(w, h)| (*w).max(1) as f32 / (*h).max(1) as f32).collect();
+    let room = max_w - GAP * (dims.len() - 1) as f32;
+    let own = dims.iter().map(|d| d.1.max(1) as f32).fold(f32::INFINITY, f32::min);
+    let h = (room / aspects.iter().sum::<f32>()).floor().min(max_h.floor()).min(own);
+    let h = if h < STRIP_MIN_H { STRIP_MIN_H.min(max_h.floor()).min(own) } else { h }.max(1.);
+    aspects.iter().map(|a| ((a * h).floor().clamp(1., max_w.max(1.).floor()), h)).collect()
 }
 
 /// `1.4 MB`, `312 KB`, `900 B`.
@@ -294,14 +362,26 @@ impl Slot {
 
     /// `1280×720 · 312 KB · ~/shots/a.png`: what is known of it.
     fn make_caption(&self) -> SharedString {
-        SharedString::default()
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if let Some((w, h)) = self.dims {
+            parts.push(format!("{w}×{h}"));
+        }
+        if let Some(b) = self.bytes {
+            parts.push(size_words(b));
+        }
+        parts.push(self.name.to_string());
+        parts.join(" · ").into()
     }
 
     /// The one line drawn in its place when there is no image to draw
     /// (`kept`: this desk has its source).
     pub(crate) fn line(&self, kept: bool) -> Option<SharedString> {
-        let _ = kept;
-        None
+        match &self.what {
+            What::Omitted if !kept => Some(format!("image no longer in context · {}", self.name).into()),
+            What::Url(u) => Some(format!("image at {u} · not fetched").into()),
+            What::Refused(r) => Some(format!("{} · {}", r.words(), self.name).into()),
+            _ => None,
+        }
     }
 
     /// Its source's base64 and hash, if it is here.
@@ -316,8 +396,14 @@ impl Slot {
 /// A read's summary (`Image: <path> (<w>x<h>, <mime>, <n> KB)`): its
 /// path, size and bytes.
 pub(crate) fn summary(result: &str) -> Option<(&str, (u32, u32), u64)> {
-    let _ = result;
-    None
+    let line = result.strip_prefix(READ_IMAGE)?.lines().next()?;
+    let (path, rest) = line.rsplit_once(" (")?;
+    let mut parts = rest.strip_suffix(')')?.split(", ");
+    let (w, h) = parts.next()?.split_once('x')?;
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    let _mime = parts.next()?;
+    let kb: u64 = parts.next()?.strip_suffix(" KB")?.parse().ok()?;
+    Some((path, (w, h), kb * 1024))
 }
 
 /// A row's images (`path`: a tool row's target as shown): its history
@@ -422,29 +508,60 @@ impl Store {
     /// The box an inline image is decoded for: what it is drawn at
     /// (`shown`, logical px) at `scale`, its width a step up.
     pub(crate) fn box_for(shown: (f32, f32), scale: f32) -> (u32, u32) {
-        let _ = (shown, scale);
-        (1, 1)
+        let w = (shown.0 * scale).ceil() as u32;
+        let h = (shown.1 * scale).ceil() as u32;
+        (w.div_ceil(STEP) * STEP, h.max(1))
     }
 
     /// Slot `s`'s source kept for when the daemon retires it.
     pub(crate) fn keep(&mut self, s: &Slot) {
-        let _ = s;
+        let Some((data, hash)) = s.data() else { return };
+        let key = &s.key;
+        self.tick += 1;
+        if let Some(k) = self.kept.get_mut(key) {
+            k.used = self.tick;
+            if k.hash == hash {
+                return;
+            }
+            self.kept_bytes -= k.data.len();
+            (k.data, k.hash, k.dims, k.bytes) = (data.clone(), hash, s.dims, s.bytes);
+            self.kept_bytes += data.len();
+        } else {
+            self.kept.insert(key.clone(), Kept { data: data.clone(), hash, dims: s.dims, bytes: s.bytes, used: self.tick });
+            self.kept_bytes += data.len();
+        }
+        while self.kept_bytes > KEEP_BYTES && self.kept.len() > 1 {
+            let Some(old) = self.kept.iter().filter(|(k, _)| *k != key).min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone()) else { break };
+            if let Some(v) = self.kept.remove(&old) {
+                self.kept_bytes -= v.data.len();
+            }
+        }
     }
 
     /// Slot `s` as this desk has it: itself if its source is here; a
     /// retired one with the source kept for it (its size and bytes as its
     /// row said); `None`: retired and not kept.
     pub(crate) fn resolve(&self, s: &Slot) -> Option<Slot> {
-        let _ = s;
-        None
+        match &s.what {
+            What::Omitted => self.kept.get(&s.key).map(|k| {
+                Slot { what: What::Data { data: k.data.clone(), hash: k.hash }, dims: k.dims, bytes: k.bytes, ..s.clone() }.captioned()
+            }),
+            _ => Some(s.clone()),
+        }
     }
 
     /// Image `hash` drawn in `target`: the one kept (at whatever size),
     /// and whether to decode it for `target` (none kept for it, none under
     /// way, it did not fail).
     pub(crate) fn thumb(&mut self, hash: u64, target: (u32, u32)) -> (Option<Arc<RenderImage>>, bool) {
-        let _ = (hash, target);
-        (None, false)
+        self.tick += 1;
+        let tick = self.tick;
+        let have = self.thumbs.get_mut(&hash).map(|t| {
+            t.used = tick;
+            (t.image.clone(), t.target == target)
+        });
+        let want = !have.as_ref().is_some_and(|h| h.1) && !self.failed.contains_key(&hash) && !self.flight.contains(&(hash, false));
+        (have.map(|h| h.0), want)
     }
 
     /// Why image `hash` would not decode, if it did not.
@@ -454,13 +571,39 @@ impl Store {
 
     /// A decode may start (fewer than [`FLIGHT`] under way): it is under way.
     pub(crate) fn start(&mut self, hash: u64, full: bool) -> bool {
-        let _ = (hash, full);
-        false
+        if self.flight.len() >= FLIGHT || self.flight.contains(&(hash, full)) {
+            return false;
+        }
+        self.asked += 1;
+        self.flight.insert((hash, full))
     }
 
     /// An inline decode landed.
     pub(crate) fn landed(&mut self, hash: u64, target: (u32, u32), r: Result<Decoded, Refusal>) {
-        let _ = (hash, target, r);
+        self.flight.remove(&(hash, false));
+        self.tick += 1;
+        match r {
+            Ok(d) => {
+                if let Some(old) = self.thumbs.remove(&hash) {
+                    self.thumb_bytes -= old.bytes;
+                    self.gone.push(old.image);
+                }
+                self.thumb_bytes += d.bytes;
+                self.thumbs.insert(hash, Thumb { image: d.image, target, bytes: d.bytes, used: self.tick });
+                while self.thumb_bytes > THUMB_BYTES && self.thumbs.len() > 1 {
+                    let Some(old) = self.thumbs.iter().filter(|(h, _)| **h != hash).min_by_key(|(_, t)| t.used).map(|(h, _)| *h) else {
+                        break;
+                    };
+                    if let Some(t) = self.thumbs.remove(&old) {
+                        self.thumb_bytes -= t.bytes;
+                        self.gone.push(t.image);
+                    }
+                }
+            }
+            Err(e) => {
+                self.failed.insert(hash, e);
+            }
+        }
     }
 
     /// Image `hash` decoded for a row, at whatever size (the viewer's
@@ -471,18 +614,35 @@ impl Store {
 
     /// The viewer's whole image `hash`, and whether to decode it.
     pub(crate) fn full(&self, hash: u64) -> (Option<Arc<RenderImage>>, bool) {
-        let _ = hash;
-        (None, false)
+        let have = self.full.get(&hash).cloned();
+        let want = have.is_none() && !self.failed.contains_key(&hash) && !self.flight.contains(&(hash, true));
+        (have, want)
     }
 
     /// The viewer's decode landed (kept only if a viewer still wants it).
     pub(crate) fn landed_full(&mut self, hash: u64, r: Result<Decoded, Refusal>, wanted: bool) {
-        let _ = (hash, r, wanted);
+        self.flight.remove(&(hash, true));
+        match r {
+            Ok(d) if wanted => {
+                if let Some(old) = self.full.insert(hash, d.image) {
+                    self.gone.push(old);
+                }
+            }
+            Ok(d) => self.gone.push(d.image),
+            Err(e) => {
+                self.failed.insert(hash, e);
+            }
+        }
     }
 
     /// The viewer's images no viewer on screen shows go.
     pub(crate) fn retain_full(&mut self, shown: &HashSet<u64>) {
-        let _ = shown;
+        let drop: Vec<u64> = self.full.keys().filter(|h| !shown.contains(h)).copied().collect();
+        for h in drop {
+            if let Some(i) = self.full.remove(&h) {
+                self.gone.push(i);
+            }
+        }
     }
 
     /// The images let go of since the last call (their atlas tiles go).

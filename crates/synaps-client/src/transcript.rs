@@ -301,7 +301,7 @@ pub const IMAGE_OMITTED: &str = "[Image omitted";
 /// How a `read` of an image says it (agent-engine `tools/read.rs`
 /// `image_output`, its first block and its result's text): `Image: <path>
 /// (<w>x<h>, <mime>, <n> KB)`.
-pub const READ_IMAGE: &str = "\0";
+pub const READ_IMAGE: &str = "Image: ";
 
 /// An image a row shows (synaps-desk images): a tool result's (a `read`
 /// of a PNG, JPEG, GIF or WebP) or a user message's (pasted, attached).
@@ -355,8 +355,17 @@ impl ImageBlock {
 /// largest image a `read` sends (3.5 MB, 4.7 MB of base64), done once as
 /// it is folded.
 pub fn image_hash(s: &str) -> u64 {
-    let _ = s;
-    0
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let b = s.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let (chunks, rest) = b.as_chunks::<8>();
+    for c in chunks {
+        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(K).rotate_left(29);
+    }
+    for &x in rest {
+        h = (h ^ u64::from(x)).wrapping_mul(K);
+    }
+    (h ^ b.len() as u64).wrapping_mul(K) ^ (h >> 31)
 }
 
 /// An `image` block's source ([`ImageSource`]), `None`: not an image block.
@@ -387,8 +396,13 @@ fn is_omitted_image(b: &Value) -> bool {
 /// The images of a block list, in order (an image, or the daemon's word
 /// for one it retired, takes the next place), each keyed `<key>#<n>`.
 fn images_of(blocks: &[Value], key: &str) -> Option<Arc<[ImageBlock]>> {
-    let _ = (blocks, key);
-    None
+    let out: Vec<ImageBlock> = blocks
+        .iter()
+        .filter_map(|b| image_source(b).or_else(|| is_omitted_image(b).then_some(ImageSource::Omitted)))
+        .enumerate()
+        .map(|(n, source)| ImageBlock { key: Arc::from(format!("{key}#{n}")), source })
+        .collect();
+    (!out.is_empty()).then(|| out.into())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
