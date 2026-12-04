@@ -266,7 +266,7 @@ pub(crate) fn head_b64(data: &str) -> Result<Head, Refusal> {
 /// which the decoder reads as lossy whatever it says, must be one). So
 /// nothing the decoder reads is bigger than the canvas, which [`head`]
 /// capped. A simple WebP's bitstream is its canvas: [`head`] read it.
-pub(crate) fn webp_frames(d: &[u8]) -> Result<(), Refusal> {
+pub(crate) fn webp_frames(d: &[u8]) -> Result<&[u8], Refusal> {
     let le24 = |b: &[u8], i: usize| Some(u32::from_le_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, 0]));
     let le32 = |b: &[u8], i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
     // A chunk list: each (fourcc, payload), every one inside `b`.
@@ -333,7 +333,7 @@ pub(crate) fn webp_frames(d: &[u8]) -> Result<(), Refusal> {
         Some(true)
     };
     match check() {
-        Some(true) => Ok(()),
+        Some(true) => Ok(d),
         _ => Err(Refusal::Corrupt),
     }
 }
@@ -819,6 +819,11 @@ impl Store {
         });
         let want = !have.as_ref().is_some_and(|h| h.1) && !self.failed.contains_key(&hash) && !self.flight.contains(&(hash, false));
         (have.map(|h| h.0), want)
+    }
+
+    /// The box to decode image a place draws in `target` for (red stub: `target`).
+    pub(crate) fn decode_box(&self, target: (u32, u32)) -> (u32, u32) {
+        target
     }
 
     /// Why image `hash` would not decode, if it did not.
@@ -1746,12 +1751,102 @@ mod tests {
         refused("a chunk past the end", cut);
         // Well formed: drawn, an animation's first frame.
         let ok = |file: Vec<u8>| {
-            assert_eq!(webp_frames(&file), Ok(()));
+            assert_eq!(webp_frames(&file).map(|_| ()), Ok(()));
             decode(&b64_encode(&file), (64, 64)).map(|d| (d.size, d.source))
         };
         assert_eq!(ok(riff(&[lossless(4, 4)])), Ok(((4, 4), (4, 4))), "simple");
         assert_eq!(ok(riff(&[vp8x(0x10, 4, 4), lossless(4, 4)])), Ok(((4, 4), (4, 4))), "extended");
         assert_eq!(ok(riff(&[vp8x(0x12, 4, 4), anim(), anmf(0, 0, 4, 4, &[lossless(4, 4)])])), Ok(((4, 4), (4, 4))), "animated");
+    }
+
+    /// Shady #155 R2-01: the decoder is handed only the bytes checked. His
+    /// 48 bytes (a RIFF that ends after a 1×1 VP8X, and past its end a VP8
+    /// header of 16,383 × 16,383, which the locked decoder reads, allocating
+    /// ~384 MiB first) are refused by the check alone: never decoded here.
+    /// An extended WebP with no image is refused; one with a chunk past its
+    /// RIFF's end decodes as its RIFF says.
+    #[test]
+    fn a_webp_is_read_only_as_far_as_it_was_checked() {
+        let hex = "524946461600000057454250565038580a00000000000000000000000000565038200a0000001002009d012aff3fff3f";
+        let shady: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(shady.len(), 48);
+        assert_eq!(webp_frames(&shady).err(), Some(Refusal::Corrupt), "his 48 bytes");
+        assert_eq!(webp_frames(&riff(&[vp8x(0x10, 4, 4)])).err(), Some(Refusal::Corrupt), "no image");
+        // Past its end, a second bitstream: the decoder would read it and refuse the file.
+        let mut file = riff(&[vp8x(0x10, 4, 4), lossless(4, 4)]);
+        let end = file.len();
+        file.extend(lossy(4, 4));
+        assert_eq!(webp_frames(&file).map(<[u8]>::len), Ok(end), "the bytes checked: its RIFF's");
+        assert_eq!(decode(&b64_encode(&file), (64, 64)).map(|d| (d.size, d.source)), Ok(((4, 4), (4, 4))));
+    }
+
+    /// Draws `places` (hash, box) in a frame of `s`, as the window does: the
+    /// decodes it asks (two at once) land at once, of a `src` source.
+    fn draw(s: &mut Store, places: &[(u64, (u32, u32))], src: (u32, u32)) {
+        s.frame();
+        let mut asked = Vec::new();
+        for &(h, b) in places {
+            if s.thumb(h, b).1 && s.start(h, false) {
+                asked.push((h, s.decode_box(b)));
+            }
+        }
+        for (h, b) in asked {
+            let d = inside(src, b);
+            s.landed(h, true, Ok(fake_of(d.0, d.1, src)));
+        }
+    }
+
+    /// `places` drawn frame after frame: never over the cap, and settled
+    /// (each drawn, nothing more to decode).
+    fn settles(s: &mut Store, places: &[(u64, (u32, u32))], src: (u32, u32)) {
+        for n in 0..60 {
+            draw(s, places, src);
+            assert!(s.sizes().0 <= THUMB_BYTES, "frame {n}: {} B over the cap", s.sizes().0 - THUMB_BYTES);
+        }
+        let asked = s.asked;
+        for _ in 0..3 {
+            s.frame();
+            for &(h, b) in places {
+                let (have, want) = s.thumb(h, b);
+                assert!(have.is_some() && !want, "{h} drawn, nothing to decode");
+            }
+        }
+        assert_eq!(s.asked, asked, "settled");
+        assert_eq!(s.held().0, s.sizes().0, "its count is what it holds");
+    }
+
+    /// Shady #155 R2-04: the decoded images' cap holds with more drawn at
+    /// once than it fits: each drawn smaller, all of them, settling with
+    /// nothing more to decode; what the last frame drew is never over it,
+    /// and frames that draw none, with no decode landing, leave it under.
+    #[test]
+    fn the_cap_holds_with_more_drawn_than_fit() {
+        let (src, full) = ((4096, 4096), (1024, 1024));
+        // 24 at 4 MiB: 96 MiB asked of 64.
+        let mut s = Store::default();
+        let many: Vec<(u64, (u32, u32))> = (0..24).map(|h| (h, full)).collect();
+        settles(&mut s, &many, src);
+        // Drawn smaller now, and others at full size: the smaller ones' big
+        // decodes make the room, never a new one dropped for good.
+        let mut s = Store::default();
+        let first: Vec<(u64, (u32, u32))> = (0..16).map(|h| (h, full)).collect();
+        settles(&mut s, &first, src);
+        assert_eq!(s.sizes().0, THUMB_BYTES, "sixteen at full size fill it");
+        let mixed: Vec<(u64, (u32, u32))> = (0..16).map(|h| (h, (512, 512))).chain((16..24).map(|h| (h, full))).collect();
+        settles(&mut s, &mixed, src);
+        // Seventeen at full size landing in the frame that drew them all: never over.
+        let mut s = Store::default();
+        s.frame();
+        for h in 0..17u64 {
+            s.thumb(h, full);
+            s.landed(h, true, Ok(fake(1024, 1024)));
+            assert!(s.sizes().0 <= THUMB_BYTES, "{h}: {} B", s.sizes().0);
+        }
+        // Frames that draw none: under it still, with no landing.
+        s.frame();
+        s.frame();
+        assert!(s.sizes().0 <= THUMB_BYTES);
+        assert_eq!(s.held().0, s.sizes().0);
     }
 
     /// Shady #155 P3-01: a panorama in a strip keeps its aspect.

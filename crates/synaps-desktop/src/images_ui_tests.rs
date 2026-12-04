@@ -935,3 +935,94 @@ fn a_size_learned_below_the_view_is_measured_again(cx: &mut TestAppContext) {
     }
     assert!(hit, "a row in the overdraw, its size learned");
 }
+
+/// A `w` × `h` PNG of noise: it does not compress, so its source is about
+/// its pixels' size.
+fn noise_png(w: u32, h: u32) -> Vec<u8> {
+    let mut x = 0x9e37_79b9u32;
+    let img = image::RgbImage::from_fn(w, h, |_, _| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        image::Rgb([x as u8, (x >> 8) as u8, (x >> 16) as u8])
+    });
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
+/// Shady #155 R2-02: an image tab holds none of its source's bytes. Its
+/// row's image retired, this desk's kept sources full and two frames
+/// drawn, the source's allocation is freed with its tab still open:
+/// counted by the allocator (the account the history's copy was made on),
+/// not by a weak pointer, which would keep the bytes it points at.
+#[gpui_kit::test]
+fn an_image_tabs_source_is_freed_with_its_tab_open(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let noise = noise_png(1100, 900);
+    let path = format!("{}/docs/shots/dashboard-ref.png", crate::demo::CWD);
+    let (_, result) = read_image("toolu_i1", &path, 1100, 900, &noise);
+    let mut msgs = crate::demo::images_history();
+    msgs[2] = json!({"role": "user", "content": [result]});
+    let size = images::b64_encode(&noise).len() as isize;
+    assert!(size > 3 << 20, "{size}");
+    let (seq, sid) = attachment(cx, &view);
+    let update = synaps_client::HistoryUpdate::Replace { messages: msgs.clone() };
+    // The history's copy of its source is this account's; all after, another's.
+    let first = crate::heap::mine();
+    view.update(cx, |v, cx| {
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update }], cx);
+    });
+    crate::heap::mine();
+    assert!(crate::heap::held_by(first) >= size, "the history's copy: {} of {size}", crate::heap::held_by(first));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    decoded(cx, w, &view);
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, "toolu_i1#0");
+        v.open_image(&s, true, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    decoded(cx, w, &view);
+    // Back to the session; its image retired; this desk keeps another source as big as all it keeps.
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session).unwrap();
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    msgs[2]["content"][0]["content"][1] = json!({"type": "text", "text": synaps_client::transcript::IMAGE_RETIRED});
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        let update = synaps_client::HistoryUpdate::Replace { messages: msgs };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    view.update(cx, |v, cx| {
+        let big = images::Slot {
+            key: "big#0".into(),
+            what: images::What::Data { data: std::sync::Arc::from("A".repeat(images::KEEP_BYTES)), hash: 0xb16 },
+            dims: Some((1, 1)),
+            bytes: None,
+            name: "big".into(),
+            caption: "".into(),
+        };
+        let tabs = v.image_tab_hashes();
+        v.images.borrow_mut().keep(&big, || tabs);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    for _ in 0..3 {
+        view.update(cx, |_, cx| cx.notify());
+        settle(cx, w, 8);
+    }
+    assert!(
+        view.read_with(cx, |v, _| v.model.tabs.iter().any(|t| t.image.as_ref().is_some_and(|i| &*i.key == "toolu_i1#0"))),
+        "its tab is open"
+    );
+    let left = crate::heap::held_by(first);
+    assert!(left < size / 4, "its source's {size} B freed with its tab open: {left} B left");
+}

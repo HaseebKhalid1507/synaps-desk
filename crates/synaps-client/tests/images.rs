@@ -304,3 +304,63 @@ fn the_places_remembered_are_bounded() {
     assert_eq!(row.images.as_deref().unwrap().len(), n);
     assert_eq!(source(row, 0), ImageSource::Gone { why: Gone::Retired, was: None }, "forgotten past the bound");
 }
+
+/// Shady #155 R2-03: a place gone from the history forgets its image, and
+/// a conversation cleared or resumed in this transcript starts with none:
+/// an image there, then none (or the history cut before it), then gone in
+/// the same place with the same words, was none; so was a call of the same
+/// id in the next conversation. A compaction keeps the same call's own.
+#[test]
+fn a_place_gone_or_a_conversation_swapped_forgets_its_image() {
+    let retired = || json!({"type": "text", "text": OMITTED});
+    let replace = |t: &mut Transcript, m: Vec<Value>| t.apply_update(&HistoryUpdate::Replace { messages: m }).unwrap();
+    let ask = json!({"role": "user", "content": "look"});
+    let ok = json!({"role": "assistant", "content": "ok"});
+    let user = |first: Value| json!({"role": "user", "content": [first, {"type": "text", "text": "this"}]});
+    let user_source = |t: &Transcript| {
+        let u = t.items().iter().rev().find(|i| i.kind == ItemKind::User && i.images.is_some()).expect("a user's image");
+        source(u, 0)
+    };
+    let was = |t: &Transcript| match source(tool_row(t, "r"), 0) {
+        ImageSource::Gone { was, .. } => was,
+        other => panic!("{other:?}"),
+    };
+    let nothing = ImageSource::Gone { why: Gone::Retired, was: None };
+    // A user's image, then the same words with none, then gone: none.
+    let mut t = Transcript::new();
+    replace(&mut t, vec![ask.clone(), ok.clone(), user(image("AAAA"))]);
+    replace(&mut t, vec![ask.clone(), ok.clone(), json!({"role": "user", "content": "this"})]);
+    replace(&mut t, vec![ask.clone(), ok.clone(), user(retired())]);
+    assert_eq!(user_source(&t), nothing, "its place had none in between");
+    // The history cut before it, then the same message there, gone: none.
+    let mut t = Transcript::new();
+    replace(&mut t, vec![ask.clone(), ok.clone(), user(image("AAAA"))]);
+    replace(&mut t, vec![ask.clone(), ok.clone()]);
+    replace(&mut t, vec![ask.clone(), ok.clone(), user(retired())]);
+    assert_eq!(user_source(&t), nothing, "cut before it");
+    // A call's image, then its result with none, then gone: none.
+    let bare = json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r", "content": "done"}]});
+    let mut t = Transcript::new();
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("AAAA"))]);
+    replace(&mut t, vec![ask.clone(), read_call("r"), bare]);
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", retired())]);
+    assert_eq!(was(&t), None, "its result had none in between");
+    // Kept while its place stays: the same call's own, across a compaction.
+    let mut t = Transcript::new();
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("AAAA"))]);
+    replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("AAAA"))]);
+    t.apply(&ev(json!({"ev": "compaction_applied", "session_id": "j-1", "msg_count": 2})));
+    replace(&mut t, vec![json!({"role": "user", "content": "Summary."}), read_call("r"), read_result("r", retired())]);
+    assert_eq!(was(&t), Some(image_hash("AAAA")), "a compaction keeps the call's own");
+    // Cleared or resumed here: the next conversation's call `r`, gone, was none.
+    for swap in [
+        json!({"ev": "cleared", "session_id": "j-2"}),
+        json!({"ev": "resumed", "id": 7, "old_id": "j-1", "new_id": "j-3", "via": null, "clamp_notice": null}),
+    ] {
+        let mut t = Transcript::new();
+        replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("AAAA"))]);
+        t.apply(&ev(swap.clone()));
+        replace(&mut t, vec![json!({"role": "user", "content": "another"}), read_call("r"), read_result("r", retired())]);
+        assert_eq!(was(&t), None, "after {swap}");
+    }
+}
