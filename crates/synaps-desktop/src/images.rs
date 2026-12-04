@@ -1090,6 +1090,12 @@ mod tests {
         let before = s.sizes().2;
         s.keep(&slot(3, 10 << 20));
         assert_eq!(s.sizes().2, before);
+        // Its key with another source (a user's message rewritten in its
+        // place): the new one is kept, never the old.
+        let other = Slot { what: What::Data { hash: 77, data: Arc::from("B".repeat(1 << 20)) }, ..slot(3, 10 << 20) };
+        s.keep(&other);
+        assert_eq!(s.resolve(&omitted(3)).and_then(|r| r.data().map(|d| d.1)), Some(77));
+        assert_eq!(s.sizes().2, before - (10 << 20) + (1 << 20), "its bytes, the new source's");
     }
 
     #[test]

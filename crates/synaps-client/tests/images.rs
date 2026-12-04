@@ -135,6 +135,19 @@ fn a_users_images_are_on_its_row_and_never_its_text() {
 }
 
 #[test]
+fn a_users_image_is_keyed_by_its_place_in_the_whole_history() {
+    // Each round's user image appended: keyed by its message's index in
+    // the whole history, never in its round (two rounds' images are two).
+    let mut t = Transcript::new();
+    t.apply_history(&[json!({"role": "user", "content": [image("AAAA")]}), json!({"role": "assistant", "content": "ok"})]);
+    let round = |data: &str| vec![json!({"role": "user", "content": [image(data)]}), json!({"role": "assistant", "content": "ok"})];
+    t.apply_update(&HistoryUpdate::Append { base_len: 2, messages: round("BBBB") }).unwrap();
+    t.apply_update(&HistoryUpdate::Append { base_len: 4, messages: round("CCCC") }).unwrap();
+    let users: Vec<Vec<String>> = t.items().iter().filter(|i| i.kind == ItemKind::User).map(keys).collect();
+    assert_eq!(users, [["@0#0"], ["@2#0"], ["@4#0"]]);
+}
+
+#[test]
 fn every_image_of_a_result_in_order() {
     let mut t = Transcript::new();
     t.apply_history(&[

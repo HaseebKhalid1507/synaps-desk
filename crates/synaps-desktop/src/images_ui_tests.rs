@@ -331,6 +331,8 @@ fn a_click_opens_the_image_tab_a_middle_click_a_tab_of_its_own(cx: &mut TestAppC
     let hash = tabs[0].hash;
     let kept_full = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.images.borrow().full(hash).0.is_some());
     assert!(kept_full(cx), "whole while it is on screen");
+    let px = view.read_with(cx, |v, _| v.images.borrow().full(hash).0.map(|i| i.size(0))).unwrap();
+    assert_eq!((px.width.0, px.height.0), (1280, 720), "decoded whole, not at its inline size");
     // Back to the session: its whole image goes.
     view.update(cx, |v, cx| {
         let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session && t.session.as_deref() == Some(IMAGES)).unwrap();

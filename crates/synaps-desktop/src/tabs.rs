@@ -2380,6 +2380,15 @@ mod tests {
             ["w#0", "z#0"],
             "a left click's never takes a middle click's tab"
         );
+        // A middle click's tab first: a left click opens the image tab beside it.
+        let mut u = Tabs::default();
+        u.open("a", "a", Place::Current);
+        assert!(u.open_image(img("m#0", true), "m.png"));
+        assert!(u.open_image(img("l#0", false), "l.png"));
+        assert_eq!(
+            u.iter().filter_map(|x| x.image.as_ref()).map(|i| (&*i.key, i.own)).collect::<Vec<_>>(),
+            [("m#0", true), ("l#0", false)]
+        );
         // Closed: never on the reopen stack.
         let ix = t.iter().position(|x| x.kind == Kind::Image).unwrap();
         t.close(ix);
