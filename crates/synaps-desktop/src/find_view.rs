@@ -462,7 +462,7 @@ impl PaneFind {
     /// The bar's count.
     pub(crate) fn status(&self) -> SharedString {
         let ordinal = self.current().map(|at| self.hits.ordinal(at));
-        find::status(&self.query, self.hits.total, self.hits.capped || self.hits.spent, ordinal, self.searching())
+        find::status(&self.query, self.hits.total, self.hits.capped || self.hits.spent, self.hits.spent, ordinal, self.searching())
     }
 
     /// The reveal dropped (and any markdown one with it).

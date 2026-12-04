@@ -565,8 +565,9 @@ impl Hits {
 }
 
 /// The bar's count: `3 of 17`, `? of 17` (no current match), `No
-/// results`; `10000+` past the bound (or its work: `37+`).
-pub(crate) fn status(query: &Query, total: usize, capped: bool, ordinal: Option<usize>, searching: bool) -> SharedString {
+/// results`; `10000+` past the bound (or its work: `37+`). `capped`: the
+/// count is a bound (the hits' or the time's); `spent`: the time's.
+pub(crate) fn status(query: &Query, total: usize, capped: bool, _spent: bool, ordinal: Option<usize>, searching: bool) -> SharedString {
     match query {
         Query::Empty => SharedString::default(),
         Query::Long => "Query too long".into(),

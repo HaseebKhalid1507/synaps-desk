@@ -1586,3 +1586,21 @@ fn the_entry_the_time_ran_out_in_is_searched_whole_when_it_grows(cx: &mut TestAp
     wait(cx, w, &view, 400);
     assert_eq!(found(cx, &view, b), 2, "B searched whole: {}", count(cx, &view));
 }
+
+/// A search whose time ran out before it found anything says so in the
+/// bar (`No results · stopped early`); one that ends having found nothing
+/// says plain `No results`.
+#[gpui_kit::test]
+fn a_search_out_of_time_with_nothing_found_says_it_stopped_early(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    land(cx, w, &view, vec![json!({"role": "assistant", "content": [{"type": "text", "text": "qq is here"}]})]);
+    press(cx, w, find_key());
+    view.update(cx, |v, _| v.panes.cur.search.spend = Some(std::time::Duration::ZERO));
+    query(cx, w, &view, "qq");
+    assert!(view.read_with(cx, |v, _| v.panes.cur.search.hits.spent), "the time ran out");
+    assert_eq!(count(cx, &view), "No results · stopped early");
+    view.update(cx, |v, _| v.panes.cur.search.spend = None);
+    query(cx, w, &view, "zebrafish");
+    assert!(!view.read_with(cx, |v, _| v.panes.cur.search.hits.spent), "searched to its end");
+    assert_eq!(count(cx, &view), "No results");
+}

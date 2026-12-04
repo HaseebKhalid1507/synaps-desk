@@ -228,13 +228,18 @@ fn a_mark_is_found_again_by_its_place_in_its_entry() {
 #[test]
 fn the_count_reads_as_the_bar_says_it() {
     let ok = compile("x", PLAIN);
-    assert_eq!(status(&ok, 17, false, Some(2), false).as_ref(), "3 of 17");
-    assert_eq!(status(&ok, 17, false, None, false).as_ref(), "? of 17");
-    assert_eq!(status(&ok, 10_000, true, Some(0), false).as_ref(), "1 of 10000+");
-    assert_eq!(status(&ok, 0, false, None, false).as_ref(), "No results");
-    assert_eq!(status(&ok, 0, false, None, true).as_ref(), "Searching…");
-    assert_eq!(status(&compile("(", REGEX), 0, false, None, false).as_ref(), "Invalid regex");
-    assert_eq!(status(&compile("", PLAIN), 0, false, None, false).as_ref(), "");
+    assert_eq!(status(&ok, 17, false, false, Some(2), false).as_ref(), "3 of 17");
+    assert_eq!(status(&ok, 17, false, false, None, false).as_ref(), "? of 17");
+    assert_eq!(status(&ok, 10_000, true, false, Some(0), false).as_ref(), "1 of 10000+");
+    assert_eq!(status(&ok, 0, false, false, None, false).as_ref(), "No results");
+    assert_eq!(status(&ok, 0, false, false, None, true).as_ref(), "Searching…");
+    // Its time out: with nothing found, it says it stopped; with some, the
+    // count is a bound.
+    assert_eq!(status(&ok, 0, true, true, None, false).as_ref(), "No results · stopped early");
+    assert_eq!(status(&ok, 37, true, true, Some(0), false).as_ref(), "1 of 37+");
+    assert_eq!(status(&ok, 0, true, true, None, true).as_ref(), "Searching…");
+    assert_eq!(status(&compile("(", REGEX), 0, false, false, None, false).as_ref(), "Invalid regex");
+    assert_eq!(status(&compile("", PLAIN), 0, false, false, None, false).as_ref(), "");
 }
 
 /// A changed entry shows only the matches it still has until it is
@@ -266,8 +271,8 @@ fn a_query_past_the_bound_is_refused() {
     assert!(matches!(compile(&"a".repeat(MAX_QUERY + 1), PLAIN), Query::Long));
     assert!(matches!(compile(&"(".repeat(MAX_QUERY + 1), REGEX), Query::Long), "before it is parsed");
     assert!(matches!(compile(&"a".repeat(MAX_QUERY), PLAIN), Query::Ok(_)));
-    assert_eq!(status(&Query::Long, 0, false, None, false).as_ref(), "Query too long");
-    assert_eq!(status(&Query::Compiling, 0, false, None, true).as_ref(), "Searching…");
+    assert_eq!(status(&Query::Long, 0, false, false, None, false).as_ref(), "Query too long");
+    assert_eq!(status(&Query::Compiling, 0, false, false, None, true).as_ref(), "Searching…");
 }
 
 /// A cancelled search stops at its next try; one whose time is up stops
