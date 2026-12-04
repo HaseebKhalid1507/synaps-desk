@@ -312,8 +312,9 @@ fn the_palettes_caret_rests_then_wakes(cx: &mut TestAppContext) {
     blinks_then_rests(cx, w, &view, Wake::Edit, 0, "the palette, a key");
 }
 
-/// Find's bar (Ctrl+F, Cmd+F on macOS): opened, a key typed (its matches
-/// searched and drawn, then nothing more).
+/// Find's bar (Ctrl+F, Cmd+F on macOS): opened (the frame more a focus
+/// draws, as the palette's), a key typed (its first match shown: the
+/// list's scroll to it lands a frame after the key's; then nothing more).
 #[gpui_kit::test]
 fn the_find_bars_caret_rests_then_wakes(cx: &mut TestAppContext) {
     let (w, view, _events) = plain(cx);
@@ -323,7 +324,7 @@ fn the_find_bars_caret_rests_then_wakes(cx: &mut TestAppContext) {
     assert!(keys(cx, w, &field), "the bar has the keys");
     blinks_then_rests(cx, w, &view, Wake::Focus, 1, "find's bar, opened");
     type_in(cx, w, "relay");
-    blinks_then_rests(cx, w, &view, Wake::Edit, 0, "find's bar, a key");
+    blinks_then_rests(cx, w, &view, Wake::Edit, 1, "find's bar, a key");
 }
 
 /// The rename row: F2, a key typed.

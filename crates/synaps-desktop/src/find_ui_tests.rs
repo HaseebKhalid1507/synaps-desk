@@ -251,6 +251,9 @@ fn a_match_in_a_folded_run_and_a_closed_call_opens_them_then_folds_them_again(cx
     assert_eq!(count(cx, &view), "1 of 1");
     assert_eq!(current(cx, &view), Some(id));
     assert_eq!(opened(cx, &view, id), (true, true), "unfolded and opened for the match");
+    // The unfold's rows grow in on their spring: once it lands, the call is
+    // in the view.
+    wait(cx, w, &view, 1000);
     assert!(on_screen(cx, &view, id), "shown");
     // Another query, its match in the user's last message: folded again.
     query(cx, w, &view, "Bench it once more");
