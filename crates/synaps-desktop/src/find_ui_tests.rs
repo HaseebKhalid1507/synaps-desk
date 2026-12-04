@@ -1566,12 +1566,16 @@ fn a_part_way_entry_is_searched_whole_when_it_grows(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_entry_the_time_ran_out_in_is_searched_whole_when_it_grows(cx: &mut TestAppContext) {
     let (w, view) = idle(cx);
-    land(cx, w, &view, vec![json!({"role": "assistant", "content": [{"type": "text", "text": "qq first\n\nqq second\n\nthe end"}]})]);
+    // B, and rows enough under it for it to be the view's top.
+    let mut msgs = vec![json!({"role": "assistant", "content": [{"type": "text", "text": "qq first\n\nqq second\n\nthe end"}]})];
+    msgs.extend((0..30).map(|k| json!({"role": "assistant", "content": [{"type": "text", "text": format!("filler {k}")}]})));
+    land(cx, w, &view, msgs);
     let b = id_of(cx, &view, "qq first");
     // The search from B on, its time out at its first try (each search
     // the keys start).
     let row = row_of(cx, &view, b);
     scroll_into(cx, w, &view, row, 0.);
+    assert_eq!(top(cx, &view).item_ix, row, "B the view's top: the search starts there");
     press(cx, w, find_key());
     view.update(cx, |v, _| v.panes.cur.search.spend = Some(std::time::Duration::ZERO));
     query(cx, w, &view, "qq");
