@@ -1467,6 +1467,38 @@ fn keys_the_focus_holds_through_values_a_scroll_and_a_hide(cx: &mut TestAppConte
     assert_eq!(field_text(cx, &field), "abcde", "typed after it");
 }
 
+/// The app's keys follow (`pane::keys_at`): a field focused in the focused
+/// pane's view keeps the keys when the app asks for them quietly (a view
+/// opened again, a find), for a page's field as for Settings' find on main.
+#[gpui_kit::test]
+fn keys_a_page_field_keeps_the_keys_as_a_views_field(cx: &mut TestAppContext) {
+    let mut kept = Vec::new();
+    for kind in [Kind::Settings, Kind::Page] {
+        let (p, mine, _) = split_page(cx, &format!("follow-{kind:?}"), Level::Reduced, BLOCKS);
+        p.view().update(cx, |v, cx| v.focus_pane(mine, KeysTo::Pane, cx));
+        settle(cx, p.w(), 8);
+        if kind == Kind::Settings {
+            p.view().update(cx, |v, cx| v.open_view(Kind::Settings, cx));
+            wait(cx, p.w(), p.view(), 1000);
+        }
+        assert_eq!(p.view().read_with(cx, |v, _| v.model.tabs.view()), Some(kind), "{kind:?} in the focused pane");
+        let f = match kind {
+            Kind::Page => p.page.read_with(cx, |pg, cx| pg.blocks[0].read(cx).field.clone()).expect("block 0's field"),
+            _ => p.view().read_with(cx, |v, _| v.settings_find.clone()),
+        };
+        cx.update_window(p.w(), |_, window, cx| f.update(cx, |f, cx| f.focus(window, cx))).expect("the window");
+        settle(cx, p.w(), 4);
+        p.view().update(cx, |v, cx| {
+            v.ask_keys(KeysTo::Quiet);
+            cx.notify();
+        });
+        settle(cx, p.w(), 8);
+        kept.push((kind, cx.update_window(p.w(), |_, window, cx| f.read(cx).focus_handle(cx).is_focused(window)).expect("the window")));
+        close(cx, p);
+    }
+    assert_eq!(kept, [(Kind::Settings, true), (Kind::Page, true)], "the field keeps the keys");
+}
+
 // ── I8: reach under an overlay ────────────────────────────────────────
 
 /// An app overlay I8 lays a page surface under.
