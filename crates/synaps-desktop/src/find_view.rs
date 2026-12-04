@@ -102,12 +102,12 @@ const fn toggle_key(t: Toggle) -> &'static str {
     }
 }
 
-/// Find's bindings: its key at the root, and over the kit input's own (a
-/// binding of the same context bound later wins), so the composer and
-/// every field open find too; the bar's keys in [`FIND_CTX`].
+/// Find's bindings: its key with no context, which GPUI ranks as the
+/// deepest context's, bound after the kit input's own (later wins at a
+/// depth), so the composer and every field open find too; the bar's keys
+/// in [`FIND_CTX`].
 pub(crate) fn bind(keys: &mut Vec<KeyBinding>, mac: bool) {
     keys.push(KeyBinding::new(find_key(mac), FindInPane, None));
-    keys.push(KeyBinding::new(find_key(mac), FindInPane, Some("Input")));
     for (k, what) in bar_keys(mac) {
         let ctx = Some(FIND_CTX);
         keys.push(match what {
@@ -220,7 +220,9 @@ pub(crate) struct PaneFind {
     pub(crate) dirty: Option<usize>,
     due: Option<Task<()>>,
     job: Option<Job>,
-    job_gen: u64,
+    /// Tests: the UI thread's time in the parts' landings.
+    #[cfg(test)]
+    pub(crate) landed: std::time::Duration,
     /// A new query: its first match from here goes current, and is shown.
     want: Option<Anchor>,
     /// What had the keys when it opened.
@@ -262,7 +264,8 @@ impl Default for PaneFind {
             dirty: None,
             due: None,
             job: None,
-            job_gen: 0,
+            #[cfg(test)]
+            landed: std::time::Duration::ZERO,
             want: None,
             back: None,
             forced: Forced::default(),
@@ -795,9 +798,8 @@ impl AppView {
         }
         let elsewhere: usize = s.hits.per.iter().filter(|f| !f.pending()).map(|f| f.hits().len()).sum();
         let mut room = find::MAX_HITS.saturating_sub(elsewhere);
-        s.job_gen += 1;
         s.jobs += 1;
-        let (epoch, pane) = (s.job_gen, self.panes.cur.id);
+        let pane = self.panes.cur.id;
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, read) = (cancel.clone(), s.read.clone());
         let (tx, rx) = async_channel::unbounded::<Batch>();
@@ -816,7 +818,15 @@ impl AppView {
             while let Ok(b) = rx.recv().await {
                 let end = b.done || b.full;
                 let kept = this.update(cx, |v, cx| {
-                    v.in_drawn(pane, |v| v.find_take(epoch, b));
+                    v.in_drawn(pane, |v| {
+                        #[cfg(test)]
+                        let t = std::time::Instant::now();
+                        v.find_take(b);
+                        #[cfg(test)]
+                        {
+                            v.panes.cur.search.landed += t.elapsed();
+                        }
+                    });
                     cx.notify();
                 });
                 if kept.is_err() || end {
@@ -827,13 +837,11 @@ impl AppView {
         self.panes.cur.search.job = Some(Job { cancel, _task: task });
     }
 
-    /// A part of search `epoch`'s answer lands: each entry's matches, if it
-    /// is still the entry searched.
-    fn find_take(&mut self, epoch: u64, b: Batch) {
+    /// A part of the search in flight lands: each entry's matches, if it is
+    /// still the entry searched. (A search given way, or closed, never
+    /// lands: its job is dropped, its task and the channel with it.)
+    fn find_take(&mut self, b: Batch) {
         let s = &mut self.panes.cur.search;
-        if epoch != s.job_gen || !s.open {
-            return;
-        }
         for (ix, e, hits) in b.items {
             if s.corpus.get(ix).is_some_and(|c| Arc::ptr_eq(c, &e)) {
                 s.hits.per[ix] = Found::Done(hits);

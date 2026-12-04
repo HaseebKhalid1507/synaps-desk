@@ -266,6 +266,24 @@ fn a_match_in_a_folded_run_and_a_closed_call_opens_them_then_folds_them_again(cx
     assert_eq!(opened(cx, &view, id), (false, false), "Esc folds what find opened");
 }
 
+/// A match far above the end while the list follows its tail (no fold to
+/// open, nothing else pausing the follow): shown, the list no longer
+/// following (else it snaps back to the end at its next layout).
+#[gpui_kit::test]
+fn a_match_above_the_followed_tail_is_shown(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let first = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items()[0].id);
+    assert!(view.read_with(cx, |v, _| v.panes.cur.list.is_following_tail()), "at the end, following");
+    assert!(!on_screen(cx, &view, first), "the first message is above the view");
+    press(cx, w, find_key());
+    query(cx, w, &view, "hybrid build idles");
+    assert_eq!(count(cx, &view), "1 of 1");
+    assert_eq!(current(cx, &view), Some(first));
+    wait(cx, w, &view, 1000);
+    assert!(on_screen(cx, &view, first), "shown");
+    assert!(!view.read_with(cx, |v, _| v.panes.cur.list.is_following_tail()), "the follow paused");
+}
+
 /// A call the user opened stays open when find moves on; one find opened
 /// that the user then toggled is the user's from then on.
 #[gpui_kit::test]
@@ -396,6 +414,31 @@ fn streamed_text_is_searched_where_it_grew_and_the_view_stays(cx: &mut TestAppCo
     // The user goes to it: now it shows.
     press(cx, w, "enter");
     assert_eq!(count(cx, &view), "1 of 4");
+}
+
+/// A change marking the whole transcript (as a refold does) with nothing
+/// in it changed: its entries are taken again and none is searched again
+/// (the same strings keep their matches); the count stays.
+#[gpui_kit::test]
+fn a_change_that_touched_nothing_searches_nothing_again(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    press(cx, w, find_key());
+    query(cx, w, &view, "cpu");
+    let total = view.read_with(cx, |v, _| v.panes.cur.search.hits.total);
+    assert!(total > 0);
+    let n = of(cx, &view, total);
+    let at = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| (v.panes.cur.search.read.load(std::sync::atomic::Ordering::Relaxed), v.panes.cur.search.jobs))
+    };
+    let before = at(cx);
+    view.update(cx, |v, cx| {
+        v.panes.cur.search.dirty_from(0);
+        cx.notify();
+    });
+    wait(cx, w, &view, 400);
+    assert!(view.read_with(cx, |v, _| v.panes.cur.search.dirty.is_none()), "taken again");
+    assert_eq!(at(cx), before, "nothing read, no search");
+    assert_eq!(count(cx, &view), n);
 }
 
 /// The history after what the view holds: `n` messages, a user's and the
@@ -532,17 +575,32 @@ fn find_bench(cx: &mut TestAppContext) {
     settle(cx, w, 8);
     let typed = "quick brown fox";
     let input = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the bar's field");
-    let (mut keys, mut searches, mut alone, mut frames) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut keys, mut requeries, mut searches, mut landings, mut alone, mut frames) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for k in 1..=typed.len() {
-        // The key on the UI thread: the field's change and its requery (the
+        // The key on the UI thread: the field's text and its requery, as
+        // the field's change runs it (`set_value` emits no change; the
         // search is spawned, not run: the test executor runs it when parked).
         let t = Instant::now();
-        cx.update_window(w, |_, window, cx| input.update(cx, |i, cx| i.set_value(typed[..k].to_string(), window, cx))).expect("the window");
+        let own = cx
+            .update_window(w, |_, window, cx| {
+                input.update(cx, |i, cx| i.set_value(typed[..k].to_string(), window, cx));
+                view.update(cx, |v, cx| {
+                    let t = Instant::now();
+                    v.find_requery(cx);
+                    t.elapsed()
+                })
+            })
+            .expect("the window");
         keys.push(t.elapsed());
-        // Its search and its parts' landings (on the UI thread in the app).
-        let t = Instant::now();
+        requeries.push(own);
+        // Its search and its parts' landings (the landings on the UI thread
+        // in the app, timed where they run).
+        let landed = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panes.cur.search.landed);
+        let (t, l0) = (Instant::now(), landed(cx));
         cx.run_until_parked();
         searches.push(t.elapsed());
+        landings.push(landed(cx) - l0);
         // The search alone, as the background runs it: every entry.
         let (m, corpus) = view.read_with(cx, |v, _| (v.panes.cur.search.query.matcher().cloned(), v.panes.cur.search.corpus.clone()));
         let m = m.expect("a query");
@@ -556,8 +614,10 @@ fn find_bench(cx: &mut TestAppContext) {
         settle(cx, w, 8);
     }
     println!("find_bench typed {typed:?}: {}", count(cx, &view));
-    line("typing, a key on the UI thread (its change and requery)", &mut keys);
+    line("typing, a key on the UI thread (the field's text, its requery, the effects after)", &mut keys);
+    line("typing, a key's requery alone (UI thread)", &mut requeries);
     line("typing, a key's search and its landings (test executor: one thread)", &mut searches);
+    line("typing, a key's landings alone (UI thread)", &mut landings);
     line("typing, the search alone over 5,000 messages (the background's work)", &mut alone);
     line("typing, a key's frame", &mut frames);
     query(cx, w, &view, "quick");
