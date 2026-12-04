@@ -468,11 +468,176 @@ pub fn parse_theme_file(text: &str) -> Raw {
     raw
 }
 
+/// The most of a theme or config file read: 64 KiB. A theme is a few
+/// dozen lines; a longer file is not read at all (Shady #151 R3-02).
+pub const FILE_CAP: u64 = 64 * 1024;
+
+/// A theme or config file not read, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// Not there (nothing to say: the built-in, or the next source).
+    Missing,
+    /// Not a regular file: a FIFO, a device, a socket, a folder.
+    Special,
+    /// Longer than [`FILE_CAP`].
+    TooBig,
+    /// Unreadable, or not UTF-8.
+    Failed(String),
+}
+
+impl Unread {
+    fn of(e: &std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::NotFound { Unread::Missing } else { Unread::Failed(e.to_string()) }
+    }
+
+    /// What to report of `path` (nothing when it is just not there).
+    pub fn why(&self, path: &Path) -> Option<String> {
+        let p = path.display();
+        match self {
+            Unread::Missing => None,
+            Unread::Special => Some(format!("{p}: not a regular file; skipped")),
+            Unread::TooBig => Some(format!("{p}: longer than 64 KiB; skipped")),
+            Unread::Failed(e) => Some(format!("{p}: {e}; skipped")),
+        }
+    }
+}
+
+/// What reads a theme or config file: [`read_bounded`], [`FileCache::read`]
+/// over it, or a test's.
+pub type Read<'a> = &'a mut dyn FnMut(&Path) -> Result<String, Unread>;
+
+/// A theme or config file's text, its kind and its bytes bounded (Shady
+/// #151 R3-02): its metadata first, and only a regular file is opened (a
+/// FIFO with no writer, a device or a socket can hold an open or a read for
+/// ever); on Unix opened without blocking, so a FIFO swapped in since opens
+/// at once, and checked again as opened; at most [`FILE_CAP`] bytes taken
+/// (one more read, to see a file that grew), in UTF-8. Anything else is
+/// not read, and says why ([`Unread`]). Symlinks are followed.
+///
+/// Not bounded in time (Shady #151 R4-01): its look, its open and its read
+/// wait as long as the file system does (a stalled network or FUSE mount,
+/// an automount, a symlink to one). So the app reads with it only off the
+/// UI thread ([`crate::app::ThemeFiles`]), except at launch, before the
+/// window opens (`main.rs`, [`launch`]; #152).
+pub fn read_bounded(path: &Path) -> Result<String, Unread> {
+    use std::io::Read as _;
+    #[cfg(test)]
+    test_looks::looking(path);
+    let meta = std::fs::metadata(path).map_err(|e| Unread::of(&e))?;
+    if !meta.is_file() {
+        return Err(Unread::Special);
+    }
+    if meta.len() > FILE_CAP {
+        return Err(Unread::TooBig);
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    #[cfg(all(test, unix))]
+    test_open::opening(path);
+    let file = open.open(path).map_err(|e| Unread::of(&e))?;
+    if !file.metadata().map_err(|e| Unread::of(&e))?.is_file() {
+        return Err(Unread::Special);
+    }
+    let mut bytes = Vec::new();
+    file.take(FILE_CAP + 1).read_to_end(&mut bytes).map_err(|e| Unread::of(&e))?;
+    if bytes.len() as u64 > FILE_CAP {
+        return Err(Unread::TooBig);
+    }
+    String::from_utf8(bytes).map_err(|_| Unread::Failed("not UTF-8".into()))
+}
+
+/// Theme and config files read, by path: each one's text as its
+/// modification time and length were when read (Shady #151 R3-02). A read
+/// asks the file's metadata, and reads it again only when either moved.
+/// A file whose mtime is not [`RACY`] older than its reading is never kept:
+/// rewritten that soon, to the same length, its mtime may not move (a
+/// coarse clock, a 2 s file system).
+#[derive(Default)]
+pub struct FileCache(std::collections::HashMap<PathBuf, (std::time::SystemTime, u64, String)>);
+
+/// How much older than its reading a file's mtime is, to be kept.
+pub const RACY: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl FileCache {
+    /// `path`'s text: what was kept, while its mtime and length are as
+    /// they were; else read by `read` ([`read_bounded`], which takes only
+    /// a regular file of at most [`FILE_CAP`]), and kept unless racy.
+    pub fn read(&mut self, path: &Path, read: &dyn Fn(&Path) -> Result<String, Unread>) -> Result<String, Unread> {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.0.remove(path);
+                return Err(Unread::of(&e));
+            }
+        };
+        let stamp = meta.modified().ok().map(|t| (t, meta.len()));
+        if let (Some((t, n)), Some((kt, kn, text))) = (stamp, self.0.get(path))
+            && (t, n) == (*kt, *kn)
+        {
+            return Ok(text.clone());
+        }
+        self.0.remove(path);
+        let text = read(path)?;
+        if let Some((t, n)) = stamp
+            && t.checked_add(RACY).is_some_and(|t| t < std::time::SystemTime::now())
+        {
+            self.0.insert(path.to_path_buf(), (t, n, text.clone()));
+        }
+        Ok(text)
+    }
+}
+
+/// What the theme pickers' entries paint if chosen, read together
+/// ([`resolve_choices`]): each of the 20 by [`lookup_in`], Follow the Synaps
+/// config by [`follow_config_in`]; and what that reading skipped, and why.
+#[derive(Clone, Debug)]
+pub struct Choices {
+    pub named: [Raw; palettes::THEMES.len()],
+    pub follow: (String, Raw),
+    pub skipped: Vec<String>,
+}
+
+/// [`Choices`] read now, through `cache` and `read` (off the UI thread:
+/// `AppView::read_theme_choices`). A file not read is as if not there.
+pub fn resolve_choices(
+    base: &Path,
+    profile: Option<&str>,
+    env: Option<&str>,
+    cache: &mut FileCache,
+    read: &dyn Fn(&Path) -> Result<String, Unread>,
+) -> Choices {
+    let mut via = |p: &Path| cache.read(p, read);
+    let mut skipped = Vec::new();
+    let named = palettes::THEMES.map(|(name, raw)| lookup_in(name, Some(base), &mut via, &mut skipped).unwrap_or(raw));
+    let mut notes = Vec::new();
+    let (name, raw, _, _) = follow_config_in(env, base, profile, &mut via, &mut notes);
+    for n in notes {
+        if !skipped.contains(&n) {
+            skipped.push(n);
+        }
+    }
+    Choices { named, follow: (name, raw), skipped }
+}
+
 /// The theme a name stands for: `<base>/themes/<name>`, else a built-in.
+/// Its file is read by [`read_bounded`]: one not read (a FIFO, longer than
+/// 64 KiB) is as if not there. Tests' (the app resolves a name by
+/// [`lookup_in`], in launch and in its pickers' reading).
+#[cfg(test)]
 pub fn lookup(name: &str, base: Option<&Path>) -> Option<Raw> {
+    lookup_in(name, base, &mut read_bounded, &mut Vec::new())
+}
+
+/// [`lookup`], its file read by `read`, what it skipped noted.
+pub fn lookup_in(name: &str, base: Option<&Path>, read: Read, notes: &mut Vec<String>) -> Option<Raw> {
     let name = plain_name(name)?;
-    if let Some(text) = base.and_then(|b| std::fs::read_to_string(b.join("themes").join(name)).ok()) {
-        return Some(parse_theme_file(&text));
+    if let Some(path) = base.map(|b| b.join("themes").join(name)) {
+        match read(&path) {
+            Ok(text) => return Some(parse_theme_file(&text)),
+            Err(e) => notes.extend(e.why(&path)),
+        }
     }
     builtin(name).map(|(_, raw)| raw)
 }
@@ -485,7 +650,7 @@ pub const THEME_FILE: &str = "theme file";
 /// `#` lines skipped) whose value, only trimmed, `resolve` finds; no quote
 /// or comment stripping, so `theme = "nord"` names no theme there either.
 /// Also the values it skipped, to report.
-pub fn config_theme(config: &str, resolve: impl Fn(&str) -> Option<Raw>) -> (Option<(String, Raw)>, Vec<String>) {
+pub fn config_theme(config: &str, mut resolve: impl FnMut(&str) -> Option<Raw>) -> (Option<(String, Raw)>, Vec<String>) {
     let mut skipped = Vec::new();
     for line in config.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let Some((_, val)) = line.split_once('=').filter(|(k, _)| k.trim() == "theme") else { continue };
@@ -510,14 +675,31 @@ pub fn read_path(base: &Path, profile: Option<&str>, name: &str) -> PathBuf {
 /// The theme the Synaps TUI shows for this profile after `$SYNAPS_THEME`,
 /// found as it finds it: a `theme` file (`<base>[/<profile>]/theme`, a
 /// palette over everything else), else [`config_theme`] of the config
-/// (names: `<base>/themes/<name>`, else a built-in). Read when called.
+/// (names: `<base>/themes/<name>`, else a built-in). Read when called, by
+/// [`read_bounded`]: a file not read is as if not there, and why is said
+/// after what it skipped.
 pub fn synaps_theme(base: &Path, profile: Option<&str>) -> (Option<(String, Raw)>, Vec<String>) {
+    let mut notes = Vec::new();
+    let (found, mut skipped) = synaps_theme_in(base, profile, &mut read_bounded, &mut notes);
+    skipped.extend(notes);
+    (found, skipped)
+}
+
+/// [`synaps_theme`], its files read by `read`, the ones it couldn't noted.
+pub fn synaps_theme_in(base: &Path, profile: Option<&str>, read: Read, notes: &mut Vec<String>) -> (Option<(String, Raw)>, Vec<String>) {
     let file = read_path(base, profile, "theme");
     if file.exists() {
-        return (Some((THEME_FILE.to_string(), parse_theme_file(&std::fs::read_to_string(&file).unwrap_or_default()))), Vec::new());
+        match read(&file) {
+            Ok(text) => return (Some((THEME_FILE.to_string(), parse_theme_file(&text))), Vec::new()),
+            Err(e) => notes.extend(e.why(&file)),
+        }
     }
-    let config = std::fs::read_to_string(read_path(base, profile, "config")).unwrap_or_default();
-    config_theme(&config, |name| lookup(name, Some(base)))
+    let path = read_path(base, profile, "config");
+    let config = read(&path).unwrap_or_else(|e| {
+        notes.extend(e.why(&path));
+        String::new()
+    });
+    config_theme(&config, |name| lookup_in(name, Some(base), &mut *read, notes))
 }
 
 /// The first of `flag`, `env`, `settings` that names a theme, else the
@@ -530,10 +712,26 @@ pub fn resolve_theme(
     config: Option<(String, Raw)>,
     base: Option<&Path>,
 ) -> (String, Raw, Source, Vec<String>) {
+    let mut notes = Vec::new();
+    let (name, raw, src, mut warnings) = resolve_theme_in(flag, env, settings, config, base, &mut read_bounded, &mut notes);
+    warnings.extend(notes);
+    (name, raw, src, warnings)
+}
+
+/// [`resolve_theme`], its files read by `read`, the ones it couldn't noted.
+pub fn resolve_theme_in(
+    flag: Option<&str>,
+    env: Option<&str>,
+    settings: Option<&str>,
+    config: Option<(String, Raw)>,
+    base: Option<&Path>,
+    read: Read,
+    notes: &mut Vec<String>,
+) -> (String, Raw, Source, Vec<String>) {
     let mut warnings = Vec::new();
     for (v, src, what) in [(flag, Source::Flag, "--theme"), (env, Source::Env, ENV_THEME), (settings, Source::Settings, "settings theme")] {
         let Some(v) = v else { continue };
-        match lookup(v, base) {
+        match lookup_in(v, base, &mut *read, notes) {
             Some(raw) => return (v.trim().to_string(), raw, src, warnings),
             None => warnings.push(format!("{what}: '{}' is not a theme; ignored", v.chars().take(40).collect::<String>())),
         }
@@ -545,11 +743,65 @@ pub fn resolve_theme(
     (name.to_string(), raw, Source::Default, warnings)
 }
 
+/// What launch resolves of the theme (`main.rs`): the theme it paints and
+/// where that came from, whether that follows the Synaps config, what
+/// following it shows (Settings' grid's and Ctrl K's Follow, until a
+/// picker opens), and what to warn of.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    pub name: String,
+    pub raw: Raw,
+    pub source: Source,
+    pub follows: bool,
+    pub follow: (String, Raw),
+    pub warnings: Vec<String>,
+}
+
+/// The theme at launch: `--theme`, `$SYNAPS_THEME`, the saved choice, the
+/// Synaps config ([`synaps_theme`]), nord ([`resolve_theme`]). What
+/// following shows is what it read: the theme it paints when that follows
+/// the config (or is `$SYNAPS_THEME`'s); else `$SYNAPS_THEME`'s, else the
+/// config's. It reads the theme it paints and the config's, each once by
+/// [`read_bounded`], and none of the others the pickers show: they are
+/// read as a picker opens, off the UI thread (Shady #151 R3-02).
+pub fn launch(flag: Option<&str>, env: Option<&str>, saved: Option<&str>, base: &Path, profile: Option<&str>) -> Launch {
+    let (config, skipped) = synaps_theme(base, profile);
+    let (name, raw, source, mut warnings) = resolve_theme(flag, env, saved, config.clone(), Some(base));
+    let follows = matches!(source, Source::Config | Source::Default);
+    if follows {
+        warnings.extend(skipped);
+    }
+    let follow = match source {
+        Source::Config | Source::Default | Source::Env => (name.clone(), raw),
+        _ => {
+            let (n, r, _, _) = resolve_theme(None, env, None, config, Some(base));
+            (n, r)
+        }
+    };
+    Launch { name, raw, source, follows, follow, warnings }
+}
+
 /// The theme when the desktop follows the Synaps config (no `--theme`, no
 /// saved choice): `$SYNAPS_THEME`, else [`synaps_theme`], else nord.
+/// Tests' (the app's is [`follow_config_in`], in its pickers' reading).
+#[cfg(test)]
 pub fn follow_config(env: Option<&str>, base: &Path, profile: Option<&str>) -> (String, Raw, Source, Vec<String>) {
-    let (config, mut skipped) = synaps_theme(base, profile);
-    let (name, raw, src, warnings) = resolve_theme(None, env, None, config, Some(base));
+    let mut notes = Vec::new();
+    let (name, raw, src, mut skipped) = follow_config_in(env, base, profile, &mut read_bounded, &mut notes);
+    skipped.extend(notes);
+    (name, raw, src, skipped)
+}
+
+/// [`follow_config`], its files read by `read`, the ones it couldn't noted.
+pub fn follow_config_in(
+    env: Option<&str>,
+    base: &Path,
+    profile: Option<&str>,
+    read: Read,
+    notes: &mut Vec<String>,
+) -> (String, Raw, Source, Vec<String>) {
+    let (config, mut skipped) = synaps_theme_in(base, profile, &mut *read, notes);
+    let (name, raw, src, warnings) = resolve_theme_in(None, env, None, config, Some(base), read, notes);
     skipped.extend(warnings);
     (name, raw, src, skipped)
 }
@@ -1691,6 +1943,120 @@ fn settings_path_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<
     Some(dir.join("synaps-desktop").join("settings.json"))
 }
 
+/// Tests: the files [`read_bounded`] was asked for on this thread, each
+/// before anything is asked of the file system. A test's own thread is its
+/// window's UI thread: what a picker's action reads there (none, Shady #151
+/// R4-01), while its readings run on threads of their own.
+#[cfg(test)]
+pub(crate) mod test_looks {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static LOOKED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// What was asked for on this thread since the last call, taken.
+    pub fn taken() -> Vec<PathBuf> {
+        LOOKED.take()
+    }
+
+    pub(super) fn looking(path: &Path) {
+        LOOKED.with_borrow_mut(|l| l.push(path.to_path_buf()));
+    }
+}
+
+/// Tests: the files [`read_bounded`] opened on this thread, counted, and
+/// what happens to a file between its look at it and its open (swapped for
+/// a FIFO, grown past 64 KiB).
+#[cfg(all(test, unix))]
+pub(crate) mod test_open {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+
+    type Between = Option<Box<dyn FnOnce(&Path)>>;
+
+    thread_local! {
+        static OPENS: Cell<usize> = const { Cell::new(0) };
+        static BETWEEN: RefCell<Between> = const { RefCell::new(None) };
+    }
+
+    /// Files [`super::read_bounded`] opened on this thread so far.
+    pub fn opens() -> usize {
+        OPENS.get()
+    }
+
+    /// `f`, done to the next file [`super::read_bounded`] opens on this
+    /// thread, after its look and before its open.
+    pub fn between(f: impl FnOnce(&Path) + 'static) {
+        BETWEEN.set(Some(Box::new(f)));
+    }
+
+    pub(super) fn opening(path: &Path) {
+        if let Some(f) = BETWEEN.take() {
+            f(path);
+        }
+        OPENS.set(OPENS.get() + 1);
+    }
+}
+
+/// Tests: a FIFO with no writer, and a guard that sees anything open it
+/// to read. Every 2 ms the guard opens its write end without blocking,
+/// which succeeds only while a reader has it open (or waits in its open),
+/// and closes it again at once: that reader goes on (it reads the end),
+/// and the guard counts it. A test that opens it never hangs, and knows.
+#[cfg(all(test, unix))]
+pub(crate) mod test_fifo {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    pub struct Fifo {
+        pub path: PathBuf,
+        opened: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        guard: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Fifo {
+        /// A FIFO made at `path` (what was there first removed), guarded.
+        pub fn at(path: &Path) -> Fifo {
+            let _ = std::fs::remove_file(path);
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path");
+            // SAFETY: `c` is a NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0, "a FIFO at {}", path.display());
+            let (opened, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+            let (n, halt, at) = (opened.clone(), stop.clone(), path.to_path_buf());
+            let guard = std::thread::spawn(move || {
+                while !halt.load(Ordering::SeqCst) {
+                    if std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&at).is_ok() {
+                        n.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+            Fifo { path: path.to_path_buf(), opened, stop, guard: Some(guard) }
+        }
+
+        /// How many times the guard found a reader at it.
+        pub fn opened(&self) -> usize {
+            self.opened.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Fifo {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(g) = self.guard.take() {
+                let _ = g.join();
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Tests' config: `XDG_CONFIG_HOME`, `APPDATA` and `HOME` are a folder of
 /// the test process's own (the process environment is never changed: the
 /// tests run on threads, and C code reads it too).
@@ -1879,6 +2245,18 @@ pub(crate) mod test_home {
 
     thread_local! {
         static OWN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        static SYNAPS_BASE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// This test's Synaps base folder (its `config`, its `themes/`), while
+    /// set: what following the Synaps config reads
+    /// ([`crate::app::synaps_base`]), never the user's.
+    pub fn set_synaps_base(dir: Option<PathBuf>) {
+        SYNAPS_BASE.with(|b| *b.borrow_mut() = dir);
+    }
+
+    pub fn synaps_base() -> Option<PathBuf> {
+        SYNAPS_BASE.with(|b| b.borrow().clone())
     }
 
     /// A test's own config folder, while it holds this: the settings file
@@ -1900,6 +2278,7 @@ pub(crate) mod test_home {
     impl Drop for Own {
         fn drop(&mut self) {
             OWN.with(|o| *o.borrow_mut() = None);
+            set_synaps_base(None);
         }
     }
 
@@ -4107,6 +4486,100 @@ mod tests {
         assert_eq!((n.as_str(), raw.bg, src), (THEME_FILE, 0x0a0b0c, Source::Config));
         std::fs::write(dir.join("work").join("theme"), "bg = #0d0e0f\n").unwrap();
         assert_eq!(follow_config(None, &dir, Some("work")).1.bg, 0x0d0e0f, "the profile's own theme file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shady #151 R3-02: a theme or config file is read only if it is a
+    /// regular file of at most 64 KiB, in UTF-8; else it is as if not
+    /// there, and why is said: a FIFO with no writer (never opened, so
+    /// nothing waits on it), a folder, a file one byte over, bytes that are
+    /// not UTF-8. Exactly 64 KiB is read. Following the Synaps config skips
+    /// a FIFO `theme` file the same way, the config's theme in its place.
+    /// Red on `0bfc9fc`: the FIFO opened and waited until the test's guard
+    /// let it go, its nothing a palette; the file over 64 KiB read whole.
+    #[cfg(unix)]
+    #[test]
+    fn theme_files_are_read_bounded() {
+        let dir = std::env::temp_dir().join(format!("synaps-desktop-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("themes")).unwrap();
+        std::fs::write(dir.join("config"), "theme = paper\n").unwrap();
+        let fifo = super::test_fifo::Fifo::at(&dir.join("theme"));
+        let (found, notes) = synaps_theme(&dir, None);
+        assert_eq!(found.map(|t| t.0), Some("paper".to_string()), "a FIFO theme file skipped: the config's theme");
+        assert_eq!(notes, [format!("{}: not a regular file; skipped", fifo.path.display())], "and why");
+        assert_eq!(fifo.opened(), 0, "never opened");
+        assert_eq!(read_bounded(&dir.join("themes")), Err(Unread::Special), "a folder");
+        let tail = "bg = #010203\n";
+        let sized = |n: u64| format!("{}\n{tail}", "#".repeat(n as usize - tail.len() - 1));
+        let (big, nord) = (dir.join("themes").join("big"), dir.join("themes").join("nord"));
+        std::fs::write(&big, sized(FILE_CAP + 1)).unwrap();
+        assert_eq!(read_bounded(&big), Err(Unread::TooBig), "a byte over 64 KiB");
+        assert_eq!(lookup("big", Some(&dir)), None, "a name none of the 20: no theme");
+        std::fs::write(&nord, sized(FILE_CAP + 1)).unwrap();
+        assert_eq!(lookup("nord", Some(&dir)), builtin("nord").map(|t| t.1), "nord: the compiled one");
+        std::fs::write(&big, sized(FILE_CAP)).unwrap();
+        assert_eq!(lookup("big", Some(&dir)).map(|r| r.bg), Some(0x010203), "exactly 64 KiB: read");
+        std::fs::write(&big, [0xffu8, 0xfe, b'\n']).unwrap();
+        assert!(matches!(read_bounded(&big), Err(Unread::Failed(_))), "not UTF-8");
+        assert_eq!(read_bounded(&dir.join("themes").join("none")), Err(Unread::Missing), "not there");
+        drop(fifo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 4's mutants: [`read_bounded`]'s guards, each in the case that
+    /// needs it. Its look first: a FIFO, a folder and a file over 64 KiB
+    /// are never opened. Swapped for a FIFO between its look and its open
+    /// (no writer), a file is opened without waiting, and checked again as
+    /// opened: not read. Grown past 64 KiB between them, it is read no
+    /// further than 64 KiB and a byte, and not taken.
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_guards_each_case() {
+        use super::test_open::{between, opens};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("synaps-desktop-guards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = super::test_fifo::Fifo::at(&dir.join("fifo"));
+        let big = dir.join("big");
+        std::fs::write(&big, "#".repeat(FILE_CAP as usize + 1)).unwrap();
+        let n = opens();
+        assert_eq!(read_bounded(&fifo.path), Err(Unread::Special), "a FIFO");
+        assert_eq!(read_bounded(&dir), Err(Unread::Special), "a folder");
+        assert_eq!(read_bounded(&big), Err(Unread::TooBig), "over 64 KiB");
+        assert_eq!((opens() - n, fifo.opened()), (0, 0), "none of them opened");
+        drop(fifo);
+        // Swapped for a FIFO after its look, on a thread of its own: held in
+        // a blocking open, it would be let go after 5 s.
+        let swap = dir.join("swap");
+        std::fs::write(&swap, "bg = #010203\n").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = swap.clone();
+        std::thread::spawn(move || {
+            between(|p| {
+                std::fs::remove_file(p).unwrap();
+                let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+                // SAFETY: `c` is a NUL-terminated path that outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0, "a FIFO in its place");
+            });
+            let _ = tx.send(read_bounded(&at));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if got.is_err() {
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&swap);
+        }
+        assert_eq!(got.ok(), Some(Err(Unread::Special)), "a FIFO swapped in: opened without waiting, and not read");
+        // Grown past 64 KiB after its look.
+        let grow = dir.join("grow");
+        std::fs::write(&grow, "bg = #010203\n").unwrap();
+        between(|p| {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+            f.write_all("#".repeat(FILE_CAP as usize).as_bytes()).unwrap();
+        });
+        assert_eq!(read_bounded(&grow), Err(Unread::TooBig), "grown past 64 KiB after its look: not taken");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

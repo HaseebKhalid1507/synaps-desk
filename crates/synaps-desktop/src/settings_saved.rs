@@ -769,7 +769,6 @@ impl AppView {
             return;
         }
         self.settings.app_writing = None;
-        let theme_too = [AppKey::Theme, AppKey::Accent].into_iter().any(|k| batch.get(k).is_some());
         match saved {
             Ok(written) => {
                 // What the file holds now: the next launch's split panes.
@@ -794,9 +793,6 @@ impl AppView {
                 if !due.is_empty() {
                     self.settings.receipts_note = None;
                 }
-                if theme_too {
-                    self.picker_note = Some(crate::app::saved_note(theme::settings_path().map(|p| (Ok(()), p)), &self.picker_overridden()));
-                }
             }
             Err(e) => {
                 // Back under what came since: tried again with the next
@@ -808,9 +804,6 @@ impl AppView {
                 if !due.is_empty() {
                     self.settings.wrote.not_written(due);
                     self.settings.receipts_note = Some(Note::new(0, &format!("save time not kept: {e}")));
-                }
-                if theme_too {
-                    self.picker_note = Some(format!("not saved: {e}").into());
                 }
             }
         }
@@ -866,11 +859,12 @@ impl AppView {
         let s = &self.app_settings;
         let str_or_null = |v: Option<&str>| AppValue::of(v.map(String::from));
         Some(match k {
+            // As bound: never what Ctrl K's picker previews.
             AppKey::Theme => match self.theme_follows_config {
                 true => AppValue::Null,
-                false => AppValue::Str(cx.global::<theme::Scheme>().choice.theme.as_str().into()),
+                false => AppValue::Str(self.bound_look(cx).0.into()),
             },
-            AppKey::Accent => AppValue::of(cx.global::<theme::Scheme>().choice.accent.map(theme::to_hex)),
+            AppKey::Accent => AppValue::of(self.bound_look(cx).2.map(theme::to_hex)),
             AppKey::TextSize => AppValue::Num(self.panels.text_size.into()),
             AppKey::Motion => AppValue::of(cx.try_global::<crate::motion::Setting>().and_then(|s| s.level).map(|l| l.key().to_string())),
             AppKey::Spinner => AppValue::Str(crate::spinner::style().key().into()),
