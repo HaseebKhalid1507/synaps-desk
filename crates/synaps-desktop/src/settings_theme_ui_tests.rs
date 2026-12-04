@@ -1622,8 +1622,12 @@ fn a_theme_file_over_64_kib_is_not_read(cx: &mut TestAppContext) {
 
 /// Tests: a theme files' reader that, at a path ending in `tail`
 /// (`themes/nord`, `config`), reads the file and then waits until let go
-/// (at most 5 s) before it hands back what it read, noting the thread it
-/// ran on; every file read as the app reads it.
+/// before it hands back what it read, noting the thread it ran on; every
+/// file read as the app reads it. It waits however long the test takes:
+/// no deadline of the wall clock's lets a held reading land mid-test on a
+/// loaded machine (one of 5 s did, beside a CPU hog, every run). A test
+/// that fails before letting go leaves that reading's thread waiting; it
+/// holds nothing another test needs.
 #[derive(Default)]
 struct Held {
     go: std::sync::Mutex<bool>,
@@ -1642,7 +1646,7 @@ impl Held {
                 me.on.lock().expect("its threads").push(std::thread::current().id());
                 me.came.notify_all();
                 let go = me.go.lock().expect("its gate");
-                drop(me.cv.wait_timeout_while(go, std::time::Duration::from_secs(5), |go| !*go).expect("its gate"));
+                drop(me.cv.wait_while(go, |go| !*go).expect("its gate"));
                 me.done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             got
@@ -1773,6 +1777,9 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     held.hold();
     close(cx);
     grid(cx, w);
+    // Its file read (as it was) before it changes: the reading the pick
+    // asks for then finds it changed, never kept from this one.
+    assert_eq!(held.arrived(3), 3, "the opening's reading at nord's file");
     std::fs::write(&over, palette_text(9)).expect("nord's file, changed again");
     grid_pick(cx, w, "nord");
     assert_eq!(chips_of(&raw_now(cx)), text(5), "picked: what nord's cell shows, at once");
