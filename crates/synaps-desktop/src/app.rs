@@ -602,6 +602,29 @@ pub(crate) const fn palette_keys(mac: bool) -> (&'static str, &'static str) {
     if mac { ("cmd-p", "cmd-k") } else { ("ctrl-p", "ctrl-k") }
 }
 
+/// Paint the window with theme `name` (`raw`): the scheme changes (a
+/// cross-fade under Full, motion.md §6.8), nothing is chosen or saved.
+pub(crate) fn paint_theme(name: String, raw: crate::palettes::Raw, cx: &mut App) {
+    theme::update(cx, |c| {
+        c.theme = name;
+        c.raw = raw;
+    });
+}
+
+/// The Synaps base folder (`<base>/config`, `<base>/themes/`) that
+/// following the Synaps config reads (tests: their own, while one is set;
+/// else an empty one, never the user's `~/.synaps-cli`).
+pub(crate) fn synaps_base() -> std::path::PathBuf {
+    #[cfg(test)]
+    {
+        theme::test_home::synaps_base().unwrap_or_else(|| theme::test_home::root().join("synaps-base-none"))
+    }
+    #[cfg(not(test))]
+    {
+        synaps_client::discovery::base_dir()
+    }
+}
+
 /// Favourites the session on screen, or unfavourites it (as a browser's
 /// bookmark key): Ctrl+D, Cmd+D on macOS. No input, app, view or card key
 /// is it (`tab_keys_parse_and_clash_with_nothing`).
@@ -1940,15 +1963,6 @@ pub(crate) fn lines_below(below: f32, line: f32) -> usize {
     (below / line).ceil() as usize
 }
 
-/// What the picker says after a save.
-pub(crate) fn saved_note(saved: Option<(std::io::Result<()>, std::path::PathBuf)>, overridden: &str) -> SharedString {
-    match saved {
-        Some((Ok(()), path)) => format!("saved to {}{overridden}", path.display()).into(),
-        Some((Err(e), _)) => format!("not saved: {e}").into(),
-        None => "not saved: no config folder".into(),
-    }
-}
-
 /// What the well shows of a prompt: all of it, as sent (blank lines and
 /// indentation kept; long lines wrap, nothing is cut).
 pub(crate) fn well_body(prompt: &str) -> SharedString {
@@ -1959,6 +1973,48 @@ pub(crate) fn well_body(prompt: &str) -> SharedString {
 /// write (Shady #116 A1).
 fn slot_of<T>(slot: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A theme or config file's reader (tests: one that waits, or counts).
+pub(crate) type ThemeReader = std::sync::Arc<dyn Fn(&std::path::Path) -> Result<String, theme::Unread> + Send + Sync>;
+
+/// How the theme pickers' entries are read (Shady #151 R3-02, R4-01): off
+/// the UI thread ([`off_ui`]), one reading at a time (one asked for while
+/// another runs follows it, so a reader stuck on a file holds one thread,
+/// never more, however many picks ask), through a cache by path, mtime and
+/// length ([`theme::FileCache`]), each file by [`theme::read_bounded`].
+/// After launch nothing else reads a theme or config file: a pick, a
+/// preview, a cancel and Enter paint what their entry shows.
+pub(crate) struct ThemeFiles {
+    /// What reads a file (tests: one that waits, or counts).
+    pub(crate) reader: ThemeReader,
+    /// What the last reading skipped, and why (each logged once).
+    pub(crate) skipped: Vec<String>,
+    /// Readings asked for; the one running, by that count as it started.
+    asked: u64,
+    running: Option<u64>,
+    /// What was read, while no reading holds it.
+    cache: Option<theme::FileCache>,
+}
+
+impl Default for ThemeFiles {
+    fn default() -> Self {
+        ThemeFiles {
+            reader: std::sync::Arc::new(theme::read_bounded),
+            skipped: Vec::new(),
+            asked: 0,
+            running: None,
+            cache: Some(theme::FileCache::default()),
+        }
+    }
+}
+
+impl ThemeFiles {
+    /// Tests: a reading is running.
+    #[cfg(test)]
+    pub(crate) fn reading(&self) -> bool {
+        self.running.is_some()
+    }
 }
 
 /// `f` off the UI thread, on the background executor; in tests on a
@@ -2257,8 +2313,6 @@ pub struct AppView {
     /// session…" (the naming row's) inputs.
     pub(crate) find_input: Entity<InputState>,
     pub(crate) name_input: Entity<InputState>,
-    /// The accent picker's custom colour.
-    pub(crate) hex_input: Entity<InputState>,
     /// Usage's monthly limit, being edited.
     pub(crate) limit_input: Entity<InputState>,
     /// The find text, trimmed and lowercased.
@@ -2340,26 +2394,31 @@ pub struct AppView {
     /// Its scale at the last frame, unclamped (a card's edge holds a device
     /// pixel at any: `cards::slab`).
     pub(crate) scale: f32,
-    /// Its height (the picker fits under it).
+    /// Its height (the palette fits under it).
     pub(crate) height: f32,
-    pub picker_open: bool,
-    pub(crate) picker_note: Option<SharedString>,
-    /// The picker's last save was the theme's (else the accent's).
-    pub(crate) picker_theme: bool,
-    /// Where the mouse-down that closed the picker from outside was: the
-    /// click it starts must not reopen it on its trigger, however long it
-    /// is held.
-    pub(crate) picker_dismissed: Option<Point<Pixels>>,
     /// Where the launch accent and theme came from (a flag or env wins
-    /// over the picker's file).
+    /// over the settings file's, and pins it for this run).
     pub accent_source: theme::Source,
     pub theme_source: theme::Source,
-    /// No theme is picked: the Synaps config's is shown (the picker's
-    /// SYNAPS CONFIG entry), read again from the profile's config.
+    /// No theme is picked: the Synaps config's is shown (Settings' Follow
+    /// the Synaps config), read again from the profile's config.
     pub theme_follows_config: bool,
     pub theme_profile: Option<String>,
-    /// What following the config shows now (read when the picker opens).
+    /// What following the config shows now (read at launch, then as
+    /// Settings' Theme row or Ctrl K's theme picker opens), and the palette
+    /// it resolves to there: Follow's colours (Shady #151 R1 11a-04).
     pub(crate) config_theme: SharedString,
+    pub(crate) config_raw: Option<crate::palettes::Raw>,
+    /// What each of the 20 paints if chosen, by the resolver choosing it
+    /// uses ([`theme::lookup_in`]: a `<base>/themes/<name>` file over the
+    /// built-in), read as a picker opens, off the UI thread
+    /// ([`AppView::read_theme_choices`]); the compiled colours before.
+    pub(crate) named_raw: [crate::palettes::Raw; crate::palettes::THEMES.len()],
+    /// How the pickers' entries are read ([`ThemeFiles`]).
+    pub(crate) theme_files: ThemeFiles,
+    /// Ctrl K's theme or accent picker while it is open (PLAN §1.10): the
+    /// raw binding it opened on, which a cancel puts back.
+    pub(crate) preview: Option<crate::palette::Preview>,
     /// The running dot's step, and the 2 Hz timer while a turn runs.
     pub(crate) rail: crate::chrome::RailCache,
     pub(crate) focus: FocusHandle,
@@ -2951,7 +3010,6 @@ impl AppView {
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::chrome::FIND.0));
         let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::palette::PLACEHOLDER));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("name: a-z, 0-9, '-'"));
-        let hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB"));
         let limit_input = cx.new(|cx| InputState::new(window, cx).placeholder("dollars a month"));
         // Settings' two short fields, each capped by the kit's validator,
         // their subscriptions beside them: the edit guard replaces both
@@ -2974,6 +3032,8 @@ impl AppView {
                 {
                     p.set_query(&input.read(cx).value());
                     this.palette_scroll.set_offset(Point::default());
+                    // Change theme…'s list: its first match, shown.
+                    this.preview_selected(cx);
                     cx.notify();
                 }
             }),
@@ -3018,13 +3078,6 @@ impl AppView {
                     cx.notify();
                 }
             }),
-            cx.subscribe_in(&hex_input, window, |this: &mut Self, _input, ev: &InputEvent, _window, cx| {
-                if let InputEvent::PressEnter { .. } = ev
-                    && !this.enter_is_the_picks()
-                {
-                    this.apply_custom_accent(cx);
-                }
-            }),
             cx.subscribe_in(&limit_input, window, |this: &mut Self, _input, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.usage_limit_keep(window, cx);
@@ -3045,7 +3098,8 @@ impl AppView {
                 window.focus(&this.focus, cx);
             }
         }));
-        // The window went: a card's keys are not live. It came back: they
+        // The window went: a card's keys are not live, and Ctrl K's theme
+        // or accent picker cancels (PLAN §1.10). It came back: the keys
         // wait again ([`Arm`]), whether or not a frame was drawn meanwhile
         // (a hidden Wayland surface or an occluded macOS window draws none).
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
@@ -3053,6 +3107,9 @@ impl AppView {
                 this.restart_card_keys(cx);
             } else {
                 this.panes.cur.keys_live = false;
+                if this.preview.is_some() {
+                    this.close_palette(window, cx);
+                }
             }
             cx.notify();
         }));
@@ -3132,7 +3189,6 @@ impl AppView {
             find_input,
             palette_input,
             name_input,
-            hex_input,
             limit_input,
             secret_input,
             settings_find,
@@ -3192,7 +3248,6 @@ impl AppView {
             find_short: false,
             find_input: i.find_input,
             name_input: i.name_input,
-            hex_input: i.hex_input,
             limit_input: i.limit_input,
             find: String::new(),
             chip: None,
@@ -3234,15 +3289,15 @@ impl AppView {
             width: 0.,
             scale: 1.,
             height: 0.,
-            picker_open: false,
-            picker_note: None,
-            picker_theme: false,
-            picker_dismissed: None,
             accent_source: theme::Source::Default,
             theme_source: theme::Source::Default,
             theme_follows_config: true,
             theme_profile: None,
             config_theme: SharedString::default(),
+            config_raw: None,
+            named_raw: crate::palettes::THEMES.map(|t| t.1),
+            theme_files: ThemeFiles::default(),
+            preview: None,
             rail: Default::default(),
             focus: i.focus,
             drafts: Default::default(),
@@ -6572,8 +6627,8 @@ impl AppView {
 
     /// The card's keys act: it is on screen in the active window with its
     /// buttons whole (a tiled window can be shorter than its minimum), no
-    /// overlay is open (the theme picker, the gear's menu, a worker's, a
-    /// session's or the workers menu: Tab steps them; the palette: Tab
+    /// overlay is open (the gear's menu, a worker's, a session's or the
+    /// workers menu: Tab steps them; the palette: Tab
     /// flips its mode), and nothing
     /// typed in has the focus (the window's own), or a secret prompt's
     /// field does (`Some(true)`: Enter there submits). The composer, find
@@ -6582,7 +6637,7 @@ impl AppView {
         let shown = self.card_on_screen();
         let menu =
             self.menu.is_some() || self.smenu.is_some() || self.wmenu.is_some() || self.choice.menu.is_some() || self.palette.is_some();
-        if !self.card_up() || !shown || self.picker_open || self.gear_menu || menu || !window.is_window_active() {
+        if !self.card_up() || !shown || self.gear_menu || menu || !window.is_window_active() {
             None
         } else if self.panes.cur.secret_input.read(cx).focus_handle(cx).is_focused(window) {
             Some(true)
@@ -6967,91 +7022,193 @@ impl AppView {
         self.panes.cur.keys_live = live;
     }
 
-    /// Open the picker with the focus on this view, so Esc reaches the
-    /// root's key listener even if the focused input has since gone
-    /// (a card answered, a name bar closed): GPUI dispatches a vanished
-    /// focus at the window's root, above this view.
-    pub(crate) fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker_open = true;
-        self.picker_note = None;
-        self.config_theme = self.config_choice().0.into();
-        // It opens at its top, as it did before it kept a scroll handle.
-        self.bars.picker.scroll.set_offset(point(px(0.), px(0.)));
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
-
-    /// Close the picker; focus in its hex field moves back to this view.
-    pub(crate) fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker_open = false;
-        if self.hex_input.read(cx).focus_handle(cx).is_focused(window) {
-            window.focus(&self.focus, cx);
-        }
-        cx.notify();
-    }
-
     /// The accent override (`None`: the theme's own `prompt_fg` and
     /// `border_active`), repainted at once and saved with the app's batch
-    /// (off the UI thread; the picker's note says how it went).
+    /// (off the UI thread; a failure says so under Settings' Accent row).
     pub(crate) fn set_accent(&mut self, hex: Option<u32>, cx: &mut Context<Self>) {
         theme::update(cx, |c| c.accent = hex);
-        self.picker_note = None;
-        self.picker_theme = false;
+        self.settings.unwrite(crate::settings_saved::AppKey::Accent.key());
         self.save_app(crate::settings_saved::AppKey::Accent, crate::settings_saved::AppValue::of(hex.map(theme::to_hex)), cx);
-        cx.notify();
+        self.views_changed(cx);
     }
 
-    /// What the picker's note adds to `saved to …`: the pin that wins at
-    /// the next launch over the theme (or the accent) saved.
-    pub(crate) fn picker_overridden(&self) -> String {
-        let (flag, env, src) = match self.picker_theme {
-            true => ("--theme", theme::ENV_THEME, self.theme_source),
-            false => ("--accent", theme::ENV_ACCENT, self.accent_source),
-        };
-        match src {
-            theme::Source::Flag => format!(" (the next launch's {flag} wins over it)"),
-            theme::Source::Env if !(self.picker_theme && self.theme_follows_config) => format!(" (${env} wins over it at the next launch)"),
-            _ => String::new(),
+    /// The theme (its name and colours) and the accent as bound, what
+    /// Settings shows and keeps: under Ctrl K's picker, what it opened on,
+    /// never what it previews.
+    pub(crate) fn bound_look<'a>(&'a self, cx: &'a App) -> (&'a str, &'a crate::palettes::Raw, Option<u32>) {
+        match &self.preview {
+            Some(pv) => (&pv.theme, &pv.raw, pv.accent),
+            None => {
+                let c = &cx.global::<theme::Scheme>().choice;
+                (&c.theme, &c.raw, c.accent)
+            }
         }
     }
 
-    /// A built-in theme (or the `<base>/themes/<name>` file over it),
-    /// repainted at once and saved.
+    /// Why the theme can't be changed in this run: what pinned it
+    /// (`--theme`, `$SYNAPS_THEME`), in a Settings row's short words.
+    pub(crate) fn theme_pin(&self) -> Option<&'static str> {
+        match self.theme_source {
+            theme::Source::Flag => Some("set by --theme for this run"),
+            theme::Source::Env => Some(theme::PIN_THEME_ENV),
+            _ => None,
+        }
+    }
+
+    /// Why the accent can't be changed in this run (`--accent`,
+    /// `$SYNAPS_DESKTOP_ACCENT`).
+    pub(crate) fn accent_pin(&self) -> Option<&'static str> {
+        match self.accent_source {
+            theme::Source::Flag => Some("set by --accent for this run"),
+            theme::Source::Env => Some(theme::PIN_ACCENT_ENV),
+            _ => None,
+        }
+    }
+
+    /// One of the 20 picked (Settings' grid, Next or Previous theme):
+    /// painted at once as its entry shows it (`named_raw`: its
+    /// `<base>/themes/<name>` file as last read, else the compiled colours),
+    /// and saved. No file is read here (Shady #151 R4-01): a reading is
+    /// asked for, off the UI thread, and what it reads lands on the entry
+    /// and, while this is still the theme chosen, on the window, together
+    /// ([`Self::theme_choices_read`]).
     pub(crate) fn set_theme(&mut self, name: &'static str, cx: &mut Context<Self>) {
-        let base = synaps_client::discovery::base_dir();
-        let Some(raw) = theme::lookup(name, Some(&base)) else { return };
-        self.show_theme(name.to_string(), raw, Some(name), cx);
+        let Some(i) = crate::palettes::THEMES.iter().position(|t| t.0 == name) else { return };
+        self.show_theme(name.to_string(), self.named_raw[i], Some(name), cx);
+        self.read_theme_choices(cx);
     }
 
-    /// SYNAPS CONFIG: no picked theme any more (`"theme": null`); the
-    /// theme the TUI's config names, read now, as at launch.
+    /// Follow the Synaps config: no picked theme any more (`"theme":
+    /// null`); the theme the config names as Follow's entry shows it
+    /// ([`Self::follow_read`]), painted at once. As [`Self::set_theme`],
+    /// nothing read here; the reading asked for lands while it still
+    /// follows.
     pub(crate) fn follow_config(&mut self, cx: &mut Context<Self>) {
-        let (name, raw) = self.config_choice();
-        self.config_theme = name.clone().into();
+        let (name, raw) = self.follow_read();
         self.show_theme(name, raw, None, cx);
+        self.read_theme_choices(cx);
     }
 
-    /// What following the Synaps config shows: `$SYNAPS_THEME`, else the
-    /// profile's `theme` file or `theme =` line, else nord.
+    /// What each entry of the theme pickers paints if chosen, read by the
+    /// resolvers choosing it uses (Shady #151 R2-02, R2-03): each of the 20
+    /// by [`theme::lookup_in`] (`named_raw`), Follow by
+    /// [`theme::follow_config_in`] (`config_theme`, `config_raw`). Asked for
+    /// as a picker opens (Settings' Theme row, by any route; Ctrl K's Change
+    /// theme…), by a pick that reads nothing itself ([`Self::set_theme`],
+    /// [`Self::follow_config`]) and by a cancel that follows the config
+    /// again; never per frame, and read off the UI thread (Shady #151 R3-02,
+    /// R4-01, [`ThemeFiles`]): the entries show what was read last (the
+    /// compiled colours, before any reading) until it lands, then what it
+    /// read, in place ([`Self::theme_choices_read`]).
+    pub(crate) fn read_theme_choices(&mut self, cx: &mut Context<Self>) {
+        self.theme_files.asked += 1;
+        if self.theme_files.running.is_none() {
+            self.start_theme_reading(cx);
+        }
+    }
+
+    fn start_theme_reading(&mut self, cx: &mut Context<Self>) {
+        let f = &mut self.theme_files;
+        f.running = Some(f.asked);
+        let mut cache = f.cache.take().unwrap_or_default();
+        let read = f.reader.clone();
+        let (base, profile, env) = (synaps_base(), self.theme_profile.clone(), std::env::var(theme::ENV_THEME).ok());
+        let ex = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let got = off_ui(ex, move || {
+                let choices = theme::resolve_choices(&base, profile.as_deref(), env.as_deref(), &mut cache, &*read);
+                (choices, cache)
+            })
+            .await;
+            let _ = this.update(cx, |v, cx| v.theme_choices_read(got, cx));
+        })
+        .detach();
+    }
+
+    /// A reading of the pickers' entries landed: each entry takes what it
+    /// read (no pick reads a file, so nothing an entry holds is newer than
+    /// a reading that lands). Ctrl K's list shows it, matched again, and so
+    /// does a preview running ([`Self::theme_choices_shown`]). With no
+    /// preview over it, the theme chosen is painted as its entry now says
+    /// ([`Self::chosen_entry`]): a late reading lands on the theme still
+    /// chosen, never on one chosen before it. One asked for while it ran
+    /// starts now.
+    fn theme_choices_read(&mut self, got: (theme::Choices, theme::FileCache), cx: &mut Context<Self>) {
+        let (got, cache) = got;
+        let f = &mut self.theme_files;
+        let asked = f.running.take().unwrap_or(f.asked);
+        f.cache = Some(cache);
+        self.named_raw = got.named;
+        (self.config_theme, self.config_raw) = (got.follow.0.into(), Some(got.follow.1));
+        for why in got.skipped.iter().filter(|w| !f.skipped.contains(*w)) {
+            log::warn!(target: "synaps_desktop::theme", "{why}");
+        }
+        f.skipped = got.skipped;
+        let again = f.asked > asked;
+        if self.preview.is_none()
+            && let Some((name, raw)) = self.chosen_entry(cx)
+        {
+            let c = &cx.global::<theme::Scheme>().choice;
+            if (c.theme.as_str(), &c.raw) != (name.as_str(), &raw) {
+                paint_theme(name, raw, cx);
+            }
+        }
+        self.theme_choices_shown(cx);
+        self.views_changed(cx);
+        if again {
+            self.start_theme_reading(cx);
+        }
+    }
+
+    /// The theme chosen, as its entry shows it now: Follow's while the
+    /// window follows the config; else the one of the 20 it names. None
+    /// for a theme none of them is (Ctrl K's kept row): nothing reads it.
+    fn chosen_entry(&self, cx: &App) -> Option<(String, crate::palettes::Raw)> {
+        if self.theme_follows_config {
+            return Some(self.follow_read());
+        }
+        let now = &cx.global::<theme::Scheme>().choice.theme;
+        crate::palettes::THEMES.iter().position(|t| t.0 == now.as_str()).map(|i| (now.clone(), self.named_raw[i]))
+    }
+
+    /// What Follow the Synaps config paints, as last read: launch's, then
+    /// each picker's reading's (nord, before either).
+    pub(crate) fn follow_read(&self) -> (String, crate::palettes::Raw) {
+        match self.config_raw.or_else(|| theme::builtin(&self.config_theme).map(|t| t.1)) {
+            Some(raw) => (self.config_theme.to_string(), raw),
+            None => theme::builtin(theme::DEFAULT_THEME).map(|(n, r)| (n.to_string(), r)).expect("nord is built in"),
+        }
+    }
+
+    /// The theme as launch resolved it (`main.rs`, [`theme::launch`]), and
+    /// the profile it reads. What following shows is what launch read; the
+    /// 20 are read as a picker opens, never here (Shady #151 R3-02).
+    pub(crate) fn launched(&mut self, l: &theme::Launch, profile: Option<String>) {
+        self.theme_source = l.source;
+        self.theme_follows_config = l.follows;
+        self.theme_profile = profile;
+        (self.config_theme, self.config_raw) = (l.follow.0.clone().into(), Some(l.follow.1));
+    }
+
+    /// Tests: what following the Synaps config resolves to now, read on
+    /// the caller's thread (`$SYNAPS_THEME`, else the profile's `theme`
+    /// file or `theme =` line, else nord). The app reads it only in its
+    /// pickers' reading ([`Self::read_theme_choices`]).
+    #[cfg(test)]
     pub(crate) fn config_choice(&self) -> (String, crate::palettes::Raw) {
         let env = std::env::var(theme::ENV_THEME).ok();
-        let base = synaps_client::discovery::base_dir();
+        let base = synaps_base();
         let (name, raw, _, _) = theme::follow_config(env.as_deref(), &base, self.theme_profile.as_deref());
         (name, raw)
     }
 
     /// Repaint with a theme and save the choice (`saved`: `None` follows
     /// the config).
-    fn show_theme(&mut self, name: String, raw: crate::palettes::Raw, saved: Option<&str>, cx: &mut Context<Self>) {
-        theme::update(cx, |c| {
-            c.theme = name;
-            c.raw = raw;
-        });
+    pub(crate) fn show_theme(&mut self, name: String, raw: crate::palettes::Raw, saved: Option<&str>, cx: &mut Context<Self>) {
+        paint_theme(name, raw, cx);
         self.theme_follows_config = saved.is_none();
-        self.picker_note = None;
-        self.picker_theme = true;
         self.save_app(crate::settings_saved::AppKey::Theme, crate::settings_saved::AppValue::of(saved.map(String::from)), cx);
-        cx.notify();
+        self.views_changed(cx);
     }
 
     /// Ctrl+= / Ctrl+- (`Some(±1)`), Ctrl+0 (`None`): the centre pane's
@@ -7077,17 +7234,6 @@ impl AppView {
     pub(crate) fn show_text_size(&mut self, next: u8, cx: &mut App) {
         theme::update(cx, |c| c.text = next);
         self.text_metrics_changed();
-    }
-
-    pub(crate) fn apply_custom_accent(&mut self, cx: &mut Context<Self>) {
-        let typed = self.hex_input.read(cx).value().to_string();
-        match theme::parse_hex(&typed) {
-            Some(hex) => self.set_accent(Some(hex), cx),
-            None => {
-                self.picker_note = Some("not a colour: use #RRGGBB".into());
-                cx.notify();
-            }
-        }
     }
 
     /// Fold or unfold a side panel (`rail`: the sessions rail, else the
@@ -8269,7 +8415,6 @@ impl AppView {
             || [
                 &self.find_input,
                 &self.name_input,
-                &self.hex_input,
                 &self.limit_input,
                 &self.panes.cur.secret_input,
                 &self.settings_find,
@@ -9499,7 +9644,6 @@ struct Inputs {
     find_input: Entity<InputState>,
     palette_input: Entity<InputState>,
     name_input: Entity<InputState>,
-    hex_input: Entity<InputState>,
     limit_input: Entity<InputState>,
     pub(crate) secret_input: Entity<InputState>,
     settings_find: Entity<InputState>,
@@ -10823,18 +10967,24 @@ impl Render for AppView {
         // from the app's frame; Settings and Usage draw with it. Sampled as
         // `Spatial` (a colour, but Reduced wants it at once: a level change
         // mid-fade ends it); its last frame syncs the kit and text views.
-        if let Some((at, _)) = cx.global::<theme::Scheme>().fading() {
-            let at = at.unwrap_or(self.fx.now());
+        // The text views and the view pane follow only a frame the fade
+        // moved on: told again at the same instant (an app frame drawn
+        // twice in one instant, as a test's inline draws are), they would
+        // draw again for nothing, and the pane's draw would draw the app
+        // again (Ctrl K's theme preview over Settings, PR 11a).
+        if let Some((was, t0)) = cx.global::<theme::Scheme>().fading() {
+            let at = was.unwrap_or(self.fx.now());
             let t = self.fx.shot(Some(at), Duration::ZERO, crate::motion::SLOW, &crate::motion::ease::INOUT, crate::motion::Kind::Spatial);
+            let moved = was.is_none() || t != t0;
             if cx.global::<theme::Scheme>().fade(at, t) {
                 cx.defer(|cx| {
                     theme::settle_fade(cx);
                     cx.refresh_windows();
                 });
-            } else if t < 1. {
+            } else if t < 1. && moved {
                 cx.defer(theme::blend_text);
             }
-            if let Some(k) = self.model.tabs.view() {
+            if let Some(k) = self.model.tabs.view().filter(|_| moved) {
                 let pane = self.pane(k).clone();
                 cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
             }
@@ -11238,8 +11388,8 @@ impl Render for AppView {
                 this.panes.cur.esc_composing = this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
                     && this.panes.cur.composer.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some();
             }))
-            // Esc closes the picker, wherever the focus is; in find it clears
-            // it and leaves it.
+            // Esc closes Settings' open menu, wherever the focus is; in find
+            // it clears it and leaves it.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 // A key releases the pointer lease (blocks.md §6.2), after
                 // it acts.
@@ -11369,20 +11519,16 @@ impl Render for AppView {
                 }
                 // The worker menu from the keyboard: from the session's
                 // thread or a worker's (the composer, the view), never over
-                // the accent picker or the find field.
+                // the find field.
                 if crate::wtabs::is_menu_key(&ev.keystroke)
                     && this.model.tabs.view().is_none()
-                    && !this.picker_open
                     && (this.focus.is_focused(window) || this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window))
                 {
                     cx.stop_propagation();
                     this.menu_key(window, cx);
                     return;
                 }
-                if this.picker_open && ev.keystroke.key == "escape" {
-                    this.close_picker(window, cx);
-                    cx.stop_propagation();
-                } else if ev.keystroke.key == "escape" && !this.esc_ime && this.settings_menu_close(cx) {
+                if ev.keystroke.key == "escape" && !this.esc_ime && this.settings_menu_close(cx) {
                     // Settings' crumb menu, over an open row or a field
                     // being edited: the menu alone (Shady #122 P2-3). Not
                     // an Esc that came in mid composition, in any text field
@@ -11599,13 +11745,6 @@ impl Render for AppView {
             // Drag and drop's targets and preview (split panes step 4).
             .children(drop_layer.into_iter().map(crate::views::over_panes))
             .children(retired)
-            .when(self.picker_open, |d| {
-                d.child(
-                    deferred(self.render_picker(&p, if view.is_some() { Side::Open(0.) } else { right }, cx))
-                        .with_priority(crate::beat::z::PICKER),
-                )
-                .child(deferred(self.bars.picker.bar(crate::scrollbar::Ground::Chrome)).with_priority(crate::beat::z::PICKER))
-            })
             .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
                 d.child(deferred(self.render_gear_menu(rail == Side::Strip, &p, cx)).with_priority(crate::beat::z::GEAR))
             })

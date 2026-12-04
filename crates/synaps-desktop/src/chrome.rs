@@ -1,5 +1,5 @@
 //! The window's frame around the session: the mark strip, the top bar (what
-//! needs you, connection, the accent picker), the sessions rail (find, the
+//! needs you, connection, the running subagents), the sessions rail (find, the
 //! count chips, PINNED / OPEN / HISTORY, the hover readout) and the
 //! right-hand numbers.
 
@@ -41,12 +41,6 @@ pub(crate) const TOP: f32 = 52.;
 pub(crate) const TOP_SHORT: f32 = 40.;
 /// An edge handle's hit area; its line is 1 px, on the panel's border.
 const EDGE: f32 = 6.;
-/// The theme picker's narrowest width: two columns of theme names.
-const PICKER_MIN: f32 = 340.;
-/// The tab strip (full, and short): a picker above the composer keeps
-/// below it and the top bar.
-const TABS_CLEAR: f32 = crate::tabstrip::TAB_H;
-const TABS_CLEAR_SHORT: f32 = crate::tabstrip::TAB_H + 1.;
 
 /// The find field's placeholder, and its first word for a rail too narrow
 /// for all of it.
@@ -90,7 +84,6 @@ pub(crate) fn top_words(window: &Window) -> crate::fit::TopWords {
         need: display(&format!("   {}", label::NEED_YOU), size::D_S),
         digit: display("0", size::D_S),
         jump: display(label::JUMP, size::D_S),
-        theme: display(label::THEME, size::D_S),
         systems: display(label::SYSTEMS, size::D_S),
         cell: cell(size::META),
         cell_conn: cell(size::META),
@@ -884,7 +877,6 @@ impl AppView {
             label: 0.,
             gist: 0.,
             conn: 0.,
-            theme: true,
             systems: true,
         });
         // Fitted: every part flex_none at its width, nothing overlaps.
@@ -985,31 +977,6 @@ impl AppView {
                                 .when_some(whole, |c, t| c.tooltip(move |window, cx| crate::overlay::tip(t.clone(), window, cx))),
                         )
                     })
-                    // The theme picker's own control: a swatch of the "you" colour.
-                    .child(
-                        h_flex()
-                            .id("accent-picker")
-                            .gap(px(8.))
-                            .items_center()
-                            .cursor_pointer()
-                            .child(div().size(px(10.)).bg(p.you_bar))
-                            .when(fit.theme, |d| d.child(display(label::THEME, size::D_S, if self.picker_open { p.ink } else { p.dim_ch })))
-                            .hover(|d| d.text_color(p.ink))
-                            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
-                                // The click whose mouse-down closed it from outside does not reopen it.
-                                let dismissed = this.picker_dismissed.take();
-                                if let ClickEvent::Mouse(m) = ev
-                                    && dismissed == Some(m.down.position)
-                                {
-                                    return;
-                                }
-                                if this.picker_open {
-                                    this.close_picker(window, cx);
-                                } else {
-                                    this.open_picker(window, cx);
-                                }
-                            })),
-                    )
                     // As in the mock: the attached session's running subagents.
                     .child(
                         h_flex()
@@ -2821,190 +2788,6 @@ impl AppView {
             0.
         }
     }
-
-    /// The theme picker: SYNAPS CONFIG (follow the TUI's `theme =`, the
-    /// default), the 20 built-in themes (each with the three colours that
-    /// tell them apart: canvas, `prompt_fg`, `claude_label`), then the
-    /// accent override (THEME: none; the presets; a custom hex). Over the
-    /// open right-hand column when it is wide enough, else above the
-    /// composer at the right: never over the tab strip's `+`. It
-    /// scrolls when the window is too short for it. A click applies and
-    /// saves; Esc (the root's key handler) or a click outside closes it.
-    pub(crate) fn render_picker(&self, p: &Palette, right: Side, cx: &Context<Self>) -> impl IntoElement {
-        let scheme = cx.global::<theme::Scheme>();
-        let current = scheme.choice.theme.clone();
-        let accent = scheme.choice.accent;
-        let follows = self.theme_follows_config;
-        let swatch = |c: u32| div().size(px(10.)).flex_none().bg(rgb(c));
-        let config = h_flex()
-            .id("theme-config")
-            .debug_selector(|| "picker-follow".into())
-            .mt(px(12.))
-            .h(px(26.))
-            .px(px(6.))
-            .gap(px(8.))
-            .items_center()
-            .cursor_pointer()
-            .map(|d| {
-                self.lit_rest(d, crate::app::tkey("theme-config", 0), (p.chrome, p.raised, p.press_ch), follows.then_some(p.raised), cx)
-            })
-            .child(div().size(px(12.)).flex_none().border_1().border_color(p.dim_ch))
-            .child(display(label::SYNAPS_CONFIG, size::D_S, if follows { p.ink } else { p.prose_ch }).flex_none())
-            .child(mono(format!("· {}", self.config_theme), size::META, p.dim_ch).flex_1().min_w_0().overflow_hidden().text_ellipsis())
-            .child(mono(if follows { "✓" } else { " " }, size::META, p.focus_ch).w(px(10.)))
-            .on_click(cx.listener(|this, _, _, cx| this.follow_config(cx)));
-        let mut grid = h_flex().mt(px(2.)).flex_wrap().gap_y(px(2.));
-        for (i, &(name, raw)) in crate::palettes::THEMES.iter().enumerate() {
-            let on = !follows && name == current;
-            grid = grid.child(
-                h_flex()
-                    .id(("theme", i))
-                    .debug_selector(move || format!("picker-theme {name}"))
-                    .w(relative(0.5))
-                    .h(px(26.))
-                    .px(px(6.))
-                    .gap(px(8.))
-                    .items_center()
-                    .cursor_pointer()
-                    .map(|d| self.lit_rest(d, crate::app::tkey("theme", i), (p.chrome, p.raised, p.press_ch), on.then_some(p.raised), cx))
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .border_1()
-                            .border_color(p.edge)
-                            .child(swatch(raw.message_bg))
-                            .child(swatch(raw.prompt_fg))
-                            .child(swatch(raw.claude_label)),
-                    )
-                    .child(mono(name, size::META, if on { p.ink } else { p.prose_ch }).flex_1().min_w_0().overflow_hidden().text_ellipsis())
-                    .child(mono(if on { "✓" } else { " " }, size::META, p.focus_ch).w(px(10.)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_theme(name, cx))),
-            );
-        }
-        let mut presets = h_flex().mt(px(10.)).flex_wrap().gap_y(px(2.));
-        let off = accent.is_none();
-        presets = presets.child(
-            h_flex()
-                .id("accent-off")
-                .debug_selector(|| "picker-accent-off".into())
-                .w(relative(0.5))
-                .h(px(26.))
-                .px(px(6.))
-                .gap(px(8.))
-                .items_center()
-                .cursor_pointer()
-                .map(|d| self.lit_rest(d, crate::app::tkey("accent-off", 0), (p.chrome, p.raised, p.press_ch), off.then_some(p.raised), cx))
-                .child(div().size(px(12.)).flex_none().border_1().border_color(p.dim_ch))
-                .child(display(label::THEME, size::D_S, if off { p.ink } else { p.prose_ch }).flex_1())
-                .child(mono(if off { "✓" } else { " " }, size::META, p.focus_ch).w(px(10.)))
-                .on_click(cx.listener(|this, _, _, cx| this.set_accent(None, cx))),
-        );
-        for (i, &(name, hex)) in theme::PRESETS.iter().enumerate() {
-            let on = accent == Some(hex);
-            presets = presets.child(
-                h_flex()
-                    .id(("preset", i))
-                    .debug_selector(move || format!("picker-preset {name}"))
-                    .w(relative(0.5))
-                    .h(px(26.))
-                    .px(px(6.))
-                    .gap(px(8.))
-                    .items_center()
-                    .cursor_pointer()
-                    .map(|d| self.lit_rest(d, crate::app::tkey("preset", i), (p.chrome, p.raised, p.press_ch), on.then_some(p.raised), cx))
-                    .child(div().size(px(12.)).flex_none().bg(rgb(hex)))
-                    .child(display(name, size::D_S, if on { p.ink } else { p.prose_ch }).flex_1().min_w_0().overflow_hidden())
-                    .child(mono(if on { "✓" } else { " " }, size::META, p.focus_ch).w(px(10.)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_accent(Some(hex), cx))),
-            );
-        }
-        let lifted = accent.is_some_and(|a| a != scheme.roles.you_bar || a != scheme.roles.focus);
-        let (top, bottom) = (top_h(self.top_short), 140.);
-        // Over the open right panel, at least two columns of names wide,
-        // when that stays clear of the tab strip's `+` (it ends at the
-        // column's right edge); else above the composer, under the tab
-        // strip.
-        // The panel as drawn (it may be flying).
-        let w = self.panel_fx.sides[1].shown;
-        let place = match right {
-            Side::Open(_) if w.max(PICKER_MIN) - w + 8. <= self.panes.cur.layout.right => PickerAt::Top(w.max(PICKER_MIN)),
-            _ => PickerAt::Bottom(w + 24.),
-        };
-        let max_h = match place {
-            PickerAt::Top(_) => self.height - top - 16.,
-            PickerAt::Bottom(_) => self.height - bottom - top - if self.panes.cur.layout.short { TABS_CLEAR_SHORT } else { TABS_CLEAR },
-        };
-        let body = v_flex()
-            .flex_none()
-            .p(px(18.))
-            .child(
-                h_flex()
-                    .items_baseline()
-                    .gap(px(12.))
-                    .child(display(label::THEME, size::D_S, p.header))
-                    .child(mono(current.clone(), size::META, p.dim_ch))
-                    .child(div().flex_1())
-                    .child(tbtn("picker-close", label::CLOSE, p.dim_ch, p.ink).on_click(cx.listener(|this, _, window, cx| {
-                        this.close_picker(window, cx);
-                    }))),
-            )
-            .child(config)
-            .child(grid)
-            .child(h_flex().mt(px(18.)).items_baseline().gap(px(12.)).child(display(label::ACCENT, size::D_S, p.header)).child(mono(
-                accent.map(theme::to_hex).unwrap_or_else(|| "the theme's".into()),
-                size::META,
-                p.dim_ch,
-            )))
-            .child(mono("replaces the theme's “you” and focus colours; never a state", size::META, p.dim_ch).mt(px(6.)).whitespace_normal())
-            .child(presets)
-            .child(
-                h_flex()
-                    .mt(px(12.))
-                    .gap(px(12.))
-                    .items_center()
-                    .child(display(label::CUSTOM, size::D_S, p.dim_ch).w(px(62.)))
-                    .child(div().flex_1().debug_selector(|| "picker-hex".into()).child(Input::new(&self.hex_input)))
-                    .child(
-                        tbtn("picker-apply", label::APPLY, p.prose_ch, p.ink)
-                            .debug_selector(|| "picker-apply".into())
-                            .on_click(cx.listener(|this, _, _, cx| this.apply_custom_accent(cx))),
-                    ),
-            )
-            .when(lifted, |el| {
-                el.child(
-                    mono("lifted to stay readable: 3:1 for bars, 4.5:1 for text", size::META, p.dim_ch).mt(px(10.)).whitespace_normal(),
-                )
-            })
-            .when_some(self.picker_note.clone(), |el, n| el.child(mono(n, size::META, p.dim_ch).mt(px(10.)).whitespace_normal()));
-        v_flex()
-            .id("picker")
-            .debug_selector(|| "picker".into())
-            .absolute()
-            .map(|d| match place {
-                PickerAt::Top(w) => d.top(px(top)).right_0().w(px(w)),
-                PickerAt::Bottom(r) => d.bottom(px(bottom)).right(px(r)).w(px(PICKER_MIN)),
-            })
-            .max_h(px(max_h.max(160.)))
-            .overflow_y_scroll()
-            .track_scroll(&self.bars.picker.scroll)
-            .bg(p.chrome)
-            .border_1()
-            .border_color(p.edge)
-            .occlude()
-            .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                this.picker_dismissed = Some(ev.position);
-                this.close_picker(window, cx);
-            }))
-            .child(body)
-    }
-}
-
-/// Where the picker opens: over the open right panel (its width), or above
-/// the composer this far from the window's right edge.
-#[derive(Clone, Copy)]
-enum PickerAt {
-    Top(f32),
-    Bottom(f32),
 }
 
 /// `words` at exactly `w` chars (mono): padded, or cut with an ellipsis.

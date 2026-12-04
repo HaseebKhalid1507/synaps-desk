@@ -405,17 +405,17 @@ fn refused_post_leaves_no_time(cx: &mut TestAppContext) {
     assert!(!path(&pg).exists(), "nothing to write");
 }
 
-/// The accent picked is applied at once and saved with the batch: the
-/// file is unchanged until the batch's timer, then holds it and its
-/// receipt.
+/// The accent picked (PR 11a: its swatch; the picker's preset before) is
+/// applied at once and saved with the batch: the file is unchanged until
+/// the batch's timer, then holds it and its receipt, and the row says
+/// when (the picker's note said "saved to …" before: it went with it).
 #[gpui_kit::test]
 fn accent_save_is_batched_not_synchronous(cx: &mut TestAppContext) {
     at_1358();
     let pg = page(cx, "accent-batch", NARROW);
     find(cx, pg.w, "accent");
-    click(cx, pg.w, "app-accent-pick");
     let (name, hex) = crate::theme::PRESETS[1];
-    click(cx, pg.w, &format!("picker-preset {name}"));
+    click(cx, pg.w, &format!("accent-swatch {name}"));
     assert_eq!(cx.update(|cx| cx.global::<crate::theme::Scheme>().choice.accent), Some(hex), "applied");
     assert!(!path(&pg).exists(), "not written on the UI thread");
     wait(cx, pg.w, &pg.view, crate::app::SAVE_DELAY.as_millis() as u64 - 50);
@@ -423,8 +423,7 @@ fn accent_save_is_batched_not_synchronous(cx: &mut TestAppContext) {
     saved(cx, &pg);
     assert_eq!(crate::theme::load_accent(&path(&pg)), Some(crate::theme::to_hex(hex)), "the batch wrote it");
     assert_eq!(receipt_ids(&pg), ["app#accent"]);
-    let note = pg.view.read_with(cx, |v, _| v.picker_note.clone()).expect("the picker's note");
-    assert!(note.starts_with("saved to "), "{note}");
+    assert!(time_at(cx, &pg, "accent"), "the row says when it was saved");
 }
 
 /// A daemon-reload key saved, the desk restarted: its row says when it

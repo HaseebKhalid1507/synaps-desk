@@ -302,6 +302,7 @@ impl AppView {
             Edit::Config(k) => format!("field-{k}").into(),
             Edit::DaemonLabel => "field-daemon-label".into(),
             Edit::DashUrl => "field-dash-url".into(),
+            Edit::Accent => "field-accent".into(),
         };
         // Longer than the field takes: its length, and where to edit it.
         let long = !editing && len > crate::settings_editor::VALUE_CAP;
@@ -346,6 +347,24 @@ impl AppView {
             .items_center()
             .bg(ground(p, false, Under::Rest))
             .when(editing, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(p.focus)))
+            // Where it is laid out, for Exact colour…'s reveal.
+            .when(editing, |d| {
+                let app = cx.weak();
+                d.child(
+                    canvas(
+                        move |b, _, cx| {
+                            if let Some(app) = app.upgrade()
+                                && let Some(v) = app.read(cx).settings.view.borrow().as_ref()
+                            {
+                                v.field_at.set(Some(b));
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .when(!editing && !long, |d| d.cursor_text())
             .child(body)
             .when(!unit.is_empty(), |d| d.child(mono(unit, 12., p.ctl_dim)))
