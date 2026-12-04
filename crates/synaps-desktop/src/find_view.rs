@@ -425,6 +425,18 @@ impl PaneFind {
         self.job.take().map(|j| Box::new(j) as Box<dyn std::any::Any>)
     }
 
+    /// Tests: a markdown reveal is queued for the next frame's start.
+    #[cfg(test)]
+    pub(crate) fn md_queued(&self) -> bool {
+        self.md.is_some()
+    }
+
+    /// Tests: item `id`'s entry.
+    #[cfg(test)]
+    pub(crate) fn place(&self, id: u64) -> Option<usize> {
+        self.ids.get(&id).copied()
+    }
+
     /// Tests: the search in flight's cancel flag.
     #[cfg(test)]
     pub(crate) fn job_cancel(&self) -> Option<Arc<AtomicBool>> {

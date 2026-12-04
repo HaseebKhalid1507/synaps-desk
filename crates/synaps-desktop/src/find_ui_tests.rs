@@ -1229,3 +1229,333 @@ fn the_bar_leaves_the_rows_times_uncovered(cx: &mut TestAppContext) {
     });
     assert!(f32::from(bar.right()) <= right - time, "the bar ends at {:?}, the time starts at {}", bar.right(), right - time);
 }
+
+/// Item `id`'s place among the transcript's items (its row cache's).
+fn item_of(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64) -> usize {
+    view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().iter().position(|i| i.id == id).expect("the item"))
+}
+
+/// Item `id`'s row (its display index).
+fn row_of(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64) -> usize {
+    view.read_with(cx, |v, _| {
+        v.panes.cur.disp.iter().position(|d| d.id == id && !matches!(d.kind, Kind::Summary { .. } | Kind::Day)).expect("its row")
+    })
+}
+
+/// `events` heard, and nothing run after: the frame their notify draws is
+/// the only one, and what it spawns (a markdown view's parse of an append)
+/// is still to run.
+fn heard_held(cx: &mut TestAppContext, view: &Entity<AppView>, events: Vec<Value>) {
+    let (seq, sid) = super::answer_tests::attachment(cx, view);
+    view.update(cx, |v, cx| {
+        let batch = events
+            .into_iter()
+            .map(|e| {
+                let ev = synaps_client::protocol::decode_event(&e).expect("an event");
+                synaps_client::Event::session(seq, sid.clone(), 0, ev, std::sync::Arc::new(e))
+            })
+            .collect();
+        v.apply_batch(batch, cx);
+    });
+}
+
+/// Tasks run one at a time until `done` (at most `max`): what a later one
+/// would do (a markdown view's parse) is left to run.
+fn tick_until(cx: &mut TestAppContext, max: usize, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
+    for _ in 0..max {
+        if done(cx) {
+            return true;
+        }
+        if !cx.executor().tick() {
+            break;
+        }
+    }
+    done(cx)
+}
+
+/// R2-P2-01: a markdown reveal queued for the next frame (the view's parse
+/// has the match), and before that frame the reply streams on: whole word
+/// `foo` is `foobar` now, the match gone, the append's parse held. The
+/// frame hands the view nothing: nothing scrolls, the tail is not let go;
+/// and the search, once it lands, finds nothing there.
+#[gpui_kit::test]
+fn a_queued_markdown_reveal_dies_with_its_match(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let id = stream(cx, w, &view, &format!("{}\n\nthe last word is foo", tall(60, usize::MAX)));
+    play(cx, w, &view);
+    let ix = row_of(cx, &view, id);
+    scroll_into(cx, w, &view, ix, 0.);
+    press(cx, w, find_key());
+    view.update(cx, |v, cx| v.find_flip(crate::find::Toggle::Word, cx));
+    typed(cx, w, &view, "foo");
+    let queued = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panes.cur.search.md_queued());
+    assert!(tick_until(cx, 400, queued), "the search landed, its match current, the view's reveal queued for the next frame");
+    let at = top(cx, &view);
+    let tail = view.read_with(cx, |v, _| v.panes.cur.list.is_following_tail());
+    heard_held(cx, &view, vec![llm(json!({"kind": "llm", "llm": "text", "text": "bar"}))]);
+    assert!(
+        view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().iter().any(|i| i.id == id && i.text.ends_with("foobar"))),
+        "the reply grew"
+    );
+    // The frames after: no view left holding a reveal (it would ask for
+    // frame after frame, its line's scroll caught and dropped).
+    let mut asked = 0;
+    for _ in 0..8 {
+        if cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window") == 0 {
+            break;
+        }
+        asked += 1;
+    }
+    assert!(asked < 8, "no view holds a reveal asking for frames: {asked} in a row");
+    assert_eq!(top(cx, &view), at, "nothing scrolled for the match that went");
+    assert_eq!(view.read_with(cx, |v, _| v.panes.cur.list.is_following_tail()), tail, "the tail as it was");
+    assert!(!queued(cx), "no reveal left queued");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    wait(cx, w, &view, 400);
+    assert_eq!(total(cx, &view), 0, "foobar is no whole-word foo: {}", count(cx, &view));
+    assert_eq!(lit(cx, &view, id), vec![], "nothing lit");
+    assert_eq!(top(cx, &view), at, "and still nothing scrolled");
+}
+
+/// R2-P2-01, a row drawn as plain text: Enter goes to its match (to be
+/// shown, the row's top above the view), and before the next frame the
+/// row's text changes, the match gone. The frame's reveal scrolls to
+/// nothing: the row stays where the reader had it.
+#[gpui_kit::test]
+fn a_reveal_of_a_match_gone_with_its_text_scrolls_nothing(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    view.update(cx, |v, _| v.plain_rows = true);
+    let (id, ix) = tall_reply(cx, w, &view, 60, 30);
+    press(cx, w, find_key());
+    query(cx, w, &view, "zebra marker");
+    of(cx, &view, 1);
+    let h = row_h(cx, &view, ix);
+    scroll_into(cx, w, &view, ix, h * 0.45);
+    let at = top(cx, &view);
+    let item = item_of(cx, &view, id);
+    cx.update_window(w, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.find_step(false, window, cx);
+            assert!(v.panes.cur.search.reveal.is_some(), "the match to be shown");
+            v.panes.cur.rows[item].text = v.panes.cur.rows[item].text.replace("zebra marker", "zebre marker").into();
+            v.panes.cur.search.dirty_from(item);
+            cx.notify();
+        })
+    })
+    .expect("the window");
+    settle(cx, w, 8);
+    assert_eq!(top(cx, &view), at, "nothing scrolled for the match that went");
+    wait(cx, w, &view, 400);
+    assert_eq!(count(cx, &view), "No results");
+    assert_eq!(top(cx, &view), at, "and still nothing scrolled");
+}
+
+/// Shady R2 on R15: a reply already drawn (its parse landed) grows, off
+/// screen, by a paragraph with the match. Enter goes to it: its row is
+/// brought into view and measured by its old parse, the append's parse
+/// still to land. Find waits for the parse quietly: no reveal handed to
+/// the view, no frame asked; once the parse lands, the match is shown.
+#[gpui_kit::test]
+fn a_match_appended_to_a_parsed_reply_waits_for_its_parse_asking_no_frame(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    land(
+        cx,
+        w,
+        &view,
+        (0..40).map(|k| json!({"role": "assistant", "content": [{"type": "text", "text": format!("filler {k}")}]})).collect(),
+    );
+    let id = stream(cx, w, &view, &tall(30, usize::MAX));
+    play(cx, w, &view);
+    assert!(view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id).is_some()), "the reply drawn, its view made");
+    scroll_into(cx, w, &view, 0, 0.);
+    press(cx, w, find_key());
+    query(cx, w, &view, "zebra marker");
+    assert_eq!(count(cx, &view), "No results");
+    heard(cx, w, &view, vec![llm(json!({"kind": "llm", "llm": "text", "text": "\n\nparagraph with the zebra marker"}))]);
+    wait(cx, w, &view, 400);
+    assert_eq!(total(cx, &view), 1, "the appended match found");
+    let parsed = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, cx| {
+            v.panes.cur.texts.borrow().view_of(id).map(|t| t.read(cx).rendered_text().source().contains("zebra marker"))
+        })
+    };
+    assert_eq!(parsed(cx), Some(false), "its view kept, its parse not of the append (its row off screen)");
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.find_step(false, window, cx))).expect("the window");
+    let ix = row_of(cx, &view, id);
+    assert!(view.read_with(cx, |v, _| v.panes.cur.list.bounds_for_item(ix).is_some()), "its row brought in and measured");
+    assert_eq!(parsed(cx), Some(false), "the append's parse to land");
+    let mut asked = 0;
+    for _ in 0..8 {
+        assert!(!view.read_with(cx, |v, _| v.panes.cur.search.md_queued()), "no reveal handed to a parse without the match");
+        if cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window") == 0 {
+            break;
+        }
+        asked += 1;
+    }
+    assert!(asked < 8, "no frame asked while the parse is pending: {asked} in a row");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    wait(cx, w, &view, 300);
+    assert_eq!(parsed(cx), Some(true), "the parse landed");
+    let (lo, hi) = viewport(cx, &view);
+    let y = paragraph_y(cx, &view, ix, 30, 31).expect("the row on screen");
+    assert!(lo <= y && y <= hi, "the match's line shown: {y} in {lo}..{hi}");
+}
+
+/// Whether the count says the bound.
+fn capped(cx: &mut TestAppContext, view: &Entity<AppView>) -> bool {
+    view.read_with(cx, |v, _| v.panes.cur.search.hits.capped)
+}
+
+/// `messages` landed and searched for `qq` from the top: the bound reached.
+fn capped_at(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, messages: Vec<Value>) {
+    land(cx, w, view, messages);
+    from_top(cx, w, view);
+    press(cx, w, find_key());
+    query(cx, w, view, "qq");
+    assert!(count(cx, view).ends_with("of 10000+"), "{}", count(cx, view));
+}
+
+/// What a search typed anew finds: the count and whether it says the bound.
+fn anew(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> (usize, bool) {
+    query(cx, w, view, "qq");
+    (total(cx, view), capped(cx, view))
+}
+
+/// The id of the item whose text starts with `start`.
+fn id_of(cx: &mut TestAppContext, view: &Entity<AppView>, start: &str) -> u64 {
+    view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().iter().find(|i| i.text.starts_with(start)).map(|i| i.id))
+        .expect("the item")
+}
+
+/// Item `id`'s matches as counted.
+fn found(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64) -> usize {
+    view.read_with(cx, |v, _| v.panes.cur.search.place(id).map_or(0, |e| v.panes.cur.search.hits.per[e].hits().len()))
+}
+
+/// Item `id`'s text, as its row has it, set to `text` (the entry changed).
+fn retext(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64, text: &str) {
+    let ix = item_of(cx, view, id);
+    view.update(cx, |v, cx| {
+        v.panes.cur.rows[ix].text = text.to_string().into();
+        v.panes.cur.search.dirty_from(ix);
+        cx.notify();
+    });
+}
+
+/// R2-P2-02: the bound reached inside an entry (B, two matches, the bound
+/// filled by its first). A's matches go (its text changes); B, unchanged,
+/// is searched again whole: its two, the count exact, as a search typed
+/// anew finds.
+#[gpui_kit::test]
+fn the_entry_the_bound_stopped_in_is_searched_whole_when_room_comes(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    capped_at(
+        cx,
+        w,
+        &view,
+        vec![
+            json!({"role": "user", "content": "qq ".repeat(9_999)}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "qq and qq"}]}),
+        ],
+    );
+    let (a, b) = (id_of(cx, &view, "qq qq"), id_of(cx, &view, "qq and qq"));
+    assert_eq!(found(cx, &view, b), 1, "B stopped in at its first");
+    let tx = gate(cx, &view);
+    retext(cx, &view, a, "nothing to see");
+    wait(cx, w, &view, 400);
+    // A searched again; B's search held: the count still says the bound.
+    tx.try_send(()).expect("the gate");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.panes.cur.search.searching()), "B being searched");
+    assert!(capped(cx, &view) && count(cx, &view).ends_with('+'), "a bound until B is searched: {}", count(cx, &view));
+    assert_eq!(found(cx, &view, b), 1, "B's match found so far shown meanwhile");
+    drop(tx);
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(found(cx, &view, b), 2, "B searched whole: {}", count(cx, &view));
+    assert_eq!((total(cx, &view), capped(cx, &view)), (2, false), "the count exact: {}", count(cx, &view));
+    assert_eq!(anew(cx, w, &view), (2, false), "as a search typed anew finds");
+}
+
+/// The same with A gone (the history replaced without it): nothing changed
+/// is left to search, and B is searched whole all the same; the count is
+/// never left saying a bound it is under.
+#[gpui_kit::test]
+fn an_entry_gone_frees_the_bound_for_the_entry_it_stopped_in(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let (seq, sid) = super::answer_tests::attachment(cx, &view);
+    let mut history = match crate::demo::attach(crate::demo::IDLE_CPU, seq).pop() {
+        Some(synaps_client::Event::Attached { attached, .. }) => attached.conversation.api_messages.clone(),
+        other => panic!("{other:?}"),
+    };
+    let b = json!({"role": "assistant", "content": [{"type": "text", "text": "qq and qq"}]});
+    capped_at(cx, w, &view, vec![json!({"role": "user", "content": "qq ".repeat(9_999)}), b.clone()]);
+    let (a, bid) = (id_of(cx, &view, "qq qq"), id_of(cx, &view, "qq and qq"));
+    assert_eq!(found(cx, &view, bid), 1, "B stopped in at its first");
+    history.push(b);
+    let update = synaps_client::HistoryUpdate::Replace { messages: history };
+    view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let items = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().iter().map(|i| i.id).collect::<Vec<_>>());
+    assert!(!items.contains(&a) && items.contains(&bid), "A gone, B the same item");
+    wait(cx, w, &view, 400);
+    assert_eq!(found(cx, &view, bid), 2, "B searched whole: {}", count(cx, &view));
+    assert_eq!((total(cx, &view), capped(cx, &view)), (2, false), "the count exact: {}", count(cx, &view));
+    assert_eq!(anew(cx, w, &view), (2, false), "as a search typed anew finds");
+}
+
+/// The bound reached part way through a field of an entry of several (a
+/// call: its title, its input, its output): once there is room, all of it
+/// is searched, as a search typed anew finds.
+#[gpui_kit::test]
+fn a_call_the_bound_stopped_in_part_way_is_searched_whole(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    capped_at(
+        cx,
+        w,
+        &view,
+        vec![
+            json!({"role": "user", "content": "qq ".repeat(9_998)}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_q1", "name": "bash", "input": {"command": "echo qq qq qq"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_q1", "content": "qq out, qq"}]}),
+        ],
+    );
+    let (a, c) = (id_of(cx, &view, "qq qq"), call(cx, &view, "toolu_q1"));
+    let fields = view.read_with(cx, |v, _| v.panes.cur.search.place(c).map(|e| v.panes.cur.search.corpus[e].fields.len()));
+    assert!(fields.is_some_and(|n| n > 1), "the call has fields: {fields:?}");
+    assert_eq!(found(cx, &view, c), 2, "the call stopped in at its second");
+    retext(cx, &view, a, "nothing to see");
+    wait(cx, w, &view, 400);
+    let whole = found(cx, &view, c);
+    assert!(whole > 2, "the call searched whole: {whole}");
+    assert_eq!((total(cx, &view), capped(cx, &view)), (whole, false), "the count exact: {}", count(cx, &view));
+    assert_eq!(anew(cx, w, &view), (whole, false), "as a search typed anew finds");
+}
+
+/// An entry the bound stopped in part way is no baseline: its text grown
+/// (an append), it is searched again whole, not from its last line on with
+/// the matches it was stopped at taken for all before it.
+#[gpui_kit::test]
+fn a_part_way_entry_is_searched_whole_when_it_grows(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    capped_at(
+        cx,
+        w,
+        &view,
+        vec![
+            json!({"role": "user", "content": "qq ".repeat(9_999)}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "qq first\n\nqq second\n\nthe end"}]}),
+        ],
+    );
+    let (a, b) = (id_of(cx, &view, "qq qq"), id_of(cx, &view, "qq first"));
+    assert_eq!(found(cx, &view, b), 1, "B stopped in at its first");
+    retext(cx, &view, a, "nothing to see");
+    retext(cx, &view, b, "qq first\n\nqq second\n\nthe end, and more");
+    wait(cx, w, &view, 400);
+    assert_eq!(found(cx, &view, b), 2, "B searched whole: {}", count(cx, &view));
+    assert_eq!((total(cx, &view), capped(cx, &view)), (2, false), "the count exact: {}", count(cx, &view));
+    assert_eq!(anew(cx, w, &view), (2, false), "as a search typed anew finds");
+}
