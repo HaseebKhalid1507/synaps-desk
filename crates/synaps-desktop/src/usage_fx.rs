@@ -711,7 +711,9 @@ pub(crate) fn lit(fx: &Rc<crate::motion::Motion>, band: Band, shut: bool, text: 
         canvas(
             |_, _, _| {},
             move |b, _, window, _| {
-                let style = window.text_style();
+                // The style it paints in, read (style_tests forbids setting
+                // one with `.text_style()`).
+                let style = Window::text_style(window);
                 fx.usage.figure(band, shut, text.clone(), b, window.content_mask(), &style, window.rem_size());
             },
         )
