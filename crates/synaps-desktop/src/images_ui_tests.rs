@@ -1247,3 +1247,64 @@ fn an_image_tabs_source_is_found_in_its_cached_session(cx: &mut TestAppContext) 
     assert!(bounds(cx, w, "viewer-line toolu_i1#0".into()).is_some(), "one line");
     assert!(bounds(cx, w, "viewer toolu_i1#0".into()).is_none(), "never a broken frame");
 }
+
+/// The scratch the decodes freed is handed back once they go idle
+/// ([`images::TRIM_IDLE`]), on a background thread: once after the demo's
+/// decodes, never again before another decode ends (a viewer's is one),
+/// and a decode ending in the wait starts it again.
+#[gpui_kit::test]
+fn the_heap_is_trimmed_once_the_decodes_go_idle(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let trims = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.images.borrow().trim.count);
+    let later = |cx: &mut TestAppContext, ms: u64| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    assert!(view.read_with(cx, |v, _| v.images.borrow().asked) > 0, "the demo decoded");
+    assert_eq!(trims(cx), 0, "not before the wait");
+    later(cx, idle - 1);
+    assert_eq!(trims(cx), 0, "not before the wait is over");
+    later(cx, 1);
+    assert_eq!(trims(cx), 1, "the decodes idle for the wait: trimmed once");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), 1, "nothing decoded since: never again");
+    // A viewer's decode, alone: its wait trims too.
+    let asked = view.read_with(cx, |v, _| v.images.borrow().asked);
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, "toolu_i1#0");
+        v.open_image(&s, false, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    decoded(cx, w, &view);
+    let (asked, fulls) = view.read_with(cx, |v, _| (v.images.borrow().asked - asked, v.images.borrow().fulls().len()));
+    assert!(asked == 1 && fulls == 1, "the viewer's decode alone: {asked} asked, {fulls} for viewers");
+    assert_eq!(trims(cx), 1, "not before its wait");
+    later(cx, idle);
+    assert_eq!(trims(cx), 2, "the viewer's decode idle for the wait: trimmed");
+    // Two decodes end half a wait apart: one trim, after the second's wait.
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    later(cx, idle / 2);
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    later(cx, idle / 2 + idle / 10);
+    assert_eq!(trims(cx), 2, "the first's wait over, but another ended in it");
+    later(cx, idle / 2);
+    assert_eq!(trims(cx), 3, "the second's wait over: trimmed");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), 3, "once");
+    // A decode under way when the wait ends: no trim; its own end's wait
+    // trims.
+    view.update(cx, |v, cx| {
+        assert!(v.images.borrow_mut().start(42, false), "under way");
+        v.decode_ended(cx);
+    });
+    later(cx, 2 * idle);
+    assert_eq!(trims(cx), 3, "one under way: its end decides");
+    view.update(cx, |v, cx| {
+        v.images.borrow_mut().landed(42, false, Err(images::Refusal::Corrupt));
+        v.decode_ended(cx);
+    });
+    later(cx, idle);
+    assert_eq!(trims(cx), 4, "its end's wait over: trimmed");
+}

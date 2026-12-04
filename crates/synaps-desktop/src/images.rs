@@ -90,6 +90,9 @@ pub(crate) const VIEWER_BYTES: usize = 64 << 20;
 pub(crate) const KEEP_BYTES: usize = 32 << 20;
 /// Decodes at once.
 pub(crate) const FLIGHT: usize = 2;
+/// How long the decodes are idle before the scratch they freed is handed
+/// back ([`Trim`]).
+pub(crate) const TRIM_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// Larger than this, an image is not decoded: a side over it, or more
 /// pixels than [`MAX_PIXELS`] (RGBA at 4 bytes a pixel: 160 MB while it
 /// is decoded, freed as it is scaled down).
@@ -672,6 +675,37 @@ type CaptionKey = (Arc<str>, u64, Option<(u32, u32)>);
 #[cfg(test)]
 pub(crate) type Px = (u32, u32);
 
+/// When the scratch the decodes freed is handed back to the system
+/// ([`crate::mem::trim`]). glibc keeps it in the arenas of the threads that
+/// decoded, each a decode's full-size pixels (the bench's 60 reads: 11 to
+/// 15 MiB after 7 decodes). Each decode that ends waits [`TRIM_IDLE`]; the
+/// last one's wait, with none in flight, trims once, and nothing trims
+/// again before another decode ends.
+#[derive(Default)]
+pub(crate) struct Trim {
+    /// Decodes ended.
+    ended: u64,
+    /// The decode whose wait trimmed last (0: none).
+    trimmed: u64,
+    /// Trims done (counted as each ends).
+    pub(crate) count: u64,
+}
+
+impl Trim {
+    /// A decode ended (a refusal too: it freed what it read): the number its
+    /// wait goes by.
+    pub(crate) fn ended(&mut self) -> u64 {
+        0
+    }
+
+    /// Decode `n`'s wait is over: trim now? Not if another ended since (its
+    /// own wait decides), one is in flight (`flying`: its end will), or
+    /// this one's wait trimmed already.
+    pub(crate) fn due(&mut self, _n: u64, _flying: bool) -> bool {
+        false
+    }
+}
+
 /// What this desk keeps of the images it drew (one per window: [`crate::app::AppView`]).
 #[derive(Default)]
 pub(crate) struct Store {
@@ -715,6 +749,8 @@ pub(crate) struct Store {
     gone: Vec<Arc<RenderImage>>,
     /// Tests: decodes asked.
     pub(crate) asked: u64,
+    /// When the decodes' freed scratch goes back.
+    pub(crate) trim: Trim,
 }
 
 impl Store {
@@ -1340,6 +1376,10 @@ impl AppView {
         .detach();
     }
 
+    /// A decode ended: [`TRIM_IDLE`] later, if it was the last and none is
+    /// in flight, the heap is trimmed on a background thread.
+    pub(crate) fn decode_ended(&self, _cx: &Context<Self>) {}
+
     /// Tests: the images the image tabs on screen show (by hash).
     #[cfg(test)]
     pub(crate) fn image_tabs_shown(&self) -> HashSet<u64> {
@@ -1365,7 +1405,7 @@ mod tests {
     use synaps_client::transcript::Gone;
 
     use super::{
-        Decoded, FULL_EDGE, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, VIEWER_BYTES, What, b64,
+        Decoded, FULL_EDGE, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, Trim, VIEWER_BYTES, What, b64,
         b64_encode, decode, fit, head, head_b64, inside, size_words, slots, strip, summary, webp_frames,
     };
 
@@ -2083,5 +2123,53 @@ mod tests {
         assert_eq!(gone(Gone::NoData).as_deref(), Some("image unavailable: its source has no data · ~/shots/a.png"));
         assert_eq!(gone(Gone::Unsupported("file".into())).as_deref(), Some("image unavailable: unsupported source “file” · ~/shots/a.png"));
         assert!(gone(Gone::Retired).is_some_and(|l| !l.contains("context")), "never a claim on the model's context");
+    }
+
+    // ── the heap trimmed after the decodes ────────────────────────────
+
+    #[test]
+    fn the_heap_is_trimmed_once_after_the_decodes_go_idle() {
+        let mut t = Trim::default();
+        assert!(!t.due(0, false), "no decode yet: nothing to hand back");
+        let n = t.ended();
+        assert!(t.due(n, false), "its wait over, none ended since or in flight: trimmed");
+    }
+
+    #[test]
+    fn no_trim_while_decodes_keep_coming() {
+        let mut t = Trim::default();
+        let mut last = t.ended();
+        for _ in 0..5 {
+            let next = t.ended();
+            assert!(!t.due(last, false), "another ended in {last}'s wait");
+            last = next;
+        }
+        assert!(!t.due(last, true), "one in flight: its own end decides");
+        let end = t.ended();
+        assert!(!t.due(last, false));
+        assert!(t.due(end, false), "the last one's wait: trimmed");
+        assert!(!t.due(end, false), "once for the whole run of them");
+    }
+
+    #[test]
+    fn no_second_trim_without_another_decode() {
+        let mut t = Trim::default();
+        let n = t.ended();
+        assert!(t.due(n, false));
+        for _ in 0..3 {
+            assert!(!t.due(n, false), "nothing decoded since: nothing to hand back");
+        }
+        let m = t.ended();
+        assert!(t.due(m, false), "another decode: its wait trims again");
+        assert!(!t.due(m, false));
+    }
+
+    #[test]
+    fn a_decode_during_the_wait_starts_it_again() {
+        let mut t = Trim::default();
+        let a = t.ended();
+        let b = t.ended();
+        assert!(!t.due(a, false), "b ended in a's wait");
+        assert!(t.due(b, false), "b's own wait over: trimmed");
     }
 }
