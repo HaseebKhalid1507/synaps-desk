@@ -1467,14 +1467,22 @@ fn keys_the_focus_holds_through_values_a_scroll_and_a_hide(cx: &mut TestAppConte
     assert_eq!(field_text(cx, &field), "abcde", "typed after it");
 }
 
-/// The app's keys follow (`pane::keys_at`): a field focused in the focused
-/// pane's view keeps the keys when the app asks for them quietly (a view
-/// opened again, a find), for a page's field as for Settings' find on main.
+/// The app's keys follow (`pane::keys_at`): a page's fields are its pane's,
+/// as Settings' are on main. Each leg, a view's field focused in pane A,
+/// then: the app asks for the keys quietly (a view opened again, a find);
+/// the other pane is focused, the keys following; A shows a session, and
+/// the app asks quietly. Whether the field kept the keys, for Settings'
+/// find on main and for a page's field: the same in every leg.
 #[gpui_kit::test]
 fn keys_a_page_field_keeps_the_keys_as_a_views_field(cx: &mut TestAppContext) {
-    let mut kept = Vec::new();
-    for kind in [Kind::Settings, Kind::Page] {
-        let (p, mine, _) = split_page(cx, &format!("follow-{kind:?}"), Level::Reduced, BLOCKS);
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Leg {
+        Quiet,
+        OtherPane,
+        Hidden,
+    }
+    let kept = |cx: &mut TestAppContext, kind: Kind, leg: Leg| {
+        let (p, mine, other) = split_page(cx, &format!("follow-{kind:?}-{leg:?}"), Level::Reduced, BLOCKS);
         p.view().update(cx, |v, cx| v.focus_pane(mine, KeysTo::Pane, cx));
         settle(cx, p.w(), 8);
         if kind == Kind::Settings {
@@ -1488,15 +1496,30 @@ fn keys_a_page_field_keeps_the_keys_as_a_views_field(cx: &mut TestAppContext) {
         };
         cx.update_window(p.w(), |_, window, cx| f.update(cx, |f, cx| f.focus(window, cx))).expect("the window");
         settle(cx, p.w(), 4);
+        match leg {
+            Leg::Quiet => {}
+            Leg::OtherPane => p.view().update(cx, |v, cx| v.focus_pane(other, KeysTo::Follow, cx)),
+            Leg::Hidden => {
+                let s = p.view().read_with(cx, |v, _| v.model.tabs.iter().position(|t| t.kind == Kind::Session)).expect("a session tab");
+                p.view().update(cx, |v, cx| v.tab_key(crate::app::TabKey::Nth(s), cx));
+                settle(cx, p.w(), 8);
+            }
+        }
         p.view().update(cx, |v, cx| {
             v.ask_keys(KeysTo::Quiet);
             cx.notify();
         });
         settle(cx, p.w(), 8);
-        kept.push((kind, cx.update_window(p.w(), |_, window, cx| f.read(cx).focus_handle(cx).is_focused(window)).expect("the window")));
+        let on = cx.update_window(p.w(), |_, window, cx| f.read(cx).focus_handle(cx).is_focused(window)).expect("the window");
         close(cx, p);
+        on
+    };
+    let mut legs = Vec::new();
+    for leg in [Leg::Quiet, Leg::OtherPane, Leg::Hidden] {
+        legs.push((leg, kept(cx, Kind::Settings, leg), kept(cx, Kind::Page, leg)));
     }
-    assert_eq!(kept, [(Kind::Settings, true), (Kind::Page, true)], "the field keeps the keys");
+    assert!(legs.iter().all(|(_, main, page)| main == page), "(leg, Settings' field kept the keys, the page's): {legs:?}");
+    assert_eq!(legs[0], (Leg::Quiet, true, true), "asked quietly, the field keeps them");
 }
 
 // ── I8: reach under an overlay ────────────────────────────────────────
