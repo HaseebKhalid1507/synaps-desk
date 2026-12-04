@@ -695,14 +695,19 @@ impl Trim {
     /// A decode ended (a refusal too: it freed what it read): the number its
     /// wait goes by.
     pub(crate) fn ended(&mut self) -> u64 {
-        0
+        self.ended += 1;
+        self.ended
     }
 
     /// Decode `n`'s wait is over: trim now? Not if another ended since (its
     /// own wait decides), one is in flight (`flying`: its end will), or
     /// this one's wait trimmed already.
-    pub(crate) fn due(&mut self, _n: u64, _flying: bool) -> bool {
-        false
+    pub(crate) fn due(&mut self, n: u64, flying: bool) -> bool {
+        let due = n == self.ended && !flying && self.trimmed < n;
+        if due {
+            self.trimmed = n;
+        }
+        due
     }
 }
 
@@ -1227,6 +1232,7 @@ impl AppView {
                 if v.images.borrow_mut().landed(hash, sized, r) {
                     v.remeasure_images(hash);
                 }
+                v.decode_ended(cx);
                 v.drop_gone(None, cx);
                 cx.notify();
             });
@@ -1369,6 +1375,7 @@ impl AppView {
                 if v.images.borrow_mut().landed_full(hash, target, sized, r) {
                     v.remeasure_images(hash);
                 }
+                v.decode_ended(cx);
                 v.drop_gone(None, cx);
                 cx.notify();
             });
@@ -1378,7 +1385,22 @@ impl AppView {
 
     /// A decode ended: [`TRIM_IDLE`] later, if it was the last and none is
     /// in flight, the heap is trimmed on a background thread.
-    pub(crate) fn decode_ended(&self, _cx: &Context<Self>) {}
+    pub(crate) fn decode_ended(&self, cx: &Context<Self>) {
+        let n = self.images.borrow_mut().trim.ended();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TRIM_IDLE).await;
+            let due = this.update(cx, |v, _| {
+                let mut s = v.images.borrow_mut();
+                let flying = !s.flight.is_empty();
+                s.trim.due(n, flying)
+            });
+            if due.unwrap_or(false) {
+                cx.background_spawn(async { crate::mem::trim() }).await;
+                let _ = this.update(cx, |v, _| v.images.borrow_mut().trim.count += 1);
+            }
+        })
+        .detach();
+    }
 
     /// Tests: the images the image tabs on screen show (by hash).
     #[cfg(test)]

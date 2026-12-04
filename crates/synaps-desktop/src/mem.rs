@@ -87,10 +87,10 @@ pub fn sample() -> Value {
     }
 }
 
-/// The process's RSS once the allocator has handed its free pages back
-/// (glibc's `malloc_trim`): what is live, without what freed memory the
-/// allocator keeps for later (bench only; `null` elsewhere).
-pub fn trimmed_rss_kb() -> Value {
+/// The allocator hands its free pages back to the system (glibc's
+/// `malloc_trim`; elsewhere nothing). It walks every arena: never on the
+/// UI thread.
+pub fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
@@ -100,6 +100,16 @@ pub fn trimmed_rss_kb() -> Value {
         unsafe {
             malloc_trim(0);
         }
+    }
+}
+
+/// The process's RSS once the allocator has handed its free pages back
+/// ([`trim`]): what is live, without what freed memory the allocator keeps
+/// for later (bench only; `null` elsewhere).
+pub fn trimmed_rss_kb() -> Value {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        trim();
         sample()["rss_kb"].clone()
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
