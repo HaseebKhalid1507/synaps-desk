@@ -2065,11 +2065,93 @@ pub(crate) mod test_home {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
-    /// This process's test home ([`home_for`] its id), taken once.
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+    /// This process's test home, taken once ([`claim`]), and removed as
+    /// the process exits ([`remove_root`]).
     pub fn root() -> &'static Path {
-        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        ROOT.get_or_init(|| home_for(&std::env::temp_dir(), std::process::id()))
+        ROOT.get_or_init(|| {
+            let dir = claim(&std::env::temp_dir(), std::process::id(), &Steps::REAL);
+            // SAFETY: `remove_root` is a plain function that never unwinds.
+            unsafe { atexit(remove_root) };
+            dir
+        })
     }
+
+    /// How a [`claim`] goes: whether a process runs, and tests' hooks into
+    /// its steps.
+    struct Steps<'a> {
+        alive: &'a (dyn Fn(u32) -> bool + Sync),
+        /// A home decided stale, before it is removed.
+        decided: &'a (dyn Fn(&Path) + Sync),
+        /// The temp root's lock held by another, before this waits for it.
+        waiting: &'a (dyn Fn() + Sync),
+    }
+
+    impl Steps<'static> {
+        /// A test process's own: the system's processes, no hooks.
+        const REAL: Self = Steps { alive: &alive, decided: &no_hook, waiting: &no_wait };
+    }
+
+    fn no_hook(_: &Path) {}
+    fn no_wait() {}
+
+    /// A test home for a process of id `pid` under `tmp`, under the temp
+    /// root's lock ([`locked`]): the homes of exited processes there swept
+    /// ([`sweep`]), then its own made ([`home_for`]). A sweep decides and
+    /// removes, and a home is made, only while the lock is held, so no
+    /// process makes a home under a name a sweep has decided on until that
+    /// sweep has removed it (Shady #154 R1 P2-01: else a late sweep
+    /// removes a new process's home, its id given again). Without the lock
+    /// nothing is swept: the home is made all the same, as only a sweep
+    /// removes another's home. So does a binary from before the sweep (it
+    /// never takes the lock): a home it makes is never under a name a
+    /// sweep has decided on and not yet removed, which is still there.
+    fn claim(tmp: &Path, pid: u32, steps: &Steps) -> PathBuf {
+        let _ = std::fs::create_dir_all(tmp);
+        let lock = locked(tmp, steps);
+        if lock.is_some() {
+            sweep(tmp, steps);
+        }
+        home_for(tmp, pid)
+    }
+
+    /// The temp root's lock file: kept, never a home ([`owner`] names none).
+    const LOCK_FILE: &str = "synaps-desktop-test-home.lock";
+
+    /// The temp root's lock, held until the file is dropped: waited for
+    /// when another holds it. `None` where it can't be had.
+    fn locked(tmp: &Path, steps: &Steps) -> Option<std::fs::File> {
+        let file = std::fs::File::options().read(true).write(true).create(true).truncate(false).open(tmp.join(LOCK_FILE)).ok()?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                (steps.waiting)();
+                file.lock().ok()?;
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
+        }
+        Some(file)
+    }
+
+    unsafe extern "C" {
+        /// The C runtime's: `f` runs as the process exits through `exit`.
+        /// A test binary does when its tests have passed (`main` returns)
+        /// or failed (libtest's `process::exit`, which is `exit` on Unix;
+        /// on Windows it is `ExitProcess`, which runs none). Never when it
+        /// is killed or aborts: [`sweep`] takes that home later.
+        fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+    }
+
+    /// This process's test home removed, at its exit. What a thread still
+    /// running writes there meanwhile may be left; [`sweep`] takes it.
+    extern "C" fn remove_root() {
+        if let Some(dir) = ROOT.get() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    const PREFIX: &str = "synaps-desktop-test-home-";
 
     /// A new test home under `tmp` for a process whose id is `pid`: the
     /// first of `synaps-desktop-test-home-{pid}`, `…-{pid}-1`, `…-{pid}-2`
@@ -2081,8 +2163,8 @@ pub(crate) mod test_home {
         let mut n = 0u32;
         loop {
             let dir = match n {
-                0 => tmp.join(format!("synaps-desktop-test-home-{pid}")),
-                n => tmp.join(format!("synaps-desktop-test-home-{pid}-{n}")),
+                0 => tmp.join(format!("{PREFIX}{pid}")),
+                n => tmp.join(format!("{PREFIX}{pid}-{n}")),
             };
             match std::fs::create_dir(&dir) {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
@@ -2090,6 +2172,70 @@ pub(crate) mod test_home {
                 _ => return dir,
             }
         }
+    }
+
+    /// The test homes under `tmp` whose process has exited, removed: those
+    /// a process left that never ran its exit ([`atexit`]). Only under the
+    /// temp root's lock ([`claim`]). A folder is
+    /// one only by a name [`home_for`] gives, and only a folder (never
+    /// followed, if a link); one of a live process, or of one that can't
+    /// be told, is kept.
+    fn sweep(tmp: &Path, steps: &Steps) {
+        let Ok(entries) = std::fs::read_dir(tmp) else { return };
+        for e in entries.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(owner) else { continue };
+            if e.file_type().is_ok_and(|t| t.is_dir()) && !(steps.alive)(pid) {
+                (steps.decided)(&e.path());
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    /// The id of the process a test home's name says made it: `{pid}` or
+    /// `{pid}-{n}` after [`PREFIX`], exactly as [`home_for`] writes them.
+    fn owner(name: &str) -> Option<u32> {
+        let rest = name.strip_prefix(PREFIX)?;
+        let (pid, n) = rest.split_once('-').map_or((rest, None), |(p, n)| (p, Some(n)));
+        let pid: u32 = pid.parse().ok()?;
+        let n: Option<u32> = n.map(str::parse).transpose().ok()?;
+        let again = match n {
+            None => format!("{PREFIX}{pid}"),
+            Some(n) => format!("{PREFIX}{pid}-{n}"),
+        };
+        (again == name && pid != 0 && n != Some(0)).then_some(pid)
+    }
+
+    /// Whether a process of id `pid` runs. One that can't be told (no
+    /// right to ask) counts as running.
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        let Ok(pid @ 1..) = libc::pid_t::try_from(pid) else { return true };
+        // SAFETY: signal 0 sends nothing; it asks whether `pid` is a process.
+        let asked = unsafe { libc::kill(pid, 0) };
+        asked == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    /// Whether a process of id `pid` runs. One that can't be told (no
+    /// right to open it) counts as running; one whose handle another holds
+    /// after it exited doesn't.
+    #[cfg(windows)]
+    fn alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        // SAFETY: a handle opened to read its exit code, closed below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            // No process of that id is `ERROR_INVALID_PARAMETER`.
+            return std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+        }
+        let mut code = 0u32;
+        // SAFETY: the handle just opened; `code` is ours.
+        let read = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
+        // SAFETY: opened above, closed once.
+        unsafe { CloseHandle(process) };
+        !read || code == STILL_ACTIVE
     }
 
     pub fn var(k: &str) -> Option<OsString> {
@@ -2163,6 +2309,251 @@ pub(crate) mod test_home {
         let next = home_for(&tmp, 4242);
         let kept: Vec<_> = std::fs::read_dir(&next).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         assert!(kept.is_empty(), "the new process's home holds what the exited one left: {kept:?}");
+    }
+
+    /// [`child_home`]'s mode: what it does once its home is made.
+    const CHILD: &str = "SYNAPS_TEST_HOME_CHILD";
+    const NAME: &str = "synaps-desktop-test-home-";
+
+    /// This test binary again, as [`child_home`] in `mode`, its temp folder
+    /// `tmp`; its stdout, a line at a time.
+    fn child(tmp: &Path, mode: &str) -> (std::process::Child, std::io::Lines<std::io::BufReader<std::process::ChildStdout>>) {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(crate::test_exe::this_binary())
+            .args(["--exact", "theme::test_home::child_home", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD, mode)
+            .env("TMPDIR", tmp)
+            .env("TMP", tmp)
+            .env("TEMP", tmp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the child");
+        let lines = std::io::BufReader::new(child.stdout.take().expect("its stdout")).lines();
+        (child, lines)
+    }
+
+    /// The home a child said it made. Its line may begin with libtest's
+    /// `test … ... ` (one test thread, nothing captured).
+    fn said(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> PathBuf {
+        for l in lines.by_ref() {
+            if let Some((_, home)) = l.expect("its stdout").split_once("test home: ") {
+                return PathBuf::from(home);
+            }
+        }
+        panic!("the child said no home");
+    }
+
+    /// The temp root's lock file, there once a process has claimed a
+    /// home under its lock (Shady #154 R1).
+    const LOCK: &str = "synaps-desktop-test-home.lock";
+
+    /// What is in `tmp`, by name, but [`LOCK`].
+    fn names(tmp: &Path) -> Vec<String> {
+        let mut v: Vec<_> = std::fs::read_dir(tmp)
+            .expect("the folder")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != LOCK)
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Tests: `link`, a link to the folder `to`: a symlink, or on Windows
+    /// a junction where this account may not make one. `false` where
+    /// neither can be made (Windows, said on stderr).
+    fn link_dir(to: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(to, link).expect("a symlink");
+            true
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(to, link).is_ok() {
+                return true;
+            }
+            let junction = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(to).output();
+            let made = junction.is_ok_and(|o| o.status.success());
+            if !made {
+                eprintln!("no symlink or junction could be made here: the links' cases skipped");
+            }
+            made
+        }
+    }
+
+    /// Tests: [`a_test_home_goes_with_its_process`]'s child. Its test home
+    /// made and a file in it, it says where; then it passes, fails, or
+    /// waits on its stdin to be killed, as [`CHILD`] says. Run without
+    /// [`CHILD`], it does nothing.
+    #[test]
+    #[ignore = "a child of a_test_home_goes_with_its_process"]
+    fn child_home() {
+        let Some(mode) = std::env::var_os(CHILD) else { return };
+        std::fs::write(root().join("left"), "what a test leaves").expect("a file in its home");
+        println!("test home: {}", root().display());
+        match mode.to_str() {
+            Some("fail") => panic!("failing, as asked"),
+            Some("killed") => drop(std::io::stdin().read_line(&mut String::new())),
+            _ => {}
+        }
+    }
+
+    /// A test home goes with its process. It is removed as the process
+    /// exits, its tests passed or failed (on Windows only passed: a failed
+    /// run's `exit` is `ExitProcess`, which skips the C runtime's exit
+    /// handlers). One a process left (killed, so it never ran its exit;
+    /// on Windows a failed run) is removed by a later process as it makes
+    /// its own, as is any other whose process has exited. Kept: a live
+    /// process's home, what isn't named as a test home is, a link named as
+    /// one, and what a link inside a removed home points to (Shady #154
+    /// R1 P3-01).
+    #[test]
+    fn a_test_home_goes_with_its_process() {
+        let tmp = root().join("homes-gone");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("the folder");
+
+        let (mut passed, mut lines) = child(&tmp, "pass");
+        let home = said(&mut lines);
+        assert!(home.starts_with(&tmp), "{}", home.display());
+        assert!(passed.wait().expect("it exits").success(), "the child passed");
+        assert!(!home.exists(), "passed: its home removed as it exited");
+
+        let (mut failed, mut lines) = child(&tmp, "fail");
+        let failed_home = said(&mut lines);
+        assert!(!failed.wait().expect("it exits").success(), "the child failed");
+        if cfg!(unix) {
+            assert!(!failed_home.exists(), "failed: its home removed as it exited");
+        }
+
+        // Killed: its exit never runs, and its home stays. Its handle kept
+        // to the end, so Windows gives its id to no other process
+        // meanwhile; on Unix ids are given in turn.
+        let (mut killed, mut lines) = child(&tmp, "killed");
+        let killed_home = said(&mut lines);
+        killed.kill().expect("killed");
+        let _ = killed.wait();
+        assert!(killed_home.join("left").exists(), "killed: its home stays");
+        let dead = killed.id();
+        std::fs::create_dir_all(tmp.join(format!("{NAME}{dead}-1")).join("own")).expect("another home of the dead id");
+        // Kept: this live process's, names not a test home's, a file.
+        let me = std::process::id();
+        let mut kept = [
+            format!("{NAME}{me}-7"),
+            format!("{NAME}{dead}-x"),
+            format!("{NAME}{dead}-1-2"),
+            format!("{NAME}0{dead}"),
+            format!("notes-{dead}"),
+        ]
+        .to_vec();
+        for keep in &kept {
+            std::fs::create_dir_all(tmp.join(keep).join("own")).expect("a folder to keep");
+        }
+        kept.push(format!("{NAME}{dead}-9"));
+        std::fs::write(tmp.join(&kept[5]), "a file").expect("a file to keep");
+        // Links: one named as a home of the dead id, to a folder outside;
+        // one inside the killed child's home, to another.
+        let outside = tmp.join("outside");
+        for to in ["named", "inner"] {
+            std::fs::create_dir_all(outside.join(to)).expect("a link's folder");
+            std::fs::write(outside.join(to).join("kept"), "kept").expect("what it holds");
+        }
+        kept.push("outside".to_string());
+        // Each made or skipped on its own (Shady #154 R2: one made and the
+        // other not is no failure).
+        let named = format!("{NAME}{dead}-3");
+        let named_linked = link_dir(&outside.join("named"), &tmp.join(&named));
+        if named_linked {
+            kept.push(named.clone());
+        }
+        link_dir(&outside.join("inner"), &killed_home.join("out"));
+        kept.sort();
+
+        let (mut next, mut lines) = child(&tmp, "pass");
+        let next_home = said(&mut lines);
+        assert!(next.wait().expect("it exits").success(), "the next child passed");
+        assert!(!next_home.exists(), "the next: its home removed as it exited");
+        assert_eq!(names(&tmp), kept, "the next process swept the exited's homes (the killed one's, its numbered one, the failed one's)");
+        if named_linked {
+            let link = std::fs::symlink_metadata(tmp.join(&named)).expect("the link named as a home");
+            assert!(link.file_type().is_symlink(), "the link named as a home: still a link");
+        }
+        for to in ["named", "inner"] {
+            assert!(outside.join(to).join("kept").exists(), "what the {to} link points to: kept");
+        }
+        drop(killed);
+    }
+
+    /// Shady #154 R1 P2-01: a late sweep and an id given again. Sweep A
+    /// decides the home of exited process P stale and is held there; sweep
+    /// B (another process starting) decides so too and removes it; P, given
+    /// to a new process, takes its home under the same name; then A goes
+    /// on. The new process's home is kept: B and the new process wait for
+    /// A (a sweep decides and removes under the temp root's lock, and a
+    /// process takes its home under it). Which processes run is the
+    /// test's to say: no real id is waited on or reused.
+    #[test]
+    fn a_late_sweep_keeps_a_home_made_again_under_its_name() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        const P: u32 = 4242;
+        const A: u32 = 4243;
+        const B: u32 = 4244;
+        let tmp = root().join("late-sweep");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("the folder");
+        let stale = tmp.join(format!("{NAME}{P}"));
+        std::fs::create_dir_all(&stale).expect("P's home, left as it exited");
+        std::fs::write(stale.join("left"), "P's, exited").expect("what it left");
+
+        let running = Mutex::new(std::collections::HashSet::from([A, B]));
+        let alive = |pid: u32| running.lock().unwrap().contains(&pid);
+        let (decided, decisions) = mpsc::channel();
+        let (go, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (says, said) = mpsc::channel::<(&str, &str)>();
+        let first_word = || said.recv_timeout(Duration::from_secs(20)).expect("a word from it (done, or waiting for A)");
+        std::thread::scope(|s| {
+            // Moved in: a failure below drops it, so A goes on and the
+            // scope's join doesn't wait for ever.
+            let go = go;
+            let a = s.spawn(|| {
+                let held_there = |p: &Path| {
+                    decided.send(p.to_path_buf()).unwrap();
+                    let _ = held.lock().unwrap().recv();
+                };
+                claim(&tmp, A, &Steps { alive: &alive, decided: &held_there, waiting: &|| {} })
+            });
+            assert_eq!(decisions.recv_timeout(Duration::from_secs(20)).expect("A's decision"), stale, "A: P's home stale");
+
+            let b = s.spawn(|| {
+                let home =
+                    claim(&tmp, B, &Steps { alive: &alive, decided: &|_: &Path| {}, waiting: &|| says.send(("B", "waiting")).unwrap() });
+                says.send(("B", "done")).unwrap();
+                home
+            });
+            let b_first = first_word();
+
+            running.lock().unwrap().insert(P);
+            let p = s.spawn(|| {
+                let home =
+                    claim(&tmp, P, &Steps { alive: &alive, decided: &|_: &Path| {}, waiting: &|| says.send(("P", "waiting")).unwrap() });
+                std::fs::write(home.join("mine"), "P's, running").expect("the new process's file");
+                says.send(("P", "done")).unwrap();
+                home
+            });
+            let p_first = first_word();
+
+            go.send(()).unwrap();
+            let (_, _, p_home) = (a.join().expect("A"), b.join().expect("B"), p.join().expect("the new P"));
+            assert!(p_home.join("mine").exists(), "the new process's home, {}: kept", p_home.display());
+            assert!(!p_home.join("left").exists(), "the new process's home: new, not the exited one's");
+            assert_eq!((b_first, p_first), (("B", "waiting"), ("P", "waiting")), "B and the new process waited for A");
+        });
     }
 
     #[test]
