@@ -113,8 +113,9 @@ pub(crate) struct FxPaint {
     pub heads: Vec<(Band, f32, Hsla)>,
     /// A curtain's lip: where, its colour.
     pub lips: Vec<(Band, f32, Hsla)>,
-    /// A chart painted growing: its band, its least grown column (0..1).
-    pub charts: Vec<(Band, f32)>,
+    /// A chart painted growing: its band, its least grown column and its
+    /// left edge's growth (0..1).
+    pub charts: Vec<(Band, f32, f32)>,
     /// A band printing: its cover's top (px into the band), its lip's colour.
     pub prints: Vec<(Band, f32, Hsla)>,
     /// A lit figure: its key, its text, its light (k), its wash, its text's colour.
@@ -523,7 +524,7 @@ impl UsageFx {
             #[cfg(test)]
             {
                 log.covers.push(p.canvas);
-                log.charts.push((c.band, r.least()));
+                log.charts.push((c.band, r.least(), r.at(0.)));
             }
         }
         // Printed bands: the cover drawn down from under the title.

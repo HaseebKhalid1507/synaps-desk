@@ -285,8 +285,12 @@ fn an_opened_band_is_printed_from_the_top(cx: &mut TestAppContext) {
             assert!(close(*lip, mix(p.canvas, p.frame, 0.9)), "the lip: the frame on the canvas");
         }
         assert!(prints.last().is_some_and(|(t, ..)| *t <= dur + 8.), "printed by {dur:.0} ms: {:?}", prints.last());
-        let charts: Vec<_> = log.iter().filter(|f| f.charts.iter().any(|c| c.0 == Band::Tokens)).map(|f| ms(&pg, cx, f, t0)).collect();
-        assert!(!charts.is_empty(), "its chart drawn from the left");
+        // Its chart: nothing grown before 60 ms in, then from the left.
+        let charts: Vec<_> =
+            log.iter().filter_map(|f| f.charts.iter().find(|c| c.0 == Band::Tokens).map(|c| (ms(&pg, cx, f, t0), c.2))).collect();
+        assert!(charts.iter().any(|(t, _)| *t < 50.), "its chart covered from the first frame: {charts:?}");
+        assert!(charts.iter().filter(|(t, _)| *t < 60. - 1.).all(|(_, g)| *g == 0.), "nothing grown before 60 ms: {charts:?}");
+        assert!(charts.iter().any(|(t, g)| *t < 200. && *g > 0.), "growing from the left: {charts:?}");
         let a0 = asked(cx, &pg);
         frames(cx, &pg, 800);
         assert!(taken(cx, &pg).is_empty() && asked(cx, &pg) == a0, "at rest after");
@@ -561,4 +565,50 @@ fn themed(cx: &mut TestAppContext, w: AnyWindowHandle, theme: &str, accent: Opti
         crate::theme::apply(crate::theme::Choice { theme: theme.into(), raw, accent, text }, cx);
     });
     settle(cx, w, 8);
+}
+
+/// FOLD ALL and OPEN ALL are folds by hand like a title's (#11): FOLD ALL
+/// lights each folded line, OPEN ALL prints each band opened on screen.
+#[gpui_kit::test]
+fn fold_all_lights_and_open_all_prints(cx: &mut TestAppContext) {
+    let pg = page(cx, "fx-fold-all", 1640., Level::Full);
+    pg.view.update(cx, |v, cx| v.usage_fold_all(false, cx));
+    cx.run_until_parked();
+    frames(cx, &pg, 900);
+    let log = taken(cx, &pg);
+    for b in [Band::Spend, Band::Tokens] {
+        let lit = lights(&log, b);
+        assert!(!lit.is_empty() && lit.iter().all(|l| l.0.shut), "FOLD ALL: {b:?}'s line lit");
+    }
+    assert!(log.iter().all(|f| f.prints.is_empty()), "FOLD ALL prints nothing");
+    pg.view.update(cx, |v, cx| v.usage_fold_all(false, cx));
+    cx.run_until_parked();
+    frames(cx, &pg, 900);
+    let log = taken(cx, &pg);
+    for b in [Band::Spend, Band::Accounts] {
+        assert!(log.iter().any(|f| f.prints.iter().any(|x| x.0 == b)), "OPEN ALL: {b:?} printed");
+    }
+    assert!(log.iter().all(|f| f.prints.iter().all(|x| x.0 != Band::Data)), "OPEN ALL: a band off screen not printed");
+}
+
+/// Usage behind another tab: what it was running paints nothing and asks
+/// nothing (the comet of a read under way, at Full).
+#[gpui_kit::test]
+fn usage_behind_another_tab_asks_nothing(cx: &mut TestAppContext) {
+    let pg = page(cx, "fx-hidden", 1640., Level::Full);
+    pg.view.update(cx, |v, cx| {
+        v.usage.loading = true;
+        v.views_changed(cx);
+    });
+    cx.run_until_parked();
+    frames(cx, &pg, 200);
+    assert!(taken(cx, &pg).iter().any(|f| !f.comet.is_empty()), "the comet runs");
+    pg.view.update(cx, |v, cx| v.open_view(crate::tabs::Kind::Settings, cx));
+    cx.run_until_parked();
+    frames(cx, &pg, 100);
+    taken(cx, &pg);
+    let a0 = asked(cx, &pg);
+    frames(cx, &pg, 1000);
+    assert!(taken(cx, &pg).is_empty(), "behind Settings: nothing painted");
+    assert_eq!(asked(cx, &pg), a0, "behind Settings: nothing asked");
 }
