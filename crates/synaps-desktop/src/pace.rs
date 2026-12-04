@@ -825,6 +825,36 @@ mod tests {
         assert_eq!(p.rate(ms(t0, 500 + 59 * 50 + 750)), None);
     }
 
+    /// The dial's flutter: the latest whole slot's rate off the window's,
+    /// so a steady stream has none and a burst leans; none before a whole
+    /// slot of live output, none once the stream stops.
+    #[test]
+    fn the_spread_is_the_latest_slot_off_the_window() {
+        let t0 = Instant::now();
+        let mut p = Pace::default();
+        feed(&mut p, started(), "", t0);
+        for i in 0..40 {
+            feed(&mut p, text(40), "", ms(t0, 500 + i * 50));
+        }
+        let now = ms(t0, 500 + 39 * 50 + 10);
+        let s = p.spread(now).expect("streaming");
+        assert!(s.abs() < 25., "steady: ≈ 0, got {s}");
+        // A burst: the latest slot at three times the rate.
+        let b = ms(t0, 2500);
+        for i in 0..15 {
+            feed(&mut p, text(40), "", b + Duration::from_millis(i * 16));
+        }
+        let now = ms(t0, 2760);
+        let (r, s) = (p.rate(now).unwrap(), p.spread(now).unwrap());
+        assert!(s > 100. && (s + r - 600.).abs() < 1., "the slot's 600 tok/s off the window's {r}: {s}");
+        assert_eq!(p.spread(ms(t0, 2760 + 800)), None, "stopped: none");
+        let mut q = Pace::default();
+        feed(&mut q, started(), "", t0);
+        feed(&mut q, text(40), "", ms(t0, 500));
+        feed(&mut q, text(40), "", ms(t0, 700));
+        assert_eq!(q.spread(ms(t0, 710)), None, "no whole slot yet");
+    }
+
     /// The real rate on `Usage`: its output tokens over its stream's time,
     /// and the turn's average over its calls; the next call's estimate is
     /// calibrated by the first's real tokens.

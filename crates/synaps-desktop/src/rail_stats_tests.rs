@@ -1441,9 +1441,9 @@ fn the_dial_ranges_from_the_models_peak(cx: &mut TestAppContext) {
 
 /// The needle at Full: eased on the beat layer while a call streams (its
 /// paints come between the view's 4 Hz draws, no app frame for them);
-/// falling to rest when the turn ends (slowly: [`crate::dial::FALL`]);
-/// then still: for 5 s it asks no frame, and the section neither ticks
-/// nor draws.
+/// falling to rest when the turn ends (on [`crate::dial::END`]: not at
+/// once, one tap at the peg); then still: for 5 s it asks no frame, and
+/// the section neither ticks nor draws.
 #[gpui_kit::test]
 fn the_needle_moves_only_while_it_moves(cx: &mut TestAppContext) {
     let (w, view) = quiet(cx, Level::Full);
@@ -1462,8 +1462,8 @@ fn the_needle_moves_only_while_it_moves(cx: &mut TestAppContext) {
     assert!(n > d.renders + 4, "the needle eased between the view's draws: {n} paints, {d:?}");
     assert!(wakes(cx) > w0 + 4, "it asked for its steps");
     heard(cx, w, &view, vec![usage(800), idle()]);
-    wait(cx, w, &view, 2500);
-    assert!(needle(cx, &view).0 > 0., "falling slowly");
+    wait(cx, w, &view, 150);
+    assert!(needle(cx, &view).0 > 0.1, "falling, not at once: {:?}", needle(cx, &view));
     wait(cx, w, &view, 10_000);
     let c = view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).chase());
     let now = view.read_with(cx, |v, _| v.fx.clock());
@@ -1616,7 +1616,7 @@ fn a_tool_run_never_reads_zero_off(cx: &mut TestAppContext) {
 /// falling as the output stopped; never up). A call boundary inside the
 /// hold: the next call's rate, never idle revs, and no draw due at the
 /// old hold's end once it streams. Detached mid-stream (its numbers as last
-/// seen): engine off, slowly (Full).
+/// seen): engine off, falling to the peg (Full: not at once).
 #[gpui_kit::test]
 fn the_hold_is_what_it_showed_and_ends_with_a_stream(cx: &mut TestAppContext) {
     use crate::dial::IDLE;
@@ -1650,12 +1650,13 @@ fn the_hold_is_what_it_showed_and_ends_with_a_stream(cx: &mut TestAppContext) {
     cx.run_until_parked();
     settle(cx, w, 8);
     assert_eq!(needle(cx, &view).1, 0., "last seen: off");
-    wait(cx, w, &view, 1000);
-    assert!(needle(cx, &view).0 > IDLE, "falling slowly: {:?}", needle(cx, &view));
+    wait(cx, w, &view, 100);
+    assert!(needle(cx, &view).0 > IDLE, "falling, not at once: {:?}", needle(cx, &view));
 }
 
-/// Full: falling to idle revs is slower than a rise (its time constant
-/// [`crate::dial::FALL`]): 1 s past the hold it is not yet there.
+/// Full: falling to idle revs is slower than a rise (critically damped,
+/// [`crate::dial::SETTLE`]): 1 s past the hold it is where its spring
+/// says, not yet there.
 #[gpui_kit::test]
 fn idle_revs_settle_slowly(cx: &mut TestAppContext) {
     use crate::dial::IDLE;
@@ -1672,8 +1673,9 @@ fn idle_revs_settle_slowly(cx: &mut TestAppContext) {
     assert_eq!(needle(cx, &view).1, IDLE);
     wait(cx, w, &view, 1000);
     let (at, _) = needle(cx, &view);
-    let want = IDLE + (hold - IDLE) * (-1. / crate::dial::FALL.as_secs_f64()).exp();
-    assert!((at - want).abs() < 0.05 && at > IDLE + 0.05, "a second down: {at} (from {hold}, want ≈{want})");
+    let w0 = crate::dial::SETTLE.w;
+    let want = IDLE + (hold - IDLE) * (1. + w0) * (-w0).exp();
+    assert!((at - want).abs() < 0.02 && at > IDLE + 1e-3, "a second down: {at} (from {hold}, want ≈{want})");
 }
 
 // ── Shady #145 round 2: the needle is its reading's ─────────────────────
@@ -2449,4 +2451,146 @@ fn live_section_bench(cx: &mut TestAppContext) {
         wait(cx, w, &view, 500);
     }
     run(cx, "open, at rest", false);
+}
+
+// ── GT: the brightness, the peak's plate ────────────────────────────
+
+/// The dial's level and light as it stands: a turn's brightness, and how
+/// far the ticks are lit.
+fn lit(cx: &mut TestAppContext, view: &Entity<AppView>) -> (bool, f64) {
+    view.read_with(cx, |v, cx| {
+        let b = v.rail_stats.as_ref().unwrap().read(cx).drive().bake(v.fx.clock());
+        (b.on, b.light)
+    })
+}
+
+#[gpui_kit::test]
+fn a_tool_pause_keeps_the_dial_bright_full(cx: &mut TestAppContext) {
+    a_tool_pause_keeps_the_dial_bright(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn a_tool_pause_keeps_the_dial_bright_off(cx: &mut TestAppContext) {
+    a_tool_pause_keeps_the_dial_bright(cx, Level::Off);
+}
+
+/// Haseeb 12-04, in the window: a call streams, ends, a tool runs (the
+/// needle holds, then idle revs), the next call's first token waits:
+/// throughout, the dial at a turn's brightness and the ticks lit behind
+/// the needle; the turn ends: it dims, the ticks go out with the needle.
+fn a_tool_pause_keeps_the_dial_bright(cx: &mut TestAppContext, level: Level) {
+    use crate::dial::IDLE;
+    let (w, view) = quiet(cx, level);
+    // The demo's turn runs (idle revs): over, then dim and dark.
+    heard(cx, w, &view, vec![idle()]);
+    wait(cx, w, &view, 8000);
+    assert_eq!(lit(cx, &view), (false, 0.), "{level:?}: no turn: dim, dark");
+    heard(cx, w, &view, vec![started()]);
+    wait(cx, w, &view, 2000);
+    assert!(lit(cx, &view).0, "{level:?}: the turn's start: bright");
+    heard(cx, w, &view, vec![response_start(), text(400)]);
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+    }
+    let (on, light) = lit(cx, &view);
+    assert!(on && light > IDLE * 2., "{level:?}: streaming: {light}");
+    heard(cx, w, &view, vec![usage(900), tool_result()]);
+    let mut t = 0;
+    while t < crate::pace::HOLD.as_millis() as u64 + 8000 {
+        wait(cx, w, &view, 250);
+        t += 250;
+        let (on, light) = lit(cx, &view);
+        let (shown, _) = needle(cx, &view);
+        assert!(on, "{level:?}: {t} ms into the tool's run: bright");
+        assert!(light >= IDLE - 1e-9 && light <= shown + 1e-9, "{level:?}: {t} ms: lit behind the needle: {light} ({shown})");
+    }
+    assert_eq!(needle(cx, &view), (IDLE, IDLE), "{level:?}: idle revs");
+    heard(cx, w, &view, vec![response_start()]);
+    wait(cx, w, &view, 300);
+    assert!(lit(cx, &view).0 && lit(cx, &view).1 >= IDLE - 1e-9, "{level:?}: waiting for the next call's first token");
+    heard(cx, w, &view, vec![idle()]);
+    assert!(!lit(cx, &view).0, "{level:?}: the turn done: dim");
+    wait(cx, w, &view, 8000);
+    assert_eq!(lit(cx, &view), (false, 0.), "{level:?}: out with the needle");
+}
+
+/// A new peak in the window: the call that beats the model's peak says
+/// `PEAK n` on the unit plate for [`crate::dial::PLATE`], and the plate
+/// goes back to its unit on its own draw (no event needed); a first call,
+/// or a slower one, says nothing.
+#[gpui_kit::test]
+fn a_new_peak_says_so_on_the_plate(cx: &mut TestAppContext) {
+    let (w, view) = quiet(cx, Level::Off);
+    let peak_shown = |cx: &mut TestAppContext| has(cx, w, "dial-peak PEAK 1000.0".into()) || has(cx, w, "dial-peak PEAK 500.0".into());
+    let unit = |cx: &mut TestAppContext| format!("dial-unit {}", crate::dial::scale(dial_top(cx, &view), false).unit_text());
+    heard(cx, w, &view, vec![started()]);
+    wait(cx, w, &view, 1000);
+    call(cx, w, &view);
+    let u = unit(cx);
+    assert!(!peak_shown(cx) && has(cx, w, u.clone()), "a first call: nothing beaten: {u}");
+    heard(cx, w, &view, vec![idle()]);
+    wait(cx, w, &view, 3000);
+    // A faster call (1,000 a second).
+    heard(cx, w, &view, vec![started(), response_start(), text(800)]);
+    for _ in 0..4 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(800)]);
+    }
+    heard(cx, w, &view, vec![usage(1000), tool_result()]);
+    assert!(has(cx, w, "dial-peak PEAK 1000.0".into()), "the new peak, on the plate");
+    wait(cx, w, &view, crate::dial::PLATE.as_millis() as u64 + 100);
+    let u = unit(cx);
+    assert!(!peak_shown(cx) && has(cx, w, u.clone()), "two seconds, then the unit again: {u}");
+}
+
+/// The odometer rolls once when whose rate it reads changes (to live; live
+/// → the call's measured rate: `≈` and the accent go with the old line),
+/// at Full only; within one source its digits step (no roll while a call
+/// streams on); Off: none.
+fn the_odometer_rolls_when_its_source_changes(cx: &mut TestAppContext, level: Level) {
+    let (w, view) = quiet(cx, level);
+    let roll = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).roll());
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    let mut rolls = Vec::new();
+    for _ in 0..8 {
+        wait(cx, w, &view, 250);
+        heard(cx, w, &view, vec![text(400)]);
+        if let Some(at) = roll(cx).map(|r| r.at)
+            && !rolls.contains(&at)
+        {
+            rolls.push(at);
+        }
+    }
+    let n = if level == Level::Full { 1 } else { 0 };
+    assert_eq!(rolls.len(), n, "{level:?}: to live once, then its digits step");
+    assert_eq!(roll(cx), None, "{level:?}: streaming on: no roll");
+    assert!(has(cx, w, "live-speed-est".into()), "live: an estimate");
+    let wakes = view.read_with(cx, |v, _| v.fx.dial_wakes.get());
+    let odo = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).odo());
+    let (o0, m0) = (odo(cx), meters(cx, &view));
+    // Its real rate (1,000 over its 2 s) other than the live estimate's 400.
+    heard(cx, w, &view, vec![usage(1000), tool_result()]);
+    let d = since(m0, meters(cx, &view));
+    let why = format!("{:?} → {:?}, {d:?}", o0, odo(cx));
+    match (level, roll(cx)) {
+        (Level::Full, Some(r)) => {
+            assert!(r.from.est && !r.to.est && r.from.text() != r.to.text(), "live → last call: {r:?}");
+            assert!(!has(cx, w, "live-speed-est".into()), "the `≈` the layer's line");
+            wait(cx, w, &view, 300);
+            assert!(view.read_with(cx, |v, _| v.fx.dial_wakes.get()) > wakes, "the layer rolled it");
+        }
+        (Level::Off, None) => {}
+        (level, r) => panic!("{level:?}: {r:?}; {why}"),
+    }
+}
+
+#[gpui_kit::test]
+fn the_odometer_rolls_when_its_source_changes_full(cx: &mut TestAppContext) {
+    the_odometer_rolls_when_its_source_changes(cx, Level::Full);
+}
+
+#[gpui_kit::test]
+fn the_odometer_rolls_when_its_source_changes_off(cx: &mut TestAppContext) {
+    the_odometer_rolls_when_its_source_changes(cx, Level::Off);
 }
