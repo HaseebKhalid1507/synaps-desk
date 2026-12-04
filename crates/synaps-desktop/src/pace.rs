@@ -267,6 +267,16 @@ impl Turn {
     pub fn unreported_out(&self) -> u64 {
         self.unreported_est.round() as u64
     }
+
+    /// Its calls that ended, with their `Usage` or without.
+    pub fn ended(&self) -> u32 {
+        self.calls + self.unreported
+    }
+
+    /// Its start, heard live, on this desk's clock (the dial's self-test).
+    pub fn started_at(&self) -> Option<Instant> {
+        self.started.and_then(|s| s.at)
+    }
 }
 
 /// The call open now.
@@ -696,6 +706,21 @@ impl Pace {
         let from = e + SLOT * lo as u32;
         let span = now.saturating_duration_since(since.max(from));
         Some(sum * self.k() / span.max(SLOT).as_secs_f64())
+    }
+
+    /// While the live rate reads ([`Pace::rate`]): the latest whole
+    /// [`SLOT`]'s rate off it (tok/s, calibrated): the dial's flutter, the
+    /// real spread of the output. None before a whole slot of live output.
+    pub fn spread(&self, now: Instant) -> Option<f64> {
+        let rate = self.rate(now)?;
+        let (e, since) = (self.epoch?, self.since?);
+        let k = (now.saturating_duration_since(e).as_nanos() / SLOT.as_nanos()) as u64;
+        let i = k.checked_sub(1)?;
+        if e + SLOT * (i as u32) < since {
+            return None;
+        }
+        let tok = if i <= self.head && i + SLOTS as u64 > self.head { f64::from(self.ring[(i % SLOTS as u64) as usize]) } else { 0. };
+        Some(tok * self.k() / SLOT.as_secs_f64() - rate)
     }
 
     /// The section's numbers move without an event: the rate, while a

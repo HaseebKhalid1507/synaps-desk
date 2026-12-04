@@ -53,7 +53,7 @@ use gpui_kit::*;
 
 use crate::app::{AppView, display, mono, section};
 use crate::contents::{Breakdown, Part};
-use crate::dial::{self, Chase, Geo};
+use crate::dial::{self, Drive, Geo};
 use crate::fonts::{label, size};
 use crate::glyph;
 use crate::live::LiveId;
@@ -762,6 +762,7 @@ impl AppView {
             p: theme::palette(cx),
             layered: self.fx.layered(),
             holds: !faded && l.stats.pace.hold_end().is_some(),
+            plate: !faded && plate_end(&l.stats, seen_at(&l.stats, self)).is_some(),
         };
         // Ticking only where the last frame showed it (a folded panel, a
         // view's tab, scrolled out of the panel's view: nothing to tick for).
@@ -811,6 +812,17 @@ pub(crate) struct Key {
     /// the app taking the clock past the hold's end before its timer's
     /// turn draws the needle off it (Shady #145 R3), else none would.
     holds: bool,
+    /// The unit plate says a new peak at the section's instant: its end
+    /// is a change, as a hold's.
+    plate: bool,
+}
+
+/// When the unit plate's `PEAK n` ends, if it shows at `at` (a new peak
+/// of the store's model, under [`dial::PLATE`] old): the section's one
+/// draw then, as at a hold's end.
+fn plate_end(s: &Stats, at: Instant) -> Option<Instant> {
+    let (_, t) = dial::new_peak(&s.view.as_ref()?.model, at)?;
+    Some(t + dial::PLATE).filter(|end| at < *end)
 }
 
 /// The view, drawn by the window's root at the app's [`Slot`], when it
@@ -915,11 +927,14 @@ pub(crate) struct RailStats {
     pub(crate) ticks: u64,
     /// Nanoseconds in its renders (the bench).
     pub(crate) render_ns: u64,
-    /// The dial's needle ([`crate::dial::Chase`]), and its scale's top
+    /// The dial's moving parts ([`crate::dial::Drive`]), and its scale's top
     /// with the model and the measured call it was made for: recomputed
     /// when a call ends, only raised while one streams.
-    chase: Chase,
+    drive: Drive,
     top: Option<(f64, Option<String>, u64)>,
+    /// The odometer as last drawn (its number, whose rate), and its roll.
+    odo: Option<(dial::Odo, &'static str)>,
+    roll: Option<dial::Roll>,
     /// Whose reading the needle last showed: the store, its session, and
     /// whether as last seen ([`Reading`]).
     reading: Option<Reading>,
@@ -969,8 +984,10 @@ impl RailStats {
             renders: 0,
             ticks: 0,
             render_ns: 0,
-            chase: Chase::rest(0., Instant::now()),
+            drive: Drive::rest(&dial::Reading::off(), Instant::now(), false),
             top: None,
+            odo: None,
+            roll: None,
             reading: None,
             #[cfg(test)]
             step: None,
@@ -1044,12 +1061,15 @@ impl RailStats {
     }
 
     /// The draw at a hold's end wanted now: the reading the panel shows
-    /// (in its view, live), if its needle holds at the section's instant.
+    /// (in its view, live), if its needle holds at the section's instant,
+    /// or its unit plate says a new peak (the first end of the two).
     fn hold_due(&self, cx: &App) -> Option<Hold> {
         let (live, faded, _) = self.slot.of.get().filter(|(_, faded, _)| !faded && self.slot.shown())?;
         let app = self.app.upgrade()?;
-        let s = &app.read(cx).model.lives.get(live)?.stats;
-        let end = s.pace.hold_end()?;
+        let a = app.read(cx);
+        let s = &a.model.lives.get(live)?.stats;
+        // The first of the needle's hold's end and the peak plate's.
+        let end = [s.pace.hold_end(), plate_end(s, seen_at(s, a))].into_iter().flatten().min()?;
         Some(Hold { reading: Reading { live, session: s.session.clone(), faded }, end })
     }
 
@@ -1166,8 +1186,25 @@ impl RailStats {
 
     /// Tests: the needle as it stands.
     #[cfg(test)]
-    pub(crate) fn chase(&self) -> Chase {
-        self.chase
+    pub(crate) fn chase(&self) -> dial::Chase {
+        self.drive.chase
+    }
+
+    /// Tests: the dial's moving parts as they stand.
+    #[cfg(test)]
+    pub(crate) fn drive(&self) -> Drive {
+        self.drive
+    }
+
+    /// Tests: the odometer's roll as last drawn, and its number and source.
+    #[cfg(test)]
+    pub(crate) fn roll(&self) -> Option<dial::Roll> {
+        self.roll
+    }
+
+    #[cfg(test)]
+    pub(crate) fn odo(&self) -> Option<(dial::Odo, &'static str)> {
+        self.odo
     }
 
     /// Tests: the dial's scale top as last drawn.
@@ -1202,9 +1239,8 @@ struct Hold {
     end: Instant,
 }
 
-/// The odometer's and the trip readout's widths: five places at 15 px,
-/// `TTFT 125 s` at 12; each with its padding.
-const ODO_W: f32 = 60.;
+/// The trip readout's width: `TTFT 125 s` at 12, with its padding (the
+/// odometer's is the dial's: [`Geo::odo`]).
 const TRIP_W: f32 = 96.;
 
 impl RailStats {
@@ -1242,9 +1278,22 @@ impl RailStats {
         let fresh = self.reading.as_ref().is_none_or(|r| r.live != live || r.session != reading.session || (r.faded && !faded));
         self.reading = Some(reading);
         let (top, scale, peak) = self.aim(&shown, s, w, now, a.fx.layered(), fresh);
+        // A new peak: the unit plate says it a while, at the section's instant.
+        let plate = (!faded).then(|| s.view.as_ref().and_then(|v| dial::plate(&v.model, at))).flatten();
+        // The odometer rolls, one whole line, when whose rate it reads
+        // changes and its number with it (Full only, the same reading).
+        let odo = (dial::Odo::of(&shown.speed, shown.speed_est), shown.speed_note.trim_start_matches("≈ "));
+        self.roll = match (self.odo, self.roll) {
+            _ if fresh || faded || !a.fx.layered() => None,
+            (Some((was, src)), _) if src != odo.1 && was.text() != odo.0.text() => Some(dial::Roll { from: was, to: odo.0, at: now }),
+            (_, Some(r)) if now < r.at + dial::ROLL => Some(dial::Roll { to: odo.0, ..r }),
+            _ => None,
+        };
+        self.odo = Some(odo);
+        let roll = self.roll;
         let gauge = ui.open.then(|| {
             let fx = a.fx.clone();
-            self.gauge(&shown, (top, scale, peak), fx, p, w)
+            self.gauge(&shown, (top, scale, peak), fx, p, (w, now, plate, roll))
         });
         let mut col = v_flex()
             .id("right-live")
@@ -1285,41 +1334,64 @@ impl RailStats {
         if let Some(r) = sh.needle.rate().filter(|r| *r > top) {
             top = dial::top_for(r);
         }
-        self.top = Some((top, model, rev));
+        self.top = Some((top, model.clone(), rev));
         let scale = dial::scale(top, Geo::of(w).narrow());
-        let target = sh.needle.frac(&scale);
-        if layered && !fresh {
-            let tau = sh.needle.tau(self.chase.at(now), target);
-            self.chase.aim(target, now, tau);
+        // The turn running: whether a call of it has ended, its start
+        // heard live (the self-test's); a live rate over the model's
+        // peak (the red's pulse, the lamp); a new peak's instant.
+        let turn = s.pace.turn().filter(|_| s.pace.running());
+        let r = dial::Reading {
+            needle: sh.needle,
+            to: sh.needle.frac(&scale),
+            top,
+            ended: turn.is_some_and(|t| t.ended() > 0),
+            start: turn.and_then(|t| t.started_at()),
+            red: matches!(sh.needle, dial::Needle::Live(v) if peak.is_some_and(|p| v >= p)),
+            flash: model.as_deref().and_then(|m| dial::new_peak(m, now)).map(|(_, at)| at),
+            // The flutter's: the latest quarter second off the window.
+            spread: s.pace.at().and_then(|t| s.pace.spread(t)).unwrap_or(0.),
+        };
+        // Reduced, Off: no motion (still), the tell-tale's high and the
+        // turn's light kept.
+        if fresh {
+            self.drive = Drive::rest(&r, now, !layered);
         } else {
-            self.chase = Chase::rest(target, now);
+            self.drive.aim(&r, now, !layered);
         }
         (top, scale, peak)
     }
 
-    /// The dial for `sh`, `w` px of panel, its needle as [`Self::aim`]ed
-    /// on `scale`: the face, the numerals, the unit plate, the odometer
-    /// and the trip readout.
+    /// The dial for `sh`, `w` px of panel, its moving parts as
+    /// [`Self::aim`]ed on `scale` at `now`: the face, the numerals, the
+    /// unit plate (`PEAK n` a while after a new `plate`), the odometer
+    /// (its digits the layer's while they `roll`) and the trip readout. In
+    /// a turn, at its in-turn brightness throughout.
     fn gauge(
         &self,
         sh: &Shown,
         (top, scale, peak): (f64, dial::Scale, Option<f64>),
         fx: Rc<crate::motion::Motion>,
         p: &Palette,
-        w: f32,
+        (w, now, plate, roll): (f32, Instant, Option<f64>, Option<dial::Roll>),
     ) -> AnyElement {
         let g = Geo::of(w);
         let layered = fx.layered();
-        let rest = sh.state != State::Streaming;
-        let (chase, look) = (self.chase, dial::Look::of(p, rest));
+        let look = dial::Look::of(p);
+        let layer = dial::Layer { roll, ..dial::Layer::of(g, self.drive, look, &scale, peak, now) };
+        let on = layer.bake.on;
         let (cx0, _) = g.centre();
+        // The odometer's digits: the live rate in the accent; the last
+        // call's in ink while the turn runs (a call's first half second
+        // too: as the needle reads), dim once it is done.
+        let digits = (p.acc, if on { p.ink } else { p.dim_ch }, p.dim_ch);
         let face = {
             let scale = scale.clone();
             let ghost = sh.avg_v;
             canvas(
                 |_, _, _| {},
                 move |b, _, window, cx| {
-                    dial::face(&mut crate::spinner::WindowPen::new(window, cx, b.origin), &g, &scale, peak, ghost, &look)
+                    let pen = &mut crate::spinner::WindowPen::new(window, cx, b.origin);
+                    dial::face(pen, &g, &scale, peak, ghost, &look, &layer.bake)
                 },
             )
             .absolute()
@@ -1327,14 +1399,14 @@ impl RailStats {
             .left_0()
             .size_full()
         };
-        // Over the numerals: the needle, or where the layer paints it.
+        // Over the numerals: what moves, or where the layer paints it.
         let needle = canvas(
             |_, _, _| {},
             move |b, _, window, cx| {
                 if layered {
-                    fx.dial.set(Some(dial::Site { origin: b.origin, mask: window.content_mask(), geo: g, chase, look }));
+                    fx.dial.set(Some(dial::Site { origin: b.origin, mask: window.content_mask(), layer, digits }));
                 } else {
-                    dial::needle(&mut crate::spinner::WindowPen::new(window, cx, b.origin), &g, chase.to, &[], &look);
+                    layer.still(&mut crate::spinner::WindowPen::new(window, cx, b.origin), now);
                 }
             },
         )
@@ -1351,34 +1423,41 @@ impl RailStats {
             let (x, y) = g.at(*f, g.numeral_r());
             let t = t.clone();
             let sel = format!("dial-numeral {t}");
-            d = d.child(at(x, y, 32., 16.).debug_selector(move || sel.clone()).child(mono(t, size::META, look.numeral)));
+            let numeral = if on { p.ink } else { p.dim_ch };
+            d = d.child(at(x, y, 32., 16.).debug_selector(move || sel.clone()).child(mono(t, g.numeral_px(), numeral)));
         }
         let (ux, uy) = g.unit_at();
-        let unit = scale.unit_text();
-        let usel = format!("dial-unit {unit}");
-        d = d.child(at(ux, uy, 120., 16.).debug_selector(move || usel.clone()).child(mono(unit, size::META, p.dim_ch)));
-        // The odometer: the live rate in the accent, the last call's dim
-        // (a call's first half second too: as the needle reads).
-        let digits = if sh.speed_est { p.acc } else { p.dim_ch };
+        let (unit, color) = match plate {
+            Some(v) => (format!("PEAK {v:.1}"), p.err_ch),
+            None => (scale.unit_text(), p.dim_ch),
+        };
+        let usel = format!("{} {unit}", if plate.is_some() { "dial-peak" } else { "dial-unit" });
+        d = d.child(at(ux, uy, 120., 16.).debug_selector(move || usel.clone()).child(mono(unit, size::META, color)));
+        // The odometer: its digits to the plate's right, an estimate's `≈`
+        // at its left; rolling, both the layer's.
+        let shown = roll.is_none();
+        let color = if sh.speed_est { digits.0 } else { digits.1 };
         let v = sh.speed.trim().to_string();
         facts::drawn("live-speed", None, &v);
         let note = sh.speed_note;
+        let (ow, oh, opx) = g.odo();
         d = d.child(
-            at(cx0, g.odo_y(), ODO_W, dial::ODO_H)
+            at(cx0, g.odo_y(), ow, oh)
                 .id("live-odometer")
                 .bg(p.raised)
+                .px(px(6.))
+                .justify_end()
+                .when(sh.speed_est && shown, |d| {
+                    d.justify_between().child(mono("≈", size::META, p.dim_ch).debug_selector(|| "live-speed-est".into()))
+                })
                 .debug_selector(move || format!("live-speed {v}"))
-                .child(mono(sh.speed.clone(), 15., digits))
+                .when(shown, |d| d.child(mono(sh.speed.clone(), opx, color)))
                 .tooltip(move |window, cx| crate::overlay::tip(format!("Output speed, tokens a second: {note}"), window, cx)),
         );
-        if sh.speed_est {
-            d = d.child(at(cx0 - ODO_W / 2. - 8., g.odo_y(), 12., dial::ODO_H).child(mono("≈", size::META, p.dim_ch)));
-        }
         // Under it, whose rate it reads (its `≈` is the odometer's): the
         // live call's in the accent.
         let scope = note.trim_start_matches("≈ ");
         facts::drawn("odometer-scope", None, scope);
-        let color = digits;
         d = d.child(
             at(cx0, g.cap_y() + dial::CAP_H / 2., dial::CAP_W, dial::CAP_H)
                 .child(mono(scope, size::META, color).flex_none().debug_selector(move || format!("odometer-scope {scope}"))),

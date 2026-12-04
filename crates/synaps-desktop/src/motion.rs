@@ -1265,6 +1265,10 @@ pub(crate) struct Motion {
     /// Of them, those that asked the layer for another step (the needle
     /// moving): none at rest.
     pub(crate) dial_wakes: Cell<u64>,
+    /// Nanoseconds in its paints, and its slowest paint since the bench
+    /// last read it (the bench).
+    pub(crate) dial_ns: Cell<u64>,
+    pub(crate) dial_worst_ns: Cell<u64>,
     /// The next beat the layer's sites change on.
     beat_next: Cell<Option<Instant>>,
     /// Frames the beat layer painted (tests, the bench).
@@ -1658,6 +1662,8 @@ impl Motion {
             dial: Cell::new(None),
             dial_paints: Cell::new(0),
             dial_wakes: Cell::new(0),
+            dial_ns: Cell::new(0),
+            dial_worst_ns: Cell::new(0),
             beat_next: Cell::new(None),
             layer_paints: Cell::new(0),
             window_paints: Cell::new(0),
@@ -2905,7 +2911,12 @@ impl Motion {
         let sites = self.all_sites();
         if (!sites.is_empty() || dial.is_some()) && self.low_power(cx) {
             if let Some(d) = dial {
-                window.with_content_mask(Some(d.mask), |window| d.still(&mut crate::spinner::WindowPen::new(window, cx, d.origin)));
+                let at = self.clock();
+                window.with_content_mask(Some(d.mask), |window| {
+                    d.still(&mut crate::spinner::WindowPen::new(window, cx, d.origin), at);
+                    // A roll stands at its end.
+                    d.roll_text(window, cx, at + crate::dial::ROLL);
+                });
             }
             // The frame drew only their boxes: their still poses until it
             // draws them itself.
@@ -2945,8 +2956,15 @@ impl Motion {
         if let Some(d) = dial {
             self.dial_paints.set(self.dial_paints.get() + 1);
             let at = self.epoch + crate::spinner::TICK * tick;
-            let wait =
-                window.with_content_mask(Some(d.mask), |window| d.paint(&mut crate::spinner::WindowPen::new(window, cx, d.origin), at));
+            let t0 = Instant::now();
+            let wait = window.with_content_mask(Some(d.mask), |window| {
+                let wait = d.paint(&mut crate::spinner::WindowPen::new(window, cx, d.origin), at);
+                d.roll_text(window, cx, at);
+                wait
+            });
+            let ns = t0.elapsed().as_nanos() as u64;
+            self.dial_ns.set(self.dial_ns.get() + ns);
+            self.dial_worst_ns.set(self.dial_worst_ns.get().max(ns));
             if let Some(w) = wait {
                 self.dial_wakes.set(self.dial_wakes.get() + 1);
                 let n = tick
