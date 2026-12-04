@@ -473,3 +473,80 @@ fn the_bar_at_rest_asks_for_no_frame(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |v, _| v.fx.frames()) - f0, 0, "no frame at rest");
     of(cx, &view, 3);
 }
+
+/// Find against the 144 Hz budget (6.94 ms a frame) on 5,000 messages at
+/// 1920 × 1080, timed on the UI thread in the test kit (its text system is
+/// the test platform's, not the platform's shaping: what is measured is
+/// what find adds to a frame). A query typed a key at a time: each key's
+/// handling on the UI thread (its requery), its search (the test executor
+/// runs the background on this thread: the search's own time, all its
+/// parts), then its frame. Then the list scrolled 40 px a frame for 300
+/// frames from the end, find closed, then open on a word on every row
+/// (every match on screen lit). On a quiet machine:
+/// `cargo test --release -p synaps-desktop -- --ignored find_bench --nocapture`.
+#[gpui_kit::test]
+#[ignore = "a bench: run by hand, in release"]
+fn find_bench(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    let (w, view) = idle(cx);
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1920.), px(1080.)));
+    land(cx, w, &view, huge(5000));
+    settle(cx, w, 8);
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let line = |what: &str, v: &mut Vec<Duration>| {
+        v.sort();
+        let n = v.len();
+        let over = v.iter().filter(|d| ms(**d) > 1000. / 144.).count();
+        println!(
+            "find_bench {what}: {n}: p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms; over 6.94 ms: {over}",
+            ms(v[n / 2]),
+            ms(v[n * 95 / 100]),
+            ms(v[n - 1])
+        );
+    };
+    let frame = |cx: &mut TestAppContext| {
+        let t = Instant::now();
+        cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+        let d = t.elapsed();
+        cx.run_until_parked();
+        d
+    };
+    let scroll = |cx: &mut TestAppContext| -> Vec<Duration> {
+        view.update(cx, |v, cx| {
+            v.panes.cur.list.scroll_to_end();
+            cx.notify();
+        });
+        settle(cx, w, 8);
+        (0..300)
+            .map(|_| {
+                view.update(cx, |v, cx| {
+                    v.panes.cur.list.scroll_by(px(-40.));
+                    cx.notify();
+                });
+                frame(cx)
+            })
+            .collect()
+    };
+    line("scroll, find closed, frames", &mut scroll(cx));
+    press(cx, w, find_key());
+    settle(cx, w, 8);
+    let typed = "quick brown fox";
+    let (mut keys, mut searches, mut frames) = (Vec::new(), Vec::new(), Vec::new());
+    for k in 0..typed.len() {
+        let t = Instant::now();
+        VisualTestContext::from_window(w, cx).simulate_input(&typed[k..k + 1]);
+        keys.push(t.elapsed());
+        let t = Instant::now();
+        cx.run_until_parked();
+        searches.push(t.elapsed());
+        frames.push(frame(cx));
+        settle(cx, w, 8);
+    }
+    println!("find_bench typed {typed:?}: {}", count(cx, &view));
+    line("typing, a key's handling (its requery)", &mut keys);
+    line("typing, a key's search (5,000 messages, off the UI thread in the app)", &mut searches);
+    line("typing, a key's frame", &mut frames);
+    query(cx, w, &view, "quick");
+    println!("find_bench lit {:?}: {}", "quick", count(cx, &view));
+    line("scroll, every row lit, frames", &mut scroll(cx));
+}
