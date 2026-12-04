@@ -639,7 +639,8 @@ fn the_other_hosts_stand_without_a_tape(cx: &mut TestAppContext) {
 /// A session's cache line stays in its block at every width (Shady #150
 /// R1 P2-6): the legal minimum pane, the widths around the 900 px
 /// breakpoint (two across from 900), and wide; a session not attached
-/// (its reason in full), the attached one warm with its keep-warm.
+/// (its reason in full), the attached one warm with its keep-warm, then
+/// with a reason as long as a daemon's error (it wraps).
 #[gpui_kit::test]
 fn the_cache_line_stays_in_its_block(cx: &mut TestAppContext) {
     for pane in [320., 440., 899., 900., 1000.] {
@@ -672,6 +673,24 @@ fn the_cache_line_stays_in_its_block(cx: &mut TestAppContext) {
             }
         }
         assert!(checked >= 4, "{pane}: the lines checked ({checked})");
+        // A reason as long as a daemon's error: its words wrap in the block
+        // (more than one line), never past its edge.
+        pg.view.update(cx, |v, cx| {
+            let e = serde_json::json!({"error": "the session's journal could not be read back to find its last request, try again"});
+            v.model.lives[v.panes.cur.live].stats.expiry =
+                Some(crate::warm::Expiry::new(synaps_client::decode_query_reply(&e), crate::warm::Moment::now()));
+            v.views_changed(cx);
+        });
+        super::settle(cx, pg.w, 8);
+        let id =
+            pg.view.read_with(cx, |v, _| v.live_now().sessions.iter().find(|s| s.attached).map(|s| s.id.clone())).expect("one attached");
+        let block = seen(cx, pg.w, &format!("usage-live-session {id}")).expect("drawn");
+        let t = seen(cx, pg.w, &format!("usage-live-cache-text {id}")).expect("its words");
+        assert!(t.size.height > gpui_kit::px(30.), "{pane} px: a long reason wraps ({:?} tall)", t.size.height);
+        assert!(
+            t.origin.x >= block.origin.x - gpui_kit::px(0.5) && t.right() <= block.right() + gpui_kit::px(0.5),
+            "{pane} px: in its block"
+        );
     }
 }
 
