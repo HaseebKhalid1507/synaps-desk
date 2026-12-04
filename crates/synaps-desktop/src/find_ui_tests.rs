@@ -739,6 +739,37 @@ fn a_list_left_retires_its_search(cx: &mut TestAppContext) {
     assert_eq!(state(cx), before, "nothing opened, no scroll");
 }
 
+/// The fence alone (every path retires its search first, so this is the
+/// second line): a search kept running past its list, as a path that forgot
+/// to retire it would leave it, lands nothing in the list shown now. Its
+/// end would have dropped that list's own search.
+#[gpui_kit::test]
+fn a_search_kept_past_its_list_lands_nothing_there(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    press(cx, w, find_key());
+    let old = gate(cx, &view);
+    typed(cx, w, &view, "cpu_ticks");
+    let kept = view.update(cx, |v, _| v.panes.cur.search.take_job()).expect("its search in flight");
+    let next = gate(cx, &view);
+    let client = view.update(cx, |v, _| {
+        let c = v.client.take();
+        let open = crate::app::Open::Attach { session_id: crate::demo::SID.into(), fallback: None, open: false };
+        v.open_tab(open, crate::tabs::Place::Current);
+        c
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, _| v.client = client);
+    assert!(view.read_with(cx, |v, _| v.panes.cur.search.searching()), "this list's own search, held");
+    drop(old);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.panes.cur.search.searching()), "the kept search's end ended nothing here");
+    assert_eq!(current(cx, &view), None, "no match of the old list made current in this one");
+    drop(next);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.panes.cur.search.searching()), "this list's search done");
+    drop(kept);
+}
+
 /// Nine panes (every id in use) at 1920 × 1080, a 3 × 3 grid, each
 /// showing the session.
 fn nine(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
@@ -1077,6 +1108,36 @@ fn a_markdown_match_is_shown_once_its_parse_lands(cx: &mut TestAppContext) {
     assert!(lo <= y && y <= hi, "the match's line shown: {y} in {lo}..{hi}");
 }
 
+/// The same, frame by frame, the parse held (the test kit runs it only
+/// when parked): once the row is drawn, its parse pending, find asks for no
+/// frame; the view's notify, when the parse lands, draws the one that shows
+/// the match.
+#[gpui_kit::test]
+fn a_markdown_match_waits_for_its_parse_asking_no_frame(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let (id, ix) = tall_reply(cx, w, &view, 240, 120);
+    scroll_into(cx, w, &view, 0, 0.);
+    view.update(cx, |v, _| v.panes.cur.texts.borrow_mut().clear());
+    press(cx, w, find_key());
+    typed(cx, w, &view, "zebra marker");
+    cx.run_until_parked();
+    let mut asked = 0;
+    for _ in 0..8 {
+        if cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window") == 0 {
+            break;
+        }
+        asked += 1;
+    }
+    assert!(view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id).is_some()), "its row drawn, its view made");
+    assert!(asked < 8, "no frame asked while the parse is pending: {asked} in a row");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    wait(cx, w, &view, 300);
+    let (lo, hi) = viewport(cx, &view);
+    let y = paragraph_y(cx, &view, ix, 120, 240).expect("the row on screen");
+    assert!(lo <= y && y <= hi, "the match's line shown: {y} in {lo}..{hi}");
+}
+
 /// A match in a markdown reply above the view: shown below the bar, never
 /// under it.
 #[gpui_kit::test]
@@ -1094,6 +1155,60 @@ fn a_revealed_markdown_match_clears_the_bar(cx: &mut TestAppContext) {
     let (_, hi) = viewport(cx, &view);
     let y = paragraph_y(cx, &view, ix, 20, 60).expect("the row on screen");
     assert!(y > f32::from(bar.bottom()) && y < hi, "shown below the bar: {y}, the bar to {:?}", bar.bottom());
+}
+
+/// The same in a pane wide enough for the labels to hang in the gutter: no
+/// sticky label at the view's top keeps the line down, the bar's own
+/// clearance does.
+#[gpui_kit::test]
+fn a_revealed_match_clears_the_bar_with_the_labels_hung(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1920.), px(1080.)));
+    settle(cx, w, 8);
+    assert!(view.read_with(cx, |v, _| v.panes.cur.layout.hang), "the labels hung");
+    let (_, ix) = tall_reply(cx, w, &view, 60, 20);
+    scroll_into(cx, w, &view, ix, 0.);
+    let h = row_h(cx, &view, ix);
+    scroll_into(cx, w, &view, ix, h * 45. / 60.);
+    press(cx, w, find_key());
+    query(cx, w, &view, "zebra marker");
+    wait(cx, w, &view, 300);
+    let bar = VisualTestContext::from_window(w, cx).debug_bounds("find-bar 0").expect("the bar");
+    let (_, hi) = viewport(cx, &view);
+    let y = paragraph_y(cx, &view, ix, 20, 60).expect("the row on screen");
+    assert!(y > f32::from(bar.bottom()) && y < hi, "shown below the bar: {y}, the bar to {:?}", bar.bottom());
+}
+
+/// A part let through after its entry changed, with no frame between the
+/// change and the landing (the landing takes what changed first): the old
+/// match is never made current, and nothing scrolls to it.
+#[gpui_kit::test]
+fn a_landing_takes_what_changed_before_it_reads(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let mut msgs = vec![json!({"role": "user", "content": "an old zebra note"})];
+    msgs.extend((0..40).map(|k| json!({"role": "assistant", "content": [{"type": "text", "text": format!("filler {k}")}]})));
+    land(cx, w, &view, msgs);
+    settle(cx, w, 8);
+    let ix = view.read_with(cx, |v, _| {
+        v.model.lives[v.panes.cur.live].shown().items().iter().position(|i| i.text.contains("old zebra")).expect("the message")
+    });
+    press(cx, w, find_key());
+    let tx = gate(cx, &view);
+    typed(cx, w, &view, "zebra");
+    // The query compiled and landed (a frame drawn); the part held.
+    cx.run_until_parked();
+    let at = top(cx, &view);
+    assert!(at.item_ix > ix, "the message above the view");
+    // No notify: no frame (the test kit draws a window only when dirty).
+    view.update(cx, |v, _| {
+        v.panes.cur.rows[ix].text = "an old horse note".into();
+        v.panes.cur.search.dirty_from(ix);
+    });
+    drop(tx);
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(current(cx, &view), None, "the old match never current");
+    assert_eq!(top(cx, &view), at, "nothing scrolled to it");
 }
 
 /// The bar leaves the rows' times uncovered: in a pane too narrow for

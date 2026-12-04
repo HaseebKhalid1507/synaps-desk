@@ -418,6 +418,13 @@ impl PaneFind {
         self.job.is_some()
     }
 
+    /// Tests: the search in flight taken out, still running (as a path that
+    /// forgot to retire it would leave it).
+    #[cfg(test)]
+    pub(crate) fn take_job(&mut self) -> Option<Box<dyn std::any::Any>> {
+        self.job.take().map(|j| Box::new(j) as Box<dyn std::any::Any>)
+    }
+
     /// Tests: the search in flight's cancel flag.
     #[cfg(test)]
     pub(crate) fn job_cancel(&self) -> Option<Arc<AtomicBool>> {
