@@ -146,19 +146,27 @@ impl Drop for Job {
 
 /// One entry to search: its place, itself, and what it was (its matches
 /// then) when it changed.
-type Work = (usize, Arc<Entry>, Option<(Arc<Entry>, Arc<[Hit]>)>);
+pub(crate) type Work = (usize, Arc<Entry>, Option<(Arc<Entry>, Arc<[Hit]>)>);
 
 /// A part of a search's answer: entries searched, each with its matches;
 /// whether it filled [`find::MAX_HITS`]; whether it was the last part.
 pub(crate) struct Batch {
-    items: Vec<(usize, Arc<Entry>, Arc<[Hit]>)>,
-    full: bool,
-    done: bool,
+    pub(crate) items: Vec<(usize, Arc<Entry>, Arc<[Hit]>)>,
+    pub(crate) full: bool,
+    pub(crate) done: bool,
 }
 
 /// The next part of a search over `work` from `*at`: about
 /// [`find::CHUNK_BYTES`] of text, at most `*room` matches (both moved on).
-fn chunk(m: &find::Matcher, work: &[Work], at: &mut usize, room: &mut usize, cancel: &AtomicBool, read: &AtomicUsize) -> Batch {
+pub(crate) fn chunk(
+    m: &find::Matcher,
+    work: &[Work],
+    at: &mut usize,
+    room: &mut usize,
+    budget: &find::Budget,
+    read: &AtomicUsize,
+) -> Batch {
+    let cancel = budget.cancel;
     let mut items = Vec::new();
     let mut bytes = 0;
     while *at < work.len() && bytes < find::CHUNK_BYTES {
@@ -169,9 +177,10 @@ fn chunk(m: &find::Matcher, work: &[Work], at: &mut usize, room: &mut usize, can
         *at += 1;
         let mut out = Vec::new();
         let (full, n) = match was {
-            Some((old, hits)) => find::search_again(m, old, hits, e, &mut out, *room),
-            None => (find::search_entry(m, e, &mut out, *room), e.bytes()),
+            Some((old, hits)) => find::search_again(m, old, hits, e, &mut out, *room, budget),
+            None => (find::search_entry(m, e, &mut out, *room, budget), e.bytes()),
         };
+        let full = full == find::Ended::Filled;
         bytes += n.max(1);
         read.fetch_add(n, Ordering::Relaxed);
         *room = room.saturating_sub(out.len());
@@ -223,6 +232,12 @@ pub(crate) struct PaneFind {
     /// Tests: the UI thread's time in the parts' landings.
     #[cfg(test)]
     pub(crate) landed: std::time::Duration,
+    /// Tests: each part waits for a message here.
+    #[cfg(test)]
+    pub(crate) gate: Option<async_channel::Receiver<()>>,
+    /// Tests: the field's changes search nothing.
+    #[cfg(test)]
+    pub(crate) mute: bool,
     /// A new query: its first match from here goes current, and is shown.
     want: Option<Anchor>,
     /// What had the keys when it opened.
@@ -266,6 +281,10 @@ impl Default for PaneFind {
             job: None,
             #[cfg(test)]
             landed: std::time::Duration::ZERO,
+            #[cfg(test)]
+            gate: None,
+            #[cfg(test)]
+            mute: false,
             want: None,
             back: None,
             forced: Forced::default(),
@@ -288,6 +307,17 @@ impl PaneFind {
     /// A search is still going.
     pub(crate) fn searching(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Red: no fence yet: every callback acts.
+    pub(crate) fn owns(&self, _token: u64, _job_gen: u64, _list_gen: u64) -> bool {
+        true
+    }
+
+    /// Red: what a callback would be fenced by.
+    #[cfg(test)]
+    pub(crate) fn fence(&self) -> (u64, u64, u64) {
+        (0, 0, self.list_gen)
     }
 
     /// Tests: the search in flight's cancel flag.
@@ -543,7 +573,13 @@ impl AppView {
                 let i = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
                 let subs = vec![cx.subscribe_in(&i, window, move |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
                     InputEvent::Change => {
-                        this.in_pane(pane, |this| this.find_requery(cx));
+                        this.in_pane(pane, |this| {
+                            #[cfg(test)]
+                            if this.panes.cur.search.mute {
+                                return;
+                            }
+                            this.find_requery(cx)
+                        });
                         cx.notify();
                     }
                     InputEvent::PressEnter { shift, .. } => {
@@ -803,10 +839,17 @@ impl AppView {
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, read) = (cancel.clone(), s.read.clone());
         let (tx, rx) = async_channel::unbounded::<Batch>();
+        #[cfg(test)]
+        let gate = s.gate.clone();
         let search = cx.background_spawn(async move {
+            let budget = find::Budget::new(&stop);
             let mut at = 0;
             loop {
-                let b = chunk(&m, &work, &mut at, &mut room, &stop, &read);
+                #[cfg(test)]
+                if let Some(g) = &gate {
+                    let _ = g.recv().await;
+                }
+                let b = chunk(&m, &work, &mut at, &mut room, &budget, &read);
                 let end = b.done || b.full;
                 if tx.send(b).await.is_err() || end {
                     break;

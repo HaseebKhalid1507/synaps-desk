@@ -13,7 +13,7 @@
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, ListOffset, TestAppContext, VisualTestContext, px};
 use serde_json::{Value, json};
 
-use super::answer_tests::{has, heard, land, llm, open};
+use super::answer_tests::{has, heard, land, llm, open, play};
 use super::keys_tests::{at_rest, keys_at, press};
 use super::{settle, wait};
 use crate::app::AppView;
@@ -575,6 +575,55 @@ fn find_bench(cx: &mut TestAppContext) {
     settle(cx, w, 8);
     let typed = "quick brown fox";
     let input = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the bar's field");
+    // Paired, key to frame: real keys into the same field, the same
+    // transcript, focus and frames; (a) the field's change searching nothing
+    // (no find), (b) find's requery (its search held, as it runs off the UI
+    // thread), then its landings and the frame after. Four rounds of the
+    // phrase (60 keys) each, the field emptied between.
+    let empty = |cx: &mut TestAppContext| {
+        view.update(cx, |v, _| v.panes.cur.search.mute = true);
+        cx.update_window(w, |_, window, cx| input.update(cx, |i, cx| i.set_value("", window, cx))).expect("the window");
+        view.update(cx, |v, cx| v.find_requery(cx));
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    };
+    fn key(cx: &mut TestAppContext, w: AnyWindowHandle, c: char) {
+        let k = if c == ' ' { "space".to_string() } else { c.to_string() };
+        let ks = gpui_kit::Keystroke::parse_with_os(&k, cx.update(|cx| cx.platform_info().os)).expect("a key");
+        cx.dispatch_keystroke(w, ks);
+    }
+    let (mut bare, mut with, mut land_frames) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..4 {
+        empty(cx);
+        for c in typed.chars() {
+            let t = Instant::now();
+            key(cx, w, c);
+            cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+            bare.push(t.elapsed());
+            cx.run_until_parked();
+        }
+    }
+    for _ in 0..4 {
+        empty(cx);
+        view.update(cx, |v, _| v.panes.cur.search.mute = false);
+        for c in typed.chars() {
+            let tx = gate(cx, &view);
+            let t = Instant::now();
+            key(cx, w, c);
+            cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+            with.push(t.elapsed());
+            drop(tx);
+            cx.run_until_parked();
+            land_frames.push(frame(cx));
+        }
+        view.update(cx, |v, _| v.panes.cur.search.gate = None);
+    }
+    println!("find_bench paired typed {typed:?}: {}", count(cx, &view));
+    line("paired: a real key to its frame, no find (the field alone)", &mut bare);
+    line("paired: a real key to its frame, find (its search held: off the UI thread)", &mut with);
+    line("paired: find's landings' frame after each key", &mut land_frames);
+    empty(cx);
+    view.update(cx, |v, _| v.panes.cur.search.mute = false);
     let (mut keys, mut requeries, mut searches, mut landings, mut alone, mut frames) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for k in 1..=typed.len() {
@@ -606,8 +655,10 @@ fn find_bench(cx: &mut TestAppContext) {
         let m = m.expect("a query");
         let t = Instant::now();
         let mut out = Vec::new();
+        let no = std::sync::atomic::AtomicBool::new(false);
+        let budget = crate::find::Budget::new(&no);
         for e in &corpus {
-            crate::find::search_entry(&m, e, &mut out, usize::MAX);
+            crate::find::search_entry(&m, e, &mut out, usize::MAX, &budget);
         }
         alone.push(t.elapsed());
         frames.push(frame(cx));
@@ -623,4 +674,443 @@ fn find_bench(cx: &mut TestAppContext) {
     query(cx, w, &view, "quick");
     println!("find_bench lit {:?}: {}", "quick", count(cx, &view));
     line("scroll, every row lit, frames", &mut scroll(cx));
+}
+
+// Round 2 (Shady #157 R1): lifetimes, stale matches, the query's cost, the
+// bound's coverage, markdown reveals, the bar's place.
+
+/// The pane's searches from now on wait on a gate: each part one message,
+/// every part once the sender goes.
+fn gate(cx: &mut TestAppContext, view: &Entity<AppView>) -> async_channel::Sender<()> {
+    let (tx, rx) = async_channel::unbounded();
+    view.update(cx, |v, _| v.panes.cur.search.gate = Some(rx));
+    tx
+}
+
+/// `text` set as the query and searched for, the key's own work only: no
+/// part of the search has run, no frame drawn.
+fn typed(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, text: &str) {
+    cx.update_window(w, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let i = v.panes.cur.search.input.clone().expect("the field");
+            i.update(cx, |i, cx| i.set_value(text.to_string(), window, cx));
+            v.find_requery(cx);
+        })
+    })
+    .expect("the window");
+}
+
+/// A search still running when its list goes (another session shown,
+/// before any frame): retired there and then. Its parts, let through
+/// after, touch nothing in the list shown now: no match made current
+/// there, nothing opened, no scroll.
+#[gpui_kit::test]
+fn a_list_left_retires_its_search(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    press(cx, w, find_key());
+    let tx = gate(cx, &view);
+    typed(cx, w, &view, "cpu_ticks");
+    let cancel = view.read_with(cx, |v, _| v.panes.cur.search.job_cancel()).expect("its parts held");
+    // The next list's search held too, till the end.
+    let _next = gate(cx, &view);
+    let (client, retired) = view.update(cx, |v, _| {
+        let c = v.client.take();
+        let open = crate::app::Open::Attach { session_id: crate::demo::SID.into(), fallback: None, open: false };
+        v.open_tab(open, crate::tabs::Place::Current);
+        (c, cancel.load(std::sync::atomic::Ordering::Relaxed))
+    });
+    assert!(retired, "retired with its list, there and then (before any frame)");
+    cx.run_until_parked();
+    view.update(cx, |v, _| v.client = client);
+    let state = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            (
+                v.panes.cur.list.logical_scroll_top(),
+                v.panes.cur.list.is_following_tail(),
+                v.panes.cur.search.forced,
+                v.panes.cur.open_runs.len(),
+            )
+        })
+    };
+    let before = state(cx);
+    drop(tx);
+    cx.run_until_parked();
+    assert_eq!(current(cx, &view), None, "no match of the old list made current in this one");
+    assert_eq!(state(cx), before, "nothing opened, no scroll");
+}
+
+/// Nine panes (every id in use) at 1920 × 1080, a 3 × 3 grid, each
+/// showing the session.
+fn nine(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    use crate::split::Side;
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1920.), px(1080.)));
+    view.update(cx, |v, cx| {
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let session = view.read_with(cx, |v, _| v.model.tabs.current().and_then(|t| Some((t.session.clone()?, t.label.clone()))));
+    let split = |cx: &mut TestAppContext, at: crate::pane::PaneId, side: Side| -> crate::pane::PaneId {
+        let new = cx
+            .update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_at(at, Some(side), session.clone(), window, cx)))
+            .expect("the window")
+            .expect("it split");
+        wait(cx, w, view, 1000);
+        new
+    };
+    let a = view.read_with(cx, |v, _| v.panes.focused);
+    let b = split(cx, a, Side::Right);
+    let c = split(cx, b, Side::Right);
+    for top in [a, b, c] {
+        let mid = split(cx, top, Side::Down);
+        split(cx, mid, Side::Down);
+    }
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), crate::pane::PANES_MAX, "every id in use");
+}
+
+/// A pane closes while its search runs, and a split takes its id before
+/// the closed one is gone (every other id in use). The closed pane's parts
+/// never land in the new pane: its own search runs on, and lands.
+#[gpui_kit::test]
+fn a_closed_panes_search_never_lands_in_the_pane_given_its_id(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    nine(cx, w, &view);
+    let last = view.read_with(cx, |v, _| v.panes.focused);
+    press(cx, w, find_key());
+    let old = gate(cx, &view);
+    typed(cx, w, &view, "cpu_ticks");
+    let cancel = view.read_with(cx, |v, _| v.panes.cur.search.job_cancel()).expect("its parts held");
+    let fence = view.read_with(cx, |v, _| v.panes.cur.search.fence());
+    let (tx, rx) = async_channel::unbounded::<()>();
+    let (reused, retired) = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.in_pane(last, |v| v.close_pane());
+                let retired = cancel.load(std::sync::atomic::Ordering::Relaxed);
+                v.split_pane(None, window, cx);
+                let id = v.panes.focused;
+                v.in_pane(id, |v| {
+                    v.panes.cur.search.gate = Some(rx);
+                    v.find_open(window, cx);
+                    let i = v.panes.cur.search.input.clone().expect("the field");
+                    i.update(cx, |i, cx| i.set_value("cpu_ticks", window, cx));
+                    v.find_requery(cx);
+                });
+                (id, retired)
+            })
+        })
+        .expect("the window");
+    assert_eq!(reused, last, "the new pane has the closed one's id");
+    assert!(retired, "the closed pane's search retired as it closed");
+    let (token, job_gen, list_gen) = fence;
+    let owned = view.read_with(cx, |v, _| v.panes.get(last).is_some_and(|p| p.search.owns(token, job_gen, list_gen)));
+    assert!(!owned, "the new pane's find is not the closed one's: none of its callbacks acts there");
+    let held = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panes.get(last).is_some_and(|p| p.search.searching()));
+    assert!(held(cx), "the new pane's search held");
+    // The closed pane's parts go first, the new pane's still held.
+    drop(old);
+    cx.run_until_parked();
+    assert!(held(cx), "the new pane's search runs on");
+    drop(tx);
+    cx.run_until_parked();
+    assert!(!held(cx), "and lands");
+}
+
+/// A streaming reply ending in `foo`, whole word: one match. `bar` streams
+/// on: it is `foobar` now, and until it is searched again nothing shows the
+/// old match (no count, no light).
+#[gpui_kit::test]
+fn a_changed_entry_shows_no_match_it_no_longer_has(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let id = stream(cx, w, &view, "the word foo");
+    press(cx, w, find_key());
+    view.update(cx, |v, cx| v.find_flip(crate::find::Toggle::Word, cx));
+    query(cx, w, &view, "foo");
+    assert_eq!(total(cx, &view), 1);
+    heard(cx, w, &view, vec![llm(json!({"kind": "llm", "llm": "text", "text": "bar"}))]);
+    assert_eq!(total(cx, &view), 0, "the old match not counted");
+    assert_eq!(lit(cx, &view, id), vec![], "nor lit");
+    wait(cx, w, &view, 400);
+    assert_eq!(count(cx, &view), "No results");
+}
+
+/// The same, the search's part for `foo` held until `bar` has streamed: it
+/// is of the old text, and lands on nothing.
+#[gpui_kit::test]
+fn a_part_for_an_entry_that_changed_since_lands_on_nothing(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let id = stream(cx, w, &view, "the word foo");
+    press(cx, w, find_key());
+    view.update(cx, |v, cx| v.find_flip(crate::find::Toggle::Word, cx));
+    let tx = gate(cx, &view);
+    typed(cx, w, &view, "foo");
+    heard(cx, w, &view, vec![llm(json!({"kind": "llm", "llm": "text", "text": "bar"}))]);
+    drop(tx);
+    cx.run_until_parked();
+    assert_eq!(total(cx, &view), 0, "the part for the old text counts nothing");
+    assert_eq!(lit(cx, &view, id), vec![], "lights nothing");
+    assert_eq!(current(cx, &view), None, "and makes nothing current");
+}
+
+/// What item `id`'s body has lit.
+fn lit(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64) -> Vec<(std::ops::Range<usize>, bool)> {
+    view.read_with(cx, |v, _| v.panes.cur.search.marks_id(id).map(|m| m.of(crate::find::Slot::Body)).unwrap_or_default())
+}
+
+/// A turn streaming `text`: its reply's item id.
+fn stream(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, text: &str) -> u64 {
+    heard(
+        cx,
+        w,
+        view,
+        vec![
+            json!({"ev": "turn_started", "turn_baseline": 40, "trigger": "user", "user_text": "go"}),
+            llm(json!({"kind": "llm", "llm": "response_start"})),
+            llm(json!({"kind": "llm", "llm": "text", "text": text})),
+        ],
+    );
+    view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().last().map(|i| i.id).expect("the reply"))
+}
+
+/// A query past the bound is refused before it is read as a pattern (no
+/// search); a regex compiles off the UI thread (not as its key is
+/// handled); one nested past the parser's limit is said quietly.
+#[gpui_kit::test]
+fn an_overlong_query_is_refused_and_a_regex_compiles_off_the_ui_thread(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    press(cx, w, find_key());
+    let jobs = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panes.cur.search.jobs);
+    let j0 = jobs(cx);
+    typed(cx, w, &view, &"cpu ".repeat(1100));
+    cx.run_until_parked();
+    assert_eq!(count(cx, &view), "Query too long");
+    assert_eq!(jobs(cx), j0, "no search");
+    view.update(cx, |v, cx| v.find_flip(crate::find::Toggle::Regex, cx));
+    typed(cx, w, &view, "cpu_t[a-z]+");
+    let now = view.read_with(cx, |v, _| matches!(v.panes.cur.search.query, crate::find::Query::Ok(_) | crate::find::Query::Bad(_)));
+    assert!(!now, "not compiled as the key is handled");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    of(cx, &view, 3);
+    typed(cx, w, &view, &format!("{}a{}", "(".repeat(300), ")".repeat(300)));
+    cx.run_until_parked();
+    assert_eq!(count(cx, &view), "Invalid regex");
+}
+
+/// A search cancelled inside one long entry stops there, not once the
+/// entry is done: the regex crate's quadratic case (every match a word
+/// character touches, so whole word rejects it and the search goes on one
+/// character later), 400,000 characters on one line.
+#[test]
+fn a_search_cancelled_inside_a_long_entry_stops_there() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    let text: gpui_kit::SharedString = "A".repeat(400_000).into();
+    let e = std::sync::Arc::new(crate::find::Entry { id: 1, fields: vec![(crate::find::Slot::Body, text)], skip: None });
+    let opts = crate::find::Opts { case: false, word: true, regex: true };
+    let crate::find::Query::Ok(m) = crate::find::compile("(?-i:.*[^A-Z]|[A-Z])", opts) else { panic!("compiles") };
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = cancel.clone();
+    std::thread::spawn(move || {
+        let work: Vec<crate::find_view::Work> = vec![(0, e, None)];
+        let (mut at, mut room, read) = (0, crate::find::MAX_HITS, AtomicUsize::new(0));
+        let budget = crate::find::Budget::new(&stop);
+        let b = crate::find_view::chunk(&m, &work, &mut at, &mut room, &budget, &read);
+        let _ = tx.send(b.done);
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    cancel.store(true, Ordering::Relaxed);
+    assert!(rx.recv_timeout(Duration::from_secs(3)).is_ok(), "still searching 3 s after the cancel");
+}
+
+/// 10,001 matches in one message, one more in the next: the search stops at
+/// the bound, the next unsearched. The first loses its matches: the second
+/// is searched now there is room, as a whole search finds it.
+#[gpui_kit::test]
+fn matches_freed_under_the_bound_are_found_where_the_search_stopped(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    land(
+        cx,
+        w,
+        &view,
+        vec![
+            json!({"role": "user", "content": "qq ".repeat(10_001)}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "one more qq at the end"}]}),
+        ],
+    );
+    from_top(cx, w, &view);
+    press(cx, w, find_key());
+    query(cx, w, &view, "qq");
+    assert!(count(cx, &view).ends_with("of 10000+"), "{}", count(cx, &view));
+    let ix = view.read_with(cx, |v, _| {
+        v.model.lives[v.panes.cur.live].shown().items().iter().position(|i| i.text.starts_with("qq qq")).expect("the message")
+    });
+    view.update(cx, |v, cx| {
+        v.panes.cur.rows[ix].text = "nothing to see".into();
+        v.panes.cur.search.dirty_from(ix);
+        cx.notify();
+    });
+    wait(cx, w, &view, 400);
+    assert_eq!(total(cx, &view), 1, "the next message's match, searched now: {}", count(cx, &view));
+    assert!(!view.read_with(cx, |v, _| v.panes.cur.search.hits.capped), "under the bound");
+    query(cx, w, &view, "qq");
+    assert_eq!(total(cx, &view), 1, "as a whole search finds");
+    // And back over the bound: as a whole search finds.
+    let capped = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.panes.cur.search.hits.total, v.panes.cur.search.hits.capped));
+    view.update(cx, |v, cx| {
+        v.panes.cur.rows[ix].text = "qq ".repeat(10_001).into();
+        v.panes.cur.search.dirty_from(ix);
+        cx.notify();
+    });
+    wait(cx, w, &view, 400);
+    let grown = capped(cx);
+    assert_eq!(grown, (crate::find::MAX_HITS, true), "over the bound again");
+    query(cx, w, &view, "qq");
+    assert_eq!(capped(cx), grown, "as a whole search finds");
+}
+
+/// A reply of `n` paragraphs, one line each, `marker` in paragraph `at`.
+fn tall(n: usize, at: usize) -> String {
+    (0..n)
+        .map(|k| if k == at { "paragraph with the zebra marker".to_string() } else { format!("paragraph {k} of the tall answer") })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// A reply of `n` one-line paragraphs, `zebra marker` in paragraph `at`,
+/// landed (its row arrived, at its height): its item id and display row.
+fn tall_reply(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, n: usize, at: usize) -> (u64, usize) {
+    land(cx, w, view, vec![json!({"role": "assistant", "content": [{"type": "text", "text": tall(n, at)}]})]);
+    play(cx, w, view);
+    view.read_with(cx, |v, _| {
+        let id = v.model.lives[v.panes.cur.live].shown().items().last().expect("an item").id;
+        let ix = v.panes.cur.disp.iter().position(|d| d.id == id && !matches!(d.kind, Kind::Summary { .. } | Kind::Day)).expect("its row");
+        (id, ix)
+    })
+}
+
+/// The list at `offset` into row `ix`, not following the tail.
+fn scroll_into(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ix: usize, offset: f32) {
+    view.update(cx, |v, cx| {
+        v.panes.cur.list.pause_following_tail();
+        v.panes.cur.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(offset) });
+        cx.notify();
+    });
+    settle(cx, w, 8);
+}
+
+/// Row `ix`'s height as drawn.
+fn row_h(cx: &mut TestAppContext, view: &Entity<AppView>, ix: usize) -> f32 {
+    view.read_with(cx, |v, _| v.panes.cur.list.bounds_for_item(ix).map(|b| f32::from(b.size.height))).expect("drawn")
+}
+
+/// Where paragraph `k` of `n` of row `ix` is drawn (its middle, window y),
+/// read off the row's bounds under its gap (its paragraphs are alike).
+fn paragraph_y(cx: &mut TestAppContext, view: &Entity<AppView>, ix: usize, k: usize, n: usize) -> Option<f32> {
+    view.read_with(cx, |v, cx| {
+        let b = v.panes.cur.list.bounds_for_item(ix)?;
+        let gap = crate::turns::gap_of(v.panes.cur.disp[ix].gap, &crate::theme::metrics(cx));
+        Some(f32::from(b.top()) + gap + (f32::from(b.size.height) - gap) * (k as f32 + 0.5) / n as f32)
+    })
+}
+
+fn viewport(cx: &mut TestAppContext, view: &Entity<AppView>) -> (f32, f32) {
+    view.read_with(cx, |v, _| {
+        let vb = v.panes.cur.list.viewport_bounds();
+        (f32::from(vb.top()), f32::from(vb.bottom()))
+    })
+}
+
+/// A tall markdown reply whose top is on screen, its match far down: find
+/// shows it, then Esc. Its view is left asking to show the match (as a
+/// reveal find handed over and gave up would be: the kit carries one out
+/// over the frames after, and has no cancel). Nothing scrolls: a view's own
+/// reveal never reaches the list.
+#[gpui_kit::test]
+fn a_markdown_reveal_never_outlives_its_match(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let (id, ix) = tall_reply(cx, w, &view, 60, 55);
+    press(cx, w, find_key());
+    query(cx, w, &view, "zebra marker");
+    assert!(current(cx, &view).is_some(), "the match current");
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.find_close(window, cx))).expect("the window");
+    settle(cx, w, 8);
+    scroll_into(cx, w, &view, ix, 0.);
+    let at = top(cx, &view);
+    assert_eq!(at.item_ix, ix, "the reply's top on screen");
+    let md = view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id)).expect("its view");
+    let asked = md.update(cx, |v, cx| {
+        let rendered = v.rendered_text();
+        let start = rendered.source().find("zebra marker").expect("the match");
+        let r = rendered.range_for_source(start..start + 12).expect("its range");
+        v.reveal_range(r, cx).is_ok()
+    });
+    assert!(asked, "the view asks");
+    settle(cx, w, 8);
+    wait(cx, w, &view, 1200);
+    assert_eq!(top(cx, &view), at, "no scroll");
+}
+
+/// A match in the middle of a reply too long to parse at once (over 4 KiB)
+/// whose row is off screen, its view gone: its row comes into view and its
+/// parse lands after; the match's line is shown then.
+#[gpui_kit::test]
+fn a_markdown_match_is_shown_once_its_parse_lands(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let (id, ix) = tall_reply(cx, w, &view, 240, 120);
+    scroll_into(cx, w, &view, 0, 0.);
+    // Its view gone, as a row far off screen's goes.
+    view.update(cx, |v, _| v.panes.cur.texts.borrow_mut().clear());
+    assert!(view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id).is_none()), "no view");
+    assert!(!on_screen(cx, &view, id), "off screen");
+    press(cx, w, find_key());
+    typed(cx, w, &view, "zebra marker");
+    cx.run_until_parked();
+    // Its row in view, its parse pending; then it lands.
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    wait(cx, w, &view, 300);
+    let (lo, hi) = viewport(cx, &view);
+    let y = paragraph_y(cx, &view, ix, 120, 240).expect("the row on screen");
+    assert!(lo <= y && y <= hi, "the match's line shown: {y} in {lo}..{hi}");
+}
+
+/// A match in a markdown reply above the view: shown below the bar, never
+/// under it.
+#[gpui_kit::test]
+fn a_revealed_markdown_match_clears_the_bar(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let (_, ix) = tall_reply(cx, w, &view, 60, 20);
+    scroll_into(cx, w, &view, ix, 0.);
+    // Paragraph 45 at the view's top: the match above it.
+    let h = row_h(cx, &view, ix);
+    scroll_into(cx, w, &view, ix, h * 45. / 60.);
+    press(cx, w, find_key());
+    query(cx, w, &view, "zebra marker");
+    wait(cx, w, &view, 300);
+    let bar = VisualTestContext::from_window(w, cx).debug_bounds("find-bar 0").expect("the bar");
+    let (_, hi) = viewport(cx, &view);
+    let y = paragraph_y(cx, &view, ix, 20, 60).expect("the row on screen");
+    assert!(y > f32::from(bar.bottom()) && y < hi, "shown below the bar: {y}, the bar to {:?}", bar.bottom());
+}
+
+/// The bar leaves the rows' times uncovered: in a pane too narrow for
+/// the labels to hang (each time at its row's right end), it ends left of
+/// the column's times.
+#[gpui_kit::test]
+fn the_bar_leaves_the_rows_times_uncovered(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(900.), px(800.)));
+    settle(cx, w, 8);
+    assert!(!view.read_with(cx, |v, _| v.panes.cur.layout.hang), "the times at the rows' right ends");
+    press(cx, w, find_key());
+    let bar = VisualTestContext::from_window(w, cx).debug_bounds("find-bar 0").expect("the bar");
+    let (right, time) = view.read_with(cx, |v, cx| {
+        let vb = v.panes.cur.list.viewport_bounds();
+        let m = crate::theme::metrics(cx);
+        (f32::from(vb.right()) - v.panes.cur.layout.right, crate::turns::text_w(5, m.meta * 0.6))
+    });
+    assert!(f32::from(bar.right()) <= right - time, "the bar ends at {:?}, the time starts at {}", bar.right(), right - time);
 }

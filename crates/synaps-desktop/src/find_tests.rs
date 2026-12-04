@@ -3,10 +3,20 @@
 //! an entry that grew, the steps round the ends, and the bar's count.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use gpui_kit::SharedString;
 
-use super::{Entry, Found, Hit, Hits, Matcher, Opts, Query, Slot, compile, search_again, search_entry, status};
+use super::{
+    Budget, Ended, Entry, Found, Hit, Hits, MAX_QUERY, Matcher, Opts, Query, Slot, compile, search_again, search_entry, status, still_valid,
+};
+
+static NO: AtomicBool = AtomicBool::new(false);
+
+/// A search's whole budget, never cancelled.
+fn go() -> Budget<'static> {
+    Budget::new(&NO)
+}
 
 fn q(text: &str, o: Opts) -> Arc<Matcher> {
     match compile(text, o) {
@@ -17,7 +27,7 @@ fn q(text: &str, o: Opts) -> Arc<Matcher> {
 
 fn all(m: &Matcher, t: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    m.find_all(t, 0, &mut out, usize::MAX);
+    m.find_all(t, 0, &mut out, usize::MAX, &go());
     out.iter().map(|r| (r.start as usize, r.end as usize)).collect()
 }
 
@@ -85,15 +95,15 @@ fn matches_land_on_character_boundaries() {
 fn the_search_stops_at_its_room() {
     let m = q("a", PLAIN);
     let mut out = Vec::new();
-    assert!(m.find_all("aaaa", 0, &mut out, 2));
+    assert_eq!(m.find_all("aaaa", 0, &mut out, 2, &go()), Ended::Filled);
     assert_eq!(out.len(), 2);
     let e = entry(1, &[(Slot::Title, "aaa"), (Slot::Out, "aaa")]);
     let mut hits = Vec::new();
-    assert!(search_entry(&m, &e, &mut hits, 4));
+    assert_eq!(search_entry(&m, &e, &mut hits, 4, &go()), Ended::Filled);
     assert_eq!(hits.len(), 4);
     assert_eq!(hits[3], Hit { field: 1, range: 0..1 });
     let mut hits = Vec::new();
-    assert!(!search_entry(&m, &e, &mut hits, 7));
+    assert_eq!(search_entry(&m, &e, &mut hits, 7, &go()), Ended::Done);
     assert_eq!(hits.len(), 6);
 }
 
@@ -103,10 +113,10 @@ fn a_title_the_input_holds_is_counted_once() {
         entry(1, &[(Slot::Title, "cargo test -p relay"), (Slot::Input, "{\"command\":\"cargo test -p relay\"}"), (Slot::Out, "ok")]);
     e.skip = Some((1, 12..31));
     let mut hits = Vec::new();
-    search_entry(&q("cargo", PLAIN), &e, &mut hits, usize::MAX);
+    search_entry(&q("cargo", PLAIN), &e, &mut hits, usize::MAX, &go());
     assert_eq!(hits, vec![Hit { field: 0, range: 0..5 }]);
     let mut hits = Vec::new();
-    search_entry(&q("command", PLAIN), &e, &mut hits, usize::MAX);
+    search_entry(&q("command", PLAIN), &e, &mut hits, usize::MAX, &go());
     assert_eq!(hits, vec![Hit { field: 1, range: 2..9 }]);
 }
 
@@ -116,12 +126,12 @@ fn an_entry_that_grew_is_searched_from_its_last_line_and_finds_what_a_whole_sear
     let old = entry(7, &[(Slot::Body, "alpha delta\ngamma de")]);
     let new = entry(7, &[(Slot::Body, "alpha delta\ngamma delta delta\nepsilon delta")]);
     let mut was = Vec::new();
-    search_entry(&m, &old, &mut was, usize::MAX);
+    search_entry(&m, &old, &mut was, usize::MAX, &go());
     assert_eq!(was.len(), 1);
     let (mut again, mut whole) = (Vec::new(), Vec::new());
-    let (full, read) = search_again(&m, &old, &was, &new, &mut again, usize::MAX);
-    search_entry(&m, &new, &mut whole, usize::MAX);
-    assert!(!full);
+    let (full, read) = search_again(&m, &old, &was, &new, &mut again, usize::MAX, &go());
+    search_entry(&m, &new, &mut whole, usize::MAX, &go());
+    assert_eq!(full, Ended::Done);
     assert_eq!(again, whole);
     assert_eq!(again.len(), 4);
     // Read from the old last line's start: not the first line again.
@@ -134,10 +144,10 @@ fn a_word_the_stream_cut_is_judged_again_whole() {
     let old = entry(1, &[(Slot::Body, "x foo")]);
     let new = entry(1, &[(Slot::Body, "x foobar")]);
     let mut was = Vec::new();
-    search_entry(&m, &old, &mut was, usize::MAX);
+    search_entry(&m, &old, &mut was, usize::MAX, &go());
     assert_eq!(was.len(), 1);
     let mut again = Vec::new();
-    search_again(&m, &old, &was, &new, &mut again, usize::MAX);
+    search_again(&m, &old, &was, &new, &mut again, usize::MAX, &go());
     assert!(again.is_empty(), "{again:?}");
 }
 
@@ -147,9 +157,9 @@ fn a_regex_entry_that_grew_is_searched_whole() {
     let old = entry(1, &[(Slot::Body, "x\ny a")]);
     let new = entry(1, &[(Slot::Body, "x\ny a\nb")]);
     let mut was = Vec::new();
-    search_entry(&m, &old, &mut was, usize::MAX);
+    search_entry(&m, &old, &mut was, usize::MAX, &go());
     let mut again = Vec::new();
-    let (_, read) = search_again(&m, &old, &was, &new, &mut again, usize::MAX);
+    let (_, read) = search_again(&m, &old, &was, &new, &mut again, usize::MAX, &go());
     assert_eq!(read, new.fields[0].1.len());
     assert_eq!(again, vec![Hit { field: 0, range: 4..7 }]);
 }
@@ -168,9 +178,9 @@ fn the_same_strings_keep_their_matches_unread() {
     assert!(short("bob").same(&short("bob")));
     assert!(!short("bob").same(&short("bib")));
     let mut was = Vec::new();
-    search_entry(&m, &old, &mut was, usize::MAX);
+    search_entry(&m, &old, &mut was, usize::MAX, &go());
     let mut again = Vec::new();
-    let (_, read) = search_again(&m, &old, &was, &new, &mut again, usize::MAX);
+    let (_, read) = search_again(&m, &old, &was, &new, &mut again, usize::MAX, &go());
     assert_eq!((read, again), (0, was));
 }
 
@@ -225,4 +235,55 @@ fn the_count_reads_as_the_bar_says_it() {
     assert_eq!(status(&ok, 0, false, None, true).as_ref(), "Searching…");
     assert_eq!(status(&compile("(", REGEX), 0, false, None, false).as_ref(), "Invalid regex");
     assert_eq!(status(&compile("", PLAIN), 0, false, None, false).as_ref(), "");
+}
+
+/// A changed entry shows only the matches it still has until it is
+/// searched again: a grown field keeps those before its old last line (the
+/// last one may have run on: `foo` is `foobar` now); a replaced field, or a
+/// regex's changed field, none.
+#[test]
+fn a_changed_entry_keeps_only_the_matches_it_still_has() {
+    let m = q("foo", WORD);
+    let old = entry(1, &[(Slot::Body, "foo one\nthe word foo"), (Slot::Out, "foo")]);
+    let mut was = Vec::new();
+    search_entry(&m, &old, &mut was, usize::MAX, &go());
+    assert_eq!(was.len(), 3);
+    // The out field the same (short: known by its text), all of its matches.
+    let grown = entry(1, &[(Slot::Body, "foo one\nthe word foobar"), (Slot::Out, "foo")]);
+    assert_eq!(still_valid(&m, &old, &was, &grown), vec![was[0].clone(), was[2].clone()]);
+    let replaced = entry(1, &[(Slot::Body, "bar one\nthe word bar")]);
+    assert!(still_valid(&m, &old, &was, &replaced).is_empty());
+    let r = q("fo+", REGEX);
+    let mut was = Vec::new();
+    search_entry(&r, &old, &mut was, usize::MAX, &go());
+    let grown = entry(1, &[(Slot::Body, "foo one\nthe word foobar")]);
+    assert!(still_valid(&r, &old, &was, &grown).is_empty(), "a regex may cross a line end: none kept");
+}
+
+/// A query past [`MAX_QUERY`] is refused, said as such.
+#[test]
+fn a_query_past_the_bound_is_refused() {
+    assert!(matches!(compile(&"a".repeat(MAX_QUERY + 1), PLAIN), Query::Long));
+    assert!(matches!(compile(&"(".repeat(MAX_QUERY + 1), REGEX), Query::Long), "before it is parsed");
+    assert!(matches!(compile(&"a".repeat(MAX_QUERY), PLAIN), Query::Ok(_)));
+    assert_eq!(status(&Query::Long, 0, false, None, false).as_ref(), "Query too long");
+    assert_eq!(status(&Query::Compiling, 0, false, None, true).as_ref(), "Searching…");
+}
+
+/// A cancelled search stops at its next try; one whose time is up stops
+/// there too (`Spent`); a search in time ends.
+#[test]
+fn a_search_stops_at_a_cancel_or_its_time() {
+    let stop = AtomicBool::new(true);
+    let mut out = Vec::new();
+    assert_eq!(q("a", PLAIN).find_all("aaaa", 0, &mut out, usize::MAX, &Budget::new(&stop)), Ended::Cancelled);
+    assert!(out.is_empty());
+    let late = Budget::until(&NO, std::time::Instant::now());
+    assert_eq!(q("a", PLAIN).find_all("aaaa", 0, &mut out, usize::MAX, &late), Ended::Spent);
+    assert!(out.is_empty());
+    let e = entry(1, &[(Slot::Body, "aaaa")]);
+    let mut hits = Vec::new();
+    assert_eq!(search_entry(&q("a", PLAIN), &e, &mut hits, usize::MAX, &late), Ended::Spent);
+    assert_eq!(search_entry(&q("a", PLAIN), &e, &mut hits, usize::MAX, &go()), Ended::Done);
+    assert_eq!(hits.len(), 4);
 }

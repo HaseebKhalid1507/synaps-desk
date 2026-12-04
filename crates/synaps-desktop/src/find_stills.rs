@@ -114,6 +114,25 @@ fn status(cx: &mut HeadlessAppContext, view: &Entity<AppView>, name: &str) {
     eprintln!("STATUS {name}: {n}");
 }
 
+/// A tall reply (60 one-line paragraphs, `zebra marker` in the 20th)
+/// landed in the session's history, the list at its end.
+fn tall_reply(cx: &mut HeadlessAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    let text = (0..60)
+        .map(|k| if k == 20 { "paragraph with the zebra marker".to_string() } else { format!("paragraph {k} of the tall answer") })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    view.update(cx, |v, cx| {
+        let l = &v.model.lives[v.panes.cur.live];
+        let (seq, sid) = (l.attachment().expect("attached"), l.active.as_ref().expect("a session").session_id.clone());
+        let base_len = l.transcript.history_len();
+        let messages = vec![serde_json::json!({"role": "assistant", "content": [{"type": "text", "text": text}]})];
+        let update = synaps_client::HistoryUpdate::Append { base_len, messages };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, view);
+}
+
 #[test]
 fn find_stills() {
     let mut cx = app();
@@ -128,4 +147,11 @@ fn find_stills() {
         status(&mut cx, &view, name);
         shot(&mut cx, w, name);
     }
+    // A match in a markdown reply above the view, shown under the bar (and
+    // every still: the bar left of the rows' times, the labels inline in
+    // this 832-px pane).
+    tall_reply(&mut cx, w, &view);
+    find(&mut cx, w, &view, "zebra marker", false);
+    status(&mut cx, &view, "find-markdown-revealed");
+    shot(&mut cx, w, "find-markdown-revealed");
 }
