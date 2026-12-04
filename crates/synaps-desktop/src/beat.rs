@@ -78,7 +78,10 @@ impl Render for Shell {
         .size_0();
         let live = {
             let a = self.app.read(cx);
-            a.usage_live.clone().filter(|_| a.visible_on_screen(crate::tabs::Kind::Usage))
+            let usage = a.visible_on_screen(crate::tabs::Kind::Usage);
+            // Usage's effects paint only while its pane is on screen.
+            self.fx.usage.set_shown(usage);
+            a.usage_live.clone().filter(|_| usage)
         };
         let shell = div()
             .relative()

@@ -36,7 +36,7 @@ pub fn heat(empty: Hsla, full: Hsla, step: usize) -> Hsla {
     if step == 0 { fade(empty, 0.5) } else { fade(full, STEPS[(step - 1).min(4)]) }
 }
 
-/// The colours a chart paints with, and how far its data is revealed.
+/// The colours a chart paints with.
 #[derive(Clone, Copy)]
 pub struct Ink {
     pub series: [Hsla; 6],
@@ -57,7 +57,6 @@ pub struct Ink {
     /// brackets (`focus`).
     pub locked: Hsla,
     pub focus: Hsla,
-    pub reveal: Reveal,
 }
 
 /// The day the pointer is over or the one locked, on a plot (port spec
@@ -186,38 +185,96 @@ fn bar_x(a: &Area, col: f32, i: usize, bw: f32) -> f32 {
     (a.x + col * i as f32 + (col - bw) / 2.).round()
 }
 
-/// A chart's reveal on first open and on a range change (motion.md §6.8,
-/// Full only): bars grow from the baseline over `slow` `out`, column by
-/// column from the left (`stagger` 30, the whole sweep capped at 150).
-/// Grid, axes and figures are instant. Paint-only: nothing is laid out
-/// again.
+/// How far a chart's columns have grown (Ledger animated,
+/// `usage-animated/NOTES.md` #1 and #3): each column chases its height from
+/// nothing, τ [`GROW_TAU`], from when a front reaches it. The pane always
+/// paints a chart whole ([`Reveal::default`]); the beat layer paints it
+/// growing while Usage's effects run ([`crate::usage_fx`]). Grid, axes and
+/// figures are there at once.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Reveal {
-    /// When it began and the frame's time (none: shown whole).
-    pub at: Option<(Instant, Instant)>,
+    /// None: whole.
+    pub grow: Option<Grow>,
+}
+
+/// A chart growing: the frame's time, and when its front reaches a column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grow {
+    pub now: Instant,
+    pub gate: Gate,
+}
+
+/// When a front reaches a point `f` (0..1) of the chart's width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gate {
+    /// Across the chart from `t0`, `d` to its right edge (another range, a
+    /// band printed).
+    Across { t0: Instant, d: Duration },
+    /// The arrival: the band's front, from `t0`, across the band in `d` on
+    /// WRITE; the chart is `x0` to `x0 + xw` of the band's width.
+    Sweep { t0: Instant, d: Duration, x0: f32, xw: f32 },
+}
+
+/// A column's chase (the mock's: Spend's bars, 85 ms), and how near its
+/// height it is grown.
+pub const GROW_TAU: Duration = Duration::from_millis(85);
+const GROWN: f32 = 0.995;
+
+/// How long a column takes to grow from its gate: τ · ln(1 / (1 − grown)).
+pub fn settle() -> Duration {
+    GROW_TAU.mul_f32((1. / (1. - GROWN)).ln())
+}
+
+/// WRITE's inverse: the time (0..1) it reaches `y` (bisection, as the mock).
+pub fn write_inv(y: f32) -> f32 {
+    let (mut lo, mut hi) = (0f32, 1f32);
+    for _ in 0..18 {
+        let m = (lo + hi) / 2.;
+        if crate::motion::ease::WRITE.sample(m) < y {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    (lo + hi) / 2.
+}
+
+impl Gate {
+    pub fn at(&self, f: f32) -> Instant {
+        let f = f.clamp(0., 1.);
+        match *self {
+            Gate::Across { t0, d } => t0 + d.mul_f32(f),
+            Gate::Sweep { t0, d, x0, xw } => t0 + d.mul_f32(write_inv((x0 + xw * f).clamp(0., 1.))),
+        }
+    }
 }
 
 impl Reveal {
-    /// The whole reveal: the last column's start plus `slow`.
-    pub const SPAN: Duration =
-        Duration::from_millis(crate::motion::SLOW.as_millis() as u64 + crate::motion::STAGGER_CAP.as_millis() as u64);
-
     /// Column `i` of `n`'s drawn height (0..1).
     pub fn column(&self, i: usize, n: usize) -> f32 {
-        let Some((at, now)) = self.at else { return 1. };
-        let delay = if n > 1 {
-            (crate::motion::STAGGER * i as u32).min(crate::motion::STAGGER_CAP.mul_f32(i as f32 / (n - 1) as f32))
-        } else {
-            Duration::ZERO
-        };
-        let t = now.saturating_duration_since(at + delay).as_secs_f32() / crate::motion::SLOW.as_secs_f32();
-        crate::motion::ease::OUT.sample(t.clamp(0., 1.))
+        self.at((i as f32 + 0.5) / n.max(1) as f32)
     }
 
-    /// The sweep's own progress (its first column's, 0..1).
+    /// How grown the point `f` of the width is.
+    pub fn at(&self, f: f32) -> f32 {
+        let Some(g) = self.grow else { return 1. };
+        let gate = g.gate.at(f);
+        if g.now < gate {
+            return 0.;
+        }
+        let k = 1. - (-g.now.duration_since(gate).as_secs_f32() / GROW_TAU.as_secs_f32()).exp();
+        if k >= GROWN { 1. } else { k }
+    }
+
+    /// Its least grown column's height (the right edge's; tests).
     #[cfg(test)]
-    pub fn line(&self) -> f32 {
-        self.column(0, 1)
+    pub fn least(&self) -> f32 {
+        self.at(1.)
+    }
+
+    /// When every column is grown (none: whole already).
+    pub fn done_at(&self) -> Option<Instant> {
+        self.grow.map(|g| g.gate.at(1.) + settle())
     }
 }
 
@@ -479,14 +536,43 @@ pub fn plot(quads: impl Fn(Area) -> Vec<Quad> + 'static, ink: Ink, spot: Option<
             if let Some(s) = &spot {
                 s.set(Some(b));
             }
-            for q in quads(Area::of(b)) {
-                if q.w > 0. && q.h > 0. {
-                    window.paint_quad(fill(Bounds::new(point(px(q.x), px(q.y)), size(px(q.w), px(q.h))), color(&ink, &q)));
-                }
-            }
+            paint_quads(window, &ink, quads(Area::of(b)));
         },
     )
     .size_full()
+}
+
+/// A plot whose columns grow (Spend, Tokens, Cache, Latency): painted
+/// whole, and recorded for the beat layer (in `band`), which paints it
+/// growing while Usage's effects run ([`crate::usage_fx`]).
+pub fn grown(
+    quads: impl Fn(Area, Reveal) -> Vec<Quad> + 'static,
+    ink: Ink,
+    spot: Option<Spot>,
+    fx: Rc<crate::motion::Motion>,
+    band: crate::usage::Band,
+) -> impl IntoElement {
+    let quads: Rc<dyn Fn(Area, Reveal) -> Vec<Quad>> = Rc::new(quads);
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            if let Some(s) = &spot {
+                s.set(Some(b));
+            }
+            fx.usage.chart(band, b, window.content_mask(), quads.clone(), ink);
+            paint_quads(window, &ink, quads(Area::of(b), Reveal::default()));
+        },
+    )
+    .size_full()
+}
+
+/// `quads` painted in `ink`.
+pub fn paint_quads(window: &mut Window, ink: &Ink, quads: Vec<Quad>) {
+    for q in quads {
+        if q.w > 0. && q.h > 0. {
+            window.paint_quad(fill(Bounds::new(point(px(q.x), px(q.y)), size(px(q.w), px(q.h))), color(ink, &q)));
+        }
+    }
 }
 
 /// Budget's pace plot's height (px).
@@ -687,19 +773,28 @@ pub fn plot_expiry(a: Area, lit: Option<usize>, hot: bool) -> Vec<Quad> {
         .collect()
 }
 
-/// [`plot`] of [`plot_bars`].
-pub fn bars(s: Arc<Stack>, ink: Ink, sc: BarScale, mark: Option<DayMark>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
-    let reveal = ink.reveal;
-    plot(move |a| plot_bars(a, &s, &sc, mark, request_ix, reveal), ink, Some(spot))
+/// [`grown`] of [`plot_bars`].
+#[allow(clippy::too_many_arguments)]
+pub fn bars(
+    s: Arc<Stack>,
+    ink: Ink,
+    sc: BarScale,
+    mark: Option<DayMark>,
+    request_ix: Option<usize>,
+    spot: Spot,
+    fx: Rc<crate::motion::Motion>,
+    band: crate::usage::Band,
+) -> impl IntoElement {
+    grown(move |a, r| plot_bars(a, &s, &sc, mark, request_ix, r), ink, Some(spot), fx, band)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::{
-        Area, BarScale, DayMark, LANE_GAP, Pen, Quad, Reveal, STEPS, Scale, bar_w, day_box, fade, heat, lane_h, plot_bars, plot_density,
-        plot_expiry, plot_lanes, plot_miss, plot_tape, plot_whisk,
+        Area, BarScale, DayMark, Gate, Grow, LANE_GAP, Pen, Quad, Reveal, STEPS, Scale, bar_w, day_box, fade, heat, lane_h, plot_bars,
+        plot_density, plot_expiry, plot_lanes, plot_miss, plot_tape, plot_whisk, settle, write_inv,
     };
     use crate::usage::{Density, Line, Mark, Stack};
 
@@ -936,9 +1031,47 @@ mod tests {
     fn the_reveal_starts_from_nothing() {
         let s = stack(vec![vec![Some(1.); 4]]);
         let t = Instant::now();
-        let qs = plot_bars(A, &s, &sc(&s, &[]), None, None, Reveal { at: Some((t, t)) });
+        let grow = Grow { now: t, gate: Gate::Across { t0: t, d: Duration::from_millis(340) } };
+        let qs = plot_bars(A, &s, &sc(&s, &[]), None, None, Reveal { grow: Some(grow) });
         assert!(of(&qs, Pen::Series(0)).is_empty(), "at its start nothing has grown");
         assert_eq!(of(&qs, Pen::Grid).len(), 1, "the baseline is there at once");
+    }
+
+    /// Across (another range, NOTES #3): a column's gate is its centre's
+    /// share of 340 ms; from it the column chases its height, τ 85 ms,
+    /// whole once 99.5 % there (τ · ln 200, 450 ms).
+    #[test]
+    fn a_column_chases_from_its_gate() {
+        let t = Instant::now();
+        let ms = |m: u64| Duration::from_millis(m);
+        let at = |now: Instant| Reveal { grow: Some(Grow { now, gate: Gate::Across { t0: t, d: ms(340) } }) };
+        // Column 1 of 4: its centre at 3/8, its gate 127.5 ms in.
+        assert_eq!(at(t + ms(127)).column(1, 4), 0., "before its gate");
+        let k = at(t + Duration::from_micros(127_500 + 85_000)).column(1, 4);
+        assert!((k - (1. - (-1f32).exp())).abs() < 1e-3, "one τ after its gate: 1 − 1/e ({k})");
+        assert_eq!(at(t + ms(128 + 451)).column(1, 4), 1., "whole by τ · ln 200");
+        assert!((settle().as_secs_f32() - 0.085 * 200f32.ln()).abs() < 1e-4);
+        assert_eq!(at(t).done_at(), Some(t + ms(340) + settle()), "done when the last column is");
+        assert_eq!(Reveal::default().column(3, 4), 1., "no reveal: whole");
+        assert_eq!(Reveal::default().done_at(), None);
+    }
+
+    /// The sweep (NOTES #1): the front crosses the band on WRITE; a chart
+    /// from `x0` to `x0 + xw` of the band is reached as the front gets there.
+    #[test]
+    fn the_sweep_reaches_a_column_with_the_front() {
+        let t = Instant::now();
+        let d = Duration::from_millis(440);
+        let g = Gate::Sweep { t0: t, d, x0: 0.25, xw: 0.5 };
+        // The chart's middle is the band's middle: the front reaches it when
+        // WRITE says it is halfway.
+        let half = g.at(0.5).duration_since(t).as_secs_f32() / d.as_secs_f32();
+        assert!((crate::motion::ease::WRITE.sample(half) - 0.5).abs() < 1e-3, "at half the band: {half}");
+        assert_eq!(g.at(0.), t + d.mul_f32(write_inv(0.25)), "its left edge at a quarter of the band");
+        assert!(g.at(1.) <= t + d, "within the band's sweep");
+        for y in [0.1f32, 0.5, 0.9] {
+            assert!((crate::motion::ease::WRITE.sample(write_inv(y)) - y).abs() < 1e-4, "WRITE's inverse at {y}");
+        }
     }
 
     /// No paths: every chart is quads (port spec §5 step 1). The Usage

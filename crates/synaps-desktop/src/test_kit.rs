@@ -105,6 +105,8 @@ mod settings_theme_ui_tests;
 #[cfg(unix)]
 #[path = "telemetry_ui_tests.rs"]
 mod telemetry_ui_tests;
+#[path = "usage_fx_tests.rs"]
+mod usage_fx_tests;
 #[path = "usage_ui_tests.rs"]
 mod usage_ui_tests;
 #[path = "walk_tests.rs"]
@@ -167,6 +169,20 @@ fn open_with(
     wait(cx, window, &view, 1000);
     (window, view, events)
 }
+/// Before a test opens another window in its `App`: the launch's theme
+/// at text step `text`, at once, as the app's start applies it (no scheme
+/// before it, so no cross-fade), so [`open_with`]'s is no change. Else
+/// that window cross-fades from the theme the last one left, on clocks
+/// that never pass the fade's start (each test window's is its own, and
+/// stopped). The first window: nothing yet to forget.
+pub(super) fn launch_theme(cx: &mut gpui_kit::App, text: u8) {
+    if cx.has_global::<crate::theme::Scheme>() {
+        cx.remove_global::<crate::theme::Scheme>();
+        let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
+        crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
+    }
+}
+
 /// The test's two clocks on to `at` (an instant of `view`'s motion clock)
 /// together, timer by timer: the executor's walked to each timer due on
 /// the way, the motion clock set to that instant before what fires there
