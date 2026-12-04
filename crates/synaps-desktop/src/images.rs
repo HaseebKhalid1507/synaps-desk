@@ -886,7 +886,7 @@ mod tests {
 
     use super::{
         Decoded, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, What, b64, b64_encode, decode, fit, head,
-        head_b64, size_words, strip, summary,
+        head_b64, size_words, slots, strip, summary,
     };
 
     fn png(w: u32, h: u32) -> Vec<u8> {
@@ -1116,6 +1116,24 @@ mod tests {
         s.landed_full(8, Ok(fake(8, 8)), false);
         assert!(s.full(8).0.is_none());
         assert_eq!(s.take_gone().len(), 1);
+    }
+
+    #[test]
+    fn an_image_is_named_by_its_path_else_its_tool() {
+        use serde_json::json;
+        let shot = png(4, 3);
+        let img = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_encode(&shot)}});
+        let mut t = synaps_client::transcript::Transcript::new();
+        t.apply_history(&[
+            json!({"role": "user", "content": [img.clone(), {"type": "text", "text": "this"}]}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "s", "name": "screenshot", "input": {"url": "http://x"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "s", "content": [img]}]}),
+        ]);
+        let names: Vec<String> = t.items().iter().filter_map(|i| slots(i, "")).map(|s| s[0].name.to_string()).collect();
+        assert_eq!(names, ["attached", "screenshot"], "no path: its tool, never its arguments");
+        let tool = t.items().iter().find(|i| i.tool.is_some()).unwrap();
+        let named = slots(tool, "~/w/a.png").unwrap();
+        assert_eq!(named[0].caption.to_string(), format!("4×3 · {} · ~/w/a.png", size_words(shot.len() as u64)));
     }
 
     #[test]

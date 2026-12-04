@@ -996,8 +996,9 @@ fn ask_open() -> Vec<Value> {
     out
 }
 
-/// A picture of a dashboard, `w` × `h`, as a PNG: flat panels (so it
-/// compresses as a screenshot does), its grid and accent by `seed`.
+/// A picture of a dashboard, `w` × `h` (any size from 1 × 1), as a PNG:
+/// flat panels (so it compresses as a screenshot does), its grid and
+/// accent by `seed`; too small for its cards, its ground.
 pub(crate) fn picture(w: u32, h: u32, seed: u32) -> Vec<u8> {
     let hues: [[u8; 3]; 4] = [[94, 129, 172], [163, 190, 140], [208, 135, 112], [180, 142, 173]];
     let acc = hues[seed as usize % hues.len()];
@@ -1092,6 +1093,17 @@ mod tests {
     use crate::model::{ConnState, Effect, Model};
     use crate::rail::State;
     use crate::subagents::Status;
+
+    /// The demo's pictures are any size (the tests draw small ones): each
+    /// a PNG of just that size.
+    #[test]
+    fn a_picture_of_any_size() {
+        for (w, h) in [(1, 1), (4, 3), (23, 2), (40, 30), (3000, 7), (7, 3000), (1280, 720)] {
+            let png = picture(w, h, w + h);
+            let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+            assert_eq!((img.width(), img.height()), (w, h));
+        }
+    }
 
     #[test]
     fn rfc3339_formats_and_round_trips() {
