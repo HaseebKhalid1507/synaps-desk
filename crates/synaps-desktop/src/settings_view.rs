@@ -354,9 +354,12 @@ pub(crate) struct SettingsView {
     /// A row's guess in the form last drawn ([`Geo::row_guess`]).
     row: Cell<f32>,
     /// Exact colour…'s reveal ([`SettingsView::reveal_field`]): the
-    /// passes left (0: none), and where the field being edited was laid
-    /// out in this frame (its own prepaint sets it).
+    /// passes left (0: none), the row's item, whether a frame of its drew
+    /// no field (the field's focus lost with it), and where the field being
+    /// edited was laid out in this frame (its own prepaint sets it).
     reveal: Cell<u8>,
+    reveal_row: Cell<usize>,
+    reveal_lost: Cell<bool>,
     pub(crate) field_at: Cell<Option<Bounds<Pixels>>>,
     /// Tests: each row's help as it was last drawn, its text and its hit
     /// runs, by key; kept once a test asks (`Some`).
@@ -445,6 +448,8 @@ impl SettingsView {
             hint: Cell::new((0., f32::NAN)),
             row: Cell::new(88.),
             reveal: Cell::new(0),
+            reveal_row: Cell::new(usize::MAX),
+            reveal_lost: Cell::new(false),
             field_at: Cell::new(None),
             #[cfg(test)]
             helps: RefCell::default(),
@@ -558,26 +563,36 @@ impl SettingsView {
     /// the Ledger's [`crate::usage::reveal`], #147 Round 3). GPUI's own
     /// autoscroll for a newly focused input knows nothing of the band: it
     /// can leave the field under it (a tall row closing above Accent, in a
-    /// short window). A few passes at most, each in a frame of its own.
-    /// `true`: the list moved, to be drawn again.
-    fn reveal_field(&self) -> bool {
+    /// short window). Its row not laid out, the row brought in from this
+    /// layout first (Shady #151 R3-01). A few passes at most, each in a
+    /// frame of its own. Says whether the list moved, to be drawn again,
+    /// and whether the field, laid out after a frame that drew none, is to
+    /// be focused again: an input a frame doesn't draw loses its focus to
+    /// the app's (`app.rs`' focus-lost fallback).
+    fn reveal_field(&self) -> (bool, bool) {
         let left = self.reveal.get();
         if left == 0 {
-            return false;
+            return (false, false);
         }
         self.reveal.set(left - 1);
         let view = self.list.viewport_bounds();
-        // The field is laid out in the frame Exact colour… draws: its
-        // handler brings the row in on every route (a list never drawn or
-        // narrowed, far either way, a tall row closing above it, a find or
-        // scope cleared, a jump stopped: `exact_enter`'s first assertion).
-        // Not laid out, there is nothing to measure.
+        // Not laid out: the row past this layout's view and overdraw. Its
+        // handler's scroll was reckoned in the view the list last laid out,
+        // which needn't be this one: Settings hidden behind another tab
+        // while the window was resized lays out at the new size only now
+        // (Shady #151 R3-01). The row brought in from this layout, its
+        // field measured in the next.
         let Some(at) = self.field_at.take() else {
             #[cfg(test)]
             REVEAL_MISSED.set(REVEAL_MISSED.get() + 1);
-            self.reveal.set(0);
-            return false;
+            self.reveal_lost.set(true);
+            let ix = self.reveal_row.get();
+            if ix < self.list.item_count() {
+                self.list.scroll_to_reveal_item(ix);
+            }
+            return (left > 1, false);
         };
+        let refocus = self.reveal_lost.replace(false);
         // From the view's top, under the band (where it pins), and its
         // height there.
         let band = if band_pins(f32::from(view.size.height)) { BAND } else { 0. };
@@ -587,10 +602,10 @@ impl SettingsView {
         let by = if top < 0. { top } else { (bottom - room).max(0.).min(top) };
         if by.abs() < 0.5 {
             self.reveal.set(0);
-            return false;
+            return (false, refocus);
         }
         self.list.scroll_by(px(by));
-        true
+        (true, refocus)
     }
 
     /// A jump stopped on its way (the wheel, the bar, its items changed):
@@ -661,6 +676,8 @@ impl SettingsView {
             hint: _,
             row: _,
             reveal: _,
+            reveal_row: _,
+            reveal_lost: _,
             field_at: _,
             helps: _,
         } = self;
@@ -1365,12 +1382,13 @@ impl AppView {
 
     /// A row opened, or closed when it was the open one. Theme's opened,
     /// by any route (its value button, its words, a control's button):
-    /// what each entry of its grid paints, read now (Shady #151 R2-02).
+    /// what each entry of its grid paints, read now (Shady #151 R2-02), off
+    /// the UI thread (R3-02).
     pub(crate) fn settings_open(&mut self, slot: Slot, cx: &mut Context<Self>) {
         let v = self.settings.view();
         v.open = if v.open == Some(slot) { None } else { Some(slot) };
         if v.open == Some(slot) && slot.row == app_row(AppKey::Theme) {
-            self.read_theme_choices();
+            self.read_theme_choices(cx);
         }
         self.views_changed(cx);
     }
@@ -1407,6 +1425,8 @@ impl AppView {
         if let Some(ix) = row {
             v.list.scroll_to_reveal_item(ix);
             v.field_at.set(None);
+            v.reveal_row.set(ix);
+            v.reveal_lost.set(false);
             v.reveal.set(REVEAL_PASSES);
         }
         self.settings_edit(Edit::Accent, window, cx);
@@ -1942,13 +1962,22 @@ impl AppView {
             canvas(
                 move |_, window, cx| {
                     let Some(app) = weak.upgrade() else { return };
+                    let mut refocus = false;
                     if let Some(v) = app.read(cx).settings.view.borrow().as_ref() {
                         let changed = v.room_after_layout();
                         v.hint(Some(f32::from(v.list.viewport_bounds().size.width)));
-                        let moved = v.reveal_field();
+                        let (moved, again) = v.reveal_field();
+                        refocus = again;
                         if changed || moved {
                             window.request_animation_frame();
                         }
+                    }
+                    // Exact colour…'s field, laid out after a frame that drew
+                    // none: its focus back, as this frame ends (Shady #151
+                    // R3-01).
+                    if refocus {
+                        let input = app.read(cx).settings_input.clone();
+                        window.defer(cx, move |window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
                     }
                 },
                 |_, _, _, _| {},
@@ -3540,7 +3569,7 @@ impl AppView {
         if let Some(s) = slot {
             self.settings.view().open = Some(s);
             if s.row == app_row(AppKey::Theme) {
-                self.read_theme_choices();
+                self.read_theme_choices(cx);
             }
         }
         self.views_changed(cx);

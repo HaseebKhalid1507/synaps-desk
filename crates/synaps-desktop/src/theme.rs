@@ -468,7 +468,8 @@ pub fn parse_theme_file(text: &str) -> Raw {
     raw
 }
 
-/// The most of a theme or config file read: 64 KiB.
+/// The most of a theme or config file read: 64 KiB. A theme is a few
+/// dozen lines; a longer file is not read at all (Shady #151 R3-02).
 pub const FILE_CAP: u64 = 64 * 1024;
 
 /// A theme or config file not read, and why.
@@ -501,15 +502,117 @@ impl Unread {
     }
 }
 
-/// What reads a theme or config file: [`read_bounded`], or a test's.
+/// What reads a theme or config file: [`read_bounded`], [`FileCache::read`]
+/// over it, or a test's.
 pub type Read<'a> = &'a mut dyn FnMut(&Path) -> Result<String, Unread>;
 
-/// A theme or config file's text.
+/// A theme or config file's text, read so that no file can stall whoever
+/// reads it (Shady #151 R3-02): its metadata first, and only a regular file
+/// is opened (a FIFO with no writer, a device or a socket can hold an open
+/// or a read for ever); opened without blocking and checked again as
+/// opened (it may have been swapped since); at most [`FILE_CAP`] bytes, in
+/// UTF-8. Anything else is not read, and says why ([`Unread`]).
 pub fn read_bounded(path: &Path) -> Result<String, Unread> {
-    std::fs::read_to_string(path).map_err(|e| Unread::of(&e))
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).map_err(|e| Unread::of(&e))?;
+    if !meta.is_file() {
+        return Err(Unread::Special);
+    }
+    if meta.len() > FILE_CAP {
+        return Err(Unread::TooBig);
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = open.open(path).map_err(|e| Unread::of(&e))?;
+    if !file.metadata().map_err(|e| Unread::of(&e))?.is_file() {
+        return Err(Unread::Special);
+    }
+    let mut bytes = Vec::new();
+    file.take(FILE_CAP + 1).read_to_end(&mut bytes).map_err(|e| Unread::of(&e))?;
+    if bytes.len() as u64 > FILE_CAP {
+        return Err(Unread::TooBig);
+    }
+    String::from_utf8(bytes).map_err(|_| Unread::Failed("not UTF-8".into()))
+}
+
+/// Theme and config files read, by path: each one's text as its
+/// modification time and length were when read (Shady #151 R3-02). A read
+/// asks the file's metadata, and reads it again only when either moved.
+/// A file whose mtime is not [`RACY`] older than its reading is never kept:
+/// rewritten that soon, to the same length, its mtime may not move (a
+/// coarse clock, a 2 s file system).
+#[derive(Default)]
+pub struct FileCache(std::collections::HashMap<PathBuf, (std::time::SystemTime, u64, String)>);
+
+/// How much older than its reading a file's mtime is, to be kept.
+pub const RACY: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl FileCache {
+    /// `path`'s text: what was kept, while its mtime and length are as
+    /// they were; else read by `read` ([`read_bounded`], which takes only
+    /// a regular file of at most [`FILE_CAP`]), and kept unless racy.
+    pub fn read(&mut self, path: &Path, read: &dyn Fn(&Path) -> Result<String, Unread>) -> Result<String, Unread> {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.0.remove(path);
+                return Err(Unread::of(&e));
+            }
+        };
+        let stamp = meta.modified().ok().map(|t| (t, meta.len()));
+        if let (Some((t, n)), Some((kt, kn, text))) = (stamp, self.0.get(path))
+            && (t, n) == (*kt, *kn)
+        {
+            return Ok(text.clone());
+        }
+        self.0.remove(path);
+        let text = read(path)?;
+        if let Some((t, n)) = stamp
+            && t.checked_add(RACY).is_some_and(|t| t < std::time::SystemTime::now())
+        {
+            self.0.insert(path.to_path_buf(), (t, n, text.clone()));
+        }
+        Ok(text)
+    }
+}
+
+/// What the theme pickers' entries paint if chosen, read together
+/// ([`resolve_choices`]): each of the 20 by [`lookup`], Follow the Synaps
+/// config by [`follow_config`]; and what that reading skipped, and why.
+#[derive(Clone, Debug)]
+pub struct Choices {
+    pub named: [Raw; palettes::THEMES.len()],
+    pub follow: (String, Raw),
+    pub skipped: Vec<String>,
+}
+
+/// [`Choices`] read now, through `cache` and `read` (off the UI thread:
+/// `AppView::read_theme_choices`). A file not read is as if not there.
+pub fn resolve_choices(
+    base: &Path,
+    profile: Option<&str>,
+    env: Option<&str>,
+    cache: &mut FileCache,
+    read: &dyn Fn(&Path) -> Result<String, Unread>,
+) -> Choices {
+    let mut via = |p: &Path| cache.read(p, read);
+    let mut skipped = Vec::new();
+    let named = palettes::THEMES.map(|(name, raw)| lookup_in(name, Some(base), &mut via, &mut skipped).unwrap_or(raw));
+    let mut notes = Vec::new();
+    let (name, raw, _, _) = follow_config_in(env, base, profile, &mut via, &mut notes);
+    for n in notes {
+        if !skipped.contains(&n) {
+            skipped.push(n);
+        }
+    }
+    Choices { named, follow: (name, raw), skipped }
 }
 
 /// The theme a name stands for: `<base>/themes/<name>`, else a built-in.
+/// Its file is read by [`read_bounded`]: one not read (a FIFO, longer than
+/// 64 KiB) is as if not there.
 pub fn lookup(name: &str, base: Option<&Path>) -> Option<Raw> {
     lookup_in(name, base, &mut read_bounded, &mut Vec::new())
 }
@@ -534,7 +637,7 @@ pub const THEME_FILE: &str = "theme file";
 /// `#` lines skipped) whose value, only trimmed, `resolve` finds; no quote
 /// or comment stripping, so `theme = "nord"` names no theme there either.
 /// Also the values it skipped, to report.
-pub fn config_theme(config: &str, resolve: impl Fn(&str) -> Option<Raw>) -> (Option<(String, Raw)>, Vec<String>) {
+pub fn config_theme(config: &str, mut resolve: impl FnMut(&str) -> Option<Raw>) -> (Option<(String, Raw)>, Vec<String>) {
     let mut skipped = Vec::new();
     for line in config.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let Some((_, val)) = line.split_once('=').filter(|(k, _)| k.trim() == "theme") else { continue };
@@ -559,14 +662,31 @@ pub fn read_path(base: &Path, profile: Option<&str>, name: &str) -> PathBuf {
 /// The theme the Synaps TUI shows for this profile after `$SYNAPS_THEME`,
 /// found as it finds it: a `theme` file (`<base>[/<profile>]/theme`, a
 /// palette over everything else), else [`config_theme`] of the config
-/// (names: `<base>/themes/<name>`, else a built-in). Read when called.
+/// (names: `<base>/themes/<name>`, else a built-in). Read when called, by
+/// [`read_bounded`]: a file not read is as if not there, and why is said
+/// after what it skipped.
 pub fn synaps_theme(base: &Path, profile: Option<&str>) -> (Option<(String, Raw)>, Vec<String>) {
+    let mut notes = Vec::new();
+    let (found, mut skipped) = synaps_theme_in(base, profile, &mut read_bounded, &mut notes);
+    skipped.extend(notes);
+    (found, skipped)
+}
+
+/// [`synaps_theme`], its files read by `read`, the ones it couldn't noted.
+pub fn synaps_theme_in(base: &Path, profile: Option<&str>, read: Read, notes: &mut Vec<String>) -> (Option<(String, Raw)>, Vec<String>) {
     let file = read_path(base, profile, "theme");
     if file.exists() {
-        return (Some((THEME_FILE.to_string(), parse_theme_file(&std::fs::read_to_string(&file).unwrap_or_default()))), Vec::new());
+        match read(&file) {
+            Ok(text) => return (Some((THEME_FILE.to_string(), parse_theme_file(&text))), Vec::new()),
+            Err(e) => notes.extend(e.why(&file)),
+        }
     }
-    let config = std::fs::read_to_string(read_path(base, profile, "config")).unwrap_or_default();
-    config_theme(&config, |name| lookup(name, Some(base)))
+    let path = read_path(base, profile, "config");
+    let config = read(&path).unwrap_or_else(|e| {
+        notes.extend(e.why(&path));
+        String::new()
+    });
+    config_theme(&config, |name| lookup_in(name, Some(base), &mut *read, notes))
 }
 
 /// The first of `flag`, `env`, `settings` that names a theme, else the
@@ -579,10 +699,26 @@ pub fn resolve_theme(
     config: Option<(String, Raw)>,
     base: Option<&Path>,
 ) -> (String, Raw, Source, Vec<String>) {
+    let mut notes = Vec::new();
+    let (name, raw, src, mut warnings) = resolve_theme_in(flag, env, settings, config, base, &mut read_bounded, &mut notes);
+    warnings.extend(notes);
+    (name, raw, src, warnings)
+}
+
+/// [`resolve_theme`], its files read by `read`, the ones it couldn't noted.
+pub fn resolve_theme_in(
+    flag: Option<&str>,
+    env: Option<&str>,
+    settings: Option<&str>,
+    config: Option<(String, Raw)>,
+    base: Option<&Path>,
+    read: Read,
+    notes: &mut Vec<String>,
+) -> (String, Raw, Source, Vec<String>) {
     let mut warnings = Vec::new();
     for (v, src, what) in [(flag, Source::Flag, "--theme"), (env, Source::Env, ENV_THEME), (settings, Source::Settings, "settings theme")] {
         let Some(v) = v else { continue };
-        match lookup(v, base) {
+        match lookup_in(v, base, &mut *read, notes) {
             Some(raw) => return (v.trim().to_string(), raw, src, warnings),
             None => warnings.push(format!("{what}: '{}' is not a theme; ignored", v.chars().take(40).collect::<String>())),
         }
@@ -612,7 +748,9 @@ pub struct Launch {
 /// Synaps config ([`synaps_theme`]), nord ([`resolve_theme`]). What
 /// following shows is what it read: the theme it paints when that follows
 /// the config (or is `$SYNAPS_THEME`'s); else `$SYNAPS_THEME`'s, else the
-/// config's.
+/// config's. It reads the theme it paints and the config's, each once by
+/// [`read_bounded`], and none of the others the pickers show: they are
+/// read as a picker opens, off the UI thread (Shady #151 R3-02).
 pub fn launch(flag: Option<&str>, env: Option<&str>, saved: Option<&str>, base: &Path, profile: Option<&str>) -> Launch {
     let (config, skipped) = synaps_theme(base, profile);
     let (name, raw, source, mut warnings) = resolve_theme(flag, env, saved, config.clone(), Some(base));
@@ -633,8 +771,22 @@ pub fn launch(flag: Option<&str>, env: Option<&str>, saved: Option<&str>, base: 
 /// The theme when the desktop follows the Synaps config (no `--theme`, no
 /// saved choice): `$SYNAPS_THEME`, else [`synaps_theme`], else nord.
 pub fn follow_config(env: Option<&str>, base: &Path, profile: Option<&str>) -> (String, Raw, Source, Vec<String>) {
-    let (config, mut skipped) = synaps_theme(base, profile);
-    let (name, raw, src, warnings) = resolve_theme(None, env, None, config, Some(base));
+    let mut notes = Vec::new();
+    let (name, raw, src, mut skipped) = follow_config_in(env, base, profile, &mut read_bounded, &mut notes);
+    skipped.extend(notes);
+    (name, raw, src, skipped)
+}
+
+/// [`follow_config`], its files read by `read`, the ones it couldn't noted.
+pub fn follow_config_in(
+    env: Option<&str>,
+    base: &Path,
+    profile: Option<&str>,
+    read: Read,
+    notes: &mut Vec<String>,
+) -> (String, Raw, Source, Vec<String>) {
+    let (config, mut skipped) = synaps_theme_in(base, profile, &mut *read, notes);
+    let (name, raw, src, warnings) = resolve_theme_in(None, env, None, config, Some(base), read, notes);
     skipped.extend(warnings);
     (name, raw, src, skipped)
 }

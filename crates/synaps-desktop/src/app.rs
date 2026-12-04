@@ -1948,24 +1948,53 @@ fn slot_of<T>(slot: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// A theme or config file's reader (tests: one that waits, or counts).
 pub(crate) type ThemeReader = std::sync::Arc<dyn Fn(&std::path::Path) -> Result<String, theme::Unread> + Send + Sync>;
 
-/// How the theme pickers' entries are read: the reader, and what the last
-/// reading skipped, and why.
+/// How the theme pickers' entries are read (Shady #151 R3-02): off the UI
+/// thread ([`off_ui`]), one reading at a time (one asked for while another
+/// runs follows it, so a reader stuck on a file holds one thread, never
+/// more), through a cache by path, mtime and length
+/// ([`theme::FileCache`]), each file by [`theme::read_bounded`].
 pub(crate) struct ThemeFiles {
+    /// What reads a file (tests: one that waits, or counts).
     pub(crate) reader: ThemeReader,
+    /// What the last reading skipped, and why (each logged once).
     pub(crate) skipped: Vec<String>,
+    /// Readings asked for; the one running, by that count as it started.
+    asked: u64,
+    running: Option<u64>,
+    /// A count of readings started and picks read, and each entry's last
+    /// writer by it (the 20, then Follow): a pick reads its one theme now,
+    /// and a reading started before it never puts older colours over it.
+    epoch: u64,
+    wrote: [u64; crate::palettes::THEMES.len() + 1],
+    /// What was read, while no reading holds it.
+    cache: Option<theme::FileCache>,
 }
 
 impl Default for ThemeFiles {
     fn default() -> Self {
-        ThemeFiles { reader: std::sync::Arc::new(theme::read_bounded), skipped: Vec::new() }
+        ThemeFiles {
+            reader: std::sync::Arc::new(theme::read_bounded),
+            skipped: Vec::new(),
+            asked: 0,
+            running: None,
+            epoch: 0,
+            wrote: [0; crate::palettes::THEMES.len() + 1],
+            cache: Some(theme::FileCache::default()),
+        }
     }
 }
 
 impl ThemeFiles {
-    /// Tests: a reading is running (none ever is: each is done as asked).
+    /// Entry `i` (the 20, then Follow) read now, by a pick.
+    fn wrote_now(&mut self, i: usize) {
+        self.epoch += 1;
+        self.wrote[i] = self.epoch;
+    }
+
+    /// Tests: a reading is running.
     #[cfg(test)]
     pub(crate) fn reading(&self) -> bool {
-        false
+        self.running.is_some()
     }
 }
 
@@ -2356,14 +2385,15 @@ pub struct AppView {
     /// the Synaps config), read again from the profile's config.
     pub theme_follows_config: bool,
     pub theme_profile: Option<String>,
-    /// What following the config shows now (read as Settings' Theme row
-    /// or Ctrl K's theme picker opens), and the palette it resolves to
-    /// there: Follow's colours (Shady #151 R1 11a-04).
+    /// What following the config shows now (read at launch, then as
+    /// Settings' Theme row or Ctrl K's theme picker opens), and the palette
+    /// it resolves to there: Follow's colours (Shady #151 R1 11a-04).
     pub(crate) config_theme: SharedString,
     pub(crate) config_raw: Option<crate::palettes::Raw>,
     /// What each of the 20 paints if chosen, by the resolver choosing it
     /// uses ([`theme::lookup`]: a `<base>/themes/<name>` file over the
-    /// built-in), read as a picker opens ([`AppView::read_theme_choices`]).
+    /// built-in), read as a picker opens, off the UI thread
+    /// ([`AppView::read_theme_choices`]); the compiled colours before.
     pub(crate) named_raw: [crate::palettes::Raw; crate::palettes::THEMES.len()],
     /// How the pickers' entries are read ([`ThemeFiles`]).
     pub(crate) theme_files: ThemeFiles,
@@ -6963,14 +6993,16 @@ impl AppView {
         }
     }
 
-    /// A built-in theme (or the `<base>/themes/<name>` file over it),
-    /// repainted at once and saved.
+    /// A built-in theme (or the `<base>/themes/<name>` file over it, read
+    /// now by [`theme::read_bounded`]: the one theme it paints), repainted
+    /// at once and saved.
     pub(crate) fn set_theme(&mut self, name: &'static str, cx: &mut Context<Self>) {
         let base = synaps_base();
         let Some(raw) = theme::lookup(name, Some(&base)) else { return };
         // What it read, what its entries show from now.
         if let Some(i) = crate::palettes::THEMES.iter().position(|t| t.0 == name) {
             self.named_raw[i] = raw;
+            self.theme_files.wrote_now(i);
         }
         self.show_theme(name.to_string(), raw, Some(name), cx);
     }
@@ -6982,36 +7014,99 @@ impl AppView {
         self.show_theme(name, raw, None, cx);
     }
 
-    /// What each entry of the theme pickers paints if chosen, read now by
-    /// the resolvers choosing it uses (Shady #151 R2-02, R2-03): each of
-    /// the 20 by [`theme::lookup`] (`named_raw`), Follow by
-    /// [`Self::read_config_choice`]. Read as a picker opens (Settings'
-    /// Theme row, by any route; Ctrl K's Change theme…), never per frame;
-    /// a pick, a follow or a cancel that follows again keeps what it read.
-    pub(crate) fn read_theme_choices(&mut self) -> (String, crate::palettes::Raw) {
-        let base = synaps_base();
-        let read = self.theme_files.reader.clone();
-        for (i, (name, raw)) in crate::palettes::THEMES.iter().enumerate() {
-            self.named_raw[i] = theme::lookup_in(name, Some(&base), &mut |p| read(p), &mut Vec::new()).unwrap_or(*raw);
+    /// What each entry of the theme pickers paints if chosen, read by the
+    /// resolvers choosing it uses (Shady #151 R2-02, R2-03): each of the 20
+    /// by [`theme::lookup`] (`named_raw`), Follow by [`theme::follow_config`]
+    /// (`config_theme`, `config_raw`). Asked for as a picker opens
+    /// (Settings' Theme row, by any route; Ctrl K's Change theme…), never
+    /// per frame, and read off the UI thread (Shady #151 R3-02,
+    /// [`ThemeFiles`]): the entries show what was read last (the compiled
+    /// colours, before any reading) until it lands, then what it read, in
+    /// place ([`Self::theme_choices_read`]).
+    pub(crate) fn read_theme_choices(&mut self, cx: &mut Context<Self>) {
+        self.theme_files.asked += 1;
+        if self.theme_files.running.is_none() {
+            self.start_theme_reading(cx);
         }
-        self.read_config_choice()
+    }
+
+    fn start_theme_reading(&mut self, cx: &mut Context<Self>) {
+        let f = &mut self.theme_files;
+        f.epoch += 1;
+        let (start, asked) = (f.epoch, f.asked);
+        f.running = Some(asked);
+        let mut cache = f.cache.take().unwrap_or_default();
+        let read = f.reader.clone();
+        let (base, profile, env) = (synaps_base(), self.theme_profile.clone(), std::env::var(theme::ENV_THEME).ok());
+        let ex = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let got = off_ui(ex, move || {
+                let choices = theme::resolve_choices(&base, profile.as_deref(), env.as_deref(), &mut cache, &*read);
+                (choices, cache)
+            })
+            .await;
+            let _ = this.update(cx, |v, cx| v.theme_choices_read(start, got, cx));
+        })
+        .detach();
+    }
+
+    /// A reading of the pickers' entries landed: each entry no pick has
+    /// read since it started takes what it read; Ctrl K's list shows it,
+    /// in place, and so does a preview running ([`Self::theme_choices_shown`]).
+    /// One asked for while it ran starts now.
+    fn theme_choices_read(&mut self, start: u64, got: (theme::Choices, theme::FileCache), cx: &mut Context<Self>) {
+        let (got, cache) = got;
+        let f = &mut self.theme_files;
+        let asked = f.running.take().unwrap_or(f.asked);
+        f.cache = Some(cache);
+        for (i, raw) in got.named.into_iter().enumerate() {
+            if f.wrote[i] < start {
+                self.named_raw[i] = raw;
+            }
+        }
+        if f.wrote[crate::palettes::THEMES.len()] < start {
+            (self.config_theme, self.config_raw) = (got.follow.0.into(), Some(got.follow.1));
+        }
+        for why in got.skipped.iter().filter(|w| !f.skipped.contains(*w)) {
+            log::warn!(target: "synaps_desktop::theme", "{why}");
+        }
+        f.skipped = got.skipped;
+        let again = f.asked > asked;
+        self.theme_choices_shown(cx);
+        self.views_changed(cx);
+        if again {
+            self.start_theme_reading(cx);
+        }
+    }
+
+    /// What Follow the Synaps config paints, as last read: launch's, then
+    /// each picker's reading's (nord, before either).
+    pub(crate) fn follow_read(&self) -> (String, crate::palettes::Raw) {
+        match self.config_raw.or_else(|| theme::builtin(&self.config_theme).map(|t| t.1)) {
+            Some(raw) => (self.config_theme.to_string(), raw),
+            None => theme::builtin(theme::DEFAULT_THEME).map(|(n, r)| (n.to_string(), r)).expect("nord is built in"),
+        }
     }
 
     /// The theme as launch resolved it (`main.rs`, [`theme::launch`]), and
-    /// the profile it reads.
+    /// the profile it reads. What following shows is what launch read; the
+    /// 20 are read as a picker opens, never here (Shady #151 R3-02).
     pub(crate) fn launched(&mut self, l: &theme::Launch, profile: Option<String>) {
         self.theme_source = l.source;
         self.theme_follows_config = l.follows;
         self.theme_profile = profile;
-        self.read_theme_choices();
+        (self.config_theme, self.config_raw) = (l.follow.0.clone().into(), Some(l.follow.1));
     }
 
     /// [`Self::config_choice`], read now and kept (`config_theme`,
     /// `config_raw`): what Settings' grid and Ctrl K's list say Follow is,
-    /// by the resolver following uses, never per frame.
+    /// by the resolver following uses, never per frame. Read by what
+    /// paints it (a pick of Follow, a cancel that follows again): the one
+    /// theme it paints, its files by [`theme::read_bounded`].
     pub(crate) fn read_config_choice(&mut self) -> (String, crate::palettes::Raw) {
         let (name, raw) = self.config_choice();
         (self.config_theme, self.config_raw) = (name.clone().into(), Some(raw));
+        self.theme_files.wrote_now(crate::palettes::THEMES.len());
         (name, raw)
     }
 
@@ -7026,7 +7121,7 @@ impl AppView {
 
     /// Repaint with a theme and save the choice (`saved`: `None` follows
     /// the config).
-    fn show_theme(&mut self, name: String, raw: crate::palettes::Raw, saved: Option<&str>, cx: &mut Context<Self>) {
+    pub(crate) fn show_theme(&mut self, name: String, raw: crate::palettes::Raw, saved: Option<&str>, cx: &mut Context<Self>) {
         paint_theme(name, raw, cx);
         self.theme_follows_config = saved.is_none();
         self.save_app(crate::settings_saved::AppKey::Theme, crate::settings_saved::AppValue::of(saved.map(String::from)), cx);

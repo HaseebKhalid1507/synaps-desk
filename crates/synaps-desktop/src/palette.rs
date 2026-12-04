@@ -163,6 +163,9 @@ pub(crate) struct Preview {
     /// The row that is the binding (`current`): Enter on it keeps it and
     /// writes nothing (Shady #151 R1 11a-03).
     pub on: Choose,
+    /// A row of Change theme…'s previewed since it opened: what the
+    /// pickers' reading lands is previewed again (Shady #151 R3-02).
+    pub shown: bool,
 }
 
 /// A row's lead glyph: a session's state, a worker's, or none.
@@ -761,8 +764,8 @@ pub(crate) fn chips(raw: &crate::palettes::Raw) -> [u32; 3] {
 
 /// Change theme…'s rows: Follow the Synaps config (the theme it shows,
 /// `config`), then the 20, each with its three colours, what choosing it
-/// paints (`named`, as [`crate::app::AppView::read_theme_choices`] read
-/// them); `on`, the current choice, says so.
+/// paints (`named`, as [`crate::app::AppView::read_theme_choices`] last
+/// read them); `on`, the current choice, says so.
 fn theme_rows(
     config: &str,
     raw: &crate::palettes::Raw,
@@ -1135,9 +1138,19 @@ impl AppView {
         // A pick in one commits (not Exact colour…, which puts it back):
         // the binding is no longer to be put back as it closes. The row
         // that is the binding commits nothing: it is put back as it closes,
-        // and nothing is written (Shady #151 R1 11a-03).
+        // and nothing is written (Shady #151 R1 11a-03). Unless its colours
+        // aren't the ones on screen as it opened (its file changed, or
+        // went): then Enter keeps what the row and its preview show, still
+        // writing nothing, the binding (a name) the same (R3-03).
         let current = self.preview.as_ref().map(|pv| Act::Choose(pv.on));
-        let kept = current.as_ref() == Some(&e.act);
+        let same = current.as_ref() == Some(&e.act);
+        let moved = match (&e.act, self.preview.as_ref()) {
+            (Act::Choose(c @ (Choose::Follow | Choose::Theme(_))), Some(pv)) if same => {
+                self.choice_shown(*c).is_some_and(|(_, raw)| raw != pv.raw)
+            }
+            _ => false,
+        };
+        let kept = same && !moved;
         if let Act::Choose(c) = e.act
             && c != Choose::Exact
             && !kept
@@ -1207,6 +1220,12 @@ impl AppView {
                 self.run_command(name, arg);
             }
             Act::Choose(_) if kept => {}
+            Act::Choose(c) if moved => {
+                if let Some((name, raw)) = self.choice_shown(c) {
+                    crate::app::paint_theme(name, raw, cx);
+                    self.views_changed(cx);
+                }
+            }
             Act::Choose(c) => self.choose(c, window, cx),
         }
         cx.notify();
@@ -1225,11 +1244,15 @@ impl AppView {
             accent: c.accent,
             tab: self.model.tabs.visible().map(|t| t.id),
             on: Choose::Follow,
+            shown: false,
         };
         let (rows, on) = match what {
             Previewing::Theme => {
-                // Each row's colours, what choosing it paints, read now.
-                let (name, raw) = self.read_theme_choices();
+                // Each row's colours, what choosing it paints: read now, off
+                // the UI thread; what was read last until it lands, in place
+                // ([`AppView::theme_choices_shown`], Shady #151 R3-02).
+                self.read_theme_choices(cx);
+                let (name, raw) = self.follow_read();
                 // The binding, never collapsed into Follow: a picked theme
                 // none of the 20 is its own row (Shady #151 R1 11a-03).
                 let on = match pv.follows {
@@ -1266,26 +1289,60 @@ impl AppView {
         self.palette_placeholder(window, cx);
     }
 
+    /// What choosing a row of Change theme…'s paints, as its colours say:
+    /// what the pickers' reading read last (a theme's, Follow's), or the
+    /// binding kept. No file is read for it (Shady #151 R3-02, R3-03).
+    fn choice_shown(&self, c: Choose) -> Option<(String, crate::palettes::Raw)> {
+        match c {
+            Choose::Follow => Some(self.follow_read()),
+            Choose::Theme(name) => {
+                crate::palettes::THEMES.iter().position(|t| t.0 == name).map(|i| (name.to_string(), self.named_raw[i]))
+            }
+            Choose::Kept => self.preview.as_ref().map(|pv| (pv.theme.clone(), pv.raw)),
+            Choose::Accent(_) | Choose::Exact => None,
+        }
+    }
+
     /// The selected row of Change theme…'s (or Change accent…'s) list,
-    /// shown across the window: painted, not chosen or saved.
+    /// shown across the window: painted, not chosen or saved. A theme's
+    /// row paints what its colours say ([`Self::choice_shown`]).
     pub(crate) fn preview_selected(&mut self, cx: &mut Context<Self>) {
         let Some(pv) = self.preview.as_ref() else { return };
-        let (accent, kept) = (pv.accent, (pv.theme.clone(), pv.raw));
+        let accent = pv.accent;
         let Some(Act::Choose(c)) = self.palette.as_ref().and_then(|p| p.selected()).map(|e| e.act.clone()) else { return };
         match c {
-            Choose::Kept => crate::app::paint_theme(kept.0, kept.1, cx),
-            Choose::Follow => {
-                let (name, raw) = self.config_choice();
-                crate::app::paint_theme(name, raw, cx);
-            }
-            Choose::Theme(name) => {
-                if let Some(raw) = crate::theme::lookup(name, Some(&crate::app::synaps_base())) {
-                    crate::app::paint_theme(name.to_string(), raw, cx);
+            Choose::Kept | Choose::Follow | Choose::Theme(_) => {
+                if let Some((name, raw)) = self.choice_shown(c) {
+                    crate::app::paint_theme(name, raw, cx);
+                }
+                if let Some(pv) = self.preview.as_mut() {
+                    pv.shown = true;
                 }
             }
             Choose::Accent(a) => crate::theme::update(cx, |c| c.accent = a),
             Choose::Exact => crate::theme::update(cx, |c| c.accent = accent),
         }
+    }
+
+    /// The pickers' reading landed: Change theme…'s rows, open, show what
+    /// it read, in place (the same rows, the selection where it was), and
+    /// a preview running paints its row as read now, so what Enter keeps is
+    /// still what it shows (Shady #151 R3-02).
+    pub(crate) fn theme_choices_shown(&mut self, cx: &mut Context<Self>) {
+        let Some(pv) = self.preview.as_ref().filter(|pv| pv.what == Previewing::Theme) else { return };
+        let kept = (pv.on == Choose::Kept).then_some((pv.theme.as_str(), &pv.raw));
+        let (name, raw) = self.follow_read();
+        let rows = theme_rows(&name, &raw, pv.on, kept, &self.named_raw);
+        let shown = pv.shown;
+        if let Some(sub) = self.palette.as_mut().and_then(|p| p.sub.as_mut()).filter(|s| s.len() == rows.len()) {
+            for (e, r) in sub.iter_mut().zip(rows) {
+                (e.lead, e.meta) = (r.lead, r.meta);
+            }
+        }
+        if shown {
+            self.preview_selected(cx);
+        }
+        cx.notify();
     }
 
     /// A preview cancelled: the binding it opened on, painted again, never
@@ -1305,11 +1362,20 @@ impl AppView {
 
     /// A row of Change theme…'s or Change accent…'s list picked: committed
     /// through Settings' writer (saved once, its time stamped), or Exact
-    /// colour…: Settings › Accent, its hex field focused.
+    /// colour…: Settings › Accent, its hex field focused. A theme's row
+    /// paints what its colours say, what its preview painted
+    /// ([`Self::choice_shown`]: no file read, Shady #151 R3-02, R3-03).
     fn choose(&mut self, c: Choose, window: &mut Window, cx: &mut Context<Self>) {
         match c {
-            Choose::Follow => self.follow_config(cx),
-            Choose::Theme(name) => self.set_theme(name, cx),
+            Choose::Follow | Choose::Theme(_) => {
+                if let Some((name, raw)) = self.choice_shown(c) {
+                    let saved = match c {
+                        Choose::Theme(t) => Some(t),
+                        _ => None,
+                    };
+                    self.show_theme(name, raw, saved, cx);
+                }
+            }
             // The binding as it is: nothing to write.
             Choose::Kept => {}
             Choose::Accent(a) => self.set_accent(a, cx),
