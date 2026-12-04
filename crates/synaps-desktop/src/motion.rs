@@ -1267,6 +1267,10 @@ pub(crate) struct Motion {
     pub(crate) dial_wakes: Cell<u64>,
     /// The next beat the layer's sites change on.
     beat_next: Cell<Option<Instant>>,
+    /// The next change of Usage's effects the layer waits for (a light's
+    /// decay tick, a light's start), none at rest; one at the display's
+    /// rate is asked of the layer as it paints ([`crate::usage_fx`]).
+    usage_next: Cell<Option<Instant>>,
     /// Frames the beat layer painted (tests, the bench).
     pub(crate) layer_paints: Cell<u64>,
     /// Window draws: the root's paint, every frame (a view pane's cache
@@ -1661,6 +1665,7 @@ impl Motion {
             dial_paints: Cell::new(0),
             dial_wakes: Cell::new(0),
             beat_next: Cell::new(None),
+            usage_next: Cell::new(None),
             layer_paints: Cell::new(0),
             window_paints: Cell::new(0),
             app_drew_at: Cell::new(None),
@@ -1849,7 +1854,14 @@ impl Motion {
     /// Tests: the timer Usage's effects asked for (none at rest).
     #[cfg(test)]
     pub(crate) fn usage_due(&self) -> Option<Instant> {
-        None
+        self.usage_next.get()
+    }
+
+    /// The decay tick (30 Hz, on the epoch's grid) `now` is on, and the next.
+    fn decay_ticks(&self, now: Instant) -> (Instant, Instant) {
+        let n = now.saturating_duration_since(self.epoch).as_nanos() / DECAY_TICK.as_nanos();
+        let at = |k: u128| self.epoch + Duration::from_nanos((DECAY_TICK.as_nanos() * k) as u64);
+        (at(n), at(n + 1))
     }
 
     /// Tests: the last frame's instant (what its timer was armed from).
@@ -2966,6 +2978,21 @@ impl Motion {
                 next = Some(next.map_or(n, |m: u32| m.min(n)));
             }
         }
+        // Usage's effects, over the beats: what moves asks the layer's next
+        // frame (the layer alone draws: the app's frame replays), a decay
+        // or a start its tick (the one timer).
+        self.usage_next.set(None);
+        let now = self.tick();
+        let (decay, next_decay) = self.decay_ticks(now);
+        if let Some(at) = self.usage.paint(window, cx, now, decay, next_decay, self.level()) {
+            if at <= now {
+                self.usage.asked_frames.set(self.usage.asked_frames.get() + 1);
+                window.request_animation_frame();
+            } else {
+                self.usage.asked_ticks.set(self.usage.asked_ticks.get() + 1);
+                self.usage_next.set(Some(at));
+            }
+        }
         if wants {
             #[cfg(test)]
             self.painted.borrow_mut().push(tick);
@@ -3051,7 +3078,11 @@ impl Motion {
     /// Arms the one timer to the earliest change: the app's (it draws a
     /// frame, the layer with it) or the beat's (only the layer).
     fn arm(&self, cx: &mut App, app: EntityId, layer: EntityId) {
-        let target = match (self.next.get(), self.beat_next.get()) {
+        let beat = match (self.beat_next.get(), self.usage_next.get()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let target = match (self.next.get(), beat) {
             // The app's change and the layer's within a hair (a clock's
             // second and the 30 Hz grid's 30th tick, 10 ns apart): one wake,
             // the app's (its frame paints the layer too).

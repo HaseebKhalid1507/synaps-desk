@@ -26,6 +26,7 @@ use crate::fonts::TextPx as _;
 use crate::tabs::Place;
 use crate::theme::Palette;
 use crate::usage::{self, Axes, Band, Board, Folds, NONE, PaceState, Pair, Range, SpendBy, Stack};
+use crate::usage_fx::lit;
 use crate::views::ViewCx;
 
 /// The column at most (px), centred.
@@ -63,6 +64,18 @@ impl Chart {
             Chart::Hit => "hit",
             Chart::Ttft => "ttft",
             Chart::Total => "total",
+        }
+    }
+}
+
+impl Chart {
+    /// The band it is drawn in.
+    fn band(self) -> Band {
+        match self {
+            Chart::Spend => Band::Spend,
+            Chart::Prompt => Band::Tokens,
+            Chart::Hit => Band::Cache,
+            Chart::Ttft | Chart::Total => Band::Latency,
         }
     }
 }
@@ -113,9 +126,9 @@ pub(crate) struct UsageUi {
     /// Tests: a synthetic view's loads go to the dash, not the demo's.
     #[cfg(test)]
     pub live: bool,
-    /// The board last drawn, what it shows (its range and host), and when
-    /// its charts' reveal began (motion.md §6.8).
-    revealed: std::cell::Cell<Option<(usize, u64, Option<Instant>)>>,
+    /// The board last drawn and what it shows (its range and host): what
+    /// the next draw's board is against it ([`crate::usage_fx::Landed`]).
+    revealed: std::cell::Cell<Option<(usize, u64)>>,
     spots: [Spot; 5],
     /// Live now's tapes, by journal: what the store said, when it was
     /// asked and what the list said of the session then.
@@ -588,7 +601,6 @@ pub(crate) fn ink(p: &Palette) -> Ink {
         warn: p.warn_mark,
         mark: p.ink,
         err: p.err,
-        reveal: chart::Reveal::default(),
     }
 }
 
@@ -604,7 +616,7 @@ fn plus_minus(plus: bool, p: &Palette) -> Div {
 
 /// A folded band's line: the range (if it is the range's), then label and
 /// value pairs with their series squares.
-fn fold_line(band: Band, range: Option<&str>, pairs: &[Pair], p: &Palette) -> Div {
+fn fold_line(band: Band, range: Option<&str>, pairs: &[Pair], p: &Palette, fx: &Rc<crate::motion::Motion>) -> Div {
     let mut row = h_flex().flex_wrap().gap_x(px(16.)).items_center().min_h(px(20.));
     if let Some(r) = range {
         let r = usage::tracked(r);
@@ -619,7 +631,7 @@ fn fold_line(band: Band, range: Option<&str>, pairs: &[Pair], p: &Palette) -> Di
                 .items_center()
                 .when_some(sq, |d, s| d.child(s))
                 .when(!x.key.is_empty(), |d| d.child(ro(x.key.clone(), p.dim)))
-                .when(!x.value.is_empty(), |d| d.child(ro(x.value.clone(), p.ink)))
+                .when(!x.value.is_empty(), |d| d.child(lit(fx, band, true, x.value.clone(), ro(x.value.clone(), p.ink))))
                 .debug_selector(|| format!("usage-line {} {}={}", band.key(), x.key, x.value)),
         );
     }
@@ -635,7 +647,7 @@ impl AppView {
         }
     }
 
-    fn usage_range(&mut self, r: Range, cx: &mut Context<Self>) {
+    pub(crate) fn usage_range(&mut self, r: Range, cx: &mut Context<Self>) {
         if self.usage.range != r {
             self.usage.range = r;
             self.usage_load(cx);
@@ -659,9 +671,23 @@ impl AppView {
         });
         self.usage_stops.keep.set(keep);
         let mut p = self.panels;
+        let was = p.usage_folds;
         p.usage_folds = p.usage_folds.toggled(b, narrow);
+        self.usage_folds_moved(was, p.usage_folds, narrow);
         self.set_panels_pub(p, cx);
         self.views_changed(cx);
+    }
+
+    /// The bands a fold by hand moved: each printed, or its line lit
+    /// ([`crate::usage_fx`]).
+    fn usage_folds_moved(&self, was: Folds, now: Folds, narrow: bool) {
+        let (at, level) = (self.fx.now(), self.fx.level());
+        for b in DRAWN.into_iter().filter(|b| b.folds()) {
+            let (a, z) = (was.shut(b, narrow), now.shut(b, narrow));
+            if a != z {
+                self.fx.usage.folded(b, !z, at, level);
+            }
+        }
     }
 
     /// FOLD ALL, or OPEN ALL when every band is folded: each set by hand,
@@ -670,6 +696,7 @@ impl AppView {
         self.usage_stops.keep.set(None);
         let f = self.panels.usage_folds;
         let shut = !f.all_shut(&DRAWN, narrow);
+        self.usage_folds_moved(f, f.all(shut), narrow);
         self.set_usage_folds(f.all(shut), Band::folding(), cx);
         self.usage.scroll.set_offset(point(px(0.), px(0.)));
         self.views_changed(cx);
@@ -698,11 +725,15 @@ impl AppView {
         }
     }
 
-    /// The charts' reveal (motion.md §6.8): on the first board drawn and on
-    /// one for another range or host, never on a refresh of the same; at
-    /// Full only (Reduced and Off: shown whole). Its frames draw the pane.
-    pub(crate) fn usage_reveal(&self) -> chart::Reveal {
-        let Some(b) = self.usage.board.as_ref() else { return chart::Reveal::default() };
+    /// What the board drawn now is against the last drawn: the first
+    /// (none drawn, or none since), another range or host, or a read of
+    /// the same; Usage's effects start from it ([`crate::usage_fx`]).
+    pub(crate) fn usage_landed(&self) -> crate::usage_fx::Landed {
+        use crate::usage_fx::Landed;
+        let Some(b) = self.usage.board.as_ref() else {
+            self.usage.revealed.set(None);
+            return Landed::Same;
+        };
         let ptr = Arc::as_ptr(b) as usize;
         let key = {
             use std::hash::{Hash, Hasher};
@@ -710,17 +741,14 @@ impl AppView {
             (b.range.label(), &self.usage.host).hash(&mut h);
             h.finish()
         };
-        let at = match self.usage.revealed.get() {
-            Some((p, _, at)) if p == ptr => at,
-            seen => {
-                let fresh = seen.is_none_or(|(_, k, _)| k != key);
-                let at = if fresh && self.fx.level() == crate::motion::Level::Full { Some(self.fx.now()) } else { seen.and_then(|s| s.2) };
-                self.usage.revealed.set(Some((ptr, key, at)));
-                at
-            }
+        let landed = match self.usage.revealed.get() {
+            None => Landed::Arrival,
+            Some((p, _)) if p == ptr => Landed::Same,
+            Some((_, k)) if k != key => Landed::Regrow,
+            Some(_) => Landed::Refresh,
         };
-        let t = self.fx.shot(at, std::time::Duration::ZERO, chart::Reveal::SPAN, &crate::motion::ease::OUT, crate::motion::Kind::Spatial);
-        chart::Reveal { at: at.filter(|_| t < 1.).map(|a| (a, self.fx.now())) }
+        self.usage.revealed.set(Some((ptr, key)));
+        landed
     }
 
     /// The pointer over chart `c`'s `day` (none: it left `c`): every chart
@@ -890,7 +918,7 @@ impl AppView {
                     .items_center()
                     .child(swatch(p.series(l.color)))
                     .child(ro(l.key.clone(), p.dim))
-                    .child(ro(v, p.ink))
+                    .child(lit(&self.fx, c.band(), false, v.clone(), ro(v, p.ink)))
                     .debug_selector(move || said.clone()),
             );
         }
@@ -904,6 +932,7 @@ impl AppView {
     pub(crate) fn render_usage(&self, pane: f32, p: &Palette, cx: &ViewCx) -> AnyElement {
         #[cfg(test)]
         self.usage.pane_draws.set(self.usage.pane_draws.get() + 1);
+        self.fx.usage.pane_render(self.usage_landed(), self.usage.loading, self.fx.now(), self.fx.level());
         let lay = Lay::of(pane);
         let left = ((pane - lay.w) / 2.).floor().max(0.);
         let header = self.usage_header(left, &lay, p, cx);
@@ -970,8 +999,8 @@ impl AppView {
             let on = day.as_ref().and_then(|(d, label)| Some((b.folded_on(id, d)?, label.as_str())));
             let parts = if shut(id) {
                 Err(match &on {
-                    Some((pairs, label)) => fold_line(id, Some(label), pairs, p),
-                    None => fold_line(id, ranged.then_some(range), pairs, p),
+                    Some((pairs, label)) => fold_line(id, Some(label), pairs, p, &self.fx),
+                    None => fold_line(id, ranged.then_some(range), pairs, p, &self.fx),
                 }
                 .into_any_element())
             } else {
@@ -987,7 +1016,8 @@ impl AppView {
             };
             out.push((id, title, parts));
         }
-        let data = if shut(Band::Data) { Err(fold_line(Band::Data, None, &f.data, p).into_any_element()) } else { Ok(self.data(&b, p)) };
+        let data =
+            if shut(Band::Data) { Err(fold_line(Band::Data, None, &f.data, p, &self.fx).into_any_element()) } else { Ok(self.data(&b, p)) };
         out.push((Band::Data, "D A T A", data));
         out
     }
@@ -1012,11 +1042,17 @@ impl AppView {
         let shut = parts.is_err();
         let state = if shut { "folded" } else { "open" };
         let head = self.band_title(id, title, shut, lay, p, cx);
+        // Where it paints, for Usage's effects (its title row ends a line
+        // under its top padding).
+        let (fx, title_end) = (self.fx.clone(), lay.top + 20.);
+        let site = canvas(|_, _, _| {}, move |b, _, window, _| fx.usage.band(id, b, window.content_mask(), title_end)).absolute().inset_0();
         let out = div()
+            .relative()
             .w(px(lay.w))
             .border_t_1()
             .border_color(if first { p.frame } else { p.line })
-            .debug_selector(move || format!("usage-band {} {state}", id.key()));
+            .debug_selector(move || format!("usage-band {} {state}", id.key()))
+            .child(site);
         let parts = match parts {
             Err(line) => {
                 let line = div().flex_1().min_w_0().child(line);
@@ -1240,7 +1276,15 @@ impl AppView {
             let said = via.clone();
             line = line.child(mono(format!("from {via}"), 12., p.warn).debug_selector(move || format!("usage-via {said}")));
         }
-        v_flex().flex_none().border_b_1().border_color(p.line).debug_selector(|| "usage-header".into()).child(
+        // Its rule, where the refresh comet runs (under the column).
+        let (fx, w) = (self.fx.clone(), lay.w);
+        let rule = canvas(
+            |_, _, _| {},
+            move |b, _, window, _| fx.usage.rule(f32::from(b.left()) + left, w, f32::from(b.bottom()) - 1., window.content_mask()),
+        )
+        .absolute()
+        .inset_0();
+        v_flex().relative().flex_none().border_b_1().border_color(p.line).debug_selector(|| "usage-header".into()).child(rule).child(
             h_flex().w_full().pl(px(left)).child(
                 v_flex()
                     .w(px(lay.w))
@@ -1332,7 +1376,7 @@ impl AppView {
     }
 
     fn spend(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
-        let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
+        let ink = ink(p);
         let by = match self.usage.by {
             SpendBy::Host => 0,
             SpendBy::Model => 1,
@@ -1353,7 +1397,8 @@ impl AppView {
         };
         let sc = chart::BarScale { top, ticks: axes.fracs(), rule: rule.map(|a| (a / top) as f32) };
         let controls = self.spend_switch(lay, p, cx);
-        let bars = chart::bars(s.clone(), ink, sc, self.mark(s), b.request_ix[by], self.usage.spot(Chart::Spend));
+        let bars =
+            chart::bars(s.clone(), ink, sc, self.mark(s), b.request_ix[by], self.usage.spot(Chart::Spend), self.fx.clone(), Band::Spend);
         let range_label = format!("{} total", b.range.label());
         let key = rule.map(|a| {
             let text = format!("ALLOWANCE {} A DAY", usage::money(a));
@@ -1410,7 +1455,10 @@ impl AppView {
                     .min_w_0()
                     .gap(px(2.))
                     .child(label(f.label, p))
-                    .child(display(f.value.clone(), 22., p.ink).line_height(px(26.)).debug_selector(move || said.clone()))
+                    .child(
+                        lit(&self.fx, Band::Spend, false, f.value.clone(), display(f.value.clone(), 22., p.ink).line_height(px(26.)))
+                            .debug_selector(move || said.clone()),
+                    )
                     .when(!f.strip.is_empty(), |d| d.child(strip))
                     .child(mono(note, 12., p.dim).line_height(px(16.))),
             );
@@ -1466,7 +1514,10 @@ impl AppView {
             .items_baseline()
             .gap_x(px(12.))
             .gap_y(px(4.))
-            .child(display(spent.clone(), 30., p.cost).line_height(px(32.)).debug_selector(move || format!("usage-budget spent={spent}")))
+            .child(
+                lit(&self.fx, Band::Budget, false, spent.clone(), display(spent.clone(), 30., p.cost).line_height(px(32.)))
+                    .debug_selector(move || format!("usage-budget spent={spent}")),
+            )
             .child(ro(sub, p.dim).debug_selector(move || said.clone()));
         let w = lay.instrument(true).floor();
         let pin = chart::PaceIn {
@@ -1500,9 +1551,14 @@ impl AppView {
                 .min_w_0()
                 .child(self::label(label, p))
                 .child(
-                    display(value, 18., if warn { p.warn } else { p.ink })
-                        .line_height(px(24.))
-                        .debug_selector(move || format!("usage-fact {label}={v}")),
+                    lit(
+                        &self.fx,
+                        Band::Budget,
+                        false,
+                        value.clone(),
+                        display(value, 18., if warn { p.warn } else { p.ink }).line_height(px(24.)),
+                    )
+                    .debug_selector(move || format!("usage-fact {label}={v}")),
                 )
                 .when(!note.is_empty(), |d| {
                     d.child(
@@ -1593,15 +1649,16 @@ impl AppView {
     /// Tokens: a lane a quantity, each on its own scale; the aside what
     /// the prompt was made of.
     fn tokens(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
-        let reveal = self.usage_reveal();
         let s = b.prompt.clone();
         let hovered = self.mark(&s);
         let lanes = {
             let s = s.clone();
-            chart::plot(
-                move |a| chart::plot_lanes(a, &s, hovered, LANE_LABEL, reveal),
-                Ink { reveal, ..ink(p) },
+            chart::grown(
+                move |a, r| chart::plot_lanes(a, &s, hovered, LANE_LABEL, r),
+                ink(p),
                 Some(self.usage.spot(Chart::Prompt)),
+                self.fx.clone(),
+                Band::Tokens,
             )
         };
         // Each lane's label, total and largest day, over its bars.
@@ -1633,7 +1690,15 @@ impl AppView {
             .child(self.readout(Chart::Prompt, &s, tok, &format!("{} total", b.range.label()), None, p))
             .child(self.plot(Chart::Prompt, &s, H_LANES, &axes, area, p, cx))
             .into_any_element();
-        let kv = |k: &'static str, v: String| h_flex().gap(px(12.)).child(ro(k, p.dim).w(px(96.)).flex_none()).child(ro(v, p.ink));
+        let kv = |k: &'static str, v: String| {
+            h_flex().gap(px(12.)).child(ro(k, p.dim).w(px(96.)).flex_none()).child(lit(
+                &self.fx,
+                Band::Tokens,
+                false,
+                v.clone(),
+                ro(v, p.ink),
+            ))
+        };
         let aside = v_flex()
             .gap(px(4.))
             .child(cap("S A V E D   B Y   T H E   C A C H E", p))
@@ -1652,18 +1717,19 @@ impl AppView {
     /// The hit rate, drawn as what missed; the aside why it missed and
     /// what keep-warm cost.
     fn cache(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
-        let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
+        let ink = ink(p);
         let hit = b.hit.clone();
         let hovered = self.mark(&hit);
         let (scale, ticks, legacy) = (b.hit_axes.scale, b.hit_axes.fracs(), b.legacy_until);
         let marks: Vec<usize> = b.releases.iter().map(|r| r.0).collect();
         let plot = {
             let hit = hit.clone();
-            let reveal = ink.reveal;
-            chart::plot(
-                move |a| chart::plot_miss(a, &hit, scale, &ticks, legacy, &marks, hovered, reveal),
+            chart::grown(
+                move |a, r| chart::plot_miss(a, &hit, scale, &ticks, legacy, &marks, hovered, r),
                 ink,
                 Some(self.usage.spot(Chart::Hit)),
+                self.fx.clone(),
+                Band::Cache,
             )
         };
         let release = hovered.and_then(|h| b.releases.iter().find(|r| r.0 == h.ix)).map(|r| format!("release {}", r.1));
@@ -1723,7 +1789,15 @@ impl AppView {
         if b.misses.is_empty() {
             aside = aside.child(ro(NONE, p.dim));
         }
-        let kv = |k: &'static str, v: String| h_flex().gap(px(12.)).child(ro(k, p.dim).w(px(96.)).flex_none()).child(ro(v, p.ink));
+        let kv = |k: &'static str, v: String| {
+            h_flex().gap(px(12.)).child(ro(k, p.dim).w(px(96.)).flex_none()).child(lit(
+                &self.fx,
+                Band::Cache,
+                false,
+                v.clone(),
+                ro(v, p.ink),
+            ))
+        };
         aside = aside
             .child(cap("K E E P - W A R M", p).mt(px(8.)))
             .child(kv("pings", usage::count_or(b.keepwarm.pings)))
@@ -1736,11 +1810,16 @@ impl AppView {
     /// Latency: first token and total a day side by side, each a whisker
     /// a day on a log scale; the aside where the time goes.
     fn latency(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
-        let ink = Ink { reveal: self.usage_reveal(), ..ink(p) };
+        let ink = ink(p);
         let one = |c: Chart, s: &Arc<Stack>, axes: &Axes, hot: f64, label: &'static str| {
-            let (stack, scale, ticks, hovered, reveal) = (s.clone(), axes.scale, axes.fracs(), self.mark(s), ink.reveal);
-            let body =
-                chart::plot(move |a| chart::plot_whisk(a, &stack, scale, &ticks, hot, hovered, reveal), ink, Some(self.usage.spot(c)));
+            let (stack, scale, ticks, hovered) = (s.clone(), axes.scale, axes.fracs(), self.mark(s));
+            let body = chart::grown(
+                move |a, r| chart::plot_whisk(a, &stack, scale, &ticks, hot, hovered, r),
+                ink,
+                Some(self.usage.spot(c)),
+                self.fx.clone(),
+                Band::Latency,
+            );
             v_flex()
                 .flex_1()
                 .min_w_0()
@@ -1857,8 +1936,11 @@ impl AppView {
                             .gap(px(8.))
                             .items_center()
                             .child(bar(frac, p.series(i.min(5))))
-                            .child(ro(usage::money(*spend), p.cost))
-                            .child(ro(format!("{:.0} %", share * 100.), p.dim)),
+                            .child(lit(&self.fx, Band::Who, false, usage::money(*spend), ro(usage::money(*spend), p.cost)))
+                            .child({
+                                let t = format!("{:.0} %", share * 100.);
+                                lit(&self.fx, Band::Who, false, t.clone(), ro(t, p.dim))
+                            }),
                     ),
             );
         }
@@ -1872,8 +1954,11 @@ impl AppView {
                 row()
                     .child(swatch(p.series(i)))
                     .child(ro(name.clone(), p.prose).flex_1())
-                    .child(ro(usage::money(*v), p.cost))
-                    .child(ro(if role_total > 0. { format!("{:.0} %", 100. * v / role_total) } else { NONE.into() }, p.dim)),
+                    .child(lit(&self.fx, Band::Who, false, usage::money(*v), ro(usage::money(*v), p.cost)))
+                    .child({
+                        let t = if role_total > 0. { format!("{:.0} %", 100. * v / role_total) } else { NONE.into() };
+                        lit(&self.fx, Band::Who, false, t.clone(), ro(t, p.dim))
+                    }),
             );
         }
         let wide = half >= 560.;
@@ -1898,15 +1983,13 @@ impl AppView {
                     .child(ro(a.name.clone(), p.prose).flex_1().min_w_0().overflow_hidden().text_ellipsis())
                     .child(ro(usage::count_or(a.runs), p.prose).w(px(56.)).flex_none())
                     .child(ro(usage::count_or(a.requests), p.prose).w(px(80.)).flex_none())
-                    .child(
-                        h_flex()
-                            .w(px(150.))
-                            .flex_none()
-                            .gap(px(8.))
-                            .items_center()
-                            .child(bar(frac, p.s2))
-                            .child(ro(usage::money_or(a.spend), p.cost)),
-                    )
+                    .child(h_flex().w(px(150.)).flex_none().gap(px(8.)).items_center().child(bar(frac, p.s2)).child(lit(
+                        &self.fx,
+                        Band::Who,
+                        false,
+                        usage::money_or(a.spend),
+                        ro(usage::money_or(a.spend), p.cost),
+                    )))
                     .when(wide, |d| d.child(ro(a.models.join(", "), p.dim).w(px(120.)).flex_none().overflow_hidden().text_ellipsis())),
             );
         }
@@ -1974,9 +2057,24 @@ impl AppView {
                                 .flex_none(),
                         )
                     })
-                    .child(ro(usage::money_or(s.spend), p.cost).w(px(110.)).flex_none())
-                    .child(ro(usage::count_or(s.workers.filter(|w| *w > 0)), p.prose).w(px(70.)).flex_none())
-                    .child(ro(usage::count_or(s.requests), p.prose).w(px(80.)).flex_none())
+                    .child(lit(
+                        &self.fx,
+                        Band::Sessions,
+                        false,
+                        usage::money_or(s.spend),
+                        ro(usage::money_or(s.spend), p.cost).w(px(110.)).flex_none(),
+                    ))
+                    .child({
+                        let t = usage::count_or(s.workers.filter(|w| *w > 0));
+                        lit(&self.fx, Band::Sessions, false, t.clone(), ro(t, p.prose).w(px(70.)).flex_none())
+                    })
+                    .child(lit(
+                        &self.fx,
+                        Band::Sessions,
+                        false,
+                        usage::count_or(s.requests),
+                        ro(usage::count_or(s.requests), p.prose).w(px(80.)).flex_none(),
+                    ))
                     .when_some(live, |d, id| {
                         d.cursor_pointer().hover(|d| d.bg(p.acc_soft)).on_click(cx.listener(move |this, _, _, cx| {
                             let fallback = this.model.tab_fallback(&id);

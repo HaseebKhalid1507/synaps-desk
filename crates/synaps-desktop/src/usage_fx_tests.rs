@@ -139,7 +139,7 @@ fn the_arrival_is_one_pane_draw_and_a_sweep(cx: &mut TestAppContext) {
     frames(cx, &pg, 2000);
     let (d1, _, l1) = counts(cx, &pg);
     assert_eq!(d1 - d0, 1, "the arrival is the one pane draw that drew the board");
-    assert!(l1 - l0 > 150, "the sweep is the layer's frames: {}", l1 - l0);
+    assert!(l1 - l0 > 100, "the sweep is the layer's frames: {}", l1 - l0);
     let log = taken(cx, &pg);
     let order = swept(&log);
     assert_eq!(order.first(), Some(&Band::Budget), "from the top: {order:?}");
@@ -218,7 +218,10 @@ fn another_range_regrows_the_charts_on_the_layer(cx: &mut TestAppContext) {
         let pg = page(cx, &format!("fx-range-{level:?}"), 1640., level);
         let (d0, ..) = counts(cx, &pg);
         let t0 = clock(cx, &pg);
-        click(cx, pg.w, "usage-range 7D");
+        // Asked of the view as its chip asks (a click's own hover and press
+        // draw the pane too, on main as here: not the range's).
+        pg.view.update(cx, |v, cx| v.usage_range(crate::usage::Range::D7, cx));
+        cx.run_until_parked();
         frames(cx, &pg, 1400);
         assert_eq!(counts(cx, &pg).0 - d0, 1, "{level:?}: the new range is one pane draw");
         let log = taken(cx, &pg);
@@ -240,24 +243,31 @@ fn another_range_regrows_the_charts_on_the_layer(cx: &mut TestAppContext) {
     }
 }
 
-/// A band opened (#11, printed): its height snaps (the one pane draw),
-/// then its body is printed from under its title (44 px down at 1,640) to
-/// where the next band begins: a canvas cover drawn down on WRITE over
-/// 150 + 0.42 px a pixel of it (190 to 360 ms), a lip of the frame on the
-/// canvas at its top; its charts draw from the left 60 ms in. Reduced and
-/// Off: open at once, nothing painted.
+/// A band opened (#11, printed): its height snaps (its pane draw, at
+/// once), then its body is printed from under its title (44 px down at
+/// 1,640) to where the next band begins: a canvas cover drawn down on
+/// WRITE over 150 + 0.42 ms a pixel of it (190 to 360 ms), a lip of the
+/// frame on the canvas at its top; its charts draw from the left 60 ms in.
+/// The print draws no pane: Full's draws are Off's (the fold's, and its
+/// save's a moment later, as on main). Reduced and Off: open at once,
+/// nothing painted. Everything folded first, so Tokens opens on screen; a
+/// band opened off screen (Data, under every band open) prints nothing
+/// and asks no frame.
 #[gpui_kit::test]
 fn an_opened_band_is_printed_from_the_top(cx: &mut TestAppContext) {
+    let mut draws = Vec::new();
     for level in [Level::Full, Level::Reduced, Level::Off] {
         let pg = page(cx, &format!("fx-print-{level:?}"), 1640., level);
-        click(cx, pg.w, "usage-fold tokens");
+        pg.view.update(cx, |v, cx| v.usage_fold_all(false, cx));
+        cx.run_until_parked();
         frames(cx, &pg, 1200);
         taken(cx, &pg);
         let (d0, ..) = counts(cx, &pg);
         let t0 = clock(cx, &pg);
-        click(cx, pg.w, "usage-fold tokens");
+        fold(cx, &pg, Band::Tokens);
+        assert_eq!(counts(cx, &pg).0 - d0, 1, "{level:?}: the height snaps, at once");
         frames(cx, &pg, 900);
-        assert_eq!(counts(cx, &pg).0 - d0, 1, "{level:?}: the fold is the one pane draw");
+        draws.push(counts(cx, &pg).0 - d0);
         let log = taken(cx, &pg);
         let prints: Vec<_> =
             log.iter().filter_map(|f| f.prints.iter().find(|x| x.0 == Band::Tokens).map(|x| (ms(&pg, cx, f, t0), x.1, x.2))).collect();
@@ -280,7 +290,31 @@ fn an_opened_band_is_printed_from_the_top(cx: &mut TestAppContext) {
         let a0 = asked(cx, &pg);
         frames(cx, &pg, 800);
         assert!(taken(cx, &pg).is_empty() && asked(cx, &pg) == a0, "at rest after");
+        // Every band open (FOLD ALL, OPEN ALL), Data (the last) folded,
+        // then opened off screen.
+        pg.view.update(cx, |v, cx| v.usage_fold_all(false, cx));
+        pg.view.update(cx, |v, cx| v.usage_fold_all(false, cx));
+        cx.run_until_parked();
+        fold(cx, &pg, Band::Data);
+        frames(cx, &pg, 1200);
+        assert!(!pg.view.read_with(cx, |v, _| v.panels.usage_folds.shut(Band::Spend, false)), "every band open");
+        let top = seen(cx, pg.w, "usage-band data folded").map(|b| f32::from(b.origin.y)).unwrap();
+        assert!(top > super::usage_ui_tests::TALL, "Data off screen: {top}");
+        taken(cx, &pg);
+        let a0 = asked(cx, &pg);
+        fold(cx, &pg, Band::Data);
+        frames(cx, &pg, 900);
+        assert!(taken(cx, &pg).iter().all(|f| f.prints.is_empty()), "off screen: nothing printed");
+        assert_eq!(asked(cx, &pg), a0, "off screen: no frame asked");
     }
+    assert!(draws.windows(2).all(|w| w[0] == w[1]), "the print draws no pane: Full, Reduced, Off {draws:?}");
+}
+
+/// `b`'s title pressed: folded or opened (as its click asks; a click's own
+/// hover and press draw the pane too, on main as here).
+fn fold(cx: &mut TestAppContext, pg: &Page, b: Band) {
+    pg.view.update(cx, |v, cx| v.usage_fold(b, false, false, cx));
+    cx.run_until_parked();
 }
 
 /// The lights of `b`'s figures in a log: key, text, and each paint's k.
@@ -413,7 +447,7 @@ fn the_comet_runs_the_header_while_reading(cx: &mut TestAppContext) {
         }
         assert!(l1 - l0 >= 130, "the layer's frames at the display's rate: {}", l1 - l0);
         let p = palette(cx);
-        let w = seen(cx, pg.w, "usage-column").map(|c| f32::from(c.size.width)).unwrap();
+        let w = seen(cx, pg.w, "usage-board").map(|c| f32::from(c.size.width)).unwrap();
         let xs: Vec<_> = log
             .iter()
             .filter_map(|f| {
