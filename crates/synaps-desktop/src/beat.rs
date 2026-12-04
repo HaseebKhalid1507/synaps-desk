@@ -25,6 +25,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::AppView;
@@ -75,6 +76,10 @@ impl Render for Shell {
         )
         .absolute()
         .size_0();
+        let live = {
+            let a = self.app.read(cx);
+            a.usage_live.clone().filter(|_| a.visible_on_screen(crate::tabs::Kind::Usage))
+        };
         let shell = div()
             .relative()
             .size_full()
@@ -82,7 +87,12 @@ impl Render for Shell {
             .child(self.app.clone().cached(StyleRefinement::default().size_full()))
             // After the app: drawn over its panel, at the place it keeps,
             // as a view of its own (the app is not its parent).
-            .child(crate::rail_stats::port(&self.stats, &self.slot));
+            .child(crate::rail_stats::port(&self.stats, &self.slot))
+            // Usage's Live now, over the place its pane keeps: a deferred
+            // draw after the pane's own ([`z::APART`], in the order
+            // deferred), under the beat layer; only while Usage is on
+            // screen (its view made when Usage first shows).
+            .when_some(live, |d, live| d.child(deferred(crate::usage_live_view::port(&live, &self.fx)).with_priority(z::APART)));
         // Tests: an element's handler, painted after the meter's
         // (`motion::probe_input`).
         #[cfg(test)]

@@ -150,6 +150,44 @@ fn session_meta_reads_workers_from_either_daemon() {
     assert_eq!(w.sessions[0].workers_running(), 1);
 }
 
+/// `workers.rows` and `more` (SynapsCLI #416): each row the daemon sends,
+/// in its order; a row this client can't read (a field missing or of
+/// another type) is dropped and the others kept, and the session stays
+/// listed with its count.
+#[test]
+fn session_meta_reads_worker_rows() {
+    let list = r#"{"type":"session_list","sessions":[
+        {"id":"dev","workers":{"running":2,"more":3,"rows":[
+            {"handle_id":"sa_4","subagent_id":4,"agent_name":"spike","model":"claude-opus-4-1","status":"running",
+             "started_at":"2026-11-18T12:00:00Z","step":"$ cargo test","tools":3,"new_field":1},
+            {"handle_id":"sa_5","subagent_id":5,"agent_name":"shady","status":"running","cancel_requested":true,
+             "started_at":"2026-11-18T12:01:00Z"},
+            {"handle_id":"sa_6","subagent_id":"six","agent_name":"bad","status":"running","started_at":"2026-11-18T12:02:00Z"},
+            {"handle_id":"sa_2","subagent_id":2,"agent_name":"zero","status":"failed",
+             "started_at":"2026-11-18T11:00:00Z","finished_at":"2026-11-18T11:05:30Z"}
+        ]}},
+        {"id":"old","subagents_running":1}
+    ]}"#;
+    let DaemonFrame::SessionList { sessions, rejected } = decode_frame(list).unwrap() else { panic!() };
+    assert_eq!(rejected, 0);
+    let w = &sessions[0].workers;
+    assert_eq!((w.running, w.more), (2, 3));
+    assert_eq!(
+        w.rows.iter().map(|r| (r.handle_id.as_str(), r.agent_name.as_str(), r.status.as_str())).collect::<Vec<_>>(),
+        [("sa_4", "spike", "running"), ("sa_5", "shady", "running"), ("sa_2", "zero", "failed")],
+        "the unreadable row is dropped, the others kept in order"
+    );
+    let r = &w.rows[0];
+    assert_eq!(
+        (r.subagent_id, r.model.as_str(), r.step.as_str(), r.tools, r.cancel_requested),
+        (4, "claude-opus-4-1", "$ cargo test", 3, false)
+    );
+    assert_eq!(r.started_at, "2026-11-18T12:00:00Z");
+    assert!(w.rows[1].cancel_requested);
+    assert_eq!(w.rows[2].finished_at.as_deref(), Some("2026-11-18T11:05:30Z"));
+    assert!(sessions[1].workers.rows.is_empty() && sessions[1].workers_running() == 1, "an older daemon: a count, no rows");
+}
+
 /// The attach snapshot's `meta.continue_info` (a resume the daemon followed
 /// down a compaction chain, F24): decoded; `null` (a 0.11.1 capture),
 /// missing (an older daemon) and a shape this client doesn't read (a newer

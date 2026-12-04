@@ -1023,15 +1023,49 @@ fn lenient_continue_info<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Conti
     })
 }
 
-/// `SessionMeta.workers` (SynapsCLI #416): the count of workers running.
-/// The daemon also sends `rows` and `more`, which this client doesn't read
-/// yet.
+/// `SessionMeta.workers` (SynapsCLI #416): the workers that hold the
+/// session's park, as listings see them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
 pub struct SessionWorkers {
     /// Running and not stopping (a cancelled worker is not counted).
     #[serde(default)]
     pub running: usize,
+    /// Running first (oldest first), then finished with a result not
+    /// collected yet (newest first): at most eight (the daemon's
+    /// `SESSION_WORKER_ROWS`). A row this client can't read is dropped, the
+    /// others kept.
+    #[serde(default, deserialize_with = "lenient_rows")]
+    pub rows: Vec<WorkerRow>,
+    /// The workers that did not fit in `rows`.
+    #[serde(default)]
+    pub more: usize,
+}
+
+/// One of [`SessionWorkers::rows`] (the daemon's `WorkerRow`, append-only).
+/// Times are RFC 3339, stamped once on the daemon's clock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct WorkerRow {
+    /// `sa_12`: what `SubagentWatch` takes.
+    pub handle_id: String,
+    pub subagent_id: u64,
+    pub agent_name: String,
+    #[serde(default)]
+    pub model: String,
+    /// `running`, `completed`, `cancelled`, `timed_out`, `failed`: a
+    /// string, so a new one never fails the row.
+    pub status: String,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    /// Its latest progress line (empty until the daemon samples it).
+    #[serde(default)]
+    pub step: String,
+    #[serde(default)]
+    pub tools: u32,
 }
 
 /// `SessionMeta.workers`: an object this client can read, else empty.
@@ -1040,6 +1074,11 @@ fn lenient_workers<'de, D: Deserializer<'de>>(d: D) -> Result<SessionWorkers, D:
         v @ Value::Object(_) => serde_json::from_value(v).unwrap_or_default(),
         _ => SessionWorkers::default(),
     })
+}
+
+/// `SessionWorkers.rows`: missing or `null` is empty, a bad row is dropped.
+fn lenient_rows<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<WorkerRow>, D::Error> {
+    Ok(lenient(null_vec(d)?).0)
 }
 
 /// `SessionMeta.roster`: missing or `null` is empty, a bad entry is dropped.

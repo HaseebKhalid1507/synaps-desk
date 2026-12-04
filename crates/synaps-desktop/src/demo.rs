@@ -122,8 +122,15 @@ fn sessions(now: i64, settled: bool) -> Vec<SessionMeta> {
             "locked_by": "pid 48213 (tui)", "created_at": ago(400)}),
         json!({"id": "20261112-224410-9f00", "name": "ledger-drift", "title": "Schema drift report: ledger", "model": "anthropic/claude-haiku-4-5",
             "cwd": "/home/you/work/ledger", "cost_usd": 0.09, "lifecycle": "live", "clients": 1, "messages": 6, "state_since": ago(130),
-            // Its turn is over, two of its subagents still run (WORKERS, not idle).
-            "subagents_running": 2,
+            // Its turn is over, two of its workers still run (WORKERS, not
+            // idle), and one failed, its result not collected yet.
+            "workers": {"running": 2, "rows": [
+                {"handle_id": "sa_11", "subagent_id": 11, "agent_name": "sentry", "model": sonnet, "status": "running",
+                 "started_at": ago(9), "step": "\u{2699} bash (tool #4)", "tools": 4},
+                {"handle_id": "sa_12", "subagent_id": 12, "agent_name": "archivist", "model": sonnet, "status": "running",
+                 "started_at": ago(2)},
+                {"handle_id": "sa_9", "subagent_id": 9, "agent_name": "differ", "model": sonnet, "status": "failed",
+                 "started_at": ago(40), "finished_at": ago(31)}]},
             "created_at": ago(800), "roster": [{"id": 3, "name": "tui", "kind": "tui", "mode": "mirror", "attached_at_ms": 0}]}),
         json!({"id": "20261112-180203-44aa", "title": "Operator handbook, chapter 4", "model": sonnet,
             "cwd": "/home/you/docs", "cost_usd": 0.27, "lifecycle": "parked", "messages": 22, "state_since": ago(190),
@@ -155,6 +162,43 @@ fn sessions(now: i64, settled: bool) -> Vec<SessionMeta> {
             "lifecycle": "live", "messages": 6, "cost_usd": 0.84, "state_since": ago(2), "created_at": ago(12)}));
     }
     rows.into_iter().filter_map(|r| serde_json::from_value(r).ok()).collect()
+}
+
+/// The store's `telemetry.session` for a listed session (Usage's Live now
+/// tape), as synaps-dash answers it: its row (on avante), a timeline of
+/// requests its context grows over, a compaction, cold ones, one cut off,
+/// its workers' requests; and its workers' spend (one not ingested yet).
+/// Fixed by the id: the same tape at any hour. None for one the store
+/// would not have.
+pub(crate) fn session_file(id: &str) -> Option<Value> {
+    let rows = sessions(0, true);
+    let s = rows.iter().find(|s| s.id == id || s.journal_id == id)?;
+    let seed = crate::rail::key_of(id);
+    let n = 40 + (seed % 70) as usize;
+    let mut ctx: u64 = 18_000;
+    let timeline: Vec<Value> = (0..n)
+        .map(|i| {
+            let r = crate::forms::rnd(seed as u32, i as u32);
+            let worker = r < 0.12;
+            let compaction = i == n * 2 / 3;
+            ctx = if compaction { 31_000 } else { ctx + 900 + (r * 2_400.) as u64 };
+            json!({"ts": 1_794_600_000_000_i64 + i as i64 * 40_000, "context_tokens": if worker { 22_000 } else { ctx },
+                "output": 300 + (r * 2_000.) as u64, "hit_pct": if i % 17 == 5 { 71.5 } else { 98.4 },
+                "stop": if i == n - 9 { "max_tokens" } else { "tool_use" }, "worker": worker, "compaction": compaction})
+        })
+        .collect();
+    let workers: Vec<Value> = s
+        .workers
+        .rows
+        .iter()
+        .map(|w| {
+            json!({"handle": w.handle_id, "agent": w.agent_name, "model": w.model,
+            "spend": match w.handle_id.as_str() { "sa_11" => json!(1.84), "sa_9" => json!(0.31), _ => Value::Null }})
+        })
+        .collect();
+    Some(
+        json!({"session": {"id": id, "host": "avante", "title": s.title, "model": s.model, "spend": s.cost_usd}, "timeline": timeline, "workers": workers}),
+    )
 }
 
 /// The synthetic daemon's `AuthState` reply (decoded by the client's own

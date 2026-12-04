@@ -753,6 +753,19 @@ fn demo_board(host: Option<&str>, range: crate::usage::Range) -> Option<crate::u
     let path = format!("{}/fixtures/usage/{}.json", env!("CARGO_MANIFEST_DIR"), host.unwrap_or("all"));
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let mut raw = crate::usage::Raw::from_fixture(&v).ok()?;
+    // Live now's other hosts: each host's own summary.
+    for h in ["avante", "bella", "jade"] {
+        let path = format!("{}/fixtures/usage/{h}.json", env!("CARGO_MANIFEST_DIR"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        let s: crate::usage::Summary = serde_json::from_value(v["summary"].clone()).ok()?;
+        let n = &s.now;
+        raw.hosts_now.push(crate::usage::HostNow {
+            host: h.into(),
+            last: s.all.last_ts,
+            live_sessions: n.live_sessions,
+            live_workers: n.live_workers,
+        });
+    }
     // Budget's month is every host's, whatever the filter.
     if host.is_some() {
         let all = format!("{}/fixtures/usage/all.json", env!("CARGO_MANIFEST_DIR"));
@@ -795,6 +808,13 @@ pub(crate) fn load_usage(ch: &Channel, host: Option<&str>, range: Range, now_ms:
     for h in hosts {
         let (method, params) = usage::source_query(&h, from);
         let s: usage::Summary = c.call(method, &params)?;
+        let n = &s.now;
+        raw.hosts_now.push(usage::HostNow {
+            host: h.clone(),
+            last: s.all.last_ts,
+            live_sessions: n.live_sessions,
+            live_workers: n.live_workers,
+        });
         raw.sources.push((h, s.all.last_ts));
     }
     // Every host's `now`, for Budget's burn and the rail's today: with a
@@ -1244,7 +1264,10 @@ impl AppView {
                 self.model.lives[live].stats.warm.as_ref().map(|w| &w.mode).hash(&mut h);
                 (self.panels, self.theme_source, self.accent_source, self.theme_follows_config).hash(&mut h);
             }
-            Kind::Usage => self.model.sessions.iter().for_each(|s| s.id.hash(&mut h)),
+            Kind::Usage => {
+                self.model.sessions.iter().for_each(|s| s.id.hash(&mut h));
+                self.usage_live_key(&mut h);
+            }
             Kind::Session | Kind::Worker => {}
         }
         h.finish()
@@ -1302,10 +1325,19 @@ impl AppView {
             }
         }
         if self.visible_on_screen(Kind::Usage) {
+            // Live now's view, made as Usage first shows (a window that
+            // never shows Usage has none: the root draws it only then).
+            if self.usage_live.is_none() {
+                let (me, place) = (cx.entity().downgrade(), self.live_place.clone());
+                self.usage_live = Some(cx.new(|_| crate::usage_live_view::LiveBand::new(me, place)));
+            }
             let stale = self.usage.fetched.is_none_or(|t| t.elapsed() >= POLL);
             if stale || self.usage.board.is_none() {
                 self.usage_load(cx);
             }
+            self.usage_live_due(cx);
+        } else {
+            self.usage_tick = None;
         }
         self.accounts_follow(cx);
         self.views_changed(cx);
@@ -1494,12 +1526,7 @@ impl AppView {
             self.settings.clear_writes();
         }
         if moved {
-            // Another store's numbers never stand under this one's header.
-            let u = &mut self.usage;
-            (u.board, u.error, u.fetched, u.hover) = (None, None, None, None);
-            u.generation = u.generation.wrapping_add(1);
-            self.dash.today = None;
-            self.dash.epoch = self.dash.epoch.wrapping_add(1);
+            self.usage_store_moved();
         }
         if matches!(self.dash.answer, Answer::Down(_)) {
             // Asked again below.
@@ -1950,6 +1977,10 @@ impl AppView {
                                     v.usage.clear_paths();
                                     v.set_usage_board(board, cx);
                                     v.dash.today = today;
+                                    // The store's ingest on: Live's missed
+                                    // tapes asked again.
+                                    v.usage.tapes_caught_up = true;
+                                    v.usage_live_due(cx);
                                 }
                                 Err(e) => {
                                     v.dash_said(Err(&e), cx);
@@ -2158,6 +2189,28 @@ impl AppView {
         return self.dash.base.clone();
         #[cfg(not(test))]
         Some(synaps_client::discovery::base_dir())
+    }
+
+    /// Another store: its numbers never stand under this one's header.
+    pub(crate) fn usage_store_moved(&mut self) {
+        let u = &mut self.usage;
+        (u.board, u.error, u.fetched, u.hover) = (None, None, None, None);
+        // Live's tapes were the other store's (a round out lands nowhere).
+        u.tapes.clear();
+        u.tapes_out = false;
+        u.generation = u.generation.wrapping_add(1);
+        self.dash.today = None;
+        self.dash.epoch = self.dash.epoch.wrapping_add(1);
+    }
+
+    /// The store's epoch (a reply asked of another is not its).
+    pub(crate) fn dash_epoch(&self) -> u64 {
+        self.dash.epoch
+    }
+
+    /// The hold a request for Usage is made under.
+    pub(crate) fn usage_ticket(&self) -> Option<u64> {
+        self.ticket(Kind::Usage)
     }
 
     /// The hold a request for `kind`'s view is made under ([`hold`]):

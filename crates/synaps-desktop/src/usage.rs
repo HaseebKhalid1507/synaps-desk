@@ -266,6 +266,9 @@ pub struct Raw {
     pub health: Health,
     /// `summary?host=<h>` per host chip: its last data in the range.
     pub sources: Vec<(String, Option<i64>)>,
+    /// The same summaries' `now`: each host's live counts (Live now's
+    /// other hosts).
+    pub hosts_now: Vec<HostNow>,
     /// The month's spend by host, every host ([`month_query`]).
     pub month: Spend,
     /// With a host chosen, every host's `now` (Budget's burn); with none,
@@ -295,9 +298,102 @@ impl Raw {
             heatmap: de!("heatmap"),
             health: de!("health"),
             sources: Vec::new(),
+            hosts_now: Vec::new(),
             month: de!("spend_host"),
             all_now: None,
         })
+    }
+}
+
+// ── a live session's tape ─────────────────────────────────────────────────
+
+/// `telemetry.session {id}` (synaps-dash `docs/telemetry-api.md`): one
+/// session's row, its request timeline and its workers.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SessionFile {
+    pub session: SessionRow,
+    pub timeline: Vec<Request>,
+    pub workers: Vec<FileWorker>,
+}
+
+/// One request on a session's timeline.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Request {
+    pub ts: Option<i64>,
+    /// Input, cache read and cache write: what its context held.
+    pub context_tokens: Option<u64>,
+    pub output: Option<u64>,
+    pub hit_pct: Option<f64>,
+    pub stop: Option<String>,
+    /// A worker's, not the session's own.
+    pub worker: bool,
+    /// Its context fell more than 40 % from the request before.
+    pub compaction: bool,
+}
+
+/// A session's worker as the store has it: its spend lags one ingest.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct FileWorker {
+    pub handle: String,
+    pub agent: Option<String>,
+    pub spend: Option<f64>,
+}
+
+/// The requests a tape keeps (port spec §2 `live`: the last ~80).
+pub const TAPE_ROWS: usize = 80;
+
+/// A request on a tape (port spec §2 `tape`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mark {
+    pub context: u64,
+    /// Under 90 % of it read from the cache.
+    pub cold: bool,
+    /// Cut off at the output limit.
+    pub cut: bool,
+    pub worker: bool,
+    pub compaction: bool,
+}
+
+/// A live session's tape: its last [`TAPE_ROWS`] requests, the host the
+/// store has it on, and its workers' spend by handle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tape {
+    pub marks: Vec<Mark>,
+    pub host: Option<String>,
+    pub spend: Vec<(String, f64)>,
+}
+
+impl Tape {
+    pub fn of(f: &SessionFile) -> Tape {
+        let from = f.timeline.len().saturating_sub(TAPE_ROWS);
+        let marks = f.timeline[from..]
+            .iter()
+            .map(|r| Mark {
+                context: r.context_tokens.unwrap_or(0),
+                cold: r.hit_pct.is_some_and(|h| h < 90.),
+                cut: r.stop.as_deref() == Some("max_tokens"),
+                worker: r.worker,
+                compaction: r.compaction,
+            })
+            .collect();
+        Tape {
+            marks,
+            host: f.session.host.clone().filter(|h| !h.is_empty() && h != "unknown"),
+            spend: f.workers.iter().filter_map(|w| Some((w.handle.clone(), w.spend?))).collect(),
+        }
+    }
+
+    /// Its tallest context (its scale when the window is not known).
+    pub fn top(&self) -> u64 {
+        self.marks.iter().map(|m| m.context).max().unwrap_or(0)
+    }
+
+    /// Worker `handle`'s spend, if the store has it.
+    pub fn spent(&self, handle: &str) -> Option<f64> {
+        self.spend.iter().find(|(h, _)| h == handle).map(|(_, s)| *s)
     }
 }
 
@@ -393,6 +489,12 @@ pub fn queries(host: Option<&str>, from: Option<i64>) -> Vec<(&'static str, &'st
 
 /// The Sessions band's rows: the costliest this many.
 pub const SESSION_ROWS: usize = 25;
+
+/// A live session's tape asked of the store (`telemetry.session`): its id
+/// is the journal's.
+pub fn tape_query(journal: &str) -> (&'static str, crate::telemetry::Params) {
+    ("telemetry.session", vec![("id", serde_json::Value::from(journal))])
+}
 
 /// One host's summary, for the source line ("avante live · bella to ...").
 pub fn source_query(host: &str, from: Option<i64>) -> (&'static str, crate::telemetry::Params) {
@@ -926,6 +1028,35 @@ impl Stack {
     }
 }
 
+/// A host as its own summary has it now (Live now's other hosts).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostNow {
+    pub host: String,
+    /// Its last request (ms).
+    pub last: Option<i64>,
+    pub live_sessions: Option<u64>,
+    pub live_workers: Option<u64>,
+}
+
+impl HostNow {
+    /// Its line in Live now: the sessions and workers the store counts
+    /// live on it, else its last request as the source line says it; and
+    /// whether it is live (a request in the last 15 minutes).
+    pub fn line(&self, now_ms: i64) -> (String, bool) {
+        let live = self.last.is_some_and(|t| now_ms - t < 15 * 60_000);
+        let text = match (self.live_sessions, self.last) {
+            (Some(n), _) => {
+                let w = self.live_workers.map_or_else(|| NONE.to_string(), |w| w.to_string());
+                format!("{n} session{} · {w} workers", if n == 1 { "" } else { "s" })
+            }
+            (None, None) => "no data".into(),
+            (None, Some(_)) if live => "live".into(),
+            (None, Some(t)) => format!("to {}", stamp(t)),
+        };
+        (text, live)
+    }
+}
+
 /// A host's line under the header.
 #[derive(Clone, Debug)]
 pub struct SourceLine {
@@ -953,6 +1084,8 @@ pub struct Board {
     pub generated_at: Option<i64>,
     pub hosts: Vec<String>,
     pub sources: Vec<SourceLine>,
+    /// Each host's summary now (Live now's other hosts).
+    pub hosts_now: Vec<HostNow>,
     /// The range's figures (spend, requests, sessions, tokens, cache hit;
     /// first token in the last hour), as the bands and fold lines give
     /// them; the cache band says its hit rate.
@@ -1524,6 +1657,7 @@ impl Board {
             generated_at: raw.summary.generated_at,
             hosts,
             sources,
+            hosts_now: raw.hosts_now.clone(),
             cells,
             spend_axes: [Axes::linear(&by_host, money), Axes::linear(&by_model, money), Axes::linear(&by_role, money)],
             spend: [Arc::new(by_host), Arc::new(by_model), Arc::new(by_role)],
@@ -2058,6 +2192,67 @@ pub fn log_ticks(lo: f64, hi: f64, label: impl Fn(f64) -> String) -> Vec<(f64, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// A live session's tape (port spec §2 `tape`): `telemetry.session`'s
+    /// last [`TAPE_ROWS`] requests, each its context, whether it was cold
+    /// (under 90 % hit), cut off at the output limit, a worker's or a
+    /// compaction; the host the store has it on (`unknown` is none), and
+    /// its workers' spend, where the store has it. Asked by the journal's
+    /// id; the dash takes it in its path.
+    #[test]
+    fn a_tape_is_a_sessions_last_requests() {
+        let rows: Vec<serde_json::Value> = (0..100)
+            .map(|i| {
+                json!({"ts": i, "context_tokens": 1000 + i, "hit_pct": if i == 97 { 62.5 } else { 99.0 },
+                    "stop": if i == 98 { "max_tokens" } else { "tool_use" }, "worker": i == 99, "compaction": i == 96})
+            })
+            .collect();
+        let f: SessionFile = serde_json::from_value(json!({"session": {"id": "j1", "host": "bella"}, "timeline": rows,
+            "workers": [{"handle": "sa_1", "agent": "spike", "spend": 2.5}, {"handle": "sa_2", "agent": "shady", "spend": null}]}))
+        .unwrap();
+        let t = Tape::of(&f);
+        assert_eq!(t.marks.len(), TAPE_ROWS, "the last 80");
+        assert_eq!(t.marks[0], Mark { context: 1020, ..Mark::default() }, "from the 21st on");
+        assert_eq!(
+            t.marks[TAPE_ROWS - 4..],
+            [
+                Mark { context: 1096, compaction: true, ..Mark::default() },
+                Mark { context: 1097, cold: true, ..Mark::default() },
+                Mark { context: 1098, cut: true, ..Mark::default() },
+                Mark { context: 1099, worker: true, ..Mark::default() },
+            ]
+        );
+        assert_eq!((t.host.as_deref(), t.top()), (Some("bella"), 1099));
+        assert_eq!((t.spent("sa_1"), t.spent("sa_2"), t.spent("sa_9")), (Some(2.5), None, None), "a dash until the store has it");
+        // A figure the store did not have is none; a 90 % hit is not cold.
+        let f: SessionFile = serde_json::from_value(json!({"session": {"id": "j2", "host": "unknown"},
+            "timeline": [{"context_tokens": null, "hit_pct": null, "stop": null}, {"context_tokens": 5, "hit_pct": 90.0}]}))
+        .unwrap();
+        let t = Tape::of(&f);
+        assert_eq!((t.marks, t.host), (vec![Mark::default(), Mark { context: 5, ..Mark::default() }], None));
+        let (m, p) = tape_query("20261113-041207-a1f0");
+        assert_eq!((m, crate::telemetry::dash_path(m, &p)), ("telemetry.session", "/api/telemetry/session/20261113-041207-a1f0".into()));
+        let (m, p) = tape_query("a b/c");
+        assert_eq!(crate::telemetry::dash_path(m, &p), "/api/telemetry/session/a%20b%2Fc", "its id one path segment");
+    }
+
+    /// Live now's line for another host: the sessions and workers the
+    /// store counts live on it, else its last request as the source line
+    /// says it (live within 15 minutes, else when); nothing heard, no data.
+    #[test]
+    fn a_hosts_line_is_its_counts_or_its_last_request() {
+        let now = 1_794_654_869_189;
+        let h =
+            |last: Option<i64>, s: Option<u64>, w: Option<u64>| HostNow { host: "bella".into(), last, live_sessions: s, live_workers: w };
+        assert_eq!(h(Some(now - 60_000), Some(3), Some(5)).line(now), ("3 sessions · 5 workers".into(), true));
+        assert_eq!(h(Some(now - 60_000), Some(1), None).line(now), ("1 session · — workers".into(), true));
+        assert_eq!(h(Some(now - 14 * 60_000), None, None).line(now), ("live".into(), true), "within 15 minutes");
+        let t = now - 15 * 60_000;
+        assert_eq!(h(Some(t), None, None).line(now), (format!("to {}", stamp(t)), false), "15 minutes: not live");
+        assert_eq!(h(None, None, None).line(now), ("no data".into(), false));
+        assert_eq!(h(None, Some(0), Some(0)).line(now), ("0 sessions · 0 workers".into(), false), "counted, nothing heard: not live");
+    }
 
     fn fixture(host: &str) -> Raw {
         let path = format!("{}/fixtures/usage/{host}.json", env!("CARGO_MANIFEST_DIR"));
