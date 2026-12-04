@@ -131,8 +131,7 @@ fn open_with(
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         crate::fonts::register(cx);
-        let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
-        crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
+        launch_theme(cx, text);
         crate::app::bind_keys(cx);
         let bounds = Bounds { origin: Default::default(), size: size(px(w), px(h)) };
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
@@ -167,6 +166,12 @@ fn open_with(
     wait(cx, window, &view, 1000);
     (window, view, events)
 }
+/// The theme a test window opens with: the launch's, at text step `text`.
+fn launch_theme(cx: &mut gpui_kit::App, text: u8) {
+    let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
+    crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
+}
+
 /// The test's two clocks on to `at` (an instant of `view`'s motion clock)
 /// together, timer by timer: the executor's walked to each timer due on
 /// the way, the motion clock set to that instant before what fires there

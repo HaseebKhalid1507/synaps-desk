@@ -620,6 +620,35 @@ fn the_layer_paints_the_themes_colours(cx: &mut TestAppContext) {
     }
 }
 
+/// A window a test opens after another (one `App`) takes the launch's
+/// theme at once, as the app's start does: no cross-fade from the theme
+/// the last one left. Each test window's motion clock is its own and
+/// stopped, so a fade begun on one need never move on another; with Usage
+/// open, each frame of it notified the pane and the test kit's flush drew
+/// it again in the same update, never parking (#153: this file's theme
+/// test hung the gates).
+#[gpui_kit::test]
+fn a_test_window_opens_in_its_theme_at_once(cx: &mut TestAppContext) {
+    let pg = page(cx, "fx-launch-theme", 1640., Level::Full);
+    let nc = crate::theme::builtin("night-city").expect("a built-in").1;
+    let fading = cx.update(|cx| {
+        let text = cx.global::<crate::theme::Scheme>().choice.text;
+        // Dark to dark at Full: the picker's change cross-fades (no frame
+        // drawn here, the fade not yet begun on any clock)...
+        crate::theme::apply(crate::theme::Choice { theme: "night-city".into(), raw: nc, accent: None, text }, cx);
+        assert!(cx.global::<crate::theme::Scheme>().fading().is_some(), "night-city over nord: a cross-fade");
+        // ...and the next test window's launch theme (nord) ends it.
+        super::launch_theme(cx, text);
+        let fading = cx.global::<crate::theme::Scheme>().fading();
+        // Whatever it left, ended before this update's flush draws (else
+        // that flush is the hang this test is for, not its failure).
+        cx.global::<crate::theme::Scheme>().fade(std::time::Instant::now(), 1.);
+        fading
+    });
+    assert_eq!(fading, None, "a test window opens in its theme at once");
+    settle(cx, pg.w, 8);
+}
+
 /// The page in `theme` with `accent`, as its picker applies one.
 fn themed(cx: &mut TestAppContext, w: AnyWindowHandle, theme: &str, accent: Option<u32>) {
     let raw = crate::theme::builtin(theme).expect("a built-in").1;
