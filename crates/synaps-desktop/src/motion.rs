@@ -1327,6 +1327,9 @@ pub(crate) struct Motion {
     /// ([`LayerPaint`]).
     #[cfg(test)]
     pub(crate) layer_log: RefCell<Option<Vec<LayerPaint>>>,
+    /// Tests: the meter's last layer paint (on a recorder at 1x).
+    #[cfg(test)]
+    pub(crate) meter_last: RefCell<Vec<crate::spinner::Prim>>,
     /// Tests: what waits for this frame's beat layer to paint
     /// ([`Motion::when_painted`]).
     #[cfg(test)]
@@ -1703,6 +1706,8 @@ impl Motion {
             painted: RefCell::default(),
             #[cfg(test)]
             layer_log: RefCell::default(),
+            #[cfg(test)]
+            meter_last: RefCell::default(),
             #[cfg(test)]
             after_beats: RefCell::default(),
         }
@@ -2933,6 +2938,12 @@ impl Motion {
             }
             if let Some(m) = meter {
                 window.with_content_mask(Some(m.mask), |window| m.still(&mut crate::spinner::WindowPen::new(window, cx, m.origin)));
+                #[cfg(test)]
+                {
+                    let mut r = crate::spinner::Recorder::new(1.);
+                    m.still(&mut r);
+                    *self.meter_last.borrow_mut() = r.prims;
+                }
             }
             // The frame drew only their boxes: their still poses until it
             // draws them itself.
@@ -3001,6 +3012,12 @@ impl Motion {
             let ns = t0.elapsed().as_nanos() as u64;
             self.meter_ns.set(self.meter_ns.get() + ns);
             self.meter_worst_ns.set(self.meter_worst_ns.get().max(ns));
+            #[cfg(test)]
+            {
+                let mut r = crate::spinner::Recorder::new(1.);
+                m.paint(&mut r, at);
+                *self.meter_last.borrow_mut() = r.prims;
+            }
             if wait.is_some() {
                 self.meter_wakes.set(self.meter_wakes.get() + 1);
                 wants = true;

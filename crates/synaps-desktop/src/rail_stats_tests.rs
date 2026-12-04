@@ -2652,6 +2652,86 @@ fn a_compaction_empties_the_meter_and_marks_where_it_stood(cx: &mut TestAppConte
     assert_eq!(before, None, "measured again: where it stood is let go");
 }
 
+/// A compaction, as the daemon says it.
+fn compacted(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    let (_, sid) = attachment(cx, view);
+    heard(
+        cx,
+        w,
+        view,
+        vec![json!({"ev": "compaction_applied", "previous_session_id": sid, "session_id": sid, "chains_advanced": [], "msg_count": 3})],
+    );
+}
+
+/// A drain through the beat layer at Full (Shady #156 P2-01, P2-02), from
+/// `lit` cells to `est` outlined: a first compaction gives the history's
+/// estimate, the window is set to make it `est` cells, a call measures
+/// `lit`, then the compaction under test (`est`: 1 exactly, or over 21:
+/// the history grew by the call). The layer wakes for under 1.4 s
+/// from it, then never; the section is not drawn again (what moved stays
+/// the layer's), and the layer's last paint is the outlines alone, as it
+/// paints still: no old cell lit.
+fn a_drain_ends_on_the_estimate(cx: &mut TestAppContext, lit: u64, est: u64) {
+    let (w, view) = quiet(cx, Level::Full);
+    compacted(cx, w, &view);
+    wait(cx, w, &view, 3000);
+    let e = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.breakdown().sum);
+    assert!(e > 1_000, "the history's estimate: {e}");
+    let win = e * 100 / est;
+    view.update(cx, |v, _| {
+        let live = v.panes.cur.live;
+        v.model.lives[live].stats.view.as_mut().expect("the session's runtime").context_window = win;
+    });
+    heard(cx, w, &view, vec![started(), response_start(), text(400)]);
+    wait(cx, w, &view, 600);
+    let used = json!({"ev": "stream", "event": {"kind": "session", "session": "usage", "input_tokens": win * lit / 100 + win / 1000,
+        "output_tokens": 300, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}});
+    heard(cx, w, &view, vec![text(400), used, idle()]);
+    wait(cx, w, &view, 3000);
+    let state = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, cx| {
+            let s = v.rail_stats.as_ref().unwrap().read(cx);
+            let (f, moving) = s.meter_fill();
+            let f = f.expect("drawn");
+            (f.lit, f.est, moving, s.renders, v.fx.meter_wakes.get())
+        })
+    };
+    let (l0, _, _, _, _) = state(cx);
+    assert_eq!(l0 as u64, lit, "measured: {lit} cells");
+    compacted(cx, w, &view);
+    let (l1, e1, moving, r1, w1) = state(cx);
+    assert!(l1 == 0 && moving, "a drain: {l1} lit, moving {moving}");
+    assert!(e1 == est as usize || (est > 21 && e1 > 21), "{e1} outlined for {est}");
+    let (mut last, mut wakes) = (0, w1);
+    for i in 1..=50 {
+        wait(cx, w, &view, 50);
+        let n = state(cx).4;
+        if n > wakes {
+            (last, wakes) = (i * 50, n);
+        }
+    }
+    assert!(wakes > w1 && last <= 1400, "{lit} → {e1}: the layer woke {} times, the last {last} ms in", wakes - w1);
+    let (_, _, moving, r2, _) = state(cx);
+    assert!(moving && r2 == r1, "no draw of the section since: {} renders", r2 - r1);
+    let (site, paint) = view.read_with(cx, |v, _| (v.fx.meter.get(), v.fx.meter_last.borrow().clone()));
+    let site = site.expect("the meter's layer");
+    let mut r = crate::spinner::Recorder::new(1.);
+    site.still(&mut r);
+    assert_eq!(paint, r.prims, "its last paint as it paints still");
+    let quads = paint.iter().filter(|q| matches!(q, crate::spinner::Prim::Quad(..))).count();
+    assert_eq!(quads, 2 * e1, "{lit} → {e1}: the outlines alone, no old cell lit: {paint:?}");
+}
+
+#[gpui_kit::test]
+fn a_small_drain_ends_on_the_estimate(cx: &mut TestAppContext) {
+    a_drain_ends_on_the_estimate(cx, 2, 1);
+}
+
+#[gpui_kit::test]
+fn a_large_drain_ends_on_the_estimate(cx: &mut TestAppContext) {
+    a_drain_ends_on_the_estimate(cx, 80, 64);
+}
+
 /// The meter's layer at Full: a call streaming with no context change
 /// wakes nothing; the call's end (its prompt measured: 47 cells for 46)
 /// prints the new cell in one short burst (under 1.4 s), then still: no

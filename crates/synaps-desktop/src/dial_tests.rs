@@ -749,26 +749,38 @@ fn it_draws_quads_and_sprites_only() {
     assert!(paint.iter().any(|q| matches!(q, Prim::Quad(_, _, 8., 8., c) if c.a == 1.)), "the lamp");
 }
 
-/// The look, on the default theme, ocean and paper: the lit face's dim
-/// text at the text floor (4.5:1); its backlight a step toward the accent;
-/// a lit tick and a red one apart from the lit face; the band a step under
+/// The look, on every theme with every accent (20 × 7), as drawn: the
+/// dim text at the text floor (4.5:1) on the face, lit and unlit; a
+/// backlight on each (a step toward the accent, lowered as the floor
+/// needs, never to none); a lit tick on the lit face at 4.5:1, a red one
+/// at 3:1; on the default theme, ocean and paper the band a step under
 /// the danger mark in a turn, two at rest.
 #[test]
 fn the_look_reads_on_dark_and_light_themes() {
     for (theme, p) in themes() {
         let look = Look::of(&p);
-        assert!(contrast(p.dim_ch, look.face[1]) >= 4.5, "{theme}: dim text on the lit face");
-        assert!(lit_k(&p, look.base) > 0., "{theme}: a backlight");
-        for (what, c) in [("lit", look.lit), ("red", look.red)] {
-            assert!(contrast(c, look.face[1]) >= 2., "{theme}: a {what} tick on the face: {}", contrast(c, look.face[1]));
-        }
         assert!(contrast(look.band[1], look.face[1]) > contrast(look.band[0], look.face[0]), "{theme}: the band dims at rest");
     }
-    // Every theme: the floor holds (the backlight lowered as needed).
+    let mut worst = [(f32::MAX, String::new()), (f32::MAX, String::new()), (f32::MAX, String::new())];
     for (n, raw) in &crate::palettes::THEMES {
-        let p = crate::theme::Palette::of(&crate::theme::resolve(raw, None).0);
-        assert!(contrast(p.dim_ch, Look::of(&p).face[1]) >= 4.5 || lit_k(&p, face_of(&p)) == 0., "{n}");
+        for acc in std::iter::once(None).chain(crate::theme::PRESETS.iter().map(|p| Some(p.1))) {
+            let p = crate::theme::Palette::of(&crate::theme::resolve(raw, acc).0);
+            let look = Look::of(&p);
+            let at = format!("{n} {acc:06x?}");
+            assert!(look.face[1] != look.face[0] && lit_k(&p, look.base) > 0., "{at}: a backlight");
+            let dim = contrast(p.dim_ch, look.face[1]).min(contrast(p.dim_ch, look.face[0]));
+            let (lit, red) = (contrast(look.lit, look.face[1]), contrast(look.red, look.face[1]));
+            assert!(dim >= 4.5, "{at}: dim text on the face {dim}");
+            assert!(lit >= 4.5, "{at}: a lit tick on the lit face {lit}");
+            assert!(red >= 3., "{at}: a red tick on the lit face {red}");
+            for (w, v) in worst.iter_mut().zip([dim, lit, red]) {
+                if v < w.0 {
+                    *w = (v, at.clone());
+                }
+            }
+        }
     }
+    eprintln!("dial contrast, worst: dim {:?}, lit tick {:?}, red tick {:?}", worst[0], worst[1], worst[2]);
 }
 
 /// Every sprite's SVG as the app serves it: the ticks, the band, the
