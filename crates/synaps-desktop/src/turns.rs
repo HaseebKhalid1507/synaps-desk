@@ -1714,6 +1714,14 @@ impl AppView {
                     .text_color(p.ink)
                     .min_h(min_h)
                     .children(md.map(|v| v.style(cx.global::<theme::Scheme>().user_text.clone())))
+                    // Its images (pasted, attached), under its words.
+                    .children(row.images.as_ref().map(|s| {
+                        let max_w = lay.column - 2. * m.pad_x;
+                        div()
+                            .w_full()
+                            .when(!row.text.is_empty(), |d| d.pt(px(crate::images::GAP)))
+                            .child(self.render_images(s, id, max_w, true, &p, &m, cx))
+                    }))
                     .child(glyph::bar_at(bar, fx.draw(born, Duration::ZERO, motion::BASE)))
                     .into_any_element()
             }
@@ -2241,11 +2249,20 @@ impl AppView {
                     .child(glyph::turn(fx.col(self.panes.cur.id).turn(id | RUN_KEY, open), p.dim_t)),
             )
             .when_some(row_tip, |d, tip| d.tooltip(tip));
-        let _ = cx;
         if open {
             return crate::cards::opened(row, id, p, g).into_any_element();
         }
-        row.into_any_element()
+        // Folded, its calls' images under it: a run's image never folds away.
+        let end = match d.kind {
+            Kind::Summary { end, .. } => end,
+            _ => d.item,
+        };
+        let slots: Vec<crate::images::Slot> =
+            self.panes.cur.rows.get(d.item..end).into_iter().flatten().filter_map(|r| r.images.as_deref()).flatten().cloned().collect();
+        if slots.is_empty() {
+            return row.into_any_element();
+        }
+        v_flex().w_full().child(row).child(self.work_images(&slots.into(), id + (1 << 40), lay, m, p, cx)).into_any_element()
     }
 
     /// A thinking or tool row in a run (cards4/proposal.md §3, §4): one
@@ -2498,6 +2515,8 @@ impl AppView {
             }
         });
         let body = body.map(|b| revealed(b, reveal, sink).debug_selector(move || format!("reveal {id}")));
+        // Its images (a read's), under its card's row, open or not.
+        let images = row.images.as_ref().filter(|_| !think).map(|s| self.work_images(s, id, lay, m, p, cx));
         v_flex()
             .relative()
             .w_full()
@@ -2506,7 +2525,16 @@ impl AppView {
             .line_height(px(m.mono_line))
             .child(head)
             .children(body)
+            .children(images)
             .into_any_element()
+    }
+
+    /// A tool row's images ([`crate::images`]): at its padding, under it,
+    /// as wide as its card's room.
+    fn work_images(&self, slots: &Arc<[crate::images::Slot]>, id: u64, lay: Layout, m: &Metrics, p: &Palette, cx: &Context<Self>) -> Div {
+        let g = crate::cards::Geo::of(m);
+        let max_w = lay.column - 2. * (g.edge + g.inset) - 2. * g.pad;
+        div().w_full().px(px(g.pad)).pt(px(2.)).pb(px(g.pad)).child(self.render_images(slots, id, max_w, false, p, m, cx))
     }
 
     /// A worker's spawn row (polish.md §2.4): one row on its run's card

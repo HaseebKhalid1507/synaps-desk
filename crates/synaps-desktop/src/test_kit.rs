@@ -54,6 +54,8 @@ mod handback_ui_tests;
 mod hang_tests;
 #[path = "held_tests.rs"]
 mod held_tests;
+#[path = "images_ui_tests.rs"]
+mod images_ui_tests;
 #[path = "key_clock_tests.rs"]
 mod key_clock_tests;
 #[path = "keys_tests.rs"]

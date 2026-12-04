@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use synaps_client::protocol::SessionMeta;
@@ -53,6 +54,10 @@ pub enum Kind {
     Usage,
     /// A worker of `session` ([`Tab::worker`]).
     Worker,
+    /// An image of the transcript, whole ([`Tab::image`], [`crate::images`]):
+    /// a left click's goes to the one such tab opened so, a middle (or
+    /// Ctrl/Cmd) click's to a tab of its own. Never saved or reopened.
+    Image,
 }
 
 impl Kind {
@@ -62,6 +67,7 @@ impl Kind {
             Kind::Session | Kind::Worker => "",
             Kind::Settings => "Settings",
             Kind::Usage => "Usage",
+            Kind::Image => "Image",
         }
     }
 
@@ -102,6 +108,37 @@ impl WorkerRef {
     }
 }
 
+/// What an image tab shows: its image (by content hash), its size and
+/// caption. It holds no source, not even a weak pointer (a `Weak<str>`
+/// keeps the bytes it points at: Shady #155 R2-02): it finds one by hash
+/// while this desk has it ([`crate::app::AppView::image_source`]), so tabs
+/// hold nothing past [`crate::images::KEEP_BYTES`].
+#[derive(Clone)]
+pub struct ImageTab {
+    pub key: Arc<str>,
+    pub hash: u64,
+    pub dims: Option<(u32, u32)>,
+    /// `1280×720 · 312 KB · ~/shots/a.png`.
+    pub caption: String,
+    /// Opened in a tab of its own (a middle click): a left click's image
+    /// never takes its place.
+    pub own: bool,
+}
+
+impl PartialEq for ImageTab {
+    fn eq(&self, o: &Self) -> bool {
+        (&self.key, self.hash, self.dims, &self.caption, self.own) == (&o.key, o.hash, o.dims, &o.caption, o.own)
+    }
+}
+
+impl Eq for ImageTab {}
+
+impl std::fmt::Debug for ImageTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ImageTab({} {:016x} {:?} {:?} own={})", self.key, self.hash, self.dims, self.caption, self.own)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
     /// Unique in this window, never reused (element ids, drags).
@@ -119,6 +156,8 @@ pub struct Tab {
     pub cwd: Option<String>,
     /// A worker tab's worker.
     pub worker: Option<WorkerRef>,
+    /// An image tab's image.
+    pub image: Option<ImageTab>,
     /// A session tab left while its view showed a worker in place: that
     /// worker's handle and name, shown again when the tab is. A hand-off,
     /// taken when the tab comes back on screen ([`Tabs::take_watching`]),
@@ -128,7 +167,7 @@ pub struct Tab {
 
 impl Tab {
     fn new(id: u64, kind: Kind, session: Option<String>, label: String) -> Self {
-        Tab { id, kind, session, label, journal: None, cwd: None, worker: None, watching: None }
+        Tab { id, kind, session, label, journal: None, cwd: None, worker: None, watching: None, image: None }
     }
 
     /// A session tab whose create or resume has not attached yet.
@@ -338,6 +377,35 @@ impl Tabs {
         self.next_id += 1;
         let id = self.next_id;
         self.tabs.push(Tab::new(id, kind, None, kind.label().to_string()));
+        self.show(id);
+        true
+    }
+
+    /// Show `image` (its tab called `label`): a tab of its own if it says
+    /// so (focused if one shows it already), else in the image tab a left
+    /// click opened (in its place), else in a new one at the end of the
+    /// strip. `false`: it was on screen there already.
+    pub fn open_image(&mut self, image: ImageTab, label: &str) -> bool {
+        let at = if image.own {
+            self.tabs.iter().position(|t| t.image.as_ref().is_some_and(|i| i.key == image.key))
+        } else {
+            self.tabs.iter().position(|t| t.image.as_ref().is_some_and(|i| !i.own))
+        };
+        if let Some(ix) = at {
+            let t = &mut self.tabs[ix];
+            let same = t.image.as_ref() == Some(&image);
+            if !same {
+                t.image = Some(image);
+                t.label = label.to_string();
+                self.changed();
+            }
+            return self.focus(ix) || !same;
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut t = Tab::new(id, Kind::Image, None, label.to_string());
+        t.image = Some(image);
+        self.tabs.push(t);
         self.show(id);
         true
     }
@@ -707,11 +775,13 @@ impl Tabs {
 
     /// Another pane's tab as it was (its kind, its worker view; Join all
     /// panes, Shady #44 M3): at the end, unless the same one is open here
-    /// (a session's tab, a worker's, the one Settings or Usage).
+    /// (a session's tab, a worker's, the one Settings or Usage, an image
+    /// tab of the same image).
     pub fn adopt(&mut self, t: Tab) -> bool {
         if self.same_open(&t).is_some() {
             return false;
         }
+        let t = self.image_kept_apart(t);
         self.tabs.push(t);
         if self.active.is_none() {
             self.active = Some(self.tabs.len() - 1);
@@ -721,7 +791,8 @@ impl Tabs {
     }
 
     /// The tab here that is `t` again: its session's tab, its worker's, the
-    /// one Settings or Usage.
+    /// one Settings or Usage, an image tab of the same image (its place and
+    /// its content: two images are two tabs, Shady #155 P2-04).
     fn same_open(&self, t: &Tab) -> Option<usize> {
         match t.kind {
             Kind::Session => t.session.as_deref().and_then(|s| self.find(s)),
@@ -729,8 +800,26 @@ impl Tabs {
                 (Some(w), Some(s)) => self.find_worker(s, &w.handle),
                 _ => None,
             },
+            Kind::Image => {
+                let i = t.image.as_ref()?;
+                self.tabs.iter().position(|x| x.image.as_ref().is_some_and(|o| o.key == i.key && o.hash == i.hash))
+            }
             k => self.tabs.iter().position(|x| x.kind == k),
         }
+    }
+
+    /// An image tab coming in from another pane, kept apart: if this strip
+    /// has its left click's image tab already, the one coming in is a tab
+    /// of its own from now on (a strip has one tab a left click reuses,
+    /// and neither image is lost).
+    fn image_kept_apart(&self, mut t: Tab) -> Tab {
+        if let Some(i) = t.image.as_mut()
+            && !i.own
+            && self.tabs.iter().any(|x| x.image.as_ref().is_some_and(|o| !o.own))
+        {
+            i.own = true;
+        }
+        t
     }
 
     /// Another pane's tab moved or copied in (split.md §2), any kind: a tab
@@ -747,7 +836,8 @@ impl Tabs {
             None => {
                 self.next_id += 1;
                 let id = self.next_id;
-                self.insert_after_visible(Tab { id, ..t.clone() });
+                let t = self.image_kept_apart(t.clone());
+                self.insert_after_visible(Tab { id, ..t });
                 self.settle_restore();
                 id
             }
@@ -1302,6 +1392,11 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
         K: std::borrow::Borrow<Q>,
     {
         self.map.get(k).map(|(v, _)| v)
+    }
+
+    /// The entries, in no order, each left where it is.
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.map.values().map(|(v, _)| v)
     }
 
     /// Take `k` out (it is on screen now).
@@ -2278,6 +2373,88 @@ mod tests {
         assert!(t.open_view(Kind::Settings), "focused, not opened again");
         assert!(!t.open_view(Kind::Settings), "already on screen");
         assert_eq!((t.len(), t.current_session()), (4, Some("b")));
+        unique(&t);
+    }
+
+    /// Shady #155 P2-04: an image tab coming in from another pane is the
+    /// tab here only if this one shows the same image; else it is kept,
+    /// as a tab of its own if this strip has its left click's tab already.
+    #[test]
+    fn an_image_tab_coming_in_is_kept_apart_unless_its_image_is_here() {
+        let img = |key: &str, hash: u64, own: bool| ImageTab { key: Arc::from(key), hash, dims: None, caption: key.to_string(), own };
+        let tab = |id: u64, i: ImageTab| {
+            let mut t = Tab::new(id, Kind::Image, None, i.key.to_string());
+            t.image = Some(i);
+            t
+        };
+        let images = |t: &Tabs| t.iter().filter_map(|x| x.image.as_ref().map(|i| (i.key.to_string(), i.hash, i.own))).collect::<Vec<_>>();
+        let mut t = Tabs::default();
+        t.open("a", "a", Place::Current);
+        assert!(t.open_image(img("x#0", 1, false), "x"));
+        // The same image: the tab here, nothing added.
+        assert!(!t.adopt(tab(900, img("x#0", 1, true))));
+        t.take_in(&tab(901, img("x#0", 1, false)), None);
+        assert_eq!(images(&t), [("x#0".to_string(), 1, false)]);
+        // Other images, left clicks' (one in the same place, other bytes): kept, as tabs of their own.
+        assert!(t.adopt(tab(902, img("y#0", 2, false))));
+        t.take_in(&tab(903, img("x#0", 9, false)), None);
+        let got = images(&t);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got.iter().filter(|g| !g.2).collect::<Vec<_>>(), [&("x#0".to_string(), 1, false)], "one left click's tab: {got:?}");
+        // A strip with none: the one coming in stays a left click's.
+        let mut u = Tabs::default();
+        u.open("a", "a", Place::Current);
+        assert!(u.adopt(tab(904, img("y#0", 2, false))));
+        assert_eq!(images(&u), [("y#0".to_string(), 2, false)]);
+        unique(&t);
+    }
+
+    #[test]
+    fn a_left_clicks_image_takes_the_image_tab_a_middle_clicks_its_own() {
+        let img = |key: &str, own: bool| ImageTab {
+            key: Arc::from(key),
+            hash: key.len() as u64,
+            dims: Some((4, 3)),
+            caption: key.to_string(),
+            own,
+        };
+        let mut t = Tabs::default();
+        t.open("a", "a", Place::Current);
+        assert!(t.open_image(img("x#0", false), "x.png"));
+        assert_eq!((t.len(), t.view(), t.current_session()), (2, Some(Kind::Image), Some("a")), "the session stays current");
+        t.focus(0);
+        assert!(t.open_image(img("y#0", false), "y.png"), "another image: the same tab, focused");
+        assert_eq!(t.len(), 2);
+        assert_eq!(
+            (t.visible().map(|v| v.label.as_str()), t.visible().and_then(|v| v.image.as_ref()).map(|i| &*i.key)),
+            (Some("y.png"), Some("y#0"))
+        );
+        assert!(!t.open_image(img("y#0", false), "y.png"), "on screen already");
+        assert!(t.open_image(img("z#0", true), "z.png"), "its own tab");
+        assert_eq!(t.len(), 3);
+        t.focus(0);
+        assert!(t.open_image(img("z#0", true), "z.png"), "its tab, focused");
+        assert_eq!(t.len(), 3);
+        assert!(t.open_image(img("w#0", false), "w.png"));
+        assert_eq!(
+            t.iter().filter_map(|x| x.image.as_ref()).map(|i| &*i.key).collect::<Vec<_>>(),
+            ["w#0", "z#0"],
+            "a left click's never takes a middle click's tab"
+        );
+        // A middle click's tab first: a left click opens the image tab beside it.
+        let mut u = Tabs::default();
+        u.open("a", "a", Place::Current);
+        assert!(u.open_image(img("m#0", true), "m.png"));
+        assert!(u.open_image(img("l#0", false), "l.png"));
+        assert_eq!(
+            u.iter().filter_map(|x| x.image.as_ref()).map(|i| (&*i.key, i.own)).collect::<Vec<_>>(),
+            [("m#0", true), ("l#0", false)]
+        );
+        // Closed: never on the reopen stack.
+        let ix = t.iter().position(|x| x.kind == Kind::Image).unwrap();
+        t.close(ix);
+        assert!(!t.reopen(), "nothing to reopen");
+        assert_eq!(t.iter().filter(|x| x.kind == Kind::Image).count(), 1);
         unique(&t);
     }
 

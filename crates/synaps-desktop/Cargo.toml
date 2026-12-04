@@ -40,6 +40,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # The key a card's remembered choice is kept by (`src/recall.rs`): already in
 # the tree through cards-spec, the same version.
 sha2 = "0.10"
+# The transcript's images (`src/images.rs`): decoded off the UI thread to
+# the size they are drawn at. Already in the tree through GPUI, the same
+# version; these formats are a subset of the ones it brings.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the
