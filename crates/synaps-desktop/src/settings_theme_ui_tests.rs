@@ -1686,6 +1686,17 @@ impl Held {
     }
 }
 
+/// `text` written to `path`, its mtime an hour ahead: the pickers' cache
+/// never keeps a file whose mtime is not 2 s older than its reading, so
+/// every reading reads it, however slowly the test runs (on time, a file
+/// read 2 s after it was written is kept, and a reading after that takes
+/// it unread).
+fn written_ahead(path: &std::path::Path, text: &str) {
+    std::fs::write(path, text).expect("its text");
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(ahead)).expect("its mtime, ahead");
+}
+
 /// Readings on threads of their own from now on (`off_ui`), their wakes
 /// let in (GPUI's leave for real I/O: the thread that hands a reading back
 /// wakes the window's task); `false`, the test deterministic again.
@@ -1755,14 +1766,14 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     readings_on_threads(cx, true);
     let ui = std::thread::current().id();
     // At once, the compiled colours while the file is read.
-    std::fs::write(&over, palette_text(4)).expect("nord's file");
+    written_ahead(&over, &palette_text(4));
     grid(cx, w);
     assert_eq!(held.arrived(1), 1, "a reading at nord's file");
     assert!(!held.ran_on(ui), "the reader never on the UI thread");
     cell(cx, &chips("nord"), "while its file is read, the compiled colours");
     assert_eq!((held.begun(), held.done()), (1, 0), "its reading still waiting");
     // Opened again meanwhile: one reading at a time, the next after it.
-    std::fs::write(&over, palette_text(5)).expect("nord's file, changed");
+    written_ahead(&over, &palette_text(5));
     close(cx);
     grid(cx, w);
     assert_eq!((held.begun(), held.done()), (1, 0), "opened again: no second reading while the first runs");
@@ -1780,7 +1791,7 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     // Its file read (as it was) before it changes: the reading the pick
     // asks for then finds it changed, never kept from this one.
     assert_eq!(held.arrived(3), 3, "the opening's reading at nord's file");
-    std::fs::write(&over, palette_text(9)).expect("nord's file, changed again");
+    written_ahead(&over, &palette_text(9));
     grid_pick(cx, w, "nord");
     assert_eq!(chips_of(&raw_now(cx)), text(5), "picked: what nord's cell shows, at once");
     held.go();
@@ -1793,7 +1804,7 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     // Ctrl K: what was read last, until the new reading lands.
     pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
     held.hold();
-    std::fs::write(&over, palette_text(8)).expect("nord's file, for Ctrl K");
+    written_ahead(&over, &palette_text(8));
     command(cx, &pg, "Change theme…");
     assert_eq!(list_chips(cx, &pg.view, "nord"), Some(text(9)), "Ctrl K: nord's row, what was read last");
     type_in(cx, w, "nord");
@@ -1803,7 +1814,7 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     settle(cx, w, 8);
     assert_eq!(chips_of(&raw_now(cx)), text(8), "its preview, what was read now");
     assert!(!held.ran_on(ui), "the reader never on the UI thread");
-    std::fs::write(&over, palette_text(10)).expect("nord's file, changed before Enter");
+    written_ahead(&over, &palette_text(10));
     press(cx, w, "enter");
     assert_eq!((scheme(cx).0, chips_of(&raw_now(cx))), ("nord".to_string(), text(8)), "Enter paints what the preview showed");
     readings_on_threads(cx, false);
@@ -1822,7 +1833,7 @@ fn following_while_a_reading_runs_lands_the_config_as_it_is(cx: &mut TestAppCont
     let pg = page(cx, "theme-follow-held", NARROW);
     let w = pg.w;
     let base = base_of(&pg);
-    std::fs::write(base.join("config"), "theme = paper\n").expect("its config");
+    written_ahead(&base.join("config"), "theme = paper\n");
     pg.view.update(cx, |v, cx| v.set_theme("nord", cx));
     settle(cx, w, 8);
     let held = std::sync::Arc::new(Held::default());
@@ -1831,7 +1842,7 @@ fn following_while_a_reading_runs_lands_the_config_as_it_is(cx: &mut TestAppCont
     let ui = std::thread::current().id();
     grid(cx, w);
     assert_eq!((held.arrived(1), held.done(), held.ran_on(ui)), (1, 0, false), "a reading at the config, off the UI thread, waiting");
-    std::fs::write(base.join("config"), "theme = dracula\n").expect("its config, changed");
+    written_ahead(&base.join("config"), "theme = dracula\n");
     grid_pick(cx, w, "@follow");
     assert_eq!((follows(cx, &pg), scheme(cx).0), (true, "paper".to_string()), "Follow: what its cell shows, at once");
     held.go();
@@ -2100,9 +2111,13 @@ fn enter_on_the_current_follow_row_keeps_what_it_shows(cx: &mut TestAppContext) 
             assert_eq!(chips_of(&raw_now(cx)), chips("paper"), "{how}: its preview, paper");
         }
         let esc = how.starts_with("Esc");
+        // A reading the key asks for waits at the config until the look at
+        // once is taken: on its thread, it could land within the key's frames.
+        held.hold();
         press(cx, w, if esc { "escape" } else { "enter" });
         assert!(!palette_open(cx, &pg.view), "{how}: closed");
         let at_once = format!("{} following {} read on the UI thread {:?}", chips_of(&raw_now(cx)), follows(cx, &pg), ui_reads(&base));
+        held.go();
         until_landed(cx, how, idle);
         settle(cx, w, 8);
         saved(cx, &pg);
