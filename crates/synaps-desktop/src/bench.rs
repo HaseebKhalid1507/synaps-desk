@@ -645,18 +645,19 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                 // The app's own frames and the beat layer's (a beat that
                 // repaints only the layer is not an app frame), and how late
                 // the layer's wakes fired (its worst since the last read);
-                // the dial's layer paints and their time.
-                type Counts = (u64, u64, crate::motion::Lag, (u64, u64, u64));
+                // the dial's and the meter's layer paints and their time.
+                type Counts = (u64, u64, crate::motion::Lag, (u64, u64, u64), (u64, u64, u64));
                 let counts = |cx: &mut AsyncWindowContext| -> Counts {
                     view.update(cx, |v, _| {
                         let lag = v.fx.lag.get();
                         v.fx.lag.set(crate::motion::Lag { worst_us: 0, ..lag });
-                        let worst = v.fx.dial_worst_ns.replace(0);
+                        let (worst, mworst) = (v.fx.dial_worst_ns.replace(0), v.fx.meter_worst_ns.replace(0));
                         (
                             v.fx.frames(),
                             v.fx.layer_paints.get(),
                             lag,
                             (v.fx.dial_paints.get(), v.fx.dial_ns.get(), worst),
+                            (v.fx.meter_paints.get(), v.fx.meter_ns.get(), mworst),
                         )
                     })
                     .unwrap_or_default()
@@ -691,6 +692,11 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                     v["dial_paints"] = json!(dials);
                     v["dial_paint_us_mean"] = json!((dials > 0).then(|| round((f1.3.1 - f0.3.1) as f64 / dials as f64 / 1e3, 1)));
                     v["dial_paint_us_worst"] = json!(round(f1.3.2 as f64 / 1e3, 1));
+                    // The CONTEXT meter's moving cells on the layer, the same.
+                    let meters = f1.4.0 - f0.4.0;
+                    v["meter_paints"] = json!(meters);
+                    v["meter_paint_us_mean"] = json!((meters > 0).then(|| round((f1.4.1 - f0.4.1) as f64 / meters as f64 / 1e3, 1)));
+                    v["meter_paint_us_worst"] = json!(round(f1.4.2 as f64 / 1e3, 1));
                     v
                 };
                 out["spinner"] = json!(crate::spinner::style().key());

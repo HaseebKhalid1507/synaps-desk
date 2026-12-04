@@ -1337,6 +1337,10 @@ const TELL_TILE: f32 = 8.;
 /// The band's segments are this far apart along the arc (degrees); each
 /// is longer, so they meet.
 const BAND_STEP_DEG: f32 = 2.5;
+/// The CONTEXT meter's soft tile ([`crate::meter`]: the dial has none),
+/// served with the dial's: its tile (its radius half of it).
+pub(crate) const GLOW: &str = "dial/glow.svg";
+pub(crate) const GLOW_TILE: f32 = 28.;
 
 fn needle_path(g: &Geo) -> SharedString {
     format!("dial/needle-w-{}.svg", g.r.round() as u32).into()
@@ -1414,7 +1418,8 @@ pub(crate) fn needle(pen: &mut dyn Pen, g: &Geo, v: f64, c: Hsla, (hub, pin): (H
 /// The sprites' SVGs (the app's [`crate::glyph::Sprites`] serves them):
 /// a tick a bar along its tile's height, the band's segment one along its
 /// width, the tell-tale a 2×7 bar, the weighted needle (pointing up, its
-/// hub the tile's centre) a taper with a square counterweight stub.
+/// hub the tile's centre) a taper with a square counterweight stub; and
+/// the meter's soft tile (alpha falling off from its centre).
 pub(crate) fn svg(path: &str) -> Option<String> {
     let doc = |s: f32, body: String| {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}" viewBox="0 0 {s} {s}">{body}</svg>"#)
@@ -1429,6 +1434,19 @@ pub(crate) fn svg(path: &str) -> Option<String> {
         MINOR_L => Some(bar(14., 1.5, 6.)),
         BAND => Some(bar(BAND_TILE, 8., 3.)),
         TELL => Some(bar(TELL_TILE, 2., 7.)),
+        GLOW => {
+            let c = GLOW_TILE / 2.;
+            let stops: String = [(0., 0.9), (0.25, 0.5), (0.55, 0.16), (1., 0.)]
+                .iter()
+                .map(|(o, a)| format!(r##"<stop offset="{o}" stop-color="#000" stop-opacity="{a}"/>"##))
+                .collect();
+            Some(doc(
+                GLOW_TILE,
+                format!(
+                    r##"<defs><radialGradient id="g" cx="{c}" cy="{c}" r="{c}" gradientUnits="userSpaceOnUse">{stops}</radialGradient></defs><rect width="{GLOW_TILE}" height="{GLOW_TILE}" fill="url(#g)"/>"##
+                ),
+            ))
+        }
         _ => {
             let r: f32 = path.strip_prefix("dial/needle-w-")?.strip_suffix(".svg")?.parse().ok()?;
             let g = Geo { r, w: 0., h: 0. };

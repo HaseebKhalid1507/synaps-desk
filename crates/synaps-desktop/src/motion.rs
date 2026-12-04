@@ -1269,6 +1269,14 @@ pub(crate) struct Motion {
     /// last read it (the bench).
     pub(crate) dial_ns: Cell<u64>,
     pub(crate) dial_worst_ns: Cell<u64>,
+    /// The CONTEXT meter's moving cells ([`crate::meter::Site`]), as the
+    /// dial's: recorded by the section only while something in it moved
+    /// since its draw; its paints, wakes and time as the dial's.
+    pub(crate) meter: Cell<Option<crate::meter::Site>>,
+    pub(crate) meter_paints: Cell<u64>,
+    pub(crate) meter_wakes: Cell<u64>,
+    pub(crate) meter_ns: Cell<u64>,
+    pub(crate) meter_worst_ns: Cell<u64>,
     /// The next beat the layer's sites change on.
     beat_next: Cell<Option<Instant>>,
     /// Frames the beat layer painted (tests, the bench).
@@ -1664,6 +1672,11 @@ impl Motion {
             dial_wakes: Cell::new(0),
             dial_ns: Cell::new(0),
             dial_worst_ns: Cell::new(0),
+            meter: Cell::new(None),
+            meter_paints: Cell::new(0),
+            meter_wakes: Cell::new(0),
+            meter_ns: Cell::new(0),
+            meter_worst_ns: Cell::new(0),
             beat_next: Cell::new(None),
             layer_paints: Cell::new(0),
             window_paints: Cell::new(0),
@@ -2907,9 +2920,9 @@ impl Motion {
         // refresh, so the cached frame's sites would beat on; the app draws
         // instead, sees low power, and records none (Shady N1). Notified
         // after this frame (a notify while painting draws nothing).
-        let dial = self.dial.get();
+        let (dial, meter) = (self.dial.get(), self.meter.get());
         let sites = self.all_sites();
-        if (!sites.is_empty() || dial.is_some()) && self.low_power(cx) {
+        if (!sites.is_empty() || dial.is_some() || meter.is_some()) && self.low_power(cx) {
             if let Some(d) = dial {
                 let at = self.clock();
                 window.with_content_mask(Some(d.mask), |window| {
@@ -2917,6 +2930,9 @@ impl Motion {
                     // A roll stands at its end.
                     d.roll_text(window, cx, at + crate::dial::ROLL);
                 });
+            }
+            if let Some(m) = meter {
+                window.with_content_mask(Some(m.mask), |window| m.still(&mut crate::spinner::WindowPen::new(window, cx, m.origin)));
             }
             // The frame drew only their boxes: their still poses until it
             // draws them itself.
@@ -2973,6 +2989,22 @@ impl Motion {
                     .max(1);
                 wants = true;
                 next = Some(next.map_or(n, |m: u32| m.min(n)));
+            }
+        }
+        // The meter's moving cells, the same way: a wake only in its burst.
+        if let Some(m) = meter {
+            self.meter_paints.set(self.meter_paints.get() + 1);
+            let at = self.epoch + crate::spinner::TICK * tick;
+            let t0 = Instant::now();
+            let wait =
+                window.with_content_mask(Some(m.mask), |window| m.paint(&mut crate::spinner::WindowPen::new(window, cx, m.origin), at));
+            let ns = t0.elapsed().as_nanos() as u64;
+            self.meter_ns.set(self.meter_ns.get() + ns);
+            self.meter_worst_ns.set(self.meter_worst_ns.get().max(ns));
+            if wait.is_some() {
+                self.meter_wakes.set(self.meter_wakes.get() + 1);
+                wants = true;
+                next = Some(next.map_or(tick + 1, |m: u32| m.min(tick + 1)));
             }
         }
         if wants {
