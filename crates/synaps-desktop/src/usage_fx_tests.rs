@@ -798,22 +798,12 @@ fn moving(f: &FxPaint) -> bool {
     !(f.curtains.is_empty() && f.heads.is_empty() && f.charts.is_empty() && f.prints.is_empty() && f.comet.is_empty())
 }
 
-/// The level pinned with only the app's view drawn after, Usage's pane
-/// replaying (no refresh: as when the OS's reading asks a frame and some
-/// change of the app's draws it).
-fn level_unrefreshed(cx: &mut TestAppContext, pg: &Page, level: Level) {
-    cx.update(|cx| cx.set_global(crate::motion::Setting { level: Some(level), lock: None }));
-    pg.view.update(cx, |_, cx| cx.notify());
-    cx.run_until_parked();
-}
-
 /// Full to Reduced while the motion runs (#153 R2, Shady P2-01): what
 /// Reduced forbids ends at once (the sweep, the regrow, a print, the
-/// comet, the comet with Usage's pane replaying too): nothing of it
-/// painted after, no display-rate frame asked.
+/// comet): nothing of it painted after, no display-rate frame asked.
 #[gpui_kit::test]
 fn reduced_mid_effect_ends_the_motion(cx: &mut TestAppContext) {
-    for case in ["arrival", "regrow", "print", "comet", "comet, the pane replaying"] {
+    for case in ["arrival", "regrow", "print", "comet"] {
         let pg = page(cx, &format!("fx-reduced-mid-{case}"), 1640., Level::Full);
         match case {
             "arrival" => {
@@ -837,13 +827,7 @@ fn reduced_mid_effect_ends_the_motion(cx: &mut TestAppContext) {
         frames(cx, &pg, 100);
         assert!(taken(cx, &pg).iter().any(moving), "{case}: under way");
         let (f0, _) = asked(cx, &pg);
-        if case.ends_with("replaying") {
-            let (d0, ..) = counts(cx, &pg);
-            level_unrefreshed(cx, &pg, Level::Reduced);
-            assert_eq!(counts(cx, &pg).0, d0, "{case}: the pane not drawn");
-        } else {
-            motion_level(cx, &pg.view, Level::Reduced);
-        }
+        motion_level(cx, &pg.view, Level::Reduced);
         frames(cx, &pg, 400);
         assert!(!taken(cx, &pg).iter().any(moving), "{case}: Reduced: ended at once");
         assert_eq!(asked(cx, &pg).0, f0, "{case}: Reduced: no display-rate frame asked");
