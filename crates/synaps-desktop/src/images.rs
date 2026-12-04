@@ -1125,7 +1125,6 @@ impl AppView {
     pub(crate) fn open_image(&mut self, s: &Slot, own: bool, cx: &mut Context<Self>) {
         let Some(r) = self.images.borrow_mut().resolve(s) else { return };
         let Some((data, hash)) = r.data() else { return };
-        self.images.borrow_mut().keep(&r, || self.image_tab_hashes());
         let label = r.name.rsplit(['/', '\\']).find(|l| !l.is_empty()).unwrap_or("Image").to_string();
         let tab = ImageTab { key: r.key.clone(), hash, data: Arc::downgrade(data), dims: r.dims, caption: r.caption.to_string(), own };
         if self.model.tabs.open_image(tab, &label) {
@@ -1398,6 +1397,41 @@ mod tests {
         // Cut short.
         let whole = png(64, 48);
         assert_eq!(decode(&b64_encode(&whole[..whole.len() / 2]), (100, 100)).unwrap_err(), Refusal::Corrupt);
+        // Under the pixel cap, but 16 bits a channel: its buffer over the
+        // decoder's allocation cap, refused before it is allocated.
+        crate::heap::mine();
+        let deep = b64_encode(&png16_head(7000, 5000));
+        let (r, rise) = crate::heap::rise(|| decode(&deep, (100, 100)));
+        assert_eq!(r.unwrap_err(), Refusal::Huge(7000, 5000));
+        assert!(rise < (1 << 20) as isize, "{rise} bytes at once");
+    }
+
+    /// A PNG's chunk: its length, type, data, CRC.
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut body = kind.to_vec();
+        body.extend(data);
+        let mut c = !0u32;
+        for &x in &body {
+            c ^= u32::from(x);
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend(body);
+        out.extend((!c).to_be_bytes());
+        out
+    }
+
+    /// A 16-bit RGBA PNG's header, `w` × `h`, and the start of its data.
+    fn png16_head(w: u32, h: u32) -> Vec<u8> {
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([16, 6, 0, 0, 0]);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend(png_chunk(b"IHDR", &ihdr));
+        out.extend(png_chunk(b"IDAT", &[0x78, 0x9c]));
+        out
     }
 
     #[test]
@@ -1612,6 +1646,14 @@ mod tests {
         assert!(!s.landed(4, false, Ok(fake_of(100, 33, (300, 100)))), "known: no news");
         assert!(!s.landed(5, true, Ok(fake(8, 8))), "its row knew: nothing learned");
         assert_eq!(s.resolve(&data_slot("u#0", 5, Arc::from("BBBB"), None)).unwrap().dims, None);
+        // One gone, its kept source's size unknown: learned, its caption made again with it.
+        let mut s = Store::default();
+        s.keep(&data_slot("g#0", 7, Arc::from("CCCC"), None), HashSet::new);
+        let gone = gone_slot("g#0", Gone::Retired, Some(7));
+        assert_eq!(s.resolve(&gone).unwrap().caption.as_ref(), "4 B · x");
+        s.landed(7, false, Ok(fake_of(30, 10, (300, 100))));
+        let r = s.resolve(&gone).unwrap();
+        assert_eq!((r.dims, r.caption.as_ref()), (Some((300, 100)), "300×100 · 4 B · x"));
     }
 
     /// Shady #155 P2-02: each viewer decodes at most its share of the

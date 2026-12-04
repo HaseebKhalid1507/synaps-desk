@@ -260,6 +260,11 @@ fn an_image_gone_was_the_last_image_seen_in_its_place() {
     replace(&mut t, vec![ask.clone(), read_call("r"), read_result("r", image("AAAA"))]);
     replace(&mut t, vec![json!({"role": "user", "content": "Summary of the earlier talk."}), read_call("r"), read_result("r", retired())]);
     assert_eq!(was(&t), Some(image_hash("AAAA")));
+    // The history keeps only a read's summary: missing, and it was the image seen there.
+    let summary = json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r",
+        "content": "Image: /w/shot.png (800x600, image/png, 12 KB)"}]});
+    replace(&mut t, vec![ask.clone(), read_call("r"), summary]);
+    assert_eq!(source(tool_row(&t, "r"), 0), ImageSource::Gone { why: Gone::Missing, was: Some(image_hash("AAAA")) });
     // A resume in a new transcript: nothing seen, nothing was.
     let mut t = Transcript::new();
     t.apply_history(&[ask.clone(), read_call("r"), read_result("r", retired())]);
@@ -282,4 +287,20 @@ fn an_image_gone_was_the_last_image_seen_in_its_place() {
     // A compaction moves a user's message: another place, nothing was.
     replace(&mut t, vec![json!({"role": "user", "content": [retired(), {"type": "text", "text": "this"}]})]);
     assert_eq!(user_was(&t), (vec![user_key(0, "this", 0)], ImageSource::Gone { why: Gone::Retired, was: None }));
+}
+
+/// The image places a transcript remembers are bounded: past the bound it
+/// forgets them all, and an image gone then was none (unavailable, never
+/// another).
+#[test]
+fn the_places_remembered_are_bounded() {
+    let n = 4097;
+    let result =
+        |block: Value| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "s", "content": vec![block; n]}]});
+    let mut t = Transcript::new();
+    t.apply_history(&[read_call("s"), result(image("AAAA"))]);
+    t.apply_update(&HistoryUpdate::Replace { messages: vec![read_call("s"), result(json!({"type": "text", "text": OMITTED}))] }).unwrap();
+    let row = tool_row(&t, "s");
+    assert_eq!(row.images.as_deref().unwrap().len(), n);
+    assert_eq!(source(row, 0), ImageSource::Gone { why: Gone::Retired, was: None }, "forgotten past the bound");
 }

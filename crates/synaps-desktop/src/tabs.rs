@@ -2371,6 +2371,46 @@ mod tests {
         unique(&t);
     }
 
+    /// Shady #155 P2-04: an image tab coming in from another pane is the
+    /// tab here only if this one shows the same image; else it is kept,
+    /// as a tab of its own if this strip has its left click's tab already.
+    #[test]
+    fn an_image_tab_coming_in_is_kept_apart_unless_its_image_is_here() {
+        let img = |key: &str, hash: u64, own: bool| ImageTab {
+            key: Arc::from(key),
+            hash,
+            data: Arc::downgrade(&Arc::<str>::from("A")),
+            dims: None,
+            caption: key.to_string(),
+            own,
+        };
+        let tab = |id: u64, i: ImageTab| {
+            let mut t = Tab::new(id, Kind::Image, None, i.key.to_string());
+            t.image = Some(i);
+            t
+        };
+        let images = |t: &Tabs| t.iter().filter_map(|x| x.image.as_ref().map(|i| (i.key.to_string(), i.hash, i.own))).collect::<Vec<_>>();
+        let mut t = Tabs::default();
+        t.open("a", "a", Place::Current);
+        assert!(t.open_image(img("x#0", 1, false), "x"));
+        // The same image: the tab here, nothing added.
+        assert!(!t.adopt(tab(900, img("x#0", 1, true))));
+        t.take_in(&tab(901, img("x#0", 1, false)), None);
+        assert_eq!(images(&t), [("x#0".to_string(), 1, false)]);
+        // Other images, left clicks' (one in the same place, other bytes): kept, as tabs of their own.
+        assert!(t.adopt(tab(902, img("y#0", 2, false))));
+        t.take_in(&tab(903, img("x#0", 9, false)), None);
+        let got = images(&t);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got.iter().filter(|g| !g.2).collect::<Vec<_>>(), [&("x#0".to_string(), 1, false)], "one left click's tab: {got:?}");
+        // A strip with none: the one coming in stays a left click's.
+        let mut u = Tabs::default();
+        u.open("a", "a", Place::Current);
+        assert!(u.adopt(tab(904, img("y#0", 2, false))));
+        assert_eq!(images(&u), [("y#0".to_string(), 2, false)]);
+        unique(&t);
+    }
+
     #[test]
     fn a_left_clicks_image_takes_the_image_tab_a_middle_clicks_its_own() {
         let img = |key: &str, own: bool| ImageTab {
