@@ -627,11 +627,12 @@ impl Pic {
         Pic { image: d.image, size: d.size, source: d.source, bytes: d.bytes, used: tick, frame }
     }
 
-    /// Whether it draws well in `target` (device px): decoded whole, or at
-    /// least as big as a decode for `target` would be.
+    /// Whether it draws well in `target` (device px): at least as big as a
+    /// decode for `target` would be (one decoded whole always is: a decode
+    /// is never bigger than its source).
     fn serves(&self, target: (u32, u32)) -> bool {
         let want = inside(self.source, target);
-        self.size == self.source || (self.size.0 + 1 >= want.0 && self.size.1 + 1 >= want.1)
+        self.size.0 + 1 >= want.0 && self.size.1 + 1 >= want.1
     }
 
     fn area(&self) -> u64 {
@@ -666,6 +667,8 @@ pub(crate) struct Store {
     full_bytes: usize,
     /// What the viewers on screen asked for in the last frame.
     viewing: HashSet<(u64, (u32, u32))>,
+    /// The viewers' cap, if not [`VIEWER_BYTES`] (tests: a small one).
+    viewer_cap: Option<usize>,
     /// Sources of images drawn, by content hash.
     kept: HashMap<u64, Kept>,
     kept_bytes: usize,
@@ -699,18 +702,30 @@ impl Store {
 
     /// The box a viewer decodes for: what it draws (`shown`, logical px)
     /// at `scale`, each way a step up, at most [`FULL_EDGE`], and at most
-    /// its share of [`VIEWER_BYTES`] with `viewers` on screen (made
-    /// smaller, its aspect kept).
-    pub(crate) fn viewer_box(shown: (f32, f32), scale: f32, viewers: usize) -> (u32, u32) {
+    /// its share of the viewers' `cap` ([`VIEWER_BYTES`]) with `viewers` on
+    /// screen (made smaller, its aspect kept).
+    pub(crate) fn viewer_box(shown: (f32, f32), scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
         let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
         let (w, h) = (step(shown.0), step(shown.1));
-        let share = (VIEWER_BYTES / viewers.max(1)) as f64;
+        let share = (cap / viewers.max(1)) as f64;
         let bytes = f64::from(w) * f64::from(h) * 4.;
         if bytes <= share {
             return (w, h);
         }
         let k = (share / bytes).sqrt();
         (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    /// The viewers' cap ([`VIEWER_BYTES`]).
+    pub(crate) fn viewer_cap(&self) -> usize {
+        self.viewer_cap.unwrap_or(VIEWER_BYTES)
+    }
+
+    /// Tests: the viewers' cap made `cap` (a small one shows the share
+    /// with small images).
+    #[cfg(test)]
+    pub(crate) fn cap_viewers(&mut self, cap: usize) {
+        self.viewer_cap = Some(cap);
     }
 
     /// A window draw begins: what it draws is drawn in this frame (what the
@@ -902,15 +917,12 @@ impl Store {
             }
         };
         let news = self.learn(hash, d.source, sized);
-        if self.viewing.contains(&(hash, target)) {
-            self.full_bytes += d.bytes;
-            if let Some(old) = self.full.insert((hash, target), Pic::new(d, self.tick, self.frame)) {
-                self.full_bytes -= old.bytes;
-                self.gone.push(old.image);
-            }
-        } else {
-            self.gone.push(d.image);
+        self.full_bytes += d.bytes;
+        if let Some(old) = self.full.insert((hash, target), Pic::new(d, self.tick, self.frame)) {
+            self.full_bytes -= old.bytes;
+            self.gone.push(old.image);
         }
+        // It too, if no viewer asks for it any more.
         self.retain_full();
         news
     }
@@ -1147,7 +1159,8 @@ impl AppView {
         let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
         let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), w - 2. * pad, h - cap_h - 2. * pad);
         let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
-        let target = Store::viewer_box((iw, ih), self.scale, viewers);
+        let cap = self.images.borrow().viewer_cap();
+        let target = Store::viewer_box((iw, ih), self.scale, viewers, cap);
         let (pic, want) = self.images.borrow_mut().full(t.hash, target);
         let source = t.data.upgrade().or_else(|| self.images.borrow().source(t.hash));
         if want
@@ -1225,7 +1238,7 @@ mod tests {
 
     use super::{
         Decoded, FULL_EDGE, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, VIEWER_BYTES, What, b64,
-        b64_encode, decode, fit, head, head_b64, inside, size_words, slots, strip, summary,
+        b64_encode, decode, fit, head, head_b64, inside, size_words, slots, strip, summary, webp_frames,
     };
 
     fn png(w: u32, h: u32) -> Vec<u8> {
@@ -1660,11 +1673,13 @@ mod tests {
     /// viewers' cap, at the size it shows its image, a step up.
     #[test]
     fn viewers_share_their_cap() {
-        assert_eq!(Store::viewer_box((1280., 720.), 1., 1), (1280, 768), "a step up each way");
-        assert_eq!(Store::viewer_box((1300., 700.), 1., 1), (1536, 768), "within a step: one box");
-        assert_eq!(Store::viewer_box((5000., 5000.), 2., 1), (FULL_EDGE, FULL_EDGE), "at most an edge");
+        let cap = VIEWER_BYTES;
+        assert_eq!(Store::viewer_box((1280., 720.), 1., 1, cap), (1280, 768), "a step up each way");
+        assert_eq!(Store::viewer_box((1300., 700.), 1., 1, cap), (1536, 768), "within a step: one box");
+        assert_eq!(Store::viewer_box((5000., 5000.), 2., 1, cap), (FULL_EDGE, FULL_EDGE), "at most an edge");
+        assert_eq!(Store::viewer_box((10000., 300.), 1., 1, cap), (FULL_EDGE, 512), "at most an edge, either way");
         for n in 1..=9 {
-            let (w, h) = Store::viewer_box((4000., 2200.), 2., n);
+            let (w, h) = Store::viewer_box((4000., 2200.), 2., n, cap);
             assert!(w as usize * h as usize * 4 <= VIEWER_BYTES / n, "{n} viewers: {w}×{h}");
         }
         // The store keeps only what viewers on screen asked for last frame.
@@ -1703,6 +1718,8 @@ mod tests {
     fn a_webp_frame_bigger_than_its_canvas_is_refused_before_its_decoder() {
         crate::heap::mine();
         let refused = |name: &str, file: Vec<u8>| {
+            // Refused by the check itself, whatever the decoder would do.
+            assert_eq!(webp_frames(&file), Err(Refusal::Corrupt), "{name}");
             let data = b64_encode(&file);
             let (r, rise) = crate::heap::rise(|| decode(&data, (64, 64)));
             assert_eq!(r.unwrap_err(), Refusal::Corrupt, "{name}");
@@ -1722,7 +1739,10 @@ mod tests {
         cut.truncate(cut.len() - 3);
         refused("a chunk past the end", cut);
         // Well formed: drawn, an animation's first frame.
-        let ok = |file: Vec<u8>| decode(&b64_encode(&file), (64, 64)).map(|d| (d.size, d.source));
+        let ok = |file: Vec<u8>| {
+            assert_eq!(webp_frames(&file), Ok(()));
+            decode(&b64_encode(&file), (64, 64)).map(|d| (d.size, d.source))
+        };
         assert_eq!(ok(riff(&[lossless(4, 4)])), Ok(((4, 4), (4, 4))), "simple");
         assert_eq!(ok(riff(&[vp8x(0x10, 4, 4), lossless(4, 4)])), Ok(((4, 4), (4, 4))), "extended");
         assert_eq!(ok(riff(&[vp8x(0x12, 4, 4), anim(), anmf(0, 0, 4, 4, &[lossless(4, 4)])])), Ok(((4, 4), (4, 4))), "animated");

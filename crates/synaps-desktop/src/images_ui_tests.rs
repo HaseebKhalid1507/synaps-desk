@@ -537,6 +537,9 @@ fn one_image_at_two_sizes_settles(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn viewers_on_screen_share_their_cap(cx: &mut TestAppContext) {
     let (w, view, _e) = open(cx, IMAGES, 1600.);
+    // A small cap: the share shows with the demo's images.
+    let cap = 2 << 20;
+    view.update(cx, |v, _| v.images.borrow_mut().cap_viewers(cap));
     split(cx, w, &view, 0.5);
     view.update(cx, |v, cx| {
         let s = slot_of(v, "toolu_i1#0");
@@ -560,10 +563,10 @@ fn viewers_on_screen_share_their_cap(cx: &mut TestAppContext) {
         let fulls = s.fulls();
         assert_eq!(fulls.len(), 2, "one each: {fulls:?}");
         for (_, at, px) in &fulls {
-            assert!(px.0 <= at.0 && px.1 <= at.1 && at.0 as usize * at.1 as usize * 4 <= images::VIEWER_BYTES / 2, "{fulls:?}");
+            assert!(px.0 <= at.0 && px.1 <= at.1 && at.0 as usize * at.1 as usize * 4 <= cap / 2, "its share of the cap: {fulls:?}");
         }
         assert_eq!(s.held().1, s.sizes().1, "its count is what it holds");
-        assert!(s.sizes().1 <= images::VIEWER_BYTES);
+        assert!(s.sizes().1 <= cap);
     });
     // One back to its session: its viewer's image goes, the other's stays.
     view.update(cx, |v, cx| {

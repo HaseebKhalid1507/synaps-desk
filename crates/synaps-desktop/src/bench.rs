@@ -734,7 +734,11 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                 // 3 s at rest (presents and app frames: none expected); 6 s
                 // scrolling down at 900 px/s (each image decodes as it nears
                 // the view); 4 s back up over what was decoded; 3 s at rest.
-                // Draw times, frames over budget, CPU, RSS.
+                // Draw times, frames over budget, CPU, RSS. With
+                // `SYNAPS_BENCH_IMAGES_SAME=1` (Shady #155 P2-01): the five
+                // images the same bytes each time, and every other result a
+                // strip of its own and the one before: one image at two sizes
+                // on screen at once (decoded once each; at rest, nothing).
                 if let Some(n) = std::env::var("SYNAPS_BENCH_IMAGES").ok().and_then(|s| s.parse::<usize>().ok()) {
                     let shots: [(&[u8], (u32, u32), &str); 5] = [
                         (include_bytes!("../fixtures/images/shot-0.png"), (1280, 720), "png"),
@@ -743,20 +747,29 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                         (include_bytes!("../fixtures/images/shot-3.png"), (1920, 1080), "png"),
                         (include_bytes!("../fixtures/images/photo-4.jpg"), (1280, 720), "jpeg"),
                     ];
+                    let same = std::env::var("SYNAPS_BENCH_IMAGES_SAME").as_deref() == Ok("1");
                     let mut rng = synthetic::Rng::new(41);
                     let mut msgs = Vec::new();
                     for i in 0..n {
                         let (bytes, (w, h), kind) = shots[i % shots.len()];
                         let mut bytes = bytes.to_vec();
-                        bytes.extend((i as u32).to_le_bytes());
+                        if !same {
+                            bytes.extend((i as u32).to_le_bytes());
+                        }
                         let (id, path) = (format!("toolu_b{i}"), format!("/home/you/work/shots/shot-{i}.{kind}"));
                         let summary = format!("Image: {path} ({w}x{h}, image/{kind}, {} KB)", bytes.len().div_ceil(1024));
                         msgs.push(json!({"role": "user", "content": format!("Shot {i}: what is off in this one?")}));
                         msgs.push(json!({"role": "assistant", "content": [{"type": "text", "text": synthetic::answer(&mut rng)},
                             {"type": "tool_use", "id": id, "name": "read", "input": {"path": path}}]}));
-                        msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": [
-                            {"type": "text", "text": summary},
-                            {"type": "image", "source": {"type": "base64", "media_type": format!("image/{kind}"), "data": crate::images::b64_encode(&bytes)}}]}]}));
+                        let image = |bytes: &[u8], kind: &str| {
+                            json!({"type": "image", "source": {"type": "base64", "media_type": format!("image/{kind}"), "data": crate::images::b64_encode(bytes)}})
+                        };
+                        let mut content = vec![json!({"type": "text", "text": summary}), image(&bytes, kind)];
+                        if same && i % 2 == 1 {
+                            let (before, _, k) = shots[(i - 1) % shots.len()];
+                            content.push(image(before, k));
+                        }
+                        msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": content}]}));
                         msgs.push(json!({"role": "assistant", "content": synthetic::answer(&mut rng)}));
                     }
                     let _ = upd(cx, &|v, _| {
@@ -767,7 +780,7 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                         v.panes.cur.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
                     });
                     sleep(2.).await;
-                    let mut out = json!({"bench": "images", "images": n});
+                    let mut out = json!({"bench": "images", "images": n, "same": same});
                     let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
                     sleep(3.).await;
                     out["rest_top_3s"] = stats(cx, t0, Instant::now(), c0, f0);
