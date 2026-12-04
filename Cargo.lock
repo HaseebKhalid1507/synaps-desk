@@ -6623,6 +6623,7 @@ dependencies = [
  "futures-lite",
  "gpui-kit",
  "gpui-pre",
+ "image",
  "libc",
  "log",
  "serde",

@@ -53,7 +53,7 @@ use gpui_kit::*;
 
 use crate::app::{AppView, display, mono, section};
 use crate::contents::{Breakdown, Part};
-use crate::dial::{self, Chase, Geo};
+use crate::dial::{self, Drive, Geo};
 use crate::fonts::{label, size};
 use crate::glyph;
 use crate::live::LiveId;
@@ -73,8 +73,9 @@ pub(crate) const PAD_B: f32 = 18.;
 const LINE: f32 = 16.;
 /// A key and its value.
 pub(crate) const ROW: f32 = 22.;
-const BAR: f32 = 6.;
-const STACK: f32 = 6.;
+/// CONTEXT's hero: its share at 28 px, its count and window beside it.
+const HERO: f32 = 36.;
+const HERO_PX: f32 = 28.;
 const TOGGLE: f32 = 24.;
 const PART: f32 = 20.;
 /// A context at least this full is hot (the TUI's `context_bar_color`).
@@ -112,13 +113,13 @@ pub(crate) enum Line {
     Turn(usize),
     /// Between the sections: the rule.
     Rule,
+    /// CONTEXT's title; folded, its share beside it.
     CtxHead,
-    Bar,
-    Scale,
-    /// The context's words' second line: why not more (too wide as one).
-    ScaleWhy,
+    /// The share at 28 px; the count over the window.
+    Hero,
+    /// The grid ([`crate::meter`]), its rail, ticks and numerals.
+    Meter,
     Toggle,
-    Stack,
     /// The breakdown's row `i`.
     Part(usize),
     /// The tool result `i` of the biggest, under its row.
@@ -134,8 +135,6 @@ pub(crate) struct Fit {
     pub(crate) scope: bool,
     /// Folded, NOW's rate and whose take their own line.
     pub(crate) summary_below: bool,
-    /// The context's words take two lines: the count, then why not more.
-    pub(crate) ctx_split: bool,
 }
 
 impl Fit {
@@ -147,11 +146,7 @@ impl Fit {
         let note = sh.speed_note.trim_start_matches("≈ ");
         let widest = if matches!(note, NONE_TIMED | NO_BOUNDS) { format!("{DASH} tok/s {note}") } else { format!("≈00000 tok/s {note}") };
         let beside = title + statement::KEY_GAP + statement::value_w(&widest, summary_size(w));
-        Fit {
-            scope: !sh.turn_note.is_empty(),
-            summary_below: beside > room,
-            ctx_split: sh.ctx_why.is_some_and(|why| statement::value_w(&widest_ctx(why), size::META) > room),
-        }
+        Fit { scope: !sh.turn_note.is_empty(), summary_below: beside > room }
     }
 }
 
@@ -162,19 +157,15 @@ pub(crate) fn now_w(a: &AppView) -> f32 {
     a.widths.borrow().get(&key).copied().unwrap_or_else(|| statement::key_w(crate::fonts::label::NOW))
 }
 
-/// The context's qualified words at their widest (a count at five places).
-fn widest_ctx(why: &str) -> String {
-    if why == NOT_MEASURED { format!("{DASH} of 00.0k tokens · {why}") } else { format!("00.0k tokens · {why}") }
-}
-
 /// The folded summary's size: a note's under 280 px, a value's from 280.
 pub(crate) fn summary_size(w: f32) -> f32 {
     if w < 280. { size::META } else { statement::VALUE }
 }
 
 /// The view's lines for a panel `w` px wide, each with its top margin and
-/// height.
-pub(crate) fn plan(ui: Ui, window: bool, parts: Option<&Breakdown>, w: f32, fit: Fit) -> Vec<(Line, f32, f32)> {
+/// height: NOW, then CONTEXT (its hero, the meter, the breakdown's toggle
+/// and, open, the breakdown: the meter is its stack).
+pub(crate) fn plan(ui: Ui, parts: Option<&Breakdown>, w: f32, fit: Fit) -> Vec<(Line, f32, f32)> {
     let mut v = vec![(Line::Head, 0., LINE)];
     if !ui.open && fit.summary_below {
         v.push((Line::Summary, 4., LINE));
@@ -191,16 +182,8 @@ pub(crate) fn plan(ui: Ui, window: bool, parts: Option<&Breakdown>, w: f32, fit:
     if !ui.ctx {
         return v;
     }
-    if window {
-        v.push((Line::Bar, 12., BAR));
-    }
-    v.push((Line::Scale, 8., LINE));
-    if fit.ctx_split {
-        v.push((Line::ScaleWhy, 0., LINE));
-    }
-    v.push((Line::Toggle, 6., TOGGLE));
+    v.extend([(Line::Hero, 8., HERO), (Line::Meter, 12., meter_grid(w).h), (Line::Toggle, 6., TOGGLE)]);
     if let Some(b) = parts.filter(|_| ui.parts) {
-        v.push((Line::Stack, 8., STACK));
         for (i, r) in b.rows.iter().enumerate() {
             v.push((Line::Part(i), if i == 0 { 8. } else { 0. }, PART));
             if r.part == Part::ToolResults {
@@ -212,14 +195,14 @@ pub(crate) fn plan(ui: Ui, window: bool, parts: Option<&Breakdown>, w: f32, fit:
     v
 }
 
+/// The meter's grid in a panel `w` px wide: its padding's width.
+pub(crate) fn meter_grid(w: f32) -> crate::meter::Grid {
+    crate::meter::Grid::of(w - 2. * statement::pad(w))
+}
+
 /// The view's height for `plan`.
 pub(crate) fn height(plan: &[(Line, f32, f32)]) -> f32 {
     PAD_T + PAD_B + plan.iter().map(|(_, mt, h)| mt + h).sum::<f32>()
-}
-
-/// The model's window is known (the daemon sent its size).
-pub(crate) fn window_known(s: &Stats) -> bool {
-    s.view.as_ref().is_some_and(|v| v.context_window > 0)
 }
 
 // ── Statement: the panel's sections' parts ──────────────────────────────
@@ -451,12 +434,6 @@ pub(crate) fn avg(a: f64) -> String {
     if a >= MAX_RATE { format!("{OVER} tok/s") } else { format!("{a:.1} tok/s") }
 }
 
-/// The context bar's fill: its share, full at most (a share past the
-/// window says how far in its text).
-pub(crate) fn fill(ratio: Option<f64>) -> f32 {
-    ratio.unwrap_or(0.).clamp(0., 1.) as f32
-}
-
 /// Seconds, as a latency: `0.84 s`, `12.3 s`, `125 s`.
 pub(crate) fn secs(s: f64) -> String {
     if s < 10. {
@@ -504,8 +481,10 @@ pub(crate) struct Shown {
     /// `88.2k of 200k tokens`, or why not: as one line, and in its parts
     /// (the count, and why not more).
     pub(crate) ctx: String,
-    pub(crate) ctx_count: String,
-    pub(crate) ctx_why: Option<&'static str>,
+    /// The hero's count (or `not measured`), and under it the window
+    /// (`of 200k tokens`) or why there is no share.
+    pub(crate) ctx_n: String,
+    pub(crate) ctx_of: String,
     pub(crate) ratio: Option<f64>,
     pub(crate) summary: String,
 }
@@ -597,7 +576,13 @@ impl Shown {
         };
         let ctx = match ctx_why {
             Some(why) => format!("{ctx_count} · {why}"),
-            None => ctx_count.clone(),
+            None => ctx_count,
+        };
+        let (ctx_n, ctx_of) = match (s.context, window) {
+            (Some(c), Some(w)) => (compact(c), format!("of {} tokens", compact(w))),
+            (Some(c), None) => (compact(c), format!("tokens · {NO_WINDOW}")),
+            (None, Some(w)) => (NOT_MEASURED.into(), format!("of {} tokens", compact(w))),
+            (None, None) => (NOT_MEASURED.into(), NO_WINDOW.into()),
         };
         let lead = if speed_est { format!("≈{} tok/s", speed.trim()) } else { format!("{} tok/s", speed.trim()) };
         // Whose rate, as the dial says it (`live`, `last call`, ...): a
@@ -618,8 +603,8 @@ impl Shown {
             turn_note,
             turn,
             ctx,
-            ctx_count,
-            ctx_why,
+            ctx_n,
+            ctx_of,
             ratio,
             summary,
         }
@@ -650,7 +635,7 @@ fn summary(sh: &Shown, w: f32, p: &Palette) -> Div {
 }
 
 /// A part's colour: the theme's own roles.
-fn part_color(part: Part, p: &Palette) -> Hsla {
+pub(crate) fn part_color(part: Part, p: &Palette) -> Hsla {
     match part {
         Part::System => p.s1,
         Part::Rest => p.rest_mark,
@@ -662,11 +647,6 @@ fn part_color(part: Part, p: &Palette) -> Hsla {
         Part::ToolResults => p.s5,
         Part::Images => p.warn_mark_ch,
     }
-}
-
-/// The context's colour: the accent, the error colour when hot.
-fn gauge(ratio: Option<f64>, p: &Palette) -> Hsla {
-    if ratio.is_some_and(|r| r >= HOT) { p.err_ch } else { p.acc }
 }
 
 // ── the place the app keeps, and the root's port ─────────────────────────
@@ -743,7 +723,7 @@ impl AppView {
         let s = &self.model.lives[live].stats;
         let parts = (self.stats_ui.ctx && self.stats_ui.parts).then(|| s.breakdown());
         let fit = Fit::of(&Shown::of(s, seen_at(s, self), faded), w, now_w(self));
-        height(&plan(self.stats_ui, window_known(s), parts.as_deref(), w, fit))
+        height(&plan(self.stats_ui, parts.as_deref(), w, fit))
     }
 
     /// What the section shows changed (but the live rate), and whether
@@ -762,6 +742,7 @@ impl AppView {
             p: theme::palette(cx),
             layered: self.fx.layered(),
             holds: !faded && l.stats.pace.hold_end().is_some(),
+            plate: !faded && plate_end(&l.stats, seen_at(&l.stats, self)).is_some(),
         };
         // Ticking only where the last frame showed it (a folded panel, a
         // view's tab, scrolled out of the panel's view: nothing to tick for).
@@ -811,6 +792,17 @@ pub(crate) struct Key {
     /// the app taking the clock past the hold's end before its timer's
     /// turn draws the needle off it (Shady #145 R3), else none would.
     holds: bool,
+    /// The unit plate says a new peak at the section's instant: its end
+    /// is a change, as a hold's.
+    plate: bool,
+}
+
+/// When the unit plate's `PEAK n` ends, if it shows at `at` (a new peak
+/// of the store's model, under [`dial::PLATE`] old): the section's one
+/// draw then, as at a hold's end.
+fn plate_end(s: &Stats, at: Instant) -> Option<Instant> {
+    let (_, t) = dial::new_peak(&s.view.as_ref()?.model, at)?;
+    Some(t + dial::PLATE).filter(|end| at < *end)
 }
 
 /// The view, drawn by the window's root at the app's [`Slot`], when it
@@ -915,11 +907,18 @@ pub(crate) struct RailStats {
     pub(crate) ticks: u64,
     /// Nanoseconds in its renders (the bench).
     pub(crate) render_ns: u64,
-    /// The dial's needle ([`crate::dial::Chase`]), and its scale's top
+    /// The dial's moving parts ([`crate::dial::Drive`]), and its scale's top
     /// with the model and the measured call it was made for: recomputed
     /// when a call ends, only raised while one streams.
-    chase: Chase,
+    drive: Drive,
     top: Option<(f64, Option<String>, u64)>,
+    /// The meter as last drawn, and what moves in it since the context
+    /// changed (from what, how, when): the layer's until it ends.
+    fill: Option<crate::meter::Fill>,
+    moving: Option<(crate::meter::Fill, crate::meter::Move, Instant)>,
+    /// The odometer as last drawn (its number, whose rate), and its roll.
+    odo: Option<(dial::Odo, &'static str)>,
+    roll: Option<dial::Roll>,
     /// Whose reading the needle last showed: the store, its session, and
     /// whether as last seen ([`Reading`]).
     reading: Option<Reading>,
@@ -969,8 +968,12 @@ impl RailStats {
             renders: 0,
             ticks: 0,
             render_ns: 0,
-            chase: Chase::rest(0., Instant::now()),
+            drive: Drive::rest(&dial::Reading::off(), Instant::now(), false),
             top: None,
+            fill: None,
+            moving: None,
+            odo: None,
+            roll: None,
             reading: None,
             #[cfg(test)]
             step: None,
@@ -1044,12 +1047,15 @@ impl RailStats {
     }
 
     /// The draw at a hold's end wanted now: the reading the panel shows
-    /// (in its view, live), if its needle holds at the section's instant.
+    /// (in its view, live), if its needle holds at the section's instant,
+    /// or its unit plate says a new peak (the first end of the two).
     fn hold_due(&self, cx: &App) -> Option<Hold> {
         let (live, faded, _) = self.slot.of.get().filter(|(_, faded, _)| !faded && self.slot.shown())?;
         let app = self.app.upgrade()?;
-        let s = &app.read(cx).model.lives.get(live)?.stats;
-        let end = s.pace.hold_end()?;
+        let a = app.read(cx);
+        let s = &a.model.lives.get(live)?.stats;
+        // The first of the needle's hold's end and the peak plate's.
+        let end = [s.pace.hold_end(), plate_end(s, seen_at(s, a))].into_iter().flatten().min()?;
         Some(Hold { reading: Reading { live, session: s.session.clone(), faded }, end })
     }
 
@@ -1160,14 +1166,39 @@ impl RailStats {
     fn unseen(&mut self, cx: &mut Context<Self>) {
         self.hold = None;
         if let Some(a) = self.app.upgrade() {
-            a.read(cx).fx.dial.set(None);
+            let fx = &a.read(cx).fx;
+            fx.dial.set(None);
+            fx.meter.set(None);
         }
     }
 
     /// Tests: the needle as it stands.
     #[cfg(test)]
-    pub(crate) fn chase(&self) -> Chase {
-        self.chase
+    pub(crate) fn chase(&self) -> dial::Chase {
+        self.drive.chase
+    }
+
+    /// Tests: the dial's moving parts as they stand.
+    #[cfg(test)]
+    pub(crate) fn drive(&self) -> Drive {
+        self.drive
+    }
+
+    /// Tests: the odometer's roll as last drawn, and its number and source.
+    #[cfg(test)]
+    pub(crate) fn roll(&self) -> Option<dial::Roll> {
+        self.roll
+    }
+
+    #[cfg(test)]
+    pub(crate) fn odo(&self) -> Option<(dial::Odo, &'static str)> {
+        self.odo
+    }
+
+    /// Tests: the meter as last drawn, and whether something in it moves.
+    #[cfg(test)]
+    pub(crate) fn meter_fill(&self) -> (Option<crate::meter::Fill>, bool) {
+        (self.fill, self.moving.is_some())
     }
 
     /// Tests: the dial's scale top as last drawn.
@@ -1202,9 +1233,8 @@ struct Hold {
     end: Instant,
 }
 
-/// The odometer's and the trip readout's widths: five places at 15 px,
-/// `TTFT 125 s` at 12; each with its padding.
-const ODO_W: f32 = 60.;
+/// The trip readout's width: `TTFT 125 s` at 12, with its padding (the
+/// odometer's is the dial's: [`Geo::odo`]).
 const TRIP_W: f32 = 96.;
 
 impl RailStats {
@@ -1212,8 +1242,10 @@ impl RailStats {
         let Some(app) = self.app.upgrade() else { return div().into_any_element() };
         let Some((live, faded, w)) = self.slot.of.get() else { return div().into_any_element() };
         let a = app.read(cx);
-        // Drawn again: the needle is the layer's only if this draw says so.
+        // Drawn again: the needle (and the meter's moving cells) are the
+        // layer's only if this draw says so.
         a.fx.dial.set(None);
+        a.fx.meter.set(None);
         let Some(l) = a.model.lives.get(live) else { return div().into_any_element() };
         let s = &l.stats;
         let ui = a.stats_ui;
@@ -1225,7 +1257,7 @@ impl RailStats {
         let shown = Shown::of(s, at, faded);
         let parts = (ui.ctx && ui.parts).then(|| s.breakdown());
         let fit = Fit::of(&shown, w, now_w(a));
-        let lines = plan(ui, window_known(s), parts.as_deref(), w, fit);
+        let lines = plan(ui, parts.as_deref(), w, fit);
         #[cfg(test)]
         if (height(&lines) - self.slot.held.get()).abs() > 0.5 {
             self.misfits.push((height(&lines), self.slot.held.get()));
@@ -1242,10 +1274,29 @@ impl RailStats {
         let fresh = self.reading.as_ref().is_none_or(|r| r.live != live || r.session != reading.session || (r.faded && !faded));
         self.reading = Some(reading);
         let (top, scale, peak) = self.aim(&shown, s, w, now, a.fx.layered(), fresh);
+        // A new peak: the unit plate says it a while, at the section's instant.
+        let plate = (!faded).then(|| s.view.as_ref().and_then(|v| dial::plate(&v.model, at))).flatten();
+        // The odometer rolls, one whole line, when whose rate it reads
+        // changes and its number with it (Full only, the same reading).
+        let odo = (dial::Odo::of(&shown.speed, shown.speed_est), shown.speed_note.trim_start_matches("≈ "));
+        self.roll = match (self.odo, self.roll) {
+            _ if fresh || faded || !a.fx.layered() => None,
+            (Some((was, src)), _) if src != odo.1 && was.text() != odo.0.text() => Some(dial::Roll { from: was, to: odo.0, at: now }),
+            (_, Some(r)) if now < r.at + dial::ROLL => Some(dial::Roll { to: odo.0, ..r }),
+            _ => None,
+        };
+        self.odo = Some(odo);
+        let roll = self.roll;
         let gauge = ui.open.then(|| {
             let fx = a.fx.clone();
-            self.gauge(&shown, (top, scale, peak), fx, p, w)
+            self.gauge(&shown, (top, scale, peak), fx, p, (w, now, plate, roll))
         });
+        // The meter: in a turn at full, its moving cells the layer's.
+        let on = self.drive.bake(now).on;
+        let meter = ui.ctx.then(|| self.meter(s, (fresh || faded, a.fx.clone()), p, (w, now, on)));
+        if !ui.ctx {
+            (self.fill, self.moving) = (None, None);
+        }
         let mut col = v_flex()
             .id("right-live")
             .debug_selector(|| "right-live".into())
@@ -1258,16 +1309,130 @@ impl RailStats {
         // it (the panel's hover, its wheel, its scrollbar's strip, which
         // lies under the view's right edge); only its rows that act take
         // it, inside its padding.
-        let mut gauge = gauge;
+        let (mut gauge, mut meter) = (gauge, meter);
         for (line, mt, h) in lines {
             let row = h_flex().w_full().flex_none().mt(px(mt)).h(px(h)).items_center();
             let el = match line {
                 Line::Dial => row.justify_center().children(gauge.take()).into_any_element(),
+                Line::Meter => row.children(meter.take()).into_any_element(),
+                Line::Hero => self.hero(row, &shown, w, p, on),
                 _ => self.line(line, row, &shown, parts.as_deref(), (ui, fit), (w, pad), p, &full, cx),
             };
             col = col.child(el);
         }
         col.into_any_element()
+    }
+
+    /// The meter for `s`, `w` px of panel, at its level (`on`: a turn's):
+    /// its cells as the context stands; what moved since the last draw
+    /// (a print, a drain) the beat layer's until it ends (a `still` draw,
+    /// a new reading's or Reduced and Off: none moves). Its numerals:
+    /// the window's 0, ¼, ½, ¾ and whole, if known.
+    fn meter(
+        &mut self,
+        s: &Stats,
+        (still, fx): (bool, Rc<crate::motion::Motion>),
+        p: &Palette,
+        (w, now, on): (f32, Instant, bool),
+    ) -> AnyElement {
+        use crate::meter::{Fill, Look, Move, Site};
+        let window = s.view.as_ref().map(|v| v.context_window).filter(|&w| w > 0);
+        let fill = Fill::of(s.context, window, &s.breakdown(), s.context_before);
+        let layered = fx.layered();
+        if still || !layered {
+            self.moving = None;
+        } else if let Some(was) = self.fill.filter(|f| *f != fill) {
+            match Move::of(&was, &fill) {
+                Some(m) => self.moving = Some((was, m, now)),
+                // The same count, a new split: what moves goes on.
+                None if (was.lit, was.est) == (fill.lit, fill.est) => {}
+                None => self.moving = None,
+            }
+        }
+        // Over: the frame holds it all.
+        if self.moving.is_some_and(|(_, m, at)| now >= at + m.dur) {
+            self.moving = None;
+        }
+        self.fill = Some(fill);
+        let (g, look, moving) = (meter_grid(w), Look::of(p, on), self.moving);
+        let lit = fill.lit;
+        let face = canvas(
+            |_, _, _| {},
+            move |b, _, window, cx| {
+                let pen = &mut crate::spinner::WindowPen::new(window, cx, b.origin);
+                crate::meter::face(pen, &g, &look, &fill, moving.as_ref().map(|(a, m, _)| (a, m)));
+                if let Some((from, mv, at)) = moving {
+                    fx.meter.set(Some(Site { origin: b.origin, mask: window.content_mask(), grid: g, look, from, to: fill, mv, at }));
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        let mut d =
+            div().relative().w(px(g.span)).h(px(g.h)).flex_none().debug_selector(move || format!("context-meter {lit}")).child(face);
+        if let Some(win) = window {
+            for i in 0..=4u64 {
+                let t = crate::meter::short(win * i / 4);
+                let sel = format!("context-numeral {t}");
+                let x = g.x(i as f32 / 4.);
+                let n = div().absolute().top(px(g.label_y() - 8.)).h(px(16.)).flex().items_center();
+                let n = match i {
+                    0 => n.left_0(),
+                    4 => n.right_0(),
+                    _ => n.left(px(x - 30.)).w(px(60.)).justify_center(),
+                };
+                d = d.child(n.debug_selector(move || sel.clone()).child(mono(t, size::META, p.dim_ch)));
+            }
+        }
+        d.into_any_element()
+    }
+
+    /// CONTEXT's hero for `sh`, `w` px of panel, at its level (`on`): the
+    /// share at 28 px (red from 75 %, `—` with none), the count over the
+    /// window (under 280 px without its unit).
+    fn hero(&self, row: Div, sh: &Shown, w: f32, p: &Palette, on: bool) -> AnyElement {
+        let hot = sh.ratio.is_some_and(|r| r >= HOT);
+        let lit = if on { p.ink } else { p.prose_ch };
+        let pct = match sh.ratio {
+            Some(r) => {
+                let shown = format!("{:.1}", r * 100.);
+                facts::drawn("context-pct", None, &shown);
+                mono(format!("{shown}%"), HERO_PX, if hot { p.err_ch } else { lit }).debug_selector(move || format!("context-pct {shown}"))
+            }
+            None => {
+                facts::drawn("context-pct", None, DASH);
+                mono(DASH, HERO_PX, p.dim_ch).debug_selector(|| "context-pct —".into())
+            }
+        };
+        let of = if w < 280. { sh.ctx_of.trim_end_matches(" tokens").to_string() } else { sh.ctx_of.clone() };
+        facts::drawn("context-count", None, &sh.ctx_n);
+        let (n, o) = (sh.ctx_n.clone(), of.clone());
+        let tip = sh.ctx.clone();
+        row.id("context-hero")
+            .debug_selector(|| "context-hero".into())
+            .items_end()
+            .gap(px(12.))
+            .child(div().h(px(32.)).flex().items_center().flex_none().child(pct))
+            .child(statement::spacer())
+            .child(
+                v_flex()
+                    .flex_none()
+                    .items_end()
+                    .pb(px(2.))
+                    .child(
+                        mono(
+                            sh.ctx_n.clone(),
+                            statement::VALUE,
+                            if sh.ratio.is_some() || sh.ctx_n != NOT_MEASURED { lit } else { p.dim_ch },
+                        )
+                        .debug_selector(move || format!("context-count {n}")),
+                    )
+                    .child(mono(of, size::META, p.dim_ch).debug_selector(move || format!("context-of {o}"))),
+            )
+            .tooltip(move |window, cx| crate::overlay::tip(format!("Context: {tip}"), window, cx))
+            .into_any_element()
     }
 
     /// The needle for `sh`, `w` px of panel, drawn or not: its scale's top
@@ -1285,41 +1450,64 @@ impl RailStats {
         if let Some(r) = sh.needle.rate().filter(|r| *r > top) {
             top = dial::top_for(r);
         }
-        self.top = Some((top, model, rev));
+        self.top = Some((top, model.clone(), rev));
         let scale = dial::scale(top, Geo::of(w).narrow());
-        let target = sh.needle.frac(&scale);
-        if layered && !fresh {
-            let tau = sh.needle.tau(self.chase.at(now), target);
-            self.chase.aim(target, now, tau);
+        // The turn running: whether a call of it has ended, its start
+        // heard live (the self-test's); a live rate over the model's
+        // peak (the red's pulse, the lamp); a new peak's instant.
+        let turn = s.pace.turn().filter(|_| s.pace.running());
+        let r = dial::Reading {
+            needle: sh.needle,
+            to: sh.needle.frac(&scale),
+            top,
+            ended: turn.is_some_and(|t| t.ended() > 0),
+            start: turn.and_then(|t| t.started_at()),
+            red: matches!(sh.needle, dial::Needle::Live(v) if peak.is_some_and(|p| v >= p)),
+            flash: model.as_deref().and_then(|m| dial::new_peak(m, now)).map(|(_, at)| at),
+            // The flutter's: the latest quarter second off the window.
+            spread: s.pace.at().and_then(|t| s.pace.spread(t)).unwrap_or(0.),
+        };
+        // Reduced, Off: no motion (still), the tell-tale's high and the
+        // turn's light kept.
+        if fresh {
+            self.drive = Drive::rest(&r, now, !layered);
         } else {
-            self.chase = Chase::rest(target, now);
+            self.drive.aim(&r, now, !layered);
         }
         (top, scale, peak)
     }
 
-    /// The dial for `sh`, `w` px of panel, its needle as [`Self::aim`]ed
-    /// on `scale`: the face, the numerals, the unit plate, the odometer
-    /// and the trip readout.
+    /// The dial for `sh`, `w` px of panel, its moving parts as
+    /// [`Self::aim`]ed on `scale` at `now`: the face, the numerals, the
+    /// unit plate (`PEAK n` a while after a new `plate`), the odometer
+    /// (its digits the layer's while they `roll`) and the trip readout. In
+    /// a turn, at its in-turn brightness throughout.
     fn gauge(
         &self,
         sh: &Shown,
         (top, scale, peak): (f64, dial::Scale, Option<f64>),
         fx: Rc<crate::motion::Motion>,
         p: &Palette,
-        w: f32,
+        (w, now, plate, roll): (f32, Instant, Option<f64>, Option<dial::Roll>),
     ) -> AnyElement {
         let g = Geo::of(w);
         let layered = fx.layered();
-        let rest = sh.state != State::Streaming;
-        let (chase, look) = (self.chase, dial::Look::of(p, rest));
+        let look = dial::Look::of(p);
+        let layer = dial::Layer { roll, ..dial::Layer::of(g, self.drive, look, &scale, peak, now) };
+        let on = layer.bake.on;
         let (cx0, _) = g.centre();
+        // The odometer's digits: the live rate in the accent; the last
+        // call's in ink while the turn runs (a call's first half second
+        // too: as the needle reads), dim once it is done.
+        let digits = (p.acc, if on { p.ink } else { p.dim_ch }, p.dim_ch);
         let face = {
             let scale = scale.clone();
             let ghost = sh.avg_v;
             canvas(
                 |_, _, _| {},
                 move |b, _, window, cx| {
-                    dial::face(&mut crate::spinner::WindowPen::new(window, cx, b.origin), &g, &scale, peak, ghost, &look)
+                    let pen = &mut crate::spinner::WindowPen::new(window, cx, b.origin);
+                    dial::face(pen, &g, &scale, peak, ghost, &look, &layer.bake)
                 },
             )
             .absolute()
@@ -1327,14 +1515,14 @@ impl RailStats {
             .left_0()
             .size_full()
         };
-        // Over the numerals: the needle, or where the layer paints it.
+        // Over the numerals: what moves, or where the layer paints it.
         let needle = canvas(
             |_, _, _| {},
             move |b, _, window, cx| {
                 if layered {
-                    fx.dial.set(Some(dial::Site { origin: b.origin, mask: window.content_mask(), geo: g, chase, look }));
+                    fx.dial.set(Some(dial::Site { origin: b.origin, mask: window.content_mask(), layer, digits }));
                 } else {
-                    dial::needle(&mut crate::spinner::WindowPen::new(window, cx, b.origin), &g, chase.to, &[], &look);
+                    layer.still(&mut crate::spinner::WindowPen::new(window, cx, b.origin), now);
                 }
             },
         )
@@ -1351,34 +1539,41 @@ impl RailStats {
             let (x, y) = g.at(*f, g.numeral_r());
             let t = t.clone();
             let sel = format!("dial-numeral {t}");
-            d = d.child(at(x, y, 32., 16.).debug_selector(move || sel.clone()).child(mono(t, size::META, look.numeral)));
+            let numeral = if on { p.ink } else { p.dim_ch };
+            d = d.child(at(x, y, 32., 16.).debug_selector(move || sel.clone()).child(mono(t, g.numeral_px(), numeral)));
         }
         let (ux, uy) = g.unit_at();
-        let unit = scale.unit_text();
-        let usel = format!("dial-unit {unit}");
-        d = d.child(at(ux, uy, 120., 16.).debug_selector(move || usel.clone()).child(mono(unit, size::META, p.dim_ch)));
-        // The odometer: the live rate in the accent, the last call's dim
-        // (a call's first half second too: as the needle reads).
-        let digits = if sh.speed_est { p.acc } else { p.dim_ch };
+        let (unit, color) = match plate {
+            Some(v) => (format!("PEAK {v:.1}"), p.err_ch),
+            None => (scale.unit_text(), p.dim_ch),
+        };
+        let usel = format!("{} {unit}", if plate.is_some() { "dial-peak" } else { "dial-unit" });
+        d = d.child(at(ux, uy, 120., 16.).debug_selector(move || usel.clone()).child(mono(unit, size::META, color)));
+        // The odometer: its digits to the plate's right, an estimate's `≈`
+        // at its left; rolling, both the layer's.
+        let shown = roll.is_none();
+        let color = if sh.speed_est { digits.0 } else { digits.1 };
         let v = sh.speed.trim().to_string();
         facts::drawn("live-speed", None, &v);
         let note = sh.speed_note;
+        let (ow, oh, opx) = g.odo();
         d = d.child(
-            at(cx0, g.odo_y(), ODO_W, dial::ODO_H)
+            at(cx0, g.odo_y(), ow, oh)
                 .id("live-odometer")
                 .bg(p.raised)
+                .px(px(6.))
+                .justify_end()
+                .when(sh.speed_est && shown, |d| {
+                    d.justify_between().child(mono("≈", size::META, p.dim_ch).debug_selector(|| "live-speed-est".into()))
+                })
                 .debug_selector(move || format!("live-speed {v}"))
-                .child(mono(sh.speed.clone(), 15., digits))
+                .when(shown, |d| d.child(mono(sh.speed.clone(), opx, color)))
                 .tooltip(move |window, cx| crate::overlay::tip(format!("Output speed, tokens a second: {note}"), window, cx)),
         );
-        if sh.speed_est {
-            d = d.child(at(cx0 - ODO_W / 2. - 8., g.odo_y(), 12., dial::ODO_H).child(mono("≈", size::META, p.dim_ch)));
-        }
         // Under it, whose rate it reads (its `≈` is the odometer's): the
         // live call's in the accent.
         let scope = note.trim_start_matches("≈ ");
         facts::drawn("odometer-scope", None, scope);
-        let color = digits;
         d = d.child(
             at(cx0, g.cap_y() + dial::CAP_H / 2., dial::CAP_W, dial::CAP_H)
                 .child(mono(scope, size::META, color).flex_none().debug_selector(move || format!("odometer-scope {scope}"))),
@@ -1435,7 +1630,7 @@ impl RailStats {
             }
             // Too wide beside the title: under it, on the value's side.
             Line::Summary => row.justify_end().child(summary(sh, w, p)).into_any_element(),
-            Line::Dial => row.into_any_element(),
+            Line::Dial | Line::Hero | Line::Meter => row.into_any_element(),
             Line::Avg => {
                 let (key, v) = (sh.avg_label, sh.avg.clone());
                 facts::drawn("live-avg", Some(key), &v);
@@ -1489,47 +1684,28 @@ impl RailStats {
             // Edge to edge, between NOW and CONTEXT.
             Line::Rule => row.ml(px(-pad)).w(px(w)).bg(full.hair).into_any_element(),
             Line::CtxHead => {
-                let hot = sh.ratio.is_some_and(|r| r >= HOT);
-                let lead = match sh.ratio {
+                // Open, the share is the hero's; folded, beside the title.
+                let lead = (!ui.ctx).then(|| match sh.ratio {
                     Some(r) => {
-                        let v = format!("{:.1}%", r * 100.);
                         let shown = format!("{:.1}", r * 100.);
                         facts::drawn("context-pct", None, &shown);
-                        mono(v, statement::VALUE, if hot { p.err_ch } else { p.ink }).debug_selector(move || format!("context-pct {shown}"))
+                        let hot = r >= HOT;
+                        mono(format!("{shown}%"), statement::VALUE, if hot { p.err_ch } else { p.ink })
+                            .debug_selector(move || format!("context-pct {shown}"))
                     }
                     None => {
                         facts::drawn("context-pct", None, DASH);
                         mono(DASH, statement::VALUE, p.dim_ch).debug_selector(|| "context-pct —".into())
                     }
-                };
+                });
                 row.id("right-context-head")
                     .debug_selector(|| "context-head".into())
                     .cursor_pointer()
                     .child(section(label::CONTEXT, p).flex_none())
                     .child(statement::spacer())
-                    .child(lead.flex_none())
+                    .children(lead.map(|l| l.flex_none()))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_ctx(cx)))
                     .into_any_element()
-            }
-            Line::Bar => row
-                .bg(p.edge)
-                .debug_selector(|| "live-bar".into())
-                .child(div().h_full().w(relative(fill(sh.ratio))).bg(gauge(sh.ratio, p)).debug_selector(|| "live-bar-fill".into()))
-                .into_any_element(),
-            Line::Scale => {
-                let t = if fit.ctx_split { sh.ctx_count.clone() } else { sh.ctx.clone() };
-                facts::drawn("context-scale", None, &t);
-                let hot = sh.ratio.is_some_and(|r| r >= HOT);
-                let shown = t.clone();
-                row.child(
-                    mono(t, size::META, if hot { p.err_ch } else { p.dim_ch }).debug_selector(move || format!("context-scale {shown}")),
-                )
-                .into_any_element()
-            }
-            Line::ScaleWhy => {
-                let why = sh.ctx_why.unwrap_or_default();
-                facts::drawn("context-scale-why", None, why);
-                row.child(mono(why, size::META, p.dim_ch).debug_selector(move || format!("context-scale-why {why}"))).into_any_element()
             }
             Line::Toggle => row
                 .id("right-live-parts")
@@ -1542,13 +1718,6 @@ impl RailStats {
                 .child(mono("What it holds", statement::VALUE, p.prose_ch))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle(true, cx)))
                 .into_any_element(),
-            Line::Stack => {
-                let mut bar = row.gap(px(1.));
-                for r in parts.map(|b| b.rows.as_slice()).unwrap_or_default() {
-                    bar = bar.child(div().h_full().w(relative(r.share as f32)).bg(part_color(r.part, p)));
-                }
-                bar.child(div().h_full().flex_1().bg(p.edge)).into_any_element()
-            }
             Line::Part(i) => {
                 let Some(b) = parts else { return row.into_any_element() };
                 let r = &b.rows[i];
@@ -1613,8 +1782,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        BAR, DASH, ENDED_OPEN, Fit, LAST, LINE, LIVE, Line, NO_BOUNDS, NO_WINDOW, NONE_TIMED, NOT_MEASURED, PAD_B, PAD_T, PART, ROW,
-        SPEED_NOTES, STACK, STREAM, Shown, State, TOGGLE, Ui, avg, calls_note, fill, height, plan, rate, secs, statement,
+        DASH, ENDED_OPEN, Fit, HERO, HERO_PX, LAST, LINE, LIVE, Line, NO_BOUNDS, NO_WINDOW, NONE_TIMED, NOT_MEASURED, PAD_B, PAD_T, PART,
+        ROW, SPEED_NOTES, STREAM, Shown, State, TOGGLE, Ui, avg, calls_note, height, meter_grid, plan, rate, secs, statement,
     };
     use crate::contents::breakdown;
     use crate::dial::{self, Geo};
@@ -1643,14 +1812,6 @@ mod tests {
         assert_eq!((avg(99_999.4), avg(200_000.)), ("99999.4 tok/s".into(), ">99k tok/s".into()));
     }
 
-    /// The bar fills to its share, and no further: a share past the window
-    /// is a full bar (its text says how far past).
-    #[test]
-    fn the_bar_fills_no_further_than_full() {
-        assert_eq!([fill(None), fill(Some(0.25)), fill(Some(1.0)), fill(Some(2.0))], [0., 0.25, 1., 1.]);
-    }
-
-    /// Calls is a note beside THIS TURN: `1 call`, `2 calls`, `—`.
     #[test]
     fn calls_is_a_note() {
         assert_eq!([calls_note("1"), calls_note("2"), calls_note("—")], ["1 call".to_string(), "2 calls".into(), "—".into()]);
@@ -1662,39 +1823,37 @@ mod tests {
     #[test]
     fn the_plan_is_the_height() {
         for w in [240., 320., 420.] {
-            let open = plan(Ui::default(), true, None, w, Fit::default());
+            let open = plan(Ui::default(), None, w, Fit::default());
             let turn = if w >= 380. { 2. } else { 4. } * ROW;
-            let ctx = 12. + BAR + 8. + LINE + 6. + TOGGLE;
+            let ctx = 8. + HERO + 12. + meter_grid(w).h + 6. + TOGGLE;
             let want = LINE + 12. + Geo::of(w).h + 10. + ROW + 14. + LINE + 6. + turn + PAD_B + 1. + PAD_T + LINE + ctx;
             assert_eq!(height(&open), PAD_T + PAD_B + want, "{w}");
-            let no_window = plan(Ui::default(), false, None, w, Fit::default());
-            assert_eq!(height(&open) - height(&no_window), 12. + BAR, "{w}: no window size: no bar");
-            let now_shut = plan(Ui { open: false, ..Ui::default() }, true, None, w, Fit::default());
+            let now_shut = plan(Ui { open: false, ..Ui::default() }, None, w, Fit::default());
             assert_eq!(height(&open) - height(&now_shut), 12. + Geo::of(w).h + 10. + ROW + 14. + LINE + 6. + turn, "{w}");
-            let both = plan(Ui { open: false, ctx: false, parts: true }, true, None, w, Fit::default());
+            let both = plan(Ui { open: false, ctx: false, parts: true }, None, w, Fit::default());
             assert_eq!(height(&both), PAD_T + PAD_B + LINE + PAD_B + 1. + PAD_T + LINE, "{w}: two titles");
+            // NOW, then CONTEXT: the dial over the meter (main's order,
+            // Haseeb 12-04 04:06), the hero over the meter.
+            let at = |l: Line| open.iter().position(|(x, ..)| *x == l).unwrap();
+            assert!(at(Line::Head) < at(Line::Dial) && at(Line::Dial) < at(Line::Rule) && at(Line::Rule) < at(Line::CtxHead));
+            assert!(at(Line::CtxHead) < at(Line::Hero) && at(Line::Hero) + 1 == at(Line::Meter) && at(Line::Meter) + 1 == at(Line::Toggle));
             // What is said and how wide: a running turn's scope a line under
-            // THIS TURN; the folded summary a line under the title; the
-            // context's words two lines.
-            let all = Fit { scope: true, summary_below: true, ctx_split: true };
-            let scoped = plan(Ui::default(), true, None, w, Fit { scope: true, ..Fit::default() });
+            // THIS TURN; the folded summary a line under the title.
+            let all = Fit { scope: true, summary_below: true };
+            let scoped = plan(Ui::default(), None, w, Fit { scope: true, ..Fit::default() });
             assert_eq!(height(&scoped) - height(&open), LINE, "{w}: the turn's scope");
             let i = scoped.iter().position(|(l, ..)| *l == Line::TurnScope).expect("scoped");
             assert_eq!((scoped[i - 1].0, scoped[i + 1].0), (Line::TurnHead, Line::Turn(0)), "{w}: under THIS TURN");
-            let split = plan(Ui::default(), true, None, w, Fit { ctx_split: true, ..Fit::default() });
-            assert_eq!(height(&split) - height(&open), LINE, "{w}: the context's words, two lines");
-            let i = split.iter().position(|(l, ..)| *l == Line::ScaleWhy).expect("split");
-            assert_eq!(split[i - 1].0, Line::Scale, "{w}: why under the count");
             assert_eq!(
-                height(&plan(Ui::default(), true, None, w, Fit { summary_below: true, ..Fit::default() })),
+                height(&plan(Ui::default(), None, w, Fit { summary_below: true, ..Fit::default() })),
                 height(&open),
                 "open: no summary"
             );
-            let below = plan(Ui { open: false, ..Ui::default() }, true, None, w, Fit { summary_below: true, ..Fit::default() });
+            let below = plan(Ui { open: false, ..Ui::default() }, None, w, Fit { summary_below: true, ..Fit::default() });
             assert_eq!(height(&below) - height(&now_shut), 4. + LINE, "{w}: the summary under the title");
             assert_eq!(below[1].0, Line::Summary);
-            let shut_all = plan(Ui { open: false, ctx: false, parts: false }, false, None, w, all);
-            assert_eq!(height(&shut_all) - height(&both), 4. + LINE, "{w}: folded: no scope, no split");
+            let shut_all = plan(Ui { open: false, ctx: false, parts: false }, None, w, all);
+            assert_eq!(height(&shut_all) - height(&both), 4. + LINE, "{w}: folded: no scope");
         }
         let mut c = crate::contents::Contents::default();
         c.reset(&[
@@ -1703,34 +1862,55 @@ mod tests {
             json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x".repeat(99)}]}),
         ]);
         let b = breakdown(&c, Some(100), Some(1000));
-        let open = plan(Ui::default(), true, None, 320., Fit::default());
-        let parts = plan(Ui { parts: true, ..Ui::default() }, true, Some(&b), 320., Fit::default());
+        let open = plan(Ui::default(), None, 320., Fit::default());
+        let parts = plan(Ui { parts: true, ..Ui::default() }, Some(&b), 320., Fit::default());
         let rows = b.rows.len() + b.top.len();
-        assert_eq!(height(&parts) - height(&open), 8. + STACK + 8. + PART * rows as f32 + 6. + LINE);
+        assert_eq!(height(&parts) - height(&open), 8. + PART * rows as f32 + 6. + LINE, "no stack bar: the meter is it");
         assert!(parts.contains(&(Line::Top(0), 0., PART)));
         // CONTEXT folded with its breakdown open: folded.
-        let shut = plan(Ui { open: true, ctx: false, parts: true }, true, Some(&b), 320., Fit::default());
-        assert!(!shut.iter().any(|(l, ..)| matches!(l, Line::Toggle | Line::Stack | Line::Part(_))));
+        let shut = plan(Ui { open: true, ctx: false, parts: true }, Some(&b), 320., Fit::default());
+        assert!(!shut.iter().any(|(l, ..)| matches!(l, Line::Hero | Line::Meter | Line::Toggle | Line::Part(_))));
+    }
+
+    /// The hero fits at every width: the share at 28 px (to `1000.0%`, a
+    /// prompt past the window) or `—`, 12 apart from the count (13 px)
+    /// over the window (12 px; under 280 px without its unit), whatever
+    /// is said.
+    #[test]
+    fn the_hero_fits_at_every_width() {
+        for w in [240., 279., 280., 320., 420.] {
+            let room = w - 2. * statement::pad(w);
+            let cut = |t: &str| if w < 280. { t.trim_end_matches(" tokens").to_string() } else { t.to_string() };
+            for (pct, n, of) in [
+                ("1000.0%", "999.9k", "of 2.00M tokens"),
+                ("100.0%", "200k", "of 200k tokens"),
+                (DASH, NOT_MEASURED, "of 200k tokens"),
+                (DASH, "153.8k", "tokens · no window size"),
+                (DASH, NOT_MEASURED, NO_WINDOW),
+            ] {
+                let right = statement::value_w(n, statement::VALUE).max(statement::value_w(&cut(of), size::META));
+                let need = statement::value_w(pct, HERO_PX) + 12. + right;
+                assert!(need <= room, "{w}: {pct} {n} / {of}: {need} of {room}");
+            }
+        }
     }
 
     /// What takes a line of its own, by width: the folded summary beside
     /// NOW while its widest fits (the rate at five places: its digits never
     /// move a line), under it for the rateless notes at 240 and 280 px;
-    /// the context's qualified words two lines under 280 px; a running
-    /// turn's scope always. The odometer's caption takes every note whole.
+    /// a running turn's scope always. The odometer's caption takes every note whole.
     /// NOW's title in the embedded display face at 12 px (its advances).
     const NOW_W: f32 = 28.96;
 
     #[test]
     fn what_takes_a_line_by_width() {
         let shown = |note: &'static str, ctx: (Option<u64>, Option<u64>), running: bool| {
-            let (ctx_count, ctx_why) = match ctx {
-                (Some(c), Some(w)) => (format!("{} of {} tokens", compact(c), compact(w)), None),
-                (Some(c), None) => (format!("{} tokens", compact(c)), Some(NO_WINDOW)),
-                (None, Some(w)) => (format!("{DASH} of {} tokens", compact(w)), Some(NOT_MEASURED)),
-                (None, None) => (NOT_MEASURED.to_string(), Some(NO_WINDOW)),
+            let (ctx_n, ctx_of) = match ctx {
+                (Some(c), Some(w)) => (compact(c), format!("of {} tokens", compact(w))),
+                (Some(c), None) => (compact(c), format!("tokens · {NO_WINDOW}")),
+                (None, Some(w)) => (NOT_MEASURED.to_string(), format!("of {} tokens", compact(w))),
+                (None, None) => (NOT_MEASURED.to_string(), NO_WINDOW.to_string()),
             };
-            let ctx = ctx_why.map_or_else(|| ctx_count.clone(), |why| format!("{ctx_count} · {why}"));
             Shown {
                 state: State::Idle,
                 speed: rate(None),
@@ -1745,9 +1925,9 @@ mod tests {
                 turn_label: crate::fonts::label::LAST_TURN,
                 turn_note: if running { ENDED_OPEN } else { "" },
                 turn: std::array::from_fn(|_| DASH.into()),
-                ctx,
-                ctx_count,
-                ctx_why,
+                ctx: String::new(),
+                ctx_n,
+                ctx_of,
                 ratio: None,
                 summary: String::new(),
             }
@@ -1763,20 +1943,7 @@ mod tests {
             assert_eq!(Fit::of(&shown(NO_BOUNDS, (None, None), false), w, NOW_W).summary_below, bounds, "{w} {NO_BOUNDS}");
             assert_eq!(Fit::of(&shown(NONE_TIMED, (None, None), false), w, NOW_W).summary_below, timed, "{w} {NONE_TIMED}");
         }
-        // The widest qualified words: 29 characters (no window size: 209 px)
-        // and 32 (not measured: 231 px), whatever the count's digits.
-        for (w, no_window, unmeasured) in
-            [(240., true, true), (241., false, true), (262., false, true), (263., false, false), (280., false, false), (420., false, false)]
-        {
-            for ctx in [(Some(185_000), None), (Some(18_500), None), (None, None)] {
-                assert_eq!(Fit::of(&shown(LAST, ctx, false), w, NOW_W).ctx_split, no_window, "{w} {ctx:?}");
-            }
-            for ctx in [(None, Some(200_000)), (None, Some(1_000_000))] {
-                assert_eq!(Fit::of(&shown(LAST, ctx, false), w, NOW_W).ctx_split, unmeasured, "{w} {ctx:?}");
-            }
-        }
         for w in [240., 420.] {
-            assert!(!Fit::of(&shown(LAST, (Some(1_850_000), Some(2_000_000)), false), w, NOW_W).ctx_split, "{w}: a count alone, one line");
             assert!(
                 Fit::of(&shown(LAST, (None, None), true), w, NOW_W).scope && !Fit::of(&shown(LAST, (None, None), false), w, NOW_W).scope
             );

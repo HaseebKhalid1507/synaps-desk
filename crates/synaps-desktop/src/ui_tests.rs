@@ -6558,12 +6558,15 @@ fn a_theme_change_cross_fades(cx: &mut TestAppContext) {
     }
 }
 
-/// The Usage charts reveal on their first board and on another range,
+/// The Usage charts grow on their first board and on another range,
 /// never on a refresh of the same (motion.md §6.8); at Full only: Reduced
-/// and Off show them whole.
+/// and Off show them whole. Their growth is the beat layer's now
+/// (`usage_fx`, its timing tested in `usage_fx_tests`); this is the rule
+/// it starts from.
 #[gpui_kit::test]
 fn chart_reveal_skipped_when_reduced(cx: &mut TestAppContext) {
     use crate::usage::{Board, Range, Raw};
+    use crate::usage_fx::Landed;
     let (w, view, _events) = open(cx);
     let board = |range: Range| {
         let path = format!("{}/fixtures/usage/all.json", env!("CARGO_MANIFEST_DIR"));
@@ -6575,33 +6578,26 @@ fn chart_reveal_skipped_when_reduced(cx: &mut TestAppContext) {
             if let Some(r) = b {
                 v.usage.board = Some(board(r));
             }
-            v.usage_reveal()
+            let landed = v.usage_landed();
+            let now = v.fx.now();
+            v.fx.usage.pane_render(landed, false, now, v.fx.level());
+            (landed, v.fx.usage.grows(now))
         })
     };
     set_motion(cx, &view, crate::motion::Level::Full);
     settle(cx, w, 4);
-    let first = show(cx, Some(Range::ALL[0]));
-    assert!(first.at.is_some(), "the first board reveals");
-    assert_eq!(first.column(0, 30), 0., "from the baseline");
-    wait(cx, w, &view, 100);
-    let r = show(cx, None);
-    assert!(r.column(0, 30) > r.column(29, 30), "the left columns lead: {} {}", r.column(0, 30), r.column(29, 30));
-    assert!(r.line() > 0. && r.line() < 1., "the lines draw on: {}", r.line());
-    wait(cx, w, &view, chart_span());
-    assert_eq!(show(cx, None), crate::chart::Reveal::default(), "over: shown whole");
-    assert_eq!(show(cx, Some(Range::ALL[0])), crate::chart::Reveal::default(), "a refresh of the same range: no reveal");
-    assert!(show(cx, Some(Range::ALL[1])).at.is_some(), "another range reveals");
+    assert_eq!(show(cx, Some(Range::ALL[0])), (Landed::Arrival, true), "the first board grows its charts");
+    wait(cx, w, &view, 2_000);
+    assert_eq!(show(cx, None), (Landed::Same, false), "over: shown whole");
+    assert_eq!(show(cx, Some(Range::ALL[0])), (Landed::Refresh, false), "a refresh of the same range: no growth");
+    assert_eq!(show(cx, Some(Range::ALL[1])), (Landed::Regrow, true), "another range grows");
     for level in [crate::motion::Level::Reduced, crate::motion::Level::Off] {
         set_motion(cx, &view, level);
         settle(cx, w, 4);
-        wait(cx, w, &view, chart_span());
+        wait(cx, w, &view, 2_000);
         let k = if level == crate::motion::Level::Reduced { 2 } else { 0 };
-        assert_eq!(show(cx, Some(Range::ALL[k])), crate::chart::Reveal::default(), "{level:?}: shown whole");
+        assert_eq!(show(cx, Some(Range::ALL[k])), (Landed::Regrow, false), "{level:?}: shown whole");
     }
-}
-
-fn chart_span() -> u64 {
-    crate::chart::Reveal::SPAN.as_millis() as u64 + 10
 }
 
 /// A saved setting's value afterglows (motion.md §6.8: the confirmation, no

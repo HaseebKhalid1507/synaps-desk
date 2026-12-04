@@ -886,7 +886,7 @@ impl Render for ViewPane {
         let el = match self.kind {
             Kind::Settings => a.render_settings(width, height, &p, &vc),
             Kind::Usage => a.render_usage(width, &p, &vc),
-            Kind::Session | Kind::Worker | Kind::Page => div().into_any_element(),
+            Kind::Session | Kind::Worker | Kind::Page | Kind::Image => div().into_any_element(),
         };
         a.fx.in_pane(None);
         #[cfg(test)]
@@ -1218,6 +1218,9 @@ pub(crate) struct Shown {
     pub(crate) focused: (Option<Kind>, usize),
     open: [bool; 2],
     visible: [bool; 2],
+    /// The images the image tabs on screen show (their hashes, summed):
+    /// one going lets its whole image go ([`AppView::release_viewer`]).
+    images: u64,
 }
 
 impl AppView {
@@ -1305,7 +1308,7 @@ impl AppView {
                 self.model.sessions.iter().for_each(|s| s.id.hash(&mut h));
                 self.usage_live_key(&mut h);
             }
-            Kind::Session | Kind::Worker | Kind::Page => {}
+            Kind::Session | Kind::Worker | Kind::Page | Kind::Image => {}
         }
         h.finish()
     }
@@ -1316,7 +1319,11 @@ impl AppView {
     pub(crate) fn shown(&self) -> Shown {
         let focused = (self.model.tabs.view(), self.model.tabs.iter().filter(|t| t.kind != Kind::Session).count());
         let kinds = [Kind::Settings, Kind::Usage];
-        Shown { focused, open: kinds.map(|k| self.open_on_screen(k)), visible: kinds.map(|k| self.visible_on_screen(k)) }
+        let images = self
+            .tabs_on_screen()
+            .filter_map(|t| t.visible()?.image.as_ref().map(|i| i.hash))
+            .fold(0u64, |a, h| a.wrapping_add(h.rotate_left(7) ^ 0x5bd1_e995));
+        Shown { focused, open: kinds.map(|k| self.open_on_screen(k)), visible: kinds.map(|k| self.visible_on_screen(k)), images }
     }
 
     /// A view came on screen or went, or a tab closed (after the frame that
@@ -2283,7 +2290,7 @@ impl AppView {
 
     /// The tabs of each pane on screen: every pane split, the focused one
     /// folded.
-    fn tabs_on_screen(&self) -> impl Iterator<Item = &crate::tabs::Tabs> {
+    pub(crate) fn tabs_on_screen(&self) -> impl Iterator<Item = &crate::tabs::Tabs> {
         let folded = !self.panes.shown_split();
         self.panes
             .iter()
