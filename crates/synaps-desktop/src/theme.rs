@@ -525,6 +525,8 @@ pub fn read_bounded(path: &Path) -> Result<String, Unread> {
     open.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    #[cfg(all(test, unix))]
+    test_open::opening(path);
     let file = open.open(path).map_err(|e| Unread::of(&e))?;
     if !file.metadata().map_err(|e| Unread::of(&e))?.is_file() {
         return Err(Unread::Special);
@@ -1926,6 +1928,40 @@ fn settings_path_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<
         env_dir("XDG_CONFIG_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".config")))?
     };
     Some(dir.join("synaps-desktop").join("settings.json"))
+}
+
+/// Tests: the files [`read_bounded`] opened on this thread, counted, and
+/// what happens to a file between its look at it and its open (swapped for
+/// a FIFO, grown past 64 KiB).
+#[cfg(all(test, unix))]
+pub(crate) mod test_open {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+
+    type Between = Option<Box<dyn FnOnce(&Path)>>;
+
+    thread_local! {
+        static OPENS: Cell<usize> = const { Cell::new(0) };
+        static BETWEEN: RefCell<Between> = const { RefCell::new(None) };
+    }
+
+    /// Files [`super::read_bounded`] opened on this thread so far.
+    pub fn opens() -> usize {
+        OPENS.get()
+    }
+
+    /// `f`, done to the next file [`super::read_bounded`] opens on this
+    /// thread, after its look and before its open.
+    pub fn between(f: impl FnOnce(&Path) + 'static) {
+        BETWEEN.set(Some(Box::new(f)));
+    }
+
+    pub(super) fn opening(path: &Path) {
+        if let Some(f) = BETWEEN.take() {
+            f(path);
+        }
+        OPENS.set(OPENS.get() + 1);
+    }
 }
 
 /// Tests: a FIFO with no writer, and a guard that sees anything open it
@@ -4061,6 +4097,62 @@ mod tests {
         assert!(matches!(read_bounded(&big), Err(Unread::Failed(_))), "not UTF-8");
         assert_eq!(read_bounded(&dir.join("themes").join("none")), Err(Unread::Missing), "not there");
         drop(fifo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 4's mutants: [`read_bounded`]'s guards, each in the case that
+    /// needs it. Its look first: a FIFO, a folder and a file over 64 KiB
+    /// are never opened. Swapped for a FIFO between its look and its open
+    /// (no writer), a file is opened without waiting, and checked again as
+    /// opened: not read. Grown past 64 KiB between them, it is read no
+    /// further than 64 KiB and a byte, and not taken.
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_guards_each_case() {
+        use super::test_open::{between, opens};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("synaps-desktop-guards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = super::test_fifo::Fifo::at(&dir.join("fifo"));
+        let big = dir.join("big");
+        std::fs::write(&big, "#".repeat(FILE_CAP as usize + 1)).unwrap();
+        let n = opens();
+        assert_eq!(read_bounded(&fifo.path), Err(Unread::Special), "a FIFO");
+        assert_eq!(read_bounded(&dir), Err(Unread::Special), "a folder");
+        assert_eq!(read_bounded(&big), Err(Unread::TooBig), "over 64 KiB");
+        assert_eq!((opens() - n, fifo.opened()), (0, 0), "none of them opened");
+        drop(fifo);
+        // Swapped for a FIFO after its look, on a thread of its own: held in
+        // a blocking open, it would be let go after 5 s.
+        let swap = dir.join("swap");
+        std::fs::write(&swap, "bg = #010203\n").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = swap.clone();
+        std::thread::spawn(move || {
+            between(|p| {
+                std::fs::remove_file(p).unwrap();
+                let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+                // SAFETY: `c` is a NUL-terminated path that outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0, "a FIFO in its place");
+            });
+            let _ = tx.send(read_bounded(&at));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if got.is_err() {
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&swap);
+        }
+        assert_eq!(got.ok(), Some(Err(Unread::Special)), "a FIFO swapped in: opened without waiting, and not read");
+        // Grown past 64 KiB after its look.
+        let grow = dir.join("grow");
+        std::fs::write(&grow, "bg = #010203\n").unwrap();
+        between(|p| {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+            f.write_all("#".repeat(FILE_CAP as usize).as_bytes()).unwrap();
+        });
+        assert_eq!(read_bounded(&grow), Err(Unread::TooBig), "grown past 64 KiB after its look: not taken");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
