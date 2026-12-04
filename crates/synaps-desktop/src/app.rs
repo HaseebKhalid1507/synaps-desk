@@ -9431,7 +9431,8 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
                 r.card.path = None;
                 r.arg = r.card.target.clone();
             }
-            r.images = crate::images::slots(item, &r.card.target);
+            let path = r.card.path.as_ref().map(|(dir, file)| format!("{dir}{file}")).unwrap_or_default();
+            r.images = crate::images::slots(item, &path);
         }
         ItemKind::Thinking => {
             r.text = item.text.clone().into();

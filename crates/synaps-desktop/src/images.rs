@@ -406,12 +406,14 @@ pub(crate) fn summary(result: &str) -> Option<(&str, (u32, u32), u64)> {
     Some((path, (w, h), kb * 1024))
 }
 
-/// A row's images (`path`: a tool row's target as shown): its history
-/// images; a read that said it read one, before its round's history, the
-/// placeholder of that size. `None`: no images.
+/// A row's images (`path`: a tool row's path as shown, if it has one):
+/// its history images; a read that said it read one, before its round's
+/// history, the placeholder of that size. `None`: no images. Each is
+/// named by its path, else its tool (`screenshot`), else `attached`.
 pub(crate) fn slots(item: &Item, path: &str) -> Option<Arc<[Slot]>> {
-    let name: SharedString = match item.kind {
-        ItemKind::Tool if !path.is_empty() => path.to_string().into(),
+    let name: SharedString = match item.tool.as_ref() {
+        _ if !path.is_empty() => path.to_string().into(),
+        Some(t) if item.kind == ItemKind::Tool && !t.name.is_empty() => t.name.clone().into(),
         _ => "attached".into(),
     };
     if let Some(images) = item.images.as_deref() {

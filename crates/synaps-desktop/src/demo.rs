@@ -1004,8 +1004,8 @@ pub(crate) fn picture(w: u32, h: u32, seed: u32) -> Vec<u8> {
     let acc = hues[seed as usize % hues.len()];
     let cols = 2 + seed % 3;
     let (bar, side, pad) = (h / 12, w / 6, (w / 64).max(4));
-    let card_w = (w - side - pad * (cols + 1)) / cols;
-    let card_h = (h - bar - pad * 3) / 2;
+    let card_w = w.saturating_sub(side + pad * (cols + 1)) / cols;
+    let card_h = h.saturating_sub(bar + pad * 3) / 2;
     let img = image::RgbaImage::from_fn(w, h, |x, y| {
         let px = |c: [u8; 3]| image::Rgba([c[0], c[1], c[2], 255]);
         if y < bar {
@@ -1013,7 +1013,7 @@ pub(crate) fn picture(w: u32, h: u32, seed: u32) -> Vec<u8> {
         }
         if x < side {
             let item = (y - bar) / (h / 14).max(1);
-            return if item == 1 && x > pad && x < side - pad { px(acc) } else { px([59, 66, 82]) };
+            return if item == 1 && x > pad && x + pad < side { px(acc) } else { px([59, 66, 82]) };
         }
         let (cx, cy) = (x - side, y - bar);
         let (ci, ri) = (cx.saturating_sub(pad) / (card_w + pad), cy.saturating_sub(pad) / (card_h + pad));
