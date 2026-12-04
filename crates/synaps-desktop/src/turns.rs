@@ -2089,7 +2089,7 @@ fn target_el(card: &Card, arg: &SharedString, quiet: bool, id: u64, p: &Palette,
 
 /// A slot's matches as drawn, and where the current one's line is
 /// reported ([`crate::find_view::lit_at`]).
-pub(crate) type Lit<'a> = (Vec<(std::ops::Range<usize>, bool)>, &'a Rc<Cell<Option<(f32, f32)>>>);
+pub(crate) type Lit<'a> = (Vec<(std::ops::Range<usize>, bool)>, &'a crate::find_view::Spot);
 
 /// A path row's target and its facts on one line that wraps: the facts
 /// come after the target only while its file's name fits whole beside

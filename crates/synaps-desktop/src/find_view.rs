@@ -129,6 +129,9 @@ pub(crate) struct Forced {
     pub(crate) run: Option<u64>,
 }
 
+/// Where the current match's line was drawn (window y, top and bottom).
+pub(crate) type Spot = Rc<Cell<Option<(f32, f32)>>>;
+
 /// A search in flight: dropped, it stops.
 struct Job {
     cancel: Arc<AtomicBool>,
@@ -233,7 +236,7 @@ pub(crate) struct PaneFind {
     pub(crate) reveal: Option<u8>,
     /// Where the current match's line was drawn this frame (window y, top
     /// and bottom), when it is in a row drawn as plain text.
-    pub(crate) spot: Rc<Cell<Option<(f32, f32)>>>,
+    pub(crate) spot: Spot,
     /// Bytes searched so far, every search (the tests' measure).
     pub(crate) read: Arc<AtomicUsize>,
     /// Searches started (the tests' measure).
@@ -366,7 +369,7 @@ impl Marks<'_> {
 pub(crate) struct WellMarks<'a> {
     pub(crate) input: Option<AnyElement>,
     marks: Option<Marks<'a>>,
-    spot: &'a Rc<Cell<Option<(f32, f32)>>>,
+    spot: &'a Spot,
     p: Palette,
 }
 
@@ -397,12 +400,7 @@ fn washes(p: &Palette) -> (Hsla, Hsla) {
 /// is the plain text's; with none, the text as it was drawn). The current
 /// match's line, once laid out, is reported to `spot` (window y, top and
 /// bottom), for the scroll that shows it.
-pub(crate) fn lit_at(
-    text: SharedString,
-    marks: &[(Range<usize>, bool)],
-    p: &Palette,
-    spot: Option<&Rc<Cell<Option<(f32, f32)>>>>,
-) -> AnyElement {
+pub(crate) fn lit_at(text: SharedString, marks: &[(Range<usize>, bool)], p: &Palette, spot: Option<&Spot>) -> AnyElement {
     if marks.is_empty() {
         return text.into_any_element();
     }
@@ -1408,7 +1406,7 @@ pub(crate) fn mono_lit(
     size: f32,
     color: Hsla,
     p: &Palette,
-    spot: Option<&Rc<Cell<Option<(f32, f32)>>>>,
+    spot: Option<&Spot>,
 ) -> Div {
     if marks.is_empty() {
         return mono(text, size, color);
