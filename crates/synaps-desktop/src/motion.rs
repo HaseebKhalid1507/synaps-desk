@@ -748,6 +748,14 @@ pub(crate) const TRACER_LEN: f32 = 24.;
 /// The tear's two frames (§5.3): 60 ms, then 40.
 pub(crate) const TEAR: [Duration; 2] = [Duration::from_millis(60), Duration::from_millis(40)];
 
+/// The places drawn apart from the app's frame that ask their own frames
+/// ([`Motion::pane_begins`]): the view panes, Settings 0 and Usage 1, and
+/// Usage's Live now ([`LIVE_PANE`]).
+pub(crate) const PANES: usize = 3;
+/// Usage's Live now, drawn apart from its pane
+/// ([`crate::usage_live_view::LiveBand`]).
+pub(crate) const LIVE_PANE: usize = 2;
+
 impl Link {
     /// The connection is `up` this frame (`reload`: it went down for the
     /// daemon reload with this count), at `now`, under `fx`'s level.
@@ -1219,9 +1227,9 @@ pub(crate) struct Motion {
     /// (its cache reused meanwhile: [`Motion::begin_frame`]). Its entity,
     /// for the timer to draw it ([`Motion::arm`]); Shady #118 R2-A2.
     pane: Cell<Option<usize>>,
-    pane_wants: Cell<[bool; 2]>,
-    pane_due: Rc<Cell<[Option<Instant>; 2]>>,
-    pane_ids: Rc<Cell<[Option<EntityId>; 2]>>,
+    pane_wants: Cell<[bool; PANES]>,
+    pane_due: Rc<Cell<[Option<Instant>; PANES]>>,
+    pane_ids: Rc<Cell<[Option<EntityId>; PANES]>>,
     /// Hover fills on their way in or out ([`Motion::hover`]).
     hovers: RefCell<HashMap<u64, (Tween, u64)>>,
     /// The control held down (or pressed from the keyboard): its key, and
@@ -1241,6 +1249,12 @@ pub(crate) struct Motion {
     layer: Cell<bool>,
     /// Glyphs whose beat the layer paints, recorded by the app's last paint.
     sites: RefCell<Vec<Site>>,
+    /// Those of Usage's Live now, drawn apart from the app
+    /// ([`crate::usage_live_view::LiveBand`]): recorded as it paints
+    /// (`apart`), cleared as it draws again or goes; an app frame neither
+    /// clears nor records them.
+    apart_sites: RefCell<Vec<Site>>,
+    apart: Cell<bool>,
     /// The NOW dial's needle ([`crate::dial::Site`]), recorded by the right
     /// panel's section as it paints (it is drawn apart from the app: an
     /// app frame neither clears nor records it); none while the section
@@ -1629,7 +1643,7 @@ impl Motion {
             cells: RefCell::default(),
             hovers: RefCell::default(),
             pane: Cell::new(None),
-            pane_wants: Cell::new([false; 2]),
+            pane_wants: Cell::new([false; PANES]),
             pane_due: Rc::default(),
             pane_ids: Rc::default(),
             press: Cell::new(None),
@@ -1639,6 +1653,8 @@ impl Motion {
             woke: Rc::default(),
             layer: Cell::new(false),
             sites: RefCell::default(),
+            apart_sites: RefCell::default(),
+            apart: Cell::new(false),
             dial: Cell::new(None),
             dial_paints: Cell::new(0),
             dial_wakes: Cell::new(0),
@@ -1888,7 +1904,7 @@ impl Motion {
             let soonest = self.pane_due.get().into_iter().flatten().filter(|&t| t > now).min();
             self.next.set(soonest);
         } else {
-            self.pane_due.set([None; 2]);
+            self.pane_due.set([None; PANES]);
         }
         self.sites.borrow_mut().clear();
         let alive = |f: u64| f + 1 >= frame;
@@ -1928,7 +1944,32 @@ impl Motion {
 
     /// A glyph drawn still was painted here: the layer paints its beat.
     pub(crate) fn site(&self, site: Site) {
-        self.sites.borrow_mut().push(site);
+        if self.apart.get() { self.apart_sites.borrow_mut().push(site) } else { self.sites.borrow_mut().push(site) }
+    }
+
+    /// Live now draws again (its entity `id`): its sites go, recorded
+    /// again as it paints; what moves in it from here is its own
+    /// ([`LIVE_PANE`]).
+    pub(crate) fn apart_begins(&self, id: EntityId) {
+        self.apart_sites.borrow_mut().clear();
+        self.pane_begins(LIVE_PANE, id);
+    }
+
+    /// Live now is not drawn: none of its sites.
+    pub(crate) fn apart_gone(&self) {
+        self.apart_sites.borrow_mut().clear();
+    }
+
+    /// What paints from here is Live now's (`on`) or the app's.
+    pub(crate) fn painting_apart(&self, on: bool) {
+        self.apart.set(on);
+    }
+
+    /// Every site the layer paints: the app's, then Live now's.
+    fn all_sites(&self) -> Vec<Site> {
+        let mut s = self.sites.borrow().clone();
+        s.extend(self.apart_sites.borrow().iter().copied());
+        s
     }
 
     /// An opaque strip painted over the list after its glyphs (the sticky
@@ -1976,22 +2017,22 @@ impl Motion {
 
     #[cfg(test)]
     pub(crate) fn sites(&self) -> Vec<Site> {
-        self.sites.borrow().clone()
+        self.all_sites()
     }
 
     /// The beat layer's sites, as text (the bench: what beats).
     pub(crate) fn sites_text(&self) -> Vec<String> {
-        self.sites.borrow().iter().map(|s| format!("{:?}@({:.0},{:.0})", s.beat, f32::from(s.origin.x), f32::from(s.origin.y))).collect()
+        self.all_sites().iter().map(|s| format!("{:?}@({:.0},{:.0})", s.beat, f32::from(s.origin.x), f32::from(s.origin.y))).collect()
     }
 
     /// Glyphs the beat layer paints (the bench).
     pub(crate) fn site_count(&self) -> usize {
-        self.sites.borrow().len()
+        self.sites.borrow().len() + self.apart_sites.borrow().len()
     }
 
     /// Indicators the beat layer paints (the bench: `indicators`).
     pub(crate) fn indicator_count(&self) -> usize {
-        self.sites.borrow().iter().filter(|s| matches!(s.beat, Beat::Form(_))).count()
+        self.all_sites().iter().filter(|s| matches!(s.beat, Beat::Form(_))).count()
     }
 
     fn disarm(&self) {
@@ -2060,7 +2101,7 @@ impl Motion {
     /// The view panes whose change has come due by the frame's time: drawn
     /// again (the timer draws them as it fires; this is for a frame drawn
     /// first). Forgotten here.
-    pub(crate) fn panes_due(&self) -> [bool; 2] {
+    pub(crate) fn panes_due(&self) -> [bool; PANES] {
         let (now, mut due) = (self.now(), self.pane_due.get());
         let out = due.map(|d| d.is_some_and(|t| t <= now));
         for (d, o) in due.iter_mut().zip(out) {
@@ -2075,7 +2116,7 @@ impl Motion {
     /// What this frame has asked for so far (a frame, a timer), to take
     /// back what a step asked after it ([`Motion::ask_back`]).
     #[allow(clippy::type_complexity)]
-    fn asks(&self) -> (bool, [bool; 2], Option<Instant>, [Option<Instant>; 2]) {
+    fn asks(&self) -> (bool, [bool; PANES], Option<Instant>, [Option<Instant>; PANES]) {
         (self.display.get(), self.pane_wants.get(), self.next.get(), self.pane_due.get())
     }
 
@@ -2083,7 +2124,7 @@ impl Motion {
     /// asks for no frame and no timer of its own
     /// ([`Motion::spring_px_land`]).
     #[allow(clippy::type_complexity)]
-    fn ask_back(&self, (display, pane, next, due): (bool, [bool; 2], Option<Instant>, [Option<Instant>; 2])) {
+    fn ask_back(&self, (display, pane, next, due): (bool, [bool; PANES], Option<Instant>, [Option<Instant>; PANES])) {
         self.display.set(display);
         self.pane_wants.set(pane);
         self.next.set(next);
@@ -2861,13 +2902,14 @@ impl Motion {
         // instead, sees low power, and records none (Shady N1). Notified
         // after this frame (a notify while painting draws nothing).
         let dial = self.dial.get();
-        if (!self.sites.borrow().is_empty() || dial.is_some()) && self.low_power(cx) {
+        let sites = self.all_sites();
+        if (!sites.is_empty() || dial.is_some()) && self.low_power(cx) {
             if let Some(d) = dial {
                 window.with_content_mask(Some(d.mask), |window| d.still(&mut crate::spinner::WindowPen::new(window, cx, d.origin)));
             }
             // The frame drew only their boxes: their still poses until it
             // draws them itself.
-            for s in self.sites.borrow().iter() {
+            for s in &sites {
                 window.with_content_mask(Some(s.mask), |window| {
                     let pen = &mut crate::spinner::WindowPen::new(window, cx, s.origin);
                     match s.beat {
@@ -2887,7 +2929,7 @@ impl Motion {
         }
         let tick = self.tick_of(self.tick());
         let (mut wants, mut next) = (false, None::<u32>);
-        for s in self.sites.borrow().iter() {
+        for s in &sites {
             // The frame drew only the box: the site's whole pose, every
             // paint (spinners/NOTES.md, in the style in force), and the
             // tick it next changes on (the timer goes there).
@@ -2986,7 +3028,7 @@ impl Motion {
         let mut wakes = Vec::new();
         loop {
             let next =
-                self.sites.borrow().iter().filter_map(|s| self.beat_site(&mut crate::spinner::Probe::new(Hsla::default()), s, tick)).min();
+                self.all_sites().iter().filter_map(|s| self.beat_site(&mut crate::spinner::Probe::new(Hsla::default()), s, tick)).min();
             match next {
                 Some(n) if n < end => {
                     wakes.push(n);

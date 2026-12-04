@@ -592,15 +592,24 @@ impl Model {
     /// attached as `seq` (`None`: nothing can be asked): a countdown's next
     /// change, a scheduled ping's status, the cache's zero, or at once after
     /// a sleep. `None`: nothing counts.
+    #[cfg(test)]
     pub fn panel_wake(&self, lid: LiveId, seq: Option<u64>, now: crate::warm::Moment) -> Option<std::time::Instant> {
+        self.cache_wake(lid, seq, now, true)
+    }
+
+    /// [`Model::panel_wake`], `paint`: with its countdowns' changes; else
+    /// only what is asked (a ping's status, the zero, after a sleep): Live
+    /// now's stores with no panel showing them (Shady #150 R1 P2-4), its
+    /// countdowns drawn by its own timer.
+    pub fn cache_wake(&self, lid: LiveId, seq: Option<u64>, now: crate::warm::Moment, paint: bool) -> Option<std::time::Instant> {
         let s = &self.lives[lid].stats;
         // What only an ask spends wakes only a timer that may ask: one that
         // can't would find it still due, at once, again.
         let asks = self.panel_owner(lid, seq).is_some();
         let (w, e) = (s.warm.as_ref(), s.expiry.as_ref().filter(|_| self.expiry_query));
         [
-            w.and_then(|w| w.next_change(now)),
-            e.and_then(|e| e.next_change(now)),
+            w.and_then(|w| w.next_change(now)).filter(|_| paint),
+            e.and_then(|e| e.next_change(now)).filter(|_| paint),
             w.and_then(|w| w.refresh_at(now)).filter(|_| asks),
             e.and_then(|e| e.zero_at(now)).filter(|_| asks),
             w.is_some_and(|w| w.slept(now)).then_some(now.mono).filter(|_| asks),

@@ -923,6 +923,32 @@ pub(crate) fn spinning_on(
     form10(fx, g, mark, ground, surface, None, None, key).unwrap_or_else(|| draw_on(g, mark, ground))
 }
 
+/// [`spinning_on`] at 16 px (Usage's Live now: a session's glyph, the
+/// rail row's on its clock at the size of a card's).
+pub(crate) fn spinning16(
+    fx: &std::rc::Rc<crate::motion::Motion>,
+    g: Glyph,
+    mark: Hsla,
+    ground: Hsla,
+    surface: crate::forms::Surface,
+    key: u64,
+) -> AnyElement {
+    let Some(show) = g.show() else {
+        return div().flex().flex_none().size(px(LIFE)).items_center().justify_center().child(draw_on(g, mark, ground)).into_any_element();
+    };
+    let f = crate::forms::Form {
+        n: LIFE,
+        show,
+        ink: crate::spinner::Ink { mark, ground },
+        tones: crate::spinner::Tones::one(mark),
+        gk: surface.glow(ground),
+        since: None,
+        turn: None,
+        hold: false,
+    };
+    form(fx, f, key)
+}
+
 impl Ground {
     /// The ground's own colour.
     pub(crate) fn color(self, p: &Palette) -> Hsla {

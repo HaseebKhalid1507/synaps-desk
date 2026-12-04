@@ -454,7 +454,7 @@ fn settings_idle(cx: &mut TestAppContext, level: Level) {
     let pg = super::settings_continuity_tests::window(cx, &format!("idle-{level:?}"), NARROW);
     pg.view.update(cx, |v, cx| {
         for s in &mut v.model.sessions {
-            (s.busy, s.awaiting_input, s.subagents_running) = (false, 0, 0);
+            (s.busy, s.awaiting_input, s.subagents_running, s.workers) = (false, 0, 0, Default::default());
             s.workers = Default::default();
         }
         let live = v.panes.cur.live;

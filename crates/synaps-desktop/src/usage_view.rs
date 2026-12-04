@@ -67,10 +67,11 @@ impl Chart {
     }
 }
 
-/// The bands drawn, in order (Live and Hosts are not drawn yet).
-pub(crate) const DRAWN: [Band; 10] = [
+/// The bands drawn, in order (Hosts is not drawn yet).
+pub(crate) const DRAWN: [Band; 11] = [
     Band::Budget,
     Band::Accounts,
+    Band::Live,
     Band::Spend,
     Band::Tokens,
     Band::Cache,
@@ -116,6 +117,32 @@ pub(crate) struct UsageUi {
     /// its charts' reveal began (motion.md §6.8).
     revealed: std::cell::Cell<Option<(usize, u64, Option<Instant>)>>,
     spots: [Spot; 5],
+    /// Live now's tapes, by journal: what the store said, when it was
+    /// asked and what the list said of the session then.
+    pub tapes: std::collections::HashMap<String, crate::usage_live_view::Held>,
+    /// Tapes asked for, rounds: one at a time.
+    pub tapes_asked: u64,
+    /// Rounds of tapes made ([`crate::usage_live_view::TapeAsk`]).
+    pub tape_rounds: u64,
+    /// Every tape asked again at the next round (REFRESH).
+    pub tapes_again: bool,
+    /// Each missed tape asked again at the next round (a board landed:
+    /// the store's ingest on since).
+    pub tapes_caught_up: bool,
+    pub tapes_out: bool,
+    /// Tests: what Live now drew, said (`l2 <id>=…`).
+    #[cfg(test)]
+    pub said: std::cell::RefCell<Vec<String>>,
+    /// Tests: the bands but Live drawn, and Live's draws.
+    #[cfg(test)]
+    pub band_draws: std::cell::Cell<u64>,
+    #[cfg(test)]
+    pub live_draws: std::cell::Cell<u64>,
+    /// Tests: Live's timer armed, and woken.
+    #[cfg(test)]
+    pub tick_arms: u64,
+    #[cfg(test)]
+    pub tick_wakes: u64,
 }
 
 impl UsageUi {
@@ -151,6 +178,22 @@ impl UsageUi {
             live: false,
             revealed: Default::default(),
             spots: Default::default(),
+            tapes: Default::default(),
+            tapes_asked: 0,
+            tape_rounds: 0,
+            tapes_again: false,
+            tapes_caught_up: false,
+            tapes_out: false,
+            #[cfg(test)]
+            said: Default::default(),
+            #[cfg(test)]
+            band_draws: Default::default(),
+            #[cfg(test)]
+            live_draws: Default::default(),
+            #[cfg(test)]
+            tick_arms: 0,
+            #[cfg(test)]
+            tick_wakes: 0,
         }
     }
 
@@ -413,11 +456,11 @@ impl Lay {
 }
 
 /// One band's open parts.
-struct Parts {
-    controls: Option<AnyElement>,
-    note: Option<SharedString>,
-    body: AnyElement,
-    aside: Option<AnyElement>,
+pub(crate) struct Parts {
+    pub controls: Option<AnyElement>,
+    pub note: Option<SharedString>,
+    pub body: AnyElement,
+    pub aside: Option<AnyElement>,
 }
 
 fn sans(text: impl Into<SharedString>, size: f32, line: f32, color: Hsla) -> Div {
@@ -528,7 +571,7 @@ fn rule_color(p: &Palette) -> Hsla {
     crate::theme::mix_hsla(p.canvas, p.line, 0.62)
 }
 
-fn ink(p: &Palette) -> Ink {
+pub(crate) fn ink(p: &Palette) -> Ink {
     Ink {
         series: [p.s1, p.s2, p.s3, p.s4, p.s5, p.s_rest],
         grid: p.line,
@@ -539,6 +582,7 @@ fn ink(p: &Palette) -> Ink {
         frame: p.frame,
         warn: p.warn_mark,
         mark: p.ink,
+        err: p.err,
         reveal: chart::Reveal::default(),
     }
 }
@@ -900,6 +944,7 @@ impl AppView {
         }
         let accounts = if shut(Band::Accounts) { Err(self.accounts_folded(p)) } else { Ok(self.accounts_parts(lay, p)) };
         out.push((Band::Accounts, "A C C O U N T S", accounts));
+        out.push((Band::Live, "L I V E   N O W", Ok(self.live_parts(lay, p))));
         let Some(b) = board else { return out };
         let range = b.range.label();
         let f = &b.folded;
@@ -953,6 +998,10 @@ impl AppView {
         p: &Palette,
         cx: &ViewCx,
     ) -> AnyElement {
+        #[cfg(test)]
+        if id != Band::Live {
+            self.usage.band_draws.set(self.usage.band_draws.get() + 1);
+        }
         let shut = parts.is_err();
         let state = if shut { "folded" } else { "open" };
         let head = self.band_title(id, title, shut, lay, p, cx);
@@ -978,7 +1027,7 @@ impl AppView {
         let rule = rule_color(p);
         if lay.narrow {
             // Title row (controls at its right), instrument, note, aside.
-            let quiet = matches!(id, Band::Budget | Band::Accounts);
+            let quiet = matches!(id, Band::Budget | Band::Accounts | Band::Live);
             out.child(
                 v_flex()
                     .gap(px(12.))
@@ -1161,8 +1210,14 @@ impl AppView {
         let all_shut = self.panels.usage_folds.all_shut(&DRAWN, narrow);
         let fold_all = button("usage-fold-all", if all_shut { "O P E N   A L L" } else { "F O L D   A L L" })
             .on_click(cx.listener(move |this, _, _, cx| this.usage_fold_all(narrow, cx)));
-        let refresh = button("usage-refresh", if self.usage.loading { "R E A D I N G" } else { "R E F R E S H" })
-            .on_click(cx.listener(|this, _, _, cx| this.usage_load(cx)));
+        let refresh = button("usage-refresh", if self.usage.loading { "R E A D I N G" } else { "R E F R E S H" }).on_click(cx.listener(
+            |this, _, _, cx| {
+                // Live's tapes too (Shady #150 R1 P2-1).
+                this.usage.tapes_again = true;
+                this.usage_load(cx);
+                this.usage_live_due(cx);
+            },
+        ));
         let sources = self.usage.board.as_ref().map(|b| b.sources.clone()).unwrap_or_default();
         let mut line = h_flex().gap_x(px(16.)).items_center().flex_wrap().min_h(px(20.));
         for s in &sources {

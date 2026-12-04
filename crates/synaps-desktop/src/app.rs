@@ -99,9 +99,10 @@ const REUSE_ROWS: usize = 32;
 /// What a tab opened by a create is called until the daemon names it.
 pub(crate) const NEW_SESSION: &str = "New session";
 
-/// The right panel's timer: when it fires, and the store and attachment it
-/// was armed for ([`AppView::arm_warm_tick`]).
-type WarmTick = (Instant, crate::live::LiveId, Option<u64>);
+/// The cache's timer: when it fires, and the stores and attachments it was
+/// armed for, each with whether its countdowns are drawn by it (the right
+/// panel's) or only its asks served (Live now's: [`AppView::arm_warm_tick`]).
+type WarmTick = (Instant, Vec<(crate::live::LiveId, Option<u64>, bool)>);
 
 /// A background tab's session as it was last on screen: its transcript and
 /// numbers, and everything the list built from them (rows, folds, measured
@@ -2511,6 +2512,12 @@ pub struct AppView {
     pub(crate) rail_stats: Option<Entity<crate::rail_stats::RailStats>>,
     pub(crate) stats_slot: Rc<crate::rail_stats::Slot>,
     pub(crate) stats_ui: crate::rail_stats::Ui,
+    /// Usage's Live now ([`crate::usage_live_view::LiveBand`]): its view,
+    /// drawn by the window's root while Usage is on screen (`None` until
+    /// Usage first shows: `AppView::view_shown`), and the place the Usage
+    /// pane keeps for it.
+    pub(crate) usage_live: Option<Entity<crate::usage_live_view::LiveBand>>,
+    pub(crate) live_place: Rc<crate::usage_live_view::Place>,
     /// The Prompt cache section's state as last drawn, for its store, the
     /// state before it and when it flipped: the WARM wash's one wipe.
     pub(crate) cache_seen: Cell<Option<(crate::live::LiveId, crate::warm::Word, crate::warm::Word, Instant)>>,
@@ -2549,6 +2556,10 @@ pub struct AppView {
     /// and for which store and attachment, armed only while the panel shows
     /// a countdown ([`AppView::arm_warm_tick`]).
     warm_tick: Option<(WarmTick, Task<()>)>,
+    /// Usage's Live now draws again when what it says next changes (an
+    /// age, a countdown: [`crate::usage_live::next_change`]): when, and its
+    /// timer. One for the band, never one a row.
+    pub(crate) usage_tick: Option<(Instant, Task<()>)>,
     /// Frames drawn for the window are shown (GPUI's visibility: mapped and
     /// not wholly covered, not minimized). Nothing polls while it is not.
     pub(crate) visible: bool,
@@ -3295,6 +3306,8 @@ impl AppView {
             rail_stats: None,
             stats_slot: Default::default(),
             stats_ui: Default::default(),
+            usage_live: None,
+            live_place: Default::default(),
             cache_seen: Cell::new(None),
             view_width: [0.; 2],
             view_height: [0.; 2],
@@ -3312,6 +3325,7 @@ impl AppView {
             lookout: Default::default(),
             watch_poll: None,
             warm_tick: None,
+            usage_tick: None,
             visible: i.visible,
             fx: Rc::default(),
             receipts: HashMap::new(),
@@ -5488,19 +5502,43 @@ impl AppView {
     /// that store still shows with that attachment, on what is due then
     /// ([`Model::panel_due`]); otherwise the next frame arms the store that
     /// shows.
+    ///
+    /// Usage on screen, the stores its Live now band shows attached are
+    /// served by the same timer, their asks only (Shady #150 R1 P2-4): the
+    /// cache's deadlines are the store's, never the paint's; Live draws its
+    /// countdowns on its own timer.
+    /// Tests: when the cache's timer fires, if armed.
+    #[cfg(test)]
+    pub(crate) fn warm_due(&self) -> Option<Instant> {
+        self.warm_tick.as_ref().map(|(k, _)| k.0)
+    }
+
     fn arm_warm_tick(&mut self, shown: bool, cx: &mut Context<Self>) {
         let now = crate::warm::Moment::now();
-        let live = self.panes.cur.live;
-        let seq = self.model.lives[live].attachment().filter(|_| self.client.is_some());
-        let due = (shown && self.visible).then(|| self.model.panel_wake(live, seq, now)).flatten();
+        let seq_of = |v: &Self, l: crate::live::LiveId| v.model.lives[l].attachment().filter(|_| v.client.is_some());
+        let mut serve: Vec<(crate::live::LiveId, Option<u64>, bool)> = Vec::new();
+        if shown && self.visible {
+            let live = self.panes.cur.live;
+            serve.push((live, seq_of(self, live), true));
+        }
+        if self.visible && self.visible_on_screen(crate::tabs::Kind::Usage) {
+            for s in self.live_now().sessions.iter().filter(|s| s.attached) {
+                let Some(lid) = self.model.lives.ids().into_iter().find(|&l| self.model.lives[l].is_active(&s.id)) else { continue };
+                if !serve.iter().any(|x| x.0 == lid) {
+                    serve.push((lid, seq_of(self, lid), false));
+                }
+            }
+        }
+        let due = serve.iter().filter_map(|&(l, seq, paint)| self.model.cache_wake(l, seq, now, paint)).min();
         let Some(due) = due else {
             self.warm_tick = None;
             return;
         };
-        let key = (due, live, seq);
+        let key = (due, serve);
         if self.warm_tick.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
+        let serve = key.1.clone();
         let task = cx.spawn(async move |this, cx| {
             let left = due.saturating_duration_since(crate::warm::Moment::now().mono);
             if !left.is_zero() {
@@ -5508,12 +5546,23 @@ impl AppView {
             }
             let _ = this.update(cx, |v, cx| {
                 v.warm_tick = None;
-                if v.panes.cur.live == live {
-                    for fx in v.model.panel_due(live, seq, crate::warm::Moment::now()) {
+                for &(lid, seq, panel) in &serve {
+                    // The panel's: still the pane's store; Live's: still a
+                    // store (its attachment checked by `panel_due`).
+                    if (panel && v.panes.cur.live != lid) || v.model.lives.get(lid).is_none() {
+                        continue;
+                    }
+                    for fx in v.model.panel_due(lid, seq, crate::warm::Moment::now()) {
                         v.effect(fx);
                     }
                 }
-                cx.notify();
+                // The panel's countdowns: a frame (which arms it again).
+                // Live's asks alone: armed again here, no page drawn.
+                if serve.iter().any(|x| x.2) {
+                    cx.notify();
+                } else {
+                    v.arm_warm_tick(false, cx);
+                }
             });
         });
         self.warm_tick = Some((key, task));
@@ -5540,15 +5589,20 @@ impl AppView {
     pub(crate) fn visibility_changed(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.visible = visible;
         self.arm_watch_poll(cx);
-        // Hidden: the cache countdown's timer goes now, not at its wake.
+        // Hidden: the cache countdown's timer goes now, not at its wake;
+        // Live's too (its ages and tape asks).
         if !visible {
             self.warm_tick = None;
+            self.usage_tick = None;
         }
         // Hidden, the heartbeat stops; shown again, the next frame re-arms it.
         self.fx.set_visible(visible);
         // Usage's accounts are asked for only while it is seen.
         self.accounts_follow(cx);
         if visible {
+            // Shown again with Usage its pane's tab (no `Shown` moves):
+            // Live's tapes due asked, its next draw armed.
+            self.usage_live_due(cx);
             cx.notify();
         }
     }
@@ -10599,6 +10653,14 @@ impl Render for AppView {
         // The LIVE section's place is this frame's panel's, if it draws one;
         // its folded line fitted beside NOW's title as drawn.
         self.stats_slot.clear();
+        // Live now's place is the Usage pane's, kept while it replays; no
+        // Usage on screen, none.
+        if !self.visible_on_screen(crate::tabs::Kind::Usage) {
+            self.live_place.clear();
+            // Not drawn (the root draws it only with Usage on screen): none
+            // of its glyphs for the layer.
+            self.fx.apart_gone();
+        }
         self.display_w(fonts::label::NOW, fonts::size::D_S, window);
         // Tests: every change to the rail's stores asked for its write
         // (D6b, Shady #103 R3-P2-2: a settle's and a compaction's too).
@@ -10671,11 +10733,16 @@ impl Render for AppView {
         // (`ViewPane`); a change it asked for that came due (an
         // afterglow's step) draws it, the timer's or this frame's
         // (Shady #118 R2-A2).
-        for (due, k) in self.fx.panes_due().into_iter().zip([crate::tabs::Kind::Settings, crate::tabs::Kind::Usage]) {
+        let due = self.fx.panes_due();
+        for (due, k) in due.into_iter().zip([crate::tabs::Kind::Settings, crate::tabs::Kind::Usage]) {
             if due {
                 let pane = self.pane(k).clone();
                 cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
             }
+        }
+        // Live now's, drawn apart from its pane.
+        if let Some(live) = self.usage_live.clone().filter(|_| due[crate::motion::LIVE_PANE]) {
+            cx.defer(move |cx| live.update(cx, |_, cx| cx.notify()));
         }
         // The link (motion.md §5.1, §5.3; never offline): up, it scans;
         // dropped, it tears and the palette drains, held while down; back,
@@ -10752,6 +10819,11 @@ impl Render for AppView {
                     self.settings.touch();
                     let pane = self.pane(k).clone();
                     cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
+                }
+                // Live now: a turn ended, a session came or went: its tapes
+                // due, its next draw.
+                if k == crate::tabs::Kind::Usage {
+                    self.usage_live_due(cx);
                 }
             }
         }

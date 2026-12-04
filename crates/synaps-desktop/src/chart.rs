@@ -51,6 +51,8 @@ pub struct Ink {
     pub warn: Hsla,
     /// A column's median (`ink`).
     pub mark: Hsla,
+    /// A request cut off at the output limit (`err`).
+    pub err: Hsla,
     /// The locked day's wash (`focus` at 0.12 on the canvas) and its
     /// brackets (`focus`).
     pub locked: Hsla,
@@ -128,6 +130,7 @@ pub enum Pen {
     Frame,
     Warn,
     Mark,
+    Err,
 }
 
 /// One filled rectangle of a plot, on whole pixels.
@@ -461,6 +464,7 @@ fn color(ink: &Ink, q: &Quad) -> Hsla {
         Pen::Frame => ink.frame,
         Pen::Warn => ink.warn,
         Pen::Mark => ink.mark,
+        Pen::Err => ink.err,
     };
     if q.alpha < 1. { fade(c, q.alpha) } else { c }
 }
@@ -625,6 +629,64 @@ pub fn placed(qs: Vec<Quad>, a: &Area) -> Vec<Quad> {
     qs.into_iter().map(|q| Quad { x: q.x + a.x, y: q.y + a.y, ..q }).collect()
 }
 
+/// A tape's request every this many px (port spec §2 `tape`).
+pub const TAPE_STEP: f32 = 4.;
+/// A tape's height: its ticks, and the worker marks under its baseline.
+pub const TAPE_H: f32 = 30.;
+
+/// A live session's tape (port spec §2 `tape`): a 3 px tick a request
+/// every [`TAPE_STEP`] px, the newest at the right, as tall as its share of
+/// `window` (2 px at least; the whole window leaves 6 px over it for a
+/// cap), `warn` under 90 % hit, a 2 px `err` cap 2 px over
+/// one cut off at the output limit, a 1 px `frame` line through a
+/// compaction; a worker's request a 3×4 `frame` mark under the baseline,
+/// which is `line`, 7 px above the bottom. As many as fit, the newest.
+pub fn plot_tape(a: Area, marks: &[crate::usage::Mark], window: u64) -> Vec<Quad> {
+    let base = a.y + a.h - 7.;
+    let mut out = vec![quad(a.x, base, a.w, 1., Pen::Grid)];
+    let fit = (a.w / TAPE_STEP).floor().max(0.) as usize;
+    let shown = &marks[marks.len().saturating_sub(fit)..];
+    let full = (base - a.y - 6.).max(2.);
+    let left = a.x + a.w - TAPE_STEP * shown.len() as f32;
+    for (i, m) in shown.iter().enumerate() {
+        let x = left + TAPE_STEP * i as f32;
+        if m.compaction {
+            out.push(quad(x + 1., a.y, 1., base - a.y, Pen::Frame));
+        }
+        if m.worker {
+            out.push(quad(x, base + 2., 3., 4., Pen::Frame));
+            continue;
+        }
+        let share = m.context as f32 / window.max(1) as f32;
+        let h = (full * share).round().clamp(2., full);
+        out.push(quad(x, base - h, 3., h, if m.cold { Pen::Warn } else { Pen::Series(0) }));
+        if m.cut {
+            out.push(quad(x, base - h - 4., 3., 2., Pen::Err));
+        }
+    }
+    out
+}
+
+/// A cache line's ticks (port spec §2 `expiry_ticks`): 30 across with a
+/// 1 px gap, each `(w - 29) / 30` px (2 at least) and the area's height;
+/// the first `lit` (what is left) `s1`, `warn` under a minute (`hot`), the
+/// rest `line` at 0.7.
+pub fn plot_expiry(a: Area, lit: Option<usize>, hot: bool) -> Vec<Quad> {
+    const N: usize = crate::usage_live::TICKS;
+    let tw = ((a.w - (N - 1) as f32) / N as f32).floor().max(2.);
+    let lit = lit.unwrap_or(0).min(N);
+    (0..N)
+        .map(|i| {
+            let x = a.x + (tw + 1.) * i as f32;
+            if i < lit {
+                quad(x, a.y, tw, a.h, if hot { Pen::Warn } else { Pen::Series(0) })
+            } else {
+                faded(quad(x, a.y, tw, a.h, Pen::Grid), 0.7)
+            }
+        })
+        .collect()
+}
+
 /// [`plot`] of [`plot_bars`].
 pub fn bars(s: Arc<Stack>, ink: Ink, sc: BarScale, mark: Option<DayMark>, request_ix: Option<usize>, spot: Spot) -> impl IntoElement {
     let reveal = ink.reveal;
@@ -637,9 +699,79 @@ mod tests {
 
     use super::{
         Area, BarScale, DayMark, LANE_GAP, Pen, Quad, Reveal, STEPS, Scale, bar_w, day_box, fade, heat, lane_h, plot_bars, plot_density,
-        plot_lanes, plot_miss, plot_whisk,
+        plot_expiry, plot_lanes, plot_miss, plot_tape, plot_whisk,
     };
-    use crate::usage::{Density, Line, Stack};
+    use crate::usage::{Density, Line, Mark, Stack};
+
+    /// A tape (port spec §2 `tape`): the newest request at the right edge,
+    /// a tick every 4 px, as tall as its share of the window over the
+    /// baseline (7 px above the bottom), 2 px at least; a cold one `warn`,
+    /// a cut one capped in `err`, a compaction's frame line the plot's
+    /// height above the baseline; a worker's a 3×4 mark under it. Only the
+    /// newest that fit; every quad on whole pixels.
+    #[test]
+    fn a_tape_is_a_tick_a_request() {
+        let a = Area { x: 100., y: 50., w: 40., h: 30. };
+        let base = 50. + 30. - 7.;
+        let m = |context| Mark { context, ..Mark::default() };
+        let marks = [
+            m(1000),
+            Mark { cold: true, ..m(500) },
+            Mark { cut: true, ..m(23_000) },
+            Mark { worker: true, ..m(9) },
+            Mark { compaction: true, ..m(0) },
+        ];
+        let q = plot_tape(a, &marks, 23_000);
+        let pen = |x: f32, p: Pen| q.iter().filter(|q| q.x == x && q.pen == p).copied().collect::<Vec<_>>();
+        assert!(q.iter().any(|q| (q.x, q.y, q.w, q.h, q.pen) == (100., base, 40., 1., Pen::Grid)), "the baseline");
+        // Five requests, the last at the right: x = 100 + 40 - 5·4 + i·4.
+        let x = |i: usize| 120. + 4. * i as f32;
+        // The tallest leaves 6 px over it for a cap.
+        let full = base - 50. - 6.;
+        assert_eq!(
+            pen(x(0), Pen::Series(0)).iter().map(|q| (q.y, q.w, q.h)).collect::<Vec<_>>(),
+            [(base - 2., 3., 2.)],
+            "1k of 23k: 2 px at least"
+        );
+        assert_eq!(pen(x(1), Pen::Warn).len(), 1, "cold: warn");
+        assert!(pen(x(1), Pen::Series(0)).is_empty());
+        let tall = pen(x(2), Pen::Series(0));
+        assert_eq!((tall[0].y, tall[0].h), (base - full, full), "the whole window");
+        assert_eq!(pen(x(2), Pen::Err).iter().map(|q| (q.y, q.w, q.h)).collect::<Vec<_>>(), [(base - full - 4., 3., 2.)], "its cap");
+        assert_eq!(pen(x(3), Pen::Frame).iter().map(|q| (q.y, q.w, q.h)).collect::<Vec<_>>(), [(base + 2., 3., 4.)], "a worker's: under");
+        assert!(pen(x(3), Pen::Series(0)).is_empty(), "no tick of its own");
+        assert_eq!(pen(x(4) + 1., Pen::Frame).iter().map(|q| (q.y, q.w, q.h)).collect::<Vec<_>>(), [(50., 1., base - 50.)], "a compaction");
+        assert!(q.iter().all(|q| q.x.fract() == 0. && q.y.fract() == 0. && q.w.fract() == 0. && q.h.fract() == 0.));
+        // Twenty fit in 80 px: the newest twenty.
+        let many: Vec<Mark> = (0..30).map(|i| m(1000 * i)).collect();
+        let q = plot_tape(Area { w: 80., ..a }, &many, 30_000);
+        let ticks: Vec<&Quad> = q.iter().filter(|q| q.pen == Pen::Series(0)).collect();
+        assert_eq!((ticks.len(), ticks[0].x, ticks[19].x), (20, 100., 176.));
+        assert!(ticks[19].h > ticks[0].h, "the newest, the tallest");
+        // The 11th to the 30th: 10k and 29k of 30k, of 17 px.
+        assert_eq!((ticks[0].h, ticks[19].h), (6., 16.), "the newest twenty, not the oldest");
+        assert!(plot_tape(a, &[], 1).iter().all(|q| q.pen == Pen::Grid), "none: the baseline alone");
+    }
+
+    /// A cache line's ticks (port spec §2 `expiry_ticks`): 30 at 2 px with
+    /// 1 px gaps in 89 px; what is left lit in `s1`, under a minute `warn`,
+    /// the rest `line` at 0.7; no countdown: none lit.
+    #[test]
+    fn a_cache_line_is_thirty_ticks() {
+        let a = Area { x: 7., y: 3., w: 89., h: 8. };
+        let q = plot_expiry(a, Some(27), false);
+        assert_eq!(q.len(), 30);
+        assert_eq!(q.iter().map(|q| q.x).collect::<Vec<_>>(), (0..30).map(|i| 7. + 3. * i as f32).collect::<Vec<_>>());
+        assert!(q.iter().all(|q| (q.y, q.w, q.h) == (3., 2., 8.)));
+        assert!(
+            q[..27].iter().all(|q| (q.pen, q.alpha) == (Pen::Series(0), 1.))
+                && q[27..].iter().all(|q| (q.pen, q.alpha) == (Pen::Grid, 0.7))
+        );
+        assert!(plot_expiry(a, Some(5), true)[..5].iter().all(|q| q.pen == Pen::Warn), "under a minute");
+        assert!(plot_expiry(a, None, false).iter().all(|q| q.pen == Pen::Grid), "no countdown");
+        assert!(plot_expiry(a, Some(40), false).iter().all(|q| q.pen == Pen::Series(0)), "never past the 30");
+        assert_eq!(plot_expiry(Area { w: 20., ..a }, Some(1), false)[1].x, 7. + 3., "2 px at least");
+    }
 
     const A: Area = Area { x: 10., y: 20., w: 300., h: 120. };
 

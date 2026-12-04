@@ -1157,6 +1157,90 @@ fn a_refusal_landing_after_its_pane_closed_brings_nothing_back(cx: &mut TestAppC
     write_landing_after_its_pane_closed(cx, true);
 }
 
+/// A board landing from the store (its ingest on since) asks Live's
+/// missed tapes again at once, though none is due on its backoff (Shady
+/// #150 R1 P2-1).
+#[gpui_kit::test]
+fn a_board_landing_asks_lives_missed_tapes_again(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    let (pg, _dash) = effect_page(cx, "board-tapes", json!({IDLE: "600"}), "0.13.0", json!(600));
+    pg.view.update(cx, |v, _| v.usage.live = true);
+    found(cx, &pg);
+    // A session running on the daemon: Live shows it.
+    let metas =
+        vec![serde_json::from_value(json!({"id": "20261203-000000-busy", "model": "m", "lifecycle": "live", "busy": true})).unwrap()];
+    pg.view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::Sessions(metas)], cx));
+    pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    settle(cx, pg.w, 8);
+    assert!(pg.view.read_with(cx, |v, _| v.usage.board.is_some()), "Usage's board, loaded from the dash");
+    assert!(pg.view.read_with(cx, |v, _| v.usage.tapes.contains_key("20261203-000000-busy")), "its tape asked");
+    // Its tape a miss, just now (its backoff 5 s); no round out.
+    let asked = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage.tapes_asked);
+    pg.view.update(cx, |v, _| {
+        let h = v.usage.tapes.get_mut("20261203-000000-busy").expect("held");
+        (h.got, h.misses, h.at) = (Some(Err("not in the store yet".into())), 1, std::time::Instant::now());
+        (v.usage.tapes_out, v.usage.tapes_again, v.usage.tapes_caught_up) = (false, false, false);
+    });
+    let n = asked(cx);
+    pg.view.update(cx, |v, cx| v.usage_live_due(cx));
+    assert_eq!(asked(cx), n, "a fresh miss: not due on its backoff");
+    pg.view.update(cx, |v, cx| v.usage_load(cx));
+    settle(cx, pg.w, 8);
+    assert!(
+        pg.view.read_with(cx, |v, _| v.usage.fetched.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))),
+        "the board landed"
+    );
+    assert_eq!(asked(cx), n + 1, "the board landed: the miss asked again");
+}
+
+/// A board landing late, Usage behind another tab (its hold kept), is kept
+/// and starts no round of tapes and no timer; the store's ingest on,
+/// Live's misses are asked when Usage shows again (Shady #150 R2-01).
+#[gpui_kit::test]
+fn a_late_board_behind_another_tab_asks_no_tapes(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    let (pg, _dash) = effect_page(cx, "board-behind", json!({IDLE: "600"}), "0.13.0", json!(600));
+    pg.view.update(cx, |v, _| v.usage.live = true);
+    found(cx, &pg);
+    let metas =
+        vec![serde_json::from_value(json!({"id": "20261203-000000-busy", "model": "m", "lifecycle": "live", "busy": true})).unwrap()];
+    pg.view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::Sessions(metas)], cx));
+    pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    settle(cx, pg.w, 8);
+    assert!(pg.view.read_with(cx, |v, _| v.usage.tapes.contains_key("20261203-000000-busy")), "its tape asked");
+    let asked = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage.tapes_asked);
+    let tick = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage_tick.is_some());
+    pg.view.update(cx, |v, _| {
+        let h = v.usage.tapes.get_mut("20261203-000000-busy").expect("held");
+        (h.got, h.misses, h.at) = (Some(Err("not in the store yet".into())), 1, std::time::Instant::now());
+        (v.usage.tapes_out, v.usage.tapes_again, v.usage.tapes_caught_up) = (false, false, false);
+    });
+    // A load under way, its reply held; Usage behind Settings.
+    gate(cx, &pg);
+    pg.view.update(cx, |v, cx| v.usage_load(cx));
+    settle(cx, pg.w, 8);
+    assert!(held(cx, &pg) >= 1, "loading; its reply held");
+    pg.view.update(cx, |v, cx| v.open_view(Kind::Settings, cx));
+    settle(cx, pg.w, 8);
+    assert!(pg.view.read_with(cx, |v, _| !v.visible_on_screen(Kind::Usage) && v.usage_ticket().is_some()), "behind Settings, held");
+    assert!(!tick(cx), "behind Settings: no timer");
+    let n = asked(cx);
+    drain(cx, &pg);
+    assert!(
+        pg.view.read_with(cx, |v, _| v.usage.board.is_some()
+            && v.usage.fetched.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))),
+        "the late board kept"
+    );
+    assert_eq!(asked(cx), n, "a late board behind another tab: no round of tapes");
+    assert!(!tick(cx), "a late board behind another tab: no timer");
+    // Usage shown again: the miss asked (the board said the ingest is on).
+    pg.view.update(cx, |v, _| v.dash.gate = None);
+    pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    settle(cx, pg.w, 8);
+    assert_eq!(asked(cx), n + 1, "shown again: the miss asked");
+    assert!(!pg.view.read_with(cx, |v, _| v.usage.tapes_caught_up), "the board's ask serviced");
+}
+
 /// Loads Usage asked for while on screen, their replies held at the gate:
 /// one as a fold puts it out of sight; one as a fold does and an unfold
 /// shows it again; one as Close pane closes its pane. Each lands after

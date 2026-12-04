@@ -98,6 +98,11 @@ pub(crate) struct Age {
 }
 
 impl Age {
+    /// When the answer came (this clock's): its identity, for a key.
+    pub fn began(&self) -> Instant {
+        self.at.mono
+    }
+
     pub fn new(at: Moment) -> Age {
         Age { at, seen: std::cell::Cell::new((at, Duration::ZERO)) }
     }

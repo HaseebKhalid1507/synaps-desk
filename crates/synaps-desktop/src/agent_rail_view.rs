@@ -639,7 +639,12 @@ impl AppView {
 
     /// NOW for the panel's session (§4).
     pub(crate) fn rail_now(&self) -> Now {
-        let live = self.panes.cur.live;
+        self.now_for(self.panes.cur.live)
+    }
+
+    /// NOW for store `live`'s session (§4): the panel's, and Usage's Live
+    /// now for each session attached.
+    pub(crate) fn now_for(&self, live: LiveId) -> Now {
         let l = &self.model.lives[live];
         let t = &l.transcript;
         let items = t.items();
