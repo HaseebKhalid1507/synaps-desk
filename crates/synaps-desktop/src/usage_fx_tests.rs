@@ -758,24 +758,169 @@ fn a_light_steps_on_the_decay_tick(cx: &mut TestAppContext) {
     assert!(steps.len() <= 400 / 33 + 2, "{} paints, {} values of k: on the tick only", ks.len(), steps.len());
 }
 
-/// Off while an effect runs: it is let go at once (the arrival's sweep
-/// cut mid-band), nothing painted after, nothing asked.
+/// Off while effects run is a cut (NOTES: "every change is a cut"; #153
+/// R2, Shady P2-01): the arrival's sweep let go mid-band and a folded
+/// line's light with it, nothing painted or asked while Off, and back at
+/// Full well inside their time neither resumes: the page static, nothing
+/// asked.
 #[gpui_kit::test]
-fn off_mid_effect_lets_it_go(cx: &mut TestAppContext) {
+fn off_mid_effect_cuts_it(cx: &mut TestAppContext) {
     let pg = page(cx, "fx-off-mid", 1640., Level::Full);
     let board = unload(cx, &pg);
     land(cx, &pg, board);
-    frames(cx, &pg, 150);
-    assert!(taken(cx, &pg).iter().any(|f| !f.curtains.is_empty()), "the sweep under way");
+    frames(cx, &pg, 120);
+    fold(cx, &pg, Band::Spend);
+    frames(cx, &pg, 30);
+    let log = taken(cx, &pg);
+    assert!(log.iter().any(|f| !f.curtains.is_empty()), "the sweep under way");
+    assert!(!lights(&log, Band::Spend).is_empty(), "the folded line lit");
     motion_level(cx, &pg.view, Level::Off);
     frames(cx, &pg, 50);
     taken(cx, &pg);
     let a0 = asked(cx, &pg);
-    frames(cx, &pg, 1500);
-    assert!(taken(cx, &pg).is_empty(), "Off: nothing painted after");
+    frames(cx, &pg, 20);
+    assert!(taken(cx, &pg).is_empty(), "Off: nothing painted");
     assert_eq!(asked(cx, &pg), a0, "Off: nothing asked");
-    // Back at Full, the sweep it was is not resumed.
+    // Back at Full 220 ms in: the sweep had more than half a second to run.
     motion_level(cx, &pg.view, Level::Full);
+    frames(cx, &pg, 100);
+    assert!(taken(cx, &pg).is_empty(), "back at Full: nothing resumed");
+    assert_eq!(asked(cx, &pg), a0, "back at Full: nothing asked");
+}
+
+/// The board the page shows, to change and land.
+fn board(cx: &mut TestAppContext, pg: &Page) -> crate::usage::Board {
+    pg.view.read_with(cx, |v, _| (**v.usage.board.as_ref().unwrap()).clone())
+}
+
+/// What one layer paint painted that moves (not a light).
+fn moving(f: &FxPaint) -> bool {
+    !(f.curtains.is_empty() && f.heads.is_empty() && f.charts.is_empty() && f.prints.is_empty() && f.comet.is_empty())
+}
+
+/// Full to Reduced while the motion runs (#153 R2, Shady P2-01): what
+/// Reduced forbids ends at once (the sweep, the regrow, a print, the
+/// comet): nothing of it painted after, no display-rate frame asked.
+#[gpui_kit::test]
+fn reduced_mid_effect_ends_the_motion(cx: &mut TestAppContext) {
+    for case in ["arrival", "regrow", "print", "comet"] {
+        let pg = page(cx, &format!("fx-reduced-mid-{case}"), 1640., Level::Full);
+        match case {
+            "arrival" => {
+                let board = unload(cx, &pg);
+                land(cx, &pg, board);
+            }
+            "regrow" => pg.view.update(cx, |v, cx| v.usage_range(crate::usage::Range::D7, cx)),
+            "print" => {
+                pg.view.update(cx, |v, cx| v.usage_fold_all(false, cx));
+                cx.run_until_parked();
+                frames(cx, &pg, 1200);
+                taken(cx, &pg);
+                fold(cx, &pg, Band::Tokens);
+            }
+            _ => pg.view.update(cx, |v, cx| {
+                v.usage.loading = true;
+                v.views_changed(cx);
+            }),
+        }
+        cx.run_until_parked();
+        frames(cx, &pg, 100);
+        assert!(taken(cx, &pg).iter().any(moving), "{case}: under way");
+        let (f0, _) = asked(cx, &pg);
+        motion_level(cx, &pg.view, Level::Reduced);
+        frames(cx, &pg, 400);
+        assert!(!taken(cx, &pg).iter().any(moving), "{case}: Reduced: ended at once");
+        assert_eq!(asked(cx, &pg).0, f0, "{case}: Reduced: no display-rate frame asked");
+    }
+}
+
+/// A read lit at Full, then Reduced before its light is out (#153 R2,
+/// Shady P2-01): the light keeps to Reduced, lit at once (no ripple still
+/// to come down the page) and on Reduced's τ, out within 200 ms; Full's
+/// reaches Spend 30 ms and more after the read and holds 600.
+#[gpui_kit::test]
+fn reduced_mid_light_goes_on_reduced_time(cx: &mut TestAppContext) {
+    let pg = page(cx, "fx-reduced-light", 1640., Level::Full);
+    let mut b = board(cx, &pg);
+    b.now[0].value = "$987.65".into();
+    land(cx, &pg, std::sync::Arc::new(b));
+    motion_level(cx, &pg.view, Level::Reduced);
+    let t0 = clock(cx, &pg);
+    frames(cx, &pg, 1000);
+    let lit: Vec<f32> = taken(cx, &pg).iter().filter(|f| !f.lights.is_empty()).map(|f| ms(&pg, cx, f, t0)).collect();
+    assert!(!lit.is_empty(), "still lit at Reduced");
+    assert!(lit[0] <= 7., "at once, no ripple: {lit:?}");
+    assert!(lit.iter().all(|t| *t <= 200.), "on Reduced's τ, out by 200 ms: {lit:?}");
+}
+
+/// A fold and a change of level in the one frame (#153 R2, Shady P2-01):
+/// the folded line's light, queued for the pane's draw, keeps to the new
+/// level. Off lights nothing, then or back at Full; Reduced lights it on
+/// Reduced's τ.
+#[gpui_kit::test]
+fn a_fold_queued_keeps_to_the_new_level(cx: &mut TestAppContext) {
+    for level in [Level::Off, Level::Reduced] {
+        let pg = page(cx, &format!("fx-fold-level-{level:?}"), 1640., Level::Full);
+        let t0 = clock(cx, &pg);
+        pg.view.update(cx, |v, cx| {
+            v.usage_fold(Band::Spend, false, false, cx);
+            cx.set_global(crate::motion::Setting { level: Some(level), lock: None });
+            Level::apply(cx);
+        });
+        cx.run_until_parked();
+        frames(cx, &pg, 100);
+        if level == Level::Off {
+            motion_level(cx, &pg.view, Level::Full);
+        }
+        frames(cx, &pg, 800);
+        let log = taken(cx, &pg);
+        let lit: Vec<f32> = log.iter().filter(|f| f.lights.iter().any(|l| l.0.band == Band::Spend)).map(|f| ms(&pg, cx, f, t0)).collect();
+        if level == Level::Off {
+            assert!(lit.is_empty(), "Off: nothing lit, then or back at Full: {lit:?}");
+            continue;
+        }
+        assert!(!lit.is_empty(), "{level:?}: the line lit");
+        assert!(lit.iter().all(|t| *t <= 20. + 200.), "{level:?}: on its τ, out by 220 ms: {lit:?}");
+    }
+}
+
+/// A figure out of sight changes (#153 R2, Shady P2-02): its light paints
+/// nothing and asks for nothing, no tick and no frame, whether it is below
+/// the screen when the read lands or scrolled off while lit.
+#[gpui_kit::test]
+fn a_light_out_of_sight_asks_nothing(cx: &mut TestAppContext) {
+    use super::usage_ui_tests::viewport;
+    let pg = page(cx, "fx-light-unseen", 1640., Level::Full);
+    let (view, _) = viewport(cx, &pg);
+    let rows = seen(cx, pg.w, "usage-band sessions open").expect("Sessions open");
+    assert!(rows.top() > view.bottom(), "Sessions below the screen: {rows:?} under {view:?}");
+    // A session's requests, alone, changed by a read.
+    let mut b = board(cx, &pg);
+    let r = b.sessions.first_mut().expect("a session");
+    r.requests = Some(r.requests.unwrap_or(0) + 1);
+    let a0 = asked(cx, &pg);
+    land(cx, &pg, std::sync::Arc::new(b));
+    frames(cx, &pg, 1000);
+    assert!(taken(cx, &pg).iter().all(|f| f.lights.is_empty()), "below the screen: nothing lit");
+    assert_eq!(asked(cx, &pg), a0, "below the screen: nothing asked");
+    // Spend's figure lit in view, then the page scrolled to its end.
+    let mut b = board(cx, &pg);
+    b.now[0].value = "$987.65".into();
+    land(cx, &pg, std::sync::Arc::new(b));
+    frames(cx, &pg, 300);
+    assert!(taken(cx, &pg).iter().any(|f| !f.lights.is_empty()), "lit in view");
+    pg.view.update(cx, |v, cx| {
+        let end = v.usage.scroll.max_offset().y;
+        v.usage.scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), -end));
+        v.views_changed(cx);
+    });
+    settle(cx, pg.w, 8);
+    let (view, _) = viewport(cx, &pg);
+    let spend = seen(cx, pg.w, "usage-band spend open").expect("Spend open");
+    assert!(spend.bottom() < view.top(), "Spend scrolled off: {spend:?} over {view:?}");
+    taken(cx, &pg);
+    let a0 = asked(cx, &pg);
     frames(cx, &pg, 600);
-    assert!(taken(cx, &pg).iter().all(|f| f.curtains.is_empty()), "not resumed");
+    assert!(taken(cx, &pg).iter().all(|f| f.lights.is_empty()), "scrolled off: nothing lit");
+    assert_eq!(asked(cx, &pg), a0, "scrolled off: nothing asked");
 }
