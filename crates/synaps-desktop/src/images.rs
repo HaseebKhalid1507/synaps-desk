@@ -1066,6 +1066,12 @@ impl Store {
         self.full.iter().map(|((h, b), p)| (*h, *b, p.size)).collect()
     }
 
+    /// Tests: images let go of whose tiles have not left the atlas yet.
+    #[cfg(test)]
+    pub(crate) fn gone_len(&self) -> usize {
+        self.gone.len()
+    }
+
     /// Tests: decoded inline images kept.
     #[cfg(test)]
     pub(crate) fn thumbs(&self) -> usize {
@@ -1978,6 +1984,12 @@ mod tests {
         assert_eq!(s.sizes().0, 60 << 20);
         let more: Vec<(u64, (u32, u32))> = (0..24).map(|h| (h, full)).collect();
         settles(&mut s, &more, src);
+        // One image in two places of a frame, the smaller drawn last: its
+        // largest counts, as what it needs and what it must be.
+        let mut s = Store::default();
+        let two: Vec<(u64, (u32, u32))> =
+            [(0, full), (0, (512, 512))].into_iter().chain((1..16).map(|h| (h, full))).chain([(16, (128, 128))]).collect();
+        settles(&mut s, &two, src);
         // Of those bigger than asked, the biggest goes first.
         let mut s = Store::default();
         s.frame();

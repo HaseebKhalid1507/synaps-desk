@@ -1079,6 +1079,7 @@ fn a_window_drawing_more_than_the_cap_draws_them_all_smaller(cx: &mut TestAppCon
     cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
     let now = view.read_with(cx, |v, _| v.images.borrow().sizes());
     assert!(now.0 <= cap, "{} B of {cap}", now.0);
+    assert_eq!(view.read_with(cx, |v, _| v.images.borrow().gone_len()), 0, "their tiles left the atlas with that frame");
     // Drawn again, smaller: all of them, under it, settled.
     decoded(cx, w, &view);
     settle(cx, w, 8);
