@@ -1700,11 +1700,16 @@ mod tests {
         assert_eq!(s.fulls(), vec![(7, b, (1024, 1024))]);
         assert_eq!(s.sizes().1, 1024 * 1024 * 4);
         assert_eq!(s.held().1, s.sizes().1);
+        // The same box landing again (a late second decode): one, counted once.
+        s.landed_full(7, b, true, Ok(fake(1024, 1024)));
+        assert_eq!(s.fulls().len(), 1);
+        assert_eq!((s.sizes().1, s.held().1), (1024 * 1024 * 4, 1024 * 1024 * 4));
+        assert_eq!(s.take_gone().len(), 2, "the stand-in's tile and the first's go");
         s.frame();
         s.retain_full();
         assert!(s.fulls().is_empty(), "no viewer drew it: it goes");
         assert_eq!(s.sizes().1, 0);
-        assert_eq!(s.take_gone().len(), 2, "both tiles go");
+        assert_eq!(s.take_gone().len(), 1, "its tile goes");
         // Landed after its viewer went: let go at once.
         assert!(s.start(8, true));
         s.landed_full(8, a, true, Ok(fake(8, 8)));

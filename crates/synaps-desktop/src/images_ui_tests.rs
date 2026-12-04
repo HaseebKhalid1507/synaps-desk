@@ -815,3 +815,123 @@ fn a_size_past_the_header_is_drawn_once_decoded(cx: &mut TestAppContext) {
     let (a, b) = (tail(cx, "toolu_j#0"), tail(cx, "toolu_k#0"));
     assert!((a - b).abs() < 1., "below its image as below the known one's: {a} vs {b}");
 }
+
+/// An image tab whose own row's image went draws it from what this desk
+/// keeps of the same image from another row: decoded for its box, not left
+/// at a row's stand-in.
+#[gpui_kit::test]
+fn an_image_tab_draws_its_image_kept_from_another_row(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    // A second read of the reference shot: the same bytes, its own row.
+    let mut msgs = crate::demo::images_history();
+    let (read, result) = read_image("toolu_dup", "/w/again.png", 1280, 720, &picture(1280, 720, 2));
+    msgs.extend([
+        json!({"role": "user", "content": "again"}),
+        json!({"role": "assistant", "content": [read]}),
+        json!({"role": "user", "content": [result]}),
+        json!({"role": "assistant", "content": "The same."}),
+    ]);
+    let replace = |cx: &mut TestAppContext, messages: Vec<Value>| {
+        let (seq, sid) = attachment(cx, &view);
+        view.update(cx, |v, cx| {
+            let update = synaps_client::HistoryUpdate::Replace { messages };
+            v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        });
+        cx.run_until_parked();
+        settle(cx, w, 8);
+        decoded(cx, w, &view);
+    };
+    replace(cx, msgs.clone());
+    let hash = view.read_with(cx, |v, _| slot_of(v, "toolu_dup#0").data().map(|d| d.1)).expect("its source");
+    assert_eq!(Some(hash), view.read_with(cx, |v, _| slot_of(v, "toolu_i1#0").data().map(|d| d.1)), "the same image");
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, "toolu_dup#0");
+        v.open_image(&s, true, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let weak = view.read_with(cx, |v, _| v.model.tabs.iter().find_map(|t| t.image.as_ref().map(|i| i.data.clone())).expect("its tab"));
+    let to = |cx: &mut TestAppContext, kind: Kind| {
+        view.update(cx, |v, cx| {
+            let ix = v.model.tabs.iter().position(|t| t.kind == kind).unwrap();
+            v.focus_tab(ix);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    };
+    to(cx, Kind::Session);
+    // Its row's image retired: its row's source is gone (two frames on, nothing drawn holds it).
+    let last = msgs.len() - 2;
+    msgs[last]["content"][0]["content"][1] = json!({"type": "text", "text": synaps_client::transcript::IMAGE_RETIRED});
+    replace(cx, msgs);
+    for _ in 0..2 {
+        view.update(cx, |_, cx| cx.notify());
+        settle(cx, w, 8);
+    }
+    assert!(weak.upgrade().is_none(), "its own row's source is gone");
+    to(cx, Kind::Image);
+    decoded(cx, w, &view);
+    assert!(view.read_with(cx, |v, _| v.images.borrow().fulls().iter().any(|f| f.0 == hash)), "decoded for its box from what is kept");
+    assert!(bounds(cx, w, "viewer toolu_dup#0".into()).is_some());
+}
+
+/// A size learned for a row the list keeps measured but does not draw (in
+/// its overdraw, below the view) is measured again: its height when it
+/// comes into view is the one the list had for it.
+#[gpui_kit::test]
+fn a_size_learned_below_the_view_is_measured_again(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 600.);
+    let mut hit = false;
+    for k in 1..60u8 {
+        let mut jpg = late_jpeg(300, 100);
+        jpg.push(k);
+        let jpeg = json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": images::b64_encode(&jpg)}});
+        let mut messages = Vec::new();
+        for i in 0..k {
+            messages.push(json!({"role": "user", "content": format!("filler {i}")}));
+            messages.push(json!({"role": "assistant", "content": format!("ok {i}")}));
+        }
+        messages.extend([
+            json!({"role": "user", "content": "this one"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_j", "name": "screenshot", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_j", "content": [jpeg]}]}),
+        ]);
+        let (seq, sid) = attachment(cx, &view);
+        view.update(cx, |v, cx| {
+            let update = synaps_client::HistoryUpdate::Replace { messages };
+            v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+            v.panes.cur.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+            v.panes.cur.list.scroll_to(gpui_kit::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        });
+        cx.run_until_parked();
+        settle(cx, w, 8);
+        decoded(cx, w, &view);
+        settle(cx, w, 8);
+        let (ix, below, kept) = view.read_with(cx, |v, _| {
+            let ix = v.panes.cur.disp.iter().position(|d| {
+                v.panes.cur.rows.get(d.item).is_some_and(|r| r.images.as_deref().is_some_and(|s| s.iter().any(|s| &*s.key == "toolu_j#0")))
+            });
+            let ix = ix.expect("its row");
+            (ix, v.panes.cur.list.item_is_below_viewport(ix), v.panes.cur.list.bounds_for_item(ix))
+        });
+        let Some(kept) = kept.filter(|_| below == Some(true)) else { continue };
+        let learned = view.read_with(cx, |v, _| {
+            let s = slot_of(v, "toolu_j#0");
+            v.images.borrow_mut().resolve(&s).and_then(|r| r.dims)
+        });
+        if learned != Some((300, 100)) {
+            continue;
+        }
+        hit = true;
+        view.update(cx, |v, cx| {
+            v.panes.cur.list.scroll_to_reveal_item(ix);
+            cx.notify();
+        });
+        settle(cx, w, 8);
+        let seen = view.read_with(cx, |v, _| v.panes.cur.list.bounds_for_item(ix)).expect("in view");
+        assert_eq!(f32::from(kept.size.height), f32::from(seen.size.height), "measured again below the view (k = {k})");
+        break;
+    }
+    assert!(hit, "a row in the overdraw, its size learned");
+}
