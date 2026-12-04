@@ -1098,23 +1098,48 @@ fn a_window_drawing_more_than_the_cap_draws_them_all_smaller(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn a_viewer_waiting_for_its_decode_draws_a_placeholder(cx: &mut TestAppContext) {
     let (w, view, _e) = open(cx, IMAGES, 2400.);
-    // No inline decodes kept: no stand-in.
+    decoded(cx, w, &view);
+    // A new read's image, its tab opened before any frame draws its row: no stand-in.
+    let (call, result) = read_image("toolu_new", "/w/new.png", 640, 400, &picture(640, 400, 3));
+    let mut msgs = crate::demo::images_history();
+    msgs.extend([
+        json!({"role": "user", "content": "and this"}),
+        json!({"role": "assistant", "content": [call]}),
+        json!({"role": "user", "content": [result]}),
+    ]);
+    let (seq, sid) = attachment(cx, &view);
     view.update(cx, |v, cx| {
-        v.images.borrow_mut().cap_thumbs(0);
-        cx.notify();
-    });
-    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
-    assert_eq!(view.read_with(cx, |v, _| v.images.borrow().thumbs()), 0);
-    view.update(cx, |v, cx| {
-        let s = slot_of(v, "toolu_i1#0");
+        let update = synaps_client::HistoryUpdate::Replace { messages: msgs };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        let live = v.panes.cur.live;
+        let (data, hash) = v.model.lives[live]
+            .transcript
+            .items()
+            .iter()
+            .flat_map(|i| i.images.as_deref().unwrap_or_default())
+            .find_map(|b| match &b.source {
+                synaps_client::transcript::ImageSource::Base64 { data, hash, .. } if &*b.key == "toolu_new#0" => {
+                    Some((data.clone(), *hash))
+                }
+                _ => None,
+            })
+            .expect("its source");
+        let s = images::Slot {
+            key: "toolu_new#0".into(),
+            what: images::What::Data { data, hash },
+            dims: Some((640, 400)),
+            bytes: None,
+            name: "/w/new.png".into(),
+            caption: "".into(),
+        };
         v.open_image(&s, true, cx);
     });
     // Two frames, nothing else run: its decode asked, then under way.
     for n in 0..2 {
         view.update(cx, |_, cx| cx.notify());
         cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
-        assert!(bounds(cx, w, "viewer-wait toolu_i1#0".into()).is_some(), "frame {n}: waiting");
-        assert!(bounds(cx, w, "viewer-line toolu_i1#0".into()).is_none(), "frame {n}: never the line");
+        assert!(bounds(cx, w, "viewer-wait toolu_new#0".into()).is_some(), "frame {n}: waiting");
+        assert!(bounds(cx, w, "viewer-line toolu_new#0".into()).is_none(), "frame {n}: never the line");
     }
-    assert!(view.read_with(cx, |v, _| v.images.borrow().sizes().3) >= 1, "its decode under way");
+    assert_eq!(view.read_with(cx, |v, _| v.images.borrow().sizes().3), 1, "its decode under way, the only one");
 }
