@@ -2538,23 +2538,33 @@ fn a_new_peak_says_so_on_the_plate(cx: &mut TestAppContext) {
 /// The odometer rolls once when whose rate it reads changes (to live; live
 /// → the call's measured rate: `≈` and the accent go with the old line),
 /// at Full only; within one source its digits step (no roll while a call
-/// streams on); Off: none.
+/// streams on at a rate that moves); Off: none.
 fn the_odometer_rolls_when_its_source_changes(cx: &mut TestAppContext, level: Level) {
     let (w, view) = quiet(cx, level);
     let roll = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).roll());
+    let live = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, cx| v.rail_stats.as_ref().unwrap().read(cx).odo())
+            .filter(|(_, src)| *src == "live")
+            .map(|(o, _)| o.text().to_string())
+    };
     heard(cx, w, &view, vec![started(), response_start(), text(400)]);
-    let mut rolls = Vec::new();
-    for _ in 0..8 {
+    let (mut rolls, mut read) = (Vec::new(), Vec::new());
+    // The rate climbs as it streams: the live number changes each beat.
+    for k in 1..=8 {
         wait(cx, w, &view, 250);
-        heard(cx, w, &view, vec![text(400)]);
+        heard(cx, w, &view, vec![text(400 + 120 * k)]);
         if let Some(at) = roll(cx).map(|r| r.at)
             && !rolls.contains(&at)
         {
             rolls.push(at);
         }
+        if let Some(t) = live(cx).filter(|t| !read.contains(t)) {
+            read.push(t);
+        }
     }
+    assert!(read.len() >= 3, "{level:?}: the live number moves: {read:?}");
     let n = if level == Level::Full { 1 } else { 0 };
-    assert_eq!(rolls.len(), n, "{level:?}: to live once, then its digits step");
+    assert_eq!(rolls.len(), n, "{level:?}: to live once, then its digits step: {read:?}");
     assert_eq!(roll(cx), None, "{level:?}: streaming on: no roll");
     assert!(has(cx, w, "live-speed-est".into()), "live: an estimate");
     let wakes = view.read_with(cx, |v, _| v.fx.dial_wakes.get());
@@ -2638,6 +2648,8 @@ fn a_compaction_empties_the_meter_and_marks_where_it_stood(cx: &mut TestAppConte
     let f = fill(cx);
     assert!(f.lit == 47 && f.est == 0 && f.stood.is_none(), "measured again: {f:?}");
     assert!(has(cx, w, "context-meter 47".into()));
+    let before = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].stats.context_before);
+    assert_eq!(before, None, "measured again: where it stood is let go");
 }
 
 /// The meter's layer at Full: a call streaming with no context change

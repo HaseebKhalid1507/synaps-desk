@@ -126,9 +126,9 @@ fn fill(lit: u64, win: u64) -> Fill {
 }
 
 /// A call's end prints the new cells (30 ms apart, the run under 0.42 s,
-/// then half a second's fade); a compaction drains (0.5 s) and prints the
-/// estimate's outlines; a lower count, a new split, or none: nothing
-/// moves. Every motion is under 1.4 s.
+/// then half a second's fade), the rail flashing only as it crosses 75 %;
+/// a compaction drains (0.5 s) and prints the estimate's outlines; a lower
+/// count, a new split, or none: nothing moves. Every motion is under 1.4 s.
 #[test]
 fn what_moves_and_how_long() {
     let (a, b) = (fill(118_000, 200_000), fill(127_900, 200_000));
@@ -138,6 +138,8 @@ fn what_moves_and_how_long() {
     let big = Move::of(&Fill::default(), &fill(190_000, 200_000)).unwrap();
     assert!(matches!(big.kind, Kind::Print { from: 0, step } if (step - 0.42 / 95.).abs() < 1e-12), "the run capped: {big:?}");
     assert!(big.crossed && big.dur < Duration::from_millis(930));
+    let hot = Move::of(&fill(160_000, 200_000), &fill(180_000, 200_000)).expect("a print past 75 %");
+    assert!(!hot.crossed, "hot before and after: the rail flashed already: {hot:?}");
     let est = breakdown(&[(Part::System, 4_200), (Part::Compaction, 3_400)], None);
     let c = Fill::of(None, Some(200_000), &est, Some(154_000));
     let d = Move::of(&fill(154_000, 200_000), &c).expect("a drain");
