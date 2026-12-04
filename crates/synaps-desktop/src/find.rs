@@ -219,9 +219,13 @@ impl Entry {
     }
 }
 
-/// One string, by identity: the same allocation and length.
+/// Strings up to this long are kept inline (`SmolStr`): a clone is a copy.
+const INLINE: usize = 23;
+
+/// One string, by identity: the same allocation and length; a string kept
+/// inline (a copy each clone) by its text, at most [`INLINE`] bytes.
 pub(crate) fn same_str(a: &SharedString, b: &SharedString) -> bool {
-    a.as_ptr() == b.as_ptr() && a.len() == b.len()
+    a.len() == b.len() && (a.as_ptr() == b.as_ptr() || (a.len() <= INLINE && a.as_str() == b.as_str()))
 }
 
 /// A match: field `field` of its entry, bytes `range` of it.

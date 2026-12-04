@@ -157,11 +157,16 @@ fn a_regex_entry_that_grew_is_searched_whole() {
 #[test]
 fn the_same_strings_keep_their_matches_unread() {
     let m = q("o", PLAIN);
-    let old = entry(1, &[(Slot::Title, "foo"), (Slot::Out, "bob")]);
+    let (title, out) = ("foo", "a body long enough to be kept on the heap: bob");
+    let old = entry(1, &[(Slot::Title, title), (Slot::Out, out)]);
     let new = Entry { id: 1, fields: old.fields.clone(), skip: None };
     assert!(old.same(&new));
-    // Equal text in another allocation is not the same string.
-    assert!(!old.same(&entry(1, &[(Slot::Title, "foo"), (Slot::Out, "bob")])));
+    // Equal long text in another allocation is not the same string (it is
+    // not read to know); a short one, kept inline, is known by its text.
+    assert!(!old.same(&entry(1, &[(Slot::Title, title), (Slot::Out, out)])));
+    let short = |t: &str| entry(1, &[(Slot::Title, title), (Slot::Out, t)]);
+    assert!(short("bob").same(&short("bob")));
+    assert!(!short("bob").same(&short("bib")));
     let mut was = Vec::new();
     search_entry(&m, &old, &mut was, usize::MAX);
     let mut again = Vec::new();

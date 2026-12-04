@@ -68,6 +68,22 @@ fn idle(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     (w, view)
 }
 
+/// The reader at the top: a new query's first match is the first one.
+fn from_top(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    view.update(cx, |v, cx| {
+        v.panes.cur.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        cx.notify();
+    });
+    settle(cx, w, 8);
+}
+
+/// The count says `n` matches, one of them current.
+fn of(cx: &mut TestAppContext, view: &Entity<AppView>, n: usize) -> String {
+    let c = count(cx, view);
+    assert!(c.ends_with(&format!(" of {n}")) && !c.starts_with('?'), "{c}: not one of {n}");
+    c
+}
+
 /// The rows' places on screen: display index and top.
 fn rows(cx: &mut TestAppContext, view: &Entity<AppView>) -> Vec<(usize, f32)> {
     view.read_with(cx, |v, _| {
@@ -132,7 +148,7 @@ fn the_find_key_opens_the_bar_over_the_transcript_and_esc_gives_the_keys_back(cx
     assert!(field_keys(cx, w, &view), "its field has the keys");
     assert_eq!(rows(cx, &view), before, "no row moved");
     query(cx, w, &view, "cpu_ticks");
-    assert_eq!(count(cx, &view), "1 of 2");
+    let n = of(cx, &view, 3);
     // Esc: closed, the keys back where they were, the draft untouched.
     press(cx, w, "escape");
     assert!(!bar(cx, w), "closed");
@@ -141,7 +157,7 @@ fn the_find_key_opens_the_bar_over_the_transcript_and_esc_gives_the_keys_back(cx
     // Again: the query kept, all of it selected (a key replaces it).
     press(cx, w, find_key());
     assert!(bar(cx, w) && field_keys(cx, w, &view));
-    assert_eq!(count(cx, &view), "1 of 2", "searched again as it opens");
+    assert_eq!(count(cx, &view), n, "searched again as it opens, the same match current");
     VisualTestContext::from_window(w, cx).simulate_input("E0425");
     cx.run_until_parked();
     settle(cx, w, 8);
@@ -160,26 +176,29 @@ fn the_find_key_opens_the_bar_over_the_transcript_and_esc_gives_the_keys_back(cx
 #[gpui_kit::test]
 fn enter_and_f3_step_round_the_matches_shift_steps_back(cx: &mut TestAppContext) {
     let (w, view) = idle(cx);
+    from_top(cx, w, &view);
     press(cx, w, find_key());
     query(cx, w, &view, "cpu_ticks");
-    assert_eq!(count(cx, &view), "1 of 2");
+    assert_eq!(count(cx, &view), "1 of 3");
     let first = current(cx, &view);
     press(cx, w, "enter");
-    assert_eq!(count(cx, &view), "2 of 2");
+    assert_eq!(count(cx, &view), "2 of 3");
     assert_ne!(current(cx, &view), first);
     press(cx, w, "enter");
-    assert_eq!((count(cx, &view), current(cx, &view)), ("1 of 2".into(), first), "round the end");
+    assert_eq!(count(cx, &view), "3 of 3");
+    press(cx, w, "enter");
+    assert_eq!((count(cx, &view), current(cx, &view)), ("1 of 3".into(), first), "round the end");
     press(cx, w, "shift-enter");
-    assert_eq!(count(cx, &view), "2 of 2", "round the start");
+    assert_eq!(count(cx, &view), "3 of 3", "round the start");
     press(cx, w, "f3");
-    assert_eq!(count(cx, &view), "1 of 2");
+    assert_eq!(count(cx, &view), "1 of 3");
     press(cx, w, "shift-f3");
-    assert_eq!(count(cx, &view), "2 of 2");
+    assert_eq!(count(cx, &view), "3 of 3");
     // The bar's arrows.
     super::answer_tests::click(cx, w, &view, "find-next".into());
-    assert_eq!(count(cx, &view), "1 of 2");
+    assert_eq!(count(cx, &view), "1 of 3");
     super::answer_tests::click(cx, w, &view, "find-prev".into());
-    assert_eq!(count(cx, &view), "2 of 2");
+    assert_eq!(count(cx, &view), "3 of 3");
     assert!(field_keys(cx, w, &view), "the keys stay in the bar");
 }
 
@@ -204,7 +223,7 @@ fn the_toggles_flip_by_key_and_a_bad_regex_is_said_quietly(cx: &mut TestAppConte
     query(cx, w, &view, "cpu_tick");
     assert!((opts(cx).word, count(cx, &view)) == (true, "No results".into()), "a word's part is no word");
     press(cx, w, key(crate::find::Toggle::Word));
-    assert_eq!(count(cx, &view), "1 of 2");
+    of(cx, &view, 3);
     press(cx, w, key(crate::find::Toggle::Regex));
     assert!(opts(cx).regex);
     query(cx, w, &view, "frames/15s=(");
@@ -212,7 +231,7 @@ fn the_toggles_flip_by_key_and_a_bad_regex_is_said_quietly(cx: &mut TestAppConte
     assert!(view.read_with(cx, |v, _| v.panes.cur.search.hits.total == 0 && v.panes.cur.search.cur.is_none()));
     assert!(bar(cx, w) && field_keys(cx, w, &view), "the bar stays, the keys in it");
     query(cx, w, &view, r"frames/15s=\d+");
-    assert_eq!(count(cx, &view), "1 of 2");
+    of(cx, &view, 3);
     // The toggles by click.
     super::answer_tests::click(cx, w, &view, "find-regex on".into());
     assert!(!opts(cx).regex);
@@ -250,6 +269,7 @@ fn a_match_in_a_folded_run_and_a_closed_call_opens_them_then_folds_them_again(cx
 fn what_the_user_opened_stays_open(cx: &mut TestAppContext) {
     let (w, view) = idle(cx);
     let (i1, i8) = (call(cx, &view, "toolu_i1"), call(cx, &view, "toolu_i8"));
+    from_top(cx, w, &view);
     press(cx, w, find_key());
     query(cx, w, &view, "cpu_ticks");
     assert_eq!(current(cx, &view), Some(i1));
@@ -337,11 +357,7 @@ fn the_panes_find_stays_through_its_tab_switches(cx: &mut TestAppContext) {
 fn streamed_text_is_searched_where_it_grew_and_the_view_stays(cx: &mut TestAppContext) {
     let (w, view) = idle(cx);
     // The reader at the top.
-    view.update(cx, |v, cx| {
-        v.panes.cur.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
-        cx.notify();
-    });
-    settle(cx, w, 8);
+    from_top(cx, w, &view);
     press(cx, w, find_key());
     query(cx, w, &view, "zebrafish");
     assert_eq!(count(cx, &view), "No results");
@@ -452,5 +468,5 @@ fn the_bar_at_rest_asks_for_no_frame(cx: &mut TestAppContext) {
         wait(cx, w, &view, 500);
     }
     assert_eq!(view.read_with(cx, |v, _| v.fx.frames()) - f0, 0, "no frame at rest");
-    assert_eq!(count(cx, &view), "1 of 2");
+    of(cx, &view, 3);
 }

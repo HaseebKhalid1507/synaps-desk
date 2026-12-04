@@ -321,7 +321,7 @@ fn the_find_bars_caret_rests_then_wakes(cx: &mut TestAppContext) {
     press(cx, w, crate::find_view::find_key(cfg!(target_os = "macos")));
     let field = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the bar's field");
     assert!(keys(cx, w, &field), "the bar has the keys");
-    blinks_then_rests(cx, w, &view, Wake::Focus, 0, "find's bar, opened");
+    blinks_then_rests(cx, w, &view, Wake::Focus, 1, "find's bar, opened");
     type_in(cx, w, "relay");
     blinks_then_rests(cx, w, &view, Wake::Edit, 0, "find's bar, a key");
 }

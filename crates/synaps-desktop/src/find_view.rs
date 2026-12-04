@@ -990,7 +990,7 @@ impl AppView {
             if let Some(dix) = self.find_row(m.id)
                 && self.panes.cur.list.bounds_for_item(dix).is_none()
             {
-                self.panes.cur.list.scroll_to_reveal_item(dix);
+                reveal_row(&self.panes.cur.list, dix);
             }
         }
     }
@@ -1090,7 +1090,7 @@ impl AppView {
         };
         let list = self.panes.cur.list.clone();
         let Some(row) = list.bounds_for_item(ix) else {
-            list.scroll_to_reveal_item(ix);
+            reveal_row(&list, ix);
             self.panes.cur.search.reveal = (tries < 4).then_some(tries + 1);
             window.request_animation_frame();
             return;
@@ -1126,7 +1126,7 @@ impl AppView {
                 });
             }
             if f32::from(row.top()) > hi || f32::from(row.bottom()) < lo {
-                list.scroll_to_reveal_item(ix);
+                reveal_row(&list, ix);
             }
             self.panes.cur.search.reveal = None;
             window.request_animation_frame();
@@ -1397,6 +1397,14 @@ impl AppView {
             .into_any_element(),
         )
     }
+}
+
+/// Row `ix`, off screen, scrolled to. Following the tail, every row off
+/// screen is above it: the list stops following (else it would snap back
+/// to the end); a row below means the user had scrolled away already.
+fn reveal_row(list: &ListState, ix: usize) {
+    list.pause_following_tail();
+    list.scroll_to_reveal_item(ix);
 }
 
 /// `mono`-drawn text lit (a note's line).
