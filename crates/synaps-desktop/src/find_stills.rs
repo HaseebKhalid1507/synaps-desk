@@ -113,7 +113,8 @@ fn find_stills() {
     let (w, view) = open(&mut cx);
     find(&mut cx, w, &view, "frame", false);
     let n = cx.update(|cx| view.read(cx).panes.cur.search.status().to_string());
-    assert!(n.starts_with("1 of "), "{n}");
+    // The first match from the view's place is current (not the first).
+    assert!(n.contains(" of 49") && !n.starts_with('?'), "{n}");
     shot(&mut cx, w, "find-matches");
     find(&mut cx, w, &view, "zebrafish", false);
     assert_eq!(cx.update(|cx| view.read(cx).panes.cur.search.status().to_string()), "No results");
