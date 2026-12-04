@@ -1902,7 +1902,10 @@ impl Motion {
     /// A frame starts (the root's render): the clock, the level, and what
     /// was not drawn last frame is forgotten (it comes back at rest).
     pub(crate) fn begin_frame(&self, level: Level, low_power: bool, now: Instant) {
-        self.level.set(level);
+        // Usage's effects keep to a new level before anything paints.
+        if self.level.replace(level) != level {
+            self.usage.level_changed(level, now);
+        }
         self.low_power.set(low_power);
         self.ambient.set(level == Level::Full && !low_power);
         self.lively.set(self.ambient.get());
@@ -2984,7 +2987,7 @@ impl Motion {
         self.usage_next.set(None);
         let now = self.tick();
         let (decay, next_decay) = self.decay_ticks(now);
-        if let Some(at) = self.usage.paint(window, cx, now, decay, next_decay, self.level()) {
+        if let Some(at) = self.usage.paint(window, cx, now, decay, next_decay) {
             if at <= now {
                 self.usage.asked_frames.set(self.usage.asked_frames.get() + 1);
                 window.request_animation_frame();

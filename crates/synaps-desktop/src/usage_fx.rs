@@ -29,7 +29,8 @@
 //!   lap when the read lands.
 //!
 //! Reduced: no sweep, regrow, print or comet; the light on its short τ.
-//! Off: nothing.
+//! Off: nothing. A change of level holds what runs to the new one at once
+//! ([`UsageFx::level_changed`]): Off is a cut, and nothing comes back.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -474,32 +475,41 @@ impl UsageFx {
         self.arrival.get().is_some() || self.regrow.get().is_some()
     }
 
-    /// Off: every effect let go.
-    fn cut(&self) {
+    /// The motion level is now `level` (at `now`): what runs keeps to what
+    /// it allows, before anything paints (NOTES: every change is a cut).
+    /// Up to Full, nothing runs that Full forbids. Reduced and Off: the
+    /// sweep, the regrow, prints and the comet end. Off: the lights too,
+    /// and folded lines still to light, so nothing comes back with Full.
+    /// Reduced: they go on its τ, and a light still to come (a read's
+    /// ripple down the page) is lit at once.
+    pub(crate) fn level_changed(&self, level: Level, now: Instant) {
+        if level == Level::Full {
+            return;
+        }
         self.arrival.set(None);
         self.regrow.set(None);
         self.prints.borrow_mut().clear();
-        self.lights.borrow_mut().clear();
         self.reading.set(None);
-        self.lines.borrow_mut().clear();
+        let (mut lights, mut lines) = (self.lights.borrow_mut(), self.lines.borrow_mut());
+        if level == Level::Off {
+            lights.clear();
+            lines.clear();
+            return;
+        }
+        for l in lights.values_mut() {
+            l.at = l.at.min(now);
+            l.tau = l.tau.min(LIGHT_REDUCED);
+        }
+        for l in lines.iter_mut() {
+            l.2 = l.2.min(LIGHT_REDUCED);
+        }
     }
 
     /// The layer's paint of Usage's effects at `now` (`tick`: the decay
     /// tick it is on, `next_tick` the one after), and when it next changes
-    /// (`now` or earlier: the next frame; none: nothing runs).
-    pub(crate) fn paint(
-        &self,
-        window: &mut Window,
-        cx: &mut App,
-        now: Instant,
-        tick: Instant,
-        next_tick: Instant,
-        level: Level,
-    ) -> Option<Instant> {
-        if level == Level::Off {
-            self.cut();
-            return None;
-        }
+    /// (`now` or earlier: the next frame; none: nothing runs). The layer
+    /// paints only with motion on; Off let everything go as it came.
+    pub(crate) fn paint(&self, window: &mut Window, cx: &mut App, now: Instant, tick: Instant, next_tick: Instant) -> Option<Instant> {
         if !self.shown.get() {
             return None;
         }
@@ -560,13 +570,23 @@ impl UsageFx {
             let mut lights = self.lights.borrow_mut();
             lights.retain(|key, l| {
                 let Some(f) = figures.iter().find(|f| f.key == *key) else { return false };
+                // Out of sight (below the screen, scrolled off), it ages
+                // unpainted and asks for nothing.
+                let pad = px(WASH_PAD);
+                let ground = Bounds::from_corners(f.bounds.origin - point(pad, px(0.)), f.bounds.bottom_right() + point(pad, px(0.)));
+                let seen = f.mask.bounds.intersects(&ground);
                 if now < l.at {
-                    want(l.at);
+                    if seen {
+                        want(l.at);
+                    }
                     return true;
                 }
                 let k = (-tick.saturating_duration_since(l.at).as_secs_f32() / l.tau.as_secs_f32()).exp();
                 if k < LIGHT_GONE {
                     return false;
+                }
+                if !seen {
+                    return true;
                 }
                 want(next_tick);
                 if l.layout.as_ref().is_none_or(|(t, _)| *t != f.text) {
@@ -588,8 +608,6 @@ impl UsageFx {
                 };
                 let wash = mix(p.canvas, hot, most * k);
                 let color = mix(f.color, hot, k);
-                let pad = px(WASH_PAD);
-                let ground = Bounds::from_corners(f.bounds.origin - point(pad, px(0.)), f.bounds.bottom_right() + point(pad, px(0.)));
                 window.with_content_mask(Some(f.mask), |window| {
                     quad(window, ground, wash);
                     glyphs(window, layout, f, color);
