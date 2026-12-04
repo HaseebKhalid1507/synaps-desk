@@ -292,3 +292,96 @@ fn a_search_stops_at_a_cancel_or_its_time() {
     assert_eq!(search_entry(&q("a", PLAIN), &e, &mut hits, usize::MAX, &go()), Ended::Done);
     assert_eq!(hits.len(), 4);
 }
+
+// Round 4 (Shady #157 R3): what a search says of how much it covered.
+
+/// A call titled `title`, its input holding the title (its matches there
+/// the title's, counted once), its output `out`.
+fn call(title: &str, out: &str) -> Entry {
+    let input = format!("{{\"command\":\"{title}\"}}");
+    let mut e = entry(1, &[(Slot::Title, title), (Slot::Input, &input), (Slot::Out, out)]);
+    e.skip = Some((1, 12..12 + title.len() as u32));
+    e
+}
+
+/// R3-P2-01: the input's copies of the title's matches are not counted,
+/// and take no room. With room 2, `echo qq`'s title match and its
+/// output's first; two title matches passed over in the input, the room
+/// of 3 reaches the output too.
+#[test]
+fn matches_not_counted_take_no_room() {
+    let m = q("qq", PLAIN);
+    let mut hits = Vec::new();
+    assert_eq!(search_entry(&m, &call("echo qq", "qq out qq"), &mut hits, 2, &go()), Ended::Filled);
+    assert_eq!(hits, vec![Hit { field: 0, range: 5..7 }, Hit { field: 2, range: 0..2 }]);
+    let e = call("echo qq qq", "qq out qq");
+    let mut hits = Vec::new();
+    assert_eq!(search_entry(&m, &e, &mut hits, 3, &go()), Ended::Filled);
+    assert_eq!(hits, vec![Hit { field: 0, range: 5..7 }, Hit { field: 0, range: 8..10 }, Hit { field: 2, range: 0..2 }]);
+    let mut hits = Vec::new();
+    assert_eq!(search_entry(&m, &e, &mut hits, 5, &go()), Ended::Done);
+    assert_eq!(hits.len(), 4);
+}
+
+/// R3-P2-02: a field kept whole (the same string) whose matches the room
+/// cuts is not all searched: filled, not done. Its title and input
+/// changed (the same length: the input's title where it was), its output
+/// the same string, nine matches: room for five.
+#[test]
+fn a_kept_field_the_room_cuts_is_filled_not_done() {
+    let m = q("qq", PLAIN);
+    let old = call("echo done", "qqqqqqqqqqqqqqqqqq");
+    let mut was = Vec::new();
+    assert_eq!(search_entry(&m, &old, &mut was, usize::MAX, &go()), Ended::Done);
+    assert_eq!(was.len(), 9);
+    let mut new = call("echo more", "");
+    new.fields[2].1 = old.fields[2].1.clone();
+    assert_eq!(new.skip, old.skip);
+    let mut out = Vec::new();
+    let (end, _) = search_again(&m, &old, &was, &new, &mut out, 5, &go());
+    assert_eq!((end, out.as_slice()), (Ended::Filled, &was[..5]));
+    let mut out = Vec::new();
+    let (end, read) = search_again(&m, &old, &was, &new, &mut out, 9, &go());
+    assert_eq!((end, out.as_slice()), (Ended::Done, &was[..]), "room for all nine: done");
+    assert_eq!(read, new.fields[0].1.len() + new.fields[1].1.len(), "the output not read");
+}
+
+/// Whatever the room, a search that says it filled it holds that many
+/// matches, the first of all of them, and one that says it is done holds
+/// all of them: searched whole, and again from what it was (the same; an
+/// append to its output; its title and input changed, its output kept).
+#[test]
+fn a_search_says_filled_only_when_full_and_done_only_when_whole() {
+    let m = q("qq", PLAIN);
+    let old = call("echo qq", "qq out qq\nqq on");
+    let mut was = Vec::new();
+    search_entry(&m, &old, &mut was, usize::MAX, &go());
+    let with_out = |title: &str, out: SharedString| {
+        let mut e = call(title, "");
+        e.fields[2].1 = out;
+        e
+    };
+    let news = [
+        Entry { id: 1, fields: old.fields.clone(), skip: old.skip.clone() },
+        with_out("echo qq", format!("{}, qq\nand qq", old.fields[2].1).into()),
+        with_out("echo zz", old.fields[2].1.clone()),
+        call("echo qq qq", "qq out qq\nqq on"),
+    ];
+    for (k, new) in news.iter().enumerate() {
+        let mut whole = Vec::new();
+        assert_eq!(search_entry(&m, new, &mut whole, usize::MAX, &go()), Ended::Done);
+        for room in 1..=whole.len() + 1 {
+            let mut a = Vec::new();
+            let ea = search_entry(&m, new, &mut a, room, &go());
+            let mut b = Vec::new();
+            let (eb, _) = search_again(&m, &old, &was, new, &mut b, room, &go());
+            for (how, end, out) in [("whole", ea, &a), ("again", eb, &b)] {
+                match end {
+                    Ended::Filled => assert_eq!(Some(&out[..]), whole.get(..room), "{k} {how}, room {room}: filled, the first {room}"),
+                    Ended::Done => assert_eq!(out, &whole, "{k} {how}, room {room}: done, all of them"),
+                    other => panic!("{k} {how}, room {room}: {other:?}"),
+                }
+            }
+        }
+    }
+}

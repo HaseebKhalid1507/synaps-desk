@@ -324,6 +324,11 @@ pub(crate) struct PaneFind {
     /// sets.
     #[cfg(test)]
     pub(crate) gate: Option<async_channel::Receiver<()>>,
+    /// Tests: no reveal carried out while set, as no frame comes between a
+    /// change and the display's next refresh in the app (a test's change
+    /// draws its frame there and then).
+    #[cfg(test)]
+    pub(crate) held: bool,
     /// A new query: its first match from here goes current, and is shown.
     want: Option<Anchor>,
     /// What had the keys when it opened.
@@ -394,6 +399,8 @@ impl Default for PaneFind {
             landed: std::time::Duration::ZERO,
             #[cfg(test)]
             gate: None,
+            #[cfg(test)]
+            held: false,
             want: None,
             back: None,
             forced: Forced::default(),
@@ -1471,6 +1478,10 @@ impl AppView {
     /// row's by where its line was drawn, a markdown row's by its view.
     pub(crate) fn find_reveal_now(&mut self, window: &mut Window, cx: &mut App) {
         let s = &mut self.panes.cur.search;
+        #[cfg(test)]
+        if s.held {
+            return;
+        }
         // Only a match there still: one gone with its text (or left short
         // by a search) has its reveal dropped, its row never scrolled to.
         if !s.live_cur() {

@@ -1604,3 +1604,208 @@ fn a_search_out_of_time_with_nothing_found_says_it_stopped_early(cx: &mut TestAp
     assert!(!view.read_with(cx, |v, _| v.panes.cur.search.hits.spent), "searched to its end");
     assert_eq!(count(cx, &view), "No results");
 }
+
+// Round 4 (Shady #157 R3): what the bound's searches say of what they
+// covered; the frame's check of a reveal a landing left nothing to show.
+
+/// Whether item `id`'s matches are a part: the search stopped in it.
+fn partial(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64) -> bool {
+    view.read_with(cx, |v, _| {
+        let s = &v.panes.cur.search;
+        s.place(id).is_some_and(|e| matches!(s.hits.per[e], crate::find::Found::Partial(_)))
+    })
+}
+
+/// Item `id`'s matches, by the slot of its row each is in.
+fn slots(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64) -> Vec<crate::find::Slot> {
+    view.read_with(cx, |v, _| {
+        let s = &v.panes.cur.search;
+        let e = s.place(id).expect("its entry");
+        s.hits.per[e].hits().iter().map(|h| s.corpus[e].fields[h.field as usize].0).collect()
+    })
+}
+
+fn jobs(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+    view.read_with(cx, |v, _| v.panes.cur.search.jobs)
+}
+
+/// R3-P2-01: the bound reached in a call whose input holds its title (the
+/// input's copy of the title's match counted for nothing). The copy takes
+/// no room: the call's matches taken are its title's and its output's
+/// first, the bound filled, and the search ends: nothing searched again
+/// and again. Its parts let through one at a time (and never all: a
+/// search going round for ever waits at the gate, and the test fails).
+#[gpui_kit::test]
+fn a_title_the_input_holds_takes_no_room_and_the_search_ends(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    land(
+        cx,
+        w,
+        &view,
+        vec![
+            json!({"role": "user", "content": "qq ".repeat(9_998)}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_d1", "name": "bash", "input": {"command": "echo qq"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_d1", "content": "qq out qq"}]}),
+        ],
+    );
+    let c = call(cx, &view, "toolu_d1");
+    from_top(cx, w, &view);
+    press(cx, w, find_key());
+    let tx: &'static async_channel::Sender<()> = Box::leak(Box::new(gate(cx, &view)));
+    let j0 = jobs(cx, &view);
+    query(cx, w, &view, "qq");
+    let searching = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panes.cur.search.searching());
+    let mut parts = 0;
+    while searching(cx) && parts < 8 {
+        tx.try_send(()).expect("the gate");
+        cx.run_until_parked();
+        parts += 1;
+    }
+    let n = jobs(cx, &view) - j0;
+    assert!(!searching(cx), "the search ended: {parts} parts let through, {n} searches, {}", count(cx, &view));
+    settle(cx, w, 8);
+    assert_eq!(
+        slots(cx, &view, c),
+        vec![crate::find::Slot::Title, crate::find::Slot::Out],
+        "the call's title, then its output (its input's copy passed over)"
+    );
+    assert!(partial(cx, &view, c), "the bound filled in the call");
+    assert_eq!((total(cx, &view), capped(cx, &view)), (10_000, true), "{}", count(cx, &view));
+    assert!(count(cx, &view).ends_with("of 10000+"), "{}", count(cx, &view));
+    for _ in 0..3 {
+        tx.try_send(()).expect("the gate");
+        cx.run_until_parked();
+    }
+    assert_eq!(jobs(cx, &view) - j0, n, "nothing searched again");
+    assert!(!searching(cx));
+}
+
+/// R3-P2-02: a call searched whole (its output's nine matches). Then, in
+/// one change, the message above it gains matches to all but five of the
+/// bound, and the call's title changes (its output the same string, kept
+/// with its matches, not read again). The bound cuts the output's: the
+/// call is a part, the count a bound. The message's matches go: the call
+/// is searched whole, its nine, as a search typed anew finds.
+#[gpui_kit::test]
+fn a_kept_field_the_bound_cuts_leaves_its_entry_a_part(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    land(
+        cx,
+        w,
+        &view,
+        vec![
+            json!({"role": "user", "content": "nothing yet"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_k1", "name": "bash", "input": {"command": "echo done"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_k1", "content": "qqqqqqqqqqqqqqqqqq"}]}),
+        ],
+    );
+    let (a, c) = (id_of(cx, &view, "nothing yet"), call(cx, &view, "toolu_k1"));
+    let (ia, ic) = (item_of(cx, &view, a), item_of(cx, &view, c));
+    // A title the input doesn't hold: changed, it leaves the input as it
+    // was, and nothing of it passed over.
+    view.update(cx, |v, _| v.panes.cur.rows[ic].card.target = "title one".into());
+    from_top(cx, w, &view);
+    press(cx, w, find_key());
+    query(cx, w, &view, "qq");
+    let last = view.read_with(cx, |v, _| v.panes.cur.search.place(c).map(|e| v.panes.cur.search.corpus[e].fields.len() - 1));
+    let in_last = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let s = &v.panes.cur.search;
+            s.place(c).is_some_and(|e| s.hits.per[e].hits().iter().all(|h| Some(h.field as usize) == last))
+        })
+    };
+    assert!(found(cx, &view, c) == 9 && in_last(cx), "the call's nine, all in its last field: {}", count(cx, &view));
+    view.update(cx, |v, cx| {
+        v.panes.cur.rows[ia].text = "qq ".repeat(9_995).into();
+        v.panes.cur.rows[ic].card.target = "title two".into();
+        v.panes.cur.search.dirty_from(ia.min(ic));
+        cx.notify();
+    });
+    wait(cx, w, &view, 400);
+    assert_eq!(found(cx, &view, c), 5, "the bound cut the output's: {}", count(cx, &view));
+    assert!(partial(cx, &view, c) && capped(cx, &view), "the call a part, the count a bound: {}", count(cx, &view));
+    assert!(count(cx, &view).ends_with("10000+"), "{}", count(cx, &view));
+    retext(cx, &view, a, "nothing to see");
+    wait(cx, w, &view, 400);
+    assert_eq!(found(cx, &view, c), 9, "the call searched whole: {}", count(cx, &view));
+    assert_eq!((total(cx, &view), capped(cx, &view)), (9, false), "the count exact: {}", count(cx, &view));
+    assert_eq!(anew(cx, w, &view), (9, false), "as a search typed anew finds");
+}
+
+/// R3-P3-01, the path the frame's check (S5) alone guards. A plain row's
+/// current match is one it still has after a change (an append), its
+/// reveal to be carried out at the next frame (the row above the view:
+/// the list brought to it). Before that frame a search's part lands, the
+/// bound cutting the row's matches before the current one: the match is
+/// gone, its reveal not. The frame drops it: nothing scrolls, the tail
+/// as it was; the match stays the place Enter goes on from. (The frames
+/// in between held: a test's change draws its frame there and then, the
+/// app's at the display's next refresh.)
+#[gpui_kit::test]
+fn a_reveal_whose_match_a_landing_cut_scrolls_nothing(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    view.update(cx, |v, _| v.plain_rows = true);
+    let mut msgs = vec![
+        json!({"role": "user", "content": "nothing yet"}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "qq one\n\nqq two\n\nthe end"}]}),
+    ];
+    msgs.extend((0..40).map(|k| json!({"role": "assistant", "content": [{"type": "text", "text": format!("filler {k}")}]})));
+    land(cx, w, &view, msgs);
+    play(cx, w, &view);
+    let (a, b) = (id_of(cx, &view, "nothing yet"), id_of(cx, &view, "qq one"));
+    from_top(cx, w, &view);
+    press(cx, w, find_key());
+    query(cx, w, &view, "qq");
+    assert_eq!(of(cx, &view, 2), "1 of 2");
+    let end = view.read_with(cx, |v, _| v.panes.cur.disp.len() - 1);
+    scroll_into(cx, w, &view, end, 0.);
+    let rb = row_of(cx, &view, b);
+    assert!(top(cx, &view).item_ix > rb, "B above the view");
+    // One change: A gains all but one of the bound's matches; B grows (an
+    // append: its two kept meanwhile). Its search held at the gate.
+    let tx = gate(cx, &view);
+    let (ia, ib) = (item_of(cx, &view, a), item_of(cx, &view, b));
+    view.update(cx, |v, cx| {
+        v.panes.cur.rows[ia].text = "qq ".repeat(9_999).into();
+        v.panes.cur.rows[ib].text = "qq one\n\nqq two\n\nthe end, and more".into();
+        v.panes.cur.search.dirty_from(ia.min(ib));
+        cx.notify();
+    });
+    wait(cx, w, &view, 400);
+    assert!(view.read_with(cx, |v, _| v.panes.cur.search.searching()), "its search held");
+    // Enter: B's second, a match it still has. Its row above the view: the
+    // list brought to it, the line to be shown at the next frame.
+    view.update(cx, |v, _| v.panes.cur.search.held = true);
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.find_step(false, window, cx))).expect("the window");
+    cx.run_until_parked();
+    let state = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let s = &v.panes.cur.search;
+            (s.cur, s.current().is_some(), s.reveal.is_some())
+        })
+    };
+    let (cur, live, pending) = state(cx);
+    assert_eq!(cur.map(|m| m.id), Some(b), "B's second current");
+    assert!(live && pending, "a match still, its reveal still to be carried out: live {live}, pending {pending}");
+    let (at, tail) = (top(cx, &view), view.read_with(cx, |v, _| v.panes.cur.list.is_following_tail()));
+    // The part lands: A's 9,999, room in B for its first.
+    tx.try_send(()).expect("the gate");
+    cx.run_until_parked();
+    assert_eq!((found(cx, &view, b), partial(cx, &view, b)), (1, true), "the bound cut B's at its first: {}", count(cx, &view));
+    let (kept, live, pending) = state(cx);
+    assert!(!live && pending, "the match gone, its reveal not: live {live}, pending {pending}");
+    // The frame.
+    view.update(cx, |v, cx| {
+        v.panes.cur.search.held = false;
+        cx.notify();
+    });
+    let (_, _, pending) = state(cx);
+    assert!(!pending, "the frame dropped the reveal");
+    assert_eq!(kept, cur, "the match kept, the place Enter goes on from");
+    assert_eq!(top(cx, &view), at, "nothing scrolled for the match that went");
+    settle(cx, w, 8);
+    assert_eq!(top(cx, &view), at, "nor the frames after");
+    assert_eq!(view.read_with(cx, |v, _| v.panes.cur.list.is_following_tail()), tail, "the tail as it was");
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.find_step(false, window, cx))).expect("the window");
+    assert_eq!(current(cx, &view), Some(a), "Enter goes on: round to A's first");
+}
