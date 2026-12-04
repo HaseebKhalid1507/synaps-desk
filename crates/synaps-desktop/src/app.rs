@@ -2579,9 +2579,11 @@ pub struct AppView {
     /// A page tab's page (agent pages R3 step 1b: one stand-in page a
     /// window, made as its tab first opens, [`AppView::open_page`]).
     pub(crate) page: Option<Entity<crate::page::Page>>,
-    /// Tests: the keys the AppView's own key-down listener heard.
+    /// Tests: the keys the AppView's own key-down listener heard, while a
+    /// test holds a record here (`None`: nothing kept, so no other test's
+    /// heap grows by a key).
     #[cfg(test)]
-    pub(crate) keys_heard: RefCell<Vec<String>>,
+    pub(crate) keys_heard: RefCell<Option<Vec<String>>>,
     /// The right panel's LIVE section ([`crate::rail_stats`]): its view,
     /// drawn by the window's root (`None` until the window has one), the
     /// place the panel keeps for it, and its folds.
@@ -11122,7 +11124,9 @@ pub(crate) fn key_routing(d: Stateful<Div>, cx: &Keys, ctx: Option<KeyContext>) 
         // live, Ctrl/Cmd+Enter answers yes and Esc no, once armed.
         .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
             #[cfg(test)]
-            this.keys_heard.borrow_mut().push(ev.keystroke.key.clone());
+            if let Some(heard) = this.keys_heard.borrow_mut().as_mut() {
+                heard.push(ev.keystroke.key.clone());
+            }
             let m = &ev.keystroke.modifiers;
             let blocked = this.focus.is_focused(window) && this.text_keys_blocked(Instant::now());
             let card = card_key(&ev.keystroke).filter(|_| this.card_keys_live(window, cx) == Some(false));

@@ -776,11 +776,11 @@ fn i5_the_ports_work(cx: &mut TestAppContext) {
         warm(cx, &p);
         let gate = p.gate(cx);
         let from = gate.samples.borrow().len();
-        crate::page::APP_NS.with(|v| v.borrow_mut().clear());
+        crate::page::APP_NS.with(|v| *v.borrow_mut() = Some(Vec::new()));
         for _ in 0..1000 {
             app_frame(cx, p.view());
         }
-        let with_page = spread(crate::page::APP_NS.with(|v| v.borrow_mut().drain(..).collect()));
+        let with_page = spread(crate::page::APP_NS.with(|v| v.borrow_mut().take().unwrap_or_default()));
         let (own, total) = reuse_samples(&gate, from);
         let (o50, o99, omax, n) = spread(own);
         let (t50, t99, tmax, _) = spread(total);
@@ -790,11 +790,11 @@ fn i5_the_ports_work(cx: &mut TestAppContext) {
         press(cx, p.w(), crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1);
         assert_eq!(p.view().read_with(cx, |v, _| v.model.tabs.view()), Some(Kind::Usage), "Usage in the pane");
         warm(cx, &p);
-        crate::page::APP_NS.with(|v| v.borrow_mut().clear());
+        crate::page::APP_NS.with(|v| *v.borrow_mut() = Some(Vec::new()));
         for _ in 0..1000 {
             app_frame(cx, p.view());
         }
-        let with_usage = spread(crate::page::APP_NS.with(|v| v.borrow_mut().drain(..).collect()));
+        let with_usage = spread(crate::page::APP_NS.with(|v| v.borrow_mut().take().unwrap_or_default()));
         println!(
             "i5_app (block ports {ports}): own render+layout+prepaint with the page p50 {:.4} p99 {:.4} max {:.4} ms; with Usage p50 {:.4} p99 {:.4} max {:.4} ms; difference p50 {:+.4} p99 {:+.4} ms",
             with_page.0,
@@ -1337,7 +1337,9 @@ fn keys_a_prompts_keys_stop_at_the_page(cx: &mut TestAppContext) {
     let (p, _, _) = split_page(cx, "keys-prompt", Level::Reduced, BLOCKS);
     prompt(cx, p.w(), p.view());
     let yes = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
-    let heard_keys = |cx: &mut TestAppContext| p.view().read_with(cx, |v, _| v.keys_heard.borrow_mut().drain(..).collect::<Vec<_>>());
+    p.view().read_with(cx, |v, _| *v.keys_heard.borrow_mut() = Some(Vec::new()));
+    let heard_keys =
+        |cx: &mut TestAppContext| p.view().read_with(cx, |v, _| v.keys_heard.borrow_mut().replace(Vec::new()).unwrap_or_default());
     for at in [At::Field, At::Button(3), At::Page] {
         match at {
             At::Field => {

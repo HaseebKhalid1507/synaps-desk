@@ -1133,10 +1133,11 @@ impl Render for Popup {
 }
 
 // Tests: the app's view's render, layout and prepaint, each frame it
-// rendered (ns; agent pages' I5).
+// rendered (ns; agent pages' I5), while I5 holds a record here (`None`:
+// nothing kept, so no other test's heap grows by a frame's sample).
 #[cfg(test)]
 thread_local! {
-    pub(crate) static APP_NS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static APP_NS: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
 }
 
 /// Tests: `child`'s prepaint timed into [`APP_NS`] when `drew` moved across it.
@@ -1197,7 +1198,7 @@ impl Element for Stopwatch {
         self.child.prepaint(window, cx);
         let ns = t.elapsed().as_nanos() as u64;
         if (self.drew)() != before {
-            APP_NS.with(|v| v.borrow_mut().push(ns));
+            APP_NS.with(|v| v.borrow_mut().as_mut().map(|v| v.push(ns)));
         }
     }
 
