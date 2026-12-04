@@ -1295,9 +1295,7 @@ impl AppView {
     fn choice_shown(&self, c: Choose) -> Option<(String, crate::palettes::Raw)> {
         match c {
             Choose::Follow => Some(self.follow_read()),
-            Choose::Theme(name) => {
-                crate::palettes::THEMES.iter().position(|t| t.0 == name).map(|i| (name.to_string(), self.named_raw[i]))
-            }
+            Choose::Theme(name) => crate::palettes::THEMES.iter().position(|t| t.0 == name).map(|i| (name.to_string(), self.named_raw[i])),
             Choose::Kept => self.preview.as_ref().map(|pv| (pv.theme.clone(), pv.raw)),
             Choose::Accent(_) | Choose::Exact => None,
         }
