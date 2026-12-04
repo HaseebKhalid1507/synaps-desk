@@ -107,22 +107,25 @@ fn shot(cx: &mut HeadlessAppContext, w: AnyWindowHandle, name: &str) -> PathBuf 
     path
 }
 
+/// The bar's status as drawn, said with each still (checked by eye: the
+/// stills are evidence, the behaviour is `find_ui_tests`').
+fn status(cx: &mut HeadlessAppContext, view: &Entity<AppView>, name: &str) {
+    let n = cx.update(|cx| view.read(cx).panes.cur.search.status().to_string());
+    eprintln!("STATUS {name}: {n}");
+}
+
 #[test]
 fn find_stills() {
     let mut cx = app();
     let (w, view) = open(&mut cx);
-    find(&mut cx, w, &view, "frame", false);
-    let n = cx.update(|cx| view.read(cx).panes.cur.search.status().to_string());
-    // The first match from the view's place is current (not the first).
-    assert!(n.contains(" of 49") && !n.starts_with('?'), "{n}");
-    shot(&mut cx, w, "find-matches");
-    find(&mut cx, w, &view, "zebrafish", false);
-    assert_eq!(cx.update(|cx| view.read(cx).panes.cur.search.status().to_string()), "No results");
-    shot(&mut cx, w, "find-no-results");
-    find(&mut cx, w, &view, "frames/(", true);
-    assert_eq!(cx.update(|cx| view.read(cx).panes.cur.search.status().to_string()), "Invalid regex");
-    shot(&mut cx, w, "find-regex-error");
-    find(&mut cx, w, &view, "cpu_ticks=46", false);
-    assert_eq!(cx.update(|cx| view.read(cx).panes.cur.search.status().to_string()), "1 of 1");
-    shot(&mut cx, w, "find-in-collapsed-card");
+    for (name, query, regex) in [
+        ("find-matches", "frame", false),
+        ("find-no-results", "zebrafish", false),
+        ("find-regex-error", "frames/(", true),
+        ("find-in-collapsed-card", "cpu_ticks=46", false),
+    ] {
+        find(&mut cx, w, &view, query, regex);
+        status(&mut cx, &view, name);
+        shot(&mut cx, w, name);
+    }
 }
