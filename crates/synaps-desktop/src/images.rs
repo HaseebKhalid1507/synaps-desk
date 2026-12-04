@@ -1309,15 +1309,18 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Image `hash`'s source while this desk has it: kept, else in a
-    /// transcript's history (a row's).
+    /// Image `hash`'s source while this desk has it: kept, else in the
+    /// history (a row's) of a transcript that owns it: a session's in a
+    /// store, or one a tab left, in the tab cache until it goes from there
+    /// (Shady #155 R3-01). A worker's view owns no image: it is fed its
+    /// events, whose results are text previews, never a history.
     pub(crate) fn image_source(&self, hash: u64) -> Option<Arc<str>> {
         self.images.borrow().source(hash).or_else(|| {
-            self.model.lives.iter().flat_map(|l| l.transcript.items()).flat_map(|i| i.images.as_deref().unwrap_or_default()).find_map(|b| {
-                match &b.source {
-                    synaps_client::transcript::ImageSource::Base64 { data, hash: h, .. } if *h == hash => Some(data.clone()),
-                    _ => None,
-                }
+            let live = self.model.lives.iter().map(|l| &l.transcript);
+            let cached = self.tab_cache.values().map(|c| &c.transcript);
+            live.chain(cached).flat_map(|t| t.items()).flat_map(|i| i.images.as_deref().unwrap_or_default()).find_map(|b| match &b.source {
+                synaps_client::transcript::ImageSource::Base64 { data, hash: h, .. } if *h == hash => Some(data.clone()),
+                _ => None,
             })
         })
     }

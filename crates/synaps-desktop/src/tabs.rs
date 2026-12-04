@@ -1394,6 +1394,11 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
         self.map.get(k).map(|(v, _)| v)
     }
 
+    /// The entries, in no order, each left where it is.
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.map.values().map(|(v, _)| v)
+    }
+
     /// Take `k` out (it is on screen now).
     pub fn take(&mut self, k: &K) -> Option<V> {
         let (v, n) = self.map.remove(k)?;
