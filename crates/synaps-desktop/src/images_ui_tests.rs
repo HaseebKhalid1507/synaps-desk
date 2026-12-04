@@ -115,6 +115,19 @@ fn each_image_draws_at_its_aspect_under_its_card_or_message(cx: &mut TestAppCont
     assert_eq!((size(a), size(c)), (strip[0], strip[1]));
     assert_eq!((a.top(), a.size.height), (c.top(), c.size.height), "one strip");
     assert!(c.left() > a.right(), "side by side");
+    // Named by its path, else its tool (never its arguments), else attached.
+    let names: Vec<(String, String)> = view.read_with(cx, |v, _| {
+        v.panes
+            .cur
+            .rows
+            .iter()
+            .flat_map(|r| r.images.as_deref().unwrap_or_default())
+            .map(|s| (s.key.to_string(), s.name.to_string()))
+            .collect()
+    });
+    let name = |key: &str| names.iter().find(|(k, _)| k == key).map(|(_, n)| n.clone()).unwrap_or_default();
+    assert!(name("toolu_i1#0").ends_with("/docs/shots/dashboard-ref.png"), "{names:?}");
+    assert_eq!((name("toolu_i2#0"), name("toolu_i2#1"), name(&user_key())), ("screenshot".into(), "screenshot".into(), "attached".into()));
     // Retired before this desk saw it: one line, no frame.
     assert!(bounds(cx, w, "image-line toolu_i3#0".into()).is_some());
     assert!(bounds(cx, w, "image toolu_i3#0".into()).is_none() && bounds(cx, w, "image-wait toolu_i3#0".into()).is_none());
