@@ -225,6 +225,9 @@ pub(crate) fn chunk(
         }
         bytes += n.max(1);
         read.fetch_add(n, Ordering::Relaxed);
+        // Filled only full: a search stopped short of its room would find
+        // the same again, short, each time the bound's recovery tried.
+        debug_assert!(ended != find::Ended::Filled || out.len() >= *room, "filled at {} of {}", out.len(), *room);
         *room = room.saturating_sub(out.len());
         items.push((*ix, e.clone(), Arc::from(out)));
         match ended {

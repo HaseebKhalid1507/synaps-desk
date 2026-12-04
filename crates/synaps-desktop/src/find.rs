@@ -212,6 +212,20 @@ impl Matcher {
     /// word character touches is skipped and the search goes on from its
     /// next character. `budget` is checked before each try.
     pub(crate) fn find_all(&self, text: &str, from: usize, out: &mut Vec<Range<u32>>, room: usize, budget: &Budget) -> Ended {
+        self.find_outside(text, from, None, out, room, budget)
+    }
+
+    /// [`Self::find_all`], a match inside `skip` passed over: not counted,
+    /// it takes no room (filled means `room` kept).
+    fn find_outside(
+        &self,
+        text: &str,
+        from: usize,
+        skip: Option<&Range<u32>>,
+        out: &mut Vec<Range<u32>>,
+        room: usize,
+        budget: &Budget,
+    ) -> Ended {
         let mut at = from;
         while at <= text.len() {
             if let Err(end) = budget.check() {
@@ -225,6 +239,10 @@ impl Matcher {
             }
             if self.word && !whole(text, s, e) {
                 at = next_char(text, s);
+                continue;
+            }
+            if skip.is_some_and(|k| k.start as usize <= s && e <= k.end as usize) {
+                at = e;
                 continue;
             }
             out.push(s as u32..e as u32);
@@ -333,14 +351,9 @@ fn field_hits(
 ) -> Ended {
     scratch.clear();
     let text = e.fields[k].1.as_str();
-    let end = m.find_all(text, from, scratch, room, budget);
-    let skip = e.skip.as_ref().filter(|(f, _)| *f as usize == k).map(|(_, r)| r.clone());
-    for r in scratch.drain(..) {
-        if skip.as_ref().is_some_and(|s| s.start <= r.start && r.end <= s.end) {
-            continue;
-        }
-        out.push(Hit { field: k as u8, range: r });
-    }
+    let skip = e.skip.as_ref().filter(|(f, _)| *f as usize == k).map(|(_, r)| r);
+    let end = m.find_outside(text, from, skip, scratch, room, budget);
+    out.extend(scratch.drain(..).map(|r| Hit { field: k as u8, range: r }));
     end
 }
 
@@ -420,7 +433,12 @@ pub(crate) fn search_again(
         let was = old.fields.get(k).filter(|(s, _)| s == slot && same_skip).map(|(_, t)| t);
         let from = match was.and_then(|w| kept_before(m, w, text)) {
             Some(before) => {
-                out.extend(old_hits.iter().filter(|h| h.field as usize == k && h.range.start < before).take(left).cloned());
+                let mut kept = old_hits.iter().filter(|h| h.field as usize == k && h.range.start < before);
+                out.extend(kept.by_ref().take(left).cloned());
+                // Cut by the room: not all of them.
+                if kept.next().is_some() {
+                    return (Ended::Filled, read);
+                }
                 if before == u32::MAX {
                     continue;
                 }
