@@ -1383,9 +1383,10 @@ pub(crate) fn pass(fx: &Rc<Motion>, p: f32, mark: Hsla, ground: Hsla) -> AnyElem
     // painted over the frame). Deferred, it is not clipped by its
     // ancestors (GPUI's `deferred` draws with no content mask): none clips
     // the composer's edge (Shady #17 R3-L1).
-    deferred(div().absolute().left_0().right_0().bottom_0().h(px(1.)).debug_selector(|| "settle-pass".into()).child(line))
-        .with_priority(crate::beat::z::OVER)
-        .into_any_element()
+    crate::beat::over(
+        div().absolute().left_0().right_0().bottom_0().h(px(1.)).debug_selector(|| "settle-pass".into()).child(line),
+        crate::beat::z::OVER,
+    )
 }
 
 /// A rolling text (polish.md P5): `make(text)` as it is at rest; while it

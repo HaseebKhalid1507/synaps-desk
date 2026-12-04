@@ -713,6 +713,7 @@ impl AppView {
                 div().flex().flex_none().relative().top(px(dy)).child(match kind {
                     Kind::Settings => crate::views::gear(if on { p.you_bar } else { p.dim_ch }, None),
                     Kind::Usage => crate::views::bars_glyph(if on { p.you_bar } else { p.dim_ch }),
+                    Kind::Page => crate::views::page_glyph(if on { p.you_bar } else { p.dim_ch }),
                     Kind::Session | Kind::Worker => div()
                         .flex()
                         .flex_none()

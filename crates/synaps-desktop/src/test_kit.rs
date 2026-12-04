@@ -68,6 +68,8 @@ mod live_ui_tests;
 mod motion_owner_tests;
 #[path = "narrow_tests.rs"]
 mod narrow_tests;
+#[path = "page_gate_tests.rs"]
+mod page_gate_tests;
 #[path = "pane_cache_tests.rs"]
 mod pane_cache_tests;
 #[path = "rail_stats_tests.rs"]

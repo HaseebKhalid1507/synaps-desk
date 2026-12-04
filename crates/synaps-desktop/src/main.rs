@@ -103,6 +103,7 @@ mod notify;
 mod oplog;
 mod overlay;
 mod pace;
+mod page;
 mod palette;
 mod palettes;
 mod pane;

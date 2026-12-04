@@ -53,6 +53,10 @@ pub enum Kind {
     Usage,
     /// A worker of `session` ([`Tab::worker`]).
     Worker,
+    /// An agent's page (agent pages SPEC §6.1). R3 step 1: a stand-in
+    /// page only, its blocks fake ([`crate::page`]), opened by tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Page,
 }
 
 impl Kind {
@@ -62,6 +66,7 @@ impl Kind {
             Kind::Session | Kind::Worker => "",
             Kind::Settings => "Settings",
             Kind::Usage => "Usage",
+            Kind::Page => "Page",
         }
     }
 

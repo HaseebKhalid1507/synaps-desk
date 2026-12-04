@@ -2565,6 +2565,12 @@ pub struct AppView {
     /// in front (the dash poll waits while it is not).
     pub(crate) settings_pane: Entity<crate::views::ViewPane>,
     pub(crate) usage_pane: Entity<crate::views::ViewPane>,
+    /// A page tab's shell (agent pages R3 step 1: one stand-in page a
+    /// window, made as its tab first opens, [`AppView::open_page`]).
+    pub(crate) page: Option<Entity<crate::page::Shell>>,
+    /// Tests: the keys the AppView's own key-down listener heard.
+    #[cfg(test)]
+    pub(crate) keys_heard: RefCell<Vec<String>>,
     /// The right panel's LIVE section ([`crate::rail_stats`]): its view,
     /// drawn by the window's root (`None` until the window has one), the
     /// place the panel keeps for it, and its folds.
@@ -3358,6 +3364,9 @@ impl AppView {
             shown: Default::default(),
             settings_pane: i.settings_pane,
             usage_pane: i.usage_pane,
+            page: None,
+            #[cfg(test)]
+            keys_heard: RefCell::default(),
             rail_stats: None,
             stats_slot: Default::default(),
             stats_ui: Default::default(),
@@ -8581,7 +8590,7 @@ impl AppView {
         };
         let crate::menu::At::Point(pt) = m.at else { return None };
         let body = crate::menu::render("session-menu", m, p, AppView::session_menu_pick, |this, _| this.close_menu(), phase, &self.fx, cx);
-        Some(deferred(anchored().position(pt).snap_to_window_with_margin(px(8.)).child(body)).with_priority(crate::beat::z::MENU))
+        Some(crate::beat::over(anchored().position(pt).snap_to_window_with_margin(px(8.)).child(body), crate::beat::z::MENU))
     }
 
     /// The worker on screen as the composer foot says it: its state as its
@@ -10046,18 +10055,26 @@ impl AppView {
         // cover (no pointer gets to it).
         let closing = self.panes.flight.as_ref().is_some_and(|f| f.ghosts.contains(&self.panes.cur.id));
         let shown_view = view.filter(|k| *k != crate::tabs::Kind::Session).map(|k| {
-            self.view_width[crate::views::pane_slot(k)] = view_pane;
-            self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;
+            if k != crate::tabs::Kind::Page {
+                self.view_width[crate::views::pane_slot(k)] = view_pane;
+                self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;
+            }
             // Cached, unless a draw replayed the app's view since its last
             // frame (a beat's): GPUI would replay the pane by a record from
             // before it ([`crate::motion::Motion::pane_cache_holds`]).
-            let pane = AnyView::from(self.pane(k).clone());
-            let pane = if self.fx.pane_cache_holds() {
-                pane.cached(StyleRefinement::default().size_full()).into_any_element()
-            } else {
-                #[cfg(test)]
+            let keep = self.fx.pane_cache_holds();
+            #[cfg(test)]
+            if !keep {
                 self.fx.pane_uncached.set(self.fx.pane_uncached.get() + 1);
-                pane.into_any_element()
+            }
+            let pane = match (k, &self.page) {
+                // A page: its shell ([`crate::page`]), timed.
+                (crate::tabs::Kind::Page, Some(page)) => crate::page::slot(page, keep, cx),
+                (crate::tabs::Kind::Page, None) => div().into_any_element(),
+                _ => {
+                    let pane = AnyView::from(self.pane(k).clone());
+                    if keep { pane.cached(StyleRefinement::default().size_full()).into_any_element() } else { pane.into_any_element() }
+                }
             };
             if closing { pane } else { crate::views::apart(pane).into_any_element() }
         });
@@ -11575,6 +11592,8 @@ impl Render for AppView {
             // secret ([`AppView::text_keys_blocked`]). With a card's keys
             // live, Ctrl/Cmd+Enter answers yes and Esc no, once armed.
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                #[cfg(test)]
+                this.keys_heard.borrow_mut().push(ev.keystroke.key.clone());
                 let m = &ev.keystroke.modifiers;
                 let blocked = this.focus.is_focused(window) && this.text_keys_blocked(Instant::now());
                 let card = card_key(&ev.keystroke).filter(|_| this.card_keys_live(window, cx) == Some(false));
@@ -11703,7 +11722,7 @@ impl Render for AppView {
             .children(drop_layer.into_iter().map(crate::views::over_panes))
             .children(retired)
             .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
-                d.child(deferred(self.render_gear_menu(rail == Side::Strip, &p, cx)).with_priority(crate::beat::z::GEAR))
+                d.child(crate::beat::over(self.render_gear_menu(rail == Side::Strip, &p, cx), crate::beat::z::GEAR))
             })
             .children(self.render_menu_at_point(&p, cx))
             .children(self.render_session_menu(&p, cx))
