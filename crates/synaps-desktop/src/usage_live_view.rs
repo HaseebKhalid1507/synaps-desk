@@ -391,6 +391,10 @@ impl AppView {
             cx.background_executor().timer(left).await;
             let _ = this.update(cx, |v, cx| {
                 v.usage_tick = None;
+                #[cfg(test)]
+                {
+                    v.usage.tick_wakes += 1;
+                }
                 if v.visible_on_screen(Kind::Usage) {
                     // Live alone draws (its own view), never the page.
                     match v.usage_live.clone() {
@@ -402,6 +406,10 @@ impl AppView {
             });
         });
         self.usage_tick = Some((due, task));
+        #[cfg(test)]
+        {
+            self.usage.tick_arms += 1;
+        }
     }
 
     /// The band's parts: the caption in the margin, the note, and the

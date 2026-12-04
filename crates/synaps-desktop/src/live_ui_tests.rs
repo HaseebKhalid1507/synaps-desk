@@ -423,6 +423,110 @@ fn a_live_tick_draws_no_other_band(cx: &mut TestAppContext) {
     assert_eq!(bands2 - bands, 0, "no other band drawn in 5 s of Live's ticks");
 }
 
+/// Minimised, Usage its pane's tab, Live wakes for nothing and asks the
+/// store nothing (Shady #150 R2-01): at Full, every session ten minutes
+/// old (its age counts each second), and calm; every tape due (a miss on
+/// its backoff, the rest past two minutes). Two and a half minutes on: no
+/// timer, no wake, no draw of Live, no tape asked; a round landing late
+/// and a board landing arm nothing. Shown again: what is due asked at
+/// once, the timer armed once.
+#[gpui_kit::test]
+fn a_minimised_window_wakes_live_for_nothing(cx: &mut TestAppContext) {
+    for level in [Level::Full, Level::Reduced] {
+        let pg = usage_at(cx, &format!("live-minimised-{level:?}"), 1640., level);
+        let j = crate::demo::FLAKY.to_string();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        pg.view.update(cx, |v, cx| {
+            v.fx.pin_clock();
+            for s in v.model.sessions.iter_mut() {
+                s.created_at = crate::demo::rfc3339(now - 600);
+            }
+            v.views_changed(cx);
+        });
+        super::settle(cx, pg.w, 8);
+        let tick = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage_tick.is_some());
+        let at = |cx: &mut TestAppContext| {
+            pg.view.read_with(cx, |v, _| (v.usage.tapes_asked, v.usage.live_draws.get(), v.usage.tick_arms, v.usage.tick_wakes))
+        };
+        assert!(tick(cx), "{level:?}: shown, Live's next draw armed");
+        pg.view.update(cx, |v, cx| v.visibility_changed(false, cx));
+        assert!(!tick(cx), "{level:?}: minimised, no timer");
+        let missed = || Err::<std::sync::Arc<crate::usage::Tape>, String>("not in the store yet".into());
+        pg.view.update(cx, |v, _| {
+            for h in v.usage.tapes.values_mut() {
+                h.at = std::time::Instant::now() - std::time::Duration::from_secs(150);
+            }
+            let h = v.usage.tapes.get_mut(&j).expect("held");
+            (h.got, h.misses) = (Some(missed()), 1);
+        });
+        let (asked, drawn, arms, wakes) = at(cx);
+        let step = |cx: &mut TestAppContext, d: std::time::Duration| {
+            pg.view.update(cx, |v, _| v.fx.set_clock(v.fx.clock() + d));
+            cx.executor().advance_clock(d);
+            super::settle(cx, pg.w, 2);
+        };
+        for _ in 0..10 {
+            step(cx, std::time::Duration::from_millis(1010));
+        }
+        for _ in 0..3 {
+            step(cx, std::time::Duration::from_secs(47));
+        }
+        assert_eq!(at(cx), (asked, drawn, arms, wakes), "{level:?}: minimised 2.5 min: no tape asked, no draw, no arm, no wake");
+        // A round landing late, a board landing: kept, nothing armed or asked.
+        pg.view.update(cx, |v, cx| {
+            let ask = v.tape_ask();
+            v.land_tapes(ask, vec![(j.clone(), missed())], cx);
+        });
+        assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes[&j].misses), 2, "{level:?}: the late miss kept");
+        pg.view.update(cx, |v, cx| {
+            v.usage.tapes_caught_up = true;
+            v.usage_live_due(cx);
+        });
+        super::settle(cx, pg.w, 2);
+        assert!(!tick(cx), "{level:?}: a late round, a board: no timer");
+        let (a2, _, arms2, wakes2) = at(cx);
+        assert_eq!((a2, arms2, wakes2), (asked, arms, wakes), "{level:?}: a late round, a board: nothing asked or armed");
+        // Shown again: what is due asked, once; the timer armed, once.
+        pg.view.update(cx, |v, cx| v.visibility_changed(true, cx));
+        super::settle(cx, pg.w, 8);
+        let (a3, _, arms3, _) = at(cx);
+        assert_eq!(a3, asked + 1, "{level:?}: shown again, the tapes due asked at once");
+        assert_eq!(arms3, arms + 1, "{level:?}: shown again, armed once");
+        assert!(tick(cx), "{level:?}: shown again, Live's next draw armed");
+        assert!(!pg.view.read_with(cx, |v, _| v.usage.tapes_caught_up), "{level:?}: the board's ask serviced");
+    }
+}
+
+/// Usage behind another tab, a round of tapes landing late (Usage's hold
+/// kept: it is open on screen) is kept and arms no timer; Usage its
+/// pane's tab again, Live's next draw is armed once (Shady #150 R2-01).
+#[gpui_kit::test]
+fn a_late_tape_behind_another_tab_arms_nothing(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    let pg = usage(cx, "live-behind", 1640.);
+    let j = crate::demo::FLAKY.to_string();
+    let tick = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage_tick.is_some());
+    let arms = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage.tick_arms);
+    let ask = pg.view.update(cx, |v, _| {
+        v.usage.tapes_out = true;
+        v.tape_ask()
+    });
+    pg.view.update(cx, |v, cx| v.open_view(Kind::Settings, cx));
+    super::settle(cx, pg.w, 8);
+    assert!(pg.view.read_with(cx, |v, _| !v.visible_on_screen(Kind::Usage) && v.usage_ticket().is_some()), "behind Settings, held");
+    assert!(!tick(cx), "behind Settings: no timer");
+    let n = arms(cx);
+    pg.view.update(cx, |v, cx| v.land_tapes(ask, vec![(j.clone(), Err("not in the store yet".into()))], cx));
+    super::settle(cx, pg.w, 8);
+    assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes[&j].misses), 1, "the late miss kept");
+    assert!(!tick(cx), "a late round behind another tab: no timer");
+    assert_eq!(arms(cx), n, "a late round behind another tab: nothing armed");
+    pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    super::settle(cx, pg.w, 8);
+    assert!(tick(cx), "shown again: Live's next draw armed");
+    assert_eq!(arms(cx), n + 1, "shown again: armed once");
+}
+
 /// A tape the store didn't have, or had nothing of, is asked again on its
 /// own backoff, though the session sent nothing more; one held a while is
 /// asked again however still the session; REFRESH asks every tape again

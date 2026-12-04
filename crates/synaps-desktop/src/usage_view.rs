@@ -138,6 +138,11 @@ pub(crate) struct UsageUi {
     pub band_draws: std::cell::Cell<u64>,
     #[cfg(test)]
     pub live_draws: std::cell::Cell<u64>,
+    /// Tests: Live's timer armed, and woken.
+    #[cfg(test)]
+    pub tick_arms: u64,
+    #[cfg(test)]
+    pub tick_wakes: u64,
 }
 
 impl UsageUi {
@@ -185,6 +190,10 @@ impl UsageUi {
             band_draws: Default::default(),
             #[cfg(test)]
             live_draws: Default::default(),
+            #[cfg(test)]
+            tick_arms: 0,
+            #[cfg(test)]
+            tick_wakes: 0,
         }
     }
 
