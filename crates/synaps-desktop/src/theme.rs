@@ -2084,11 +2084,14 @@ pub(crate) mod test_home {
             std::fs::write(outside.join(to).join("kept"), "kept").expect("what it holds");
         }
         kept.push("outside".to_string());
+        // Each made or skipped on its own (Shady #154 R2: one made and the
+        // other not is no failure).
         let named = format!("{NAME}{dead}-3");
-        let linked = link_dir(&outside.join("named"), &tmp.join(&named)) && link_dir(&outside.join("inner"), &killed_home.join("out"));
-        if linked {
+        let named_linked = link_dir(&outside.join("named"), &tmp.join(&named));
+        if named_linked {
             kept.push(named.clone());
         }
+        link_dir(&outside.join("inner"), &killed_home.join("out"));
         kept.sort();
 
         let (mut next, mut lines) = child(&tmp, "pass");
@@ -2096,7 +2099,7 @@ pub(crate) mod test_home {
         assert!(next.wait().expect("it exits").success(), "the next child passed");
         assert!(!next_home.exists(), "the next: its home removed as it exited");
         assert_eq!(names(&tmp), kept, "the next process swept the exited's homes (the killed one's, its numbered one, the failed one's)");
-        if linked {
+        if named_linked {
             let link = std::fs::symlink_metadata(tmp.join(&named)).expect("the link named as a home");
             assert!(link.file_type().is_symlink(), "the link named as a home: still a link");
         }
