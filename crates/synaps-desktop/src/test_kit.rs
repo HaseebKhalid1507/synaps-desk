@@ -38,6 +38,8 @@ mod drafts_ui_tests;
 mod effect_tests;
 #[path = "entry_tests.rs"]
 mod entry_tests;
+#[path = "find_ui_tests.rs"]
+mod find_ui_tests;
 #[path = "frame_clock_tests.rs"]
 mod frame_clock_tests;
 #[path = "gate_clock_tests.rs"]

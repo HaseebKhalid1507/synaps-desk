@@ -1,0 +1,223 @@
+//! Find's search ([`super`]): the query's toggles, matches on character
+//! boundaries, the bound, a title counted once, the incremental search of
+//! an entry that grew, the steps round the ends, and the bar's count.
+
+use std::sync::Arc;
+
+use gpui_kit::SharedString;
+
+use super::{Entry, Found, Hit, Hits, Matcher, Opts, Query, Slot, compile, search_again, search_entry, status};
+
+fn q(text: &str, o: Opts) -> Arc<Matcher> {
+    match compile(text, o) {
+        Query::Ok(m) => m,
+        other => panic!("{text:?}: {other:?}"),
+    }
+}
+
+fn all(m: &Matcher, t: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    m.find_all(t, 0, &mut out, usize::MAX);
+    out.iter().map(|r| (r.start as usize, r.end as usize)).collect()
+}
+
+const PLAIN: Opts = Opts { case: false, word: false, regex: false };
+const CASE: Opts = Opts { case: true, word: false, regex: false };
+const WORD: Opts = Opts { case: false, word: true, regex: false };
+const REGEX: Opts = Opts { case: false, word: false, regex: true };
+
+fn entry(id: u64, fields: &[(Slot, &str)]) -> Entry {
+    Entry { id, fields: fields.iter().map(|(s, t)| (*s, SharedString::from(t.to_string()))).collect(), skip: None }
+}
+
+#[test]
+fn nothing_typed_searches_nothing_and_a_bad_regex_says_why_in_a_line() {
+    assert!(matches!(compile("", PLAIN), Query::Empty));
+    assert!(matches!(compile("", REGEX), Query::Empty));
+    let Query::Bad(why) = compile("zebra(fish", REGEX) else { panic!("an unclosed group compiles") };
+    assert!(!why.is_empty() && !why.contains('\n') && why.len() < 80, "{why:?}");
+    assert!(why.contains("unclosed"), "{why:?}");
+    // The same text, literal, is just text.
+    assert_eq!(all(&q("zebra(fish", PLAIN), "a zebra(fish b"), vec![(2, 12)]);
+    assert_eq!(all(&q(".*", PLAIN), "a.*b ab"), vec![(1, 3)]);
+}
+
+#[test]
+fn case_is_ignored_unless_asked() {
+    let t = "Zebrafish zebrafish ZEBRAFISH zebrafishes";
+    assert_eq!(all(&q("zebrafish", PLAIN), t).len(), 4);
+    assert_eq!(all(&q("zebrafish", CASE), t), vec![(10, 19), (30, 39)]);
+    assert_eq!(all(&q("ZEBRA", CASE), t), vec![(20, 25)]);
+}
+
+#[test]
+fn whole_word_skips_a_match_inside_a_word_and_finds_the_next() {
+    let t = "foofoo foo_bar foo, (foo) xfoo foo";
+    assert_eq!(all(&q("foo", WORD), t), vec![(15, 18), (21, 24), (31, 34)]);
+    // A match a letter touches only on one side is no word either.
+    assert_eq!(all(&q("foo", WORD), "foox foo"), vec![(5, 8)]);
+    // Letters past ASCII are letters.
+    assert_eq!(all(&q("na", WORD), "naïve na"), vec![(7, 9)]);
+    // With regex: the same rule over each match.
+    assert_eq!(all(&q("f.o", Opts { word: true, ..REGEX }), "foo xfoo fao"), vec![(0, 3), (9, 12)]);
+}
+
+#[test]
+fn a_regex_anchors_lines_and_never_matches_nothing() {
+    assert_eq!(all(&q("^ab", REGEX), "ab\nxab\nab"), vec![(0, 2), (7, 9)]);
+    assert_eq!(all(&q("x*", REGEX), "axxb x"), vec![(1, 3), (5, 6)]);
+    assert_eq!(all(&q("\\d+", REGEX), "a1 22 333"), vec![(1, 2), (3, 5), (6, 9)]);
+}
+
+#[test]
+fn matches_land_on_character_boundaries() {
+    let t = "héllo wörld WÖRLD ö";
+    for (s, e) in all(&q("ö", PLAIN), t) {
+        assert!(t.is_char_boundary(s) && t.is_char_boundary(e), "{s}..{e}");
+        assert_eq!(t[s..e].to_lowercase(), "ö");
+    }
+    assert_eq!(all(&q("ö", PLAIN), t).len(), 3);
+    // An empty match past a wide character steps a whole character.
+    assert_eq!(all(&q("(?:)", REGEX), "öö"), vec![]);
+}
+
+#[test]
+fn the_search_stops_at_its_room() {
+    let m = q("a", PLAIN);
+    let mut out = Vec::new();
+    assert!(m.find_all("aaaa", 0, &mut out, 2));
+    assert_eq!(out.len(), 2);
+    let e = entry(1, &[(Slot::Title, "aaa"), (Slot::Out, "aaa")]);
+    let mut hits = Vec::new();
+    assert!(search_entry(&m, &e, &mut hits, 4));
+    assert_eq!(hits.len(), 4);
+    assert_eq!(hits[3], Hit { field: 1, range: 0..1 });
+    let mut hits = Vec::new();
+    assert!(!search_entry(&m, &e, &mut hits, 7));
+    assert_eq!(hits.len(), 6);
+}
+
+#[test]
+fn a_title_the_input_holds_is_counted_once() {
+    let mut e =
+        entry(1, &[(Slot::Title, "cargo test -p relay"), (Slot::Input, "{\"command\":\"cargo test -p relay\"}"), (Slot::Out, "ok")]);
+    e.skip = Some((1, 12..31));
+    let mut hits = Vec::new();
+    search_entry(&q("cargo", PLAIN), &e, &mut hits, usize::MAX);
+    assert_eq!(hits, vec![Hit { field: 0, range: 0..5 }]);
+    let mut hits = Vec::new();
+    search_entry(&q("command", PLAIN), &e, &mut hits, usize::MAX);
+    assert_eq!(hits, vec![Hit { field: 1, range: 2..9 }]);
+}
+
+#[test]
+fn an_entry_that_grew_is_searched_from_its_last_line_and_finds_what_a_whole_search_finds() {
+    let m = q("delta", PLAIN);
+    let old = entry(7, &[(Slot::Body, "alpha delta\ngamma de")]);
+    let new = entry(7, &[(Slot::Body, "alpha delta\ngamma delta delta\nepsilon delta")]);
+    let mut was = Vec::new();
+    search_entry(&m, &old, &mut was, usize::MAX);
+    assert_eq!(was.len(), 1);
+    let (mut again, mut whole) = (Vec::new(), Vec::new());
+    let (full, read) = search_again(&m, &old, &was, &new, &mut again, usize::MAX);
+    search_entry(&m, &new, &mut whole, usize::MAX);
+    assert!(!full);
+    assert_eq!(again, whole);
+    assert_eq!(again.len(), 4);
+    // Read from the old last line's start: not the first line again.
+    assert_eq!(read, new.fields[0].1.len() - "alpha delta\n".len());
+}
+
+#[test]
+fn a_word_the_stream_cut_is_judged_again_whole() {
+    let m = q("foo", WORD);
+    let old = entry(1, &[(Slot::Body, "x foo")]);
+    let new = entry(1, &[(Slot::Body, "x foobar")]);
+    let mut was = Vec::new();
+    search_entry(&m, &old, &mut was, usize::MAX);
+    assert_eq!(was.len(), 1);
+    let mut again = Vec::new();
+    search_again(&m, &old, &was, &new, &mut again, usize::MAX);
+    assert!(again.is_empty(), "{again:?}");
+}
+
+#[test]
+fn a_regex_entry_that_grew_is_searched_whole() {
+    let m = q("a\\s+b", REGEX);
+    let old = entry(1, &[(Slot::Body, "x\ny a")]);
+    let new = entry(1, &[(Slot::Body, "x\ny a\nb")]);
+    let mut was = Vec::new();
+    search_entry(&m, &old, &mut was, usize::MAX);
+    let mut again = Vec::new();
+    let (_, read) = search_again(&m, &old, &was, &new, &mut again, usize::MAX);
+    assert_eq!(read, new.fields[0].1.len());
+    assert_eq!(again, vec![Hit { field: 0, range: 4..7 }]);
+}
+
+#[test]
+fn the_same_strings_keep_their_matches_unread() {
+    let m = q("o", PLAIN);
+    let old = entry(1, &[(Slot::Title, "foo"), (Slot::Out, "bob")]);
+    let new = Entry { id: 1, fields: old.fields.clone(), skip: None };
+    assert!(old.same(&new));
+    // Equal text in another allocation is not the same string.
+    assert!(!old.same(&entry(1, &[(Slot::Title, "foo"), (Slot::Out, "bob")])));
+    let mut was = Vec::new();
+    search_entry(&m, &old, &mut was, usize::MAX);
+    let mut again = Vec::new();
+    let (_, read) = search_again(&m, &old, &was, &new, &mut again, usize::MAX);
+    assert_eq!((read, again), (0, was));
+}
+
+fn hits(per: &[usize]) -> Hits {
+    let mut h = Hits {
+        per: per.iter().map(|&n| Found::Done((0..n as u32).map(|k| Hit { field: 0, range: k * 4..k * 4 + 2 }).collect())).collect(),
+        ..Default::default()
+    };
+    h.recount();
+    h
+}
+
+#[test]
+fn steps_go_round_both_ways_over_entries_with_none() {
+    let h = hits(&[0, 2, 0, 1, 0]);
+    assert_eq!(h.total, 3);
+    assert_eq!(h.first_from(0, 0), Some((1, 0)));
+    assert_eq!(h.step((1, 0), true, false), Some((1, 1)));
+    assert_eq!(h.step((1, 1), true, false), Some((3, 0)));
+    assert_eq!(h.step((3, 0), true, false), Some((1, 0)), "round the end");
+    assert_eq!(h.step((1, 0), true, true), Some((3, 0)), "round the start");
+    assert_eq!(h.step((3, 0), true, true), Some((1, 1)));
+    assert_eq!([(1, 0), (1, 1), (3, 0)].map(|at| h.ordinal(at)), [0, 1, 2]);
+    // From a place no hit is at (its hit went): the next is the one there.
+    assert_eq!(h.step((1, 1), false, false), Some((1, 1)));
+    assert_eq!(h.step((1, 1), false, true), Some((1, 0)));
+    assert_eq!(h.step((2, 0), false, true), Some((1, 1)));
+    assert_eq!(hits(&[0, 0]).step((0, 0), false, false), None);
+    // One entry's matches go round to its own first and last.
+    let one = hits(&[0, 2]);
+    assert_eq!(one.step((1, 1), true, false), Some((1, 0)));
+    assert_eq!(one.step((1, 0), true, true), Some((1, 1)));
+}
+
+#[test]
+fn a_mark_is_found_again_by_its_place_in_its_entry() {
+    let h = hits(&[3]);
+    let corpus = vec![Arc::new(entry(9, &[(Slot::Body, "aa  aa  aa")]))];
+    let m = h.mark(&corpus, (0, 2)).expect("a mark");
+    assert_eq!((m.id, m.field, m.start), (9, 0, 8));
+    assert_eq!(h.locate(0, m), Ok((0, 2)));
+    assert_eq!(h.locate(0, super::Mark { start: 5, ..m }), Err((0, 2)));
+}
+
+#[test]
+fn the_count_reads_as_the_bar_says_it() {
+    let ok = compile("x", PLAIN);
+    assert_eq!(status(&ok, 17, false, Some(2), false).as_ref(), "3 of 17");
+    assert_eq!(status(&ok, 17, false, None, false).as_ref(), "? of 17");
+    assert_eq!(status(&ok, 10_000, true, Some(0), false).as_ref(), "1 of 10000+");
+    assert_eq!(status(&ok, 0, false, None, false).as_ref(), "No results");
+    assert_eq!(status(&ok, 0, false, None, true).as_ref(), "Searching…");
+    assert_eq!(status(&compile("(", REGEX), 0, false, None, false).as_ref(), "Invalid regex");
+    assert_eq!(status(&compile("", PLAIN), 0, false, None, false).as_ref(), "");
+}

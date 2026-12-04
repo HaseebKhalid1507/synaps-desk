@@ -77,6 +77,8 @@ mod drafts;
 mod events;
 mod favourites;
 mod files;
+mod find;
+mod find_view;
 mod fit;
 mod fonts;
 mod forms;

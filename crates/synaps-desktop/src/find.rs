@@ -1,0 +1,331 @@
+//! Find in a pane (Ctrl+F; Cmd+F on macOS): the query, its search over
+//! the transcript the pane shows, and where the matches are.
+//!
+//! The search reads the model, never the rendered rows (the list is
+//! virtual: most rows are never laid out). A pane's transcript becomes a
+//! corpus of [`Entry`]s, one an item, each the strings its row shows
+//! ([`Slot`]): a message's or a note's text, a call's title, input and
+//! output, a worker's name, task and result. They are the rows' own
+//! `SharedString`s, so taking the corpus copies no text but a call's
+//! input. The search runs off the UI thread over entries in chunks
+//! ([`CHUNK_BYTES`]), cancellable between entries, and stops at
+//! [`MAX_HITS`]. While text streams in, only the entries that changed are
+//! searched again, and in one that grew by an append only its last line
+//! on ([`search_again`]).
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::SharedString;
+
+/// Past this many matches the search stops, and the count says so
+/// (`9 of 10000+`): bounded however large the transcript.
+pub(crate) const MAX_HITS: usize = 10_000;
+
+/// The search hands its matches back after about this much text.
+pub(crate) const CHUNK_BYTES: usize = 256 * 1024;
+
+/// While text streams in, the entries that changed are searched again at
+/// most this often.
+pub(crate) const STREAM_WAIT: Duration = Duration::from_millis(150);
+
+/// The query's toggles: match case, whole word, regular expression.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Opts {
+    pub case: bool,
+    pub word: bool,
+    pub regex: bool,
+}
+
+/// A toggle of [`Opts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Toggle {
+    Case,
+    Word,
+    Regex,
+}
+
+impl Opts {
+    pub(crate) fn flip(&mut self, t: Toggle) {
+        match t {
+            Toggle::Case => self.case = !self.case,
+            Toggle::Word => self.word = !self.word,
+            Toggle::Regex => self.regex = !self.regex,
+        }
+    }
+
+    pub(crate) fn get(&self, t: Toggle) -> bool {
+        match t {
+            Toggle::Case => self.case,
+            Toggle::Word => self.word,
+            Toggle::Regex => self.regex,
+        }
+    }
+}
+
+/// A compiled query.
+#[derive(Debug)]
+pub(crate) struct Matcher {
+    re: regex::Regex,
+    word: bool,
+    /// No match crosses a line end (a literal query: the field is one
+    /// line), so an entry that grew is searched again from its last line.
+    lines: bool,
+}
+
+/// The query as the bar has it.
+#[derive(Clone, Debug)]
+pub(crate) enum Query {
+    /// Nothing typed: no search, no count.
+    Empty,
+    /// A regular expression that doesn't compile: the bar says so, quietly.
+    Bad(SharedString),
+    Ok(Arc<Matcher>),
+}
+
+impl Query {
+    pub(crate) fn matcher(&self) -> Option<&Arc<Matcher>> {
+        match self {
+            Query::Ok(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+/// `text` with `opts`, compiled.
+pub(crate) fn compile(text: &str, opts: Opts) -> Query {
+    let _ = (text, opts, why, regex::escape);
+    Query::Empty
+}
+
+/// A compile error in one short line: its last line (`error: unclosed
+/// group`), not the caret picture over the pattern.
+fn why(e: &regex::Error) -> String {
+    let s = e.to_string();
+    let line = s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("invalid").trim();
+    line.strip_prefix("error: ").unwrap_or(line).to_string()
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The match `s..e` of `text` stands alone: no word character touches it.
+fn whole(text: &str, s: usize, e: usize) -> bool {
+    !text[..s].chars().next_back().is_some_and(word_char) && !text[e..].chars().next().is_some_and(word_char)
+}
+
+/// The next character boundary after `i` (past the end: `len + 1`).
+fn next_char(text: &str, i: usize) -> usize {
+    text[i..].chars().next().map_or(text.len() + 1, |c| i + c.len_utf8())
+}
+
+impl Matcher {
+    /// Every match in `text` from byte `from` on, pushed to `out` until it
+    /// holds `room`: whether it filled. Empty matches are skipped; with
+    /// whole word, a match a word character touches is skipped and the
+    /// search goes on from its next character.
+    pub(crate) fn find_all(&self, text: &str, from: usize, out: &mut Vec<Range<u32>>, room: usize) -> bool {
+        let _ = (text, from, out, room, &self.re, self.word, self.lines, whole, next_char);
+        false
+    }
+}
+
+/// What a string of an entry is, as its row draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Slot {
+    /// A message's, thinking's or note's text (a command's answer: its
+    /// command, then its lines).
+    Body,
+    /// A call's title, as its row shows it.
+    Title,
+    /// A call's input, whole: drawn at the top of its body while it holds
+    /// the current match.
+    Input,
+    /// A call's output as its body shows it.
+    Out,
+    /// Line `n` of a call's body drawn line by line (a diff, a read's
+    /// numbered lines).
+    Line(u16),
+    /// A worker's name, task and result on its spawn row.
+    Name,
+    Task,
+    Result,
+}
+
+impl Slot {
+    /// A match here is only seen with the row's body open.
+    pub(crate) fn in_body(self) -> bool {
+        matches!(self, Slot::Input | Slot::Out | Slot::Line(_))
+    }
+}
+
+/// One item's strings, in the order its row draws them.
+#[derive(Debug, Default)]
+pub(crate) struct Entry {
+    pub id: u64,
+    pub fields: Vec<(Slot, SharedString)>,
+    /// Matches inside this range of this field are not counted: the input
+    /// holds the title there, and the title's match is the one shown.
+    pub skip: Option<(u8, Range<u32>)>,
+}
+
+impl Entry {
+    pub(crate) fn bytes(&self) -> usize {
+        self.fields.iter().map(|(_, s)| s.len()).sum()
+    }
+
+    /// The same strings as `other` (the same allocations): nothing to
+    /// search again.
+    pub(crate) fn same(&self, other: &Entry) -> bool {
+        self.id == other.id
+            && self.skip == other.skip
+            && self.fields.len() == other.fields.len()
+            && self.fields.iter().zip(&other.fields).all(|((a, x), (b, y))| a == b && same_str(x, y))
+    }
+
+    pub(crate) fn field(&self, slot: Slot) -> Option<(u8, &SharedString)> {
+        self.fields.iter().position(|(s, _)| *s == slot).map(|k| (k as u8, &self.fields[k].1))
+    }
+}
+
+/// One string, by identity: the same allocation and length.
+pub(crate) fn same_str(a: &SharedString, b: &SharedString) -> bool {
+    a.as_ptr() == b.as_ptr() && a.len() == b.len()
+}
+
+/// A match: field `field` of its entry, bytes `range` of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Hit {
+    pub field: u8,
+    pub range: Range<u32>,
+}
+
+/// Where a match is, by identity: what stays put when entries around it
+/// change (an item's index moves when the oldest are dropped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub id: u64,
+    pub field: u8,
+    pub start: u32,
+}
+
+fn field_hits(m: &Matcher, e: &Entry, k: usize, from: usize, out: &mut Vec<Hit>, room: usize, scratch: &mut Vec<Range<u32>>) -> bool {
+    scratch.clear();
+    let text = e.fields[k].1.as_str();
+    let full = m.find_all(text, from, scratch, room);
+    let skip = e.skip.as_ref().filter(|(f, _)| *f as usize == k).map(|(_, r)| r.clone());
+    for r in scratch.drain(..) {
+        if skip.as_ref().is_some_and(|s| s.start <= r.start && r.end <= s.end) {
+            continue;
+        }
+        out.push(Hit { field: k as u8, range: r });
+    }
+    full
+}
+
+/// Every match in `e`, in its fields' order, at most `room`: whether it
+/// filled.
+pub(crate) fn search_entry(m: &Matcher, e: &Entry, out: &mut Vec<Hit>, room: usize) -> bool {
+    let _ = (m, e, out, room, field_hits);
+    false
+}
+
+/// [`search_entry`] for `new`, which was `old` with `old_hits`: a field
+/// that is the same string keeps its matches; one that grew by an append
+/// (a reply streaming in) keeps those before its old last line and is
+/// searched from there on, when no match can cross a line end. Returns
+/// whether it filled, and the bytes it read (the test's measure).
+pub(crate) fn search_again(m: &Matcher, old: &Entry, old_hits: &[Hit], new: &Entry, out: &mut Vec<Hit>, room: usize) -> (bool, usize) {
+    let _ = (m, old, old_hits, new, out, room);
+    (false, 0)
+}
+
+/// An entry's matches: searched, or waiting for the search (showing
+/// what it had, while that still fits its text).
+#[derive(Clone, Debug)]
+pub(crate) enum Found {
+    Done(Arc<[Hit]>),
+    Pending { was: Option<(Arc<Entry>, Arc<[Hit]>)> },
+}
+
+impl Found {
+    pub(crate) fn none() -> Self {
+        Found::Done(Arc::from([]))
+    }
+
+    /// The matches drawn and counted now.
+    pub(crate) fn hits(&self) -> &[Hit] {
+        match self {
+            Found::Done(h) => h,
+            Found::Pending { was: Some((_, h)) } => h,
+            Found::Pending { was: None } => &[],
+        }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        matches!(self, Found::Pending { .. })
+    }
+}
+
+/// The matches of a corpus, entry by entry, and the current one.
+#[derive(Debug, Default)]
+pub(crate) struct Hits {
+    pub per: Vec<Found>,
+    pub total: usize,
+    /// [`MAX_HITS`] reached: the search stopped there.
+    pub capped: bool,
+}
+
+impl Hits {
+    pub(crate) fn recount(&mut self) {
+        self.total = self.per.iter().map(|f| f.hits().len()).sum();
+    }
+
+    /// The hit at `(entry, k)` as a mark.
+    pub(crate) fn mark(&self, corpus: &[Arc<Entry>], at: (usize, usize)) -> Option<Mark> {
+        let _ = (corpus, at);
+        None
+    }
+
+    /// Where `mark` is: its entry, and its hit there, or (`Err`) the place
+    /// a hit at it would take (it went: the text changed under it).
+    pub(crate) fn locate(&self, entry: usize, mark: Mark) -> Result<(usize, usize), (usize, usize)> {
+        let hits = self.per.get(entry).map_or(&[][..], Found::hits);
+        let key = |h: &Hit| (h.field, h.range.start);
+        match hits.binary_search_by(|h| key(h).cmp(&(mark.field, mark.start))) {
+            Ok(k) => Ok((entry, k)),
+            Err(k) => Err((entry, k)),
+        }
+    }
+
+    /// The first hit at or after `(entry, k)`, going round past the end.
+    pub(crate) fn first_from(&self, entry: usize, k: usize) -> Option<(usize, usize)> {
+        let _ = (entry, k);
+        None
+    }
+
+    /// The hit after `at` (or, `back`, before it), going round. `exact`:
+    /// `at` is a hit; else it is the place one would take.
+    pub(crate) fn step(&self, at: (usize, usize), exact: bool, back: bool) -> Option<(usize, usize)> {
+        let _ = (at, exact, back);
+        None
+    }
+
+    /// The 0-based place of hit `(entry, k)` among all of them.
+    pub(crate) fn ordinal(&self, at: (usize, usize)) -> usize {
+        self.per[..at.0].iter().map(|f| f.hits().len()).sum::<usize>() + at.1
+    }
+}
+
+/// The bar's count: `3 of 17`, `? of 17` (no current match), `No
+/// results`; `10000+` past the bound.
+pub(crate) fn status(query: &Query, total: usize, capped: bool, ordinal: Option<usize>, searching: bool) -> SharedString {
+    let _ = (query, total, capped, ordinal, searching);
+    SharedString::default()
+}
+
+#[cfg(test)]
+#[path = "find_tests.rs"]
+mod tests;

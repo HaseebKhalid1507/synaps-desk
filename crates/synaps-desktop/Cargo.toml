@@ -40,6 +40,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # The key a card's remembered choice is kept by (`src/recall.rs`): already in
 # the tree through cards-spec, the same version.
 sha2 = "0.10"
+# Find in a pane's regular expressions (`src/find.rs`): already in the tree
+# through the kit and GPUI, the same version.
+regex = "1.13"
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the

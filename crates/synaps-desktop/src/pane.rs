@@ -379,6 +379,9 @@ pub struct Pane {
     /// What the window holds of the pane acted on, while another one is
     /// ([`Parked`]).
     pub(crate) parked: Parked,
+    /// Its find (Ctrl+F): its bar, query and matches
+    /// ([`crate::find_view`]). Its own, through its tab switches.
+    pub(crate) search: crate::find_view::PaneFind,
     /// Its rectangle in the centre, as last laid out (split panes).
     pub(crate) rect: Cell<crate::split::Rect>,
     /// Its rectangle as the layout's flight lands (split.md §10; at rest,
@@ -616,6 +619,7 @@ impl Pane {
             cancel_tick: None,
             _subs: subs,
             parked: Default::default(),
+            search: Default::default(),
             rect: Cell::new(crate::split::Rect { x: 0., y: 0., w: 0., h: 0. }),
             land: Cell::new(crate::split::Rect { x: 0., y: 0., w: 0., h: 0. }),
             foot: Cell::new(f32::NAN),
@@ -1065,6 +1069,7 @@ impl crate::app::AppView {
                 || p.allow_all_focus.is_focused(window)
                 || p.ask.focus.as_ref().is_some_and(|f| f.is_focused(window))
                 || p.walk.holds(window)
+                || p.search.holds(window, cx)
                 || (view_field && tabs.view() == Some(crate::tabs::Kind::Settings))
                 || (usage_field && tabs.view() == Some(crate::tabs::Kind::Usage));
             if has {
@@ -2235,6 +2240,38 @@ async fn film3b2(view: &WeakEntity<crate::app::AppView>, cx: &mut AsyncWindowCon
 /// Step 6's film (`SYNAPS_DESK_PANES=film6`): the tab menu's pane items,
 /// each opened by its tab and picked from it: a second tab moved to a new
 /// pane, the new pane's tab split down, then Close pane, twice.
+/// `findstills`: find's bar for its stills (`builds/find/jade/still.sh`
+/// shoots each a second after its mark): `frame`, its matches lit; then
+/// `zebrafish`, none; then regex on, `frames/(`, an invalid one; then
+/// regex off, `cpu_ticks=46`, in a call's output inside a folded run.
+async fn find_stills(view: &WeakEntity<crate::app::AppView>, cx: &mut AsyncWindowContext, ex: &BackgroundExecutor, t0: Instant) {
+    let mark = |what: &str| eprintln!("PANES {what} {:.3}", t0.elapsed().as_secs_f64());
+    let sleep = |s: f64| ex.timer(std::time::Duration::from_secs_f64(s));
+    for (name, query, regex) in [
+        ("find-matches", "frame", false),
+        ("find-no-results", "zebrafish", false),
+        ("find-regex-error", "frames/(", true),
+        ("find-in-collapsed-card", "cpu_ticks=46", false),
+    ] {
+        let _ = view.update_in(cx, |v, window, cx| {
+            if !v.panes.cur.search.open {
+                v.find_open(window, cx);
+            }
+            if v.panes.cur.search.opts.regex != regex {
+                v.find_flip(crate::find::Toggle::Regex, cx);
+            }
+            if let Some(i) = v.panes.cur.search.input.clone() {
+                i.update(cx, |i, cx| i.set_value(query.to_string(), window, cx));
+            }
+            v.find_requery(cx);
+            cx.notify();
+        });
+        mark(name);
+        sleep(3.0).await;
+    }
+    mark("find-done");
+}
+
 async fn film6(view: &WeakEntity<crate::app::AppView>, cx: &mut AsyncWindowContext, ex: &BackgroundExecutor, t0: Instant) {
     use crate::app::{SessionAct, SessionAt};
     let mark = |what: &str| eprintln!("PANES {what} {:.3}", t0.elapsed().as_secs_f64());
@@ -2448,7 +2485,8 @@ async fn film_wide(view: &WeakEntity<crate::app::AppView>, cx: &mut AsyncWindowC
 /// then a split, and it folds and unfolds again; then the second pane
 /// closes (#54: the right panel comes back with it). `filmtails`: the
 /// 2-panel settle (the right panel tied to the rail) and two splits closed
-/// mid-flight (riding the right panel; on their own spring).
+/// mid-flight (riding the right panel; on their own spring). `findstills`:
+/// find's bar, four queries a few seconds apart ([`find_stills`]).
 pub(crate) fn pane_script(view: &Entity<crate::app::AppView>, how: String, window: &mut Window, cx: &mut App) {
     use crate::app::AppView;
     use crate::split::Side;
@@ -2504,6 +2542,11 @@ pub(crate) fn pane_script(view: &Entity<crate::app::AppView>, how: String, windo
             if how == "film4" || how == "film4b" {
                 sleep(5.0).await;
                 film4(&view, cx, &ex, t0, how == "film4b").await;
+                return;
+            }
+            if how == "findstills" {
+                sleep(2.5).await;
+                find_stills(&view, cx, &ex, t0).await;
                 return;
             }
             if how == "filmarrive" {
