@@ -203,6 +203,9 @@ impl AppView {
             let (session, _) = self.session_tab_label(t);
             return (format!("{} · {session}", w.name).into(), false);
         }
+        if t.kind == Kind::Image {
+            return (t.label.clone().into(), false);
+        }
         if t.kind != Kind::Session {
             return (t.kind.label().into(), false);
         }
@@ -713,6 +716,13 @@ impl AppView {
                 div().flex().flex_none().relative().top(px(dy)).child(match kind {
                     Kind::Settings => crate::views::gear(if on { p.you_bar } else { p.dim_ch }, None),
                     Kind::Usage => crate::views::bars_glyph(if on { p.you_bar } else { p.dim_ch }),
+                    // An image: a frame's shape, square.
+                    Kind::Image => div()
+                        .flex_none()
+                        .w(px(11.))
+                        .h(px(8.))
+                        .bg(if on { p.you_bar } else { p.dim_ch })
+                        .debug_selector(|| format!("tab {id} glyph")),
                     Kind::Session | Kind::Worker => div()
                         .flex()
                         .flex_none()

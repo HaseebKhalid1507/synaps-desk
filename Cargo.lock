@@ -6626,6 +6626,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-platform",
+ "image",
  "libc",
  "log",
  "regex",

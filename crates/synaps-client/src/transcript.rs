@@ -293,6 +293,161 @@ pub fn tool_result_outcome(block: &Value) -> ToolOutcome {
     tool_outcome(&result_text(block.get("content").unwrap_or(&Value::Null)), is_error)
 }
 
+/// The words the daemon leaves where it retired an image by history
+/// retention (agent-engine `runtime/image_retention.rs` `OMITTED`), exactly.
+pub const IMAGE_RETIRED: &str = "[Image omitted from this request by history retention. Re-read the file if needed.]";
+
+/// The words it leaves for a history image it could not send within its
+/// image limits (`runtime/image_limits.rs` `UNSENDABLE`), exactly.
+pub const IMAGE_UNSENDABLE: &str = "[Image omitted: it could not be sent within the image limits. Re-export it as a static PNG or JPEG at most 2000 pixels per side and attach or read it again if it is still needed.]";
+
+/// How a `read` of an image says it (agent-engine `tools/read.rs`
+/// `image_output`, its first block and its result's text): `Image: <path>
+/// (<w>x<h>, <mime>, <n> KB)`.
+pub const READ_IMAGE: &str = "Image: ";
+
+/// An image a row shows (synaps-desk images): a tool result's (a `read`
+/// of a PNG, JPEG, GIF or WebP) or a user message's (pasted, attached).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageBlock {
+    /// Which image it is, the same after the daemon retires it: its call's
+    /// id and its place among that result's images (`toolu_1#0`); a user
+    /// message's, its conversation, its message's place in the history, a
+    /// hash of its words, and its own place (`<journal>@12:1a2b3c4d#0`).
+    pub key: Arc<str>,
+    pub source: ImageSource,
+}
+
+/// Where an image's bytes are.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// In the history: its base64 as sent, its `media_type` as said (never
+    /// trusted: the bytes say what they are), and a hash of the base64
+    /// ([`image_hash`]), the same image read twice the same.
+    Base64 { data: Arc<str>, media_type: Arc<str>, hash: u64 },
+    /// A URL source: shown as text, never fetched.
+    Url(Arc<str>),
+    /// No image in its place: why ([`Gone`]). `was`: the hash of the image
+    /// this transcript last saw in that place, if the last thing it saw
+    /// there was one and the daemon's words (or a read's summary) say it
+    /// went; a UI may show that image, and only that one.
+    Gone { why: Gone, was: Option<u64> },
+}
+
+/// Why an image is not in the history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// The daemon retired it by history retention ([`IMAGE_RETIRED`]).
+    Retired,
+    /// It could not be sent within the daemon's image limits
+    /// ([`IMAGE_UNSENDABLE`]).
+    Unsendable,
+    /// A read's summary says it read one, and its result has no image.
+    Missing,
+    /// A base64 source with no data.
+    NoData,
+    /// A source of a kind this client does not read: its `type`, cut to
+    /// [`GONE_KIND_MAX`] characters, controls dropped.
+    Unsupported(Arc<str>),
+}
+
+/// The most of an unsupported source's `type` kept ([`Gone::Unsupported`]).
+pub const GONE_KIND_MAX: usize = 32;
+
+/// Its base64 by its size, never its text.
+impl std::fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImageSource::Base64 { data, media_type, hash } => write!(f, "Base64({media_type}, {} chars, {hash:016x})", data.len()),
+            ImageSource::Url(u) => write!(f, "Url({u})"),
+            ImageSource::Gone { why, was } => write!(f, "Gone({why:?}, was {was:016x?})"),
+        }
+    }
+}
+
+impl ImageBlock {
+    /// Its base64's bytes (what a row's images hold).
+    pub fn bytes(&self) -> usize {
+        match &self.source {
+            ImageSource::Base64 { data, .. } => data.len(),
+            ImageSource::Url(u) => u.len(),
+            ImageSource::Gone { why: Gone::Unsupported(k), .. } => k.len(),
+            ImageSource::Gone { .. } => 0,
+        }
+    }
+}
+
+/// A 64-bit hash of `s` (8 bytes a step, then its length): a few ms for the
+/// largest image a `read` sends (3.5 MB, 4.7 MB of base64), done once as
+/// it is folded.
+pub fn image_hash(s: &str) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let b = s.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let (chunks, rest) = b.as_chunks::<8>();
+    for c in chunks {
+        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(K).rotate_left(29);
+    }
+    for &x in rest {
+        h = (h ^ u64::from(x)).wrapping_mul(K);
+    }
+    (h ^ b.len() as u64).wrapping_mul(K) ^ (h >> 31)
+}
+
+/// An `image` block's source ([`ImageSource`]), `None`: not an image block.
+fn image_source(b: &Value) -> Option<ImageSource> {
+    if b.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let src = b.get("source").unwrap_or(&Value::Null);
+    let field = |k: &str| src.get(k).and_then(Value::as_str);
+    let gone = |why| ImageSource::Gone { why, was: None };
+    Some(match field("type") {
+        Some("base64") => match field("data") {
+            Some(d) => {
+                ImageSource::Base64 { data: Arc::from(d), media_type: Arc::from(field("media_type").unwrap_or("")), hash: image_hash(d) }
+            }
+            None => gone(Gone::NoData),
+        },
+        Some("url") => field("url").map_or(gone(Gone::NoData), |u| ImageSource::Url(Arc::from(u))),
+        kind => {
+            let kind: String = kind.unwrap_or("none").chars().filter(|c| !c.is_control()).take(GONE_KIND_MAX).collect();
+            gone(Gone::Unsupported(Arc::from(kind)))
+        }
+    })
+}
+
+/// A text block that is exactly the daemon's words for an image it left
+/// out ([`IMAGE_RETIRED`], [`IMAGE_UNSENDABLE`]): why. Any other text,
+/// however it starts, is text.
+fn omitted_image(b: &Value) -> Option<Gone> {
+    if b.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    match b.get("text").and_then(Value::as_str)? {
+        IMAGE_RETIRED => Some(Gone::Retired),
+        IMAGE_UNSENDABLE => Some(Gone::Unsendable),
+        _ => None,
+    }
+}
+
+/// The images of a block list, in order (an image, or the daemon's words
+/// for one it left out, takes the next place), each keyed `<key>#<n>`.
+fn images_of(blocks: &[Value], key: &str) -> Option<Arc<[ImageBlock]>> {
+    let out: Vec<ImageBlock> = blocks
+        .iter()
+        .filter_map(|b| image_source(b).or_else(|| omitted_image(b).map(|why| ImageSource::Gone { why, was: None })))
+        .enumerate()
+        .map(|(n, source)| ImageBlock { key: Arc::from(format!("{key}#{n}")), source })
+        .collect();
+    (!out.is_empty()).then(|| out.into())
+}
+
+/// The most image places a transcript remembers the last image of
+/// ([`Transcript::image_seen`]): past it, it forgets them all (an image
+/// gone then shows as unavailable, never as another).
+const IMAGES_SEEN_MAX: usize = 4096;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolCall {
     pub tool_id: String,
@@ -369,6 +524,10 @@ pub struct Item {
     /// [`crate::blocks::Drawn::committed`]): its row keeps it, so no board
     /// keeps or publishes it again.
     fate: Option<crate::blocks::Fate>,
+    /// The images it shows (synaps-desk images): a call's result's, a user
+    /// message's, from the history. A live call has none until its round's
+    /// history lands (the live result is a text preview). Part of `rev`.
+    pub images: Option<Arc<[ImageBlock]>>,
 }
 
 impl Item {
@@ -536,6 +695,19 @@ pub struct Transcript {
     /// the daemon writes after one ([`COMPACTION_ACKS`]), is not drawn
     /// either.
     after_summary: bool,
+    /// The history index of the message being folded (a user message's
+    /// images are keyed by it).
+    fold_at: usize,
+    /// The hash of the image last seen in each image place (by key), while
+    /// the last thing seen there was an image: what an image gone from it
+    /// was ([`ImageSource::Gone`]'s `was`). Any other source there (a URL,
+    /// an unsupported one) forgets it. A whole history folded again keeps
+    /// only the places it still has (Shady #155 R2-03); a conversation
+    /// cleared or resumed here forgets them all.
+    image_seen: HashMap<Arc<str>, u64>,
+    /// While a whole history is folded again: the places remembered before
+    /// it (those it still has are remembered again; the rest are not).
+    image_before: Option<HashMap<Arc<str>, u64>>,
     /// The agent cards' fold over the history folded so far
     /// ([`crate::cards`]).
     cards: crate::cards::HistoryCards,
@@ -1155,6 +1327,7 @@ impl Transcript {
                 kept_input: None,
                 seq: [0; 2],
                 fate: None,
+                images: None,
             },
         );
         self.mark(ix);
@@ -1363,6 +1536,7 @@ impl Transcript {
                 && o.event == it.event
                 && o.card == it.card
                 && o.blocks == it.blocks
+                && o.images == it.images
             {
                 it.rev = o.rev;
             }
@@ -1501,7 +1675,8 @@ impl Transcript {
     fn append_history(&mut self, messages: &[Value]) {
         let (notes, mut reuse) = self.take_rows(self.history_end);
         let notes = self.hold_events(notes, messages);
-        for m in messages {
+        for (i, m) in messages.iter().enumerate() {
+            self.fold_at = self.history_len + i;
             self.fold_message(m, &mut reuse);
         }
         self.history_len += messages.len();
@@ -1543,7 +1718,11 @@ impl Transcript {
         if swapped {
             notes.retain(|n| n.anchor == Some(usize::MAX));
         }
+        // Only the image places this history still has are remembered.
+        let before = std::mem::take(&mut self.image_seen);
+        self.image_before = (before.len() <= IMAGES_SEEN_MAX).then_some(before);
         self.fold_with_notes(messages, notes, &mut reuse);
+        self.image_before = None;
         self.response_start = None;
         if !self.busy {
             self.settle();
@@ -1571,6 +1750,7 @@ impl Transcript {
             while let Some(n) = notes.next_if(|n| n.anchor.unwrap_or(0) <= i) {
                 self.push_note(n, i);
             }
+            self.fold_at = i;
             self.fold_message(m, reuse);
         }
         for n in notes.chain(std::mem::take(&mut self.held)) {
@@ -1996,6 +2176,27 @@ impl Transcript {
                 self.push(ItemKind::Assistant, s.clone(), None, false, reuse);
             }
             (_, Value::Array(blocks)) => {
+                // A user message's own images (pasted, attached; the daemon's
+                // word for one it retired is one too, not text): on its row.
+                // A message of tool results has its images in them.
+                let first = self.items.len();
+                let results = blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
+                // Keyed by its conversation, its message's place and its
+                // words: another message in that place (a rewind, a
+                // compaction) is another image's place.
+                let images = (role == "user" && !results)
+                    .then(|| {
+                        let conv = if self.journal_id.is_empty() { self.session_id.as_deref().unwrap_or("") } else { &self.journal_id };
+                        let words: String = blocks
+                            .iter()
+                            .filter(|b| omitted_image(b).is_none())
+                            .filter_map(|b| b.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        images_of(blocks, &format!("{conv}@{}:{:08x}", self.fold_at, image_hash(&words) as u32))
+                    })
+                    .flatten()
+                    .map(|i| self.remember_images(i));
                 let mut text = String::new();
                 let flush = |this: &mut Self, text: &mut String, reuse: &mut Reuse| {
                     if !text.trim().is_empty() {
@@ -2011,6 +2212,7 @@ impl Transcript {
                             flush(self, &mut text, reuse);
                             self.fold_event(b.get("text").and_then(Value::as_str).unwrap_or(""), reuse);
                         }
+                        "text" if images.is_some() && omitted_image(b).is_some() => {}
                         "text" => {
                             if !text.is_empty() {
                                 text.push_str("\n\n");
@@ -2053,6 +2255,17 @@ impl Transcript {
                                     t.result = preview(&result);
                                     t.tail = tail(&result);
                                 }
+                                let read = self.items[ix].tool.as_ref().is_some_and(|t| t.name == "read");
+                                let images = match b.get("content").and_then(Value::as_array).and_then(|c| images_of(c, id)) {
+                                    // A read's image the history does not have (its
+                                    // summary says there was one): missing.
+                                    None if read && result.starts_with(READ_IMAGE) => Some(Arc::from([ImageBlock {
+                                        key: Arc::from(format!("{id}#0")),
+                                        source: ImageSource::Gone { why: Gone::Missing, was: None },
+                                    }])),
+                                    images => images,
+                                };
+                                self.items[ix].images = images.map(|i| self.remember_images(i));
                                 self.touch(ix);
                             }
                         }
@@ -2060,9 +2273,44 @@ impl Transcript {
                     }
                 }
                 flush(self, &mut text, reuse);
+                if let Some(images) = images {
+                    // Its last row, else a row of its own (an image alone).
+                    let ix = match self.items[first..].iter().rposition(|i| i.kind == ItemKind::User) {
+                        Some(at) => first + at,
+                        None => self.push(ItemKind::User, String::new(), None, false, reuse),
+                    };
+                    self.items[ix].images = Some(images);
+                }
             }
             _ => {}
         }
+    }
+
+    /// A row's images, each place's last image remembered: an image there
+    /// is; a source of another kind forgets it; one gone (retired, left
+    /// out, missing) was the image last seen there, if any.
+    fn remember_images(&mut self, images: Arc<[ImageBlock]>) -> Arc<[ImageBlock]> {
+        if self.image_seen.len() > IMAGES_SEEN_MAX {
+            self.image_seen.clear();
+        }
+        let mut out = images.to_vec();
+        for b in &mut out {
+            match &mut b.source {
+                ImageSource::Base64 { hash, .. } => {
+                    self.image_seen.insert(b.key.clone(), *hash);
+                }
+                ImageSource::Gone { why: Gone::Retired | Gone::Unsendable | Gone::Missing, was } => {
+                    *was = self.image_seen.get(&b.key).or_else(|| self.image_before.as_ref()?.get(&b.key)).copied();
+                    if let Some(h) = *was {
+                        self.image_seen.insert(b.key.clone(), h);
+                    }
+                }
+                ImageSource::Gone { .. } | ImageSource::Url(_) => {
+                    self.image_seen.remove(&b.key);
+                }
+            }
+        }
+        out.into()
     }
 
     fn live_tail(&self, kind: ItemKind) -> Option<usize> {
@@ -2323,6 +2571,8 @@ impl Transcript {
             SessionEvent::Ended { reason } => self.notice(ItemKind::Notice, format!("session ended ({reason})")),
             SessionEvent::Cleared { session_id } => {
                 self.drop_held();
+                // Another conversation: no image place carries over.
+                self.image_seen.clear();
                 self.journal_id.clone_from(session_id);
                 // Clearing an empty conversation changes nothing: its digest
                 // matches, no replacement follows to consume the flag, and
@@ -2333,6 +2583,7 @@ impl Transcript {
             SessionEvent::Resumed { new_id, clamp_notice, .. } => {
                 self.swap_pending = true;
                 self.drop_held();
+                self.image_seen.clear();
                 self.swapped = true;
                 self.journal_id.clone_from(new_id);
                 self.notice(ItemKind::Notice, format!("resumed {new_id}"));

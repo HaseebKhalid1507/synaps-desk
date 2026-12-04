@@ -92,11 +92,13 @@ mod handback_view;
 #[cfg(test)]
 #[path = "../../synaps-client/tests/heap/mod.rs"]
 mod heap;
+mod images;
 mod lease;
 mod live;
 mod lock;
 mod mem;
 mod menu;
+mod meter;
 mod model;
 mod model_list;
 mod motion;
@@ -161,6 +163,7 @@ mod turns;
 #[cfg(test)]
 mod ui_tests;
 mod usage;
+mod usage_fx;
 mod usage_live;
 mod usage_live_view;
 mod usage_view;

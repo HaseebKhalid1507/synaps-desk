@@ -747,16 +747,25 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
             if opts.motion {
                 // The app's own frames and the beat layer's (a beat that
                 // repaints only the layer is not an app frame), and how late
-                // the layer's wakes fired (its worst since the last read).
-                let counts = |cx: &mut AsyncWindowContext| {
+                // the layer's wakes fired (its worst since the last read);
+                // the dial's and the meter's layer paints and their time.
+                type Counts = (u64, u64, crate::motion::Lag, (u64, u64, u64), (u64, u64, u64));
+                let counts = |cx: &mut AsyncWindowContext| -> Counts {
                     view.update(cx, |v, _| {
                         let lag = v.fx.lag.get();
                         v.fx.lag.set(crate::motion::Lag { worst_us: 0, ..lag });
-                        (v.fx.frames(), v.fx.layer_paints.get(), lag)
+                        let (worst, mworst) = (v.fx.dial_worst_ns.replace(0), v.fx.meter_worst_ns.replace(0));
+                        (
+                            v.fx.frames(),
+                            v.fx.layer_paints.get(),
+                            lag,
+                            (v.fx.dial_paints.get(), v.fx.dial_ns.get(), worst),
+                            (v.fx.meter_paints.get(), v.fx.meter_ns.get(), mworst),
+                        )
                     })
                     .unwrap_or_default()
                 };
-                let stats = |cx: &mut AsyncWindowContext, t0: Instant, t1: Instant, c0: u64, f0: (u64, u64, crate::motion::Lag)| {
+                let stats = |cx: &mut AsyncWindowContext, t0: Instant, t1: Instant, c0: u64, f0: Counts| {
                     let cpu = cpu_ns().saturating_sub(c0) as f64 / 1e6;
                     let f1 = counts(cx);
                     let mut v = view
@@ -780,6 +789,17 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                     v["layer_late_ms_mean"] = json!((wakes > 0).then(|| round((f1.2.late_us - f0.2.late_us) as f64 / wakes as f64 / 1e3, 3)));
                     v["layer_late_ms_worst"] = json!(round(f1.2.worst_us as f64 / 1e3, 3));
                     v["layer_skips"] = json!(f1.2.skips - f0.2.skips);
+                    // The dial's paints on the layer (the NOW section's
+                    // speedometer): how many, and their CPU time, mean and worst.
+                    let dials = f1.3.0 - f0.3.0;
+                    v["dial_paints"] = json!(dials);
+                    v["dial_paint_us_mean"] = json!((dials > 0).then(|| round((f1.3.1 - f0.3.1) as f64 / dials as f64 / 1e3, 1)));
+                    v["dial_paint_us_worst"] = json!(round(f1.3.2 as f64 / 1e3, 1));
+                    // The CONTEXT meter's moving cells on the layer, the same.
+                    let meters = f1.4.0 - f0.4.0;
+                    v["meter_paints"] = json!(meters);
+                    v["meter_paint_us_mean"] = json!((meters > 0).then(|| round((f1.4.1 - f0.4.1) as f64 / meters as f64 / 1e3, 1)));
+                    v["meter_paint_us_worst"] = json!(round(f1.4.2 as f64 / 1e3, 1));
                     v
                 };
                 out["spinner"] = json!(crate::spinner::style().key());
@@ -826,6 +846,91 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                     sleep(3.).await;
                     out["boards_published"] = json!(published);
                     out["after_last_glow_3s"] = stats(cx, t0, Instant::now(), c0, f0);
+                    println!("{out}");
+                    let _ = cx.update(|_, cx| cx.quit());
+                    return;
+                }
+                // `SYNAPS_BENCH_IMAGES=N` (synaps-desk images): a session of N
+                // reads of images (the fixtures' four screenshots and a photo,
+                // each its own: bytes after its end), each its own turn, a
+                // reply under it. At its top, once what is there is decoded:
+                // 3 s at rest (presents and app frames: none expected); 6 s
+                // scrolling down at 900 px/s (each image decodes as it nears
+                // the view); 4 s back up over what was decoded; 3 s at rest.
+                // Draw times, frames over budget, CPU, RSS. With
+                // `SYNAPS_BENCH_IMAGES_SAME=1` (Shady #155 P2-01): the five
+                // images the same bytes each time, and every other result a
+                // strip of its own and the one before: one image at two sizes
+                // on screen at once (decoded once each; at rest, nothing).
+                if let Some(n) = std::env::var("SYNAPS_BENCH_IMAGES").ok().and_then(|s| s.parse::<usize>().ok()) {
+                    let shots: [(&[u8], (u32, u32), &str); 5] = [
+                        (include_bytes!("../fixtures/images/shot-0.png"), (1280, 720), "png"),
+                        (include_bytes!("../fixtures/images/shot-1.png"), (1440, 900), "png"),
+                        (include_bytes!("../fixtures/images/shot-2.png"), (960, 600), "png"),
+                        (include_bytes!("../fixtures/images/shot-3.png"), (1920, 1080), "png"),
+                        (include_bytes!("../fixtures/images/photo-4.jpg"), (1280, 720), "jpeg"),
+                    ];
+                    let same = std::env::var("SYNAPS_BENCH_IMAGES_SAME").as_deref() == Ok("1");
+                    let mut rng = synthetic::Rng::new(41);
+                    let mut msgs = Vec::new();
+                    for i in 0..n {
+                        let (bytes, (w, h), kind) = shots[i % shots.len()];
+                        let mut bytes = bytes.to_vec();
+                        if !same {
+                            bytes.extend((i as u32).to_le_bytes());
+                        }
+                        let (id, path) = (format!("toolu_b{i}"), format!("/home/you/work/shots/shot-{i}.{kind}"));
+                        let summary = format!("Image: {path} ({w}x{h}, image/{kind}, {} KB)", bytes.len().div_ceil(1024));
+                        msgs.push(json!({"role": "user", "content": format!("Shot {i}: what is off in this one?")}));
+                        msgs.push(json!({"role": "assistant", "content": [{"type": "text", "text": synthetic::answer(&mut rng)},
+                            {"type": "tool_use", "id": id, "name": "read", "input": {"path": path}}]}));
+                        let image = |bytes: &[u8], kind: &str| {
+                            json!({"type": "image", "source": {"type": "base64", "media_type": format!("image/{kind}"), "data": crate::images::b64_encode(bytes)}})
+                        };
+                        let mut content = vec![json!({"type": "text", "text": summary}), image(&bytes, kind)];
+                        if same && i % 2 == 1 {
+                            let (before, _, k) = shots[(i - 1) % shots.len()];
+                            content.push(image(before, k));
+                        }
+                        msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": content}]}));
+                        msgs.push(json!({"role": "assistant", "content": synthetic::answer(&mut rng)}));
+                    }
+                    let _ = upd(cx, &|v, _| {
+                        v.model.local_session(v.panes.cur.live, "bench");
+                        v.model.lives[v.panes.cur.live].transcript.apply_history(&dated(msgs.clone()));
+                        v.sync_list();
+                        v.panes.cur.list.set_follow_mode(FollowMode::Normal);
+                        v.panes.cur.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                    });
+                    sleep(2.).await;
+                    let mut out = json!({"bench": "images", "images": n, "same": same});
+                    let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
+                    sleep(3.).await;
+                    out["rest_top_3s"] = stats(cx, t0, Instant::now(), c0, f0);
+                    for (name, speed, secs) in [("scroll_down_6s", 900f32, 6.), ("scroll_up_4s", -900., 4.)] {
+                        let _ = upd(cx, &move |v, _| v.bench.as_mut().unwrap().scroll = Some((Instant::now(), speed)));
+                        let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
+                        sleep(secs).await;
+                        out[name] = stats(cx, t0, Instant::now(), c0, f0);
+                        let _ = upd(cx, &|v, _| v.bench.as_mut().unwrap().scroll = None);
+                    }
+                    sleep(1.).await;
+                    let (t0, c0, f0) = (Instant::now(), cpu_ns(), counts(cx));
+                    sleep(3.).await;
+                    out["rest_end_3s"] = stats(cx, t0, Instant::now(), c0, f0);
+                    // What the store holds: decoded inline bytes (under its
+                    // cap), the viewer's (none open), sources kept, decodes
+                    // asked in all.
+                    let held = view
+                        .update(cx, |v, _| {
+                            let s = v.images.borrow();
+                            let (thumb, full, kept, flying) = s.sizes();
+                            json!({"decoded_bytes": thumb, "viewer_bytes": full, "kept_source_bytes": kept, "in_flight": flying,
+                                "decodes": s.asked, "cap_bytes": crate::images::THUMB_BYTES})
+                        })
+                        .unwrap_or(Value::Null);
+                    out["store"] = held;
+                    out["mem_end"] = mem::sample();
                     println!("{out}");
                     let _ = cx.update(|_, cx| cx.quit());
                     return;

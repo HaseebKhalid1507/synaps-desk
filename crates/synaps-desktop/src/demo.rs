@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use synaps_client::protocol::{DaemonFrame, SessionMeta, decode_event, decode_frame};
 use synaps_client::{AttachMode, CatalogCursor, Event, synthetic};
 
-const CWD: &str = "/home/you/work/relay-gateway";
+pub(crate) const CWD: &str = "/home/you/work/relay-gateway";
 /// The session `--offline` opens: it waits on a tool-call confirmation.
 pub(crate) const SID: &str = "20261113-041207-a1f0";
 /// A parked session whose turns are over: runs that fold (one with a
@@ -45,6 +45,12 @@ pub(crate) const BLOCKS: &str = "20261126-093000-bk01";
 /// group ([`synaps_client::synthetic::rail_history`]): `--offline
 /// --session 20261127-090000-rl01`; listed with `SYNAPS_DEMO_BLOCKS=1`.
 pub(crate) const RAIL: &str = "20261127-090000-rl01";
+/// A session whose agent read images (synaps-desk images): a screenshot
+/// the user attached, a read's, a strip of two from one result, one the
+/// daemon retired before this desk saw it ([`images_history`]):
+/// `--offline --session 20261204-014800-im01` (stills); listed with
+/// `SYNAPS_DEMO_IMAGES=1`.
+pub(crate) const IMAGES: &str = "20261204-014800-im01";
 /// Tests: another session of [`BLOCKS`]' shape, its block ids and files the
 /// same, its edit's text not (what one session's pane state must never
 /// show for another's).
@@ -160,6 +166,10 @@ fn sessions(now: i64, settled: bool) -> Vec<SessionMeta> {
             "lifecycle": "live", "messages": 13, "cost_usd": 2.31, "state_since": ago(3), "created_at": ago(25)}));
         rows.push(json!({"id": RAIL, "name": "relay-rail", "title": "Keep the plan in the rail", "model": opus, "cwd": CWD,
             "lifecycle": "live", "messages": 6, "cost_usd": 0.84, "state_since": ago(2), "created_at": ago(12)}));
+    }
+    if std::env::var("SYNAPS_DEMO_IMAGES").as_deref() == Ok("1") {
+        rows.push(json!({"id": IMAGES, "name": "dash-layout", "title": "Fix the dashboard's card grid", "model": opus, "cwd": CWD,
+            "lifecycle": "live", "messages": 9, "cost_usd": 0.42, "state_since": ago(4), "created_at": ago(18)}));
     }
     rows.into_iter().filter_map(|r| serde_json::from_value(r).ok()).collect()
 }
@@ -662,6 +672,9 @@ pub fn attach(id: &str, attach_seq: u64) -> Vec<Event> {
     if id == RAIL {
         return attach_asks(attach_seq, RAIL, synaps_client::synthetic::rail_history(), "Keep the plan in the rail");
     }
+    if id == IMAGES {
+        return attach_asks(attach_seq, IMAGES, images_history(), "Fix the dashboard's card grid");
+    }
     #[cfg(test)]
     if id == BLOCKS_TWIN {
         let twin = serde_json::to_string(&synaps_client::synthetic::blocks_history())
@@ -983,6 +996,83 @@ fn ask_open() -> Vec<Value> {
     out
 }
 
+/// A picture of a dashboard, `w` × `h` (any size from 1 × 1), as a PNG:
+/// flat panels (so it compresses as a screenshot does), its grid and
+/// accent by `seed`; too small for its cards, its ground.
+pub(crate) fn picture(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    let hues: [[u8; 3]; 4] = [[94, 129, 172], [163, 190, 140], [208, 135, 112], [180, 142, 173]];
+    let acc = hues[seed as usize % hues.len()];
+    let cols = 2 + seed % 3;
+    let (bar, side, pad) = (h / 12, w / 6, (w / 64).max(4));
+    let card_w = w.saturating_sub(side + pad * (cols + 1)) / cols;
+    let card_h = h.saturating_sub(bar + pad * 3) / 2;
+    let img = image::RgbaImage::from_fn(w, h, |x, y| {
+        let px = |c: [u8; 3]| image::Rgba([c[0], c[1], c[2], 255]);
+        if y < bar {
+            return px([46, 52, 64]);
+        }
+        if x < side {
+            let item = (y - bar) / (h / 14).max(1);
+            return if item == 1 && x > pad && x + pad < side { px(acc) } else { px([59, 66, 82]) };
+        }
+        let (cx, cy) = (x - side, y - bar);
+        let (ci, ri) = (cx.saturating_sub(pad) / (card_w + pad), cy.saturating_sub(pad) / (card_h + pad));
+        let (ix, iy) = (cx.saturating_sub(pad) % (card_w + pad), cy.saturating_sub(pad) % (card_h + pad));
+        if cx < pad || cy < pad || ci >= cols || ri >= 2 || ix >= card_w || iy >= card_h {
+            return px([36, 41, 51]);
+        }
+        // A chart in each card: a wave in the accent, the rest the card.
+        let t = ix as f32 / card_w.max(1) as f32;
+        let wave = (0.5 + 0.35 * ((t * 6.3 * (1. + ci as f32 * 0.5)) + ri as f32 + seed as f32).sin()) * card_h as f32;
+        if (iy as f32 - wave).abs() < 2. {
+            px(acc)
+        } else if iy > card_h - card_h / 6 {
+            px([67, 76, 94])
+        } else {
+            px([46, 52, 64])
+        }
+    });
+    let mut out = Vec::new();
+    let _ = image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png);
+    out
+}
+
+/// An `image` block of `png`.
+pub(crate) fn image_block(png: &[u8]) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": crate::images::b64_encode(png)}})
+}
+
+/// A `read` of the image `png` (`w` × `h`) at `path`, as the engine
+/// sends it: its call, then its result (the summary, the image).
+pub(crate) fn read_image(id: &str, path: &str, w: u32, h: u32, png: &[u8]) -> (Value, Value) {
+    let call = json!({"type": "tool_use", "id": id, "name": "read", "input": {"path": path}});
+    let summary = format!("Image: {path} ({w}x{h}, image/png, {} KB)", png.len().div_ceil(1024));
+    let result = json!({"type": "tool_result", "tool_use_id": id, "content": [{"type": "text", "text": summary}, image_block(png)]});
+    (call, result)
+}
+
+/// [`IMAGES`]' history.
+pub(crate) fn images_history() -> Vec<Value> {
+    let shot = picture(960, 600, 1);
+    let mut out = vec![json!({"role": "user", "content": [image_block(&shot),
+        {"type": "text", "text": "The dashboard's cards overlap at this width. Screenshot attached."}]})];
+    let (call, result) = read_image("toolu_i1", &format!("{CWD}/docs/shots/dashboard-ref.png"), 1280, 720, &picture(1280, 720, 2));
+    out.push(json!({"role": "assistant", "content": [{"type": "text", "text": "Reading the reference shot first."}, call]}));
+    out.push(json!({"role": "user", "content": [result]}));
+    out.push(json!({"role": "assistant", "content": [{"type": "text", "text": "And both breakpoints side by side."},
+        {"type": "tool_use", "id": "toolu_i2", "name": "screenshot", "input": {"url": "http://localhost:5173/dash", "widths": [760, 1280]}}]}));
+    out.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_i2", "content": [
+        {"type": "text", "text": "2 screenshots"}, image_block(&picture(760, 900, 3)), image_block(&picture(1280, 800, 0))]}]}));
+    out.push(json!({"role": "assistant", "content": [{"type": "text", "text": "An older capture, for comparison."},
+        {"type": "tool_use", "id": "toolu_i3", "name": "read", "input": {"path": format!("{CWD}/docs/shots/dashboard-old.png")}}]}));
+    out.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_i3", "content": [
+        {"type": "text", "text": format!("Image: {CWD}/docs/shots/dashboard-old.png (1024x640, image/png, 88 KB)")},
+        {"type": "text", "text": "[Image omitted from this request by history retention. Re-read the file if needed.]"}]}]}));
+    out.push(json!({"role": "assistant", "content": "The grid wraps at 900 px but its gap is a fixed 24 px, so two cards overlap \
+        between 900 and 960. I'll scale the gap with the column."}));
+    out
+}
+
 fn attach_asks(attach_seq: u64, id: &str, mut msgs: Vec<Value>, title: &str) -> Vec<Event> {
     stamp(&mut msgs, id, 30, None);
     let attached = json!({"type": "attached", "client": 2,
@@ -1003,6 +1093,17 @@ mod tests {
     use crate::model::{ConnState, Effect, Model};
     use crate::rail::State;
     use crate::subagents::Status;
+
+    /// The demo's pictures are any size (the tests draw small ones): each
+    /// a PNG of just that size.
+    #[test]
+    fn a_picture_of_any_size() {
+        for (w, h) in [(1, 1), (4, 3), (23, 2), (40, 30), (3000, 7), (7, 3000), (1280, 720)] {
+            let png = picture(w, h, w + h);
+            let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+            assert_eq!((img.width(), img.height()), (w, h));
+        }
+    }
 
     #[test]
     fn rfc3339_formats_and_round_trips() {
