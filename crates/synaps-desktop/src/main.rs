@@ -303,16 +303,10 @@ fn main() {
     // The theme: the Synaps config this profile reads, as the TUI does.
     let base = synaps_client::discovery::base_dir();
     let profile_name = profile.clone().or_else(|| std::env::var("SYNAPS_PROFILE").ok());
-    let (config, config_skipped) = theme::synaps_theme(&base, profile_name.as_deref());
     let env_theme = std::env::var(theme::ENV_THEME).ok();
     let saved_theme = settings.as_deref().and_then(theme::load_theme);
-    let (theme_name, raw, theme_source, theme_warnings) =
-        theme::resolve_theme(theme_flag.as_deref(), env_theme.as_deref(), saved_theme.as_deref(), config, Some(&base));
-    warnings.extend(theme_warnings);
-    let follows_config = matches!(theme_source, theme::Source::Config | theme::Source::Default);
-    if follows_config {
-        warnings.extend(config_skipped);
-    }
+    let looks = theme::launch(theme_flag.as_deref(), env_theme.as_deref(), saved_theme.as_deref(), &base, profile_name.as_deref());
+    warnings.extend(looks.warnings.iter().cloned());
     // Motion: the TUI's switch, the flag, the saved choice; a bench reads
     // no saved setting (it measures the default).
     let saved_motion = if bench { None } else { settings.as_deref().and_then(|p| theme::load_str(p, "motion")) };
@@ -332,7 +326,7 @@ fn main() {
     for w in warnings {
         eprintln!("synaps-desktop: {w}");
     }
-    let choice = theme::Choice { theme: theme_name, raw, accent, text: panels.text_size };
+    let choice = theme::Choice { theme: looks.name.clone(), raw: looks.raw, accent, text: panels.text_size };
     // `--agent-surface`: a bounded local fixture, read only, on the desk's
     // theme, fonts and text size (the settings and the config above are
     // only read). Never the daemon, never a settings write.
@@ -448,10 +442,7 @@ fn main() {
                 v.model.named.deep = panels.history_open & rail::Bucket::Older.bit() != 0;
                 v.model.named.deep_wanted = v.model.named.deep;
                 v.accent_source = accent_source;
-                v.theme_source = theme_source;
-                v.theme_follows_config = follows_config;
-                v.theme_profile = profile_name.clone();
-                v.read_theme_choices();
+                v.launched(&looks, profile_name.clone());
                 v.app_settings = settings_view::AppSettings::load(theme::settings_path().as_deref());
                 // Usage's percents: the auth broker, read directly, for a
                 // daemon's accounts (the demo has no broker).

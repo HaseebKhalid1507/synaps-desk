@@ -71,8 +71,20 @@ fn band_pins(h: f32) -> bool {
 
 /// Exact colour…'s reveal: how many frames it may take ([`SettingsView::reveal_field`]).
 pub(crate) const REVEAL_PASSES: u8 = 6;
+
+#[cfg(test)]
+thread_local! {
+    static REVEAL_MISSED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Tests: the frames Exact colour…'s reveal found its field not laid out,
+/// on this thread (a GPUI test's).
+#[cfg(test)]
+pub(crate) fn reveal_missed() -> u32 {
+    REVEAL_MISSED.get()
+}
 /// What the list lays out past its viewport, each way.
-const OVERDRAW: f32 = 120.;
+pub(crate) const OVERDRAW: f32 = 120.;
 
 /// The segmented control's bar: its x and width springs, and where the
 /// control was laid out (each a key space of its own).
@@ -561,6 +573,8 @@ impl SettingsView {
         // scope cleared, a jump stopped: `exact_enter`'s first assertion).
         // Not laid out, there is nothing to measure.
         let Some(at) = self.field_at.take() else {
+            #[cfg(test)]
+            REVEAL_MISSED.set(REVEAL_MISSED.get() + 1);
             self.reveal.set(0);
             return false;
         };

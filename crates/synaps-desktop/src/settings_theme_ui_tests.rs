@@ -1392,3 +1392,487 @@ fn named_entries_show_what_their_name_resolves_to(cx: &mut TestAppContext) {
     wheel_to(cx, w, "theme-option nord");
     assert!(drawn(cx, w, &format!("theme-chips nord = {want}")), "changed while open: nord's cell says what it painted");
 }
+
+// ── Round 4 (Shady #151 R3 at 0bfc9fc) ────────────────────────────────
+
+/// Shady #151 R3-01: Exact colour… from another tab, Settings hidden
+/// behind it (its tab and its list kept) while the window got shorter.
+/// Settings' list last laid out in the tall window: Accent's row whole in
+/// its view, the list at its top, every row closed. The row's own scroll
+/// is reckoned in that view, so it moves nothing; back in front at the
+/// short height, Settings lays Accent's row out past its view and its
+/// overdraw (from the list's top), and the reveal finds no field to
+/// measure. Within its frames the row comes in from the layout the list
+/// has now, the field whole in view under the band and focused; then
+/// nothing asks for a frame. Red on `0bfc9fc`: the reveal ended with no
+/// field to measure, and the field was never drawn.
+#[gpui_kit::test]
+fn exact_colour_shows_the_field_after_a_hidden_resize(cx: &mut TestAppContext) {
+    use super::settings_scopes_ui_tests::{resize, scrolled};
+    let pg = window(cx, "exact-hidden-resize", (1440., 1080.));
+    let w = pg.w;
+    motion_level(cx, &pg.view, Level::Off);
+    open_settings(cx, &pg);
+    click(cx, w, "settings-scope All");
+    find(cx, w, "");
+    let list = |cx: &mut TestAppContext| {
+        pg.view.read_with(cx, |v, _| v.settings.view.borrow().as_ref().map(|s| s.list.viewport_bounds()).expect("Settings' list"))
+    };
+    let tall = list(cx);
+    assert!(scrolled(cx, &pg).abs() < 0.5, "the list at its top");
+    assert_eq!(pg.view.read_with(cx, |v, _| v.settings_opened()), None, "every row closed");
+    let view = super::settings_continuity_tests::in_view(cx, w).expect("the list's view");
+    let row = painted(cx, w, "row app-accent").expect("Accent's row drawn");
+    assert!(row.top() >= view.top() && row.bottom() <= view.bottom(), "1440 × 1080: Accent's row whole in the view: {row:?} in {view:?}");
+    let below = f32::from(row.top() - tall.top());
+    // Usage's key: Settings behind it, its tab and its view kept.
+    press(cx, w, crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1);
+    settle(cx, w, 8);
+    let (front, tab, kept) = pg.view.read_with(cx, |v, _| {
+        (v.model.tabs.view(), v.model.tabs.iter().any(|t| t.kind == crate::tabs::Kind::Settings), v.settings.view.borrow().is_some())
+    });
+    assert_eq!((front, tab, kept), (Some(crate::tabs::Kind::Usage), true, true), "Usage in front; Settings' tab and view kept");
+    resize(cx, &pg, (1440., 480.));
+    assert_eq!(list(cx), tall, "hidden, its list's view the tall one it last laid out");
+    command(cx, &pg, "Change accent…");
+    type_in(cx, w, "exact");
+    let missed = crate::settings_view::reveal_missed();
+    down(cx, w, "enter");
+    up(cx, w, "enter");
+    let passes = usize::from(crate::settings_view::REVEAL_PASSES);
+    let frames = settle(cx, w, 4 * passes);
+    crate::app::next_press();
+    // The row's scroll, reckoned in the tall view, moved nothing; Settings
+    // in front laid its list out short, from its top, Accent's row past
+    // its view and its overdraw: the reveal found no field to measure.
+    let short = list(cx);
+    assert!(short.size.height < tall.size.height, "Settings in front, its list as tall as the window lets: {short:?}");
+    let past = f32::from(short.size.height) + crate::settings_view::OVERDRAW;
+    assert!(below > past, "Accent's row, from the list's top, past the short view and its overdraw: {below} > {past}");
+    assert!(crate::settings_view::reveal_missed() > missed, "a frame of the reveal's with the field not laid out");
+    assert!(frames <= passes, "within the reveal's frames, then none asked for: {frames}");
+    field_in_view(cx, w, "after a hidden resize, its frames");
+    wait(cx, w, &pg.view, 1_500);
+    field_in_view(cx, w, "after a hidden resize, 1.5 s on");
+    type_in(cx, w, "#2bd47d");
+    let typed = pg.view.read_with(cx, |v, cx| v.settings_input.read(cx).value().to_string());
+    assert_eq!(typed, "#2bd47d", "focused: what is typed, in it");
+}
+
+/// Shady #151 R3-03: the theme bound now is nord, painted from its
+/// `themes/nord` file; the file then changes, or goes. Ctrl K's nord row,
+/// still the current one, shows what nord resolves to now, its preview
+/// paints that, and Enter keeps what the preview showed: nord, explicit,
+/// those colours, nothing asked of the writer (the binding, a name, is
+/// unchanged). Enter on it unmoved, nothing previewed, does the same; Esc
+/// after its preview puts back what was on screen. Red on `0bfc9fc`: Enter
+/// put back the colours nord was painted with, under a row and a preview
+/// that said otherwise.
+#[gpui_kit::test]
+fn enter_on_the_current_theme_keeps_what_its_row_shows(cx: &mut TestAppContext) {
+    let pg = window(cx, "current-named", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    let over = base.join("themes").join("nord");
+    let was = chips_of(&crate::theme::parse_theme_file(&palette_text(1)));
+    for (what, next) in [("its file changed", Some(palette_text(3))), ("its file gone", None)] {
+        for how in ["Esc after its preview", "Enter after its preview", "Enter, unmoved"] {
+            std::fs::write(&over, palette_text(1)).expect("nord's file");
+            pg.view.update(cx, |v, cx| v.set_theme("nord", cx));
+            saved(cx, &pg);
+            assert_eq!(chips_of(&raw_now(cx)), was, "{what}: nord, painted from its file");
+            match &next {
+                Some(t) => std::fs::write(&over, t).expect("nord's file, changed"),
+                None => std::fs::remove_file(&over).expect("nord's file, gone"),
+            }
+            let now = chips_of(&crate::theme::lookup("nord", Some(&base)).expect("nord"));
+            assert_ne!(now, was, "{what}: nord resolves to other colours now");
+            let case = format!("{what}, {how}");
+            let (gen0, before) = (app_gen(cx, &pg), bytes(&pg));
+            command(cx, &pg, "Change theme…");
+            assert_eq!(current_rows(cx, &pg.view), ["nord"], "{case}: nord, current");
+            assert_eq!(list_chips(cx, &pg.view, "nord"), Some(now.clone()), "{case}: its row's colours");
+            assert_eq!(chips_of(&raw_now(cx)), was, "{case}: the screen as it was, nothing previewed");
+            if how != "Enter, unmoved" {
+                type_in(cx, w, "nord");
+                assert_eq!(selected(cx, &pg.view).as_deref(), Some("nord"), "{case}: nord selected");
+                assert_eq!(chips_of(&raw_now(cx)), now, "{case}: its preview");
+            }
+            let esc = how.starts_with("Esc");
+            press(cx, w, if esc { "escape" } else { "enter" });
+            assert!(!palette_open(cx, &pg.view), "{case}: closed");
+            let want = if esc { was.clone() } else { now.clone() };
+            assert_eq!((scheme(cx).0, follows(cx, &pg), chips_of(&raw_now(cx))), ("nord".to_string(), false, want), "{case}: on screen");
+            assert_eq!(app_gen(cx, &pg), gen0, "{case}: nothing asked of the writer");
+            saved(cx, &pg);
+            assert_eq!(bytes(&pg), before, "{case}: the file as it was");
+        }
+    }
+}
+
+/// What the pickers' last reading skipped, and why.
+fn skipped(cx: &mut TestAppContext, pg: &Page) -> Vec<String> {
+    pg.view.read_with(cx, |v, _| v.theme_files.skipped.clone())
+}
+
+/// Shady #151 R3-02: a FIFO with no writer at an entry not in use
+/// (`themes/nord`, paper picked). Launch, Settings' Theme row and Ctrl K's
+/// Change theme… never open it, so nothing waits on it: nord's entry shows
+/// the compiled colours, previews and picks them, and the reading says
+/// why. Saved as the theme itself, launch skips it too, and warns. Red on
+/// `0bfc9fc`: launch (and each opening) opened it on the UI thread and
+/// waited there until the test's guard let it go.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_fifo_among_the_themes_is_never_opened(cx: &mut TestAppContext) {
+    let pg = page(cx, "theme-fifo", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    std::fs::write(base.join("config"), "theme = dracula\n").expect("its config");
+    pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    settle(cx, w, 8);
+    let fifo = crate::theme::test_fifo::Fifo::at(&base.join("themes").join("nord"));
+    let why = format!("{}: not a regular file; skipped", fifo.path.display());
+    let compiled = chips("nord");
+    let l = crate::theme::launch(None, None, Some("paper"), &base, None);
+    let got = (l.name.as_str(), l.source, l.follow.0.as_str());
+    assert_eq!(got, ("paper", crate::theme::Source::Settings, "dracula"), "launch: paper, Follow's dracula");
+    pg.view.update(cx, |v, cx| {
+        v.launched(&l, None);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert_eq!(fifo.opened(), 0, "launch: the FIFO never opened");
+    let follow = pg.view.read_with(cx, |v, _| (v.config_theme.to_string(), v.config_raw.map(|r| chips_of(&r))));
+    assert_eq!(follow, ("dracula".to_string(), Some(chips("dracula"))), "launch: Follow's, as launch read it");
+    grid(cx, w);
+    wheel_to(cx, w, "theme-option nord");
+    assert!(drawn(cx, w, &format!("theme-chips nord = {compiled}")), "the grid: nord's compiled colours");
+    assert_eq!(fifo.opened(), 0, "the Theme row: never opened");
+    assert_eq!(skipped(cx, &pg), std::slice::from_ref(&why), "the grid: why");
+    grid_pick(cx, w, "nord");
+    assert_eq!(chips_of(&raw_now(cx)), compiled, "picked: the compiled nord");
+    wheel_to(cx, w, "theme-button");
+    click(cx, w, "theme-button");
+    pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    command(cx, &pg, "Change theme…");
+    assert_eq!(list_chips(cx, &pg.view, "nord"), Some(compiled.clone()), "Ctrl K: nord's compiled colours");
+    type_in(cx, w, "nord");
+    assert_eq!(chips_of(&raw_now(cx)), compiled, "Ctrl K: its preview");
+    press(cx, w, "escape");
+    assert_eq!(fifo.opened(), 0, "Ctrl K: never opened");
+    assert_eq!(skipped(cx, &pg), std::slice::from_ref(&why), "Ctrl K: why");
+    // Saved as the theme: launch paints the compiled nord, and says why.
+    let l = crate::theme::launch(None, None, Some("nord"), &base, None);
+    assert_eq!((l.name.as_str(), chips_of(&l.raw)), ("nord", compiled), "launch, nord saved: the compiled nord");
+    assert!(l.warnings.contains(&why), "and why: {:?}", l.warnings);
+    assert_eq!(fifo.opened(), 0, "never opened");
+}
+
+/// Shady #151 R3-02: a `themes/nord` file one byte longer than 64 KiB, its
+/// colours in its last lines, is not read: nord's entry shows the compiled
+/// colours in Settings' grid and Ctrl K's list, previews and picks them,
+/// and the reading says why; saved as the theme, launch paints the
+/// compiled nord and warns. Exactly 64 KiB, it is read. Red on `0bfc9fc`:
+/// read whole and parsed, its colours everywhere.
+#[gpui_kit::test]
+fn a_theme_file_over_64_kib_is_not_read(cx: &mut TestAppContext) {
+    let pg = page(cx, "theme-big", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    let over = base.join("themes").join("nord");
+    let sized = |n: u64, k: u32| {
+        let tail = palette_text(k);
+        let text = format!("{}\n{tail}", "#".repeat(n as usize - tail.len() - 1));
+        assert_eq!(text.len() as u64, n, "{n} bytes");
+        text
+    };
+    let compiled = chips("nord");
+    let why = format!("{}: longer than 64 KiB; skipped", over.display());
+    pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    settle(cx, w, 8);
+    std::fs::write(&over, sized(crate::theme::FILE_CAP + 1, 6)).expect("nord's file, a byte too long");
+    grid(cx, w);
+    wheel_to(cx, w, "theme-option nord");
+    assert!(drawn(cx, w, &format!("theme-chips nord = {compiled}")), "the grid: the compiled colours, not the file's");
+    assert_eq!(skipped(cx, &pg), std::slice::from_ref(&why), "and why");
+    grid_pick(cx, w, "nord");
+    assert_eq!(chips_of(&raw_now(cx)), compiled, "picked: the compiled nord");
+    wheel_to(cx, w, "theme-button");
+    click(cx, w, "theme-button");
+    pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    command(cx, &pg, "Change theme…");
+    assert_eq!(list_chips(cx, &pg.view, "nord"), Some(compiled.clone()), "Ctrl K: the compiled colours");
+    type_in(cx, w, "nord");
+    assert_eq!(chips_of(&raw_now(cx)), compiled, "Ctrl K: its preview");
+    press(cx, w, "escape");
+    let l = crate::theme::launch(None, None, Some("nord"), &base, None);
+    assert_eq!(chips_of(&l.raw), compiled, "launch, nord saved: the compiled nord");
+    assert!(l.warnings.contains(&why), "and why: {:?}", l.warnings);
+    // Exactly 64 KiB: read.
+    let text = sized(crate::theme::FILE_CAP, 7);
+    std::fs::write(&over, &text).expect("nord's file, 64 KiB");
+    let want = chips_of(&crate::theme::parse_theme_file(&text));
+    grid(cx, w);
+    wheel_to(cx, w, "theme-option nord");
+    assert!(drawn(cx, w, &format!("theme-chips nord = {want}")), "64 KiB: the file's colours, {want}");
+    assert!(skipped(cx, &pg).is_empty(), "64 KiB: nothing skipped");
+}
+
+/// Tests: a theme files' reader that, at a path ending in `tail`
+/// (`themes/nord`, `config`), reads the file and then waits until let go
+/// (at most 5 s) before it hands back what it read, noting the thread it
+/// ran on; every file read as the app reads it.
+#[derive(Default)]
+struct Held {
+    go: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+    on: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    done: std::sync::atomic::AtomicUsize,
+}
+
+impl Held {
+    fn reader(self: &std::sync::Arc<Self>, tail: &'static str) -> crate::app::ThemeReader {
+        let me = self.clone();
+        std::sync::Arc::new(move |p: &std::path::Path| {
+            let got = crate::theme::read_bounded(p);
+            if p.ends_with(tail) {
+                me.on.lock().expect("its threads").push(std::thread::current().id());
+                let go = me.go.lock().expect("its gate");
+                drop(me.cv.wait_timeout_while(go, std::time::Duration::from_secs(5), |go| !*go).expect("its gate"));
+                me.done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            got
+        })
+    }
+
+    fn go(&self) {
+        *self.go.lock().expect("its gate") = true;
+        self.cv.notify_all();
+    }
+
+    fn hold(&self) {
+        *self.go.lock().expect("its gate") = false;
+    }
+
+    /// Readings at the file begun, and handed back.
+    fn begun(&self) -> usize {
+        self.on.lock().expect("its threads").len()
+    }
+
+    fn done(&self) -> usize {
+        self.done.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn ran_on(&self, t: std::thread::ThreadId) -> bool {
+        self.on.lock().expect("its threads").contains(&t)
+    }
+}
+
+/// Readings on threads of their own from now on (`off_ui`), their wakes
+/// let in (GPUI's leave for real I/O: the thread that hands a reading back
+/// wakes the window's task); `false`, the test deterministic again.
+fn readings_on_threads(cx: &mut TestAppContext, on: bool) {
+    crate::app::jobs_on_threads(on);
+    match on {
+        true => cx.executor().allow_parking(),
+        false => cx.executor().forbid_parking(),
+    }
+}
+
+/// The window's tasks run until `landed` (a reading on a thread of its own
+/// goes on by itself; what it sends back is the window's to take).
+fn until_landed(cx: &mut TestAppContext, what: &str, landed: impl Fn(&mut TestAppContext) -> bool) {
+    let t0 = std::time::Instant::now();
+    loop {
+        cx.run_until_parked();
+        if landed(cx) {
+            return;
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{what}: never landed");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Shady #151 R3-02: a theme file slow to read (a test's reader that reads
+/// `themes/nord`, then waits until let go) holds up nothing, on a thread
+/// of its own as the app's background executor runs it.
+///
+/// - Settings' Theme row opens at once, its grid drawn, nord's cell in the
+///   compiled colours, the reader never on the UI thread and still waiting.
+/// - Opened again while that reading runs, no second one starts; let go,
+///   the first lands and the one asked for then follows it: nord's cell
+///   shows the file as it is now, in the open grid.
+/// - A pick of nord while a reading runs reads nord now and paints that;
+///   the reading, begun before, lands and leaves nord's cell what was
+///   picked.
+/// - Ctrl K's Change theme…: its nord row, and its preview, show what was
+///   read last until the new reading lands, then both what it read; the
+///   file changed again, Enter paints what the preview showed.
+///
+/// Red on `0bfc9fc`: the opening read every file on the UI thread and
+/// waited there on the reader.
+#[gpui_kit::test]
+fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
+    let pg = page(cx, "theme-slow", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    let over = base.join("themes").join("nord");
+    let ix = crate::palettes::THEMES.iter().position(|t| t.0 == "nord").expect("nord");
+    let text = |k: u32| chips_of(&crate::theme::parse_theme_file(&palette_text(k)));
+    let nord_is = |cx: &mut TestAppContext, want: &str| pg.view.read_with(cx, |v, _| chips_of(&v.named_raw[ix]) == want);
+    let cell = |cx: &mut TestAppContext, want: &str, what: &str| {
+        wheel_to(cx, w, "theme-option nord");
+        assert!(drawn(cx, w, &format!("theme-chips nord = {want}")), "{what}: nord's cell, {want}");
+    };
+    let close = |cx: &mut TestAppContext| {
+        wheel_to(cx, w, "theme-button");
+        click(cx, w, "theme-button");
+        assert!(!drawn(cx, w, "theme-grid"), "closed");
+    };
+    pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    settle(cx, w, 8);
+    let held = std::sync::Arc::new(Held::default());
+    pg.view.update(cx, |v, _| v.theme_files.reader = held.reader("themes/nord"));
+    readings_on_threads(cx, true);
+    let ui = std::thread::current().id();
+    // At once, the compiled colours while the file is read.
+    std::fs::write(&over, palette_text(4)).expect("nord's file");
+    grid(cx, w);
+    assert!(!held.ran_on(ui), "the reader never on the UI thread");
+    cell(cx, &chips("nord"), "while its file is read, the compiled colours");
+    assert_eq!((held.begun(), held.done()), (1, 0), "its reading still waiting");
+    // Opened again meanwhile: one reading at a time, the next after it.
+    std::fs::write(&over, palette_text(5)).expect("nord's file, changed");
+    close(cx);
+    grid(cx, w);
+    assert_eq!((held.begun(), held.done()), (1, 0), "opened again: no second reading while the first runs");
+    held.go();
+    until_landed(cx, "the grid", |cx| nord_is(cx, &text(5)));
+    settle(cx, w, 8);
+    assert_eq!(held.begun(), 2, "the reading asked for meanwhile, after the first");
+    assert!(drawn(cx, w, "theme-grid"), "the grid still open");
+    cell(cx, &text(5), "the file as it is now, in place");
+    // A pick while a reading runs: what it read now stays.
+    held.hold();
+    close(cx);
+    grid(cx, w);
+    std::fs::write(&over, palette_text(9)).expect("nord's file, changed again");
+    grid_pick(cx, w, "nord");
+    assert_eq!(chips_of(&raw_now(cx)), text(9), "picked: nord read now");
+    held.go();
+    until_landed(cx, "the reading begun before the pick", |cx| pg.view.read_with(cx, |v, _| !v.theme_files.reading()));
+    assert_eq!(held.done(), 3, "that reading handed back");
+    settle(cx, w, 8);
+    cell(cx, &text(9), "the reading begun before the pick landed: what was picked");
+    close(cx);
+    // Ctrl K: what was read last, until the new reading lands.
+    pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    held.hold();
+    std::fs::write(&over, palette_text(8)).expect("nord's file, for Ctrl K");
+    command(cx, &pg, "Change theme…");
+    assert_eq!(list_chips(cx, &pg.view, "nord"), Some(text(9)), "Ctrl K: nord's row, what was read last");
+    type_in(cx, w, "nord");
+    assert_eq!(chips_of(&raw_now(cx)), text(9), "its preview, the same");
+    held.go();
+    until_landed(cx, "Ctrl K", |cx| list_chips(cx, &pg.view, "nord") == Some(text(8)));
+    settle(cx, w, 8);
+    assert_eq!(chips_of(&raw_now(cx)), text(8), "its preview, what was read now");
+    assert!(!held.ran_on(ui), "the reader never on the UI thread");
+    std::fs::write(&over, palette_text(10)).expect("nord's file, changed before Enter");
+    press(cx, w, "enter");
+    assert_eq!((scheme(cx).0, chips_of(&raw_now(cx))), ("nord".to_string(), text(8)), "Enter paints what the preview showed");
+    readings_on_threads(cx, false);
+}
+
+/// Shady #151 R3-02: Follow picked while a reading runs that read the
+/// Synaps config before it changed keeps what the pick read. The config
+/// names paper; a reading (the test's reader holding it at the config,
+/// read) waits; the config then names dracula, and Follow clicked in the
+/// grid reads it now and paints dracula. Let go, the reading lands with
+/// paper, and Follow's cell still says dracula. Red on `0bfc9fc`: the
+/// opening read the config on the UI thread, never through the pickers'
+/// reader.
+#[gpui_kit::test]
+fn following_while_a_reading_runs_keeps_what_it_read(cx: &mut TestAppContext) {
+    let pg = page(cx, "theme-follow-held", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    std::fs::write(base.join("config"), "theme = paper\n").expect("its config");
+    pg.view.update(cx, |v, cx| v.set_theme("nord", cx));
+    settle(cx, w, 8);
+    let held = std::sync::Arc::new(Held::default());
+    pg.view.update(cx, |v, _| v.theme_files.reader = held.reader("config"));
+    readings_on_threads(cx, true);
+    let ui = std::thread::current().id();
+    grid(cx, w);
+    assert_eq!((held.begun(), held.done(), held.ran_on(ui)), (1, 0, false), "a reading at the config, off the UI thread, waiting");
+    std::fs::write(base.join("config"), "theme = dracula\n").expect("its config, changed");
+    grid_pick(cx, w, "@follow");
+    assert_eq!((follows(cx, &pg), scheme(cx).0), (true, "dracula".to_string()), "Follow: the config read now");
+    held.go();
+    until_landed(cx, "the reading", |cx| pg.view.read_with(cx, |v, _| !v.theme_files.reading()));
+    assert_eq!(held.done(), 1, "that reading handed back");
+    settle(cx, w, 8);
+    let follow = pg.view.read_with(cx, |v, _| v.config_theme.to_string());
+    assert_eq!(follow, "dracula", "Follow's, what the pick read");
+    wheel_to(cx, w, "theme-option @follow");
+    let want = chips("dracula");
+    assert!(drawn(cx, w, &format!("theme-chips @follow = {want}")), "Follow's cell: {want}");
+    readings_on_threads(cx, false);
+}
+
+/// Shady #151 R3-02: the pickers' reading keeps what it read of each file
+/// by path, as its modification time and length were, and an opening reads
+/// again only what changed. A file last changed an hour ago is read once
+/// over two openings; rewritten to another length (its mtime put back), or
+/// another mtime (the same length), it is read again. A file whose mtime
+/// is not 2 s older than its reading is never kept (a rewrite that quick,
+/// of the same length, may keep its mtime): one dated an hour ahead, so
+/// however slow the test, each opening reads it. Each cell shows what was
+/// read. Red on `0bfc9fc`: every opening read every file.
+#[gpui_kit::test]
+fn the_pickers_read_again_only_what_changed(cx: &mut TestAppContext) {
+    let pg = page(cx, "theme-cache", NARROW);
+    let w = pg.w;
+    let base = base_of(&pg);
+    let reads: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>> = Default::default();
+    let log = reads.clone();
+    pg.view.update(cx, |v, _| {
+        v.theme_files.reader = std::sync::Arc::new(move |p: &std::path::Path| {
+            log.lock().expect("the reads").push(p.to_path_buf());
+            crate::theme::read_bounded(p)
+        })
+    });
+    let (nord, dracula) = (base.join("themes").join("nord"), base.join("themes").join("dracula"));
+    let hour = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let aged = |p: &std::path::Path, text: &str, at: std::time::SystemTime| {
+        std::fs::write(p, text).expect("its text");
+        std::fs::File::options().write(true).open(p).and_then(|f| f.set_modified(at)).expect("its mtime");
+    };
+    aged(&nord, &palette_text(2), hour);
+    aged(&dracula, &palette_text(3), std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
+    let count = |p: &std::path::Path| reads.lock().expect("the reads").iter().filter(|q| q.as_path() == p).count();
+    let open = |cx: &mut TestAppContext, text: &str| {
+        let want = chips_of(&crate::theme::parse_theme_file(text));
+        grid(cx, w);
+        wheel_to(cx, w, "theme-option nord");
+        assert!(drawn(cx, w, &format!("theme-chips nord = {want}")), "nord's cell: {want}");
+        wheel_to(cx, w, "theme-button");
+        click(cx, w, "theme-button");
+    };
+    open(cx, &palette_text(2));
+    open(cx, &palette_text(2));
+    assert_eq!(count(&nord), 1, "nord, unchanged for an hour: read once");
+    assert_eq!(count(&dracula), 2, "dracula, dated ahead: read at each opening");
+    let longer = format!("{}# more\n", palette_text(5));
+    aged(&nord, &longer, hour);
+    open(cx, &longer);
+    assert_eq!(count(&nord), 2, "nord, another length, its mtime as it was: read again");
+    let same = format!("{}# more\n", palette_text(6));
+    aged(&nord, &same, hour - std::time::Duration::from_secs(60));
+    open(cx, &same);
+    assert_eq!(count(&nord), 3, "nord, the same length, another mtime: read again");
+    open(cx, &same);
+    assert_eq!(count(&nord), 3, "and then kept");
+}

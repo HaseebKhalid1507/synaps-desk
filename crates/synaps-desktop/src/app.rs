@@ -1945,6 +1945,30 @@ fn slot_of<T>(slot: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A theme or config file's reader (tests: one that waits, or counts).
+pub(crate) type ThemeReader = std::sync::Arc<dyn Fn(&std::path::Path) -> Result<String, theme::Unread> + Send + Sync>;
+
+/// How the theme pickers' entries are read: the reader, and what the last
+/// reading skipped, and why.
+pub(crate) struct ThemeFiles {
+    pub(crate) reader: ThemeReader,
+    pub(crate) skipped: Vec<String>,
+}
+
+impl Default for ThemeFiles {
+    fn default() -> Self {
+        ThemeFiles { reader: std::sync::Arc::new(theme::read_bounded), skipped: Vec::new() }
+    }
+}
+
+impl ThemeFiles {
+    /// Tests: a reading is running (none ever is: each is done as asked).
+    #[cfg(test)]
+    pub(crate) fn reading(&self) -> bool {
+        false
+    }
+}
+
 /// `f` off the UI thread, on the background executor; in tests on a
 /// thread of its own once [`jobs_on_threads`] is set, so a test can close
 /// the window while a job waits in its write (Shady #116 A1).
@@ -2341,6 +2365,8 @@ pub struct AppView {
     /// uses ([`theme::lookup`]: a `<base>/themes/<name>` file over the
     /// built-in), read as a picker opens ([`AppView::read_theme_choices`]).
     pub(crate) named_raw: [crate::palettes::Raw; crate::palettes::THEMES.len()],
+    /// How the pickers' entries are read ([`ThemeFiles`]).
+    pub(crate) theme_files: ThemeFiles,
     /// Ctrl K's theme or accent picker while it is open (PLAN §1.10): the
     /// raw binding it opened on, which a cancel puts back.
     pub(crate) preview: Option<crate::palette::Preview>,
@@ -3211,6 +3237,7 @@ impl AppView {
             config_theme: SharedString::default(),
             config_raw: None,
             named_raw: crate::palettes::THEMES.map(|t| t.1),
+            theme_files: ThemeFiles::default(),
             preview: None,
             rail: Default::default(),
             focus: i.focus,
@@ -6963,10 +6990,20 @@ impl AppView {
     /// a pick, a follow or a cancel that follows again keeps what it read.
     pub(crate) fn read_theme_choices(&mut self) -> (String, crate::palettes::Raw) {
         let base = synaps_base();
+        let read = self.theme_files.reader.clone();
         for (i, (name, raw)) in crate::palettes::THEMES.iter().enumerate() {
-            self.named_raw[i] = theme::lookup(name, Some(&base)).unwrap_or(*raw);
+            self.named_raw[i] = theme::lookup_in(name, Some(&base), &mut |p| read(p), &mut Vec::new()).unwrap_or(*raw);
         }
         self.read_config_choice()
+    }
+
+    /// The theme as launch resolved it (`main.rs`, [`theme::launch`]), and
+    /// the profile it reads.
+    pub(crate) fn launched(&mut self, l: &theme::Launch, profile: Option<String>) {
+        self.theme_source = l.source;
+        self.theme_follows_config = l.follows;
+        self.theme_profile = profile;
+        self.read_theme_choices();
     }
 
     /// [`Self::config_choice`], read now and kept (`config_theme`,

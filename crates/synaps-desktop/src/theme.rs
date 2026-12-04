@@ -468,11 +468,60 @@ pub fn parse_theme_file(text: &str) -> Raw {
     raw
 }
 
+/// The most of a theme or config file read: 64 KiB.
+pub const FILE_CAP: u64 = 64 * 1024;
+
+/// A theme or config file not read, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// Not there (nothing to say: the built-in, or the next source).
+    Missing,
+    /// Not a regular file: a FIFO, a device, a socket, a folder.
+    Special,
+    /// Longer than [`FILE_CAP`].
+    TooBig,
+    /// Unreadable, or not UTF-8.
+    Failed(String),
+}
+
+impl Unread {
+    fn of(e: &std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::NotFound { Unread::Missing } else { Unread::Failed(e.to_string()) }
+    }
+
+    /// What to report of `path` (nothing when it is just not there).
+    pub fn why(&self, path: &Path) -> Option<String> {
+        let p = path.display();
+        match self {
+            Unread::Missing => None,
+            Unread::Special => Some(format!("{p}: not a regular file; skipped")),
+            Unread::TooBig => Some(format!("{p}: longer than 64 KiB; skipped")),
+            Unread::Failed(e) => Some(format!("{p}: {e}; skipped")),
+        }
+    }
+}
+
+/// What reads a theme or config file: [`read_bounded`], or a test's.
+pub type Read<'a> = &'a mut dyn FnMut(&Path) -> Result<String, Unread>;
+
+/// A theme or config file's text.
+pub fn read_bounded(path: &Path) -> Result<String, Unread> {
+    std::fs::read_to_string(path).map_err(|e| Unread::of(&e))
+}
+
 /// The theme a name stands for: `<base>/themes/<name>`, else a built-in.
 pub fn lookup(name: &str, base: Option<&Path>) -> Option<Raw> {
+    lookup_in(name, base, &mut read_bounded, &mut Vec::new())
+}
+
+/// [`lookup`], its file read by `read`, what it skipped noted.
+pub fn lookup_in(name: &str, base: Option<&Path>, read: Read, notes: &mut Vec<String>) -> Option<Raw> {
     let name = plain_name(name)?;
-    if let Some(text) = base.and_then(|b| std::fs::read_to_string(b.join("themes").join(name)).ok()) {
-        return Some(parse_theme_file(&text));
+    if let Some(path) = base.map(|b| b.join("themes").join(name)) {
+        match read(&path) {
+            Ok(text) => return Some(parse_theme_file(&text)),
+            Err(e) => notes.extend(e.why(&path)),
+        }
     }
     builtin(name).map(|(_, raw)| raw)
 }
@@ -543,6 +592,42 @@ pub fn resolve_theme(
     }
     let (name, raw) = builtin(DEFAULT_THEME).expect("nord is built in");
     (name.to_string(), raw, Source::Default, warnings)
+}
+
+/// What launch resolves of the theme (`main.rs`): the theme it paints and
+/// where that came from, whether that follows the Synaps config, what
+/// following it shows (Settings' grid's and Ctrl K's Follow, until a
+/// picker opens), and what to warn of.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    pub name: String,
+    pub raw: Raw,
+    pub source: Source,
+    pub follows: bool,
+    pub follow: (String, Raw),
+    pub warnings: Vec<String>,
+}
+
+/// The theme at launch: `--theme`, `$SYNAPS_THEME`, the saved choice, the
+/// Synaps config ([`synaps_theme`]), nord ([`resolve_theme`]). What
+/// following shows is what it read: the theme it paints when that follows
+/// the config (or is `$SYNAPS_THEME`'s); else `$SYNAPS_THEME`'s, else the
+/// config's.
+pub fn launch(flag: Option<&str>, env: Option<&str>, saved: Option<&str>, base: &Path, profile: Option<&str>) -> Launch {
+    let (config, skipped) = synaps_theme(base, profile);
+    let (name, raw, source, mut warnings) = resolve_theme(flag, env, saved, config.clone(), Some(base));
+    let follows = matches!(source, Source::Config | Source::Default);
+    if follows {
+        warnings.extend(skipped);
+    }
+    let follow = match source {
+        Source::Config | Source::Default | Source::Env => (name.clone(), raw),
+        _ => {
+            let (n, r, _, _) = resolve_theme(None, env, None, config, Some(base));
+            (n, r)
+        }
+    };
+    Launch { name, raw, source, follows, follow, warnings }
 }
 
 /// The theme when the desktop follows the Synaps config (no `--theme`, no
@@ -1689,6 +1774,63 @@ fn settings_path_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<
         env_dir("XDG_CONFIG_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".config")))?
     };
     Some(dir.join("synaps-desktop").join("settings.json"))
+}
+
+/// Tests: a FIFO with no writer, and a guard that sees anything open it
+/// to read. Every 2 ms the guard opens its write end without blocking,
+/// which succeeds only while a reader has it open (or waits in its open),
+/// and closes it again at once: that reader goes on (it reads the end),
+/// and the guard counts it. A test that opens it never hangs, and knows.
+#[cfg(all(test, unix))]
+pub(crate) mod test_fifo {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    pub struct Fifo {
+        pub path: PathBuf,
+        opened: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        guard: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Fifo {
+        /// A FIFO made at `path` (what was there first removed), guarded.
+        pub fn at(path: &Path) -> Fifo {
+            let _ = std::fs::remove_file(path);
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path");
+            // SAFETY: `c` is a NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0, "a FIFO at {}", path.display());
+            let (opened, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+            let (n, halt, at) = (opened.clone(), stop.clone(), path.to_path_buf());
+            let guard = std::thread::spawn(move || {
+                while !halt.load(Ordering::SeqCst) {
+                    if std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&at).is_ok() {
+                        n.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+            Fifo { path: path.to_path_buf(), opened, stop, guard: Some(guard) }
+        }
+
+        /// How many times the guard found a reader at it.
+        pub fn opened(&self) -> usize {
+            self.opened.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Fifo {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(g) = self.guard.take() {
+                let _ = g.join();
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Tests' config: `XDG_CONFIG_HOME`, `APPDATA` and `HOME` are a folder of
@@ -3729,6 +3871,44 @@ mod tests {
         assert_eq!((n.as_str(), raw.bg, src), (THEME_FILE, 0x0a0b0c, Source::Config));
         std::fs::write(dir.join("work").join("theme"), "bg = #0d0e0f\n").unwrap();
         assert_eq!(follow_config(None, &dir, Some("work")).1.bg, 0x0d0e0f, "the profile's own theme file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shady #151 R3-02: a theme or config file is read only if it is a
+    /// regular file of at most 64 KiB, in UTF-8; else it is as if not
+    /// there, and why is said: a FIFO with no writer (never opened, so
+    /// nothing waits on it), a folder, a file one byte over, bytes that are
+    /// not UTF-8. Exactly 64 KiB is read. Following the Synaps config skips
+    /// a FIFO `theme` file the same way, the config's theme in its place.
+    /// Red on `0bfc9fc`: the FIFO opened and waited until the test's guard
+    /// let it go, its nothing a palette; the file over 64 KiB read whole.
+    #[cfg(unix)]
+    #[test]
+    fn theme_files_are_read_bounded() {
+        let dir = std::env::temp_dir().join(format!("synaps-desktop-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("themes")).unwrap();
+        std::fs::write(dir.join("config"), "theme = paper\n").unwrap();
+        let fifo = super::test_fifo::Fifo::at(&dir.join("theme"));
+        let (found, notes) = synaps_theme(&dir, None);
+        assert_eq!(found.map(|t| t.0), Some("paper".to_string()), "a FIFO theme file skipped: the config's theme");
+        assert_eq!(notes, [format!("{}: not a regular file; skipped", fifo.path.display())], "and why");
+        assert_eq!(fifo.opened(), 0, "never opened");
+        assert_eq!(read_bounded(&dir.join("themes")), Err(Unread::Special), "a folder");
+        let tail = "bg = #010203\n";
+        let sized = |n: u64| format!("{}\n{tail}", "#".repeat(n as usize - tail.len() - 1));
+        let (big, nord) = (dir.join("themes").join("big"), dir.join("themes").join("nord"));
+        std::fs::write(&big, sized(FILE_CAP + 1)).unwrap();
+        assert_eq!(read_bounded(&big), Err(Unread::TooBig), "a byte over 64 KiB");
+        assert_eq!(lookup("big", Some(&dir)), None, "a name none of the 20: no theme");
+        std::fs::write(&nord, sized(FILE_CAP + 1)).unwrap();
+        assert_eq!(lookup("nord", Some(&dir)), builtin("nord").map(|t| t.1), "nord: the compiled one");
+        std::fs::write(&big, sized(FILE_CAP)).unwrap();
+        assert_eq!(lookup("big", Some(&dir)).map(|r| r.bg), Some(0x010203), "exactly 64 KiB: read");
+        std::fs::write(&big, [0xffu8, 0xfe, b'\n']).unwrap();
+        assert!(matches!(read_bounded(&big), Err(Unread::Failed(_))), "not UTF-8");
+        assert_eq!(read_bounded(&dir.join("themes").join("none")), Err(Unread::Missing), "not there");
+        drop(fifo);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
