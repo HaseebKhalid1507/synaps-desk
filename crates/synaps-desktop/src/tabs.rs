@@ -800,6 +800,10 @@ impl Tabs {
                 (Some(w), Some(s)) => self.find_worker(s, &w.handle),
                 _ => None,
             },
+            Kind::Image => {
+                let i = t.image.as_ref()?;
+                self.tabs.iter().position(|x| x.image.as_ref().is_some_and(|o| o.key == i.key && o.hash == i.hash))
+            }
             k => self.tabs.iter().position(|x| x.kind == k),
         }
     }
@@ -811,7 +815,6 @@ impl Tabs {
     fn image_kept_apart(&self, mut t: Tab) -> Tab {
         if let Some(i) = t.image.as_mut()
             && !i.own
-            && i.own
             && self.tabs.iter().any(|x| x.image.as_ref().is_some_and(|o| !o.own))
         {
             i.own = true;

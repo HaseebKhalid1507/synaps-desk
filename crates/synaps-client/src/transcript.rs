@@ -407,10 +407,13 @@ fn image_source(b: &Value) -> Option<ImageSource> {
             Some(d) => {
                 ImageSource::Base64 { data: Arc::from(d), media_type: Arc::from(field("media_type").unwrap_or("")), hash: image_hash(d) }
             }
-            None => gone(Gone::Retired),
+            None => gone(Gone::NoData),
         },
-        Some("url") => field("url").map_or(gone(Gone::Retired), |u| ImageSource::Url(Arc::from(u))),
-        _ => gone(Gone::Retired),
+        Some("url") => field("url").map_or(gone(Gone::NoData), |u| ImageSource::Url(Arc::from(u))),
+        kind => {
+            let kind: String = kind.unwrap_or("none").chars().filter(|c| !c.is_control()).take(GONE_KIND_MAX).collect();
+            gone(Gone::Unsupported(Arc::from(kind)))
+        }
     })
 }
 
@@ -421,7 +424,11 @@ fn omitted_image(b: &Value) -> Option<Gone> {
     if b.get("type").and_then(Value::as_str) != Some("text") {
         return None;
     }
-    b.get("text").and_then(Value::as_str)?.starts_with("[Image omitted").then_some(Gone::Retired)
+    match b.get("text").and_then(Value::as_str)? {
+        IMAGE_RETIRED => Some(Gone::Retired),
+        IMAGE_UNSENDABLE => Some(Gone::Unsendable),
+        _ => None,
+    }
 }
 
 /// The images of a block list, in order (an image, or the daemon's words
@@ -2245,7 +2252,7 @@ impl Transcript {
                                     // summary says there was one): missing.
                                     None if read && result.starts_with(READ_IMAGE) => Some(Arc::from([ImageBlock {
                                         key: Arc::from(format!("{id}#0")),
-                                        source: ImageSource::Gone { why: Gone::Retired, was: None },
+                                        source: ImageSource::Gone { why: Gone::Missing, was: None },
                                     }])),
                                     images => images,
                                 };
@@ -2281,12 +2288,14 @@ impl Transcript {
         for b in &mut out {
             match &mut b.source {
                 ImageSource::Base64 { hash, .. } => {
-                    self.image_seen.entry(b.key.clone()).or_insert(*hash);
+                    self.image_seen.insert(b.key.clone(), *hash);
                 }
                 ImageSource::Gone { why: Gone::Retired | Gone::Unsendable | Gone::Missing, was } => {
                     *was = self.image_seen.get(&b.key).copied()
                 }
-                ImageSource::Gone { .. } | ImageSource::Url(_) => {}
+                ImageSource::Gone { .. } | ImageSource::Url(_) => {
+                    self.image_seen.remove(&b.key);
+                }
             }
         }
         out.into()

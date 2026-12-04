@@ -267,8 +267,75 @@ pub(crate) fn head_b64(data: &str) -> Result<Head, Refusal> {
 /// nothing the decoder reads is bigger than the canvas, which [`head`]
 /// capped. A simple WebP's bitstream is its canvas: [`head`] read it.
 pub(crate) fn webp_frames(d: &[u8]) -> Result<(), Refusal> {
-    let _ = d;
-    Ok(())
+    let le24 = |b: &[u8], i: usize| Some(u32::from_le_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, 0]));
+    let le32 = |b: &[u8], i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    // A chunk list: each (fourcc, payload), every one inside `b`.
+    fn chunks(b: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at < b.len() {
+            let tag: [u8; 4] = b.get(at..at + 4)?.try_into().ok()?;
+            let len = u32::from_le_bytes(b.get(at + 4..at + 8)?.try_into().ok()?) as usize;
+            let body = b.get(at + 8..(at + 8).checked_add(len)?)?;
+            out.push((tag, body));
+            at = at + 8 + len + (len & 1);
+        }
+        Some(out)
+    }
+    // A bitstream's size: a lossy keyframe's, a lossless one's.
+    let lossy = |b: &[u8]| -> Option<(u32, u32)> {
+        let keyframe = b.first()? & 1 == 0;
+        (keyframe && b.get(3..6)? == [0x9d, 0x01, 0x2a])
+            .then(|| {
+                Some((
+                    u32::from(u16::from_le_bytes([*b.get(6)?, *b.get(7)?]) & 0x3fff),
+                    u32::from(u16::from_le_bytes([*b.get(8)?, *b.get(9)?]) & 0x3fff),
+                ))
+            })
+            .flatten()
+    };
+    let lossless = |b: &[u8]| -> Option<(u32, u32)> {
+        let h = le32(b, 1)?;
+        (*b.first()? == 0x2f).then_some(((h & 0x3fff) + 1, ((h >> 14) & 0x3fff) + 1))
+    };
+    let check = || -> Option<bool> {
+        let riff = le32(d, 4)? as usize;
+        let body = d.get(12..(8usize.checked_add(riff)?).min(d.len()))?;
+        let top = chunks(body)?;
+        let (first, vp8x) = top.first()?;
+        if first != b"VP8X" {
+            return Some(true);
+        }
+        let canvas = (le24(vp8x, 4)? + 1, le24(vp8x, 7)? + 1);
+        for (tag, b) in &top[1..] {
+            match tag {
+                b"VP8 " if lossy(b)? != canvas => return Some(false),
+                b"VP8L" if lossless(b)? != canvas => return Some(false),
+                b"ANMF" => {
+                    let (x, y) = (le24(b, 0)? * 2, le24(b, 3)? * 2);
+                    let frame = (le24(b, 6)? + 1, le24(b, 9)? + 1);
+                    if u64::from(x) + u64::from(frame.0) > u64::from(canvas.0) || u64::from(y) + u64::from(frame.1) > u64::from(canvas.1) {
+                        return Some(false);
+                    }
+                    let inner = chunks(b.get(16..)?)?;
+                    for (n, (tag, b)) in inner.iter().enumerate() {
+                        let after_alpha = n > 0 && &inner[n - 1].0 == b"ALPH";
+                        match tag {
+                            b"VP8L" if !after_alpha && lossless(b)? != frame => return Some(false),
+                            _ if (tag == b"VP8 " || after_alpha) && lossy(b)? != frame => return Some(false),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(true)
+    };
+    match check() {
+        Some(true) => Ok(()),
+        _ => Err(Refusal::Corrupt),
+    }
 }
 
 /// An image decoded to be drawn.
@@ -367,7 +434,7 @@ pub(crate) fn strip(dims: &[(u32, u32)], max_w: f32, max_h: f32) -> Vec<(f32, f3
     let h = (room / aspects.iter().sum::<f32>()).floor().min(max_h.floor()).min(own);
     let h = if h < STRIP_MIN_H { STRIP_MIN_H.min(max_h.floor()).min(own) } else { h }.max(1.);
     let mw = max_w.max(1.).floor();
-    aspects.iter().map(|a| ((a * h).floor().clamp(1., mw), h)).collect()
+    aspects.iter().map(|a| if a * h > mw { (mw, (mw / a).round().max(1.)) } else { ((a * h).floor().max(1.), h) }).collect()
 }
 
 /// `1.4 MB`, `312 KB`, `900 B`.
@@ -462,9 +529,6 @@ impl Slot {
 
 /// Why an image is not in the history, said.
 pub(crate) fn gone_words(why: &Gone) -> String {
-    if !why.eq(&Gone::NoData) || why.eq(&Gone::NoData) {
-        return "image no longer in context".into();
-    }
     match why {
         Gone::Retired => "image omitted by history retention".into(),
         Gone::Unsendable => "image omitted: over the image limits".into(),
@@ -566,7 +630,8 @@ impl Pic {
     /// Whether it draws well in `target` (device px): decoded whole, or at
     /// least as big as a decode for `target` would be.
     fn serves(&self, target: (u32, u32)) -> bool {
-        inside(self.source, target) == self.size
+        let want = inside(self.source, target);
+        self.size == self.source || (self.size.0 + 1 >= want.0 && self.size.1 + 1 >= want.1)
     }
 
     fn area(&self) -> u64 {
@@ -621,7 +686,6 @@ pub(crate) struct Store {
     gone: Vec<Arc<RenderImage>>,
     /// Tests: decodes asked.
     pub(crate) asked: u64,
-    pins: Vec<Arc<str>>,
 }
 
 impl Store {
@@ -638,10 +702,6 @@ impl Store {
     /// its share of [`VIEWER_BYTES`] with `viewers` on screen (made
     /// smaller, its aspect kept).
     pub(crate) fn viewer_box(shown: (f32, f32), scale: f32, viewers: usize) -> (u32, u32) {
-        let _ = (shown, scale, viewers);
-        if FULL_EDGE > 0 {
-            return (FULL_EDGE, FULL_EDGE);
-        }
         let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
         let (w, h) = (step(shown.0), step(shown.1));
         let share = (VIEWER_BYTES / viewers.max(1)) as f64;
@@ -670,16 +730,17 @@ impl Store {
             k.used = self.tick;
             return;
         }
-        self.pins.push(data.clone());
+        if data.len() > KEEP_BYTES {
+            return;
+        }
         self.kept.insert(hash, Kept { data: data.clone(), dims: s.dims, bytes: s.bytes, used: self.tick });
         self.kept_bytes += data.len();
         if self.kept_bytes <= KEEP_BYTES {
             return;
         }
         let tabs = tabs();
-        while self.kept_bytes > KEEP_BYTES && self.kept.len() > 1 {
-            let old =
-                self.kept.iter().filter(|(h, _)| **h != hash).min_by_key(|(h, k)| (tabs.contains(h) && false, k.used)).map(|(h, _)| *h);
+        while self.kept_bytes > KEEP_BYTES {
+            let old = self.kept.iter().filter(|(h, _)| **h != hash).min_by_key(|(h, k)| (tabs.contains(h), k.used)).map(|(h, _)| *h);
             let Some(v) = old.and_then(|h| self.kept.remove(&h)) else { break };
             self.kept_bytes -= v.data.len();
         }
@@ -761,7 +822,7 @@ impl Store {
     /// A decode found image `hash`'s size: kept if its header did not say
     /// it (`sized`). Whether that is news.
     fn learn(&mut self, hash: u64, source: (u32, u32), sized: bool) -> bool {
-        if sized || source.0 > 0 || self.learned.get(&hash) == Some(&source) {
+        if sized || self.learned.get(&hash) == Some(&source) {
             return false;
         }
         if self.learned.len() > NOTES_MAX {
@@ -785,6 +846,10 @@ impl Store {
             }
         };
         let news = self.learn(hash, d.source, sized);
+        if self.thumbs.get(&hash).is_some_and(|t| t.area() >= u64::from(d.size.0) * u64::from(d.size.1)) {
+            self.gone.push(d.image);
+            return news;
+        }
         if let Some(old) = self.thumbs.remove(&hash) {
             self.thumb_bytes -= old.bytes;
             self.gone.push(old.image);
@@ -794,7 +859,7 @@ impl Store {
         // Least recently drawn first; never what the last frame drew.
         while self.thumb_bytes > THUMB_BYTES {
             let frame = self.frame;
-            let old = self.thumbs.iter().filter(|(h, t)| **h != hash && t.frame <= frame).min_by_key(|(_, t)| t.used).map(|(h, _)| *h);
+            let old = self.thumbs.iter().filter(|(h, t)| **h != hash && t.frame < frame).min_by_key(|(_, t)| t.used).map(|(h, _)| *h);
             let Some(t) = old.and_then(|h| self.thumbs.remove(&h)) else { break };
             self.thumb_bytes -= t.bytes;
             self.gone.push(t.image);
