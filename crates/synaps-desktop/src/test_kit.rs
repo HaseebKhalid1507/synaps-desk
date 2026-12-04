@@ -131,7 +131,8 @@ fn open_with(
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         crate::fonts::register(cx);
-        launch_theme(cx, text);
+        let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
+        crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
         crate::app::bind_keys(cx);
         let bounds = Bounds { origin: Default::default(), size: size(px(w), px(h)) };
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
@@ -166,17 +167,18 @@ fn open_with(
     wait(cx, window, &view, 1000);
     (window, view, events)
 }
-/// The theme a test window opens with: the launch's, at text step `text`,
-/// at once, as the app's start applies it (no scheme before it, so no
-/// cross-fade). Else a window a test opens after another in the same `App`
-/// cross-fades from the theme the last one left, on clocks that never pass
-/// the fade's start (each test window's is its own, and stopped).
-fn launch_theme(cx: &mut gpui_kit::App, text: u8) {
+/// Before a test opens another window in its `App`: the launch's theme
+/// at text step `text`, at once, as the app's start applies it (no scheme
+/// before it, so no cross-fade), so [`open_with`]'s is no change. Else
+/// that window cross-fades from the theme the last one left, on clocks
+/// that never pass the fade's start (each test window's is its own, and
+/// stopped). The first window: nothing yet to forget.
+pub(super) fn launch_theme(cx: &mut gpui_kit::App, text: u8) {
     if cx.has_global::<crate::theme::Scheme>() {
         cx.remove_global::<crate::theme::Scheme>();
+        let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
+        crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
     }
-    let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
-    crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
 }
 
 /// The test's two clocks on to `at` (an instant of `view`'s motion clock)

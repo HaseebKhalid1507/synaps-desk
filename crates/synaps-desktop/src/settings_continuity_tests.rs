@@ -52,7 +52,9 @@ pub(super) const NARROW: (f32, f32) = (1440., 900.);
 /// Motion's own case starts from Off.
 pub(super) fn window(cx: &mut TestAppContext, name: &str, size: (f32, f32)) -> Page {
     let home = own(&format!("continuity-{name}"));
-    let (w, view, events) = open_at(cx, size, crate::theme::Panels::default().text_size);
+    let text = crate::theme::Panels::default().text_size;
+    cx.update(|cx| super::launch_theme(cx, text));
+    let (w, view, events) = open_at(cx, size, text);
     cx.update_window(w, |_, window, _| window.activate_window()).expect("the window");
     motion_level(cx, &view, crate::motion::Level::Reduced);
     settle(cx, w, 8);
