@@ -17,6 +17,13 @@
 //! store's and Usage's hold's ([`TapeAsk`]): asked of another, it lands
 //! nowhere.
 //!
+//! **Only while seen** ([`AppView::live_seen`]: the window shown, Usage a
+//! pane's visible tab). Else no tape is asked and the timer is let go; a
+//! round or a board landing late keeps what it brings and asks or arms
+//! nothing (a board's and REFRESH's asks wait). Seen again (the window
+//! shown, the tab or pane back), what is due is asked and the timer armed
+//! (Shady #150 R2-01).
+//!
 //! **Drawn apart from the page.** The band's body is its own view
 //! ([`LiveBand`]), cached, drawn by the window's root ([`port`], in
 //! [`crate::beat::Shell`]) over the place the Usage pane keeps for it
@@ -226,8 +233,20 @@ impl AppView {
         held.into_iter().find_map(|h| h.got.as_ref()?.as_ref().ok()?.host.clone())
     }
 
+    /// Live now is seen: the window shown and Usage a pane's visible tab
+    /// (minimised, behind another tab, folded out of sight or closed, it
+    /// isn't).
+    pub(crate) fn live_seen(&self) -> bool {
+        self.visible && self.visible_on_screen(Kind::Usage)
+    }
+
     /// Usage shows Live now: its tapes due asked, its next draw armed.
+    /// Not seen: neither, and its timer let go.
     pub(crate) fn usage_live_due(&mut self, cx: &mut Context<Self>) {
+        if !self.live_seen() {
+            self.usage_tick = None;
+            return;
+        }
         let live = self.live_now();
         self.ask_tapes(&live, cx);
         self.arm_usage_tick(&live, cx);
@@ -352,8 +371,12 @@ impl AppView {
     /// Usage's next draw for Live now: when the first age or countdown it
     /// says changes ([`usage_live::next_change`]), on one timer, kept while
     /// it is due first (a frame asks again; the timer asks the next when it
-    /// fires). Nothing counting, or Usage not on screen: none.
+    /// fires). Nothing counting, or Live not seen: none.
     pub(crate) fn arm_usage_tick(&mut self, live: &Live, cx: &mut Context<Self>) {
+        if !self.live_seen() {
+            self.usage_tick = None;
+            return;
+        }
         let calm = self.fx.level() != Level::Full;
         let wide = self.view_width[crate::views::pane_slot(Kind::Usage)] >= usage::Folds::NARROW;
         let moment = crate::warm::Moment::now();
@@ -395,7 +418,7 @@ impl AppView {
                 {
                     v.usage.tick_wakes += 1;
                 }
-                if v.visible_on_screen(Kind::Usage) {
+                if v.live_seen() {
                     // Live alone draws (its own view), never the page.
                     match v.usage_live.clone() {
                         Some(live) => live.update(cx, |_, cx| cx.notify()),

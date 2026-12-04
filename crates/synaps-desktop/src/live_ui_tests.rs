@@ -443,7 +443,15 @@ fn a_minimised_window_wakes_live_for_nothing(cx: &mut TestAppContext) {
             }
             v.views_changed(cx);
         });
-        super::settle(cx, pg.w, 8);
+        let step = |cx: &mut TestAppContext, d: std::time::Duration| {
+            pg.view.update(cx, |v, _| v.fx.set_clock(v.fx.clock() + d));
+            cx.executor().advance_clock(d);
+            super::settle(cx, pg.w, 2);
+        };
+        // At rest: the reveal and the springs done.
+        for _ in 0..30 {
+            step(cx, std::time::Duration::from_millis(100));
+        }
         let tick = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage_tick.is_some());
         let at = |cx: &mut TestAppContext| {
             pg.view.read_with(cx, |v, _| (v.usage.tapes_asked, v.usage.live_draws.get(), v.usage.tick_arms, v.usage.tick_wakes))
@@ -459,19 +467,18 @@ fn a_minimised_window_wakes_live_for_nothing(cx: &mut TestAppContext) {
             let h = v.usage.tapes.get_mut(&j).expect("held");
             (h.got, h.misses) = (Some(missed()), 1);
         });
+        super::settle(cx, pg.w, 8);
         let (asked, drawn, arms, wakes) = at(cx);
-        let step = |cx: &mut TestAppContext, d: std::time::Duration| {
-            pg.view.update(cx, |v, _| v.fx.set_clock(v.fx.clock() + d));
-            cx.executor().advance_clock(d);
-            super::settle(cx, pg.w, 2);
-        };
-        for _ in 0..10 {
-            step(cx, std::time::Duration::from_millis(1010));
+        let mut draws = Vec::new();
+        for k in 0..13 {
+            step(cx, std::time::Duration::from_millis(if k < 10 { 1010 } else { 47_000 }));
+            draws.push(at(cx).1 - drawn);
         }
-        for _ in 0..3 {
-            step(cx, std::time::Duration::from_secs(47));
-        }
-        assert_eq!(at(cx), (asked, drawn, arms, wakes), "{level:?}: minimised 2.5 min: no tape asked, no draw, no arm, no wake");
+        assert_eq!(
+            at(cx),
+            (asked, drawn, arms, wakes),
+            "{level:?}: minimised 2.5 min: no tape asked, no draw, no arm, no wake (Live's draws by step {draws:?})"
+        );
         // A round landing late, a board landing: kept, nothing armed or asked.
         pg.view.update(cx, |v, cx| {
             let ask = v.tape_ask();

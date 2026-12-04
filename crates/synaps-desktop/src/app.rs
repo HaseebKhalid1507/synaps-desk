@@ -5589,15 +5589,20 @@ impl AppView {
     pub(crate) fn visibility_changed(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.visible = visible;
         self.arm_watch_poll(cx);
-        // Hidden: the cache countdown's timer goes now, not at its wake.
+        // Hidden: the cache countdown's timer goes now, not at its wake;
+        // Live's too (its ages and tape asks).
         if !visible {
             self.warm_tick = None;
+            self.usage_tick = None;
         }
         // Hidden, the heartbeat stops; shown again, the next frame re-arms it.
         self.fx.set_visible(visible);
         // Usage's accounts are asked for only while it is seen.
         self.accounts_follow(cx);
         if visible {
+            // Shown again with Usage its pane's tab (no `Shown` moves):
+            // Live's tapes due asked, its next draw armed.
+            self.usage_live_due(cx);
             cx.notify();
         }
     }
