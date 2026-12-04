@@ -517,6 +517,25 @@ fn a_miss_backs_off_and_a_board_asks_it_again(cx: &mut TestAppContext) {
         v.usage_live_due(cx);
     });
     assert_eq!(asked(cx), n + 3, "a board landed: at once");
+    // A round out, a miss due meanwhile: the band's timer waits for the
+    // round to land (its landing arms it), never a tick a fifth of a
+    // second on, again and again. At 760 px (no worker's age drawn), every
+    // session 30m 30s old: else its next draw is at the minute.
+    pane_at(cx, &pg, 760.);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    pg.view.update(cx, |v, cx| {
+        for s in v.model.sessions.iter_mut() {
+            s.created_at = crate::demo::rfc3339(secs - 1830);
+        }
+        v.usage.tapes_out = true;
+        let h = v.usage.tapes.get_mut(&j).expect("held");
+        (h.got, h.misses) = (Some(missed()), 1);
+        h.at = std::time::Instant::now() - std::time::Duration::from_secs(30);
+        v.usage_tick = None;
+        v.usage_live_due(cx);
+    });
+    let due = pg.view.read_with(cx, |v, _| v.usage_tick.as_ref().map(|t| t.0.saturating_duration_since(std::time::Instant::now())));
+    assert!(due.is_none_or(|d| d > std::time::Duration::from_secs(5)), "a round out: no tick for its tapes ({due:?})");
 }
 
 /// A tape is its store's and its hold's (Shady #150 R1 P2-2): a round

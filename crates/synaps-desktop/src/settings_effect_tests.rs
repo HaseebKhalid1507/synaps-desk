@@ -1157,6 +1157,42 @@ fn a_refusal_landing_after_its_pane_closed_brings_nothing_back(cx: &mut TestAppC
     write_landing_after_its_pane_closed(cx, true);
 }
 
+/// A board landing from the store (its ingest on since) asks Live's
+/// missed tapes again at once, though none is due on its backoff (Shady
+/// #150 R1 P2-1).
+#[gpui_kit::test]
+fn a_board_landing_asks_lives_missed_tapes_again(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    let (pg, _dash) = effect_page(cx, "board-tapes", json!({IDLE: "600"}), "0.13.0", json!(600));
+    pg.view.update(cx, |v, _| v.usage.live = true);
+    found(cx, &pg);
+    // A session running on the daemon: Live shows it.
+    let metas =
+        vec![serde_json::from_value(json!({"id": "20261203-000000-busy", "model": "m", "lifecycle": "live", "busy": true})).unwrap()];
+    pg.view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::Sessions(metas)], cx));
+    pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    settle(cx, pg.w, 8);
+    assert!(pg.view.read_with(cx, |v, _| v.usage.board.is_some()), "Usage's board, loaded from the dash");
+    assert!(pg.view.read_with(cx, |v, _| v.usage.tapes.contains_key("20261203-000000-busy")), "its tape asked");
+    // Its tape a miss, just now (its backoff 5 s); no round out.
+    let asked = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.usage.tapes_asked);
+    pg.view.update(cx, |v, _| {
+        let h = v.usage.tapes.get_mut("20261203-000000-busy").expect("held");
+        (h.got, h.misses, h.at) = (Some(Err("not in the store yet".into())), 1, std::time::Instant::now());
+        (v.usage.tapes_out, v.usage.tapes_again, v.usage.tapes_caught_up) = (false, false, false);
+    });
+    let n = asked(cx);
+    pg.view.update(cx, |v, cx| v.usage_live_due(cx));
+    assert_eq!(asked(cx), n, "a fresh miss: not due on its backoff");
+    pg.view.update(cx, |v, cx| v.usage_load(cx));
+    settle(cx, pg.w, 8);
+    assert!(
+        pg.view.read_with(cx, |v, _| v.usage.fetched.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))),
+        "the board landed"
+    );
+    assert_eq!(asked(cx), n + 1, "the board landed: the miss asked again");
+}
+
 /// Loads Usage asked for while on screen, their replies held at the gate:
 /// one as a fold puts it out of sight; one as a fold does and an unfold
 /// shows it again; one as Close pane closes its pane. Each lands after

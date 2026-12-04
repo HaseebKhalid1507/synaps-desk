@@ -7913,9 +7913,10 @@ fn two_panes_on_one_session_ask_once_at_the_zero(cx: &mut TestAppContext) {
 
 /// Shady #150 R1 P2-4: Usage alone on screen (no right panel: its timer
 /// is off), its Live band showing A, attached and waiting on a prompt: the
-/// shared cache scheduler still serves A's store for Live. Its countdown's
-/// zero is asked once, for A's attachment; a ping scheduled, its status,
-/// once, a little after it. Usage gone, nothing more for Live.
+/// shared cache scheduler still serves A's store for Live, on the store's
+/// deadlines (a countdown alone wakes it at its zero, not each change).
+/// Its countdown's zero is asked once, for A's attachment; a ping
+/// scheduled, its status, once, a little after it.
 #[gpui_kit::test]
 fn usage_alone_keeps_the_cache_asks_of_what_live_shows(cx: &mut TestAppContext) {
     let (window, view, client, _a, _attaches, _events) = on_a_in(cx, "cache-usage-alone", attached(A, Some(1)), (1920., 1080.));
@@ -7929,6 +7930,11 @@ fn usage_alone_keeps_the_cache_asks_of_what_live_shows(cx: &mut TestAppContext) 
     assert!(view.read_with(cx, |v, _| v.visible_on_screen(crate::tabs::Kind::Usage)), "Usage on screen");
     assert!(view.read_with(cx, |v, _| v.live_now().sessions.iter().any(|s| s.id == A && s.attached)), "Live shows A, attached");
     cache_on(cx, &view);
+    // A countdown alone: the timer at its zero (what is asked), never at
+    // its next change (Live draws that on its own timer).
+    give(cx, window, &view, vec![cache_reply(a, json!({"state": "warm", "warm_for_secs": 600}))]);
+    let due = view.read_with(cx, |v, _| v.warm_due().map(|d| d.saturating_duration_since(crate::warm::Moment::now().mono)));
+    assert!(due.is_some_and(|d| d >= Duration::from_secs(590)), "the cache's deadline, not the paint's: {due:?}");
     give(cx, window, &view, vec![cache_reply(a, json!({"state": "warm", "warm_for_secs": 2}))]);
     pass(cx, window, 3);
     assert_eq!(panel_asks(cx, &view), [(a, "cache_expiry")], "the zero: asked once, for A");

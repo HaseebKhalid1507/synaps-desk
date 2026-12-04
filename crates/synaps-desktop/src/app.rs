@@ -5507,6 +5507,12 @@ impl AppView {
     /// served by the same timer, their asks only (Shady #150 R1 P2-4): the
     /// cache's deadlines are the store's, never the paint's; Live draws its
     /// countdowns on its own timer.
+    /// Tests: when the cache's timer fires, if armed.
+    #[cfg(test)]
+    pub(crate) fn warm_due(&self) -> Option<Instant> {
+        self.warm_tick.as_ref().map(|(k, _)| k.0)
+    }
+
     fn arm_warm_tick(&mut self, shown: bool, cx: &mut Context<Self>) {
         let now = crate::warm::Moment::now();
         let seq_of = |v: &Self, l: crate::live::LiveId| v.model.lives[l].attachment().filter(|_| v.client.is_some());

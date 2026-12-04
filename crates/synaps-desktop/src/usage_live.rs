@@ -547,6 +547,11 @@ mod tests {
             "the clock of the word that stands"
         );
         assert_eq!((w[2].doing.as_deref(), w[4].doing.as_deref()), (None, Some("finished")));
+        // A demoted start over a row of a word this desk doesn't know (as
+        // far on): no word, the row's (its line and its clock).
+        let h = [Heard { demoted: true, ..heard(6, "gojo", Status::Started, "a line from before", None, None) }];
+        let w = workers(&listed(), Some(&h));
+        assert_eq!((w[4].life, w[4].doing.as_deref(), w[4].age), (Liveness::Started, None, Age::Since(secs("2026-11-18T12:02:00Z"))));
     }
 
     /// The keep-warm clause says what is true of the ping (Shady #150 R1
