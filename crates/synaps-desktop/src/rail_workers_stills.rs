@@ -124,7 +124,11 @@ fn started(n: u64, name: &str) -> [Value; 2] {
 /// spend $4.30; `running`: the worker rows heard after.
 fn history(cx: &mut HeadlessAppContext, w: AnyWindowHandle, view: &Entity<AppView>, messages: Vec<Value>, running: &[(u64, &str, f64)]) {
     view.update(cx, |v, cx| {
-        let l = &v.model.lives[v.panes.cur.live];
+        // Each still its own session's workers: the tray's list keeps a
+        // running worker across a re-attach of the same session.
+        let live = v.panes.cur.live;
+        v.model.lives[live].stats.subagents = Default::default();
+        let l = &v.model.lives[live];
         let (seq, sid) = (l.attachment().expect("attached"), l.active.as_ref().expect("a session").session_id.clone());
         let mut evs = crate::demo::attach(&sid, seq);
         evs.truncate(1);
