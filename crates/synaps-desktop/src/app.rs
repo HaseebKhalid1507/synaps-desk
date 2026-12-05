@@ -3243,6 +3243,12 @@ impl AppView {
         };
         // A card's notification clicked: this window, that card (D3).
         crate::presence::listen(&mut v, window, cx);
+        // An edit landing in any text field of the window (an IME's too),
+        // its size changing: the window is active. Its fields made so far
+        // are in this update's effects, still to come
+        // ([`crate::motion::watch_window`]).
+        let watched = crate::motion::watch_window(&v.fx, window, cx);
+        v._subs.extend(watched);
         v
     }
 

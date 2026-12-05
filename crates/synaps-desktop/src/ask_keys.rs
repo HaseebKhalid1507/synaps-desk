@@ -345,13 +345,17 @@ impl AppView {
     /// on either input path (a key preferring character input runs no
     /// binding, `:6437`). Another window's keys are its own. An Esc: whether
     /// a field composes ([`AppView::esc_ime`]), before the kit's `Escape`
-    /// unmarks it (`gpui-base 0.9.1 input/base/state.rs:2525–2527`).
+    /// unmarks it (`gpui-base 0.9.1 input/base/state.rs:2525–2527`). And
+    /// the window is active ([`crate::motion::Motion::active`]): a key,
+    /// whatever takes it after (a binding's action consumes one before any
+    /// element's key listener, window.rs:6435–6449).
     pub(crate) fn intercept_keys(window: &Window, cx: &mut Context<Self>) -> Subscription {
         let (me, at) = (cx.weak_entity(), window.window_handle());
         cx.intercept_keystrokes(move |ev, window, cx| {
             if window.window_handle() == at {
                 let now = crate::app::input_now();
                 let _ = me.update(cx, |v, cx| {
+                    v.fx.active(v.fx.clock());
                     v.ask_presses.intercept(&ev.keystroke, now);
                     v.esc_ime = ev.keystroke.key == "escape" && v.composing_now(window, cx);
                 });
