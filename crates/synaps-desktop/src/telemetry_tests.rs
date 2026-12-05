@@ -532,6 +532,95 @@ mod wire {
         );
         assert_eq!(s.methods(), ["info", "config.get", "config.set", "config.set", "config.set"], "one connection, info once");
     }
+
+    /// This user, as a server is checked against.
+    fn me() -> u32 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// A server that is not this user is refused before a byte is sent:
+    /// the connection taken, nothing asked on it.
+    #[test]
+    fn a_server_that_isnt_this_user_is_refused_before_a_byte() {
+        let s = Server::new("not-us", fake::hello(7, None, "0.13.0", "on"), json!({}));
+        let stream = connect_by(&s.path, soon()).unwrap();
+        let e = Link::over(stream, &s.path, me() + 1, soon()).err().unwrap();
+        let said = format!("synaps-telemetry.sock: served by uid {}, not this user (uid {}); refused", me(), me() + 1);
+        assert!(matches!(&e, (Fail::Unreachable(m), false) if m.ends_with(&said)), "{e:?}");
+        let t0 = Instant::now();
+        while s.with(|s| s.conns) == 0 && t0.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(s.with(|s| s.conns), 1, "the connection was made");
+        assert_eq!(s.methods(), Vec::<String>::new(), "a byte was sent to another user's server");
+    }
+
+    /// Whose server it is, is asked of the connection (`SO_PEERCRED`,
+    /// `getpeereid`), never of the socket's path, which names whatever is
+    /// there now (Shady, R2b round 2, P2-2). Connected, the path removed:
+    /// the connection's own server, this user, is used still.
+    #[test]
+    fn the_server_is_the_connections_never_the_paths() {
+        let s = Server::new("path-gone", fake::hello(7, None, "0.13.0", "on"), json!({}));
+        let stream = connect_by(&s.path, soon()).unwrap();
+        std::fs::remove_file(&s.path).unwrap();
+        let (mut link, hello) = Link::over(stream, &s.path, me(), soon()).unwrap();
+        assert_eq!(hello.info(), Info { pid: 7, profile: None });
+        link.call("config.get", &[]).unwrap();
+        assert_eq!(s.methods(), ["info", "config.get"]);
+    }
+
+    /// The path this user's own live socket, the connection's peer not
+    /// this user: refused, whoever owns the path. A socket never connected
+    /// has a peer that is no user (`SO_PEERCRED` says uid -1; `getpeereid`
+    /// has none to say), and a descriptor that is not a socket has no peer
+    /// to ask.
+    #[test]
+    fn a_peer_that_isnt_this_user_is_refused_though_the_path_is_this_users() {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::net::UnixStream;
+        let s = Server::new("ours", fake::hello(7, None, "0.13.0", "on"), json!({}));
+        assert_eq!(std::fs::metadata(&s.path).unwrap().uid(), me(), "the path is this user's");
+        // SAFETY: no preconditions; the fd, checked, is owned from here.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: a new socket's fd, open and owned by nothing else.
+        let unconnected = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let e = Link::over(unconnected, &s.path, me(), soon()).err().unwrap();
+        let said = if cfg!(any(target_os = "linux", target_os = "android")) {
+            format!("served by uid {}, not this user (uid {}); refused", u32::MAX, me())
+        } else {
+            "whose socket it is is unknown (".into()
+        };
+        assert!(matches!(&e, (Fail::Unreachable(m), false) if m.contains(&said)), "{e:?}");
+        let (r, _w) = std::io::pipe().unwrap();
+        let not_a_socket = UnixStream::from(OwnedFd::from(r));
+        let e = Link::over(not_a_socket, &s.path, me(), soon()).err().unwrap();
+        assert!(matches!(&e, (Fail::Unreachable(m), false) if m.contains("whose socket it is is unknown (")), "{e:?}");
+        assert_eq!(s.with(|s| s.conns), 0, "the path's server was never asked");
+    }
+
+    /// A socket that is there but not to be had is not "nothing there", so
+    /// no HTTP dash stands in for it ([`stands_in`]): a deadline already
+    /// past, and a socket this user may not connect to (as another user's
+    /// 0600 one is).
+    #[test]
+    fn a_socket_there_but_not_to_be_had_is_not_absent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let s = Server::new("not-had", fake::hello(7, None, "0.13.0", "on"), json!({}));
+        let e = Link::open_at(&s.path, Instant::now()).err().unwrap();
+        assert!(matches!(&e, (Fail::Unreachable(m), false) if m.ends_with(": timed out")), "{e:?}");
+        if me() != 0 {
+            std::fs::set_permissions(&s.path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let u = seek(&s.path, Via::RunDir).unwrap_err();
+            assert!(u.why.contains("Permission denied") && !u.absent, "{u:?}");
+            assert!(!stands_in(Via::RunDir, &u, false), "{u:?}");
+        }
+        assert_eq!(s.with(|s| s.conns), 0);
+    }
 }
 
 #[test]
