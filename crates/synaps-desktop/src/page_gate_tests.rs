@@ -1258,7 +1258,7 @@ fn scroll_step(cx: &mut TestAppContext, p: &Pg, k: usize) {
     let before = grid.read_with(cx, |g, _| g.scroll.offset());
     let at = p.page.read_with(cx, |pg, _| pg.slot.bounds()).expect("the slot");
     let at = point(at.left() + px(200.), at.top() + px(HEAD_H + 300.));
-    wheel(cx, p.w(), at, if k % 2 == 0 { 60. } else { -60. });
+    wheel(cx, p.w(), at, if k.is_multiple_of(2) { 60. } else { -60. });
     let after = grid.read_with(cx, |g, _| g.scroll.offset());
     assert!(after != before, "scroll: the grid didn't scroll (its offset {before:?})");
 }
@@ -1267,7 +1267,7 @@ fn scroll_step(cx: &mut TestAppContext, p: &Pg, k: usize) {
 /// flight landed: the window that size.
 #[cfg(feature = "measure")]
 fn resize_step(cx: &mut TestAppContext, p: &Pg, k: usize) {
-    let s = if k % 2 == 0 { gpui_kit::size(px(1280.), px(820.)) } else { gpui_kit::size(px(1440.), px(900.)) };
+    let s = if k.is_multiple_of(2) { gpui_kit::size(px(1280.), px(820.)) } else { gpui_kit::size(px(1440.), px(900.)) };
     gpui_kit::VisualTestContext::from_window(p.w(), cx).simulate_resize(s);
     land(cx, &p.pg);
     settle(cx, p.w(), 8);
