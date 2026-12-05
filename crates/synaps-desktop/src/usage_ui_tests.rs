@@ -1,7 +1,8 @@
 //! Usage as a ledger (`telemetry-native/mock/NOTES.md`, port spec step 3):
-//! its bands in a statement's order, folded by the pane's width until one
-//! is folded or opened by hand, which wins at every width and is saved;
-//! FOLD ALL / OPEN ALL in the header; a 760 px pane under 2,700 px.
+//! Live now first, then its bands in a statement's order, folded by the
+//! pane's width until one is folded or opened by hand, which wins at every
+//! width and is saved; FOLD ALL / OPEN ALL in the header; a 760 px pane
+//! under 2,700 px.
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -25,9 +26,9 @@ pub(super) fn usage(cx: &mut TestAppContext, name: &str, pane: f32) -> Page {
 }
 
 /// [`usage`], its motion at `level` from before Usage opens.
-/// The test window's height: Live now (B2a) arrives about 500 px tall at
-/// 1,640 px, so what the B1 tests click on arrival (Spend and under it)
-/// still is on the first screen.
+/// The test window's height: Live now (B2a, first on the page) arrives
+/// about 500 px tall at 1,640 px, so what the B1 tests click on arrival
+/// (Spend and under it) still is on the first screen.
 pub(super) const TALL: f32 = 1500.;
 
 /// The screen a 760 px pane is checked against (port spec step 3).
@@ -88,7 +89,8 @@ pub(super) fn height(cx: &mut TestAppContext, w: AnyWindowHandle) -> f32 {
     f32::from(head.size.height + column.size.height)
 }
 
-/// Every band drawn, one under the other in a statement's order; at
+/// Every band drawn, one under the other in the page's order (Live now,
+/// then a statement's: the balance, the accounts, the history); at
 /// 1,640 px only Data arrives folded, at 760 px Accounts and every history
 /// band but Spend; Budget's place never folds.
 #[gpui_kit::test]
@@ -117,6 +119,27 @@ fn bands_arrive_in_order_folded_by_width(cx: &mut TestAppContext) {
     assert!(seen(cx, w, &format!("usage-line spend total={total}")).is_some(), "Spend folded to its total");
 }
 
+/// Haseeb: Live now heads the page, over Budget and Accounts, at every
+/// width; its rule the frame's (the first band's), at the column's top.
+#[gpui_kit::test]
+fn live_now_renders_first(cx: &mut TestAppContext) {
+    let pg = usage(cx, "ledger-live-first", 1640.);
+    let w = pg.w;
+    for pane in [1640., 760., 480.] {
+        pane_at(cx, &pg, pane);
+        let mut tops: Vec<(f32, Band)> = Vec::new();
+        for b in DRAWN {
+            let s = state(cx, w, b).unwrap_or_else(|| panic!("{pane} px: {b:?} drawn"));
+            tops.push((f32::from(seen(cx, w, &format!("usage-band {} {s}", b.key())).unwrap().origin.y), b));
+        }
+        tops.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let order: Vec<Band> = tops.iter().map(|t| t.1).collect();
+        assert_eq!(order[..3], [Band::Live, Band::Budget, Band::Accounts], "{pane} px: {order:?}");
+        let column = seen(cx, w, "usage-column").unwrap();
+        assert!((tops[0].0 - f32::from(column.origin.y)).abs() < 0.5, "{pane} px: Live at the column's top");
+    }
+}
+
 /// Port spec step 3's check: a 760 px pane arrives under 2,700 px with
 /// Live's place on the first screen; every band open, it is the whole page
 /// again.
@@ -125,7 +148,7 @@ fn a_760_pane_arrives_under_2700_px(cx: &mut TestAppContext) {
     let pg = usage(cx, "ledger-height", 760.);
     let w = pg.w;
     let arrives = height(cx, w);
-    // Live (B2a): under Budget and Accounts, on the first screen.
+    // Live (B2a): first, at the top of the first screen.
     let head = seen(cx, w, "usage-header").unwrap();
     let live = seen(cx, w, "usage-band live open").expect("Live open");
     let begins = f32::from(live.origin.y - head.origin.y);

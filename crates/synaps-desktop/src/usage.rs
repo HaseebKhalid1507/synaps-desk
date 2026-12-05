@@ -2640,6 +2640,49 @@ mod tests {
         }
     }
 
+    /// Haseeb: Live now heads the page, then Budget and Accounts. Only the
+    /// order drawn moved: each variant keeps its place, so its fold's bit
+    /// is the one it had, and a fold set saved before the change (the
+    /// file's keys, or the bits a window held) folds the same bands after.
+    #[test]
+    fn live_draws_first_and_a_saved_fold_keeps_its_bands() {
+        use crate::usage_view::DRAWN;
+        assert_eq!(DRAWN[..3], [Band::Live, Band::Budget, Band::Accounts], "the page's order");
+        assert_eq!(Band::ALL[..3], [Band::Live, Band::Budget, Band::Accounts]);
+        let mut all = Band::ALL.to_vec();
+        all.sort_by_key(|b| b.bit());
+        assert_eq!(all.len(), 12, "every band once");
+        // Every bit as it was before Live moved.
+        let was = [
+            (Band::Budget, 0),
+            (Band::Accounts, 1),
+            (Band::Live, 2),
+            (Band::Spend, 3),
+            (Band::Tokens, 4),
+            (Band::Cache, 5),
+            (Band::Latency, 6),
+            (Band::When, 7),
+            (Band::Hosts, 8),
+            (Band::Who, 9),
+            (Band::Sessions, 10),
+            (Band::Data, 11),
+        ];
+        for (b, n) in was {
+            assert_eq!(b.bit(), 1 << n, "{b:?} keeps its bit");
+        }
+        // Saved before: Accounts and Who folded, Spend and Data opened.
+        let file = serde_json::json!({"accounts": true, "spend": false, "who": true, "data": false});
+        let f = Folds::from_json(Some(&file));
+        let held = Folds { set: 1 << 1 | 1 << 3 | 1 << 9 | 1 << 11, shut: 1 << 1 | 1 << 9 };
+        assert_eq!(f, held, "read back as the bits a window held before");
+        let shut = |f: Folds, narrow: bool| Band::ALL.into_iter().filter(|b| f.shut(*b, narrow)).map(Band::key).collect::<Vec<_>>();
+        assert_eq!(shut(f, false), ["accounts", "who"]);
+        assert_eq!(shut(f, true), ["accounts", "tokens", "cache", "latency", "when", "hosts", "who", "sessions"]);
+        assert_eq!(f.merged_into(None, u16::MAX), file, "and written back the same");
+        assert_eq!(Folds::default().all(true).shut, Band::folding(), "FOLD ALL: the same bands");
+        assert_eq!(Band::folding(), 0b1111_1111_1010, "Budget and Live (bits 0 and 2) never fold");
+    }
+
     /// A choice made by hand wins at every width and is kept; the others
     /// still follow the width.
     #[test]

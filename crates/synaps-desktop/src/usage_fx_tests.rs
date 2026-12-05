@@ -178,19 +178,20 @@ fn the_arrival_is_one_pane_draw_and_a_sweep(cx: &mut TestAppContext) {
     assert!(l1 - l0 > 100, "the sweep is the layer's frames: {}", l1 - l0);
     let log = taken(cx, &pg);
     let order = swept(&log);
-    assert_eq!(order.first(), Some(&Band::Budget), "from the top: {order:?}");
+    assert_eq!(order.first(), Some(&Band::Live), "from the top (Live now heads the page): {order:?}");
     assert!(order.len() >= 3, "every band on screen: {order:?}");
     assert!(!order.contains(&Band::Data), "a band below the screen is not swept: {order:?}");
     // The first band: covered whole until 50 ms in, then drawn back over
     // 440 ms on WRITE, gone by 490.
-    let w = seen(cx, pg.w, "usage-band budget open").map(|b| f32::from(b.size.width)).unwrap();
-    let c0 = curtain(&pg, cx, &log, Band::Budget, t0);
+    let top = Band::Live;
+    let w = seen(cx, pg.w, "usage-band live open").map(|b| f32::from(b.size.width)).unwrap();
+    let c0 = curtain(&pg, cx, &log, top, t0);
     assert!(c0.first().is_some_and(|(t, x)| *t < 10. && *x == 0.), "covered from the first frame: {:?}", c0.first());
     for (t, x) in &c0 {
         let want = w * ease::WRITE.sample(((t - 50.) / 440.).clamp(0., 1.));
-        assert!((x - want).abs() <= 2., "budget's curtain at {t:.1} ms: {x} (want {want:.1})");
+        assert!((x - want).abs() <= 2., "the first band's curtain at {t:.1} ms: {x} (want {want:.1})");
     }
-    assert!(c0.last().is_some_and(|(t, _)| *t <= 491.), "budget's curtain gone by 490 ms: {:?}", c0.last());
+    assert!(c0.last().is_some_and(|(t, _)| *t <= 491.), "the first band's curtain gone by 490 ms: {:?}", c0.last());
     // Each band after: the one above's, 64 ms later.
     for pair in order.windows(2).take(3) {
         let (a, b) = (curtain(&pg, cx, &log, pair[0], t0), curtain(&pg, cx, &log, pair[1], t0));
@@ -201,30 +202,30 @@ fn the_arrival_is_one_pane_draw_and_a_sweep(cx: &mut TestAppContext) {
     // The head: four bands of the accent on the canvas, the brightest the
     // front's; gone 240 ms after its band's sweep.
     let p = palette(cx);
-    let heads: Vec<_> = log.iter().flat_map(|f| f.heads.iter().filter(|h| h.0 == Band::Budget).map(move |h| (f, h))).collect();
+    let heads: Vec<_> = log.iter().flat_map(|f| f.heads.iter().filter(|h| h.0 == top).map(move |h| (f, h))).collect();
     assert!(!heads.is_empty(), "a lit head");
     for (f, (_, _, c)) in &heads {
         assert!(between(*c, p.canvas, p.focus), "the head is the accent on the canvas: {c:?}");
         assert!(ms(&pg, cx, f, t0) <= 50. + 440. + 241., "the head goes out by 240 ms after: {}", ms(&pg, cx, f, t0));
     }
     // Past its band's sweep the head fades: its front dimmer each frame.
-    let front = |f: &FxPaint| f.heads.iter().filter(|h| h.0 == Band::Budget).max_by(|a, b| a.1.total_cmp(&b.1)).map(|h| h.2);
+    let front = |f: &FxPaint| f.heads.iter().filter(|h| h.0 == top).max_by(|a, b| a.1.total_cmp(&b.1)).map(|h| h.2);
     let out: Vec<_> = heads.iter().filter(|(f, _)| ms(&pg, cx, f, t0) > 50. + 440. + 1.).filter_map(|(f, _)| front(f)).collect();
     assert!(out.len() >= 3, "the head goes out over frames: {}", out.len());
     let k = |c: Hsla| (c.l - p.canvas.l).abs() + (c.h - p.canvas.h).abs() + (c.s - p.canvas.s).abs();
     assert!(out.windows(2).all(|w| k(w[1]) <= k(w[0]) + 1e-4), "dimmer each frame: {out:?}");
     assert!(out.last().is_some_and(|c| k(*c) < k(mix(p.canvas, p.focus, SWEEP_LEVELS[0])) * 0.5), "near gone at its end: {out:?}");
     // The curtain's lip: at its front, the frame on the canvas.
-    let lips: Vec<_> = log.iter().flat_map(|f| f.lips.iter().filter(|l| l.0 == Band::Budget)).collect();
+    let lips: Vec<_> = log.iter().flat_map(|f| f.lips.iter().filter(|l| l.0 == top)).collect();
     assert!(!lips.is_empty(), "a lip at the curtain's front");
     assert!(lips.iter().all(|l| close(l.2, mix(p.canvas, p.frame, 0.55))), "the lip: the frame on the canvas");
     for f in &log {
-        if let (Some(l), Some(c)) = (f.lips.iter().find(|l| l.0 == Band::Budget), f.curtains.iter().find(|c| c.0 == Band::Budget)) {
+        if let (Some(l), Some(c)) = (f.lips.iter().find(|l| l.0 == top), f.curtains.iter().find(|c| c.0 == top)) {
             assert_eq!(l.1, c.1, "the lip on the curtain's edge");
         }
     }
-    let lit = log.iter().find(|f| f.heads.iter().filter(|h| h.0 == Band::Budget).count() == 4).expect("all four bands at once");
-    let mut levels: Vec<_> = lit.heads.iter().filter(|h| h.0 == Band::Budget).map(|h| (h.1, h.2)).collect();
+    let lit = log.iter().find(|f| f.heads.iter().filter(|h| h.0 == top).count() == 4).expect("all four bands at once");
+    let mut levels: Vec<_> = lit.heads.iter().filter(|h| h.0 == top).map(|h| (h.1, h.2)).collect();
     levels.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (i, (_, c)) in levels.iter().enumerate() {
         assert!(close(*c, mix(p.canvas, p.focus, SWEEP_LEVELS[i])), "band {i} of the head at {}: {c:?}", SWEEP_LEVELS[i]);
