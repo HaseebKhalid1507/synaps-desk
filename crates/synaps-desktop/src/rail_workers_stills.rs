@@ -129,7 +129,7 @@ fn history(cx: &mut HeadlessAppContext, w: AnyWindowHandle, view: &Entity<AppVie
         let mut evs = crate::demo::attach(&sid, seq);
         evs.truncate(1);
         if let Some(synaps_client::Event::Attached { attached, reconnect, .. }) = evs.first_mut() {
-            attached.conversation.api_messages = messages.into_iter().map(Arc::new).collect();
+            attached.conversation.api_messages = messages;
             attached.conversation.cost = 4.30;
             attached.conversation.tokens = json!({"input": 2_400, "output": 61_000, "cache_read": 3_400_000, "cache_creation": 120_000});
             *reconnect = true;
