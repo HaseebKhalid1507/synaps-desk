@@ -46,6 +46,8 @@ mod accounts;
 #[cfg(test)]
 mod accounts_fixtures;
 mod accounts_model;
+#[cfg(all(test, feature = "stills"))]
+mod accounts_stills;
 mod accounts_view;
 mod agent_rail;
 mod agent_rail_view;

@@ -333,6 +333,12 @@ impl UsageFx {
         }
     }
 
+    /// Stills: where `band` was last painted (window px).
+    #[cfg(all(test, feature = "stills"))]
+    pub(crate) fn band_bounds(&self, band: Band) -> Option<Bounds<Pixels>> {
+        self.bands.borrow().iter().find(|b| b.band == band).map(|b| b.bounds)
+    }
+
     /// A band folded (`open`: opened) by hand: printed, or its line lit.
     pub(crate) fn folded(&self, band: Band, open: bool, now: Instant, level: Level) {
         if level == Level::Off {
