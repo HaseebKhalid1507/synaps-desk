@@ -24,7 +24,13 @@ Nothing is dropped and nothing fails quietly:
   processes) runs for the whole run; it counts only if it exits 0 and
   prints a line beginning `WATCH-END`. Its output is kept
   (DIR/watch-NAME.log).
-- The binary is named by its SHA-256, size and path.
+- The binary is one file, fixed before anything runs: --bin is a path
+  from the processes' working directory (--cwd, from the runner's own;
+  the runner's if none), made absolute (`bin.path`), its links resolved
+  (`bin.realpath`). That file is hashed (SHA-256, size, mtime), listed
+  and run, by its realpath: what is hashed is what runs. run.json keeps
+  --bin as given (`bin.arg`), the directory it is from (`bin.cwd`) and
+  the runner's own working directory (`cwd`) and pid (`pid`).
 - Rows (lines beginning with one of --rows' tags and `|`, default
   STEP2,BASE,SLOW,FRAME,STEPS,FIRST,TRIAL) are copied to DIR/rows.txt, each after its
   process's name, from every process; libtest's `test ID ... ` prefix on
@@ -83,14 +89,14 @@ def active(args, name, pid):
 
 def run_one(k, name, test, args, timeout):
     log = os.path.join(args.out, f'{k:02d}-{name}.log')
-    argv = args.pin.split() + [args.bin, test, '--exact', '--ignored', '--nocapture', '--test-threads=1']
+    argv = args.pin.split() + [args.real, test, '--exact', '--ignored', '--nocapture', '--test-threads=1']
     env = dict(os.environ)
     for kv in args.env:
         key, _, val = kv.partition('=')
         env[key] = val
     t0 = time.monotonic()
     with open(log, 'wb') as f:
-        p = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, cwd=args.cwd, env=env, start_new_session=True)
+        p = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, cwd=args.proc_cwd, env=env, start_new_session=True)
         active(args, name, p.pid)
         timed_out = False
         try:
@@ -174,11 +180,16 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     if os.listdir(args.out):
         ap.error(f'{args.out} is not empty: a run is never written over another')
-    record = {'argv': sys.argv, 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'why': []}
+    here = os.getcwd()
+    args.proc_cwd = os.path.normpath(os.path.join(here, args.cwd)) if args.cwd else here
+    path = os.path.normpath(os.path.join(args.proc_cwd, args.bin))
+    args.real = os.path.realpath(path)
+    record = {'argv': sys.argv, 'cwd': here, 'pid': os.getpid(), 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'why': []}
+    record['bin'] = {'arg': args.bin, 'cwd': args.proc_cwd, 'path': path, 'realpath': args.real, 'sha256': None, 'size': None, 'mtime': None}
     try:
-        st = os.stat(args.bin)
-        record['bin'] = {'path': os.path.abspath(args.bin), 'sha256': sha256(args.bin), 'size': st.st_size, 'mtime': int(st.st_mtime)}
-        listed = subprocess.run([args.bin, '--list', '--ignored'], capture_output=True, text=True, cwd=args.cwd, timeout=120)
+        st = os.stat(args.real)
+        record['bin'].update(sha256=sha256(args.real), size=st.st_size, mtime=int(st.st_mtime))
+        listed = subprocess.run([args.real, '--list', '--ignored'], capture_output=True, text=True, cwd=args.proc_cwd, timeout=120)
         names = {line.rsplit(': ', 1)[0] for line in listed.stdout.splitlines() if line.endswith(': test')}
     except (OSError, subprocess.SubprocessError) as e:
         record['why'].append(f'the binary: {e}')

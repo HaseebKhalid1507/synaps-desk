@@ -23,15 +23,19 @@ failure is never a gap, and what was read beside it is kept. Then
 the affinities each measured process was seen with), `ENV-STATIC end
 {json}` (every fact read again) and `WATCH-END env samples N`.
 
-A reading it can't take is unavailable, never zero: a sampled source is
-{"n": the samples it was read in, its spread} or {"n": 0, "unavailable":
-why}; a static fact it can't read is null; the throttle counters
-{"unavailable": why}. scripts/pages-gate-summary.py judges these records.
+A reading it can't take is never a zero, and a read that fails is never
+an absence: a source is absent only where it isn't there (no such file,
+no such sensor), and failed where it is and couldn't be read (an error,
+not text, not a number, a sensor's label unreadable, two sensors with
+one label). A sampled source is {"n": the samples it was read in,
+"absent", "absent_why", "failed", "why", its spread}; a static fact is
+its value or null, the record's "failed" saying each fact that couldn't
+be read; the throttle counters' growth, or {"absent": why} or {"failed":
+why}. scripts/pages-gate-summary.py judges these records.
 MEASURE_ENV_ROOT (tests): where /sys and /proc are. MEASURE_ENV_INTERVAL:
 the sample period, s; MEASURE_ENV_TICK: the period of the looks, s.
 """
 import argparse
-import glob
 import json
 import os
 import re
@@ -45,31 +49,61 @@ def at(p):
     return os.path.join(ROOT, p.lstrip('/'))
 
 
+class Got:
+    """A read's outcome: its value; or absent (the source isn't there:
+    `why`); or failed (it is there and couldn't be read: `why`). A
+    failure is never an absence."""
+
+    def __init__(self, value=None, absent=None, failed=None):
+        self.value, self.absent, self.failed = value, absent, failed
+
+    def __repr__(self):
+        return f'Got({self.value!r}, absent={self.absent!r}, failed={self.failed!r})'
+
+
 def rd(p):
+    """File `p`'s text, stripped: absent if it isn't there, failed if it
+    can't be read, isn't text or is empty."""
     try:
-        with open(at(p)) as f:
-            return f.read().strip() or None
-    except (OSError, ValueError):
-        return None
+        with open(at(p), 'rb') as f:
+            b = f.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return Got(absent=f'no {p}')
+    except OSError as e:
+        return Got(failed=f'{p}: {e.strerror}')
+    try:
+        v = b.decode('utf-8').strip()
+    except UnicodeDecodeError:
+        return Got(failed=f'{p}: not text')
+    return Got(v) if v else Got(failed=f'{p}: empty')
 
 
-NAT = re.compile(r'[0-9]+')
+NAT = re.compile(r'0|[1-9][0-9]{0,18}')  # ASCII digits, below 10^19
 
 
 def num(p):
-    v = rd(p)
-    return int(v) if v is not None and NAT.fullmatch(v) else None
+    g = rd(p)
+    if g.value is not None and not NAT.fullmatch(g.value):
+        return Got(failed=f'{p}: {g.value[:20]!r}, not a number')
+    return Got(int(g.value)) if g.value is not None else g
+
+
+CPU_MAX = 4096
 
 
 def cpus(spec):
-    """`0-3,6` -> {0, 1, 2, 3, 6}; None if it isn't a CPU list."""
+    """`0-3,6` -> {0, 1, 2, 3, 6}; None if it isn't a CPU list (ASCII
+    digits, each range's ends in order, below CPU_MAX)."""
+    if not isinstance(spec, str) or not re.fullmatch(r'(0|[1-9][0-9]{0,3})(-(0|[1-9][0-9]{0,3}))?(,(0|[1-9][0-9]{0,3})(-(0|[1-9][0-9]{0,3}))?)*', spec):
+        return None
     out = set()
-    for part in (spec or '').split(','):
+    for part in spec.split(','):
         a, _, b = part.partition('-')
-        if not a.isdigit() or (b and not b.isdigit()):
+        lo, hi = int(a), int(b or a)
+        if lo > hi or hi >= CPU_MAX:
             return None
-        out.update(range(int(a), int(b or a) + 1))
-    return out or None
+        out.update(range(lo, hi + 1))
+    return out
 
 
 class Cpu:
@@ -79,74 +113,119 @@ class Cpu:
         # The sibling sampled is the one read at the start; the end's
         # static facts read it again (a change, or its loss, is seen there).
         self.sibling = self.read_sibling()
-        self.core = rd(f'{self.dir}/topology/core_id')
+        core = rd(f'{self.dir}/topology/core_id')
+        if core.value is not None and not NAT.fullmatch(core.value):
+            core = Got(failed=f'{self.dir}/topology/core_id: {core.value[:20]!r}')
+        self.core = core
 
     def read_sibling(self):
-        sib = cpus(rd(f'{self.dir}/topology/thread_siblings_list')) or set()
-        return min(sib - {self.n}) if sib - {self.n} else None
+        """The CPU's SMT sibling: absent if it has none."""
+        g = rd(f'{self.dir}/topology/thread_siblings_list')
+        if g.value is None:
+            return g
+        sib = cpus(g.value)
+        if sib is None or self.n not in sib:
+            return Got(failed=f'{self.dir}/topology/thread_siblings_list: {g.value[:20]!r}')
+        return Got(min(sib - {self.n})) if sib - {self.n} else Got(absent='no SMT sibling')
 
     def static(self):
+        """The static facts: each its value, or null; `failed`: each fact
+        that couldn't be read, why (null and not there: absent)."""
         no_turbo = rd('/sys/devices/system/cpu/intel_pstate/no_turbo')
-        if no_turbo is None:
+        if no_turbo.absent:
             boost = rd('/sys/devices/system/cpu/cpufreq/boost')
-            no_turbo = {'0': '1', '1': '0'}.get(boost)
+            no_turbo = Got({'0': '1', '1': '0'}[boost.value]) if boost.value in ('0', '1') else boost if boost.value is None else Got(failed=f'cpufreq/boost: {boost.value[:20]!r}')
         mx = num(f'{self.dir}/cpufreq/cpuinfo_max_freq')
-        return {
-            'cpu': self.n,
+        online = rd('/sys/devices/system/cpu/online')
+        if online.value is not None and cpus(online.value) is None:
+            online = Got(failed=f'online: {online.value[:20]!r}, not a CPU list')
+        facts = {
             'governor': rd(f'{self.dir}/cpufreq/scaling_governor'),
             'epp': rd(f'{self.dir}/cpufreq/energy_performance_preference'),
             'no_turbo': no_turbo,
             'sibling': self.read_sibling(),
-            'max_ghz': mx / 1e6 if mx is not None else None,
-            'online': rd('/sys/devices/system/cpu/online'),
+            'max_ghz': Got(mx.value / 1e6) if mx.value is not None else mx,
+            'online': online,
         }
+        out = {'cpu': self.n, **{k: g.value for k, g in facts.items()}}
+        out['failed'] = {k: g.failed for k, g in facts.items() if g.failed}
+        return out
 
     def freq(self):
         f = num(f'{self.dir}/cpufreq/scaling_cur_freq')
-        return f / 1e6 if f is not None else None
+        return Got(f.value / 1e6) if f.value is not None else f
 
     def temps(self):
-        """(package, this core), C; None for a sensor not there, not read,
-        or there twice (which is it?)."""
-        want = {'Package id 0': 0, f'Core {self.core}': 1} if self.core is not None else {'Package id 0': 0}
+        """(package, this core), C: each its sensor's reading; absent if
+        no sensor is labelled so; failed if one so labelled can't be read
+        or two are, or any sensor's label can't be read (it might be
+        either). A sensor is known by its label alone."""
+        names = {'Package id 0': 0}
+        if self.core.value is not None:
+            names[f'Core {self.core.value}'] = 1
         got = [[], []]
-        for lab in sorted(glob.glob(at('/sys/class/hwmon/hwmon*/temp*_label'))):
+
+        def both(why):
+            return Got(failed=why), Got(failed=why) if self.core.value is not None else self.core
+
+        base = '/sys/class/hwmon'
+        try:
+            mons = sorted(os.listdir(at(base)))
+        except (FileNotFoundError, NotADirectoryError):
+            mons = []
+        except OSError as e:
+            return both(f'{base}: {e.strerror}')
+        for mon in mons:
             try:
-                with open(lab) as f:
-                    name = f.read().strip()
-            except (OSError, ValueError):
-                continue
-            if name not in want:
-                continue
-            try:
-                with open(lab.replace('_label', '_input')) as f:
-                    val = f.read().strip()
-            except (OSError, ValueError):
-                val = None
-            got[want[name]].append(int(val) / 1000 if val is not None and NAT.fullmatch(val) else None)
-        pkg, mine = (g[0] if len(g) == 1 else None for g in got)
-        return pkg, mine
+                labels = sorted(x for x in os.listdir(at(f'{base}/{mon}')) if re.fullmatch(r'temp[0-9]+_label', x))
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # gone, or not a sensor's directory
+            except OSError as e:
+                return both(f'{base}/{mon}: {e.strerror}')
+            for lab in labels:
+                name = rd(f'{base}/{mon}/{lab}')
+                if name.value is None:
+                    return both(f'an unreadable sensor label: {name.failed or name.absent}')
+                if name.value not in names:
+                    continue
+                v = num(f'{base}/{mon}/{lab[: -len("_label")]}_input')
+                got[names[name.value]].append(Got(v.value / 1000) if v.value is not None else Got(failed=v.failed or f'{mon}/{lab}: its input not there'))
+        out = []
+        for k, (label, g) in enumerate(zip(('Package id 0', f'Core {self.core.value}'), got)):
+            if k == 1 and self.core.value is None:
+                out.append(Got(failed=self.core.failed) if self.core.failed else Got(absent=self.core.absent))
+            elif len(g) > 1:
+                out.append(Got(failed=f'{label}: {len(g)} sensors'))
+            elif g:
+                out.append(g[0])
+            else:
+                out.append(Got(absent=f'no {label} sensor'))
+        return tuple(out)
 
     def throttle(self):
         c = num(f'{self.dir}/thermal_throttle/core_throttle_count')
         p = num(f'{self.dir}/thermal_throttle/package_throttle_count')
-        return (c, p) if c is not None and p is not None else None
+        for g in (c, p):
+            if g.value is None:
+                return g
+        return Got((c.value, p.value))
 
 
 def jiffies(cpu):
-    """CPU `cpu`'s (total, idle) jiffies, or None."""
+    """CPU `cpu`'s (total, idle) jiffies; failed if /proc/stat can't be
+    read or has no whole line for it."""
     try:
-        with open(at('/proc/stat')) as f:
-            for line in f:
-                if line.startswith(f'cpu{cpu} '):
-                    xs = line.split()[1:]
-                    if not all(NAT.fullmatch(x) for x in xs):
-                        return None
-                    v = [int(x) for x in xs]
-                    return sum(v), v[3] + v[4]
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
+        with open(at('/proc/stat'), 'rb') as f:
+            lines = f.read().decode('utf-8').splitlines()
+    except OSError as e:
+        return Got(failed=f'/proc/stat: {e.strerror}')
+    except UnicodeDecodeError:
+        return Got(failed='/proc/stat: not text')
+    mine = [x.split()[1:] for x in lines if x.startswith(f'cpu{cpu} ')]
+    if len(mine) != 1 or len(mine[0]) < 5 or not all(NAT.fullmatch(x) for x in mine[0]):
+        return Got(failed=f'/proc/stat: not one whole cpu{cpu} line')
+    v = [int(x) for x in mine[0]]
+    return Got((sum(v), v[3] + v[4]))
 
 
 def pairs(ps):
@@ -195,8 +274,14 @@ def look(pid):
     if comm == 'taskset':
         return STARTING
     got, failed = [], []
-    for d in sorted(glob.glob(os.path.join(base, 'task', '[0-9]*'))):
-        tid = os.path.basename(d)
+    try:
+        tids = sorted(t for t in os.listdir(os.path.join(base, 'task')) if t.isascii() and t.isdigit())
+    except OSError as e:
+        if not os.path.isdir(base):
+            return GONE
+        return [], [f'task: {e.strerror}']
+    for tid in tids:
+        d = os.path.join(base, 'task', tid)
         try:
             with open(os.path.join(d, 'status')) as f:
                 v = next((x.split(':', 1)[1].strip() for x in f if x.startswith('Cpus_allowed_list:')), None)
@@ -218,12 +303,15 @@ def look(pid):
     return got, failed
 
 
-def spread(vals, samples, why, keys):
-    got = [v for v in vals if v is not None]
-    if not got:
-        return {'n': 0, 'unavailable': why}
-    s = {'n': len(got)}
-    for k in keys:
+def spread(gots, keys):
+    """A sampled source's record: the samples it was read in (`n`) and
+    their spread; the samples it wasn't there in (`absent`, the first
+    why) and those it couldn't be read in (`failed`, the first why)."""
+    got = [g.value for g in gots if g.value is not None]
+    absent = [g.absent for g in gots if g.value is None and not g.failed]
+    failed = [g.failed for g in gots if g.failed]
+    s = {'n': len(got), 'absent': len(absent), 'absent_why': absent[0] if absent else None, 'failed': len(failed), 'why': failed[0] if failed else None}
+    for k in keys if got else ():
         s[k] = round({'min': min, 'max': max, 'median': statistics.median, 'mean': statistics.mean}[k](got), 3)
     return s
 
@@ -237,7 +325,7 @@ def watch(stop, active, cpu):
     freqs, sibs, pkgs, cores = [], [], [], []
     seen = {}
     gaps = {'ticks': 0, 'between': 0, 'gone': 0, 'starting': 0, 'ledger_failed': 0, 'ledger_why': None}
-    a = jiffies(c.sibling) if c.sibling is not None else None
+    a = jiffies(c.sibling.value) if c.sibling.value is not None else None
     n = 0
     due = time.monotonic() + interval
     while not os.path.exists(stop):
@@ -270,26 +358,35 @@ def watch(stop, active, cpu):
         due += interval
         n += 1
         freqs.append(c.freq())
-        b = jiffies(c.sibling) if c.sibling is not None else None
-        busy = None
-        if a and b and b[0] > a[0]:
-            busy = 100.0 * ((b[0] - a[0]) - (b[1] - a[1])) / (b[0] - a[0])
-        sibs.append(busy)
-        a = b
+        if c.sibling.value is None:
+            sibs.append(c.sibling)
+        else:
+            b = jiffies(c.sibling.value)
+            if b.failed or a.failed:
+                sibs.append(Got(failed=b.failed or f'the reading before: {a.failed}'))
+            elif b.value[0] <= a.value[0] or not 0 <= b.value[1] - a.value[1] <= b.value[0] - a.value[0]:
+                sibs.append(Got(failed=f'cpu{c.sibling.value} jiffies {a.value} then {b.value}'))
+            else:
+                sibs.append(Got(100.0 * ((b.value[0] - a.value[0]) - (b.value[1] - a.value[1])) / (b.value[0] - a.value[0])))
+            a = b
         pkg, core = c.temps()
         pkgs.append(pkg)
         cores.append(core)
     t1 = c.throttle()
+    if t0.value is not None and t1.value is not None:
+        grew = {'core': t1.value[0] - t0.value[0], 'package': t1.value[1] - t0.value[1]}
+        throttle = grew if min(grew.values()) >= 0 else {'failed': f'the throttle counters went back: {t0.value} then {t1.value}'}
+    else:
+        bad = next(g for g in (t0, t1) if g.value is None)
+        throttle = {'failed': bad.failed} if bad.failed else {'absent': bad.absent}
     run = {
         'samples': n,
-        'freq': spread(freqs, n, f'no cpu{cpu} scaling_cur_freq', ('min', 'median', 'max')),
-        'sibling_busy': spread(sibs, n, 'no SMT sibling' if c.sibling is None else f'no cpu{c.sibling} line in /proc/stat', ('max', 'mean')),
-        'temp_pkg': spread(pkgs, n, 'no one readable Package id 0 sensor', ('max',)),
-        'temp_core': spread(cores, n, f'no one readable Core {c.core} sensor', ('max',)),
-        'throttle': {'core': t1[0] - t0[0], 'package': t1[1] - t0[1]} if t0 and t1 else {'unavailable': f'no cpu{cpu} thermal_throttle counters'},
-        'affinity': dict(tick=tick, **gaps, by_process=seen)
-        if active
-        else {'unavailable': 'no --active ledger (MEASURE_ACTIVE)'},
+        'freq': spread(freqs, ('min', 'median', 'max')),
+        'sibling_busy': spread(sibs, ('max', 'mean')),
+        'temp_pkg': spread(pkgs, ('max',)),
+        'temp_core': spread(cores, ('max',)),
+        'throttle': throttle,
+        'affinity': dict(tick=tick, **gaps, by_process=seen) if active else {'absent': 'no --active ledger (MEASURE_ACTIVE)'},
     }
     print('ENV-RUN ' + json.dumps(run))
     print('ENV-STATIC end ' + json.dumps(c.static()))
@@ -301,7 +398,10 @@ def snap(cpu):
     s = c.static()
     pkg, core = c.temps()
     t = c.throttle()
-    s.update(freq_ghz=c.freq(), temp_pkg=pkg, temp_core=core, throttle={'core': t[0], 'package': t[1]} if t else None)
+    say = lambda g: g.value if g.value is not None else {'failed': g.failed} if g.failed else {'absent': g.absent}
+    if t.value is not None:
+        t = Got(dict(zip(('core', 'package'), t.value)))
+    s.update(freq_ghz=say(c.freq()), temp_pkg=say(pkg), temp_core=say(core), throttle=say(t))
     print('ENV-STATIC snap ' + json.dumps(s))
 
 
