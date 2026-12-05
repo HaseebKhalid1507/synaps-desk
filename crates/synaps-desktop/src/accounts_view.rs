@@ -914,9 +914,12 @@ fn foot(t: &Table, g: &Geo, p: &Palette) -> AnyElement {
     if !t.picks.is_empty() {
         picks = picks.child(cap("L A S T   A U T O   P I C K", p.dim).mb(px(6.)));
         for (i, k) in t.picks.iter().enumerate() {
+            let said = format!("acct-pick-what {i}");
             let what = match k.what.tone {
-                Tone::Plain => h_flex().child(axis_text(format!("{} ", k.provider), p.dim)).child(axis_text(k.what.text.clone(), p.ink)),
-                _ => h_flex().child(axis_text(k.what.text.clone(), p.warn).whitespace_normal()),
+                Tone::Plain => h_flex()
+                    .child(axis_text(format!("{} ", k.provider), p.dim))
+                    .child(axis_text(k.what.text.clone(), p.ink).debug_selector(move || said.clone())),
+                _ => h_flex().child(axis_text(k.what.text.clone(), p.warn).whitespace_normal().debug_selector(move || said.clone())),
             };
             picks = picks.child(
                 h_flex()
@@ -925,7 +928,7 @@ fn foot(t: &Table, g: &Geo, p: &Palette) -> AnyElement {
                     .gap(px(12.))
                     .child(axis_text(k.model.clone(), p.dim).w(px(150.)).flex_none().overflow_hidden().text_ellipsis())
                     .child(what.flex_1().min_w_0())
-                    .child(axis_text(k.age.clone(), p.dim).flex_none())
+                    .child(axis_text(k.age.clone(), p.dim).flex_none().debug_selector(move || format!("acct-pick-age {i}")))
                     .debug_selector(move || format!("acct-pick {i}")),
             );
         }

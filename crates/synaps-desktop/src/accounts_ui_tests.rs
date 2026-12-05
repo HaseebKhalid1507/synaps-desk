@@ -1193,3 +1193,27 @@ fn the_clocks_labels_clear_now_at_every_width(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// The last picks' words never run over their age or their model, at a
+/// split's pane, a narrow centre, 760 and 1640 px: `none: all_cooling_down
+/// (default cooling_down)` wraps in its own width (the 480 px still of
+/// round 2 showed it over `1h 04m ago`). The words' own boxes, measured.
+#[gpui_kit::test]
+fn a_picks_words_never_run_over_its_age(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    open_usage(cx, w, &view);
+    for pane in [320., 480., 760., 1640.] {
+        let (_, right) = pane_at(cx, w, &view, pane);
+        landed(cx, w, &view, Set::Every, Broker::Up);
+        let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+        assert!(t.picks.iter().any(|k| k.what.tone != crate::accounts::Tone::Plain), "a pick that failed, long");
+        for (i, k) in t.picks.iter().enumerate() {
+            let row = bounds_of(cx, w, &format!("acct-pick {i}"));
+            let what = words_at(cx, w, &format!("acct-pick-what {i}"), &k.what.text, Face::Mono, true);
+            let age = words_at(cx, w, &format!("acct-pick-age {i}"), &k.age, Face::Mono, false);
+            assert!(what.right() <= age.left(), "{pane} px: pick {i}'s “{}” {what:?} runs over its age {age:?}", k.what.text);
+            assert!(what.left() >= row.left() + px(150.), "{pane} px: pick {i}'s words {what:?} over its model");
+            assert!(age.right() <= px(right) + px(0.5), "{pane} px: pick {i}'s age {age:?} inside the pane");
+        }
+    }
+}
