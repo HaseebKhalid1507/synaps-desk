@@ -173,6 +173,31 @@ fn a_peer_that_isnt_the_user_is_refused_before_a_byte() {
     assert!(f.got.lock().unwrap().is_empty(), "a byte was sent to another user's socket");
 }
 
+/// Shady, round 2, P2-2: whose server it is, is asked of the connection
+/// (`SO_PEERCRED`, `getpeereid`), never of the socket's path, which names
+/// whatever is there now. Connected, the path removed: the connection's
+/// own server is this user's still. A file put at the path: another uid
+/// expected is refused still. And a descriptor that isn't a socket has no
+/// peer to ask: refused, whoever owns the path.
+#[test]
+fn the_peer_is_the_connections_never_the_paths() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let t = Tmp::new();
+    let p = t.at("synaps-pages.sock");
+    let _l = UnixListener::bind(&p).unwrap();
+    let s = UnixStream::connect(&p).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(link::same_user(&s, &p, link::uid()), Ok(()), "the path gone, the connection's own server was refused");
+    std::fs::write(&p, b"a file by the socket's name").unwrap();
+    let e = link::same_user(&s, &p, link::uid() + 1).unwrap_err();
+    assert!(e.contains("not this user"), "{e}");
+    let (r, _w) = std::io::pipe().unwrap();
+    let not_a_socket = UnixStream::from(OwnedFd::from(r));
+    let e = link::same_user(&not_a_socket, &p, link::uid()).unwrap_err();
+    assert!(e.starts_with("whose socket it is is unknown"), "{e}");
+}
+
 #[test]
 fn a_wrong_socket_host_or_profile_is_not_used() {
     let t = Tmp::new();

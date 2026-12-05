@@ -354,17 +354,21 @@ fn the_drive_finds_a_lane_that_comes_later() {
     assert_eq!(d.in_flight(), 1, "{steps:?}");
 }
 
-/// A path no `sockaddr_un` holds whole (empty, 108 bytes or more, or a NUL
-/// in it) is never tried: never cut to one that is, and connected to.
+/// A path no `sockaddr_un` holds whole (empty, as long as the target's
+/// `sun_path` or longer, or a NUL in it) is never tried: never cut to one
+/// that is, and connected to. The longest is a byte under `sun_path`: 107
+/// bytes on Linux, 103 on macOS (Shady, round 2, P2-3).
 #[test]
 fn a_path_that_isnt_a_socket_path_is_never_tried() {
     use std::os::unix::ffi::OsStrExt as _;
     let t = Tmp::new();
-    // A socket at 107 bytes, the longest a path can be.
+    // SAFETY: plain data; all-zero is a valid sockaddr_un.
+    let most = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path.len() - 1;
+    // A socket at the longest a path can be.
     let dir = t.0.display().to_string();
-    let name = "s".repeat(107 - dir.len() - 1);
+    let name = "s".repeat(most - dir.len() - 1);
     let at = t.0.join(&name);
-    assert_eq!(at.as_os_str().len(), 107);
+    assert_eq!(at.as_os_str().len(), most);
     let _l = UnixListener::bind(&at).unwrap();
     let longer = PathBuf::from(format!("{}x", at.display()));
     let nul = PathBuf::from(std::ffi::OsStr::from_bytes(format!("{}\0x", at.display()).as_bytes()));
@@ -385,35 +389,49 @@ fn a_long_socket_path_is_connected_to_whole() {
     assert_eq!(open(&at).info.boot, "b-1");
 }
 
-/// The socket's descriptor at its edges (`connect_by`'s `fd < 0`): fd 0
+/// The child [`run_alone`] made for test `name` is this process.
+fn alone(name: &str) -> bool {
+    std::env::var(ALONE).is_ok_and(|n| n == name)
+}
+
+const ALONE: &str = "SYNAPS_PAGES_TEST_ALONE";
+
+/// Run this module's test `name` again in a child of this test binary,
+/// alone, with `env` set, and assert it passed: for a case that changes
+/// the process's own descriptors, limits or signal handlers.
+fn run_alone(name: &str, env: &[(&str, &std::ffi::OsStr)]) {
+    let test = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+        .env(ALONE, name)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains(" 1 passed;"), "the child: {said}");
+}
+
+/// The socket's descriptor at its edges (`connect_to`'s `fd < 0`): fd 0
 /// is a socket's like any other, and a process with no descriptor left is
 /// told so (`EMFILE`), never handed `-1` as a socket. Both change the
-/// process's own descriptors, so they run in a child of this test binary:
-/// this test again, alone.
+/// process's own descriptors, so the client runs in a child of this test
+/// binary, alone; its server runs here, in another descriptor table, so
+/// only the link can take fd 0 there (Shady, round 2, P3-2), and the test
+/// asks the link's own descriptor, not whether fd 0 is a socket.
 #[test]
 fn fd_0_is_a_socket_like_any_and_no_fd_left_is_said() {
-    const CHILD: &str = "SYNAPS_PAGES_TEST_FD_EDGES";
-    if std::env::var_os(CHILD).is_none() {
-        let name = format!("{}::fd_0_is_a_socket_like_any_and_no_fd_left_is_said", module_path!().split_once("::").unwrap().1);
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && said.contains(" 1 passed;"), "the child: {said}");
-        return;
+    const AT: &str = "SYNAPS_PAGES_TEST_AT";
+    let name = "fd_0_is_a_socket_like_any_and_no_fd_left_is_said";
+    if !alone(name) {
+        let t = Tmp::new();
+        serve(&t.sock(), 1 << 20, |_, _| std::thread::sleep(Duration::from_secs(5)));
+        return run_alone(name, &[(AT, t.sock().as_os_str())]);
     }
-    let t = Tmp::new();
-    serve(&t.sock(), 1 << 20, |_, _| std::thread::sleep(Duration::from_secs(1)));
+    let sock = PathBuf::from(std::env::var_os(AT).unwrap());
     // SAFETY: this child's stdin, never read: this test is all it runs.
     assert_eq!(unsafe { libc::close(0) }, 0);
-    let l = open(&t.sock());
-    // SAFETY: plain data; all-zero is a valid stat.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat(2) into a stat of this test's own.
-    assert_eq!(unsafe { libc::fstat(0, &mut st) }, 0, "fd 0 isn't the link's");
-    assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFSOCK, "fd 0 isn't the link's");
+    let l = open(&sock);
+    assert_eq!(l.fd(), 0, "the link isn't on fd 0");
     assert_eq!(l.info.boot, "b-1");
     drop(l);
     let mut was = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -422,10 +440,10 @@ fn fd_0_is_a_socket_like_any_and_no_fd_left_is_said() {
         assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut was), 0);
         assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 0, rlim_max: was.rlim_max }), 0);
     }
-    let why = Link::open(&t.sock(), &daemon(), link::uid(), soon(1000)).err().map(|u| u.why);
+    let why = Link::open(&sock, &daemon(), link::uid(), soon(1000)).err().map(|u| u.why);
     // SAFETY: as above.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
-    assert_eq!(why, Some(format!("{}: {}", t.sock().display(), std::io::Error::from_raw_os_error(libc::EMFILE))));
+    assert_eq!(why, Some(format!("{}: {}", sock.display(), std::io::Error::from_raw_os_error(libc::EMFILE))));
 }
 
 /// A lane that never accepts (its backlog full) is left by the deadline,
@@ -440,7 +458,7 @@ fn a_lane_that_never_accepts_is_left_by_its_deadline() {
     // Fill it: connects that are never accepted.
     let mut held = Vec::new();
     for _ in 0..2 {
-        match crate::pages::tests::edges::nonblocking_connect(&t.sock()) {
+        match nonblocking_connect(&t.sock()) {
             Some(s) => held.push(s),
             None => break,
         }
@@ -458,21 +476,32 @@ fn a_lane_that_never_accepts_is_left_by_its_deadline() {
     drop((held, l));
 }
 
-/// A connect that never waits: `None` once the listener's backlog is full.
+/// A connect that never waits: `None` once the listener's backlog is full
+/// (`EAGAIN` on Linux). Portable (Shady, round 2, P2-3): `socket` checked
+/// before its descriptor is owned, and made nonblocking by `fcntl`, not
+/// Linux's `SOCK_NONBLOCK`.
 fn nonblocking_connect(path: &Path) -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
-    // SAFETY: plain data, filled below within its size; a new descriptor
-    // owned from its creation.
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: plain data; all-zero is a valid sockaddr_un.
+    let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    assert!(bytes.len() < a.sun_path.len());
+    a.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (d, s) in a.sun_path.iter_mut().zip(bytes) {
+        *d = *s as libc::c_char;
+    }
+    let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    // SAFETY: socket(2) with constant arguments.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+    // SAFETY: a new descriptor, checked above; owned from here.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: fcntl(2) and connect(2) on a descriptor this owns, with an
+    // address of at least `len` bytes.
     unsafe {
-        let mut a: libc::sockaddr_un = std::mem::zeroed();
-        a.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (d, s) in a.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
-            *d = *s as libc::c_char;
-        }
-        let fd = OwnedFd::from_raw_fd(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0));
-        use std::os::fd::AsRawFd as _;
-        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        assert!(flags >= 0 && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0);
         (libc::connect(fd.as_raw_fd(), (&raw const a).cast(), len) == 0).then_some(fd)
     }
 }
@@ -517,4 +546,180 @@ fn a_full_backlog_is_tried_again_until_there_is_room() {
     let l = Link::open(&t.sock(), &daemon(), link::uid(), soon(3000)).unwrap();
     assert_eq!(l.info.boot, "b-1");
     assert!(start.elapsed() >= Duration::from_millis(150), "connected while the backlog was full: {:?}", start.elapsed());
+}
+
+/// A socket pair, its first end full: not writable until the second
+/// reads.
+fn full_pair() -> (UnixStream, UnixStream) {
+    let (a, b) = UnixStream::pair().unwrap();
+    a.set_nonblocking(true).unwrap();
+    b.set_nonblocking(true).unwrap();
+    let chunk = [0u8; 4096];
+    loop {
+        match (&a).write(&chunk) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return (a, b),
+            Err(e) => panic!("filling a pair: {e}"),
+        }
+    }
+}
+
+/// All `b` holds, read.
+fn drain(b: &UnixStream) {
+    use std::io::Read as _;
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        match (&*b).read(&mut buf) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(e) => panic!("draining a pair: {e}"),
+        }
+    }
+}
+
+/// `writable_by`, the wait for a connect under way (Shady, round 2, P3-4):
+/// a writable descriptor, at once; one with no room, `TimedOut` at its
+/// deadline and not before; a deadline already past, `TimedOut` at once;
+/// room made before the deadline, writable then.
+#[test]
+fn writable_by_waits_for_room_until_its_deadline() {
+    use std::os::fd::AsRawFd as _;
+    let (a, _b) = UnixStream::pair().unwrap();
+    let start = Instant::now();
+    link::writable_by(a.as_raw_fd(), soon(2000)).unwrap();
+    assert!(start.elapsed() < Duration::from_millis(1000), "{:?}", start.elapsed());
+    let (a, b) = full_pair();
+    let start = Instant::now();
+    let e = link::writable_by(a.as_raw_fd(), soon(150)).unwrap_err();
+    let took = start.elapsed();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    assert!(took >= Duration::from_millis(140), "given up before its deadline: {took:?}");
+    let e = link::writable_by(a.as_raw_fd(), Instant::now()).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drain(&b);
+        b
+    });
+    let start = Instant::now();
+    link::writable_by(a.as_raw_fd(), soon(5000)).unwrap();
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(80) && took < Duration::from_millis(4000), "{took:?}");
+    drop(reader.join());
+}
+
+/// A signal in the wait for room (`EINTR`) is waited through, never said
+/// as the connect's failure (Shady, round 2, P3-4). It sets a signal's
+/// handler, so it runs in a child, alone.
+#[test]
+fn a_signal_in_the_wait_for_room_is_waited_through() {
+    use std::os::fd::AsRawFd as _;
+    extern "C" fn nothing(_: libc::c_int) {}
+    let name = "a_signal_in_the_wait_for_room_is_waited_through";
+    if !alone(name) {
+        return run_alone(name, &[]);
+    }
+    // SAFETY: a handler that does nothing, without SA_RESTART, for a signal
+    // nothing else in this child uses.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        assert_eq!(libc::sigaction(libc::SIGUSR2, &sa, std::ptr::null_mut()), 0);
+    }
+    let (a, b) = full_pair();
+    let (tx, rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        // SAFETY: pthread_self has no preconditions.
+        tx.send(unsafe { libc::pthread_self() }).unwrap();
+        (link::writable_by(a.as_raw_fd(), soon(5000)), a)
+    });
+    let tid = rx.recv().unwrap();
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        // SAFETY: the waiter, alive until it is joined below.
+        assert_eq!(unsafe { libc::pthread_kill(tid, libc::SIGUSR2) }, 0);
+    }
+    drain(&b);
+    let (r, _a) = waiter.join().unwrap();
+    r.expect("a signal ended the wait");
+}
+
+/// A wait for room whose `poll` fails is said at once, never waited on
+/// to its deadline (Shady, round 2, P3-4). On Linux one descriptor over a
+/// descriptor limit of none is `EINVAL`; the limit is the process's own,
+/// so it runs in a child, alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wait_for_room_that_fails_is_said_at_once() {
+    use std::os::fd::AsRawFd as _;
+    let name = "a_wait_for_room_that_fails_is_said_at_once";
+    if !alone(name) {
+        return run_alone(name, &[]);
+    }
+    let (a, _b) = full_pair();
+    let mut was = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let start = Instant::now();
+    // SAFETY: rlimit structs of this test's own; the limit put back below.
+    let r = unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut was), 0);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 0, rlim_max: was.rlim_max }), 0);
+        let r = link::writable_by(a.as_raw_fd(), soon(2000));
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &was), 0);
+        r
+    };
+    let took = start.elapsed();
+    assert_eq!(r.map_err(|e| e.raw_os_error()), Err(Some(libc::EINVAL)));
+    assert!(took < Duration::from_millis(1000), "waited on a poll that failed: {took:?}");
+}
+
+/// A connect under way (`EINPROGRESS`) is waited on, and its `SO_ERROR`
+/// said (Shady, round 2, P3-4). A Unix socket's connect never says it on
+/// Linux; TCP's to this host does, every time (asked first, so this is a
+/// test of that arm and not of nothing). It is waited on and made, and a
+/// byte goes through; to a port nobody listens on, it is refused.
+#[test]
+fn a_connect_under_way_is_waited_on_and_its_error_said() {
+    use std::io::Read as _;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    fn v4(port: u16) -> libc::sockaddr_in {
+        // SAFETY: plain data; all-zero is a valid sockaddr_in.
+        let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        a.sin_family = libc::AF_INET as libc::sa_family_t;
+        a.sin_port = port.to_be();
+        a.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+        a
+    }
+    let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let at = v4(l.local_addr().unwrap().port());
+    // SAFETY: a socket of this test's own, checked, then owned; `at` is a
+    // sockaddr_in of `len` bytes.
+    let (said, probe) = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let fd = OwnedFd::from_raw_fd(fd);
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        assert!(flags >= 0 && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0);
+        let r = libc::connect(fd.as_raw_fd(), (&raw const at).cast(), len);
+        ((r, std::io::Error::last_os_error().raw_os_error()), fd)
+    };
+    assert_eq!(said, (-1, Some(libc::EINPROGRESS)), "this host's TCP connect isn't under way when it returns");
+    // The probe held until it is accepted, so the accept can't wait on a
+    // connect let go half made.
+    drop(l.accept());
+    drop(probe);
+    let fd = link::connect_to(libc::AF_INET, &at, len, soon(3000)).unwrap();
+    let (mut peer, _) = l.accept().unwrap();
+    let mut s = TcpStream::from(fd);
+    s.set_nonblocking(false).unwrap();
+    s.write_all(b"x").unwrap();
+    let mut one = [0u8; 1];
+    peer.read_exact(&mut one).unwrap();
+    assert_eq!(&one, b"x");
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+    let e = link::connect_to(libc::AF_INET, &v4(closed), len, soon(3000)).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{e}");
 }

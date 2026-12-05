@@ -89,6 +89,13 @@ impl Link {
         self.methods.len()
     }
 
+    /// The connection's descriptor (the tests': fd 0 is the link's own).
+    #[cfg(test)]
+    pub(crate) fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd as _;
+        self.stream.as_raw_fd()
+    }
+
     fn send_by(&mut self, id: u64, method: &str, params: &Value, by: Instant) -> io::Result<()> {
         let mut line = json!({ "id": id, "method": method, "params": params }).to_string();
         line.push('\n');
@@ -162,7 +169,7 @@ fn said_io(e: &io::Error) -> String {
 /// The server is this user (`SO_PEERCRED`), as the daemon client checks
 /// `daemon.sock`'s, before a byte is sent. Elsewhere on Unix, the socket
 /// file's owner.
-fn same_user(s: &UnixStream, path: &Path, me: u32) -> Result<(), String> {
+pub(super) fn same_user(s: &UnixStream, path: &Path, me: u32) -> Result<(), String> {
     let server = peer_uid(s, path).map_err(|e| format!("whose socket it is is unknown ({e})"))?;
     if server != me {
         return Err(format!("served by uid {server}, not this user (uid {me}); refused"));
@@ -187,16 +194,13 @@ fn peer_uid(_s: &UnixStream, path: &Path) -> io::Result<u32> {
     Ok(std::fs::metadata(path)?.uid())
 }
 
-/// A connection to the socket at `path`, made by `by` and never past it:
-/// a nonblocking connect, tried again while the listener's backlog is full
-/// (`EAGAIN`), and waited on while it is under way. Blocking once made
-/// (each read and write has its own timeout).
+/// A connection to the socket at `path`, made by `by` and never past it
+/// ([`connect_to`]). Blocking once made (each read and write has its own
+/// timeout).
 fn connect_by(path: &Path, by: Instant) -> io::Result<UnixStream> {
     use std::io::{Error, ErrorKind};
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
-    let left = || by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| Error::from(ErrorKind::TimedOut));
-    left()?;
+    by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| Error::from(ErrorKind::TimedOut))?;
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: plain data; all-zero is a valid sockaddr_un.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -208,8 +212,24 @@ fn connect_by(path: &Path, by: Instant) -> io::Result<UnixStream> {
         *d = *s as libc::c_char;
     }
     let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-    // SAFETY: socket(2) with constant arguments.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    let s = UnixStream::from(connect_to(libc::AF_UNIX, &addr, len, by)?);
+    s.set_nonblocking(false)?;
+    Ok(s)
+}
+
+/// A stream socket of `domain` connected to `addr` (its first `len`
+/// bytes) by `by`, and never past it: a nonblocking connect, tried again
+/// while the listener's backlog is full (`EAGAIN`, Linux's for a Unix
+/// socket), and waited on while it is under way (`EINPROGRESS`: a Unix
+/// socket's connect doesn't say it on Linux, and TCP's does, which is the
+/// tests' way in). Nonblocking and close-on-exec as handed back.
+pub(super) fn connect_to<A>(domain: libc::c_int, addr: &A, len: libc::socklen_t, by: Instant) -> io::Result<std::os::fd::OwnedFd> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    assert!(len as usize <= std::mem::size_of::<A>(), "an address of {len} bytes in {}", std::mem::size_of::<A>());
+    let left = || by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| Error::from(ErrorKind::TimedOut));
+    // SAFETY: socket(2) with plain arguments.
+    let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(Error::last_os_error());
     }
@@ -227,8 +247,8 @@ fn connect_by(path: &Path, by: Instant) -> io::Result<UnixStream> {
         return Err(Error::last_os_error());
     }
     loop {
-        // SAFETY: `addr` is a sockaddr_un of at least `len` bytes.
-        if unsafe { libc::connect(raw, (&raw const addr).cast(), len) } == 0 {
+        // SAFETY: `addr` is an address of at least `len` bytes (asserted).
+        if unsafe { libc::connect(raw, (addr as *const A).cast(), len) } == 0 {
             break;
         }
         let e = Error::last_os_error();
@@ -251,13 +271,11 @@ fn connect_by(path: &Path, by: Instant) -> io::Result<UnixStream> {
             _ => return Err(e),
         }
     }
-    let s = UnixStream::from(fd);
-    s.set_nonblocking(false)?;
-    Ok(s)
+    Ok(fd)
 }
 
 /// `fd` writable (its connect done), by `by`.
-fn writable_by(fd: std::os::fd::RawFd, by: Instant) -> io::Result<()> {
+pub(super) fn writable_by(fd: std::os::fd::RawFd, by: Instant) -> io::Result<()> {
     loop {
         let left = by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or(io::ErrorKind::TimedOut)?;
         let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };

@@ -247,3 +247,123 @@ fn a_page_is_read_as_the_feed_names_it_and_only_while_wanted() {
     b.run();
     assert_eq!(b.sent("pages.get"), 2, "a page let go was read as the feed named it");
 }
+
+/// The read requests of `inc` taken by the model, on any connection.
+fn gets_of(b: &Bench, inc: &str) -> usize {
+    b.m.log.iter().filter(|(_, m, p)| m == "pages.get" && p["inc"] == inc).count()
+}
+
+/// Shady, round 2, P2-1: after a `reset` the desk "reads what it shows
+/// again" (§7.2). `a` is published at r7; its content changes at that rev
+/// (behind the owner), and 256 changes more push that entry out of the
+/// feed, so the parked wait answers `reset` on the same connection. The
+/// lists are walked again, and `a` is read once more and published with
+/// its new content, though no entry named it. Once: the timeouts after it
+/// read nothing.
+#[test]
+fn a_reset_reads_the_pages_shown_again() {
+    let (mut b, a) = at_r7();
+    let (conn, starts, gets) = (b.conn(), b.r.counts().starts, b.sent("pages.get"));
+    b.m.touch("a", "changed behind the owner", None);
+    for _ in 0..256 {
+        b.m.edit("b");
+    }
+    b.run();
+    assert_eq!((b.conn(), b.r.counts().starts), (conn, starts + 1), "not a reset on the same connection");
+    assert_eq!((b.r.index_state(), b.r.position()), (Listing::Settled, Some(("b-1", b.m.seq))));
+    assert_eq!(b.sent("pages.get"), gets + 1, "a reset didn't read the page shown again");
+    assert_eq!(text(&b, &a), "changed behind the owner");
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7));
+    b.time_out();
+    b.time_out();
+    assert_eq!(b.sent("pages.get"), gets + 1, "read again with no entry and no start");
+}
+
+/// Shady, round 2, P2-1: a page held after `unavailable` is read again by
+/// a reset. Refused again, it is held and waits on the feed alone: no
+/// timer, no loop. Then its recovery entry is lost to a reset too: that
+/// reset reads it, and it is published, no longer held.
+#[test]
+fn a_reset_reads_a_held_page_again_and_never_loops() {
+    let (mut b, a) = at_r7();
+    let had = text(&b, &a);
+    b.m.page("a").unread = Some(Unread::Mismatch);
+    b.m.name("a");
+    b.run();
+    assert!(b.r.held(&a));
+    let (conn, connects, gets) = (b.conn(), b.m.connects, b.sent("pages.get"));
+    for _ in 0..257 {
+        b.m.edit("b");
+    }
+    b.run();
+    assert_eq!(b.sent("pages.get"), gets + 1, "a reset didn't read the held page again");
+    assert!(b.r.held(&a), "refused again, and not held");
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7), "last good was let go");
+    for _ in 0..3 {
+        b.time_out();
+    }
+    b.advance(60_000);
+    assert_eq!((b.sent("pages.get"), b.conn(), b.m.connects), (gets + 1, conn, connects), "a held page was asked for with no entry");
+    // The check passes: its entry for `a`, pushed out by 256 changes more.
+    b.m.page("a").unread = None;
+    b.m.check(true);
+    for _ in 0..256 {
+        b.m.edit("b");
+    }
+    b.run();
+    assert_eq!(b.conn(), conn);
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(b.sent("pages.get"), gets + 2, "a reset that lost the recovery entry didn't read the page");
+    assert!(!b.r.held(&a));
+    assert_eq!(text(&b, &a), had);
+}
+
+/// Shady, round 2, P2-1: a walk's lower `seq` is rule 7's start as a
+/// `reset` is, and reads what is shown again too. `b`'s entry makes the
+/// index walked; while the walk is under way `a` changes at its rev, and
+/// the walk's reply says a lower `seq`. The walk made again takes its
+/// position after `a`'s entry, which is never heard: only the start's read
+/// gives `a`'s new content.
+#[test]
+fn a_lower_seq_reads_the_pages_shown_again() {
+    use serde_json::json;
+    let (mut b, a) = at_r7();
+    let (starts, gets) = (b.r.counts().starts, b.sent("pages.get"));
+    b.m.edit("b");
+    assert!(b.step(), "the parked wait didn't answer");
+    assert_eq!(b.r.index_state(), Listing::Stale);
+    b.m.touch("a", "changed during a walk", None);
+    let pos = b.r.position().unwrap().1;
+    b.m.tamper_index.push_back(Box::new(move |v| v["seq"] = json!(pos - 1)));
+    b.run();
+    assert_eq!(b.r.counts().starts, starts + 1, "the lower seq wasn't a start");
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(b.sent("pages.get"), gets + 1, "a lower seq didn't read the page shown again");
+    assert_eq!(text(&b, &a), "changed during a walk");
+}
+
+/// Shady, round 2, P2-1: a read in flight when a `reset` comes is never
+/// sent twice at once, and doesn't stand for the reset's read: one more is
+/// sent once it answers. `bb`'s first read rides behind the parked wait,
+/// and that wait answers `reset`.
+#[test]
+fn a_read_in_flight_at_a_reset_is_read_once_more_after_it() {
+    let (mut b, a) = at_r7();
+    let bb = b.m.inc("b");
+    for _ in 0..257 {
+        b.m.edit("b");
+    }
+    b.r.want(&bb);
+    b.flush();
+    assert_eq!(gets_of(&b, &bb), 1);
+    let starts = b.r.counts().starts;
+    assert!(b.step());
+    assert_eq!(b.r.counts().starts, starts + 1, "the wait didn't answer reset");
+    assert_eq!(gets_of(&b, &bb), 1, "a read sent again while one was in flight");
+    b.run();
+    assert_eq!(gets_of(&b, &bb), 2, "the read in flight stood for the reset's");
+    assert_eq!(gets_of(&b, &a), 2, "the published page wasn't read again");
+    assert_eq!(b.r.published(&bb).map(|p| p.rev), Some(258));
+    b.time_out();
+    assert_eq!((gets_of(&b, &a), gets_of(&b, &bb)), (2, 2));
+}

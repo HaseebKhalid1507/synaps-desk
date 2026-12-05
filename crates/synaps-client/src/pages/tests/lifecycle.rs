@@ -732,3 +732,113 @@ fn removed_only_when_a_purge_says_so() {
         b.run();
     }
 }
+
+/// Shady, round 2, P3-1 (`on_wait`'s `&&` to `||`, not equivalent): the
+/// budget's back-off is the index settling's to clear, and an idle wait
+/// with the index already settled isn't that. A walk of the deleted rows
+/// over its budget (17 replies of one row) waits 1 s; they are let go and
+/// the parked wait answers empty, with no walk between; needed again past
+/// that wait, the walk is over its budget a second time in a row, and
+/// waits 2 s.
+#[test]
+fn an_idle_wait_keeps_the_budgets_back_off() {
+    let ids: Vec<String> = (0..17).map(|i| format!("d{i:02}")).collect();
+    let mut m = Model::new();
+    m.make("a");
+    for id in &ids {
+        m.make(id);
+        m.clock += 1000;
+        m.delete(id);
+    }
+    let mut b = Bench::new(m);
+    b.run();
+    b.m.per_reply = 1;
+    b.r.need_gone(true);
+    b.run();
+    assert_eq!(b.r.counts().overruns, 1, "{:?}", b.r.faults());
+    assert_eq!(b.r.due(), Some(b.now + 1000));
+    b.r.need_gone(false);
+    let walks = b.r.counts().gone_walks + b.r.counts().index_walks;
+    b.time_out();
+    assert_eq!(b.r.counts().gone_walks + b.r.counts().index_walks, walks, "a walk between");
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    b.advance(1000);
+    b.r.need_gone(true);
+    b.run();
+    assert_eq!(b.r.counts().overruns, 2);
+    assert_eq!(b.r.due(), Some(b.now + 2000), "an idle wait set the budget's back-off back");
+}
+
+/// Deliver the next reply, then step until the next request the model
+/// answers is a catch-up wait (`timeout_ms: 0`), held unanswered.
+fn until_catch_up(b: &mut Bench) {
+    assert!(b.step(), "nothing to give");
+    for _ in 0..1000 {
+        let c = b.conn();
+        if b.m.conns.get(&c).and_then(|q| q.front()).is_some_and(|(_, m, p)| m == "pages.wait" && p["timeout_ms"] == 0) {
+            return;
+        }
+        assert!(b.step(), "nothing left to give");
+    }
+    panic!("no catch-up wait");
+}
+
+/// Shady, round 2, P2-4: deletion evidence is bounded. A live store keeps
+/// a change in before every walk's catch-up wait, each one a page made,
+/// deleted and removed for good (a new incarnation named gone, and the
+/// store as small as it was): the index is walked again and again and
+/// never settles, 300 times. What a `gone:true` entry said is kept for
+/// the pages the desk shows, and for the last 256 others; one let go is
+/// unknown (rule 8), never live. Once a catch-up wait answers empty, the
+/// index settles, and says each of them deleted.
+#[test]
+fn deletion_evidence_is_bounded_under_churn_that_never_settles() {
+    let mut b = Bench::settled(&["a"]);
+    let mut incs = Vec::new();
+    for round in 0..300 {
+        let inc = b.m.make("churn");
+        b.m.delete("churn");
+        b.m.purge(&inc);
+        if round == 0 {
+            b.r.want(&inc);
+        }
+        incs.push(inc);
+        until_catch_up(&mut b);
+    }
+    assert_ne!(b.r.index_state(), Listing::Settled);
+    assert!(b.r.heard().len() <= 256);
+    assert_eq!(b.r.fate(&incs[0]), Fate::Deleted, "a page shown lost its deletion");
+    assert_eq!(b.r.fate(&incs[1]), Fate::Unknown, "every deletion heard is kept, without end");
+    for inc in &incs[300 - 256..] {
+        assert_eq!(b.r.fate(inc), Fate::Deleted, "one of the last 256 was let go");
+    }
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert!(incs.iter().all(|i| b.r.fate(i) == Fate::Deleted));
+}
+
+/// Shady, round 2, P2-4: deletion evidence is the position's, and goes
+/// with it at a start (rule 7). `x` is deleted and heard; the index is
+/// walked again, and before its catch-up wait `x` is restored, and 256
+/// changes push that entry out of the feed: the wait answers `reset`. The
+/// held index (last good) doesn't hold `x`: it is unknown, not deleted,
+/// until the walk made again lists it.
+#[test]
+fn deletion_evidence_goes_with_the_position() {
+    let mut b = Bench::settled(&["a", "x"]);
+    let x = b.m.inc("x");
+    b.m.delete("x");
+    until_catch_up(&mut b);
+    assert_eq!(b.r.fate(&x), Fate::Deleted);
+    b.m.restore(&x);
+    for _ in 0..256 {
+        b.m.edit("a");
+    }
+    let starts = b.r.counts().starts;
+    assert!(b.step());
+    assert_eq!(b.r.counts().starts, starts + 1, "not a reset");
+    assert!(b.r.row(&x).is_none());
+    assert_eq!(b.r.fate(&x), Fate::Unknown, "a page restored where the reset lost its entry reads deleted");
+    b.run();
+    assert!(matches!(b.r.fate(&x), Fate::Listed(r) if r.id == "x"));
+}
