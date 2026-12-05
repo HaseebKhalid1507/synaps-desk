@@ -470,11 +470,19 @@ impl Link {
     /// listener on it.
     fn open_at(path: &Path, by: Instant) -> Result<(Link, Hello), (Fail, bool)> {
         use std::io::ErrorKind;
+        let stream = connect_by(path, by).map_err(|e| {
+            let nothing_there = matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused);
+            (Fail::Unreachable(format!("{}: {}", shown(path), said_io(&e))), nothing_there)
+        })?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        Self::over(stream, path, unsafe { libc::geteuid() }, by)
+    }
+
+    /// [`Link::open_at`] over a connection to `path` made: its server
+    /// checked to be `me` before a byte is sent, then `info`.
+    fn over(stream: std::os::unix::net::UnixStream, path: &Path, me: u32, by: Instant) -> Result<(Link, Hello), (Fail, bool)> {
         let at = shown(path);
-        let unreachable = |e: String| Fail::Unreachable(format!("{at}: {e}"));
-        let stream = connect_by(path, by)
-            .map_err(|e| (unreachable(said_io(&e)), matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)))?;
-        same_user(&stream, path).map_err(|e| (unreachable(e), false))?;
+        same_user(&stream, path, me).map_err(|e| (Fail::Unreachable(format!("{at}: {e}")), false))?;
         let mut link = Link {
             stream,
             got: Vec::new(),
@@ -745,9 +753,7 @@ fn refusal(e: &Value) -> Option<Fail> {
 /// `SYNAPS_RUNTIME_DIR` that is shared. Elsewhere on Unix, the socket
 /// file's owner.
 #[cfg(unix)]
-fn same_user(s: &std::os::unix::net::UnixStream, path: &Path) -> Result<(), String> {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let me = unsafe { libc::geteuid() };
+fn same_user(s: &std::os::unix::net::UnixStream, path: &Path, me: u32) -> Result<(), String> {
     let server = peer_uid(s, path).map_err(|e| format!("whose socket it is is unknown ({e})"))?;
     if server != me {
         return Err(format!("served by uid {server}, not this user (uid {me}); refused"));
