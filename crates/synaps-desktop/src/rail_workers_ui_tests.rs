@@ -324,3 +324,22 @@ fn many_runs_show_a_page_at_a_time(cx: &mut TestAppContext) {
     click_in(cx, w, &view, "workers-fewer");
     assert!(!has(cx, w, "workers-run sa_7 w7 completed 10.0s $0.50".into()));
 }
+
+/// A resume whose run before it is nowhere here (compacted away): alone,
+/// its cost at least, what it lacks said; the session's figures add it.
+#[gpui_kit::test]
+fn a_resume_whose_run_before_is_unknown_says_so(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    attach_with(cx, w, &view, vec![message("e-2", &data(2, "spike", "completed", 600., Some("sa_1"), Some(0.5)))], 1.0);
+    all_drawn(
+        cx,
+        w,
+        &[
+            "workers-count 1 run",
+            "workers-run sa_2 spike completed 10m 00s ≥$0.50",
+            "workers-missing sa_2:e-2 predecessor unknown",
+            "workers-note at-least",
+            "session-cost $1.50",
+        ],
+    );
+}

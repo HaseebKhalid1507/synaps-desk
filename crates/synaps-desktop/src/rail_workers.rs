@@ -362,6 +362,9 @@ pub(crate) struct Sum {
     pub(crate) unreported: usize,
     /// Running: its usage comes with its end.
     pub(crate) running: usize,
+    /// A resume whose run before it is not known (its call's not found,
+    /// its handle no one's for sure): what that run used is not in it.
+    pub(crate) unlinked: usize,
     /// `cost`: the priced runs' (`None`: none priced).
     pub(crate) usage: Usage,
     /// Seconds, of the ended runs that said.
@@ -425,6 +428,9 @@ pub(crate) struct Current {
     pub(crate) resumes: Option<String>,
     /// Its completion's event id, once heard: the run it is.
     pub(crate) event: Option<String>,
+    /// A later call holds its id now (a cold-started daemon's): listed as
+    /// it ended, its view never opened from here.
+    pub(crate) superseded: bool,
 }
 
 impl Current {
@@ -788,6 +794,7 @@ pub(crate) fn current(subagents: &Subagents, attached: bool) -> Vec<Current> {
                 key: b.key.map(|k| k.to_string()),
                 resumes: b.resumes.map(str::to_string),
                 event: b.event.map(str::to_string),
+                superseded: false,
             }
         })
         .collect()
