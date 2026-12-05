@@ -928,7 +928,7 @@ fn foot(t: &Table, g: &Geo, p: &Palette) -> AnyElement {
             let said = format!("acct-pick-what {i}");
             let what = match k.what.tone {
                 Tone::Plain => h_flex()
-                    .child(axis_text(format!("{} ", k.provider), p.dim))
+                    .child(axis_text(format!("{} ", k.provider), p.dim).debug_selector(move || format!("acct-pick-provider {i}")))
                     .child(axis_text(k.what.text.clone(), p.ink).debug_selector(move || said.clone())),
                 // A failed pick's words wrap in their own width (a text's least
                 // width is its whole line unless told), never over its age.
@@ -940,7 +940,14 @@ fn foot(t: &Table, g: &Geo, p: &Palette) -> AnyElement {
                     .min_h(px(20.))
                     .items_center()
                     .gap(px(12.))
-                    .child(axis_text(k.model.clone(), p.dim).w(px(150.)).flex_none().overflow_hidden().text_ellipsis())
+                    .child(
+                        axis_text(k.model.clone(), p.dim)
+                            .w(px(150.))
+                            .flex_none()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .debug_selector(move || format!("acct-pick-model {i}")),
+                    )
                     .child(what.flex_1().min_w_0())
                     .child(axis_text(k.age.clone(), p.dim).flex_none().debug_selector(move || format!("acct-pick-age {i}")))
                     .debug_selector(move || format!("acct-pick {i}")),
