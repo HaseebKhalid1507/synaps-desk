@@ -10921,6 +10921,16 @@ impl Render for AppView {
         if self.agent_rail.text.as_ref().is_none_or(|t| !Rc::ptr_eq(t, window.text_system())) {
             self.agent_rail.text = Some(window.text_system().clone());
         }
+        // A new scale (the window on another display) rounds every row's
+        // height to its own device pixels. GPUI's list measures again only
+        // the rows it draws: one measured at the old scale keeps that height
+        // until it comes into view, and then moves what is under it by the
+        // difference. Re-measured now, as a text-size change does: the rows
+        // above the view are measured in the list's leading overdraw,
+        // before they are seen.
+        if self.width > 0. && window.scale_factor() != self.scale {
+            self.text_metrics_changed();
+        }
         self.scale = window.scale_factor();
         if let Some(layout) = self.restore_layout.take() {
             self.restore_layout_now(layout, window, cx);
