@@ -93,14 +93,19 @@ own: THREAT-MODEL.md, out of scope.)
 
 Budgets are judged in every run but the excused, from every copy of its
 rows (rows.txt, and its logs' rows where they differ): a budget failed in
-any FAILS the campaign. It PASSES only with no blocking run, exactly the
-manifest's number of counted runs, each one run once (its run.json and its
-rows.txt its own), in its order, every gate row present and passing in
-each; a PASS is the gated rows' (I5, I6, F6), not the product's
-performance. Anything else is INCOMPLETE: not certified. So the verdict
-is monotone: removing or damaging any evidence never moves it toward PASS
-(PASS > INCOMPLETE > FAIL). Exit status: 0 PASS, 1 FAIL, 3 INCOMPLETE, 2
-a usage or manifest error.
+any FAILS the campaign. A copy is what survives of it: every whole line
+of every file of it that can be read, whatever another file's state (a
+file gone, cut short or not UTF-8 loses only its own lines, and blocks
+the run); a failure found in a copy not whole is said so. It PASSES only
+with no blocking run, exactly the manifest's number of counted runs, each
+one run once (its run.json and its rows.txt its own), in its order, every
+gate row present and passing in each; a PASS is the gated rows' (I5, I6,
+F6), not the product's performance. Anything else is INCOMPLETE: not
+certified. So the verdict is monotone: removing or damaging any evidence
+never moves it toward PASS (PASS > INCOMPLETE > FAIL), but by losing every
+copy of the failing draws themselves: a draw over its budget whose row
+survives whole in either copy always fails the campaign. Exit status: 0
+PASS, 1 FAIL, 3 INCOMPLETE, 2 a usage or manifest error.
 """
 import argparse
 import collections
@@ -265,11 +270,27 @@ def strict_json(text):
         raise Bad(f'{c} not JSON')
 
     try:
-        return json.loads(text, object_pairs_hook=obj, parse_float=num, parse_int=whole, parse_constant=const)
+        v = json.loads(text, object_pairs_hook=obj, parse_float=num, parse_int=whole, parse_constant=const)
     except Bad:
         raise
     except (ValueError, RecursionError) as e:
         raise Bad(f'not JSON ({str(e)[:60]})') from None
+    # S3g-P3-1: JSON's \u escapes can spell a lone surrogate, which is no
+    # text (it can't be written out): in a key or a value, the record's bad.
+    todo = [v]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, dict):
+            todo += x.keys()
+            todo += x.values()
+        elif isinstance(x, list):
+            todo += x
+        elif isinstance(x, str):
+            try:
+                x.encode('utf-8')
+            except UnicodeEncodeError as e:
+                raise Bad(f'a lone surrogate (U+{ord(x[e.start]):04X}) in a string: not text') from None
+    return v
 
 
 def read_text(path):
@@ -286,6 +307,30 @@ def read_text(path):
         return b.decode('utf-8')
     except UnicodeDecodeError:
         raise Bad('not UTF-8') from None
+
+
+def read_part(path):
+    """What survives of a file of lines (S3g-P2-1): (its lines, each ended
+    and UTF-8; what isn't whole: its last line cut short, lines not UTF-8,
+    each left out; its bytes). Bad only if it can't be read at all."""
+    try:
+        with open(path, 'rb') as f:
+            b = f.read()
+    except OSError as e:
+        raise Bad(f'unreadable ({e.strerror or e})') from None
+    except ValueError as e:
+        raise Bad(f'not a path ({e})') from None
+    parts = b.split(b'\n')
+    lines, odd = [], []
+    for k, x in enumerate(parts[:-1], 1):
+        try:
+            lines.append(x.decode('utf-8'))
+        except UnicodeDecodeError:
+            odd.append(k)
+    why = [f'{len(odd)} of its lines not UTF-8 (line {odd[0]} the first), left out'] if odd else []
+    if parts[-1]:
+        why.append('its last line cut short')
+    return lines, why, b
 
 
 def read_lines(path):
@@ -720,6 +765,7 @@ class Run:
         self.started = None
         self.machine, self.machine_quiet, self.machine_dash = {}, None, None
         self.gates, self.alt_gates, self.f13, self.pairs = [], [], [], []
+        self.part = self.alt_part = False  # its copies of its rows not whole
         self.reset()
         try:
             raw = read_text(os.path.join(path, 'run.json'))
@@ -991,23 +1037,27 @@ class Run:
         self.machine_dash = e['most']
 
     def logs(self):
-        """Each process's log, read whole: its rows as the runner takes
-        them (after its name), and libtest's lines against run.json's
-        record of it; None if a log can't be read."""
-        out, whole = [], True
+        """Each process's log: its rows as the runner takes them (after its
+        name), and libtest's lines against run.json's record of it. (rows,
+        whole): every whole line of every log that can be read is kept,
+        whatever another log's state (S3g-P2-1); whole only if every log
+        is; rows None only if no log can be read at all."""
+        out, whole, read = [], True, 0
         recs = {p['name']: p for p in self.run['processes']} if self.run else {}
         for k, (name, _) in enumerate(self.procs(), 1):
             log = f'{k:02d}-{name}.log'
             try:
-                s = read_text(os.path.join(self.path, log))
+                lines, why, _ = read_part(os.path.join(self.path, log))
             except Bad as e:
                 self.exec_why.append(f'{log} {e}')
                 whole = False
                 continue
-            if s and not s.endswith('\n'):
-                self.exec_why.append(f'{log} its last line cut short')
+            read += 1
+            if why:
+                self.exec_why += [f'{log} {w}' for w in why]
                 whole = False
             ran, result = [], []
+            s = ''.join(x + '\n' for x in lines)
             for line in s.replace('\r\n', '\n').replace('\r', '\n').split('\n')[:-1]:
                 mo = RAN.match(line)
                 if mo:
@@ -1023,31 +1073,38 @@ class Run:
             p = recs.get(name)
             if p is not None and (p['ran'], p['result']) != (ran[-1] if ran else None, result[-1] if result else None):
                 self.exec_why.append(f"{log}: libtest ran {ran[-1] if ran else None}, its result {result[-1] if result else None}; run.json says {p['ran']}, {p['result']}")
-        return out if whole else None
+        return (out if read else None), whole
 
     def rows(self):
-        """The run's rows: rows.txt's, or its logs' where rows.txt can't be
-        read; and the other copy where the two differ (each judged)."""
+        """The run's rows, two copies: rows.txt's and its logs', each what
+        survives of it (S3g-P2-1: a file lost, cut short or not UTF-8 loses
+        its own lines, never another's). The first: a whole copy (rows.txt,
+        else its logs), else what survives (rows.txt's, else its logs');
+        the other copy too where the two differ. Each is judged."""
         why = self.data_why
+        txt, txt_whole = None, False
         try:
-            raw = read_text(os.path.join(self.path, 'rows.txt'))
-            if raw and not raw.endswith('\n'):
-                raise Bad('its last line cut short')
-            txt = raw.split('\n')[:-1]
-            self.rows_digest = hashlib.sha256(raw.encode()).hexdigest()
+            txt, bad, raw = read_part(os.path.join(self.path, 'rows.txt'))
+            self.rows_digest = hashlib.sha256(raw).hexdigest()
+            why += [f'rows.txt {w}' for w in bad]
+            txt_whole = not bad
         except Bad as e:
             why.append(f'rows.txt {e}')
-            txt = None
         if txt is not None and self.run is not None and len(txt) != self.run['rows']:
             why.append(f"rows.txt holds {len(txt)} rows, the runner wrote {self.run['rows']}")
-        logs = self.logs()
+        logs, logs_whole = self.logs()
+        copies = [(c, w) for c, w in ((txt, txt_whole), (logs, logs_whole)) if c is not None]
+        copies.sort(key=lambda c: not c[1])
+        if not copies:
+            why.append('no rows: neither rows.txt nor any of its logs read')
+            return [], None
+        (first, self.part), rest = (copies[0][0], not copies[0][1]), copies[1:]
         if txt is not None and logs is not None and txt != logs:
             k = next((k for k, (a, b) in enumerate(zip(txt, logs)) if a != b), min(len(txt), len(logs)))
             why.append(f'rows.txt is not its logs\' rows ({len(txt)} rows, its logs {len(logs)}; first apart at row {k}: {(txt[k:k + 1] or ["none"])[0][:60]!r})')
-            return txt, logs
-        if txt is None and logs is None:
-            why.append('no rows: neither rows.txt nor its logs read')
-        return (txt if txt is not None else logs or []), None
+            self.alt_part = not rest[0][1]
+            return first, rest[0][0]
+        return first, None
 
     def parse(self, lines):
         """The rows, every one read: each a row of this campaign, whole, of
@@ -1455,6 +1512,15 @@ def cell(why):
     return 'ok' if not why else '**' + '; '.join(why[:3]) + (f' (+{len(why) - 3})' if len(why) > 3 else '') + '**'
 
 
+# Where a failure was found: (its other copy, that copy not whole).
+WHERE = {
+    (False, False): '',
+    (True, False): ' (in its other copy of its rows)',
+    (False, True): ' (in what survives of its rows: not whole)',
+    (True, True): ' (in what survives of its other copy of its rows: not whole)',
+}
+
+
 def judge(runs, m):
     """The campaign's verdict on its runs (sorted by start): (exit status,
     budgets failed, what keeps it from passing). FAIL: a budget failed in
@@ -1465,10 +1531,10 @@ def judge(runs, m):
     for r in runs:
         if not r.judged():
             continue
-        for gates in (r.gates, r.alt_gates):
+        for gates, where in ((r.gates, WHERE[False, r.part]), (r.alt_gates, WHERE[True, r.alt_part])):
             for name, limit, v in gates:
                 if v is not None and v > limit:
-                    failed.append(f'{r.name}: {name} {v:.3f} ms (limit {limit}){"" if gates is r.gates else " (in its other copy of its rows)"}')
+                    failed.append(f'{r.name}: {name} {v:.3f} ms (limit {limit}){where}')
     failed = list(dict.fromkeys(failed))
     counted = [r for r in runs if r.status() == 'counted']
     why = [f'{r.name}: blocking (not counted and not excused: its evidence or data not whole, or its execution failed)' for r in runs if r.status() == 'blocking']
@@ -1491,6 +1557,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--manifest', required=True)
     ap.add_argument('runs', nargs='*')
+    # S3g-P3-1: whatever text reaches the report (a file's name not UTF-8,
+    # an argv's), it's written, escaped; never a traceback.
+    for out in (sys.stdout, sys.stderr):
+        if hasattr(out, 'reconfigure'):
+            out.reconfigure(errors='backslashreplace')
     a = ap.parse_args(argv)
     try:
         m = load_manifest(a.manifest)

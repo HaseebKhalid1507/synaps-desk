@@ -1685,7 +1685,10 @@ class Step3g(unittest.TestCase):
                         json.dump(run, f)
                     r = self.one(d)
                     self.assertEqual(r.status(), "blocking")
-                    self.assertTrue(any(w.startswith("run.json run.json not the runner's record") or w.startswith("run.json not the runner's record") for w in r.exec_why), r.exec_why)
+                    # A lone surrogate is no text at all (S3g-P3-1): the
+                    # record is refused as it's read, before its schema.
+                    says = ("run.json a lone surrogate",) if "\udcff" in v else ("run.json run.json not the runner's record", "run.json not the runner's record")
+                    self.assertTrue(any(w.startswith(says) for w in r.exec_why), r.exec_why)
         # A path no file can have is unreadable, said so: never a traceback.
         with self.assertRaises(summary.Bad):
             summary.read_text(os.path.join(self.root, "a\x00b"))
