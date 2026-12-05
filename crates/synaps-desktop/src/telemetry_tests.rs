@@ -602,6 +602,25 @@ mod wire {
         assert!(matches!(&e, (Fail::Unreachable(m), false) if m.contains("whose socket it is is unknown (")), "{e:?}");
         assert_eq!(s.with(|s| s.conns), 0, "the path's server was never asked");
     }
+
+    /// A socket that is there but not to be had is not "nothing there", so
+    /// no HTTP dash stands in for it ([`stands_in`]): a deadline already
+    /// past, and a socket this user may not connect to (as another user's
+    /// 0600 one is).
+    #[test]
+    fn a_socket_there_but_not_to_be_had_is_not_absent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let s = Server::new("not-had", fake::hello(7, None, "0.13.0", "on"), json!({}));
+        let e = Link::open_at(&s.path, Instant::now()).err().unwrap();
+        assert!(matches!(&e, (Fail::Unreachable(m), false) if m.ends_with(": timed out")), "{e:?}");
+        if me() != 0 {
+            std::fs::set_permissions(&s.path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let u = seek(&s.path, Via::RunDir).unwrap_err();
+            assert!(u.why.contains("Permission denied") && !u.absent, "{u:?}");
+            assert!(!stands_in(Via::RunDir, &u, false), "{u:?}");
+        }
+        assert_eq!(s.with(|s| s.conns), 0);
+    }
 }
 
 #[test]
