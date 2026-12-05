@@ -143,6 +143,13 @@ pub(crate) fn freeze() {
     FROZEN.with(|f| f.set(Some(Moment { mono: Instant::now(), wall: SystemTime::now() })));
 }
 
+/// Tests: [`Moment::now`] on this thread runs again from where [`freeze`]
+/// stopped it (with the runner's clocks; any [`skew`] kept).
+#[cfg(test)]
+pub(crate) fn thaw() {
+    FROZEN.with(|f| f.set(None));
+}
+
 /// Tests: [`Moment::now`] on this thread `mono` and `wall` later than it
 /// was (a suspend: the wall clock alone).
 #[cfg(test)]

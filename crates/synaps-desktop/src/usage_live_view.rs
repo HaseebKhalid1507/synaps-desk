@@ -121,8 +121,11 @@ impl Held {
     }
 }
 
-fn unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+/// A moment's wall clock in unix ms. Live reads its two clocks as one
+/// [`crate::warm::Moment`]: a test that holds it ([`crate::warm::freeze`])
+/// holds both.
+fn unix_ms(wall: SystemTime) -> i64 {
+    wall.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
 impl AppView {
@@ -242,6 +245,7 @@ impl AppView {
 
     /// Usage shows Live now: its tapes due asked, its next draw armed.
     /// Not seen: neither, and its timer let go.
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn usage_live_due(&mut self, cx: &mut Context<Self>) {
         if !self.live_seen() {
             self.usage_tick = None;
@@ -374,7 +378,10 @@ impl AppView {
     /// says changes ([`usage_live::next_change`]), on one timer, kept while
     /// it is due first (a frame asks again; the timer asks the next when it
     /// fires). Nothing counting, or Live not seen: none.
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn arm_usage_tick(&mut self, live: &Live, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        let by = std::panic::Location::caller();
         if !self.live_seen() {
             self.usage_tick = None;
             return;
@@ -401,12 +408,21 @@ impl AppView {
             .filter_map(|s| self.usage.tapes.get(&s.journal)?.again())
             .map(|t| t.saturating_duration_since(moment.mono))
             .min();
-        let next = usage_live::next_change(live, &caches, unix_ms() / 1000, moment.mono, calm, wide);
+        let next = usage_live::next_change(live, &caches, unix_ms(moment.wall) / 1000, moment.mono, calm, wide);
         let Some(due) = next.into_iter().chain(tapes).min() else { return };
         // A little after it changes, and never sooner than a fifth of a
         // second: what it says moves by the second at most.
         let due = moment.mono + (due + Duration::from_millis(5)).max(Duration::from_millis(200));
-        if self.usage_tick.as_ref().is_some_and(|(at, _)| *at <= due && *at > moment.mono) {
+        let kept = self.usage_tick.as_ref().is_some_and(|(at, _)| *at <= due && *at > moment.mono);
+        #[cfg(test)]
+        crate::wakes::note(|| {
+            let what = if kept { "the armed draw kept" } else { "armed" };
+            format!(
+                "Live asked at {by}: {what}; this ask's draw in {:?} (its first age or countdown {next:?}, tape {tapes:?})",
+                due - moment.mono
+            )
+        });
+        if kept {
             return;
         }
         let task = cx.spawn(async move |this, cx| {
@@ -471,7 +487,8 @@ impl AppView {
         }
         let live = self.live_now();
         let calm = self.fx.level() != Level::Full;
-        let (now_ms, moment) = (unix_ms(), crate::warm::Moment::now());
+        let moment = crate::warm::Moment::now();
+        let now_ms = unix_ms(moment.wall);
         let now = now_ms / 1000;
         let said = |s: String| {
             #[cfg(test)]

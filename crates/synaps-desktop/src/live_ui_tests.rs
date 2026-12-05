@@ -423,13 +423,31 @@ fn a_live_tick_draws_no_other_band(cx: &mut TestAppContext) {
     assert_eq!(bands2 - bands, 0, "no other band drawn in 5 s of Live's ticks");
 }
 
+/// When Live's first age on the monotonic clock next turns a second: a
+/// running worker of the attached session, its count (the daemon's 41 s at
+/// the attach) carried on this machine's clock.
+fn tick_turns(cx: &mut TestAppContext, pg: &Page) -> std::time::Instant {
+    let at = pg.view.read_with(cx, |v, _| {
+        let now = std::time::Instant::now();
+        let workers = v.live_now().sessions.into_iter().flat_map(|s| s.workers);
+        workers
+            .filter_map(|w| match w.age {
+                crate::usage_live::Age::Tick(t) => Some(t.whole(now).1),
+                _ => None,
+            })
+            .min()
+    });
+    at.expect("an attached session's running worker")
+}
+
 /// Minimised, Usage its pane's tab, Live wakes for nothing and asks the
 /// store nothing (Shady #150 R2-01): at Full, every session ten minutes
 /// old (its age counts each second), and calm; every tape due (a miss on
 /// its backoff, the rest past two minutes). Two and a half minutes on: no
 /// timer, no wake, no draw of Live, no tape asked; a round landing late
 /// and a board landing arm nothing. Shown again: what is due asked at
-/// once, the timer armed once.
+/// once, the timer armed once, though the age it draws next turns a
+/// second between two of Live's asks.
 #[gpui_kit::test]
 fn a_minimised_window_wakes_live_for_nothing(cx: &mut TestAppContext) {
     for level in [Level::Full, Level::Reduced] {
@@ -493,12 +511,30 @@ fn a_minimised_window_wakes_live_for_nothing(cx: &mut TestAppContext) {
         assert!(!tick(cx), "{level:?}: a late round, a board: no timer");
         let (a2, _, arms2, wakes2) = at(cx);
         assert_eq!((a2, arms2, wakes2), (asked, arms, wakes), "{level:?}: a late round, a board: nothing asked or armed");
-        // Shown again: what is due asked, once; the timer armed, once.
+        // Shown again: what is due asked, once; the timer armed, once,
+        // though the age Live draws next turns a second before it is asked
+        // again (a frame asks: what Usage reads changed). At Reduced that
+        // is the attached session's running worker's, to the minute on the
+        // monotonic clock: shown just before its second turns, asked again
+        // just after (main 68d2e1f's CI, run 47497176804: armed twice).
+        let turn = tick_turns(cx, &pg);
+        let soon = turn.saturating_duration_since(std::time::Instant::now()) < std::time::Duration::from_millis(200);
+        let turn = if soon { turn + std::time::Duration::from_secs(1) } else { turn };
+        let until = |t: std::time::Instant| std::thread::sleep(t.saturating_duration_since(std::time::Instant::now()));
+        until(turn - std::time::Duration::from_millis(150));
+        crate::wakes::start();
+        // Live's clocks held through the step: its asks in it are of one
+        // moment, whatever the runner's clocks do meanwhile.
+        crate::warm::freeze();
         pg.view.update(cx, |v, cx| v.visibility_changed(true, cx));
+        until(turn + std::time::Duration::from_millis(5));
+        pg.view.update(cx, |v, cx| v.usage_live_due(cx));
         super::settle(cx, pg.w, 8);
+        crate::warm::thaw();
+        let asks: Vec<String> = crate::wakes::take().into_iter().filter(|n| n.starts_with("Live asked")).collect();
         let (a3, _, arms3, _) = at(cx);
         assert_eq!(a3, asked + 1, "{level:?}: shown again, the tapes due asked at once");
-        assert_eq!(arms3, arms + 1, "{level:?}: shown again, armed once");
+        assert_eq!(arms3, arms + 1, "{level:?}: shown again, armed once\n{}", asks.join("\n"));
         assert!(tick(cx), "{level:?}: shown again, Live's next draw armed");
         assert!(!pg.view.read_with(cx, |v, _| v.usage.tapes_caught_up), "{level:?}: the board's ask serviced");
     }
@@ -528,8 +564,14 @@ fn a_late_tape_behind_another_tab_arms_nothing(cx: &mut TestAppContext) {
     assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes[&j].misses), 1, "the late miss kept");
     assert!(!tick(cx), "a late round behind another tab: no timer");
     assert_eq!(arms(cx), n, "a late round behind another tab: nothing armed");
+    // Live's clocks held through the step, as the minimised window's are:
+    // shown again, its next change is FLAKY's miss on its backoff, but a
+    // runner that takes 5 s to get here asks that again, and the next is an
+    // age (whole seconds after each ask: a second sooner once it turns).
+    crate::warm::freeze();
     pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
     super::settle(cx, pg.w, 8);
+    crate::warm::thaw();
     assert!(tick(cx), "shown again: Live's next draw armed");
     assert_eq!(arms(cx), n + 1, "shown again: armed once");
 }
