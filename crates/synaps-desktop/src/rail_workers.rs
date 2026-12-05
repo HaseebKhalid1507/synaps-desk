@@ -991,7 +991,6 @@ mod draw {
                 .child(
                     mono(SharedString::from(shown), st::VALUE, p.prose_ch).flex_shrink(1.).min_w(px(20.)).overflow_hidden().text_ellipsis(),
                 )
-                .when_some(chain.as_ref(), |d, c| d.child(mono(format!("{} runs", c.runs), size::META, p.dim_ch).flex_none()))
                 .child(st::spacer())
                 .child(mono(SharedString::from(time), size::META, p.dim_ch).flex_none())
                 .child(mono(SharedString::from(cost), st::VALUE, if priced { p.cost_ch } else { p.dim_ch }).flex_none());
@@ -1000,7 +999,9 @@ mod draw {
                 .pl(px(if chain.is_some() { 36. } else { 18. }))
                 .flex_wrap()
                 .gap_x(px(10.))
-                .child(mono(word, size::META, word_c).flex_none());
+                .child(mono(word, size::META, word_c).flex_none())
+                // A chain's count under its name: its line keeps the room.
+                .when_some(chain.as_ref(), |d, c| d.child(mono(format!("{} runs", c.runs), size::META, p.dim_ch).flex_none()));
             // A chain's tokens: its reported runs' (`≥` when one is not).
             let at_least = chain.as_ref().is_some_and(|c| c.text.tokens_at_least);
             let missing = chain.as_ref().and_then(|c| c.text.missing.clone().map(|m| (m, c.key.clone())));
