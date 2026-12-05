@@ -129,8 +129,9 @@ fn column(w: &UsageWindow) -> String {
     }
 }
 
-/// A snapshot's windows. A percent the broker could not read is unknown
-/// (`not given`), never 0.
+/// A snapshot's windows, with when each resets, how long it is, what it
+/// covers and the provider's word for it. A percent the broker could not
+/// read is unknown (`not given`), never 0.
 pub(crate) fn reading(s: &UsageSnapshot) -> Reading {
     let windows = s
         .windows
@@ -140,10 +141,52 @@ pub(crate) fn reading(s: &UsageSnapshot) -> Reading {
                 UsedPercent::Valid { percent } => Some(percent),
                 UsedPercent::Unknown { .. } | UsedPercent::Other => None,
             };
-            Window { label: column(w), used_percent: used, limit_reached: w.limit_reached, unknown: used.is_none().then_some("not given") }
+            Window {
+                label: column(w),
+                used_percent: used,
+                limit_reached: w.limit_reached,
+                unknown: used.is_none().then_some("not given"),
+                reset_at_ms: w.reset_at,
+                duration_secs: w.duration_secs,
+                scope: w.scope.clone(),
+                severity: w.limit_status.as_ref().and_then(|l| l.severity),
+            }
         })
         .collect();
-    Reading::Windows { observed_at_ms: Some(s.observed_at), windows }
+    Reading::Windows { observed_at_ms: Some(s.observed_at), plan: s.plan.clone(), credits: credits(s), windows }
+}
+
+/// A snapshot's credits and banked resets in words (`credits 51,884 ·
+/// banked resets 2`), as given: display only, never capacity.
+pub(crate) fn credits(s: &UsageSnapshot) -> Option<String> {
+    let mut out = Vec::new();
+    match &s.credits {
+        Some(c) if c.unlimited == Some(true) => out.push("credits unlimited".to_string()),
+        Some(c) if c.has_credits == Some(false) => out.push("no credits".to_string()),
+        Some(c) => {
+            if let Some(r) = c.remaining.filter(|r| r.is_finite() && *r >= 0.) {
+                out.push(format!("credits {}", thousands(r.floor() as u64)));
+            }
+        }
+        None => {}
+    }
+    if let Some(n) = s.banked_resets.as_ref().and_then(|b| b.available_count) {
+        out.push(format!("banked resets {n}"));
+    }
+    (!out.is_empty()).then(|| out.join(" · "))
+}
+
+/// `51884` as `51,884`.
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Nothing read: every account of the report unknown for `e`.

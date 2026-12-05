@@ -403,6 +403,9 @@ pub struct UsageSnapshot {
     /// When the provider's answer was received, epoch ms: authoritative
     /// for staleness.
     pub observed_at: u64,
+    /// The provider's plan name (`pro`, `max`), when it gives one.
+    #[serde(default)]
+    pub plan: Option<String>,
     /// The provider says the account is used up.
     #[serde(default)]
     pub limit_reached: Option<bool>,
@@ -411,6 +414,37 @@ pub struct UsageSnapshot {
     pub spend_control_reached: Option<bool>,
     #[serde(default)]
     pub windows: Vec<UsageWindow>,
+    /// Credits beside the windows (Codex): display only, never capacity;
+    /// a shape this build does not know is none.
+    #[serde(default, deserialize_with = "lenient")]
+    pub credits: Option<Credits>,
+    /// Resets held in the bank (Codex); a shape not known is none.
+    #[serde(default, deserialize_with = "lenient")]
+    pub banked_resets: Option<BankedResets>,
+}
+
+/// A snapshot's credits (SynapsCLI `usage::Credits`, in part).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Credits {
+    #[serde(default)]
+    pub has_credits: Option<bool>,
+    #[serde(default)]
+    pub unlimited: Option<bool>,
+    #[serde(default)]
+    pub remaining: Option<f64>,
+}
+
+/// A snapshot's banked resets (SynapsCLI `usage::BankedResets`, in part).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct BankedResets {
+    #[serde(default)]
+    pub available_count: Option<u64>,
+}
+
+/// A field that decodes as `T` or is none: an unknown shape never fails
+/// the snapshot it is in.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
 /// One quota window (SynapsCLI `usage::UsageWindow`, in part).
@@ -429,6 +463,34 @@ pub struct UsageWindow {
     pub reset_at: Option<u64>,
     #[serde(default)]
     pub limit_reached: Option<bool>,
+    /// The provider's own words about this limit (Anthropic `limits[]`):
+    /// display only, never capacity.
+    #[serde(default)]
+    pub limit_status: Option<LimitStatus>,
+}
+
+/// A provider's own words about one limit (SynapsCLI `usage::LimitStatus`,
+/// in part: its `name` is not decoded).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct LimitStatus {
+    #[serde(default)]
+    pub severity: Option<Severity>,
+    /// This limit is the one that binds (at any level: not a sign it is
+    /// used up).
+    #[serde(default)]
+    pub active: Option<bool>,
+}
+
+/// A limit's severity, in the provider's vocabulary (lowercased by the
+/// broker); a word this build does not know is `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Normal,
+    Warning,
+    Critical,
+    #[serde(other)]
+    Other,
 }
 
 /// What a window applies to.

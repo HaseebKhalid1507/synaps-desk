@@ -1,6 +1,6 @@
 //! Usage's Live now band (Ledger, `telemetry-native/mock/NOTES.md` port
-//! spec §2 `live`, build step 7): the third band, after Budget and
-//! Accounts, never folded; each session the daemon this window is attached
+//! spec §2 `live`, build step 7): the first band, over Budget and
+//! Accounts (Haseeb), never folded; each session the daemon this window is attached
 //! to holds that is not at rest, from what desk already holds (the session
 //! list and its worker rows, the right panel's cache answers, the agent
 //! rail's NOW, `telemetry.session` for the tape); the other hosts a line
@@ -33,12 +33,12 @@ fn said(cx: &mut TestAppContext, pg: &Page, pre: &str) -> Option<String> {
     pg.view.read_with(cx, |v, _| v.live_said().into_iter().find_map(|s| s.strip_prefix(pre).map(str::to_string)))
 }
 
-/// Live is the third band, after Budget and Accounts and before Spend,
-/// at every width; its title is no button, FOLD ALL leaves it open, and a
-/// fold saved for it is not read.
+/// Live is the first band, over Budget, Accounts and Spend, at every
+/// width; its title is no button, FOLD ALL leaves it open, and a fold
+/// saved for it is not read.
 #[gpui_kit::test]
-fn live_is_the_third_band_and_never_folds(cx: &mut TestAppContext) {
-    let pg = usage(cx, "live-third", 1640.);
+fn live_is_the_first_band_and_never_folds(cx: &mut TestAppContext) {
+    let pg = usage(cx, "live-first", 1640.);
     let w = pg.w;
     for pane in [1640., 760.] {
         pane_at(cx, &pg, pane);
@@ -47,7 +47,7 @@ fn live_is_the_third_band_and_never_folds(cx: &mut TestAppContext) {
         };
         let (budget, accounts, live, spend) = (top(cx, Band::Budget), top(cx, Band::Accounts), top(cx, Band::Live), top(cx, Band::Spend));
         let live = live.unwrap_or_else(|| panic!("{pane} px: Live drawn"));
-        assert!(budget.unwrap() < accounts.unwrap() && accounts.unwrap() < live && live < spend.unwrap(), "{pane} px: third");
+        assert!(live < budget.unwrap() && budget.unwrap() < accounts.unwrap() && accounts.unwrap() < spend.unwrap(), "{pane} px: first");
         assert_eq!(state(cx, w, Band::Live), Some("open"), "{pane} px");
         assert!(seen(cx, w, "usage-fold live").is_none(), "{pane} px: its title is no button");
         assert!(seen(cx, w, "usage-live-title L I V E   N O W").is_some(), "{pane} px: its title");
