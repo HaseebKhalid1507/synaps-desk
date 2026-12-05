@@ -2007,6 +2007,69 @@ fn escape_mid_composition_is_the_imes(cx: &mut TestAppContext) {
     }
 }
 
+/// The find's query edited by a paste, with no key since: All and every
+/// scope's rows found (the paste's text, `bash`, is the query).
+fn a_paste_widens(cx: &mut TestAppContext, pg: &Page, what: &str) {
+    paste(cx, pg.w, "bash");
+    assert_eq!(pg.view.read_with(cx, |v, _| v.settings_query()), "bash", "{what}: the paste is the query");
+    assert_eq!(chosen(cx, pg.w), ["All"], "{what}: the paste, an edit of the query: All again");
+    let (rows, _) = listed(cx, pg);
+    assert!(
+        rows.iter().any(|r| scope_of(r) == "session") && rows.iter().any(|r| scope_of(r) == "daemon"),
+        "{what}: every scope's rows found: {rows:?}"
+    );
+}
+
+/// An IME's Esc in the value field (through the kit's binding: the
+/// composition committed), then, with no key since, a click in the find
+/// and a paste there (what its context menu's Paste does): the paste is an
+/// edit of the query and widens the list to All. What the IME's Esc keeps
+/// is the find's own commit, for that Esc alone (Shady #164 P2-1).
+#[gpui_kit::test]
+fn an_ime_esc_in_the_value_field_leaves_a_later_paste_an_edit(cx: &mut TestAppContext) {
+    use crate::settings_editor::Field;
+    let pg = page(cx, "esc-value-paste", NARROW);
+    let w = pg.w;
+    find(cx, w, "dash url");
+    click(cx, w, "settings-scope App");
+    assert_eq!(chosen(cx, w), ["App"], "App chosen");
+    click(cx, w, "field-dash-url");
+    type_over(cx, w, "http://draft.example");
+    ime_mark(cx, &pg, Field::Value, "か");
+    assert!(composing(cx, &pg, Field::Value), "the value field composing");
+    press(cx, w, "escape");
+    assert!(!composing(cx, &pg, Field::Value), "the kit's Escape ended the composition");
+    assert_eq!(field_text(cx, &pg, Field::Value), "http://draft.exampleか", "committed as the IME left it");
+    assert!(pg.view.read_with(cx, |v, _| v.settings.editing.is_some()), "the IME's Esc: the field still edited");
+    assert_eq!(chosen(cx, w), ["App"], "the IME's Esc: the scope as it was");
+    click(cx, w, "settings-find");
+    a_paste_widens(cx, &pg, "after an IME's Esc in the value field");
+}
+
+/// A composition in the find that leaves its text as it was (the query
+/// marked over itself), ended by an IME's Esc through the kit's binding:
+/// no change is reported. A paste after it, with no key since, is an edit
+/// of the query: All again (Shady #164 P2-1).
+#[gpui_kit::test]
+fn a_composition_that_changes_nothing_leaves_a_later_paste_an_edit(cx: &mut TestAppContext) {
+    use crate::settings_editor::Field;
+    let pg = page(cx, "esc-noop-paste", NARROW);
+    let w = pg.w;
+    find(cx, w, "dash");
+    click(cx, w, "settings-scope App");
+    assert_eq!(chosen(cx, w), ["App"], "App chosen");
+    click(cx, w, "settings-find");
+    cx.update_window(w, |_, window, cx| window.dispatch_action(Box::new(SelectAll), cx)).expect("the window");
+    ime_mark(cx, &pg, Field::Find, "dash");
+    assert!(composing(cx, &pg, Field::Find), "the find composing");
+    assert_eq!(field_text(cx, &pg, Field::Find), "dash", "the query marked over itself");
+    press(cx, w, "escape");
+    assert!(!composing(cx, &pg, Field::Find), "the kit's Escape ended the composition");
+    assert_eq!(field_text(cx, &pg, Field::Find), "dash", "the query as it was");
+    assert_eq!(chosen(cx, w), ["App"], "the IME's Esc: the scope as it was");
+    a_paste_widens(cx, &pg, "after a composition that changed nothing");
+}
+
 /// A help hit that runs on past its sentence's end (the find reads over a
 /// full stop and a space: `fromit` finds the Model picker source's “…
 /// come from. It can name a command …”): the closed row's line holds all

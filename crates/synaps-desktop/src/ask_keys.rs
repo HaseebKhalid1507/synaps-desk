@@ -358,7 +358,6 @@ impl AppView {
                     v.fx.active(v.fx.clock());
                     v.ask_presses.intercept(&ev.keystroke, now);
                     v.esc_ime = ev.keystroke.key == "escape" && v.composing_now(window, cx);
-                    v.esc_commit = false;
                 });
             }
         })
