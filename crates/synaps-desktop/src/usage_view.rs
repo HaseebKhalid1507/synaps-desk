@@ -358,14 +358,6 @@ struct KeepTitle {
     focus: Option<FocusHandle>,
 }
 
-impl IntoElement for KeepTitle {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for KeepTitle {
     type RequestLayoutState = ();
     type PrepaintState = ();

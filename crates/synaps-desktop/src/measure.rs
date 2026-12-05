@@ -169,14 +169,6 @@ struct Marker {
     n: u8,
 }
 
-impl IntoElement for Marker {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Marker {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -227,14 +219,6 @@ impl Element for Marker {
 
 struct Watch {
     child: AnyElement,
-}
-
-impl IntoElement for Watch {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Watch {

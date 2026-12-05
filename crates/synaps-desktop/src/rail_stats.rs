@@ -816,14 +816,6 @@ pub(crate) fn port(view: &Entity<RailStats>, slot: &Rc<Slot>) -> Port {
     Port { stats: view.clone(), slot: slot.clone() }
 }
 
-impl IntoElement for Port {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Port {
     type RequestLayoutState = ();
     type PrepaintState = Option<(AnyElement, ContentMask<Pixels>)>;

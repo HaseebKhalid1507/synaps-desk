@@ -847,14 +847,6 @@ pub(crate) fn port(live: &Entity<LiveBand>, fx: &Rc<crate::motion::Motion>) -> P
     Port { live: live.clone(), fx: fx.clone() }
 }
 
-impl IntoElement for Port {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Port {
     type RequestLayoutState = ();
     type PrepaintState = Option<(AnyElement, ContentMask<Pixels>)>;

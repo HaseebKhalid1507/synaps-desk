@@ -109,14 +109,6 @@ pub(crate) fn layer(fx: Rc<Motion>, build: impl Fn(Bounds<Pixels>, &mut Window, 
     Layer { fx, build: Box::new(build), child: None }
 }
 
-impl IntoElement for Layer {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Layer {
     type RequestLayoutState = ();
     type PrepaintState = ();

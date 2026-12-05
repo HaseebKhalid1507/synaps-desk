@@ -1755,14 +1755,6 @@ impl Mark {
     }
 }
 
-impl IntoElement for Mark {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Mark {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1844,14 +1836,6 @@ impl KeepY {
             agent: r.lease.agent_frame.clone(),
             frame: r.lease.frame.clone(),
         }
-    }
-}
-
-impl IntoElement for KeepY {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
     }
 }
 
