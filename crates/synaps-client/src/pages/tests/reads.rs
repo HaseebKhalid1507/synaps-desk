@@ -1,0 +1,222 @@
+//! §7.2's cases W24 to W29: a page read is held to what was asked (rule
+//! 12), an entry is a reason to read whatever `rev` it carries, and a held
+//! page waits on the feed alone.
+
+use super::Bench;
+use super::model::{Bad, Unread};
+use crate::pages::reader::{Act, Listing};
+
+/// `a` (and `b`) settled, `a` at r7, read and published.
+fn at_r7() -> (Bench, String) {
+    let mut b = Bench::settled(&["a", "b"]);
+    for _ in 0..6 {
+        b.m.edit("a");
+    }
+    b.run();
+    let a = b.m.inc("a");
+    b.r.want(&a);
+    b.run();
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7));
+    (b, a)
+}
+
+fn text(b: &Bench, inc: &str) -> String {
+    b.r.published(inc).unwrap().reply["page"]["blocks"][0]["body"]["text"].as_str().unwrap().to_string()
+}
+
+/// W24: `pages.get` answers an `ident` that isn't the `inc` asked for; a
+/// page that isn't that identity's; kept values of another incarnation;
+/// `unavailable`; `unavailable` for a change stored and not yet read back.
+/// Nothing of the reply is published, and the page is held. It is asked
+/// for again only when the feed names its `inc`, or on a new connection.
+#[test]
+fn w24_a_read_that_isnt_what_was_asked_publishes_nothing() {
+    for bad in [Bad::Ident, Bad::Page, Bad::Saved, Bad::Unavailable, Bad::Stored] {
+        let mut b = Bench::settled(&["a", "b"]);
+        let a = b.m.inc("a");
+        b.m.bad.entry(a.clone()).or_default().push_back(bad.clone());
+        b.r.want(&a);
+        b.run();
+        assert_eq!(b.r.published(&a), None, "{bad:?}");
+        assert!(b.r.held(&a), "{bad:?}");
+        assert_eq!(b.sent("pages.get"), 1, "{bad:?}");
+        b.time_out();
+        b.m.edit("b");
+        b.run();
+        assert_eq!(b.sent("pages.get"), 1, "{bad:?}: asked again with no entry naming it");
+        b.m.edit("a");
+        b.run();
+        assert_eq!(b.sent("pages.get"), 2, "{bad:?}");
+        assert_eq!(b.r.published(&a).map(|p| p.rev), Some(2), "{bad:?}");
+        assert!(!b.r.held(&a));
+    }
+    let mut b = Bench::settled(&["a"]);
+    let a = b.m.inc("a");
+    b.m.bad.entry(a.clone()).or_default().push_back(Bad::Ident);
+    b.r.want(&a);
+    b.run();
+    assert!(b.r.held(&a));
+    b.drop_conn();
+    b.advance(1_000);
+    assert_eq!(b.sent("pages.get"), 2, "a new connection didn't ask again");
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(1));
+}
+
+/// W25: the client holds a page at r7; an entry `{id, inc, rev: 7}` comes,
+/// and the index walked again gives its row equal to the held one, field
+/// for field. The page's content differs (a block's text, and a kept
+/// value): it is read again, once, and published though its `rev` is the
+/// one held.
+#[test]
+fn w25_an_entry_at_the_rev_held_is_read_and_published() {
+    let (mut b, a) = at_r7();
+    let row = b.row("a");
+    let (gets, walks) = (b.sent("pages.get"), b.r.counts().index_walks);
+    b.m.touch("a", "written behind the owner", Some("kept again"));
+    b.run();
+    assert_eq!(b.r.counts().index_walks, walks + 1);
+    assert_eq!(b.row("a"), row, "the row isn't equal field for field");
+    assert_eq!(b.sent("pages.get"), gets + 1, "an entry at the rev held wasn't read once");
+    let p = b.r.published(&a).unwrap();
+    assert_eq!(p.rev, 7);
+    assert_eq!(text(&b, &a), "written behind the owner");
+    assert_eq!(p.reply["saved"]["forms"]["f"]["values"]["v"], "kept again");
+}
+
+/// W26: the client has published a page at r7. The feed names it, and the
+/// index walked again gives its row `damaged`, with the same `inc`: the row
+/// is given as `damaged`, and no act but a damaged page's is offered. Apart
+/// from that, a `pages.get` reply for that `inc` at r4 under the same
+/// `boot` publishes nothing, and isn't asked for again in a loop. Live
+/// again at r7, the page is read and published; on a new `boot`, live at
+/// r4, r4 is taken.
+#[test]
+fn w26_a_damaged_row_and_a_lower_rev() {
+    let (mut b, a) = at_r7();
+    b.m.set_state("a", "damaged");
+    b.run();
+    assert_eq!((b.row("a")["state"].as_str(), b.row("a")["inc"].as_str()), (Some("damaged"), Some(a.as_str())));
+    assert_eq!(b.r.offers(&a), [Act::Trash], "a damaged page offers its delete and nothing else");
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7), "last good was let go");
+    b.m.set_state("a", "live");
+    b.run();
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7));
+    assert!(!b.r.held(&a));
+
+    let (mut b, a) = at_r7();
+    b.m.bad.entry(a.clone()).or_default().push_back(Bad::Rev(4));
+    b.m.name("a");
+    b.run();
+    let gets = b.sent("pages.get");
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7), "a lower rev took r7's place");
+    b.time_out();
+    b.time_out();
+    assert_eq!(b.sent("pages.get"), gets, "the lower rev was asked for again");
+    b.drop_conn();
+    b.m.restart("b-2");
+    b.m.page("a").rev = 4;
+    b.advance(1_000);
+    let p = b.r.published(&a).unwrap();
+    assert_eq!((p.rev, p.boot.as_str()), (4, "b-2"), "a new boot's r4 wasn't taken");
+}
+
+/// W27: the client reads a page whose row is live at r7, and the model
+/// answers `unavailable`: its files aren't the page last checked. The test
+/// puts them back, and the model's check passes. One entry comes on the
+/// same connection; the index walked again gives the row equal to the held
+/// one; the page is read once and published, and no longer held. Before
+/// the entry the client sent nothing for the page and made no connection.
+#[test]
+fn w27_the_end_of_a_refusal_is_one_entry_on_the_same_connection() {
+    let mut b = Bench::settled(&["a", "b"]);
+    for _ in 0..6 {
+        b.m.edit("a");
+    }
+    b.run();
+    let a = b.m.inc("a");
+    let row = b.row("a");
+    b.m.page("a").unread = Some(Unread::Mismatch);
+    b.r.want(&a);
+    b.run();
+    assert!(b.r.held(&a) && b.r.published(&a).is_none());
+    let (conn, connects, gets, walks) = (b.conn(), b.m.connects, b.sent("pages.get"), b.r.counts().index_walks);
+    b.time_out();
+    b.time_out();
+    assert_eq!((b.sent("pages.get"), b.r.counts().index_walks), (gets, walks), "sent for the page before its entry");
+    b.m.page("a").unread = None;
+    b.m.check(true);
+    b.run();
+    assert_eq!((b.conn(), b.m.connects), (conn, connects));
+    assert_eq!(b.r.counts().index_walks, walks + 1);
+    assert_eq!(b.row("a"), row);
+    assert_eq!(b.sent("pages.get"), gets + 1);
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7));
+    assert!(!b.r.held(&a));
+    assert_eq!(b.r.index_state(), Listing::Settled);
+}
+
+/// W28: `unavailable`: a record couldn't be read, every byte as it was. Its
+/// check fails three times running, then passes. While it fails no entry
+/// comes, and the client sends no `pages.get`, no walk and no connection
+/// for the page: its parked `wait` times out and is sent again, and that is
+/// all. After the check that passes: one entry, one walk, one read, and the
+/// page is published.
+#[test]
+fn w28_a_check_that_fails_is_no_entry() {
+    let mut b = Bench::settled(&["a"]);
+    let a = b.m.inc("a");
+    b.m.page("a").unread = Some(Unread::Io);
+    b.r.want(&a);
+    b.run();
+    assert!(b.r.held(&a));
+    let before = b.r.counts().clone();
+    let connects = b.m.connects;
+    for _ in 0..3 {
+        b.m.check(false);
+        b.time_out();
+    }
+    let now = b.r.counts();
+    assert_eq!(now.of("pages.wait"), before.of("pages.wait") + 3, "{now:?}");
+    assert_eq!(now.requests(), before.requests() + 3, "more than the parked wait was sent: {now:?}");
+    assert_eq!(b.m.connects, connects);
+    b.m.page("a").unread = None;
+    b.m.check(true);
+    b.run();
+    let now = b.r.counts();
+    assert_eq!((now.index_walks, now.of("pages.get")), (before.index_walks + 1, before.of("pages.get") + 1));
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(1));
+}
+
+/// W29: an entry names a page the client has published at r7, and the read
+/// that follows is `unavailable`. A check passes, and the read after its
+/// entry is `unavailable` again: the fault is back. Then a check passes
+/// with the fault gone. What was published stays as last good while the
+/// page is held; each entry is one read and no more, nothing is sent
+/// between them; the last read is published, at r7, with the content it
+/// had.
+#[test]
+fn w29_a_fault_that_comes_back_is_held_each_time() {
+    let (mut b, a) = at_r7();
+    let had = text(&b, &a);
+    let gets = b.sent("pages.get");
+    b.m.page("a").unread = Some(Unread::Io);
+    b.m.name("a");
+    b.run();
+    assert!(b.r.held(&a));
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7), "last good was let go");
+    assert_eq!(b.sent("pages.get"), gets + 1);
+    b.time_out();
+    assert_eq!(b.sent("pages.get"), gets + 1, "asked between two entries");
+    b.m.check(true);
+    b.run();
+    assert!(b.r.held(&a));
+    assert_eq!(b.sent("pages.get"), gets + 2);
+    b.time_out();
+    b.m.page("a").unread = None;
+    b.m.check(true);
+    b.run();
+    assert_eq!(b.sent("pages.get"), gets + 3);
+    assert!(!b.r.held(&a));
+    assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7));
+    assert_eq!(text(&b, &a), had);
+}
