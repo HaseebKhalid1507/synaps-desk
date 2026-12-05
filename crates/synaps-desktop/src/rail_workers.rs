@@ -586,6 +586,7 @@ mod draw {
 
     use super::*;
     use crate::app::{AppView, mono};
+    use crate::fonts::TextPx as _;
     use crate::fonts::{label, size};
     use crate::glyph::{self, Ground};
     use crate::rail_stats::statement as st;
