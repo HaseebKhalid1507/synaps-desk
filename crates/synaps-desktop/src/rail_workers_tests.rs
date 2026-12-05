@@ -310,12 +310,13 @@ fn running_workers_list_first_and_chain() {
     let mut l = Ledger::default();
     l.history(&[message(&frame("e-1", &priced(1, "spike", 1.))), message(&frame("e-2", &priced(2, "shady", 2.)))]);
     // In the order their calls came: sa_3 the newest.
-    let now = [cur(2, "fresh", Liveness::Running), Current { from: Some(1), ..cur(3, "spike", Liveness::Running) }];
+    let now = [cur(2, "fresh", Liveness::Running), Current { from: Some(1), secs: Some(12.), ..cur(3, "spike", Liveness::Running) }];
     let g = groups(&l, &now);
     let heads: Vec<_> = g.iter().map(|g| (g.entries[0].handle.as_str(), g.entries[0].live)).collect();
     assert_eq!(heads, [("sa_3", Liveness::Running), ("sa_2", Liveness::Running), ("sa_2", Liveness::Done)], "{g:#?}");
     assert_eq!(g[0].entries.len(), 2, "sa_3 continues sa_1");
     assert_eq!(g[0].sum.running, 1);
+    assert_eq!(g[0].sum.secs, 60., "a running run's time is read as drawn, not summed");
     assert_eq!(g[0].entries[0].usage, None, "a running worker's usage comes with its end");
     // sa_2's completion heard live (the list has its event): the running row
     // is that run now.
@@ -508,11 +509,21 @@ fn a_reconnect_keeps_what_was_heard_live() {
     s.on_detached();
     s.on_attached(&snapshot("j3", vec![cut.clone()]));
     assert_eq!((s.workers.runs().len(), s.workers.sum().usage.cost, s.workers.sum().unreported), (1, None, 1), "its history's word");
-    // Cleared here: nothing of the last one comes back with a re-attach.
+    // Heard live now: its usage, in the sum.
     s.on_session(&external(&e), &json!({}));
+    assert_eq!((s.workers.sum().usage.cost, s.workers.sum().unreported), (Some(0.5), 0));
+    // Cleared here: nothing of the last one comes back with a re-attach.
     s.on_session(&decode_event(&json!({"ev": "cleared", "session_id": "j4"})).unwrap(), &json!({}));
     s.on_attached(&snapshot("j4", vec![]));
     assert!(s.workers.runs().is_empty());
+    // A worker the last conversation's user cancelled is its, not this one's.
+    let mut s = crate::stats::Stats::default();
+    s.on_attached(&snapshot("j1", started("t9", "subagent_start", json!({"agent": "gone", "task": "x"}), 9, "gone").to_vec()));
+    s.on_session(&rows(&[(9, "gone", "cancelled", 3.)]), &json!({}));
+    assert_eq!(s.workers.view(&s.subagents, true).runs, 1, "listed: no completion comes");
+    s.on_detached();
+    s.on_attached(&snapshot("j2", vec![]));
+    assert_eq!(s.workers.view(&s.subagents, true).runs, 0, "cleared while detached: the last one's");
     // An older daemon's (no journal): no telling it is the same: its own.
     let mut s = crate::stats::Stats::default();
     s.on_attached(&snapshot("", vec![]));
@@ -605,6 +616,51 @@ fn a_resume_chains_through_a_cancelled_run() {
         assert!((g[0].sum.usage.cost.unwrap() - 1.5).abs() < 1e-9);
         assert_eq!(g[0].entries[2].usage, None, "the cancelled run's: unknown");
     }
+    // A cold-started daemon between: the old sa_1's run, a new sa_1 (also
+    // spike) cancelled, and a resume of the new one: the resume's call says
+    // which (its handle alone would name the old one).
+    let mut l = Ledger::default();
+    l.live(&frame("e-old", &data(1, "spike", "completed", 60., None, u(2.0))));
+    l.live(&frame("e-2", &data(2, "spike", "completed", 30., Some("sa_1"), u(0.5))));
+    let now = [
+        Current { key: Some("t-new".into()), ..cur(1, "spike", Liveness::Cancelled) },
+        Current {
+            key: Some("t2".into()),
+            resumes: Some("t-new".into()),
+            from: Some(1),
+            event: Some("e-2".into()),
+            ..cur(2, "spike", Liveness::Done)
+        },
+    ];
+    let g = groups(&l, &now);
+    assert_eq!(g.iter().map(&handles).collect::<Vec<_>>(), [vec!["sa_2", "sa_1"], vec!["sa_1"]], "{g:#?}");
+    assert_eq!(g[0].entries[1].live, Liveness::Cancelled, "the new sa_1");
+    // The same as the session's list reads it.
+    let mut list = crate::subagents::Subagents::default();
+    let mut h = started("t-old", "subagent_start", json!({"agent": "spike", "task": "a"}), 1, "spike").to_vec();
+    h.push(message(&frame("e-old", &data(1, "spike", "completed", 60., None, u(2.0)))));
+    h.extend(started("t-new", "subagent_start", json!({"agent": "spike", "task": "b"}), 1, "spike"));
+    list.reset(&h, false);
+    list.on_session(&rows(&[(1, "spike", "cancelled", 4.)]));
+    let mut more = started("t2", "subagent_resume", json!({"handle_id": "sa_1", "instructions": "go on"}), 2, "spike").to_vec();
+    more.push(message(&frame("e-2", &data(2, "spike", "completed", 30., Some("sa_1"), u(0.5)))));
+    list.append(&more);
+    h.extend(more);
+    let mut l = Ledger::default();
+    l.history(&h);
+    let v = l.view(&list, true);
+    assert_eq!(v.groups.iter().map(&handles).collect::<Vec<_>>(), [vec!["sa_2", "sa_1"], vec!["sa_1"]], "{v:#?}");
+    assert_eq!(v.groups[1].entries[0].event, "e-old");
+    // Resumed twice: the chain's deepest heads it; one of its runs running
+    // lists it first.
+    let mut l = Ledger::default();
+    l.live(&frame("e-1", &data(1, "spike", "completed", 60., None, u(1.0))));
+    l.live(&frame("e-2", &data(2, "spike", "completed", 60., Some("sa_1"), u(1.0))));
+    l.live(&frame("e-3", &data(3, "spike", "completed", 60., Some("sa_2"), u(1.0))));
+    l.live(&frame("e-9", &data(9, "other", "completed", 60., None, u(1.0))));
+    let g = groups(&l, &[Current { from: Some(1), ..cur(4, "spike", Liveness::Running) }]);
+    assert_eq!(g.len(), 2, "{g:#?}");
+    assert_eq!(handles(&g[0]), ["sa_3", "sa_4", "sa_2", "sa_1"], "running: first");
     // Done → a cancelled resume → its resume.
     let mut l = Ledger::default();
     l.live(&frame("e-1", &data(1, "spike", "completed", 60., None, u(1.0))));

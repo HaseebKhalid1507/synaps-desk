@@ -11,7 +11,10 @@
 //! - `workers-12`: twelve, a resumed worker's chain among them (opened),
 //!   an unpriced run, a timed-out, a failed and a running one, past four
 //!   under `+N more`;
-//! - `workers-12-all`: the same, every run shown, the panel at its end.
+//! - `workers-12-all`: the same, every run shown, the panel at its end;
+//! - `workers-partial`: two chains whose sums are partial (a run that
+//!   reported no usage; a resumed run still running): `≥`, and what each
+//!   lacks.
 //!
 //! `cargo test -p synaps-desktop --features stills -- rail_workers_stills::`
 
@@ -181,6 +184,28 @@ fn shot(cx: &mut HeadlessAppContext, w: AnyWindowHandle, name: &str) -> PathBuf 
     path
 }
 
+/// Worker `sa_{from}` resumed as `sa_{n}` (its call and result).
+fn resumed(n: u64, name: &str, from: u64) -> [Value; 2] {
+    [
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": format!("t{n}"), "name": "subagent_resume",
+            "input": {"handle_id": format!("sa_{from}"), "instructions": "go on"}}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t{n}"),
+            "content": format!("{{\"agent_name\":\"{name}\",\"handle_id\":\"sa_{n}\",\"resumed_from\":\"sa_{from}\",\"status\":\"running\"}}")}]}),
+    ]
+}
+
+/// Two chains whose sums are partial: one with a run that reported no
+/// usage (an older daemon's), one resumed and running.
+fn partial() -> (Vec<Value>, Vec<(u64, &'static str, f64)>) {
+    let mut h = vec![
+        done(1, "spike", "timed_out", 5400.5, None, Some(usage(791, 29_850, 21_125_547, 39_896, Some(5.0248)))),
+        done(2, "spike", "completed", 600.0, Some("sa_1"), None),
+        done(3, "scout", "completed", 412.3, None, Some(usage(640, 18_200, 2_900_000, 41_000, Some(1.2734)))),
+    ];
+    h.extend(resumed(4, "scout", 3));
+    (h, vec![(4, "scout", 95.)])
+}
+
 fn three() -> (Vec<Value>, Vec<(u64, &'static str, f64)>) {
     let mut h = vec![
         done(1, "scout", "completed", 412.3, None, Some(usage(640, 18_200, 2_900_000, 41_000, Some(1.2734)))),
@@ -246,5 +271,9 @@ fn rail_workers_stills() {
             (s.workers.runs().len(), crate::rail_workers::split(&s.workers.sum()))
         });
         eprintln!("SAID {name}: {said:?}");
+        let (h, r) = partial();
+        history(&mut cx, w, &view, h, &r);
+        to_session(&mut cx, w, &view);
+        shot(&mut cx, w, &format!("workers-partial-{name}"));
     }
 }
