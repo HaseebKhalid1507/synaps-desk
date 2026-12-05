@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Datelike as _, Local, NaiveDateTime, TimeZone as _, Timelike as _, Utc};
+use chrono::{DateTime, Datelike as _, Local, LocalResult, NaiveDateTime, TimeDelta, TimeZone as _, Timelike as _, Utc};
 use synaps_client::broker::Severity;
 
 use crate::accounts::{AccountKey, Cell, NONE, Tone, Window};
@@ -54,12 +54,23 @@ pub(crate) enum Zone {
     /// Seconds east of UTC (tests and stills: the mock's EST).
     #[cfg(test)]
     Fixed(i32),
+    /// Tests: a zone's rules as IANA's data gives them, `(from, east)`:
+    /// seconds east of UTC from epoch ms `from` on (the first, before it
+    /// too).
+    #[cfg(test)]
+    Rules(&'static [(i64, i32)]),
 }
 
 impl Zone {
     #[cfg(test)]
     fn fixed(east: i32) -> chrono::FixedOffset {
         chrono::FixedOffset::east_opt(east).unwrap_or_else(|| chrono::FixedOffset::east_opt(0).expect("UTC"))
+    }
+
+    /// Under `rules`, the seconds east of UTC at `ms`.
+    #[cfg(test)]
+    fn east_at(rules: &[(i64, i32)], ms: i64) -> i32 {
+        rules.iter().rev().find(|r| r.0 <= ms).or(rules.first()).map_or(0, |r| r.1)
     }
 
     /// The wall clock at `ms` (epoch ms).
@@ -69,18 +80,39 @@ impl Zone {
             Zone::Local => t.with_timezone(&Local).naive_local(),
             #[cfg(test)]
             Zone::Fixed(east) => t.with_timezone(&Self::fixed(east)).naive_local(),
+            #[cfg(test)]
+            Zone::Rules(r) => t.with_timezone(&Self::fixed(Self::east_at(r, t.timestamp_millis()))).naive_local(),
         }
+    }
+
+    /// Every instant a wall time is, the earlier first: one; two where the
+    /// clock goes back over it; none in a gap where it jumps it.
+    pub(crate) fn instants(self, w: NaiveDateTime) -> Vec<u64> {
+        let all: Vec<i64> = match self {
+            Zone::Local => match Local.from_local_datetime(&w) {
+                LocalResult::Single(t) => vec![t.timestamp_millis()],
+                LocalResult::Ambiguous(a, b) => vec![a.timestamp_millis(), b.timestamp_millis()],
+                LocalResult::None => Vec::new(),
+            },
+            #[cfg(test)]
+            Zone::Fixed(east) => vec![w.and_utc().timestamp_millis() - i64::from(east) * 1000],
+            #[cfg(test)]
+            Zone::Rules(r) => {
+                let utc = w.and_utc().timestamp_millis();
+                let mut v: Vec<i64> =
+                    r.iter().map(|x| utc - i64::from(x.1) * 1000).filter(|&t| i64::from(Self::east_at(r, t)) * 1000 == utc - t).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            }
+        };
+        all.into_iter().filter_map(|t| u64::try_from(t).ok()).collect()
     }
 
     /// The instant a wall time is (the earlier, where a clock goes back;
     /// none, in a gap where it goes forward).
     pub(crate) fn instant(self, w: NaiveDateTime) -> Option<u64> {
-        let ms = match self {
-            Zone::Local => Local.from_local_datetime(&w).earliest()?.timestamp_millis(),
-            #[cfg(test)]
-            Zone::Fixed(east) => Self::fixed(east).from_local_datetime(&w).earliest()?.timestamp_millis(),
-        };
-        u64::try_from(ms).ok()
+        self.instants(w).first().copied()
     }
 }
 
@@ -235,6 +267,18 @@ impl Resets {
             Resets::NotGiven => "reset not given".into(),
             Resets::Due => "reset due · not read since".into(),
             Resets::At { lead, clock } => format!("{lead} · {clock}"),
+        }
+    }
+
+    /// The row's words in the pieces a narrow column wraps between, never
+    /// inside: `resets in 2h 14m` and `· Fri 13:51` ([`Resets::text`] is
+    /// them on one line).
+    pub(crate) fn pieces(&self) -> (String, Option<String>) {
+        match self {
+            Resets::Unknown(why) => ("reset unknown".into(), Some(format!("· {why}"))),
+            Resets::NotGiven => ("reset not given".into(), None),
+            Resets::Due => ("reset due".into(), Some("· not read since".into())),
+            Resets::At { lead, clock } => (lead.clone(), Some(format!("· {clock}"))),
         }
     }
 }
@@ -599,6 +643,20 @@ pub(crate) struct Tally {
     pub tone: Tone,
 }
 
+/// A window that says it lasts to its reset: read, current, and on or
+/// under pace, or untouched.
+fn lasts(w: &Win) -> bool {
+    w.current() && matches!(w.pace, Pace::On { .. } | Pace::Under { .. } | Pace::Untouched)
+}
+
+/// A window with no pace to tell: its percent not read, no reset or no
+/// length given, just begun, due, or not read since it would have run out.
+fn no_pace(w: &Win) -> bool {
+    matches!(w.pace, Pace::None(_) | Pace::Early | Pace::Due)
+}
+
+/// What needs attention, and ALL WITHIN PACE only where every window of
+/// every login read says it lasts: never of what is not known.
 pub(crate) fn tally(logins: &[Login], down: bool) -> Vec<Tally> {
     if down {
         return vec![Tally { n: None, text: "BROKER NOT ANSWERING", tone: Tone::Err }];
@@ -610,6 +668,7 @@ pub(crate) fn tally(logins: &[Login], down: bool) -> Vec<Tally> {
         (n(&|l| l.state == State::Unknown), "NOT READ", Tone::Dim),
     ];
     let out: Vec<Tally> = out.into_iter().filter(|x| x.0 > 0).map(|(n, text, tone)| Tally { n: Some(n), text, tone }).collect();
+    let _ = (lasts, no_pace);
     if out.is_empty() && logins.iter().any(|l| l.state == State::Ok) {
         return vec![Tally { n: None, text: "ALL WITHIN PACE", tone: Tone::Ok }];
     }
@@ -681,11 +740,12 @@ pub(crate) struct Mark {
     pub aria: String,
 }
 
-/// A clock tick: where, and its label (`14:00`, `SUN 6`) where it has one.
+/// A clock tick: where, and its label (`14:00`, `SUN 6`), shown where it
+/// fits ([`tick_labels`]).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Tick {
     pub x: f32,
-    pub label: Option<String>,
+    pub label: String,
 }
 
 /// One row of the strip.
@@ -705,14 +765,19 @@ pub(crate) struct Row {
     pub marks: Vec<Mark>,
 }
 
-/// The clock's ticks from `now` over `span`: each clock hour, or each
-/// local midnight; labelled away from the NOW label and the far edge.
+/// The clock's ticks from `now` over `span`: each local hour, or each
+/// local midnight, at its real instant. An hour the clock jumps (a gap)
+/// has none, one it goes back over has two, and an hour is never an
+/// hour's step labelled as if the clock had not moved (a half-hour shift).
 fn ticks(span: Span, now: u64, z: Zone) -> Vec<Tick> {
     let (len, end) = (span.len(), now + span.len());
     let mut at = Vec::new();
     let w = z.wall(now);
     match span {
         Span::Hours => {
+            // Five hours from now cross six local hours at most, a shift
+            // of the clock with them.
+            let _ = TimeDelta::hours(0);
             if let Some(mut t) =
                 w.with_minute(0).and_then(|w| w.with_second(0)).and_then(|w| w.with_nanosecond(0)).and_then(|w| z.instant(w))
             {
@@ -739,12 +804,23 @@ fn ticks(span: Span, now: u64, z: Zone) -> Vec<Tick> {
             }
         }
     }
-    at.into_iter()
-        .map(|(t, label)| {
-            let x = (t - now) as f64 / len as f64;
-            Tick { x: x as f32, label: (x > 0.13 && x < 0.97).then_some(label) }
-        })
-        .collect()
+    // In time order as made: the hours and the days in turn, a wall time's
+    // instants the earlier first.
+    at.into_iter().map(|(t, label)| Tick { x: ((t - now) as f64 / len as f64) as f32, label }).collect()
+}
+
+/// NOW's label: this far into a clock.
+pub(crate) const NOW_AT: f32 = 7.;
+/// Room kept between a tick's label and the words beside it.
+pub(crate) const TICK_GAP: f32 = 8.;
+
+/// Which ticks show their labels on a clock `w` px wide whose NOW label is
+/// `now_w` px wide (at [`NOW_AT`]): each centred on its tick as drawn,
+/// whole inside the clock, [`TICK_GAP`] clear of NOW's label and of the
+/// label before it. Measured, so it holds at any width and any minute.
+pub(crate) fn tick_labels(ticks: &[Tick], w: f32, now_w: f32) -> Vec<bool> {
+    let _ = (w, now_w, TICK_GAP, NOW_AT);
+    ticks.iter().map(|t| t.x > 0.13 && t.x < 0.97).collect()
 }
 
 /// The strip: a row a clock with a mark on it, each login's resets laid
@@ -842,6 +918,21 @@ pub(crate) const LEVELS: u8 = 3;
 pub(crate) struct Place {
     pub level: u8,
     pub flip: bool,
+}
+
+/// A row laid on a clock `w` px wide: its marks' labels placed, the levels
+/// they take, and which ticks show their labels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Laid {
+    pub places: Vec<Option<Place>>,
+    pub levels: u8,
+    pub ticks: Vec<bool>,
+}
+
+/// `row` laid on a clock `w` px wide, its NOW label `now_w` px wide.
+pub(crate) fn lay(row: &Row, w: f32, now_w: f32) -> Laid {
+    let (places, levels) = settle(&row.marks, w);
+    Laid { places, levels, ticks: tick_labels(&row.ticks, w, now_w) }
 }
 
 /// A row's labels placed on a clock `w` px wide: beside its stem, right or

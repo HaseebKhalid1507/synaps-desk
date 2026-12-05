@@ -461,6 +461,11 @@ fn bounds_of(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Bounds<P
 /// at 11:37 (EST), Usage open on them; the minute's ask stopped, so what
 /// lands next is the test's.
 fn landed(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, set: Set, broker: Broker) {
+    landed_at(cx, w, view, set, broker, 0);
+}
+
+/// As [`landed`], `step` ms after 11:37.
+fn landed_at(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, set: Set, broker: Broker, step: u64) {
     // The sessions at rest first, and drawn so: Live now heads the page, and
     // a Live band that shrank on a later draw would move the band under the
     // pointer.
@@ -476,7 +481,7 @@ fn landed(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, s
         v.accounts.source = Some(std::sync::Arc::new(Canned { set, broker, reads: 0 }));
         v.accounts.read_at = None;
         v.accounts.asking = true;
-        v.apply_batch(vec![Event::AuthState { report: Box::new(fx::report(set)), rejected: 0 }], cx);
+        v.apply_batch(vec![Event::AuthState { report: Box::new(fx::report_at(set, step)), rejected: 0 }], cx);
     });
     settle(cx, w, 8);
     let read = view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.logins.len()));
@@ -673,6 +678,7 @@ fn every_state_is_said(cx: &mut TestAppContext) {
         "acct-tally COOLING DOWN",
         "acct-tally ON COURSE TO RUN OUT",
         "acct-tally NOT READ",
+        "acct-tally PACE NOT KNOWN",
         "acct-open-all O P E N   A L L",
         "acct-strip RESETS · NEXT 5 H",
         "acct-strip RESETS · NEXT 7 D",
@@ -984,4 +990,206 @@ fn a_read_draws_the_usage_pane_and_builds_no_row(cx: &mut TestAppContext) {
         break;
     }
     assert!(checked, "measured inside one minute");
+}
+
+/// The faces the band's words are set in.
+#[derive(Clone, Copy, Debug)]
+enum Face {
+    /// Hybrid Mono 400 12 px: the band's words.
+    Mono,
+    /// Hybrid Display 600 at a size: labels and figures.
+    Display(f32),
+}
+
+/// The words `text` where `sel` drew them: their box, asserted as wide as
+/// the words shaped in `face` (the words themselves, not a box around
+/// them); `wraps`: they may wrap, so as wide as the line they take.
+fn words_at(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str, text: &str, face: Face, wraps: bool) -> Bounds<Pixels> {
+    let b = bounds_of(cx, w, sel);
+    let shaped = cx
+        .update_window(w, |_, window, _| {
+            let (family, size, weight) = match face {
+                Face::Mono => (crate::fonts::MONO, 12., gpui_kit::FontWeight::NORMAL),
+                Face::Display(size) => (crate::fonts::DISPLAY, size, gpui_kit::FontWeight::SEMIBOLD),
+            };
+            let run = gpui_kit::TextRun {
+                len: text.len(),
+                font: gpui_kit::Font { weight, ..gpui_kit::font(family) },
+                color: gpui_kit::Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(window.text_system().shape_line(text.to_string().into(), px(size), &[run], None).width)
+        })
+        .expect("the window");
+    let width = f32::from(b.size.width);
+    if wraps && f32::from(b.size.height) > 17. {
+        assert!(width < shaped + 1., "{sel}: wrapped in its width {b:?} ({shaped} px on one line)");
+    } else {
+        assert!((width - shaped).abs() < 1., "{sel}: its box {b:?} is the words ({shaped} px)");
+    }
+    b
+}
+
+fn within(inner: &Bounds<Pixels>, outer: &Bounds<Pixels>) -> bool {
+    inner.left() >= outer.left() - px(0.5)
+        && inner.right() <= outer.right() + px(0.5)
+        && inner.top() >= outer.top() - px(0.5)
+        && inner.bottom() <= outer.bottom() + px(0.5)
+}
+
+/// Every word of a window drawn in full stays in its column, and no
+/// column runs into the next or past the pane, at a split's pane (320
+/// px), a narrow centre (480), 760, 1100 and 1640 px with every login
+/// opened (four windows across at 1100: Shady #163 finding 3), at 11:37,
+/// at 12:50 (a reset due, not read since), with a reset under a minute
+/// away, and with one dated a week out (`resets in 6d 23h · Dec 14
+/// 00:59`): the words' own boxes, measured.
+#[gpui_kit::test]
+fn a_windows_words_stay_in_its_column(cx: &mut TestAppContext) {
+    use crate::accounts_model::{DAY, HOUR, MIN};
+    let (w, view) = window(cx);
+    open_usage(cx, w, &view);
+    let (mut soon, mut dated, mut due) = (0, 0, 0);
+    for pane in [320., 480., 760., 1100., 1640.] {
+        let (_, right) = pane_at(cx, w, &view, pane);
+        let pane_box = Bounds { origin: gpui_kit::point(px(right - pane), px(-1e6)), size: size(px(pane), px(2e6)) };
+        for step in [0, 73 * MIN, 2 * HOUR + 13 * MIN + 30_000, 2 * DAY + 13 * HOUR + 30 * MIN] {
+            landed_at(cx, w, &view, Set::Every, Broker::Up, step);
+            view.update(cx, |v, cx| {
+                v.accounts.all = true;
+                v.accounts.open.clear();
+                v.accounts_drawn(cx);
+            });
+            settle(cx, w, 8);
+            let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+            let mut drawn = 0;
+            for (i, l) in t.logins.iter().enumerate() {
+                if seen(cx, w, &format!("acct-login {i} {}", l.who())).is_none() {
+                    assert!(!l.drawable, "{pane} px +{step}: OPEN ALL opens {}", l.who());
+                    continue;
+                }
+                drawn += 1;
+                let cols: Vec<Bounds<Pixels>> =
+                    l.wins.iter().map(|x| bounds_of(cx, w, &format!("acct-win {} {}", l.who(), x.label))).collect();
+                for (a, x) in cols.iter().zip(&l.wins) {
+                    assert!(within(a, &pane_box), "{pane} px +{step}: {} {} inside the pane: {a:?}", l.who(), x.label);
+                    for b in cols.iter().filter(|b| *b != a) {
+                        assert!(!a.intersects(b), "{pane} px +{step}: {} {} {a:?} runs into {b:?}", l.who(), x.label);
+                    }
+                }
+                for (col, x) in cols.iter().zip(&l.wins) {
+                    let mut pieces = vec![
+                        (crate::usage::tracked(&x.label), Face::Display(12.), false),
+                        (x.figure.clone(), Face::Display(22.), false),
+                        (x.why.clone().unwrap_or_else(|| "left".into()), Face::Mono, false),
+                    ];
+                    let (lead, rest) = x.resets.pieces();
+                    soon += usize::from(lead == "resets in under 1m");
+                    dated += usize::from(rest.as_ref().is_some_and(|r| r.starts_with("· Dec")));
+                    due += usize::from(x.resets == crate::accounts_model::Resets::Due);
+                    pieces.push((lead, Face::Mono, false));
+                    pieces.extend(rest.map(|r| (r, Face::Mono, false)));
+                    if !x.words.key.is_empty() {
+                        pieces.push((crate::usage::tracked(x.words.key), Face::Display(12.), false));
+                    }
+                    if !x.words.what.is_empty() {
+                        pieces.push((x.words.what.clone(), Face::Mono, true));
+                    }
+                    let mut boxes: Vec<(String, Bounds<Pixels>)> = Vec::new();
+                    for (text, face, wraps) in pieces {
+                        let sel = format!("acct-text {} {}={text}", l.who(), x.label);
+                        let b = words_at(cx, w, &sel, &text, face, wraps);
+                        assert!(within(&b, col), "{pane} px +{step}: “{text}” {b:?} outside its column {col:?}");
+                        for (o, ob) in &boxes {
+                            assert!(!b.intersects(ob), "{pane} px +{step}: “{text}” {b:?} over “{o}” {ob:?}");
+                        }
+                        boxes.push((text, b));
+                    }
+                }
+            }
+            assert!(drawn >= 5, "{pane} px +{step}: every login with windows in full");
+        }
+    }
+    assert!(soon >= 5 && dated >= 5 && due >= 5, "under a minute ({soon}), a week out ({dated}) and due ({due}), at every width");
+}
+
+/// A dash in a folded line says why, as in full (Shady #163 finding 2):
+/// folded as the quiet are over four logins, folded by hand, and with the
+/// band folded under 900 px; its box between its figure and its reset. A
+/// stale login's windows say it once, in their reset.
+#[gpui_kit::test]
+fn a_folded_dash_says_why(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    open_usage(cx, w, &view);
+    let check = |cx: &mut TestAppContext, how: &str| {
+        let why = words_at(cx, w, "acct-why openai-codex team 5h=not given", "not given", Face::Mono, false);
+        let reset = words_at(cx, w, "acct-text openai-codex team 5h=resets in 1h 31m", "resets in 1h 31m", Face::Mono, false);
+        assert!(
+            why.right() <= reset.left() || why.bottom() <= reset.top(),
+            "{how}: the why {why:?} before its reset {reset:?}, not over it"
+        );
+        assert!(seen(cx, w, "acct-why anthropic night 5h=stale").is_none(), "{how}: stale, said by its reset");
+        assert!(seen(cx, w, "acct-reset anthropic night 5h=reset unknown · stale").is_some(), "{how}");
+    };
+    pane_at(cx, w, &view, 1640.);
+    landed(cx, w, &view, Set::Every, Broker::Up);
+    assert!(seen(cx, w, "acct-login 3 openai-codex team").is_none(), "the quiet folded");
+    check(cx, "folded as quiet");
+    super::settings_continuity_tests::click(cx, w, "acct-who openai-codex team");
+    assert!(seen(cx, w, "acct-login 3 openai-codex team").is_some(), "opened by hand");
+    assert!(seen(cx, w, "acct-why openai-codex team 5h=not given").is_none(), "in full: in its head");
+    words_at(cx, w, "acct-text openai-codex team 5h=not given", "not given", Face::Mono, false);
+    super::settings_continuity_tests::click(cx, w, "acct-who openai-codex team");
+    check(cx, "folded by hand");
+    pane_at(cx, w, &view, 760.);
+    view.update(cx, |v, cx| {
+        v.panels.usage_folds = v.panels.usage_folds.with(crate::usage::Band::Accounts, true);
+        v.views_changed(cx);
+    });
+    landed(cx, w, &view, Set::Every, Broker::Up);
+    assert!(seen(cx, w, "usage-accounts-folded").is_some());
+    check(cx, "the band folded");
+}
+
+/// The clock's labels clear NOW's and each other, whole on the clock, at
+/// a split's pane, a narrow centre and 760 px, at 11:37, 11:57, 12:20 (13:00
+/// would cross NOW 12:20 at 480 px: Shady #163 finding 4) and 12:27: the
+/// words' own boxes, measured.
+#[gpui_kit::test]
+fn the_clocks_labels_clear_now_at_every_width(cx: &mut TestAppContext) {
+    use crate::accounts_model::MIN;
+    let (w, view) = window(cx);
+    open_usage(cx, w, &view);
+    for pane in [320., 480., 760.] {
+        pane_at(cx, w, &view, pane);
+        for step in [0, 20 * MIN, 43 * MIN, 50 * MIN] {
+            landed_at(cx, w, &view, Set::Every, Broker::Up, step);
+            let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+            assert_eq!(t.strip.len(), 2, "{pane} px +{step}");
+            for (r, row) in t.strip.iter().enumerate() {
+                let axis = bounds_of(cx, w, &format!("acct-axis {r}"));
+                let now = words_at(cx, w, &format!("acct-now {r}"), &format!("N O W  {}", row.now), Face::Display(12.), false);
+                let mut taken = vec![("NOW".to_string(), now)];
+                for tk in &row.ticks {
+                    let sel = format!("acct-tick {r} {}", tk.label);
+                    if seen(cx, w, &sel).is_none() {
+                        continue;
+                    }
+                    let b = words_at(cx, w, &sel, &tk.label, Face::Mono, false);
+                    assert!(
+                        b.left() >= axis.left() - px(0.5) && b.right() <= axis.right() + px(0.5),
+                        "{pane} px +{step}: {} {b:?} on {axis:?}",
+                        tk.label
+                    );
+                    for (o, ob) in &taken {
+                        assert!(!b.intersects(ob), "{pane} px +{step}: {} {b:?} over {o} {ob:?}", tk.label);
+                    }
+                    taken.push((tk.label.clone(), b));
+                }
+                assert!(taken.len() >= 3, "{pane} px +{step}: row {r} keeps labels: {taken:?}");
+            }
+        }
+    }
 }

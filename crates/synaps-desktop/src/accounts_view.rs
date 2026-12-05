@@ -7,8 +7,10 @@
 //! the table ([`crate::accounts_model`]); the strip's labels are placed
 //! once per table and width. Pointing at a login (on the strip or in the
 //! band) is one draw of the pane: nothing animates, nothing ticks between
-//! the minute's reports. Every mark is a quad or a text run in theme
-//! roles; no corner is rounded.
+//! the minute's reports. A draw of the pane builds its elements (that
+//! allocates); it rebuilds no table, lays out no strip and starts no
+//! timer. Every mark is a quad or a text run in theme roles; no corner is
+//! rounded.
 
 use std::sync::Arc;
 
@@ -272,10 +274,12 @@ impl AppView {
     /// login; a square of a login folded to a line (`folded`) opens it.
     fn strip(&self, t: &Arc<Table>, g: &Geo, pointed: Option<&AccountKey>, folded: &[bool], p: &Palette, cx: &ViewCx) -> AnyElement {
         let axis = if g.beside { g.w - STRIP_HEAD - STRIP_GAP } else { g.w };
-        let settled = self.accounts.settled(t, axis);
+        let now_label = |row: &model::Row| format!("N O W  {}", row.now);
+        let settled = self.accounts.settled(t, axis, || t.strip.first().map_or(0., |r| display_w(cx, &now_label(r), 12.)));
         let mut out =
             v_flex().w_full().mb(px(16.)).pb(px(2.)).border_b_1().border_color(rule_color(p)).debug_selector(|| "acct-strip".into());
-        for (r, (row, (places, levels))) in t.strip.iter().zip(settled.iter()).enumerate() {
+        for (r, (row, laid)) in t.strip.iter().zip(settled.iter()).enumerate() {
+            let (places, levels) = (&laid.places, &laid.levels);
             let mut head = if g.beside {
                 v_flex().w(px(STRIP_HEAD)).flex_none().gap(px(2.)).pt(px(2.))
             } else {
@@ -288,17 +292,30 @@ impl AppView {
             let h = 26. + 16. * f32::from(*levels);
             let mut ax = div().relative().w(px(axis)).h(px(h)).flex_none();
             // The clock: its ticks and their labels, NOW, the base rule.
-            for tk in &row.ticks {
+            for (tk, &shown) in row.ticks.iter().zip(&laid.ticks) {
                 let x = (tk.x * axis).round();
-                let tall = if tk.label.is_some() { 6. } else { 3. };
+                let tall = if shown { 6. } else { 3. };
                 ax = ax.child(div().absolute().left(px(x)).top(px(19. - tall)).w(px(1.)).h(px(tall)).bg(p.frame));
-                if let Some(l) = &tk.label {
-                    let lw = text_w(l);
-                    ax = ax.child(axis_text(l.clone(), p.dim).absolute().left(px((x - lw / 2.).round())).top_0());
+                if shown {
+                    let (lw, said) = (text_w(&tk.label), format!("acct-tick {r} {}", tk.label));
+                    ax = ax.child(
+                        axis_text(tk.label.clone(), p.dim)
+                            .absolute()
+                            .left(px((x - lw / 2.).round()))
+                            .top_0()
+                            .debug_selector(move || said.clone()),
+                    );
                 }
             }
             ax = ax
-                .child(display(format!("N O W  {}", row.now), 12., p.ink).line_height(px(16.)).absolute().left(px(7.)).top_0())
+                .child(
+                    display(now_label(row), 12., p.ink)
+                        .line_height(px(16.))
+                        .absolute()
+                        .left(px(model::NOW_AT))
+                        .top_0()
+                        .debug_selector(move || format!("acct-now {r}")),
+                )
                 .child(div().absolute().left_0().top(px(19.)).w(px(axis)).h(px(1.)).bg(p.line))
                 .child(div().absolute().left_0().top(px(2.)).w(px(1.)).h(px(h - 2.)).bg(p.ink));
             for (k, (m, place)) in row.marks.iter().zip(places).enumerate() {
@@ -384,6 +401,7 @@ impl AppView {
                     None => {}
                 }
             }
+            let ax = ax.debug_selector(move || format!("acct-axis {r}"));
             let line =
                 if g.beside { h_flex().items_start().gap(px(STRIP_GAP)).child(head).child(ax) } else { v_flex().child(head).child(ax) };
             let said = format!("acct-strip {}", row.title);
@@ -426,7 +444,7 @@ impl AppView {
         }
         // The window columns of the logins in full, so a window is on the
         // same axis down the page; a login without one leaves its gap
-        // (under 900 px, two across and no gaps).
+        // (under 900 px, up to two across and no gaps).
         let area = if g.narrow { g.w } else { g.w - WHO - WHO_GAP };
         let mut wins = Vec::new();
         if g.narrow {
@@ -445,12 +463,12 @@ impl AppView {
                 wins.pop();
             }
         }
+        // As many across as keep a column readable ([`MIN_COL`]): under it,
+        // fewer rows of them, down to one.
+        let _ = MIN_COL;
         let across = if g.narrow { 2 } else { wins.len().max(1) };
-        let col = if g.narrow {
-            ((area - COL_GAP) / 2.).floor()
-        } else {
-            ((area - COL_GAP * (across as f32 - 1.)) / across as f32).floor().min(COL)
-        };
+        let col = ((area - COL_GAP * (across as f32 - 1.)) / across as f32).floor();
+        let col = if g.narrow { col } else { col.min(COL) };
         let mut grid = v_flex().gap(px(12.));
         for chunk in wins.chunks(across) {
             let mut row = h_flex().items_start().gap(px(COL_GAP));
@@ -527,29 +545,38 @@ impl AppView {
     /// when it resets; its pace.
     fn window(&self, l: &Login, w: &Win, col: f32, shut: bool, p: &Palette) -> Div {
         let color = figure_color(w, p);
-        let fig = display(w.figure.clone(), 22., color).line_height(px(26.));
+        let words = |d: Div, text: &str| {
+            let said = format!("acct-text {} {}={text}", l.who(), w.label);
+            d.debug_selector(move || said.clone())
+        };
+        let fig = words(display(w.figure.clone(), 22., color).line_height(px(26.)), &w.figure);
         let fig = lit(&self.fx, Band::Accounts, shut, w.figure.clone(), fig);
         let fig = h_flex().items_baseline().ml_auto().child(fig).when(w.left.is_some(), |d| d.child(axis_text("%", color).ml(px(1.))));
         let said = format!("acct-fig {} {}={}", l.who(), w.label, w.figure);
+        let (label, why) = (usage::tracked(&w.label), w.why.clone().unwrap_or_else(|| "left".into()));
+        // A long label beside a figure and its why: the why under them, in
+        // the column, never past it.
         let head = h_flex()
             .h(px(26.))
             .mb(px(4.))
             .items_baseline()
             .gap(px(6.))
-            .child(cap(usage::tracked(&w.label), p.dim))
+            .child(words(cap(label.clone(), p.dim), &label))
             .child(fig.debug_selector(move || said.clone()))
-            .child(axis_text(w.why.clone().unwrap_or_else(|| "left".into()), p.dim));
+            .child(words(axis_text(why.clone(), p.dim), &why));
         let mut meter = v_flex().relative().w(px(col)).child(track(w, BRICKS, col, 16., 2., p)).child(rail(w, col, p));
         if let (Some(e), false) = (w.elapsed, w.due) {
             meter = meter.child(now_tick((e * col).round(), p));
         }
         let pw = &w.words;
+        let key = usage::tracked(pw.key);
+        // What it comes to wraps between its words in the column.
         let pace = h_flex()
             .flex_wrap()
             .items_baseline()
             .min_h(px(16.))
-            .when(!pw.key.is_empty(), |d| d.child(cap(usage::tracked(pw.key), tone(pw.tone, p)).mr(px(7.))))
-            .when(!pw.what.is_empty(), |d| d.child(axis_text(pw.what.clone(), p.dim)));
+            .when(!pw.key.is_empty(), |d| d.child(words(cap(key.clone(), tone(pw.tone, p)), &key).mr(px(7.))))
+            .when(!pw.what.is_empty(), |d| d.child(words(axis_text(pw.what.clone(), p.dim), &pw.what)));
         let said = format!("acct-win {} {}", l.who(), w.label);
         v_flex()
             .w(px(col))
@@ -587,6 +614,12 @@ impl AppView {
             let value = if w.left.is_some() { format!("{}%", w.figure) } else { NONE.to_string() };
             let v = axis_text(value.clone(), color).min_w(px(34.)).text_right();
             let v = lit(&self.fx, Band::Accounts, shut, value, v);
+            // A dash says why, as in full (unless its reset already says it:
+            // `reset unknown · stale`).
+            let why = w.why.as_ref().filter(|y| !matches!(&w.resets, Resets::Unknown(r) if r == *y)).map(|y| {
+                let said = format!("acct-why {} {}={y}", l.who(), w.label);
+                axis_text(y.clone(), p.dim).debug_selector(move || said.clone())
+            });
             minis = minis.child(
                 h_flex()
                     .flex_wrap()
@@ -595,6 +628,7 @@ impl AppView {
                     .child(cap(usage::tracked(&w.label), p.dim).min_w(px(label_w)))
                     .child(track(w, MINI_BRICKS, 64., 8., 1., p))
                     .child(v)
+                    .children(why.filter(|_| false))
                     .child(resets(l, w, p).ml(px(4.))),
             );
         }
@@ -638,11 +672,19 @@ impl AppView {
 /// since` or `reset unknown · stale`, dim.
 fn resets(l: &Login, w: &Win, p: &Palette) -> Div {
     let said = format!("acct-reset {} {}={}", l.who(), w.label, w.resets.text());
-    let row = match &w.resets {
-        Resets::At { lead, clock } => h_flex().child(axis_text(lead.clone(), p.ink)).child(axis_text(format!(" · {clock}"), p.dim)),
-        other => h_flex().child(axis_text(other.text(), p.dim)),
+    let (lead, rest) = w.resets.pieces();
+    let piece = |text: String, color: Hsla| {
+        let said = format!("acct-text {} {}={text}", l.who(), w.label);
+        axis_text(text, color).debug_selector(move || said.clone())
     };
-    row.flex_none().debug_selector(move || said.clone())
+    let ink = if matches!(w.resets, Resets::At { .. }) { p.ink } else { p.dim };
+    // A space's advance between them, as on one line.
+    h_flex()
+        .flex_none()
+        .gap_x(px(model::LABEL_ADVANCE))
+        .child(piece(lead, ink))
+        .children(rest.map(|r| piece(r, p.dim)))
+        .debug_selector(move || said.clone())
 }
 
 /// The strip's heading column, and its gap, beside the clock from this
@@ -655,6 +697,9 @@ const WHO: f32 = 176.;
 const WHO_GAP: f32 = 24.;
 /// A window's column at most, and the gap between columns.
 const COL: f32 = 300.;
+/// A window's column at least: its widest words that never wrap (`resets
+/// in under 1m`, a label beside its figure) with room.
+const MIN_COL: f32 = 180.;
 const COL_GAP: f32 = 28.;
 
 /// Where the band is drawn.
@@ -701,6 +746,13 @@ fn axis_text(text: impl Into<SharedString>, color: Hsla) -> Div {
 /// A label's width in the mono face (no shaping: a character an advance).
 fn text_w(s: &str) -> f32 {
     s.chars().count() as f32 * model::LABEL_ADVANCE
+}
+
+/// Words' width in the display face at `size` (its advances).
+fn display_w(cx: &App, s: &str, size: f32) -> f32 {
+    let ts = cx.text_system();
+    let id = ts.resolve_font(&Font { weight: FontWeight::SEMIBOLD, ..font(crate::fonts::DISPLAY) });
+    s.chars().map(|c| ts.advance(id, px(size), c).map_or(size * 0.6, |a| f32::from(a.width))).sum()
 }
 
 fn hollow(p: &Palette) -> Div {

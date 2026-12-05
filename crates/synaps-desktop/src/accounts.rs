@@ -185,6 +185,10 @@ pub(crate) struct Pick {
 /// over them, what needs attention, and what is under them.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Table {
+    /// Which build it is: one more each time the band is built again (a
+    /// report, a source's read), never reused, so what is cached of a
+    /// table is never taken for a later one's (an address can be).
+    pub rev: u64,
     /// As of when (the report's `generated_at_ms`, the daemon's clock).
     pub now_ms: u64,
     pub logins: Vec<Login>,
@@ -413,6 +417,7 @@ impl Table {
             (true, Some(_)) => "No account's usage could be read: what is left is —, unknown, never capacity.".to_string(),
         });
         Table {
+            rev: 0,
             now_ms: now,
             strip: model::strip(&logins, now, zone),
             tally: model::tally(&logins, down),
@@ -429,11 +434,11 @@ impl Table {
     }
 }
 
-/// The strip's labels placed for one table at one width.
+/// The strip laid for one table (its [`Table::rev`]) at one width.
 #[derive(Debug)]
 pub(crate) struct Settled {
-    key: (usize, u32),
-    rows: Arc<Vec<(Vec<Option<model::Place>>, u8)>>,
+    key: (u64, u32),
+    rows: Arc<Vec<model::Laid>>,
 }
 
 /// What the block's state does next after the page came or went.
@@ -484,10 +489,11 @@ pub(crate) struct Accounts {
     pub all: bool,
     /// The login pointed at (on the strip or in the band): lit.
     pub lit: Option<AccountKey>,
-    /// The table last drawn (its address), and the strip's labels placed
-    /// for it at a width: placed once per table and width, never per
-    /// frame.
-    pub drawn: std::cell::Cell<usize>,
+    /// The builds of the band so far (the last table's [`Table::rev`]).
+    pub rev: u64,
+    /// The table last drawn (its [`Table::rev`]), and the strip laid for
+    /// it at a width: laid once per table and width, never per frame.
+    pub drawn: std::cell::Cell<u64>,
     pub settled: std::cell::RefCell<Option<Settled>>,
     /// The asks sent (tests).
     #[cfg(test)]
@@ -623,14 +629,15 @@ impl Accounts {
             .map(|(r, rejected)| Arc::new(Table::build_in(r, *rejected, &self.readings, wired, self.provenance.as_ref(), self.zone)));
     }
 
-    /// The strip's labels for `t` on clocks `w` px wide: placed once per
-    /// table and width.
-    pub(crate) fn settled(&self, t: &Arc<Table>, w: f32) -> Arc<Vec<(Vec<Option<model::Place>>, u8)>> {
-        let key = (Arc::as_ptr(t) as usize, w.to_bits());
+    /// The strip of `t` laid on clocks `w` px wide, NOW's label `now_w()`
+    /// px wide (measured only when laid): once per table and width.
+    pub(crate) fn settled(&self, t: &Table, w: f32, now_w: impl FnOnce() -> f32) -> Arc<Vec<model::Laid>> {
+        let key = (t as *const Table as usize as u64, w.to_bits());
         if let Some(s) = self.settled.borrow().as_ref().filter(|s| s.key == key) {
             return s.rows.clone();
         }
-        let rows = Arc::new(t.strip.iter().map(|r| model::settle(&r.marks, w)).collect::<Vec<_>>());
+        let now_w = now_w();
+        let rows = Arc::new(t.strip.iter().map(|r| model::lay(r, w, now_w)).collect::<Vec<_>>());
         #[cfg(test)]
         {
             self.settles.set(self.settles.get() + 1);
@@ -663,7 +670,7 @@ impl Accounts {
     /// The table drawn now is not the one drawn last: a read or a report
     /// landed (its changed figures are lit).
     pub(crate) fn landed_since_drawn(&self) -> bool {
-        let now = self.table.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize);
+        let now = self.table.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize as u64);
         let was = self.drawn.replace(now);
         was != 0 && now != 0 && was != now
     }

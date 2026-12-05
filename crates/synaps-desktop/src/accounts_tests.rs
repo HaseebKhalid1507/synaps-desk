@@ -514,3 +514,43 @@ impl UsageSource for Nothing {
         SourceRead::default()
     }
 }
+
+/// Two arrivals before a draw (a report, then the source's read of it):
+/// the strip is laid for the table drawn, and the arrival is seen, never
+/// taken for a table an address held before (Shady #163 finding 5: a freed
+/// table's address is reused). Each build its own revision; forty rounds,
+/// the strip's rows and marks changing each time.
+#[test]
+fn a_table_is_known_by_its_build_not_its_address() {
+    use crate::accounts_fixtures::{self as fx, Broker, Set};
+    let mut a = Accounts { zone: fx::EST, source: Some(Arc::new(Nothing)), ..Default::default() };
+    let w = 1048.;
+    let mut revs = Vec::new();
+    for round in 0..40 {
+        // A, drawn.
+        let g = a.landed(fx::report(Set::Every), 0).unwrap();
+        assert!(a.readings_landed(g, fx::read_at(Set::Every, Broker::Up, 0)));
+        let t = a.table.clone().unwrap();
+        assert_eq!(a.settled(&t, w, || 60.).len(), 2, "round {round}: the 5h clock and the week");
+        revs.push(t.rev);
+        drop(t);
+        a.landed_since_drawn();
+        // B, then C, before the next draw: one clock, three marks.
+        let g = a.landed(fx::report(Set::Avante), 0).unwrap();
+        revs.push(a.table.as_ref().unwrap().rev);
+        assert!(a.readings_landed(g, fx::read_at(Set::Avante, Broker::Up, 0)));
+        let t = a.table.clone().unwrap();
+        revs.push(t.rev);
+        assert!(a.landed_since_drawn(), "round {round}: an arrival since the last draw");
+        let laid = a.settled(&t, w, || 60.);
+        assert_eq!(laid.len(), t.strip.len(), "round {round}: laid for this table");
+        for (row, l) in t.strip.iter().zip(laid.iter()) {
+            assert_eq!((l.places.len(), l.ticks.len()), (row.marks.len(), row.ticks.len()), "round {round}");
+        }
+        assert!(!a.landed_since_drawn(), "round {round}: drawn, nothing since");
+    }
+    let mut seen = revs.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), revs.len(), "a revision is never reused");
+}

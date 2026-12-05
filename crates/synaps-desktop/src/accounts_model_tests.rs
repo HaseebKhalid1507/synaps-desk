@@ -11,6 +11,26 @@ use super::*;
 use crate::accounts::{Tone, Window};
 use crate::accounts_fixtures::{Broker, EST, NOW0, Set, table, table_at};
 
+/// NOW's label in the display face, its widest minute (`N O W  12:20` is
+/// 59.03 px), and some.
+const NOW_W: f32 = 60.;
+
+/// One login, read at `read_at`, its windows `wins`, as of [`NOW0`].
+fn solo(wins: &[Window], read_at: u64) -> Login {
+    let f = Facts {
+        key: AccountKey { provider: "anthropic".into(), label: "solo".into() },
+        identity: None,
+        plan: None,
+        read: Cell { text: "read 10s ago".into(), tone: Tone::Dim },
+        token: None,
+        lines: Vec::new(),
+        held: false,
+        cooling: None,
+        credits: None,
+    };
+    login(f, Ok((wins, read_at)), NOW0, EST)
+}
+
 fn w(label: &str, used: Option<f64>, reset: Option<u64>, dur: Option<u64>) -> Window {
     Window {
         label: label.into(),
@@ -122,6 +142,10 @@ fn a_window_says_what_is_left_and_when_it_resets() {
     assert_eq!(x.parts, 5, "a tick an hour");
     let week = Win::of(&w("7d", Some(28.), Some(NOW0 + 2 * DAY), Some(7 * DAY)), NOW0, NOW0, EST);
     assert_eq!(week.parts, 7, "a tick a day");
+    // Ruled up to twelve parts: a day's hours and a month's days are too
+    // many to rule.
+    let parts = |dur: u64| Win::of(&w("x", Some(10.), Some(NOW0 + HOUR), Some(dur)), NOW0, NOW0, EST).parts;
+    assert_eq!([parts(12 * HOUR), parts(DAY), parts(30 * DAY)], [12, 0, 0]);
     // Low, at its limit, and the provider's words.
     assert_eq!(five(80., HOUR).tone, Tone::Warn, "20 % left: low");
     assert_eq!(five(79., HOUR).tone, Tone::Plain);
@@ -135,6 +159,19 @@ fn a_window_says_what_is_left_and_when_it_resets() {
     let u = Win::of(&used_up, NOW0, NOW0, EST);
     assert_eq!((u.figure.as_str(), u.tone, &u.pace), ("0", Tone::Err, &Pace::Limit));
     assert_eq!(u.resets.text(), "resets in 1h 12m · Fri 12:49", "used up: when it resets, in the same words");
+    // Nothing left though the provider has not said so: at its limit too,
+    // and a login with it on a window of the whole account is.
+    let dry = w("5h", Some(100.), Some(NOW0 + 72 * MIN), Some(5 * HOUR));
+    assert!(Win::of(&dry, NOW0, NOW0, EST).at_limit);
+    let l = solo(&[dry], NOW0);
+    assert_eq!(l.state, State::Limit);
+    let marks = strip(&[l], NOW0, EST);
+    assert_eq!((marks[0].marks[0].text.as_str(), marks[0].marks[0].tone), ("solo · back", MarkTone::Err));
+    // The pieces a narrow column wraps between, and the row they make.
+    for r in [u.resets.clone(), Resets::NotGiven, Resets::Due, Resets::Unknown("stale".into())] {
+        let (a, b) = r.pieces();
+        assert_eq!(b.map_or(a.clone(), |b| format!("{a} {b}")), r.text());
+    }
 }
 
 /// Unknown is `—` with why, never 0, never full: no figure, a hollow
@@ -298,7 +335,13 @@ fn the_header_counts_what_needs_attention() {
     let said: Vec<(Option<usize>, &str, Tone)> = t.tally.iter().map(|x| (x.n, x.text, x.tone)).collect();
     assert_eq!(
         said,
-        [(Some(1), "COOLING DOWN", Tone::Warn), (Some(1), "ON COURSE TO RUN OUT", Tone::Warn), (Some(2), "NOT READ", Tone::Dim)]
+        [
+            (Some(1), "COOLING DOWN", Tone::Warn),
+            (Some(1), "ON COURSE TO RUN OUT", Tone::Warn),
+            (Some(2), "NOT READ", Tone::Dim),
+            (Some(2), "PACE NOT KNOWN", Tone::Dim)
+        ],
+        "team: a percent not read, no reset, no length; work: just began"
     );
     let a = table(Set::Avante);
     let said: Vec<(Option<usize>, &str)> = a.tally.iter().map(|x| (x.n, x.text)).collect();
@@ -331,8 +374,9 @@ fn the_strip_lays_each_reset_from_now() {
     assert!((h.marks[0].x - 72. / 300.).abs() < 1e-4);
     assert_eq!(h.marks[2].aria, "anthropic inference2: 5h resets in 2h 02m, Fri 13:39");
     assert_eq!(h.marks[0].aria, "openai-codex default: 5h back in 1h 12m, Fri 12:49");
-    let labels: Vec<(f32, Option<&str>)> = h.ticks.iter().map(|k| ((k.x * 300.).round(), k.label.as_deref())).collect();
-    assert_eq!(labels, [(23., Option::None), (83., Some("13:00")), (143., Some("14:00")), (203., Some("15:00")), (263., Some("16:00"))]);
+    let labels: Vec<(f32, &str)> = h.ticks.iter().map(|k| ((k.x * 300.).round(), k.label.as_str())).collect();
+    assert_eq!(labels, [(23., "12:00"), (83., "13:00"), (143., "14:00"), (203., "15:00"), (263., "16:00")]);
+    assert_eq!(tick_labels(&h.ticks, 1048., NOW_W), [false, true, true, true, true], "12:00 under NOW's label");
     let wk = &t.strip[1];
     assert_eq!((wk.first.as_str(), wk.of.as_deref()), ("first in 1d 02h", Some("5 of 8 logins")));
     assert_eq!(
@@ -345,7 +389,8 @@ fn the_strip_lays_each_reset_from_now() {
             ("openai-codex default".into(), Lit)
         ]
     );
-    let days: Vec<&str> = wk.ticks.iter().filter_map(|k| k.label.as_deref()).collect();
+    let shown = tick_labels(&wk.ticks, 1048., NOW_W);
+    let days: Vec<&str> = wk.ticks.iter().zip(shown).filter(|x| x.1).map(|x| x.0.label.as_str()).collect();
     assert_eq!(days, ["SUN 6", "MON 7", "TUE 8", "WED 9", "THU 10", "FRI 11"]);
     // Avante: one clock (THE WEEK), every login on it.
     let a = table(Set::Avante);
@@ -479,4 +524,139 @@ fn every_window_says_when_it_resets() {
             }
         }
     }
+}
+
+/// ALL WITHIN PACE only where every window of every login read says it
+/// lasts to its reset (on or under pace, or untouched), never of what is
+/// not known (Shady #163 finding 1): a percent not read, no reset or no
+/// length, just begun, due, or not read since it would have run out is
+/// PACE NOT KNOWN; a model at its limit is not within pace.
+#[test]
+fn all_within_pace_is_never_said_of_what_is_not_known() {
+    let (dur, reset) = (Some(5 * HOUR), Some(NOW0 + 2 * HOUR + 30 * MIN));
+    let said = |wins: &[Window], read_at: u64| -> Vec<(Option<usize>, &'static str)> {
+        tally(&[solo(wins, read_at)], false).iter().map(|x| (x.n, x.text)).collect()
+    };
+    let green = [(Option::None, "ALL WITHIN PACE")];
+    let unknown = [(Some(1), "PACE NOT KNOWN")];
+    assert_eq!(said(&[w("5h", Some(10.), reset, dur)], NOW0), green, "under pace");
+    assert_eq!(said(&[w("5h", Some(45.), reset, dur)], NOW0), green, "on pace");
+    assert_eq!(said(&[w("5h", Some(0.), reset, dur)], NOW0), green, "untouched");
+    let cases: [(&str, Vec<Window>, u64); 7] = [
+        ("all unknown", vec![w("5h", None, reset, dur), w("7d", None, Some(NOW0 + DAY), Some(7 * DAY))], NOW0),
+        ("partly unknown", vec![w("5h", Some(10.), reset, dur), w("7d", None, Some(NOW0 + DAY), Some(7 * DAY))], NOW0),
+        ("no reset", vec![w("5h", Some(10.), None, dur)], NOW0),
+        ("no length", vec![w("5h", Some(10.), reset, None)], NOW0),
+        ("just began", vec![w("5h", Some(1.), Some(NOW0 + 5 * HOUR - 10 * MIN), dur)], NOW0),
+        ("due", vec![w("5h", Some(10.), Some(NOW0 - MIN), dur)], NOW0 - 5 * MIN),
+        ("would have run out", vec![w("5h", Some(90.), reset, dur)], NOW0 - 2 * HOUR),
+    ];
+    for (what, wins, read_at) in &cases {
+        assert_eq!(said(wins, *read_at), unknown, "{what}: not all within pace");
+    }
+    // A model at its limit, the account's windows under pace: not within
+    // pace, and nothing it does not know said of it.
+    let mut fable = w("7d fable", Some(100.), Some(NOW0 + DAY), Some(7 * DAY));
+    fable.scope = WindowScope::Model { model: "fable".into() };
+    fable.limit_reached = Some(true);
+    let l = solo(&[w("5h", Some(10.), reset, dur), fable], NOW0);
+    assert_eq!(l.state, State::Ok);
+    assert!(tally(&[l], false).is_empty(), "a model at its limit: not ALL WITHIN PACE");
+    // None read, nothing to say: no green.
+    let none = solo(&[], NOW0);
+    assert_eq!(none.state, State::None);
+    assert!(tally(&[none], false).is_empty() && tally(&[], false).is_empty(), "no window read: never within pace");
+    // Two logins: one within pace does not speak for the other.
+    let both = [solo(&[w("5h", Some(10.), reset, dur)], NOW0), solo(&[w("5h", None, reset, dur)], NOW0)];
+    assert_eq!(tally(&both, false).iter().map(|x| x.text).collect::<Vec<_>>(), ["PACE NOT KNOWN"]);
+    // The fixtures: never green.
+    for set in [Set::Every, Set::Avante] {
+        for step in [0, 33 * MIN, 73 * MIN, 4 * HOUR, 8 * HOUR] {
+            let t = table_at(set, Broker::Up, step);
+            if t.tally.iter().any(|x| x.text == "ALL WITHIN PACE") {
+                assert!(t.logins.iter().filter(|l| l.state == State::Ok).all(|l| l.wins.iter().all(lasts)), "{set:?} +{step}");
+            }
+        }
+    }
+}
+
+/// A login with no window current says why, never a bare dash: its
+/// windows not read (`— not given`), or due.
+#[test]
+fn a_login_with_nothing_current_says_why() {
+    let l = solo(&[w("5h", None, Some(NOW0 + HOUR), Some(5 * HOUR))], NOW0);
+    assert_eq!((l.tail.text.as_str(), l.tail.tone), ("— not given", Tone::Dim));
+    let l = solo(&[w("5h", Some(10.), Some(NOW0 - MIN), Some(5 * HOUR))], NOW0 - 5 * MIN);
+    assert_eq!(l.tail.text, "reset due · not read since");
+}
+
+/// The clock's labels, laid by width, every minute for three hours: each
+/// whole on the clock, clear of NOW's label and of each other, at a
+/// split's pane (288 px clocks), a narrow centre (448), 760 (728) and 1640
+/// (1048); 12:20 at 448 keeps 13:00 off NOW (Shady #163 finding 4).
+#[test]
+fn the_clocks_labels_clear_now_and_each_other() {
+    for step in (0..=180).map(|m| m * MIN) {
+        let t = table_at(Set::Every, Broker::Up, step);
+        for w in [288., 448., 728., 1048.] {
+            for row in &t.strip {
+                let shown = tick_labels(&row.ticks, w, NOW_W);
+                assert_eq!(shown.len(), row.ticks.len());
+                let mut free = NOW_AT + NOW_W;
+                for (tk, on) in row.ticks.iter().zip(shown) {
+                    if !on {
+                        continue;
+                    }
+                    let lw = tk.label.chars().count() as f32 * LABEL_ADVANCE;
+                    let a = ((tk.x * w).round() - lw / 2.).round();
+                    assert!(a >= free && a + lw <= w, "+{step} at {w}: {} at {a}..{} (free from {free})", tk.label, a + lw);
+                    free = a + lw;
+                }
+                if w >= 728. {
+                    assert!(row.ticks.iter().zip(tick_labels(&row.ticks, w, NOW_W)).filter(|x| x.1).count() >= 3, "+{step} at {w}");
+                }
+            }
+        }
+    }
+    let t = table_at(Set::Every, Broker::Up, 43 * MIN);
+    let h = &t.strip[0];
+    assert_eq!(h.now, "12:20");
+    let k = h.ticks.iter().position(|k| k.label == "13:00").unwrap();
+    assert!(!tick_labels(&h.ticks, 448., NOW_W)[k], "13:00 would cross NOW 12:20");
+    assert!(tick_labels(&h.ticks, 1048., NOW_W)[k], "wide, it clears it");
+}
+
+/// Lord Howe's clock moves half an hour: its spring gap is 02:00 to 02:30,
+/// its autumn goes back 02:00 to 01:30 (IANA's data, 2026). New York's an
+/// hour.
+const LORD_HOWE: Zone = Zone::Rules(&[(i64::MIN, 39_600), (1_775_314_800_000, 37_800), (1_791_041_400_000, 39_600)]);
+const NEW_YORK: Zone = Zone::Rules(&[(i64::MIN, -18_000), (1_772_953_200_000, -14_400), (1_793_512_800_000, -18_000)]);
+
+/// The next five hours' ticks across a clock shift: each at a real local
+/// hour, labelled with it; an hour jumped has none, one gone back over
+/// has two, and a half-hour shift never labels 02:30 `02:00` (Shady #163
+/// finding 6).
+#[test]
+fn the_hours_follow_the_clock_through_a_shift() {
+    let cases: [(&str, Zone, u64, &[&str]); 5] = [
+        ("Lord Howe, spring, 01:37", LORD_HOWE, 1_791_040_020_000, &["03:00", "04:00", "05:00", "06:00", "07:00"]),
+        ("Lord Howe, spring, 02:37", LORD_HOWE, 1_791_041_820_000, &["03:00", "04:00", "05:00", "06:00", "07:00"]),
+        ("Lord Howe, autumn, 01:37", LORD_HOWE, 1_775_313_420_000, &["02:00", "03:00", "04:00", "05:00", "06:00"]),
+        ("New York, spring, 01:37", NEW_YORK, 1_772_951_820_000, &["03:00", "04:00", "05:00", "06:00", "07:00"]),
+        ("New York, autumn, 00:37", NEW_YORK, 1_793_507_820_000, &["01:00", "01:00", "02:00", "03:00", "04:00"]),
+    ];
+    for (what, z, now, want) in cases {
+        let ticks = ticks(Span::Hours, now, z);
+        assert_eq!(ticks.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), want, "{what}");
+        for t in &ticks {
+            let at = now + (f64::from(t.x) * (5 * HOUR) as f64).round() as u64;
+            let wall = z.wall((at + MIN / 2) / MIN * MIN);
+            assert_eq!(wall.format("%H:%M").to_string(), t.label, "{what}: a tick is where its hour is");
+        }
+        assert_eq!(z.wall(now).format("%M").to_string(), "37", "{what}");
+    }
+    // The zone's own words for the clock at a reset: its offset then.
+    assert_eq!(clock(1_791_040_020_000, 1_791_043_200_000, LORD_HOWE), "Sun 03:00");
+    assert!(LORD_HOWE.instants(chrono::NaiveDate::from_ymd_opt(2026, 10, 4).unwrap().and_hms_opt(2, 15, 0).unwrap()).is_empty());
+    assert_eq!(NEW_YORK.instants(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap().and_hms_opt(1, 0, 0).unwrap()).len(), 2);
 }
