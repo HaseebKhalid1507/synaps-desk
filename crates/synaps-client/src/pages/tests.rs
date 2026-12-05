@@ -129,9 +129,15 @@ impl Bench {
         true
     }
 
-    /// Step until nothing is left to give, timers aside.
+    /// Step until nothing is left to give, timers aside. The clock doesn't
+    /// move here, and at one instant a reader walks a few times at most (a
+    /// walk dropped, over its budget or started again a second time, waits):
+    /// past 64 it walks without end, said now rather than never.
     pub fn run(&mut self) {
+        let walks = |b: &Bench| b.r.counts().index_walks + b.r.counts().gone_walks;
+        let before = walks(self);
         for _ in 0..100_000 {
+            assert!(walks(self) - before <= 64, "the reader walks without end at {} ms: {:?}", self.now, self.r.faults());
             if !self.step() {
                 self.flush();
                 let Some((c, _)) = self.r.conn() else { return };
@@ -155,7 +161,9 @@ impl Bench {
         let end = self.now + ms;
         self.run();
         while let Some(due) = self.r.due().filter(|d| *d <= end) {
-            self.now = due.max(self.now);
+            // A timer is later than the clock, or it never fires.
+            assert!(due > self.now, "a timer due at {due} ms, the clock at {} ms", self.now);
+            self.now = due;
             self.r.tick(self.now);
             self.run();
         }

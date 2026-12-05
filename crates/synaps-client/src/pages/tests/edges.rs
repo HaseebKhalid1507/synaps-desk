@@ -1,8 +1,8 @@
 //! One connection's edges, byte by byte (a raw server, not the model): a
 //! reply line held to `info`'s limit to the byte, a line refused the moment
 //! it passes it, an idle read, a reset, a signal in a read, an error reply,
-//! a deadline already past; and where a socket came from, the window's
-//! daemon, and the drive's back-off.
+//! a deadline already past, the socket's descriptor at its edges; and
+//! where a socket came from, the window's daemon, and the drive's back-off.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -383,6 +383,49 @@ fn a_long_socket_path_is_connected_to_whole() {
     assert_eq!(at.as_os_str().len(), 100);
     serve(&at, 1 << 20, |_, _| std::thread::sleep(Duration::from_secs(1)));
     assert_eq!(open(&at).info.boot, "b-1");
+}
+
+/// The socket's descriptor at its edges (`connect_by`'s `fd < 0`): fd 0
+/// is a socket's like any other, and a process with no descriptor left is
+/// told so (`EMFILE`), never handed `-1` as a socket. Both change the
+/// process's own descriptors, so they run in a child of this test binary:
+/// this test again, alone.
+#[test]
+fn fd_0_is_a_socket_like_any_and_no_fd_left_is_said() {
+    const CHILD: &str = "SYNAPS_PAGES_TEST_FD_EDGES";
+    if std::env::var_os(CHILD).is_none() {
+        let name = format!("{}::fd_0_is_a_socket_like_any_and_no_fd_left_is_said", module_path!().split_once("::").unwrap().1);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains(" 1 passed;"), "the child: {said}");
+        return;
+    }
+    let t = Tmp::new();
+    serve(&t.sock(), 1 << 20, |_, _| std::thread::sleep(Duration::from_secs(1)));
+    // SAFETY: this child's stdin, never read: this test is all it runs.
+    assert_eq!(unsafe { libc::close(0) }, 0);
+    let l = open(&t.sock());
+    // SAFETY: plain data; all-zero is a valid stat.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat(2) into a stat of this test's own.
+    assert_eq!(unsafe { libc::fstat(0, &mut st) }, 0, "fd 0 isn't the link's");
+    assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFSOCK, "fd 0 isn't the link's");
+    assert_eq!(l.info.boot, "b-1");
+    drop(l);
+    let mut was = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: rlimit structs of this test's own; the limit put back below.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut was), 0);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 0, rlim_max: was.rlim_max }), 0);
+    }
+    let why = Link::open(&t.sock(), &daemon(), link::uid(), soon(1000)).err().map(|u| u.why);
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
+    assert_eq!(why, Some(format!("{}: {}", t.sock().display(), std::io::Error::from_raw_os_error(libc::EMFILE))));
 }
 
 /// A lane that never accepts (its backlog full) is left by the deadline,
