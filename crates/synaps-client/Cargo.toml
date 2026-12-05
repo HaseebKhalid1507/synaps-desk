@@ -50,7 +50,9 @@ sha2 = "0.10"
 
 # E1 (agent pages §7.2): the pages reader against the real `cards-ext`,
 # named by `DESK_PINNED_CARDS_EXT`. Its own harness, so a skip is reported
-# as one and never counted as passed.
+# as one and never counted as passed: it lists itself to nextest (libtest's
+# `--list`) as `e1`, `#[ignore]`d when no binary is named, and fails if it
+# is run by name without one.
 [[test]]
 name = "pages_e1"
 harness = false

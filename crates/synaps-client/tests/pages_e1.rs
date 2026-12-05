@@ -440,8 +440,15 @@ mod unix {
         Run { lines, recovery }
     }
 
-    pub fn main() {
+    /// `asked`: run by its name (nextest's `--exact e1`), where a skip
+    /// would read as a pass: without its binary, that fails.
+    pub fn main(asked: bool) {
         let Some(exe) = std::env::var_os("DESK_PINNED_CARDS_EXT").filter(|v| !v.is_empty()).map(PathBuf::from) else {
+            if asked {
+                println!("case e1 ... FAILED (run by name, and DESK_PINNED_CARDS_EXT names no cards-ext binary)");
+                println!("pages_e1: 0 passed, 0 skipped, 1 failed");
+                std::process::exit(1);
+            }
             println!("case e1 ... skipped (DESK_PINNED_CARDS_EXT names no cards-ext binary)");
             println!("pages_e1: 0 passed, 1 skipped, 0 failed");
             return;
@@ -484,9 +491,72 @@ mod unix {
     }
 }
 
+/// libtest's arguments as nextest and `cargo test` give them: the test
+/// filters (what isn't an option or an option's value), `--list`,
+/// `--ignored` and `--exact`.
+struct Args {
+    filters: Vec<String>,
+    list: bool,
+    ignored: bool,
+    exact: bool,
+}
+
+fn args() -> Args {
+    let mut a = Args { filters: Vec::new(), list: false, ignored: false, exact: false };
+    let mut it = std::env::args().skip(1);
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--list" => a.list = true,
+            "--ignored" => a.ignored = true,
+            "--exact" => a.exact = true,
+            "--format" | "--test-threads" | "--skip" | "--color" | "--logfile" | "--shuffle-seed" | "-Z" => {
+                it.next();
+            }
+            o if o.starts_with('-') => {}
+            f => a.filters.push(f.to_string()),
+        }
+    }
+    a
+}
+
+/// One test, `e1`. Listed as nextest reads a list (`e1: test`): a test when
+/// `DESK_PINNED_CARDS_EXT` names a binary, and `#[ignore]`d when it doesn't,
+/// so CI reports it skipped and never counts it passed. Run by its name
+/// without the binary, it fails; plain `cargo test` reports the skip.
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("daemon") {
+        // The case's own parent (see `unix::main`).
+        #[cfg(unix)]
+        unix::main(true);
+        return;
+    }
+    let a = args();
+    let pinned = cfg!(unix) && std::env::var_os("DESK_PINNED_CARDS_EXT").is_some_and(|v| !v.is_empty());
+    let named = |f: &String| if a.exact { f == "e1" } else { "e1".contains(f.as_str()) };
+    let selected = a.filters.is_empty() || a.filters.iter().any(named);
+    if a.list {
+        if selected && a.ignored != pinned {
+            println!("e1: test");
+        }
+        return;
+    }
+    if !selected {
+        println!("pages_e1: 0 passed, 0 skipped, 0 failed (e1 filtered out)");
+        return;
+    }
+    let asked = !a.filters.is_empty();
     #[cfg(unix)]
-    unix::main();
+    unix::main(asked);
     #[cfg(not(unix))]
+    not_unix(asked);
+}
+
+/// Pages need a Unix: run by name, that fails; else nothing to run.
+#[cfg(not(unix))]
+fn not_unix(asked: bool) {
+    if asked {
+        println!("case e1 ... FAILED (run by name, and pages need a Unix)");
+        std::process::exit(1);
+    }
     println!("pages_e1: pages need a Unix; nothing to run");
 }
