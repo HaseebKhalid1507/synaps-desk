@@ -909,6 +909,324 @@ fn i6_reusing_the_dense_page(cx: &mut TestAppContext) {
     }
 }
 
+// ── step 2: the chart in one paint layer ──────────────────────────────
+
+/// The grid drawn again as it is (its blocks with it), `layered` or not.
+fn grid_again(cx: &mut TestAppContext, p: &Pg, layered: bool) {
+    let grid = p.page.read_with(cx, |pg, _| {
+        pg.gate.layered.set(layered);
+        pg.grid.clone()
+    });
+    grid.update(cx, |_, cx| cx.notify());
+    settle(cx, p.w(), 8);
+}
+
+/// Step 2 (Shady's stock `paint_layer` experiment): each block's chart, its
+/// non-overlapping quads, is painted in one paint layer, a draw of the
+/// grid's one layer a block; off, none.
+#[gpui_kit::test]
+fn the_chart_paints_in_one_layer(cx: &mut TestAppContext) {
+    let p = page_window(cx, "chart-layer", (1440., 900.), BLOCKS);
+    warm(cx, &p);
+    let gate = p.gate(cx);
+    gate.chart_layers.set(0);
+    grid_again(cx, &p, true);
+    assert_eq!(gate.chart_layers.get(), BLOCKS as u64, "one layer a block's chart");
+    gate.chart_layers.set(0);
+    grid_again(cx, &p, false);
+    assert_eq!(gate.chart_layers.get(), 0, "off: quad by quad");
+    close(cx, p);
+}
+
+/// What the window's quads show: each quad (its place, what of it shows,
+/// its fill) sorted, and every two that overlap where they show, which is
+/// painted over which (the quads' draw sequence: GPUI sorts them by order,
+/// stably).
+fn picture(cx: &mut TestAppContext, w: AnyWindowHandle) -> (Vec<String>, Vec<(String, String, bool)>) {
+    let qs = quads(cx, w);
+    let key = |q: &Painted| format!("{:?} {:?} {:?}", q.bounds, q.shown, q.solid);
+    let mut keys: Vec<String> = qs.iter().map(key).collect();
+    keys.sort();
+    // Pairs that overlap, found cell by cell (16 px).
+    let mut cells: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
+    for (i, q) in qs.iter().enumerate() {
+        let Some([x0, y0, x1, y1]) = q.shown else { continue };
+        for cx_ in (x0 / 16.).floor() as i32..=(x1 / 16.).floor() as i32 {
+            for cy in (y0 / 16.).floor() as i32..=(y1 / 16.).floor() as i32 {
+                cells.entry((cx_, cy)).or_default().push(i);
+            }
+        }
+    }
+    let over = |a: [f32; 4], b: [f32; 4]| a[0].max(b[0]) < a[2].min(b[2]) && a[1].max(b[1]) < a[3].min(b[3]);
+    let mut pairs = std::collections::BTreeSet::new();
+    for ids in cells.values() {
+        for (n, &i) in ids.iter().enumerate() {
+            for &j in &ids[n + 1..] {
+                let (a, b) = (&qs[i], &qs[j]);
+                if !over(a.shown.unwrap(), b.shown.unwrap()) {
+                    continue;
+                }
+                let (ka, kb) = (key(a), key(b));
+                if ka == kb {
+                    continue;
+                }
+                // (lower key, higher key, the lower key's painted first)
+                pairs.insert(if ka < kb { (ka, kb, i < j) } else { (kb, ka, j < i) });
+            }
+        }
+    }
+    (keys, pairs.into_iter().collect())
+}
+
+/// Step 2: the chart in its layer shows what its quads did one by one: the
+/// same quads, and every two that overlap painted in the same sequence.
+#[gpui_kit::test]
+fn a_layered_chart_shows_what_its_quads_did(cx: &mut TestAppContext) {
+    let p = page_window(cx, "layered-same", (1440., 900.), BLOCKS);
+    warm(cx, &p);
+    grid_again(cx, &p, true);
+    let (layered, lp) = picture(cx, p.w());
+    grid_again(cx, &p, false);
+    let (quads_, qp) = picture(cx, p.w());
+    let chart = (0..BLOCKS).map(|i| format!("{:?}", Some(fill_of(Surface::Block(i))))).collect::<Vec<_>>();
+    let charts = |k: &Vec<String>| k.iter().filter(|k| chart.iter().any(|c| k.ends_with(c.as_str()))).count();
+    assert!(charts(&layered) >= BLOCKS * pages::CHART, "the charts' quads are in the picture: {}", charts(&layered));
+    assert_eq!(layered.len(), quads_.len(), "as many quads");
+    assert!(layered == quads_, "the same quads");
+    let only = |a: &Vec<(String, String, bool)>, b: &Vec<(String, String, bool)>| {
+        a.iter().filter(|x| b.binary_search(x).is_err()).take(5).cloned().collect::<Vec<_>>()
+    };
+    assert!(lp == qp, "the same overlaps, the same way up: layered only {:?}; quads only {:?}", only(&lp, &qp), only(&qp, &lp));
+    num("step 2 layered = quads", (layered.len(), lp.len()));
+    close(cx, p);
+}
+
+// ── step 2: the timings (release; POLICY.md) ──────────────────────────
+
+/// A drive's frames in one window: the port's (total, views, rendered)
+/// and the window's whole draws (GPUI's own `Window::draw` time).
+struct Pop {
+    port: Vec<pages::PortSample>,
+    draws: Option<gpui_kit::FrameDurationSnapshot>,
+    app: Vec<u64>,
+}
+
+fn draw_times(cx: &mut TestAppContext, w: AnyWindowHandle) -> gpui_kit::FrameDurationSnapshot {
+    cx.update_window(w, |_, window, _| window.frame_duration_snapshot()).expect("the window")
+}
+
+/// Blocks of 50 steps on each window in turn (`order`), the first block
+/// of each its warm-up: each window's port samples, draws and the app's
+/// own render+layout+prepaint ([`crate::page::APP_NS`]).
+fn drive(cx: &mut TestAppContext, wins: &[&Pg], blocks: usize, step: &mut dyn FnMut(&mut TestAppContext, &Pg, usize)) -> Vec<Pop> {
+    let mut pops: Vec<Pop> = wins.iter().map(|_| Pop { port: Vec::new(), draws: None, app: Vec::new() }).collect();
+    let mut k = 0;
+    for b in 0..blocks {
+        for (wi, p) in wins.iter().enumerate() {
+            let gate = p.gate(cx);
+            let from = gate.samples.borrow().len();
+            let before = draw_times(cx, p.w());
+            crate::page::APP_NS.with(|v| *v.borrow_mut() = Some(Vec::new()));
+            for _ in 0..50 {
+                step(cx, p, k);
+                k += 1;
+            }
+            let app = crate::page::APP_NS.with(|v| v.borrow_mut().take().unwrap_or_default());
+            let after = draw_times(cx, p.w());
+            if b == 0 {
+                continue;
+            }
+            let pop = &mut pops[wi];
+            pop.port.extend(gate.samples.borrow()[from..].iter().copied());
+            pop.app.extend(app);
+            let mut d = after.draw_duration_histogram.clone();
+            d.subtract(&before.draw_duration_histogram).expect("the draws since");
+            match &mut pop.draws {
+                Some(acc) => acc.draw_duration_histogram.add(&d).expect("the draws"),
+                None => {
+                    let mut acc = after.clone();
+                    acc.draw_duration_histogram = d;
+                    pop.draws = Some(acc);
+                }
+            }
+        }
+    }
+    pops
+}
+
+/// One line a measure: `STEP2|text|drive|window|measure|n|p50|p99|max` (ms).
+fn row(text: &str, drive: &str, win: &str, what: &str, ns: Vec<u64>) {
+    if ns.is_empty() {
+        println!("STEP2|{text}|{drive}|{win}|{what}|0|-|-|-");
+        return;
+    }
+    let (p50, p99, max, n) = spread(ns);
+    println!("STEP2|{text}|{drive}|{win}|{what}|{n}|{p50:.4}|{p99:.4}|{max:.4}");
+}
+
+/// A drive's rows: the port's frames where no page view rendered (reuse)
+/// or where one did (fresh), its own work in the reuse frames, the app's
+/// own, and the window's draws (hdrhistogram quantiles, 3 figures).
+fn rows(text: &str, drive: &str, names: &[&str], pops: Vec<Pop>) {
+    for (name, pop) in names.iter().zip(pops) {
+        let reuse: Vec<_> = pop.port.iter().filter(|s| !s.rendered).collect();
+        row(text, drive, name, "port_reuse", reuse.iter().map(|s| s.total_ns).collect());
+        row(text, drive, name, "port_reuse_own", reuse.iter().map(|s| s.total_ns - s.views_ns).collect());
+        row(text, drive, name, "port_fresh", pop.port.iter().filter(|s| s.rendered).map(|s| s.total_ns).collect());
+        if !pop.app.is_empty() {
+            row(text, drive, name, "app_own", pop.app);
+        }
+        if let Some(d) = pop.draws {
+            let h = &d.draw_duration_histogram;
+            if h.len() > 0 {
+                println!(
+                    "STEP2|{text}|{drive}|{name}|window_draw|{}|{:.4}|{:.4}|{:.4}",
+                    h.len(),
+                    ms(h.value_at_quantile(0.5)),
+                    ms(h.value_at_quantile(0.99)),
+                    ms(h.max())
+                );
+            }
+        }
+    }
+}
+
+/// Step 2's drives (POLICY.md), each its own population, on the dense
+/// page layered and not, and the empty page where it applies:
+/// a neighbour's stream (I6, F9, F13's Neighbour case), the app's own
+/// frames (I5), beat-only frames, a value (F2/F6), the grid scrolled, the
+/// page shown again (F6) and a resize (F6). `STEP2_FIRST=B` runs each
+/// drive's unlayered window first.
+fn step2(cx: &mut TestAppContext, text: &str) {
+    let b_first = std::env::var("STEP2_FIRST").as_deref() == Ok("B");
+    let pick = |a: usize, b: usize| if b_first { [b, a] } else { [a, b] };
+    // The clock's cost (the timers' overhead: ~24 reads a frame).
+    let t = std::time::Instant::now();
+    let mut x = t;
+    for _ in 0..1_000_000 {
+        x = std::hint::black_box(std::time::Instant::now());
+    }
+    println!("STEP2|{text}|clock|-|ns_per_read|1000000|{:.2}|-|-", (x - t).as_nanos() as f64 / 1e6);
+    // The split windows: the page, the neighbour's session streaming.
+    let (sl, _, _) = split_page(cx, &format!("s2-{text}-sl"), Level::Reduced, BLOCKS);
+    let (su, _, _) = split_page(cx, &format!("s2-{text}-su"), Level::Reduced, BLOCKS);
+    let (se, _, _) = split_page(cx, &format!("s2-{text}-se"), Level::Reduced, 0);
+    su.gate(cx).layered.set(false);
+    for p in [&sl, &su, &se] {
+        let layered = p.gate(cx).layered.get();
+        grid_again(cx, p, layered);
+        start_stream(cx, p);
+        warm(cx, p);
+    }
+    let split = [&sl, &su, &se];
+    let names3 = ["layered", "unlayered", "empty"];
+    let [a, b] = pick(0, 1);
+    let order3 = [a, b, 2];
+    let wins: Vec<&Pg> = order3.iter().map(|&i| split[i]).collect();
+    let names: Vec<&str> = order3.iter().map(|&i| names3[i]).collect();
+    let pops = drive(cx, &wins, 12, &mut |cx, p, k| {
+        let (seq, sid) = super::answer_tests::attachment(cx, p.view());
+        let e = word(k);
+        let ev = synaps_client::protocol::decode_event(&e).expect("a word");
+        let batch = vec![synaps_client::Event::session(seq, sid, 0, ev, std::sync::Arc::new(e))];
+        p.view().update(cx, |v, cx| v.apply_batch(batch, cx));
+        settle(cx, p.w(), 4);
+    });
+    rows(text, "stream", &names, pops);
+    let pops = drive(cx, &wins, 12, &mut |cx, p, _| app_frame(cx, p.view()));
+    rows(text, "app", &names, pops);
+    let pops = drive(cx, &wins, 12, &mut |cx, p, _| beat_only(cx, p.w()));
+    rows(text, "beat", &names, pops);
+    let wins2: Vec<&Pg> = pick(0, 1).iter().map(|&i| split[i]).collect();
+    let names2: Vec<&str> = pick(0, 1).iter().map(|&i| names3[i]).collect();
+    let pops = drive(cx, &wins2, 8, &mut |cx, p, k| {
+        value(cx, &p.page, k % BLOCKS);
+        settle(cx, p.w(), 4);
+    });
+    rows(text, "value", &names2, pops);
+    let pops = drive(cx, &wins2, 8, &mut |cx, p, k| {
+        let at = p.page.read_with(cx, |pg, _| pg.slot.bounds()).expect("the slot");
+        let at = point(at.left() + px(200.), at.top() + px(HEAD_H + 300.));
+        wheel(cx, p.w(), at, if k % 2 == 0 { 60. } else { -60. });
+    });
+    rows(text, "scroll", &names2, pops);
+    for p in [sl, su, se] {
+        close(cx, p);
+    }
+    // The single windows: the page shown again, and resized.
+    let l1 = page_window(cx, &format!("s2-{text}-l1"), (1440., 900.), BLOCKS);
+    let u1 = page_window(cx, &format!("s2-{text}-u1"), (1440., 900.), BLOCKS);
+    grid_again(cx, &u1, false);
+    for p in [&l1, &u1] {
+        warm(cx, p);
+    }
+    let single = [&l1, &u1];
+    let wins1: Vec<&Pg> = pick(0, 1).iter().map(|&i| single[i]).collect();
+    let pops = drive(cx, &wins1, 3, &mut |cx, p, _| {
+        let layered = p.gate(cx).layered.get();
+        press(cx, p.w(), crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1);
+        settle(cx, p.w(), 4);
+        cx.update_window(p.w(), |_, window, cx| p.view().update(cx, |v, cx| v.open_page(BLOCKS, window, cx))).expect("the window");
+        wait(cx, p.w(), p.view(), 1000);
+        assert_eq!(p.gate(cx).layered.get(), layered, "the page kept");
+    });
+    rows(text, "show", &names2, pops);
+    let pops = drive(cx, &wins1, 3, &mut |cx, p, k| {
+        let s = if k % 2 == 0 { gpui_kit::size(px(1280.), px(820.)) } else { gpui_kit::size(px(1440.), px(900.)) };
+        gpui_kit::VisualTestContext::from_window(p.w(), cx).simulate_resize(s);
+        land(cx, &p.pg);
+        settle(cx, p.w(), 8);
+    });
+    rows(text, "resize", &names2, pops);
+    // I5's AppView row: the page against Usage in a window of its own,
+    // their frames alternating.
+    let q = page_window(cx, &format!("s2-{text}-q"), (1440., 900.), BLOCKS);
+    press(cx, q.w(), crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1);
+    assert_eq!(q.view().read_with(cx, |v, _| v.model.tabs.view()), Some(Kind::Usage), "Usage in the pane");
+    warm(cx, &q);
+    let both = [&l1, &q];
+    let order: Vec<usize> = if b_first { vec![1, 0] } else { vec![0, 1] };
+    let wins: Vec<&Pg> = order.iter().map(|&i| both[i]).collect();
+    let names: Vec<&str> = order.iter().map(|&i| ["page", "usage"][i]).collect();
+    let pops = drive(cx, &wins, 12, &mut |cx, p, _| app_frame(cx, p.view()));
+    rows(text, "i5", &names, pops);
+    for p in [l1, u1, q] {
+        close(cx, p);
+    }
+}
+
+/// Step 2's drives with the test platform's text system (it shapes no
+/// glyph sprites).
+#[gpui_kit::test]
+#[ignore]
+fn step2_test_text(cx: &mut TestAppContext) {
+    step2(cx, "test-text");
+}
+
+/// Step 2's drives with the real Linux text system: the app's fonts
+/// shaped, their glyphs rasterized and painted.
+#[test]
+#[ignore]
+fn step2_real_text() {
+    gpui_kit::run_test(
+        1,
+        &[],
+        0,
+        &mut |dispatcher, _| {
+            let text = gpui_kit::platform::current_platform(true).text_system();
+            let mut cx = TestAppContext::build_with_text_system(dispatcher.clone(), Some("step2_real_text"), text);
+            step2(&mut cx, "real-text");
+            cx.run_until_parked();
+            cx.update(|cx| {
+                cx.background_executor().forbid_parking();
+                cx.quit();
+            });
+            cx.run_until_parked();
+        },
+        None,
+    );
+}
+
 // ── the pointer ───────────────────────────────────────────────────────
 
 /// `e` as the platform hands it over (the test window's input path), and

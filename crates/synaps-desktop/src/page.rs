@@ -256,8 +256,15 @@ pub(crate) struct Gate {
     /// On: the page drawn in the pane, apart and uncached (a view pane as
     /// on main: I8's fixture), and no port.
     pub(crate) flat: Cell<bool>,
-    /// On: each block a port of its own ([`crate::page`]).
+    /// On: each block a port of its own ([`crate::page`]). Parked (step 2):
+    /// R4's data only, not a candidate.
     pub(crate) block_ports: Cell<bool>,
+    /// On (the page's way): each block's chart painted in one paint layer
+    /// ([`Block`]). Off: quad by quad, as step 1b (step 2's A/B).
+    pub(crate) layered: Cell<bool>,
+    /// Tests: the charts painted in a layer.
+    #[cfg(test)]
+    pub(crate) chart_layers: Cell<u64>,
     /// Tests: this view's element prepainted and not painted (the wrapper
     /// [`Gate::unpaired`] has to catch).
     #[cfg(test)]
@@ -279,6 +286,9 @@ impl Gate {
             esc_composing: Cell::new(false),
             flat: Cell::new(false),
             block_ports: Cell::new(false),
+            layered: Cell::new(true),
+            #[cfg(test)]
+            chart_layers: Cell::new(0),
             #[cfg(test)]
             skip_paint: Cell::new(None),
         }
