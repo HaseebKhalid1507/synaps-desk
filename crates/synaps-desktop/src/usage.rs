@@ -533,29 +533,32 @@ pub fn query_value(v: &str) -> String {
 
 // ── the ledger's bands and their folds ─────────────────────────────────────
 
-/// A band of the Usage page, in a statement's order (port spec §1): the
-/// balance, what is open, then the history.
+/// A band of the Usage page. Each variant's number is its fold's
+/// [`Band::bit`], pinned: never renumber or reorder them (a window's folds
+/// would move to other bands). The page's order is [`Band::ALL`]'s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Band {
-    Budget,
-    Accounts,
-    Live,
-    Spend,
-    Tokens,
-    Cache,
-    Latency,
-    When,
-    Hosts,
-    Who,
-    Sessions,
-    Data,
+    Budget = 0,
+    Accounts = 1,
+    Live = 2,
+    Spend = 3,
+    Tokens = 4,
+    Cache = 5,
+    Latency = 6,
+    When = 7,
+    Hosts = 8,
+    Who = 9,
+    Sessions = 10,
+    Data = 11,
 }
 
 impl Band {
+    /// The page's order: what is live now first (Haseeb), then a
+    /// statement's (port spec §1): the balance, the accounts, the history.
     pub const ALL: [Band; 12] = [
+        Band::Live,
         Band::Budget,
         Band::Accounts,
-        Band::Live,
         Band::Spend,
         Band::Tokens,
         Band::Cache,

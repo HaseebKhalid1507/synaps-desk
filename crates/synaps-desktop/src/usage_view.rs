@@ -1,6 +1,7 @@
 //! The Usage view, Ledger (`telemetry-native/mock/NOTES.md`, its port
-//! spec): one ruled column read top to bottom in a statement's order (the
-//! balance, the accounts, then the history), each band between 1 px rules
+//! spec): one ruled column read top to bottom, what is live now first,
+//! then a statement's order (the balance, the accounts, then the
+//! history), each band between 1 px rules
 //! with no box behind it: its title and note in the margin, the
 //! instrument, and what it adds up to in the aside. A band folds to one
 //! line that keeps its number; a fold chosen by hand is kept
@@ -80,11 +81,12 @@ impl Chart {
     }
 }
 
-/// The bands drawn, in order (Hosts is not drawn yet).
+/// The bands drawn, in [`Band::ALL`]'s order: Live now first (Hosts is
+/// not drawn yet).
 pub(crate) const DRAWN: [Band; 11] = [
+    Band::Live,
     Band::Budget,
     Band::Accounts,
-    Band::Live,
     Band::Spend,
     Band::Tokens,
     Band::Cache,
@@ -964,12 +966,14 @@ impl AppView {
         v_flex().size_full().bg(p.canvas).child(header).child(scroll).child(bar).into_any_element()
     }
 
-    /// Each band drawn: its id, title, and its parts open or its line folded.
+    /// Each band drawn, in [`DRAWN`]'s order (Live now first): its id,
+    /// title, and its parts open or its line folded.
     #[allow(clippy::type_complexity)]
     fn usage_bands(&self, lay: &Lay, p: &Palette, cx: &ViewCx) -> Vec<(Band, &'static str, Result<Parts, AnyElement>)> {
         let folds = self.panels.usage_folds;
         let shut = |b: Band| folds.shut(b, lay.narrow);
         let mut out = Vec::new();
+        out.push((Band::Live, "L I V E   N O W", Ok(self.live_parts(lay, p))));
         let board = self.usage.board.clone();
         match &board {
             Some(b) => out.push((Band::Budget, b.month.title(), Ok(self.budget(b, lay, p, cx)))),
@@ -985,8 +989,8 @@ impl AppView {
         // Folded, Accounts keeps its margin and its strip over a line a
         // login (`band` draws its title folded).
         out.push((Band::Accounts, "A C C O U N T S", Ok(self.accounts_parts(shut(Band::Accounts), lay, p, cx))));
-        out.push((Band::Live, "L I V E   N O W", Ok(self.live_parts(lay, p))));
         let Some(b) = board else { return out };
+        debug_assert!(out.iter().map(|o| o.0).eq(DRAWN[..3].iter().copied()), "drawn in DRAWN's order");
         let range = b.range.label();
         let f = &b.folded;
         let history: [(Band, &'static str, &[Pair], bool); 7] = [
