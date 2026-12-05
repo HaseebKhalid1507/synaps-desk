@@ -11,9 +11,9 @@ bad=0
 
 cat > "$t/fake" <<'FAKE'
 #!/bin/bash
-# A libtest binary's output for tests m::good, m::bad, m::slow, m::zero, m::cold, m::crash.
+# A libtest binary's output for tests m::good, m::bad, m::slow, m::zero, m::cold, m::crash, m::nap.
 if [ "$1" = --list ]; then
-  printf 'm::good: test\nm::bad: test\nm::slow: test\nm::zero: test\nm::cold: test\nm::crash: test\n'
+  printf 'm::good: test\nm::bad: test\nm::slow: test\nm::zero: test\nm::cold: test\nm::crash: test\nm::nap: test\n'
   exit 0
 fi
 ok() { printf 'ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n\n'; }
@@ -25,6 +25,7 @@ case "$1" in
     printf 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n\n'
     exit 101 ;;
   m::slow) printf '\nrunning 1 test\ntest m::slow ... ROW|slow|first\n'; sleep 30; ok ;;
+  m::nap) sleep 0.4; printf '\nrunning 1 test\ntest m::nap ... ROW|nap|first\n'; ok ;;
   m::crash) printf '\nrunning 1 test\ntest m::crash ... ROW|crash|first\n'; ok; kill -ABRT $$ ;;
   m::zero) printf '\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s\n\n' ;;
   m::cold)
@@ -43,7 +44,14 @@ cat > "$t/watch-none" <<'W'
 #!/bin/bash
 exit 0
 W
-chmod +x "$t/fake" "$t/watch-ok" "$t/watch-none"
+# What the runner says is running (MEASURE_ACTIVE), as a watcher sees it.
+cat > "$t/watch-active" <<'W'
+#!/bin/bash
+while [ ! -e "$MEASURE_STOP" ]; do cat "$MEASURE_ACTIVE" 2>/dev/null; echo; sleep 0.02; done
+echo "at the end: $(cat "$MEASURE_ACTIVE")"
+echo "WATCH-END active"
+W
+chmod +x "$t/fake" "$t/watch-ok" "$t/watch-none" "$t/watch-active"
 
 k=0
 # run <want: ok|fail> <what> <runner args...>: the runner's exit status as wanted.
@@ -69,6 +77,12 @@ has "$out/rows.txt" '^cold2|ROW|good|second$' "every process's rows, each after 
 has "$out/run.json" '"ok": true' "run.json says ok"
 has "$out/run.json" '"sha256": "' "the binary named by its hash"
 has "$out/watch-w.log" 'WATCH-END' "the watcher's output kept"
+
+run ok "the runner says which process runs, and when none does" --test m::nap --cold m::nap --cold-n 2 --watch "a=$t/watch-active" --rows ROW
+has "$out/watch-a.log" '"name": "nap", "pid": [0-9]' "the principal test named with its pid while it runs"
+has "$out/watch-a.log" '"name": "cold2", "pid": [0-9]' "each cold process too"
+has "$out/watch-a.log" '^at the end: {"name": null, "pid": null}$' "and none when they're done"
+has "$out/run.json" '"pid": [0-9]' "run.json names each process's pid"
 
 run fail "a failing principal test fails the run, though the cold processes after it pass" --test m::bad --cold m::good --cold-n 2 --rows ROW
 has "$out/01-bad.log" "panicked" "its raw log kept"

@@ -1411,28 +1411,48 @@ const TRIP: [&str; 5] = ["usage:switch", "usage:next", "page:switch", "page:next
 /// A round trip on a page that is kept: Usage shown by its key (down and
 /// up), then the frames it asks for, 144 Hz apart; the page shown again
 /// (`open_page`: the same page), its frames, then a second on both clocks
-/// (anything still moving played out: `page:clock`).
+/// (anything still moving played out: `page:clock`). Its ledger: each
+/// step's draws as the step's own boundary counted them, a zero too.
 #[cfg(feature = "measure")]
-fn round_trip(cx: &mut TestAppContext, p: &Pg, dr: &mut Draws, out: &mut Vec<Rec>) {
+fn round_trip(cx: &mut TestAppContext, p: &Pg, dr: &mut Draws, out: &mut Vec<Rec>) -> [usize; 5] {
     let (w, view) = (p.w(), p.view().clone());
     let usage = crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1;
-    let n = bracket(cx, dr, w, &view, TRIP[0], out, |cx| {
+    let mut drew = [0; 5];
+    drew[0] = bracket(cx, dr, w, &view, TRIP[0], out, |cx| {
         super::keys_tests::down(cx, w, usage);
         super::keys_tests::up(cx, w, usage);
         cx.run_until_parked();
         crate::app::next_press();
     });
     assert_eq!(on_screen(cx, &view), "usage", "Usage on screen");
-    assert!(n > 0, "{}: drew nothing", TRIP[0]);
+    assert!(drew[0] > 0, "{}: drew nothing", TRIP[0]);
+    let from = out.len();
     next_frames(cx, dr, w, &view, TRIP[1], out, 400);
-    let n = bracket(cx, dr, w, &view, TRIP[2], out, |cx| {
+    drew[1] = out.len() - from;
+    drew[2] = bracket(cx, dr, w, &view, TRIP[2], out, |cx| {
         cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.open_page(BLOCKS, window, cx))).expect("the window");
         cx.run_until_parked();
     });
-    assert!(n > 0, "{}: drew nothing", TRIP[2]);
+    assert!(drew[2] > 0, "{}: drew nothing", TRIP[2]);
+    let from = out.len();
     next_frames(cx, dr, w, &view, TRIP[3], out, 400);
-    bracket(cx, dr, w, &view, TRIP[4], out, |cx| wait(cx, w, &view, 1000));
+    drew[3] = out.len() - from;
+    drew[4] = bracket(cx, dr, w, &view, TRIP[4], out, |cx| wait(cx, w, &view, 1000));
     assert_eq!(on_screen(cx, &view), "page", "the page on screen");
+    drew
+}
+
+/// A transition's ledger as rows: each trial's each step,
+/// `TRIAL|text|drive|window|trial|step|draws`, a zero included (Shady
+/// #159 S3c-P2-3: a step that drew nothing is told from one not run).
+#[cfg(feature = "measure")]
+fn ledger(text: &str, drive: &str, win: &str, steps: &[&str], trials: &[(usize, Vec<usize>)]) {
+    for (n, drew) in trials {
+        assert_eq!(drew.len(), steps.len(), "a count a step");
+        for (step, d) in steps.iter().zip(drew) {
+            println!("TRIAL|{text}|{drive}|{win}|{n}|{step}|{d}");
+        }
+    }
 }
 
 /// S2-P2-1's warm round trips, `per` a block on each window in turn, the
@@ -1441,15 +1461,20 @@ fn round_trip(cx: &mut TestAppContext, p: &Pg, dr: &mut Draws, out: &mut Vec<Rec
 fn trips(cx: &mut TestAppContext, text: &str, wins: &[&Pg], names: &[&str], blocks: usize, per: usize) {
     let mut dr = Draws::new();
     let mut all: Vec<Vec<Rec>> = wins.iter().map(|_| Vec::new()).collect();
+    let mut books: Vec<Vec<(usize, Vec<usize>)>> = wins.iter().map(|_| Vec::new()).collect();
     for b in 0..blocks {
         for (wi, p) in wins.iter().enumerate() {
             let layered = p.gate(cx).layered.get();
             let mut out = Vec::new();
             for t in 0..per {
                 let from = out.len();
-                round_trip(cx, p, &mut dr, &mut out);
+                let drew = round_trip(cx, p, &mut dr, &mut out);
+                let n = b.saturating_sub(1) * per + t;
                 for r in &mut out[from..] {
-                    r.n = b.saturating_sub(1) * per + t;
+                    r.n = n;
+                }
+                if b > 0 {
+                    books[wi].push((n, drew.to_vec()));
                 }
             }
             assert_eq!(p.gate(cx).layered.get(), layered, "the page kept");
@@ -1458,8 +1483,9 @@ fn trips(cx: &mut TestAppContext, text: &str, wins: &[&Pg], names: &[&str], bloc
             }
         }
     }
-    for (name, f) in names.iter().zip(all) {
+    for ((name, f), book) in names.iter().zip(all).zip(books) {
         rows(text, "trip", name, &TRIP, &f);
+        ledger(text, "trip", name, &TRIP, &book);
     }
 }
 
@@ -1469,12 +1495,20 @@ const FIRST: [&str; 3] = ["first:open", "first:next", "first:clock"];
 
 /// A first show (S2-P2-1): the page absent, made and opened in window
 /// `w` (its build, `Page::make`, and its apply, the tab opened, timed
-/// apart), then its frames to rest. (build, apply).
+/// apart), then its frames to rest. (build, apply, its ledger: each
+/// step's draws as its boundary counted them).
 #[cfg(feature = "measure")]
-fn first_show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, dr: &mut Draws, out: &mut Vec<Rec>) -> (u64, u64) {
+fn first_show(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    dr: &mut Draws,
+    out: &mut Vec<Rec>,
+) -> (u64, u64, Vec<usize>) {
     assert!(view.read_with(cx, |v, _| v.page.is_none()), "no page before the first show");
     let (mut build, mut apply) = (0, 0);
-    bracket(cx, dr, w, view, FIRST[0], out, |cx| {
+    let mut drew = vec![0; FIRST.len()];
+    drew[0] = bracket(cx, dr, w, view, FIRST[0], out, |cx| {
         cx.update_window(w, |_, window, cx| {
             view.update(cx, |v, cx| {
                 let t = std::time::Instant::now();
@@ -1488,12 +1522,14 @@ fn first_show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView
         .expect("the window");
         cx.run_until_parked();
     });
+    let from = out.len();
     next_frames(cx, dr, w, view, FIRST[1], out, 400);
-    bracket(cx, dr, w, view, FIRST[2], out, |cx| wait(cx, w, view, 1000));
+    drew[1] = out.len() - from;
+    drew[2] = bracket(cx, dr, w, view, FIRST[2], out, |cx| wait(cx, w, view, 1000));
     assert_eq!(on_screen(cx, view), "page", "the page on screen");
     let fresh = out.iter().filter(|r| r.step == FIRST[0] && r.fresh_work()).count();
     assert_eq!(fresh, 1, "the first show's open did fresh page work once: {:?}", out.iter().map(Rec::tag).collect::<Vec<_>>());
-    (build, apply)
+    (build, apply, drew)
 }
 
 /// `n` first shows of each kind, the process warm (its text system, the
@@ -1507,6 +1543,7 @@ fn first_shows(cx: &mut TestAppContext, text: &str, n: usize) {
     let mut dr = Draws::new();
     for kind in ["first_new", "first_same"] {
         let mut out = Vec::new();
+        let mut book = Vec::new();
         let same = (kind == "first_same").then(|| window(cx, &format!("s3-{text}-same"), (1440., 900.)));
         for k in 0..n + 2 {
             let fresh = same.is_none().then(|| window(cx, &format!("s3-{text}-new-{k}"), (1440., 900.)));
@@ -1527,7 +1564,7 @@ fn first_shows(cx: &mut TestAppContext, text: &str, n: usize) {
                 settle(cx, w, 4);
             }
             let mut mine = Vec::new();
-            let (b, a) = first_show(cx, w, &view, &mut dr, &mut mine);
+            let (b, a, drew) = first_show(cx, w, &view, &mut dr, &mut mine);
             // The first two are the kind's warm-up.
             if k >= 2 {
                 let rest: u64 = mine.iter().map(|r| r.d.draw_ns()).sum();
@@ -1536,6 +1573,7 @@ fn first_shows(cx: &mut TestAppContext, text: &str, n: usize) {
                     r.n = k - 2;
                 }
                 out.extend(mine);
+                book.push((k - 2, drew));
             }
             if let Some(pg) = fresh {
                 let page = view.read_with(cx, |v, _| v.page.clone()).expect("its page");
@@ -1547,6 +1585,7 @@ fn first_shows(cx: &mut TestAppContext, text: &str, n: usize) {
             close(cx, Pg { pg, page });
         }
         rows(text, kind, "-", &FIRST, &out);
+        ledger(text, kind, "-", &FIRST, &book);
     }
 }
 
@@ -1563,10 +1602,11 @@ fn first_cold(cx: &mut TestAppContext, text: &str) {
     }
     let mut dr = Draws::new();
     let mut out = Vec::new();
-    let (b, a) = first_show(cx, w, &view, &mut dr, &mut out);
+    let (b, a, drew) = first_show(cx, w, &view, &mut dr, &mut out);
     let rest: u64 = out.iter().map(|r| r.d.draw_ns()).sum();
     println!("FIRST|{text}|first_cold|0|{b}|{a}|{rest}");
     rows(text, "first_cold", "-", &FIRST, &out);
+    ledger(text, "first_cold", "-", &FIRST, &[(0, drew)]);
     let page = view.read_with(cx, |v, _| v.page.clone()).expect("its page");
     close(cx, Pg { pg, page });
 }
@@ -1855,6 +1895,42 @@ fn harness_a_drives_steps_are_numbered(cx: &mut TestAppContext) {
     assert_eq!(steps, (0..100).collect::<Vec<_>>(), "every measured step, in order");
     assert!(pops[0].iter().all(|r| r.port() != "none"));
     gpui_kit::set_trace_enabled(false);
+    close(cx, p);
+}
+
+/// A transition's ledger is its draws: each step's count, taken at the
+/// step's own boundary, a zero too, is the draws kept under that step
+/// (Shady #159 S3c-P2-3), in a round trip and in a first show; both
+/// switches drew, and the first show's open.
+#[cfg(feature = "measure")]
+#[gpui_kit::test]
+fn harness_a_transitions_ledger_is_its_draws(cx: &mut TestAppContext) {
+    let p = page_window(cx, "harness-ledger", (1440., 900.), BLOCKS);
+    warm(cx, &p);
+    let mut dr = Draws::new();
+    let mut out = Vec::new();
+    let drew = round_trip(cx, &p, &mut dr, &mut out);
+    for (step, d) in TRIP.iter().zip(drew) {
+        assert_eq!(out.iter().filter(|r| r.step == *step).count(), d, "the round trip's {step}");
+    }
+    assert_eq!(drew.iter().sum::<usize>(), out.len(), "every draw a step's");
+    assert!(drew[0] > 0 && drew[2] > 0, "both switches drew: {drew:?}");
+    let pg = window(cx, "harness-ledger-first", (1440., 900.));
+    let (w, view) = (pg.w, pg.view.clone());
+    for _ in 0..3 {
+        app_frame(cx, &view);
+        settle(cx, w, 4);
+    }
+    let mut out = Vec::new();
+    let (_, _, drew) = first_show(cx, w, &view, &mut dr, &mut out);
+    for (step, d) in FIRST.iter().zip(&drew) {
+        assert_eq!(out.iter().filter(|r| r.step == *step).count(), *d, "the first show's {step}");
+    }
+    assert_eq!(drew.iter().sum::<usize>(), out.len(), "every draw a step's");
+    assert!(drew[0] > 0, "the open drew: {drew:?}");
+    gpui_kit::set_trace_enabled(false);
+    let page = view.read_with(cx, |v, _| v.page.clone()).expect("its page");
+    close(cx, Pg { pg, page });
     close(cx, p);
 }
 

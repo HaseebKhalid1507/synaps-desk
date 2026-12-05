@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""measure-env.py snap|watch [STOPFILE] [--pid PID] [--cpu N]: the machine a timing run ran on.
+"""measure-env.py snap|watch [STOPFILE] [--active FILE] [--cpu N]: the machine a timing run ran on.
 
 snap: one line, `ENV-STATIC snap {json}`: the static facts (the CPU watched,
 its governor, EPP, turbo, SMT sibling, maximum frequency, the online CPUs)
@@ -7,12 +7,15 @@ and the readings now (frequency, package and core temperature, the
 thermal-throttle counters).
 
 watch STOPFILE (a watcher of scripts/measure-run.py: `measure-env.py watch
-"$MEASURE_STOP" --pid "$MEASURE_PID" --cpu 6`): `ENV-STATIC start {json}`,
+"$MEASURE_STOP" --cpu 6`; --active defaults to $MEASURE_ACTIVE, the
+runner's file naming the process it runs now): `ENV-STATIC start {json}`,
 then every 2 s until STOPFILE exists a sample: the CPU's frequency, its
-sibling's busy share (/proc/stat), package and core temperature, and the
-CPU affinity of PID's descendants that are pinned (allowed fewer than every
-online CPU: the test process under taskset). Then `ENV-RUN {json}` (each
-source's spread, the throttle counters' growth, the affinities seen),
+sibling's busy share (/proc/stat), package and core temperature. Every
+0.1 s between, a look at the process the runner says runs: the CPUs each
+of its threads may run on, kept by the process's name (a process still
+taskset, not yet the test, is "starting"; no process running, "between").
+Then `ENV-RUN {json}` (each source's spread, the throttle counters'
+growth, the affinities each measured process was seen with),
 `ENV-STATIC end {json}` and `WATCH-END env samples N`.
 
 A reading it can't take is unavailable, never zero: a sampled source is
@@ -20,7 +23,7 @@ A reading it can't take is unavailable, never zero: a sampled source is
 why}; a static fact it can't read is null; the throttle counters
 {"unavailable": why}. scripts/pages-gate-summary.py judges these records.
 MEASURE_ENV_ROOT (tests): where /sys and /proc are. MEASURE_ENV_INTERVAL:
-the sample period, s.
+the sample period, s; MEASURE_ENV_TICK: the period of the looks, s.
 """
 import argparse
 import glob
@@ -126,28 +129,29 @@ def jiffies(cpu):
     return None
 
 
-def pinned(pid, online):
-    """The CPU lists of `pid`'s descendants allowed fewer than every online CPU."""
-    kids = {}
-    for d in glob.glob(at('/proc/[0-9]*')):
-        try:
-            with open(os.path.join(d, 'stat')) as f:
-                s = f.read()
-            kids.setdefault(int(s[s.rfind(')') + 2:].split()[1]), []).append(int(os.path.basename(d)))
-        except (OSError, ValueError, IndexError):
-            continue
-    out, todo = [], list(kids.get(pid, []))
-    while todo:
-        p = todo.pop()
-        todo += kids.get(p, [])
-        try:
-            with open(at(f'/proc/{p}/status')) as f:
-                allowed = next((x.split(':', 1)[1].strip() for x in f if x.startswith('Cpus_allowed_list:')), None)
-        except OSError:
-            continue
-        if cpus(allowed) and (online is None or cpus(allowed) < online):
-            out.append(allowed)
-    return out
+def running(active):
+    """(name, pid) of the process the runner says runs now, or None."""
+    try:
+        with open(active) as f:
+            a = json.loads(f.read())
+    except (OSError, ValueError):
+        return None
+    return (a['name'], a['pid']) if isinstance(a, dict) and isinstance(a.get('pid'), int) else None
+
+
+def threads_allowed(pid):
+    """(its comm, the allowed-CPU list of each of its threads), or None
+    when it is gone."""
+    try:
+        with open(at(f'/proc/{pid}/comm')) as f:
+            comm = f.read().strip()
+        out = []
+        for d in sorted(glob.glob(at(f'/proc/{pid}/task/[0-9]*'))):
+            with open(os.path.join(d, 'status')) as f:
+                out.append(next((x.split(':', 1)[1].strip() for x in f if x.startswith('Cpus_allowed_list:')), None))
+    except OSError:
+        return None
+    return comm, out
 
 
 def spread(vals, samples, why, keys):
@@ -160,18 +164,38 @@ def spread(vals, samples, why, keys):
     return s
 
 
-def watch(stop, pid, cpu):
+def watch(stop, active, cpu):
     c = Cpu(cpu)
     print('ENV-STATIC start ' + json.dumps(c.static()), flush=True)
-    online = cpus(rd('/sys/devices/system/cpu/online'))
     interval = float(os.environ.get('MEASURE_ENV_INTERVAL', '2'))
+    tick = float(os.environ.get('MEASURE_ENV_TICK', '0.1'))
     t0 = c.throttle()
-    freqs, sibs, pkgs, cores, pins = [], [], [], [], {}
-    seen = 0
+    freqs, sibs, pkgs, cores = [], [], [], []
+    seen, ticks, between, starting = {}, 0, 0, 0
     a = jiffies(c.sibling) if c.sibling is not None else None
     n = 0
+    due = time.monotonic() + interval
     while not os.path.exists(stop):
-        time.sleep(interval)
+        time.sleep(tick)
+        if active:
+            ticks += 1
+            r = running(active)
+            look = threads_allowed(r[1]) if r else None
+            if r is None:
+                between += 1
+            elif look is None:
+                between += 1
+            elif look[0] == 'taskset':
+                starting += 1
+            else:
+                name, pid = r
+                p = seen.setdefault(name, {'pid': pid, 'n': 0, 'cpus': {}})
+                p['n'] += 1
+                for x in sorted(set(look[1])):
+                    p['cpus'][str(x)] = p['cpus'].get(str(x), 0) + 1
+        if time.monotonic() < due:
+            continue
+        due += interval
         n += 1
         freqs.append(c.freq())
         b = jiffies(c.sibling) if c.sibling is not None else None
@@ -183,12 +207,6 @@ def watch(stop, pid, cpu):
         pkg, core = c.temps()
         pkgs.append(pkg)
         cores.append(core)
-        if pid is not None:
-            lists = pinned(pid, online)
-            if lists:
-                seen += 1
-                for x in set(lists):
-                    pins[x] = pins.get(x, 0) + 1
     t1 = c.throttle()
     run = {
         'samples': n,
@@ -197,7 +215,9 @@ def watch(stop, pid, cpu):
         'temp_pkg': spread(pkgs, n, 'no Package id 0 sensor', ('max',)),
         'temp_core': spread(cores, n, f'no Core {c.core} sensor', ('max',)),
         'throttle': {'core': t1[0] - t0[0], 'package': t1[1] - t0[1]} if t0 and t1 else {'unavailable': f'no cpu{cpu} thermal_throttle counters'},
-        'affinity': {'n': seen, 'cpus': pins} if pid is not None else {'n': 0, 'cpus': {}, 'unavailable': 'no --pid'},
+        'affinity': {'tick': tick, 'ticks': ticks, 'between': between, 'starting': starting, 'by_process': seen}
+        if active
+        else {'unavailable': 'no --active ledger (MEASURE_ACTIVE)'},
     }
     print('ENV-RUN ' + json.dumps(run))
     print('ENV-STATIC end ' + json.dumps(c.static()))
@@ -217,7 +237,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('mode', choices=('snap', 'watch'))
     ap.add_argument('stop', nargs='?')
-    ap.add_argument('--pid', type=int)
+    ap.add_argument('--active', default=os.environ.get('MEASURE_ACTIVE'))
     ap.add_argument('--cpu', type=int, default=6)
     a = ap.parse_args()
     if a.mode == 'snap':
@@ -225,7 +245,7 @@ def main():
     elif not a.stop:
         ap.error('watch needs its STOPFILE')
     else:
-        watch(a.stop, a.pid, a.cpu)
+        watch(a.stop, a.active, a.cpu)
 
 
 if __name__ == '__main__':
