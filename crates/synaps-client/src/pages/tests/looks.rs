@@ -4,7 +4,7 @@
 //! and a remote window never reads a local service.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -272,7 +272,11 @@ fn the_drive_walks_a_socket_and_settles() {
             return Some(m.info());
         }
         m.take(1, r["id"].as_u64().unwrap(), r["method"].as_str().unwrap(), r["params"].clone());
-        let line = m.answer(1)?;
+        // A parked wait: answered at its timeout, here at once.
+        let line = m.answer(1).or_else(|| {
+            m.time_out(1);
+            m.answer(1)
+        })?;
         let v: Value = serde_json::from_str(&line).unwrap();
         Some(v["result"].clone())
     });
@@ -315,9 +319,4 @@ fn a_cold_restart_is_the_same_store_read_again() {
     assert_eq!(b.ids(), ["a"]);
     assert_eq!(b.r.fate(&gone), Fate::Deleted);
     assert!(matches!(b.r.fate(&a), Fate::Listed(_)));
-}
-
-#[allow(dead_code)]
-fn connect(p: &Path) -> UnixStream {
-    UnixStream::connect(p).unwrap()
 }

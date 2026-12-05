@@ -12,6 +12,9 @@ use super::info::{Daemon, Info};
 use super::reader::{Conn, LaneError, Listing, Out, Reader};
 
 mod lifecycle;
+// The socket, its peer and `info`: a Unix lane (elsewhere `socket` says
+// none, as `pages_need_a_unix` checks).
+#[cfg(unix)]
 mod looks;
 mod model;
 mod reads;
@@ -70,7 +73,7 @@ impl Bench {
     /// Do what the reader asks now: connections, requests, closes.
     pub fn flush(&mut self) {
         for _ in 0..10_000 {
-            let Some(out) = self.r.next() else { return };
+            let Some(out) = self.r.next_out() else { return };
             match out {
                 Out::Connect(c) => match self.m.connect(c).and_then(|v| Info::check(&v, &self.daemon)) {
                     Ok(info) => {
@@ -220,4 +223,15 @@ fn ids(n: usize) -> Vec<String> {
 
 fn refs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
+}
+
+/// Off a Unix there is no lane to look for: no flag, run dir or variable
+/// names a socket (§7.2: pages need a Unix).
+#[cfg(not(unix))]
+#[test]
+fn pages_need_a_unix() {
+    let run = std::path::Path::new("C:/run");
+    for (local, flag, env) in [(true, Some("C:/a.sock"), None), (true, None, None), (false, None, Some("C:/b.sock"))] {
+        assert_eq!(super::candidate(local, run, None, flag, env), None);
+    }
 }

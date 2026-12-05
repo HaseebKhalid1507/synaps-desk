@@ -34,10 +34,14 @@ fn w19_an_ended_connections_replies_are_dropped_unread() {
     let old = b.drop_conn();
     b.m.edit("p001");
     b.m.take(old, 9_999, "pages.wait", json!({ "since": { "boot": "b-1", "seq": 0 }, "timeout_ms": 0 }));
-    b.advance(1_000);
+    // The new connection, its walk's first request sent, nothing answered.
+    b.now += 1_000;
+    b.r.tick(b.now);
+    b.flush();
     let new = b.conn();
     assert!(new > old);
     let (pos, state) = (b.r.position().map(|(_, s)| s), b.r.index_state());
+    assert_eq!((pos, state), (None, Listing::Stale));
     assert!(b.deliver(old) && b.deliver(old), "the old connection had two replies to give");
     assert_eq!(b.r.counts().dropped, 2);
     assert_eq!((b.r.position().map(|(_, s)| s), b.r.index_state()), (pos, state), "an old reply was read");

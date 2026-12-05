@@ -65,8 +65,10 @@ impl Via {
 /// The socket a profile's daemon's `cards` serves in its run dir:
 /// `synaps-pages.sock`, or `synaps-pages-<profile>.sock`.
 pub fn socket_file(run_dir: &Path, profile: Option<&str>) -> PathBuf {
-    let _ = (run_dir, profile);
-    PathBuf::new()
+    run_dir.join(match profile.filter(|p| !p.is_empty()) {
+        Some(p) => format!("{SERVICE}-{p}.sock"),
+        None => format!("{SERVICE}.sock"),
+    })
 }
 
 /// Where to look (§7.2), in this order and no other: `--pages-socket`;
@@ -75,8 +77,17 @@ pub fn socket_file(run_dir: &Path, profile: Option<&str>) -> PathBuf {
 /// For a remote daemon the local run dir is never read: no forward is no
 /// pages, never this machine's own. Unix only.
 pub fn candidate(local: bool, run_dir: &Path, profile: Option<&str>, flag: Option<&str>, env: Option<&str>) -> Option<(PathBuf, Via)> {
-    let _ = (local, run_dir, profile, flag, env);
-    None
+    if !cfg!(unix) {
+        return None;
+    }
+    let given = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(p) = given(flag) {
+        return Some((p, Via::Flag));
+    }
+    if local {
+        return Some((socket_file(run_dir, profile), Via::RunDir));
+    }
+    given(env).map(|p| (p, Via::Env))
 }
 
 #[cfg(test)]

@@ -20,8 +20,21 @@ pub struct IndexRow {
 
 impl IndexRow {
     pub fn parse(v: &Value) -> Result<IndexRow, String> {
-        let _ = v;
-        Err("not built".into())
+        let id = text(v, "id")?;
+        let inc = match v.get("inc") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(i) => return Err(format!("{id}: an inc that isn't one ({i})")),
+        };
+        let state = text(v, "state")?;
+        if !matches!(state.as_str(), "live" | "unsupported" | "damaged") {
+            return Err(format!("{id}: no state {state}"));
+        }
+        let rev = v.get("rev").and_then(Value::as_u64);
+        if state == "live" && (inc.is_none() || rev.is_none()) {
+            return Err(format!("{id}: live, with no inc or no rev"));
+        }
+        Ok(IndexRow { id, inc, state, rev, raw: v.clone() })
     }
 }
 
@@ -36,12 +49,22 @@ pub struct GoneRow {
 
 impl GoneRow {
     pub fn parse(v: &Value) -> Result<GoneRow, String> {
-        let _ = v;
-        Err("not built".into())
+        let id = text(v, "id")?;
+        let inc = text(v, "inc")?;
+        let at_ms = v.get("at_ms").and_then(Value::as_u64).ok_or_else(|| format!("{id}: no at_ms"))?;
+        Ok(GoneRow { id, inc, at_ms, raw: v.clone() })
     }
 
     /// Its place in the list, newest first: `(at_ms, inc)`.
     pub fn key(&self) -> (u64, &str) {
         (self.at_ms, &self.inc)
+    }
+}
+
+/// A field that must be a string, not empty.
+fn text(v: &Value, k: &str) -> Result<String, String> {
+    match v.get(k) {
+        Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+        other => Err(format!("with no {k} ({})", other.unwrap_or(&Value::Null))),
     }
 }

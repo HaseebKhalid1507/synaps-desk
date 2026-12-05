@@ -399,7 +399,7 @@ mod unix {
             let row = d.reader.row(&p03).unwrap().clone();
             let page = home.pages().join("p03/page.json");
             let bytes = fs::read(&page).unwrap();
-            fs::set_permissions(&page, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&page, fs::Permissions::from_mode(0o000)).unwrap();
             d.reader.want(&p03);
             until(&mut d, 10, "the refused read", |d, _| d.reader.held(&p03));
             let before = d.reader.counts().clone();
@@ -447,6 +447,16 @@ mod unix {
             return;
         };
         assert!(exe.is_file(), "DESK_PINNED_CARDS_EXT: {} is no file", exe.display());
+        // cards-ext's parent must be a daemon by its argv (cards' §1.3
+        // courtesy: a parent whose `/proc/<pid>/cmdline` has no `daemon`
+        // is an in-process synaps, and pages close before discovery). So
+        // the case runs in this binary again, as `pages_e1 daemon`, and
+        // that process is the parent the proof holds to.
+        if std::env::args().nth(1).as_deref() != Some("daemon") {
+            let me = std::env::current_exe().unwrap();
+            let status = Command::new(me).arg("daemon").status().unwrap();
+            std::process::exit(status.code().unwrap_or(1));
+        }
         match std::panic::catch_unwind(|| e1(&exe)) {
             Ok(run) => {
                 for l in &run.lines {

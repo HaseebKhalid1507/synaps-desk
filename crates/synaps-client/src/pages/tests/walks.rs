@@ -499,7 +499,7 @@ fn w16_a_restore_at_the_cap_is_full_and_nothing_is_stale() {
     let got = b.r.answers();
     assert!(matches!(&got[..], [(k, ActAnswer::Full { pages_max: 3, .. })] if *k == n), "{got:?}");
     assert_eq!((b.r.counts().gone_walks, b.r.gone_state()), (gw, Listing::Settled));
-    assert_eq!(b.gone_incs(), [d.clone()]);
+    assert_eq!(b.gone_incs(), std::slice::from_ref(&d));
     b.time_out();
     assert_eq!(b.sent("pages.restore"), 1, "sent again by itself");
     b.m.delete("a");
@@ -533,7 +533,9 @@ fn w17_a_walk_that_never_ends_is_dropped_at_its_budget_and_walked_again() {
         if b.r.counts().overruns > 0 {
             break;
         }
-        let gathered: Vec<String> = b.m.pages.keys().take(13).cloned().collect();
+        // The cursor: the `after` of the request the reply just made.
+        let after = b.m.log.iter().rev().find(|(_, m, _)| m == "pages.index").unwrap().2["after"].as_str().unwrap().to_string();
+        let gathered: Vec<String> = b.m.pages.keys().filter(|id| **id <= after).cloned().collect();
         for id in gathered {
             b.m.delete(&id);
             b.m.make_in(&format!("p{made:04}"), &wide);
