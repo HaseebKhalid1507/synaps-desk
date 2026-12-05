@@ -166,6 +166,15 @@ impl<V> TextRows<V> {
         self.kept.get(&id).map(|k| &k.view)
     }
 
+    /// Row `id`'s view let go: made again (from its text) when it is drawn
+    /// next. Find's way to drop a reveal it handed a view that its frame
+    /// never carried out (the kit has no other).
+    pub(crate) fn forget(&mut self, id: u64) {
+        if let Some(k) = self.kept.remove(&id) {
+            self.bytes -= k.text.len();
+        }
+    }
+
     /// Keep `view` for row `id` (its `text`), made `now`. Past [`KEEP`] views
     /// or [`KEEP_BYTES`], the views drawn longest ago go, never one drawn
     /// this frame or the last: rows below this one in the window are not
@@ -224,6 +233,16 @@ impl<V> TextRows<V> {
 }
 
 impl Views {
+    /// Item `id`'s kept view.
+    pub(crate) fn view_of(&self, id: u64) -> Option<Entity<TextViewState>> {
+        self.kept.get(&id).map(|k| k.view.0.clone())
+    }
+
+    /// The kept views, each with its item id.
+    pub(crate) fn views(&self) -> impl Iterator<Item = (&Entity<TextViewState>, u64)> {
+        self.kept.iter().map(|(&id, k)| (&k.view.0, id))
+    }
+
     /// The kept views: item id and the view's entity, sorted by id.
     #[cfg(test)]
     pub(crate) fn entities(&self) -> Vec<(u64, gpui_kit::EntityId)> {
@@ -1621,7 +1640,7 @@ pub(crate) fn cpl(column: f32, m: &Metrics) -> f32 {
 impl AppView {
     /// Row `ix`'s markdown (item `id`) in its kept view ([`TextRows`]), and
     /// the height it holds while the view's parse is pending (0 once landed).
-    fn markdown(&self, ix: usize, id: u64, text: &SharedString, m: &Metrics, cx: &mut Context<Self>) -> (TextView, Pixels) {
+    fn markdown(&self, ix: usize, item: usize, id: u64, text: &SharedString, m: &Metrics, cx: &mut Context<Self>) -> (TextView, Pixels) {
         let now = Instant::now();
         let keep = self.panes.cur.texts.borrow_mut().take(id, text);
         let kept = self.panes.cur.texts.borrow().view(id).map(|(v, _)| v.clone());
@@ -1648,6 +1667,8 @@ impl AppView {
                 v
             }
         };
+        // Its matches lit, when find has any here (or had).
+        self.find_paint_markdown(item, id, &view, cx);
         let mut rows = self.panes.cur.texts.borrow_mut();
         let wait = rows.wait(ix, id, now, |(v, _)| !v.read(cx).rendered_text().source().is_empty());
         let h = if wait { text_lines(text, rows.cpl) * m.body_line } else { 0. };
@@ -1681,7 +1702,7 @@ impl AppView {
         // view's parse is pending ([`TextRows`]).
         let (md, min_h) = match d.kind {
             Kind::User | Kind::Prose if d.kind == Kind::User || !self.plain_rows => {
-                let (v, h) = self.markdown(ix, d.id, &row.text, &m, cx);
+                let (v, h) = self.markdown(ix, d.item, d.id, &row.text, &m, cx);
                 (Some(v), h)
             }
             _ => (None, px(0.)),
@@ -1713,7 +1734,7 @@ impl AppView {
                     .line_height(px(m.body_line))
                     .text_color(p.ink)
                     .min_h(min_h)
-                    .children(md.map(|v| v.style(cx.global::<theme::Scheme>().user_text.clone())))
+                    .children(md.map(|v| self.find_catch(d.id, v.style(cx.global::<theme::Scheme>().user_text.clone()))))
                     // Its images (pasted, attached), under its words.
                     .children(row.images.as_ref().map(|s| {
                         let max_w = lay.column - 2. * m.pad_x;
@@ -1728,8 +1749,8 @@ impl AppView {
             Kind::Prose => {
                 let body = div().w_full().min_h(min_h).text_px(m.body).line_height(px(m.body_line)).text_color(p.prose);
                 match md {
-                    Some(v) => body.child(v).into_any_element(),
-                    None => body.child(row.text.clone()).into_any_element(),
+                    Some(v) => body.child(self.find_catch(d.id, v)).into_any_element(),
+                    None => body.child(self.find_lit(d.id, crate::find::Slot::Body, row.text.clone(), &p)).into_any_element(),
                 }
             }
             Kind::Note if item.kind == ItemKind::Output => self.render_output(item, row, &p, &m, cx),
@@ -1739,7 +1760,12 @@ impl AppView {
             },
             Kind::Note => {
                 let color = if item.kind == ItemKind::Error { p.err } else { p.dim };
-                mono(row.text.clone(), m.meta, color).w_full().whitespace_normal().into_any_element()
+                let marks = self.find_marks(d.id, crate::find::Slot::Body);
+                let spot = Some(&self.panes.cur.search.spot);
+                crate::find_view::mono_lit(row.text.clone(), &marks, m.meta, color, &p, spot)
+                    .w_full()
+                    .whitespace_normal()
+                    .into_any_element()
             }
             Kind::Summary { open, .. } => self.render_summary(d, open, &p, &m, cx),
             Kind::Work => self.render_work(item, row, d.id, &p, &m, lay, cx),
@@ -2029,9 +2055,11 @@ impl Geo {
 /// folder gives way first; its file's name then middle-ellipsizes (its
 /// start and extension stay), never cut. Its flex basis is the name's own
 /// width, so the row's facts give way before the name ([`target_line`]).
-fn target_el(card: &Card, arg: &SharedString, quiet: bool, id: u64, p: &Palette, m: &Metrics) -> Div {
+fn target_el(card: &Card, arg: &SharedString, quiet: bool, id: u64, p: &Palette, m: &Metrics, find: &Lit) -> Div {
     let text = if card.target.is_empty() { arg.clone() } else { card.target.clone() };
-    let lit = if quiet { p.dim_t } else { p.prose_t };
+    let (marks, spot) = find;
+    let lit = |t: SharedString, r: std::ops::Range<usize>| crate::find_view::lit_at(t, &crate::find_view::slice(marks, r), p, Some(spot));
+    let lit_c = if quiet { p.dim_t } else { p.prose_t };
     match &card.path {
         Some((dir, base)) => {
             // The name's width, a little over (the facts wrap away early
@@ -2054,7 +2082,7 @@ fn target_el(card: &Card, arg: &SharedString, quiet: bool, id: u64, p: &Palette,
                         .text_ellipsis()
                         .text_color(p.dim_t)
                         .debug_selector(move || format!("tool-dir {id}"))
-                        .child(dir.clone()),
+                        .child(lit(dir.clone(), 0..dir.len())),
                 )
                 // As wide as the name, the target at most: the folder
                 // shrinks alone while it can.
@@ -2064,14 +2092,21 @@ fn target_el(card: &Card, arg: &SharedString, quiet: bool, id: u64, p: &Palette,
                         .max_w_full()
                         .overflow_hidden()
                         .text_ellipsis_middle()
-                        .text_color(lit)
+                        .text_color(lit_c)
                         .debug_selector(move || t)
-                        .child(base.clone()),
+                        .child(lit(base.clone(), dir.len()..dir.len() + base.len())),
                 )
         }
-        None => div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(lit).child(text),
+        None => {
+            let n = text.len();
+            div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(lit_c).child(lit(text, 0..n))
+        }
     }
 }
+
+/// A slot's matches as drawn, and where the current one's line is
+/// reported ([`crate::find_view::lit_at`]).
+pub(crate) type Lit<'a> = (Vec<(std::ops::Range<usize>, bool)>, &'a crate::find_view::Spot);
 
 /// A path row's target and its facts on one line that wraps: the facts
 /// come after the target only while its file's name fits whole beside
@@ -2311,7 +2346,8 @@ impl AppView {
                 .text_color(p.think)
                 .child(row.arg.clone())
         } else {
-            target_el(&row.card, &row.arg, matches!(st, Some(ToolStatus::Cancelled | ToolStatus::Denied)), id, p, m)
+            let find = (self.find_marks(id, crate::find::Slot::Title), &self.panes.cur.search.spot);
+            target_el(&row.card, &row.arg, matches!(st, Some(ToolStatus::Cancelled | ToolStatus::Denied)), id, p, m, &find)
         };
         // The call a prompt waits on ([`waiting_call`]).
         let waiting = !think
@@ -2507,11 +2543,11 @@ impl AppView {
                     .text_px(m.think)
                     .line_height(px(m.think_line))
                     .text_color(p.think)
-                    .child(row.text.clone())
+                    .child(self.find_lit(id, crate::find::Slot::Body, row.text.clone(), p))
                     .into_any_element()
             } else {
                 let failed = matches!(st, Some(ToolStatus::Failed | ToolStatus::Denied));
-                well(row, failed, id, &streamed, p, m).into_any_element()
+                well(row, failed, id, &streamed, p, m, self.find_well(id, item, p, m)).into_any_element()
             }
         });
         let body = body.map(|b| revealed(b, reveal, sink).debug_selector(move || format!("reveal {id}")));
@@ -2609,11 +2645,16 @@ impl AppView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_px(m.label)
                     .text_color(p.prose_t)
-                    .child(v.name.clone()),
+                    .child(self.find_lit(key, crate::find::Slot::Name, v.name.clone(), p)),
             )
             // The task quiet, the name in its hue (noir; nord's name and
             // `arg` were one blue).
-            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_color(p.dim_t).child(task));
+            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_color(p.dim_t).child(self.find_lit(
+                key,
+                crate::find::Slot::Task,
+                task,
+                p,
+            )));
         // The state's word only when it is not going well (C10).
         let warn = matches!(family, Family::Err | Family::Warn);
         let tick = if running { &v.tick_bare } else { &None };
@@ -2690,7 +2731,7 @@ impl AppView {
                     .line_height(px(m.think_line))
                     .whitespace_normal()
                     .text_color(if err { p.err } else { p.prose_t })
-                    .child(text)
+                    .child(self.find_lit(key, crate::find::Slot::Result, text, p))
                     .into_any_element(),
             ))
         } else {
@@ -2761,6 +2802,12 @@ impl AppView {
         let id = item.id;
         let (name, body) = row.text.split_once('\n').unwrap_or((&row.text, ""));
         let lines: Vec<&str> = body.lines().collect();
+        // Find's matches, by each line's place in the text.
+        let marks = self.find_marks(id, crate::find::Slot::Body);
+        let spot = &self.panes.cur.search.spot;
+        let lit =
+            |t: SharedString, r: std::ops::Range<usize>| crate::find_view::lit_at(t, &crate::find_view::slice(&marks, r), p, Some(spot));
+        let at = |l: &str| l.as_ptr() as usize - row.text.as_ptr() as usize;
         let long = output_folds(lines.len());
         let open = !long || self.panes.cur.toggled.contains(&id);
         let shown = if open { lines.len() } else { OUTPUT_LINES };
@@ -2786,13 +2833,16 @@ impl AppView {
             .text_px(m.meta)
             .text_color(p.dim_o)
             .whitespace_nowrap()
-            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(name.to_string())))
+            .child(
+                div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(lit(SharedString::from(name.to_string()), 0..name.len())),
+            )
             .child(div().flex_none().child(count));
         let head = if long { toggle(head, cx) } else { head };
         let mut col = v_flex().px(px(inset)).py(px(pad)).text_color(p.res);
         for l in &lines[..shown] {
             // A line's own indent kept (the daemon aligns its columns).
-            col = col.child(div().w_full().min_h(px(m.mono_line)).whitespace_normal().child(SharedString::from(l.to_string())));
+            let line = lit(SharedString::from(l.to_string()), at(l)..at(l) + l.len());
+            col = col.child(div().w_full().min_h(px(m.mono_line)).whitespace_normal().child(line));
         }
         let more = (long && !open).then(|| {
             toggle(div().id(("output-more", id as usize)), cx)
@@ -2853,7 +2903,15 @@ pub(crate) fn revealed(body: AnyElement, shown: Option<f32>, sink: std::rc::Rc<s
         })
 }
 
-fn well(row: &RowCache, failed: bool, id: u64, streamed: &[(usize, f32, f32, Rc<Cell<f32>>)], p: &Palette, m: &Metrics) -> Div {
+fn well(
+    row: &RowCache,
+    failed: bool,
+    id: u64,
+    streamed: &[(usize, f32, f32, Rc<Cell<f32>>)],
+    p: &Palette,
+    m: &Metrics,
+    mut find: crate::find_view::WellMarks<'_>,
+) -> Div {
     let g = crate::cards::Geo::of(m);
     let inset = (10. * m.r).round();
     let cw = m.mono * 0.6;
@@ -2871,10 +2929,12 @@ fn well(row: &RowCache, failed: bool, id: u64, streamed: &[(usize, f32, f32, Rc<
     let pad = (6. * m.r).round();
     let more_el = |t: SharedString| div().px(px(inset)).pt(px(2.)).font_family(fonts::SANS).text_px(m.meta).text_color(p.dim_o).child(t);
     let more = |n: usize| more_el(format!("{n} more lines").into());
+    // Find's: the call's input, on top while it holds the current match.
+    let col = col.children(find.input.take());
     match (&row.preview, &row.card.numbered) {
         (Some(pv), _) => {
             let mut lines = v_flex().py(px(pad));
-            for l in &pv.lines {
+            for (k, l) in pv.lines.iter().enumerate() {
                 let (sign, fg, sign_fg, bg) = match l.kind {
                     LineKind::Add => ("+", p.ink, p.ok_o, Some(p.add_bg)),
                     LineKind::Del => ("−", p.ink, p.err_o, Some(p.del_bg)),
@@ -2890,14 +2950,16 @@ fn well(row: &RowCache, failed: bool, id: u64, streamed: &[(usize, f32, f32, Rc<
                         .child(div().w(px(18.)).flex_none().flex().justify_center().text_color(sign_fg).child(sign))
                         .child(div().w(px(text_w(l.indent as usize, cw))).flex_none())
                         // `SharedString` from the line's `Arc<str>`: no copy per frame.
-                        .child(div().flex_1().min_w_0().text_color(fg).whitespace_normal().child(SharedString::from(&l.text))),
+                        .child(
+                            div().flex_1().min_w_0().text_color(fg).whitespace_normal().child(find.line(k, SharedString::from(&l.text))),
+                        ),
                 );
             }
             col.child(lines.when(pv.more > 0, |d| d.child(more(pv.more))))
         }
         (None, Some(numbered)) if !failed => {
             let mut lines = v_flex().py(px(pad));
-            for (n, indent, text) in numbered.iter() {
+            for (k, (n, indent, text)) in numbered.iter().enumerate() {
                 lines = lines.child(
                     h_flex()
                         .w_full()
@@ -2905,7 +2967,7 @@ fn well(row: &RowCache, failed: bool, id: u64, streamed: &[(usize, f32, f32, Rc<
                         .items_start()
                         .child(div().w(px(30.)).flex_none().flex().justify_end().text_color(p.dim_o).child(n.clone()))
                         .child(div().w(px(text_w(2 + *indent as usize, cw))).flex_none())
-                        .child(div().flex_1().min_w_0().whitespace_normal().child(text.clone())),
+                        .child(div().flex_1().min_w_0().whitespace_normal().child(find.line(k, text.clone()))),
                 );
             }
             let cut = row.card.more.clone().map(|t| SharedString::from(t.trim_start_matches("… ").to_string()));
@@ -2919,8 +2981,9 @@ fn well(row: &RowCache, failed: bool, id: u64, streamed: &[(usize, f32, f32, Rc<
             // it never pops to its wraps when it retires (#26 L6).
             let line = (19. * m.r).round();
             let lines = row.result.lines().enumerate().map(|(i, l)| {
-                let text =
-                    div().w_full().flex_shrink_0().child(SharedString::from(if l.is_empty() { " ".to_string() } else { l.to_string() }));
+                let at = l.as_ptr() as usize - row.result.as_ptr() as usize;
+                let shown = SharedString::from(if l.is_empty() { " ".to_string() } else { l.to_string() });
+                let text = div().w_full().flex_shrink_0().child(find.out(shown, Some(at..at + l.len())));
                 match streamed.iter().find(|s| s.0 == i) {
                     Some((_, clip, k, sink)) => {
                         let (h, sink) = (sink.get(), sink.clone());
@@ -2959,7 +3022,7 @@ fn well(row: &RowCache, failed: bool, id: u64, streamed: &[(usize, f32, f32, Rc<
                 .py(px(pad))
                 .whitespace_normal()
                 .text_color(if failed { p.err_o } else { p.res })
-                .child(row.result.clone())
+                .child(find.out(row.result.clone(), None))
                 .when(row.result_more > 0, |d| d.child(more(row.result_more))),
         ),
     }

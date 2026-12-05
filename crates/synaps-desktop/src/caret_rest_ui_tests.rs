@@ -313,6 +313,21 @@ fn the_palettes_caret_rests_then_wakes(cx: &mut TestAppContext) {
     blinks_then_rests(cx, w, &view, Wake::Edit, 0, "the palette, a key");
 }
 
+/// Find's bar (Ctrl+F, Cmd+F on macOS): opened (the frame more a focus
+/// draws, as the palette's), a key typed (its first match shown: the
+/// list's scroll to it lands a frame after the key's; then nothing more).
+#[gpui_kit::test]
+fn the_find_bars_caret_rests_then_wakes(cx: &mut TestAppContext) {
+    let (w, view, _events) = plain(cx);
+    at_rest(cx, w, &view);
+    press(cx, w, crate::find_view::find_key(cfg!(target_os = "macos")));
+    let field = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the bar's field");
+    assert!(keys(cx, w, &field), "the bar has the keys");
+    blinks_then_rests(cx, w, &view, Wake::Focus, 1, "find's bar, opened");
+    type_in(cx, w, "relay");
+    blinks_then_rests(cx, w, &view, Wake::Edit, 1, "find's bar, a key");
+}
+
 /// The rename row: F2, a key typed.
 #[gpui_kit::test]
 fn the_rename_rows_caret_rests_then_wakes(cx: &mut TestAppContext) {
@@ -613,6 +628,8 @@ const FIELDS: &[(&str, &str, &str, usize, Shown)] = &[
         Shown::By(&["a_drafts_step_label_caret_rests_then_wakes", "a_drafts_note_title_caret_rests_then_wakes"]),
     ),
     ("draft_view.rs", "render_draft", "Textarea::new(", 1, Shown::By(&["a_drafts_note_text_caret_rests_then_wakes"])),
+    ("find_view.rs", "find_bar", "Input::new(", 1, Shown::By(&["the_find_bars_caret_rests_then_wakes"])),
+    ("find_view.rs", "find_open_here", "InputState::new(", 1, Shown::By(&["the_find_bars_caret_rests_then_wakes"])),
     ("palette.rs", "render_palette", "Input::new(", 1, Shown::By(&["the_palettes_caret_rests_then_wakes"])),
     (
         "settings_editor.rs",

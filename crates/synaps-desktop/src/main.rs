@@ -77,6 +77,10 @@ mod drafts;
 mod events;
 mod favourites;
 mod files;
+mod find;
+#[cfg(all(test, feature = "stills"))]
+mod find_stills;
+mod find_view;
 mod fit;
 mod fonts;
 mod forms;
