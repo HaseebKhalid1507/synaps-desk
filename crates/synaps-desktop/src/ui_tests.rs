@@ -6343,7 +6343,8 @@ fn rail_reorder_flips_moved_rows_only(cx: &mut TestAppContext) {
 /// though the beat layer paints those glyphs after the rows: in GPUI's
 /// composite, no quad of a passed row's glyph is drawn over the lead's
 /// ground where they meet. A running lead's own glyph is drawn over its
-/// ground, where its row is, every frame it slides. Lock and Phosphor.
+/// ground, where its row is, every frame it slides. Lock, Phosphor and
+/// Trace.
 fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate::spinner::SpinnerStyle, lead_runs: bool) {
     use crate::beat::scene::{self, Rect, meet, rect, same, within};
     crate::spinner::set_style(style);
@@ -6396,9 +6397,12 @@ fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate:
         .unwrap_or_else(|| panic!("{style:?}: row {k0:x}'s glyph on the layer"));
     let off = (f32::from(site.origin.x) - r0[0], f32::from(site.origin.y) - r0[1]);
     let glyph_box = |r: Rect| [r[0] + off.0, r[1] + off.1, r[0] + off.0 + 10., r[1] + off.1 + 10.];
-    // A glyph's quads (the layer paints its whole pose), with what shows.
+    // A glyph's quads (the layer paints its whole pose), with what shows:
+    // those in its box, or `SLACK` around it.
+    const SLACK: f32 = 3.;
+    let grow = |r: Rect, by: f32| [r[0] - by, r[1] - by, r[2] + by, r[3] + by];
     let glyph = |quads: &[scene::Painted], r: Rect| {
-        quads.iter().filter(|q| within(q.bounds, glyph_box(r), 3.)).filter_map(|q| q.shown.map(|s| (q.rank, s))).collect::<Vec<_>>()
+        quads.iter().filter(|q| within(q.bounds, glyph_box(r), SLACK)).filter_map(|q| q.shown.map(|s| (q.rank, s))).collect::<Vec<_>>()
     };
     assert!(!glyph(&scene::quads(cx, w), r0).is_empty(), "{style:?}: a running row's glyph drawn before the slide");
     view.update(cx, |v, cx| {
@@ -6428,9 +6432,15 @@ fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate:
             .unwrap_or_else(|| panic!("{style:?}, step {step}: the lead's ground at {lr:?}"));
         let over = ground.shown.expect("the lead's ground shows");
         // The lead's own glyph is drawn over its ground: a passed row's is
-        // told from it only where the two are apart.
-        let own_box = glyph_box(lr);
-        let apart = |r: Rect| meet([r[0] - 4., r[1] - 4., r[2] + 4., r[3] + 4.], own_box).is_none();
+        // told from it only where the two are apart, what is told as the
+        // passed row's (`SLACK` around its box) clear of where the lead's
+        // own paints: its reach, half its box again around it
+        // (motion::Site::reach). Trace's track is 14 px square on the 10 px
+        // box, 2 px past it: its corner was told as the glyph of a passed
+        // row 4 px off (CI on #159 and #164, at the grid phase the window's
+        // build time set: whether the comet was in that corner then).
+        let own = grow(glyph_box(lr), 5.);
+        let apart = |r: Rect| meet(grow(r, SLACK), own).is_none();
         for &k in &others {
             let Some(r) = row(cx, k) else { continue };
             if !meet(glyph_box(r), over).is_some_and(|m| scene::area(m) >= 9.) || !apart(glyph_box(r)) {
