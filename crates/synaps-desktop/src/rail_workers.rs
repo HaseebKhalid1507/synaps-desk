@@ -297,6 +297,7 @@ impl Ledger {
         self.rev += 1;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn runs(&self) -> &[Run] {
         &self.runs
     }
@@ -317,10 +318,17 @@ impl Ledger {
     /// drawn, [`Subagents::elapsed`]); a redraw reads what was built.
     pub(crate) fn view(&self, subagents: &Subagents, attached: bool) -> Arc<View> {
         let mut m = self.memo.borrow_mut();
-        m.looks += 1;
-        m.builds += 1;
-        m.view = Arc::new(View::of(self, &current(subagents, attached)));
-        m.key = Some((self.rev, subagents.revision(), attached));
+        let key = (self.rev, subagents.revision(), attached);
+        if m.key != Some(key) {
+            m.looks += 1;
+            let now = current(subagents, attached);
+            if m.key.is_none_or(|k| k.0 != self.rev) || now != m.now {
+                m.builds += 1;
+                m.view = Arc::new(View::of(self, &now));
+                m.now = now;
+            }
+            m.key = Some(key);
+        }
         m.view.clone()
     }
 
@@ -499,88 +507,135 @@ impl View {
 /// listed as if it said nothing. Linear in the runs and workers, bar the
 /// groups' sort.
 pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
-    let runs = ledger.runs();
-    let mut all: Vec<(Entry, (u8, u64))> = Vec::new();
-    for r in runs {
-        let newest = !runs.iter().any(|o| o.handle == r.handle && o.order > r.order);
-        let current = now.iter().find(|c| newest && c.id == r.id && !c.running() && c.name == r.name);
-        let e = Entry {
-            handle: r.handle.clone(),
-            id: r.id,
-            event: r.event.clone(),
-            name: r.name.clone(),
-            live: r.end.liveness(),
-            secs: r.secs,
-            usage: r.usage,
-            running: false,
-            opens: current.map(Opens::of),
-        };
-        all.push((e, (0, r.order)));
+    let runs = &ledger.runs;
+    let by_event: HashMap<&str, &Current> = now.iter().filter_map(|c| Some((c.event.as_deref()?, c))).collect();
+    // Each entry, its rank (running, then ended with no run, then the runs
+    // by when they were heard), its worker's call and the run it continues
+    // (the call that resumed, else the handle).
+    struct Item<'a> {
+        e: Entry,
+        rank: (u8, u64),
+        key: Option<&'a str>,
+        resumes: Option<&'a str>,
+        from: Option<String>,
     }
-    for c in now {
-        let handle = format!("sa_{}", c.id);
-        let stands = if c.running() {
-            runs.iter().any(|r| r.handle == handle && r.live)
-        } else {
-            c.live != Liveness::Cancelled
-                || ledger.cleared.contains(&ident(c.key.as_deref(), c.id))
-                || runs.iter().any(|r| r.handle == handle && r.name == c.name)
-        };
-        if stands {
+    let mut items: Vec<Item> = Vec::with_capacity(runs.len() + now.len());
+    for r in runs {
+        let c = by_event.get(r.event.as_str()).copied();
+        items.push(Item {
+            e: Entry {
+                handle: r.handle.clone(),
+                id: r.id,
+                event: r.event.clone(),
+                name: r.name.clone(),
+                live: r.end.liveness(),
+                secs: r.secs,
+                usage: r.usage,
+                running: false,
+                opens: c.map(Opens::of),
+            },
+            rank: (0, r.order),
+            key: c.and_then(|c| c.key.as_deref()),
+            resumes: c.and_then(|c| c.resumes.as_deref()),
+            from: r.resumed_from.clone(),
+        });
+    }
+    for (i, c) in now.iter().enumerate() {
+        // Its completion heard: that run (or out of reach), never twice.
+        if c.event.is_some() {
             continue;
         }
-        let e = Entry {
-            handle,
-            id: c.id,
-            event: String::new(),
-            name: c.name.clone(),
-            live: c.live,
-            secs: c.secs,
-            usage: None,
-            running: c.running(),
-            opens: Some(Opens::of(c)),
-        };
-        all.push((e, (if c.running() { 2 } else { 1 }, c.id)));
-    }
-    let n = all.len();
-    let mut up: Vec<usize> = (0..n).collect();
-    fn root(up: &mut [usize], mut i: usize) -> usize {
-        while up[i] != i {
-            up[i] = up[up[i]];
-            i = up[i];
+        let listed = c.running() || (c.live == Liveness::Cancelled && !ledger.cleared.contains(&ident(c.key.as_deref(), c.id)));
+        if !listed {
+            continue;
         }
-        i
+        items.push(Item {
+            e: Entry {
+                handle: format!("sa_{}", c.id),
+                id: c.id,
+                event: String::new(),
+                name: c.name.clone(),
+                live: c.live,
+                secs: c.secs,
+                usage: None,
+                running: c.running(),
+                opens: Some(Opens::of(c)),
+            },
+            rank: (if c.running() { 2 } else { 1 }, i as u64),
+            key: c.key.as_deref(),
+            resumes: c.resumes.as_deref(),
+            from: c.from.map(|f| format!("sa_{f}")),
+        });
     }
-    let latest = |handle: &str, before: Option<u64>| {
-        (0..runs.len()).filter(|&j| runs[j].handle == handle && before.is_none_or(|b| runs[j].order < b)).max_by_key(|&j| runs[j].order)
-    };
+    let n = items.len();
+    // The run each continues: the one its resume's call found, else of its
+    // handle the latest heard before it, the list's worker under it with no
+    // run, the latest heard.
+    let by_key: HashMap<&str, usize> = items.iter().enumerate().filter_map(|(i, it)| Some((it.key?, i))).collect();
+    let mut by_handle: HashMap<&str, (Vec<usize>, Option<usize>)> = HashMap::new();
+    for (i, it) in items.iter().enumerate() {
+        let h = by_handle.entry(it.e.handle.as_str()).or_default();
+        if it.rank.0 == 0 { h.0.push(i) } else { h.1 = Some(i) }
+    }
+    let pred: Vec<Option<usize>> = (0..n)
+        .map(|i| {
+            let it = &items[i];
+            if let Some(j) = it.resumes.and_then(|k| by_key.get(k)).copied().filter(|&j| j != i) {
+                return Some(j);
+            }
+            let (heard, unheard) = by_handle.get(it.from.as_deref()?)?;
+            let before = if it.rank.0 == 0 { heard.partition_point(|&j| items[j].rank.1 < it.rank.1) } else { 0 };
+            (before > 0)
+                .then(|| heard[before - 1])
+                .or(unheard.filter(|&j| j != i))
+                .or_else(|| heard.iter().rev().copied().find(|&j| j != i))
+        })
+        .collect();
+    // Each entry's first run and how far it is from it, each walk stopping
+    // at one known (a loop's last is a first): linear.
+    const UNKNOWN: usize = usize::MAX;
+    const WALKING: usize = usize::MAX - 1;
+    let (mut root, mut depth) = (vec![UNKNOWN; n], vec![0usize; n]);
+    let mut path = Vec::new();
     for i in 0..n {
-        let from = if i < runs.len() {
-            let r = &runs[i];
-            r.resumed_from.as_deref().and_then(|h| latest(h, Some(r.order)).or_else(|| latest(h, None).filter(|&j| j != i)))
-        } else {
-            now.iter().find(|c| c.id == all[i].0.id).and_then(|c| c.from).and_then(|f| latest(&format!("sa_{f}"), None))
+        let mut j = i;
+        let (r, mut d) = loop {
+            if root[j] < WALKING {
+                break (root[j], depth[j]);
+            }
+            let first = root[j] == WALKING || pred[j].is_none();
+            if !first {
+                root[j] = WALKING;
+                path.push(j);
+                j = pred[j].expect("checked");
+                continue;
+            }
+            // A first run: `j` (no run before it), or a loop's last walked.
+            let f = if root[j] == WALKING { path.pop().expect("walked") } else { j };
+            root[f] = f;
+            depth[f] = 0;
+            break (f, 0);
         };
-        if let Some(j) = from {
-            let (a, b) = (root(&mut up, i), root(&mut up, j));
-            up[a] = b;
+        while let Some(k) = path.pop() {
+            d += 1;
+            root[k] = r;
+            depth[k] = d;
         }
     }
-    let mut by_root: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..n {
-        let r = root(&mut up, i);
-        by_root.entry(r).or_default().push(i);
+    let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, &r) in root.iter().enumerate() {
+        members.entry(r).or_default().push(i);
     }
-    let mut out: Vec<((u8, u64), Group)> = by_root
-        .into_values()
-        .map(|mut members| {
-            members.sort_by_key(|&i| std::cmp::Reverse(all[i].1));
-            let sum = Sum::of(members.iter().map(|&i| (all[i].0.usage.as_ref(), all[i].0.secs, all[i].0.running)));
-            let running: Vec<u64> = members.iter().filter(|&&i| all[i].0.running).map(|&i| all[i].0.id).collect();
-            let last = &all[*members.last().expect("a run")].0;
-            let key = format!("{}:{}", last.handle, last.event);
-            let rank = all[members[0]].1;
-            (rank, Group { entries: members.into_iter().map(|i| all[i].0.clone()).collect(), sum, key, running })
+    let mut out: Vec<((bool, (u8, u64)), Group)> = members
+        .into_iter()
+        .map(|(r, mut m)| {
+            // Newest first: the furthest from the first run, then the latest.
+            m.sort_by_key(|&i| std::cmp::Reverse((depth[i], items[i].rank)));
+            let sum = Sum::of(m.iter().map(|&i| (items[i].e.usage.as_ref(), items[i].e.secs, items[i].e.running)));
+            let running: Vec<u64> = m.iter().filter(|&&i| items[i].e.running).map(|&i| items[i].e.id).collect();
+            let key = format!("{}:{}", items[r].e.handle, items[r].e.event);
+            let rank = (!running.is_empty(), items[m[0]].rank);
+            (rank, Group { entries: m.into_iter().map(|i| items[i].e.clone()).collect(), sum, key, running })
         })
         .collect();
     out.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
@@ -667,8 +722,20 @@ pub(crate) struct ChainText {
 pub(crate) fn chain_text(s: &Sum) -> ChainText {
     let reported = s.priced + s.unpriced > 0;
     let cost = cost_text(reported.then_some(&s.usage));
-    let cost = if s.priced > 0 && s.unpriced > 0 { format!("≥{cost}") } else { cost };
-    ChainText { cost, tokens_at_least: false, missing: None }
+    let partial = s.unpriced + s.unreported + s.running > 0;
+    let cost = if s.priced > 0 && partial { format!("≥{cost}") } else { cost };
+    let mut missing = Vec::new();
+    if s.unreported > 0 {
+        missing.push(format!("{} not reported", s.unreported));
+    }
+    if s.running > 0 {
+        missing.push(format!("{} running", s.running));
+    }
+    ChainText {
+        cost,
+        tokens_at_least: reported && s.unreported + s.running > 0,
+        missing: (!missing.is_empty()).then(|| missing.join(" · ")),
+    }
 }
 
 /// Groups shown before `+N more`; each `+N more` shows [`PAGE`] more.
@@ -693,12 +760,12 @@ pub(crate) struct Ui {
 impl Ui {
     /// How many of `n` groups are shown.
     pub(crate) fn shown(&self, n: usize) -> usize {
-        if self.more > 0 { n } else { n.min(SHOWN) }
+        n.min(SHOWN + self.more * PAGE)
     }
 
     /// How many runs of chain `key` (of `n`) are shown: `None`, folded.
     pub(crate) fn links(&self, key: &str, n: usize) -> Option<usize> {
-        self.open.get(key).map(|_| n)
+        self.open.get(key).map(|pages| n.min(pages * LINKS))
     }
 }
 

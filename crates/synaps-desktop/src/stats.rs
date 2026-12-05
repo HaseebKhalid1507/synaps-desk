@@ -259,7 +259,7 @@ impl Stats {
         let journal = a.conversation.header.get("id").and_then(Value::as_str).unwrap_or(&a.meta.journal_id).to_string();
         let mut workers = std::mem::take(&mut self.workers);
         let known = same && !journal.is_empty() && !self.journal.is_empty();
-        if !(known && journal == self.journal) || !journal.is_empty() || journal.is_empty() {
+        if !(known && journal == self.journal) {
             let last: Vec<String> = subagents.background().map(|b| crate::rail_workers::ident(b.key.map(|k| &**k), b.id)).collect();
             workers = crate::rail_workers::Ledger::default();
             if known {
