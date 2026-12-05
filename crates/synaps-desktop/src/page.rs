@@ -243,6 +243,10 @@ pub(crate) struct PortSample {
 /// What a page's views keep between frames and count: the gate's meters.
 pub(crate) struct Gate {
     fx: Rc<Motion>,
+    /// The page's window (the measuring harness counts its views' renders
+    /// by window: tests, `--features measure`).
+    #[cfg_attr(not(all(test, feature = "measure")), allow(dead_code))]
+    window: WindowId,
     renders: RefCell<HashMap<Which, u64>>,
     /// Each view's draws: the window's frame, the view, the phase.
     visits: RefCell<Vec<(u64, Which, Phase)>>,
@@ -279,9 +283,10 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    fn new(fx: Rc<Motion>) -> Self {
+    fn new(fx: Rc<Motion>, window: WindowId) -> Self {
         Gate {
             fx,
+            window,
             renders: RefCell::default(),
             visits: RefCell::default(),
             rounds: RefCell::default(),
@@ -312,6 +317,8 @@ impl Gate {
 
     fn rendered(&self, w: Which) {
         *self.renders.borrow_mut().entry(w).or_default() += 1;
+        #[cfg(all(test, feature = "measure"))]
+        crate::measure::rendered_in(self.window, crate::measure::What::Page);
     }
 
     /// The deferred round view `w` was last prepainted in.
@@ -552,7 +559,7 @@ const PAGE_TABS: isize = 1 << 20;
 impl Page {
     /// A stand-in page of `blocks` blocks (at most [`BLOCKS`]).
     pub(crate) fn make(fx: Rc<Motion>, blocks: usize, window: &mut Window, cx: &mut App) -> Entity<Page> {
-        let gate = Rc::new(Gate::new(fx));
+        let gate = Rc::new(Gate::new(fx, window.window_handle().window_id()));
         // The head's button first in the page's Tab order (its group, [`body`]),
         // though the head is drawn after the grid.
         let head = cx.new(|cx| Head { gate: gate.clone(), line: 0, button: cx.focus_handle().tab_stop(true).tab_index(-1) });
@@ -809,11 +816,17 @@ impl Element for Port {
         let t = Instant::now();
         window.with_content_mask(Some(*mask), |window| el.paint(window, cx));
         let gate = self.page.read(cx).gate.clone();
-        gate.samples.borrow_mut().push(PortSample {
+        let sample = PortSample {
             total_ns: *pre + t.elapsed().as_nanos() as u64,
             views_ns: gate.views_ns.get(),
             rendered: gate.all_renders() != *before,
-        });
+        };
+        gate.samples.borrow_mut().push(sample);
+        #[cfg(all(test, feature = "measure"))]
+        crate::measure::port(
+            window,
+            crate::measure::PortDraw { total_ns: sample.total_ns, views_ns: sample.views_ns, rendered: sample.rendered },
+        );
     }
 }
 
@@ -1168,89 +1181,5 @@ impl Render for Popup {
             .flex_col()
             .p(px(6.))
             .children((0..self.rows).map(|r| text(format!("option {r}"))))
-    }
-}
-
-// Tests: the app's view's render, layout and prepaint, each frame it
-// rendered (ns; agent pages' I5), while I5 holds a record here (`None`:
-// nothing kept, so no other test's heap grows by a frame's sample).
-#[cfg(test)]
-thread_local! {
-    pub(crate) static APP_NS: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
-}
-
-/// Tests: `child`'s prepaint timed into [`APP_NS`] when `drew` moved across it.
-#[cfg(test)]
-pub(crate) fn stopwatch(child: AnyElement, drew: impl Fn() -> u64 + 'static) -> AnyElement {
-    Stopwatch { child, drew: Box::new(drew) }.into_any_element()
-}
-
-#[cfg(test)]
-struct Stopwatch {
-    child: AnyElement,
-    drew: Box<dyn Fn() -> u64>,
-}
-
-#[cfg(test)]
-impl IntoElement for Stopwatch {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-#[cfg(test)]
-impl Element for Stopwatch {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.child.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let before = (self.drew)();
-        let t = Instant::now();
-        self.child.prepaint(window, cx);
-        let ns = t.elapsed().as_nanos() as u64;
-        if (self.drew)() != before {
-            APP_NS.with(|v| v.borrow_mut().as_mut().map(|v| v.push(ns)));
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.child.paint(window, cx);
     }
 }

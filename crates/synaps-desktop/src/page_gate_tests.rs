@@ -792,9 +792,9 @@ fn reuse_samples(gate: &pages::Gate, from: usize) -> (Vec<u64>, Vec<u64>) {
 
 /// I5: the root's added work with the page on screen, in frames where
 /// nothing of it changed (the app's own frames): the port's build,
-/// layout, prepaint and paint, its views' copies apart. And the app's own
-/// render with the page in the pane against the same window with Usage
-/// there. Printed; both variants.
+/// layout, prepaint and paint, its views' copies apart. Printed; both
+/// variants. (I5's AppView row, the page against Usage, is step 2's `i5`
+/// drive: the app's element, window by window.)
 #[gpui_kit::test]
 #[ignore]
 fn i5_the_ports_work(cx: &mut TestAppContext) {
@@ -804,35 +804,14 @@ fn i5_the_ports_work(cx: &mut TestAppContext) {
         warm(cx, &p);
         let gate = p.gate(cx);
         let from = gate.samples.borrow().len();
-        crate::page::APP_NS.with(|v| *v.borrow_mut() = Some(Vec::new()));
         for _ in 0..1000 {
             app_frame(cx, p.view());
         }
-        let with_page = spread(crate::page::APP_NS.with(|v| v.borrow_mut().take().unwrap_or_default()));
         let (own, total) = reuse_samples(&gate, from);
         let (o50, o99, omax, n) = spread(own);
         let (t50, t99, tmax, _) = spread(total);
         println!(
             "i5_port (block ports {ports}): own work p50 {o50:.4} p99 {o99:.4} max {omax:.4} ms; with its views' copies p50 {t50:.4} p99 {t99:.4} max {tmax:.4} ms; over {n} reuse frames"
-        );
-        press(cx, p.w(), crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1);
-        assert_eq!(p.view().read_with(cx, |v, _| v.model.tabs.view()), Some(Kind::Usage), "Usage in the pane");
-        warm(cx, &p);
-        crate::page::APP_NS.with(|v| *v.borrow_mut() = Some(Vec::new()));
-        for _ in 0..1000 {
-            app_frame(cx, p.view());
-        }
-        let with_usage = spread(crate::page::APP_NS.with(|v| v.borrow_mut().take().unwrap_or_default()));
-        println!(
-            "i5_app (block ports {ports}): own render+layout+prepaint with the page p50 {:.4} p99 {:.4} max {:.4} ms; with Usage p50 {:.4} p99 {:.4} max {:.4} ms; difference p50 {:+.4} p99 {:+.4} ms",
-            with_page.0,
-            with_page.1,
-            with_page.2,
-            with_usage.0,
-            with_usage.1,
-            with_usage.2,
-            with_page.0 - with_usage.0,
-            with_page.1 - with_usage.1
         );
         close(cx, p);
     }
@@ -1072,133 +1051,26 @@ fn a_layered_chart_draws_the_same_quads_in_every_case(cx: &mut TestAppContext) {
     close(cx, p);
 }
 
-// ── step 2: the timings (release; POLICY.md) ──────────────────────────
-
-/// A drive's frames in one window: the port's (total, views, rendered)
-/// and the window's whole draws (GPUI's own `Window::draw` time).
-struct Pop {
-    port: Vec<pages::PortSample>,
-    draws: Option<gpui_kit::FrameDurationSnapshot>,
-    app: Vec<u64>,
-    /// GPUI's record of each of its draws ([`Draws`]).
-    frames: Vec<gpui_kit::FrameTiming>,
-}
-
-fn draw_times(cx: &mut TestAppContext, w: AnyWindowHandle) -> gpui_kit::FrameDurationSnapshot {
-    cx.update_window(w, |_, window, _| window.frame_duration_snapshot()).expect("the window")
-}
-
-/// Blocks of 50 steps on each window in turn (`order`), the first block
-/// of each its warm-up: each window's port samples, draws and the app's
-/// own render+layout+prepaint ([`crate::page::APP_NS`]).
-fn drive(cx: &mut TestAppContext, wins: &[&Pg], blocks: usize, step: &mut dyn FnMut(&mut TestAppContext, &Pg, usize)) -> Vec<Pop> {
-    let mut pops: Vec<Pop> = wins.iter().map(|_| Pop { port: Vec::new(), draws: None, app: Vec::new(), frames: Vec::new() }).collect();
-    let mut dr = Draws::new();
-    let mut k = 0;
-    for b in 0..blocks {
-        for (wi, p) in wins.iter().enumerate() {
-            let gate = p.gate(cx);
-            let from = gate.samples.borrow().len();
-            let before = draw_times(cx, p.w());
-            dr.take(p.w());
-            crate::page::APP_NS.with(|v| *v.borrow_mut() = Some(Vec::new()));
-            for _ in 0..50 {
-                step(cx, p, k);
-                k += 1;
-            }
-            let app = crate::page::APP_NS.with(|v| v.borrow_mut().take().unwrap_or_default());
-            let after = draw_times(cx, p.w());
-            let frames = dr.take(p.w());
-            if b == 0 {
-                continue;
-            }
-            let pop = &mut pops[wi];
-            pop.port.extend(gate.samples.borrow()[from..].iter().copied());
-            pop.app.extend(app);
-            pop.frames.extend(frames);
-            let mut d = after.draw_duration_histogram.clone();
-            d.subtract(&before.draw_duration_histogram).expect("the draws since");
-            match &mut pop.draws {
-                Some(acc) => acc.draw_duration_histogram.add(&d).expect("the draws"),
-                None => {
-                    let mut acc = after.clone();
-                    acc.draw_duration_histogram = d;
-                    pop.draws = Some(acc);
-                }
-            }
-        }
-    }
-    pops
-}
-
-/// One line a measure: `STEP2|text|drive|window|measure|n|p50|p99|max` (ms).
-fn row(text: &str, drive: &str, win: &str, what: &str, ns: Vec<u64>) {
-    if ns.is_empty() {
-        println!("STEP2|{text}|{drive}|{win}|{what}|0|-|-|-");
-        return;
-    }
-    let (p50, p99, max, n) = spread(ns);
-    println!("STEP2|{text}|{drive}|{win}|{what}|{n}|{p50:.4}|{p99:.4}|{max:.4}");
-}
-
-/// A drive's rows: the port's frames where no page view rendered (reuse)
-/// or where one did (fresh), its own work in the reuse frames, the app's
-/// own, and the window's draws (hdrhistogram quantiles, 3 figures).
-fn rows(text: &str, drive: &str, names: &[&str], pops: Vec<Pop>) {
-    for (name, pop) in names.iter().zip(pops) {
-        let reuse: Vec<_> = pop.port.iter().filter(|s| !s.rendered).collect();
-        row(text, drive, name, "port_reuse", reuse.iter().map(|s| s.total_ns).collect());
-        row(text, drive, name, "port_reuse_own", reuse.iter().map(|s| s.total_ns - s.views_ns).collect());
-        row(text, drive, name, "port_fresh", pop.port.iter().filter(|s| s.rendered).map(|s| s.total_ns).collect());
-        if !pop.app.is_empty() {
-            row(text, drive, name, "app_own", pop.app);
-        }
-        if let Some(d) = pop.draws {
-            let h = &d.draw_duration_histogram;
-            if !h.is_empty() {
-                println!(
-                    "STEP2|{text}|{drive}|{name}|window_draw|{}|{:.4}|{:.4}|{:.4}",
-                    h.len(),
-                    ms(h.value_at_quantile(0.5)),
-                    ms(h.value_at_quantile(0.99)),
-                    ms(h.max())
-                );
-            }
-        }
-        phase_rows(text, drive, name, "", &pop.frames);
-    }
-}
-
-fn ns(d: std::time::Duration) -> u64 {
-    d.as_nanos() as u64
-}
-
-/// The draws' rows from GPUI's record of each (exact, not the
-/// histogram's 3 figures): the whole draw, and its phases (the views'
-/// render and layout requests; layout and prepaint, deferred draws
-/// included; paint; the rest: the scene's finish and sort, the frame's
-/// swap). `at` names a step's frames.
-fn phase_rows(text: &str, drive: &str, win: &str, at: &str, f: &[gpui_kit::FrameTiming]) {
-    if f.is_empty() {
-        return;
-    }
-    let ph = |t: &gpui_kit::FrameTiming| [ns(t.phases.request_layout), ns(t.phases.prepaint), ns(t.phases.paint)];
-    let rest = |t: &gpui_kit::FrameTiming| ns(t.draw_duration()).saturating_sub(ph(t).iter().sum());
-    row(text, drive, win, &format!("draw{at}"), f.iter().map(|t| ns(t.draw_duration())).collect());
-    for (i, what) in ["ph_layout", "ph_prepaint", "ph_paint"].iter().enumerate() {
-        row(text, drive, win, &format!("{what}{at}"), f.iter().map(|t| ph(t)[i]).collect());
-    }
-    row(text, drive, win, &format!("ph_rest{at}"), f.iter().map(rest).collect());
-}
-
-// ── step 3a: each draw recorded and tagged ────────────────────────────
+// ── the timings (release; POLICY.md): the measuring harness ───────────
+//
+// Every draw of a measured window is kept, joined to what it did
+// ([`crate::measure`], `--features measure`): who rendered (the app's
+// view, a view pane, Live now, a page view: counted in the draw they
+// rendered in), the page's port's draw (fresh, reused, or none), the app's
+// element, GPUI's own record of the draw. A note or a draw the join can't
+// account for fails the run; so does a measured draw that isn't its
+// population's. Each draw is printed (`FRAME|`), each step's count of
+// draws (`STEPS|`, zero too), each first show's build and apply
+// (`FIRST|`); the summary (`scripts/pages-gate-summary.py`) takes its
+// numbers from those. `STEP2|` and `SLOW|` rows are for reading.
 
 /// GPUI's record of each window draw (its profiler's trace: when the draw
 /// began and ended, and its phases): the draws since the last look. The
-/// trace is the process's, so timing tests only (one test at a time).
-/// Recording costs the draw nothing: GPUI takes the end time first.
+/// trace is the process's: timing tests one at a time.
+#[cfg(feature = "measure")]
 struct Draws(gpui_kit::FrameTimingCollector);
 
+#[cfg(feature = "measure")]
 impl Draws {
     fn new() -> Self {
         gpui_kit::set_trace_enabled(true);
@@ -1218,154 +1090,205 @@ impl Draws {
     }
 }
 
-/// A draw and what it was: the step that made it and what the step saw
-/// (`step/view on screen/app rendered/view pane rendered/the page port's
-/// frame`, and `xN` when the step drew N frames), and the port's frame.
+/// How many draws window `w`'s histogram has counted.
+#[cfg(feature = "measure")]
+fn draw_count(cx: &mut TestAppContext, w: AnyWindowHandle) -> u64 {
+    cx.update_window(w, |_, window, _| window.frame_duration_snapshot().draw_duration_histogram.len()).expect("the window")
+}
+
+/// A measured draw: the step that drew it, the view on screen after the
+/// step, and what the draw did.
+#[cfg(feature = "measure")]
 #[derive(Clone)]
-struct Tagged {
-    tag: String,
-    draw: gpui_kit::FrameTiming,
-    port: Option<pages::PortSample>,
+struct Rec {
+    step: String,
+    dest: &'static str,
+    d: crate::measure::Drawn,
 }
 
-/// The page's port's frames so far: its gate and how many.
-fn port_mark(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<(std::rc::Rc<pages::Gate>, usize)> {
-    let page = view.read_with(cx, |v, _| v.page.clone())?;
-    let gate = page.read_with(cx, |p, _| p.gate.clone());
-    let n = gate.samples.borrow().len();
-    Some((gate, n))
+#[cfg(feature = "measure")]
+impl Rec {
+    /// The page port's draw: `fresh` (a page view rendered in it),
+    /// `reuse`, or `none` (it didn't draw the page).
+    fn port(&self) -> &'static str {
+        match self.d.port {
+            None => "none",
+            Some(p) if p.rendered => "fresh",
+            Some(_) => "reuse",
+        }
+    }
+
+    fn reused(&self) -> bool {
+        self.port() == "reuse" && !self.d.did.did(What::Page)
+    }
+
+    fn tag(&self) -> String {
+        format!("{}/{}/{}/port-{}", self.step, self.dest, self.d.did.tag(), self.port())
+    }
 }
 
-/// `f` run, then each draw it made in window `w`, tagged `step` with what
-/// it saw: the view on screen after it, whether the app's view rendered
-/// (its frames), whether a view pane did (its render time moved), and the
-/// page port's frame for each draw when the port drew in each (fresh: a
-/// page view rendered; `reuse`; `none`: the port didn't draw). A page made
-/// by `f` counts from its first frame. How many draws.
-fn bracket(
-    cx: &mut TestAppContext,
-    w: AnyWindowHandle,
-    view: &Entity<AppView>,
-    dr: &mut Draws,
-    step: &str,
-    out: &mut Vec<Tagged>,
-    f: impl FnOnce(&mut TestAppContext),
-) -> usize {
-    let (a0, u0, p0) = (frames(cx, view), view.read_with(cx, |v, _| v.fx.pane_ns.get()), port_mark(cx, view));
-    dr.take(w);
-    f(cx);
-    let draws = dr.take(w);
-    let dest = match view.read_with(cx, |v, _| v.model.tabs.view()) {
+#[cfg(feature = "measure")]
+use crate::measure::What;
+
+/// What the focused pane shows.
+#[cfg(feature = "measure")]
+fn on_screen(cx: &mut TestAppContext, view: &Entity<AppView>) -> &'static str {
+    match view.read_with(cx, |v, _| v.model.tabs.view()) {
         Some(Kind::Page) => "page",
         Some(Kind::Usage) => "usage",
         Some(_) => "view",
         None => "session",
-    };
-    let app = u8::from(frames(cx, view) != a0);
-    let pane = u8::from(view.read_with(cx, |v, _| v.fx.pane_ns.get()) != u0);
-    let ports: Vec<pages::PortSample> = match (port_mark(cx, view), p0) {
-        (Some((g, _)), Some((g0, n))) if std::rc::Rc::ptr_eq(&g, &g0) => g.samples.borrow()[n..].to_vec(),
-        (Some((g, _)), _) => g.samples.borrow().clone(),
-        (None, _) => Vec::new(),
-    };
-    let n = draws.len();
-    let mapped = ports.len() == n;
-    for (i, draw) in draws.into_iter().enumerate() {
-        let port = mapped.then(|| ports[i]);
-        let pt = match port {
-            Some(s) if s.rendered => "fresh",
-            Some(_) => "reuse",
-            None if ports.is_empty() => "none",
-            None => "port?",
-        };
-        let many = if n > 1 { format!("/x{n}") } else { String::new() };
-        out.push(Tagged { tag: format!("{step}/{dest}/app{app}/pane{pane}/{pt}{many}"), draw, port });
     }
+}
+
+/// `f` run, each draw it made in window `w` joined to what it did
+/// ([`crate::measure::join`]: what it can't account for fails the run) and
+/// kept as `step`'s, with the view on screen after it. GPUI's trace must
+/// hold every draw the window's histogram counted. How many draws.
+#[cfg(feature = "measure")]
+fn bracket(
+    cx: &mut TestAppContext,
+    dr: &mut Draws,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    step: &str,
+    out: &mut Vec<Rec>,
+    f: impl FnOnce(&mut TestAppContext),
+) -> usize {
+    let n0 = draw_count(cx, w);
+    dr.take(w);
+    crate::measure::record();
+    f(cx);
+    let notes = crate::measure::take();
+    let end = crate::measure::counts(w.window_id());
+    let timings = dr.take(w);
+    assert_eq!(timings.len() as u64, draw_count(cx, w) - n0, "{step}: GPUI's trace holds every draw its histogram counted");
+    let j = crate::measure::join(w.window_id(), timings, &notes, end).unwrap_or_else(|e| panic!("{step}: {e}"));
+    let dest = on_screen(cx, view);
+    let n = j.draws.len();
+    out.extend(j.draws.into_iter().map(|d| Rec { step: step.to_string(), dest, d }));
     n
 }
 
-/// The frames the window asks for, one bracket each, a 144 Hz frame on
-/// both clocks before each (a transition's motion moves as it would on
-/// screen), until it asks for none (at most `max`).
-fn next_frames(
+/// Blocks of 50 steps on each window in turn, the first block of each its
+/// warm-up: each window's draws, each measured one checked by `expect`
+/// (what its population is: a draw that isn't fails the run, naming it).
+#[cfg(feature = "measure")]
+fn drive(
     cx: &mut TestAppContext,
-    w: AnyWindowHandle,
-    view: &Entity<AppView>,
     dr: &mut Draws,
-    step: &str,
-    out: &mut Vec<Tagged>,
-    max: usize,
-) {
-    let dt = std::time::Duration::from_micros(6944);
-    for _ in 0..max {
-        let mut ran = 0;
-        bracket(cx, w, view, dr, step, out, |cx| {
-            view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + dt));
-            cx.executor().advance_clock(dt);
-            cx.run_until_parked();
-            ran = cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
-            cx.run_until_parked();
-        });
-        if ran == 0 {
-            return;
-        }
-    }
-}
-
-/// A round trip on a page that is kept: Usage shown by its key, then the
-/// frames it asks for, 144 Hz apart; the page shown again (`open_page`:
-/// the same page), its frames, then a second on both clocks (anything
-/// still moving played out: `page:clock`).
-fn round_trip(cx: &mut TestAppContext, p: &Pg, dr: &mut Draws, out: &mut Vec<Tagged>) {
-    let (w, view) = (p.w(), p.view().clone());
-    let usage = crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1;
-    // The key, down and up (no frames after it: those are `usage:next`'s).
-    bracket(cx, w, &view, dr, "usage:switch", out, |cx| {
-        super::keys_tests::down(cx, w, usage);
-        super::keys_tests::up(cx, w, usage);
-        cx.run_until_parked();
-        crate::app::next_press();
-    });
-    next_frames(cx, w, &view, dr, "usage:next", out, 400);
-    bracket(cx, w, &view, dr, "page:switch", out, |cx| {
-        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.open_page(BLOCKS, window, cx))).expect("the window");
-        cx.run_until_parked();
-    });
-    next_frames(cx, w, &view, dr, "page:next", out, 400);
-    bracket(cx, w, &view, dr, "page:clock", out, |cx| wait(cx, w, &view, 1000));
-}
-
-/// A step's tagged frames as rows: each tag's draws, and per step (its
-/// tags together) the draws, their phases, and the port's fresh and
-/// reused frames. And the slowest frames, each with its tag and phases
-/// (`SLOW|text|drive|win|rank|draw|layout|prepaint|paint|rest|tag`).
-fn tagged_rows(text: &str, drive: &str, win: &str, f: &[Tagged]) {
-    let mut tags: Vec<&str> = f.iter().map(|t| t.tag.as_str()).collect();
-    tags.sort_unstable();
-    tags.dedup();
-    for tag in tags {
-        row(text, drive, win, &format!("draw@{tag}"), f.iter().filter(|t| t.tag == tag).map(|t| ns(t.draw.draw_duration())).collect());
-    }
-    let mut steps: Vec<&str> = f.iter().map(|t| t.tag.split('/').next().unwrap_or("")).collect();
-    steps.sort_unstable();
-    steps.dedup();
-    for step in steps {
-        let of: Vec<&Tagged> = f.iter().filter(|t| t.tag.split('/').next() == Some(step)).collect();
-        let draws: Vec<gpui_kit::FrameTiming> = of.iter().map(|t| t.draw).collect();
-        phase_rows(text, drive, win, &format!("@{step}"), &draws);
-        for (what, fresh) in [("port_fresh", true), ("port_reuse", false)] {
-            let s: Vec<u64> = of.iter().filter_map(|t| t.port).filter(|s| s.rendered == fresh).map(|s| s.total_ns).collect();
-            if !s.is_empty() {
-                row(text, drive, win, &format!("{what}@{step}"), s);
+    wins: &[&Pg],
+    blocks: usize,
+    name: &str,
+    expect: &dyn Fn(&Rec) -> bool,
+    step: &mut dyn FnMut(&mut TestAppContext, &Pg, usize),
+) -> Vec<Vec<Rec>> {
+    let mut pops: Vec<Vec<Rec>> = wins.iter().map(|_| Vec::new()).collect();
+    let mut k = 0;
+    for b in 0..blocks {
+        for (wi, p) in wins.iter().enumerate() {
+            let mut out = Vec::new();
+            let n = bracket(cx, dr, p.w(), p.view(), name, &mut out, |cx| {
+                for _ in 0..50 {
+                    step(cx, p, k);
+                    k += 1;
+                }
+            });
+            assert!(n > 0, "{name}: block {b} of window {wi} drew nothing");
+            if b > 0 {
+                if let Some((i, r)) = out.iter().enumerate().find(|(_, r)| !expect(r)) {
+                    panic!("{name}: block {b} of window {wi}: draw {i} is not its population's: {}", r.tag());
+                }
+                pops[wi].extend(out);
             }
         }
     }
-    let mut slow: Vec<&Tagged> = f.iter().collect();
-    slow.sort_by_key(|t| std::cmp::Reverse(t.draw.draw_duration()));
-    for (rank, t) in slow.iter().take(12).enumerate() {
-        let d = &t.draw;
-        let p = [ns(d.phases.request_layout), ns(d.phases.prepaint), ns(d.phases.paint)];
-        let all = ns(d.draw_duration());
+    pops
+}
+
+#[cfg(feature = "measure")]
+fn ns(d: std::time::Duration) -> u64 {
+    d.as_nanos() as u64
+}
+
+#[cfg(feature = "measure")]
+/// One line a measure, for reading: `STEP2|text|drive|window|measure|n|
+/// p50|p99|max` (ms; nearest rank), `n` 0 and `-` when there is none.
+fn row(text: &str, drive: &str, win: &str, what: &str, ns: Vec<u64>) {
+    if ns.is_empty() {
+        println!("STEP2|{text}|{drive}|{win}|{what}|0|-|-|-");
+        return;
+    }
+    let (p50, p99, max, n) = spread(ns);
+    println!("STEP2|{text}|{drive}|{win}|{what}|{n}|{p50:.4}|{p99:.4}|{max:.4}");
+}
+
+#[cfg(feature = "measure")]
+fn phases(t: &gpui_kit::FrameTiming) -> [u64; 3] {
+    [ns(t.phases.request_layout), ns(t.phases.prepaint), ns(t.phases.paint)]
+}
+
+/// A population's draws as rows. Each draw: `FRAME|text|drive|window|i|
+/// step|view on screen|renders|port|draw|root layout|prepaint|paint|
+/// unattributed|port total|port views|app prepaint|app paint` (ns; the
+/// port's `-` where it didn't draw). Each of `steps` (and every step
+/// drawn): `STEPS|text|drive|window|step|draws`, zero included. Then for
+/// reading: per step, the port's reused and fresh frames (its total and
+/// its own work), the app's element where it rendered, the draws and
+/// their phases (`ph_rest`: the draw's time outside the three, not
+/// attributed); and the slowest twelve draws, tagged.
+#[cfg(feature = "measure")]
+fn rows(text: &str, drive: &str, win: &str, steps: &[&str], f: &[Rec]) {
+    for (i, r) in f.iter().enumerate() {
+        let p = phases(&r.d.timing);
+        let all = r.d.draw_ns();
+        let (pt, pv) = r.d.port.map_or(("-".into(), "-".into()), |p| (p.total_ns.to_string(), p.views_ns.to_string()));
+        println!(
+            "FRAME|{text}|{drive}|{win}|{i}|{}|{}|{}|{}|{all}|{}|{}|{}|{}|{pt}|{pv}|{}|{}",
+            r.step,
+            r.dest,
+            r.d.did.tag(),
+            r.port(),
+            p[0],
+            p[1],
+            p[2],
+            all.saturating_sub(p.iter().sum()),
+            r.d.app.0,
+            r.d.app.1
+        );
+    }
+    let mut names: Vec<&str> = steps.to_vec();
+    for r in f {
+        if !names.contains(&r.step.as_str()) {
+            names.push(&r.step);
+        }
+    }
+    for step in &names {
+        let of: Vec<&Rec> = f.iter().filter(|r| r.step == *step).collect();
+        println!("STEPS|{text}|{drive}|{win}|{step}|{}", of.len());
+        let at = if names.len() > 1 { format!("@{step}") } else { String::new() };
+        let ports = |fresh: bool| of.iter().filter_map(|r| r.d.port.filter(|p| p.rendered == fresh)).collect::<Vec<_>>();
+        row(text, drive, win, &format!("port_reuse{at}"), ports(false).iter().map(|p| p.total_ns).collect());
+        row(text, drive, win, &format!("port_reuse_own{at}"), ports(false).iter().map(|p| p.total_ns - p.views_ns).collect());
+        row(text, drive, win, &format!("port_fresh{at}"), ports(true).iter().map(|p| p.total_ns).collect());
+        row(text, drive, win, &format!("app_own{at}"), of.iter().filter(|r| r.d.did.did(What::App)).map(|r| r.d.app.0).collect());
+        row(text, drive, win, &format!("draw{at}"), of.iter().map(|r| r.d.draw_ns()).collect());
+        for (k, what) in ["ph_layout", "ph_prepaint", "ph_paint"].iter().enumerate() {
+            row(text, drive, win, &format!("{what}{at}"), of.iter().map(|r| phases(&r.d.timing)[k]).collect());
+        }
+        row(
+            text,
+            drive,
+            win,
+            &format!("ph_rest{at}"),
+            of.iter().map(|r| r.d.draw_ns().saturating_sub(phases(&r.d.timing).iter().sum())).collect(),
+        );
+    }
+    let mut slow: Vec<&Rec> = f.iter().collect();
+    slow.sort_by_key(|r| std::cmp::Reverse(r.d.draw_ns()));
+    for (rank, r) in slow.iter().take(12).enumerate() {
+        let p = phases(&r.d.timing);
+        let all = r.d.draw_ns();
         println!(
             "SLOW|{text}|{drive}|{win}|{rank}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{}",
             ms(all),
@@ -1373,17 +1296,79 @@ fn tagged_rows(text: &str, drive: &str, win: &str, f: &[Tagged]) {
             ms(p[1]),
             ms(p[2]),
             ms(all.saturating_sub(p.iter().sum())),
-            t.tag
+            r.tag()
         );
     }
 }
 
+/// The frames the window asks for, one bracket each, a 144 Hz frame on
+/// both clocks before each (a transition's motion moves as it would on
+/// screen), until it asks for none. GPUI's `simulate_next_frame` says how
+/// many frame callbacks ran, not how many draws: the draws are the
+/// bracket's. A transition still asking after `max` fails the run: a cut
+/// one is never measured as whole.
+#[cfg(feature = "measure")]
+fn next_frames(
+    cx: &mut TestAppContext,
+    dr: &mut Draws,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    step: &str,
+    out: &mut Vec<Rec>,
+    max: usize,
+) {
+    let dt = std::time::Duration::from_micros(6944);
+    for _ in 0..max {
+        let mut callbacks = 0;
+        bracket(cx, dr, w, view, step, out, |cx| {
+            view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + dt));
+            cx.executor().advance_clock(dt);
+            cx.run_until_parked();
+            callbacks = cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+            cx.run_until_parked();
+        });
+        if callbacks == 0 {
+            return;
+        }
+    }
+    panic!("{step}: the window still asked for frames after {max}: the transition never came to rest");
+}
+
+/// The round trip's steps, in order.
+#[cfg(feature = "measure")]
+const TRIP: [&str; 5] = ["usage:switch", "usage:next", "page:switch", "page:next", "page:clock"];
+
+/// A round trip on a page that is kept: Usage shown by its key (down and
+/// up), then the frames it asks for, 144 Hz apart; the page shown again
+/// (`open_page`: the same page), its frames, then a second on both clocks
+/// (anything still moving played out: `page:clock`).
+#[cfg(feature = "measure")]
+fn round_trip(cx: &mut TestAppContext, p: &Pg, dr: &mut Draws, out: &mut Vec<Rec>) {
+    let (w, view) = (p.w(), p.view().clone());
+    let usage = crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1;
+    bracket(cx, dr, w, &view, TRIP[0], out, |cx| {
+        super::keys_tests::down(cx, w, usage);
+        super::keys_tests::up(cx, w, usage);
+        cx.run_until_parked();
+        crate::app::next_press();
+    });
+    assert_eq!(on_screen(cx, &view), "usage", "Usage on screen");
+    next_frames(cx, dr, w, &view, TRIP[1], out, 400);
+    bracket(cx, dr, w, &view, TRIP[2], out, |cx| {
+        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.open_page(BLOCKS, window, cx))).expect("the window");
+        cx.run_until_parked();
+    });
+    next_frames(cx, dr, w, &view, TRIP[3], out, 400);
+    bracket(cx, dr, w, &view, TRIP[4], out, |cx| wait(cx, w, &view, 1000));
+    assert_eq!(on_screen(cx, &view), "page", "the page on screen");
+}
+
 /// S2-P2-1's warm round trips, `per` a block on each window in turn, the
-/// first block of each its warm-up: each direction's frames apart, each
-/// frame tagged ([`bracket`]).
+/// first block of each its warm-up: each step's draws apart.
+#[cfg(feature = "measure")]
 fn trips(cx: &mut TestAppContext, text: &str, wins: &[&Pg], names: &[&str], blocks: usize, per: usize) {
     let mut dr = Draws::new();
-    let mut all: Vec<Vec<Tagged>> = wins.iter().map(|_| Vec::new()).collect();
+    let mut all: Vec<Vec<Rec>> = wins.iter().map(|_| Vec::new()).collect();
     for b in 0..blocks {
         for (wi, p) in wins.iter().enumerate() {
             let layered = p.gate(cx).layered.get();
@@ -1398,17 +1383,22 @@ fn trips(cx: &mut TestAppContext, text: &str, wins: &[&Pg], names: &[&str], bloc
         }
     }
     for (name, f) in names.iter().zip(all) {
-        tagged_rows(text, "trip", name, &f);
+        rows(text, "trip", name, &TRIP, &f);
     }
 }
 
+/// A first show's steps, in order.
+#[cfg(feature = "measure")]
+const FIRST: [&str; 3] = ["first:open", "first:next", "first:clock"];
+
 /// A first show (S2-P2-1): the page absent, made and opened in window
 /// `w` (its build, `Page::make`, and its apply, the tab opened, timed
-/// apart), then its frames to rest, tagged ([`bracket`]). (build, apply).
-fn first_show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, dr: &mut Draws, out: &mut Vec<Tagged>) -> (u64, u64) {
+/// apart), then its frames to rest. (build, apply).
+#[cfg(feature = "measure")]
+fn first_show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, dr: &mut Draws, out: &mut Vec<Rec>) -> (u64, u64) {
     assert!(view.read_with(cx, |v, _| v.page.is_none()), "no page before the first show");
     let (mut build, mut apply) = (0, 0);
-    bracket(cx, w, view, dr, "first:open", out, |cx| {
+    bracket(cx, dr, w, view, FIRST[0], out, |cx| {
         cx.update_window(w, |_, window, cx| {
             view.update(cx, |v, cx| {
                 let t = std::time::Instant::now();
@@ -1422,9 +1412,11 @@ fn first_show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView
         .expect("the window");
         cx.run_until_parked();
     });
-    next_frames(cx, w, view, dr, "first:next", out, 400);
-    bracket(cx, w, view, dr, "first:clock", out, |cx| wait(cx, w, view, 1000));
-    assert_eq!(view.read_with(cx, |v, _| v.model.tabs.view()), Some(Kind::Page), "the page on screen");
+    next_frames(cx, dr, w, view, FIRST[1], out, 400);
+    bracket(cx, dr, w, view, FIRST[2], out, |cx| wait(cx, w, view, 1000));
+    assert_eq!(on_screen(cx, view), "page", "the page on screen");
+    let fresh = out.iter().filter(|r| r.step == FIRST[0] && r.port() == "fresh").count();
+    assert_eq!(fresh, 1, "the first show's open drew the page fresh once: {:?}", out.iter().map(Rec::tag).collect::<Vec<_>>());
     (build, apply)
 }
 
@@ -1432,12 +1424,13 @@ fn first_show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView
 /// fonts shaped and rasterized before): in a new window each
 /// (`first_new`: the window's own glyphs only in its atlas), and in one
 /// window, its page dropped and made again (`first_same`: its atlas holds
-/// the page's glyphs). Rows: the build, the apply, each step's draws and
-/// phases, the port's first frame, and each trial's draws to rest.
+/// the page's glyphs). Rows: each trial's build and apply
+/// (`FIRST|text|kind|trial|build|apply|draws to rest`, ns), and its draws.
+#[cfg(feature = "measure")]
 fn first_shows(cx: &mut TestAppContext, text: &str, n: usize) {
     let mut dr = Draws::new();
     for kind in ["first_new", "first_same"] {
-        let (mut builds, mut applies, mut to_rest, mut out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut out = Vec::new();
         let same = (kind == "first_same").then(|| window(cx, &format!("s3-{text}-same"), (1440., 900.)));
         for k in 0..n + 2 {
             let fresh = same.is_none().then(|| window(cx, &format!("s3-{text}-new-{k}"), (1440., 900.)));
@@ -1461,9 +1454,8 @@ fn first_shows(cx: &mut TestAppContext, text: &str, n: usize) {
             let (b, a) = first_show(cx, w, &view, &mut dr, &mut mine);
             // The first two are the kind's warm-up.
             if k >= 2 {
-                builds.push(b);
-                applies.push(a);
-                to_rest.push(mine.iter().map(|t| ns(t.draw.draw_duration())).sum());
+                let rest: u64 = mine.iter().map(|r| r.d.draw_ns()).sum();
+                println!("FIRST|{text}|{kind}|{}|{b}|{a}|{rest}", k - 2);
                 out.extend(mine);
             }
             if let Some(pg) = fresh {
@@ -1475,21 +1467,14 @@ fn first_shows(cx: &mut TestAppContext, text: &str, n: usize) {
             let page = pg.view.read_with(cx, |v, _| v.page.clone()).expect("its page");
             close(cx, Pg { pg, page });
         }
-        first_rows(text, kind, builds, applies, to_rest, &out);
+        rows(text, kind, "-", &FIRST, &out);
     }
-}
-
-fn first_rows(text: &str, kind: &str, builds: Vec<u64>, applies: Vec<u64>, to_rest: Vec<u64>, out: &[Tagged]) {
-    row(text, kind, "-", "build", builds);
-    row(text, kind, "-", "apply", applies);
-    row(text, kind, "-", "draws_to_rest", to_rest);
-    tagged_rows(text, kind, "-", out);
 }
 
 /// One first show in a process that has drawn nothing else but its
 /// window (`first_cold`: the page's glyphs neither shaped nor in an
 /// atlas). The campaign runs it as a process of its own, again and again.
-#[cfg(feature = "stills")]
+#[cfg(all(feature = "measure", feature = "stills"))]
 fn first_cold(cx: &mut TestAppContext, text: &str) {
     let pg = window(cx, &format!("s3-{text}-cold"), (1440., 900.));
     let (w, view) = (pg.w, pg.view.clone());
@@ -1500,30 +1485,40 @@ fn first_cold(cx: &mut TestAppContext, text: &str) {
     let mut dr = Draws::new();
     let mut out = Vec::new();
     let (b, a) = first_show(cx, w, &view, &mut dr, &mut out);
-    let rest = out.iter().map(|t| ns(t.draw.draw_duration())).sum();
-    first_rows(text, "first_cold", vec![b], vec![a], vec![rest], &out);
+    let rest: u64 = out.iter().map(|r| r.d.draw_ns()).sum();
+    println!("FIRST|{text}|first_cold|0|{b}|{a}|{rest}");
+    rows(text, "first_cold", "-", &FIRST, &out);
     let page = view.read_with(cx, |v, _| v.page.clone()).expect("its page");
     close(cx, Pg { pg, page });
+}
+
+/// A draw where the port drew the page and reused it, the app's view
+/// rendering (`app`) or not.
+#[cfg(feature = "measure")]
+fn reuses(r: &Rec, app: bool) -> bool {
+    r.reused() && r.d.did.did(What::App) == app
 }
 
 /// Step 2's drives (POLICY.md), each its own population, on the dense
 /// page layered and not, and the empty page where it applies:
 /// a neighbour's stream (I6, F9, F13's Neighbour case), the app's own
 /// frames (I5), beat-only frames, a value (F2/F6), the grid scrolled, the
-/// warm Usage↔page round trip (its two directions apart, each frame
-/// tagged: step 3a), a resize (F6), and first shows (the page absent
-/// before: step 3a). `STEP2_FIRST=B` runs each drive's unlayered window
-/// first.
+/// warm Usage↔page round trip (its steps apart), a resize (F6), and first
+/// shows (the page absent before). The populations I6 reads (the stream,
+/// the app's frames, beats, I5's) are checked draw by draw: each reused
+/// the page. `STEP2_FIRST=B` runs each drive's unlayered window first.
+#[cfg(feature = "measure")]
 fn step2(cx: &mut TestAppContext, text: &str) {
     let b_first = std::env::var("STEP2_FIRST").as_deref() == Ok("B");
     let pick = |a: usize, b: usize| if b_first { [b, a] } else { [a, b] };
-    // The clock's cost (the timers' overhead: ~24 reads a frame).
+    // The clock's cost (the timers' overhead).
     let t = std::time::Instant::now();
     let mut x = t;
     for _ in 0..1_000_000 {
         x = std::hint::black_box(std::time::Instant::now());
     }
     println!("STEP2|{text}|clock|-|ns_per_read|1000000|{:.2}|-|-", (x - t).as_nanos() as f64 / 1e6);
+    let mut dr = Draws::new();
     // The split windows: the page, the neighbour's session streaming.
     let (sl, _, _) = split_page(cx, &format!("s2-{text}-sl"), Level::Reduced, BLOCKS);
     let (su, _, _) = split_page(cx, &format!("s2-{text}-su"), Level::Reduced, BLOCKS);
@@ -1541,25 +1536,30 @@ fn step2(cx: &mut TestAppContext, text: &str) {
     let order3 = [a, b, 2];
     let wins: Vec<&Pg> = order3.iter().map(|&i| split[i]).collect();
     let names: Vec<&str> = order3.iter().map(|&i| names3[i]).collect();
-    let pops = drive(cx, &wins, 12, &mut |cx, p, k| word_frame(cx, p, k));
-    rows(text, "stream", &names, pops);
-    let pops = drive(cx, &wins, 12, &mut |cx, p, _| app_frame(cx, p.view()));
-    rows(text, "app", &names, pops);
-    let pops = drive(cx, &wins, 12, &mut |cx, p, _| beat_only(cx, p.w()));
-    rows(text, "beat", &names, pops);
+    let out = |drive: &str, names: &[&str], pops: Vec<Vec<Rec>>| {
+        for (name, f) in names.iter().zip(pops) {
+            rows(text, drive, name, &[drive], &f);
+        }
+    };
+    let pops = drive(cx, &mut dr, &wins, 12, "stream", &|r| reuses(r, true), &mut |cx, p, k| word_frame(cx, p, k));
+    out("stream", &names, pops);
+    let pops = drive(cx, &mut dr, &wins, 12, "app", &|r| reuses(r, true), &mut |cx, p, _| app_frame(cx, p.view()));
+    out("app", &names, pops);
+    let pops = drive(cx, &mut dr, &wins, 12, "beat", &|r| reuses(r, false), &mut |cx, p, _| beat_only(cx, p.w()));
+    out("beat", &names, pops);
     let wins2: Vec<&Pg> = pick(0, 1).iter().map(|&i| split[i]).collect();
     let names2: Vec<&str> = pick(0, 1).iter().map(|&i| names3[i]).collect();
-    let pops = drive(cx, &wins2, 8, &mut |cx, p, k| {
+    let pops = drive(cx, &mut dr, &wins2, 8, "value", &|r| r.port() != "none", &mut |cx, p, k| {
         value(cx, &p.page, k % BLOCKS);
         settle(cx, p.w(), 4);
     });
-    rows(text, "value", &names2, pops);
-    let pops = drive(cx, &wins2, 8, &mut |cx, p, k| {
+    out("value", &names2, pops);
+    let pops = drive(cx, &mut dr, &wins2, 8, "scroll", &|r| r.port() != "none", &mut |cx, p, k| {
         let at = p.page.read_with(cx, |pg, _| pg.slot.bounds()).expect("the slot");
         let at = point(at.left() + px(200.), at.top() + px(HEAD_H + 300.));
         wheel(cx, p.w(), at, if k % 2 == 0 { 60. } else { -60. });
     });
-    rows(text, "scroll", &names2, pops);
+    out("scroll", &names2, pops);
     for p in [sl, su, se] {
         close(cx, p);
     }
@@ -1573,15 +1573,15 @@ fn step2(cx: &mut TestAppContext, text: &str) {
     let single = [&l1, &u1];
     let wins1: Vec<&Pg> = pick(0, 1).iter().map(|&i| single[i]).collect();
     trips(cx, text, &wins1, &names2, 3, 50);
-    let pops = drive(cx, &wins1, 3, &mut |cx, p, k| {
+    let pops = drive(cx, &mut dr, &wins1, 3, "resize", &|r| r.port() != "none", &mut |cx, p, k| {
         let s = if k % 2 == 0 { gpui_kit::size(px(1280.), px(820.)) } else { gpui_kit::size(px(1440.), px(900.)) };
         gpui_kit::VisualTestContext::from_window(p.w(), cx).simulate_resize(s);
         land(cx, &p.pg);
         settle(cx, p.w(), 8);
     });
-    rows(text, "resize", &names2, pops);
+    out("resize", &names2, pops);
     // I5's AppView row: the page against Usage in a window of its own,
-    // their frames alternating.
+    // their frames alternating; the app renders in each.
     let q = page_window(cx, &format!("s2-{text}-q"), (1440., 900.), BLOCKS);
     press(cx, q.w(), crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1);
     assert_eq!(q.view().read_with(cx, |v, _| v.model.tabs.view()), Some(Kind::Usage), "Usage in the pane");
@@ -1590,8 +1590,16 @@ fn step2(cx: &mut TestAppContext, text: &str) {
     let order: Vec<usize> = if b_first { vec![1, 0] } else { vec![0, 1] };
     let wins: Vec<&Pg> = order.iter().map(|&i| both[i]).collect();
     let names: Vec<&str> = order.iter().map(|&i| ["page", "usage"][i]).collect();
-    let pops = drive(cx, &wins, 12, &mut |cx, p, _| app_frame(cx, p.view()));
-    rows(text, "i5", &names, pops);
+    let pops = drive(
+        cx,
+        &mut dr,
+        &wins,
+        12,
+        "i5",
+        &|r| r.d.did.did(What::App) && if r.dest == "page" { r.reused() } else { r.port() == "none" },
+        &mut |cx, p, _| app_frame(cx, p.view()),
+    );
+    out("i5", &names, pops);
     for p in [l1, u1, q] {
         close(cx, p);
     }
@@ -1601,6 +1609,7 @@ fn step2(cx: &mut TestAppContext, text: &str) {
 
 /// Step 2's drives with the test platform's text system (it shapes no
 /// glyph sprites).
+#[cfg(feature = "measure")]
 #[gpui_kit::test]
 #[ignore]
 fn step2_test_text(cx: &mut TestAppContext) {
@@ -1610,9 +1619,9 @@ fn step2_test_text(cx: &mut TestAppContext) {
 /// Step 2's drives with the real Linux text system: the app's fonts
 /// shaped, their glyphs rasterized and painted. It links the real platform,
 /// so, as find's stills, only with the `stills` feature:
-/// `cargo test -p synaps-desktop --release --features stills -- --ignored
-/// page_gate_tests::step2_real_text`.
-#[cfg(feature = "stills")]
+/// `cargo test -p synaps-desktop --release --features measure,stills --
+/// --ignored page_gate_tests::step2_real_text`.
+#[cfg(all(feature = "measure", feature = "stills"))]
 #[test]
 #[ignore]
 fn step2_real_text() {
@@ -1635,7 +1644,131 @@ fn step2_real_text() {
     );
 }
 
+// ── the measuring harness's own tests (`--features measure`) ─────────
+
+/// A step's draws, each labelled by what it did (Shady #159 S3-P2-2): a
+/// value renders the grid (the port's frame fresh, a page view rendered),
+/// the app's frame after it reuses the page; both in one step, each draw
+/// keeps its own.
+#[cfg(feature = "measure")]
+#[gpui_kit::test]
+fn harness_a_fresh_draw_and_a_reuse_in_one_step_are_told_apart(cx: &mut TestAppContext) {
+    let p = page_window(cx, "harness-fresh", (1440., 900.), BLOCKS);
+    warm(cx, &p);
+    let mut dr = Draws::new();
+    let mut out = Vec::new();
+    bracket(cx, &mut dr, p.w(), p.view(), "value+app", &mut out, |cx| {
+        value(cx, &p.page, 0);
+        settle(cx, p.w(), 4);
+        app_frame(cx, p.view());
+    });
+    let tags: Vec<String> = out.iter().map(Rec::tag).collect();
+    let first = out.first().expect("draws");
+    assert!(first.port() == "fresh" && first.d.did.did(What::Page), "the value's draw: {tags:?}");
+    let last = out.last().expect("draws");
+    assert!(last.reused() && last.d.did.did(What::App), "the app's frame after it: {tags:?}");
+    gpui_kit::set_trace_enabled(false);
+    close(cx, p);
+}
+
+/// Another window's app frames, drawn inside a measured window's step,
+/// are not the measured window's (Shady #159 S3-P2-1): the measured
+/// window's beats render no app of theirs, the other's app rendered, its
+/// notes left out.
+#[cfg(feature = "measure")]
+#[gpui_kit::test]
+fn harness_another_windows_app_frames_are_not_this_ones(cx: &mut TestAppContext) {
+    let a = page_window(cx, "harness-a", (1440., 900.), BLOCKS);
+    let b = page_window(cx, "harness-b", (1440., 900.), BLOCKS);
+    for p in [&a, &b] {
+        warm(cx, p);
+    }
+    let mut dr = Draws::new();
+    let mut out = Vec::new();
+    let b0 = crate::measure::counts(b.w().window_id());
+    let n = bracket(cx, &mut dr, a.w(), a.view(), "beats", &mut out, |cx| {
+        for _ in 0..5 {
+            beat_only(cx, a.w());
+            app_frame(cx, b.view());
+        }
+    });
+    assert_eq!(n, 5, "the measured window's beats: {:?}", out.iter().map(Rec::tag).collect::<Vec<_>>());
+    assert!(
+        out.iter().all(|r| !r.d.did.did(What::App) && r.reused()),
+        "none of them an app frame: {:?}",
+        out.iter().map(Rec::tag).collect::<Vec<_>>()
+    );
+    assert!(crate::measure::counts(b.w().window_id()).of(What::App) >= b0.of(What::App) + 5, "the other window's app frames happened");
+    gpui_kit::set_trace_enabled(false);
+    close(cx, a);
+    close(cx, b);
+}
+
+/// A transition that hasn't come to rest in its frames fails the run: a
+/// cut one is never measured as whole.
+#[cfg(feature = "measure")]
+#[gpui_kit::test]
+#[should_panic(expected = "the transition never came to rest")]
+fn harness_a_transition_cut_short_fails(cx: &mut TestAppContext) {
+    let p = page_window(cx, "harness-cut", (1440., 900.), BLOCKS);
+    motion_level(cx, p.view(), Level::Full);
+    warm(cx, &p);
+    let mut dr = Draws::new();
+    let mut out = Vec::new();
+    let usage = crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1;
+    super::keys_tests::down(cx, p.w(), usage);
+    super::keys_tests::up(cx, p.w(), usage);
+    next_frames(cx, &mut dr, p.w(), p.view(), "usage:next", &mut out, 2);
+}
+
+/// A measured draw outside its population fails the run, naming it: a
+/// value's fresh frames in a drive that reads reused ones.
+#[cfg(feature = "measure")]
+#[gpui_kit::test]
+#[should_panic(expected = "is not its population's")]
+fn harness_a_draw_outside_its_population_fails(cx: &mut TestAppContext) {
+    let p = page_window(cx, "harness-pop", (1440., 900.), BLOCKS);
+    warm(cx, &p);
+    let mut dr = Draws::new();
+    drive(cx, &mut dr, &[&p], 2, "value", &|r| reuses(r, true), &mut |cx, p, k| {
+        value(cx, &p.page, k % BLOCKS);
+        settle(cx, p.w(), 4);
+    });
+}
+
+/// The join takes one page port's draw a draw at most: two fail it.
+#[cfg(feature = "measure")]
+#[test]
+fn harness_two_ports_in_a_draw_fail_the_join() {
+    use crate::measure::{Counts, Entry, Note, PortDraw, join};
+    let w = gpui_kit::WindowId::from(1u64);
+    let t0 = std::time::Instant::now();
+    let at = |us: u64| t0 + std::time::Duration::from_micros(us);
+    let timing = gpui_kit::FrameTiming {
+        window_id: w,
+        dirty_at: None,
+        invalidations: 1,
+        draw_start: t0,
+        draw_end: at(50),
+        refresh_interval: None,
+        signal_at: None,
+        phases: gpui_kit::DrawPhases::default(),
+    };
+    let port = Note::Port(PortDraw { total_ns: 10, views_ns: 5, rendered: false });
+    let mut notes = vec![Entry { window: w, at: at(0), note: Note::Began(Counts::default()) }, Entry { window: w, at: at(1), note: port }];
+    for k in 0..8u8 {
+        notes.push(Entry { window: w, at: at(2 + u64::from(k)), note: Note::Mark { n: k % 4, paint: k >= 4 } });
+    }
+    notes.push(Entry { window: w, at: at(12), note: Note::App { prepaint: 1, paint: 1 } });
+    let one = join(w, vec![timing], &notes, Counts::default()).expect("one port");
+    assert_eq!(one.draws[0].port, Some(PortDraw { total_ns: 10, views_ns: 5, rendered: false }), "its draw's");
+    notes.push(Entry { window: w, at: at(13), note: port });
+    let e = join(w, vec![timing], &notes, Counts::default()).expect_err("two ports");
+    assert!(e.contains("2 page ports drew"), "{e}");
+}
+
 /// The neighbour's session streams word `k`: its frames.
+#[cfg(any(feature = "measure", feature = "stills"))]
 fn word_frame(cx: &mut TestAppContext, p: &Pg, k: usize) {
     let (seq, sid) = super::answer_tests::attachment(cx, p.view());
     let e = word(k);
@@ -1690,9 +1823,9 @@ fn step3_profile_layered_real_text() {
 }
 
 /// Step 3a's cold first show (real text): a process of its own, its one
-/// window drawn, then the page made and shown. `--features stills`, as
-/// [`step2_real_text`]; the campaign runs it as many processes.
-#[cfg(feature = "stills")]
+/// window drawn, then the page made and shown. `--features measure,stills`,
+/// as [`step2_real_text`]; the campaign runs it as many processes.
+#[cfg(all(feature = "measure", feature = "stills"))]
 #[test]
 #[ignore]
 fn step3_first_cold_real_text() {
@@ -2972,8 +3105,10 @@ fn the_inventory_is_the_table() {
         ("app.rs", "apart", "APART", 1),
         ("app.rs", "over", "GEAR", 1),
         ("app.rs", "over", "MENU", 1),
-        ("beat.rs", "layer", "APART", 1),
-        ("beat.rs", "over", "BEAT", 1),
+        // Live now; and three of the measuring harness's four marks, and
+        // its fourth beside the beat (tests, `--features measure`).
+        ("beat.rs", "layer", "APART", 4),
+        ("beat.rs", "over", "BEAT", 2),
         ("choice.rs", "over", "MENU", 1),
         ("chrome.rs", "layer", "APART", 1),
         ("chrome.rs", "over", "GEAR", 1),

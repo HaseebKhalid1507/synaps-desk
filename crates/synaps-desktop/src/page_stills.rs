@@ -10,6 +10,16 @@
 //! reused frame the rendered one's. The stills (PNG) go to `SYNAPS_STILLS`
 //! (default: `page-stills` in the temp dir).
 //!
+//! The picture ([`Picture`]) is this chart's check, not a general scene
+//! oracle (Shady #159 S3-P3-1): it keeps every primitive's whole payload
+//! but its draw order (a path's vertices too) and refuses a surface (its
+//! content is not in the scene); identical primitives are told apart by
+//! their occurrence, so a sequence of repeated identical primitives keeps
+//! its order. The pixels are the backstop. Each case checks that what it
+//! compares was drawn: the grid rendered, each way as asked (a layer a
+//! block's chart, or none), the port's frame fresh. And a change to one
+//! block is seen by both.
+//!
 //! `cargo test -p synaps-desktop --features stills -- page_stills::` (a
 //! GPU, no display needed: the feature links the real platform).
 
@@ -27,8 +37,9 @@ use crate::page::{self as pages, BLOCKS};
 use crate::tabs::Kind;
 
 /// What a scene draws, in the renderer's sequence: each primitive by what
-/// it paints (its class, place, clip, colours, atlas tile: all but its
-/// draw order and a path's id) and where it shows (its bounds in its clip).
+/// it paints (its class and its whole payload: place, clip, colours, atlas
+/// tile, a path's vertices; all but its draw order and a path's id) and
+/// where it shows (its bounds in its clip).
 type Drawn = Vec<(String, [f32; 4])>;
 
 /// The real headless renderer, its scene recorded as it renders an image.
@@ -83,10 +94,9 @@ fn drawn(scene: &Scene) -> Drawn {
             PrimitiveBatch::Quads(r) => {
                 out.extend(scene.quads[r].iter().map(|p| (painted_as("quad", format!("{p:?}")), shown(&p.bounds, &p.content_mask))))
             }
-            PrimitiveBatch::Paths(r) => out.extend(scene.paths[r].iter().map(|p| {
-                let what = format!("{:?} {:?} {:?} {} vertices", p.bounds, p.content_mask, p.color, p.vertices.len());
-                (format!("path {what}"), shown(&p.bounds, &p.content_mask))
-            })),
+            PrimitiveBatch::Paths(r) => {
+                out.extend(scene.paths[r].iter().map(|p| (painted_as("path", format!("{p:?}")), shown(&p.bounds, &p.content_mask))))
+            }
             PrimitiveBatch::Underlines(r) => out
                 .extend(scene.underlines[r].iter().map(|p| (painted_as("underline", format!("{p:?}")), shown(&p.bounds, &p.content_mask)))),
             PrimitiveBatch::MonochromeSprites { range, .. } => out.extend(
@@ -98,11 +108,9 @@ fn drawn(scene: &Scene) -> Drawn {
             PrimitiveBatch::PolychromeSprites { range, .. } => out.extend(
                 scene.polychrome_sprites[range].iter().map(|p| (painted_as("image", format!("{p:?}")), shown(&p.bounds, &p.content_mask))),
             ),
-            PrimitiveBatch::Surfaces(r) => out.extend(
-                scene.surfaces[r]
-                    .iter()
-                    .map(|p| (format!("surface {:?} {:?}", p.bounds, p.content_mask), shown(&p.bounds, &p.content_mask))),
-            ),
+            // A surface's content (a video frame) is not in the scene: a
+            // picture with one would compare its place alone.
+            PrimitiveBatch::Surfaces(r) => assert!(r.is_empty(), "a surface: its content can't be compared"),
         }
     }
     out
@@ -110,7 +118,10 @@ fn drawn(scene: &Scene) -> Drawn {
 
 /// A scene's picture: every primitive (sorted), and for every two whose
 /// shown parts overlap, which the renderer draws first (across classes).
-#[derive(PartialEq)]
+/// Identical primitives are told apart by their occurrence in the draw
+/// order (`#k`): each has an identity of its own, so every overlapping
+/// pair is kept, a repeated one's included.
+#[derive(PartialEq, Debug)]
 struct Picture {
     keys: Vec<String>,
     /// (lower key's index, higher's, the lower drawn first).
@@ -119,9 +130,18 @@ struct Picture {
 
 impl Picture {
     fn of(drawn: &Drawn) -> Picture {
-        let mut keys: Vec<String> = drawn.iter().map(|(k, _)| k.clone()).collect();
+        let mut seen: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        let named: Vec<String> = drawn
+            .iter()
+            .map(|(k, _)| {
+                let n = seen.entry(k.as_str()).or_default();
+                *n += 1;
+                format!("{k} #{}", *n - 1)
+            })
+            .collect();
+        let mut keys = named.clone();
         keys.sort();
-        let ids: Vec<u32> = drawn.iter().map(|(k, _)| keys.binary_search(k).expect("its key") as u32).collect();
+        let ids: Vec<u32> = named.iter().map(|k| keys.binary_search(k).expect("its key") as u32).collect();
         // Overlaps found cell by cell (32 device px); each cell's list is in
         // draw order.
         let mut cells: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
@@ -141,7 +161,7 @@ impl Picture {
             for (n, &i) in seq.iter().enumerate() {
                 for &j in &seq[n + 1..] {
                     let (a, b) = (ids[i], ids[j]);
-                    if a != b && over(drawn[i].1, drawn[j].1) {
+                    if over(drawn[i].1, drawn[j].1) {
                         pairs.insert(if a < b { (a, b, true) } else { (b, a, false) });
                     }
                 }
@@ -153,6 +173,7 @@ impl Picture {
     }
 
     fn count(&self, class: &str) -> usize {
+        // `class ` then its payload: "quad Quad { .. } #0".
         self.keys.iter().filter(|k| k.starts_with(class)).count()
     }
 
@@ -278,11 +299,19 @@ fn case(
     let (gate, grid) = cx.update(|cx| (page.read(cx).gate.clone(), page.read(cx).grid.clone()));
     let mut got = Vec::new();
     for layered in [true, false] {
+        let way = if layered { "layered" } else { "quads" };
+        let (renders, layers, n) = (gate.renders(pages::Which::Grid), gate.chart_layers.get(), gate.samples.borrow().len());
         gate.layered.set(layered);
         grid.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         settle(cx, w, view);
-        let way = if layered { "layered" } else { "quads" };
+        // What is compared was drawn so: the grid rendered, its charts each
+        // in a layer (one a block's chart: some on screen) or none, in a
+        // fresh frame of the port's.
+        assert!(gate.renders(pages::Which::Grid) > renders, "{name} {way}: the grid rendered");
+        let painted = gate.chart_layers.get() - layers;
+        assert!(if layered { painted > 0 } else { painted == 0 }, "{name} {way}: {painted} chart layers painted");
+        assert!(gate.samples.borrow()[n..].iter().any(|s| s.rendered), "{name} {way}: the port's frame fresh");
         let fresh = shot(cx, w, last, &format!("page-{name}-{way}"));
         let n = gate.samples.borrow().len();
         view.update(cx, |_, cx| cx.notify());
@@ -312,6 +341,45 @@ fn case(
     grid.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     settle(cx, w, view);
+}
+
+/// Repeated identical translucent primitives keep their order: two
+/// sequences of the same primitives that overlap in a different order
+/// are different pictures (a set of key pairs, as the picture was, made
+/// them one).
+#[test]
+fn a_picture_keeps_the_order_of_repeated_primitives() {
+    let (a, b) = ("quad A (translucent)".to_string(), "quad B (translucent)".to_string());
+    let at = [0., 0., 10., 10.];
+    let seq = |keys: [&String; 4]| -> Drawn { keys.iter().map(|k| ((*k).clone(), at)).collect() };
+    let one = Picture::of(&seq([&a, &b, &a, &b]));
+    let two = Picture::of(&seq([&b, &a, &b, &a]));
+    assert_eq!(one.keys, two.keys, "the same primitives");
+    assert_ne!(one, two, "drawn in another order");
+    assert_eq!(Picture::of(&seq([&a, &b, &a, &b])), one, "the same sequence, the same picture");
+}
+
+/// A change to one block's chart is seen: in the picture and in the
+/// pixels (what the cases compare can fail).
+#[test]
+fn a_change_to_one_block_is_seen() {
+    let last = Arc::new(Mutex::new(Vec::new()));
+    let mut cx = app(last.clone());
+    init(&mut cx);
+    let (w, view, page) = open(&mut cx, 1440., 900.);
+    let before = shot(&mut cx, w, &last, "page-change-before");
+    let block = cx.update(|cx| page.read(cx).blocks[0].clone());
+    block.update(&mut cx, |b, cx| {
+        b.value += 1;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(&mut cx, w, &view);
+    let after = shot(&mut cx, w, &last, "page-change-after");
+    assert!(before.0 != after.0, "the picture sees it");
+    let (n, most) = pixels_apart(&before.1, &after.1);
+    eprintln!("PAGE-STILL change: {}; pixels apart {n} (most {most})", before.0.diff(&after.0));
+    assert!(n > 0, "the pixels see it");
 }
 
 #[test]
