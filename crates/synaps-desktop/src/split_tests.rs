@@ -4975,6 +4975,77 @@ fn the_drop_preview_glides_at_full_and_jumps_at_reduced_and_off(cx: &mut TestApp
     let _ = client.shutdown();
 }
 
+/// `under`, a quad drawn under a box's fill, `parts`: the quads that paint
+/// it ([`crate::beat::scene::Painted`]), one for a div's background, or a
+/// quad GPUI split into its interior and strips, each masked to its part
+/// (zed #66811). The box shows at `region`: where `under` meets it, the
+/// parts' shown rects cover it whole (none over another), and `under` is
+/// ranked below every part it meets. The comparisons made (none where it
+/// is outside `region`); what failed. Shady #164 P2-2: a box's bounds are
+/// no proof that its parts cover them.
+fn under_parts(
+    parts: &[&crate::beat::scene::Painted],
+    region: crate::beat::scene::Rect,
+    under: &crate::beat::scene::Painted,
+) -> Result<usize, String> {
+    use crate::beat::scene::{area, meet};
+    let Some(at) = under.shown.and_then(|s| meet(s, region)) else { return Ok(0) };
+    let shown: Vec<_> = parts.iter().filter_map(|p| p.shown.map(|m| (p.rank, m))).collect();
+    for (i, a) in shown.iter().enumerate() {
+        if let Some(b) = shown[i + 1..].iter().find(|b| meet(a.1, b.1).is_some()) {
+            return Err(format!("parts over each other: {:?} and {:?}", a.1, b.1));
+        }
+    }
+    let covered: f32 = shown.iter().filter_map(|p| meet(at, p.1)).map(area).sum();
+    if covered + 0.05 < area(at) {
+        return Err(format!("{at:?} (under rank {}) uncovered: {covered:.2} of {:.2} px² by {shown:?}", under.rank, area(at)));
+    }
+    let mut n = 0;
+    for (rank, m) in shown.iter().filter(|p| meet(at, p.1).is_some()) {
+        if under.rank >= *rank {
+            return Err(format!("the quad at {at:?} (rank {}) over the part at {m:?} (rank {rank})", under.rank));
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// [`under_parts`] on scenes made by hand: a box `[0, 0, 100, 24]` with a
+/// 1 px border, its interior and its four strips. The interior gone (the
+/// strips left, the box's bounds on each): no cover for an indicator's
+/// quad inside it, whatever the bounds say (Shady #164 P2-2's case). Under
+/// all five: one comparison (the interior); across the top edge, two. A
+/// part it meets ranked under it: over. Outside the box: none. Parts over
+/// each other: no proof of cover.
+#[test]
+fn under_parts_checks_cover_and_order() {
+    use crate::beat::scene::{Painted, Rect};
+    let bx = [0., 0., 100., 24.];
+    let part = |rank, shown: Rect| Painted { rank, bounds: bx, shown: Some(shown), solid: None };
+    let strips =
+        [part(11, [0., 0., 100., 1.]), part(12, [0., 23., 100., 24.]), part(13, [0., 1., 1., 23.]), part(14, [99., 1., 100., 23.])];
+    let interior = part(10, [1., 1., 99., 23.]);
+    let all: Vec<Painted> = strips.iter().copied().chain([interior]).collect();
+    fn refs(v: &[Painted]) -> Vec<&Painted> {
+        v.iter().collect()
+    }
+    let quad = |rank, r: Rect| Painted { rank, bounds: r, shown: Some(r), solid: None };
+    let (inside, across, outside) = ([40., 8., 48., 16.], [40., -4., 48., 4.], [140., 8., 148., 16.]);
+    let e = under_parts(&refs(&strips), bx, &quad(5, inside)).expect_err("the interior gone: no cover");
+    assert!(e.contains("uncovered"), "{e}");
+    assert_eq!(under_parts(&refs(&all), bx, &quad(5, inside)), Ok(1), "inside, under the interior");
+    assert_eq!(under_parts(&refs(&all), bx, &quad(5, across)), Ok(2), "across the top: the interior and the top strip");
+    assert_eq!(under_parts(&refs(&all), bx, &quad(5, outside)), Ok(0), "outside: nothing to compare");
+    let e = under_parts(&refs(&all), bx, &quad(11, across)).expect_err("over the interior and the top strip");
+    assert!(e.contains("over the part"), "{e}");
+    let e = under_parts(&refs(&all), bx, &quad(10, inside)).expect_err("level with the interior");
+    assert!(e.contains("over the part"), "{e}");
+    let mut overlapping = all.clone();
+    overlapping.push(part(15, [0., 0., 100., 24.]));
+    let e = under_parts(&refs(&overlapping), bx, &quad(5, inside)).expect_err("parts over each other");
+    assert!(e.contains("over each other"), "{e}");
+}
+
 /// Shady #120 R3-P2-1: a tab dragged over a pane draws its drop preview
 /// over the pane, a see-through veil (the accent at 16 %) and its label on
 /// an opaque backing. A running indicator under them, painted by the beat
@@ -5065,51 +5136,40 @@ fn the_drop_preview_is_over_a_running_indicator(cx: &mut TestAppContext, style: 
         "the edge refused: the centre"
     );
     assert!(drawn(cx, window, "drop-label-note".into()).is_some(), "the reason on the label");
-    // What of the running indicators' quads meet the veil, and the backing.
+    // What of the running indicators' quads meet the veil, and the backing:
+    // each box's fill, the quads with its bounds and its fill. A div's
+    // background is one quad, painted before its children; its border is
+    // another, painted after them (since gpui-pre 0.3.15 four strips of the
+    // border's colour, zed #66811, which these fills leave out). Where an
+    // indicator's quad meets the box, the fill covers it, and the quad is
+    // under every part of it it meets ([`under_parts`]). The counts are the
+    // comparisons made.
     let check = |cx: &mut TestAppContext, what: &str| -> (usize, usize) {
         let preview = rect(drawn(cx, window, "drop-preview".into()).expect("the preview"));
         let label = rect(drawn(cx, window, "drop-label".into()).expect("its label"));
         let quads = scene::quads(cx, window);
-        let veil = quads
-            .iter()
-            .filter(|q| same(q.bounds, preview) && q.solid.is_some_and(|c| c.a > 0. && c.a < 0.5))
-            .max_by_key(|q| q.rank)
-            .unwrap_or_else(|| panic!("{style:?} {what}: the veil at {preview:?}"));
-        let chip = quads
+        let veil: Vec<_> = quads.iter().filter(|q| same(q.bounds, preview) && q.solid.is_some_and(|c| c.a > 0. && c.a < 0.5)).collect();
+        assert!(!veil.is_empty(), "{style:?} {what}: the veil at {preview:?}");
+        let chip: Vec<_> = quads
             .iter()
             .filter(|q| {
                 within(q.bounds, label, 0.5) && (q.bounds[3] - q.bounds[1] - 24.).abs() < 0.5 && q.solid.is_some_and(|c| c.a > 0.999)
             })
-            .max_by_key(|q| q.rank)
-            .unwrap_or_else(|| panic!("{style:?} {what}: the label's backing in {label:?}"));
-        let (over, back) = (veil.shown.expect("the veil shows"), chip.shown.expect("the backing shows"));
+            .collect();
+        assert!(!chip.is_empty(), "{style:?} {what}: the label's backing in {label:?}");
+        assert!(chip.iter().all(|c| same(c.bounds, chip[0].bounds)), "{style:?} {what}: one backing: {chip:?}");
+        // The backing's box as the preview (its overflow hidden) shows it.
+        let back = meet(chip[0].bounds, preview).expect("the backing in the preview");
         let boxes: Vec<_> = runs(cx).into_iter().map(|o| [o.0, o.1, o.0 + crate::glyph::LIFE, o.1 + crate::glyph::LIFE]).collect();
         assert!(
             boxes.iter().any(|b| meet(*b, back).is_some()),
             "{style:?} {what}: a running indicator under the label ({back:?}): {boxes:?}"
         );
         let (mut veiled, mut backed) = (0, 0);
-        for b in boxes.iter().filter(|b| meet(**b, over).is_some()) {
+        for b in boxes.iter().filter(|b| meet(**b, preview).is_some()) {
             for q in quads.iter().filter(|q| within(q.bounds, *b, 4.)) {
-                let Some(shown) = q.shown else { continue };
-                if meet(shown, over).is_some() {
-                    veiled += 1;
-                    assert!(
-                        q.rank < veil.rank,
-                        "{style:?} {what}: an indicator's quad at {shown:?} (rank {}) over the veil (rank {})",
-                        q.rank,
-                        veil.rank
-                    );
-                }
-                if meet(shown, back).is_some() {
-                    backed += 1;
-                    assert!(
-                        q.rank < chip.rank,
-                        "{style:?} {what}: an indicator's quad at {shown:?} (rank {}) over the label's backing (rank {})",
-                        q.rank,
-                        chip.rank
-                    );
-                }
+                veiled += under_parts(&veil, preview, q).unwrap_or_else(|e| panic!("{style:?} {what}: the veil: {e}"));
+                backed += under_parts(&chip, back, q).unwrap_or_else(|e| panic!("{style:?} {what}: the label's backing: {e}"));
             }
         }
         (veiled, backed)
