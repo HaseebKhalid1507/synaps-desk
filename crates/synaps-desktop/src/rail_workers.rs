@@ -276,6 +276,7 @@ impl Ledger {
     }
 
     /// Moves on every change.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn rev(&self) -> u64 {
         self.rev
     }
@@ -590,7 +591,7 @@ mod draw {
             let s = &self.model.lives[self.panes.cur.live].stats;
             let now = current(&s.subagents, attached);
             let groups = groups(&s.workers, &now);
-            let runs: usize = groups.iter().map(|g| g.entries.len()).sum();
+            let runs: usize = groups.iter().map(|g| g.sum.runs).sum();
             let running: usize = groups.iter().map(|g| g.sum.running).sum();
             crate::rail_stats::facts::begin("workers");
             let lead = (runs > 0).then(|| {
@@ -735,7 +736,7 @@ mod draw {
             };
             let row = v_flex().w_full().py(px(3.)).debug_selector(move || sel.clone()).child(line).child(facts);
             let who = e.current.as_ref().map(|c| Who::new(c.id, c.name.clone(), c.call.clone()));
-            let id = SharedString::from(format!("worker-run-{}-{}-{}", what, e.handle, e.event));
+            let id = SharedString::from(format!("{what}-{}-{}", e.id, e.event));
             match (chain, who) {
                 // A chain's line opens and folds it; its runs open their views.
                 (Some(c), _) => row
