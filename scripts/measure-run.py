@@ -27,10 +27,16 @@ Nothing is dropped and nothing fails quietly:
 - The binary is one file, fixed before anything runs: --bin is a path
   from the processes' working directory (--cwd, from the runner's own;
   the runner's if none), made absolute (`bin.path`), its links resolved
-  (`bin.realpath`). That file is hashed (SHA-256, size, mtime), listed
-  and run, by its realpath: what is hashed is what runs. run.json keeps
-  --bin as given (`bin.arg`), the directory it is from (`bin.cwd`) and
-  the runner's own working directory (`cwd`) and pid (`pid`).
+  (`bin.realpath`). A path is not a file (another build can replace or
+  rewrite it at any time), so the runner reads that file once, into a
+  copy of its own (`bin.exec`: of its name, in a private directory beside
+  it), hashing the bytes it copies (SHA-256; the source's size and mtime
+  as read); the copy is what is listed and run, every process: what is
+  hashed is what runs. The copy unchanged (its inode, size, mtime, ctime
+  and mode) is checked before each launch and at the end; changed, the
+  run fails and nothing more runs. It is removed when the run ends. run.json keeps --bin as given (`bin.arg`), the directory
+  it is from (`bin.cwd`) and the runner's own working directory (`cwd`)
+  and pid (`pid`).
 - Rows (lines beginning with one of --rows' tags and `|`, default
   STEP2,BASE,SLOW,FRAME,STEPS,FIRST,TRIAL) are copied to DIR/rows.txt, each after its
   process's name, from every process; libtest's `test ID ... ` prefix on
@@ -45,9 +51,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 RAN = re.compile(r'^running (\d+) tests?$')
@@ -55,12 +63,31 @@ RESULT = re.compile(r'^test result: (\w+)\. (\d+) passed; (\d+) failed;')
 PREFIX = re.compile(r'^test \S+ \.\.\. ')
 
 
-def sha256(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(1 << 20), b''):
-            h.update(chunk)
-    return h.hexdigest()
+def snapshot(real):
+    """The runner's own copy of the binary at `real`, executable: (its
+    directory, its path, the SHA-256 of the bytes copied, the source's
+    size and mtime as opened). Torn by a build writing the source as it's
+    read, its hash is no build's: the manifest's hash says so."""
+    d = tempfile.mkdtemp(prefix=f'.measure-run-{os.getpid()}-', dir=os.path.dirname(real))
+    try:
+        dst = os.path.join(d, os.path.basename(real))
+        h = hashlib.sha256()
+        with open(real, 'rb') as src, open(dst, 'xb') as out:
+            st = os.fstat(src.fileno())
+            for chunk in iter(lambda: src.read(1 << 20), b''):
+                h.update(chunk)
+                out.write(chunk)
+        os.chmod(dst, 0o700)
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    return d, dst, h.hexdigest(), st.st_size, int(st.st_mtime)
+
+
+def stamp(path):
+    """What a change to the file at `path` changes."""
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
 
 
 def libtest(log):
@@ -89,7 +116,7 @@ def active(args, name, pid):
 
 def run_one(k, name, test, args, timeout):
     log = os.path.join(args.out, f'{k:02d}-{name}.log')
-    argv = args.pin.split() + [args.real, test, '--exact', '--ignored', '--nocapture', '--test-threads=1']
+    argv = args.pin.split() + [args.exec, test, '--exact', '--ignored', '--nocapture', '--test-threads=1']
     env = dict(os.environ)
     for kv in args.env:
         key, _, val = kv.partition('=')
@@ -185,15 +212,35 @@ def main():
     path = os.path.normpath(os.path.join(args.proc_cwd, args.bin))
     args.real = os.path.realpath(path)
     record = {'argv': sys.argv, 'cwd': here, 'pid': os.getpid(), 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'why': []}
-    record['bin'] = {'arg': args.bin, 'cwd': args.proc_cwd, 'path': path, 'realpath': args.real, 'sha256': None, 'size': None, 'mtime': None}
+    record['bin'] = {'arg': args.bin, 'cwd': args.proc_cwd, 'path': path, 'realpath': args.real, 'exec': None, 'sha256': None, 'size': None, 'mtime': None}
+    snap = None
     try:
-        st = os.stat(args.real)
-        record['bin'].update(sha256=sha256(args.real), size=st.st_size, mtime=int(st.st_mtime))
-        listed = subprocess.run([args.real, '--list', '--ignored'], capture_output=True, text=True, cwd=args.proc_cwd, timeout=120)
+        snap, args.exec, digest, size, mtime = snapshot(args.real)
+        record['bin'].update(exec=args.exec, sha256=digest, size=size, mtime=mtime)
+        args.stamp = stamp(args.exec)
+        listed = subprocess.run([args.exec, '--list', '--ignored'], capture_output=True, text=True, cwd=args.proc_cwd, timeout=120)
         names = {line.rsplit(': ', 1)[0] for line in listed.stdout.splitlines() if line.endswith(': test')}
     except (OSError, subprocess.SubprocessError) as e:
         record['why'].append(f'the binary: {e}')
         names = set()
+    try:
+        return finish(args, record, names)
+    finally:
+        if snap is not None:
+            shutil.rmtree(snap, ignore_errors=True)
+
+
+def changed(args, when):
+    """Why the copy that runs isn't the one hashed, or None."""
+    try:
+        if stamp(args.exec) != args.stamp:
+            return f'the binary run ({args.exec}) changed during the run ({when})'
+    except OSError as e:
+        return f'the binary run ({args.exec}) unreadable during the run ({when}: {e.strerror})'
+    return None
+
+
+def finish(args, record, names):
     expected = args.test + ([args.cold] if args.cold else [])
     record['expected'] = {'tests': args.test, 'cold': args.cold, 'cold_n': args.cold_n, 'processes': len(args.test) + args.cold_n}
     for t in expected:
@@ -212,7 +259,14 @@ def main():
         plan = [(t.rsplit('::', 1)[-1], t, args.timeout) for t in args.test]
         plan += [(f'cold{k}', args.cold, args.cold_timeout) for k in range(1, args.cold_n + 1)]
         for k, (name, test, timeout) in enumerate(plan, 1):
+            bad = changed(args, f'before {name}')
+            if bad:
+                record['why'].append(bad)
+                break
             procs.append(run_one(k, name, test, args, timeout))
+        bad = changed(args, 'at the end')
+        if bad and not any('changed during the run' in w for w in record['why']):
+            record['why'].append(bad)
         open(stop, 'w').close()
         for name, cmd, log, f, p in watchers:
             try:

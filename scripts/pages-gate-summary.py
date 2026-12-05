@@ -36,13 +36,16 @@ summary and its samples). Four things are judged apart, run by run:
   runner's flags: the manifest's tests, cold processes, rows and
   watchers, STEP2_FIRST once), every process exited 0 and ran its one
   test (as its own log says too), every watcher reported, the binary the
-  manifest's and the one that ran (--bin from --cwd, its realpath hashed
-  and in every process's argv), the processes the manifest's, the run's
-  A/B order the manifest's for its place;
+  manifest's and the one that ran (--bin from --cwd; the runner's own
+  copy of its realpath, beside it, hashed and in every process's argv),
+  the processes the manifest's (its processes' logs and rows are the
+  manifest's, read whatever run.json says), the run's A/B order the
+  manifest's for its place;
 - environment: every watcher's log its role's records, whole (the quiet
   watcher: a QUIET-SAMPLE a sample, then its WATCH-END, the busiest
   process its samples' busiest, the runner's pid excluded and the
-  dashboard's excepted; the env watcher: scripts/measure-env.py's four
+  dashboard's excepted, no sample's busiest a pid the run names: the
+  runner, a process it ran, a dashboard pid; the env watcher: scripts/measure-env.py's four
   records; the dashboard's: a PIDS-SAMPLE a sample of its pids, its most
   its samples' most), and what they say: the host quiet (the busiest
   other process and the load at the end within the limits), the static
@@ -72,7 +75,7 @@ Reported, not gated: F13, every population's and every step's whole-draw
 p99 and max (CPU side only; 6.94 ms beside them), and the paired
 comparisons, run by run, with their median, min and max.
 
-Each run is one of three (POLICY revision 4.2):
+Each run is one of three (POLICY revisions 4.2, 4.3):
 - counted: it executed, its evidence is whole and agrees, the host was
   quiet, and it is complete;
 - excused: whole, agreeing evidence that the host wasn't as the policy
@@ -83,8 +86,10 @@ Each run is one of three (POLICY revision 4.2):
 - blocking: anything else (its evidence damaged, missing or
   contradictory, its execution failed, its data incomplete): the campaign
   isn't certified while it is among the runs.
-No damage to a run's evidence can excuse it: an excuse is read only from
-whole records that agree.
+No damage another record contradicts can excuse a run: an excuse is read
+only from whole records that agree. (A lone value no record contradicts,
+such as a static fact that reads as changed, can't be told from the host's
+own: THREAT-MODEL.md, out of scope.)
 
 Budgets are judged in every run but the excused, from every copy of its
 rows (rows.txt, and its logs' rows where they differ): a budget failed in
@@ -164,6 +169,11 @@ ROWS = {'FRAME': 5 + len(FIELDS), 'STEPS': 7, 'FIRST': 8, 'TRIAL': 8}
 TAGS = ','.join(ROWS)
 NAT = re.compile(r'0|[1-9][0-9]{0,19}')
 WORD = re.compile(r'[a-z0-9_]+')
+# What names a file or a test (S3f-P3-1): a process's name (a test's last
+# segment, or coldN), a test's path, a log's name.
+IDENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+TEST_ID = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*')
+LOG = re.compile(r'[0-9]{2,}-[A-Za-z_][A-Za-z0-9_]*\.log')
 TEXT = re.compile(r'[a-z0-9_]+(?:-[a-z0-9_]+)*')
 WIN = re.compile(r'-|[a-z0-9_]+')
 STEP = re.compile(r'[a-z0-9_]+(?::[a-z0-9_]+)?')
@@ -263,12 +273,15 @@ def strict_json(text):
 
 
 def read_text(path):
-    """A file's text, read whole: UTF-8. Bad if not."""
+    """A file's text, read whole: UTF-8. Bad if not, or if its path can't
+    be a file's (a NUL, a lone surrogate)."""
     try:
         with open(path, 'rb') as f:
             b = f.read()
     except OSError as e:
         raise Bad(f'unreadable ({e.strerror or e})') from None
+    except ValueError as e:
+        raise Bad(f'not a path ({e})') from None
     try:
         return b.decode('utf-8')
     except UnicodeDecodeError:
@@ -389,6 +402,10 @@ def word(v):
     return isinstance(v, str) and WORD.fullmatch(v) is not None
 
 
+def ident(pat):
+    return lambda v: isinstance(v, str) and pat.fullmatch(v) is not None
+
+
 # The manifest's schema.
 MANIFEST = {
     'policy': text,
@@ -396,7 +413,7 @@ MANIFEST = {
     'text': lambda v: isinstance(v, str) and TEXT.fullmatch(v) is not None,
     'runs': pos,
     'order': many(lambda v: v in ('A', 'B'), 1),
-    'candidate': {'sha256': hex64, 'test': text, 'cold': text, 'cold_n': nat},
+    'candidate': {'sha256': hex64, 'test': ident(TEST_ID), 'cold': ident(TEST_ID), 'cold_n': nat},
     'quiet': {'watch': word, 'other_max_pct': pct, 'end_load_max': lambda v: pct(v) and v > 0},
     'env': {'watch': word, 'cpu': lambda v: count(v) and v < 4096, 'exempt?': [lambda v: v in SOURCES]},
     'dash?': {'watch': word, 'pids': many(pos, 1)},
@@ -410,15 +427,17 @@ RUN = {
     'started': lambda v: when(v) is not None,
     'ended': lambda v: when(v) is not None,
     'why': [text],
-    'bin': {'arg': text, 'cwd': abspath, 'path': abspath, 'realpath': abspath, 'sha256': hex64, 'size': nat, 'mtime': nat},
-    'expected': {'tests': [text], 'cold': maybe(text), 'cold_n': nat, 'processes': nat},
+    # The binary: --bin as given, from cwd, made absolute (path), its links
+    # resolved (realpath); the runner's copy of it that ran (exec), hashed.
+    'bin': {'arg': text, 'cwd': abspath, 'path': abspath, 'realpath': abspath, 'exec': abspath, 'sha256': hex64, 'size': nat, 'mtime': nat},
+    'expected': {'tests': [ident(TEST_ID)], 'cold': maybe(ident(TEST_ID)), 'cold_n': nat, 'processes': nat},
     'processes': [
         {
-            'name': text,
-            'test': text,
+            'name': ident(IDENT),
+            'test': ident(TEST_ID),
             'argv': many(text, 1),
             'pid': pos,
-            'log': text,
+            'log': ident(LOG),
             'rc': integer,
             'timed_out': flag,
             'seconds': pct,
@@ -428,7 +447,7 @@ RUN = {
             'why': [text],
         }
     ],
-    'watchers': [{'name': text, 'cmd': text, 'log': text, 'rc': integer, 'ok': flag, 'why': [text]}],
+    'watchers': [{'name': word, 'cmd': text, 'log': lambda v: isinstance(v, str) and re.fullmatch(r'watch-[a-z0-9_]+\.log', v) is not None, 'rc': integer, 'ok': flag, 'why': [text]}],
     'rows': nat,
     'ok': flag,
 }
@@ -757,10 +776,10 @@ class Run:
         return self.status() != 'excused'
 
     def procs(self):
-        """(name, test) of each process, in order: run.json's, or the
-        manifest's where run.json can't say."""
-        if self.run is not None:
-            return [(p['name'], p['test']) for p in self.run['processes']]
+        """(name, test) of each process the manifest declares, in order:
+        whose logs are read and whose rows are judged, whatever run.json
+        says (S3f-P2-1: a run.json that says otherwise blocks the run; it
+        never changes which evidence is read)."""
         c = self.m['candidate']
         return [(self.principal(), c['test'])] + [(f'cold{k}', c['cold']) for k in range(1, c['cold_n'] + 1)]
 
@@ -799,6 +818,13 @@ class Run:
                 why.append(f"bin.arg {b['arg']!r} from {b['cwd']!r}: not --bin {opts['--bin'][0]!r} from its --cwd {cwd!r}")
         if b['path'] != os.path.normpath(os.path.join(b['cwd'], b['arg'])):
             why.append(f"bin.path {b['path']!r}: not bin.arg {b['arg']!r} from {b['cwd']!r}")
+        # S3f-P2-4: what ran is the runner's own copy of the binary, the
+        # file it hashed: never the file at a path another build can
+        # replace. Of the binary's name, in the runner's own directory
+        # beside it (.measure-run-PID-*), so the test binary is itself.
+        snap = os.path.dirname(b['exec'])
+        if os.path.basename(b['exec']) != os.path.basename(b['realpath']) or os.path.dirname(snap) != os.path.dirname(b['realpath']) or not os.path.basename(snap).startswith(f".measure-run-{r['pid']}-"):
+            why.append(f"bin.exec {b['exec']!r}: not a copy of {b['realpath']!r} (the runner runs and hashes its own copy)")
         for k, p in enumerate(r['processes'], 1):
             bad = []
             if p['rc'] != 0:
@@ -809,8 +835,8 @@ class Run:
                 bad.append(f"libtest ran {p['ran']}, its result {p['result']}")
             if not p['ok'] or p['why']:
                 bad.append('the runner failed it')
-            if opts is not None and p['argv'] != opts['--pin'][0].split() + [b['realpath'], p['test'], '--exact', '--ignored', '--nocapture', '--test-threads=1']:
-                bad.append(f"its argv {' '.join(p['argv'])[:80]!r}, not the runner's (the binary its realpath)")
+            if opts is not None and p['argv'] != opts['--pin'][0].split() + [b['exec'], p['test'], '--exact', '--ignored', '--nocapture', '--test-threads=1']:
+                bad.append(f"its argv {' '.join(p['argv'])[:80]!r}, not the runner's (the binary its copy, bin.exec)")
             if p['log'] != f"{k:02d}-{p['name']}.log":
                 bad.append(f"its log {p['log']!r}")
             if bad:
@@ -893,7 +919,8 @@ class Run:
             elif role == 'dash':
                 self.dash(lines)
             else:
-                pids = {p['name']: p['pid'] for p in self.run['processes']} if self.run else dict.fromkeys(n for n, _ in self.procs())
+                said = {p['name']: p['pid'] for p in self.run['processes']} if self.run else {}
+                pids = {n: said.get(n) for n, _ in self.procs()}
                 bad, noise, self.machine = telemetry(lines, self.m['env']['cpu'], pids, self.m['env'].get('exempt', []))
                 self.env_why += [f'machine telemetry: {w}' for w in bad]
                 self.noise_why += [f'machine telemetry: {w}' for w in noise]
@@ -904,6 +931,19 @@ class Run:
         dashboard's excepted; then the host's quiet judged."""
         qz = self.m['quiet']
         got, e, bad = records(lines, QUIET_SAMPLE, QUIET_END, 'QUIET-SAMPLE', 'WATCH-END quiet')
+        # S3f-P2-3: every sample's busiest is another process: never one
+        # the run names (a process it ran; the runner, which it excluded,
+        # and the dashboard, which it excepted, each checked below against
+        # run.json and the manifest).
+        known = {}
+        if self.run is not None:
+            known.update({p['pid']: f"{p['name']}'s (pid {p['pid']})" for p in self.run['processes']})
+        if e is not None:
+            known.update({p: f"the runner's, which it excluded (pid {p})" for p in e['exclude']})
+            known.update({p: f"the dashboard's, which it excepted (pid {p})" for p in e['except']})
+        for r in got:
+            if r['top'] is not None and r['top']['pid'] in known:
+                bad.append(f"sample {r['k']}'s busiest other process is {known[r['top']['pid']]}")
         if e is not None:
             top = most([r['top'] for r in got if r['top'] is not None])
             if e['most'] != top:
@@ -1157,10 +1197,7 @@ class Run:
             if trials != list(range(FIRST_TRIALS)):
                 why.append(f'{kind}: trials {trials[:3]}.. ({len(trials)}), not 0..{FIRST_TRIALS - 1} in order')
             self.one_fresh_open(kind, self.pop(kind, '-'), FIRST_TRIALS)
-        cold = self.colds()
-        if len(cold) != self.m['candidate']['cold_n']:
-            why.append(f'{len(cold)} cold processes, not {self.m["candidate"]["cold_n"]}')
-        for c in cold:
+        for c in self.colds():
             self.step_counts(c, 'first_cold', '-', FIRST)
             if [t[0] for t in self.first.get((c, 'first_cold'), [])] != [0]:
                 why.append(f'{c}: not one first show')

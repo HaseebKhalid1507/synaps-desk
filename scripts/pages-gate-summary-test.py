@@ -224,7 +224,7 @@ REAL = "/b/deps/synaps_desktop-0123456789abcdef"
 SNAP = "/b/deps/.measure-run-900-x1y2/synaps_desktop-0123456789abcdef"
 
 
-def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, cold_n=12, quiet=True, env=True, dash=True, lines=None, ok=True, pid=PID, manifest=MANIFEST, exec_=None):
+def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, cold_n=12, quiet=True, env=True, dash=True, lines=None, ok=True, pid=PID, manifest=MANIFEST, exec_=SNAP):
     """A run's directory as scripts/measure-run.py writes it: run.json (the
     runner's whole record), rows.txt, each process's log, its watchers'
     logs (`quiet`, `env`, `dash`: True, the good one; a str, that text;
@@ -1095,9 +1095,13 @@ class Campaign(unittest.TestCase):
         self.assertIn("not the manifest's abababababab", out)
 
     def test_a_missing_cold_process_is_caught(self):
-        code, out = self.judge(self.five({2: {"cold_n": 11}}))
+        # The manifest's twelve are read: the twelfth's log and rows missing.
+        dirs = self.five({2: {"cold_n": 11}})
+        code, out = self.judge(dirs)
         self.assertEqual(code, 3, out)
-        self.assertIn("11 cold processes, not 12", out)
+        r = self.one(dirs[2])
+        self.assertIn("13-cold12.log unreadable (No such file or directory)", r.exec_why)
+        self.assertIn("cold12: not one first show", r.data_why)
 
     def test_a_missing_trial_population_step_or_draw_is_caught(self):
         base = rows()
@@ -1404,7 +1408,7 @@ class Step3f(unittest.TestCase):
 
         for fn, says in (
             (path, "bin.path '/wrong/other_binary': not bin.arg"),
-            (real, "cold3: its argv"),
+            (real, "bin.exec"),
             (cwd, "bin.arg '../../target/release/deps/synaps_desktop-0123456789abcdef' from '/w': not --bin"),
             (arg, "bin.arg './synaps_desktop' from '/w/crates/synaps-desktop': not --bin"),
             (proc, "cold3: its argv"),
@@ -1511,6 +1515,7 @@ class Step3g(unittest.TestCase):
     judge = Campaign.judge
     five = Campaign.five
     one = Campaign.one
+    manifest_with = Step3f.manifest_with
 
     # ── S3f-P2-1: damaged metadata never erases an intact failure ──
 
@@ -1530,6 +1535,9 @@ class Step3g(unittest.TestCase):
         r = self.one(dirs[2])
         self.assertEqual(r.status(), "blocking")
         self.assertTrue(any("processes" in w for w in r.exec_why), r.exec_why)
+        # Its execution's record damaged, not its other evidence: the
+        # telemetry is judged against the manifest's processes, whole.
+        self.assertEqual((r.env_why, r.noise_why), ([], []))
         # Every row read, under the manifest's names: none lost.
         self.assertEqual((r.raw_frames, sum(v[0] for _, v in r.f13 if v)), (raw, raw))
         self.assertFalse(any("did not run" in w for w in r.data_why), r.data_why)
@@ -1593,13 +1601,27 @@ class Step3g(unittest.TestCase):
                     code, out = self.judge([d] + dirs)
                     self.assertEqual(code, 1, out)
                     self.assertIn(SLOW, out)
-        # Its busiest's footer too, and the dashboard's own log.
+        # Its busiest's footer too.
         d = make(self.root, "y", quiet=quiet_log(tops=(("synaps", PID + 2, 1.0),)))
         self.assertEqual(self.one(d).status(), "blocking")
+        # run.json unreadable: the pids the watcher itself excluded and
+        # excepted are still known.
+        for pid, says in ((RUNNER, "the runner's, which it excluded (pid 900)"), (DASH[1], "the dashboard's, which it excepted (pid 3269784)")):
+            d = make(self.root, f"y{pid}", quiet=quiet_log(tops=(("synaps", pid, 1.0), ("rustc", 4242, 2.0))))
+            os.remove(os.path.join(d, "run.json"))
+            r = self.one(d)
+            self.assertTrue(any(says in w for w in r.env_why), r.env_why)
 
     # ── S3f-P2-4: the binary run is the snapshot hashed ──
 
     def test_every_process_ran_the_snapshot_hashed(self):
+        def ran(path):
+            def fn(run):
+                run["bin"]["exec"] = path
+                for p in run["processes"]:
+                    p["argv"][3] = path
+            return fn
+
         # The runner snapshots --bin (bin.exec), hashes and runs that copy:
         # a process that ran another file, the source's realpath among
         # them (an older runner, nothing snapshotted), blocks the run.
@@ -1608,9 +1630,16 @@ class Step3g(unittest.TestCase):
         for what, fn, says in (
             ("a process ran the source", lambda run: run["processes"][2]["argv"].__setitem__(3, REAL), "cold2: its argv"),
             ("every process ran the source", lambda run: [p["argv"].__setitem__(3, REAL) for p in run["processes"]], "its argv"),
-            ("no snapshot", lambda run: run["bin"].update(exec=REAL), "bin.exec"),
-            ("a snapshot of another name", lambda run: run["bin"].update(exec="/b/deps/.measure-run-1/other"), "bin.exec"),
-            ("not absolute", lambda run: run["bin"].update(exec="snap/synaps_desktop-0123456789abcdef"), "bin"),
+            # bin.exec another file, every process's argv running it: its
+            # own checks alone.
+            ("no snapshot", ran(REAL), "not a copy of"),
+            ("its path, no snapshot", ran(BIN), "not a copy of"),
+            ("a copy of another name", ran("/b/deps/.measure-run-900-x1y2/other"), "not a copy of"),
+            ("a copy elsewhere", ran("/tmp/.measure-run-900-x1y2/synaps_desktop-0123456789abcdef"), "not a copy of"),
+            ("another runner's copy", ran("/b/deps/.measure-run-901-x1y2/synaps_desktop-0123456789abcdef"), "not a copy of"),
+            ("not the runner's directory", ran("/b/deps/x/synaps_desktop-0123456789abcdef"), "not a copy of"),
+            ("not absolute", ran("snap/synaps_desktop-0123456789abcdef"), "bin"),
+            ("a NUL in it", ran("/b/deps/.measure-run-900-x\x00/synaps_desktop-0123456789abcdef"), "bin"),
             ("none recorded", lambda run: run["bin"].pop("exec"), "bin"),
         ):
             with self.subTest(what):
@@ -1628,19 +1657,45 @@ class Step3g(unittest.TestCase):
     # ── S3f-P3-1: a name that can't be a file's is a verdict ──
 
     def test_a_nul_in_a_process_name_is_a_verdict(self):
-        # Shady's reproduction: processes[0].name "bad\u0000name".
-        for v in ("bad\u0000name", "a/b", "..", "", "x\ny", "bad\udcffname", "step2_real_text "):
-            with self.subTest(repr(v)):
-                d = make(self.root, f"n{len(os.listdir(self.root))}")
-                path = os.path.join(d, "run.json")
-                with open(path) as f:
-                    run = json.load(f)
-                run["processes"][0]["name"] = v
-                with open(path, "w") as f:
-                    json.dump(run, f)
-                r = self.one(d)
-                self.assertEqual(r.status(), "blocking")
-                self.assertTrue(r.exec_why)
+        # Shady's reproduction: processes[0].name "bad\u0000name". A name,
+        # a test, a log's name: its identifier's schema, not any text.
+        fields = (
+            (("processes", 0, "name"), "step2_real_text"),
+            (("processes", 3, "test"), COLD),
+            (("processes", 1, "log"), "02-cold1.log"),
+            (("watchers", 0, "name"), "quiet"),
+            (("watchers", 2, "log"), "watch-dash.log"),
+            (("expected", "tests", 0), TEST),
+            (("expected", "cold"), COLD),
+        )
+        for at, good in fields:
+            for v in ("bad\u0000name", "a/b", "..", "", "x\ny", "bad\udcffname", good + " ", good.replace("_", "-", 1) + "-", "../" + good):
+                with self.subTest(at=at, value=v):
+                    d = make(self.root, f"n{len(os.listdir(self.root))}")
+                    path = os.path.join(d, "run.json")
+                    with open(path) as f:
+                        run = json.load(f)
+                    up = run
+                    for k in at[:-1]:
+                        up = up[k]
+                    up[at[-1]] = v
+                    with open(path, "w") as f:
+                        json.dump(run, f)
+                    r = self.one(d)
+                    self.assertEqual(r.status(), "blocking")
+                    self.assertTrue(any(w.startswith("run.json run.json not the runner's record") or w.startswith("run.json not the runner's record") for w in r.exec_why), r.exec_why)
+        # A path no file can have is unreadable, said so: never a traceback.
+        with self.assertRaises(summary.Bad):
+            summary.read_text(os.path.join(self.root, "a\x00b"))
+        with self.assertRaises(summary.Bad):
+            summary.read_text(os.path.join(self.root, "a\udcffb"))
+        # The manifest's tests: a test's path.
+        for v in ("a\u0000b", "a/b", "", TEST + " "):
+            with self.subTest(manifest=v):
+                with self.assertRaises(ValueError):
+                    summary.load_manifest(self.manifest_with(candidate=dict(MANIFEST["candidate"], test=v)))
+                with self.assertRaises(ValueError):
+                    summary.load_manifest(self.manifest_with(candidate=dict(MANIFEST["candidate"], cold=v)))
 
 
 class Fuzz(unittest.TestCase):

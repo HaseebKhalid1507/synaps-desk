@@ -168,6 +168,7 @@ mkfake() {
   cat > "$1" <<FAKE3
 #!/bin/bash
 if [ "\$1" = --list ]; then
+  echo "\$0" > "\$(dirname "\$FAKE_SRC")/listed"
   if [ -n "\$FAKE_LISTING" ]; then touch "\$FAKE_LISTING"; while [ ! -e "\$FAKE_GO" ]; do sleep 0.02; done; fi
   printf 'm::good: test\nm::cold: test\n'; exit 0
 fi
@@ -176,12 +177,14 @@ printf '\nrunning 1 test\ntest \$1 ... FRAME|$2\nok\n\ntest result: ok. 1 passed
 FAKE3
   chmod +x "$1"
 }
-# snap <dir> <what> <runner env...>: a run of <dir>/test-bin (OLD; <dir>/new is NEW) under env.
+# snap <dir> <what> <runner env...>: a run of <dir>/test-bin (OLD; <dir>/new is NEW) under env,
+# the principal then 2 cold processes ($COLD_N if set).
 snap() {
   local s=$1 what=$2; shift 2
   mkdir -p "$s"; mkfake "$s/test-bin" OLD; mkfake "$s/new" NEW
   sha256sum "$s/test-bin" | cut -d' ' -f1 > "$s/old.sha"
-  env FAKE_SRC="$s/test-bin" FAKE_NEW="$s/new" "$@" python3 "$here/measure-run.py" --bin "$s/test-bin" --out "$s/out" --test m::good --cold m::cold --cold-n 2 --rows FRAME > "$s/say" 2>&1
+  local cold=(--cold m::cold --cold-n "${COLD_N:-2}"); [ "${COLD_N:-2}" = 0 ] && cold=()
+  env FAKE_SRC="$s/test-bin" FAKE_NEW="$s/new" "$@" python3 "$here/measure-run.py" --bin "$s/test-bin" --out "$s/out" --test m::good "${cold[@]}" --rows FRAME > "$s/say" 2>&1
 }
 # ran <dir> <rc> <what>: its exit status, and every process ran OLD (none NEW), hashed as OLD.
 ran() {
@@ -195,7 +198,11 @@ sha = open(os.path.join(s, "old.sha")).read().strip()
 b = r["bin"]
 ok = rows == ["good|FRAME|OLD", "cold1|FRAME|OLD", "cold2|FRAME|OLD"] and b["sha256"] == sha
 ok = ok and b.get("exec") not in (None, b["realpath"]) and all(p["argv"][0] == b["exec"] for p in r["processes"])
-ok = ok and not os.path.exists(b["exec"]) and not os.path.exists(os.path.dirname(b["exec"]))
+# Its own copy: of its name, in a directory of the runner's own beside it; listed as run; gone at the end.
+snap = os.path.dirname(b["exec"])
+ok = ok and os.path.basename(b["exec"]) == "test-bin" and os.path.dirname(snap) == s and os.path.basename(snap).startswith(f".measure-run-{r['pid']}-")
+ok = ok and open(os.path.join(s, "listed")).read().strip() == b["exec"]
+ok = ok and not os.path.exists(b["exec"]) and not os.path.exists(snap)
 ok = ok and sorted(os.listdir(os.path.join(s, "out"))) == ["01-good.log", "02-cold1.log", "03-cold2.log", "rows.txt", "run.json"]
 print("old" if ok and r["ok"] == (want == 0) else f"NOT: {rows} {b} ok={r['ok']} {r['why']}")
 PY
@@ -214,7 +221,18 @@ ran "$t/s3" 0 "the file rewritten in place (its inode) between launches: every p
 snap "$t/s4" "the snapshot changed" FAKE_ON_RUN='chmod u+w "$0"; printf "\n# changed\n" >> "$0"'
 echo "rc $?" > "$t/s4/rc"
 has "$t/s4/rc" '^rc 1$' "the snapshot itself changed during the run fails the run"
-has "$t/s4/out/run.json" 'changed during the run' "and says so"
+has "$t/s4/out/run.json" 'changed during the run (before cold1)' "and says so, and runs nothing more"
+has "$t/s4/out/rows.txt" '^good|FRAME|OLD$' "what ran before it changed is kept"
+if [ "$(ls "$t/s4/out")" = "$(printf '01-good.log\nrows.txt\nrun.json')" ]; then echo "ok: no cold process ran on the changed copy"; else echo "FAIL: a process ran after its copy changed: $(ls "$t/s4/out" | tr '\n' ' ')"; bad=1; fi
+# Rewritten in place, its size and mtime kept (as cp -p or rsync would): its ctime says so.
+snap "$t/s6" "the snapshot rewritten, its mtime kept" FAKE_ON_RUN='m=$(stat -c %y "$0"); printf "#" | dd of="$0" bs=1 seek=2 conv=notrunc 2>/dev/null; touch -d "$m" "$0"'
+echo "rc $?" > "$t/s6/rc"
+has "$t/s6/rc" '^rc 1$' "the snapshot rewritten in place, its size and mtime kept, fails the run"
+has "$t/s6/out/run.json" 'changed during the run (before cold1)' "and says so"
+COLD_N=0 snap "$t/s5" "the snapshot changed in the last process" FAKE_ON_RUN='chmod u+w "$0"; printf "\n# changed\n" >> "$0"'
+echo "rc $?" > "$t/s5/rc"
+has "$t/s5/rc" '^rc 1$' "the snapshot changed while the last process runs fails the run"
+has "$t/s5/out/run.json" 'changed during the run (at the end)' "and says so"
 
 mkdir -p "$t/full" && touch "$t/full/x"
 FAKE_COUNT="$t/c" python3 "$here/measure-run.py" --bin "$t/fake" --out "$t/full" --test m::good > /dev/null 2>&1

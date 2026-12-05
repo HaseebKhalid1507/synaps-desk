@@ -26,8 +26,10 @@ the affinities each measured process was seen with), `ENV-STATIC end
 A reading it can't take is never a zero, and a read that fails is never
 an absence: a source is absent only where it isn't there (no such file,
 no such sensor), and failed where it is and couldn't be read (an error,
-not text, not a number, a sensor's label unreadable, two sensors with
-one label). A sampled source is {"n": the samples it was read in,
+a path through a file, not text, not a number, a sensor's label or
+directory unreadable, two sensors with one label). Reads taken together
+(the two throttle counters; the start and the end) fail if any failed,
+every why kept: an absence beside a failure never hides it. A sampled source is {"n": the samples it was read in,
 "absent", "absent_why", "failed", "why", its spread}; a static fact is
 its value or null, the record's "failed" saying each fact that couldn't
 be read; the throttle counters' growth, or {"absent": why} or {"failed":
@@ -63,11 +65,12 @@ class Got:
 
 def rd(p):
     """File `p`'s text, stripped: absent if it isn't there, failed if it
-    can't be read, isn't text or is empty."""
+    can't be read, isn't text or is empty (and if a directory of its path
+    is a file: something is there, not what should be)."""
     try:
         with open(at(p), 'rb') as f:
             b = f.read()
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return Got(absent=f'no {p}')
     except OSError as e:
         return Got(failed=f'{p}: {e.strerror}')
@@ -79,6 +82,19 @@ def rd(p):
 
 
 NAT = re.compile(r'0|[1-9][0-9]{0,18}')  # ASCII digits, below 10^19
+
+
+def combined(gots, value):
+    """Several reads as one: failed if any failed (every why kept), else
+    absent if any is absent (every why), else `value` of their values. A
+    failure is never hidden by an absence beside it."""
+    failed = [g.failed for g in gots if g.failed]
+    if failed:
+        return Got(failed='; '.join(failed))
+    absent = [g.absent for g in gots if g.value is None]
+    if absent:
+        return Got(absent='; '.join(absent))
+    return Got(value([g.value for g in gots]))
 
 
 def num(p):
@@ -171,15 +187,18 @@ class Cpu:
         base = '/sys/class/hwmon'
         try:
             mons = sorted(os.listdir(at(base)))
-        except (FileNotFoundError, NotADirectoryError):
-            mons = []
+        except FileNotFoundError:
+            mons = []  # no sensors on this host
         except OSError as e:
             return both(f'{base}: {e.strerror}')
         for mon in mons:
+            # Every sensor directory listed is read: one that can't be (a
+            # file, unreadable, gone since it was listed) might have been
+            # the sensor, so discovery failed; it never narrows.
             try:
                 labels = sorted(x for x in os.listdir(at(f'{base}/{mon}')) if re.fullmatch(r'temp[0-9]+_label', x))
-            except (FileNotFoundError, NotADirectoryError):
-                continue  # gone, or not a sensor's directory
+            except FileNotFoundError:
+                return both(f'{base}/{mon}: listed, then gone')
             except OSError as e:
                 return both(f'{base}/{mon}: {e.strerror}')
             for lab in labels:
@@ -203,12 +222,26 @@ class Cpu:
         return tuple(out)
 
     def throttle(self):
+        """The (core, package) throttle counters: failed if either read
+        failed, else absent if either isn't there."""
         c = num(f'{self.dir}/thermal_throttle/core_throttle_count')
         p = num(f'{self.dir}/thermal_throttle/package_throttle_count')
-        for g in (c, p):
-            if g.value is None:
-                return g
-        return Got((c.value, p.value))
+        return combined((c, p), tuple)
+
+
+def throttle_growth(t0, t1):
+    """The counters' growth, start (`t0`) to end (`t1`): failed if either
+    end failed (each why) or they went back, or if they were read at one
+    end and not there at the other; absent if not there at both."""
+    failed = [f'{w}: {g.failed}' for w, g in (('start', t0), ('end', t1)) if g.failed]
+    if failed:
+        return {'failed': '; '.join(failed)}
+    if t0.value is None and t1.value is None:
+        return {'absent': t0.absent if t0.absent == t1.absent else f'start: {t0.absent}; end: {t1.absent}'}
+    if t0.value is None or t1.value is None:
+        return {'failed': f"read at the {'end' if t0.value is None else 'start'}, not there at the {'start' if t0.value is None else 'end'} ({t0.absent or t1.absent})"}
+    grew = {'core': t1.value[0] - t0.value[0], 'package': t1.value[1] - t0.value[1]}
+    return grew if min(grew.values()) >= 0 else {'failed': f'the throttle counters went back: {t0.value} then {t1.value}'}
 
 
 def jiffies(cpu):
@@ -372,13 +405,7 @@ def watch(stop, active, cpu):
         pkg, core = c.temps()
         pkgs.append(pkg)
         cores.append(core)
-    t1 = c.throttle()
-    if t0.value is not None and t1.value is not None:
-        grew = {'core': t1.value[0] - t0.value[0], 'package': t1.value[1] - t0.value[1]}
-        throttle = grew if min(grew.values()) >= 0 else {'failed': f'the throttle counters went back: {t0.value} then {t1.value}'}
-    else:
-        bad = next(g for g in (t0, t1) if g.value is None)
-        throttle = {'failed': bad.failed} if bad.failed else {'absent': bad.absent}
+    throttle = throttle_growth(t0, c.throttle())
     run = {
         'samples': n,
         'freq': spread(freqs, ('min', 'median', 'max')),

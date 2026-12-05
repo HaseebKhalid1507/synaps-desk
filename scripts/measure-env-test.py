@@ -377,7 +377,8 @@ class Env(unittest.TestCase):
         self.assertEqual(run["freq"], no("no /sys/devices/system/cpu/cpu6/cpufreq/scaling_cur_freq"))
         self.assertEqual(run["temp_pkg"], no("no Package id 0 sensor"))
         self.assertEqual(run["temp_core"], no("no Core 3 sensor"))
-        self.assertEqual(run["throttle"], {"absent": "no /sys/devices/system/cpu/cpu6/thermal_throttle/core_throttle_count"})
+        no_t = "no /sys/devices/system/cpu/cpu6/thermal_throttle/core_throttle_count; no /sys/devices/system/cpu/cpu6/thermal_throttle/package_throttle_count"
+        self.assertEqual(run["throttle"], {"absent": no_t})
         self.assertIsNone(record(lines, "ENV-STATIC start")["epp"])
         # Not there: the host's (a run re-taken), not damaged evidence.
         self.assertEqual(faults(lines), [])
@@ -388,7 +389,7 @@ class Env(unittest.TestCase):
                 f"freq not there in {n} of {n} samples (no /sys/devices/system/cpu/cpu6/cpufreq/scaling_cur_freq)",
                 f"temp_pkg not there in {n} of {n} samples (no Package id 0 sensor)",
                 f"temp_core not there in {n} of {n} samples (no Core 3 sensor)",
-                "throttle counters not there (no /sys/devices/system/cpu/cpu6/thermal_throttle/core_throttle_count)",
+                f"throttle counters not there ({no_t})",
             ],
         )
 
