@@ -267,10 +267,10 @@ impl Ledger {
     /// A live `External` frame. One an attach's replay says, not proven
     /// this conversation's: a run heard here takes from it, none is added.
     pub(crate) fn live(&mut self, ev: &ExternalEvent) {
-        if let Some(r) = completion(ev) {
-            if self.replay != Some(false) || self.at.contains_key(&(r.handle.clone(), r.id, r.event.clone())) {
-                self.add(Run { live: true, ..r });
-            }
+        if let Some(r) = completion(ev)
+            && (self.replay != Some(false) || self.at.contains_key(&(r.handle.clone(), r.id, r.event.clone())))
+        {
+            self.add(Run { live: true, ..r });
         }
     }
 

@@ -194,13 +194,15 @@ fn resumed(n: u64, name: &str, from: u64) -> [Value; 2] {
     ]
 }
 
-/// Two chains whose sums are partial: one with a run that reported no
-/// usage (an older daemon's), one resumed and running.
+/// Sums that are partial: a chain with a run that reported no usage (an
+/// older daemon's), one resumed and running, and a resume whose run before
+/// is nowhere here (compacted away).
 fn partial() -> (Vec<Value>, Vec<(u64, &'static str, f64)>) {
     let mut h = vec![
         done(1, "spike", "timed_out", 5400.5, None, Some(usage(791, 29_850, 21_125_547, 39_896, Some(5.0248)))),
         done(2, "spike", "completed", 600.0, Some("sa_1"), None),
         done(3, "scout", "completed", 412.3, None, Some(usage(640, 18_200, 2_900_000, 41_000, Some(1.2734)))),
+        done(5, "reviewer", "completed", 188.0, Some("sa_9"), Some(usage(420, 9_400, 1_800_000, 22_000, Some(0.42)))),
     ];
     h.extend(resumed(4, "scout", 3));
     (h, vec![(4, "scout", 95.)])
