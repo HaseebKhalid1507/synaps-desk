@@ -44,6 +44,9 @@ struct Snap {
     wins: Vec<Window>,
 }
 
+/// The mock's Codex credits (`index.html`: `credits: 51380, banked: 2`).
+const CODEX_CREDITS: &str = "credits 51,380 · banked resets 2";
+
 struct Login {
     provider: &'static str,
     label: &'static str,
@@ -380,7 +383,8 @@ pub(crate) fn read_at(set: Set, broker: Broker, step: u64) -> SourceRead {
                             w
                         })
                         .collect();
-                    Reading::Windows { observed_at_ms: Some(observed), plan: s.plan.map(String::from), windows }
+                    let credits = (l.provider == "openai-codex" && l.label == "default").then(|| CODEX_CREDITS.to_string());
+                    Reading::Windows { observed_at_ms: Some(observed), plan: s.plan.map(String::from), credits, windows }
                 }
                 Err(why) => Reading::Unknown(why),
             };

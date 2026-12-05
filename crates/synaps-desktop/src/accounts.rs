@@ -100,8 +100,9 @@ impl Window {
 pub(crate) enum Reading {
     /// Its windows, in the source's order, as observed at
     /// `observed_at_ms` (epoch ms; `None`: the source gives no time), and
-    /// its plan (`pro`) where the provider names one.
-    Windows { observed_at_ms: Option<u64>, plan: Option<String>, windows: Vec<Window> },
+    /// its plan (`pro`) where the provider names one, and its credits in
+    /// words (`credits 51,884 · banked resets 2`) where it gives them.
+    Windows { observed_at_ms: Option<u64>, plan: Option<String>, credits: Option<String>, windows: Vec<Window> },
     /// The source could not read it: why, in fixed words short enough for
     /// a LEFT cell (`token refused`, `offline`), drawn `— why`.
     Unknown(&'static str),
@@ -199,6 +200,8 @@ pub(crate) struct Table {
     pub picks: Vec<Pick>,
     /// The source's configured providers with no quota to read.
     pub keys: Vec<KeyRow>,
+    /// Whether they were read (not: their count is `—`, never 0).
+    pub keys_read: bool,
     /// Lines above the logins: what the report could not show.
     pub notes: Vec<String>,
     /// Lines under them: where the windows came from, or why not.
@@ -281,6 +284,7 @@ fn facts(a: &AccountState, plan: Option<String>, now: u64, z: Zone) -> Facts {
         lines,
         held: held.is_some(),
         cooling,
+        credits: None,
     }
 }
 
@@ -410,6 +414,7 @@ impl Table {
             down,
             picks: report.selections.iter().map(|s| pick(s, now)).collect(),
             keys,
+            keys_read: false,
             notes,
             source,
             left_note,

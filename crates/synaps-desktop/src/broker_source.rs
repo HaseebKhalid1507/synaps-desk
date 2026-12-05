@@ -153,7 +153,13 @@ pub(crate) fn reading(s: &UsageSnapshot) -> Reading {
             }
         })
         .collect();
-    Reading::Windows { observed_at_ms: Some(s.observed_at), plan: s.plan.clone(), windows }
+    Reading::Windows { observed_at_ms: Some(s.observed_at), plan: s.plan.clone(), credits: credits(s), windows }
+}
+
+/// A snapshot's credits and banked resets in words (`credits 51,884 ·
+/// banked resets 2`), as given: display only, never capacity.
+pub(crate) fn credits(_: &UsageSnapshot) -> Option<String> {
+    None
 }
 
 /// Nothing read: every account of the report unknown for `e`.

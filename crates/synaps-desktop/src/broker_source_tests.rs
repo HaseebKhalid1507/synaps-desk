@@ -120,6 +120,8 @@ fn avantes_broker_fills_every_account_and_lists_the_keys() {
     assert_eq!(lefts(&t), [vec!["100 %", "100 %"], vec!["75 %", "90 %"], vec!["0 %", ""]]);
     let codex = t.logins.iter().find(|l| l.key.provider == "openai-codex").unwrap();
     assert_eq!((codex.wins[0].figure.as_str(), codex.wins[0].tone), ("0", Tone::Err), "Codex: the provider says used up");
+    assert_eq!(codex.credits.as_deref(), Some("credits 51,884 · banked resets 2"), "Codex: its credits, in words");
+    assert!(t.logins.iter().filter(|l| l.key.provider == "anthropic").all(|l| l.credits.is_none()), "none given: none said");
     let keys: Vec<(&str, &str)> = t.keys.iter().map(|k| (k.name.as_str(), k.kind)).collect();
     assert_eq!(
         keys,
@@ -151,6 +153,27 @@ fn avantes_broker_fills_every_account_and_lists_the_keys() {
     );
     assert!(fake.requests().iter().all(|r| r.method == "GET" && r.authorization.as_deref() == Some(&*format!("Bearer {TOKEN}"))));
     clean(&shown(&s, &got));
+}
+
+/// Credits and banked resets in words, as given: unlimited, none, a
+/// remainder to the whole credit, each alone.
+#[test]
+fn credits_are_said_as_given() {
+    let snap = |credits: serde_json::Value, banked: serde_json::Value| {
+        let s = json!({"schema_version": 1, "provider": "openai-codex", "account": "default", "observed_at": 5, "credits": credits, "banked_resets": banked});
+        super::credits(&serde_json::from_value(s).unwrap())
+    };
+    let none = serde_json::Value::Null;
+    assert_eq!(
+        snap(json!({"remaining": 1234567.9}), json!({"available_count": 0})).as_deref(),
+        Some("credits 1,234,567 · banked resets 0")
+    );
+    assert_eq!(snap(json!({"remaining": 999.0}), none.clone()).as_deref(), Some("credits 999"));
+    assert_eq!(snap(json!({"unlimited": true, "remaining": 5.0}), none.clone()).as_deref(), Some("credits unlimited"));
+    assert_eq!(snap(json!({"has_credits": false, "remaining": 0.0}), none.clone()).as_deref(), Some("no credits"));
+    assert_eq!(snap(none.clone(), json!({"available_count": 3})).as_deref(), Some("banked resets 3"));
+    assert_eq!(snap(json!({"remaining": -1.0}), json!({})), None, "nothing to say: none");
+    assert_eq!(snap(none.clone(), none), None);
 }
 
 /// Hidden: nothing is asked. Hidden halfway through a read: nothing more

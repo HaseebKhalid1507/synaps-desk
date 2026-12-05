@@ -434,6 +434,8 @@ pub(crate) struct Login {
     pub loud: bool,
     /// It has windows to draw in full.
     pub drawable: bool,
+    /// Its credits in words (`credits 51,884 · banked resets 2`).
+    pub credits: Option<String>,
 }
 
 impl Login {
@@ -455,6 +457,8 @@ pub(crate) struct Facts {
     pub held: bool,
     /// The whole account is cooling down: until, and how long.
     pub cooling: Option<String>,
+    /// Its credits in words, under its windows.
+    pub credits: Option<String>,
 }
 
 /// One login, from what is known of it: `windows` read at `read_at`, or
@@ -545,6 +549,7 @@ pub(crate) fn login(f: Facts, windows: Read<'_>, now: u64, z: Zone) -> Login {
         tail,
         loud,
         drawable,
+        credits: f.credits,
     }
 }
 

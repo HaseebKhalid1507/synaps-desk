@@ -244,6 +244,13 @@ fn honest_states_never_show_capacity() {
     assert!(t.down);
     assert!(t.logins.iter().all(|l| l.why.as_deref() == Some("offline") && l.wins.iter().all(|w| w.figure == NONE)));
     assert!(t.strip.is_empty(), "no strip with the broker down");
+    assert!(!t.keys_read && t.keys.is_empty(), "its keys not read: not none");
+    assert!(t.logins.iter().all(|l| l.credits.is_none()), "offline: no credits");
+    let up = table_at(Set::Every, Broker::Up, 0);
+    let with: Vec<(String, Option<&str>)> =
+        up.logins.iter().filter(|l| l.credits.is_some()).map(|l| (l.who(), l.credits.as_deref())).collect();
+    assert_eq!(with, [("openai-codex default".to_string(), Some("credits 51,380 · banked resets 2"))]);
+    assert!(table_at(Set::Every, Broker::Up, 0).keys_read);
     assert_eq!(t.tally, [Tally { n: Option::None, text: "BROKER NOT ANSWERING", tone: Tone::Err }]);
     assert_eq!(t.source[0].tone, Tone::Err);
     assert!(t.source[0].text.contains("connection refused"));

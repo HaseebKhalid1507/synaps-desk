@@ -678,6 +678,8 @@ fn every_state_is_said(cx: &mut TestAppContext) {
         "acct-strip RESETS · NEXT 7 D",
         "acct-legend",
         "acct-key 3",
+        "acct-count 8   L O G I N S   ·   4   K E Y S",
+        "acct-credits openai-codex default=credits 51,380 · banked resets 2",
     ] {
         assert!(seen(cx, w, sel).is_some(), "{sel}");
     }
@@ -693,6 +695,7 @@ fn every_state_is_said(cx: &mut TestAppContext) {
     landed(cx, w, &view, Set::Every, Broker::Down);
     assert!(seen(cx, w, "acct-tally BROKER NOT ANSWERING").is_some());
     assert!(seen(cx, w, "acct-strip").is_none(), "no strip");
+    assert!(seen(cx, w, "acct-count 8   L O G I N S   ·   —   K E Y S").is_some(), "keys not read: a dash, never 0");
     let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
     for (i, l) in t.logins.iter().enumerate() {
         assert!(l.tail.text.starts_with("— offline") || l.tail.text.starts_with("cooling"), "{}", l.tail.text);
@@ -747,6 +750,44 @@ fn a_healthy_active_login_shows_when_it_resets(cx: &mut TestAppContext) {
                 assert!(seen(cx, w, &sel).is_some(), "{set:?} at {pane} px: {sel}");
             }
         }
+    }
+}
+
+/// A line's words (a stale login's long why) wrap in their own width: at
+/// 1100 and 1640 px, open or folded, never back over its windows.
+#[gpui_kit::test]
+fn a_lines_words_never_cover_its_windows(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    motion_level(cx, &view, crate::motion::Level::Off);
+    open_usage(cx, w, &view);
+    for (pane, shut) in [(1640., false), (1640., true), (1100., false), (1100., true)] {
+        let (_, right) = pane_at(cx, w, &view, pane);
+        view.update(cx, |v, cx| {
+            v.panels.usage_folds = v.panels.usage_folds.with(crate::usage::Band::Accounts, shut);
+            v.views_changed(cx);
+        });
+        landed(cx, w, &view, Set::Every, Broker::Up);
+        assert_eq!(seen(cx, w, "usage-accounts-folded").is_some(), shut, "{pane} px: folded {shut}");
+        let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+        let stale = t.logins.iter().find(|l| l.who() == "anthropic night").expect("the stale login");
+        assert!(stale.tail.text.len() > 60 && !stale.wins.is_empty(), "a long why beside windows");
+        let mut lines = 0;
+        for l in t.logins.iter().filter(|l| !l.wins.is_empty()) {
+            let Some(tail) = seen(cx, w, &format!("acct-tail {}", l.who())) else { continue };
+            lines += 1;
+            let x = f32::from(tail.origin.x);
+            assert!(x + f32::from(tail.size.width) <= right + 0.5, "{pane} px: {}'s words inside the pane: {tail:?}", l.who());
+            for win in &l.wins {
+                let r = bounds_of(cx, w, &format!("acct-reset {} {}={}", l.who(), win.label, win.resets.text()));
+                assert!(
+                    x >= f32::from(r.origin.x + r.size.width),
+                    "{pane} px, folded {shut}: {}'s words {tail:?} over its {} reset {r:?}",
+                    l.who(),
+                    win.label
+                );
+            }
+        }
+        assert!(lines >= 3 && seen(cx, w, "acct-tail anthropic night").is_some(), "{pane} px: the lines, the stale one with them");
     }
 }
 

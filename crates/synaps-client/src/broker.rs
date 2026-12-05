@@ -414,6 +414,31 @@ pub struct UsageSnapshot {
     pub spend_control_reached: Option<bool>,
     #[serde(default)]
     pub windows: Vec<UsageWindow>,
+    /// Credits beside the windows (Codex): display only, never capacity;
+    /// a shape this build does not know is none.
+    #[serde(skip)]
+    pub credits: Option<Credits>,
+    /// Resets held in the bank (Codex); a shape not known is none.
+    #[serde(skip)]
+    pub banked_resets: Option<BankedResets>,
+}
+
+/// A snapshot's credits (SynapsCLI `usage::Credits`, in part).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Credits {
+    #[serde(default)]
+    pub has_credits: Option<bool>,
+    #[serde(default)]
+    pub unlimited: Option<bool>,
+    #[serde(default)]
+    pub remaining: Option<f64>,
+}
+
+/// A snapshot's banked resets (SynapsCLI `usage::BankedResets`, in part).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct BankedResets {
+    #[serde(default)]
+    pub available_count: Option<u64>,
 }
 
 /// One quota window (SynapsCLI `usage::UsageWindow`, in part).

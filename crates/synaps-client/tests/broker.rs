@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use synaps_client::broker::fake::{self, FakeBroker, Reply, Request};
 use synaps_client::broker::{
-    Broker, BrokerError, BrokerUrl, Discover, Found, LimitStatus, Limits, ProviderKind, Severity, TokenSource, UsedPercent, WindowScope,
-    config_value, discover,
+    BankedResets, Broker, BrokerError, BrokerUrl, Credits, Discover, Found, LimitStatus, Limits, ProviderKind, Severity, TokenSource,
+    UsedPercent, WindowScope, config_value, discover,
 };
 
 /// What no error, `Debug` output or request but the header may hold.
@@ -105,6 +105,22 @@ fn a_limits_severity_decodes_and_an_unknown_word_is_other() {
     assert_eq!(window(serde_json::Value::Null), None);
 }
 
+/// Credits and banked resets in a shape this build does not know are
+/// none: the snapshot and its windows still decode.
+#[test]
+fn credits_of_an_unknown_shape_are_none() {
+    let snap = |credits: serde_json::Value, banked: serde_json::Value| {
+        let s = json!({"schema_version": 1, "provider": "openai-codex", "account": "default", "observed_at": 5, "windows": [], "credits": credits, "banked_resets": banked});
+        serde_json::from_value::<synaps_client::broker::UsageSnapshot>(s).map(|s| (s.credits, s.banked_resets))
+    };
+    assert_eq!(snap(json!(51884), json!("two")).unwrap(), (None, None));
+    assert_eq!(snap(json!({"remaining": "lots"}), json!({"available_count": -1})).unwrap(), (None, None));
+    assert_eq!(
+        snap(json!({"unlimited": true}), json!({})).unwrap(),
+        (Some(Credits { has_credits: None, unlimited: Some(true), remaining: None }), Some(BankedResets { available_count: None }))
+    );
+}
+
 #[test]
 fn the_captured_snapshots_decode_window_by_window() {
     let fake = avante();
@@ -140,6 +156,9 @@ fn the_captured_snapshots_decode_window_by_window() {
     assert_eq!(codex.limit_reached, Some(true));
     assert_eq!(codex.windows[0].limit_reached, Some(true));
     assert_eq!(codex.windows[0].label, "7d");
+    assert_eq!(codex.credits, Some(Credits { has_credits: Some(true), unlimited: Some(false), remaining: Some(51884.384425) }));
+    assert_eq!(codex.banked_resets, Some(BankedResets { available_count: Some(2) }));
+    assert_eq!((work.credits.as_ref(), work.banked_resets.as_ref()), (None, None), "null: none");
     // The identity fields are not decoded.
     let kept = format!("{codex:?}");
     assert!(!kept.contains("SCRUBPFX") && !kept.contains("SCRUBBED_SEAT_FINGERPRINT"), "{kept}");

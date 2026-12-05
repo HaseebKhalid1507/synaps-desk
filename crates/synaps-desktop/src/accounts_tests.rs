@@ -35,7 +35,7 @@ fn figures(t: &Table, i: usize) -> Vec<String> {
 
 /// Windows with no time.
 fn windows(windows: Vec<Window>) -> Reading {
-    Reading::Windows { observed_at_ms: None, plan: None, windows }
+    Reading::Windows { observed_at_ms: None, plan: None, credits: None, windows }
 }
 
 fn win(label: &str, used: Option<f64>) -> Window {
@@ -207,7 +207,7 @@ fn folded_a_login_is_its_cooldown_or_its_tightest_window() {
     // Stale: unknown, never its old figure.
     let old = BTreeMap::from([(
         key("anthropic", "default"),
-        Reading::Windows { observed_at_ms: Some(0), plan: None, windows: vec![win5h(10.)] },
+        Reading::Windows { observed_at_ms: Some(0), plan: None, credits: None, windows: vec![win5h(10.)] },
     )]);
     let t = Table::build(&r, 0, &old, true, None);
     let i = t.logins.iter().position(|l| l.key == key("anthropic", "default")).unwrap();
@@ -356,10 +356,14 @@ fn a_stale_snapshot_is_unknown_and_says_so() {
     let now = r.generated_at_ms;
     let key = AccountKey { provider: "anthropic".into(), label: "default".into() };
     let left = |at: u64| {
-        let readings =
-            BTreeMap::from([(key.clone(), Reading::Windows { observed_at_ms: Some(at), plan: None, windows: vec![win5h(40.)] })]);
+        let readings = BTreeMap::from([(
+            key.clone(),
+            Reading::Windows { observed_at_ms: Some(at), plan: None, credits: Some("credits 9".into()), windows: vec![win5h(40.)] },
+        )]);
         let t = Table::build(&r, 0, &readings, true, None);
         let l = t.logins.iter().find(|l| l.key == key).unwrap();
+        // Credits are figures too: none of a stale snapshot's.
+        assert_eq!(l.credits.is_some(), l.why.is_none(), "{:?}: credits with the figures, never alone", l.why);
         format!("{} {}", l.wins[0].figure, l.why.as_deref().unwrap_or(""))
     };
     let m = 60_000;

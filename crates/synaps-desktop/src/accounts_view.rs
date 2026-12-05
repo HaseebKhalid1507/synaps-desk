@@ -142,7 +142,8 @@ impl AppView {
         let count = format!("{}   ·   {}", plural(t.logins.len(), "login", "logins"), plural(t.keys.len(), "key", "keys"));
         let mut out =
             if narrow { h_flex().flex_wrap().gap_x(px(16.)).gap_y(px(8.)).items_center() } else { v_flex().gap(px(12.)).items_start() };
-        out = out.child(cap(count, p.dim).debug_selector(|| "acct-count".into()));
+        let said = format!("acct-count {count}");
+        out = out.child(cap(count, p.dim).debug_selector(move || said.clone()));
         for x in &t.tally {
             let text = match x.n {
                 Some(n) => format!("{n}   {}", usage::tracked(x.text)),
@@ -591,7 +592,8 @@ impl AppView {
                     .child(resets(l, w, p).ml(px(4.))),
             );
         }
-        let tail = axis_text(l.tail.text.clone(), tone(l.tail.tone, p)).whitespace_normal();
+        let said = format!("acct-tail {}", l.who());
+        let tail = axis_text(l.tail.text.clone(), tone(l.tail.tone, p)).whitespace_normal().debug_selector(move || said.clone());
         let row = if g.narrow {
             v_flex().gap(px(2.)).child(who).when(!l.wins.is_empty(), |d| d.child(minis)).child(tail)
         } else if l.wins.is_empty() {
