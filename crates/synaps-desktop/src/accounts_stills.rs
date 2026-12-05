@@ -283,6 +283,27 @@ fn accounts_stills() {
     still("default", 1640., tall, Set::Every, Broker::Up, 0, "101-wide-1640-active-login-resets-in-its-line");
     still("default", 760., tall, Set::Every, Broker::Up, 0, "102-narrow-760-active-login-resets-band-folded");
 
+    // Shady #163, round 2: a window's words in its column with every login
+    // opened, at a narrow centre (480), a split's pane (320) and 1100 (four
+    // windows: three across); and the clock's labels clear of NOW at 480
+    // at 12:20.
+    for (pane, name) in [
+        (480., "105-narrow-480-open-all-words-in-their-column"),
+        (320., "106-split-320-open-all-words-in-their-column"),
+        (1100., "107-mid-1100-open-all-four-windows"),
+    ] {
+        let mut s = open("default", pane, tall, Level::Off);
+        accounts(&mut s, Set::Every, Broker::Up, 0, 0);
+        fold(&mut s, false);
+        s.view.update(&mut s.cx, |v, cx| {
+            v.accounts.all = true;
+            v.views_changed(cx);
+        });
+        rest(&mut s);
+        shot(&mut s, name, Some(Band::Accounts));
+    }
+    still("default", 480., tall, Set::Every, Broker::Up, 43 * MIN, "108-narrow-480-1220-the-clocks-labels-clear-now");
+
     // Haseeb: Live now heads the page. The top of the page as it opens,
     // 1920 × 1080 (as the Ledger mock's), and at 760.
     for (pane, name) in [(1640., "103-top-of-the-page-live-first-1640"), (760., "104-top-of-the-page-live-first-760")] {
