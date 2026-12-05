@@ -63,7 +63,7 @@ impl Render for Shell {
         // The window-paint meter (PLAN §3.6): the root isn't cached, so its
         // paint is every window draw: a frame that renders the app, one that
         // reuses its cache, and a beat's. Painted first, it holds the flag
-        // for each mouse event first too.
+        // for each mouse event first too, and hears it first.
         let fx = self.fx.clone();
         let app = self.app.downgrade();
         let meter = canvas(
@@ -71,6 +71,7 @@ impl Render for Shell {
             move |_, _, window, _| {
                 fx.window_paints.set(fx.window_paints.get() + 1);
                 crate::motion::hold_on_input(window);
+                crate::motion::watch_input(&fx, window);
                 crate::scrollbar::watch_releases(window, app.clone());
             },
         )
@@ -83,9 +84,13 @@ impl Render for Shell {
             self.fx.usage.set_shown(usage);
             a.usage_live.clone().filter(|_| usage)
         };
+        // A key, wherever the focus is in the window, heard first: the
+        // window is active ([`crate::motion::watch_input`]).
+        let fx = self.fx.clone();
         let shell = div()
             .relative()
             .size_full()
+            .capture_key_down(move |_, _, _| fx.active(fx.clock()))
             .child(meter)
             .child(self.app.clone().cached(StyleRefinement::default().size_full()))
             // After the app: drawn over its panel, at the place it keeps,

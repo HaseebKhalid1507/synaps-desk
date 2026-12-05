@@ -90,9 +90,9 @@ pub(crate) const VIEWER_BYTES: usize = 64 << 20;
 pub(crate) const KEEP_BYTES: usize = 32 << 20;
 /// Decodes at once.
 pub(crate) const FLIGHT: usize = 2;
-/// How long the decodes, and the window's frames at display rate
-/// ([`crate::motion::Motion::busy_at`]), are idle before the scratch the
-/// decodes freed is handed back ([`Trim`]).
+/// How long the decodes, and the window ([`crate::motion::Motion::busy_at`]:
+/// input, a stream, motion), are idle before the scratch the decodes freed
+/// is handed back ([`Trim`]).
 pub(crate) const TRIM_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// Larger than this, an image is not decoded: a side over it, or more
 /// pixels than [`MAX_PIXELS`] (RGBA at 4 bytes a pixel: 160 MB while it
@@ -680,10 +680,13 @@ pub(crate) type Px = (u32, u32);
 /// ([`crate::mem::trim`]). glibc keeps it in the arenas of the threads that
 /// decoded, each a decode's full-size pixels (the bench's 60 reads: 11 to
 /// 15 MiB after 7 decodes). Each decode that ends waits [`TRIM_IDLE`]; the
-/// last one's wait, with none in flight, trims once the window too has
-/// drawn nothing at display rate for [`TRIM_IDLE`] (glibc locks each arena
-/// as it trims it, the UI thread's too: never under a scroll or a glide),
-/// and nothing trims again before another decode ends.
+/// last one's wait, with none in flight, trims once the window too has been
+/// quiet for [`TRIM_IDLE`]: no input, no stream landing, no motion asking
+/// for frames ([`crate::motion::Motion::busy_at`]; glibc locks each arena
+/// as it trims it, the UI thread's too: not under a scroll, a glide or a
+/// stream, at any frame rate). Passive frames (a clock's second, a
+/// countdown, a caret's blink) never put it off: it comes a wait after the
+/// last activity. Nothing trims again before another decode ends.
 pub(crate) struct Trim {
     /// Decodes ended.
     ended: u64,
@@ -704,8 +707,9 @@ impl Default for Trim {
 pub(crate) enum Due {
     /// Trim now.
     Now,
-    /// The window drew at display rate in the wait: ask again this much
-    /// later (still this wait's: deferred, not spent).
+    /// The window was active in the wait: ask again this much later, a
+    /// wait after its last activity (still this wait's: deferred, not
+    /// spent).
     Later(std::time::Duration),
     /// Not this wait's: another decode ended since or one is in flight
     /// (its own end's wait decides), or this wait trimmed already.
@@ -720,8 +724,8 @@ impl Trim {
         self.ended
     }
 
-    /// Decode `n`'s wait is over, the window quiet (nothing drawn at display
-    /// rate) for `quiet`: trim now? Not if another ended since (its own wait
+    /// Decode `n`'s wait is over, the window quiet (not active) for
+    /// `quiet`: trim now? Not if another ended since (its own wait
     /// decides), one is in flight (`flying`: its end will), or this one's
     /// wait trimmed already; later, if the window has not been quiet for
     /// [`TRIM_IDLE`].
@@ -1411,8 +1415,9 @@ impl AppView {
 
     /// A decode ended: [`TRIM_IDLE`] later, if it was the last and none is
     /// in flight, the heap is trimmed on a background thread, once the
-    /// window too has drawn nothing at display rate for [`TRIM_IDLE`]
-    /// (asked again then: one timer a wait while it draws, none at rest).
+    /// window too has been quiet for [`TRIM_IDLE`] (asked again a wait
+    /// after its last activity: one timer outstanding per wait while it is
+    /// active, none once trimmed or superseded).
     pub(crate) fn decode_ended(&self, cx: &Context<Self>) {
         let n = self.images.borrow_mut().trim.ended();
         cx.spawn(async move |this, cx| {

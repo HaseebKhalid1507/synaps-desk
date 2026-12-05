@@ -181,6 +181,29 @@ pub(crate) fn hold_on_input(window: &mut Window) {
     first::<FileDropEvent>(window);
 }
 
+/// In each window paint, first: each mouse event the window is
+/// meant to act on (a press, a release, a wheel, a pinch, a drag; not the
+/// pointer only moving) marks it active as it is heard
+/// ([`Motion::active`]), in the capture phase, ahead of every element's
+/// handler: whatever it lands on (the transcript, a view pane's own list),
+/// whether or not a frame draws it, at any frame rate. Keys: the shell's
+/// own capture ([`crate::beat::Shell`]).
+pub(crate) fn watch_input(fx: &Rc<Motion>, window: &mut Window) {
+    fn heard<E: MouseEvent>(fx: &Rc<Motion>, window: &mut Window, acts: fn(&E) -> bool) {
+        let fx = fx.clone();
+        window.on_mouse_event(move |e: &E, phase, _, _| {
+            if phase.capture() && acts(e) {
+                fx.active(fx.clock());
+            }
+        });
+    }
+    heard::<MouseDownEvent>(fx, window, |_| true);
+    heard::<MouseUpEvent>(fx, window, |_| true);
+    heard::<ScrollEvent>(fx, window, |_| true);
+    heard::<PinchEvent>(fx, window, |_| true);
+    heard::<MouseMoveEvent>(fx, window, |e| e.pressed_button.is_some());
+}
+
 /// Tests: the kit's flag as an element's handler met the last mouse
 /// event ([`probe_input`]).
 #[cfg(test)]
@@ -1189,11 +1212,6 @@ impl Sprung {
 #[cfg(test)]
 type AfterBeats = Box<dyn FnOnce(&mut App)>;
 
-/// App frames this close together are the window drawing at display rate
-/// ([`Motion::busy_at`]): 10 Hz and up (a scroll at 144 Hz, a 30 Hz fade,
-/// a stream, typing), never a clock's second or a caret's 500 ms blink.
-pub(crate) const BUSY_GAP: Duration = Duration::from_millis(100);
-
 /// One window's motion: the frame's clock, what the frame asked for, and
 /// what elements remember between frames (kept only for what was drawn in
 /// the last frame: nothing grows with history).
@@ -1224,7 +1242,7 @@ pub(crate) struct Motion {
     epoch: Instant,
     /// A display-rate value is moving: the next frame.
     display: Cell<bool>,
-    /// The window last drew at display rate ([`Motion::busy_at`]).
+    /// The window was last active ([`Motion::busy_at`]).
     busy: Cell<Option<Instant>>,
     /// The earliest timed change (a 30 Hz tick, a beat, a second).
     next: Cell<Option<Instant>>,
@@ -1950,10 +1968,7 @@ impl Motion {
         self.stale.set(None);
         #[cfg(test)]
         self.paint_log.borrow_mut().clear();
-        // Within a gap of the frame before: drawn at display rate.
-        if now.saturating_duration_since(self.now.replace(now)) <= BUSY_GAP {
-            self.busy.set(Some(now));
-        }
+        self.now.set(now);
         let frame = self.frame.get() + 1;
         self.frame.set(frame);
         self.in_frame.set(true);
@@ -2004,24 +2019,32 @@ impl Motion {
         self.layer.get() && self.ambient.get()
     }
 
-    /// The last instant the window drew at display rate: an app frame
-    /// within [`BUSY_GAP`] of the one before (a scroll, a glide or coast, a
-    /// spring, a fade; frames as fast as typing or a stream), or a view
-    /// pane asking for its next frame ([`Motion::pane_frame`]). A clock's
-    /// second or a caret's blink is not (`None`: never). What the image
-    /// decodes' trim waits out ([`crate::images::Trim`]).
+    /// The last instant the window was active: input heard ([`watch_input`],
+    /// at any frame rate, before any frame draws it), a stream landing
+    /// ([`Motion::active`]), or motion asking for what draws it next: a
+    /// frame (a glide, a coast, a spring, a fade: [`Motion::want_frame`]),
+    /// a 30 Hz tick (a decay, a roll), a view pane's frame
+    /// ([`Motion::pane_frame`]). Never a frame by itself however close to
+    /// the last, nor one asking only for a timer: an elapsed clock's
+    /// second, a fuse's step, the beat, a countdown, a caret's blink
+    /// (`None`: never active). What the image decodes' trim waits out
+    /// ([`crate::images::Trim`]).
     pub(crate) fn busy_at(&self) -> Option<Instant> {
         self.busy.get()
     }
 
     /// Something real happened at `at`: input (a wheel, a drag, a press, a
-    /// key), a stream landing. (Not yet heard.)
-    pub(crate) fn active(&self, _at: Instant) {}
+    /// key), a stream landing, the bench's scroll. Never back in time.
+    pub(crate) fn active(&self, at: Instant) {
+        if self.busy.get().is_none_or(|b| b < at) {
+            self.busy.set(Some(at));
+        }
+    }
 
     /// How long the window has been quiet, on its clock: since
     /// [`Motion::busy_at`] (never active: [`Duration::MAX`]).
     pub(crate) fn quiet(&self) -> Duration {
-        self.busy.get().map_or(Duration::MAX, |at| self.clock().saturating_duration_since(at))
+        self.busy_at().map_or(Duration::MAX, |at| self.clock().saturating_duration_since(at))
     }
 
     /// AppView frames so far (each one a render, layout and prepaint).
@@ -2138,13 +2161,14 @@ impl Motion {
     /// The next frame, please (a display-rate value is moving).
     pub(crate) fn want_frame(&self) {
         if self.on() {
-            #[cfg(test)]
-            if !self.display.get() {
+            // The frame's first ask: moving, so active.
+            if !self.display.replace(true) {
+                #[cfg(test)]
                 crate::wakes::note(|| {
                     self.pane.get().map_or_else(|| "the app asked its next frame".into(), |s| format!("pane {s} asked its next frame"))
                 });
+                self.active(self.now());
             }
-            self.display.set(true);
             if let Some(s) = self.pane.get() {
                 let mut w = self.pane_wants.get();
                 w[s] = true;
@@ -2195,7 +2219,7 @@ impl Motion {
         let wanted = std::mem::take(&mut w[slot]);
         self.pane_wants.set(w);
         if wanted {
-            self.busy.set(Some(self.clock()));
+            self.active(self.clock());
         }
         wanted
     }
@@ -2255,6 +2279,8 @@ impl Motion {
     /// epoch, as the beat is): N decays cost one timer and 30 frames/s,
     /// whenever each started.
     fn want_tick(&self) {
+        // A decay or a roll: moving, so active.
+        self.active(self.now());
         let ticks = self.now().saturating_duration_since(self.epoch).as_nanos() / DECAY_TICK.as_nanos() + 1;
         self.want_at(self.epoch + Duration::from_nanos((DECAY_TICK.as_nanos() * ticks) as u64));
     }
