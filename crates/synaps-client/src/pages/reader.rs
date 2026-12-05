@@ -23,8 +23,9 @@
 //!    settled, and judged by the same `wait`.
 //! 7. Starting again (`reset`, a walk's lower `seq`, a new connection): the
 //!    position and a walk in hand dropped, both lists stale, and every page
-//!    shown read again (what it showed drawn as last good until then); a
-//!    second start in a row waits (1 s, doubling to 30 s).
+//!    shown read again from the new position (rule 12; what it showed drawn
+//!    as last good until then, and while there is no connection); a second
+//!    start in a row waits (1 s, doubling to 30 s).
 //! 8. Nothing is final before it is settled: an incarnation not held is
 //!    unknown until then, not deleted, unless a `gone:true` entry since the
 //!    position named it. That evidence is the position's, and goes with it;
@@ -39,9 +40,13 @@
 //! 11. Everything read is one connection's and one store's: an answer of
 //!     an ended connection is dropped unread; another store lets go of all
 //!     that was held.
-//! 12. A page read is published only if it is what was asked, and not of
-//!     a lower `rev` within one `boot`; else the page is held, and asked
-//!     again only when the feed names its `inc`, or at a start (rule 7).
+//! 12. A page is read only from a position: none is sent between a start
+//!     and its walk's first reply (a change in between is behind the
+//!     position, never named), and a read sent before a start stands for
+//!     nothing after it. A read is published only if it is what was asked,
+//!     and not of a lower `rev` within one `boot`; else the page is held,
+//!     and asked again only when the feed names its `inc`, or at a start
+//!     (rule 7).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -393,12 +398,15 @@ impl Reader {
             }
             return;
         }
-        // Acts and reads ride anywhere, a walk's requests between.
+        // Acts ride anywhere, a walk's requests between; reads too, but
+        // only from a position (rule 12): a start's wait for its walk's
+        // first reply (Shady, round 2, P2-R2-1).
         while let Some((n, act, inc)) = self.acts.pop_front() {
             let params = json!({ "inc": inc });
             self.send(Req::Act { n, act, inc }, act.method(), params);
         }
-        let asks: Vec<String> = self.pages.iter().filter(|(_, p)| p.ask && !p.inflight).map(|(i, _)| i.clone()).collect();
+        let from = self.pos.is_some();
+        let asks: Vec<String> = self.pages.iter().filter(|(_, p)| from && p.ask && !p.inflight).map(|(i, _)| i.clone()).collect();
         for inc in asks {
             if let Some(p) = self.pages.get_mut(&inc) {
                 p.ask = false;
@@ -568,11 +576,15 @@ impl Reader {
         let Some(live) = self.live.take() else { return };
         // An act in flight is answered `Lost` (rule 10: never sent again
         // by itself). A read in flight needs nothing here: the next
-        // connection asks every page again (`opened`, rule 12).
+        // connection asks every page again (`opened`, rule 12). Until it
+        // answers, what is shown is last good (Shady, round 2, P3-R2-2).
         for (_, r) in live.inflight {
             if let Req::Act { n, .. } = r {
                 self.answered.push((n, ActAnswer::Lost));
             }
+        }
+        for p in self.pages.values_mut() {
+            p.owed = true;
         }
         self.walk = None;
         self.pos = None;
@@ -600,7 +612,8 @@ impl Reader {
     /// since the position said goes with it: the deletion evidence, and
     /// what they'd have named to read. So every page shown is read again
     /// ("after a reset … reads what it shows again", Shady, round 2, P2-1),
-    /// a read in flight never sent twice, and never taken for this one.
+    /// from the new position (rule 12), a read in flight never sent twice,
+    /// and never taken for this one.
     fn start_again(&mut self) {
         self.counts.starts += 1;
         self.pos = None;
@@ -904,6 +917,13 @@ impl Reader {
     fn deleted_by(&mut self, inc: &str) {
         self.deleted.retain(|d| d != inc);
         self.deleted.push_back(inc.to_string());
+        self.trim_deleted();
+    }
+
+    /// Past [`DELETED_KEPT`] incarnations not shown, the oldest let go: as
+    /// one is heard, and as a page is no longer shown (Shady, round 2,
+    /// P3-R2-1).
+    fn trim_deleted(&mut self) {
         let shown = |d: &String| self.pages.contains_key(d);
         let mut others = self.deleted.iter().filter(|d| !shown(d)).count();
         while others > DELETED_KEPT {
@@ -1101,8 +1121,11 @@ impl Reader {
         }
     }
 
+    /// The desk no longer shows page `inc`: its publication let go, and
+    /// any deletion evidence kept for it within rule 8's bound.
     pub fn unwant(&mut self, inc: &str) {
         self.pages.remove(inc);
+        self.trim_deleted();
     }
 
     /// Page `inc` as last published (rule 12).
@@ -1116,7 +1139,8 @@ impl Reader {
     }
 
     /// Page `inc`'s publication draws as last good, stepped down: held, or
-    /// owed a read since a start (rule 7) that hasn't answered yet.
+    /// owed a read since a start (rule 7) or the connection's end that
+    /// hasn't answered yet (with no connection, always).
     pub fn last_good(&self, inc: &str) -> bool {
         self.pages.get(inc).is_some_and(|p| p.published.is_some() && (p.held || p.owed))
     }
