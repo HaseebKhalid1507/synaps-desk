@@ -6,7 +6,10 @@
 //! Each still is a PNG in `SYNAPS_STILLS` (default: `rail-workers-stills`
 //! in the temp dir), in `default` (dark) and `paper` (light):
 //!
-//! - `workers-0`: no workers, the spend the session's alone;
+//! - `workers-0`: no workers, the spend the session's alone (a whole
+//!   history: none in this conversation);
+//! - `workers-0-compacted`: none since a compaction, and what the history
+//!   no longer covers;
 //! - `workers-3`: a completed run, a timed-out one and a running one;
 //! - `workers-12`: twelve, a resumed worker's chain among them (opened),
 //!   an unpriced run, a timed-out, a failed and a running one, past four
@@ -198,12 +201,13 @@ fn resumed(n: u64, name: &str, from: u64) -> [Value; 2] {
 /// older daemon's), one resumed and running, and a resume whose run before
 /// is nowhere here (compacted away).
 fn partial() -> (Vec<Value>, Vec<(u64, &'static str, f64)>) {
-    let mut h = vec![
-        done(1, "spike", "timed_out", 5400.5, None, Some(usage(791, 29_850, 21_125_547, 39_896, Some(5.0248)))),
-        done(2, "spike", "completed", 600.0, Some("sa_1"), None),
-        done(3, "scout", "completed", 412.3, None, Some(usage(640, 18_200, 2_900_000, 41_000, Some(1.2734)))),
-        done(5, "reviewer", "completed", 188.0, Some("sa_9"), Some(usage(420, 9_400, 1_800_000, 22_000, Some(0.42)))),
-    ];
+    let mut h = started(1, "spike").to_vec();
+    h.push(done(1, "spike", "timed_out", 5400.5, None, Some(usage(791, 29_850, 21_125_547, 39_896, Some(5.0248)))));
+    h.extend(resumed(2, "spike", 1));
+    h.push(done(2, "spike", "completed", 600.0, Some("sa_1"), None));
+    h.extend(started(3, "scout"));
+    h.push(done(3, "scout", "completed", 412.3, None, Some(usage(640, 18_200, 2_900_000, 41_000, Some(1.2734)))));
+    h.push(done(5, "reviewer", "completed", 188.0, Some("sa_9"), Some(usage(420, 9_400, 1_800_000, 22_000, Some(0.42)))));
     h.extend(resumed(4, "scout", 3));
     (h, vec![(4, "scout", 95.)])
 }
@@ -219,19 +223,26 @@ fn three() -> (Vec<Value>, Vec<(u64, &'static str, f64)>) {
 
 fn twelve() -> (Vec<Value>, Vec<(u64, &'static str, f64)>) {
     let p = |c| Some(usage(420, 9_400, 1_800_000, 22_000, Some(c)));
-    let mut h = vec![
-        done(1, "scout", "completed", 412.3, None, p(0.81)),
-        done(2, "spike", "timed_out", 5400.5, None, Some(usage(791, 29_850, 21_125_547, 39_896, Some(5.0248)))),
+    // The spike chain's runs with their calls (a resume chains through
+    // the call it resumed).
+    let mut h = vec![done(1, "scout", "completed", 412.3, None, p(0.81))];
+    h.extend(started(2, "spike"));
+    h.push(done(2, "spike", "timed_out", 5400.5, None, Some(usage(791, 29_850, 21_125_547, 39_896, Some(5.0248)))));
+    h.extend([
         done(3, "reviewer", "completed", 188.0, None, p(0.42)),
         done(4, "glm-scan", "completed", 96.4, None, Some(usage(31_000, 4_100, 0, 0, None))),
         done(5, "differ", "failed", 12.7, None, p(0.05)),
-        done(6, "spike", "completed", 2974.9, Some("sa_2"), Some(usage(682, 139_838, 30_655_219, 276_120, Some(10.3111)))),
+    ]);
+    h.extend(resumed(6, "spike", 2));
+    h.push(done(6, "spike", "completed", 2974.9, Some("sa_2"), Some(usage(682, 139_838, 30_655_219, 276_120, Some(10.3111)))));
+    h.extend([
         done(7, "chrollo", "completed", 502.7, None, p(5.5586)),
         done(8, "archivist", "completed", 64.0, None, p(0.12)),
         done(9, "tester", "completed", 733.9, None, p(1.94)),
         done(10, "linter", "completed", 41.2, None, p(0.03)),
-        done(11, "spike", "completed", 1203.0, Some("sa_6"), p(2.9714)),
-    ];
+    ]);
+    h.extend(resumed(11, "spike", 6));
+    h.push(done(11, "spike", "completed", 1203.0, Some("sa_6"), p(2.9714)));
     h.extend(started(12, "sentry"));
     (h, vec![(12, "sentry", 77.)])
 }
@@ -246,6 +257,10 @@ fn rail_workers_stills() {
         history(&mut cx, w, &view, vec![json!({"role": "user", "content": "hello"})], &[]);
         to_session(&mut cx, w, &view);
         shot(&mut cx, w, &format!("workers-0-{name}"));
+        let summary = json!({"role": "user", "content": "<context-summary>\nEarlier: the parser, its tests.\n</context-summary>"});
+        history(&mut cx, w, &view, vec![summary, json!({"role": "user", "content": "hello"})], &[]);
+        to_session(&mut cx, w, &view);
+        shot(&mut cx, w, &format!("workers-0-compacted-{name}"));
         let (h, r) = three();
         history(&mut cx, w, &view, h, &r);
         to_session(&mut cx, w, &view);
