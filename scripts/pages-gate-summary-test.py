@@ -22,11 +22,13 @@ import collections
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import random
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -2459,6 +2461,370 @@ class Identity(unittest.TestCase):
                 damaged(d, files, "run.json", files["run.json"], {})
         self.assertGreater(n, 5000)
         self.assertEqual(bad, [], f"{len(bad)} of {n}:\n" + "\n".join(bad[:60]))
+
+
+# ── Step 3h: Shady's step-3g findings (S3g-P2-1, S3g-P3-1) ──
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def failure_of(failed, name):
+    """Run `name`'s SLOW failure in judge's list, from any copy of its rows."""
+    return [f for f in failed if f.startswith(f"{name}: {SLOW}")]
+
+
+def whole_lines(b):
+    """A file's lines as evidence keeps them: each ended, each UTF-8."""
+    out = []
+    for x in b.split(b"\n")[:-1]:
+        try:
+            out.append(x.decode("utf-8"))
+        except UnicodeDecodeError:
+            pass
+    return out
+
+
+def damage_of(b, how):
+    """File bytes `b` damaged `how`: intact, gone (None), cut (its first
+    half, its last line half a line) or a byte not UTF-8 in its middle."""
+    if how == "intact":
+        return b
+    if how == "gone":
+        return None
+    mid = len(b) // 2
+    while b[mid - 1 : mid + 1].count(b"\n"):
+        mid += 1
+    return b[:mid] if how == "cut" else b[:mid] + b"\xff" + b[mid + 1 :]
+
+
+def got(d, name):
+    with open(os.path.join(d, name), "rb") as f:
+        return f.read()
+
+
+def put(d, name, b):
+    path = os.path.join(d, name)
+    if b is None:
+        if os.path.exists(path):
+            os.unlink(path)
+        return
+    with open(path, "wb") as f:
+        f.write(b)
+
+
+class Step3h(unittest.TestCase):
+    """Shady's step-3g findings: S3g-P2-1 (one damaged log erased every
+    other log's evidence: his fixture and runner-crash reproductions, and
+    the property they break) and S3g-P3-1 (a lone surrogate crashed the
+    report: each source, at the CLI, its output a pipe)."""
+
+    setUp = Step3f.setUp
+    tearDown = Step3f.tearDown
+    judge = Campaign.judge
+    five = Campaign.five
+    one = Campaign.one
+    manifest_with = Step3f.manifest_with
+
+    def small_manifest(self):
+        path = os.path.join(self.root, "small.json")
+        with open(path, "w") as f:
+            json.dump(SMALL, f)
+        return summary.load_manifest(path)
+
+    # ── S3g-P2-1: missing evidence blocks; it never erases a surviving failure ──
+
+    def test_a_lost_or_partial_cold_log_keeps_the_intact_logs_failure(self):
+        # Shady's reproduction, full size: run 2's draw over its budget;
+        # its rows.txt gone, its logs still fail it (8,806 frames).
+        dirs = self.five({2: {"lines": slow_rows()}}, name="p")
+        os.unlink(os.path.join(dirs[2], "rows.txt"))
+        code, out = self.judge(dirs)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"p2: {SLOW}", out)
+        whole = self.one(dirs[2]).raw_frames
+        self.assertEqual(whole, 8806)
+        cold12 = os.path.join(dirs[2], "13-cold12.log")
+        with open(cold12, "rb") as f:
+            kept = f.read()
+        frames12 = sum(1 for x in slow_rows() if x.startswith("cold12|FRAME|"))
+        self.assertGreater(frames12, 0)
+        # Then one unrelated cold log gone, or cut short (as a crash
+        # leaves it), or one of its FRAME rows not UTF-8. Either order of
+        # the two losses is this state.
+        at = kept.index(b"\nFRAME|") + 1
+        for what, text, lost, says in (
+            ("gone", None, frames12, "unreadable (No such file or directory)"),
+            ("cut short", b"\nrunning 1 test", frames12, "its last line cut short"),
+            ("a line not UTF-8", kept[:at] + b"\xff" + kept[at + 1 :], 1, "1 of its lines not UTF-8"),
+        ):
+            with self.subTest(what):
+                put(dirs[2], "13-cold12.log", text)
+                code, out = self.judge(dirs)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"p2: {SLOW} (in what survives of its rows: not whole)", out)
+                r = self.one(dirs[2])
+                self.assertEqual(r.status(), "blocking")
+                self.assertIn(f"13-cold12.log {says}", " ".join(r.exec_why))
+                self.assertEqual(r.raw_frames, whole - lost)
+                self.assertFalse(any("no rows" in w for w in r.data_why), r.data_why)
+                put(dirs[2], "13-cold12.log", kept)
+
+    def test_a_whole_copy_is_judged_first_and_a_partial_copys_failure_is_said(self):
+        """Of a run's two copies of its rows, a whole one is the first (its
+        frames the ones reported); a failure found in a copy not whole is
+        said to be."""
+        with small():
+            m = self.small_manifest()
+            good, slow = rows(cold_n=2), slow_rows(cold_n=2)
+            env = env_log(envrun(SMALL_PROCS))
+            full = sum(1 for x in slow if x.split("|")[1] == "FRAME")
+            P = "01-step2_real_text.log"
+
+            def run(name, lines=slow):
+                return make(self.root, name, manifest=SMALL, cold_n=2, env=env, lines=lines)
+
+            def cut_after_slow(b):
+                k = b.index(b"FRAME|real-text|stream|layered|1|")
+                return b[: b.index(b"\n", k) + 6]
+
+            def failed(d):
+                r = summary.Run(d, m)
+                return r, summary.judge([r], m)[1]
+
+            # rows.txt cut short, its logs whole: the logs are the first.
+            d = run("t")
+            put(d, "rows.txt", damage_of(got(d, "rows.txt"), "cut"))
+            r, f = failed(d)
+            self.assertEqual((r.status(), r.raw_frames, r.part), ("blocking", full, False))
+            self.assertIn(f"t: {SLOW}", f)
+            # Its logs cut short, rows.txt whole: rows.txt the first.
+            d = run("l")
+            put(d, P, cut_after_slow(got(d, P)))
+            r, f = failed(d)
+            self.assertEqual((r.status(), r.raw_frames, r.part, r.alt_part), ("blocking", full, False, True))
+            self.assertIn(f"l: {SLOW}", f)
+            # rows.txt whole but the good run's; the failing draw only in
+            # what survives of its principal's log: its other copy.
+            d = run("o")
+            alt = make(os.path.join(self.root, "alt"), "o", manifest=SMALL, cold_n=2, env=env, lines=good)
+            shutil.copy(os.path.join(alt, "rows.txt"), os.path.join(d, "rows.txt"))
+            put(d, P, cut_after_slow(got(d, P)))
+            r, f = failed(d)
+            self.assertEqual(failure_of(f, "o"), [f"o: {SLOW} (in what survives of its other copy of its rows: not whole)"])
+            # Neither whole: what survives of rows.txt the first; the
+            # failure in each copy, each said not whole.
+            d = run("n")
+            txt = got(d, "rows.txt")
+            put(d, "rows.txt", txt[: txt.index(b"|FRAME|", len(txt) // 2) + 12])
+            put(d, "03-cold2.log", None)
+            r, f = failed(d)
+            self.assertEqual((r.part, r.alt_part, 0 < r.raw_frames < full), (True, True, True))
+            # Its frames its whole lines': the FRAME row cut short is none.
+            self.assertEqual(r.raw_frames, sum(1 for x in whole_lines(got(d, "rows.txt")) if x.split("|")[1] == "FRAME"))
+            self.assertEqual(failure_of(f, "n"), [f"n: {SLOW} (in what survives of its rows: not whole)", f"n: {SLOW} (in what survives of its other copy of its rows: not whole)"])
+            # Every log gone: rows.txt alone, whole, judged. Then it too:
+            # no rows at all, said so.
+            d = run("z")
+            for x in (P, "02-cold1.log", "03-cold2.log"):
+                put(d, x, None)
+            r, f = failed(d)
+            self.assertEqual((r.part, r.raw_frames), (False, full))
+            self.assertIn(f"z: {SLOW}", f)
+            put(d, "rows.txt", None)
+            r, f = failed(d)
+            self.assertEqual((r.raw_frames, failure_of(f, "z")), (0, []))
+            self.assertIn("no rows: neither rows.txt nor any of its logs read", r.data_why)
+
+    def test_a_runner_crash_keeps_the_principals_failure(self):
+        """Shady's crash, with the real runner: its principal writes its
+        rows (one draw over budget) and passes; its first cold process
+        writes half a line and kills the runner. No rows.txt, no run.json,
+        no second cold log: the principal's whole log still fails it."""
+        with small():
+            m = self.small_manifest()
+            mine = [x.split("|", 1)[1] for x in slow_rows(cold_n=2) if x.split("|", 1)[0] == "step2_real_text"]
+            data = os.path.join(self.root, "principal.out")
+            with open(data, "w") as f:
+                f.write(log_of(TEST, mine))
+            os.makedirs(os.path.join(self.root, "bin"))
+            fake = os.path.join(self.root, "bin", "fake")
+            with open(fake, "w") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import os, signal, sys\n"
+                    "if sys.argv[1] == '--list':\n"
+                    f"    print({TEST!r} + ': test')\n"
+                    f"    print({COLD!r} + ': test')\n"
+                    f"elif sys.argv[1] == {TEST!r}:\n"
+                    f"    sys.stdout.write(open({data!r}).read())\n"
+                    "else:\n"
+                    "    sys.stdout.write('\\nrunning 1 test')\n"
+                    "    sys.stdout.flush()\n"
+                    "    os.kill(os.getppid(), signal.SIGKILL)\n"
+                )
+            os.chmod(fake, 0o755)
+            watch = []
+            for w, text in (("quiet", quiet_log()), ("env", env_log(envrun(SMALL_PROCS))), ("dash", dash_log())):
+                path = os.path.join(self.root, f"{w}.out")
+                with open(path, "w") as f:
+                    f.write(text)
+                watch += ["--watch", f"{w}=cat {path}"]
+            out = os.path.join(self.root, "crash")
+            p = subprocess.run(
+                [sys.executable, os.path.join(HERE, "measure-run.py"), "--bin", fake, "--out", out, "--test", TEST, "--cold", COLD, "--cold-n", "2", "--rows", "FRAME,STEPS,FIRST,TRIAL"] + watch,
+                capture_output=True,
+                timeout=120,
+            )
+            self.assertEqual(p.returncode, -9, p.stderr)
+            left = set(os.listdir(out))
+            self.assertTrue({"01-step2_real_text.log", "02-cold1.log"} <= left, left)
+            self.assertFalse({"rows.txt", "run.json", "03-cold2.log"} & left, left)
+            with open(os.path.join(out, "02-cold1.log"), "rb") as f:
+                self.assertEqual(f.read(), b"\nrunning 1 test")
+            r = summary.Run(out, m)
+            code, failed, _ = summary.judge([r], m)
+            self.assertEqual(code, 1, (failed, r.exec_why, r.data_why))
+            self.assertTrue(failure_of(failed, "crash"), failed)
+            self.assertEqual(r.status(), "blocking")
+            self.assertEqual(r.raw_frames, sum(1 for x in mine if x.startswith("FRAME|")))
+
+    def test_losing_any_of_a_runs_files_keeps_a_surviving_failure(self):
+        """S3g-P2-1's property. Four runs: the failing draw in both copies
+        of its rows; only in its principal's log (rows.txt the good run's:
+        the run blocking, failing); only in rows.txt; nowhere. Every
+        combination of its files lost: run.json and each watcher's log
+        there or gone; rows.txt and each process's log intact, gone, cut
+        short (its first half, as a crash leaves it) or a byte not UTF-8
+        in its middle. Wherever a whole line of the failing draw survives,
+        in either copy, the run fails; whatever is lost, the run blocks
+        (never counted or excused); nothing crashes. A loss never erases
+        what another file still holds."""
+        rows_files = ["rows.txt", "01-step2_real_text.log", "02-cold1.log", "03-cold2.log"]
+        other_files = ["run.json", "watch-quiet.log", "watch-env.log", "watch-dash.log"]
+        with small():
+            m = self.small_manifest()
+            good, slow = rows(cold_n=2), slow_rows(cold_n=2)
+            env = env_log(envrun(SMALL_PROCS))
+
+            def base(name, txt, logs):
+                d = make(self.root, name, manifest=SMALL, cold_n=2, env=env, lines=logs)
+                if txt is not logs:
+                    alt = os.path.join(self.root, "alt")
+                    shutil.copy(os.path.join(make(alt, name, manifest=SMALL, cold_n=2, env=env, lines=txt), "rows.txt"), os.path.join(d, "rows.txt"))
+                return d
+
+            bases = [("both", base("both", slow, slow), True, True), ("log", base("log", good, slow), False, True), ("txt", base("txt", slow, good), True, False), ("none", base("none", good, good), False, False)]
+            bad, n, kept = [], 0, 0
+            for name, d, in_txt, in_log in bases:
+                files = {}
+                for f in rows_files + other_files:
+                    with open(os.path.join(d, f), "rb") as fh:
+                        files[f] = fh.read()
+                at_txt = next(x for x in whole_lines(files["rows.txt"]) if x.split("|", 1)[1].startswith("FRAME|real-text|stream|layered|1|"))
+                at_log = next(summary.PREFIX.sub("", x, count=1) for x in whole_lines(files["01-step2_real_text.log"]) if "FRAME|real-text|stream|layered|1|" in x)
+                r0 = summary.Run(d, m)
+                failing0 = bool(failure_of(summary.judge([r0], m)[1], name))
+                self.assertEqual(failing0, in_txt or in_log, name)
+                self.assertEqual(r0.status(), "counted" if in_txt == in_log else "blocking", name)
+                for hows in itertools.product(*([("intact", "gone", "cut", "not UTF-8")] * len(rows_files) + [("intact", "gone")] * len(other_files))):
+                    n += 1
+                    now = {f: damage_of(files[f], how) for f, how in zip(rows_files + other_files, hows)}
+                    for f, b in now.items():
+                        put(d, f, b)
+                    survives = (in_txt and now["rows.txt"] is not None and at_txt in whole_lines(now["rows.txt"])) or (
+                        in_log and now["01-step2_real_text.log"] is not None and at_log in [summary.PREFIX.sub("", x, count=1) for x in whole_lines(now["01-step2_real_text.log"])]
+                    )
+                    lost = [f"{f} {how}" for f, how in zip(rows_files + other_files, hows) if how != "intact"]
+                    try:
+                        r = summary.Run(d, m)
+                        failed = summary.judge([r], m)[1]
+                        if lost and r.status() != "blocking":
+                            bad.append(f"{name}: {', '.join(lost)}: {r.status()}")
+                        if survives:
+                            kept += 1
+                            if not failure_of(failed, name):
+                                bad.append(f"{name}: {', '.join(lost)}: its failure lost ({r.status()}; {(r.exec_why + r.data_why)[:2]})")
+                    except Exception as e:
+                        bad.append(f"{name}: {', '.join(lost)}: {type(e).__name__}: {e}")
+                for f, b in files.items():
+                    put(d, f, b)
+            self.assertEqual(n, 4 * 4**4 * 2**4)
+            self.assertGreater(kept, 4000)
+            self.assertEqual(bad, [], f"{len(bad)} of {n}:\n" + "\n".join(bad[:40]))
+
+    # ── S3g-P3-1: a lone surrogate is invalid evidence, never a traceback ──
+
+    def cli(self, *args):
+        """The summary's CLI, its output pipes, the host's own encoding."""
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        p = subprocess.run([sys.executable, "-W", "error", os.path.join(HERE, "pages-gate-summary.py"), *args], capture_output=True, env=env, timeout=300)
+        return p.returncode, p.stdout.decode("utf-8"), p.stderr.decode("utf-8", "replace")
+
+    def test_a_lone_surrogate_anywhere_is_a_verdict_not_a_traceback(self):
+        def run_json(fn):
+            def go(d):
+                path = os.path.join(d, "run.json")
+                with open(path) as f:
+                    run = json.load(f)
+                fn(run)
+                with open(path, "w") as f:
+                    json.dump(run, f)
+
+            return go
+
+        def log(name, old, new):
+            def go(d):
+                def fn(s):
+                    self.assertEqual(s.count(old), 1, name)
+                    return s.replace(old, new)
+
+                rewrite(d, name, fn)
+
+            return go
+
+        def junk_file(d):
+            with open(os.path.join(os.fsencode(d), b"stray-\xff"), "w") as f:
+                f.write("x\n")
+
+        cases = [
+            ("run.json's why", run_json(lambda r: r.__setitem__("why", ["\ud800"])), True),
+            ("an unknown key in run.json", run_json(lambda r: r.__setitem__("\ud800", 1)), True),
+            ("a process's why in run.json", run_json(lambda r: r["processes"][1].__setitem__("why", ["\udfff"])), True),
+            ("a quiet sample's failed read", log("watch-quiet.log", '"top": null, "failed": []', '"top": null, "failed": ["\\ud800"]'), True),
+            ("the dashboard's failed read", log("watch-dash.log", '"3269784": null}, "failed": []', '"3269784": null}, "failed": ["\\udc80"]'), True),
+            ("a telemetry source's why", log("watch-env.log", '"failed": 0, "why": null, "min": 4.4', '"failed": 1, "why": "\\ud800", "min": 4.4'), True),
+            ("a file name not UTF-8", junk_file, False),
+        ]
+        for k, (what, fn, says) in enumerate(cases):
+            with self.subTest(what):
+                d = make(self.root, f"s{k}")
+                fn(d)
+                code, out, err = self.cli("--manifest", self.manifest, d)
+                self.assertEqual((code, err), (3, ""), out)
+                self.assertIn("**Campaign: INCOMPLETE", out)
+                self.assertRegex(out, rf"\n\| s{k} \| [A?] \| blocking \|")
+                if says:
+                    self.assertIn("lone surrogate", out)
+        with self.subTest("a run directory's name not UTF-8 (argv as the shell gives it)"):
+            d = make(self.root, "named")
+            bad = os.fsencode(self.root) + b"/named-\xff"
+            os.rename(os.fsencode(d), bad)
+            code, out, err = self.cli("--manifest", self.manifest, bad.decode("utf-8", "surrogateescape"))
+            self.assertEqual((code, err), (3, ""), out)
+            self.assertIn("**Campaign: INCOMPLETE", out)
+            self.assertIn("| named-\\udcff |", out)
+        # The manifest's free text, and an unknown key of it: refused, said.
+        for what, fn in (("its build", lambda mm: mm.__setitem__("build", "x\ud800")), ("an unknown key", lambda mm: mm.__setitem__("\udbff", 1))):
+            with self.subTest(what):
+                mm = json.loads(json.dumps(MANIFEST))
+                fn(mm)
+                path = os.path.join(self.root, "bad-manifest.json")
+                with open(path, "w") as f:
+                    json.dump(mm, f)
+                code, out, err = self.cli("--manifest", path, make(self.root, f"m-{len(os.listdir(self.root))}"))
+                self.assertEqual((code, err), (2, ""), out)
+                self.assertIn("manifest:", out)
+                self.assertIn("lone surrogate", out)
 
 
 if __name__ == "__main__":
