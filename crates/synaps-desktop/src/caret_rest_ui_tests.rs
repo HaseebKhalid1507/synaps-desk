@@ -630,6 +630,20 @@ const FIELDS: &[(&str, &str, &str, usize, Shown)] = &[
     ("draft_view.rs", "render_draft", "Textarea::new(", 1, Shown::By(&["a_drafts_note_text_caret_rests_then_wakes"])),
     ("find_view.rs", "find_bar", "Input::new(", 1, Shown::By(&["the_find_bars_caret_rests_then_wakes"])),
     ("find_view.rs", "find_open_here", "InputState::new(", 1, Shown::By(&["the_find_bars_caret_rests_then_wakes"])),
+    (
+        "page.rs",
+        "make",
+        "InputState::new(",
+        2,
+        Shown::Not("the isolation gate's stand-in fields, a block's and the dock's (agent pages R3): only its tests open a page"),
+    ),
+    (
+        "page.rs",
+        "render",
+        "Input::new(",
+        2,
+        Shown::Not("the isolation gate's stand-in fields, a block's and the dock's (agent pages R3): only its tests open a page"),
+    ),
     ("palette.rs", "render_palette", "Input::new(", 1, Shown::By(&["the_palettes_caret_rests_then_wakes"])),
     (
         "settings_editor.rs",

@@ -54,6 +54,10 @@ pub enum Kind {
     Usage,
     /// A worker of `session` ([`Tab::worker`]).
     Worker,
+    /// An agent's page (agent pages SPEC §6.1). R3 step 1: a stand-in
+    /// page only, its blocks fake ([`crate::page`]), opened by tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Page,
     /// An image of the transcript, whole ([`Tab::image`], [`crate::images`]):
     /// a left click's goes to the one such tab opened so, a middle (or
     /// Ctrl/Cmd) click's to a tab of its own. Never saved or reopened.
@@ -67,6 +71,7 @@ impl Kind {
             Kind::Session | Kind::Worker => "",
             Kind::Settings => "Settings",
             Kind::Usage => "Usage",
+            Kind::Page => "Page",
             Kind::Image => "Image",
         }
     }

@@ -888,7 +888,7 @@ impl Render for ViewPane {
         let el = match self.kind {
             Kind::Settings => a.render_settings(width, height, &p, &vc),
             Kind::Usage => a.render_usage(width, &p, &vc),
-            Kind::Session | Kind::Worker | Kind::Image => div().into_any_element(),
+            Kind::Session | Kind::Worker | Kind::Page | Kind::Image => div().into_any_element(),
         };
         a.fx.in_pane(None);
         #[cfg(test)]
@@ -946,12 +946,23 @@ impl Render for ViewPane {
 pub(crate) struct Apart {
     child: Option<AnyElement>,
     mask: Rc<Cell<Option<ContentMask<Pixels>>>>,
+    at: Rc<Cell<crate::beat::At>>,
 }
 
-/// `child` drawn apart ([`Apart`]).
+/// `child` drawn apart ([`Apart`]), at a pane's level: in the round after
+/// the draw it stands in, under the beat layer and every overlay
+/// ([`crate::beat::z::APART`]).
+#[track_caller]
 pub(crate) fn apart(child: impl IntoElement) -> Apart {
-    let mask = Rc::new(Cell::new(None));
-    Apart { child: Some(Masked { child: child.into_any_element(), mask: mask.clone() }.into_any_element()), mask }
+    let (mask, at) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(crate::beat::At::default())));
+    let child = Masked {
+        child: child.into_any_element(),
+        mask: mask.clone(),
+        at: at.clone(),
+        #[cfg(test)]
+        site: std::panic::Location::caller(),
+    };
+    Apart { child: Some(child.into_any_element()), mask, at }
 }
 
 /// A deferred draw under the clip it was deferred from, in its prepaint as
@@ -966,6 +977,11 @@ struct Masked {
     child: AnyElement,
     /// The content mask where the [`Apart`] stood, set as it defers this.
     mask: Rc<Cell<Option<ContentMask<Pixels>>>>,
+    /// Where it is prepainted ([`crate::beat::At`]), set as the [`Apart`]
+    /// defers it.
+    at: Rc<Cell<crate::beat::At>>,
+    #[cfg(test)]
+    site: &'static std::panic::Location<'static>,
 }
 
 impl Element for Masked {
@@ -999,7 +1015,10 @@ impl Element for Masked {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.with_content_mask(self.mask.get(), |window| self.child.prepaint(window, cx));
+        let at = self.at.get();
+        #[cfg(test)]
+        crate::beat::rounds::note(self.site, at.round, crate::beat::z::APART);
+        crate::beat::within(at, || window.with_content_mask(self.mask.get(), |window| self.child.prepaint(window, cx)));
     }
 
     fn paint(
@@ -1021,7 +1040,7 @@ impl Element for Masked {
 /// layer: a glyph under the drop preview is tinted by its veil and hidden
 /// by its label's backing (Shady #120 R3-P2-1).
 pub(crate) fn over_panes(el: impl IntoElement) -> AnyElement {
-    deferred(el).with_priority(crate::beat::z::OVER).into_any_element()
+    crate::beat::over(el, crate::beat::z::OVER)
 }
 
 impl Element for Apart {
@@ -1056,9 +1075,11 @@ impl Element for Apart {
         _: &mut App,
     ) {
         let child = self.child.take().expect("an element is prepainted once");
-        let (at, mask) = (window.element_offset(), window.content_mask());
+        let mask = window.content_mask();
         self.mask.set(Some(mask));
-        window.defer_draw(child, at, crate::beat::z::APART, Some(mask));
+        let here = crate::beat::at();
+        self.at.set(crate::beat::At { round: here.round + 1 });
+        crate::beat::defer(window, child, crate::beat::z::APART, Some(mask));
     }
 
     fn paint(
@@ -1142,6 +1163,12 @@ pub(crate) fn gear(color: Hsla, hover: Option<Hsla>) -> Div {
         .child(tooth(9., 5.))
 }
 
+/// A page's tab glyph: a grid of four.
+pub(crate) fn page_glyph(color: Hsla) -> Div {
+    let cell = |x: f32, y: f32| div().absolute().left(px(x)).top(px(y)).w(px(4.)).h(px(4.)).bg(color);
+    div().relative().size(px(10.)).flex_none().child(cell(0., 0.)).child(cell(6., 0.)).child(cell(0., 6.)).child(cell(6., 6.))
+}
+
 /// Usage's tab glyph: three bars.
 pub(crate) fn bars_glyph(color: Hsla) -> Div {
     let bar = |x: f32, h: f32| div().absolute().left(px(x)).bottom(px(1.)).w(px(2.)).h(px(h)).bg(color);
@@ -1201,6 +1228,16 @@ impl AppView {
             self.reconcile(None);
         }
         cx.notify();
+    }
+
+    /// Open (or focus) the window's page tab, its page made as it first
+    /// opens: a stand-in page of `blocks` blocks (agent pages R3 step 1b).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_page(&mut self, blocks: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page.is_none() {
+            self.page = Some(crate::page::Page::make(self.fx.clone(), blocks, window, cx));
+        }
+        self.open_view(Kind::Page, cx);
     }
 
     /// The pane `kind` draws in.
@@ -1265,7 +1302,7 @@ impl AppView {
                 self.model.sessions.iter().for_each(|s| s.id.hash(&mut h));
                 self.usage_live_key(&mut h);
             }
-            Kind::Session | Kind::Worker | Kind::Image => {}
+            Kind::Session | Kind::Worker | Kind::Page | Kind::Image => {}
         }
         h.finish()
     }
