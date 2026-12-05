@@ -703,7 +703,7 @@ fn a_chains_line_says_what_its_sum_lacks() {
     let t = chain(&[first.clone(), data(2, "spike", "completed", 600., Some("sa_1"), Some(usage(1, 2, 3, 4, None)))], &[]);
     assert_eq!(t, ChainText { cost: "≥$5.00".into(), tokens_at_least: false, missing: None });
     // Priced + running.
-    let t = chain(&[first.clone()], &[Current { from: Some(1), ..cur(2, "spike", Liveness::Running) }]);
+    let t = chain(std::slice::from_ref(&first), &[Current { from: Some(1), ..cur(2, "spike", Liveness::Running) }]);
     assert_eq!(t, ChainText { cost: "≥$5.00".into(), tokens_at_least: true, missing: Some("1 running".into()) });
     // Whole: exact.
     let t = chain(&[first.clone(), data(2, "spike", "completed", 600., Some("sa_1"), Some(usage(1, 2, 3, 4, Some(1.))))], &[]);

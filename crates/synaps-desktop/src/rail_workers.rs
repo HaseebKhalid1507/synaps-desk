@@ -626,7 +626,7 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
     for (i, &r) in root.iter().enumerate() {
         members.entry(r).or_default().push(i);
     }
-    let mut out: Vec<((bool, (u8, u64)), Group)> = members
+    let mut out: Vec<_> = members
         .into_iter()
         .map(|(r, mut m)| {
             // Newest first: the furthest from the first run, then the latest.
