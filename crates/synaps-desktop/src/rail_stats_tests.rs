@@ -2326,7 +2326,7 @@ fn fill_at(cx: &mut TestAppContext, w: AnyWindowHandle, b: Bounds<Pixels>) -> Op
     crate::beat::scene::quads(cx, w)
         .into_iter()
         .filter(|q| crate::beat::scene::same(q.bounds, r))
-        .max_by_key(|q| q.order)
+        .max_by_key(|q| q.rank)
         .and_then(|q| q.solid)
 }
 

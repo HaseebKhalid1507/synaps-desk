@@ -207,12 +207,18 @@ pub(crate) mod scene {
     /// `[left, top, right, bottom]`, in logical px.
     pub(crate) type Rect = [f32; 4];
 
-    /// One quad of the last frame: its draw order (of two that overlap,
-    /// GPUI draws the higher over the lower), its bounds, what of them its
-    /// clip shows, and its fill when solid.
+    /// One quad of the last frame: its rank (of two that overlap, GPUI
+    /// draws the higher rank over the lower), its bounds, what of them its
+    /// mask shows, and its fill when solid.
+    ///
+    /// The rank is the quad's place in the scene, not its draw order. Since
+    /// gpui-pre 0.3.15 (zed #66810) a quad painted over a quad shares its
+    /// order, and GPUI draws the quads of one order in the scene's order
+    /// (the scene sorts them by order, ties kept in paint order; the
+    /// renderer's depth is the index).
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Painted {
-        pub(crate) order: u32,
+        pub(crate) rank: usize,
         pub(crate) bounds: Rect,
         pub(crate) shown: Option<Rect>,
         pub(crate) solid: Option<Hsla>,
@@ -228,9 +234,10 @@ pub(crate) mod scene {
             window
                 .painted_quads()
                 .into_iter()
-                .map(|q| {
+                .enumerate()
+                .map(|(rank, q)| {
                     let bounds = r(q.bounds);
-                    Painted { order: q.order, bounds, shown: meet(bounds, r(q.content_mask.bounds)), solid: q.background.as_solid() }
+                    Painted { rank, bounds, shown: meet(bounds, r(q.content_mask.bounds)), solid: q.background.as_solid() }
                 })
                 .collect()
         })

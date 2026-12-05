@@ -5073,14 +5073,14 @@ fn the_drop_preview_is_over_a_running_indicator(cx: &mut TestAppContext, style: 
         let veil = quads
             .iter()
             .filter(|q| same(q.bounds, preview) && q.solid.is_some_and(|c| c.a > 0. && c.a < 0.5))
-            .max_by_key(|q| q.order)
+            .max_by_key(|q| q.rank)
             .unwrap_or_else(|| panic!("{style:?} {what}: the veil at {preview:?}"));
         let chip = quads
             .iter()
             .filter(|q| {
                 within(q.bounds, label, 0.5) && (q.bounds[3] - q.bounds[1] - 24.).abs() < 0.5 && q.solid.is_some_and(|c| c.a > 0.999)
             })
-            .max_by_key(|q| q.order)
+            .max_by_key(|q| q.rank)
             .unwrap_or_else(|| panic!("{style:?} {what}: the label's backing in {label:?}"));
         let (over, back) = (veil.shown.expect("the veil shows"), chip.shown.expect("the backing shows"));
         let boxes: Vec<_> = runs(cx).into_iter().map(|o| [o.0, o.1, o.0 + crate::glyph::LIFE, o.1 + crate::glyph::LIFE]).collect();
@@ -5095,19 +5095,19 @@ fn the_drop_preview_is_over_a_running_indicator(cx: &mut TestAppContext, style: 
                 if meet(shown, over).is_some() {
                     veiled += 1;
                     assert!(
-                        q.order < veil.order,
-                        "{style:?} {what}: an indicator's quad at {shown:?} (order {}) over the veil (order {})",
-                        q.order,
-                        veil.order
+                        q.rank < veil.rank,
+                        "{style:?} {what}: an indicator's quad at {shown:?} (rank {}) over the veil (rank {})",
+                        q.rank,
+                        veil.rank
                     );
                 }
                 if meet(shown, back).is_some() {
                     backed += 1;
                     assert!(
-                        q.order < chip.order,
-                        "{style:?} {what}: an indicator's quad at {shown:?} (order {}) over the label's backing (order {})",
-                        q.order,
-                        chip.order
+                        q.rank < chip.rank,
+                        "{style:?} {what}: an indicator's quad at {shown:?} (rank {}) over the label's backing (rank {})",
+                        q.rank,
+                        chip.rank
                     );
                 }
             }
