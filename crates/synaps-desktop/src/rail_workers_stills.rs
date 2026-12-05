@@ -11,7 +11,7 @@
 //! - `workers-12`: twelve, a resumed worker's chain among them (opened),
 //!   an unpriced run, a timed-out, a failed and a running one, past four
 //!   under `+N more`;
-//! - `workers-12-all`: the same, every run shown.
+//! - `workers-12-all`: the same, every run shown, the panel at its end.
 //!
 //! `cargo test -p synaps-desktop --features stills -- rail_workers_stills::`
 
@@ -190,14 +190,14 @@ fn twelve() -> (Vec<Value>, Vec<(u64, &'static str, f64)>) {
         done(1, "scout", "completed", 412.3, None, p(0.81)),
         done(2, "spike", "timed_out", 5400.5, None, Some(usage(791, 29_850, 21_125_547, 39_896, Some(5.0248)))),
         done(3, "reviewer", "completed", 188.0, None, p(0.42)),
-        done(4, "spike", "completed", 2974.9, Some("sa_2"), Some(usage(682, 139_838, 30_655_219, 276_120, Some(10.3111)))),
-        done(5, "glm-scan", "completed", 96.4, None, Some(usage(31_000, 4_100, 0, 0, None))),
-        done(6, "differ", "failed", 12.7, None, p(0.05)),
+        done(4, "glm-scan", "completed", 96.4, None, Some(usage(31_000, 4_100, 0, 0, None))),
+        done(5, "differ", "failed", 12.7, None, p(0.05)),
+        done(6, "spike", "completed", 2974.9, Some("sa_2"), Some(usage(682, 139_838, 30_655_219, 276_120, Some(10.3111)))),
         done(7, "chrollo", "completed", 502.7, None, p(5.5586)),
-        done(8, "spike", "completed", 1203.0, Some("sa_4"), p(2.9714)),
-        done(9, "archivist", "completed", 64.0, None, p(0.12)),
-        done(10, "tester", "completed", 733.9, None, p(1.94)),
-        done(11, "linter", "completed", 41.2, None, p(0.03)),
+        done(8, "archivist", "completed", 64.0, None, p(0.12)),
+        done(9, "tester", "completed", 733.9, None, p(1.94)),
+        done(10, "linter", "completed", 41.2, None, p(0.03)),
+        done(11, "spike", "completed", 1203.0, Some("sa_6"), p(2.9714)),
     ];
     h.extend(started(12, "sentry"));
     (h, vec![(12, "sentry", 77.)])
@@ -228,6 +228,7 @@ fn rail_workers_stills() {
         shot(&mut cx, w, &format!("workers-12-{name}"));
         view.update(&mut cx, |v, cx| {
             v.workers_ui.all = true;
+            v.bars.right.scroll.set_offset(point(px(0.), px(-100_000.)));
             cx.notify();
         });
         cx.run_until_parked();

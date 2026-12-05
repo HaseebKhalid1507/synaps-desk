@@ -544,7 +544,7 @@ pub(crate) fn time_text(secs: Option<f64>) -> String {
 /// Groups shown before `+N more`.
 pub(crate) const SHOWN: usize = 4;
 /// Under the section's title: what its runs are.
-pub(crate) const SCOPE: &str = "background runs in this conversation; any compacted away before this window saw them aren't counted";
+pub(crate) const SCOPE: &str = "background runs in this conversation; any compacted away unseen aren't counted";
 const UNPRICED_NOTE: &str = "unpriced: no list price for its model; its tokens are in the totals, its cost is not";
 const UNREPORTED_NOTE: &str = "—: usage not reported (a cancel, a reload, an older daemon)";
 
@@ -654,7 +654,8 @@ mod draw {
                         })),
                 );
             }
-            let sum = groups.iter().fold((0, 0), |(u, n), g| (u + g.sum.unpriced, n + g.sum.unreported));
+            // The notes say what the rows shown say.
+            let sum = groups[..shown].iter().fold((0, 0), |(u, n), g| (u + g.sum.unpriced, n + g.sum.unreported));
             if sum.0 > 0 {
                 sec = sec.child(st::note(UNPRICED_NOTE, p.dim_ch).mt(px(8.)).debug_selector(|| "workers-note unpriced".into()));
             }
@@ -669,7 +670,7 @@ mod draw {
         fn render_group(&self, g: &Group, open: bool, p: &Palette, frame: &Palette, cx: &Context<Self>) -> AnyElement {
             let head = &g.entries[0];
             if g.entries.len() == 1 {
-                return self.render_run(head, None, p, frame, cx);
+                return self.render_run(head, As::Run, p, frame, cx);
             }
             let key = chain_key(g);
             let n = g.entries.len();
@@ -681,11 +682,11 @@ mod draw {
                 usage: usage.map(|u| Usage { cost: u.cost.filter(|_| g.sum.unpriced == 0), ..u }),
                 ..head.clone()
             };
-            let mut col = v_flex().child(self.render_run(&total, Some(chain), p, frame, cx));
+            let mut col = v_flex().child(self.render_run(&total, As::Chain(chain), p, frame, cx));
             if open {
                 let mut runs = v_flex().ml(px(4.)).pl(px(12.)).border_l_1().border_color(frame.hair);
                 for e in &g.entries {
-                    runs = runs.child(self.render_run(e, None, p, frame, cx));
+                    runs = runs.child(self.render_run(e, As::Link, p, frame, cx));
                 }
                 col = col.child(runs);
             }
@@ -695,7 +696,13 @@ mod draw {
         /// A run's two lines: its state, name, time and cost; its state's
         /// word and its tokens. One the session's list has now opens its
         /// view.
-        fn render_run(&self, e: &Entry, chain: Option<Chain>, p: &Palette, frame: &Palette, cx: &Context<Self>) -> AnyElement {
+        fn render_run(&self, e: &Entry, shape: As, p: &Palette, frame: &Palette, cx: &Context<Self>) -> AnyElement {
+            // A chain's run is named by its handle: its name is the chain's.
+            let shown = if matches!(shape, As::Link) { e.handle.clone() } else { e.name.clone() };
+            let chain = match shape {
+                As::Chain(c) => Some(c),
+                As::Run | As::Link => None,
+            };
             let (g, _, word, family) = glyph::worker(e.live);
             let (word_c, mark) = glyph::ink(family, Ground::Chrome, p);
             let cost = cost_text(e.usage.as_ref());
@@ -721,11 +728,7 @@ mod draw {
                 })
                 .child(div().size(px(10.)).flex().flex_none().items_center().justify_center().child(glyph::draw(g, mark)))
                 .child(
-                    mono(SharedString::from(e.name.clone()), st::VALUE, p.prose_ch)
-                        .flex_shrink(1.)
-                        .min_w(px(20.))
-                        .overflow_hidden()
-                        .text_ellipsis(),
+                    mono(SharedString::from(shown), st::VALUE, p.prose_ch).flex_shrink(1.).min_w(px(20.)).overflow_hidden().text_ellipsis(),
                 )
                 .when_some(chain.as_ref(), |d, c| d.child(mono(format!("{} runs", c.runs), size::META, p.dim_ch).flex_none()))
                 .child(st::spacer())
@@ -770,6 +773,14 @@ mod draw {
                 (None, None) => row.into_any_element(),
             }
         }
+    }
+
+    /// How a run is drawn: alone, as a chain's line (its sum), or as one of
+    /// an opened chain's runs.
+    enum As {
+        Run,
+        Chain(Chain),
+        Link,
     }
 
     /// A chain's line: how many runs, opened, its fold's key.
