@@ -182,6 +182,43 @@ fn wheel_at(cx: &mut TestAppContext, w: AnyWindowHandle, at: Point<Pixels>, dy: 
     settle(cx, w, 4);
 }
 
+/// Input over Settings, a view pane drawn apart (its list scrolls in its
+/// own view; the app's frame need not draw): a wheel, a drag and a key each
+/// mark the window active as they are heard, before any frame (what the
+/// image decodes' trim waits out: Shady #162 R2-P2-01's pane case). The
+/// pointer only moving does not.
+#[gpui_kit::test]
+fn input_over_a_view_pane_marks_the_window_active(cx: &mut TestAppContext) {
+    let pg = super::settings_continuity_tests::page(cx, "pane-active", (1440., 900.));
+    pg.view.update(cx, |v, _| v.fx.pin_clock());
+    let step = |cx: &mut TestAppContext| {
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + Duration::from_secs(1)));
+        pg.view.read_with(cx, |v, _| v.fx.clock())
+    };
+    let mark = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.fx.busy_at());
+    let sh = painted(cx, pg.w, "settings-pane").expect("Settings, drawn");
+    let inside = point(sh.left() + sh.size.width / 2., sh.top() + px(400.));
+    let t = step(cx);
+    let ev = ScrollEvent {
+        position: inside,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    };
+    input(cx, pg.w, PlatformInput::Scroll(ev));
+    assert_eq!(mark(cx), Some(t), "a wheel over Settings");
+    let t = step(cx);
+    mouse(cx, pg.w, inside, true);
+    assert_eq!(mark(cx), Some(t), "a drag over it");
+    step(cx);
+    mouse(cx, pg.w, inside, false);
+    assert_eq!(mark(cx), Some(t), "the pointer only moving: not");
+    let t = step(cx);
+    press(cx, pg.w, "down");
+    assert_eq!(mark(cx), Some(t), "a key");
+}
+
 fn click_at(cx: &mut TestAppContext, w: AnyWindowHandle, at: Point<Pixels>) {
     mouse(cx, w, at, false);
     let m = Modifiers::default();

@@ -1420,10 +1420,9 @@ impl AppView {
             loop {
                 cx.background_executor().timer(wait).await;
                 let due = this.update(cx, |v, _| {
-                    let quiet = v.fx.busy_at().map_or(std::time::Duration::MAX, |at| v.fx.clock().saturating_duration_since(at));
                     let mut s = v.images.borrow_mut();
                     let flying = !s.flight.is_empty();
-                    (s.trim.due(n, flying, quiet), s.trim.op.clone())
+                    (s.trim.due(n, flying, v.fx.quiet()), s.trim.op.clone())
                 });
                 match due {
                     Ok((Due::Later(d), _)) => wait = d,
@@ -2236,14 +2235,14 @@ mod tests {
         assert_eq!(t.due(b, false, QUIET), Due::Now, "b's own wait over: trimmed");
     }
 
-    // The window drawing at display rate (a scroll, a glide, a fade): the
+    // The window active (input, a stream, motion asking for frames): the
     // UI thread allocating, whose arena glibc locks as it trims it.
 
     #[test]
-    fn no_trim_while_the_window_draws_at_display_rate() {
+    fn no_trim_while_the_window_is_active() {
         let mut t = Trim::default();
         let n = t.ended();
-        assert_eq!(t.due(n, false, ms(0)), Due::Later(TRIM_IDLE), "the decodes idle, the window drawing: a wait after its frame");
+        assert_eq!(t.due(n, false, ms(0)), Due::Later(TRIM_IDLE), "the decodes idle, the window active: a wait after it");
         assert_eq!(t.due(n, false, ms(600)), Due::Later(TRIM_IDLE - ms(600)), "quiet a while: the rest of a wait");
         assert_eq!(t.due(n, false, TRIM_IDLE - ms(1)), Due::Later(ms(1)));
         assert_eq!(t.due(n, false, QUIET), Due::Now, "deferred, not spent: quiet for a wait, trimmed");
@@ -2273,46 +2272,200 @@ mod tests {
         assert_eq!(t.due(b, false, QUIET), Due::Now);
     }
 
-    /// The window's frames at display rate mark it busy
-    /// ([`crate::motion::Motion::busy_at`]): an app frame within
-    /// [`crate::motion::BUSY_GAP`] of the one before (a scroll at 144 Hz,
-    /// a 30 Hz fade), or a view pane's ask for its next frame. Not a clock's
-    /// second, nor a caret's blink: those never put a trim off.
-    #[test]
-    fn the_window_is_busy_while_it_draws_at_display_rate() {
-        use crate::motion::{BUSY_GAP, Level, Motion};
+    // What makes the window active (Shady #162 R2-P2-01, -02): input as it
+    // is heard, a stream landing, motion asking for its next frame or 30 Hz
+    // tick; never a frame's spacing. A frame only timers asked for (a
+    // clock's second, a countdown's, a beat, a caret's blink), however close
+    // to the last, is not activity, and a slow frame of a scroll is.
+
+    /// What a trace's instant is, as the window meets it.
+    #[derive(Clone, Copy, Debug)]
+    enum At {
+        /// A frame only passive changes asked for: an elapsed clock's second,
+        /// a countdown's, a fuse's step, the connection words' beat (each
+        /// asks for its next); a caret's blink (the kit's, a frame alone).
+        Passive,
+        /// A wheel's notch (a key, a drag, a press): input, heard before any
+        /// frame draws it (`Motion::active`, as the window's listener calls it).
+        Wheel,
+        /// A frame of a glide or spring (it asks for the next frame).
+        Glide,
+        /// A frame of a 30 Hz decay (it asks for the next tick).
+        Decay,
+    }
+
+    /// The decode's waiter (`AppView::decode_ended`) over `trace` (instants
+    /// from a start, in order), its decode ended at `end`: each check at its
+    /// due, a trace's instant at the same time met before it or after
+    /// (`frames_first`). When it trims, if before `until`.
+    fn trims_at(trace: &[(u64, At)], end: u64, until: u64, frames_first: bool) -> Option<u64> {
+        use crate::motion::{Level, Motion};
         let t0 = std::time::Instant::now();
         let m = Motion::new(t0);
         m.pin_clock();
-        let frame = |at| m.begin_frame(Level::Full, false, at);
+        let meet = |x: u64, what: At| {
+            let at = t0 + ms(x);
+            m.set_clock(at);
+            if let At::Wheel = what {
+                return m.active(m.clock());
+            }
+            m.begin_frame(Level::Full, false, at);
+            match what {
+                At::Passive => {
+                    m.tick_clock(at + ms(1000));
+                    m.tick_at(at + ms(1000));
+                    m.want_at(at + ms(1000));
+                    m.words_beat(2);
+                }
+                At::Glide => m.want_frame(),
+                _ => {
+                    m.decay(Some(at - ms(100)), Duration::ZERO, ms(1000));
+                }
+            }
+        };
+        let mut t = Trim::default();
+        let n = t.ended();
+        let (mut check, mut i) = (ms(end) + TRIM_IDLE, 0);
+        while check <= ms(until) {
+            while let Some(&(x, what)) = trace.get(i).filter(|(x, _)| ms(*x) < check || (frames_first && ms(*x) == check)) {
+                meet(x, what);
+                i += 1;
+            }
+            m.set_clock(t0 + check);
+            match t.due(n, false, m.quiet()) {
+                Due::Now => return Some(check.as_millis() as u64),
+                Due::Later(d) => check += d,
+                Due::No => return None,
+            }
+        }
+        None
+    }
+
+    /// R2-P2-01: a scroll under load, a frame every 125 ms from 10 s to
+    /// 13 s, a decode ended at 10 s: active all through whatever its frame
+    /// rate (its wheel's notches alone, heard; or its glide's frames, or a
+    /// decay's, no input). The trim a wait after the last, whichever the
+    /// check meets first.
+    #[test]
+    fn a_slow_scroll_holds_the_trim_whatever_its_frame_rate() {
+        for what in [At::Wheel, At::Glide, At::Decay] {
+            let trace: Vec<_> = (0..=24).map(|k| (10_000 + 125 * k, what)).collect();
+            for first in [true, false] {
+                assert_eq!(trims_at(&trace, 10_000, 60_000, first), Some(14_000), "{what:?} every 125 ms to 13 s (frames first: {first})");
+            }
+        }
+    }
+
+    /// R2-P2-01: the first input after a quiet spell (a wheel 10 ms before
+    /// the wait is over, no frame drawn for it yet): the trim waits a wait
+    /// from it. Two frames 5 ms apart that only timers asked for: nothing.
+    #[test]
+    fn the_first_input_after_quiet_holds_the_trim() {
+        for first in [true, false] {
+            assert_eq!(trims_at(&[(10_990, At::Wheel)], 10_000, 60_000, first), Some(11_990), "a wheel at 10.99 s");
+            let two = [(10_990, At::Passive), (10_995, At::Passive)];
+            assert_eq!(trims_at(&two, 10_000, 60_000, first), Some(11_000), "two passive frames, 5 ms apart");
+        }
+    }
+
+    /// R2-P2-02: an elapsed clock and the right panel's keep-warm and expiry
+    /// countdowns, each its own phase (0, 40 and 80 ms into each second),
+    /// and a focused composer's caret (250 and 750 ms): two minutes of
+    /// frames only passive changes asked for. The trim at the end of its
+    /// wait, whichever the check meets first; and a key at 37.3 s puts a
+    /// later decode's off to a wait after it, the clocks running on.
+    #[test]
+    fn passive_clocks_never_hold_the_trim() {
+        let mut trace: Vec<_> = (0..120).flat_map(|s| [0, 40, 80, 250, 750].map(|o| (1000 * s + o, At::Passive))).collect();
+        for first in [true, false] {
+            assert_eq!(trims_at(&trace, 10_000, 120_000, first), Some(11_000), "the clocks alone (frames first: {first})");
+        }
+        trace.push((37_300, At::Wheel));
+        trace.sort_by_key(|e| e.0);
+        for first in [true, false] {
+            assert_eq!(trims_at(&trace, 36_500, 120_000, first), Some(38_300), "a key at 37.3 s (frames first: {first})");
+        }
+    }
+
+    /// A storm: 16 passive countdowns, each its own period (a second, half
+    /// one, a beat) and phase, for two minutes; a scroll's notches every
+    /// 100 ms from 5.2 s to 9.7 s. A decode ended at 5 s: its trim a wait
+    /// after the last notch, whatever the countdowns do.
+    #[test]
+    fn a_storm_of_passive_countdowns_never_holds_the_trim() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut trace = Vec::new();
+        for _ in 0..16 {
+            let period = [1000, 500, 125][(next() % 3) as usize];
+            let phase = next() % period;
+            trace.extend((0..).map(|k| phase + k * period).take_while(|&t| t < 120_000).map(|t| (t, At::Passive)));
+        }
+        trace.sort_by_key(|e| e.0);
+        let close = trace.windows(2).filter(|w| w[1].0 - w[0].0 < 20).count();
+        assert!(close > 1000, "countdowns land close together: {close}");
+        trace.extend((0..=45).map(|k| (5_200 + 100 * k, At::Wheel)));
+        trace.sort_by_key(|e| e.0);
+        for first in [true, false] {
+            assert_eq!(trims_at(&trace, 5_000, 120_000, first), Some(10_700), "frames first: {first}");
+        }
+    }
+
+    /// What marks the window active ([`crate::motion::Motion::busy_at`]): a
+    /// frame's ask for its next (a glide, a spring), a 30 Hz decay's for its
+    /// tick, a view pane's ask, input ([`crate::motion::Motion::active`],
+    /// never back in time). Never a frame that only asked for a timer (a
+    /// clock's second, a fuse's step, a countdown, a beat), however close
+    /// to the last.
+    #[test]
+    fn what_marks_the_window_active() {
+        use crate::motion::{Level, Motion};
+        let t0 = std::time::Instant::now();
+        let m = Motion::new(t0);
+        m.pin_clock();
+        let frame = |at| {
+            m.set_clock(at);
+            m.begin_frame(Level::Full, false, at);
+        };
         let t1 = t0 + ms(10_000);
-        frame(t1);
-        assert_eq!(m.busy_at(), None, "a frame alone, long after the last: not busy");
-        frame(t1 + ms(7));
-        frame(t1 + ms(14));
-        assert_eq!(m.busy_at(), Some(t1 + ms(14)), "frames 7 ms apart (a scroll): busy, as of the last");
-        frame(t1 + ms(14) + BUSY_GAP);
-        assert_eq!(m.busy_at(), Some(t1 + ms(14) + BUSY_GAP), "one gap apart: still");
-        let t2 = t1 + ms(14) + BUSY_GAP;
-        for k in 1..=5 {
-            frame(t2 + ms(1000 * k));
+        for k in 0..10 {
+            frame(t1 + ms(k));
+            m.tick_clock(t1 + ms(1000));
+            m.tick_at(t1 + ms(1000));
+            m.want_at(t1 + ms(500));
+            m.words_beat(2);
         }
-        assert_eq!(m.busy_at(), Some(t2), "a clock's second each: not busy");
+        assert_eq!(m.busy_at(), None, "frames 1 ms apart, only timers asked for: not active");
+        let t2 = t1 + ms(500);
+        frame(t2);
+        m.want_frame();
+        m.want_frame();
+        assert_eq!(m.busy_at(), Some(t2), "a glide's frame");
         let t3 = t2 + ms(5000);
-        for k in 1..=5 {
-            frame(t3 + ms(500 * k));
-        }
-        assert_eq!(m.busy_at(), Some(t2), "a caret's blink each: not busy");
-        frame(t3 + ms(2500) + BUSY_GAP + ms(1));
-        assert_eq!(m.busy_at(), Some(t2), "just over a gap: not");
+        frame(t3);
+        m.decay(Some(t3 - ms(100)), Duration::ZERO, ms(1000));
+        assert_eq!(m.busy_at(), Some(t3), "a decay's frame (its 30 Hz tick)");
+        let t4 = t3 + ms(5000);
+        m.set_clock(t4);
+        m.active(t4);
+        assert_eq!(m.busy_at(), Some(t4), "input");
+        m.active(t4 - ms(5));
+        assert_eq!(m.busy_at(), Some(t4), "never back in time");
         // A view pane (Settings, Usage) drawn apart from the app's frame,
         // moving: its ask for its next frame.
-        let t4 = t3 + ms(9000);
-        m.set_clock(t4);
+        let t5 = t4 + ms(9000);
+        m.set_clock(t5);
         m.in_pane(Some(0));
         m.want_frame();
         m.in_pane(None);
         assert!(m.pane_frame(0), "it asked");
-        assert_eq!(m.busy_at(), Some(t4), "a pane moving: busy");
+        assert_eq!(m.busy_at(), Some(t5), "a pane moving");
+        frame(t5 + ms(10_000));
+        assert_eq!(m.busy_at(), Some(t5), "a frame alone: not");
     }
 }

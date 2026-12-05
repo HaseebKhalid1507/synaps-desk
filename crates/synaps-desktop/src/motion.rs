@@ -2014,6 +2014,16 @@ impl Motion {
         self.busy.get()
     }
 
+    /// Something real happened at `at`: input (a wheel, a drag, a press, a
+    /// key), a stream landing. (Not yet heard.)
+    pub(crate) fn active(&self, _at: Instant) {}
+
+    /// How long the window has been quiet, on its clock: since
+    /// [`Motion::busy_at`] (never active: [`Duration::MAX`]).
+    pub(crate) fn quiet(&self) -> Duration {
+        self.busy.get().map_or(Duration::MAX, |at| self.clock().saturating_duration_since(at))
+    }
+
     /// AppView frames so far (each one a render, layout and prepaint).
     pub(crate) fn frames(&self) -> u64 {
         self.frame.get()

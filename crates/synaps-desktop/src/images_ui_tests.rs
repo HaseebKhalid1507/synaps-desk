@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, TestAppContext, VisualTestContext, px,
+    Pixels, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext, px,
 };
 use serde_json::{Value, json};
 
@@ -1320,20 +1320,153 @@ fn the_heap_is_trimmed_once_the_decodes_go_idle(cx: &mut TestAppContext) {
     });
     later(cx, idle);
     assert_eq!(trims(cx), 4, "its end's wait over: trimmed");
-    // A decode ends, then the window draws at display rate (a scroll, 20
-    // frames a second) for three waits: no trim while it does. The frames
-    // stop: one trim, a wait after the last, with no decode since.
+}
+
+/// The bench's scroll and its edge's drag stand for the user's wheel and
+/// hand: each frame of them marks the window active (the images bench's
+/// trims wait for its scroll to stop); its frames alone do not.
+#[gpui_kit::test]
+fn the_benchs_scroll_and_drag_mark_the_window_active(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 1200.);
+    view.update(cx, |v, _| v.fx.pin_clock());
+    let step = |cx: &mut TestAppContext, set: fn(&mut crate::bench::BenchState)| {
+        view.update(cx, |v, cx| {
+            v.fx.set_clock(v.fx.clock() + std::time::Duration::from_secs(1));
+            set(v.bench.get_or_insert_with(crate::bench::BenchState::new));
+            cx.notify();
+        });
+        cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+        view.read_with(cx, |v, _| (v.fx.busy_at(), v.fx.clock()))
+    };
+    let (mark, t) = step(cx, |b| b.scroll = Some((std::time::Instant::now(), 300.)));
+    assert_eq!(mark, Some(t), "a frame of its scroll");
+    let (mark, _) = step(cx, |b| b.scroll = None);
+    assert_eq!(mark, Some(t), "its frames alone: not");
+    let (mark, t) = step(cx, |b| b.drag = Some((std::time::Instant::now(), true)));
+    assert_eq!(mark, Some(t), "a frame of its edge's drag");
+    let (mark, _) = step(cx, |b| b.drag = None);
+    assert_eq!(mark, Some(t), "not");
+}
+
+/// A wheel's notch at `at` over the window, heard: no frame drawn for it.
+fn notch(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, dy: f32) {
+    let ev = ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    };
+    super::settings_continuity_tests::input(cx, w, PlatformInput::Scroll(ev));
+}
+
+/// What puts the decodes' trim off is the window's activity, heard as it
+/// comes, never its frames' spacing (Shady #162 R2-P2-01, -02):
+/// - a wheel over the transcript every 125 ms for three waits, one app
+///   frame a notch (a scroll on a loaded machine; Motion Off: the list's
+///   own wheel, no glide): no trim while it runs, one a wait after its
+///   last notch;
+/// - a key in the composer, a drag, a stream's delta landing, a press:
+///   each marks the window active as it is heard; the pointer only moving
+///   does not;
+/// - passive frames for 12 s, one each at 0, 40 and 80 ms into each second
+///   (the elapsed clock, the right panel's keep-warm and expiry
+///   countdowns), the composer's caret blinking: the trim at the end of
+///   its wait.
+#[gpui_kit::test]
+fn the_trim_waits_for_activity_not_frames(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let c = count.clone();
+    view.update(cx, |v, _| {
+        v.fx.pin_clock();
+        v.images.borrow_mut().trim.op = std::sync::Arc::new(move || {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    let trims = |_: &mut TestAppContext| count.load(std::sync::atomic::Ordering::SeqCst);
+    let later = |cx: &mut TestAppContext, ms: u64| {
+        let d = std::time::Duration::from_millis(ms);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        cx.run_until_parked();
+    };
+    let frames = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.frames());
+    // One app frame for what just happened, if it drew none.
+    let one_frame = |cx: &mut TestAppContext, before: u64| {
+        if frames(cx) == before {
+            cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+            cx.run_until_parked();
+        }
+    };
+    let now = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.clock());
+    let mark = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.busy_at());
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    later(cx, 2 * idle);
+    assert_eq!(trims(cx), 1, "the demo's decodes: trimmed");
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    settle(cx, w, 8);
+    let at = bounds(cx, w, "image-cell toolu_i1#0".into()).expect("its image, drawn").center();
+
+    // A slow scroll: a notch, and its frame, every 125 ms.
+    later(cx, 2 * idle);
     view.update(cx, |v, cx| v.decode_ended(cx));
-    for _ in 0..3 * idle / 50 {
-        later(cx, 50);
-        view.update(cx, |_, cx| cx.notify());
-        settle(cx, w, 8);
+    let mut last = now(cx);
+    for k in 0..3 * idle / 125 {
+        let before = frames(cx);
+        last = now(cx);
+        notch(cx, w, at, if k % 2 == 0 { 40. } else { -40. });
+        one_frame(cx, before);
+        later(cx, 125);
+        assert_eq!(trims(cx), 1, "notch {k}: scrolling, no trim");
     }
-    assert_eq!(trims(cx), 4, "the window drawing at display rate: deferred");
-    later(cx, idle - 100);
-    assert_eq!(trims(cx), 4, "not a wait since its last frame");
-    later(cx, 200);
-    assert_eq!(trims(cx), 5, "its frames stopped a wait ago: trimmed once");
-    later(cx, 5 * idle);
-    assert_eq!(trims(cx), 5, "once");
+    assert_eq!(mark(cx), Some(last), "each notch heard");
+    later(cx, idle - 125 - 1);
+    assert_eq!(trims(cx), 1, "not a wait since its last notch");
+    later(cx, 1);
+    assert_eq!(trims(cx), 2, "a wait since its last notch: trimmed");
+
+    // A key, a drag, a delta: each heard. The pointer only moving: not.
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.composer.update(cx, |s, cx| s.focus(window, cx)))).expect("the window");
+    settle(cx, w, 8);
+    later(cx, 2 * idle);
+    VisualTestContext::from_window(w, cx).simulate_input("x");
+    cx.run_until_parked();
+    assert_eq!(mark(cx), Some(now(cx)), "a key in the composer");
+    later(cx, idle);
+    let mv = |cx: &mut TestAppContext, held: bool| super::settings_continuity_tests::mouse(cx, w, at, held);
+    mv(cx, true);
+    assert_eq!(mark(cx), Some(now(cx)), "a drag");
+    let dragged = now(cx);
+    later(cx, idle);
+    mv(cx, false);
+    assert_eq!(mark(cx), Some(dragged), "the pointer only moving: not");
+    later(cx, idle);
+    heard(cx, w, &view, vec![llm(json!({"kind": "llm", "llm": "text", "text": "x"}))]);
+    assert_eq!(mark(cx), Some(now(cx)), "a stream's delta landing");
+
+    // Passive frames for 12 s, at 0, 40 and 80 ms into each second, the
+    // caret blinking: the trim at the end of its wait, once.
+    later(cx, 2 * idle);
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    let mut t = 0;
+    for s in 0..12u64 {
+        for o in [0u64, 40, 80] {
+            later(cx, 1000 * s + o - t);
+            t = 1000 * s + o;
+            let before = frames(cx);
+            view.update(cx, |_, cx| cx.notify());
+            one_frame(cx, before);
+            assert_eq!(trims(cx), 2 + u64::from(t >= idle), "{t} ms into the clocks' frames");
+        }
+    }
+
+    // A press: heard.
+    later(cx, idle);
+    {
+        let ev =
+            MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false };
+        super::settings_continuity_tests::input(cx, w, PlatformInput::MouseDown(ev));
+    }
+    assert_eq!(mark(cx), Some(now(cx)), "a press");
 }
