@@ -343,6 +343,13 @@ impl Table {
                     Some(Reading::Windows { plan, .. }) => plan.clone(),
                     _ => None,
                 };
+                // Credits are figures: none of a stale snapshot's.
+                let credits = match reading {
+                    Some(Reading::Windows { observed_at_ms, credits, .. }) if !observed_at_ms.is_some_and(|at| stale(now, at)) => {
+                        credits.clone()
+                    }
+                    _ => None,
+                };
                 let labels = |ws: &[Window]| ws.iter().map(|w| (w.label.clone(), w.scope == WindowScope::Account)).collect();
                 let windows = match reading {
                     // Stale is unknown: the old figures are not shown.
@@ -353,7 +360,7 @@ impl Table {
                     Some(Reading::Unknown(why)) => Err((Vec::new(), why.to_string())),
                     None => Err((Vec::new(), "not read".to_string())),
                 };
-                model::login(facts(a, plan, now, zone), windows, now, zone)
+                model::login(Facts { credits, ..facts(a, plan, now, zone) }, windows, now, zone)
             })
             .collect();
         model::sort(&mut logins);
@@ -414,7 +421,7 @@ impl Table {
             down,
             picks: report.selections.iter().map(|s| pick(s, now)).collect(),
             keys,
-            keys_read: false,
+            keys_read: provenance.is_some_and(|p| p.keys.is_some()),
             notes,
             source,
             left_note,

@@ -416,10 +416,10 @@ pub struct UsageSnapshot {
     pub windows: Vec<UsageWindow>,
     /// Credits beside the windows (Codex): display only, never capacity;
     /// a shape this build does not know is none.
-    #[serde(skip)]
+    #[serde(default, deserialize_with = "lenient")]
     pub credits: Option<Credits>,
     /// Resets held in the bank (Codex); a shape not known is none.
-    #[serde(skip)]
+    #[serde(default, deserialize_with = "lenient")]
     pub banked_resets: Option<BankedResets>,
 }
 
@@ -439,6 +439,12 @@ pub struct Credits {
 pub struct BankedResets {
     #[serde(default)]
     pub available_count: Option<u64>,
+}
+
+/// A field that decodes as `T` or is none: an unknown shape never fails
+/// the snapshot it is in.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
 /// One quota window (SynapsCLI `usage::UsageWindow`, in part).

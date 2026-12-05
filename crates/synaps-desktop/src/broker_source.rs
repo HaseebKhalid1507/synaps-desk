@@ -158,8 +158,35 @@ pub(crate) fn reading(s: &UsageSnapshot) -> Reading {
 
 /// A snapshot's credits and banked resets in words (`credits 51,884 ·
 /// banked resets 2`), as given: display only, never capacity.
-pub(crate) fn credits(_: &UsageSnapshot) -> Option<String> {
-    None
+pub(crate) fn credits(s: &UsageSnapshot) -> Option<String> {
+    let mut out = Vec::new();
+    match &s.credits {
+        Some(c) if c.unlimited == Some(true) => out.push("credits unlimited".to_string()),
+        Some(c) if c.has_credits == Some(false) => out.push("no credits".to_string()),
+        Some(c) => {
+            if let Some(r) = c.remaining.filter(|r| r.is_finite() && *r >= 0.) {
+                out.push(format!("credits {}", thousands(r.floor() as u64)));
+            }
+        }
+        None => {}
+    }
+    if let Some(n) = s.banked_resets.as_ref().and_then(|b| b.available_count) {
+        out.push(format!("banked resets {n}"));
+    }
+    (!out.is_empty()).then(|| out.join(" · "))
+}
+
+/// `51884` as `51,884`.
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Nothing read: every account of the report unknown for `e`.

@@ -139,7 +139,9 @@ impl AppView {
     pub(crate) fn accounts_controls(&self, shut: bool, narrow: bool, p: &Palette, cx: &ViewCx) -> Option<AnyElement> {
         let t = self.accounts.table.as_ref()?;
         let plural = |n: usize, one: &str, many: &str| format!("{n}   {}", usage::tracked(if n == 1 { one } else { many }));
-        let count = format!("{}   ·   {}", plural(t.logins.len(), "login", "logins"), plural(t.keys.len(), "key", "keys"));
+        // Keys not read (the broker down) are not none.
+        let keys = if t.keys_read { plural(t.keys.len(), "key", "keys") } else { format!("{NONE}   {}", usage::tracked("keys")) };
+        let count = format!("{}   ·   {keys}", plural(t.logins.len(), "login", "logins"));
         let mut out =
             if narrow { h_flex().flex_wrap().gap_x(px(16.)).gap_y(px(8.)).items_center() } else { v_flex().gap(px(12.)).items_start() };
         let said = format!("acct-count {count}");
@@ -468,6 +470,10 @@ impl AppView {
             }
             body = body.child(lines);
         }
+        if let Some(c) = &l.credits {
+            let said = format!("acct-credits {}={c}", l.who());
+            body = body.child(axis_text(c.clone(), p.dim).debug_selector(move || said.clone()));
+        }
         let inner = if g.narrow {
             v_flex().gap(px(10.)).child(head).child(body)
         } else {
@@ -604,7 +610,9 @@ impl AppView {
                 .gap(px(WHO_GAP))
                 .child(div().w(px(WHO)).flex_none().child(who))
                 .child(minis.flex_none().max_w(px(g.w * 0.62)))
-                .child(div().flex_1().min_w_0().flex().justify_end().child(tail.text_right()))
+                // Its own width, wrapped in it: a long why never runs back
+                // over the windows.
+                .child(tail.flex_1().min_w_0().text_right())
         };
         let (k1, k2) = (l.key.clone(), l.key.clone());
         let said = format!("usage-account-line {i} {}", l.tail.text);
