@@ -339,6 +339,14 @@ impl UsageFx {
         self.bands.borrow().iter().find(|b| b.band == band).map(|b| b.bounds)
     }
 
+    /// Stills: when the arrival's sweep of `band` begins (after the
+    /// bands over it), once the arrival has painted.
+    #[cfg(all(test, feature = "stills"))]
+    pub(crate) fn sweep_start(&self, band: Band) -> Option<Instant> {
+        let k = self.order().iter().position(|b| *b == band)?;
+        Some(Self::sweep_at(self.arrival.get()?, k))
+    }
+
     /// A band folded (`open`: opened) by hand: printed, or its line lit.
     pub(crate) fn folded(&self, band: Band, open: bool, now: Instant, level: Level) {
         if level == Level::Off {

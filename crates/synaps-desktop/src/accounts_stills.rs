@@ -309,8 +309,13 @@ fn accounts_stills() {
         v.set_usage_board(b.expect("a board"), cx);
     });
     s.cx.run_until_parked();
+    // The mock's times are the band's own: from its sweep's start, after
+    // the bands over it (Live now, Budget).
+    frames(&mut s, 1);
+    let band = s.cx.update(|cx| s.view.read(cx).fx.usage.sweep_start(Band::Accounts)).expect("the band swept");
+    eprintln!("SWEEP accounts begins {} ms after the arrival", band.saturating_duration_since(t0).as_millis());
     for ms in [80, 180, 300, 480] {
-        at(&mut s, t0, ms, &format!("93-arrival-4b-strip-{ms}ms"));
+        at(&mut s, band, ms, &format!("93-arrival-4b-strip-{ms}ms"));
     }
     rest(&mut s);
     // READING: the comet over the page while the store is read.
