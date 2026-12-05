@@ -10123,6 +10123,8 @@ impl AppView {
                 #[cfg(test)]
                 {
                     self.fx.pane_uncached.set(self.fx.pane_uncached.get() + 1);
+                    #[cfg(feature = "measure")]
+                    crate::measure::rendered(window, crate::measure::What::Uncached);
                     crate::wakes::note(|| format!("pane {k:?} drawn uncached (a replay since the app's last frame)"));
                 }
                 pane.into_any_element()
@@ -10865,6 +10867,8 @@ fn span(node: &crate::split::Node, rects: &[(PaneId, crate::split::Rect)]) -> (f
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(test, feature = "measure"))]
+        crate::measure::rendered(window, crate::measure::What::App);
         crate::diag::mark("first_render");
         // The images this frame draws are this frame's (`images::Store::frame`);
         // those it let go of to stay under its cap leave the atlas.

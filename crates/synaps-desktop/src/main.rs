@@ -96,6 +96,8 @@ mod images;
 mod lease;
 mod live;
 mod lock;
+#[cfg(all(test, feature = "measure"))]
+mod measure;
 mod mem;
 mod menu;
 mod meter;
