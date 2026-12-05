@@ -90,6 +90,10 @@ pub(crate) const VIEWER_BYTES: usize = 64 << 20;
 pub(crate) const KEEP_BYTES: usize = 32 << 20;
 /// Decodes at once.
 pub(crate) const FLIGHT: usize = 2;
+/// How long the decodes, and the window ([`crate::motion::Motion::busy_at`]:
+/// input, a stream, motion), are idle before the scratch the decodes freed
+/// is handed back ([`Trim`]).
+pub(crate) const TRIM_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// Larger than this, an image is not decoded: a side over it, or more
 /// pixels than [`MAX_PIXELS`] (RGBA at 4 bytes a pixel: 160 MB while it
 /// is decoded, freed as it is scaled down).
@@ -672,6 +676,71 @@ type CaptionKey = (Arc<str>, u64, Option<(u32, u32)>);
 #[cfg(test)]
 pub(crate) type Px = (u32, u32);
 
+/// When the scratch the decodes freed is handed back to the system
+/// ([`crate::mem::trim`]). glibc keeps it in the arenas of the threads that
+/// decoded, each a decode's full-size pixels (the bench's 60 reads: 11 to
+/// 15 MiB after 7 decodes). Each decode that ends waits [`TRIM_IDLE`]; the
+/// last one's wait, with none in flight, trims once the window too has been
+/// quiet for [`TRIM_IDLE`]: no input, no stream landing, no motion asking
+/// for frames ([`crate::motion::Motion::busy_at`]; glibc locks each arena
+/// as it trims it, the UI thread's too: not under a scroll, a glide or a
+/// stream, at any frame rate). Passive frames (a clock's second, a
+/// countdown, a caret's blink) never put it off: it comes a wait after the
+/// last activity. Nothing trims again before another decode ends.
+pub(crate) struct Trim {
+    /// Decodes ended.
+    ended: u64,
+    /// The decode whose wait trimmed last (0: none).
+    trimmed: u64,
+    /// What trims ([`crate::mem::trim`]; tests count its calls).
+    pub(crate) op: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Default for Trim {
+    fn default() -> Self {
+        Trim { ended: 0, trimmed: 0, op: Arc::new(crate::mem::trim) }
+    }
+}
+
+/// What a decode's wait comes to ([`Trim::due`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Due {
+    /// Trim now.
+    Now,
+    /// The window was active in the wait: ask again this much later, a
+    /// wait after its last activity (still this wait's: deferred, not
+    /// spent).
+    Later(std::time::Duration),
+    /// Not this wait's: another decode ended since or one is in flight
+    /// (its own end's wait decides), or this wait trimmed already.
+    No,
+}
+
+impl Trim {
+    /// A decode ended (a refusal too: it freed what it read): the number its
+    /// wait goes by.
+    pub(crate) fn ended(&mut self) -> u64 {
+        self.ended += 1;
+        self.ended
+    }
+
+    /// Decode `n`'s wait is over, the window quiet (not active) for
+    /// `quiet`: trim now? Not if another ended since (its own wait
+    /// decides), one is in flight (`flying`: its end will), or this one's
+    /// wait trimmed already; later, if the window has not been quiet for
+    /// [`TRIM_IDLE`].
+    pub(crate) fn due(&mut self, n: u64, flying: bool, quiet: std::time::Duration) -> Due {
+        if n != self.ended || flying || self.trimmed >= n {
+            return Due::No;
+        }
+        if quiet < TRIM_IDLE {
+            return Due::Later(TRIM_IDLE - quiet);
+        }
+        self.trimmed = n;
+        Due::Now
+    }
+}
+
 /// What this desk keeps of the images it drew (one per window: [`crate::app::AppView`]).
 #[derive(Default)]
 pub(crate) struct Store {
@@ -715,6 +784,8 @@ pub(crate) struct Store {
     gone: Vec<Arc<RenderImage>>,
     /// Tests: decodes asked.
     pub(crate) asked: u64,
+    /// When the decodes' freed scratch goes back.
+    pub(crate) trim: Trim,
 }
 
 impl Store {
@@ -1191,6 +1262,7 @@ impl AppView {
                 if v.images.borrow_mut().landed(hash, sized, r) {
                     v.remeasure_images(hash);
                 }
+                v.decode_ended(cx);
                 v.drop_gone(None, cx);
                 cx.notify();
             });
@@ -1333,9 +1405,36 @@ impl AppView {
                 if v.images.borrow_mut().landed_full(hash, target, sized, r) {
                     v.remeasure_images(hash);
                 }
+                v.decode_ended(cx);
                 v.drop_gone(None, cx);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// A decode ended: [`TRIM_IDLE`] later, if it was the last and none is
+    /// in flight, the heap is trimmed on a background thread, once the
+    /// window too has been quiet for [`TRIM_IDLE`] (asked again a wait
+    /// after its last activity: one timer outstanding per wait while it is
+    /// active, none once trimmed or superseded).
+    pub(crate) fn decode_ended(&self, cx: &Context<Self>) {
+        let n = self.images.borrow_mut().trim.ended();
+        cx.spawn(async move |this, cx| {
+            let mut wait = TRIM_IDLE;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let due = this.update(cx, |v, _| {
+                    let mut s = v.images.borrow_mut();
+                    let flying = !s.flight.is_empty();
+                    (s.trim.due(n, flying, v.fx.quiet()), s.trim.op.clone())
+                });
+                match due {
+                    Ok((Due::Later(d), _)) => wait = d,
+                    Ok((Due::Now, op)) => return cx.background_spawn(async move { op() }).await,
+                    _ => return,
+                }
+            }
         })
         .detach();
     }
@@ -1359,14 +1458,15 @@ mod tests {
     use std::collections::HashSet;
     use std::io::Cursor;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use gpui_kit::RenderImage;
 
     use synaps_client::transcript::Gone;
 
     use super::{
-        Decoded, FULL_EDGE, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, VIEWER_BYTES, What, b64,
-        b64_encode, decode, fit, head, head_b64, inside, size_words, slots, strip, summary, webp_frames,
+        Decoded, Due, FULL_EDGE, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, TRIM_IDLE, Trim,
+        VIEWER_BYTES, What, b64, b64_encode, decode, fit, head, head_b64, inside, size_words, slots, strip, summary, webp_frames,
     };
 
     fn png(w: u32, h: u32) -> Vec<u8> {
@@ -2083,5 +2183,294 @@ mod tests {
         assert_eq!(gone(Gone::NoData).as_deref(), Some("image unavailable: its source has no data · ~/shots/a.png"));
         assert_eq!(gone(Gone::Unsupported("file".into())).as_deref(), Some("image unavailable: unsupported source “file” · ~/shots/a.png"));
         assert!(gone(Gone::Retired).is_some_and(|l| !l.contains("context")), "never a claim on the model's context");
+    }
+
+    // ── the heap trimmed after the decodes ────────────────────────────
+
+    /// The window quiet for the whole wait.
+    const QUIET: Duration = TRIM_IDLE;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn the_heap_is_trimmed_once_after_the_decodes_go_idle() {
+        let mut t = Trim::default();
+        assert_eq!(t.due(0, false, QUIET), Due::No, "no decode yet: nothing to hand back");
+        let n = t.ended();
+        assert_eq!(t.due(n, false, QUIET), Due::Now, "its wait over, none ended since or in flight: trimmed");
+    }
+
+    #[test]
+    fn no_trim_while_decodes_keep_coming() {
+        let mut t = Trim::default();
+        let mut last = t.ended();
+        for _ in 0..5 {
+            let next = t.ended();
+            assert_eq!(t.due(last, false, QUIET), Due::No, "another ended in {last}'s wait");
+            last = next;
+        }
+        assert_eq!(t.due(last, true, QUIET), Due::No, "one in flight: its own end decides");
+        let end = t.ended();
+        assert_eq!(t.due(last, false, QUIET), Due::No);
+        assert_eq!(t.due(end, false, QUIET), Due::Now, "the last one's wait: trimmed");
+        assert_eq!(t.due(end, false, QUIET), Due::No, "once for the whole run of them");
+    }
+
+    #[test]
+    fn no_second_trim_without_another_decode() {
+        let mut t = Trim::default();
+        let n = t.ended();
+        assert_eq!(t.due(n, false, QUIET), Due::Now);
+        for _ in 0..3 {
+            assert_eq!(t.due(n, false, QUIET), Due::No, "nothing decoded since: nothing to hand back");
+        }
+        let m = t.ended();
+        assert_eq!(t.due(m, false, QUIET), Due::Now, "another decode: its wait trims again");
+        assert_eq!(t.due(m, false, QUIET), Due::No);
+    }
+
+    #[test]
+    fn a_decode_during_the_wait_starts_it_again() {
+        let mut t = Trim::default();
+        let a = t.ended();
+        let b = t.ended();
+        assert_eq!(t.due(a, false, QUIET), Due::No, "b ended in a's wait");
+        assert_eq!(t.due(b, false, QUIET), Due::Now, "b's own wait over: trimmed");
+    }
+
+    // The window active (input, a stream, motion asking for frames): the
+    // UI thread allocating, whose arena glibc locks as it trims it.
+
+    #[test]
+    fn no_trim_while_the_window_is_active() {
+        let mut t = Trim::default();
+        let n = t.ended();
+        assert_eq!(t.due(n, false, ms(0)), Due::Later(TRIM_IDLE), "the decodes idle, the window active: a wait after it");
+        assert_eq!(t.due(n, false, ms(600)), Due::Later(TRIM_IDLE - ms(600)), "quiet a while: the rest of a wait");
+        assert_eq!(t.due(n, false, TRIM_IDLE - ms(1)), Due::Later(ms(1)));
+        assert_eq!(t.due(n, false, QUIET), Due::Now, "deferred, not spent: quiet for a wait, trimmed");
+    }
+
+    #[test]
+    fn decodes_stop_the_window_scrolls_on_then_stops_one_trim() {
+        let mut t = Trim::default();
+        let n = t.ended();
+        for k in 0..10 {
+            assert_eq!(t.due(n, false, ms(7 * k)), Due::Later(TRIM_IDLE - ms(7 * k)), "still scrolling: never now");
+        }
+        assert_eq!(t.due(n, false, QUIET), Due::Now, "the scroll stopped a wait ago: trimmed");
+        assert_eq!(t.due(n, false, QUIET), Due::No, "exactly once");
+        assert_eq!(t.due(n, false, ms(0)), Due::No, "nor later, scrolling again: nothing decoded since");
+    }
+
+    #[test]
+    fn a_decode_while_deferred_takes_over_the_wait() {
+        let mut t = Trim::default();
+        let a = t.ended();
+        assert_eq!(t.due(a, false, ms(10)), Due::Later(TRIM_IDLE - ms(10)));
+        let b = t.ended();
+        assert_eq!(t.due(a, false, QUIET), Due::No, "b ended since: b's wait decides");
+        assert_eq!(t.due(b, true, QUIET), Due::No, "one in flight: its end decides");
+        assert_eq!(t.due(b, false, ms(0)), Due::Later(TRIM_IDLE));
+        assert_eq!(t.due(b, false, QUIET), Due::Now);
+    }
+
+    // What makes the window active (Shady #162 R2-P2-01, -02): input as it
+    // is heard, a stream landing, motion asking for its next frame or 30 Hz
+    // tick; never a frame's spacing. A frame only timers asked for (a
+    // clock's second, a countdown's, a beat, a caret's blink), however close
+    // to the last, is not activity, and a slow frame of a scroll is.
+
+    /// What a trace's instant is, as the window meets it.
+    #[derive(Clone, Copy, Debug)]
+    enum At {
+        /// A frame only passive changes asked for: an elapsed clock's second,
+        /// a countdown's, a fuse's step, the connection words' beat (each
+        /// asks for its next); a caret's blink (the kit's, a frame alone).
+        Passive,
+        /// A wheel's notch (a key, a drag, a press): input, heard before any
+        /// frame draws it (`Motion::active`, as the window's listener calls it).
+        Wheel,
+        /// A frame of a glide or spring (it asks for the next frame).
+        Glide,
+        /// A frame of a 30 Hz decay (it asks for the next tick).
+        Decay,
+    }
+
+    /// The decode's waiter (`AppView::decode_ended`) over `trace` (instants
+    /// from a start, in order), its decode ended at `end`: each check at its
+    /// due, a trace's instant at the same time met before it or after
+    /// (`frames_first`). When it trims, if before `until`.
+    fn trims_at(trace: &[(u64, At)], end: u64, until: u64, frames_first: bool) -> Option<u64> {
+        use crate::motion::{Level, Motion};
+        let t0 = std::time::Instant::now();
+        let m = Motion::new(t0);
+        m.pin_clock();
+        let meet = |x: u64, what: At| {
+            let at = t0 + ms(x);
+            m.set_clock(at);
+            if let At::Wheel = what {
+                return m.active(m.clock());
+            }
+            m.begin_frame(Level::Full, false, at);
+            match what {
+                At::Passive => {
+                    m.tick_clock(at + ms(1000));
+                    m.tick_at(at + ms(1000));
+                    m.want_at(at + ms(1000));
+                    m.words_beat(2);
+                }
+                At::Glide => m.want_frame(),
+                _ => {
+                    m.decay(Some(at - ms(100)), Duration::ZERO, ms(1000));
+                }
+            }
+        };
+        let mut t = Trim::default();
+        let n = t.ended();
+        let (mut check, mut i) = (ms(end) + TRIM_IDLE, 0);
+        while check <= ms(until) {
+            while let Some(&(x, what)) = trace.get(i).filter(|(x, _)| ms(*x) < check || (frames_first && ms(*x) == check)) {
+                meet(x, what);
+                i += 1;
+            }
+            m.set_clock(t0 + check);
+            match t.due(n, false, m.quiet()) {
+                Due::Now => return Some(check.as_millis() as u64),
+                Due::Later(d) => check += d,
+                Due::No => return None,
+            }
+        }
+        None
+    }
+
+    /// R2-P2-01: a scroll under load, a frame every 125 ms from 10 s to
+    /// 13 s, a decode ended at 10 s: active all through whatever its frame
+    /// rate (its wheel's notches alone, heard; or its glide's frames, or a
+    /// decay's, no input). The trim a wait after the last, whichever the
+    /// check meets first.
+    #[test]
+    fn a_slow_scroll_holds_the_trim_whatever_its_frame_rate() {
+        for what in [At::Wheel, At::Glide, At::Decay] {
+            let trace: Vec<_> = (0..=24).map(|k| (10_000 + 125 * k, what)).collect();
+            for first in [true, false] {
+                assert_eq!(trims_at(&trace, 10_000, 60_000, first), Some(14_000), "{what:?} every 125 ms to 13 s (frames first: {first})");
+            }
+        }
+    }
+
+    /// R2-P2-01: the first input after a quiet spell (a wheel 10 ms before
+    /// the wait is over, no frame drawn for it yet): the trim waits a wait
+    /// from it. Two frames 5 ms apart that only timers asked for: nothing.
+    #[test]
+    fn the_first_input_after_quiet_holds_the_trim() {
+        for first in [true, false] {
+            assert_eq!(trims_at(&[(10_990, At::Wheel)], 10_000, 60_000, first), Some(11_990), "a wheel at 10.99 s");
+            let two = [(10_990, At::Passive), (10_995, At::Passive)];
+            assert_eq!(trims_at(&two, 10_000, 60_000, first), Some(11_000), "two passive frames, 5 ms apart");
+        }
+    }
+
+    /// R2-P2-02: an elapsed clock and the right panel's keep-warm and expiry
+    /// countdowns, each its own phase (0, 40 and 80 ms into each second),
+    /// and a focused composer's caret (250 and 750 ms): two minutes of
+    /// frames only passive changes asked for. The trim at the end of its
+    /// wait, whichever the check meets first; and a key at 37.3 s puts a
+    /// later decode's off to a wait after it, the clocks running on.
+    #[test]
+    fn passive_clocks_never_hold_the_trim() {
+        let mut trace: Vec<_> = (0..120).flat_map(|s| [0, 40, 80, 250, 750].map(|o| (1000 * s + o, At::Passive))).collect();
+        for first in [true, false] {
+            assert_eq!(trims_at(&trace, 10_000, 120_000, first), Some(11_000), "the clocks alone (frames first: {first})");
+        }
+        trace.push((37_300, At::Wheel));
+        trace.sort_by_key(|e| e.0);
+        for first in [true, false] {
+            assert_eq!(trims_at(&trace, 36_500, 120_000, first), Some(38_300), "a key at 37.3 s (frames first: {first})");
+        }
+    }
+
+    /// A storm: 16 passive countdowns, each its own period (a second, half
+    /// one, a beat) and phase, for two minutes; a scroll's notches every
+    /// 100 ms from 5.2 s to 9.7 s. A decode ended at 5 s: its trim a wait
+    /// after the last notch, whatever the countdowns do.
+    #[test]
+    fn a_storm_of_passive_countdowns_never_holds_the_trim() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut trace = Vec::new();
+        for _ in 0..16 {
+            let period = [1000, 500, 125][(next() % 3) as usize];
+            let phase = next() % period;
+            trace.extend((0..).map(|k| phase + k * period).take_while(|&t| t < 120_000).map(|t| (t, At::Passive)));
+        }
+        trace.sort_by_key(|e| e.0);
+        let close = trace.windows(2).filter(|w| w[1].0 - w[0].0 < 20).count();
+        assert!(close > 1000, "countdowns land close together: {close}");
+        trace.extend((0..=45).map(|k| (5_200 + 100 * k, At::Wheel)));
+        trace.sort_by_key(|e| e.0);
+        for first in [true, false] {
+            assert_eq!(trims_at(&trace, 5_000, 120_000, first), Some(10_700), "frames first: {first}");
+        }
+    }
+
+    /// What marks the window active ([`crate::motion::Motion::busy_at`]): a
+    /// frame's ask for its next (a glide, a spring), a 30 Hz decay's for its
+    /// tick, a view pane's ask, input ([`crate::motion::Motion::active`],
+    /// never back in time). Never a frame that only asked for a timer (a
+    /// clock's second, a fuse's step, a countdown, a beat), however close
+    /// to the last.
+    #[test]
+    fn what_marks_the_window_active() {
+        use crate::motion::{Level, Motion};
+        let t0 = std::time::Instant::now();
+        let m = Motion::new(t0);
+        m.pin_clock();
+        let frame = |at| {
+            m.set_clock(at);
+            m.begin_frame(Level::Full, false, at);
+        };
+        let t1 = t0 + ms(10_000);
+        for k in 0..10 {
+            frame(t1 + ms(k));
+            m.tick_clock(t1 + ms(1000));
+            m.tick_at(t1 + ms(1000));
+            m.want_at(t1 + ms(500));
+            m.words_beat(2);
+        }
+        assert_eq!(m.busy_at(), None, "frames 1 ms apart, only timers asked for: not active");
+        let t2 = t1 + ms(500);
+        frame(t2);
+        m.want_frame();
+        m.want_frame();
+        assert_eq!(m.busy_at(), Some(t2), "a glide's frame");
+        let t3 = t2 + ms(5000);
+        frame(t3);
+        m.decay(Some(t3 - ms(100)), Duration::ZERO, ms(1000));
+        assert_eq!(m.busy_at(), Some(t3), "a decay's frame (its 30 Hz tick)");
+        let t4 = t3 + ms(5000);
+        m.set_clock(t4);
+        m.active(t4);
+        assert_eq!(m.busy_at(), Some(t4), "input");
+        m.active(t4 - ms(5));
+        assert_eq!(m.busy_at(), Some(t4), "never back in time");
+        // A view pane (Settings, Usage) drawn apart from the app's frame,
+        // moving: its ask for its next frame.
+        let t5 = t4 + ms(9000);
+        m.set_clock(t5);
+        m.in_pane(Some(0));
+        m.want_frame();
+        m.in_pane(None);
+        assert!(m.pane_frame(0), "it asked");
+        assert_eq!(m.busy_at(), Some(t5), "a pane moving");
+        frame(t5 + ms(10_000));
+        assert_eq!(m.busy_at(), Some(t5), "a frame alone: not");
     }
 }

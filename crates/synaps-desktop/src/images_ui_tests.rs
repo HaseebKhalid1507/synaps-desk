@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, TestAppContext, VisualTestContext, px,
+    Pixels, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext, px,
 };
 use serde_json::{Value, json};
 
@@ -1246,4 +1246,492 @@ fn an_image_tabs_source_is_found_in_its_cached_session(cx: &mut TestAppContext) 
     focus(cx, None);
     assert!(bounds(cx, w, "viewer-line toolu_i1#0".into()).is_some(), "one line");
     assert!(bounds(cx, w, "viewer toolu_i1#0".into()).is_none(), "never a broken frame");
+}
+
+/// The scratch the decodes freed is handed back once they go idle
+/// ([`images::TRIM_IDLE`]), on a background thread: once after the demo's
+/// decodes, never again before another decode ends (a viewer's is one),
+/// and a decode ending in the wait starts it again. Counted where it
+/// trims ([`images::Trim::op`]): no trim run, no count.
+#[gpui_kit::test]
+fn the_heap_is_trimmed_once_the_decodes_go_idle(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let c = count.clone();
+    view.update(cx, |v, _| {
+        // The motion clock moves only with the executor's: a slow runner's
+        // wall time is no quiet of the window's.
+        v.fx.pin_clock();
+        v.images.borrow_mut().trim.op = std::sync::Arc::new(move || {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    let trims = |_: &mut TestAppContext| count.load(std::sync::atomic::Ordering::SeqCst);
+    let later = |cx: &mut TestAppContext, ms: u64| {
+        let d = std::time::Duration::from_millis(ms);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        cx.run_until_parked();
+    };
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    assert!(view.read_with(cx, |v, _| v.images.borrow().asked) > 0, "the demo decoded");
+    assert_eq!(trims(cx), 0, "not before the wait");
+    later(cx, idle - 1);
+    assert_eq!(trims(cx), 0, "not before the wait is over");
+    later(cx, 1);
+    assert_eq!(trims(cx), 1, "the decodes idle for the wait: trimmed once");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), 1, "nothing decoded since: never again");
+    // A viewer's decode, alone: its wait trims too.
+    let asked = view.read_with(cx, |v, _| v.images.borrow().asked);
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, "toolu_i1#0");
+        v.open_image(&s, false, cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    decoded(cx, w, &view);
+    let (asked, fulls) = view.read_with(cx, |v, _| (v.images.borrow().asked - asked, v.images.borrow().fulls().len()));
+    assert!(asked == 1 && fulls == 1, "the viewer's decode alone: {asked} asked, {fulls} for viewers");
+    assert_eq!(trims(cx), 1, "not before its wait");
+    later(cx, idle);
+    assert_eq!(trims(cx), 2, "the viewer's decode idle for the wait: trimmed");
+    // Two decodes end half a wait apart: one trim, after the second's wait.
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    later(cx, idle / 2);
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    later(cx, idle / 2 + idle / 10);
+    assert_eq!(trims(cx), 2, "the first's wait over, but another ended in it");
+    later(cx, idle / 2);
+    assert_eq!(trims(cx), 3, "the second's wait over: trimmed");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), 3, "once");
+    // A decode under way when the wait ends: no trim; its own end's wait
+    // trims.
+    view.update(cx, |v, cx| {
+        assert!(v.images.borrow_mut().start(42, false), "under way");
+        v.decode_ended(cx);
+    });
+    later(cx, 2 * idle);
+    assert_eq!(trims(cx), 3, "one under way: its end decides");
+    view.update(cx, |v, cx| {
+        v.images.borrow_mut().landed(42, false, Err(images::Refusal::Corrupt));
+        v.decode_ended(cx);
+    });
+    later(cx, idle);
+    assert_eq!(trims(cx), 4, "its end's wait over: trimmed");
+}
+
+/// The bench's scroll and its edge's drag stand for the user's wheel and
+/// hand: each frame of them marks the window active (the images bench's
+/// trims wait for its scroll to stop); its frames alone do not.
+#[gpui_kit::test]
+fn the_benchs_scroll_and_drag_mark_the_window_active(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 1200.);
+    view.update(cx, |v, _| v.fx.pin_clock());
+    let step = |cx: &mut TestAppContext, set: fn(&mut crate::bench::BenchState)| {
+        view.update(cx, |v, cx| {
+            v.fx.set_clock(v.fx.clock() + std::time::Duration::from_secs(1));
+            set(v.bench.get_or_insert_with(crate::bench::BenchState::new));
+            cx.notify();
+        });
+        cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+        view.read_with(cx, |v, _| (v.fx.busy_at(), v.fx.clock()))
+    };
+    let (mark, t) = step(cx, |b| b.scroll = Some((std::time::Instant::now(), 300.)));
+    assert_eq!(mark, Some(t), "a frame of its scroll");
+    let (mark, _) = step(cx, |b| b.scroll = None);
+    assert_eq!(mark, Some(t), "its frames alone: not");
+    let (mark, t) = step(cx, |b| b.drag = Some((std::time::Instant::now(), true)));
+    assert_eq!(mark, Some(t), "a frame of its edge's drag");
+    let (mark, _) = step(cx, |b| b.drag = None);
+    assert_eq!(mark, Some(t), "not");
+}
+
+/// A wheel's notch at `at` over the window, heard: no frame drawn for it.
+fn notch(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, dy: f32) {
+    let ev = ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    };
+    super::settings_continuity_tests::input(cx, w, PlatformInput::Scroll(ev));
+}
+
+/// What puts the decodes' trim off is the window's activity, heard as it
+/// comes, never its frames' spacing (Shady #162 R2-P2-01, -02):
+/// - a wheel over the transcript every 125 ms for three waits, one app
+///   frame a notch (a scroll on a loaded machine; Motion Off: the list's
+///   own wheel, no glide): no trim while it runs, one a wait after its
+///   last notch;
+/// - a key in the composer, a drag, a stream's delta landing, a press:
+///   each marks the window active as it is heard; the pointer only moving
+///   does not;
+/// - passive frames for 12 s, one each at 0, 40 and 80 ms into each second
+///   (the elapsed clock, the right panel's keep-warm and expiry
+///   countdowns), the composer's caret blinking: the trim at the end of
+///   its wait.
+#[gpui_kit::test]
+fn the_trim_waits_for_activity_not_frames(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let c = count.clone();
+    view.update(cx, |v, _| {
+        v.fx.pin_clock();
+        v.images.borrow_mut().trim.op = std::sync::Arc::new(move || {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    let trims = |_: &mut TestAppContext| count.load(std::sync::atomic::Ordering::SeqCst);
+    let later = |cx: &mut TestAppContext, ms: u64| {
+        let d = std::time::Duration::from_millis(ms);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        cx.run_until_parked();
+    };
+    let frames = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.frames());
+    // One app frame for what just happened, if it drew none.
+    let one_frame = |cx: &mut TestAppContext, before: u64| {
+        if frames(cx) == before {
+            cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+            cx.run_until_parked();
+        }
+    };
+    let now = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.clock());
+    let mark = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.fx.busy_at());
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    later(cx, 2 * idle);
+    assert_eq!(trims(cx), 1, "the demo's decodes: trimmed");
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    settle(cx, w, 8);
+    let at = bounds(cx, w, "image-cell toolu_i1#0".into()).expect("its image, drawn").center();
+
+    // A slow scroll: a notch, and its frame, every 125 ms.
+    later(cx, 2 * idle);
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    let mut last = now(cx);
+    for k in 0..3 * idle / 125 {
+        let before = frames(cx);
+        last = now(cx);
+        notch(cx, w, at, if k % 2 == 0 { 40. } else { -40. });
+        one_frame(cx, before);
+        later(cx, 125);
+        assert_eq!(trims(cx), 1, "notch {k}: scrolling, no trim");
+    }
+    assert_eq!(mark(cx), Some(last), "each notch heard");
+    later(cx, idle - 125 - 1);
+    assert_eq!(trims(cx), 1, "not a wait since its last notch");
+    later(cx, 1);
+    assert_eq!(trims(cx), 2, "a wait since its last notch: trimmed");
+
+    // A key, a drag, a delta: each heard. The pointer only moving: not.
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.composer.update(cx, |s, cx| s.focus(window, cx)))).expect("the window");
+    settle(cx, w, 8);
+    later(cx, 2 * idle);
+    VisualTestContext::from_window(w, cx).simulate_input("x");
+    cx.run_until_parked();
+    assert_eq!(mark(cx), Some(now(cx)), "a key in the composer");
+    later(cx, idle);
+    let mv = |cx: &mut TestAppContext, held: bool| super::settings_continuity_tests::mouse(cx, w, at, held);
+    mv(cx, true);
+    assert_eq!(mark(cx), Some(now(cx)), "a drag");
+    let dragged = now(cx);
+    later(cx, idle);
+    mv(cx, false);
+    assert_eq!(mark(cx), Some(dragged), "the pointer only moving: not");
+    later(cx, idle);
+    heard(cx, w, &view, vec![llm(json!({"kind": "llm", "llm": "text", "text": "x"}))]);
+    assert_eq!(mark(cx), Some(now(cx)), "a stream's delta landing");
+
+    // Passive frames for 12 s, at 0, 40 and 80 ms into each second, the
+    // caret blinking: the trim at the end of its wait, once.
+    later(cx, 2 * idle);
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    let mut t = 0;
+    for s in 0..12u64 {
+        for o in [0u64, 40, 80] {
+            later(cx, 1000 * s + o - t);
+            t = 1000 * s + o;
+            let before = frames(cx);
+            view.update(cx, |_, cx| cx.notify());
+            one_frame(cx, before);
+            assert_eq!(trims(cx), 2 + u64::from(t >= idle), "{t} ms into the clocks' frames");
+        }
+    }
+
+    // A press: heard.
+    later(cx, idle);
+    {
+        let ev =
+            MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false };
+        super::settings_continuity_tests::input(cx, w, PlatformInput::MouseDown(ev));
+    }
+    assert_eq!(mark(cx), Some(now(cx)), "a press");
+}
+
+// ── what else marks the window active (Shady #162 R3) ──────────────────
+
+/// The trim counted where it trims ([`images::Trim::op`]), the motion
+/// clock pinned (it moves only with [`later`]).
+fn counted(cx: &mut TestAppContext, view: &Entity<AppView>) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let c = count.clone();
+    view.update(cx, |v, _| {
+        v.fx.pin_clock();
+        v.images.borrow_mut().trim.op = std::sync::Arc::new(move || {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    count
+}
+
+/// `ms` on: the motion clock and the executor's.
+fn later(cx: &mut TestAppContext, view: &Entity<AppView>, ms: u64) {
+    let d = std::time::Duration::from_millis(ms);
+    view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+    cx.executor().advance_clock(d);
+    cx.run_until_parked();
+}
+
+/// The window's activity mark ([`crate::motion::Motion::busy_at`]) and its
+/// clock.
+fn mark(cx: &mut TestAppContext, view: &Entity<AppView>) -> (Option<std::time::Instant>, std::time::Instant) {
+    view.read_with(cx, |v, _| (v.fx.busy_at(), v.fx.clock()))
+}
+
+/// The demo open, its decodes trimmed, at motion `level`, settled; then
+/// quiet for two waits and a decode ended: a trim pending. Its count.
+fn armed(cx: &mut TestAppContext, level: crate::motion::Level) -> (Window, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    let (w, view, e) = open(cx, IMAGES, 1200.);
+    let count = counted(cx, &view);
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    later(cx, &view, 2 * idle);
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "the demo's decodes: trimmed");
+    super::motion_level(cx, &view, level);
+    settle(cx, w, 8);
+    ((w, view, e), count)
+}
+
+/// The demo's own session (its composer takes text), the window active,
+/// at Motion Off, the composer focused holding `text` with the caret at
+/// its end; quiet for two waits, then a decode ended: a trim pending. The
+/// trims so far, and the composer.
+#[allow(clippy::type_complexity)]
+fn composing(
+    cx: &mut TestAppContext,
+    text: &str,
+) -> (Window, std::sync::Arc<std::sync::atomic::AtomicU64>, u64, Entity<gpui_kit::component::input::TextareaState>) {
+    let (w, view, e) = open_at(cx, (1440., 1200.), crate::theme::Panels::default().text_size);
+    cx.update_window(w, |_, window, _| window.activate_window()).expect("the window");
+    let count = counted(cx, &view);
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    let composer = view.read_with(cx, |v, _| v.panes.cur.composer.clone());
+    cx.update_window(w, |_, window, cx| {
+        composer.update(cx, |s, cx| {
+            s.set_value(text.to_string(), window, cx);
+            s.set_selected_range(text.len()..text.len(), cx);
+            s.focus(window, cx);
+        })
+    })
+    .expect("the window");
+    settle(cx, w, 8);
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    later(cx, &view, 2 * idle);
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    let base = count.load(std::sync::atomic::Ordering::SeqCst);
+    ((w, view, e), count, base, composer)
+}
+
+/// A key a binding takes before any element's key listener runs
+/// (Backspace in the composer: the kit's action consumes it, gpui-pre
+/// 0.3.12 window.rs:6435–6449) marks the window active as it is pressed
+/// (Shady #162 R3-P2-01): one every 125 ms for two waits, no trim while
+/// they come, one a wait after the last.
+#[gpui_kit::test]
+fn a_key_a_binding_takes_marks_the_window_active(cx: &mut TestAppContext) {
+    let ((w, view, _e), count, base, composer) = composing(cx, &"x".repeat(64));
+    let trims = || count.load(std::sync::atomic::Ordering::SeqCst) - base;
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    let len = |cx: &mut TestAppContext| composer.read_with(cx, |s, _| s.value().len());
+    assert_eq!(len(cx), 64, "the composer takes text");
+    for k in 0..2 * idle / 125 {
+        let (before, t) = (len(cx), mark(cx, &view).1);
+        VisualTestContext::from_window(w, cx).simulate_keystrokes("backspace");
+        assert_eq!(len(cx), before - 1, "key {k}: the binding took it");
+        assert_eq!(mark(cx, &view).0, Some(t), "key {k}: heard");
+        later(cx, &view, 125);
+        assert_eq!(trims(), 0, "key {k}: no trim");
+    }
+    later(cx, &view, idle - 125 - 1);
+    assert_eq!(trims(), 0, "not a wait since the last key");
+    later(cx, &view, 1);
+    assert_eq!(trims(), 1, "a wait since the last key: trimmed");
+}
+
+/// The platform's input handler over text field `i`, as the last frame
+/// drew it: what an IME calls, with no key event (gpui-pre-linux 0.3.12
+/// x11/window.rs:1224–1246, wayland/window.rs:1488–1491). Kept, as a
+/// platform keeps it ([`super::settings_editor_tests`]' `adapter`).
+pub(super) fn ime<T: gpui_kit::EntityInputHandler>(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    i: &Entity<T>,
+    bounds: Bounds<Pixels>,
+) -> gpui_kit::PlatformInputHandler {
+    cx.update_window(w, |_, window, cx| {
+        gpui_kit::PlatformInputHandler::new(window.to_async(cx), Box::new(gpui_kit::ElementInputHandler::new(bounds, i.clone())))
+    })
+    .expect("the window")
+}
+
+/// An IME's composition in the composer, through the platform's input
+/// handler with no key event, its preedits emitting no `InputEvent::Change`
+/// (gpui-base 0.9.1 state.rs:4939–4943): each preedit, the commit and a
+/// cancel mark the window active as they land (Shady #162 R3-P2-01).
+/// Preedits every 125 ms for two waits (two of one length in turn: what
+/// it holds counts, not its length), no trim while they come; the commit;
+/// one trim a wait after it. Its caret moved in the composition (the
+/// selection alone changes) and a deletion after the caret with no key
+/// (Wayland's delete-surrounding: the length alone) are edits too. A
+/// redraw of the field alone (what its caret's blink is: gpui-base 0.9.1
+/// state.rs:955) is not, nor a field made and redrawn.
+#[gpui_kit::test]
+fn an_ime_composition_marks_the_window_active(cx: &mut TestAppContext) {
+    let ((w, view, _e), count, base, composer) = composing(cx, "");
+    let trims = || count.load(std::sync::atomic::Ordering::SeqCst) - base;
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    let bounds = composer.read_with(cx, |s, _| s.text_bounds()).expect("the composer drawn");
+    let mut h = ime(cx, w, &composer, bounds);
+    for k in 0..2 * idle / 125 {
+        let t = mark(cx, &view).1;
+        h.replace_and_mark_text_in_range(None, if k % 2 == 0 { "日本" } else { "二本" }, None);
+        assert!(h.marked_text_range().is_some(), "preedit {k}: composing");
+        assert_eq!(mark(cx, &view).0, Some(t), "preedit {k}: heard as it lands");
+        later(cx, &view, 125);
+        assert_eq!(trims(), 0, "preedit {k}: no trim");
+    }
+    let t = mark(cx, &view).1;
+    h.replace_text_in_range(None, "日本");
+    assert_eq!(h.marked_text_range(), None, "committed");
+    assert_eq!(composer.read_with(cx, |s, _| s.value().to_string()), "日本");
+    assert_eq!(mark(cx, &view).0, Some(t), "the commit");
+    later(cx, &view, idle - 1);
+    assert_eq!(trims(), 0, "not a wait since the commit");
+    later(cx, &view, 1);
+    assert_eq!(trims(), 1, "a wait since the commit: trimmed");
+    // A cancel: a preedit, then the IME's empty one.
+    later(cx, &view, idle);
+    h.replace_and_mark_text_in_range(None, "に", None);
+    later(cx, &view, idle / 2);
+    let t = mark(cx, &view).1;
+    h.replace_and_mark_text_in_range(None, "", None);
+    assert_eq!(h.marked_text_range(), None, "cancelled");
+    assert_eq!(mark(cx, &view).0, Some(t), "the cancel");
+    // The IME's caret moved in its composition: the selection alone.
+    later(cx, &view, idle / 2);
+    h.replace_and_mark_text_in_range(None, "日本", Some(0..0));
+    later(cx, &view, idle / 2);
+    let t = mark(cx, &view).1;
+    h.replace_and_mark_text_in_range(None, "日本", Some(1..1));
+    assert_eq!(mark(cx, &view).0, Some(t), "the composition's caret moved");
+    h.replace_text_in_range(None, "日本");
+    assert_eq!(composer.read_with(cx, |s, _| s.value().to_string()), "日本日本");
+    // A deletion after the caret, no key: the length alone.
+    composer.update(cx, |s, cx| s.set_selected_range(0..0, cx));
+    later(cx, &view, idle / 2);
+    let t = mark(cx, &view).1;
+    h.replace_text_in_range(Some(0..1), "");
+    assert_eq!(composer.read_with(cx, |s, _| (s.value().to_string(), s.selected_range())), ("本日本".to_string(), 0..0));
+    assert_eq!(mark(cx, &view).0, Some(t), "a deletion after the caret");
+    // The field redrawn alone, as its caret's blink redraws it: not.
+    for _ in 0..4 {
+        later(cx, &view, idle / 4);
+        composer.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+    assert_eq!(mark(cx, &view).0, Some(t), "a redraw alone: not");
+    let made = cx
+        .update_window(w, |_, window, cx| cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).placeholder("made")))
+        .expect("the window");
+    cx.run_until_parked();
+    made.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(mark(cx, &view).0, Some(t), "a field made, redrawn: not");
+}
+
+/// A resize the window manager drives (a configure: no input of the
+/// window's, gpui-pre-linux 0.3.12 x11/client.rs:1036–1051) marks the
+/// window active as its size changes, before it draws again (Shady #162
+/// R3-P2-02): a new size every 125 ms for two waits, no trim while they
+/// come, one a wait after the last; the same size again (a move) does
+/// not; a new scale (another display) does.
+#[gpui_kit::test]
+fn a_resize_marks_the_window_active(cx: &mut TestAppContext) {
+    let ((w, view, _e), count) = armed(cx, crate::motion::Level::Off);
+    let trims = || count.load(std::sync::atomic::Ordering::SeqCst);
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    let viewport = |cx: &mut TestAppContext| cx.update_window(w, |_, window, _| window.viewport_size()).expect("the window");
+    later(cx, &view, 2 * idle);
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    let mut last = viewport(cx);
+    let mut t = mark(cx, &view).1;
+    for k in 0..2 * idle / 125 {
+        let to = if k % 2 == 0 { gpui_kit::size(px(1400.), px(1180.)) } else { gpui_kit::size(px(1380.), px(1150.)) };
+        t = mark(cx, &view).1;
+        cx.simulate_window_resize(w, to);
+        assert_eq!(viewport(cx), to, "resize {k}: its size");
+        assert_eq!(mark(cx, &view).0, Some(t), "resize {k}: heard as it lands");
+        last = to;
+        later(cx, &view, 125);
+        assert_eq!(trims(), 1, "resize {k}: no trim");
+    }
+    cx.simulate_window_resize(w, last);
+    assert_eq!(mark(cx, &view).0, Some(t), "the same size again: not");
+    later(cx, &view, idle - 125 - 1);
+    assert_eq!(trims(), 1, "not a wait since the last resize");
+    later(cx, &view, 1);
+    assert_eq!(trims(), 2, "a wait since the last resize: trimmed");
+    later(cx, &view, idle);
+    let t = mark(cx, &view).1;
+    cx.simulate_window_scale_factor_change(w, 1.0);
+    assert_eq!(mark(cx, &view).0, Some(t), "a new scale");
+}
+
+/// The window hears a wheel in the capture phase, ahead of every element
+/// ([`crate::motion::watch_input`]): over the transcript at Full the
+/// list's wheel owner takes it there (`scroll::owner` stops it: no
+/// element's handler meets it), yet the window is active at the wheel's
+/// own instant, as it is dispatched, before any frame (its glide's) draws.
+/// A wheel 1 ms before the trim's wait is over puts it off (Shady #162
+/// R3-P3-03).
+#[gpui_kit::test]
+fn a_wheel_the_list_takes_is_heard_as_it_comes(cx: &mut TestAppContext) {
+    let ((w, view, _e), count) = armed(cx, crate::motion::Level::Full);
+    let trims = || count.load(std::sync::atomic::Ordering::SeqCst);
+    let idle = images::TRIM_IDLE.as_millis() as u64;
+    let at = bounds(cx, w, "image-cell toolu_i1#0".into()).expect("its image, drawn").center();
+    super::settings_continuity_tests::mouse(cx, w, at, false);
+    later(cx, &view, 2 * idle);
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    later(cx, &view, idle - 1);
+    assert_eq!(trims(), 1, "not yet");
+    let t = mark(cx, &view).1;
+    cx.update(|cx| cx.set_global(crate::motion::Met(None)));
+    let ev = ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-40.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    };
+    cx.update_window(w, |_, window, cx| {
+        window.dispatch_event(PlatformInput::Scroll(ev), cx);
+        assert_eq!(view.read(cx).fx.busy_at(), Some(t), "heard as it is dispatched, before any frame");
+        assert_eq!(cx.try_global::<crate::motion::Met>().copied(), Some(crate::motion::Met(None)), "the list took it");
+    })
+    .expect("the window");
+    later(cx, &view, 1);
+    assert_eq!(trims(), 1, "the wait over, but a wheel 1 ms before it: no trim");
 }

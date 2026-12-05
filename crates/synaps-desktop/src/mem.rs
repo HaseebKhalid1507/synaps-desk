@@ -87,10 +87,12 @@ pub fn sample() -> Value {
     }
 }
 
-/// The process's RSS once the allocator has handed its free pages back
-/// (glibc's `malloc_trim`): what is live, without what freed memory the
-/// allocator keeps for later (bench only; `null` elsewhere).
-pub fn trimmed_rss_kb() -> Value {
+/// The allocator hands its free pages back to the system (glibc's
+/// `malloc_trim`; elsewhere a no-op). It walks every arena, each under its
+/// lock (the UI thread's too): the image decodes' trim calls it on a
+/// background thread, the window quiet ([`crate::images::Trim`]); the
+/// bench's measure ([`trimmed_rss_kb`]) on the UI thread.
+pub fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
@@ -100,6 +102,16 @@ pub fn trimmed_rss_kb() -> Value {
         unsafe {
             malloc_trim(0);
         }
+    }
+}
+
+/// The process's RSS once the allocator has handed its free pages back
+/// ([`trim`]): what is live, without what freed memory the allocator keeps
+/// for later (bench only; `null` elsewhere).
+pub fn trimmed_rss_kb() -> Value {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        trim();
         sample()["rss_kb"].clone()
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]

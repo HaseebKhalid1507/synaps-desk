@@ -181,6 +181,112 @@ pub(crate) fn hold_on_input(window: &mut Window) {
     first::<FileDropEvent>(window);
 }
 
+/// In each window paint, first: each mouse event the window is
+/// meant to act on (a press, a release, a wheel, a pinch, a drag; not the
+/// pointer only moving) marks it active as it is heard
+/// ([`Motion::active`]), in the capture phase, ahead of every element's
+/// handler: whatever it lands on (the transcript, a view pane's own list),
+/// whether or not a frame draws it, at any frame rate. Keys: the window's
+/// keystroke interceptor, before any binding
+/// ([`crate::app::AppView::intercept_keys`]); an edit, a resize:
+/// [`watch_window`].
+pub(crate) fn watch_input(fx: &Rc<Motion>, window: &mut Window) {
+    fn heard<E: MouseEvent>(fx: &Rc<Motion>, window: &mut Window, acts: fn(&E) -> bool) {
+        let fx = fx.clone();
+        window.on_mouse_event(move |e: &E, phase, _, _| {
+            if phase.capture() && acts(e) {
+                fx.active(fx.clock());
+            }
+        });
+    }
+    heard::<MouseDownEvent>(fx, window, |_| true);
+    heard::<MouseUpEvent>(fx, window, |_| true);
+    heard::<ScrollEvent>(fx, window, |_| true);
+    heard::<PinchEvent>(fx, window, |_| true);
+    heard::<MouseMoveEvent>(fx, window, |e| e.pressed_button.is_some());
+}
+
+/// What marks `window` active besides input heard ([`watch_input`]), its
+/// keys ([`crate::app::AppView::intercept_keys`]) and motion's asks:
+/// - an edit landing in any of its text fields, whatever brought it: a key
+///   a binding took, a paste, an IME's preedit, commit or cancel through
+///   the platform's input handler with no key event at all (gpui-pre-linux
+///   0.3.12 x11/window.rs:1224–1246, wayland/window.rs:1488–1491), a
+///   preedit emitting no `InputEvent::Change` (gpui-base 0.9.1
+///   state.rs:4939–4943). Each field, as it is made, watches its own
+///   redraws for an edit's change ([`Edit::held`]); a redraw that changes
+///   nothing of it (its caret's blink, state.rs:955) is none;
+/// - its size or scale changing as the platform reports it, before it
+///   draws again: a resize the window manager drives is a configure, no
+///   input of the window's (x11/client.rs:1036–1051). A move, or the same
+///   size again, is not.
+pub(crate) fn watch_window<V: 'static>(fx: &Rc<Motion>, window: &mut Window, cx: &mut Context<V>) -> [Subscription; 3] {
+    fn edits<T: Edit>(fx: &Rc<Motion>, at: AnyWindowHandle, cx: &App) -> Subscription {
+        let fx = Rc::downgrade(fx);
+        cx.observe_new(move |s: &mut T, window, cx| {
+            let Some(window) = window.filter(|w| w.window_handle() == at) else { return };
+            let (fx, me) = (fx.clone(), cx.entity());
+            let mut held = s.held(window, cx);
+            cx.observe_in(&me, window, move |s, _, window, cx| {
+                let now = s.held(window, cx);
+                if std::mem::replace(&mut held, now) != now
+                    && let Some(fx) = fx.upgrade()
+                {
+                    fx.active(fx.clock());
+                }
+            })
+            .detach();
+        })
+    }
+    let at = window.window_handle();
+    let mut size = (window.viewport_size(), window.scale_factor());
+    let resized = {
+        let fx = fx.clone();
+        cx.observe_window_bounds(window, move |_, window, _| {
+            let now = (window.viewport_size(), window.scale_factor());
+            if std::mem::replace(&mut size, now) != now {
+                fx.active(fx.clock());
+            }
+        })
+    };
+    [edits::<component::input::InputState>(fx, at, cx), edits::<component::input::TextareaState>(fx, at, cx), resized]
+}
+
+/// A text field's edits ([`watch_window`]).
+pub(crate) trait Edit: EntityInputHandler + 'static {
+    /// What an edit changes in the field, as one number: its length, its
+    /// selection and its marked text (an IME's composition). Not the whole
+    /// text: an edit with no key or pointer (each heard already) is the
+    /// platform's text input, an IME's, and each of its edits changes one
+    /// of these: a preedit its marked text, or its caret in it; its commit
+    /// or cancel the marking; a commit with none before it the length or
+    /// the selection; a deletion after the caret the length. A redraw's
+    /// cost: the composition's length.
+    fn held(&mut self, window: &mut Window, cx: &mut Context<Self>) -> u64;
+}
+
+fn held<T: Edit>(s: &mut T, len: usize, selected: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<T>) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let composed = s.marked_text_range(window, cx).and_then(|r| s.text_for_range(r, &mut None, window, cx));
+    let mut h = std::hash::DefaultHasher::new();
+    (len, selected, composed).hash(&mut h);
+    h.finish()
+}
+
+impl Edit for component::input::InputState {
+    fn held(&mut self, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        let (len, selected) = (self.text().len(), self.selected_range());
+        held(self, len, selected, window, cx)
+    }
+}
+
+impl Edit for component::input::TextareaState {
+    fn held(&mut self, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        let (len, selected) = (self.text().len(), self.selected_range());
+        held(self, len, selected, window, cx)
+    }
+}
+
 /// Tests: the kit's flag as an element's handler met the last mouse
 /// event ([`probe_input`]).
 #[cfg(test)]
@@ -1219,6 +1325,8 @@ pub(crate) struct Motion {
     epoch: Instant,
     /// A display-rate value is moving: the next frame.
     display: Cell<bool>,
+    /// The window was last active ([`Motion::busy_at`]).
+    busy: Cell<Option<Instant>>,
     /// The earliest timed change (a 30 Hz tick, a beat, a second).
     next: Cell<Option<Instant>>,
     /// Chrome on springs (the tab indicator, the rail's selection, a
@@ -1663,6 +1771,7 @@ impl Motion {
             now: Cell::new(epoch),
             frame: Cell::new(0),
             in_frame: Cell::new(false),
+            busy: Cell::new(None),
             epoch,
             display: Cell::new(false),
             next: Cell::new(None),
@@ -1993,6 +2102,38 @@ impl Motion {
         self.layer.get() && self.ambient.get()
     }
 
+    /// The last instant the window was active: input heard ([`watch_input`],
+    /// at any frame rate, before any frame draws it), a key before any
+    /// binding takes it ([`crate::app::AppView::intercept_keys`]), an edit
+    /// landing in a text field (an IME's too) or the window's size changing
+    /// ([`watch_window`]), a stream landing ([`Motion::active`]), or motion
+    /// asking for what draws it next: a
+    /// frame (a glide, a coast, a spring, a fade: [`Motion::want_frame`]),
+    /// a 30 Hz tick (a decay, a roll), a view pane's frame
+    /// ([`Motion::pane_frame`]). Never a frame by itself however close to
+    /// the last, nor one asking only for a timer: an elapsed clock's
+    /// second, a fuse's step, the beat, a countdown, a caret's blink
+    /// (`None`: never active). What the image decodes' trim waits out
+    /// ([`crate::images::Trim`]).
+    pub(crate) fn busy_at(&self) -> Option<Instant> {
+        self.busy.get()
+    }
+
+    /// Something real happened at `at`: input (a wheel, a drag, a press, a
+    /// key, an edit), a resize, a stream landing, the bench's scroll. Never
+    /// back in time.
+    pub(crate) fn active(&self, at: Instant) {
+        if self.busy.get().is_none_or(|b| b < at) {
+            self.busy.set(Some(at));
+        }
+    }
+
+    /// How long the window has been quiet, on its clock: since
+    /// [`Motion::busy_at`] (never active: [`Duration::MAX`]).
+    pub(crate) fn quiet(&self) -> Duration {
+        self.busy_at().map_or(Duration::MAX, |at| self.clock().saturating_duration_since(at))
+    }
+
     /// AppView frames so far (each one a render, layout and prepaint).
     pub(crate) fn frames(&self) -> u64 {
         self.frame.get()
@@ -2107,13 +2248,14 @@ impl Motion {
     /// The next frame, please (a display-rate value is moving).
     pub(crate) fn want_frame(&self) {
         if self.on() {
-            #[cfg(test)]
-            if !self.display.get() {
+            // The frame's first ask: moving, so active.
+            if !self.display.replace(true) {
+                #[cfg(test)]
                 crate::wakes::note(|| {
                     self.pane.get().map_or_else(|| "the app asked its next frame".into(), |s| format!("pane {s} asked its next frame"))
                 });
+                self.active(self.now());
             }
-            self.display.set(true);
             if let Some(s) = self.pane.get() {
                 let mut w = self.pane_wants.get();
                 w[s] = true;
@@ -2163,6 +2305,9 @@ impl Motion {
         let mut w = self.pane_wants.get();
         let wanted = std::mem::take(&mut w[slot]);
         self.pane_wants.set(w);
+        if wanted {
+            self.active(self.clock());
+        }
         wanted
     }
 
@@ -2221,6 +2366,8 @@ impl Motion {
     /// epoch, as the beat is): N decays cost one timer and 30 frames/s,
     /// whenever each started.
     fn want_tick(&self) {
+        // A decay or a roll: moving, so active.
+        self.active(self.now());
         let ticks = self.now().saturating_duration_since(self.epoch).as_nanos() / DECAY_TICK.as_nanos() + 1;
         self.want_at(self.epoch + Duration::from_nanos((DECAY_TICK.as_nanos() * ticks) as u64));
     }

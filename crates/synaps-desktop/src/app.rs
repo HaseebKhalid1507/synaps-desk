@@ -3243,6 +3243,12 @@ impl AppView {
         };
         // A card's notification clicked: this window, that card (D3).
         crate::presence::listen(&mut v, window, cx);
+        // An edit landing in any text field of the window (an IME's too),
+        // its size changing: the window is active. Its fields made so far
+        // are in this update's effects, still to come
+        // ([`crate::motion::watch_window`]).
+        let watched = crate::motion::watch_window(&v.fx, window, cx);
+        v._subs.extend(watched);
         v
     }
 
@@ -3522,6 +3528,11 @@ impl AppView {
         // What the batch's live events are timed by (the LIVE section's pace).
         self.model.now = Some(self.fx.clock());
         let daemon_gen = self.model.daemon_gen;
+        // The agent's events (a stream's deltas, a round's history) landing:
+        // the window is active ([`crate::motion::Motion::busy_at`]).
+        if batch.iter().any(|e| matches!(e, Event::Session { .. } | Event::History { .. })) {
+            self.fx.active(self.fx.clock());
+        }
         for ev in batch {
             // Usage's accounts: its pane draws them; no store, no
             // attachment, nothing of the model's changes.
@@ -10940,6 +10951,11 @@ impl Render for AppView {
         self.overlay_exits();
         if let Some(b) = self.bench.as_mut() {
             b.on_render(&self.panes.cur.list, window);
+            // Its scroll and its edge's drag stand for the user's wheel
+            // and hand: the window is active.
+            if b.scroll.is_some() || b.drag.is_some() {
+                self.fx.active(self.fx.now());
+            }
         }
         // Settings hidden: what it showed is forgotten, so a value changed
         // meanwhile (Ctrl+=, the top bar's THEME) is history when it opens
