@@ -865,7 +865,9 @@ pub(crate) const fn pane_slot(kind: Kind) -> usize {
 }
 
 impl Render for ViewPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(test, feature = "measure"))]
+        crate::measure::rendered(_window, crate::measure::What::Pane);
         let Some(app) = self.app.upgrade() else { return div().into_any_element() };
         let slot = pane_slot(self.kind);
         let me = cx.entity_id();

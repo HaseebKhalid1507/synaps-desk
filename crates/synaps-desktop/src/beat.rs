@@ -62,7 +62,11 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Measuring (tests, `--features measure`): a draw begins, before
+        // any view under the root renders ([`crate::measure`]).
+        #[cfg(all(test, feature = "measure"))]
+        crate::measure::began(_window);
         // The kit's flag held to a pinned level's before anything of this
         // frame reads it: gpui-base's own reader may have written it.
         crate::motion::hold(cx);
@@ -95,18 +99,20 @@ impl Render for Shell {
         };
         let page = page.map(|(page, ctx)| crate::page::ports(&page, &crate::app::Keys(self.app.downgrade()), ctx, cx)).unwrap_or_default();
         let app = self.app.clone().cached(StyleRefinement::default().size_full()).into_any_element();
-        // Tests: the app's own render, layout and prepaint, timed (agent
-        // pages' I5).
-        #[cfg(test)]
-        let app = {
-            let fx = self.fx.clone();
-            crate::page::stopwatch(app, move || fx.frames())
-        };
+        // Measuring: the app's element timed, and marks A to D among the
+        // deferred draws: A..B the app's own (its view pane), B..C Live
+        // now, C..D the page's ports and the beat layer ([`crate::measure`]).
+        #[cfg(all(test, feature = "measure"))]
+        let (app, mark) = (crate::measure::watched(app), |n: u8| Some(crate::measure::marker(n)));
+        #[cfg(not(all(test, feature = "measure")))]
+        let mark = |_: u8| None::<AnyElement>;
         let shell = div()
             .relative()
             .size_full()
             .child(meter)
+            .children(mark(0).map(|m| crate::beat::layer(m, z::APART)))
             .child(app)
+            .children(mark(1).map(|m| crate::beat::layer(m, z::APART)))
             // After the app: drawn over its panel, at the place it keeps,
             // as a view of its own (the app is not its parent).
             .child(crate::rail_stats::port(&self.stats, &self.slot))
@@ -115,6 +121,7 @@ impl Render for Shell {
             // deferred), under the beat layer; only while Usage is on
             // screen (its view made when Usage first shows).
             .when_some(live, |d, live| d.child(crate::beat::layer(crate::usage_live_view::port(&live, &self.fx), z::APART)))
+            .children(mark(2).map(|m| crate::beat::layer(m, z::APART)))
             // A page's views, over the place its pane keeps (agent pages:
             // [`crate::page`]): drawn from here, where nothing above them
             // is ever replayed, with the app's keys.
@@ -123,7 +130,7 @@ impl Render for Shell {
         // (`motion::probe_input`).
         #[cfg(test)]
         let shell = shell.child(canvas(|_, _, _| {}, |_, _, window, _| crate::motion::probe_input(window)).absolute().size_0());
-        shell.child(crate::beat::over(self.beat.clone(), z::BEAT))
+        shell.child(crate::beat::over(self.beat.clone(), z::BEAT)).children(mark(3).map(|m| crate::beat::over(m, z::BEAT)))
     }
 }
 
