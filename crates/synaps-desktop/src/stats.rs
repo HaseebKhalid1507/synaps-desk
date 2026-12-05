@@ -278,7 +278,7 @@ impl Stats {
         let mut contents = std::mem::take(&mut self.contents);
         contents.reset(&a.conversation.api_messages);
         // The replay and the history say a run again: once.
-        workers.history(&a.conversation.api_messages);
+        workers.whole_history(&a.conversation.api_messages);
         *self = Stats {
             session: Some(a.meta.id.clone()),
             view: RuntimeInfo::from_value(&a.view),
@@ -312,8 +312,9 @@ impl Stats {
         // is the gauge's (nothing measured this history).
         self.context = self.pace.confirmed.map(prompt).filter(|&t| t > 0);
         self.subagents.replaying(true);
-        // The replay is the actor's last turn, kept until another begins
-        // (across an idle `/clear` or `/resume` too): this conversation's
+        // The replay is the actor's last turn, fresh as each begins (empty
+        // when the actor parks), kept across an idle `/clear` or `/resume`
+        // (SynapsCLI `session/actor.rs`): this conversation's
         // while that turn runs, after the replay's own last clear or
         // resume. Else only a run heard here takes from a completion in it.
         let boundary =
@@ -383,7 +384,7 @@ impl Stats {
                 self.subagents.reset(messages, true);
                 // A compaction's or a resync's: the runs heard stay (a
                 // compacted one is gone from it, not from what it cost).
-                self.workers.history(messages);
+                self.workers.whole_history(messages);
                 self.contents.reset(messages);
             }
             _ => {}
@@ -438,6 +439,11 @@ impl Stats {
                 if !replayed && !matches!(ev, SessionEvent::CompactionApplied { .. }) {
                     let known = self.subagents.background().map(|b| crate::rail_workers::ident(b.key.map(|k| &**k), b.id));
                     self.workers.clear(known.collect::<Vec<_>>());
+                    // A `/clear`'s conversation is empty: whole (its
+                    // history may not come, the mirror's empty already).
+                    if matches!(ev, SessionEvent::Cleared { .. }) {
+                        self.workers.whole_history(&[]);
+                    }
                 }
                 // Its journal now (a compaction's too: the same conversation).
                 if let SessionEvent::Cleared { session_id: j, .. }

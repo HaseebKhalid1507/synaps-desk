@@ -29,24 +29,26 @@
 //! again: the same handle with another event is another run. A resume is
 //! a new run whose usage starts at zero: a chain's sum is its runs'.
 //!
-//! **This conversation's.** An attach's replay is the actor's last turn,
-//! which the daemon keeps until another begins: across an idle `/clear` or
-//! `/resume` too. A completion in it is this conversation's while that turn
-//! runs (after the replay's own last clear or resume); else only a run this
-//! history has (or this window heard here) takes from it.
+//! **This conversation's.** An attach's replay is the actor's last turn:
+//! the daemon starts a fresh one as each turn begins (and empties it when
+//! the actor parks), and keeps it across an idle `/clear` or `/resume`. A
+//! completion in it is this conversation's while that turn runs (after the
+//! replay's own last clear or resume); else only a run this history has
+//! (or this window heard here) takes from it.
 //!
-//! **A resume's run before.** The call it resumed (recorded as it came),
-//! the call's past runs under an id a cold-started daemon gave again
-//! included. With no call to follow, of its handle's: the latest run
-//! heard before it, or its one worker with no run, when only one of these
-//! is; never one heard after it. Not found: alone, its run before unknown,
-//! its sum at least.
+//! **A resume's run before.** Only the call it resumed (recorded as it
+//! came), the call's past runs under an id a cold-started daemon gave
+//! again included. No call to follow (compacted away), or its call not
+//! found: alone, its run before unknown, its sum at least. Never by its
+//! handle: a handle is no proof of which worker it was.
 //!
 //! **What it does not know.** A worker the user cancelled sends no
 //! completion: it is listed, its usage not reported. A running worker's
 //! usage comes with its end. Runs before the history's last compaction
 //! are not in it: those this window heard are kept while it shows the
-//! session; others are not counted.
+//! conversation; others are not counted. The section says so
+//! ([`Coverage`]): none listed is "none in this conversation" only when
+//! its history is whole.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -225,11 +227,29 @@ pub(crate) struct Ledger {
     /// While an attach's replay is applied: whether what it says is proven
     /// this conversation's ([`Ledger::replaying`]).
     replay: Option<bool>,
+    /// What the history last read covers ([`Ledger::whole_history`]).
+    coverage: Coverage,
     /// The section as last built ([`Ledger::view`]).
     memo: RefCell<Memo>,
 }
 
 impl Ledger {
+    /// A whole history (an attach's snapshot, a `Replace`): what it covers
+    /// (the conversation from its start, or since a compaction: its first
+    /// message the summary), and its completions.
+    pub(crate) fn whole_history(&mut self, messages: &[Value]) {
+        let coverage = if messages.first().is_some_and(synaps_client::transcript::is_compaction_summary) {
+            Coverage::Compacted
+        } else {
+            Coverage::Whole
+        };
+        if coverage != self.coverage {
+            self.coverage = coverage;
+            self.rev += 1;
+        }
+        self.history(messages);
+    }
+
     /// History messages: the completions in its user messages (a string,
     /// or text blocks; one event or more each).
     pub(crate) fn history(&mut self, messages: &[Value]) {
@@ -323,12 +343,13 @@ impl Ledger {
 
     /// Another conversation (`/clear`, `/resume`); `known`: the workers the
     /// session's list has now ([`ident`]: those that ended are the last
-    /// one's).
+    /// one's). Its history unread until it comes.
     pub(crate) fn clear(&mut self, known: impl IntoIterator<Item = String>) {
         self.runs.clear();
         self.at.clear();
         self.total = Sum::default();
         self.cleared.extend(known);
+        self.coverage = Coverage::Unread;
         self.rev += 1;
     }
 
@@ -536,23 +557,39 @@ impl View {
     fn of(ledger: &Ledger, now: &[Current]) -> Self {
         let groups = groups(ledger, now);
         let (runs, running) = groups.iter().fold((0, 0), |(n, r), g| (n + g.entries.len(), r + g.sum.running));
-        View { groups, runs, running, coverage: Coverage::default() }
+        View { groups, runs, running, coverage: ledger.coverage }
     }
 }
 
-/// How much of the conversation the history read covers.
+/// How much of the conversation the history read covers: what the
+/// section can say of runs it does not list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Coverage {
+    /// None read since the ledger began or the conversation changed (a
+    /// `/resume`'s history on its way).
     #[default]
     Unread,
+    /// From the conversation's start: every run it had is here.
     Whole,
+    /// Since a compaction: runs before it are here only if this window
+    /// was attached as it happened.
     Compacted,
 }
 
 impl Coverage {
     /// The line under the section's title, and what it says with no runs.
+    /// Only a whole history says none ran.
     pub(crate) fn words(self) -> (&'static str, &'static str) {
-        (SCOPE, "No background workers in this session")
+        match self {
+            Coverage::Whole => ("background runs in this conversation", "No background workers in this conversation"),
+            Coverage::Compacted => (
+                "this conversation was compacted: runs before a compaction this window missed aren't counted, even ones it showed",
+                "No background workers since the last compaction",
+            ),
+            Coverage::Unread => {
+                ("this conversation's history is still loading: its runs aren't counted yet", "No background workers loaded yet")
+            }
+        }
     }
 }
 
@@ -629,32 +666,16 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
         });
     }
     let n = items.len();
-    // The run each continues: the one its resume's call found (not found:
-    // unknown). No call to follow: of its handle's, the latest heard before
-    // it (a run; on the list, its run to come: any heard), or its one
-    // worker with no run, when only one of these is; when it has a call,
-    // none a call has (its resume found no call holding the handle: any
-    // came after it). Else unknown: never one heard after it, never a guess.
+    // The run each continues: the one its resume's call found. No call to
+    // follow (compacted away), or its call not found: unknown. Never by
+    // handle: a handle is no proof (Shady #167 R3-1).
     let by_key: HashMap<&str, usize> = items.iter().enumerate().filter_map(|(i, it)| Some((it.key?, i))).collect();
-    let mut by_handle: HashMap<&str, (Vec<usize>, Vec<usize>)> = HashMap::new();
-    for (i, it) in items.iter().enumerate() {
-        let h = by_handle.entry(it.e.handle.as_str()).or_default();
-        if it.rank.0 == 0 { h.0.push(i) } else { h.1.push(i) }
-    }
     let link = |i: usize| -> Link {
         let it = &items[i];
-        if let Some(k) = it.resumes {
-            return by_key.get(k).copied().filter(|&j| j != i).map_or(Link::Unknown, Link::To);
-        }
-        let Some(from) = it.from.as_deref() else { return Link::None };
-        let Some((heard, unheard)) = by_handle.get(from) else { return Link::Unknown };
-        let upto = if it.rank.0 == 0 { heard.partition_point(|&j| items[j].rank.1 < it.rank.1) } else { heard.len() };
-        let other = |j: usize| j != i && !(it.key.is_some() && items[j].key.is_some());
-        let run = heard[..upto].iter().rev().copied().find(|&j| other(j));
-        let mut unheard = unheard.iter().copied().filter(|&j| other(j));
-        match (run, unheard.next(), unheard.next()) {
-            (Some(j), None, _) | (None, Some(j), None) => Link::To(j),
-            _ => Link::Unknown,
+        match (it.resumes, &it.from) {
+            (Some(k), _) => by_key.get(k).copied().filter(|&j| j != i).map_or(Link::Unknown, Link::To),
+            (None, Some(_)) => Link::Unknown,
+            (None, None) => Link::None,
         }
     };
     let links: Vec<Link> = (0..n).map(link).collect();
@@ -824,8 +845,6 @@ pub(crate) const SHOWN: usize = 4;
 pub(crate) const PAGE: usize = 20;
 /// An opened chain's runs shown, and each of its `+N more` more.
 pub(crate) const LINKS: usize = 10;
-/// Under the section's title: what its runs are.
-pub(crate) const SCOPE: &str = "background runs in this conversation; any compacted away unseen aren't counted";
 const UNPRICED_NOTE: &str = "unpriced: no list price for its model; its tokens are in the totals, its cost is not";
 const UNREPORTED_NOTE: &str = "—: usage not reported (a cancel, a reload, an older daemon)";
 const AT_LEAST_NOTE: &str = "≥: a sum so far: runs unpriced, not reported or running, or a resume's unknown predecessor, aren't in it";
@@ -911,26 +930,31 @@ mod draw {
             });
             let mut sec = sec.debug_selector(|| "right-workers".into()).child(st::head(label::WORKERS, lead, p));
             let groups = &view.groups;
+            // What its runs are; with none, what that says, and what the
+            // history does not cover (a whole one's says it all).
             let (scope, none) = view.coverage.words();
-            if groups.is_empty() {
-                crate::rail_stats::facts::drawn("workers-empty", None, none);
-                return sec.child(
-                    div()
-                        .mt(px(10.))
-                        .text_px(size::TITLE)
-                        .text_color(p.dim_ch)
-                        .debug_selector(move || format!("workers-empty {none}"))
-                        .child(none),
-                );
-            }
-            crate::rail_stats::facts::drawn("workers-scope", None, scope);
-            sec = sec.child(
+            let scope_line = || {
+                crate::rail_stats::facts::drawn("workers-scope", None, scope);
                 mono(scope, 12., p.dim_ch)
                     .whitespace_normal()
                     .mt(px(6.))
                     .mb(px(4.))
-                    .debug_selector(move || format!("workers-scope {scope}")),
-            );
+                    .debug_selector(move || format!("workers-scope {scope}"))
+            };
+            if groups.is_empty() {
+                crate::rail_stats::facts::drawn("workers-empty", None, none);
+                return sec
+                    .child(
+                        div()
+                            .mt(px(10.))
+                            .text_px(size::TITLE)
+                            .text_color(p.dim_ch)
+                            .debug_selector(move || format!("workers-empty {none}"))
+                            .child(none),
+                    )
+                    .when(view.coverage != Coverage::Whole, |d| d.child(scope_line()));
+            }
+            sec = sec.child(scope_line());
             let ui = &self.workers_ui;
             let shown = &groups[..ui.shown(groups.len())];
             for g in shown {
