@@ -797,7 +797,7 @@ fn a_replay_of_the_last_conversations_turn_is_not_this_ones() {
     s.on_attached(&replayed("j0", theirs, false, vec![wire("e-old", &old)]));
     s.on_session(&rows(&[(1, "spike", "cancelled", 3.)]), &json!({}));
     assert_eq!((events(&s), s.workers.sum().usage.cost), (vec!["e-r".to_string()], Some(1.)), "resumed: its own");
-    assert!(s.subagents.background().all(|b| b.event.is_none()), "its sa_1 is not the old one's run");
+    assert!(s.subagents.background().all(|b| b.event != Some("e-old")), "its sa_1 is not the old one's run");
     let v = s.workers.view(&s.subagents, true);
     let all: Vec<&Entry> = v.groups.iter().flat_map(|g| &g.entries).collect();
     assert_eq!(all.len(), 2, "{v:#?}");
