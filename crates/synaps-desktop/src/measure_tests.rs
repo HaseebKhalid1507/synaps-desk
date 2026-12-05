@@ -32,7 +32,10 @@ use crate::tabs::Kind;
 const FRAME: Duration = Duration::from_micros(6944);
 
 /// GPUI's record of each window draw (its profiler's trace), the draws
-/// since the last look.
+/// since the last look. The trace is the process's, and window ids are
+/// each app's: a test drawing at the same time adds draws under the same
+/// id, which the histogram check in [`block`] catches. These tests run
+/// one at a time (CI's `--test-threads=1`; a timing run, one a process).
 struct Draws(gpui_kit::FrameTimingCollector);
 
 impl Draws {
@@ -70,7 +73,11 @@ fn block(cx: &mut TestAppContext, dr: &mut Draws, w: AnyWindowHandle, steps: imp
     let notes = measure::take();
     let end = measure::counts(w.window_id());
     let draws = dr.take(w);
-    assert_eq!(draws.len() as u64, draw_count(cx, w) - n0, "GPUI's trace holds every draw its histogram counted");
+    assert_eq!(
+        draws.len() as u64,
+        draw_count(cx, w) - n0,
+        "GPUI's trace holds every draw its histogram counted (the trace is the process's: a test drawing at the same time breaks this, so run these tests one at a time, --test-threads=1)"
+    );
     measure::join(w.window_id(), draws, &notes, end).unwrap_or_else(|e| panic!("window {:?}: {e}", w.window_id()))
 }
 
