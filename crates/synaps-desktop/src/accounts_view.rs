@@ -159,11 +159,14 @@ impl AppView {
                 let said = format!("acct-tally-word {} {k}", x.text);
                 words = words.child(cap(word.to_string(), tone(x.tone, p)).debug_selector(move || said.clone()));
             }
+            // In the margin, its words wrap between them, never past it (at
+            // 1100 px it is 168 px: `1 ON COURSE TO RUN OUT` is 197).
             out = out.child(
                 h_flex()
-                    .items_center()
-                    .child(square_of(x.tone, p).mr(px(8.)))
-                    .child(words.gap_x(px(WORD_GAP)))
+                    .when(!narrow, |d| d.w_full())
+                    .items_start()
+                    .child(square_of(x.tone, p).mt(px(4.)).mr(px(8.)))
+                    .child(words.flex_1().min_w_0().flex_wrap().gap_x(px(WORD_GAP)))
                     .debug_selector(move || said.clone()),
             );
         }
