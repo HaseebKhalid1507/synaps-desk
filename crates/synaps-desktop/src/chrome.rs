@@ -2544,10 +2544,14 @@ impl AppView {
         });
         // Session: the totals, each once; the spend leads, said once to
         // hold the keep-warm pings' (their tokens are not in the tokens).
-        let t = s.tokens;
+        // The background workers' are added (their usage is not in the
+        // session's own, `crate::rail_workers`), and the split said under it.
+        let workers = s.workers.sum();
+        let totals = crate::rail_workers::with_workers(s.cost, s.tokens, &workers);
+        let t = totals.tokens;
         let num = |f: fn(&crate::stats::Tokens) -> u64| t.as_ref().map(|t| compact(f(t))).unwrap_or_else(|| "—".into());
         let hit = t.and_then(|t| t.cache_hit()).map(|h| format!("{:.1}%", h * 100.0)).unwrap_or_else(|| "—".into());
-        let cost = s.cost.map(|c| format!("${c:.2}"));
+        let cost = totals.cost.map(|c| format!("${c:.2}"));
         let total = t.map_or_else(|| "—".into(), |t| compact(t.input + t.output + t.cache_read + t.cache_creation));
         let (requests, tools) = (s.contents.requests.to_string(), s.contents.tool_calls.to_string());
         let [i, o, r, wr] = [num(|t| t.input), num(|t| t.output), num(|t| t.cache_read), num(|t| t.cache_creation)];
@@ -2564,6 +2568,8 @@ impl AppView {
             }
             None => mono(dash(), st::VALUE, p.dim_ch).debug_selector(|| "session-cost —".into()),
         };
+        // Only with the session's own known: else the sum is not one.
+        let split = crate::rail_workers::split(&workers).filter(|_| totals.cost.is_some());
         let rows = vec![
             div().child(st::row(label::TOKENS, total.clone(), glow(9, &total, p.prose_ch), "session-tokens", p)),
             div().child(st::row(label::CACHE_HIT, hit.clone(), glow(7, &hit, p.prose_ch), "session-hit", p)),
@@ -2585,6 +2591,20 @@ impl AppView {
         let session = sec(true)
             .debug_selector(|| "right-session".into())
             .child(st::head(label::SESSION, Some(lead.flex_none()), p))
+            .when_some(split, |d, split| {
+                crate::rail_stats::facts::drawn("session-split", None, &split);
+                let sel = format!("session-split {split}");
+                d.child(div().id("session-split").mt(px(6.)).debug_selector(move || sel.clone()).child(st::note(split, p.dim_ch)).tooltip(
+                    |window, cx| {
+                        crate::overlay::tip(
+                            "The spend and the tokens are the session's own and its background workers' (see Workers): \
+                                 an unpriced run's tokens are in them, its cost is not",
+                            window,
+                            cx,
+                        )
+                    },
+                ))
+            })
             .child(div().mt(px(10.)).child(st::columns(rows, cols)))
             .when(s.keepwarm_cost().is_some(), |d| {
                 crate::rail_stats::facts::drawn("session-note", None, crate::rail_stats::COST_NOTE);
@@ -2595,6 +2615,7 @@ impl AppView {
                         .child(st::note(crate::rail_stats::COST_NOTE, p.dim_ch)),
                 )
             });
+        let workers = self.render_workers(sec(true), width, !detached, p, frame, cx);
         self.rail_frame();
         let upper = self.render_agent(cards_spec::block::Slot::Upper, width, p, cx);
         let end = self.render_agent(cards_spec::block::Slot::End, width, p, cx);
@@ -2761,6 +2782,7 @@ impl AppView {
             .child(self.live_slot(live, detached || cached, width))
             .children(cache)
             .child(session)
+            .child(workers)
             // The agent's sections (blocks.md §4, decision 1): `upper`
             // after Session, directly above Files (its own rule above it);
             // `end` after Files.

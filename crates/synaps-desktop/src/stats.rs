@@ -157,6 +157,13 @@ pub struct Stats {
     pub files: Ledger,
     /// Its subagents, by the call that started each.
     pub subagents: Subagents,
+    /// Its background workers' runs, with what each used
+    /// ([`crate::rail_workers`]): from the histories and what is heard live,
+    /// until another conversation (a re-attach of this one keeps them).
+    pub workers: crate::rail_workers::Ledger,
+    /// The conversation's journal (its header's id): another after a
+    /// `/clear`, a `/resume` or a compaction, here or elsewhere.
+    pub journal: String,
     /// The attachment ended: these are the last numbers seen, not live.
     pub detached: bool,
     /// Its keep-warm, as its last `Status` said ([`crate::warm`]); kept
@@ -244,6 +251,21 @@ impl Stats {
         let mut files = std::mem::take(&mut self.files);
         files.reset(&a.conversation.api_messages, cwd.as_deref(), same);
         let mut subagents = std::mem::take(&mut self.subagents);
+        // The same conversation (its session and journal) keeps the runs
+        // heard, what its history no longer says (a cut form, a run
+        // compacted away) included; another starts from its history (a
+        // `/clear` made while detached: the last one's workers are its).
+        // An older daemon's, with no journal: no telling, so from its own.
+        let journal = a.conversation.header.get("id").and_then(Value::as_str).unwrap_or(&a.meta.journal_id).to_string();
+        let mut workers = std::mem::take(&mut self.workers);
+        let known = same && !journal.is_empty() && !self.journal.is_empty();
+        if !(known && journal == self.journal) {
+            let last: Vec<String> = subagents.background().map(|b| crate::rail_workers::ident(b.key.map(|k| &**k), b.id)).collect();
+            workers = crate::rail_workers::Ledger::default();
+            if known {
+                workers.clear(last);
+            }
+        }
         if same {
             // What ran when this window last looked is "started" until a row says.
             subagents.reattached();
@@ -255,6 +277,8 @@ impl Stats {
         let pace = std::mem::take(&mut self.pace);
         let mut contents = std::mem::take(&mut self.contents);
         contents.reset(&a.conversation.api_messages);
+        // The replay and the history say a run again: once.
+        workers.whole_history(&a.conversation.api_messages);
         *self = Stats {
             session: Some(a.meta.id.clone()),
             view: RuntimeInfo::from_value(&a.view),
@@ -265,6 +289,8 @@ impl Stats {
             cwd,
             files,
             subagents,
+            workers,
+            journal,
             detached: false,
             warm,
             daemon: a.daemon.clone(),
@@ -286,11 +312,21 @@ impl Stats {
         // is the gauge's (nothing measured this history).
         self.context = self.pace.confirmed.map(prompt).filter(|&t| t > 0);
         self.subagents.replaying(true);
-        for env in &a.replay {
+        // The replay is the actor's last turn, fresh as each begins (empty
+        // when the actor parks), kept across an idle `/clear` or `/resume`
+        // (SynapsCLI `session/actor.rs`): this conversation's
+        // while that turn runs, after the replay's own last clear or
+        // resume. Else only a run heard here takes from a completion in it.
+        let boundary =
+            |e: &synaps_client::protocol::Envelope| matches!(e.event.get("ev").and_then(Value::as_str), Some("cleared" | "resumed"));
+        let fence = a.replay.iter().rposition(boundary);
+        for (i, env) in a.replay.iter().enumerate() {
             if let Ok(ev) = env.decode() {
+                self.workers.replaying(Some(a.streaming && fence.is_none_or(|f| i > f)));
                 self.on_session(&ev, &env.event);
             }
         }
+        self.workers.replaying(None);
         self.subagents.replaying(false);
     }
 
@@ -339,12 +375,16 @@ impl Stats {
             HistoryUpdate::Append { messages, .. } => {
                 self.files.append(messages);
                 self.subagents.append(messages);
+                self.workers.history(messages);
                 self.contents.append(messages);
             }
             HistoryUpdate::Replace { messages } => {
                 let cwd = self.cwd.clone();
                 self.files.reset(messages, cwd.as_deref(), true);
                 self.subagents.reset(messages, true);
+                // A compaction's or a resync's: the runs heard stay (a
+                // compacted one is gone from it, not from what it cost).
+                self.workers.whole_history(messages);
                 self.contents.reset(messages);
             }
             _ => {}
@@ -356,7 +396,11 @@ impl Stats {
     /// What it says of the session's prompt cache: not what it was (the
     /// countdown is dropped), or a ping booked.
     pub fn on_session(&mut self, ev: &SessionEvent, raw: &Value) -> CacheNews {
-        self.subagents.on_session(ev);
+        // A completion an attach's replay says, not proven this
+        // conversation's: not its list's worker's run either.
+        if !(self.workers.unproven() && matches!(ev, SessionEvent::External { .. })) {
+            self.subagents.on_session(ev);
+        }
         // A streamed delta is the pace's ([`crate::pace`]), not a change.
         if !matches!(ev, SessionEvent::Stream { event: StreamEvent::Llm(_) }) {
             self.rev += 1;
@@ -385,7 +429,30 @@ impl Stats {
             SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolUse { tool_name, tool_id, input }) } => {
                 self.files.tool_use(tool_name, tool_id, input);
             }
+            SessionEvent::External { event } => self.workers.live(event),
             SessionEvent::Cleared { .. } | SessionEvent::Resumed { .. } | SessionEvent::CompactionApplied { .. } => {
+                // Another conversation, its spend from zero (or its own):
+                // its workers' too. A compaction's is the same one.
+                // An attach's replay's came before its snapshot, whose
+                // history and journal are the conversation after it.
+                let replayed = self.workers.in_replay();
+                if !replayed && !matches!(ev, SessionEvent::CompactionApplied { .. }) {
+                    let known = self.subagents.background().map(|b| crate::rail_workers::ident(b.key.map(|k| &**k), b.id));
+                    self.workers.clear(known.collect::<Vec<_>>());
+                    // A `/clear`'s conversation is empty: whole (its
+                    // history may not come, the mirror's empty already).
+                    if matches!(ev, SessionEvent::Cleared { .. }) {
+                        self.workers.whole_history(&[]);
+                    }
+                }
+                // Its journal now (a compaction's too: the same conversation).
+                if let SessionEvent::Cleared { session_id: j, .. }
+                | SessionEvent::Resumed { new_id: j, .. }
+                | SessionEvent::CompactionApplied { session_id: j, .. } = ev
+                    && !replayed
+                {
+                    self.journal.clone_from(j);
+                }
                 // A compaction: where it stood is kept (the meter's mark).
                 self.context_before = match ev {
                     SessionEvent::CompactionApplied { .. } => self.context.or(self.context_before),

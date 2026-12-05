@@ -81,6 +81,8 @@ mod pane_cache_tests;
 mod rail_stats_tests;
 #[path = "rail_wishes_ui_tests.rs"]
 mod rail_wishes_ui_tests;
+#[path = "rail_workers_ui_tests.rs"]
+mod rail_workers_ui_tests;
 #[path = "remember_tests.rs"]
 mod remember_tests;
 #[path = "reveal_tests.rs"]
