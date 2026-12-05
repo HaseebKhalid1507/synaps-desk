@@ -120,7 +120,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test -p synaps-desktop --locked --features measure -- measure_tests:: --test-threads=1 2>&1 | tee measure.log
+          cargo test -p synaps-desktop --locked --features measure -- measure_tests:: page_gate_tests::harness_ --test-threads=1 2>&1 | tee measure.log
           # A filter that matched nothing would pass: some ran, none failed.
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' measure.log
 
@@ -210,6 +210,14 @@ jobs:
       # The measuring runner fails closed (fake test binaries, no build).
       - name: The measuring runner's own tests
         run: bash scripts/measure-run-test.sh
+      # Agent pages' timing summary judges a campaign as its policy says
+      # (made-up runs, no build).
+      - name: The pages gate summary's own tests
+        run: python3 -W error scripts/pages-gate-summary-test.py
+      # The machine's telemetry: what it can't read is unavailable, never a
+      # zero, and the summary takes only whole records (a made-up machine).
+      - name: The measuring telemetry's own tests
+        run: python3 -W error scripts/measure-env-test.py
       - name: Every test of every lane ran once and passed
         id: report
         run: python3 scripts/ci-tests.py artifacts Linux-workspace Windows-workspace Linux-split-on
