@@ -255,22 +255,30 @@ fn clear(cx: &mut TestAppContext, pg: &Page) {
 ///   slots), over 1,024;
 /// - `record`, what a live step holds past its slot (its change, its cursor
 ///   records, its character): what 1,000 steps hold, less their stack's
-///   slots, over 1,000.
+///   slots, over 1,000;
+/// - `base`, each field's (value, find): what its input holds once it has
+///   been opened and drawn, with no edit at all, past one just made in its
+///   place. Not history: it is there before the first step and never grows
+///   with steps. gpui-base 0.12 / gpui-pre 0.3.15 hold about 5 KB on the
+///   value field and 2.5 KB on the find box (0.9.1 / 0.3.12: none); the
+///   slot and the record are measured past it.
 ///
 /// Each rounded up.
 #[derive(Clone, Copy, Debug)]
 struct Fixed {
     slot: isize,
     record: isize,
+    base: [isize; 2],
 }
 
 impl Fixed {
-    /// What a history may hold past its charge: its `live` steps' records,
-    /// and the slots of its two stacks, which held at most `undo` and
-    /// `redo` steps since the input was made. A reset clears both stacks
-    /// and keeps their slots, for the input's life.
-    fn allows(&self, live: isize, undo: usize, redo: usize) -> isize {
-        self.record * live + self.slot * (slots(undo) + slots(redo))
+    /// What field `f`'s history may hold past its charge: its `live` steps'
+    /// records, and the slots of its two stacks, which held at most `undo`
+    /// and `redo` steps since the input was made, over the field's base. A
+    /// reset clears both stacks and keeps their slots, for the input's life.
+    fn allows(&self, f: Field, live: isize, undo: usize, redo: usize) -> isize {
+        let base = self.base[if f == Field::Value { 0 } else { 1 }];
+        base + self.record * live + self.slot * (slots(undo) + slots(redo))
     }
 }
 
@@ -282,19 +290,24 @@ fn slots(n: usize) -> isize {
 }
 
 fn fixed(cx: &mut TestAppContext) -> Fixed {
+    let pg = lifted(cx, "fixed-base");
+    let value = history(cx, &pg, Field::Value).max(0);
+    let pg = find_field(cx, "fixed-base-find");
+    let base = [value, history(cx, &pg, Field::Find).max(0)];
     let pg = lifted(cx, "fixed");
     steps(cx, &pg, 1000);
-    let held = history(cx, &pg, Field::Value);
+    let held = history(cx, &pg, Field::Value) - base[0];
     let pg = lifted(cx, "fixed-slots");
     steps(cx, &pg, 1000);
     clear(cx, &pg);
-    let kept = history(cx, &pg, Field::Value);
+    let kept = history(cx, &pg, Field::Value) - base[0];
     let slot = (kept + 1023) / 1024;
     let record = ((held - 1024 * slot).max(0) + 999) / 1000;
     eprintln!(
-        "KIT-FIXED: 1,000 one-character steps hold {held} B; cleared in place, {kept} B (their stack's 1,024 slots): a slot {slot} B, a step's record {record} B"
+        "KIT-FIXED: an input opened and drawn, no edit: value {} B, find {} B; past that, 1,000 one-character steps hold {held} B; cleared in place, {kept} B (their stack's 1,024 slots): a slot {slot} B, a step's record {record} B",
+        base[0], base[1]
     );
-    Fixed { slot, record }
+    Fixed { slot, record, base }
 }
 
 /// One step of a churn.
@@ -610,7 +623,7 @@ fn kit_history_is_what_the_plan_assumes(cx: &mut TestAppContext) {
     steps(cx, &pg, 1000);
     assert_eq!(text(cx, &pg, Field::Value).len(), 1000);
     let high = history(cx, &pg, Field::Value);
-    let full = fx.allows(1000, 1000, 1000);
+    let full = fx.allows(Field::Value, 1000, 1000, 1000);
     eprintln!("KIT-STACKS: both stacks full, {both} B; cleared in place and refilled, {high} B; the model's {full} B");
     assert!(both <= full && both > full - 4096, "both stacks full: {both} B, the model's {full} B (a stack's slots its own)");
     assert!(high <= full && high > full - 4096, "cleared in place and refilled: {high} B, the model's {full} B (both stacks' slots kept)");
@@ -636,7 +649,7 @@ fn value_field_history_holds_its_budget(cx: &mut TestAppContext) {
         let c = churn(cx, &pg, Field::Value, &ops[..=upto], VALUE_CAP, VALUE_BUDGET);
         let charged = charge(cx, &pg, Field::Value) as isize;
         let h = history(cx, &pg, Field::Value);
-        let fixed = fx.allows(c.steps, c.undo_hw, c.redo_hw);
+        let fixed = fx.allows(Field::Value, c.steps, c.undo_hw, c.redo_hw);
         eprintln!(
             "VALUE-HISTORY {name}: {h} B held, charge {charged}, {} steps, {} rebuilds, stacks of at most {} and {}: fixed part {fixed} B",
             c.steps, c.rebuilds, c.undo_hw, c.redo_hw
@@ -662,7 +675,7 @@ fn find_field_history_holds_its_budget(cx: &mut TestAppContext) {
         let c = churn(cx, &pg, Field::Find, &ops[..=upto], FIND_CAP, FIND_BUDGET);
         let charged = charge(cx, &pg, Field::Find) as isize;
         let h = history(cx, &pg, Field::Find);
-        let fixed = fx.allows(c.steps, c.undo_hw, c.redo_hw);
+        let fixed = fx.allows(Field::Find, c.steps, c.undo_hw, c.redo_hw);
         eprintln!(
             "FIND-HISTORY {name}: {h} B held, charge {charged}, {} steps, {} rebuilds, stacks of at most {} and {}: fixed part {fixed} B",
             c.steps, c.rebuilds, c.undo_hw, c.redo_hw
@@ -683,7 +696,8 @@ fn find_field_history_holds_its_budget(cx: &mut TestAppContext) {
 /// the 124th passing the budget (at 65,736 B) and resetting the field;
 /// then 1,000 more pastes. Each checkpoint a run of its own, measured
 /// against a fresh input. After the reset: the stacks' slots (1,024 and
-/// 128) and nothing else, though nothing is charged and no step is live.
+/// 128) and nothing else past the field's base ([`Fixed`]), though nothing
+/// is charged and no step is live.
 /// After the refill: within the charge, the live steps' records and those
 /// slots, and the fixed part within the plan's 512,000 B. Then the field's
 /// close lets it all go: its input released, and the account down by what
@@ -714,17 +728,17 @@ fn a_reset_keeps_its_stacks_slots_in_the_fixed_part(cx: &mut TestAppContext) {
     };
     let pg = run(cx, false);
     let h = history(cx, &pg, Field::Value);
-    let kept = fx.allows(0, 1000, 124);
+    let kept = fx.allows(Field::Value, 0, 1000, 124);
     eprintln!("RETAINED after the reset: {h} B held, charge 0, no live step; the stacks' slots {kept} B");
     assert!(h <= kept, "after the reset: {h} B > the stacks' slots, {kept} B");
     assert!(h >= fx.slot * 1024, "after the reset, the undo stack's slots kept: {h} B");
     let pg = run(cx, true);
     let charged = charge(cx, &pg, Field::Value) as isize;
     let h = history(cx, &pg, Field::Value);
-    let fixed = fx.allows(1000, 1000, 124);
+    let fixed = fx.allows(Field::Value, 1000, 1000, 124);
     let per_step = (fx.slot * 1024 + fx.record * 1000 + 999) / 1000;
     eprintln!(
-        "RETAINED after the refill: {h} B held, charge {charged}; the fixed part {fixed} B (records {} B, slots {} B); a fixed part of {per_step} B a live step alone allows {} B",
+        "RETAINED after the refill: {h} B held, charge {charged}; the fixed part {fixed} B (records {} B, slots and the base {} B); a fixed part of {per_step} B a live step alone allows {} B",
         fx.record * 1000,
         fixed - fx.record * 1000,
         charged + per_step * 1000
@@ -863,7 +877,7 @@ fn a_composition_holds_its_fields_budget(cx: &mut TestAppContext) {
             eprintln!("COMPOSITION {f:?} {end:?}: {h} B held, charge {charged}, {steps} steps, {refusals} refused of {k}");
             // Each preedit a live step, and the commit on the undo stack (on
             // the find box, after the paste that filled it).
-            let fixed = fx.allows(steps + 1, 1, 0);
+            let fixed = fx.allows(f, steps + 1, 1, 0);
             assert!(h <= charged + fixed, "{f:?} {end:?}: {h} B > the charge {charged} + the fixed part {fixed}");
         }
     }
