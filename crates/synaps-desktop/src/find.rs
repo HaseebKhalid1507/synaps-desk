@@ -207,16 +207,18 @@ fn next_char(text: &str, i: usize) -> usize {
 }
 
 impl Matcher {
-    /// Every match in `text` from byte `from` on, pushed to `out` until it
-    /// holds `room`. Empty matches are skipped; with whole word, a match a
-    /// word character touches is skipped and the search goes on from its
-    /// next character. `budget` is checked before each try.
+    /// Tests: [`Self::find_outside`], nothing passed over.
+    #[cfg(test)]
     pub(crate) fn find_all(&self, text: &str, from: usize, out: &mut Vec<Range<u32>>, room: usize, budget: &Budget) -> Ended {
         self.find_outside(text, from, None, out, room, budget)
     }
 
-    /// [`Self::find_all`], a match inside `skip` passed over: not counted,
-    /// it takes no room (filled means `room` kept).
+    /// Every match in `text` from byte `from` on, pushed to `out` until it
+    /// holds `room`. Empty matches are skipped; with whole word, a match a
+    /// word character touches is skipped and the search goes on from its
+    /// next character. A match inside `skip` is passed over: not counted,
+    /// it takes no room (filled means `room` kept). `budget` is checked
+    /// before each try.
     fn find_outside(
         &self,
         text: &str,
