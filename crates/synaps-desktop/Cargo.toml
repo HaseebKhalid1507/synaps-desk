@@ -31,8 +31,9 @@ split-on-tests = []
 stills = ["dep:gpui-pre-platform"]
 # Tests only: the measuring harness (`src/measure.rs`): what each draw of a
 # window did, view by view, and marks among its deferred draws that time
-# what GPUI drew between them. Off, the root draws as it ships:
-# `cargo test -p synaps-desktop --features measure -- measure_tests::`.
+# what GPUI drew between them. Off, the root draws as it ships. GPUI's
+# trace is the process's, so these tests run one at a time:
+# `cargo test -p synaps-desktop --features measure -- measure_tests:: --test-threads=1`.
 measure = []
 
 [dependencies]
