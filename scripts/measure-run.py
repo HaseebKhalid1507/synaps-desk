@@ -18,12 +18,27 @@ Nothing is dropped and nothing fails quietly:
   "test result: ok. 1 passed; 0 failed"). Every test ID must be in the
   binary's own --list before anything runs.
 - Each watcher (--watch NAME=CMD, run by the shell with MEASURE_STOP, a
-  file that appears when the processes are done, and MEASURE_PID) runs for
-  the whole run; it counts only if it exits 0 and prints a line beginning
-  `WATCH-END`. Its output is kept (DIR/watch-NAME.log).
-- The binary is named by its SHA-256, size and path.
+  file that appears when the processes are done, MEASURE_PID, and
+  MEASURE_ACTIVE, a file saying which process runs now: one JSON line,
+  `{"name": NAME, "pid": PID}`, or `{"name": null, "pid": null}` between
+  processes) runs for the whole run; it counts only if it exits 0 and
+  prints a line beginning `WATCH-END`. Its output is kept
+  (DIR/watch-NAME.log).
+- The binary is one file, fixed before anything runs: --bin is a path
+  from the processes' working directory (--cwd, from the runner's own;
+  the runner's if none), made absolute (`bin.path`), its links resolved
+  (`bin.realpath`). A path is not a file (another build can replace or
+  rewrite it at any time), so the runner reads that file once, into a
+  copy of its own (`bin.exec`: of its name, in a private directory beside
+  it), hashing the bytes it copies (SHA-256; the source's size and mtime
+  as read); the copy is what is listed and run, every process: what is
+  hashed is what runs. The copy unchanged (its inode, size, mtime, ctime
+  and mode) is checked before each launch and at the end; changed, the
+  run fails and nothing more runs. It is removed when the run ends. run.json keeps --bin as given (`bin.arg`), the directory
+  it is from (`bin.cwd`) and the runner's own working directory (`cwd`)
+  and pid (`pid`).
 - Rows (lines beginning with one of --rows' tags and `|`, default
-  STEP2,BASE,SLOW,FRAME,STEPS,FIRST) are copied to DIR/rows.txt, each after its
+  STEP2,BASE,SLOW,FRAME,STEPS,FIRST,TRIAL) are copied to DIR/rows.txt, each after its
   process's name, from every process; libtest's `test ID ... ` prefix on
   the line a test's first output shares is taken off, not the row.
 
@@ -36,9 +51,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 RAN = re.compile(r'^running (\d+) tests?$')
@@ -46,12 +63,31 @@ RESULT = re.compile(r'^test result: (\w+)\. (\d+) passed; (\d+) failed;')
 PREFIX = re.compile(r'^test \S+ \.\.\. ')
 
 
-def sha256(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(1 << 20), b''):
-            h.update(chunk)
-    return h.hexdigest()
+def snapshot(real):
+    """The runner's own copy of the binary at `real`, executable: (its
+    directory, its path, the SHA-256 of the bytes copied, the source's
+    size and mtime as opened). Torn by a build writing the source as it's
+    read, its hash is no build's: the manifest's hash says so."""
+    d = tempfile.mkdtemp(prefix=f'.measure-run-{os.getpid()}-', dir=os.path.dirname(real))
+    try:
+        dst = os.path.join(d, os.path.basename(real))
+        h = hashlib.sha256()
+        with open(real, 'rb') as src, open(dst, 'xb') as out:
+            st = os.fstat(src.fileno())
+            for chunk in iter(lambda: src.read(1 << 20), b''):
+                h.update(chunk)
+                out.write(chunk)
+        os.chmod(dst, 0o700)
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    return d, dst, h.hexdigest(), st.st_size, int(st.st_mtime)
+
+
+def stamp(path):
+    """What a change to the file at `path` changes."""
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
 
 
 def libtest(log):
@@ -69,16 +105,26 @@ def libtest(log):
     return ran, result
 
 
+def active(args, name, pid):
+    """The process running now, for the watchers (MEASURE_ACTIVE): written
+    aside, then renamed over, so a watcher reads a whole line."""
+    path = os.path.join(args.out, '.active')
+    with open(path + '.new', 'w') as f:
+        f.write(json.dumps({'name': name, 'pid': pid}) + '\n')
+    os.replace(path + '.new', path)
+
+
 def run_one(k, name, test, args, timeout):
     log = os.path.join(args.out, f'{k:02d}-{name}.log')
-    argv = args.pin.split() + [args.bin, test, '--exact', '--ignored', '--nocapture', '--test-threads=1']
+    argv = args.pin.split() + [args.exec, test, '--exact', '--ignored', '--nocapture', '--test-threads=1']
     env = dict(os.environ)
     for kv in args.env:
         key, _, val = kv.partition('=')
         env[key] = val
     t0 = time.monotonic()
     with open(log, 'wb') as f:
-        p = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, cwd=args.cwd, env=env, start_new_session=True)
+        p = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, cwd=args.proc_cwd, env=env, start_new_session=True)
+        active(args, name, p.pid)
         timed_out = False
         try:
             rc = p.wait(timeout=timeout)
@@ -95,6 +141,7 @@ def run_one(k, name, test, args, timeout):
                 except subprocess.TimeoutExpired:
                     continue
             rc = p.wait()
+        active(args, None, None)
     secs = time.monotonic() - t0
     ran, result = libtest(log)
     why = []
@@ -114,6 +161,7 @@ def run_one(k, name, test, args, timeout):
         'name': name,
         'test': test,
         'argv': argv,
+        'pid': p.pid,
         'log': os.path.basename(log),
         'rc': rc,
         'timed_out': timed_out,
@@ -152,22 +200,47 @@ def main():
     ap.add_argument('--cwd', default=None)
     ap.add_argument('--env', action='append', default=[])
     ap.add_argument('--watch', action='append', default=[])
-    ap.add_argument('--rows', default='STEP2,BASE,SLOW,FRAME,STEPS,FIRST')
+    ap.add_argument('--rows', default='STEP2,BASE,SLOW,FRAME,STEPS,FIRST,TRIAL')
     args = ap.parse_args()
     if (args.cold is None) != (args.cold_n == 0):
         ap.error('--cold and --cold-n go together')
     os.makedirs(args.out, exist_ok=True)
     if os.listdir(args.out):
         ap.error(f'{args.out} is not empty: a run is never written over another')
-    record = {'argv': sys.argv, 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'why': []}
+    here = os.getcwd()
+    args.proc_cwd = os.path.normpath(os.path.join(here, args.cwd)) if args.cwd else here
+    path = os.path.normpath(os.path.join(args.proc_cwd, args.bin))
+    args.real = os.path.realpath(path)
+    record = {'argv': sys.argv, 'cwd': here, 'pid': os.getpid(), 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'why': []}
+    record['bin'] = {'arg': args.bin, 'cwd': args.proc_cwd, 'path': path, 'realpath': args.real, 'exec': None, 'sha256': None, 'size': None, 'mtime': None}
+    snap = None
     try:
-        st = os.stat(args.bin)
-        record['bin'] = {'path': os.path.abspath(args.bin), 'sha256': sha256(args.bin), 'size': st.st_size, 'mtime': int(st.st_mtime)}
-        listed = subprocess.run([args.bin, '--list', '--ignored'], capture_output=True, text=True, cwd=args.cwd, timeout=120)
+        snap, args.exec, digest, size, mtime = snapshot(args.real)
+        record['bin'].update(exec=args.exec, sha256=digest, size=size, mtime=mtime)
+        args.stamp = stamp(args.exec)
+        listed = subprocess.run([args.exec, '--list', '--ignored'], capture_output=True, text=True, cwd=args.proc_cwd, timeout=120)
         names = {line.rsplit(': ', 1)[0] for line in listed.stdout.splitlines() if line.endswith(': test')}
     except (OSError, subprocess.SubprocessError) as e:
         record['why'].append(f'the binary: {e}')
         names = set()
+    try:
+        return finish(args, record, names)
+    finally:
+        if snap is not None:
+            shutil.rmtree(snap, ignore_errors=True)
+
+
+def changed(args, when):
+    """Why the copy that runs isn't the one hashed, or None."""
+    try:
+        if stamp(args.exec) != args.stamp:
+            return f'the binary run ({args.exec}) changed during the run ({when})'
+    except OSError as e:
+        return f'the binary run ({args.exec}) unreadable during the run ({when}: {e.strerror})'
+    return None
+
+
+def finish(args, record, names):
     expected = args.test + ([args.cold] if args.cold else [])
     record['expected'] = {'tests': args.test, 'cold': args.cold, 'cold_n': args.cold_n, 'processes': len(args.test) + args.cold_n}
     for t in expected:
@@ -176,7 +249,8 @@ def main():
     procs, watchers = [], []
     if not record['why']:
         stop = os.path.join(args.out, '.stop')
-        env = dict(os.environ, MEASURE_STOP=stop, MEASURE_PID=str(os.getpid()))
+        active(args, None, None)
+        env = dict(os.environ, MEASURE_STOP=stop, MEASURE_PID=str(os.getpid()), MEASURE_ACTIVE=os.path.join(args.out, '.active'))
         for w in args.watch:
             name, _, cmd = w.partition('=')
             log = os.path.join(args.out, f'watch-{name}.log')
@@ -185,7 +259,14 @@ def main():
         plan = [(t.rsplit('::', 1)[-1], t, args.timeout) for t in args.test]
         plan += [(f'cold{k}', args.cold, args.cold_timeout) for k in range(1, args.cold_n + 1)]
         for k, (name, test, timeout) in enumerate(plan, 1):
+            bad = changed(args, f'before {name}')
+            if bad:
+                record['why'].append(bad)
+                break
             procs.append(run_one(k, name, test, args, timeout))
+        bad = changed(args, 'at the end')
+        if bad and not any('changed during the run' in w for w in record['why']):
+            record['why'].append(bad)
         open(stop, 'w').close()
         for name, cmd, log, f, p in watchers:
             try:
@@ -202,6 +283,7 @@ def main():
                 why.append('no WATCH-END line')
             record.setdefault('watchers', []).append({'name': name, 'cmd': cmd, 'log': os.path.basename(log), 'rc': rc, 'ok': not why, 'why': why})
         os.remove(stop)
+        os.remove(os.path.join(args.out, '.active'))
     record['processes'] = procs
     record.setdefault('watchers', [])
     record['rows'] = rows(args.out, procs, args.rows.split(','))

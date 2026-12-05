@@ -47,13 +47,15 @@ pub(crate) enum What {
     Uncached,
     /// Usage's Live now.
     Live,
+    /// A page's view (agent pages: [`crate::page`]).
+    Page,
 }
 
-const WHATS: [What; 4] = [What::App, What::Pane, What::Uncached, What::Live];
+const WHATS: [What; 5] = [What::App, What::Pane, What::Uncached, What::Live, What::Page];
 
 /// Each view's renders in a window so far (or in a draw), by [`What`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Counts([u64; 4]);
+pub(crate) struct Counts([u64; 5]);
 
 impl Counts {
     /// Counts in [`What`]'s order, the rest 0 (tests).
@@ -74,17 +76,17 @@ impl Counts {
 
     /// The renders from `self` to `later`; `None` if a count went back.
     fn to(self, later: Counts) -> Option<Counts> {
-        let mut out = [0; 4];
+        let mut out = [0; 5];
         for (i, o) in out.iter_mut().enumerate() {
             *o = later.0[i].checked_sub(self.0[i])?;
         }
         Some(Counts(out))
     }
 
-    /// `app0/pane1/uncached1/live0`: a draw's renders as a tag.
+    /// `app0/pane1/uncached1/live0/page0`: a draw's renders as a tag.
     pub(crate) fn tag(&self) -> String {
         let f = |w: What| u8::from(self.did(w));
-        format!("app{}/pane{}/uncached{}/live{}", f(What::App), f(What::Pane), f(What::Uncached), f(What::Live))
+        format!("app{}/pane{}/uncached{}/live{}/page{}", f(What::App), f(What::Pane), f(What::Uncached), f(What::Live), f(What::Page))
     }
 }
 
@@ -99,6 +101,17 @@ pub(crate) enum Note {
     App { prepaint: u64, paint: u64 },
     /// A view rendered.
     Rendered(What),
+    /// A page's port drew the page (agent pages): its whole work, its
+    /// views' share, and whether a page view rendered in it.
+    Port(PortDraw),
+}
+
+/// A page port's draw ([`Note::Port`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PortDraw {
+    pub(crate) total_ns: u64,
+    pub(crate) views_ns: u64,
+    pub(crate) rendered: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -141,9 +154,18 @@ pub(crate) fn counts(w: WindowId) -> Counts {
 
 /// `what` rendered in `window`.
 pub(crate) fn rendered(window: &Window, what: What) {
-    let id = window.window_handle().window_id();
+    rendered_in(window.window_handle().window_id(), what);
+}
+
+/// `what` rendered in window `id` (a view that keeps its window's id).
+pub(crate) fn rendered_in(id: WindowId, what: What) {
     COUNTS.with(|c| c.borrow_mut().entry(id).or_default().0[what as usize] += 1);
     push(id, Note::Rendered(what));
+}
+
+/// A page's port drew the page in `window` ([`Note::Port`]).
+pub(crate) fn port(window: &Window, draw: PortDraw) {
+    push(window.window_handle().window_id(), Note::Port(draw));
 }
 
 /// The root's render: a draw of `window` begins.
@@ -287,6 +309,8 @@ pub(crate) struct Drawn {
     pub(crate) app: (u64, u64),
     /// Each render in it, when.
     pub(crate) renders: Vec<(What, Instant)>,
+    /// The page's port's draw, if the port drew the page.
+    pub(crate) port: Option<PortDraw>,
 }
 
 fn ns(d: std::time::Duration) -> u64 {
@@ -336,7 +360,8 @@ pub(crate) struct Joined {
 /// block ended. Fails, saying why, if any note of the window falls in no
 /// draw, a draw lacks its beginning or its app's element or has two, its
 /// marks are not A to D prepainted then A to D painted, a count went back,
-/// or a draw's renders and its render notes disagree.
+/// a draw's renders and its render notes disagree, or two page ports drew
+/// in one draw.
 pub(crate) fn join(window: WindowId, mut timings: Vec<FrameTiming>, notes: &[Entry], end: Counts) -> Result<Joined, String> {
     timings.sort_by_key(|t| t.draw_start);
     if let Some(t) = timings.iter().find(|t| t.window_id != window) {
@@ -401,7 +426,11 @@ pub(crate) fn join(window: WindowId, mut timings: Vec<FrameTiming>, notes: &[Ent
             return Err(say(format!("marks {:?}, not A..D prepainted then painted", marks.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>())));
         }
         let marks = [0, 1, 2, 3].map(|k| (marks[k].2, marks[k + 4].2));
-        draws.push(Drawn { timing, did, marks, app, renders });
+        let ports: Vec<PortDraw> = es.iter().filter_map(|e| if let Note::Port(p) = e.note { Some(p) } else { None }).collect();
+        if ports.len() > 1 {
+            return Err(say(format!("{} page ports drew, not one at most", ports.len())));
+        }
+        draws.push(Drawn { timing, did, marks, app, renders, port: ports.first().copied() });
     }
     Ok(Joined { draws, others })
 }

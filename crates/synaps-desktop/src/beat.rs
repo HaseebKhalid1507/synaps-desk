@@ -23,6 +23,7 @@
 //! row passes over is cut from the layer's sites as its ground is painted
 //! ([`crate::motion::Motion::cover`]).
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -52,6 +53,11 @@ impl Shell {
     /// The beat layer (tests: a beat-only frame).
     pub(crate) fn beat(&self) -> Entity<BeatLayer> {
         self.beat.clone()
+    }
+
+    /// The right panel's LIVE section (tests: a rail-only frame).
+    pub(crate) fn stats(&self) -> Entity<crate::rail_stats::RailStats> {
+        self.stats.clone()
     }
 }
 
@@ -88,10 +94,15 @@ impl Render for Shell {
             self.fx.usage.set_shown(usage);
             a.usage_live.clone().filter(|_| usage)
         };
+        let page = {
+            let a = self.app.read(cx);
+            a.page.clone().map(|page| (page, a.page_key_context()))
+        };
+        let page = page.map(|(page, ctx)| crate::page::ports(&page, &crate::app::Keys(self.app.downgrade()), ctx, cx)).unwrap_or_default();
         let app = self.app.clone().cached(StyleRefinement::default().size_full()).into_any_element();
         // Measuring: the app's element timed, and marks A to D among the
         // deferred draws: A..B the app's own (its view pane), B..C Live
-        // now, C..D the beat layer ([`crate::measure`]).
+        // now, C..D the page's ports and the beat layer ([`crate::measure`]).
         #[cfg(all(test, feature = "measure"))]
         let (app, mark) = (crate::measure::watched(app), |n: u8| Some(crate::measure::marker(n)));
         #[cfg(not(all(test, feature = "measure")))]
@@ -100,9 +111,9 @@ impl Render for Shell {
             .relative()
             .size_full()
             .child(meter)
-            .children(mark(0).map(|m| deferred(m).with_priority(z::APART)))
+            .children(mark(0).map(|m| crate::beat::layer(m, z::APART)))
             .child(app)
-            .children(mark(1).map(|m| deferred(m).with_priority(z::APART)))
+            .children(mark(1).map(|m| crate::beat::layer(m, z::APART)))
             // After the app: drawn over its panel, at the place it keeps,
             // as a view of its own (the app is not its parent).
             .child(crate::rail_stats::port(&self.stats, &self.slot))
@@ -110,13 +121,17 @@ impl Render for Shell {
             // draw after the pane's own ([`z::APART`], in the order
             // deferred), under the beat layer; only while Usage is on
             // screen (its view made when Usage first shows).
-            .when_some(live, |d, live| d.child(deferred(crate::usage_live_view::port(&live, &self.fx)).with_priority(z::APART)))
-            .children(mark(2).map(|m| deferred(m).with_priority(z::APART)));
+            .when_some(live, |d, live| d.child(crate::beat::layer(crate::usage_live_view::port(&live, &self.fx), z::APART)))
+            .children(mark(2).map(|m| crate::beat::layer(m, z::APART)))
+            // A page's views, over the place its pane keeps (agent pages:
+            // [`crate::page`]): drawn from here, where nothing above them
+            // is ever replayed, with the app's keys.
+            .children(page);
         // Tests: an element's handler, painted after the meter's
         // (`motion::probe_input`).
         #[cfg(test)]
         let shell = shell.child(canvas(|_, _, _| {}, |_, _, window, _| crate::motion::probe_input(window)).absolute().size_0());
-        shell.child(deferred(self.beat.clone()).with_priority(z::BEAT)).children(mark(3).map(|m| deferred(m).with_priority(z::BEAT)))
+        shell.child(crate::beat::over(self.beat.clone(), z::BEAT)).children(mark(3).map(|m| crate::beat::over(m, z::BEAT)))
     }
 }
 
@@ -141,6 +156,231 @@ pub(crate) mod z {
     pub(crate) const PALETTE: usize = 6;
     /// The window's own: the link lost, its tracer.
     pub(crate) const TOP: usize = 7;
+}
+
+// ── One door for deferred draws (agent pages, SPEC §8.2) ─────────────
+
+/// GPUI prepaints at most this many rounds of deferred draws; the next
+/// panics (gpui-pre 0.3.15 `window.rs:4327-4328`).
+#[cfg(test)]
+pub(crate) const MAX_ROUNDS: usize = 10;
+
+/// Where the draw being prepainted stands: its round of deferred draws (0:
+/// the window's tree; GPUI prepaints round `n + 1` after all of round `n`,
+/// `window.rs:4307-4388`). Every deferral is ours ([`defer`]), and each
+/// sets it for what it prepaints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct At {
+    pub(crate) round: usize,
+}
+
+thread_local! {
+    static AT: Cell<At> = const { Cell::new(At { round: 0 }) };
+}
+
+/// Where the draw being prepainted now stands ([`At`]).
+pub(crate) fn at() -> At {
+    AT.with(Cell::get)
+}
+
+/// `f`, prepainted standing at `at`; as it was after.
+pub(crate) fn within<R>(at: At, f: impl FnOnce() -> R) -> R {
+    let was = AT.with(|c| c.replace(at));
+    let out = f();
+    AT.with(|c| c.set(was));
+    out
+}
+
+/// The one place the app defers a draw (GPUI's `defer_draw`): `child`,
+/// prepainted from the window's root in the round after the one being
+/// prepainted now, painted at `priority`, clipped to `mask` (GPUI's own
+/// `deferred` clips nothing). [`over`], [`layer`] and
+/// [`crate::views::apart`] call it; a test holds every other deferral out
+/// (`page_gate_tests::every_deferral_goes_through_the_helper`).
+pub(crate) fn defer(window: &mut Window, child: AnyElement, priority: usize, mask: Option<ContentMask<Pixels>>) {
+    let offset = window.element_offset();
+    window.defer_draw(child, offset, priority, mask);
+}
+
+/// An overlay: over the panes and whatever a page draws, at `priority`
+/// ([`z`]), in the round after the draw it stands in, as GPUI's `deferred`
+/// (a page is one round deep, as a pane is: its views are drawn at
+/// [`z::APART`] in round one, so prepainted before every overlay of that
+/// round, which GPUI sorts by priority, and before every later round's).
+#[track_caller]
+pub(crate) fn over(child: impl IntoElement, priority: usize) -> AnyElement {
+    later(child.into_any_element(), priority, std::panic::Location::caller())
+}
+
+/// A draw at a pane's level ([`z::APART`]): a rail row's lead, Usage's
+/// Live, a page's views. Under every overlay.
+#[track_caller]
+pub(crate) fn layer(child: impl IntoElement, priority: usize) -> AnyElement {
+    later(child.into_any_element(), priority, std::panic::Location::caller())
+}
+
+/// `child` deferred a round on: its [`Door`] in the tree (laid out there,
+/// as GPUI's `deferred` lays its child out) defers its [`Landing`], which
+/// prepaints `child` in its round.
+fn later(child: AnyElement, priority: usize, site: &'static std::panic::Location<'static>) -> AnyElement {
+    let at = Rc::new(Cell::new(At::default()));
+    let landing = Landing { child, at: at.clone(), priority, site }.into_any_element();
+    Door { landing: Some(landing), at, priority }.into_any_element()
+}
+
+/// Where a deferral stands in the tree ([`later`]).
+struct Door {
+    landing: Option<AnyElement>,
+    /// The round its landing is prepainted in, set as it defers it.
+    at: Rc<Cell<At>>,
+    priority: usize,
+}
+
+/// What a [`Door`] deferred: its child, prepainted in its round.
+struct Landing {
+    child: AnyElement,
+    at: Rc<Cell<At>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    priority: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    site: &'static std::panic::Location<'static>,
+}
+
+impl Element for Door {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.landing.as_mut().expect("laid out before it is deferred").request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        self.at.set(At { round: at().round + 1 });
+        let landing = self.landing.take().expect("an element is prepainted once");
+        defer(window, landing, self.priority, None);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+impl Element for Landing {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let at = self.at.get();
+        #[cfg(test)]
+        rounds::note(self.site, at.round, self.priority);
+        within(at, || self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+/// Tests: each deferred draw of ours as it was prepainted: where it was
+/// made (`file:line`), its round and its priority.
+#[cfg(test)]
+pub(crate) mod rounds {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Drawn {
+        pub(crate) file: &'static str,
+        pub(crate) line: u32,
+        pub(crate) round: usize,
+        pub(crate) priority: usize,
+    }
+
+    thread_local! {
+        static LOG: RefCell<Option<Vec<Drawn>>> = const { RefCell::new(None) };
+    }
+
+    /// From now, each one noted.
+    pub(crate) fn start() {
+        LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// What was noted since [`start`] (and nothing more is).
+    pub(crate) fn take() -> Vec<Drawn> {
+        LOG.with(|l| l.borrow_mut().take()).unwrap_or_default()
+    }
+
+    pub(crate) fn note(at: &'static std::panic::Location<'static>, round: usize, priority: usize) {
+        LOG.with(|l| {
+            if let Some(l) = l.borrow_mut().as_mut() {
+                l.push(Drawn { file: at.file(), line: at.line(), round, priority });
+            }
+        });
+    }
 }
 
 /// Paints what changes on the beat alone, over the app's cached frame.
