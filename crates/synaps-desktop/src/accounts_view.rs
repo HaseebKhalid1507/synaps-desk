@@ -935,23 +935,25 @@ fn foot(t: &Table, g: &Geo, p: &Palette) -> AnyElement {
                 _ => h_flex()
                     .child(axis_text(k.what.text.clone(), p.warn).whitespace_normal().min_w_0().debug_selector(move || said.clone())),
             };
-            picks = picks.child(
+            let model =
+                axis_text(k.model.clone(), p.dim).overflow_hidden().text_ellipsis().debug_selector(move || format!("acct-pick-model {i}"));
+            let age = axis_text(k.age.clone(), p.dim).flex_none().debug_selector(move || format!("acct-pick-age {i}"));
+            // Too narrow for whose it was beside its model and age (at 320
+            // px that is 63 px, and `anthropic` is 72): it goes under them.
+            let row = if left < PICK_STACK {
+                v_flex()
+                    .child(h_flex().min_h(px(20.)).items_center().gap(px(12.)).child(model.flex_1().min_w_0()).child(age))
+                    .child(what.w_full())
+            } else {
                 h_flex()
                     .min_h(px(20.))
                     .items_center()
                     .gap(px(12.))
-                    .child(
-                        axis_text(k.model.clone(), p.dim)
-                            .w(px(150.))
-                            .flex_none()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .debug_selector(move || format!("acct-pick-model {i}")),
-                    )
+                    .child(model.w(px(150.)).flex_none())
                     .child(what.flex_1().min_w_0())
-                    .child(axis_text(k.age.clone(), p.dim).flex_none().debug_selector(move || format!("acct-pick-age {i}")))
-                    .debug_selector(move || format!("acct-pick {i}")),
-            );
+                    .child(age)
+            };
+            picks = picks.child(row.debug_selector(move || format!("acct-pick {i}")));
         }
     }
     let mut keys = v_flex().w(px(right)).flex_none();
@@ -978,6 +980,11 @@ fn foot(t: &Table, g: &Geo, p: &Palette) -> AnyElement {
         .when(!t.keys.is_empty(), |d| d.child(keys))
         .into_any_element()
 }
+
+/// Under this, a last pick's model and age are one line and whose it was
+/// the next. Beside them it needs the model's 150 px, two gaps of 12, an
+/// age (`1h 04m ago`, 73) and `openai-codex default` (146).
+const PICK_STACK: f32 = 420.;
 
 /// What a provider with no quota says.
 pub(crate) const NO_QUOTA: &str = "no quota to read: these providers have no usage endpoint";
