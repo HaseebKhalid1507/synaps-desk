@@ -5,8 +5,8 @@
 # are kept, and a row on libtest's own line (`test ID ... ROW|`) is kept. Run by CI's `ci` job.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-t=$(mktemp -d)
-trap 'rm -rf "$t"' EXIT
+t=${KEEP_T:-$(mktemp -d)}
+[ -n "${KEEP_T:-}" ] || trap 'rm -rf "$t"' EXIT
 bad=0
 
 cat > "$t/fake" <<'FAKE'
@@ -151,11 +151,70 @@ r = json.load(open(os.path.join(t, "out", "run.json")))
 b, want = r["bin"], os.path.realpath(os.path.join(t, "other", "fake"))
 sha = hashlib.sha256(open(want, "rb").read()).hexdigest()
 ok = (b["arg"], b["cwd"], b["path"], b["realpath"], b["sha256"], r["cwd"]) == ("./fake", os.path.join(r["cwd"], "other"), os.path.join(r["cwd"], "other", "fake"), want, sha, os.path.realpath(t) if r["cwd"] == os.path.realpath(t) else t)
-ok = ok and all(p["argv"][0] == want for p in r["processes"])
+# Run as its snapshot (S3f-P2-4): bin.exec, a copy of it of its name, not the file at its path.
+ok = ok and b.get("exec") not in (None, want) and os.path.basename(b["exec"]) == "fake"
+ok = ok and all(p["argv"][0] == b["exec"] for p in r["processes"])
 print("bound" if ok else f"NOT BOUND: {b} {r['cwd']} {[p['argv'][0] for p in r['processes']]}")
 PY
 has "$t/two/check" '^bound$' "what is hashed is what ran: its hash, its realpath, every process's argv"
 HERE="$here" fits "$t/two/out/run.json" "and its run.json is the record the summary reads"
+
+# Shady S3f-P2-4: a fixed path is not a fixed file. The runner copies --bin to a snapshot of
+# its own, hashes the copy and runs it (--list and every process): the file at the path replaced
+# or rewritten midway changes nothing that runs; the snapshot itself changed midway fails the run.
+# mkfake <path> <WORD>: a test binary whose row says WORD. Its --list waits for $FAKE_GO once it
+# has said so ($FAKE_LISTING); m::good runs $FAKE_ON_RUN first.
+mkfake() {
+  cat > "$1" <<FAKE3
+#!/bin/bash
+if [ "\$1" = --list ]; then
+  if [ -n "\$FAKE_LISTING" ]; then touch "\$FAKE_LISTING"; while [ ! -e "\$FAKE_GO" ]; do sleep 0.02; done; fi
+  printf 'm::good: test\nm::cold: test\n'; exit 0
+fi
+if [ "\$1" = m::good ] && [ -n "\$FAKE_ON_RUN" ]; then eval "\$FAKE_ON_RUN"; fi
+printf '\nrunning 1 test\ntest \$1 ... FRAME|$2\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s\n\n'
+FAKE3
+  chmod +x "$1"
+}
+# snap <dir> <what> <runner env...>: a run of <dir>/test-bin (OLD; <dir>/new is NEW) under env.
+snap() {
+  local s=$1 what=$2; shift 2
+  mkdir -p "$s"; mkfake "$s/test-bin" OLD; mkfake "$s/new" NEW
+  sha256sum "$s/test-bin" | cut -d' ' -f1 > "$s/old.sha"
+  env FAKE_SRC="$s/test-bin" FAKE_NEW="$s/new" "$@" python3 "$here/measure-run.py" --bin "$s/test-bin" --out "$s/out" --test m::good --cold m::cold --cold-n 2 --rows FRAME > "$s/say" 2>&1
+}
+# ran <dir> <rc> <what>: its exit status, and every process ran OLD (none NEW), hashed as OLD.
+ran() {
+  local s=$1
+  python3 - "$s" "$2" <<'PY' > "$s/check" 2>&1
+import json, os, sys
+s, want = sys.argv[1], int(sys.argv[2])
+r = json.load(open(os.path.join(s, "out", "run.json")))
+rows = open(os.path.join(s, "out", "rows.txt")).read().split()
+sha = open(os.path.join(s, "old.sha")).read().strip()
+b = r["bin"]
+ok = rows == ["good|FRAME|OLD", "cold1|FRAME|OLD", "cold2|FRAME|OLD"] and b["sha256"] == sha
+ok = ok and b.get("exec") not in (None, b["realpath"]) and all(p["argv"][0] == b["exec"] for p in r["processes"])
+ok = ok and not os.path.exists(b["exec"]) and not os.path.exists(os.path.dirname(b["exec"]))
+ok = ok and sorted(os.listdir(os.path.join(s, "out"))) == ["01-good.log", "02-cold1.log", "03-cold2.log", "rows.txt", "run.json"]
+print("old" if ok and r["ok"] == (want == 0) else f"NOT: {rows} {b} ok={r['ok']} {r['why']}")
+PY
+  has "$s/check" '^old$' "$3"
+}
+( snap "$t/s1" "replaced while listed" FAKE_LISTING="$t/s1/listing" FAKE_GO="$t/s1/go" ) &
+for i in $(seq 1 500); do [ -e "$t/s1/listing" ] && break; sleep 0.02; done
+mv "$t/s1/new" "$t/s1/test-bin"
+touch "$t/s1/go"
+wait
+ran "$t/s1" 0 "the file replaced at its path while it's listed: what runs is what was listed and hashed"
+snap "$t/s2" "replaced between launches" FAKE_ON_RUN='mv "$FAKE_NEW" "$FAKE_SRC"'
+ran "$t/s2" 0 "the file replaced at its path between launches: every process runs the snapshot"
+snap "$t/s3" "rewritten in place" FAKE_ON_RUN='cat "$FAKE_NEW" > "$FAKE_SRC"'
+ran "$t/s3" 0 "the file rewritten in place (its inode) between launches: every process runs the snapshot"
+snap "$t/s4" "the snapshot changed" FAKE_ON_RUN='chmod u+w "$0"; printf "\n# changed\n" >> "$0"'
+echo "rc $?" > "$t/s4/rc"
+has "$t/s4/rc" '^rc 1$' "the snapshot itself changed during the run fails the run"
+has "$t/s4/out/run.json" 'changed during the run' "and says so"
 
 mkdir -p "$t/full" && touch "$t/full/x"
 FAKE_COUNT="$t/c" python3 "$here/measure-run.py" --bin "$t/fake" --out "$t/full" --test m::good > /dev/null 2>&1

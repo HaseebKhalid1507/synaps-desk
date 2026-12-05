@@ -220,9 +220,11 @@ def log_of(test, lines):
 CWD, BIN_ARG = "/w/crates/synaps-desktop", "../../target/release/deps/synaps_desktop-0123456789abcdef"
 BIN = os.path.normpath(os.path.join(CWD, BIN_ARG))
 REAL = "/b/deps/synaps_desktop-0123456789abcdef"
+# The runner's private copy of it, hashed and run (S3f-P2-4).
+SNAP = "/b/deps/.measure-run-900-x1y2/synaps_desktop-0123456789abcdef"
 
 
-def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, cold_n=12, quiet=True, env=True, dash=True, lines=None, ok=True, pid=PID, manifest=MANIFEST):
+def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, cold_n=12, quiet=True, env=True, dash=True, lines=None, ok=True, pid=PID, manifest=MANIFEST, exec_=None):
     """A run's directory as scripts/measure-run.py writes it: run.json (the
     runner's whole record), rows.txt, each process's log, its watchers'
     logs (`quiet`, `env`, `dash`: True, the good one; a str, that text;
@@ -250,7 +252,7 @@ def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, col
             {
                 "name": pname,
                 "test": test,
-                "argv": pin + [REAL, test, "--exact", "--ignored", "--nocapture", "--test-threads=1"],
+                "argv": pin + [exec_ or REAL, test, "--exact", "--ignored", "--nocapture", "--test-threads=1"],
                 "pid": pid + k,
                 "log": f"{k + 1:02d}-{pname}.log",
                 "rc": 101 if bad else 0,
@@ -289,7 +291,7 @@ def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, col
         "pid": RUNNER,
         "started": started,
         "why": [] if ok else [f"{names[0]} ({c['test']}): exit status 101"],
-        "bin": {"arg": BIN_ARG, "cwd": CWD, "path": BIN, "realpath": REAL, "sha256": sha, "size": 123456789, "mtime": 1790000000},
+        "bin": dict({"arg": BIN_ARG, "cwd": CWD, "path": BIN, "realpath": REAL}, **({"exec": exec_} if exec_ else {}), sha256=sha, size=123456789, mtime=1790000000),
         "expected": {"tests": [c["test"]], "cold": c["cold"], "cold_n": cold_n, "processes": cold_n + 1},
         "processes": procs,
         "watchers": watchers,
@@ -1490,6 +1492,157 @@ class Step3f(unittest.TestCase):
             self.assertTrue(r.data_why)
 
 
+SLOW = "I6 port reuse stream (layered) max 0.400 ms (limit 0.25)"
+
+
+def slow_rows(**kw):
+    """A run's rows with its stream/layered draw 1's port 0.400 ms: over
+    its 0.250 ms budget, in both copies of its rows."""
+    return edit(rows(**kw), lambda d: d["drive"] == "stream" and d["win"] == "layered" and d["i"] == "1", port_total=400_000)
+
+
+class Step3g(unittest.TestCase):
+    """Shady's step-3f findings (S3f-P2-1, P2-3, P2-4's record, P3-1),
+    each his reproduction. S3f-P2-2 is measure-env-test.py's; P2-4's
+    runner, measure-run-test.sh's."""
+
+    setUp = Step3f.setUp
+    tearDown = Step3f.tearDown
+    judge = Campaign.judge
+    five = Campaign.five
+    one = Campaign.one
+
+    # ── S3f-P2-1: damaged metadata never erases an intact failure ──
+
+    def test_a_damaged_process_name_keeps_its_runs_failure(self):
+        # Shady's reproduction, at the real population sizes: five runs,
+        # run 2's draw over its budget in both copies of its rows; then
+        # one value of run 2's run.json, its principal's name.
+        dirs = self.five({2: {"lines": slow_rows()}}, name="p")
+        code, out = self.judge(dirs)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"p2: {SLOW}", out)
+        raw = self.one(dirs[2]).raw_frames
+        rewrite(dirs[2], "run.json", lambda s: s.replace('"name": "step2_real_text"', '"name": "step2_real_textx"', 1))
+        code, out = self.judge(dirs)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"p2: {SLOW}", out)
+        r = self.one(dirs[2])
+        self.assertEqual(r.status(), "blocking")
+        self.assertTrue(any("processes" in w for w in r.exec_why), r.exec_why)
+        # Every row read, under the manifest's names: none lost.
+        self.assertEqual((r.raw_frames, sum(v[0] for _, v in r.f13 if v)), (raw, raw))
+        self.assertFalse(any("did not run" in w for w in r.data_why), r.data_why)
+
+    def test_every_process_identity_damaged_keeps_its_runs_failure(self):
+        # Each process's name, test, pid and log in run.json, each another
+        # process's or a fresh one: the failure in its intact rows stands.
+        dirs = self.five({2: {"lines": slow_rows()}}, name="q")
+        path = os.path.join(dirs[2], "run.json")
+        with open(path) as f:
+            keep = f.read()
+        run = json.loads(keep)
+        names = [p["name"] for p in run["processes"]]
+        for k in (0, 1, 12):
+            for field, vals in (
+                ("name", [names[0] + "x", names[1], names[(k + 1) % 13], "cold13"]),
+                ("test", [TEST, COLD, TEST + "x"]),
+                ("pid", [RUNNER, PID + (k + 1) % 13, DASH[0]]),
+                ("log", [run["processes"][(k + 1) % 13]["log"], "01-x.log"]),
+            ):
+                for v in vals:
+                    if v == run["processes"][k][field]:
+                        continue
+                    with self.subTest(process=k, field=field, value=v):
+                        bent = json.loads(keep)
+                        bent["processes"][k][field] = v
+                        with open(path, "w") as f:
+                            json.dump(bent, f, indent=1)
+                        code, out = self.judge(dirs)
+                        self.assertEqual(code, 1, out)
+                        self.assertIn(f"q2: {SLOW}", out)
+                        self.assertEqual(self.one(dirs[2]).status(), "blocking")
+        with open(path, "w") as f:
+            f.write(keep)
+
+    # ── S3f-P2-3: a known identity is never the quiet watcher's "other" ──
+
+    def test_an_excluded_pid_in_a_quiet_sample_is_caught(self):
+        # Shady's reproduction: five passing runs; run 0's third sample's
+        # busiest (2.5%, below its most) given the runner's pid, 900.
+        dirs = self.five(name="s")
+        self.assertEqual(self.judge(dirs)[0], 0)
+        rewrite(dirs[0], "watch-quiet.log", lambda s: s.replace('"k": 3, "top": {"name": "rustc", "pid": 4242', '"k": 3, "top": {"name": "rustc", "pid": 900', 1))
+        r = self.one(dirs[0])
+        self.assertEqual(r.status(), "blocking")
+        self.assertTrue(any("900" in w and "runner" in w for w in r.env_why), r.env_why)
+        self.assertEqual(self.judge(dirs)[0], 3)
+
+    def test_a_known_identity_as_the_busiest_never_excuses_a_failure(self):
+        # Shady's second: the producer's log, its 98% busiest the runner,
+        # a measured process or a dashboard pid. Each blocks the run
+        # (never excused); beside five passing runs, the campaign fails.
+        dirs = self.five(name="t")
+        for who, pid in (("the runner", RUNNER), ("the principal", PID), ("cold5", PID + 5), ("the dashboard", DASH[0]), ("the dashboard", DASH[1])):
+            for pct in (98.0, 3.0):
+                with self.subTest(who=who, pid=pid, pct=pct):
+                    d = make(self.root, f"x{len(os.listdir(self.root))}", lines=slow_rows(), started="2026-12-31T23:00:00+0000", quiet=quiet_log(tops=(("rustc", 4242, 1.0), ("synaps", pid, pct))))
+                    r = self.one(d)
+                    self.assertEqual(r.status(), "blocking", (r.env_why, r.noise_why))
+                    self.assertTrue(any(str(pid) in w for w in r.env_why), r.env_why)
+                    code, out = self.judge([d] + dirs)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn(SLOW, out)
+        # Its busiest's footer too, and the dashboard's own log.
+        d = make(self.root, "y", quiet=quiet_log(tops=(("synaps", PID + 2, 1.0),)))
+        self.assertEqual(self.one(d).status(), "blocking")
+
+    # ── S3f-P2-4: the binary run is the snapshot hashed ──
+
+    def test_every_process_ran_the_snapshot_hashed(self):
+        # The runner snapshots --bin (bin.exec), hashes and runs that copy:
+        # a process that ran another file, the source's realpath among
+        # them (an older runner, nothing snapshotted), blocks the run.
+        d = make(self.root, "z", exec_=SNAP)
+        self.assertEqual(self.one(d).status(), "counted", self.one(d).exec_why)
+        for what, fn, says in (
+            ("a process ran the source", lambda run: run["processes"][2]["argv"].__setitem__(3, REAL), "cold2: its argv"),
+            ("every process ran the source", lambda run: [p["argv"].__setitem__(3, REAL) for p in run["processes"]], "its argv"),
+            ("no snapshot", lambda run: run["bin"].update(exec=REAL), "bin.exec"),
+            ("a snapshot of another name", lambda run: run["bin"].update(exec="/b/deps/.measure-run-1/other"), "bin.exec"),
+            ("not absolute", lambda run: run["bin"].update(exec="snap/synaps_desktop-0123456789abcdef"), "bin"),
+            ("none recorded", lambda run: run["bin"].pop("exec"), "bin"),
+        ):
+            with self.subTest(what):
+                e = make(self.root, f"z{len(os.listdir(self.root))}", exec_=SNAP)
+                path = os.path.join(e, "run.json")
+                with open(path) as f:
+                    run = json.load(f)
+                fn(run)
+                with open(path, "w") as f:
+                    json.dump(run, f)
+                r = self.one(e)
+                self.assertEqual(r.status(), "blocking")
+                self.assertTrue(any(says in w for w in r.exec_why), r.exec_why)
+
+    # ── S3f-P3-1: a name that can't be a file's is a verdict ──
+
+    def test_a_nul_in_a_process_name_is_a_verdict(self):
+        # Shady's reproduction: processes[0].name "bad\u0000name".
+        for v in ("bad\u0000name", "a/b", "..", "", "x\ny", "bad\udcffname", "step2_real_text "):
+            with self.subTest(repr(v)):
+                d = make(self.root, f"n{len(os.listdir(self.root))}")
+                path = os.path.join(d, "run.json")
+                with open(path) as f:
+                    run = json.load(f)
+                run["processes"][0]["name"] = v
+                with open(path, "w") as f:
+                    json.dump(run, f)
+                r = self.one(d)
+                self.assertEqual(r.status(), "blocking")
+                self.assertTrue(r.exec_why)
+
+
 class Fuzz(unittest.TestCase):
     """S3e-P3-1: every parser fails closed on any input, with a message,
     never a traceback: random inputs (seeded) to the JSON reader, the
@@ -1597,6 +1750,50 @@ class Fuzz(unittest.TestCase):
                 self.assertTrue(r.exec_why)
             else:
                 self.assertIn(r.status(), ("counted", "blocking"))
+
+    def test_any_string_in_any_field_of_a_record(self):
+        # S3f-P3-1: every string of run.json and of every watcher's record
+        # given characters no file's name may hold (NUL, a lone surrogate,
+        # '/', '..', controls): a verdict, never a traceback.
+        odd = ["\x00", "a\x00b", "/", "..", "a/../b", "\n", "\udcff", "\u2028", "\x7f", " ", "\t"]
+        with small():
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            mpath = os.path.join(tmp.name, "m.json")
+            with open(mpath, "w") as f:
+                json.dump(SMALL, f)
+            m = summary.load_manifest(mpath)
+            d = make(tmp.name, "x", manifest=SMALL, cold_n=2, env=env_log(envrun(SMALL_PROCS)))
+            files = read_dir(d)
+            n = 0
+            for name, text in files.items():
+                docs = [(None, json.loads(text))] if name == "run.json" else [(k, json.loads(x.partition(" {")[1] + x.partition(" {")[2])) for k, x in enumerate(text.splitlines()) if " {" in x] if name.startswith("watch-") else []
+                for k, doc in docs:
+                    def walk(v, path):
+                        for key, x in v.items() if isinstance(v, dict) else enumerate(v) if isinstance(v, list) else ():
+                            if isinstance(x, str):
+                                yield path + (key,)
+                            yield from walk(x, path + (key,))
+                    for path, o in [(path, o) for path in walk(doc, ()) for o in odd]:
+                        bent = json.loads(json.dumps(doc))
+                        at = bent
+                        for key in path[:-1]:
+                            at = at[key]
+                        at[path[-1]] = at[path[-1]][: self.R.randint(0, 3)] + o + self.text(self.R.randint(0, 3))
+                        if k is None:
+                            new = json.dumps(bent)
+                        else:
+                            lines = text.splitlines()
+                            lines[k] = lines[k].partition(" {")[0] + " " + json.dumps(bent)
+                            new = "".join(x + "\n" for x in lines)
+                        damaged(d, files, name, new, {})
+                        n += 1
+                        try:
+                            r = summary.Run(d, m)
+                            self.assertIn(r.status(), ("counted", "excused", "blocking"))
+                        except Exception as e:
+                            self.fail(f"{name} {path}: {type(e).__name__}: {e}")
+            self.assertGreater(n, 1000)
 
     def test_a_frame_row(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1933,6 +2130,107 @@ PLAUSIBLE = {
 RANK = {1: 0, 3: 1, 0: 2}
 
 
+def identity_mutations(files):
+    """(file, what, its new text) for every known identity in a run's files
+    replaced by each other of its kind and by a fresh one (S3f-P2-1,
+    P2-3): a process's name, test, pid and log; the runner's pid and the
+    dashboard's; the binary's paths and hash; a watcher's name, log and
+    command; wherever each is (run.json, every watcher's records, a key
+    or a value), rows.txt's process of each row, and two logs' places
+    swapped. A quiet sample's busiest, a fresh pid, is another process
+    (THREAT-MODEL.md): its known identities only."""
+    run = json.loads(files["run.json"])
+    procs, b = run["processes"], run["bin"]
+    kinds = [
+        [p["name"] for p in procs] + ["cold99"],
+        sorted({p["test"] for p in procs}),
+        [run["pid"]] + [p["pid"] for p in procs] + DASH,
+        [p["log"] for p in procs] + [w["log"] for w in run["watchers"]],
+        sorted({b[k] for k in ("arg", "path", "realpath", "exec") if k in b}),
+        [b["cwd"]],
+        [w["name"] for w in run["watchers"]],
+        [w["cmd"] for w in run["watchers"]],
+        [b["sha256"], "cd" * 32],
+    ]
+
+    def others(v, quiet_top, pid_slot=False):
+        if pid_slot and type(v) is int and v not in kinds[2]:
+            # A pid no record names (a quiet sample's busiest): each known.
+            yield from kinds[2]
+            return
+        for kind in kinds:
+            if type(v) in (str, int) and not isinstance(v, bool) and v in kind:
+                for o in kind:
+                    if o != v:
+                        yield o
+                if not quiet_top:
+                    yield v + 7 if isinstance(v, int) else v + "x"
+                return
+            if isinstance(v, str) and v.isdigit() and int(v) in kind:  # a pid as a key
+                for o in kind:
+                    if o != int(v):
+                        yield str(o)
+                if not quiet_top:
+                    yield str(int(v) + 7)
+                return
+
+    def json_mutations(doc, top_path=()):
+        def walk(v, path):
+            for k, x in v.items() if isinstance(v, dict) else enumerate(v) if isinstance(v, list) else ():
+                yield path, k, x
+                yield from walk(x, path + (k,))
+
+        for path, k, x in list(walk(doc, ())):
+            quiet_top = "top" in path
+            for o in others(x, quiet_top, k == "pid"):
+                d = json.loads(json.dumps(doc))
+                at = d
+                for p in path:
+                    at = at[p]
+                at[k] = o
+                yield f"{'/'.join(map(str, path + (k,)))} {x!r} -> {o!r}", d
+            if isinstance(k, str):
+                for o in others(k, quiet_top):
+                    if o in at_(doc, path):
+                        continue
+                    d = json.loads(json.dumps(doc))
+                    up = at_(d, path)
+                    items = [(o if kk == k else kk, vv) for kk, vv in up.items()]
+                    up.clear()
+                    up.update(items)
+                    yield f"{'/'.join(map(str, path))} key {k!r} -> {o!r}", d
+
+    def at_(d, path):
+        for p in path:
+            d = d[p]
+        return d
+
+    for what, d in json_mutations(run):
+        yield "run.json", what, json.dumps(d, indent=1)
+    for name, text in files.items():
+        if not name.startswith("watch-"):
+            continue
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            tag, _, body = line.partition(" {")
+            if not body:
+                continue
+            rec = json.loads("{" + body)
+            for what, d in json_mutations(rec):
+                yield name, f"line {i} {what}", "".join(x + "\n" for x in lines[:i] + [f"{tag} {json.dumps(d)}"] + lines[i + 1 :])
+    rows_ = files["rows.txt"].splitlines()
+    for p in procs:
+        for o in kinds[0]:
+            if o != p["name"]:
+                new = [o + x[len(p["name"]) :] if x.split("|", 1)[0] == p["name"] else x for x in rows_]
+                yield "rows.txt", f"{p['name']}'s rows -> {o!r}'s", "".join(x + "\n" for x in new)
+    logs = [p["log"] for p in procs] + sorted(n for n in files if n.startswith("watch-"))
+    for i, a in enumerate(logs):
+        for c in logs[i + 1 :]:
+            if files[a] != files[c]:
+                yield (a, c), f"{a} and {c} swapped", None
+
+
 class Corruption(unittest.TestCase):
     def setUp(self):
         self.small = small()
@@ -1956,21 +2254,32 @@ class Corruption(unittest.TestCase):
     def test_no_single_corruption_of_a_good_run_is_counted_or_excused(self):
         """Each kind (drop, duplicate, reorder, rename, malform, one off
         against what it agrees with, fail to read) injected into every
-        record and field of a good run's every file: run.json, rows.txt
+        record and field of a whole run's every file: run.json, rows.txt
         (and a FRAME row wrong everywhere it is), each process's log,
         every declared watcher's log (quiet, env, dash). Each leaves the
         run blocking: never counted, never excused (its budgets still
         judged), never a crash. The env log's under a manifest exempting
-        every source, too: an exemption excuses no damage."""
+        every source, too: an exemption excuses no damage. And the run
+        has one draw over its budget (S3f-P2-1): wherever that draw's row
+        is still whole in either copy of its rows, the run's failure is
+        found, so the campaign fails: no damage elsewhere hides it."""
         m = self.manifest()
         exempt = self.manifest(env={"watch": "env", "cpu": 6, "exempt": sorted(summary.SOURCES)})
-        good = self.good("good")
+        good = self.good("good", lines=slow_rows(cold_n=2))
         files = read_dir(good)
         self.assertEqual(summary.Run(good, m).status(), "counted")
         self.assertEqual(summary.Run(good, exempt).status(), "counted")
-        taken, n, kinds, seen = [], 0, collections.Counter(), set()
+        self.assertIn(f"good: {SLOW}", summary.judge([summary.Run(good, m)], m)[1])
+        # The slow draw's row, as rows.txt and its process's log hold it.
+        slow = next(x for x in files["rows.txt"].splitlines() if "|FRAME|real-text|stream|layered|1|" in x)
+        log = "01-step2_real_text.log"
+        self.assertIn(slow.split("|", 1)[1], files[log].splitlines())
+        taken, n, kinds, seen, kept = [], 0, collections.Counter(), set(), 0
         for name, what, new, more in corruptions(files):
             damaged(good, files, name, new, more)
+            now = dict(files, **more)
+            now[name] = new
+            whole = any(isinstance(now[f], str) and x in now[f].split("\n") for f, x in (("rows.txt", slow), (log, slow.split("|", 1)[1])))
             for mm in (m, exempt) if name == "watch-env.log" else (m,):
                 n += 1
                 kinds[name] += 1
@@ -1984,11 +2293,16 @@ class Corruption(unittest.TestCase):
                         taken.append(f"{name}: {what}{' (exempt)' if mm is exempt else ''}: {r.status()} {r.noise_why[:1]}")
                     elif not r.judged():
                         taken.append(f"{name}: {what}: not judged")
+                    if whole:
+                        kept += 1
+                        if f"good: {SLOW}" not in summary.judge([r], mm)[1] and f"good: {SLOW} (in its other copy of its rows)" not in summary.judge([r], mm)[1]:
+                            taken.append(f"{name}: {what}: its failure lost ({r.status()}; {(r.exec_why + r.data_why)[:2]})")
                 except Exception as e:  # a crash is not a verdict either
                     taken.append(f"{name}: {what}: {type(e).__name__}: {e}")
         damaged(good, files, "run.json", files["run.json"], {})
         self.assertEqual(summary.Run(good, m).status(), "counted")
         self.assertGreater(n, 15000)
+        self.assertGreater(kept, 14000)
         self.assertEqual(set(kinds), set(files))
         self.assertEqual(seen, PLAUSIBLE)
         self.assertEqual(taken, [], f"{len(taken)} of {n} corruptions taken:\n" + "\n".join(taken[:60]))
@@ -2044,6 +2358,52 @@ class Corruption(unittest.TestCase):
                 damaged(dirs[k], files, "run.json", files["run.json"], {})
         self.assertGreater(n, 1500)
         self.assertEqual(bad, [], f"{len(bad)} of {n}:\n" + "\n".join(bad[:40]))
+
+
+class Identity(unittest.TestCase):
+    setUp = Corruption.setUp
+    tearDown = Corruption.tearDown
+    manifest = Corruption.manifest
+    good = Corruption.good
+
+    def test_no_identity_mutation_improves_a_verdict(self):
+        """S3f-P2-1, P2-3: every known identity of every run of four
+        campaigns (PASS, INCOMPLETE, FAIL: a budget failed in run 2, PASS
+        after an excused attempt) replaced by each other of its kind and
+        by a fresh one, everywhere it is: the verdict is never better, and
+        the run is never counted or excused (a record contradicts it)."""
+        m = self.manifest()
+        starts = lambda k: f"2027-01-01T0{k}:00:00+0000"
+        five = [self.good(f"p{k}", order=o, started=starts(k)) for k, o in enumerate(SMALL["order"])]
+        six = five + [self.good("p5", order="B", started=starts(5))]
+        fail = five[:2] + [self.good("f2", order="A", started=starts(2), lines=slow_rows(cold_n=2))] + five[3:]
+        noisy = self.good("e0", order="A", started="2026-12-31T23:00:00+0000", quiet=quiet_log(tops=(("rustc", 77, 98.0),)))
+        cases = [("five", five, 0), ("six", six, 3), ("fail", fail, 1), ("retake", [noisy] + five, 0)]
+        bad, n = [], 0
+        for label, dirs, want in cases:
+            runs = [summary.Run(d, m) for d in dirs]
+            self.assertEqual(campaign_of(runs, m), want, label)
+            for k, d in enumerate(dirs):
+                files = read_dir(d)
+                for name, what, new in identity_mutations(files):
+                    n += 1
+                    if isinstance(name, tuple):
+                        a, c = name
+                        damaged(d, files, a, files[c], {c: files[a]})
+                    else:
+                        damaged(d, files, name, new, {})
+                    try:
+                        r = summary.Run(d, m)
+                        got = campaign_of(runs[:k] + [r] + runs[k + 1 :], m)
+                        if RANK[got] > RANK[want]:
+                            bad.append(f"{label}: run {k} {name}: {what}: {got}, not {want} or worse")
+                        if r.status() != "blocking":
+                            bad.append(f"{label}: run {k} {name}: {what}: {r.status()}")
+                    except Exception as e:
+                        bad.append(f"{label}: run {k} {name}: {what}: {type(e).__name__}: {e}")
+                damaged(d, files, "run.json", files["run.json"], {})
+        self.assertGreater(n, 5000)
+        self.assertEqual(bad, [], f"{len(bad)} of {n}:\n" + "\n".join(bad[:60]))
 
 
 if __name__ == "__main__":

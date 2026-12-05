@@ -464,6 +464,171 @@ class Env(unittest.TestCase):
                 self.assertEqual(bad, [])
                 self.assertTrue(any(" not read" in w for w in noise), noise)
 
+    # ── S3f-P2-2: a failure dominates an absence; discovery never narrows ──
+
+    def test_one_absent_counter_never_masks_the_others_failure(self):
+        # Shady's reproduction: the core counter gone, the package's a
+        # directory. The package read failed: the counters failed, not
+        # absent; exempt, still a run re-taken, never counted.
+        machine(self.root)
+        c = os.path.join(self.root, "sys/devices/system/cpu/cpu6/thermal_throttle")
+        os.remove(os.path.join(c, "core_throttle_count"))
+        os.remove(os.path.join(c, "package_throttle_count"))
+        os.makedirs(os.path.join(c, "package_throttle_count"))
+        lines = watch(self.root)
+        t = record(lines, "ENV-RUN")["throttle"]
+        self.assertEqual(list(t), ["failed"], t)
+        self.assertIn("package_throttle_count: Is a directory", t["failed"])
+        bad, noise, _ = summary.telemetry(lines, 6, {PRINCIPAL: 104}, ["throttle"])
+        self.assertEqual(bad, [])
+        self.assertTrue(any(w.startswith("throttle counters not read") for w in noise), noise)
+
+    def test_a_counter_failed_at_one_end_is_never_absent(self):
+        # Shady's second: both counters absent at the start; midway the
+        # core's readable and the package's a directory. The end failed.
+        machine(self.root, throttle=False)
+        c = "/sys/devices/system/cpu/cpu6/thermal_throttle"
+
+        def bump():
+            put(self.root, f"{c}/core_throttle_count", "4\n")
+            os.makedirs(os.path.join(self.root, c.lstrip("/"), "package_throttle_count"))
+
+        lines = watch(self.root, bump=bump)
+        t = record(lines, "ENV-RUN")["throttle"]
+        self.assertEqual(list(t), ["failed"], t)
+        self.assertIn("package_throttle_count: Is a directory", t["failed"])
+        bad, noise, _ = summary.telemetry(lines, 6, {PRINCIPAL: 104}, ["throttle"])
+        self.assertTrue(any(w.startswith("throttle counters not read") for w in noise), (bad, noise))
+
+    def test_the_counters_read_absent_or_failed_core_by_package_start_by_end(self):
+        # Every core x package state at each end, each end's outcome
+        # combined: any failure, failed (every why kept); else any absence,
+        # absent, but read at one end and not the other, failed; else the
+        # growth. Exempt or not, the summary: failed a run re-taken,
+        # absent exempt nothing, read nothing.
+        machine(self.root)
+        lines = watch(self.root)
+        c = "/sys/devices/system/cpu/cpu6/thermal_throttle"
+        states = ("read", "absent", "failed")
+
+        def at(core, pkg):
+            for name, st in (("core_throttle_count", core), ("package_throttle_count", pkg)):
+                p = os.path.join(self.root, c.lstrip("/"), name)
+                if os.path.isdir(p):
+                    os.rmdir(p)
+                elif os.path.exists(p):
+                    os.remove(p)
+                if st == "read":
+                    put(self.root, f"{c}/{name}", "5\n")
+                elif st == "failed":
+                    os.makedirs(p)
+            return collector.Cpu(6).throttle()
+
+        collector.ROOT = self.root
+        try:
+            for c0, p0, c1, p1 in __import__("itertools").product(states, repeat=4):
+                with self.subTest(start=(c0, p0), end=(c1, p1)):
+                    t0, t1 = at(c0, p0), at(c1, p1)
+                    for g, (cs, ps) in ((t0, (c0, p0)), (t1, (c1, p1))):
+                        if "failed" in (cs, ps):
+                            self.assertIsNotNone(g.failed, g)
+                            for name, st in (("core", cs), ("package", ps)):
+                                if st == "failed":
+                                    self.assertIn(f"{name}_throttle_count: Is a directory", g.failed)
+                        elif "absent" in (cs, ps):
+                            self.assertEqual((g.value, g.failed), (None, None), g)
+                            self.assertTrue(g.absent)
+                        else:
+                            self.assertEqual(g.value, (5, 5))
+                    rec = collector.throttle_growth(t0, t1)
+                    ends = [(c0, p0), (c1, p1)]
+                    if any("failed" in e for e in ends):
+                        self.assertEqual(list(rec), ["failed"], rec)
+                        for when_, g in (("start", t0), ("end", t1)):
+                            if g.failed:
+                                self.assertIn(g.failed, rec["failed"])
+                    elif all("absent" in e for e in ends):
+                        self.assertEqual(list(rec), ["absent"], rec)
+                    elif any("absent" in e for e in ends):
+                        self.assertEqual(list(rec), ["failed"], rec)
+                    else:
+                        self.assertEqual(rec, {"core": 0, "package": 0})
+                    run = dict(record(lines, "ENV-RUN"), throttle=rec)
+                    mine = [x if not x.startswith("ENV-RUN ") else "ENV-RUN " + json.dumps(run) for x in lines]
+                    for exempt in ([], ["throttle"]):
+                        bad, noise, got = summary.telemetry(mine, 6, {PRINCIPAL: 104}, exempt)
+                        self.assertEqual(bad, [])
+                        said = [w for w in noise if w.startswith("throttle")]
+                        if "failed" in rec:
+                            self.assertTrue(said and said[0].startswith("throttle counters not read"), noise)
+                        elif "absent" in rec:
+                            self.assertEqual(bool(said), not exempt, noise)
+                        else:
+                            self.assertEqual((said, got.get("throttle")), ([], rec))
+        finally:
+            collector.ROOT = "/"
+
+    def test_a_sensor_directory_that_cannot_be_read_fails_discovery(self):
+        # Shady's reproduction: a second "Package id 0" sensor, then its
+        # hwmon directory an ordinary file: which was it? Failed, never
+        # the first sensor's reading. And its hwmon base a file, a hwmon
+        # listed then gone: each a discovery that failed.
+        machine(self.root)
+        put(self.root, "/sys/class/hwmon/hwmon3/temp1_label", "Package id 0\n")
+        put(self.root, "/sys/class/hwmon/hwmon3/temp1_input", "40000\n")
+        collector.ROOT = self.root
+        real = os.listdir
+        try:
+            self.assertEqual(collector.Cpu(6).temps()[0].failed, "Package id 0: 2 sensors")
+            shutil.rmtree(os.path.join(self.root, "sys/class/hwmon/hwmon3"))
+            put(self.root, "/sys/class/hwmon/hwmon3", "not a directory\n")
+            pkg, core = collector.Cpu(6).temps()
+            self.assertIsNone(pkg.value, pkg)
+            self.assertIn("/sys/class/hwmon/hwmon3: Not a directory", pkg.failed)
+            self.assertIsNone(core.value, core)
+            self.assertTrue(core.failed, core)
+            # Listed, then gone before it's read: it might have been the
+            # sensor. Failed, deliberately.
+            os.remove(os.path.join(self.root, "sys/class/hwmon/hwmon3"))
+            base = os.path.join(self.root, "sys/class/hwmon")
+            collector.os.listdir = lambda d: ["hwmon2", "hwmon9"] if d == base else real(d)
+            pkg, _ = collector.Cpu(6).temps()
+            self.assertIn("/sys/class/hwmon/hwmon9", pkg.failed or "", pkg)
+            collector.os.listdir = real
+            # The base itself a file: not absent, failed.
+            shutil.rmtree(base)
+            put(self.root, "/sys/class/hwmon", "x\n")
+            pkg, _ = collector.Cpu(6).temps()
+            self.assertIn("/sys/class/hwmon: Not a directory", pkg.failed or "", pkg)
+        finally:
+            collector.os.listdir, collector.ROOT = real, "/"
+        # A whole watch with the file where hwmon3 was: every sample failed.
+        shutil.rmtree(self.root)
+        os.makedirs(self.root)
+        machine(self.root)
+        put(self.root, "/sys/class/hwmon/hwmon3", "not a directory\n")
+        lines = watch(self.root)
+        run = record(lines, "ENV-RUN")
+        self.assertEqual((run["temp_pkg"]["n"], run["temp_pkg"]["failed"]), (0, run["samples"]))
+        self.assertTrue(any(w.startswith("temp_pkg not read") for w in judged(lines)), judged(lines))
+
+    def test_a_path_through_a_file_is_a_failed_read(self):
+        # A directory of the path a file (ENOTDIR): something's there and
+        # it isn't what it should be. Failed, never absent.
+        machine(self.root)
+        c = os.path.join(self.root, "sys/devices/system/cpu/cpu6")
+        shutil.rmtree(os.path.join(c, "cpufreq"))
+        put(self.root, "/sys/devices/system/cpu/cpu6/cpufreq", "x\n")
+        collector.ROOT = self.root
+        try:
+            g = collector.Cpu(6).freq()
+            self.assertEqual((g.value, g.absent), (None, None), g)
+            self.assertIn("Not a directory", g.failed)
+            st = collector.Cpu(6).static()
+            self.assertIn("governor", st["failed"])
+        finally:
+            collector.ROOT = "/"
+
     def test_a_sibling_it_cannot_read_is_unavailable(self):
         machine(self.root)
         put(self.root, "/sys/devices/system/cpu/cpu6/topology/thread_siblings_list", "6\n")
