@@ -212,6 +212,18 @@ fn a_chain_opens_and_a_run_opens_its_view(cx: &mut TestAppContext) {
     assert_eq!(focus.as_deref(), Some("sa_2"), "its view");
 }
 
+/// A chain with an unpriced run: its priced runs' cost, at least.
+#[gpui_kit::test]
+fn a_chain_with_an_unpriced_run_says_at_least(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let history = vec![
+        message("e-1", &data(1, "spike", "timed_out", 5400., None, Some(5.0))),
+        message("e-2", &data(2, "spike", "completed", 600., Some("sa_1"), None)),
+    ];
+    attach_with(cx, w, &view, history, 1.0);
+    all_drawn(cx, w, &["workers-chain sa_2 spike completed 1h 40m ≥$5.00", "session-cost $6.00"]);
+}
+
 /// A running worker lists first, its usage to come with its end.
 #[gpui_kit::test]
 fn a_running_worker_lists_first(cx: &mut TestAppContext) {

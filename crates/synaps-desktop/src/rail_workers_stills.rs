@@ -121,7 +121,7 @@ fn started(n: u64, name: &str) -> [Value; 2] {
 }
 
 /// The session on view re-attached with `messages` as its history, its own
-/// spend $4.30; `running`: worker rows heard after.
+/// spend $4.30; `running`: the worker rows heard after.
 fn history(cx: &mut HeadlessAppContext, w: AnyWindowHandle, view: &Entity<AppView>, messages: Vec<Value>, running: &[(u64, &str, f64)]) {
     view.update(cx, |v, cx| {
         let l = &v.model.lives[v.panes.cur.live];
@@ -136,18 +136,18 @@ fn history(cx: &mut HeadlessAppContext, w: AnyWindowHandle, view: &Entity<AppVie
         }
         let mut all = vec![synaps_client::Event::Reattaching { attach_seq: seq, session_id: sid.clone(), reason: "stills".into() }];
         all.extend(evs);
-        if !running.is_empty() {
-            let rows: Vec<Value> = running
-                .iter()
-                .map(|(n, name, secs)| {
-                    json!({"subagent_id": n, "agent_name": name, "status": "running", "cancel_requested": false, "elapsed_secs": secs,
-                        "finished_elapsed": null, "step": "reading", "tools": 4, "handle_id": format!("sa_{n}"), "model": "anthropic/claude-sonnet-4-5"})
-                })
-                .collect();
-            let raw = json!({"ev": "subagent_rows", "rows": rows});
-            let ev = synaps_client::protocol::decode_event(&raw).expect("rows");
-            all.push(synaps_client::Event::session(seq, sid, 0, ev, Arc::new(raw)));
-        }
+        // The worker rows as the daemon sends them on attach (none: an empty
+        // list, the last round's running worker gone).
+        let rows: Vec<Value> = running
+            .iter()
+            .map(|(n, name, secs)| {
+                json!({"subagent_id": n, "agent_name": name, "status": "running", "cancel_requested": false, "elapsed_secs": secs,
+                    "finished_elapsed": null, "step": "reading", "tools": 4, "handle_id": format!("sa_{n}"), "model": "anthropic/claude-sonnet-4-5"})
+            })
+            .collect();
+        let raw = json!({"ev": "subagent_rows", "rows": rows});
+        let ev = synaps_client::protocol::decode_event(&raw).expect("rows");
+        all.push(synaps_client::Event::session(seq, sid, 0, ev, Arc::new(raw)));
         v.apply_batch(all, cx);
         v.workers_ui = Default::default();
         cx.notify();
