@@ -623,16 +623,16 @@ impl Accounts {
 
     fn rebuild(&mut self) {
         let wired = self.source.is_some();
-        self.table = self
-            .report
-            .as_ref()
-            .map(|(r, rejected)| Arc::new(Table::build_in(r, *rejected, &self.readings, wired, self.provenance.as_ref(), self.zone)));
+        self.table = self.report.as_ref().map(|(r, rejected)| {
+            self.rev += 1;
+            Arc::new(Table { rev: self.rev, ..Table::build_in(r, *rejected, &self.readings, wired, self.provenance.as_ref(), self.zone) })
+        });
     }
 
     /// The strip of `t` laid on clocks `w` px wide, NOW's label `now_w()`
     /// px wide (measured only when laid): once per table and width.
     pub(crate) fn settled(&self, t: &Table, w: f32, now_w: impl FnOnce() -> f32) -> Arc<Vec<model::Laid>> {
-        let key = (t as *const Table as usize as u64, w.to_bits());
+        let key = (t.rev, w.to_bits());
         if let Some(s) = self.settled.borrow().as_ref().filter(|s| s.key == key) {
             return s.rows.clone();
         }
@@ -670,7 +670,7 @@ impl Accounts {
     /// The table drawn now is not the one drawn last: a read or a report
     /// landed (its changed figures are lit).
     pub(crate) fn landed_since_drawn(&self) -> bool {
-        let now = self.table.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize as u64);
+        let now = self.table.as_ref().map_or(0, |t| t.rev);
         let was = self.drawn.replace(now);
         was != 0 && now != 0 && was != now
     }

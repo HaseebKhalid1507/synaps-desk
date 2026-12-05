@@ -565,8 +565,12 @@ pub(crate) fn login(f: Facts, windows: Read<'_>, now: u64, z: Zone) -> Login {
         // When it resets is said by each window's own row.
         let left = w.left.unwrap_or_default();
         Cell { text: format!("{}% left of {}", pct(left), w.label), tone: w.tone }
+    } else if let Some(w) = wins.iter().find(|w| w.left.is_none()) {
+        // None current: never a bare dash, its why.
+        Cell { text: format!("{NONE} {}", w.why.as_deref().unwrap_or("not given")), tone: Tone::Dim }
     } else {
-        Cell { text: NONE.into(), tone: Tone::Dim }
+        // Every window due.
+        Cell { text: Resets::Due.text(), tone: Tone::Dim }
     };
     let loud = state.rank() == 0 || !f.lines.is_empty() || wins.iter().any(|w| w.left.is_some() && (w.tone != Tone::Plain || w.runs_out()));
     let drawable = why.is_none() && wins.iter().any(|w| w.left.is_some() || w.reset_ms.is_some());
@@ -666,10 +670,11 @@ pub(crate) fn tally(logins: &[Login], down: bool) -> Vec<Tally> {
         (n(&|l| matches!(l.state, State::Cool | State::Limit)), "COOLING DOWN", Tone::Warn),
         (n(&|l| l.state == State::Ok && l.wins.iter().any(|w| w.current() && w.runs_out())), "ON COURSE TO RUN OUT", Tone::Warn),
         (n(&|l| l.state == State::Unknown), "NOT READ", Tone::Dim),
+        (n(&|l| l.state == State::Ok && l.wins.iter().any(no_pace)), "PACE NOT KNOWN", Tone::Dim),
     ];
     let out: Vec<Tally> = out.into_iter().filter(|x| x.0 > 0).map(|(n, text, tone)| Tally { n: Some(n), text, tone }).collect();
-    let _ = (lasts, no_pace);
-    if out.is_empty() && logins.iter().any(|l| l.state == State::Ok) {
+    let mut read = logins.iter().filter(|l| l.state == State::Ok).peekable();
+    if out.is_empty() && read.peek().is_some() && read.all(|l| l.wins.iter().all(lasts)) {
         return vec![Tally { n: None, text: "ALL WITHIN PACE", tone: Tone::Ok }];
     }
     out
@@ -777,15 +782,12 @@ fn ticks(span: Span, now: u64, z: Zone) -> Vec<Tick> {
         Span::Hours => {
             // Five hours from now cross six local hours at most, a shift
             // of the clock with them.
-            let _ = TimeDelta::hours(0);
-            if let Some(mut t) =
-                w.with_minute(0).and_then(|w| w.with_second(0)).and_then(|w| w.with_nanosecond(0)).and_then(|w| z.instant(w))
-            {
-                while t <= end {
-                    if t >= now {
-                        at.push((t, z.wall(t).format("%H:00").to_string()));
+            let top = w.with_minute(0).and_then(|w| w.with_second(0)).and_then(|w| w.with_nanosecond(0));
+            for h in (0..=7).filter_map(|k| top?.checked_add_signed(TimeDelta::hours(k))) {
+                for t in z.instants(h) {
+                    if (now..=end).contains(&t) {
+                        at.push((t, h.format("%H:00").to_string()));
                     }
-                    t += HOUR;
                 }
             }
         }
@@ -819,8 +821,19 @@ pub(crate) const TICK_GAP: f32 = 8.;
 /// whole inside the clock, [`TICK_GAP`] clear of NOW's label and of the
 /// label before it. Measured, so it holds at any width and any minute.
 pub(crate) fn tick_labels(ticks: &[Tick], w: f32, now_w: f32) -> Vec<bool> {
-    let _ = (w, now_w, TICK_GAP, NOW_AT);
-    ticks.iter().map(|t| t.x > 0.13 && t.x < 0.97).collect()
+    let mut free = NOW_AT + now_w + TICK_GAP;
+    ticks
+        .iter()
+        .map(|t| {
+            let lw = t.label.chars().count() as f32 * LABEL_ADVANCE;
+            let a = ((t.x * w).round() - lw / 2.).round();
+            let shown = a >= free && a + lw <= w;
+            if shown {
+                free = a + lw + TICK_GAP;
+            }
+            shown
+        })
+        .collect()
 }
 
 /// The strip: a row a clock with a mark on it, each login's resets laid

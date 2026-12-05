@@ -465,8 +465,8 @@ impl AppView {
         }
         // As many across as keep a column readable ([`MIN_COL`]): under it,
         // fewer rows of them, down to one.
-        let _ = MIN_COL;
-        let across = if g.narrow { 2 } else { wins.len().max(1) };
+        let fit = (((area + COL_GAP) / (MIN_COL + COL_GAP)).floor() as usize).max(1);
+        let across = (if g.narrow { 2 } else { wins.len() }).min(fit).max(1);
         let col = ((area - COL_GAP * (across as f32 - 1.)) / across as f32).floor();
         let col = if g.narrow { col } else { col.min(COL) };
         let mut grid = v_flex().gap(px(12.));
@@ -557,10 +557,11 @@ impl AppView {
         // A long label beside a figure and its why: the why under them, in
         // the column, never past it.
         let head = h_flex()
-            .h(px(26.))
+            .flex_wrap()
+            .min_h(px(26.))
             .mb(px(4.))
             .items_baseline()
-            .gap(px(6.))
+            .gap_x(px(6.))
             .child(words(cap(label.clone(), p.dim), &label))
             .child(fig.debug_selector(move || said.clone()))
             .child(words(axis_text(why.clone(), p.dim), &why));
@@ -576,7 +577,7 @@ impl AppView {
             .items_baseline()
             .min_h(px(16.))
             .when(!pw.key.is_empty(), |d| d.child(words(cap(key.clone(), tone(pw.tone, p)), &key).mr(px(7.))))
-            .when(!pw.what.is_empty(), |d| d.child(words(axis_text(pw.what.clone(), p.dim), &pw.what)));
+            .when(!pw.what.is_empty(), |d| d.child(words(axis_text(pw.what.clone(), p.dim).whitespace_normal().min_w_0(), &pw.what)));
         let said = format!("acct-win {} {}", l.who(), w.label);
         v_flex()
             .w(px(col))
@@ -628,7 +629,7 @@ impl AppView {
                     .child(cap(usage::tracked(&w.label), p.dim).min_w(px(label_w)))
                     .child(track(w, MINI_BRICKS, 64., 8., 1., p))
                     .child(v)
-                    .children(why.filter(|_| false))
+                    .children(why)
                     .child(resets(l, w, p).ml(px(4.))),
             );
         }
@@ -680,7 +681,7 @@ fn resets(l: &Login, w: &Win, p: &Palette) -> Div {
     let ink = if matches!(w.resets, Resets::At { .. }) { p.ink } else { p.dim };
     // A space's advance between them, as on one line.
     h_flex()
-        .flex_none()
+        .flex_wrap()
         .gap_x(px(model::LABEL_ADVANCE))
         .child(piece(lead, ink))
         .children(rest.map(|r| piece(r, p.dim)))
