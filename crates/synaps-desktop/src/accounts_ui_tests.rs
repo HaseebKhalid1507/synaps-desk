@@ -17,9 +17,16 @@ use crate::tabs::Kind;
 
 /// The demo window, its synthetic transport answering (the kit's client
 /// reaches no daemon).
+///
+/// At Off: these tests wait minutes of the test clock with a session's tab
+/// in front, and the demo's working session moves on the beat (a wake
+/// about every 50 ms) under Full and Reduced, each one replayed as the
+/// clock is advanced: 25 minutes was 20 s to 50 s of real time on CI
+/// (a slow test, not a hang). A test about motion sets its own level.
 fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (w, view, _events) = open_at(cx, (1440., 900.), crate::theme::Panels::default().text_size);
     view.update(cx, |v, _| v.client = None);
+    motion_level(cx, &view, crate::motion::Level::Off);
     (w, view)
 }
 
