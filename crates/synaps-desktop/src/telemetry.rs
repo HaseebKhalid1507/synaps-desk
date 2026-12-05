@@ -19,7 +19,8 @@
 //! does not decode is said without what it held. There is no token: the
 //! socket is 0600 in the daemon's 0700 run dir, so the filesystem is the
 //! gate, as for `daemon.sock`; and, as for that socket, a server that is
-//! not this user is refused before a byte is sent.
+//! not this user is refused before a byte is sent: asked of the connection
+//! ([`synaps_client::peer`]), never of the socket file's owner.
 //!
 //! Which daemon it serves: `info`'s `daemon` (pid, profile, version),
 //! checked against the `Welcome`'s before any of its config is shown or
@@ -474,15 +475,17 @@ impl Link {
             let nothing_there = matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused);
             (Fail::Unreachable(format!("{}: {}", shown(path), said_io(&e))), nothing_there)
         })?;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        Self::over(stream, path, unsafe { libc::geteuid() }, by)
+        Self::over(stream, path, synaps_client::peer::uid(), by)
     }
 
     /// [`Link::open_at`] over a connection to `path` made: its server
-    /// checked to be `me` before a byte is sent, then `info`.
+    /// checked to be `me` before a byte is sent, then `info`. Whose server
+    /// it is, is asked of the connection ([`synaps_client::peer`]), never
+    /// of the path, which names whatever is there now: the run dir's 0700
+    /// does not hold under a `SYNAPS_RUNTIME_DIR` that is shared.
     fn over(stream: std::os::unix::net::UnixStream, path: &Path, me: u32, by: Instant) -> Result<(Link, Hello), (Fail, bool)> {
         let at = shown(path);
-        same_user(&stream, path, me).map_err(|e| (Fail::Unreachable(format!("{at}: {e}")), false))?;
+        synaps_client::peer::same_user(&stream, me).map_err(|e| (Fail::Unreachable(format!("{at}: {e}")), false))?;
         let mut link = Link {
             stream,
             got: Vec::new(),
@@ -746,36 +749,6 @@ fn refusal(e: &Value) -> Option<Fail> {
         _ if message.is_empty() => Fail::Refused(code.into(), code.into()),
         _ => Fail::Refused(code.into(), message),
     })
-}
-
-/// The server is this user (`SO_PEERCRED`), as the daemon client checks
-/// `daemon.sock`'s: the run dir's 0700 does not hold under a
-/// `SYNAPS_RUNTIME_DIR` that is shared. Elsewhere on Unix, the socket
-/// file's owner.
-#[cfg(unix)]
-fn same_user(s: &std::os::unix::net::UnixStream, path: &Path, me: u32) -> Result<(), String> {
-    let server = peer_uid(s, path).map_err(|e| format!("whose socket it is is unknown ({e})"))?;
-    if server != me {
-        return Err(format!("served by uid {server}, not this user (uid {me}); refused"));
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(s: &std::os::unix::net::UnixStream, _path: &Path) -> std::io::Result<u32> {
-    use std::os::fd::AsRawFd as _;
-    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: a connected socket's fd, and `cred` and `len` sized for
-    // SO_PEERCRED's `ucred`.
-    let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
-    if r == 0 { Ok(cred.uid) } else { Err(std::io::Error::last_os_error()) }
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn peer_uid(_s: &std::os::unix::net::UnixStream, path: &Path) -> std::io::Result<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-    Ok(std::fs::metadata(path)?.uid())
 }
 
 #[cfg(test)]

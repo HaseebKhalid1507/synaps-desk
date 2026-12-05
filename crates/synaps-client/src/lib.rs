@@ -109,6 +109,8 @@ pub mod events;
 pub mod history;
 pub mod ipc;
 pub mod pages;
+#[cfg(unix)]
+pub mod peer;
 pub mod protocol;
 pub mod synthetic;
 pub mod transcript;

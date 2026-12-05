@@ -2,8 +2,8 @@
 //! the server is this user before a byte is sent, ask `info` and check it,
 //! then lines out and lines in, in order. The connect is the desk's
 //! `telemetry.rs` client's (`connect_by`), as §7.2 says; the peer check is
-//! the connection's own credentials on every Unix (`same_user`), where
-//! that client reads the socket file's owner off Linux.
+//! the connection's own credentials on every Unix ([`crate::peer`], which
+//! that client asks too).
 
 use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 use super::info::{Daemon, Info};
 use super::reader::{Answer, LaneError};
+use crate::peer::same_user;
+pub use crate::peer::uid;
 
 /// `info`'s line at most, before `info` says the lane's limit.
 const INFO_MAX: usize = 1 << 20;
@@ -152,12 +154,6 @@ fn reply_of(line: &[u8]) -> Result<(u64, usize, Answer), String> {
     Ok((id, line.len(), answer))
 }
 
-/// This process's user.
-pub fn uid() -> u32 {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
 /// An I/O error in one line (a deadline met: `timed out`; a connection
 /// closed before `info`: `closed`).
 fn said_io(e: &io::Error) -> String {
@@ -165,55 +161,6 @@ fn said_io(e: &io::Error) -> String {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "not in time".into(),
         _ => e.to_string(),
     }
-}
-
-/// The server is this user, asked of the connection before a byte is
-/// sent, as the daemon client checks `daemon.sock`'s: never of the socket's
-/// path, which names whatever is there now, not who is on this connection
-/// (Shady, round 2, P2-2).
-pub(super) fn same_user(s: &UnixStream, me: u32) -> Result<(), String> {
-    let server = peer_uid(s).map_err(|e| format!("whose socket it is is unknown ({e})"))?;
-    if server != me {
-        return Err(format!("served by uid {server}, not this user (uid {me}); refused"));
-    }
-    Ok(())
-}
-
-/// The connected peer's uid: `SO_PEERCRED`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(s: &UnixStream) -> io::Result<u32> {
-    use std::os::fd::AsRawFd as _;
-    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: a connected socket's fd, and `cred` and `len` sized for
-    // SO_PEERCRED's `ucred`.
-    let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
-    if r == 0 { Ok(cred.uid) } else { Err(io::Error::last_os_error()) }
-}
-
-/// The connected peer's uid: `getpeereid`, as cards' own lane reads its
-/// clients' (`cards-ext` `page/sys.rs`).
-#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-fn peer_uid(s: &UnixStream) -> io::Result<u32> {
-    use std::os::fd::AsRawFd as _;
-    let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
-    // SAFETY: a connected socket's fd, and two out-values of their types.
-    let r = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
-    if r == 0 { Ok(uid) } else { Err(io::Error::last_os_error()) }
-}
-
-/// No way to ask the connection: refused, never the path's owner instead.
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-)))]
-fn peer_uid(_s: &UnixStream) -> io::Result<u32> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "no way to ask a connection's peer here"))
 }
 
 /// A connection to the socket at `path`, made by `by` and never past it

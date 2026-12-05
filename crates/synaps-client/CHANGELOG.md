@@ -2,6 +2,13 @@
 
 Commit hashes are this repository's (`synaps-desk`). PR numbers other than synaps-desk#N are those of the archived `synaps-desktop` repository this history was rewritten from.
 
+## Since 1bace14
+
+Whose server a Unix socket connection has, asked of the connection on every Unix (Shady, synaps-desk#166 round 2, P2-2). Additive only.
+
+- New `peer` module (Unix): `peer::uid()` (this process's user) and `peer::same_user(stream, me)`: the connection's peer by `SO_PEERCRED` on Linux and Android, `getpeereid` on macOS and the BSDs; any other Unix is refused (`whose socket it is is unknown (…)`), never answered from the socket file's owner. The pages lane's check (`pages::link`, synaps-desk#166) moved here unchanged (`pages::link::uid` is `peer::uid`), and the desk's synaps-telemetry client now asks it too: it read the socket file's owner off Linux.
+- Tests: `peer::tests` (a server that isn't `me`, both uids said; connected with the path removed; this user's own live socket at the path with a peer that isn't this user, a socket never connected; a descriptor that isn't a socket).
+
 ## Since 6216584
 
 The auth broker's read-only HTTP API (SynapsCLI `synaps auth-broker`, `src/cmd/auth_broker.rs`, origin/dev `013d1c4`). Additive only; no new dependency.
