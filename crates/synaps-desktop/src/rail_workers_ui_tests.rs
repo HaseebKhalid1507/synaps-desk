@@ -121,6 +121,22 @@ fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
     settle(cx, w, 8);
 }
 
+/// The panel scrolled to `sel` (below the window's fold), then a click on it.
+fn click_in(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, sel: &str) {
+    let b = VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel.to_string())).unwrap_or_else(|| panic!("{sel} drawn"));
+    if b.bottom() > gpui_kit::px(2200.) {
+        let by = b.bottom() - gpui_kit::px(1200.);
+        view.update(cx, |v, cx| {
+            let o = v.bars.right.scroll.offset();
+            v.bars.right.scroll.set_offset(gpui_kit::point(o.x, o.y - by));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    }
+    click(cx, w, sel);
+}
+
 fn all_drawn(cx: &mut TestAppContext, w: AnyWindowHandle, sels: &[&str]) {
     for sel in sels {
         assert!(has(cx, w, sel.to_string()), "{sel}");
@@ -263,4 +279,48 @@ fn past_four_the_rest_fold_under_more(cx: &mut TestAppContext) {
     all_drawn(cx, w, &["workers-run sa_1 w1 completed 10.0s $0.50", "workers-fewer"]);
     click(cx, w, "workers-fewer");
     assert!(!has(cx, w, "workers-run sa_1 w1 completed 10.0s $0.50".into()));
+}
+
+/// A chain with a run that reported no usage: its sum at least, and what
+/// it lacks said on its folded line.
+#[gpui_kit::test]
+fn a_chain_missing_a_runs_usage_says_so(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let mut second = data(2, "spike", "completed", 600., Some("sa_1"), Some(1.0));
+    second.as_object_mut().unwrap().remove("usage");
+    let history = vec![message("e-1", &data(1, "spike", "timed_out", 5400., None, Some(5.0))), message("e-2", &second)];
+    attach_with(cx, w, &view, history, 1.0);
+    all_drawn(
+        cx,
+        w,
+        &["workers-chain sa_2 spike completed 1h 40m ≥$5.00", "workers-missing sa_1:e-1 1 not reported", "workers-note at-least"],
+    );
+}
+
+/// Many runs: a page at a time, never all at once; an opened chain too.
+#[gpui_kit::test]
+fn many_runs_show_a_page_at_a_time(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    // A chain of fifteen, older than thirty runs.
+    let history: Vec<Value> = (101..=115)
+        .map(|n| {
+            let from = (n > 101).then(|| format!("sa_{}", n - 1));
+            message(&format!("e-{n}"), &data(n, "long", "completed", 1., from.as_deref(), Some(0.1)))
+        })
+        .chain((1..=30).map(|n| message(&format!("e-{n}"), &data(n, &format!("w{n}"), "completed", 10., None, Some(0.5)))))
+        .collect();
+    attach_with(cx, w, &view, history, 1.0);
+    all_drawn(cx, w, &["workers-count 45 runs", "workers-more 41", "workers-run sa_27 w27 completed 10.0s $0.50"]);
+    click_in(cx, w, &view, "workers-more 41");
+    // Four and a page: sa_30 … sa_7.
+    all_drawn(cx, w, &["workers-run sa_7 w7 completed 10.0s $0.50", "workers-more 21", "workers-fewer"]);
+    assert!(!has(cx, w, "workers-run sa_6 w6 completed 10.0s $0.50".into()), "a page, not all");
+    click_in(cx, w, &view, "workers-more 21");
+    click_in(cx, w, &view, "workers-chain sa_115 long completed 15.0s $1.50");
+    all_drawn(cx, w, &["workers-run sa_106 long completed 1.0s $0.10", "workers-links-more sa_101:e-101 5"]);
+    assert!(!has(cx, w, "workers-run sa_105 long completed 1.0s $0.10".into()), "its runs a page at a time");
+    click_in(cx, w, &view, "workers-links-more sa_101:e-101 5");
+    all_drawn(cx, w, &["workers-run sa_101 long completed 1.0s $0.10"]);
+    click_in(cx, w, &view, "workers-fewer");
+    assert!(!has(cx, w, "workers-run sa_7 w7 completed 10.0s $0.50".into()));
 }

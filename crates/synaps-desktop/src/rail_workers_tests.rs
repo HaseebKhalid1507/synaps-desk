@@ -71,6 +71,11 @@ fn sort(v: &Value) -> Value {
     }
 }
 
+/// A worker on the session's list: no call, no completion heard.
+fn cur(id: u64, name: &str, live: Liveness) -> Current {
+    Current { id, name: name.into(), live, secs: None, from: None, call: None, key: None, resumes: None, event: None }
+}
+
 fn priced(n: u64, name: &str, cost: f64) -> Value {
     data(n, name, "completed", 60., None, Some(usage(100, 2_000, 50_000, 1_000, Some(cost))))
 }
@@ -304,18 +309,18 @@ fn no_workers_change_nothing() {
 fn running_workers_list_first_and_chain() {
     let mut l = Ledger::default();
     l.history(&[message(&frame("e-1", &priced(1, "spike", 1.))), message(&frame("e-2", &priced(2, "shady", 2.)))]);
-    let now = [
-        Current { id: 3, name: "spike".into(), live: Liveness::Running, secs: Some(12.), from: Some(1), call: None },
-        Current { id: 2, name: "fresh".into(), live: Liveness::Running, secs: Some(4.), from: None, call: None },
-    ];
+    // In the order their calls came: sa_3 the newest.
+    let now = [cur(2, "fresh", Liveness::Running), Current { from: Some(1), ..cur(3, "spike", Liveness::Running) }];
     let g = groups(&l, &now);
     let heads: Vec<_> = g.iter().map(|g| (g.entries[0].handle.as_str(), g.entries[0].live)).collect();
     assert_eq!(heads, [("sa_3", Liveness::Running), ("sa_2", Liveness::Running), ("sa_2", Liveness::Done)], "{g:#?}");
     assert_eq!(g[0].entries.len(), 2, "sa_3 continues sa_1");
     assert_eq!(g[0].sum.running, 1);
     assert_eq!(g[0].entries[0].usage, None, "a running worker's usage comes with its end");
-    // sa_2's completion heard live: the running row is that run now.
+    // sa_2's completion heard live (the list has its event): the running row
+    // is that run now.
     l.live(&frame("e-2b", &priced(2, "fresh", 0.5)));
+    let now = [Current { event: Some("e-2b".into()), ..now[0].clone() }, now[1].clone()];
     let g = groups(&l, &now);
     assert_eq!(g.iter().filter(|g| g.entries.iter().any(|e| e.live == Liveness::Running && e.id == 2)).count(), 0, "{g:#?}");
     assert_eq!(g.iter().map(|g| g.entries.len()).sum::<usize>(), 4);
@@ -324,9 +329,9 @@ fn running_workers_list_first_and_chain() {
     // none heard (compacted away, still on its way): not as if it said
     // nothing.
     let ended = [
-        Current { id: 9, name: "gone".into(), live: Liveness::Cancelled, secs: Some(3.), from: None, call: None },
-        Current { id: 1, name: "spike".into(), live: Liveness::Done, secs: Some(60.), from: None, call: None },
-        Current { id: 7, name: "lost".into(), live: Liveness::TimedOut, secs: Some(60.), from: None, call: None },
+        Current { secs: Some(3.), ..cur(9, "gone", Liveness::Cancelled) },
+        Current { secs: Some(60.), event: Some("e-1".into()), ..cur(1, "spike", Liveness::Done) },
+        Current { secs: Some(60.), ..cur(7, "lost", Liveness::TimedOut) },
     ];
     let g = groups(&l, &ended);
     let cancelled: Vec<_> = g.iter().flat_map(|g| &g.entries).filter(|e| e.id == 9).collect();
@@ -338,7 +343,7 @@ fn running_workers_list_first_and_chain() {
     // Stopped by a daemon reload: cancelled, and its carry is a completion
     // (status `cancelled`): the run, once.
     l.live(&frame("e-4", &data(4, "carried", "cancelled", 9., None, None)));
-    let reload = [Current { id: 4, name: "carried".into(), live: Liveness::Cancelled, secs: Some(9.), from: None, call: None }];
+    let reload = [Current { secs: Some(9.), event: Some("e-4".into()), ..cur(4, "carried", Liveness::Cancelled) }];
     let g = groups(&l, &reload);
     assert_eq!(g.iter().flat_map(|g| &g.entries).filter(|e| e.id == 4).count(), 1, "{g:#?}");
 }
@@ -348,7 +353,7 @@ fn a_cleared_conversation_starts_over() {
     let mut l = Ledger::default();
     l.live(&frame("e-1", &priced(1, "a", 1.)));
     let rev = l.rev();
-    l.clear([9]);
+    l.clear(["sa_9".to_string()]);
     assert!(l.runs().is_empty());
     assert_ne!(l.rev(), rev, "a change");
     // Heard again after (a replace's history): one again.
@@ -356,13 +361,10 @@ fn a_cleared_conversation_starts_over() {
     assert_eq!(l.sum().runs, 1);
     // A worker the last conversation cancelled is its, not this one's; one
     // running on is listed.
-    let now = [
-        Current { id: 9, name: "old".into(), live: Liveness::Cancelled, secs: None, from: None, call: None },
-        Current { id: 10, name: "new".into(), live: Liveness::Cancelled, secs: None, from: None, call: None },
-    ];
+    let now = [cur(9, "old", Liveness::Cancelled), cur(10, "new", Liveness::Cancelled)];
     let ids: Vec<u64> = groups(&l, &now).iter().flat_map(|g| &g.entries).map(|e| e.id).collect();
     assert_eq!(ids, [10, 1]);
-    let on = [Current { id: 9, name: "old".into(), live: Liveness::Running, secs: None, from: None, call: None }];
+    let on = [cur(9, "old", Liveness::Running)];
     assert_eq!(groups(&l, &on).len(), 2);
 }
 
@@ -382,4 +384,292 @@ fn a_rows_words() {
     assert_eq!(token_facts(None).iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), ["—"; 4]);
     assert_eq!(time_text(Some(5400.5)), "1h 30m");
     assert_eq!(time_text(None), "—");
+}
+
+// ── round 2 (Shady #167): a redraw builds nothing; a reconnect keeps what
+// was heard; a worker is its run by its completion, not its handle or name;
+// a resume chains through a cancelled run; a chain says what its sum lacks.
+
+/// A start call and its result naming `sa_{n}`, as the history has them.
+fn started(call: &str, tool: &str, input: Value, n: u64, name: &str) -> [Value; 2] {
+    [
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": call, "name": tool, "input": input}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call,
+            "content": format!("{{\"agent_name\":\"{name}\",\"handle_id\":\"sa_{n}\",\"status\":\"running\"}}")}]}),
+    ]
+}
+
+/// The daemon's worker rows: `(n, name, status, elapsed)`.
+fn rows(list: &[(u64, &str, &str, f64)]) -> SessionEvent {
+    let rows: Vec<Value> = list
+        .iter()
+        .map(|(n, name, status, secs)| {
+            json!({"subagent_id": n, "agent_name": name, "status": status, "cancel_requested": *status == "cancelled",
+                "elapsed_secs": secs, "finished_elapsed": null, "step": "reading", "tools": 3, "handle_id": format!("sa_{n}"), "model": "m"})
+        })
+        .collect();
+    decode_event(&json!({"ev": "subagent_rows", "rows": rows})).unwrap()
+}
+
+fn external(e: &ExternalEvent) -> SessionEvent {
+    SessionEvent::External { event: Box::new(e.clone()) }
+}
+
+/// A redraw reads what was built: it walks no history, many runs or one
+/// long chain. The runs changing builds again, once; a running worker's
+/// time alone does not (it is read as drawn).
+#[test]
+fn a_redraw_reads_what_was_built() {
+    let list = crate::subagents::Subagents::default();
+    let mut l = Ledger::default();
+    l.history(&(1..=1_000).map(|n| message(&frame(&format!("e-{n}"), &priced(n, "w", 0.01)))).collect::<Vec<_>>());
+    for _ in 0..100 {
+        let v = l.view(&list, true);
+        assert_eq!((v.runs, v.groups.len()), (1_000, 1_000));
+    }
+    assert_eq!(l.memo_counts(), (1, 1), "(looks, builds): the first draw's only");
+    l.live(&frame("e-new", &priced(1_001, "w", 0.01)));
+    for _ in 0..10 {
+        assert_eq!(l.view(&list, true).runs, 1_001);
+    }
+    assert_eq!(l.memo_counts(), (2, 2), "a new run: built again, once");
+    // One chain of 1,000 runs, each resuming the last.
+    let mut c = Ledger::default();
+    c.history(
+        &(1..=1_000u64)
+            .map(|n| {
+                let from = (n > 1).then(|| format!("sa_{}", n - 1));
+                message(&frame(&format!("e-{n}"), &data(n, "spike", "completed", 1., from.as_deref(), Some(usage(1, 1, 1, 1, Some(0.01))))))
+            })
+            .collect::<Vec<_>>(),
+    );
+    for _ in 0..100 {
+        let v = c.view(&list, true);
+        assert_eq!((v.groups.len(), v.groups[0].entries.len()), (1, 1_000));
+        assert_eq!(v.groups[0].entries[0].handle, "sa_1000", "the newest heads it");
+    }
+    assert_eq!(c.memo_counts(), (1, 1));
+    // A running worker's rows: its time changes, nothing to build.
+    let mut list = crate::subagents::Subagents::default();
+    list.reset(&started("t5", "subagent_start", json!({"agent": "sentry", "task": "watch"}), 5, "sentry"), false);
+    list.on_session(&rows(&[(5, "sentry", "running", 12.)]));
+    let v = l.view(&list, true);
+    assert_eq!((v.runs, v.running), (1_002, 1));
+    let counts = l.memo_counts();
+    list.on_session(&rows(&[(5, "sentry", "running", 13.)]));
+    assert_eq!(l.view(&list, true).running, 1);
+    assert_eq!(l.memo_counts(), (counts.0 + 1, counts.1), "looked at the list, built nothing");
+    assert_eq!(list.elapsed(5), Some(13.), "its time, as drawn");
+    // It ends: built again.
+    list.on_session(&rows(&[(5, "sentry", "completed", 14.)]));
+    assert_eq!(l.view(&list, true).running, 0);
+    assert_eq!(l.memo_counts().1, counts.1 + 1);
+}
+
+/// An attach snapshot of session `s`, journal `journal` (`""`: an older
+/// daemon's, none), its own spend $1.00.
+fn snapshot(journal: &str, messages: Vec<Value>) -> Box<synaps_client::protocol::Attached> {
+    let header = if journal.is_empty() { json!({}) } else { json!({"id": journal}) };
+    let v = json!({"type": "attached", "client": 2, "meta": {"id": "s"}, "conversation": {"header": header, "api_messages": messages,
+        "cost": 1.0, "tokens": {"input": 10, "output": 20, "cache_read": 70, "cache_creation": 20}}});
+    match synaps_client::protocol::decode_frame(&v.to_string()).unwrap() {
+        synaps_client::protocol::DaemonFrame::Attached(a) => a,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A reconnect to the same conversation keeps the usage heard live that
+/// its history cannot say (a form whose data was cut, a run compacted
+/// away); another conversation (a `/clear` made while detached) starts
+/// from its own history.
+#[test]
+fn a_reconnect_keeps_what_was_heard_live() {
+    let mut d = data(12, "tester", "failed", 3.5, None, Some(usage(1, 2, 3, 4, Some(0.5))));
+    d["error"] = json!("e".repeat(1200));
+    let e = frame("e-12", &d);
+    let cut = json!({"role": "user", "content": e.form()});
+    let mut s = crate::stats::Stats::default();
+    s.on_attached(&snapshot("j1", vec![]));
+    s.on_session(&external(&e), &json!({}));
+    assert_eq!(s.workers.sum().usage.cost, Some(0.5));
+    // The link drops; the next turn cleared the replay: its cut form alone.
+    s.on_detached();
+    s.on_attached(&snapshot("j1", vec![cut.clone()]));
+    assert_eq!(s.workers.runs().len(), 1);
+    assert_eq!(s.workers.sum().usage.cost, Some(0.5), "heard live: kept");
+    // Compacted here: the same conversation under its new journal.
+    let compacted =
+        decode_event(&json!({"ev": "compaction_applied", "previous_session_id": "j1", "session_id": "j2", "msg_count": 3})).unwrap();
+    s.on_session(&compacted, &json!({}));
+    s.on_detached();
+    s.on_attached(&snapshot("j2", vec![]));
+    assert_eq!(s.workers.sum().usage.cost, Some(0.5), "compacted away: still this conversation's");
+    // Cleared while detached (another journal): its history alone.
+    s.on_detached();
+    s.on_attached(&snapshot("j3", vec![cut.clone()]));
+    assert_eq!((s.workers.runs().len(), s.workers.sum().usage.cost, s.workers.sum().unreported), (1, None, 1), "its history's word");
+    // Cleared here: nothing of the last one comes back with a re-attach.
+    s.on_session(&external(&e), &json!({}));
+    s.on_session(&decode_event(&json!({"ev": "cleared", "session_id": "j4"})).unwrap(), &json!({}));
+    s.on_attached(&snapshot("j4", vec![]));
+    assert!(s.workers.runs().is_empty());
+    // An older daemon's (no journal): no telling it is the same: its own.
+    let mut s = crate::stats::Stats::default();
+    s.on_attached(&snapshot("", vec![]));
+    s.on_session(&external(&e), &json!({}));
+    s.on_attached(&snapshot("", vec![cut]));
+    assert_eq!(s.workers.sum().usage.cost, None);
+}
+
+/// A cold-started daemon's `sa_1` named as the old one, cancelled by the
+/// user (no completion): two rows; only the new one opens its view; the
+/// old run's cost once.
+#[test]
+fn a_reused_handle_and_name_is_not_the_old_run() {
+    let mut l = Ledger::default();
+    l.history(&[message(&frame("e-old", &priced(1, "spike", 2.)))]);
+    let new = Current { call: Some("t-new".into()), key: Some("t-new".into()), secs: Some(4.), ..cur(1, "spike", Liveness::Cancelled) };
+    let g = groups(&l, std::slice::from_ref(&new));
+    let all: Vec<&Entry> = g.iter().flat_map(|g| &g.entries).collect();
+    assert_eq!(all.len(), 2, "{g:#?}");
+    let old = all.iter().find(|e| e.event == "e-old").expect("the old run");
+    assert_eq!(old.opens, None, "sa_1 is another worker now");
+    let cancelled = all.iter().find(|e| e.event.is_empty()).expect("the cancelled run");
+    assert_eq!((cancelled.live, cancelled.usage), (Liveness::Cancelled, None));
+    assert_eq!(cancelled.opens.as_ref().and_then(|o| o.call.as_deref()), Some("t-new"));
+    let sum = g.iter().fold(0., |c, g| c + g.sum.usage.cost.unwrap_or(0.));
+    assert!((sum - 2.).abs() < 1e-9);
+    // The list's worker is the old run (its completion its): that one opens.
+    let then =
+        Current { call: Some("t-old".into()), key: Some("t-old".into()), event: Some("e-old".into()), ..cur(1, "spike", Liveness::Done) };
+    let g = groups(&l, &[then]);
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0].entries[0].opens.as_ref().and_then(|o| o.call.as_deref()), Some("t-old"));
+
+    // The same from the session's list as it reads them: the history, then
+    // the rows (the new one cancelled).
+    let mut list = crate::subagents::Subagents::default();
+    let mut h = started("t-old", "subagent_start", json!({"agent": "spike", "task": "a"}), 1, "spike").to_vec();
+    h.push(message(&frame("e-old", &priced(1, "spike", 2.))));
+    h.extend(started("t-new", "subagent_start", json!({"agent": "spike", "task": "b"}), 1, "spike"));
+    list.reset(&h, false);
+    list.on_session(&rows(&[(1, "spike", "cancelled", 4.)]));
+    let mut l = Ledger::default();
+    l.history(&h);
+    let v = l.view(&list, true);
+    let all: Vec<&Entry> = v.groups.iter().flat_map(|g| &g.entries).collect();
+    assert_eq!(all.len(), 2, "{v:#?}");
+    assert_eq!(all.iter().find(|e| e.event == "e-old").and_then(|e| e.opens.as_ref()), None);
+    let cancelled = all.iter().find(|e| e.event.is_empty()).expect("listed");
+    assert_eq!(cancelled.opens.as_ref().and_then(|o| o.call.as_deref()), Some("t-new"));
+    // Its completion heard live (a reload's carry): the list knows it is that run.
+    let carry = frame("e-new", &data(1, "spike", "cancelled", 5., None, None));
+    list.on_session(&external(&carry));
+    l.live(&carry);
+    let v = l.view(&list, true);
+    let all: Vec<&Entry> = v.groups.iter().flat_map(|g| &g.entries).collect();
+    assert_eq!(all.len(), 2, "{v:#?}");
+    assert_eq!(all.iter().find(|e| e.event == "e-new").and_then(|e| e.opens.as_ref()).and_then(|o| o.call.as_deref()), Some("t-new"));
+}
+
+/// A resume of a worker the user cancelled chains to it: cancelled →
+/// resumed (running, then done) → resumed again; done → cancelled resume
+/// → resumed. One chain, its newest run its head, the cancelled run's
+/// usage unknown; by the list's calls, or by handle with none.
+#[test]
+fn a_resume_chains_through_a_cancelled_run() {
+    let u = |c| Some(usage(10, 20, 300, 40, Some(c)));
+    let handles = |g: &Group| g.entries.iter().map(|e| e.handle.clone()).collect::<Vec<_>>();
+    let mut l = Ledger::default();
+    let sa1 = Current { key: Some("t1".into()), ..cur(1, "spike", Liveness::Cancelled) };
+    let sa2 = Current { key: Some("t2".into()), resumes: Some("t1".into()), from: Some(1), ..cur(2, "spike", Liveness::Running) };
+    let g = groups(&l, &[sa1.clone(), sa2.clone()]);
+    assert_eq!(g.len(), 1, "{g:#?}");
+    assert_eq!(handles(&g[0]), ["sa_2", "sa_1"]);
+    assert_eq!((g[0].sum.running, g[0].sum.unreported), (1, 1));
+    l.live(&frame("e-2", &data(2, "spike", "completed", 60., Some("sa_1"), u(1.0))));
+    l.live(&frame("e-3", &data(3, "spike", "completed", 30., Some("sa_2"), u(0.5))));
+    let sa2 = Current { live: Liveness::Done, event: Some("e-2".into()), ..sa2 };
+    let sa3 = Current {
+        key: Some("t3".into()),
+        resumes: Some("t2".into()),
+        from: Some(2),
+        event: Some("e-3".into()),
+        ..cur(3, "spike", Liveness::Done)
+    };
+    for now in [vec![sa1.clone(), sa2, sa3], vec![sa1.clone()]] {
+        let g = groups(&l, &now);
+        assert_eq!(g.len(), 1, "{g:#?}");
+        assert_eq!(handles(&g[0]), ["sa_3", "sa_2", "sa_1"]);
+        assert_eq!((g[0].sum.runs, g[0].sum.priced, g[0].sum.unreported), (3, 2, 1));
+        assert!((g[0].sum.usage.cost.unwrap() - 1.5).abs() < 1e-9);
+        assert_eq!(g[0].entries[2].usage, None, "the cancelled run's: unknown");
+    }
+    // Done → a cancelled resume → its resume.
+    let mut l = Ledger::default();
+    l.live(&frame("e-1", &data(1, "spike", "completed", 60., None, u(1.0))));
+    l.live(&frame("e-3", &data(3, "spike", "completed", 30., Some("sa_2"), u(0.5))));
+    let sa1 = Current { key: Some("t1".into()), event: Some("e-1".into()), ..cur(1, "spike", Liveness::Done) };
+    let sa2 = Current { key: Some("t2".into()), resumes: Some("t1".into()), from: Some(1), ..cur(2, "spike", Liveness::Cancelled) };
+    let sa3 = Current {
+        key: Some("t3".into()),
+        resumes: Some("t2".into()),
+        from: Some(2),
+        event: Some("e-3".into()),
+        ..cur(3, "spike", Liveness::Done)
+    };
+    for now in [vec![sa1, sa2.clone(), sa3], vec![Current { key: None, resumes: None, ..sa2 }]] {
+        let g = groups(&l, &now);
+        assert_eq!(g.len(), 1, "{g:#?}");
+        assert_eq!(handles(&g[0]), ["sa_3", "sa_2", "sa_1"], "the cancelled run is not its head");
+        assert_eq!(g[0].entries[1].live, Liveness::Cancelled);
+        assert_eq!((g[0].sum.priced, g[0].sum.unreported), (2, 1));
+    }
+}
+
+/// A chain's line never says a part as the whole: a run not reported or
+/// running makes its cost and tokens at least, and says so; an unpriced
+/// run its cost alone (its tokens are known).
+#[test]
+fn a_chains_line_says_what_its_sum_lacks() {
+    let chain = |runs: &[Value], now: &[Current]| {
+        let mut l = Ledger::default();
+        l.history(&runs.iter().enumerate().map(|(i, d)| message(&frame(&format!("e-{i}"), d))).collect::<Vec<_>>());
+        let g = groups(&l, now);
+        assert_eq!(g.len(), 1, "{g:#?}");
+        chain_text(&g[0].sum)
+    };
+    let first = data(1, "spike", "timed_out", 5400., None, Some(usage(10, 20, 300, 40, Some(5.0))));
+    // Priced + not reported (an older daemon's completion, no usage).
+    let t = chain(&[first.clone(), data(2, "spike", "completed", 600., Some("sa_1"), None)], &[]);
+    assert_eq!(t, ChainText { cost: "≥$5.00".into(), tokens_at_least: true, missing: Some("1 not reported".into()) });
+    // Priced + unpriced: at least its cost; its tokens whole.
+    let t = chain(&[first.clone(), data(2, "spike", "completed", 600., Some("sa_1"), Some(usage(1, 2, 3, 4, None)))], &[]);
+    assert_eq!(t, ChainText { cost: "≥$5.00".into(), tokens_at_least: false, missing: None });
+    // Priced + running.
+    let t = chain(&[first.clone()], &[Current { from: Some(1), ..cur(2, "spike", Liveness::Running) }]);
+    assert_eq!(t, ChainText { cost: "≥$5.00".into(), tokens_at_least: true, missing: Some("1 running".into()) });
+    // Whole: exact.
+    let t = chain(&[first.clone(), data(2, "spike", "completed", 600., Some("sa_1"), Some(usage(1, 2, 3, 4, Some(1.))))], &[]);
+    assert_eq!(t, ChainText { cost: "$6.00".into(), tokens_at_least: false, missing: None });
+    // Nothing reported: no sum at all.
+    let t = chain(&[data(1, "a", "failed", 1., None, None), data(2, "a", "completed", 1., Some("sa_1"), None)], &[]);
+    assert_eq!(t, ChainText { cost: "—".into(), tokens_at_least: false, missing: Some("2 not reported".into()) });
+    // Unpriced and not reported: unpriced, its tokens at least.
+    let t =
+        chain(&[data(1, "a", "completed", 1., None, Some(usage(1, 2, 3, 4, None))), data(2, "a", "failed", 1., Some("sa_1"), None)], &[]);
+    assert_eq!(t, ChainText { cost: "unpriced".into(), tokens_at_least: true, missing: Some("1 not reported".into()) });
+}
+
+/// The folds: four groups, then a page each `+N more`; an opened chain
+/// shows its runs a page at a time.
+#[test]
+fn the_folds_show_a_page_at_a_time() {
+    let mut ui = Ui::default();
+    assert_eq!((ui.shown(3), ui.shown(1_000)), (3, SHOWN));
+    ui.more = 2;
+    assert_eq!(ui.shown(1_000), SHOWN + 2 * PAGE);
+    assert_eq!(ui.links("k", 1_000), None, "folded");
+    ui.open.insert("k".into(), 1);
+    assert_eq!((ui.links("k", 1_000), ui.links("k", 3)), (Some(LINKS), Some(3)));
 }

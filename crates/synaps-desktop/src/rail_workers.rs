@@ -35,11 +35,15 @@
 //! are not in it: those this window heard are kept while it shows the
 //! session; others are not counted.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 use synaps_client::events::ExternalEvent;
 
 use crate::stats::{Tokens, compact};
-use crate::subagents::Liveness;
+use crate::subagents::{Liveness, Subagents};
 
 /// What one run used (`WorkerUsage`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -192,15 +196,21 @@ impl Usage {
     }
 }
 
-/// The runs of the session on view, as heard.
+/// The runs of the session on view, as heard, and their sum.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Ledger {
     runs: Vec<Run>,
+    /// Each run's place in `runs`, by what it is (handle, id, event).
+    at: HashMap<(String, u64, String), usize>,
     next: u64,
     rev: u64,
     /// The workers the session's list had when the conversation was
-    /// cleared: theirs, not this one's.
-    cleared: std::collections::HashSet<u64>,
+    /// cleared ([`ident`]): theirs, not this one's.
+    cleared: HashSet<String>,
+    /// Every run's, kept as they are heard.
+    total: Sum,
+    /// The section as last built ([`Ledger::view`]).
+    memo: RefCell<Memo>,
 }
 
 impl Ledger {
@@ -247,7 +257,9 @@ impl Ledger {
 
     /// A run heard: new, or what the one heard before lacked.
     fn add(&mut self, r: Run) {
-        if let Some(have) = self.runs.iter_mut().find(|h| h.handle == r.handle && h.id == r.id && h.event == r.event) {
+        let key = (r.handle.clone(), r.id, r.event.clone());
+        if let Some(&i) = self.at.get(&key) {
+            let have = &mut self.runs[i];
             let before = have.clone();
             have.usage = have.usage.or(r.usage);
             have.secs = have.secs.or(r.secs);
@@ -259,19 +271,28 @@ impl Ledger {
             }
             have.live |= r.live;
             if *have != before {
+                // Rare (a cut form, then its frame): summed again.
+                if (have.usage, have.secs) != (before.usage, before.secs) {
+                    self.total = Sum::of(self.runs.iter().map(|r| (r.usage.as_ref(), r.secs, false)));
+                }
                 self.rev += 1;
             }
             return;
         }
+        self.total.add(r.usage.as_ref(), r.secs, false);
+        self.at.insert(key, self.runs.len());
         self.runs.push(Run { order: self.next, ..r });
         self.next += 1;
         self.rev += 1;
     }
 
     /// Another conversation (`/clear`, `/resume`); `known`: the workers the
-    /// session's list has now (those that ended are the last one's).
-    pub(crate) fn clear(&mut self, known: impl IntoIterator<Item = u64>) {
+    /// session's list has now ([`ident`]: those that ended are the last
+    /// one's).
+    pub(crate) fn clear(&mut self, known: impl IntoIterator<Item = String>) {
         self.runs.clear();
+        self.at.clear();
+        self.total = Sum::default();
         self.cleared.extend(known);
         self.rev += 1;
     }
@@ -288,12 +309,38 @@ impl Ledger {
 
     /// Every run's sum.
     pub(crate) fn sum(&self) -> Sum {
-        let mut s = Sum::default();
-        for r in &self.runs {
-            s.add(r.usage.as_ref(), r.secs, false);
-        }
-        s
+        self.total
     }
+
+    /// The section: built again only when the runs or the session's list
+    /// changed (a running worker's time alone is no change: it is read as
+    /// drawn, [`Subagents::elapsed`]); a redraw reads what was built.
+    pub(crate) fn view(&self, subagents: &Subagents, attached: bool) -> Arc<View> {
+        let mut m = self.memo.borrow_mut();
+        m.looks += 1;
+        m.builds += 1;
+        m.view = Arc::new(View::of(self, &current(subagents, attached)));
+        m.key = Some((self.rev, subagents.revision(), attached));
+        m.view.clone()
+    }
+
+    /// How often [`Ledger::view`] looked at the session's list, and built.
+    #[cfg(test)]
+    pub(crate) fn memo_counts(&self) -> (u64, u64) {
+        let m = self.memo.borrow();
+        (m.looks, m.builds)
+    }
+}
+
+/// What [`Ledger::view`] built, and of what.
+#[derive(Clone, Debug, Default)]
+struct Memo {
+    /// The ledger's revision, the session's list's, attached.
+    key: Option<(u64, u64, bool)>,
+    now: Vec<Current>,
+    view: Arc<View>,
+    looks: u64,
+    builds: u64,
 }
 
 /// Runs summed: tokens of every run that reported usage, the cost of the
@@ -309,11 +356,19 @@ pub(crate) struct Sum {
     pub(crate) running: usize,
     /// `cost`: the priced runs' (`None`: none priced).
     pub(crate) usage: Usage,
-    /// Seconds, of the runs that said.
+    /// Seconds, of the ended runs that said.
     pub(crate) secs: f64,
 }
 
 impl Sum {
+    fn of<'a>(runs: impl IntoIterator<Item = (Option<&'a Usage>, Option<f64>, bool)>) -> Self {
+        let mut s = Sum::default();
+        for (u, secs, running) in runs {
+            s.add(u, secs, running);
+        }
+        s
+    }
+
     fn add(&mut self, u: Option<&Usage>, secs: Option<f64>, running: bool) {
         self.runs += 1;
         match u {
@@ -335,27 +390,44 @@ impl Sum {
             None if running => self.running += 1,
             None => self.unreported += 1,
         }
-        self.secs += secs.unwrap_or(0.);
+        if !running {
+            self.secs += secs.unwrap_or(0.);
+        }
     }
 }
 
-/// A worker as the session's list knows it now ([`crate::subagents::Subagents::live`]):
-/// a background one (`sa_N`).
+/// A worker as the session's list knows it now ([`Subagents::background`]).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Current {
     pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) live: Liveness,
+    /// Ended: how long it ran. Running: `None` from the list (its time is
+    /// read as drawn).
     pub(crate) secs: Option<f64>,
     /// The worker it resumes (`sa_N`'s N).
     pub(crate) from: Option<u64>,
+    /// Its call's tool id, when the call's own result named it.
     pub(crate) call: Option<gpui_kit::SharedString>,
+    /// Its call's tool id (`None`: a worker no call claimed): which worker
+    /// it is, whatever its id (a cold-started daemon numbers from 1 again).
+    pub(crate) key: Option<String>,
+    /// A resume's: the call whose worker it continues, as the list had it
+    /// when the resume came.
+    pub(crate) resumes: Option<String>,
+    /// Its completion's event id, once heard: the run it is.
+    pub(crate) event: Option<String>,
 }
 
 impl Current {
     fn running(&self) -> bool {
         matches!(self.live, Liveness::Started | Liveness::Running | Liveness::Cancelling | Liveness::LastSeen)
     }
+}
+
+/// Which worker: its call's tool id, else its handle (no call claimed it).
+pub(crate) fn ident(key: Option<&str>, id: u64) -> String {
+    key.map_or_else(|| format!("sa_{id}"), str::to_string)
 }
 
 /// A row of the section.
@@ -369,9 +441,25 @@ pub(crate) struct Entry {
     pub(crate) live: Liveness,
     pub(crate) secs: Option<f64>,
     pub(crate) usage: Option<Usage>,
+    /// Running: its usage comes with its end, its time is the list's.
+    pub(crate) running: bool,
     /// The worker the session's list has under its id now, when it is this
-    /// run: its view can be opened.
-    pub(crate) current: Option<Current>,
+    /// run: its view opens.
+    pub(crate) opens: Option<Opens>,
+}
+
+/// The worker whose view a row opens.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Opens {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) call: Option<gpui_kit::SharedString>,
+}
+
+impl Opens {
+    fn of(c: &Current) -> Self {
+        Opens { id: c.id, name: c.name.clone(), call: c.call.clone() }
+    }
 }
 
 /// A worker's runs, chained by `resumed_from`, newest first; one run alone
@@ -380,22 +468,42 @@ pub(crate) struct Entry {
 pub(crate) struct Group {
     pub(crate) entries: Vec<Entry>,
     pub(crate) sum: Sum,
+    /// Its fold's key: its first run's, which a resume keeps.
+    pub(crate) key: String,
+    /// Its running workers' ids (their time is read as drawn).
+    pub(crate) running: Vec<u64>,
+}
+
+/// The section, built: its groups, how many rows and how many run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct View {
+    pub(crate) groups: Vec<Group>,
+    pub(crate) runs: usize,
+    pub(crate) running: usize,
+}
+
+impl View {
+    fn of(ledger: &Ledger, now: &[Current]) -> Self {
+        let groups = groups(ledger, now);
+        let (runs, running) = groups.iter().fold((0, 0), |(n, r), g| (n + g.entries.len(), r + g.sum.running));
+        View { groups, runs, running }
+    }
 }
 
 /// The section's groups, newest first: the ledger's runs, and the workers
 /// the session's list has that no run stands for: running, and cancelled
-/// (a cancel sends no completion). A running worker whose completion was
-/// heard live is that run already (its rows lag it). One that ended
-/// otherwise is its completion's run, or out of the ledger's reach (a
-/// compaction, another conversation): not listed as if it said nothing.
+/// by the user (no completion comes). A worker is the run whose completion
+/// it heard (its event): never by its handle or name, which a cold-started
+/// daemon gives another. One that ended otherwise is its completion's run,
+/// or out of the ledger's reach (a compaction, another conversation): not
+/// listed as if it said nothing. Linear in the runs and workers, bar the
+/// groups' sort.
 pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
     let runs = ledger.runs();
-    // (entry, rank): running first, then ended with no run, then the runs
-    // by when they were heard; each newest first.
     let mut all: Vec<(Entry, (u8, u64))> = Vec::new();
     for r in runs {
         let newest = !runs.iter().any(|o| o.handle == r.handle && o.order > r.order);
-        let current = now.iter().find(|c| newest && c.id == r.id && !c.running() && c.name == r.name).cloned();
+        let current = now.iter().find(|c| newest && c.id == r.id && !c.running() && c.name == r.name);
         let e = Entry {
             handle: r.handle.clone(),
             id: r.id,
@@ -404,7 +512,8 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
             live: r.end.liveness(),
             secs: r.secs,
             usage: r.usage,
-            current,
+            running: false,
+            opens: current.map(Opens::of),
         };
         all.push((e, (0, r.order)));
     }
@@ -413,7 +522,9 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
         let stands = if c.running() {
             runs.iter().any(|r| r.handle == handle && r.live)
         } else {
-            c.live != Liveness::Cancelled || ledger.cleared.contains(&c.id) || runs.iter().any(|r| r.handle == handle && r.name == c.name)
+            c.live != Liveness::Cancelled
+                || ledger.cleared.contains(&ident(c.key.as_deref(), c.id))
+                || runs.iter().any(|r| r.handle == handle && r.name == c.name)
         };
         if stands {
             continue;
@@ -426,11 +537,11 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
             live: c.live,
             secs: c.secs,
             usage: None,
-            current: Some(c.clone()),
+            running: c.running(),
+            opens: Some(Opens::of(c)),
         };
         all.push((e, (if c.running() { 2 } else { 1 }, c.id)));
     }
-    // Chains: each entry to the run it continues.
     let n = all.len();
     let mut up: Vec<usize> = (0..n).collect();
     fn root(up: &mut [usize], mut i: usize) -> usize {
@@ -448,14 +559,14 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
             let r = &runs[i];
             r.resumed_from.as_deref().and_then(|h| latest(h, Some(r.order)).or_else(|| latest(h, None).filter(|&j| j != i)))
         } else {
-            all[i].0.current.as_ref().and_then(|c| c.from).and_then(|f| latest(&format!("sa_{f}"), None))
+            now.iter().find(|c| c.id == all[i].0.id).and_then(|c| c.from).and_then(|f| latest(&format!("sa_{f}"), None))
         };
         if let Some(j) = from {
             let (a, b) = (root(&mut up, i), root(&mut up, j));
             up[a] = b;
         }
     }
-    let mut by_root: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    let mut by_root: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..n {
         let r = root(&mut up, i);
         by_root.entry(r).or_default().push(i);
@@ -464,13 +575,12 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
         .into_values()
         .map(|mut members| {
             members.sort_by_key(|&i| std::cmp::Reverse(all[i].1));
-            let mut sum = Sum::default();
-            for &i in &members {
-                let e = &all[i].0;
-                sum.add(e.usage.as_ref(), e.secs, e.usage.is_none() && e.current.as_ref().is_some_and(Current::running));
-            }
+            let sum = Sum::of(members.iter().map(|&i| (all[i].0.usage.as_ref(), all[i].0.secs, all[i].0.running)));
+            let running: Vec<u64> = members.iter().filter(|&&i| all[i].0.running).map(|&i| all[i].0.id).collect();
+            let last = &all[*members.last().expect("a run")].0;
+            let key = format!("{}:{}", last.handle, last.event);
             let rank = all[members[0]].1;
-            (rank, Group { entries: members.into_iter().map(|i| all[i].0.clone()).collect(), sum })
+            (rank, Group { entries: members.into_iter().map(|i| all[i].0.clone()).collect(), sum, key, running })
         })
         .collect();
     out.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
@@ -541,40 +651,77 @@ pub(crate) fn time_text(secs: Option<f64>) -> String {
 
 // ── the section ──────────────────────────────────────────────────────────
 
-/// Groups shown before `+N more`.
+/// A chain's line: its cost, whether its tokens are a lower bound, and
+/// what its sum lacks.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChainText {
+    /// `≥$7.50`: at least (a run in it unpriced, not reported, running).
+    pub(crate) cost: String,
+    /// Its tokens are its reported runs' (one not reported or running).
+    pub(crate) tokens_at_least: bool,
+    /// `1 not reported · 1 running`: the runs its sum lacks.
+    pub(crate) missing: Option<String>,
+}
+
+/// What a chain's line says of its sum: never a part as if the whole.
+pub(crate) fn chain_text(s: &Sum) -> ChainText {
+    let reported = s.priced + s.unpriced > 0;
+    let cost = cost_text(reported.then_some(&s.usage));
+    let cost = if s.priced > 0 && s.unpriced > 0 { format!("≥{cost}") } else { cost };
+    ChainText { cost, tokens_at_least: false, missing: None }
+}
+
+/// Groups shown before `+N more`; each `+N more` shows [`PAGE`] more.
 pub(crate) const SHOWN: usize = 4;
+pub(crate) const PAGE: usize = 20;
+/// An opened chain's runs shown, and each of its `+N more` more.
+pub(crate) const LINKS: usize = 10;
 /// Under the section's title: what its runs are.
 pub(crate) const SCOPE: &str = "background runs in this conversation; any compacted away unseen aren't counted";
 const UNPRICED_NOTE: &str = "unpriced: no list price for its model; its tokens are in the totals, its cost is not";
 const UNREPORTED_NOTE: &str = "—: usage not reported (a cancel, a reload, an older daemon)";
+const AT_LEAST_NOTE: &str = "≥: a chain's sum so far: its runs unpriced, not reported or running aren't in it";
 
-/// The section's folds: every group, and each chain opened. In memory only.
+/// The section's folds: the pages shown past the first groups, and each
+/// chain opened (its pages). In memory only.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Ui {
-    pub(crate) all: bool,
-    pub(crate) open: std::collections::HashSet<String>,
+    pub(crate) more: usize,
+    pub(crate) open: HashMap<String, usize>,
 }
 
-/// A chain's key for its fold: its first run's, which a resume keeps.
-pub(crate) fn chain_key(g: &Group) -> String {
-    let e = g.entries.last().expect("a group has a run");
-    format!("{}:{}", e.handle, e.event)
+impl Ui {
+    /// How many of `n` groups are shown.
+    pub(crate) fn shown(&self, n: usize) -> usize {
+        if self.more > 0 { n } else { n.min(SHOWN) }
+    }
+
+    /// How many runs of chain `key` (of `n`) are shown: `None`, folded.
+    pub(crate) fn links(&self, key: &str, n: usize) -> Option<usize> {
+        self.open.get(key).map(|_| n)
+    }
 }
 
 /// The workers the session's list has now, as the section takes them: the
-/// background ones (the blocking `subagent`'s usage is the session's own).
-pub(crate) fn current(subagents: &crate::subagents::Subagents, attached: bool) -> Vec<Current> {
+/// background ones (the blocking `subagent`'s usage is the session's own),
+/// a running one's time left to the drawing.
+pub(crate) fn current(subagents: &Subagents, attached: bool) -> Vec<Current> {
     subagents
-        .live()
-        .into_iter()
-        .filter(|l| l.watchable)
-        .map(|l| Current {
-            id: l.id,
-            live: crate::glyph::steady(Liveness::of(Some(l.status), attached, true), l.demoted),
-            secs: l.elapsed,
-            from: subagents.resumes(l.id),
-            name: l.name,
-            call: l.call,
+        .background()
+        .map(|b| {
+            let live = crate::glyph::steady(Liveness::of(Some(b.status), attached, true), b.demoted);
+            let running = matches!(live, Liveness::Started | Liveness::Running | Liveness::Cancelling | Liveness::LastSeen);
+            Current {
+                id: b.id,
+                name: b.name.to_string(),
+                live,
+                secs: b.elapsed.filter(|_| !running),
+                from: b.from,
+                call: b.call.cloned(),
+                key: b.key.map(|k| k.to_string()),
+                resumes: b.resumes.map(str::to_string),
+                event: b.event.map(str::to_string),
+            }
         })
         .collect()
 }
@@ -594,13 +741,12 @@ mod draw {
     use crate::wtabs::Who;
 
     impl AppView {
-        /// WORKERS (`sec`: the section's frame, its rule and padding).
+        /// WORKERS (`sec`: the section's frame, its rule and padding): what
+        /// [`Ledger::view`] built, the groups shown and no more.
         pub(crate) fn render_workers(&self, sec: Div, width: f32, attached: bool, p: &Palette, frame: &Palette, cx: &Context<Self>) -> Div {
             let s = &self.model.lives[self.panes.cur.live].stats;
-            let now = current(&s.subagents, attached);
-            let groups = groups(&s.workers, &now);
-            let runs: usize = groups.iter().map(|g| g.sum.runs).sum();
-            let running: usize = groups.iter().map(|g| g.sum.running).sum();
+            let view = s.workers.view(&s.subagents, attached);
+            let (runs, running) = (view.runs, view.running);
             crate::rail_stats::facts::begin("workers");
             // `3 runs`, and how many run when it fits beside the title.
             let lead = (runs > 0).then(|| {
@@ -615,6 +761,7 @@ mod draw {
                 mono(t, size::META, p.dim_ch).flex_none().debug_selector(move || sel.clone())
             });
             let mut sec = sec.debug_selector(|| "right-workers".into()).child(st::head(label::WORKERS, lead, p));
+            let groups = &view.groups;
             if groups.is_empty() {
                 return sec.child(
                     div()
@@ -627,63 +774,113 @@ mod draw {
             }
             sec = sec.child(mono(SCOPE, 12., p.dim_ch).whitespace_normal().mt(px(6.)).mb(px(4.)));
             let ui = &self.workers_ui;
-            let shown = if ui.all { groups.len() } else { groups.len().min(SHOWN) };
-            for g in &groups[..shown] {
-                sec = sec.child(self.render_group(g, ui.open.contains(&chain_key(g)), p, frame, cx));
+            let shown = &groups[..ui.shown(groups.len())];
+            for g in shown {
+                sec = sec.child(self.render_group(g, ui.links(&g.key, g.entries.len()), &s.subagents, p, frame, cx));
             }
-            let hidden: usize = groups[shown..].iter().map(|g| g.entries.len()).sum();
-            if groups.len() > SHOWN {
-                let (t, sel) = if ui.all {
-                    ("fewer".to_string(), "workers-fewer".to_string())
-                } else {
-                    (format!("+{hidden} more"), format!("workers-more {hidden}"))
-                };
-                sec = sec.child(
+            let hidden = runs - shown.iter().map(|g| g.entries.len()).sum::<usize>();
+            if hidden > 0 || ui.more > 0 {
+                let button = |id: &'static str, t: String, sel: String| {
                     h_flex()
-                        .id("workers-more")
-                        .mt(px(6.))
+                        .id(id)
                         .h(px(22.))
+                        .px(px(2.))
                         .items_center()
                         .cursor_pointer()
                         .debug_selector(move || sel.clone())
                         .child(mono(t, size::META, p.dim_ch))
                         .hover(|d| d.bg(frame.raised))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workers_ui.all = !this.workers_ui.all;
-                            cx.notify();
-                        })),
+                };
+                sec = sec.child(
+                    h_flex()
+                        .mt(px(6.))
+                        .gap(px(12.))
+                        .when(hidden > 0, |d| {
+                            d.child(button("workers-more", format!("+{hidden} more"), format!("workers-more {hidden}")).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.workers_ui.more += 1;
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .when(ui.more > 0, |d| {
+                            d.child(button("workers-fewer", "fewer".into(), "workers-fewer".into()).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.workers_ui.more = 0;
+                                    cx.notify();
+                                },
+                            )))
+                        }),
                 );
             }
             // The notes say what the rows shown say.
-            let sum = groups[..shown].iter().fold((0, 0), |(u, n), g| (u + g.sum.unpriced, n + g.sum.unreported));
-            if sum.0 > 0 {
+            let (mut unpriced, mut unreported, mut at_least) = (0, 0, false);
+            for g in shown {
+                unpriced += g.sum.unpriced;
+                unreported += g.sum.unreported;
+                at_least |= g.entries.len() > 1 && {
+                    let t = chain_text(&g.sum);
+                    t.cost.starts_with('≥') || t.tokens_at_least
+                };
+            }
+            if unpriced > 0 {
                 sec = sec.child(st::note(UNPRICED_NOTE, p.dim_ch).mt(px(8.)).debug_selector(|| "workers-note unpriced".into()));
             }
-            if sum.1 > 0 {
+            if unreported > 0 {
                 sec = sec.child(st::note(UNREPORTED_NOTE, p.dim_ch).mt(px(4.)).debug_selector(|| "workers-note unreported".into()));
+            }
+            if at_least {
+                sec = sec.child(st::note(AT_LEAST_NOTE, p.dim_ch).mt(px(4.)).debug_selector(|| "workers-note at-least".into()));
             }
             sec
         }
 
         /// A run alone, or a chain: its newest run's state and name, its
-        /// runs' sum, and (opened) each run under it.
-        fn render_group(&self, g: &Group, open: bool, p: &Palette, frame: &Palette, cx: &Context<Self>) -> AnyElement {
+        /// runs' sum, and (opened: `links` of its runs) each run under it.
+        fn render_group(
+            &self,
+            g: &Group,
+            links: Option<usize>,
+            list: &Subagents,
+            p: &Palette,
+            frame: &Palette,
+            cx: &Context<Self>,
+        ) -> AnyElement {
             let head = &g.entries[0];
             if g.entries.len() == 1 {
-                return self.render_run(head, As::Run, p, frame, cx);
+                return self.render_run(head, As::Run, list, p, frame, cx);
             }
-            let key = chain_key(g);
             let n = g.entries.len();
-            // The chain's line: its sum; with an unpriced run in it, its
-            // priced runs' at least (`≥`), or unpriced if none is priced.
-            let chain = Chain { runs: n, open, key: key.clone(), at_least: g.sum.unpriced > 0 && g.sum.priced > 0 };
+            // The chain's line: its sum, said as what it is (`≥`, what it
+            // lacks); its running runs' time as drawn.
+            let text = chain_text(&g.sum);
             let usage = (g.sum.priced + g.sum.unpriced > 0).then_some(g.sum.usage);
-            let total = Entry { secs: Some(g.sum.secs), usage, ..head.clone() };
-            let mut col = v_flex().child(self.render_run(&total, As::Chain(chain), p, frame, cx));
-            if open {
+            let secs = g.sum.secs + g.running.iter().filter_map(|&id| list.elapsed(id)).sum::<f64>();
+            let total = Entry { secs: Some(secs), usage, running: false, ..head.clone() };
+            let chain = Chain { runs: n, open: links.is_some(), key: g.key.clone(), text };
+            let mut col = v_flex().child(self.render_run(&total, As::Chain(chain), list, p, frame, cx));
+            if let Some(k) = links {
                 let mut runs = v_flex().ml(px(4.)).pl(px(12.)).border_l_1().border_color(frame.hair);
-                for e in &g.entries {
-                    runs = runs.child(self.render_run(e, As::Link, p, frame, cx));
+                for e in &g.entries[..k] {
+                    runs = runs.child(self.render_run(e, As::Link, list, p, frame, cx));
+                }
+                if k < n {
+                    let (rest, key) = (n - k, g.key.clone());
+                    let sel = format!("workers-links-more {} {rest}", g.key);
+                    runs = runs.child(
+                        h_flex()
+                            .id(SharedString::from(format!("workers-links-more-{}", g.key)))
+                            .h(px(22.))
+                            .items_center()
+                            .cursor_pointer()
+                            .debug_selector(move || sel.clone())
+                            .child(mono(format!("+{rest} more"), size::META, p.dim_ch))
+                            .hover(|d| d.bg(frame.raised))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                *this.workers_ui.open.entry(key.clone()).or_insert(1) += 1;
+                                cx.notify();
+                            })),
+                    );
                 }
                 col = col.child(runs);
             }
@@ -693,7 +890,7 @@ mod draw {
         /// A run's two lines: its state, name, time and cost; its state's
         /// word and its tokens. One the session's list has now opens its
         /// view.
-        fn render_run(&self, e: &Entry, shape: As, p: &Palette, frame: &Palette, cx: &Context<Self>) -> AnyElement {
+        fn render_run(&self, e: &Entry, shape: As, list: &Subagents, p: &Palette, frame: &Palette, cx: &Context<Self>) -> AnyElement {
             // A chain's run is named by its handle: its name is the chain's.
             let shown = if matches!(shape, As::Link) { e.handle.clone() } else { e.name.clone() };
             let chain = match shape {
@@ -702,10 +899,9 @@ mod draw {
             };
             let (g, _, word, family) = glyph::worker(e.live);
             let (word_c, mark) = glyph::ink(family, Ground::Chrome, p);
-            let cost = cost_text(e.usage.as_ref());
-            let cost = if chain.as_ref().is_some_and(|c| c.at_least) { format!("≥{cost}") } else { cost };
+            let cost = chain.as_ref().map_or_else(|| cost_text(e.usage.as_ref()), |c| c.text.cost.clone());
             let priced = e.usage.is_some_and(|u| u.cost.is_some());
-            let time = time_text(e.secs);
+            let time = time_text(if e.running { list.elapsed(e.id).or(e.secs) } else { e.secs });
             let what = if chain.is_some() { "workers-chain" } else { "workers-run" };
             let sel = format!("{what} {} {} {word} {time} {cost}", e.handle, e.name);
             let line = h_flex()
@@ -738,15 +934,24 @@ mod draw {
                 .flex_wrap()
                 .gap_x(px(10.))
                 .child(mono(word, size::META, word_c).flex_none());
-            let facts = match (&e.usage, e.current.as_ref().is_some_and(Current::running)) {
+            // A chain's tokens: its reported runs' (`≥` when one is not).
+            let at_least = chain.as_ref().is_some_and(|c| c.text.tokens_at_least);
+            let missing = chain.as_ref().and_then(|c| c.text.missing.clone().map(|m| (m, c.key.clone())));
+            let facts = match (&e.usage, e.running) {
                 (Some(u), _) => facts.children(token_facts(Some(u)).into_iter().map(|(k, v)| {
+                    let v = if at_least { format!("≥{v}") } else { v };
                     h_flex().flex_none().gap(px(4.)).child(mono(k, size::META, p.dim_ch)).child(mono(v, size::META, p.prose_ch))
                 })),
+                _ if missing.is_some() => facts,
                 (None, true) => facts.child(mono("usage when it ends", size::META, p.dim_ch).flex_none()),
                 (None, false) => facts.child(mono("usage not reported", size::META, p.dim_ch).flex_none()),
             };
+            let facts = facts.when_some(missing, |d, (m, key)| {
+                let sel = format!("workers-missing {key} {m}");
+                d.child(mono(m, size::META, p.dim_ch).flex_none().debug_selector(move || sel.clone()))
+            });
             let row = v_flex().w_full().py(px(3.)).debug_selector(move || sel.clone()).child(line).child(facts);
-            let who = e.current.as_ref().map(|c| Who::new(c.id, c.name.clone(), c.call.clone()));
+            let who = e.opens.as_ref().map(|o| Who::new(o.id, o.name.clone(), o.call.clone()));
             let id = SharedString::from(format!("{what}-{}-{}", e.id, e.event));
             match (chain, who) {
                 // A chain's line opens and folds it; its runs open their views.
@@ -755,8 +960,8 @@ mod draw {
                     .cursor_pointer()
                     .hover(|d| d.bg(frame.raised))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.workers_ui.open.remove(&c.key) {
-                            this.workers_ui.open.insert(c.key.clone());
+                        if this.workers_ui.open.remove(&c.key).is_none() {
+                            this.workers_ui.open.insert(c.key.clone(), 1);
                         }
                         cx.notify();
                     }))
@@ -781,13 +986,13 @@ mod draw {
         Link,
     }
 
-    /// A chain's line: how many runs, opened, its fold's key, and whether
-    /// its cost is its priced runs' only.
+    /// A chain's line: how many runs, opened, its fold's key, and what its
+    /// sum says.
     struct Chain {
         runs: usize,
         open: bool,
         key: String,
-        at_least: bool,
+        text: ChainText,
     }
 }
 

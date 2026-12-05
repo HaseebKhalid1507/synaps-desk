@@ -125,9 +125,11 @@ fn started(n: u64, name: &str) -> [Value; 2] {
 fn history(cx: &mut HeadlessAppContext, w: AnyWindowHandle, view: &Entity<AppView>, messages: Vec<Value>, running: &[(u64, &str, f64)]) {
     view.update(cx, |v, cx| {
         // Each still its own session's workers: the tray's list keeps a
-        // running worker across a re-attach of the same session.
+        // running worker across a re-attach of the same session, the
+        // ledger its runs across one of the same conversation.
         let live = v.panes.cur.live;
         v.model.lives[live].stats.subagents = Default::default();
+        v.model.lives[live].stats.workers = Default::default();
         let l = &v.model.lives[live];
         let (seq, sid) = (l.attachment().expect("attached"), l.active.as_ref().expect("a session").session_id.clone());
         let mut evs = crate::demo::attach(&sid, seq);
@@ -225,13 +227,13 @@ fn rail_workers_stills() {
         history(&mut cx, w, &view, h, &r);
         // The spike chain opened.
         view.update(&mut cx, |v, cx| {
-            v.workers_ui.open.insert("sa_2:e-2".into());
+            v.workers_ui.open.insert("sa_2:e-2".into(), 1);
             cx.notify();
         });
         to_session(&mut cx, w, &view);
         shot(&mut cx, w, &format!("workers-12-{name}"));
         view.update(&mut cx, |v, cx| {
-            v.workers_ui.all = true;
+            v.workers_ui.more = 1;
             v.bars.right.scroll.set_offset(point(px(0.), px(-100_000.)));
             cx.notify();
         });

@@ -236,6 +236,9 @@ pub struct Worker {
     demoted: bool,
     /// When `elapsed` arrived, if it arrived while it ran (a row).
     reported: Option<Instant>,
+    /// Its completion event's id, once heard (its history form's, its live
+    /// frame's): which run it is (the right panel's Workers).
+    pub event: Option<String>,
 }
 
 /// A running worker's clock: the elapsed time the daemon last reported and
@@ -388,6 +391,9 @@ impl Worker {
         }
         self.started = self.started.or(o.started);
         self.tools = self.tools.or(o.tools);
+        if self.event.is_none() {
+            self.event = o.event;
+        }
         if self.elapsed.is_none() {
             self.elapsed = o.elapsed;
             self.reported = o.reported;
@@ -567,6 +573,9 @@ struct Call {
     answered: bool,
     /// A resume's: the ended worker it continues (`sa_N`'s N).
     from: Option<u64>,
+    /// A resume's: the call whose worker that was when this call came (the
+    /// newest that had the id): which run it continues.
+    resumes: Option<String>,
     /// Its worker is the one its own result named, not a match: no other
     /// call ever takes it.
     named: bool,
@@ -598,6 +607,7 @@ impl Call {
             arg: arg.into(),
             model: s("model").map(str::trim).unwrap_or("").to_string(),
             from: (kind == Kind::Resume).then(|| s("handle_id").and_then(handle_id)).flatten(),
+            resumes: None,
             w: Worker::default(),
             label,
             answered: false,
@@ -808,6 +818,27 @@ pub struct Live {
     pub demoted: bool,
 }
 
+/// A background worker as the right panel's Workers take it
+/// ([`Subagents::background`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Background<'a> {
+    pub id: u64,
+    /// Its call's tool id (`None`: a worker no call claimed).
+    pub key: Option<&'a SharedString>,
+    /// Its call's tool id, when the call's own result named it.
+    pub call: Option<&'a SharedString>,
+    pub name: &'a str,
+    pub status: Status,
+    pub elapsed: Option<f64>,
+    pub demoted: bool,
+    /// A resume's: the worker it continues (`sa_N`'s N), and the call that
+    /// worker was under ([`Call::resumes`]).
+    pub from: Option<u64>,
+    pub resumes: Option<&'a str>,
+    /// Its completion's event id, once heard.
+    pub event: Option<&'a str>,
+}
+
 /// A running worker's step as the tray says it (the TUI's `step()`):
 /// `⚙ bash (tool #3)` is `bash`, a start or a bare `running` is
 /// `starting…`, any thinking is `thinking…`.
@@ -961,10 +992,50 @@ impl Subagents {
         }
     }
 
-    /// The worker that worker `id` resumes (its `subagent_resume`'s
-    /// `handle_id`), if it is a resume's (the newest call's that has it).
-    pub fn resumes(&self, id: u64) -> Option<u64> {
-        self.calls.get(self.by_id.get(&id)?)?.from
+    /// The background workers, as the right panel's Workers take them:
+    /// each id's newest call's (as [`Subagents::live`] lists them), in the
+    /// order the calls came, then those no call claimed; no lines built.
+    pub fn background(&self) -> impl Iterator<Item = Background<'_>> {
+        let calls = self.order.iter().filter_map(move |t| {
+            let c = self.calls.get(t)?;
+            let id = c.w.id.filter(|n| c.kind != Kind::Oneshot && self.by_id.get(n) == Some(t))?;
+            Some(Background {
+                id,
+                key: Some(&c.tool_id),
+                call: c.named.then_some(&c.tool_id),
+                name: if c.w.name.is_empty() { &c.label } else { &c.w.name },
+                status: c.w.status?,
+                elapsed: c.w.elapsed,
+                demoted: c.w.demoted,
+                from: c.from,
+                resumes: c.resumes.as_deref(),
+                event: c.w.event.as_deref(),
+            })
+        });
+        let mut orphans: Vec<(&u64, &Worker)> = self.orphans.iter().filter(|(n, _)| !self.by_id.contains_key(n)).collect();
+        orphans.sort_by_key(|(n, _)| **n);
+        calls.chain(orphans.into_iter().filter_map(|(&id, w)| {
+            Some(Background {
+                id,
+                key: None,
+                call: None,
+                name: if w.name.is_empty() { "subagent" } else { w.name.as_str() },
+                status: w.status?,
+                elapsed: w.elapsed,
+                demoted: w.demoted,
+                from: None,
+                resumes: None,
+                event: w.event.as_deref(),
+            })
+        }))
+    }
+
+    /// Worker `id`'s time as last reported (the newest call's that has it).
+    pub fn elapsed(&self, id: u64) -> Option<f64> {
+        match self.by_id.get(&id).and_then(|t| self.calls.get(t)) {
+            Some(c) => c.w.elapsed,
+            None => self.orphans.get(&id)?.elapsed,
+        }
     }
 
     /// What is known of worker `id` (the newest call's that has it).
@@ -1142,6 +1213,12 @@ impl Subagents {
                 }
                 _ => {}
             },
+            // A completion heard live: which run its worker is.
+            SessionEvent::External { event } => {
+                if let Some(r) = crate::rail_workers::completion(event) {
+                    self.heard_end(r.id, &event.id);
+                }
+            }
             SessionEvent::SubagentRows { rows } => {
                 self.heard = true;
                 for r in rows {
@@ -1164,7 +1241,9 @@ impl Subagents {
                 Some(if c.w.name.is_empty() { c.label.clone() } else { c.w.name.clone() })
             })
             .flatten();
-        self.calls.insert(id.to_string(), Call::new(id, name, input, prior));
+        let mut c = Call::new(id, name, input, prior);
+        c.resumes = c.from.and_then(|n| self.by_id.get(&n)).cloned();
+        self.calls.insert(id.to_string(), c);
         self.order.push(id.to_string());
     }
 
@@ -1267,7 +1346,12 @@ impl Subagents {
                 continue;
             }
             let Some(c) = completion(body) else { continue };
+            // The form writes its id first.
+            let event = tag.strip_prefix("id=\"").and_then(|r| r.split_once('"')).map(|(id, _)| id.to_string());
             self.update(c.n, |w| {
+                if event.is_some() {
+                    w.event.clone_from(&event);
+                }
                 if w.open(true) {
                     let kept = w.confirms(c.status);
                     w.set_status(c.status, c.reason, true);
@@ -1440,6 +1524,19 @@ impl Subagents {
         if self.by_id.get(&g).map(String::as_str) == Some(tool_id) {
             self.by_id.remove(&g);
             self.orphans.insert(g, w);
+        }
+    }
+
+    /// Worker `n`'s completion event, heard live: its, if this knows it (a
+    /// worker never heard of is not made one by it).
+    fn heard_end(&mut self, n: u64, event: &str) {
+        let w = match self.by_id.get(&n).cloned() {
+            Some(t) => self.calls.get_mut(&t).map(|c| &mut c.w),
+            None => self.orphans.get_mut(&n),
+        };
+        if let Some(w) = w.filter(|w| w.event.as_deref() != Some(event)) {
+            w.event = Some(event.to_string());
+            self.revision += 1;
         }
     }
 

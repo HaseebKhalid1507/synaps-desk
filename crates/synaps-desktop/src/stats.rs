@@ -158,9 +158,12 @@ pub struct Stats {
     /// Its subagents, by the call that started each.
     pub subagents: Subagents,
     /// Its background workers' runs, with what each used
-    /// ([`crate::rail_workers`]): from this attach's history and what is
-    /// heard live after it, until another conversation.
+    /// ([`crate::rail_workers`]): from the histories and what is heard live,
+    /// until another conversation (a re-attach of this one keeps them).
     pub workers: crate::rail_workers::Ledger,
+    /// The conversation's journal (its header's id): another after a
+    /// `/clear`, a `/resume` or a compaction, here or elsewhere.
+    pub journal: String,
     /// The attachment ended: these are the last numbers seen, not live.
     pub detached: bool,
     /// Its keep-warm, as its last `Status` said ([`crate::warm`]); kept
@@ -248,6 +251,21 @@ impl Stats {
         let mut files = std::mem::take(&mut self.files);
         files.reset(&a.conversation.api_messages, cwd.as_deref(), same);
         let mut subagents = std::mem::take(&mut self.subagents);
+        // The same conversation (its session and journal) keeps the runs
+        // heard, what its history no longer says (a cut form, a run
+        // compacted away) included; another starts from its history (a
+        // `/clear` made while detached: the last one's workers are its).
+        // An older daemon's, with no journal: no telling, so from its own.
+        let journal = a.conversation.header.get("id").and_then(Value::as_str).unwrap_or(&a.meta.journal_id).to_string();
+        let mut workers = std::mem::take(&mut self.workers);
+        let known = same && !journal.is_empty() && !self.journal.is_empty();
+        if !(known && journal == self.journal) || !journal.is_empty() || journal.is_empty() {
+            let last: Vec<String> = subagents.background().map(|b| crate::rail_workers::ident(b.key.map(|k| &**k), b.id)).collect();
+            workers = crate::rail_workers::Ledger::default();
+            if known {
+                workers.clear(last);
+            }
+        }
         if same {
             // What ran when this window last looked is "started" until a row says.
             subagents.reattached();
@@ -259,10 +277,7 @@ impl Stats {
         let pace = std::mem::take(&mut self.pace);
         let mut contents = std::mem::take(&mut self.contents);
         contents.reset(&a.conversation.api_messages);
-        // From the history the attach has, never a store's earlier runs: a
-        // `/clear` while detached is another conversation, and the replay
-        // and the history say a run again, once.
-        let mut workers = crate::rail_workers::Ledger::default();
+        // The replay and the history say a run again: once.
         workers.history(&a.conversation.api_messages);
         *self = Stats {
             session: Some(a.meta.id.clone()),
@@ -275,6 +290,7 @@ impl Stats {
             files,
             subagents,
             workers,
+            journal,
             detached: false,
             warm,
             daemon: a.daemon.clone(),
@@ -404,7 +420,15 @@ impl Stats {
                 // Another conversation, its spend from zero (or its own):
                 // its workers' too. A compaction's is the same one.
                 if !matches!(ev, SessionEvent::CompactionApplied { .. }) {
-                    self.workers.clear(self.subagents.live().iter().map(|l| l.id));
+                    let known = self.subagents.background().map(|b| crate::rail_workers::ident(b.key.map(|k| &**k), b.id));
+                    self.workers.clear(known.collect::<Vec<_>>());
+                }
+                // Its journal now (a compaction's too: the same conversation).
+                if let SessionEvent::Cleared { session_id: j, .. }
+                | SessionEvent::Resumed { new_id: j, .. }
+                | SessionEvent::CompactionApplied { session_id: j, .. } = ev
+                {
+                    self.journal.clone_from(j);
                 }
                 // A compaction: where it stood is kept (the meter's mark).
                 self.context_before = match ev {
