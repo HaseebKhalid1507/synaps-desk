@@ -554,6 +554,109 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                 let _ = cx.update(|_, cx| cx.quit());
                 return;
             }
+            // `SYNAPS_BENCH_FIND=N` (with `--bench-panels`): find in a pane
+            // over an N-message transcript at its end. The view scrolled up
+            // 3 s with find closed; a query typed a key every 120 ms (each
+            // key's search, from the key to its count); the view scrolled
+            // 3 s with every match on screen lit; then 2 s at rest, the bar
+            // open (presents and app frames: none expected).
+            if opts.panels
+                && let Some(n) = std::env::var("SYNAPS_BENCH_FIND").ok().and_then(|s| s.parse::<usize>().ok())
+            {
+                let frames = |cx: &mut AsyncWindowContext| view.update(cx, |v, _| v.fx.frames()).unwrap_or(0);
+                let stats = |cx: &mut AsyncWindowContext, t0: Instant, c0: u64, f0: u64| {
+                    let t1 = Instant::now();
+                    let cpu = cpu_ns().saturating_sub(c0) as f64 / 1e6;
+                    let mut s = view
+                        .update(cx, |v, _| {
+                            let b = v.bench.as_mut().unwrap();
+                            b.drain();
+                            b.stats(t0, t1, refresh_fallback)
+                        })
+                        .unwrap_or(Value::Null);
+                    s["cpu_ms"] = json!(round(cpu, 2));
+                    s["app_frames"] = json!(frames(cx) - f0);
+                    s
+                };
+                let _ = upd(cx, &|v, _| {
+                    v.model.local_session(v.panes.cur.live, "bench-find");
+                    v.reset_transcript();
+                    v.model.lives[v.panes.cur.live].transcript.apply_history(&dated(synthetic::history(n, 21)));
+                    v.sync_list();
+                    v.panes.cur.list.set_follow_mode(FollowMode::Tail);
+                    v.panes.cur.list.scroll_to_end();
+                });
+                sleep(1.5).await;
+                let mut out = json!({"bench": "find", "messages": n});
+                out["items"] = json!(view.update(cx, |v, _| v.model.lives[v.panes.cur.live].transcript.len()).unwrap_or(0));
+                let scroll = |cx: &mut AsyncWindowContext, on: bool| {
+                    let speed = -opts.scroll_px_per_s.abs();
+                    let _ = upd(cx, &|v, _| v.bench.as_mut().unwrap().scroll = on.then(|| (Instant::now(), speed)));
+                };
+                let (t0, c0, f0) = (Instant::now(), cpu_ns(), frames(cx));
+                scroll(cx, true);
+                sleep(3.).await;
+                scroll(cx, false);
+                out["scroll_find_closed"] = stats(cx, t0, c0, f0);
+                let _ = upd(cx, &|v, _| {
+                    v.panes.cur.list.scroll_to_end();
+                });
+                sleep(0.5).await;
+                let _ = view.update_in(cx, |v, window, cx| v.find_open(window, cx));
+                sleep(0.3).await;
+                // Typed: each key's text set and searched as the field's
+                // change would; its search timed to its count.
+                let typed = "session frame";
+                let (t0, c0, f0) = (Instant::now(), cpu_ns(), frames(cx));
+                let mut waits = Vec::new();
+                let mut counts = Vec::new();
+                for k in 1..=typed.len() {
+                    let at = Instant::now();
+                    let _ = view.update_in(cx, |v, window, cx| {
+                        if let Some(i) = v.panes.cur.search.input.clone() {
+                            i.update(cx, |i, cx| i.set_value(&typed[..k], window, cx));
+                        }
+                        v.find_requery(cx);
+                        cx.notify();
+                    });
+                    let mut done = None;
+                    while at.elapsed() < Duration::from_millis(120) {
+                        if done.is_none() && view.update(cx, |v, _| !v.panes.cur.search.searching()).unwrap_or(true) {
+                            done = Some(at.elapsed());
+                        }
+                        sleep(0.001).await;
+                    }
+                    waits.push(ms(done.unwrap_or_else(|| at.elapsed())));
+                    counts.push(view.update(cx, |v, _| v.panes.cur.search.status().to_string()).unwrap_or_default());
+                }
+                out["typing"] = stats(cx, t0, c0, f0);
+                out["typing"]["search_ms"] = pct(&waits);
+                out["typing"]["counts"] = json!(counts);
+                // Every match lit: a word on every screen.
+                let _ = view.update_in(cx, |v, window, cx| {
+                    if let Some(i) = v.panes.cur.search.input.clone() {
+                        i.update(cx, |i, cx| i.set_value("frame", window, cx));
+                    }
+                    v.find_requery(cx);
+                    v.panes.cur.list.scroll_to_end();
+                    cx.notify();
+                });
+                sleep(0.5).await;
+                out["lit_count"] = json!(view.update(cx, |v, _| v.panes.cur.search.status().to_string()).unwrap_or_default());
+                let (t0, c0, f0) = (Instant::now(), cpu_ns(), frames(cx));
+                scroll(cx, true);
+                sleep(3.).await;
+                scroll(cx, false);
+                out["scroll_find_lit"] = stats(cx, t0, c0, f0);
+                sleep(0.5).await;
+                let (t0, c0, f0) = (Instant::now(), cpu_ns(), frames(cx));
+                sleep(2.).await;
+                out["rest_bar_open"] = stats(cx, t0, c0, f0);
+                out["mem_end"] = mem::sample();
+                println!("{out}");
+                let _ = cx.update(|_, cx| cx.quit());
+                return;
+            }
             if opts.panels {
                 // A 400-turn transcript at its end; each action, then its
                 // next 0.8 s (presents, draws, CPU, app frames) and the 1 s

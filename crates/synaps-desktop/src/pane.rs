@@ -379,6 +379,9 @@ pub struct Pane {
     /// What the window holds of the pane acted on, while another one is
     /// ([`Parked`]).
     pub(crate) parked: Parked,
+    /// Its find (Ctrl+F): its bar, query and matches
+    /// ([`crate::find_view`]). Its own, through its tab switches.
+    pub(crate) search: crate::find_view::PaneFind,
     /// Its rectangle in the centre, as last laid out (split panes).
     pub(crate) rect: Cell<crate::split::Rect>,
     /// Its rectangle as the layout's flight lands (split.md §10; at rest,
@@ -616,6 +619,7 @@ impl Pane {
             cancel_tick: None,
             _subs: subs,
             parked: Default::default(),
+            search: Default::default(),
             rect: Cell::new(crate::split::Rect { x: 0., y: 0., w: 0., h: 0. }),
             land: Cell::new(crate::split::Rect { x: 0., y: 0., w: 0., h: 0. }),
             foot: Cell::new(f32::NAN),
@@ -1069,6 +1073,7 @@ impl crate::app::AppView {
                 || p.allow_all_focus.is_focused(window)
                 || p.ask.focus.as_ref().is_some_and(|f| f.is_focused(window))
                 || p.walk.holds(window)
+                || p.search.holds(window, cx)
                 || (view_field && tabs.view() == Some(crate::tabs::Kind::Settings))
                 || (usage_field && tabs.view() == Some(crate::tabs::Kind::Usage))
                 || (page_field && tabs.view() == Some(crate::tabs::Kind::Page));
@@ -1678,6 +1683,9 @@ impl crate::app::AppView {
     pub(crate) fn close_pane(&mut self) {
         let id = self.panes.cur.id;
         let (Some(to), Some(tree)) = (self.panes.tree.neighbour(id), self.panes.tree.remove(id)) else { return };
+        // Its find's searches end here: nothing of them reaches the pane
+        // its id is handed to next.
+        self.find_closing();
         // It leaves its store at once (its session let go, its attachment
         // detached, as before), its rows kept to draw as its share closes
         // (finish gate #42 F2): laid out where it was, its share clipping

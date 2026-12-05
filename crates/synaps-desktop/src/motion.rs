@@ -80,6 +80,8 @@ impl Level {
             cx.set_reduce_motion(l != Level::Full);
         }
         // A global: cached views don't see it change (the app's view is one).
+        #[cfg(test)]
+        crate::wakes::note(|| "refresh: the motion level applied".into());
         cx.refresh_windows();
     }
 
@@ -102,6 +104,8 @@ impl Level {
         os.before_pin = None;
         cx.set_global(os);
         gpui_kit::base::apply_system_reduce_motion(cx);
+        #[cfg(test)]
+        crate::wakes::note(|| "refresh: motion follows the OS".into());
         cx.refresh_windows();
     }
 }
@@ -129,6 +133,8 @@ pub(crate) fn os_reading(reduce: bool, cx: &mut App) {
     cx.set_global(os);
     let pin = cx.try_global::<Setting>().and_then(|s| s.level);
     cx.set_reduce_motion(pin.map_or(reduce, |l| l != Level::Full));
+    #[cfg(test)]
+    crate::wakes::note(|| "refresh: the OS's reduced motion read".into());
     cx.refresh_windows();
 }
 
@@ -1941,6 +1947,8 @@ impl Motion {
         let frame = self.frame.get() + 1;
         self.frame.set(frame);
         self.in_frame.set(true);
+        #[cfg(test)]
+        crate::wakes::note(|| format!("app frame {frame} ({level:?})"));
         // The app's last frame was the window's last draw: nothing replayed
         // the app's view since ([`Motion::pane_cache_holds`]).
         let draw = self.window_paints.get();
@@ -1989,6 +1997,12 @@ impl Motion {
     /// AppView frames so far (each one a render, layout and prepaint).
     pub(crate) fn frames(&self) -> u64 {
         self.frame.get()
+    }
+
+    /// The view panes' changes still to come, when each last drew (tests).
+    #[cfg(test)]
+    pub(crate) fn panes_still_due(&self) -> [Option<Instant>; PANES] {
+        self.pane_due.get()
     }
 
     /// A glyph drawn still was painted here: the layer paints its beat.
@@ -2094,6 +2108,12 @@ impl Motion {
     /// The next frame, please (a display-rate value is moving).
     pub(crate) fn want_frame(&self) {
         if self.on() {
+            #[cfg(test)]
+            if !self.display.get() {
+                crate::wakes::note(|| {
+                    self.pane.get().map_or_else(|| "the app asked its next frame".into(), |s| format!("pane {s} asked its next frame"))
+                });
+            }
             self.display.set(true);
             if let Some(s) = self.pane.get() {
                 let mut w = self.pane_wants.get();
@@ -3198,6 +3218,8 @@ impl Motion {
                 });
             }
             cx.update(|cx| {
+                #[cfg(test)]
+                crate::wakes::note(|| format!("motion timer: {wake:?} told"));
                 cx.notify(who);
                 // A view pane's change due by now draws that pane, in the
                 // same frame (its cache would be reused: Shady #118 R2-A2).
@@ -3206,6 +3228,8 @@ impl Motion {
                     if let Some(id) = id
                         && d[slot].is_some_and(|t| t <= at)
                     {
+                        #[cfg(test)]
+                        crate::wakes::note(|| format!("motion timer: pane {slot} due, told"));
                         d[slot] = None;
                         cx.notify(id);
                     }
@@ -4263,6 +4287,33 @@ mod tests {
         assert_eq!(m.shot(Some(t0), ms(60), GLOW, &ease::OUT, Kind::Decay), 1.);
         assert_eq!(m.turn(3, true), 1.);
         assert_eq!(m.demand(), (false, None));
+    }
+
+    /// Tests' record of the frames ([`crate::wakes`]): each app frame, and
+    /// the first ask of the next one in it, the app's or a pane's (what
+    /// the range test's record names when the app animates).
+    #[test]
+    fn the_record_says_who_asked_the_next_frame() {
+        let t0 = Instant::now();
+        let m = Motion::new(t0);
+        crate::wakes::start();
+        m.begin_frame(Level::Full, false, t0 + ms(10));
+        m.want_frame();
+        m.want_frame();
+        m.in_pane(Some(1));
+        m.want_frame();
+        m.in_pane(None);
+        let l = crate::wakes::take();
+        assert_eq!(l.iter().filter(|n| n.starts_with("app frame ")).count(), 1, "{l:?}");
+        assert_eq!(l.iter().filter(|n| *n == "the app asked its next frame").count(), 1, "once a frame: {l:?}");
+        m.begin_frame(Level::Full, false, t0 + ms(20));
+        m.in_pane(Some(1));
+        m.want_frame();
+        let l = crate::wakes::take();
+        assert!(l.iter().any(|n| n == "pane 1 asked its next frame"), "{l:?}");
+        m.begin_frame(Level::Off, false, t0 + ms(30));
+        m.want_frame();
+        assert!(!crate::wakes::take().iter().any(|n| n.contains("asked")), "Off asks nothing");
     }
 
     /// 25 moving forms drawn in the app's frame: one deadline, the grid's

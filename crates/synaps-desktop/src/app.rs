@@ -70,6 +70,11 @@ pub(crate) struct RowCache {
 }
 
 impl RowCache {
+    /// Its item is item `id`.
+    pub(crate) fn id_is(&self, id: u64) -> bool {
+        self.id == id
+    }
+
     /// The item's time as read now: kept if it is the one read before.
     fn retime(&mut self, item: &Item) {
         if self.at != item.at {
@@ -154,6 +159,25 @@ impl Toggled {
     fn flip(&mut self, id: u64, chose: Option<bool>) {
         if !self.ids.remove(&id) {
             self.ids.insert(id);
+        }
+        match chose {
+            Some(c) => self.chose.insert(id, c),
+            None => self.chose.remove(&id),
+        };
+    }
+
+    /// Its entry for `id` (flipped, and the state chosen), to put back
+    /// ([`Toggled::set_entry`]).
+    pub(crate) fn entry(&self, id: u64) -> (bool, Option<bool>) {
+        (self.ids.contains(&id), self.chose(id))
+    }
+
+    /// Its entry for `id` as `entry` says.
+    pub(crate) fn set_entry(&mut self, id: u64, (flipped, chose): (bool, Option<bool>)) {
+        if flipped {
+            self.ids.insert(id);
+        } else {
+            self.ids.remove(&id);
         }
         match chose {
             Some(c) => self.chose.insert(id, c),
@@ -301,6 +325,8 @@ fn measured(el: Div, sink: &std::rc::Rc<std::cell::Cell<f32>>, full: bool) -> Di
                 let h = f32::from(b.size.height);
                 let was = sink.replace(h);
                 if full && was.is_finite() && was != h {
+                    #[cfg(test)]
+                    crate::wakes::note(|| format!("a measured height ({was} to {h}) asked its next frame"));
                     window.request_animation_frame();
                 }
             },
@@ -578,6 +604,7 @@ pub fn bind_keys(cx: &mut App) {
             PaneKey::MovePrev => KeyBinding::new(k, MoveTabPrevPane, c),
         });
     }
+    crate::find_view::bind(&mut keys, mac);
     cx.bind_keys(keys);
 }
 
@@ -7598,6 +7625,8 @@ impl AppView {
                     }
                 }
                 debug_assert!(self.panes.cur.rows.iter().zip(items).all(|(r, i)| r.id == i.id && r.rev == i.rev && r.at == i.at));
+                let changed = if trimmed > 0 { 0 } else { sp.start };
+                self.panes.cur.search.dirty_from(changed);
                 if sp.start == 0 {
                     // Another session: what was unfolded there means nothing here.
                     let session = self.model.lives[self.panes.cur.live].active.as_ref().map(|a| a.session_id.clone());
@@ -7732,6 +7761,8 @@ impl AppView {
     /// dropped (it was this list's), and the text views kept for its rows
     /// go (the next list numbers its items from 1 too).
     fn list_out(&mut self) {
+        // What find opened in it folds with it.
+        self.find_release();
         // Its scroller's moves are relative: none carries to the next list.
         self.panes.cur.scroller.cancel();
         self.bars.transcript.release();
@@ -7923,7 +7954,9 @@ impl AppView {
             })
         });
         if let Some(k) = k {
-            self.rebuild_from(turns::turn_start(items, k));
+            let from = turns::turn_start(items, k);
+            self.rebuild_from(from);
+            self.panes.cur.search.dirty_from(from);
         }
     }
 
@@ -7950,6 +7983,7 @@ impl AppView {
         if changed {
             self.panes.cur.summaries.clear();
             self.panes.cur.summaries.update(&self.panes.cur.disp, items, &self.panes.cur.rows);
+            self.panes.cur.search.dirty_from(0);
         }
     }
 
@@ -8107,6 +8141,7 @@ impl AppView {
     }
 
     pub(crate) fn toggle(&mut self, id: u64) {
+        self.find_user_toggled(id);
         // A call: the state the user makes it, against the one it shows.
         let chose = {
             let items = self.model.lives[self.panes.cur.live].shown().items();
@@ -8148,6 +8183,7 @@ impl AppView {
     /// Fold or unfold a finished run (by its first item's id); the user's
     /// choice sticks.
     pub(crate) fn toggle_run(&mut self, id: u64) {
+        self.find_user_toggled(id);
         // Events may have landed since the last frame: the rows catch up
         // first, so the rebuild below never runs ahead of them.
         self.sync_list();
@@ -9744,6 +9780,10 @@ impl AppView {
         let PaneFrame { pane, wrap, pane_to, view_pane, p, m, .. } = g;
         let view = self.model.tabs.view();
         self.panes.cur.body_line = m.body_line;
+        // Find: where its current match is drawn is this frame's; its
+        // corpus follows the list.
+        self.panes.cur.search.spot.set(None);
+        self.find_sync(cx);
         self.scroll_frame(list_pad_b(&m));
         self.column_layer();
         // The form from what decides it (not the stub or the tray).
@@ -10097,7 +10137,10 @@ impl AppView {
                 pane.cached(StyleRefinement::default().size_full()).into_any_element()
             } else {
                 #[cfg(test)]
-                self.fx.pane_uncached.set(self.fx.pane_uncached.get() + 1);
+                {
+                    self.fx.pane_uncached.set(self.fx.pane_uncached.get() + 1);
+                    crate::wakes::note(|| format!("pane {k:?} drawn uncached (a replay since the app's last frame)"));
+                }
                 pane.into_any_element()
             };
             if closing { pane } else { crate::views::apart(pane).into_any_element() }
@@ -10183,7 +10226,11 @@ impl AppView {
                         .children((!hold).then_some(transcript_bar))
                         .children((!hold).then(|| self.blocks_pill(&p, &m, cx)).flatten())
                         // The walk's status line (D7): a layer at its foot.
-                        .children((!hold).then(|| self.walk_status(&p)).flatten()),
+                        .children((!hold).then(|| self.walk_status(&p)).flatten())
+                        // Find (Ctrl+F): its current match shown, after the
+                        // list's layout; its bar over the transcript.
+                        .children((!hold).then(|| self.find_reveal_el(cx)).flatten())
+                        .children((!hold).then(|| self.find_bar(&p, &m, cx)).flatten()),
                 )
                 // The top of what is drawn over the composer (the stub, a
                 // notice, the chips), as laid out: the palette ends above it.
@@ -10862,6 +10909,7 @@ pub(crate) fn key_routing(d: Stateful<Div>, cx: &Keys, ctx: Option<KeyContext>) 
         .on_action(cx.listener(|this, _: &MenuTab, _, cx| this.menu_tab(false, cx)))
         .on_action(cx.listener(|this, _: &MenuTabBack, _, cx| this.menu_tab(true, cx)))
         .on_action(cx.listener(|this, _: &OpenGoTo, window, cx| this.open_palette(crate::palette::Mode::GoTo, window, cx)))
+        .on_action(cx.listener(|this, _: &crate::find_view::FindInPane, window, cx| this.find_open(window, cx)))
         .on_action(cx.listener(|this, _: &OpenCommands, window, cx| this.open_palette(crate::palette::Mode::Commands, window, cx)))
         .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split_pane(None, window, cx)))
         .on_action(cx.listener(|this, _: &SplitDown, window, cx| this.split_pane(Some(crate::split::Side::Down), window, cx)))
@@ -11319,12 +11367,16 @@ impl Render for AppView {
         let due = self.fx.panes_due();
         for (due, k) in due.into_iter().zip([crate::tabs::Kind::Settings, crate::tabs::Kind::Usage]) {
             if due {
+                #[cfg(test)]
+                crate::wakes::note(|| format!("pane {k:?} due by the frame, told"));
                 let pane = self.pane(k).clone();
                 cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
             }
         }
         // Live now's, drawn apart from its pane.
         if let Some(live) = self.usage_live.clone().filter(|_| due[crate::motion::LIVE_PANE]) {
+            #[cfg(test)]
+            crate::wakes::note(|| "Live now due by the frame, told".into());
             cx.defer(move |cx| live.update(cx, |_, cx| cx.notify()));
         }
         // The link (motion.md §5.1, §5.3; never offline): up, it scans;
@@ -11351,6 +11403,8 @@ impl Render for AppView {
         if scheme.drain.replace(drain) != drain
             && let Some(k) = self.model.tabs.view()
         {
+            #[cfg(test)]
+            crate::wakes::note(|| format!("pane {k:?}: the link's drain moved, told"));
             let pane = self.pane(k).clone();
             cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
         }
@@ -11376,12 +11430,16 @@ impl Render for AppView {
             if cx.global::<theme::Scheme>().fade(at, t) {
                 cx.defer(|cx| {
                     theme::settle_fade(cx);
+                    #[cfg(test)]
+                    crate::wakes::note(|| "refresh: a theme's fade ended".into());
                     cx.refresh_windows();
                 });
             } else if t < 1. && moved {
                 cx.defer(theme::blend_text);
             }
             if let Some(k) = self.model.tabs.view().filter(|_| moved) {
+                #[cfg(test)]
+                crate::wakes::note(|| format!("pane {k:?}: a theme's fade moved, told"));
                 let pane = self.pane(k).clone();
                 cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
             }
@@ -11405,6 +11463,8 @@ impl Render for AppView {
                 let first = seen.is_none();
                 *seen = Some((key, scheme.clone()));
                 if !first {
+                    #[cfg(test)]
+                    crate::wakes::note(|| format!("pane {k:?}: what it reads of the app changed, told"));
                     self.settings.touch();
                     let pane = self.pane(k).clone();
                     cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
@@ -12107,7 +12167,6 @@ mod tests {
             "cmd-c",
             "cmd-delete",
             "cmd-down",
-            "cmd-f",
             "cmd-left",
             "cmd-right",
             "cmd-shift-down",
@@ -12130,7 +12189,6 @@ mod tests {
             "ctrl-delete",
             "ctrl-e",
             "ctrl-end",
-            "ctrl-f",
             "ctrl-h",
             "ctrl-home",
             "ctrl-left",
@@ -12179,10 +12237,22 @@ mod tests {
         ];
         let parse = |k: &'static str| gpui_kit::Keystroke::parse(k).unwrap_or_else(|e| panic!("{k}: {e:?}"));
         let input: Vec<_> = INPUT.iter().map(|k| parse(k)).collect();
+        // Ctrl+F (Cmd+F on macOS) is find's ([`crate::find_view`]): on Linux
+        // and Windows the kit input's Ctrl+F (its search) gives way, in the
+        // composer too; macOS keeps the input's Ctrl+F (a character on),
+        // its find is Cmd+F (the input's own Cmd+F gives way there).
+        let input_on = |mac: bool| -> Vec<gpui_kit::Keystroke> {
+            let mut keys = input.clone();
+            if mac {
+                keys.push(parse("ctrl-f"));
+            }
+            keys
+        };
         // The worker keys: Ctrl/Alt+↑/↓ (Option first on macOS), none an
         // input's (the composer keeps ↑/↓, Shift+↑/↓, Ctrl+Alt+↑/↓ and
         // Cmd+↑/↓), an app key, a view key or a card key.
         for mac in [false, true] {
+            let input = input_on(mac);
             let (a, b) = panel_keys(mac);
             let (s, u, alt) = crate::views::view_keys(mac, !mac);
             let mut taken: Vec<_> = [a, b, RENAME_KEY, fav_key(mac)]
@@ -12205,13 +12275,15 @@ mod tests {
             assert_eq!(keys.iter().filter(|(_, s)| *s == Step::Up).count(), 2);
         }
         for mac in [false, true] {
+            let input = input_on(mac);
             let (a, b) = panel_keys(mac);
             // Ctrl+D / Cmd+D, the favourite key, and the palette's
             // Ctrl+P / Ctrl+K (Cmd on macOS) with them; Ctrl+J (the card) is
             // read off the key itself, so no binding is it either.
             let (goto, commands) = palette_keys(mac);
+            let find = crate::find_view::find_key(mac);
             let mut app: Vec<_> =
-                [a, b, fav_key(mac), goto, commands].into_iter().chain(text_keys(mac)).map(|k| (parse(k), None)).collect();
+                [a, b, fav_key(mac), goto, commands, find].into_iter().chain(text_keys(mac)).map(|k| (parse(k), None)).collect();
             assert!(!app.iter().any(|(k, _)| k.key == "j" && k.modifiers.control), "Ctrl+J is the card's");
             app.extend(tab_keys(mac).iter().map(|(k, what)| (parse(k), Some(*what))));
             for (i, (k, what)) in app.iter().enumerate() {
@@ -12250,6 +12322,7 @@ mod tests {
         // The split panes' keys (split.md §9): none an input's, an app,
         // tab, worker, view or palette key, or a card key; each once.
         for mac in [false, true] {
+            let input = input_on(mac);
             let (a, b) = panel_keys(mac);
             let (s, u, alt) = crate::views::view_keys(mac, !mac);
             let (goto, commands) = palette_keys(mac);
@@ -12303,6 +12376,23 @@ mod tests {
             ] {
                 assert_eq!(card(k), None, "{k} {mac}");
             }
+        }
+        // Find: Ctrl+F, Cmd+F on macOS; its bar's own keys (F3, Shift+F3,
+        // the toggles) are no input's. Esc is the field's first: it gives it
+        // up (no completion, one caret) and the bar closes.
+        for mac in [false, true] {
+            let input = input_on(mac);
+            let find = parse(crate::find_view::find_key(mac));
+            assert_eq!((find.key.as_str(), find.modifiers.platform, find.modifiers.control), ("f", mac, !mac), "{mac}");
+            assert!(!input.contains(&find), "{find:?} is still an input key");
+            let bar = crate::find_view::bar_keys(mac);
+            for (i, (k, what)) in bar.iter().enumerate() {
+                let k = parse(k);
+                assert!(*what == crate::find_view::BarKey::Close || !input.contains(&k), "{k:?} is an input key");
+                assert!(!bar[..i].iter().any(|(o, _)| parse(o) == k), "{k:?} bound twice");
+                assert_ne!(k, find);
+            }
+            assert_eq!(parse(bar[2].0).key, "escape");
         }
         assert_eq!(card_key(&parse_any(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" })), Some(CardKey::Yes));
         assert_eq!(YES_KEY, if cfg!(target_os = "macos") { "⌘ENTER" } else { "CTRL+ENTER" });

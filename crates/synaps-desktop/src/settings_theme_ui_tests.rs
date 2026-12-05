@@ -1686,6 +1686,78 @@ impl Held {
     }
 }
 
+/// Tests, on demand (Shady #160 P3-160-01): with `SYNAPS_TEST_THEME_LATE_MS`
+/// set, a reading begun through [`Late::reader`] waits before it reads
+/// `themes/nord` until [`Late::go`] lets it go, or that many ms pass. `go`
+/// then waits until such a reading has come and its thread has ended, its
+/// reading handed back: it lands in the test's next frames. A reading
+/// Ctrl K asks for behind one running then reads nord's file after the
+/// test's next write and lands in its next `press`, as on a slow Windows
+/// runner. Unset (CI, `cargo test`), it holds and waits for nothing.
+#[derive(Default)]
+struct Late {
+    ms: Option<u64>,
+    go: std::sync::Mutex<bool>,
+    gate: std::sync::Condvar,
+    /// Readings' threads it held back, and of those, threads ended.
+    held: std::sync::Mutex<(usize, usize)>,
+    ended: std::sync::Condvar,
+}
+
+thread_local! {
+    /// A held-back reading's thread: dropped as it ends, after `off_ui`
+    /// has sent what it read.
+    static LATE_END: std::cell::RefCell<Option<LateEnd>> = const { std::cell::RefCell::new(None) };
+}
+
+struct LateEnd(std::sync::Arc<Late>);
+
+impl Drop for LateEnd {
+    fn drop(&mut self) {
+        self.0.held.lock().expect("its count").1 += 1;
+        self.0.ended.notify_all();
+    }
+}
+
+impl Late {
+    fn new() -> std::sync::Arc<Self> {
+        let ms = std::env::var("SYNAPS_TEST_THEME_LATE_MS").ok().and_then(|v| v.parse().ok());
+        std::sync::Arc::new(Late { ms, ..Default::default() })
+    }
+
+    /// `then`, held back as above (unset: `then` itself).
+    fn reader(self: &std::sync::Arc<Self>, then: crate::app::ThemeReader) -> crate::app::ThemeReader {
+        let Some(ms) = self.ms else { return then };
+        let me = self.clone();
+        std::sync::Arc::new(move |p: &std::path::Path| {
+            if p.ends_with("themes/nord") {
+                LATE_END.with(|e| {
+                    let mut e = e.borrow_mut();
+                    if e.is_none() {
+                        *e = Some(LateEnd(me.clone()));
+                        me.held.lock().expect("its count").0 += 1;
+                    }
+                });
+                let go = me.go.lock().expect("its gate");
+                drop(me.gate.wait_timeout_while(go, std::time::Duration::from_millis(ms), |go| !*go).expect("its gate"));
+            }
+            then(p)
+        })
+    }
+
+    fn go(&self) {
+        if self.ms.is_none() {
+            return;
+        }
+        *self.go.lock().expect("its gate") = true;
+        self.gate.notify_all();
+        let held = self.held.lock().expect("its count");
+        let ten = std::time::Duration::from_secs(10);
+        let (held, _) = self.ended.wait_timeout_while(held, ten, |(n, ended)| *n == 0 || ended < n).expect("its count");
+        assert!(held.0 > 0 && held.1 >= held.0, "a held-back reading came, and its thread ended: {:?}", *held);
+    }
+}
+
 /// `text` written to `path`, its mtime an hour ahead: the pickers' cache
 /// never keeps a file whose mtime is not 2 s older than its reading, so
 /// every reading reads it, however slowly the test runs (on time, a file
@@ -1736,11 +1808,16 @@ fn until_landed(cx: &mut TestAppContext, what: &str, landed: impl Fn(&mut TestAp
 ///   follows the one running and lands with nord's file as it is now, on
 ///   its cell and on the window together, nord still the choice.
 /// - Ctrl K's Change theme…: its nord row, and its preview, show what was
-///   read last until the new reading lands, then both what it read; the
-///   file changed again, Enter paints what the preview showed.
+///   read last until the new reading lands, then both what it read. With
+///   nothing reading, the file changed again, Enter reads nothing and
+///   paints what the preview showed.
 ///
 /// Red on `0bfc9fc`: the opening read every file on the UI thread and
-/// waited there on the reader.
+/// waited there on the reader. Shady #160 P3-160-01: the row alone was
+/// waited for, but it shows set_theme's reading, and the one Ctrl K asked
+/// for, which follows it, may not have read nord's file yet; written
+/// again, it landed with the later file (Windows CI). Red on `1787a3f`
+/// with `SYNAPS_TEST_THEME_LATE_MS=3000` ([`Late`]): every run.
 #[gpui_kit::test]
 fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     let pg = page(cx, "theme-slow", NARROW);
@@ -1803,6 +1880,9 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     close(cx);
     // Ctrl K: what was read last, until the new reading lands.
     pg.view.update(cx, |v, cx| v.set_theme("paper", cx));
+    // The reading Ctrl K asks for behind that one, through `late`.
+    let late = Late::new();
+    pg.view.update(cx, |v, _| v.theme_files.reader = late.reader(held.reader("themes/nord")));
     held.hold();
     written_ahead(&over, &palette_text(8));
     command(cx, &pg, "Change theme…");
@@ -1810,12 +1890,19 @@ fn a_slow_theme_file_holds_up_no_opening(cx: &mut TestAppContext) {
     type_in(cx, w, "nord");
     assert_eq!(chips_of(&raw_now(cx)), text(9), "its preview, the same");
     held.go();
-    until_landed(cx, "Ctrl K", |cx| list_chips(cx, &pg.view, "nord") == Some(text(8)));
+    // set_theme's reading lands first, and nord's row shows it; the one
+    // Ctrl K asked for starts as it lands and may not have read nord's file
+    // yet. Both landed, nothing reading, before the file changes again.
+    let idle = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| !v.theme_files.reading());
+    until_landed(cx, "Ctrl K", |cx| list_chips(cx, &pg.view, "nord") == Some(text(8)) && idle(cx));
+    assert_eq!((held.begun(), held.done()), (6, 6), "set_theme's reading, then the one Ctrl K asked for");
     settle(cx, w, 8);
     assert_eq!(chips_of(&raw_now(cx)), text(8), "its preview, what was read now");
     assert!(!held.ran_on(ui), "the reader never on the UI thread");
     written_ahead(&over, &palette_text(10));
+    late.go();
     press(cx, w, "enter");
+    assert_eq!((idle(cx), held.begun()), (true, 6), "Enter: no reading asked for");
     assert_eq!((scheme(cx).0, chips_of(&raw_now(cx))), ("nord".to_string(), text(8)), "Enter paints what the preview showed");
     readings_on_threads(cx, false);
 }

@@ -19,13 +19,17 @@ use crate::usage_fx::{FigKey, FxPaint};
 const FRAME: Duration = Duration::from_micros(6944);
 
 /// Usage open at `level`, `pane` px wide, its clock pinned, at rest (what
-/// its opening played is over), the sessions all at rest (no Live glyph
-/// beats), the layer's paints logged.
+/// its opening played is over), no sessions (no Live glyph beats), the
+/// layer's paints logged. The rail is built again without them here, as
+/// the app's own changes to the sessions build it (a new generation), not
+/// at the next minute's turn mid-test, its rows flipping
+/// ([`a_new_minute_through_the_range_is_one_pane_draw`]).
 fn page(cx: &mut TestAppContext, name: &str, pane: f32, level: Level) -> Page {
     let pg = usage_at(cx, name, pane, level);
     pg.view.update(cx, |v, cx| {
         v.fx.pin_clock();
         v.model.sessions.clear();
+        v.model.rail_gen += 1;
         v.model.view_dirty = true;
         v.views_changed(cx);
     });
@@ -50,6 +54,38 @@ fn frames(cx: &mut TestAppContext, pg: &Page, ms: u64) {
 /// Usage's pane draws, the app's frames and the layer's paints so far.
 fn counts(cx: &mut TestAppContext, pg: &Page) -> (u64, u64, u64) {
     pg.view.read_with(cx, |v, _| (v.usage.pane_draws.get(), v.fx.frames(), v.fx.layer_paints.get()))
+}
+
+/// What a count of pane draws says when it is off (Shady #153 R2 P3-02):
+/// the deltas since `was` (pane draws, app frames, layer paints, pane
+/// draws uncached), the panes' changes still due, and what told the pane
+/// or the app to draw, in order ([`crate::wakes`], taken since `was`).
+fn why(cx: &mut TestAppContext, pg: &Page, was: (u64, u64, u64, u64)) -> String {
+    let (d, a, l) = counts(cx, pg);
+    let (u, due, now) = pg.view.read_with(cx, |v, _| (v.fx.pane_uncached.get(), v.fx.panes_still_due(), v.fx.clock()));
+    let due: Vec<_> = due.iter().map(|t| t.map(|t| format!("{:+.1} ms", ms_from(now, t)))).collect();
+    let notes = crate::wakes::take();
+    format!(
+        "pane draws +{}, app frames +{}, layer paints +{}, drawn uncached +{}; still due {due:?}\nwhat told it, in order:\n  {}",
+        d - was.0,
+        a - was.1,
+        l - was.2,
+        u - was.3,
+        notes.join("\n  ")
+    )
+}
+
+/// `t` against `now`, in ms (after: positive).
+fn ms_from(now: std::time::Instant, t: std::time::Instant) -> f32 {
+    if t >= now { (t - now).as_secs_f32() * 1e3 } else { -(now - t).as_secs_f32() * 1e3 }
+}
+
+/// [`counts`] and the pane's uncached draws, the notes so far let go: what
+/// [`why`] counts from.
+fn mark(cx: &mut TestAppContext, pg: &Page) -> (u64, u64, u64, u64) {
+    crate::wakes::start();
+    let (d, a, l) = counts(cx, pg);
+    (d, a, l, pg.view.read_with(cx, |v, _| v.fx.pane_uncached.get()))
 }
 
 /// What the layer painted since the log was last taken (only paints that
@@ -232,14 +268,25 @@ fn the_arrival_reduced_and_off_is_the_page_whole(cx: &mut TestAppContext) {
 fn another_range_regrows_the_charts_on_the_layer(cx: &mut TestAppContext) {
     for level in [Level::Full, Level::Reduced, Level::Off] {
         let pg = page(cx, &format!("fx-range-{level:?}"), 1640., level);
-        let (d0, ..) = counts(cx, &pg);
+        let was = mark(cx, &pg);
         let t0 = clock(cx, &pg);
         // Asked of the view as its chip asks (a click's own hover and press
         // draw the pane too, on main as here: not the range's).
         pg.view.update(cx, |v, cx| v.usage_range(crate::usage::Range::D7, cx));
         cx.run_until_parked();
         frames(cx, &pg, 1400);
-        assert_eq!(counts(cx, &pg).0 - d0, 1, "{level:?}: the new range is one pane draw");
+        // Once on Windows CI (run 47397253212) this was 2, a minute's turn
+        // on the wall clock ([`a_new_minute_through_the_range_is_one_pane_draw`]):
+        // said with what told the pane to draw, never let go to "at most
+        // 2" (Shady #153 R2 P3-02).
+        let draws = counts(cx, &pg).0 - was.0;
+        let record = why(cx, &pg, was);
+        assert_eq!(draws, 1, "{level:?}: the new range is one pane draw\n{record}");
+        // The record says it: the range's own word to both panes, then
+        // its one draw.
+        assert_eq!(record.matches("USAGE PANE DRAWS").count(), 1, "{level:?}: {record}");
+        let told = record.find("views_changed (both panes told) at ").expect("the range told the panes");
+        assert!(told < record.find("USAGE PANE DRAWS").unwrap(), "{level:?}: told, then drawn: {record}");
         let log = taken(cx, &pg);
         assert!(log.iter().all(|f| f.curtains.is_empty()), "{level:?}: no curtain: the words stay");
         let spend: Vec<_> =
@@ -267,6 +314,57 @@ fn another_range_regrows_the_charts_on_the_layer(cx: &mut TestAppContext) {
         assert!(taken(cx, &pg).is_empty(), "nothing painted at rest");
         assert_eq!(asked(cx, &pg), a0, "nothing asked at rest");
     }
+}
+
+/// A new minute on the wall clock through the range's frame (the rail
+/// writes its ages again, `RailCache::refresh`): still the one pane draw,
+/// and the app asks no frame of its own (Shady #153 R2 P3-02). The range
+/// test drew the pane twice on Windows CI (run 47397253212), and 9 times
+/// in 160 in a 4-at-once loop here, each run within two seconds of a
+/// minute's turn: [`page`] cleared the sessions without a new rail
+/// generation, so the rail kept their rows until the new minute built it
+/// again; that splice flipped the rows at Full (the app's own frames for
+/// 260 ms), and the app's frame after the range's drew the pane again to
+/// record it ([`an_app_frame_after_the_layers_draws_the_pane_then_records_it`]).
+#[gpui_kit::test]
+fn a_new_minute_through_the_range_is_one_pane_draw(cx: &mut TestAppContext) {
+    let pg = page(cx, "fx-minute", 1640., Level::Full);
+    let minute = pg.view.read_with(cx, |v, _| v.rail.minute());
+    let was = mark(cx, &pg);
+    crate::chrome::WALL_AHEAD.with(|w| w.set(60));
+    pg.view.update(cx, |v, cx| v.usage_range(crate::usage::Range::D7, cx));
+    cx.run_until_parked();
+    frames(cx, &pg, 1400);
+    let (d, a, _) = counts(cx, &pg);
+    let record = why(cx, &pg, was);
+    crate::chrome::WALL_AHEAD.with(|w| w.set(0));
+    assert!(pg.view.read_with(cx, |v, _| v.rail.minute()) > minute, "the rail wrote its ages in the new minute");
+    assert_eq!(d - was.0, 1, "one pane draw\n{record}");
+    assert_eq!(a - was.1, 1, "one app frame, the range's\n{record}");
+    assert!(!record.contains("the app asked its next frame"), "{record}");
+}
+
+/// The app's frames after the layer's (what the range test's second draw
+/// was): the first draws Usage's pane uncached (the layer's frames replayed
+/// the app's view: `Motion::pane_cache_holds`), the next draws it once
+/// more to record it, and from there it is replayed. One draw more, not
+/// one a frame.
+#[gpui_kit::test]
+fn an_app_frame_after_the_layers_draws_the_pane_then_records_it(cx: &mut TestAppContext) {
+    let pg = page(cx, "fx-record", 1640., Level::Full);
+    pg.view.update(cx, |v, cx| v.usage_range(crate::usage::Range::D7, cx));
+    cx.run_until_parked();
+    frames(cx, &pg, 1400);
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let was = mark(cx, &pg);
+        pg.view.update(cx, |_, cx| cx.notify());
+        frames(cx, &pg, 1);
+        let (d, a, _) = counts(cx, &pg);
+        let u = pg.view.read_with(cx, |v, _| v.fx.pane_uncached.get());
+        seen.push((d - was.0, u - was.3, a - was.1));
+    }
+    assert_eq!(seen, [(1, 1, 1), (1, 0, 1), (0, 0, 1)], "(pane draws, uncached, app frames) per app frame");
 }
 
 /// A band opened (#11, printed): its height snaps (its pane draw, at
@@ -703,6 +801,54 @@ fn usage_behind_another_tab_asks_nothing(cx: &mut TestAppContext) {
     frames(cx, &pg, 1000);
     assert!(taken(cx, &pg).is_empty(), "behind Settings: nothing painted");
     assert_eq!(asked(cx, &pg), a0, "behind Settings: nothing asked");
+}
+
+/// A read under way behind another tab, the level down to Reduced or Off
+/// and back to Full there, the read landing there too, then Usage again
+/// (Shady #153 R2 P3-01): no lap of the old comet, painted or asked for.
+/// Usage's pane never drew while it was hidden, so only the level's change
+/// cut the comet (`UsageFx::level_changed`); its render at Full again
+/// would have let the old one finish its lap.
+#[gpui_kit::test]
+fn a_read_landed_behind_another_tab_leaves_no_comet(cx: &mut TestAppContext) {
+    for down in [Level::Reduced, Level::Off] {
+        let pg = page(cx, &format!("fx-hidden-level-{down:?}"), 1640., Level::Full);
+        pg.view.update(cx, |v, cx| {
+            v.usage.loading = true;
+            v.views_changed(cx);
+        });
+        cx.run_until_parked();
+        frames(cx, &pg, 200);
+        assert!(taken(cx, &pg).iter().any(|f| !f.comet.is_empty()), "{down:?}: the comet runs");
+        pg.view.update(cx, |v, cx| v.open_view(crate::tabs::Kind::Settings, cx));
+        cx.run_until_parked();
+        frames(cx, &pg, 100);
+        let (d0, ..) = counts(cx, &pg);
+        motion_level(cx, &pg.view, down);
+        frames(cx, &pg, 150);
+        // The read lands behind Settings: its board kept, and fresh (back
+        // on Usage, nothing is read again).
+        pg.view.update(cx, |v, cx| {
+            v.usage.loading = false;
+            v.usage.fetched = Some(std::time::Instant::now());
+            v.views_changed(cx);
+        });
+        cx.run_until_parked();
+        frames(cx, &pg, 150);
+        motion_level(cx, &pg.view, Level::Full);
+        // Back mid-lap (a lap is 620 ms; the comet began 830 ms before).
+        frames(cx, &pg, 230);
+        assert_eq!(counts(cx, &pg).0, d0, "{down:?}: Usage's pane not drawn behind Settings");
+        taken(cx, &pg);
+        let (f0, _) = asked(cx, &pg);
+        pg.view.update(cx, |v, cx| v.open_view(crate::tabs::Kind::Usage, cx));
+        cx.run_until_parked();
+        frames(cx, &pg, 700);
+        assert!(counts(cx, &pg).0 > d0, "{down:?}: Usage drawn again");
+        let log = taken(cx, &pg);
+        assert!(log.iter().all(|f| f.comet.is_empty()), "{down:?}: no lap of the old comet");
+        assert_eq!(asked(cx, &pg).0, f0, "{down:?}: no frame asked for one");
+    }
 }
 
 /// The stagger stops at the ninth band (#1): with every band folded ten

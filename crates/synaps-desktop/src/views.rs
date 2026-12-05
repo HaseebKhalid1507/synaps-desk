@@ -904,6 +904,8 @@ impl Render for ViewPane {
                     |_, _, _| {},
                     move |_, _, window, _| {
                         if fx.pane_frame(slot) {
+                            #[cfg(test)]
+                            crate::wakes::note(|| format!("pane {slot}: what moved in it asks the pane's next frame"));
                             window.request_animation_frame();
                         }
                     },
@@ -1259,7 +1261,13 @@ impl AppView {
 
     /// What Settings or Usage shows changed: its pane draws again (and the
     /// AppView, for the rail's foot and the tab strip).
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn views_changed(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            let at = std::panic::Location::caller();
+            crate::wakes::note(|| format!("views_changed (both panes told) at {at}"));
+        }
         self.settings.touch();
         for p in [self.settings_pane.clone(), self.usage_pane.clone()] {
             p.update(cx, |_, cx| cx.notify());

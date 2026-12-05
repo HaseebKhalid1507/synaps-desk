@@ -24,6 +24,11 @@ path = "src/main.rs"
 # default. `cargo test -p synaps-desktop --features split-on-tests` runs the
 # unchanged suites so; without it they start off, as before.
 split-on-tests = []
+# Tests only: find's stills (`src/find_stills.rs`), drawn by GPUI's headless
+# renderer on this machine's GPU (no display). It links the real platform,
+# so default test builds leave it out:
+# `cargo test -p synaps-desktop --features stills -- find_stills::`.
+stills = ["dep:gpui-pre-platform"]
 
 [dependencies]
 synaps-client.workspace = true
@@ -40,6 +45,13 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # The key a card's remembered choice is kept by (`src/recall.rs`): already in
 # the tree through cards-spec, the same version.
 sha2 = "0.10"
+# Find in a pane's regular expressions (`src/find.rs`): already in the tree
+# through the kit and GPUI, the same version.
+regex = "1.13"
+# The `stills` feature's (tests only): GPUI's platform with its headless
+# renderer (`current_headless_renderer`, wgpu on Linux). Already in the tree
+# through the kit, the same version: the lock gains edges, no package.
+gpui-pre-platform = { version = "=0.3.12", features = ["test-support"], optional = true }
 # The transcript's images (`src/images.rs`): decoded off the UI thread to
 # the size they are drawn at. Already in the tree through GPUI, the same
 # version; these formats are a subset of the ones it brings.

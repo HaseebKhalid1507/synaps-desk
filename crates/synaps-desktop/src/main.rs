@@ -77,6 +77,10 @@ mod drafts;
 mod events;
 mod favourites;
 mod files;
+mod find;
+#[cfg(all(test, feature = "stills"))]
+mod find_stills;
+mod find_view;
 mod fit;
 mod fonts;
 mod forms;
@@ -166,6 +170,8 @@ mod usage_live_view;
 mod usage_view;
 mod views;
 mod waiting;
+#[cfg(test)]
+mod wakes;
 mod walk;
 mod warm;
 mod watch;

@@ -107,7 +107,16 @@ fn gauge_color(ratio: Option<f64>, p: &Palette) -> Hsla {
 }
 
 pub(crate) fn now_secs() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    #[cfg(test)]
+    let s = s + WALL_AHEAD.with(std::cell::Cell::get);
+    s
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the wall clock this far ahead (a new minute on demand).
+    pub(crate) static WALL_AHEAD: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }
 
 /// The rail, built when the lists or the user's view of them change (or a

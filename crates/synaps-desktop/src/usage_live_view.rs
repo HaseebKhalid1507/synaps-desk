@@ -364,6 +364,8 @@ impl AppView {
         // Its next ask on the band's timer.
         let live = self.live_now();
         self.arm_usage_tick(&live, cx);
+        #[cfg(test)]
+        crate::wakes::note(|| "Live now's tapes landed: Usage's pane told".into());
         let pane = self.usage_pane.clone();
         cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
     }
@@ -418,6 +420,8 @@ impl AppView {
                 {
                     v.usage.tick_wakes += 1;
                 }
+                #[cfg(test)]
+                crate::wakes::note(|| format!("Live now's tick (seen {})", v.live_seen()));
                 if v.live_seen() {
                     // Live alone draws (its own view), never the page.
                     match v.usage_live.clone() {
@@ -904,6 +908,8 @@ impl Element for Port {
         if (place.natural.get() - f32::from(b.size.height)).abs() > 0.5
             && let Some(app) = self.live.read(cx).app.upgrade()
         {
+            #[cfg(test)]
+            crate::wakes::note(|| "Live now's height changed: Usage's pane told".into());
             let pane = app.read(cx).usage_pane.clone();
             cx.defer(move |cx| pane.update(cx, |_, cx| cx.notify()));
         }
