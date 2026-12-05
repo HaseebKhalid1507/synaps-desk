@@ -509,8 +509,8 @@ fn a_new_connection_reads_what_is_shown_from_its_baseline() {
 /// W5 with pages shown (Shady, round 2): a `reset` after every walk, two
 /// pages wanted. Each start reads each page once, and only after its walk
 /// took the position: the requests are one pattern, nine times over (the
-/// walks at 0, 1, 3, 7, 15, 31, 61, 91 and 121 s), and no read waits on a
-/// start's back-off unanswered.
+/// walks at 0, 1, 3, 7, 15, 31, 61, 91 and 121 s, as W5's), and the last
+/// start's reads wait for its walk.
 #[test]
 fn resets_in_a_row_read_each_page_shown_once_a_start_from_its_baseline() {
     let mut m = Model::new();
@@ -521,7 +521,7 @@ fn resets_in_a_row_read_each_page_shown_once_a_start_from_its_baseline() {
     let (a, bb) = (b.m.inc("a"), b.m.inc("b"));
     b.r.want(&a);
     b.r.want(&bb);
-    b.run_for(120_000);
+    b.run_for(121_000);
     assert_eq!(b.sent("pages.index"), 9, "{:?}", b.r.counts());
     assert_eq!((gets_of(&b, &a), gets_of(&b, &bb)), (9, 9), "{:?}", b.r.counts());
     assert_eq!(b.m.sent(b.conn()), ["pages.index", "pages.get", "pages.get", "pages.wait"].repeat(9));
