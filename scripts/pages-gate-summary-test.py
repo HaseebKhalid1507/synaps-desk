@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -36,7 +37,7 @@ MANIFEST = {
     "order": ["A", "B", "A", "B", "A"],
     "candidate": {"sha256": SHA, "test": TEST, "cold": COLD, "cold_n": 12},
     "quiet": {"watch": "quiet", "other_max_pct": 20, "end_load_max": 2.0},
-    "env": {"watch": "env"},
+    "env": {"watch": "env", "cpu": 6},
 }
 MS = 1_000_000
 REUSE_APP = "app1/pane0/uncached0/live0/page0"
@@ -75,6 +76,9 @@ def rows(proc="step2_real_text", cold_n=12, text="real-text", draw=None):
             for step, port in (("usage:switch", "none"), ("usage:next", "none"), ("page:switch", "reuse"), ("page:next", "reuse")):
                 out.append(frame(text, proc, "trip", win, i, step, port, n=n, draw=t("trip", win, i)))
                 i += 1
+            # The round trip's ledger: each step's draws, a zero too.
+            for step in summary.TRIP:
+                out.append(f"{proc}|TRIAL|{text}|trip|{win}|{n}|{step}|{0 if step == 'page:clock' else 1}")
         for step in summary.TRIP:
             out.append(f"{proc}|STEPS|{text}|trip|{win}|{step}|{0 if step == 'page:clock' else summary.TRIPS}")
     for kind, procs in (("first_new", [proc]), ("first_same", [proc]), ("first_cold", [f"cold{k}" for k in range(1, cold_n + 1)])):
@@ -86,12 +90,14 @@ def rows(proc="step2_real_text", cold_n=12, text="real-text", draw=None):
                 out.append(frame(text, p, kind, "-", i + 1, "first:open", "reuse", n=n, draw=t(kind, p, i + 1)))
                 out.append(frame(text, p, kind, "-", i + 2, "first:next", "reuse", n=n, draw=t(kind, p, i + 2)))
                 i += 3
+                out += [f"{p}|TRIAL|{text}|{kind}|-|{n}|first:open|2", f"{p}|TRIAL|{text}|{kind}|-|{n}|first:next|1", f"{p}|TRIAL|{text}|{kind}|-|{n}|first:clock|0"]
                 out.append(f"{p}|FIRST|{text}|{kind}|{n}|300000|20000|9000000")
             out += [f"{p}|STEPS|{text}|{kind}|-|first:open|{2 * trials}", f"{p}|STEPS|{text}|{kind}|-|first:next|{trials}", f"{p}|STEPS|{text}|{kind}|-|first:clock|0"]
     return out
 
 
-STATIC = {"cpu": 6, "governor": "powersave", "epp": "balance_performance", "no_turbo": "0", "sibling": 7}
+STATIC = {"cpu": 6, "governor": "powersave", "epp": "balance_performance", "no_turbo": "0", "sibling": 7, "max_ghz": 4.6, "online": "0-11"}
+PROCS = ["step2_real_text"] + [f"cold{k}" for k in range(1, 13)]
 ENVRUN = {
     "samples": 90,
     "freq": {"n": 90, "min": 4.4, "median": 4.6, "max": 4.6},
@@ -99,8 +105,19 @@ ENVRUN = {
     "temp_pkg": {"n": 90, "max": 61.0},
     "temp_core": {"n": 90, "max": 58.0},
     "throttle": {"core": 0, "package": 0},
-    "affinity": {"n": 85, "cpus": {"6": 85}},
+    "affinity": {"tick": 0.1, "ticks": 1800, "between": 13, "starting": 2, "by_process": {name: {"pid": 1000 + k, "n": 1600 if k == 0 else 15, "cpus": {"6": 1600 if k == 0 else 15}} for k, name in enumerate(PROCS)}},
 }
+
+
+def seen(**by):
+    """ENVRUN's affinity with processes' looks replaced (None: not seen)."""
+    a = json.loads(json.dumps(ENVRUN["affinity"]))
+    for name, cpus in by.items():
+        if cpus is None:
+            del a["by_process"][name]
+        else:
+            a["by_process"][name] = {"pid": 2000, "n": sum(cpus.values()), "cpus": cpus}
+    return dict(ENVRUN, affinity=a)
 
 
 def env_log(run=None, static=None, end=True):
@@ -170,14 +187,14 @@ class Campaign(unittest.TestCase):
             code = summary.main(["--manifest", manifest or self.manifest, *dirs])
         return code, out.getvalue()
 
-    def five(self, at=None):
+    def five(self, at=None, name="r"):
         """Five runs in the manifest's order; `at`: run index -> make()'s overrides."""
         at = at or {}
         dirs = []
         for k, order in enumerate(MANIFEST["order"]):
             kw = dict(order=order, started=f"2027-01-01T0{k}:00:00")
             kw.update(at.get(k, {}))
-            dirs.append(make(self.root, f"r{k}", **kw))
+            dirs.append(make(self.root, f"{name}{k}", **kw))
         return dirs
 
     def one(self, d):
@@ -361,9 +378,92 @@ class Campaign(unittest.TestCase):
         self.telemetry_says(env_log(dict(ENVRUN, throttle={"unavailable": "no thermal_throttle counters"})), "throttle counters unavailable (no thermal_throttle counters)")
         self.telemetry_says(env_log(static=dict(STATIC, governor=None)), "governor unavailable (start)")
 
-    def test_the_test_process_pinned_elsewhere_or_never_is_caught(self):
-        self.telemetry_says(env_log(dict(ENVRUN, affinity={"n": 85, "cpus": {"3": 85}})), "the test process pinned to ['3'], not the watched cpu6")
-        self.telemetry_says(env_log(dict(ENVRUN, affinity={"n": 0, "cpus": {}})), "the test process never seen pinned")
+    # ── S3c-P2-1: each measured process's affinity, by its name ──
+
+    def test_a_measured_process_off_the_cpu_is_caught(self):
+        self.telemetry_says(env_log(seen(step2_real_text={"3": 1600})), "step2_real_text seen on cpus ['3'] in 1600 of 1600 looks, not on cpu6 alone")
+        # One cold process unpinned among twelve pinned.
+        self.telemetry_says(env_log(seen(cold7={"6": 10, "0-11": 5})), "cold7 seen on cpus ['0-11'] in 5 of 15 looks, not on cpu6 alone")
+
+    def test_a_measured_process_never_seen_is_caught(self):
+        self.telemetry_says(env_log(seen(cold12=None)), "cold12 never seen running")
+        self.telemetry_says(env_log(seen(cold12={})), "cold12 never seen running")
+
+    def test_a_process_the_run_did_not_run_is_caught(self):
+        self.telemetry_says(env_log(seen(cold13={"6": 4})), "cold13: a process the run did not run")
+
+    def test_affinity_without_the_runners_ledger_is_caught(self):
+        self.telemetry_says(env_log(dict(ENVRUN, affinity={"unavailable": "no --active ledger (MEASURE_ACTIVE)"})), "affinity unavailable (no --active ledger (MEASURE_ACTIVE))")
+        # Step 3c's shape (any pinned descendant) is no longer affinity.
+        self.telemetry_says(env_log(dict(ENVRUN, affinity={"n": 85, "cpus": {"6": 85}})), "affinity unavailable")
+        # Its looks without their counts: not a record.
+        bare = {"by_process": ENVRUN["affinity"]["by_process"]}
+        self.telemetry_says(env_log(dict(ENVRUN, affinity=bare)), "affinity unavailable")
+
+    def test_a_manifest_without_its_cpu_is_refused(self):
+        m = dict(MANIFEST, env={"watch": "env"})
+        path = os.path.join(self.root, "nocpu.json")
+        with open(path, "w") as f:
+            json.dump(m, f)
+        code, out = self.judge([], manifest=path)
+        self.assertEqual(code, 2, out)
+        self.assertIn("the manifest's env has no cpu", out)
+
+    # ── S3c-P2-2: every field the telemetry promises, checked ──
+
+    def test_a_static_fact_missing_is_caught(self):
+        # Shady's reproduction: sibling gone from both static records.
+        log = env_log(static={k: v for k, v in STATIC.items() if k != "sibling"})
+        code, out = self.judge(self.five({k: {"env": log} for k in range(5)}))
+        self.assertEqual(code, 3, out)
+        self.telemetry_says(log, "sibling unavailable (start)")
+        self.telemetry_says(env_log(static={k: v for k, v in STATIC.items() if k != "online"}), "online unavailable (end)")
+        self.telemetry_says(env_log(static={k: v for k, v in STATIC.items() if k != "max_ghz"}), "max_ghz unavailable (start)")
+
+    def test_static_facts_changed_or_another_cpu_are_caught(self):
+        # Shady's reproduction: the end's cpu 0, sibling 1, online 0-3.
+        st = json.dumps(STATIC)
+        log = env_log().replace(f"ENV-STATIC end {st}", f"ENV-STATIC end {json.dumps(dict(STATIC, cpu=0, sibling=1, online='0-3'))}")
+        code, out = self.judge(self.five({k: {"env": log} for k in range(5)}))
+        self.assertEqual(code, 3, out)
+        for says in ("the CPU watched 0, not the manifest's cpu6 (end)", "sibling changed during the run (7 to 1)", "online changed during the run (0-11 to 0-3)"):
+            self.telemetry_says(log, says)
+        # Bound to the manifest's CPU, not to the record's own first word.
+        both = env_log(static=dict(STATIC, cpu=2))
+        self.telemetry_says(both, "the CPU watched 2, not the manifest's cpu6 (start)")
+
+    def test_a_reading_missing_a_field_or_not_finite_is_caught(self):
+        # Shady's reproduction: sibling_busy's mean gone, temp_core's max NaN.
+        run = json.loads(json.dumps(ENVRUN))
+        del run["sibling_busy"]["mean"]
+        run["temp_core"]["max"] = float("nan")
+        log = env_log(run)
+        code, out = self.judge(self.five({k: {"env": log} for k in range(5)}))
+        self.assertEqual(code, 3, out)
+        self.telemetry_says(log, "sibling_busy not a reading: mean None, max 3.0")
+        self.telemetry_says(log, "temp_core not a reading: max nan")
+
+    def test_a_frequency_without_its_median_is_invalid_not_a_crash(self):
+        # Shady's reproduction: main() raised KeyError: 'median'.
+        run = json.loads(json.dumps(ENVRUN))
+        del run["freq"]["median"]
+        log = env_log(run)
+        code, out = self.judge(self.five({k: {"env": log} for k in range(5)}))
+        self.assertEqual(code, 3, out)
+        self.telemetry_says(log, "freq not a reading: min 4.4, median None, max 4.6")
+
+    def test_readings_out_of_order_or_range_are_caught(self):
+        self.telemetry_says(env_log(dict(ENVRUN, freq={"n": 90, "min": 4.6, "median": 4.5, "max": 4.4})), "freq not a reading: min 4.6, median 4.5, max 4.4")
+        self.telemetry_says(env_log(dict(ENVRUN, sibling_busy={"n": 90, "max": 130.0, "mean": 2.0})), "sibling_busy not a reading: mean 2.0, max 130.0")
+        self.telemetry_says(env_log(dict(ENVRUN, temp_pkg={"n": 90, "max": float("inf")})), "temp_pkg not a reading: max inf")
+        self.telemetry_says(env_log(dict(ENVRUN, freq={"n": 90, "min": 4.4, "median": 4.6, "max": float("inf")})), "freq not a reading: min 4.4, median 4.6, max inf")
+        self.telemetry_says(env_log(dict(ENVRUN, freq={"n": 80, "min": 4.4, "median": 4.6, "max": 4.6})), "freq unavailable in 10 of 90 samples")
+        self.telemetry_says(env_log().replace("ENV-RUN {", "ENV-RUN {,"), "a malformed ENV-RUN record")
+        self.telemetry_says(re.sub(r"(?m)^ENV-RUN .*$", "ENV-RUN [1, 2]", env_log()), "a malformed ENV-RUN record")
+        self.telemetry_says(re.sub(r"(?m)^ENV-STATIC end .*$", "ENV-STATIC end null", env_log()), "a malformed ENV-STATIC end record")
+        self.telemetry_says(env_log(dict(ENVRUN, throttle={"core": -1, "package": 0})), "throttle counters unavailable")
+        self.telemetry_says(env_log(dict(ENVRUN, samples=True)), "True samples, not one or more")
+        self.telemetry_says(env_log(static=dict(STATIC, no_turbo="maybe")), "no_turbo not a reading: 'maybe' (start)")
 
     def test_a_governor_changed_during_the_run_is_caught(self):
         st = json.dumps(STATIC)
@@ -373,7 +473,7 @@ class Campaign(unittest.TestCase):
     def test_a_source_the_manifest_exempts_may_be_unavailable(self):
         # A host without a core sensor: the manifest says so before the
         # first run (a prospective exception), and the report prints it.
-        m = dict(MANIFEST, env={"watch": "env", "exempt": ["temp_core"]})
+        m = dict(MANIFEST, env={"watch": "env", "cpu": 6, "exempt": ["temp_core"]})
         path = os.path.join(self.root, "exempt.json")
         with open(path, "w") as f:
             json.dump(m, f)
@@ -424,6 +524,102 @@ class Campaign(unittest.TestCase):
         self.assertIn("| value: layered - unlayered, port fresh p50 | -1.000 | -1.000 | -1.000 | -3.000 | -1.000 | -1.000 | -3.000 | -1.000 |", out)
         for name in ("stream: dense - empty, port reuse p99", "i5: page - Usage, AppView p50", "beat: layered - unlayered, draw p99", "resize: layered - unlayered, port fresh p99"):
             self.assertIn(f"| {name} | ", out)
+
+    # ── S3c-P2-3: every trial's every step in a ledger; nothing undeclared ──
+
+    def test_a_continuation_missing_is_caught(self):
+        # Shady's reproduction 1: trial 17's first_same first:next draw
+        # gone, the population renumbered, STEPS 20 -> 19. The trial's
+        # ledger row says it drew once.
+        base = rows()
+        lines, i = [], 0
+        for line in base:
+            p = line.split("|")
+            if p[1] == "FRAME" and p[3] == "first_same":
+                if p[6] == "first:next" and p[7] == "17":
+                    continue
+                p[5] = str(i)
+                i += 1
+                line = "|".join(p)
+            elif p[1] == "STEPS" and p[3] == "first_same" and p[5] == "first:next":
+                line = f"{p[0]}|STEPS|real-text|first_same|-|first:next|19"
+            lines.append(line)
+        code, out = self.judge(self.five({k: {"lines": lines} for k in range(5)}))
+        self.assertEqual(code, 3, out)
+        self.assertNotIn("PASS", out)
+        r = self.one(make(self.root, "x", lines=lines))
+        self.assertEqual(r.data_why, ["step2_real_text first_same/- trial 17 first:next: its ledger says 1 draws, 0 FRAME rows"])
+        # Its ledger row gone too: the step not recorded at all.
+        gone = [l for l in lines if l != "step2_real_text|TRIAL|real-text|first_same|-|17|first:next|1"]
+        r = self.one(make(self.root, "y", lines=gone))
+        self.assertEqual(r.data_why, ["step2_real_text first_same/- trial 17 first:next: no ledger row"])
+        # Said as an explicit zero, it is a legitimate continuation that drew nothing.
+        zero = [l.replace("|first_same|-|17|first:next|1", "|first_same|-|17|first:next|0") for l in lines]
+        self.assertEqual(self.one(make(self.root, "z", lines=zero)).data_why, [])
+
+    def test_continuations_in_trials_not_declared_are_caught(self):
+        # Shady's reproduction 2: every first_same first:next draw in trial 999.
+        lines = edit(rows(), lambda d: d["drive"] == "first_same" and d["step"] == "first:next", n=999)
+        code, out = self.judge(self.five({k: {"lines": lines} for k in range(5)}))
+        self.assertEqual(code, 3, out)
+        r = self.one(make(self.root, "x", lines=lines))
+        self.assertIn("step2_real_text first_same/-: 20 draws in trials not 0..19 (999)", r.data_why)
+        self.assertIn("step2_real_text first_same/- trial 0 first:next: its ledger says 1 draws, 0 FRAME rows", r.data_why)
+
+    def test_continuations_out_of_trial_order_are_caught(self):
+        # Two first_same trials' draws swapped: every count still the
+        # ledger's, the order not.
+        same = lambda n: lambda d: d["drive"] == "first_same" and d["n"] == n
+        lines = edit(edit(edit(rows(), same("3"), n=99), same("4"), n=3), same("99"), n=4)
+        r = self.one(make(self.root, "x", lines=lines))
+        self.assertEqual(r.data_why, ["step2_real_text first_same/-: trials out of order (draw 12: trial 3 after 4)"])
+
+    def test_a_ledger_row_for_an_undeclared_trial_or_step_is_caught(self):
+        lines = rows() + ["step2_real_text|TRIAL|real-text|trip|layered|100|usage:switch|0", "cold3|TRIAL|real-text|first_cold|-|0|first:later|0"]
+        r = self.one(make(self.root, "x", lines=lines))
+        self.assertIn("step2_real_text trip/layered: a ledger row for trial 100 usage:switch, not a declared trial and step", r.data_why)
+        self.assertIn("cold3 first_cold/-: a ledger row for trial 0 first:later, not a declared trial and step", r.data_why)
+        twice = rows() + ["step2_real_text|TRIAL|real-text|trip|layered|4|usage:next|1"]
+        r = self.one(make(self.root, "y", lines=twice))
+        self.assertIn("a TRIAL row twice: 'step2_real_text|TRIAL|real-text|trip|layered|4|usage:next|1'", r.data_why)
+
+    def test_an_undeclared_step_is_caught_and_reported(self):
+        # Shady's reproduction 3: each cold first:next draw renamed
+        # first:nex at 50 ms; STEPS first:nex 1, first:next 0.
+        lines = edit(rows(), lambda d: d["drive"] == "first_cold" and d["step"] == "first:next", step="first:nex", draw=50 * MS)
+        out_lines = []
+        for line in lines:
+            p = line.split("|")
+            if p[1] == "STEPS" and p[3] == "first_cold" and p[5] == "first:next":
+                out_lines += [f"{p[0]}|STEPS|real-text|first_cold|-|first:nex|1", f"{p[0]}|STEPS|real-text|first_cold|-|first:next|0"]
+            else:
+                out_lines.append(line)
+        code, out = self.judge(self.five({k: {"lines": out_lines} for k in range(5)}))
+        self.assertEqual(code, 3, out)
+        self.assertNotIn("PASS", out)
+        r = self.one(make(self.root, "x", lines=out_lines))
+        self.assertIn("cold1 first_cold/-: 1 draws of an undeclared step first:nex", r.data_why)
+        self.assertIn("cold1 first_cold/-: a STEPS row for an undeclared step first:nex", r.data_why)
+        # The 50 ms draws are in F13, not lost.
+        self.assertIn("| first_cold first:nex (the cold processes pooled; undeclared) | " + " | ".join(["50.000 / 50.000 (12)"] * 5) + " | over: p99 50.000, max 50.000 |", out)
+
+    def test_an_undeclared_population_is_caught_and_reported(self):
+        lines = rows() + [frame("real-text", "step2_real_text", "stream", "dense", i, "stream", "reuse", n=i, draw=40 * MS) for i in range(3)]
+        lines.append("step2_real_text|STEPS|real-text|stream|dense|stream|3")
+        r = self.one(make(self.root, "x", lines=lines))
+        self.assertIn("step2_real_text stream/dense: an undeclared population (3 draws)", r.data_why)
+        code, out = self.judge(self.five({k: {"lines": lines} for k in range(5)}))
+        self.assertEqual(code, 3, out)
+        self.assertIn("| step2_real_text stream (dense) stream (undeclared) | " + " | ".join(["40.000 / 40.000 (3)"] * 5) + " | over: p99 40.000, max 40.000 |", out)
+        # In one run only: its row is there, the others' cells 0 draws.
+        code, out = self.judge(self.five({2: {"lines": lines}}, name="once"))
+        self.assertEqual(code, 3, out)
+        self.assertIn("| step2_real_text stream (dense) stream (undeclared) | 0 draws | 0 draws | 40.000 / 40.000 (3) | 0 draws | 0 draws | over: p99 40.000, max 40.000 |", out)
+
+    def test_every_frame_is_in_one_f13_row(self):
+        r = self.one(make(self.root, "x"))
+        frames = sum(len(fs) for fs in r.frames.values())
+        self.assertEqual(sum(v[0] for _, v in r.f13 if v), frames)
 
     # ── what was there before ──
 

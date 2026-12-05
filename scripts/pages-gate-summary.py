@@ -17,10 +17,14 @@ Four things are judged apart, run by run:
 - environment: the quiet watcher's WATCH-END line (the busiest other
   process's share, the 1-minute load at the end, over one sample or more)
   within the limits, and the machine's telemetry recorded: the env
-  watcher's records (scripts/measure-env.py), every required source
-  available in every sample (a reading it couldn't take is unavailable,
-  never zero), the test process seen pinned to the watched CPU. A
-  `WATCH-END` line alone is not telemetry;
+  watcher's records (scripts/measure-env.py), its static facts read at
+  its start and end and the same at both, on the manifest's CPU
+  (`env.cpu`); every required source read in every sample, its fields
+  all there, finite and in order (a reading it couldn't take is
+  unavailable, never zero); every process the run ran (the runner's
+  ledger, MEASURE_ACTIVE, names it) seen, every thread of it, on that CPU
+  alone, and no process the run didn't run. A `WATCH-END` line alone is
+  not telemetry;
 - completeness: every population the gate reads there, every draw a row
   (`FRAME`, numbered 0..n-1, its fields well formed), each draw what its
   population is (stream, app, beat, I5: the port reused, the app's view
@@ -30,7 +34,10 @@ Four things are judged apart, run by run:
   rendered in the port's draw; a step may add replayed draws), every
   step's count (`STEPS`, a zero only where a step may draw nothing),
   every first show's trial (`FIRST`) with its one fresh draw, every cold
-  process's one first show, and every gate row with draws to judge;
+  process's one first show, every gate row with draws to judge; every
+  transition's trial and step in its ledger (`TRIAL`, the step's draws as
+  the step counted them, a zero said) and its FRAME rows the ledger's;
+  no row of a population, step or trial the campaign doesn't declare;
 - budgets, from each draw (never from printed quantiles; nearest rank,
   round((n-1)q)): I5 the port's own work p99 <= 0.05 ms and the app's
   element with the page minus with Usage, p50 and p99, <= 0.05 ms; I6
@@ -39,7 +46,8 @@ Four things are judged apart, run by run:
 
 Reported, not gated: F13, every population's and every step's whole-draw
 p99 and max (CPU side only; 6.94 ms beside them), a population with no
-draws said so; and the paired comparisons, run by run (layered minus
+draws said so, every frame in one row (an undeclared population or step
+in a row of its own, said so); and the paired comparisons, run by run (layered minus
 unlayered, each drive; dense minus empty, the neighbour's stream; page
 minus Usage, I5), with their median, min and max over the valid runs.
 
@@ -54,6 +62,7 @@ Anything else is INCOMPLETE: not certified. Exit status: 0 PASS, 1 FAIL,
 import argparse
 import collections
 import json
+import math
 import os
 import re
 import statistics
@@ -94,11 +103,35 @@ FIRST_TRIALS = 20
 FIELDS = ['i', 'step', 'n', 'dest', 'renders', 'port', 'draw', 'layout', 'prepaint', 'paint', 'rest', 'port_total', 'port_views', 'app_pre', 'app_paint']
 NUMS = ['draw', 'layout', 'prepaint', 'paint', 'rest', 'app_pre', 'app_paint']
 # The machine telemetry every run records (POLICY revision 3, "recorded
-# with every run"): static facts at the watcher's start and end, and each
-# sampled source available in every sample.
-STATIC = ('governor', 'epp', 'no_turbo')
-SAMPLED = ('freq', 'sibling_busy', 'temp_pkg', 'temp_core')
-SOURCES = STATIC + SAMPLED + ('throttle', 'affinity')
+# with every run"; scripts/measure-env.py's records): the static facts at
+# the watcher's start and end, the same at both, the CPU the manifest's;
+# each sampled source read in every sample, its fields all there, finite
+# and in order; the throttle counters' growth; every measured process
+# seen running on the watched CPU alone, every thread of it.
+STATIC = {
+    'governor': lambda v: isinstance(v, str) and v != '',
+    'epp': lambda v: isinstance(v, str) and v != '',
+    'no_turbo': lambda v: v in ('0', '1'),
+    'sibling': lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0,
+    'online': lambda v: isinstance(v, str) and re.fullmatch(r'\d+(-\d+)?(,\d+(-\d+)?)*', v) is not None,
+    'max_ghz': lambda v: finite(v) and v > 0,
+}
+# Each sampled source's fields, and what holds among them.
+SAMPLED = {
+    'freq': (('min', 'median', 'max'), lambda s: 0 < s['min'] <= s['median'] <= s['max']),
+    'sibling_busy': (('mean', 'max'), lambda s: 0 <= s['mean'] <= s['max'] <= 100),
+    'temp_pkg': (('max',), lambda s: 0 < s['max'] < 150),
+    'temp_core': (('max',), lambda s: 0 < s['max'] < 150),
+}
+SOURCES = tuple(STATIC) + tuple(SAMPLED) + ('throttle', 'affinity')
+
+
+def finite(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def count(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
 def q(ns, p):
@@ -133,70 +166,90 @@ def load_manifest(path):
     for k in ('other_max_pct', 'end_load_max'):
         if not isinstance(m['quiet'].get(k), (int, float)):
             raise ValueError(f"the manifest's quiet has no {k}")
+    if not count(m['env'].get('cpu')):
+        raise ValueError("the manifest's env has no cpu (the CPU the runs are pinned to)")
     ex = m['env'].get('exempt', [])
     if not isinstance(ex, list) or any(x not in SOURCES for x in ex):
         raise ValueError(f"the manifest's env.exempt names a source not among {', '.join(SOURCES)}")
     return m
 
 
-def telemetry(lines, exempt=()):
-    """The env watcher's records judged: (what's wrong, what was recorded)."""
+def telemetry(lines, cpu, procs, exempt=()):
+    """The env watcher's records judged against the CPU the campaign
+    watches and the processes the run ran: (what's wrong, what was
+    recorded). Nothing is taken that isn't whole: a record or field
+    missing, malformed or not finite is wrong, never a crash."""
     why, rec = [], {}
-    static = []
-    run = None
+    static, run = [], None
     for x in lines:
-        tag, _, body = x.partition(' {')
-        if tag in ('ENV-STATIC start', 'ENV-STATIC end', 'ENV-RUN'):
+        tag = next((t for t in ('ENV-STATIC start', 'ENV-STATIC end', 'ENV-RUN') if x.startswith(t + ' ')), None)
+        if tag:
             try:
-                v = json.loads('{' + body)
+                v = json.loads(x[len(tag) + 1 :])
             except ValueError:
+                v = None
+            if not isinstance(v, dict):
                 why.append(f'a malformed {tag} record')
-                continue
-            if tag == 'ENV-RUN':
+            elif tag == 'ENV-RUN':
                 run = v
             else:
                 static.append((tag.split()[1], v))
     if [s for s, _ in static] != ['start', 'end']:
         why.append(f"static facts at {[s for s, _ in static] or 'no point'}, not the watcher's start and end")
     for when, v in static:
-        if not isinstance(v.get('cpu'), int):
-            why.append(f'the CPU watched unknown ({when})')
-        for k in STATIC:
+        if v.get('cpu') != cpu or isinstance(v.get('cpu'), bool):
+            why.append(f"the CPU watched {v.get('cpu')!r}, not the manifest's cpu{cpu} ({when})")
+        for k, ok in STATIC.items():
             val = v.get(k)
-            if isinstance(val, str) and val:
+            if ok(val):
                 rec.setdefault(k, val)
                 if rec[k] != val:
                     why.append(f'{k} changed during the run ({rec[k]} to {val})')
             elif k not in exempt:
-                why.append(f'{k} unavailable ({when})')
-    cpu = static[0][1].get('cpu') if static else None
+                why.append(f'{k} unavailable ({when})' if val is None else f'{k} not a reading: {val!r} ({when})')
     if not isinstance(run, dict):
         why.append('no ENV-RUN record')
         return why, rec
     n = run.get('samples')
-    if not isinstance(n, int) or n < 1:
+    if not count(n) or n < 1:
         why.append(f'{n!r} samples, not one or more')
         return why, rec
-    for k in SAMPLED:
+    for k, (fields, holds) in SAMPLED.items():
         s = run.get(k)
-        if isinstance(s, dict) and s.get('n') == n and all(isinstance(s.get(x), (int, float)) for x in ('max',)):
+        got = s.get('n') if isinstance(s, dict) else None
+        if isinstance(s, dict) and got == n and all(finite(s.get(f)) for f in fields) and holds(s):
             rec[k] = s
-        elif k not in exempt:
-            got = s.get('n') if isinstance(s, dict) else None
-            why.append(f'{k} unavailable' + (f' in {n - got} of {n} samples' if isinstance(got, int) and got else '') + (f" ({s['unavailable']})" if isinstance(s, dict) and s.get('unavailable') else ''))
+        elif k in exempt:
+            continue
+        elif not count(got) or got == 0:
+            why.append(f'{k} unavailable' + (f" ({s['unavailable']})" if isinstance(s, dict) and s.get('unavailable') else ''))
+        elif got != n:
+            why.append(f'{k} unavailable in {n - got} of {n} samples')
+        else:
+            why.append(f'{k} not a reading: ' + ', '.join(f'{f} {s.get(f)!r}' for f in fields))
     t = run.get('throttle')
-    if isinstance(t, dict) and isinstance(t.get('core'), int) and isinstance(t.get('package'), int):
+    if isinstance(t, dict) and count(t.get('core')) and count(t.get('package')):
         rec['throttle'] = t
     elif 'throttle' not in exempt:
         why.append('throttle counters unavailable' + (f" ({t['unavailable']})" if isinstance(t, dict) and t.get('unavailable') else ''))
     a = run.get('affinity')
-    cpus = a.get('cpus') if isinstance(a, dict) else None
-    if isinstance(cpus, dict) and a.get('n', 0) >= 1 and cpus:
-        if cpus.keys() != {str(cpu)}:
-            why.append(f'the test process pinned to {sorted(cpus)}, not the watched cpu{cpu}')
-        rec['affinity'] = a
+    by = a.get('by_process') if isinstance(a, dict) else None
+    if isinstance(by, dict) and all(count(a.get(f)) for f in ('ticks', 'between', 'starting')):
+        bad = []
+        for name in procs:
+            p = by.get(name)
+            if not isinstance(p, dict) or not count(p.get('n')) or p['n'] < 1 or not isinstance(p.get('cpus'), dict):
+                bad.append(f'{name} never seen running')
+                continue
+            off = {c: k for c, k in p['cpus'].items() if c != str(cpu)}
+            if off:
+                bad.append(f'{name} seen on cpus {sorted(off)} in {max(off.values())} of {p["n"]} looks, not on cpu{cpu} alone')
+        bad += [f'{name}: a process the run did not run' for name in by if name not in procs]
+        why += bad
+        if not bad:
+            rec['affinity'] = a
     elif 'affinity' not in exempt:
-        why.append('the test process never seen pinned')
+        why.append('affinity unavailable' + (f" ({a['unavailable']})" if isinstance(a, dict) and a.get('unavailable') else ''))
     return why, rec
 
 
@@ -208,6 +261,7 @@ class Run:
         self.frames = collections.defaultdict(list)   # (proc, drive, win) -> [dict]
         self.steps = {}                                # (proc, drive, win, step) -> n
         self.first = collections.defaultdict(list)     # (proc, kind) -> [(trial, build, apply, rest)]
+        self.ledger = collections.defaultdict(dict)    # (proc, drive, win) -> {(trial, step): draws}
         self.order = None
         self.started = ''
         self.machine = {}
@@ -280,7 +334,8 @@ class Run:
         if lines is None:
             self.env_why.append('no machine telemetry (no env watcher log)')
             return
-        why, self.machine = telemetry(lines, self.m['env'].get('exempt', []))
+        procs = [p.get('name') for p in self.run.get('processes', [])]
+        why, self.machine = telemetry(lines, self.m['env']['cpu'], procs, self.m['env'].get('exempt', []))
         self.env_why += [f'machine telemetry: {w}' for w in why]
 
     def read_rows(self):
@@ -292,7 +347,8 @@ class Run:
             self.data_why.append('no rows.txt')
             return
         for line in lines:
-            p = line.rstrip('\n').split('|')
+            line = line.rstrip('\n')
+            p = line.split('|')
             if len(p) < 3 or p[2] != text:
                 continue
             proc, tag = p[0], p[1]
@@ -306,7 +362,12 @@ class Run:
                 self.steps[(proc, p[3], p[4], p[5])] = int(p[6])
             elif tag == 'FIRST' and len(p) == 8 and all(x.isdigit() for x in p[4:8]):
                 self.first[(proc, p[3])].append(tuple(int(x) for x in p[4:8]))
-            elif tag in ('FRAME', 'STEPS', 'FIRST'):
+            elif tag == 'TRIAL' and len(p) == 8 and p[5].isdigit() and p[7].isdigit():
+                at = (int(p[5]), p[6])
+                if at in self.ledger[(proc, p[3], p[4])]:
+                    self.data_why.append(f'a TRIAL row twice: {line[:100]!r}')
+                self.ledger[(proc, p[3], p[4])][at] = int(p[7])
+            elif tag in ('FRAME', 'STEPS', 'FIRST', 'TRIAL'):
                 self.data_why.append(f'a malformed {tag} row: {line[:100]!r}')
 
     @staticmethod
@@ -330,6 +391,26 @@ class Run:
 
     def pop(self, drive, win, proc=None):
         return self.frames.get((proc or self.principal(), drive, win), [])
+
+    def colds(self):
+        return [p['name'] for p in (self.run or {}).get('processes', []) if p.get('name', '').startswith('cold')]
+
+    def declared(self):
+        """Every population the campaign declares: (proc, drive, window) ->
+        (its steps, its trials: a transition's, each with a ledger row a
+        step; None for a drive, whose steps are numbered in its rows)."""
+        P = self.principal()
+        out = {}
+        for drive, (_, wins, _) in DRIVES.items():
+            for win in wins:
+                out[(P, drive, win)] = ((drive,), None)
+        for win in WINS2:
+            out[(P, 'trip', win)] = (tuple(TRIP), TRIPS)
+        for kind in ('first_new', 'first_same'):
+            out[(P, kind, '-')] = (tuple(FIRST), FIRST_TRIALS)
+        for c in self.colds():
+            out[(c, 'first_cold', '-')] = (tuple(FIRST), 1)
+        return out
 
     def completeness(self):
         why = self.data_why
@@ -362,7 +443,7 @@ class Run:
             if trials != list(range(FIRST_TRIALS)):
                 why.append(f'{kind}: trials {trials[:3]}.. ({len(trials)}), not 0..{FIRST_TRIALS - 1}')
             self.one_fresh_open(kind, self.pop(kind, '-'), FIRST_TRIALS)
-        cold = [p['name'] for p in (self.run or {}).get('processes', []) if p.get('name', '').startswith('cold')]
+        cold = self.colds()
         if len(cold) != self.m['candidate']['cold_n']:
             why.append(f'{len(cold)} cold processes, not {self.m["candidate"]["cold_n"]}')
         for c in cold:
@@ -370,6 +451,53 @@ class Run:
             if [t[0] for t in self.first.get((c, 'first_cold'), [])] != [0]:
                 why.append(f'{c}: not one first show')
             self.one_fresh_open(c, self.pop('first_cold', '-', c), 1)
+        self.nothing_undeclared()
+
+    def nothing_undeclared(self):
+        """Every FRAME, STEPS and TRIAL row in a declared population and
+        step; every transition's trial and step in its ledger, a zero
+        said, and its FRAME rows the ledger's."""
+        why, dec = self.data_why, self.declared()
+        for key, fs in self.frames.items():
+            name = f'{key[0]} {key[1]}/{key[2]}'
+            if key not in dec:
+                why.append(f'{name}: an undeclared population ({len(fs)} draws)')
+                continue
+            steps, trials = dec[key]
+            for step, k in collections.Counter(f['step'] for f in fs if f['step'] not in steps).items():
+                why.append(f'{name}: {k} draws of an undeclared step {step}')
+            if trials is not None:
+                ns = [int(f['n']) for f in fs]
+                if ns != sorted(ns):
+                    k = next(i for i in range(1, len(ns)) if ns[i] < ns[i - 1])
+                    why.append(f"{name}: trials out of order (draw {fs[k]['i']}: trial {ns[k]} after {ns[k - 1]})")
+                out = sorted({int(f['n']) for f in fs if int(f['n']) >= trials})
+                if out:
+                    why.append(f'{name}: {sum(1 for f in fs if int(f["n"]) >= trials)} draws in trials not 0..{trials - 1} ({", ".join(map(str, out[:3]))})')
+        for (proc, drive, win, step) in self.steps:
+            key = (proc, drive, win)
+            if key not in dec:
+                if key not in self.frames:
+                    why.append(f'{proc} {drive}/{win}: a STEPS row for an undeclared population')
+            elif step not in dec[key][0]:
+                why.append(f'{proc} {drive}/{win}: a STEPS row for an undeclared step {step}')
+        for key, rows in self.ledger.items():
+            steps, trials = dec.get(key, ((), None))
+            for n, step in sorted(rows):
+                if trials is None or n >= trials or step not in steps:
+                    why.append(f'{key[0]} {key[1]}/{key[2]}: a ledger row for trial {n} {step}, not a declared trial and step')
+        for key, (steps, trials) in dec.items():
+            if trials is None:
+                continue
+            drew = collections.Counter((int(f['n']), f['step']) for f in self.frames.get(key, []))
+            rows = self.ledger.get(key, {})
+            for n in range(trials):
+                for step in steps:
+                    name = f'{key[0]} {key[1]}/{key[2]} trial {n} {step}'
+                    if (n, step) not in rows:
+                        why.append(f'{name}: no ledger row')
+                    elif rows[(n, step)] != drew[(n, step)]:
+                        why.append(f'{name}: its ledger says {rows[(n, step)]} draws, {drew[(n, step)]} FRAME rows')
 
     def each_step(self, name, fs, steps, needs, what):
         """Every step 0..steps-1 there, in order, each holding `needs`
@@ -446,24 +574,45 @@ class Run:
 
     def f13_rows(self):
         """(population, (draws, p99, max) in ms, or None: no draws) for
-        every declared population and step (reported, not gated)."""
-        out = []
+        every declared population and step (reported, not gated), then
+        one for each undeclared one seen: every frame is in one row."""
+        dec, P = self.declared(), self.principal()
 
-        def row(name, fs):
-            t = self.ns(fs, 'draw')
-            out.append((name, (len(t), q(t, 0.99) / MS, max(t) / MS) if t else None))
+        def name(proc, drive, win, step):
+            key = (proc, drive, win)
+            if key not in dec:
+                return f'{proc} {drive} ({win}) {step} (undeclared)'
+            odd = step not in dec[key][0]
+            if drive in DRIVES:
+                return f'{drive} ({win}) {step} (undeclared)' if odd else f'{drive} ({win})'
+            if drive == 'trip':
+                return f'trip ({win}) {step}' + (' (undeclared)' if odd else '')
+            if drive == 'first_cold':
+                return f"first_cold {step} (the cold processes pooled{'; undeclared' if odd else ''})"
+            return f'{drive} {step}' + (' (undeclared)' if odd else '')
 
+        rows = collections.OrderedDict()
         for drive, (_, wins, _) in DRIVES.items():
             for win in wins:
-                row(f'{drive} ({win})', self.pop(drive, win))
+                rows[name(P, drive, win, drive)] = []
         for win in WINS2:
             for step in TRIP:
-                row(f'trip ({win}) {step}', [f for f in self.pop('trip', win) if f['step'] == step])
+                rows[name(P, 'trip', win, step)] = []
         for kind in ('first_new', 'first_same'):
             for step in FIRST:
-                row(f'{kind} {step}', [f for f in self.pop(kind, '-') if f['step'] == step])
+                rows[name(P, kind, '-', step)] = []
         for step in FIRST:
-            row(f'first_cold {step} (the cold processes pooled)', [f for f in self.cold() if f['step'] == step])
+            rows[f'first_cold {step} (the cold processes pooled)'] = []
+        extra = collections.defaultdict(list)
+        for (proc, drive, win), fs in self.frames.items():
+            for f in fs:
+                k = name(proc, drive, win, f['step'])
+                (rows[k] if k in rows else extra[k]).append(f)
+        rows.update(sorted(extra.items()))
+        out = []
+        for k, fs in rows.items():
+            t = self.ns(fs, 'draw')
+            out.append((k, (len(t), q(t, 0.99) / MS, max(t) / MS) if t else None))
         return out
 
     def paired(self):
@@ -552,8 +701,9 @@ def main(argv=None):
                 verdict = 'pass'
             print(f'| {name} | {limit} | ' + ' | '.join('–' if v is None else f'{v:.3f}' for v in vals) + f' | {verdict} |')
         print(f'\n## F13, whole-window draw (CPU side only): reported, not gated\n\nEach cell: p99 / max (draws). {F13} ms beside them.\n\n| population | {names} | report |\n|---|' + '---|' * (len(judged) + 1))
-        for k, (name, _) in enumerate(judged[0].f13):
-            vals = [r.f13[k][1] for r in judged]
+        names13 = list(collections.OrderedDict.fromkeys(name for r in judged for name, _ in r.f13))
+        for name in names13:
+            vals = [dict(r.f13).get(name) for r in judged]
             over = [v for v in vals if v and v[2] > F13]
             seen = [v for v in vals if v]
             if not seen:

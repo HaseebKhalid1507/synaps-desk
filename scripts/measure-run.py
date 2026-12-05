@@ -18,12 +18,15 @@ Nothing is dropped and nothing fails quietly:
   "test result: ok. 1 passed; 0 failed"). Every test ID must be in the
   binary's own --list before anything runs.
 - Each watcher (--watch NAME=CMD, run by the shell with MEASURE_STOP, a
-  file that appears when the processes are done, and MEASURE_PID) runs for
-  the whole run; it counts only if it exits 0 and prints a line beginning
-  `WATCH-END`. Its output is kept (DIR/watch-NAME.log).
+  file that appears when the processes are done, MEASURE_PID, and
+  MEASURE_ACTIVE, a file saying which process runs now: one JSON line,
+  `{"name": NAME, "pid": PID}`, or `{"name": null, "pid": null}` between
+  processes) runs for the whole run; it counts only if it exits 0 and
+  prints a line beginning `WATCH-END`. Its output is kept
+  (DIR/watch-NAME.log).
 - The binary is named by its SHA-256, size and path.
 - Rows (lines beginning with one of --rows' tags and `|`, default
-  STEP2,BASE,SLOW,FRAME,STEPS,FIRST) are copied to DIR/rows.txt, each after its
+  STEP2,BASE,SLOW,FRAME,STEPS,FIRST,TRIAL) are copied to DIR/rows.txt, each after its
   process's name, from every process; libtest's `test ID ... ` prefix on
   the line a test's first output shares is taken off, not the row.
 
@@ -69,6 +72,15 @@ def libtest(log):
     return ran, result
 
 
+def active(args, name, pid):
+    """The process running now, for the watchers (MEASURE_ACTIVE): written
+    aside, then renamed over, so a watcher reads a whole line."""
+    path = os.path.join(args.out, '.active')
+    with open(path + '.new', 'w') as f:
+        f.write(json.dumps({'name': name, 'pid': pid}) + '\n')
+    os.replace(path + '.new', path)
+
+
 def run_one(k, name, test, args, timeout):
     log = os.path.join(args.out, f'{k:02d}-{name}.log')
     argv = args.pin.split() + [args.bin, test, '--exact', '--ignored', '--nocapture', '--test-threads=1']
@@ -79,6 +91,7 @@ def run_one(k, name, test, args, timeout):
     t0 = time.monotonic()
     with open(log, 'wb') as f:
         p = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, cwd=args.cwd, env=env, start_new_session=True)
+        active(args, name, p.pid)
         timed_out = False
         try:
             rc = p.wait(timeout=timeout)
@@ -95,6 +108,7 @@ def run_one(k, name, test, args, timeout):
                 except subprocess.TimeoutExpired:
                     continue
             rc = p.wait()
+        active(args, None, None)
     secs = time.monotonic() - t0
     ran, result = libtest(log)
     why = []
@@ -114,6 +128,7 @@ def run_one(k, name, test, args, timeout):
         'name': name,
         'test': test,
         'argv': argv,
+        'pid': p.pid,
         'log': os.path.basename(log),
         'rc': rc,
         'timed_out': timed_out,
@@ -152,7 +167,7 @@ def main():
     ap.add_argument('--cwd', default=None)
     ap.add_argument('--env', action='append', default=[])
     ap.add_argument('--watch', action='append', default=[])
-    ap.add_argument('--rows', default='STEP2,BASE,SLOW,FRAME,STEPS,FIRST')
+    ap.add_argument('--rows', default='STEP2,BASE,SLOW,FRAME,STEPS,FIRST,TRIAL')
     args = ap.parse_args()
     if (args.cold is None) != (args.cold_n == 0):
         ap.error('--cold and --cold-n go together')
@@ -176,7 +191,8 @@ def main():
     procs, watchers = [], []
     if not record['why']:
         stop = os.path.join(args.out, '.stop')
-        env = dict(os.environ, MEASURE_STOP=stop, MEASURE_PID=str(os.getpid()))
+        active(args, None, None)
+        env = dict(os.environ, MEASURE_STOP=stop, MEASURE_PID=str(os.getpid()), MEASURE_ACTIVE=os.path.join(args.out, '.active'))
         for w in args.watch:
             name, _, cmd = w.partition('=')
             log = os.path.join(args.out, f'watch-{name}.log')
@@ -202,6 +218,7 @@ def main():
                 why.append('no WATCH-END line')
             record.setdefault('watchers', []).append({'name': name, 'cmd': cmd, 'log': os.path.basename(log), 'rc': rc, 'ok': not why, 'why': why})
         os.remove(stop)
+        os.remove(os.path.join(args.out, '.active'))
     record['processes'] = procs
     record.setdefault('watchers', [])
     record['rows'] = rows(args.out, procs, args.rows.split(','))
