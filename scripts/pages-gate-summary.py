@@ -6,25 +6,41 @@ measures: the policy revision and the exact build it names, the candidate
 binary's SHA-256, its principal test and cold test, the cold processes a
 run, the runs and their A/B order, the quiet-host limits, the machine
 telemetry's watcher and any source a host lacks (`env.exempt`, a
-prospective exception, printed with every run). Each RUN_DIR is one run
-from scripts/measure-run.py (run.json, rows.txt, its watchers' logs).
+prospective exception, printed with every run), and every watcher a run
+has. Each RUN_DIR is one run from scripts/measure-run.py (run.json,
+rows.txt, its watchers' logs), run with `--rows FRAME,STEPS,FIRST,TRIAL`.
+
+Nothing is read loosely. Every input is read against its schema, and
+anything else is never skipped, merged or overwritten: a file that can't
+be read whole (gone, not UTF-8, its last line cut short); a JSON key twice,
+a NaN or an infinity; a record or field missing, unknown, of the wrong
+type or out of range; a record or row twice, out of its order, of a kind,
+process, population, step or trial the campaign doesn't declare, or of
+another text; a count that isn't its rows (the runner's row count, a
+population's STEPS, a transition's ledger, a first show's draws to rest,
+the telemetry's samples and looks). Each makes its run invalid or
+incomplete, and the campaign is never PASS with it.
 Four things are judged apart, run by run:
 
-- execution: the runner's own verdict (every process exited 0 and ran its
-  one test, every watcher reported), the binary the manifest's, the
-  processes the manifest's (the principal test once, the cold test
-  cold_n times), the run's A/B order the manifest's for its place;
-- environment: the quiet watcher's WATCH-END line (the busiest other
-  process's share, the 1-minute load at the end, over one sample or more)
-  within the limits, and the machine's telemetry recorded: the env
-  watcher's records (scripts/measure-env.py), its static facts read at
-  its start and end and the same at both, on the manifest's CPU
-  (`env.cpu`); every required source read in every sample, its fields
-  all there, finite and in order (a reading it couldn't take is
-  unavailable, never zero); every process the run ran (the runner's
-  ledger, MEASURE_ACTIVE, names it) seen, every thread of it, on that CPU
-  alone, and no process the run didn't run. A `WATCH-END` line alone is
-  not telemetry;
+- execution: run.json the runner's whole record (its argv parsed as the
+  runner's flags: the manifest's tests, cold processes, rows and
+  watchers, STEP2_FIRST once), every process exited 0 and ran its one
+  test, every watcher reported, the binary the manifest's, the processes
+  the manifest's (the principal test once, then cold1..coldN), the run's
+  A/B order the manifest's for its place;
+- environment: the quiet watcher's WATCH-END line, once and last (the
+  busiest other process's share, the 1-minute load at the end, over one
+  sample or more) within the limits, and the machine's telemetry: the env
+  watcher's log exactly its four records in order (ENV-STATIC start,
+  ENV-RUN, ENV-STATIC end, WATCH-END with ENV-RUN's samples), each whole
+  (scripts/measure-env.py); its static facts the same at start and end,
+  on the manifest's CPU (`env.cpu`); every required source read in every
+  sample, its fields finite and in order (a reading it couldn't take is
+  unavailable, never zero); every look accounted for (its ticks: no
+  process, a process gone, a process starting, a look at one), none
+  failed; every process the run ran seen, under the runner's pid, every
+  thread of it, on that CPU alone in every look, and no process the run
+  didn't run;
 - completeness: every population the gate reads there, every draw a row
   (`FRAME`, numbered 0..n-1, its fields well formed), each draw what its
   population is (stream, app, beat, I5: the port reused, the app's view
@@ -32,12 +48,14 @@ Four things are judged apart, run by run:
   every population there (`n`, 0..steps-1) and holding what it must (an
   update's step, value, scroll and resize, fresh page work: a page view
   rendered in the port's draw; a step may add replayed draws), every
-  step's count (`STEPS`, a zero only where a step may draw nothing),
-  every first show's trial (`FIRST`) with its one fresh draw, every cold
-  process's one first show, every gate row with draws to judge; every
-  transition's trial and step in its ledger (`TRIAL`, the step's draws as
-  the step counted them, a zero said) and its FRAME rows the ledger's;
-  no row of a population, step or trial the campaign doesn't declare;
+  step's count (`STEPS`, once, in its order, a zero only where a step may
+  draw nothing), every first show's trial (`FIRST`, in order) with its one
+  fresh draw and its draws to rest its FRAME rows', every cold process's
+  one first show, every gate row with draws to judge; every transition's
+  trial and step in its ledger (`TRIAL`, in order, the step's draws as the
+  step counted them, a zero said) and its FRAME rows the ledger's; no row
+  of a population, step, trial or text the campaign doesn't declare; and
+  every FRAME row in rows.txt reported in F13;
 - budgets, from each draw (never from printed quantiles; nearest rank,
   round((n-1)q)): I5 the port's own work p99 <= 0.05 ms and the app's
   element with the page minus with Usage, p50 and p99, <= 0.05 ms; I6
@@ -46,21 +64,24 @@ Four things are judged apart, run by run:
 
 Reported, not gated: F13, every population's and every step's whole-draw
 p99 and max (CPU side only; 6.94 ms beside them), a population with no
-draws said so, every frame in one row (an undeclared population or step
-in a row of its own, said so); and the paired comparisons, run by run (layered minus
+draws said so, every frame in one row (an undeclared population or step,
+or another text's, in a row of its own, said so; the FRAME rows reported
+against rows.txt's); and the paired comparisons, run by run (layered minus
 unlayered, each drive; dense minus empty, the neighbour's stream; page
 minus Usage, I5), with their median, min and max over the valid runs.
 
 Budgets are judged in every run that executed and was valid, complete or
 not: a budget failed in any of them FAILS the campaign. It PASSES only
 with exactly the manifest's number of runs that executed, were valid and
-complete, in its order, every gate row present and passing in every one;
-a PASS is the gated rows' (I5, I6, F6), not the product's performance.
-Anything else is INCOMPLETE: not certified. Exit status: 0 PASS, 1 FAIL,
-3 INCOMPLETE, 2 a usage or manifest error.
+complete, each one run once (its run.json and its rows.txt its own), in its order, every gate row present and
+passing in every one; a PASS is the gated rows' (I5, I6, F6), not the
+product's performance. Anything else is INCOMPLETE: not certified. Exit
+status: 0 PASS, 1 FAIL, 3 INCOMPLETE, 2 a usage or manifest error.
 """
 import argparse
 import collections
+import datetime
+import hashlib
 import json
 import math
 import os
@@ -102,6 +123,16 @@ FIRST = {'first:open': 1, 'first:next': 0, 'first:clock': 0}
 FIRST_TRIALS = 20
 FIELDS = ['i', 'step', 'n', 'dest', 'renders', 'port', 'draw', 'layout', 'prepaint', 'paint', 'rest', 'port_total', 'port_views', 'app_pre', 'app_paint']
 NUMS = ['draw', 'layout', 'prepaint', 'paint', 'rest', 'app_pre', 'app_paint']
+# rows.txt's rows (the harness's, each after its process's name): their
+# fields. Nothing else is a row of this campaign.
+ROWS = {'FRAME': 5 + len(FIELDS), 'STEPS': 7, 'FIRST': 8, 'TRIAL': 8}
+NAT = re.compile(r'0|[1-9][0-9]*')
+WORD = re.compile(r'[a-z0-9_]+')
+TEXT = re.compile(r'[a-z0-9_]+(?:-[a-z0-9_]+)*')
+WIN = re.compile(r'-|[a-z0-9_]+')
+STEP = re.compile(r'[a-z0-9_]+(?::[a-z0-9_]+)?')
+DESTS = ('page', 'usage', 'view', 'session')
+RENDERS = re.compile(r'app([01])/pane([01])/uncached([01])/live([01])/page([01])')
 # The machine telemetry every run records (POLICY revision 3, "recorded
 # with every run"; scripts/measure-env.py's records): the static facts at
 # the watcher's start and end, the same at both, the CPU the manifest's;
@@ -113,7 +144,7 @@ STATIC = {
     'epp': lambda v: isinstance(v, str) and v != '',
     'no_turbo': lambda v: v in ('0', '1'),
     'sibling': lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0,
-    'online': lambda v: isinstance(v, str) and re.fullmatch(r'\d+(-\d+)?(,\d+(-\d+)?)*', v) is not None,
+    'online': lambda v: isinstance(v, str) and re.fullmatch(r'[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*', v) is not None,
     'max_ghz': lambda v: finite(v) and v > 0,
 }
 # Each sampled source's fields, and what holds among them.
@@ -124,6 +155,8 @@ SAMPLED = {
     'temp_core': (('max',), lambda s: 0 < s['max'] < 150),
 }
 SOURCES = tuple(STATIC) + tuple(SAMPLED) + ('throttle', 'affinity')
+# The env watcher's log: these records, in this order, nothing else.
+ENV_LOG = ('ENV-STATIC start', 'ENV-RUN', 'ENV-STATIC end', 'WATCH-END')
 
 
 def finite(v):
@@ -134,6 +167,218 @@ def count(v):
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
+# ── strict reading: a record is whole and known, or it isn't taken ──
+
+
+class Bad(ValueError):
+    """An input not its schema: never a crash, never taken."""
+
+
+def strict_json(text):
+    """JSON as these scripts write it: no key twice, no NaN or infinity."""
+
+    def obj(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise Bad(f'key {k!r} twice')
+            out[k] = v
+        return out
+
+    def num(s):
+        v = float(s)
+        if not math.isfinite(v):
+            raise Bad(f'{s} not a finite number')
+        return v
+
+    def const(c):
+        raise Bad(f'{c} not JSON')
+
+    try:
+        return json.loads(text, object_pairs_hook=obj, parse_float=num, parse_constant=const)
+    except Bad:
+        raise
+    except (ValueError, RecursionError) as e:
+        raise Bad(f'not JSON ({e})') from None
+
+
+def read_text(path):
+    """A file's text, read whole: UTF-8, its last line ended. Bad if not."""
+    try:
+        with open(path, 'rb') as f:
+            b = f.read()
+    except OSError as e:
+        raise Bad(f'unreadable ({e.strerror or e})') from None
+    try:
+        s = b.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Bad('not UTF-8') from None
+    return s
+
+
+def read_lines(path):
+    s = read_text(path)
+    if s and not s.endswith('\n'):
+        raise Bad('its last line cut short')
+    return s.split('\n')[:-1]
+
+
+def read_json(path):
+    return strict_json(read_text(path))
+
+
+nat = count
+
+
+def pos(v):
+    return count(v) and v > 0
+
+
+def text(v):
+    return isinstance(v, str) and v != ''
+
+
+def flag(v):
+    return isinstance(v, bool)
+
+
+def integer(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def maybe(p):
+    return lambda v: v is None or p(v)
+
+
+def when(v):
+    """run.json's time (`%Y-%m-%dT%H:%M:%S%z`), or None."""
+    if not isinstance(v, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}', v):
+        return None
+    try:
+        return datetime.datetime.strptime(v, '%Y-%m-%dT%H:%M:%S%z')
+    except ValueError:
+        return None
+
+
+def cpu_list(v):
+    return isinstance(v, str) and re.fullmatch(r'[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*', v) is not None
+
+
+def hex64(v):
+    return isinstance(v, str) and re.fullmatch(r'[0-9a-f]{64}', v) is not None
+
+
+def short(v):
+    s = repr(v)
+    return s if len(s) <= 40 else s[:37] + '...'
+
+
+def shape(v, s, at=''):
+    """Where `v` isn't schema `s`: [] if nowhere. `s`: a predicate; a dict,
+    an object of exactly those keys (a key ending `?` may be absent); a
+    one-item list, a list of those; ('map', key predicate, s), an object
+    of any keys; ('or', s, ...), any one of them."""
+    sub = lambda k: f'{at}.{k}' if at else str(k)
+    if isinstance(s, dict):
+        if not isinstance(v, dict):
+            return [f'{at or "it"} {short(v)}, not an object']
+        keys = {k.rstrip('?'): k.endswith('?') for k in s}
+        out = [f'{sub(k)} missing' for k, opt in keys.items() if not opt and k not in v]
+        out += [f'{sub(k)} not its field' for k in v if k not in keys]
+        for k, sk in s.items():
+            if k.rstrip('?') in v:
+                out += shape(v[k.rstrip('?')], sk, sub(k.rstrip('?')))
+        return out
+    if isinstance(s, list):
+        if not isinstance(v, list):
+            return [f'{at or "it"} {short(v)}, not a list']
+        return [w for k, x in enumerate(v) for w in shape(x, s[0], sub(k))]
+    if isinstance(s, tuple) and s[0] == 'map':
+        if not isinstance(v, dict):
+            return [f'{at or "it"} {short(v)}, not an object']
+        return [w for k, x in v.items() for w in ([] if s[1](k) else [f'{sub(k)}: not a key here']) + shape(x, s[2], sub(k))]
+    if isinstance(s, tuple) and s[0] == 'or':
+        tries = [shape(v, alt, at) for alt in s[1:]]
+        return [] if any(not t for t in tries) else min(tries, key=len)
+    return [] if s(v) else [f'{at or "it"} {short(v)}']
+
+
+def say(what, errs):
+    return f'{what} ({"; ".join(errs[:3])}' + (f'; +{len(errs) - 3}' if len(errs) > 3 else '') + ')'
+
+
+# The manifest's schema.
+MANIFEST = {
+    'policy': text,
+    'build': text,
+    'text': lambda v: isinstance(v, str) and TEXT.fullmatch(v) is not None,
+    'runs': pos,
+    'order': [lambda v: v in ('A', 'B')],
+    'candidate': {'sha256': hex64, 'test': text, 'cold': text, 'cold_n': nat},
+    'quiet': {'watch': text, 'other_max_pct': finite, 'end_load_max': finite},
+    'env': {'watch': text, 'cpu': nat, 'exempt?': [lambda v: v in SOURCES]},
+    'watchers': [text],
+}
+# run.json, as scripts/measure-run.py writes it.
+RUN = {
+    'argv': [text],
+    'started': lambda v: when(v) is not None,
+    'ended': lambda v: when(v) is not None,
+    'why': [text],
+    'bin': {'path': text, 'sha256': hex64, 'size': nat, 'mtime': nat},
+    'expected': {'tests': [text], 'cold': maybe(text), 'cold_n': nat, 'processes': nat},
+    'processes': [
+        {
+            'name': text,
+            'test': text,
+            'argv': [text],
+            'pid': pos,
+            'log': text,
+            'rc': integer,
+            'timed_out': flag,
+            'seconds': lambda v: finite(v) and v >= 0,
+            'ran': maybe(nat),
+            'result': ('or', lambda v: v is None, {'status': text, 'passed': nat, 'failed': nat}),
+            'ok': flag,
+            'why': [text],
+        }
+    ],
+    'watchers': [{'name': text, 'cmd': text, 'log': text, 'rc': integer, 'ok': flag, 'why': [text]}],
+    'rows': nat,
+    'ok': flag,
+}
+# The runner's flags (scripts/measure-run.py): how many times each may be
+# given (None: any).
+FLAGS = {'--bin': 1, '--out': 1, '--test': 1, '--cold': 1, '--cold-n': 1, '--timeout': 1, '--cold-timeout': 1, '--pin': 1, '--cwd': 1, '--env': None, '--watch': None, '--rows': 1}
+# The env watcher's records (scripts/measure-env.py).
+ENV_STATIC = {'cpu': nat, 'governor': maybe(text), 'epp': maybe(text), 'no_turbo': maybe(text), 'sibling': maybe(nat), 'max_ghz': maybe(finite), 'online': maybe(text)}
+
+
+def sampled(fields):
+    return ('or', {'n': pos, **{f: finite for f in fields}}, {'n': lambda v: v == 0 and count(v), 'unavailable': text})
+
+
+ENV_RUN = {
+    'samples': nat,
+    **{k: sampled(fields) for k, (fields, _) in SAMPLED.items()},
+    'throttle': ('or', {'core': nat, 'package': nat}, {'unavailable': text}),
+    'affinity': (
+        'or',
+        {
+            'tick': lambda v: finite(v) and v > 0,
+            'ticks': nat,
+            'between': nat,
+            'gone': nat,
+            'starting': nat,
+            'ledger_failed': nat,
+            'ledger_why': maybe(text),
+            'by_process': ('map', text, {'pid': pos, 'n': pos, 'failed': nat, 'why': maybe(text), 'cpus': ('map', cpu_list, pos)}),
+        },
+        {'unavailable': text},
+    ),
+}
+
+
 def q(ns, p):
     s = sorted(ns)
     return s[round((len(s) - 1) * p)]
@@ -141,115 +386,125 @@ def q(ns, p):
 
 def did(tag):
     """`app1/pane0/uncached0/live0/page0` -> {'app': 1, ...}, or None."""
-    out = {}
-    for part in tag.split('/'):
-        m = re.fullmatch(r'([a-z]+)([01])', part)
-        if not m:
-            return None
-        out[m.group(1)] = int(m.group(2))
-    return out if set(out) == {'app', 'pane', 'uncached', 'live', 'page'} else None
+    m = RENDERS.fullmatch(tag)
+    return dict(zip(('app', 'pane', 'uncached', 'live', 'page'), map(int, m.groups()))) if m else None
 
 
 def load_manifest(path):
-    with open(path) as f:
-        m = json.load(f)
-    need = {'policy': str, 'build': str, 'text': str, 'runs': int, 'order': list, 'candidate': dict, 'quiet': dict, 'env': dict}
-    for k, t in need.items():
-        if not isinstance(m.get(k), t):
-            raise ValueError(f'the manifest has no {k} ({t.__name__})')
-    c = m['candidate']
-    for k, t in {'sha256': str, 'test': str, 'cold': str, 'cold_n': int}.items():
-        if not isinstance(c.get(k), t):
-            raise ValueError(f"the manifest's candidate has no {k} ({t.__name__})")
-    if len(m['order']) != m['runs'] or any(o not in ('A', 'B') for o in m['order']):
+    m = read_json(path)
+    errs = shape(m, MANIFEST)
+    if errs:
+        raise ValueError('; '.join(errs[:3]))
+    if len(m['order']) != m['runs']:
         raise ValueError('the manifest\'s order is not one A or B a run')
-    for k in ('other_max_pct', 'end_load_max'):
-        if not isinstance(m['quiet'].get(k), (int, float)):
-            raise ValueError(f"the manifest's quiet has no {k}")
-    if not count(m['env'].get('cpu')):
-        raise ValueError("the manifest's env has no cpu (the CPU the runs are pinned to)")
+    w = m['watchers']
+    if len(set(w)) != len(w) or m['quiet']['watch'] not in w or m['env']['watch'] not in w or m['quiet']['watch'] == m['env']['watch']:
+        raise ValueError("the manifest's watchers are not each named once, its quiet and env watchers two of them")
     ex = m['env'].get('exempt', [])
-    if not isinstance(ex, list) or any(x not in SOURCES for x in ex):
-        raise ValueError(f"the manifest's env.exempt names a source not among {', '.join(SOURCES)}")
+    if len(set(ex)) != len(ex):
+        raise ValueError("the manifest's env.exempt names a source twice")
     return m
 
 
 def telemetry(lines, cpu, procs, exempt=()):
     """The env watcher's records judged against the CPU the campaign
-    watches and the processes the run ran: (what's wrong, what was
-    recorded). Nothing is taken that isn't whole: a record or field
-    missing, malformed or not finite is wrong, never a crash."""
+    watches and the processes the run ran (`procs`: name -> the runner's
+    pid): (what's wrong, what was recorded). Nothing is taken that isn't
+    whole: a record out of its place, twice or missing, a field missing,
+    unknown, malformed or not finite is wrong, never a crash."""
     why, rec = [], {}
-    static, run = [], None
-    for x in lines:
-        tag = next((t for t in ('ENV-STATIC start', 'ENV-STATIC end', 'ENV-RUN') if x.startswith(t + ' ')), None)
-        if tag:
-            try:
-                v = json.loads(x[len(tag) + 1 :])
-            except ValueError:
-                v = None
-            if not isinstance(v, dict):
-                why.append(f'a malformed {tag} record')
-            elif tag == 'ENV-RUN':
-                run = v
-            else:
-                static.append((tag.split()[1], v))
-    if [s for s, _ in static] != ['start', 'end']:
-        why.append(f"static facts at {[s for s, _ in static] or 'no point'}, not the watcher's start and end")
-    for when, v in static:
-        if v.get('cpu') != cpu or isinstance(v.get('cpu'), bool):
-            why.append(f"the CPU watched {v.get('cpu')!r}, not the manifest's cpu{cpu} ({when})")
+    tags = [next((t for t in ENV_LOG[:3] if x.startswith(t + ' ')), 'WATCH-END' if x.startswith('WATCH-END') else repr(x[:20])) for x in lines]
+    if tags != list(ENV_LOG):
+        return [f"records {', '.join(tags) or 'none'}; not {', '.join(ENV_LOG)}"], rec
+    recs = []
+    for x, tag in zip(lines, ENV_LOG[:3]):
+        try:
+            v = strict_json(x[len(tag) + 1 :])
+        except Bad as e:
+            why.append(f'a malformed {tag} record ({e})')
+            continue
+        errs = shape(v, ENV_RUN if tag == 'ENV-RUN' else ENV_STATIC)
+        if errs:
+            why.append(say(f'a malformed {tag} record', errs))
+        else:
+            recs.append(v)
+    end = re.fullmatch(r'WATCH-END env samples (0|[1-9][0-9]*)', lines[3])
+    if not end:
+        why.append(f'a malformed WATCH-END line: {lines[3][:60]!r}')
+    if why:
+        return why, rec
+    start, run, stop = recs
+    if int(end.group(1)) != run['samples']:
+        why.append(f"its WATCH-END says {end.group(1)} samples, its ENV-RUN {run['samples']}")
+    for when_, v in (('start', start), ('end', stop)):
+        if v['cpu'] != cpu:
+            why.append(f"the CPU watched {v['cpu']!r}, not the manifest's cpu{cpu} ({when_})")
         for k, ok in STATIC.items():
-            val = v.get(k)
+            val = v[k]
             if ok(val):
                 rec.setdefault(k, val)
                 if rec[k] != val:
                     why.append(f'{k} changed during the run ({rec[k]} to {val})')
+            elif val is not None:
+                why.append(f'{k} not a reading: {val!r} ({when_})')
             elif k not in exempt:
-                why.append(f'{k} unavailable ({when})' if val is None else f'{k} not a reading: {val!r} ({when})')
-    if not isinstance(run, dict):
-        why.append('no ENV-RUN record')
-        return why, rec
-    n = run.get('samples')
-    if not count(n) or n < 1:
+                why.append(f'{k} unavailable ({when_})')
+    n = run['samples']
+    if n < 1:
         why.append(f'{n!r} samples, not one or more')
         return why, rec
     for k, (fields, holds) in SAMPLED.items():
-        s = run.get(k)
-        got = s.get('n') if isinstance(s, dict) else None
-        if isinstance(s, dict) and got == n and all(finite(s.get(f)) for f in fields) and holds(s):
+        s = run[k]
+        if s['n'] == n and holds(s):
             rec[k] = s
-        elif k in exempt:
+        elif s['n'] > n:
+            why.append(f'{k} read in {s["n"]} samples, more than the {n} taken')
+        elif k in exempt and s['n'] < n:
             continue
-        elif not count(got) or got == 0:
-            why.append(f'{k} unavailable' + (f" ({s['unavailable']})" if isinstance(s, dict) and s.get('unavailable') else ''))
-        elif got != n:
-            why.append(f'{k} unavailable in {n - got} of {n} samples')
+        elif s['n'] == 0:
+            why.append(f"{k} unavailable ({s['unavailable']})")
+        elif s['n'] != n:
+            why.append(f'{k} unavailable in {n - s["n"]} of {n} samples')
         else:
-            why.append(f'{k} not a reading: ' + ', '.join(f'{f} {s.get(f)!r}' for f in fields))
-    t = run.get('throttle')
-    if isinstance(t, dict) and count(t.get('core')) and count(t.get('package')):
+            why.append(f'{k} not a reading: ' + ', '.join(f'{f} {s[f]!r}' for f in fields))
+    t = run['throttle']
+    if 'unavailable' not in t:
         rec['throttle'] = t
     elif 'throttle' not in exempt:
-        why.append('throttle counters unavailable' + (f" ({t['unavailable']})" if isinstance(t, dict) and t.get('unavailable') else ''))
-    a = run.get('affinity')
-    by = a.get('by_process') if isinstance(a, dict) else None
-    if isinstance(by, dict) and all(count(a.get(f)) for f in ('ticks', 'between', 'starting')):
-        bad = []
-        for name in procs:
-            p = by.get(name)
-            if not isinstance(p, dict) or not count(p.get('n')) or p['n'] < 1 or not isinstance(p.get('cpus'), dict):
-                bad.append(f'{name} never seen running')
-                continue
-            off = {c: k for c, k in p['cpus'].items() if c != str(cpu)}
-            if off:
-                bad.append(f'{name} seen on cpus {sorted(off)} in {max(off.values())} of {p["n"]} looks, not on cpu{cpu} alone')
-        bad += [f'{name}: a process the run did not run' for name in by if name not in procs]
-        why += bad
-        if not bad:
-            rec['affinity'] = a
-    elif 'affinity' not in exempt:
-        why.append('affinity unavailable' + (f" ({a['unavailable']})" if isinstance(a, dict) and a.get('unavailable') else ''))
+        why.append(f"throttle counters unavailable ({t['unavailable']})")
+    a = run['affinity']
+    if 'unavailable' in a:
+        if 'affinity' not in exempt:
+            why.append(f"affinity unavailable ({a['unavailable']})")
+        return why, rec
+    by, bad = a['by_process'], []
+    looks = a['between'] + a['gone'] + a['starting'] + a['ledger_failed'] + sum(p['n'] for p in by.values())
+    if looks != a['ticks']:
+        bad.append(f"{looks} looks, not its {a['ticks']} ticks")
+    if (a['ledger_why'] is None) != (a['ledger_failed'] == 0):
+        bad.append(f"the runner's ledger failed {a['ledger_failed']} times, its why {a['ledger_why']!r}")
+    elif a['ledger_failed']:
+        bad.append(f"the runner's ledger unreadable in {a['ledger_failed']} of {a['ticks']} looks ({a['ledger_why']})")
+    for name, pid in procs.items():
+        p = by.get(name)
+        if p is None:
+            bad.append(f'{name} never seen running')
+            continue
+        if p['pid'] != pid:
+            bad.append(f"{name} seen as pid {p['pid']}, not the runner's {pid}")
+        if (p['why'] is None) != (p['failed'] == 0) or p['failed'] > p['n']:
+            bad.append(f"{name}: {p['failed']} of its {p['n']} looks failed, its why {p['why']!r}")
+        elif p['failed']:
+            bad.append(f"{name}: {p['failed']} of its {p['n']} looks failed ({p['why']})")
+        off = {c: k for c, k in p['cpus'].items() if c != str(cpu)}
+        if off:
+            bad.append(f'{name} seen on cpus {sorted(off)} in {max(off.values())} of {p["n"]} looks, not on cpu{cpu} alone')
+        elif p['cpus'].get(str(cpu), 0) != p['n']:
+            bad.append(f"{name} seen on cpu{cpu} in {p['cpus'].get(str(cpu), 0)} of {p['n']} looks")
+    bad += [f'{name}: a process the run did not run' for name in by if name not in procs]
+    why += bad
+    if not bad:
+        rec['affinity'] = a
     return why, rec
 
 
@@ -257,24 +512,31 @@ class Run:
     def __init__(self, path, m):
         self.path, self.m = path, m
         self.name = os.path.basename(os.path.normpath(path))
+        self.real = os.path.realpath(path)
+        self.digest = self.rows_digest = None
         self.exec_why, self.env_why, self.data_why = [], [], []
-        self.frames = collections.defaultdict(list)   # (proc, drive, win) -> [dict]
-        self.steps = {}                                # (proc, drive, win, step) -> n
-        self.first = collections.defaultdict(list)     # (proc, kind) -> [(trial, build, apply, rest)]
-        self.ledger = collections.defaultdict(dict)    # (proc, drive, win) -> {(trial, step): draws}
+        self.frames = collections.defaultdict(list)    # (proc, drive, win) -> [dict]: the manifest's text
+        self.other = collections.defaultdict(list)     # (proc, drive, win, text) -> [dict]: another text's
+        self.steps = {}                                 # (proc, drive, win, step) -> n
+        self.steps_seen = collections.defaultdict(list)  # (proc, drive, win) -> [step], as read
+        self.first = collections.defaultdict(list)      # (proc, kind) -> [(trial, build, apply, rest)], as read
+        self.ledger = collections.defaultdict(dict)     # (proc, drive, win) -> {(trial, step): draws}
+        self.ledger_seq = collections.defaultdict(list)  # (proc, drive, win) -> [(trial, step)], as read
+        self.raw_frames = 0
+        self.run = None
         self.order = None
-        self.started = ''
+        self.started = None
         self.machine = {}
         self.gates, self.f13, self.pairs = [], [], []
         try:
-            with open(os.path.join(path, 'run.json')) as f:
-                self.run = json.load(f)
-        except (OSError, ValueError) as e:
-            self.run = None
-            self.exec_why.append(f'no run.json ({e})')
+            raw = read_text(os.path.join(path, 'run.json'))
+            self.digest = hashlib.sha256(raw.encode()).hexdigest()
+            self.run = strict_json(raw)
+        except Bad as e:
+            self.exec_why.append(f'run.json {e}')
             return
-        self.started = self.run.get('started', '')
-        self.execution()
+        if not self.execution():
+            return
         self.environment()
         self.read_rows()
         self.completeness()
@@ -283,43 +545,140 @@ class Run:
             if v is None:
                 self.data_why.append(f'{name}: no draws to judge')
         self.f13 = self.f13_rows()
+        reported = sum(v[0] for _, v in self.f13 if v)
+        if reported != self.raw_frames:
+            self.data_why.append(f'{self.raw_frames} FRAME rows in rows.txt, {reported} reported in F13')
         self.pairs = self.paired()
 
     def execution(self):
-        r, c = self.run, self.m['candidate']
-        if not r.get('ok'):
-            self.exec_why.append('the runner failed it: ' + '; '.join(r.get('why', [])[:3]))
-        if r.get('bin', {}).get('sha256') != c['sha256']:
-            self.exec_why.append(f"binary {r.get('bin', {}).get('sha256', '?')[:12]}, not the manifest's {c['sha256'][:12]}")
-        want = [c['test']] + [c['cold']] * c['cold_n']
-        got = [p.get('test') for p in r.get('processes', [])]
-        if got != want:
-            self.exec_why.append(f'processes {len(got)} ({", ".join(sorted(set(got)))}), not the test then {c["cold_n"]} cold')
-        env = dict(kv.partition('=')[::2] for kv in self.argv_env())
-        self.order = env.get('STEP2_FIRST')
-        if self.order not in ('A', 'B'):
-            self.exec_why.append('no STEP2_FIRST=A or B in its environment')
+        """run.json the runner's whole record, and what it says the
+        manifest's; False if it isn't the runner's record at all."""
+        r, c, why = self.run, self.m['candidate'], self.exec_why
+        errs = shape(r, RUN)
+        if errs:
+            why.append(say("run.json not the runner's record", errs))
+            return False
+        if not r['ok'] or r['why']:
+            why.append('the runner failed it: ' + '; '.join(r['why'][:3]))
+        if r['bin']['sha256'] != c['sha256']:
+            why.append(f"binary {r['bin']['sha256'][:12]}, not the manifest's {c['sha256'][:12]}")
+        self.started, ended = when(r['started']), when(r['ended'])
+        if ended < self.started:
+            why.append(f"ended {r['ended']}, before it started {r['started']}")
+        tests = [p['test'] for p in r['processes']]
+        want = [(c['test'].rsplit('::', 1)[-1], c['test'])] + [(f'cold{k}', c['cold']) for k in range(1, c['cold_n'] + 1)]
+        if [(p['name'], p['test']) for p in r['processes']] != want:
+            why.append(f'processes {len(tests)} ({", ".join(sorted(set(tests)))}), not the test then {c["cold_n"]} cold (cold1..)')
+        if r['expected'] != {'tests': [c['test']], 'cold': c['cold'], 'cold_n': c['cold_n'], 'processes': c['cold_n'] + 1}:
+            why.append(f"it expected {r['expected']}, not the manifest's processes")
+        if len({p['pid'] for p in r['processes']}) != len(r['processes']):
+            why.append('a pid twice among its processes')
+        opts = self.argv()
+        for k, p in enumerate(r['processes'], 1):
+            bad = []
+            if p['rc'] != 0:
+                bad.append(f"exit status {p['rc']}")
+            if p['timed_out']:
+                bad.append('timed out')
+            if p['ran'] != 1 or p['result'] != {'status': 'ok', 'passed': 1, 'failed': 0}:
+                bad.append(f"libtest ran {p['ran']}, its result {p['result']}")
+            if not p['ok'] or p['why']:
+                bad.append('the runner failed it')
+            if opts is not None and p['argv'] != opts['--pin'][0].split() + opts['--bin'] + [p['test'], '--exact', '--ignored', '--nocapture', '--test-threads=1']:
+                bad.append(f"its argv {' '.join(p['argv'])[:80]!r}, not the runner's")
+            if p['log'] != f"{k:02d}-{p['name']}.log":
+                bad.append(f"its log {p['log']!r}")
+            if bad:
+                why.append(f"{p['name']}: {'; '.join(bad)}")
+        names = [w['name'] for w in r['watchers']]
+        if names != self.m['watchers']:
+            why.append(f"watchers {names}, not the manifest's {self.m['watchers']}")
+        for w in r['watchers']:
+            if w['rc'] != 0 or not w['ok'] or w['why'] or w['log'] != f"watch-{w['name']}.log":
+                why.append(f"watcher {w['name']}: exit status {w['rc']}, {'ok' if w['ok'] else 'failed'}{': ' + '; '.join(w['why'][:2]) if w['why'] else ''}, its log {w['log']!r}")
+        if opts is not None and [x.partition('=')[::2] for x in opts['--watch']] != [(w['name'], w['cmd']) for w in r['watchers']]:
+            why.append("its --watch flags not its watchers")
+        return True
 
-    def argv_env(self):
-        a = self.run.get('argv', [])
-        return [a[i + 1] for i, x in enumerate(a[:-1]) if x == '--env']
+    def argv(self):
+        """The runner's argv as its flags (FLAGS: each with its one value),
+        checked against the manifest: {flag: [values]}, or None if it
+        isn't the runner's."""
+        a, c, why = self.run['argv'], self.m['candidate'], self.exec_why
+        rest = a[1:]
+        if os.path.basename(a[0]) != 'measure-run.py' or len(rest) % 2:
+            why.append(f"argv {' '.join(a)[:80]!r}..: not measure-run.py's flags, each with its value")
+            return None
+        opts = {k: [] for k in FLAGS}
+        for flag_, val in zip(rest[::2], rest[1::2]):
+            if flag_ not in FLAGS:
+                why.append(f'argv: {flag_!r} not a flag of the runner')
+                return None
+            opts[flag_].append(val)
+        bad = [k for k, once in FLAGS.items() if once and len(opts[k]) > 1]
+        bad += [k for k in ('--bin', '--out', '--test', '--cold', '--cold-n', '--rows') if not opts[k]]
+        if bad:
+            why.append(f"argv: {', '.join(bad)} not given once")
+            return None
+        opts['--pin'] = opts['--pin'] or ['']
+        if (opts['--test'], opts['--cold'], opts['--cold-n']) != ([c['test']], [c['cold']], [str(c['cold_n'])]):
+            why.append(f"argv: --test {opts['--test']}, --cold {opts['--cold']}, --cold-n {opts['--cold-n']}, not the manifest's")
+        if opts['--rows'] != ['FRAME,STEPS,FIRST,TRIAL']:
+            why.append(f"argv: --rows {opts['--rows'][0]!r}, not FRAME,STEPS,FIRST,TRIAL")
+        for k in ('--timeout', '--cold-timeout'):
+            for v in opts[k]:
+                try:
+                    ok = math.isfinite(float(v)) and float(v) > 0
+                except ValueError:
+                    ok = False
+                if not ok:
+                    why.append(f'argv: {k} {v!r}')
+        env = [kv.partition('=') for kv in opts['--env']]
+        keys = [k for k, _, _ in env]
+        if any(not k or not eq for k, eq, _ in env) or len(set(keys)) != len(keys):
+            why.append(f"argv: --env {opts['--env']}: not each KEY=VALUE, each key once")
+        self.order = dict((k, v) for k, _, v in env).get('STEP2_FIRST')
+        if self.order not in ('A', 'B'):
+            why.append('no STEP2_FIRST=A or B in its environment')
+        return opts
 
     def watch_log(self, name):
-        """Watcher `name`'s log lines, or None."""
-        for w in self.run.get('watchers', []):
-            if w.get('name') == name:
-                try:
-                    with open(os.path.join(self.path, w['log']), errors='replace') as f:
-                        return f.read().splitlines()
-                except OSError:
-                    return None
-        return None
+        """Watcher `name`'s log lines; Bad if it has none, or it can't be read."""
+        ws = [w for w in self.run['watchers'] if w['name'] == name]
+        if len(ws) != 1:
+            raise Bad(f'{len(ws)} watchers named {name}')
+        return read_lines(os.path.join(self.path, ws[0]['log']))
 
     def environment(self):
         qz = self.m['quiet']
-        lines = self.watch_log(qz.get('watch', 'quiet')) or []
-        ends = [x for x in lines if x.startswith('WATCH-END')]
-        mo = ends and re.match(r'^WATCH-END other-max (.+?) ([\d.]+)%; load-end ([\d.]+); samples (\d+)$', ends[-1])
+        try:
+            lines = self.watch_log(qz['watch'])
+        except Bad as e:
+            self.env_why.append(f"the quiet watcher's log: {e}")
+        else:
+            self.quiet(lines)
+        try:
+            lines = self.watch_log(self.m['env']['watch'])
+        except Bad as e:
+            self.env_why.append(f'no machine telemetry (the env watcher\'s log: {e})')
+            return
+        procs = {p['name']: p['pid'] for p in self.run['processes']}
+        why, self.machine = telemetry(lines, self.m['env']['cpu'], procs, self.m['env'].get('exempt', []))
+        self.env_why += [f'machine telemetry: {w}' for w in why]
+
+    def quiet(self, lines):
+        """The quiet watcher's record: its WATCH-END line, once, its last
+        (the lines before it are the watcher's notes)."""
+        qz = self.m['quiet']
+        ends = [k for k, x in enumerate(lines) if x.startswith('WATCH-END')]
+        if len(ends) > 1:
+            self.env_why.append(f"the quiet watcher's WATCH-END line {len(ends)} times")
+            return
+        if ends and ends[0] != len(lines) - 1:
+            self.env_why.append("the quiet watcher's WATCH-END line not its last")
+            return
+        num = r'([0-9]+(?:\.[0-9]+)?)'
+        mo = ends and re.fullmatch(rf'WATCH-END other-max (.+) {num}%; load-end {num}; samples (0|[1-9][0-9]*)', lines[-1])
         if not mo:
             self.env_why.append('no quiet watcher\'s WATCH-END line (other-max ...; load-end ...; samples ...)')
         elif int(mo.group(4)) < 1:
@@ -330,59 +689,96 @@ class Run:
                 self.env_why.append(f'{mo.group(1)} at {pct:.0f}% (limit {qz["other_max_pct"]}%)')
             if load >= qz['end_load_max']:
                 self.env_why.append(f'load {load} at the end (limit under {qz["end_load_max"]})')
-        lines = self.watch_log(self.m['env'].get('watch', 'env'))
-        if lines is None:
-            self.env_why.append('no machine telemetry (no env watcher log)')
-            return
-        procs = [p.get('name') for p in self.run.get('processes', [])]
-        why, self.machine = telemetry(lines, self.m['env']['cpu'], procs, self.m['env'].get('exempt', []))
-        self.env_why += [f'machine telemetry: {w}' for w in why]
 
     def read_rows(self):
-        text = self.m['text']
+        """rows.txt, every row read: each a row of this campaign, whole,
+        of a process the run ran, once; another text's kept apart (its
+        frames reported); nothing skipped."""
+        why = self.data_why
         try:
-            with open(os.path.join(self.path, 'rows.txt'), errors='replace') as f:
-                lines = f.readlines()
-        except OSError:
-            self.data_why.append('no rows.txt')
+            raw = read_text(os.path.join(self.path, 'rows.txt'))
+            if raw and not raw.endswith('\n'):
+                raise Bad('its last line cut short')
+        except Bad as e:
+            why.append(f'rows.txt {e}')
             return
+        self.rows_digest = hashlib.sha256(raw.encode()).hexdigest()
+        lines = raw.split('\n')[:-1]
+        if len(lines) != self.run['rows']:
+            why.append(f"rows.txt holds {len(lines)} rows, the runner wrote {self.run['rows']}")
+        text = self.m['text']
+        procs = {p['name'] for p in self.run['processes']}
+        wrong = collections.OrderedDict()                       # what -> [rows, the first]
+        alien = collections.defaultdict(collections.Counter)    # text -> {tag: rows}
         for line in lines:
-            line = line.rstrip('\n')
             p = line.split('|')
-            if len(p) < 3 or p[2] != text:
+            tag = p[1] if len(p) > 1 else None
+            if tag == 'FRAME':
+                self.raw_frames += 1
+            what = self.row(p, procs)
+            if what is None and p[2] != text:
+                alien[p[2]][tag] += 1
+                if tag == 'FRAME':
+                    self.other[(p[0], p[3], p[4], p[2])].append(self.frame(dict(zip(FIELDS, p[5:]))))
                 continue
-            proc, tag = p[0], p[1]
-            if tag == 'FRAME' and len(p) == 5 + len(FIELDS):
-                d = self.frame(dict(zip(FIELDS, p[5:])))
-                if d is None:
-                    self.data_why.append(f'a malformed FRAME row: {line[:100]!r}')
+            if what is None and tag == 'STEPS':
+                key = (p[0], p[3], p[4], p[5])
+                if key in self.steps:
+                    what = 'a STEPS row twice'
                 else:
-                    self.frames[(proc, p[3], p[4])].append(d)
-            elif tag == 'STEPS' and len(p) == 7 and p[6].isdigit():
-                self.steps[(proc, p[3], p[4], p[5])] = int(p[6])
-            elif tag == 'FIRST' and len(p) == 8 and all(x.isdigit() for x in p[4:8]):
-                self.first[(proc, p[3])].append(tuple(int(x) for x in p[4:8]))
-            elif tag == 'TRIAL' and len(p) == 8 and p[5].isdigit() and p[7].isdigit():
+                    self.steps[key] = int(p[6])
+                    self.steps_seen[key[:3]].append(p[5])
+            elif what is None and tag == 'TRIAL':
                 at = (int(p[5]), p[6])
-                if at in self.ledger[(proc, p[3], p[4])]:
-                    self.data_why.append(f'a TRIAL row twice: {line[:100]!r}')
-                self.ledger[(proc, p[3], p[4])][at] = int(p[7])
-            elif tag in ('FRAME', 'STEPS', 'FIRST', 'TRIAL'):
-                self.data_why.append(f'a malformed {tag} row: {line[:100]!r}')
+                if at in self.ledger[(p[0], p[3], p[4])]:
+                    what = 'a TRIAL row twice'
+                else:
+                    self.ledger[(p[0], p[3], p[4])][at] = int(p[7])
+                    self.ledger_seq[(p[0], p[3], p[4])].append(at)
+            elif what is None and tag == 'FIRST':
+                self.first[(p[0], p[3])].append(tuple(int(x) for x in p[4:8]))
+            elif what is None:
+                self.frames[(p[0], p[3], p[4])].append(self.frame(dict(zip(FIELDS, p[5:]))))
+            if what is not None:
+                wrong.setdefault(what, [0, line])[0] += 1
+        for what, (n, line) in wrong.items():
+            why.append(f'{what}: {line[:100]!r}' if n == 1 else f'{what} ({n} rows; the first {line[:100]!r})')
+        for t, tags in alien.items():
+            why.append(f"{sum(tags.values())} rows of text {t!r}, not the manifest's {text!r} ({', '.join(f'{g} {k}' for g, k in sorted(tags.items()))})")
+
+    def row(self, p, procs):
+        """What's wrong with a row (its |-split fields), or None: one of
+        this campaign's, whole, of a process the run ran."""
+        tag = p[1] if len(p) > 1 else None
+        if tag not in ROWS:
+            return 'an unknown row'
+        if len(p) != ROWS[tag] or TEXT.fullmatch(p[2]) is None or WORD.fullmatch(p[3]) is None:
+            return f'a malformed {tag} row'
+        if p[0] not in procs:
+            return f'a {tag} row of a process the run did not run'
+        if tag == 'FRAME':
+            ok = WIN.fullmatch(p[4]) and self.frame(dict(zip(FIELDS, p[5:]))) is not None
+        elif tag == 'STEPS':
+            ok = WIN.fullmatch(p[4]) and STEP.fullmatch(p[5]) and NAT.fullmatch(p[6])
+        elif tag == 'TRIAL':
+            ok = WIN.fullmatch(p[4]) and NAT.fullmatch(p[5]) and STEP.fullmatch(p[6]) and NAT.fullmatch(p[7])
+        else:
+            ok = all(NAT.fullmatch(x) for x in p[4:8])
+        return None if ok else f'a malformed {tag} row'
 
     @staticmethod
     def frame(d):
-        """A FRAME row's fields checked: its numbers numbers, its port's
-        fields there exactly when it drew; None if not."""
-        if not (d['i'].isdigit() and d['n'].isdigit() and all(d[k].isdigit() for k in NUMS)):
+        """A FRAME row's fields checked: its numbers numbers, its step and
+        view what they can be, its port's fields there exactly when it
+        drew; None if not."""
+        if not all(NAT.fullmatch(d[k]) for k in ['i', 'n'] + NUMS) or STEP.fullmatch(d['step']) is None or d['dest'] not in DESTS:
             return None
         d['did'] = did(d['renders'])
-        drew = d['port'] in ('fresh', 'reuse')
         if d['did'] is None or d['port'] not in ('fresh', 'reuse', 'none'):
             return None
-        if drew != (d['port_total'].isdigit() and d['port_views'].isdigit()) or (not drew and (d['port_total'], d['port_views']) != ('-', '-')):
-            return None
-        if drew and int(d['port_views']) > int(d['port_total']):
+        if d['port'] == 'none':
+            return d if (d['port_total'], d['port_views']) == ('-', '-') else None
+        if not (NAT.fullmatch(d['port_total']) and NAT.fullmatch(d['port_views'])) or int(d['port_views']) > int(d['port_total']):
             return None
         return d
 
@@ -439,9 +835,9 @@ class Run:
             self.each_step(f'trip/{win}', fs, TRIPS, {'usage:switch': lambda f: True, 'page:switch': lambda f: True}, 'a draw on each switch')
         for kind in ('first_new', 'first_same'):
             self.step_counts(P, kind, '-', FIRST)
-            trials = sorted(t[0] for t in self.first.get((P, kind), []))
+            trials = [t[0] for t in self.first.get((P, kind), [])]
             if trials != list(range(FIRST_TRIALS)):
-                why.append(f'{kind}: trials {trials[:3]}.. ({len(trials)}), not 0..{FIRST_TRIALS - 1}')
+                why.append(f'{kind}: trials {trials[:3]}.. ({len(trials)}), not 0..{FIRST_TRIALS - 1} in order')
             self.one_fresh_open(kind, self.pop(kind, '-'), FIRST_TRIALS)
         cold = self.colds()
         if len(cold) != self.m['candidate']['cold_n']:
@@ -454,10 +850,34 @@ class Run:
         self.nothing_undeclared()
 
     def nothing_undeclared(self):
-        """Every FRAME, STEPS and TRIAL row in a declared population and
-        step; every transition's trial and step in its ledger, a zero
-        said, and its FRAME rows the ledger's."""
+        """Every FRAME, STEPS, FIRST and TRIAL row in a declared population
+        and step, STEPS and TRIAL rows in their order; every transition's
+        trial and step in its ledger, a zero said, and its FRAME rows the
+        ledger's; every first show's draws to rest its FRAME rows'."""
         why, dec = self.data_why, self.declared()
+        P = self.principal()
+        firsts = {(P, 'first_new'), (P, 'first_same')} | {(c, 'first_cold') for c in self.colds()}
+        for (proc, kind), rs in self.first.items():
+            if (proc, kind) not in firsts:
+                why.append(f'{proc} {kind}: an undeclared FIRST population ({len(rs)} rows)')
+                continue
+            fs = self.frames.get((proc, kind, '-'), [])
+            for t, _, _, rest in rs:
+                drew = sum(int(f['draw']) for f in fs if int(f['n']) == t)
+                if drew != rest:
+                    why.append(f'{proc} {kind} trial {t}: its FIRST row says {rest} ns to rest, its FRAME rows {drew}')
+        for key, seen in self.steps_seen.items():
+            if key in dec:
+                order = dec[key][0]
+                rank = [order.index(s) if s in order else len(order) for s in seen]
+                if rank != sorted(rank):
+                    why.append(f'{key[0]} {key[1]}/{key[2]}: STEPS rows out of order ({", ".join(seen)})')
+        for key, seq in self.ledger_seq.items():
+            steps = dec.get(key, ((), None))[0]
+            at = [(n, steps.index(s)) for n, s in seq if s in steps]
+            if at != sorted(at):
+                k = next(i for i in range(1, len(at)) if at[i] < at[i - 1])
+                why.append(f'{key[0]} {key[1]}/{key[2]}: ledger rows out of order (trial {at[k][0]} {steps[at[k][1]]} after trial {at[k - 1][0]} {steps[at[k - 1][1]]})')
         for key, fs in self.frames.items():
             name = f'{key[0]} {key[1]}/{key[2]}'
             if key not in dec:
@@ -575,7 +995,8 @@ class Run:
     def f13_rows(self):
         """(population, (draws, p99, max) in ms, or None: no draws) for
         every declared population and step (reported, not gated), then
-        one for each undeclared one seen: every frame is in one row."""
+        one for each undeclared one seen, another text's too: every frame
+        is in one row."""
         dec, P = self.declared(), self.principal()
 
         def name(proc, drive, win, step):
@@ -608,6 +1029,9 @@ class Run:
             for f in fs:
                 k = name(proc, drive, win, f['step'])
                 (rows[k] if k in rows else extra[k]).append(f)
+        for (proc, drive, win, t), fs in self.other.items():
+            for f in fs:
+                extra[f"{proc} {drive} ({win}) {f['step']} (text {t}; undeclared)"].append(f)
         rows.update(sorted(extra.items()))
         out = []
         for k, fs in rows.items():
@@ -656,7 +1080,7 @@ def main(argv=None):
     except (OSError, ValueError) as e:
         print(f'manifest: {e}')
         return 2
-    runs = sorted((Run(p, m) for p in a.runs), key=lambda r: r.started)
+    runs = sorted((Run(p, m) for p in a.runs), key=lambda r: (r.started is None, r.started.timestamp() if r.started else 0))
     print(f"# Agent pages' timing campaign: {m['policy']}; {m['build']}; {m['text']}\n")
     ex = m['env'].get('exempt', [])
     if ex:
@@ -714,6 +1138,7 @@ def main(argv=None):
                 report = 'within'
             cells = ['0 draws' if v is None else f'{v[1]:.3f} / {v[2]:.3f} ({v[0]})' for v in vals]
             print(f'| {name} | ' + ' | '.join(cells) + f' | {report} |')
+        print('\nFRAME rows reported / in rows.txt: ' + ', '.join(f'{r.name} {sum(v[0] for _, v in r.f13 if v)} / {r.raw_frames}' for r in judged) + '.')
         print(f'\n## Paired comparisons (ms), run by run: reported, not gated\n\nThe run is the unit: median, min and max over the valid runs.\n\n| comparison | {names} | median | min | max |\n|---|' + '---|' * (len(judged) + 3))
         for k, (name, _) in enumerate(judged[0].pairs):
             vals = [r.pairs[k][1] for r in judged]
@@ -721,6 +1146,14 @@ def main(argv=None):
             spread = [f'{statistics.median(seen):.3f}', f'{min(seen):.3f}', f'{max(seen):.3f}'] if seen else ['–'] * 3
             print(f'| {name} | ' + ' | '.join('–' if v is None else f'{v:.3f}' for v in vals) + ' | ' + ' | '.join(spread) + ' |')
     why = []
+    for k, r in enumerate(runs):
+        for r2 in runs[k + 1 :]:
+            if r.real == r2.real or (r.digest and r.digest == r2.digest):
+                why.append(f'the same run twice: {r.name}, {r2.name}')
+            elif r.rows_digest and r.rows_digest == r2.rows_digest:
+                why.append(f'the same rows.txt in two runs: {r.name}, {r2.name}')
+            elif r in good and r2 in good and r.started == r2.started:
+                why.append(f'two runs started at once: {r.name}, {r2.name}')
     if len(good) != m['runs']:
         why.append(f"{len(good)} valid, complete runs, not the manifest's {m['runs']}")
     elif [r.order for r in good] != m['order']:
