@@ -110,6 +110,8 @@ mod oplog;
 mod overlay;
 mod pace;
 mod page;
+#[cfg(all(test, feature = "stills"))]
+mod page_stills;
 mod palette;
 mod palettes;
 mod pane;
