@@ -35,9 +35,14 @@
 //! app's keys as a pane's field does; the page's own node under it holds a
 //! prompt's keys, Tab and Esc.
 //!
-//! **Block ports** ([`Gate::block_ports`], a variant for R4's choice):
-//! each block a cached view of its own, drawn by the port over the grid at
-//! its place, so a value renders its block alone.
+//! **Block ports** ([`Gate::block_ports`], parked in step 2: R4's data, not
+//! a candidate): each block a cached view of its own, drawn by the port over
+//! the grid at its place, so a value renders its block alone.
+//!
+//! **The chart's layer** (step 2): a block's chart quads, none touching
+//! another, are painted in one stock paint layer (`Window::paint_layer`, as
+//! GPUI paints a text line's glyphs): one bounds-tree insert for the chart,
+//! not one per quad, when it is painted and each time it is replayed.
 //!
 //! Every view counts its renders and its visits ([`Gate`]); the port times
 //! its own work and its views' ([`PortSample`]).
@@ -61,8 +66,10 @@ pub(crate) const BLOCKS: usize = 24;
 /// Rows a block draws (F7's cap is 24 a block; a dense page's blocks show
 /// what their height holds).
 pub(crate) const ROWS: usize = 10;
-/// Quads a block's chart paints: 24 blocks of them and their text are the
-/// page's 12,000 primitives on screen (F8).
+/// Quads a block's chart paints. F8's 12,000 primitives are the fixture's
+/// intended density, not a count: step 2's census replays 5,816 quads (5,760
+/// of them the charts') and, with a real text system, 3,104 glyphs a reuse
+/// frame of the dense page. Each chart is one paint layer ([`Block`]).
 pub(crate) const CHART: usize = 240;
 /// The dock's tail: its rows (F7).
 pub(crate) const TAIL: usize = 24;
