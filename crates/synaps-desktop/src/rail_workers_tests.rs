@@ -777,6 +777,9 @@ fn a_replay_of_the_last_conversations_turn_is_not_this_ones() {
     s.on_attached(&replayed("j2", vec![], false, vec![turn_started(), wire("e-old", &old)]));
     assert_eq!((events(&s), s.workers.sum().usage.cost), (vec![], None), "the last conversation's");
     assert_eq!(s.workers.view(&s.subagents, true).runs, 0);
+    // The replay done, a completion heard live is this one's.
+    s.on_session(&external(&frame("e-live", &priced(5, "after", 0.5))), &json!({}));
+    assert_eq!(events(&s), ["e-live"]);
     // Cleared while detached: the same.
     let mut s = crate::stats::Stats::default();
     s.on_attached(&snapshot("j1", vec![message(&frame("e-old", &old))]));
@@ -912,4 +915,78 @@ fn a_resume_whose_run_before_is_unknown_stands_alone() {
     assert_eq!(g.len(), 2, "{g:#?}");
     assert_eq!(g[0].entries[0].handle, "sa_2");
     assert_eq!((g[0].sum.unlinked, g[0].sum.running), (1, 1));
+}
+
+/// The replay's last clear or resume is its fence, not its first; a
+/// boundary it says is not the journal (the snapshot's is).
+#[test]
+fn a_replays_last_boundary_fences_it() {
+    let (old, mid, new) = (priced(1, "a", 1.), priced(2, "b", 2.), priced(3, "c", 0.25));
+    let resumed = json!({"ev": "resumed", "id": 0, "old_id": "j1b", "new_id": "j2"});
+    let mut s = crate::stats::Stats::default();
+    s.on_attached(&replayed(
+        "j2",
+        vec![],
+        true,
+        vec![turn_started(), wire("e-old", &old), cleared("j1b"), wire("e-mid", &mid), resumed, wire("e-new", &new)],
+    ));
+    assert_eq!(events(&s), ["e-new"]);
+    // A compaction the replay says: the snapshot's journal stands, and a
+    // re-attach of it keeps what was heard.
+    let compacted = json!({"ev": "compaction_applied", "previous_session_id": "j1", "session_id": "j2", "msg_count": 3});
+    let mut s = crate::stats::Stats::default();
+    s.on_attached(&replayed("j3", vec![], false, vec![compacted]));
+    s.on_session(&external(&frame("e-live", &new)), &json!({}));
+    s.on_detached();
+    s.on_attached(&snapshot("j3", vec![]));
+    assert_eq!(events(&s), ["e-live"], "the same conversation: kept");
+}
+
+/// A resume's run before is never a guess: its call's not found, not its
+/// handle's; its handle's run and its worker with no run both, or two
+/// workers with no run: not known; a call's resume found no call holding
+/// the handle: no call's worker. A past call's running word is not listed.
+#[test]
+fn a_resumes_run_before_is_never_a_guess() {
+    let u = |c| Some(usage(1, 1, 1, 1, Some(c)));
+    let unlinked = |g: &[Group], event: &str| {
+        let g = g.iter().find(|g| g.entries.iter().any(|e| e.event == event)).expect(event);
+        (g.entries.len(), g.sum.unlinked)
+    };
+    let mut l = Ledger::default();
+    l.live(&frame("e-1", &priced(1, "spike", 1.)));
+    l.live(&frame("e-2", &data(2, "spike", "completed", 30., Some("sa_1"), u(0.5))));
+    let two = Current {
+        key: Some("t2".into()),
+        resumes: Some("t-gone".into()),
+        from: Some(1),
+        event: Some("e-2".into()),
+        ..cur(2, "spike", Liveness::Done)
+    };
+    let g = groups(&l, &[two]);
+    assert_eq!(unlinked(&g, "e-2"), (1, 1), "its call's run not found: not its handle's {g:#?}");
+    // Its handle's run, and its worker with no run: which, no telling.
+    let g = groups(&l, &[cur(1, "spike", Liveness::Cancelled)]);
+    assert_eq!(unlinked(&g, "e-2"), (1, 1), "{g:#?}");
+    // Two workers with no run under it.
+    let mut l = Ledger::default();
+    l.live(&frame("e-2", &data(2, "spike", "completed", 30., Some("sa_1"), u(0.5))));
+    let a = Current { key: Some("t-a".into()), superseded: true, ..cur(1, "spike", Liveness::Cancelled) };
+    let b = Current { key: Some("t-b".into()), ..cur(1, "spike", Liveness::Cancelled) };
+    let g = groups(&l, &[a.clone(), b.clone()]);
+    assert_eq!(unlinked(&g, "e-2"), (1, 1), "{g:#?}");
+    let g = groups(&l, &[b]);
+    assert_eq!(unlinked(&g, "e-2"), (2, 0), "one: that one {g:#?}");
+    // A call's resume that found no call holding the handle: a later
+    // call's worker is not its run before.
+    let resume = Current { key: Some("t2".into()), from: Some(1), ..cur(2, "spike", Liveness::Running) };
+    let later = Current { key: Some("t-later".into()), ..cur(1, "spike", Liveness::Cancelled) };
+    let g = groups(&Ledger::default(), &[resume, later]);
+    assert_eq!(g.len(), 2, "{g:#?}");
+    assert_eq!((g[0].entries[0].handle.as_str(), g[0].sum.unlinked), ("sa_2", 1));
+    // A past call's: cancelled, listed (opening nothing); running, a word
+    // no row will change: not listed.
+    let g = groups(&Ledger::default(), &[a.clone(), Current { live: Liveness::Running, ..a }]);
+    assert_eq!(g.len(), 1, "{g:#?}");
+    assert_eq!((g[0].entries[0].live, g[0].entries[0].opens.as_ref()), (Liveness::Cancelled, None));
 }
