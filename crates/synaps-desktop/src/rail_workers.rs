@@ -198,6 +198,9 @@ pub(crate) struct Ledger {
     runs: Vec<Run>,
     next: u64,
     rev: u64,
+    /// The workers the session's list had when the conversation was
+    /// cleared: theirs, not this one's.
+    cleared: std::collections::HashSet<u64>,
 }
 
 impl Ledger {
@@ -265,9 +268,11 @@ impl Ledger {
         self.rev += 1;
     }
 
-    /// Another conversation (`/clear`, `/resume`).
-    pub(crate) fn clear(&mut self) {
+    /// Another conversation (`/clear`, `/resume`); `known`: the workers the
+    /// session's list has now (those that ended are the last one's).
+    pub(crate) fn clear(&mut self, known: impl IntoIterator<Item = u64>) {
         self.runs.clear();
+        self.cleared.extend(known);
         self.rev += 1;
     }
 
@@ -378,9 +383,11 @@ pub(crate) struct Group {
 }
 
 /// The section's groups, newest first: the ledger's runs, and the workers
-/// the session's list has that no run stands for (running; ended with no
-/// completion, as a cancel). A running worker whose completion was heard
-/// live is that run already (its rows lag it).
+/// the session's list has that no run stands for: running, and cancelled
+/// (a cancel sends no completion). A running worker whose completion was
+/// heard live is that run already (its rows lag it). One that ended
+/// otherwise is its completion's run, or out of the ledger's reach (a
+/// compaction, another conversation): not listed as if it said nothing.
 pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
     let runs = ledger.runs();
     // (entry, rank): running first, then ended with no run, then the runs
@@ -406,7 +413,7 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
         let stands = if c.running() {
             runs.iter().any(|r| r.handle == handle && r.live)
         } else {
-            matches!(c.live, Liveness::Gone) || runs.iter().any(|r| r.handle == handle && r.name == c.name)
+            c.live != Liveness::Cancelled || ledger.cleared.contains(&c.id) || runs.iter().any(|r| r.handle == handle && r.name == c.name)
         };
         if stands {
             continue;

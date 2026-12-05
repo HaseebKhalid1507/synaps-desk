@@ -404,7 +404,7 @@ impl Stats {
                 // Another conversation, its spend from zero (or its own):
                 // its workers' too. A compaction's is the same one.
                 if !matches!(ev, SessionEvent::CompactionApplied { .. }) {
-                    self.workers.clear();
+                    self.workers.clear(self.subagents.live().iter().map(|l| l.id));
                 }
                 // A compaction: where it stood is kept (the meter's mark).
                 self.context_before = match ev {

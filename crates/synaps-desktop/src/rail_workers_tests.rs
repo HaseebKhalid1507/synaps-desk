@@ -320,16 +320,20 @@ fn running_workers_list_first_and_chain() {
     assert_eq!(g.iter().filter(|g| g.entries.iter().any(|e| e.live == Liveness::Running && e.id == 2)).count(), 0, "{g:#?}");
     assert_eq!(g.iter().map(|g| g.entries.len()).sum::<usize>(), 4);
     // Cancelled by the user (no completion comes): listed, usage not
-    // reported; ended with a completion in the ledger: not twice.
+    // reported; ended with a completion in the ledger: not twice; ended with
+    // none heard (compacted away, still on its way): not as if it said
+    // nothing.
     let ended = [
         Current { id: 9, name: "gone".into(), live: Liveness::Cancelled, secs: Some(3.), from: None, call: None },
         Current { id: 1, name: "spike".into(), live: Liveness::Done, secs: Some(60.), from: None, call: None },
+        Current { id: 7, name: "lost".into(), live: Liveness::TimedOut, secs: Some(60.), from: None, call: None },
     ];
     let g = groups(&l, &ended);
     let cancelled: Vec<_> = g.iter().flat_map(|g| &g.entries).filter(|e| e.id == 9).collect();
     assert_eq!(cancelled.len(), 1);
     assert_eq!((cancelled[0].live, cancelled[0].usage), (Liveness::Cancelled, None));
     assert_eq!(g.iter().flat_map(|g| &g.entries).filter(|e| e.id == 1).count(), 1);
+    assert_eq!(g.iter().flat_map(|g| &g.entries).filter(|e| e.id == 7).count(), 0);
     assert_eq!(groups(&l, &ended).iter().map(|g| g.sum.unreported).sum::<usize>(), 1);
 }
 
@@ -338,12 +342,22 @@ fn a_cleared_conversation_starts_over() {
     let mut l = Ledger::default();
     l.live(&frame("e-1", &priced(1, "a", 1.)));
     let rev = l.rev();
-    l.clear();
+    l.clear([9]);
     assert!(l.runs().is_empty());
     assert_ne!(l.rev(), rev, "a change");
     // Heard again after (a replace's history): one again.
     l.history(&[message(&frame("e-1", &priced(1, "a", 1.)))]);
     assert_eq!(l.sum().runs, 1);
+    // A worker the last conversation cancelled is its, not this one's; one
+    // running on is listed.
+    let now = [
+        Current { id: 9, name: "old".into(), live: Liveness::Cancelled, secs: None, from: None, call: None },
+        Current { id: 10, name: "new".into(), live: Liveness::Cancelled, secs: None, from: None, call: None },
+    ];
+    let ids: Vec<u64> = groups(&l, &now).iter().flat_map(|g| &g.entries).map(|e| e.id).collect();
+    assert_eq!(ids, [10, 1]);
+    let on = [Current { id: 9, name: "old".into(), live: Liveness::Running, secs: None, from: None, call: None }];
+    assert_eq!(groups(&l, &on).len(), 2);
 }
 
 /// What a row says: its cost, its tokens, its time.
