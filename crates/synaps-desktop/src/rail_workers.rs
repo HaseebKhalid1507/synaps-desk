@@ -595,19 +595,21 @@ mod draw {
 
     impl AppView {
         /// WORKERS (`sec`: the section's frame, its rule and padding).
-        pub(crate) fn render_workers(&self, sec: Div, attached: bool, p: &Palette, frame: &Palette, cx: &Context<Self>) -> Div {
+        pub(crate) fn render_workers(&self, sec: Div, width: f32, attached: bool, p: &Palette, frame: &Palette, cx: &Context<Self>) -> Div {
             let s = &self.model.lives[self.panes.cur.live].stats;
             let now = current(&s.subagents, attached);
             let groups = groups(&s.workers, &now);
             let runs: usize = groups.iter().map(|g| g.sum.runs).sum();
             let running: usize = groups.iter().map(|g| g.sum.running).sum();
             crate::rail_stats::facts::begin("workers");
+            // `3 runs`, and how many run when it fits beside the title.
             let lead = (runs > 0).then(|| {
-                let t = if running > 0 {
-                    format!("{runs} runs · {running} running")
-                } else {
-                    format!("{runs} run{}", if runs == 1 { "" } else { "s" })
-                };
+                let mut t = format!("{runs} run{}", if runs == 1 { "" } else { "s" });
+                let more = format!("{t} · {running} running");
+                let room = width - 2. * st::pad(width) - st::key_w(label::WORKERS) - st::KEY_GAP;
+                if running > 0 && st::value_w(&more, size::META) <= room {
+                    t = more;
+                }
                 crate::rail_stats::facts::drawn("workers-count", None, &t);
                 let sel = format!("workers-count {t}");
                 mono(t, size::META, p.dim_ch).flex_none().debug_selector(move || sel.clone())

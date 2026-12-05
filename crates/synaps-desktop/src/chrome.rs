@@ -2615,7 +2615,7 @@ impl AppView {
                         .child(st::note(crate::rail_stats::COST_NOTE, p.dim_ch)),
                 )
             });
-        let workers = self.render_workers(sec(true), !detached, p, frame, cx);
+        let workers = self.render_workers(sec(true), width, !detached, p, frame, cx);
         self.rail_frame();
         let upper = self.render_agent(cards_spec::block::Slot::Upper, width, p, cx);
         let end = self.render_agent(cards_spec::block::Slot::End, width, p, cx);

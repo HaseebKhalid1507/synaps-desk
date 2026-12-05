@@ -14,10 +14,19 @@ use super::{motion_level, open_at, settle, wait};
 use crate::app::AppView;
 use crate::motion::Level;
 
-/// The demo's window, tall (the panel's sections all in sight), Motion off.
+/// The demo's window, tall (the panel's sections all in sight), Motion
+/// off, on the idle-CPU session (no workers of its own; the synthetic
+/// transport, no client).
 fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (w, view, _events) = open_at(cx, (1440., 2400.), crate::theme::Panels::default().text_size);
     motion_level(cx, &view, Level::Off);
+    view.update(cx, |v, cx| {
+        v.client = None;
+        let other = crate::app::Open::Attach { session_id: crate::demo::IDLE_CPU.into(), fallback: None, open: false };
+        v.open_tab(other, crate::tabs::Place::Current);
+        cx.notify();
+    });
+    cx.run_until_parked();
     settle(cx, w, 8);
     for _ in 0..4 {
         wait(cx, w, &view, 500);
