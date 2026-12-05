@@ -1189,6 +1189,11 @@ impl Sprung {
 #[cfg(test)]
 type AfterBeats = Box<dyn FnOnce(&mut App)>;
 
+/// App frames this close together are the window drawing at display rate
+/// ([`Motion::busy_at`]): 10 Hz and up (a scroll at 144 Hz, a 30 Hz fade,
+/// a stream, typing), never a clock's second or a caret's 500 ms blink.
+pub(crate) const BUSY_GAP: Duration = Duration::from_millis(100);
+
 /// One window's motion: the frame's clock, what the frame asked for, and
 /// what elements remember between frames (kept only for what was drawn in
 /// the last frame: nothing grows with history).
@@ -1219,6 +1224,8 @@ pub(crate) struct Motion {
     epoch: Instant,
     /// A display-rate value is moving: the next frame.
     display: Cell<bool>,
+    /// The window last drew at display rate ([`Motion::busy_at`]).
+    busy: Cell<Option<Instant>>,
     /// The earliest timed change (a 30 Hz tick, a beat, a second).
     next: Cell<Option<Instant>>,
     /// Chrome on springs (the tab indicator, the rail's selection, a
@@ -1663,6 +1670,7 @@ impl Motion {
             now: Cell::new(epoch),
             frame: Cell::new(0),
             in_frame: Cell::new(false),
+            busy: Cell::new(None),
             epoch,
             display: Cell::new(false),
             next: Cell::new(None),
@@ -1991,6 +1999,16 @@ impl Motion {
     /// layer is there to paint it.
     pub(crate) fn layered(&self) -> bool {
         self.layer.get() && self.ambient.get()
+    }
+
+    /// The last instant the window drew at display rate: an app frame
+    /// within [`BUSY_GAP`] of the one before (a scroll, a glide or coast, a
+    /// spring, a fade; frames as fast as typing or a stream), or a view
+    /// pane asking for its next frame ([`Motion::pane_frame`]). A clock's
+    /// second or a caret's blink is not (`None`: never). What the image
+    /// decodes' trim waits out ([`crate::images::Trim`]).
+    pub(crate) fn busy_at(&self) -> Option<Instant> {
+        self.busy.get()
     }
 
     /// AppView frames so far (each one a render, layout and prepaint).

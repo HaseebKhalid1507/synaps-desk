@@ -90,8 +90,9 @@ pub(crate) const VIEWER_BYTES: usize = 64 << 20;
 pub(crate) const KEEP_BYTES: usize = 32 << 20;
 /// Decodes at once.
 pub(crate) const FLIGHT: usize = 2;
-/// How long the decodes are idle before the scratch they freed is handed
-/// back ([`Trim`]).
+/// How long the decodes, and the window's frames at display rate
+/// ([`crate::motion::Motion::busy_at`]), are idle before the scratch the
+/// decodes freed is handed back ([`Trim`]).
 pub(crate) const TRIM_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// Larger than this, an image is not decoded: a side over it, or more
 /// pixels than [`MAX_PIXELS`] (RGBA at 4 bytes a pixel: 160 MB while it
@@ -679,16 +680,36 @@ pub(crate) type Px = (u32, u32);
 /// ([`crate::mem::trim`]). glibc keeps it in the arenas of the threads that
 /// decoded, each a decode's full-size pixels (the bench's 60 reads: 11 to
 /// 15 MiB after 7 decodes). Each decode that ends waits [`TRIM_IDLE`]; the
-/// last one's wait, with none in flight, trims once, and nothing trims
-/// again before another decode ends.
-#[derive(Default)]
+/// last one's wait, with none in flight, trims once the window too has
+/// drawn nothing at display rate for [`TRIM_IDLE`] (glibc locks each arena
+/// as it trims it, the UI thread's too: never under a scroll or a glide),
+/// and nothing trims again before another decode ends.
 pub(crate) struct Trim {
     /// Decodes ended.
     ended: u64,
     /// The decode whose wait trimmed last (0: none).
     trimmed: u64,
-    /// Trims done (counted as each ends).
-    pub(crate) count: u64,
+    /// What trims ([`crate::mem::trim`]; tests count its calls).
+    pub(crate) op: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Default for Trim {
+    fn default() -> Self {
+        Trim { ended: 0, trimmed: 0, op: Arc::new(crate::mem::trim) }
+    }
+}
+
+/// What a decode's wait comes to ([`Trim::due`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Due {
+    /// Trim now.
+    Now,
+    /// The window drew at display rate in the wait: ask again this much
+    /// later (still this wait's: deferred, not spent).
+    Later(std::time::Duration),
+    /// Not this wait's: another decode ended since or one is in flight
+    /// (its own end's wait decides), or this wait trimmed already.
+    No,
 }
 
 impl Trim {
@@ -699,15 +720,17 @@ impl Trim {
         self.ended
     }
 
-    /// Decode `n`'s wait is over: trim now? Not if another ended since (its
-    /// own wait decides), one is in flight (`flying`: its end will), or
-    /// this one's wait trimmed already.
-    pub(crate) fn due(&mut self, n: u64, flying: bool) -> bool {
+    /// Decode `n`'s wait is over, the window quiet (nothing drawn at display
+    /// rate) for `quiet`: trim now? Not if another ended since (its own wait
+    /// decides), one is in flight (`flying`: its end will), or this one's
+    /// wait trimmed already; later, if the window has not been quiet for
+    /// [`TRIM_IDLE`].
+    pub(crate) fn due(&mut self, n: u64, flying: bool, _quiet: std::time::Duration) -> Due {
         let due = n == self.ended && !flying && self.trimmed < n;
         if due {
             self.trimmed = n;
         }
-        due
+        if due { Due::Now } else { Due::No }
     }
 }
 
@@ -1392,11 +1415,10 @@ impl AppView {
             let due = this.update(cx, |v, _| {
                 let mut s = v.images.borrow_mut();
                 let flying = !s.flight.is_empty();
-                s.trim.due(n, flying)
+                s.trim.due(n, flying, TRIM_IDLE)
             });
-            if due.unwrap_or(false) {
+            if matches!(due, Ok(Due::Now)) {
                 cx.background_spawn(async { crate::mem::trim() }).await;
-                let _ = this.update(cx, |v, _| v.images.borrow_mut().trim.count += 1);
             }
         })
         .detach();
@@ -1421,14 +1443,15 @@ mod tests {
     use std::collections::HashSet;
     use std::io::Cursor;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use gpui_kit::RenderImage;
 
     use synaps_client::transcript::Gone;
 
     use super::{
-        Decoded, FULL_EDGE, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, Trim, VIEWER_BYTES, What, b64,
-        b64_encode, decode, fit, head, head_b64, inside, size_words, slots, strip, summary, webp_frames,
+        Decoded, Due, FULL_EDGE, Format, GAP, KEEP_BYTES, MAX_H, Refusal, STRIP_MIN_H, Slot, Store, THUMB_BYTES, TRIM_IDLE, Trim,
+        VIEWER_BYTES, What, b64, b64_encode, decode, fit, head, head_b64, inside, size_words, slots, strip, summary, webp_frames,
     };
 
     fn png(w: u32, h: u32) -> Vec<u8> {
@@ -2149,12 +2172,19 @@ mod tests {
 
     // ── the heap trimmed after the decodes ────────────────────────────
 
+    /// The window quiet for the whole wait.
+    const QUIET: Duration = TRIM_IDLE;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
     #[test]
     fn the_heap_is_trimmed_once_after_the_decodes_go_idle() {
         let mut t = Trim::default();
-        assert!(!t.due(0, false), "no decode yet: nothing to hand back");
+        assert_eq!(t.due(0, false, QUIET), Due::No, "no decode yet: nothing to hand back");
         let n = t.ended();
-        assert!(t.due(n, false), "its wait over, none ended since or in flight: trimmed");
+        assert_eq!(t.due(n, false, QUIET), Due::Now, "its wait over, none ended since or in flight: trimmed");
     }
 
     #[test]
@@ -2163,27 +2193,27 @@ mod tests {
         let mut last = t.ended();
         for _ in 0..5 {
             let next = t.ended();
-            assert!(!t.due(last, false), "another ended in {last}'s wait");
+            assert_eq!(t.due(last, false, QUIET), Due::No, "another ended in {last}'s wait");
             last = next;
         }
-        assert!(!t.due(last, true), "one in flight: its own end decides");
+        assert_eq!(t.due(last, true, QUIET), Due::No, "one in flight: its own end decides");
         let end = t.ended();
-        assert!(!t.due(last, false));
-        assert!(t.due(end, false), "the last one's wait: trimmed");
-        assert!(!t.due(end, false), "once for the whole run of them");
+        assert_eq!(t.due(last, false, QUIET), Due::No);
+        assert_eq!(t.due(end, false, QUIET), Due::Now, "the last one's wait: trimmed");
+        assert_eq!(t.due(end, false, QUIET), Due::No, "once for the whole run of them");
     }
 
     #[test]
     fn no_second_trim_without_another_decode() {
         let mut t = Trim::default();
         let n = t.ended();
-        assert!(t.due(n, false));
+        assert_eq!(t.due(n, false, QUIET), Due::Now);
         for _ in 0..3 {
-            assert!(!t.due(n, false), "nothing decoded since: nothing to hand back");
+            assert_eq!(t.due(n, false, QUIET), Due::No, "nothing decoded since: nothing to hand back");
         }
         let m = t.ended();
-        assert!(t.due(m, false), "another decode: its wait trims again");
-        assert!(!t.due(m, false));
+        assert_eq!(t.due(m, false, QUIET), Due::Now, "another decode: its wait trims again");
+        assert_eq!(t.due(m, false, QUIET), Due::No);
     }
 
     #[test]
@@ -2191,7 +2221,87 @@ mod tests {
         let mut t = Trim::default();
         let a = t.ended();
         let b = t.ended();
-        assert!(!t.due(a, false), "b ended in a's wait");
-        assert!(t.due(b, false), "b's own wait over: trimmed");
+        assert_eq!(t.due(a, false, QUIET), Due::No, "b ended in a's wait");
+        assert_eq!(t.due(b, false, QUIET), Due::Now, "b's own wait over: trimmed");
+    }
+
+    // The window drawing at display rate (a scroll, a glide, a fade): the
+    // UI thread allocating, whose arena glibc locks as it trims it.
+
+    #[test]
+    fn no_trim_while_the_window_draws_at_display_rate() {
+        let mut t = Trim::default();
+        let n = t.ended();
+        assert_eq!(t.due(n, false, ms(0)), Due::Later(TRIM_IDLE), "the decodes idle, the window drawing: a wait after its frame");
+        assert_eq!(t.due(n, false, ms(600)), Due::Later(TRIM_IDLE - ms(600)), "quiet a while: the rest of a wait");
+        assert_eq!(t.due(n, false, TRIM_IDLE - ms(1)), Due::Later(ms(1)));
+        assert_eq!(t.due(n, false, QUIET), Due::Now, "deferred, not spent: quiet for a wait, trimmed");
+    }
+
+    #[test]
+    fn decodes_stop_the_window_scrolls_on_then_stops_one_trim() {
+        let mut t = Trim::default();
+        let n = t.ended();
+        for k in 0..10 {
+            assert_eq!(t.due(n, false, ms(7 * k)), Due::Later(TRIM_IDLE - ms(7 * k)), "still scrolling: never now");
+        }
+        assert_eq!(t.due(n, false, QUIET), Due::Now, "the scroll stopped a wait ago: trimmed");
+        assert_eq!(t.due(n, false, QUIET), Due::No, "exactly once");
+        assert_eq!(t.due(n, false, ms(0)), Due::No, "nor later, scrolling again: nothing decoded since");
+    }
+
+    #[test]
+    fn a_decode_while_deferred_takes_over_the_wait() {
+        let mut t = Trim::default();
+        let a = t.ended();
+        assert_eq!(t.due(a, false, ms(10)), Due::Later(TRIM_IDLE - ms(10)));
+        let b = t.ended();
+        assert_eq!(t.due(a, false, QUIET), Due::No, "b ended since: b's wait decides");
+        assert_eq!(t.due(b, true, QUIET), Due::No, "one in flight: its end decides");
+        assert_eq!(t.due(b, false, ms(0)), Due::Later(TRIM_IDLE));
+        assert_eq!(t.due(b, false, QUIET), Due::Now);
+    }
+
+    /// The window's frames at display rate mark it busy
+    /// ([`crate::motion::Motion::busy_at`]): an app frame within
+    /// [`crate::motion::BUSY_GAP`] of the one before (a scroll at 144 Hz,
+    /// a 30 Hz fade), or a view pane's ask for its next frame. Not a clock's
+    /// second, nor a caret's blink: those never put a trim off.
+    #[test]
+    fn the_window_is_busy_while_it_draws_at_display_rate() {
+        use crate::motion::{BUSY_GAP, Level, Motion};
+        let t0 = std::time::Instant::now();
+        let m = Motion::new(t0);
+        m.pin_clock();
+        let frame = |at| m.begin_frame(Level::Full, false, at);
+        let t1 = t0 + ms(10_000);
+        frame(t1);
+        assert_eq!(m.busy_at(), None, "a frame alone, long after the last: not busy");
+        frame(t1 + ms(7));
+        frame(t1 + ms(14));
+        assert_eq!(m.busy_at(), Some(t1 + ms(14)), "frames 7 ms apart (a scroll): busy, as of the last");
+        frame(t1 + ms(14) + BUSY_GAP);
+        assert_eq!(m.busy_at(), Some(t1 + ms(14) + BUSY_GAP), "one gap apart: still");
+        let t2 = t1 + ms(14) + BUSY_GAP;
+        for k in 1..=5 {
+            frame(t2 + ms(1000 * k));
+        }
+        assert_eq!(m.busy_at(), Some(t2), "a clock's second each: not busy");
+        let t3 = t2 + ms(5000);
+        for k in 1..=5 {
+            frame(t3 + ms(500 * k));
+        }
+        assert_eq!(m.busy_at(), Some(t2), "a caret's blink each: not busy");
+        frame(t3 + ms(2500) + BUSY_GAP + ms(1));
+        assert_eq!(m.busy_at(), Some(t2), "just over a gap: not");
+        // A view pane (Settings, Usage) drawn apart from the app's frame,
+        // moving: its ask for its next frame.
+        let t4 = t3 + ms(9000);
+        m.set_clock(t4);
+        m.in_pane(Some(0));
+        m.want_frame();
+        m.in_pane(None);
+        assert!(m.pane_frame(0), "it asked");
+        assert_eq!(m.busy_at(), Some(t4), "a pane moving: busy");
     }
 }

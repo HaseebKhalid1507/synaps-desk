@@ -1251,13 +1251,26 @@ fn an_image_tabs_source_is_found_in_its_cached_session(cx: &mut TestAppContext) 
 /// The scratch the decodes freed is handed back once they go idle
 /// ([`images::TRIM_IDLE`]), on a background thread: once after the demo's
 /// decodes, never again before another decode ends (a viewer's is one),
-/// and a decode ending in the wait starts it again.
+/// and a decode ending in the wait starts it again. Counted where it
+/// trims ([`images::Trim::op`]): no trim run, no count.
 #[gpui_kit::test]
 fn the_heap_is_trimmed_once_the_decodes_go_idle(cx: &mut TestAppContext) {
     let (w, view, _e) = open(cx, IMAGES, 2400.);
-    let trims = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.images.borrow().trim.count);
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let c = count.clone();
+    view.update(cx, |v, _| {
+        // The motion clock moves only with the executor's: a slow runner's
+        // wall time is no quiet of the window's.
+        v.fx.pin_clock();
+        v.images.borrow_mut().trim.op = std::sync::Arc::new(move || {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    let trims = |_: &mut TestAppContext| count.load(std::sync::atomic::Ordering::SeqCst);
     let later = |cx: &mut TestAppContext, ms: u64| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+        let d = std::time::Duration::from_millis(ms);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
         cx.run_until_parked();
     };
     let idle = images::TRIM_IDLE.as_millis() as u64;
@@ -1307,4 +1320,20 @@ fn the_heap_is_trimmed_once_the_decodes_go_idle(cx: &mut TestAppContext) {
     });
     later(cx, idle);
     assert_eq!(trims(cx), 4, "its end's wait over: trimmed");
+    // A decode ends, then the window draws at display rate (a scroll, 20
+    // frames a second) for three waits: no trim while it does. The frames
+    // stop: one trim, a wait after the last, with no decode since.
+    view.update(cx, |v, cx| v.decode_ended(cx));
+    for _ in 0..3 * idle / 50 {
+        later(cx, 50);
+        view.update(cx, |_, cx| cx.notify());
+        settle(cx, w, 8);
+    }
+    assert_eq!(trims(cx), 4, "the window drawing at display rate: deferred");
+    later(cx, idle - 100);
+    assert_eq!(trims(cx), 4, "not a wait since its last frame");
+    later(cx, 200);
+    assert_eq!(trims(cx), 5, "its frames stopped a wait ago: trimmed once");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), 5, "once");
 }
