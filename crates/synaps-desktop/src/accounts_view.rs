@@ -919,7 +919,10 @@ fn foot(t: &Table, g: &Geo, p: &Palette) -> AnyElement {
                 Tone::Plain => h_flex()
                     .child(axis_text(format!("{} ", k.provider), p.dim))
                     .child(axis_text(k.what.text.clone(), p.ink).debug_selector(move || said.clone())),
-                _ => h_flex().child(axis_text(k.what.text.clone(), p.warn).whitespace_normal().debug_selector(move || said.clone())),
+                // A failed pick's words wrap in their own width (a text's least
+                // width is its whole line unless told), never over its age.
+                _ => h_flex()
+                    .child(axis_text(k.what.text.clone(), p.warn).whitespace_normal().min_w_0().debug_selector(move || said.clone())),
             };
             picks = picks.child(
                 h_flex()
