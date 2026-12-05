@@ -1162,7 +1162,11 @@ fn bracket(
     let notes = crate::measure::take();
     let end = crate::measure::counts(w.window_id());
     let timings = dr.take(w);
-    assert_eq!(timings.len() as u64, draw_count(cx, w) - n0, "{step}: GPUI's trace holds every draw its histogram counted");
+    assert_eq!(
+        timings.len() as u64,
+        draw_count(cx, w) - n0,
+        "{step}: GPUI's trace holds every draw its histogram counted (the trace is the process's: a test drawing at the same time breaks this, so run the harness's tests one at a time, --test-threads=1)"
+    );
     let j = crate::measure::join(w.window_id(), timings, &notes, end).unwrap_or_else(|e| panic!("{step}: {e}"));
     let dest = on_screen(cx, view);
     let n = j.draws.len();
