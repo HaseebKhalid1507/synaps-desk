@@ -108,6 +108,7 @@ pub mod discovery;
 pub mod events;
 pub mod history;
 pub mod ipc;
+pub mod pages;
 pub mod protocol;
 pub mod synthetic;
 pub mod transcript;

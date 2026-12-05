@@ -22,8 +22,10 @@ anyhow = "1"
 # and blocks (docs/blocks.md v1.3: the ops, the kinds, the board's fold, B1
 # and B2), from bb7b698 on; the board's `Visibility::records()` (soft
 # dismissals, D6b) from fb72358 (#12). Pinned to a revision: a new catalog
-# version is a new pin.
-cards-spec = { git = "https://github.com/HaseebKhalid1507/synaps-cards", rev = "5e1f872d6875a08563eb4b55c525e09c5f1420b2" }
+# version is a new pin. The pages reader (`synaps_client::pages`, R2b of
+# agent pages) reads `cards_spec::page` from afc97b5 (cards #23, R2a.1b) on:
+# §7.2 names R2a.1b as its first reader's pin.
+cards-spec = { git = "https://github.com/HaseebKhalid1507/synaps-cards", rev = "afc97b5cba888d49cee50fd5dbfacbe44ca24f06" }
 
 [profile.release]
 opt-level = 3

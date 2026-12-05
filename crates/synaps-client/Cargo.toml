@@ -44,3 +44,15 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # Its own tests take its test controls (`test-support`).
 synaps-client = { path = ".", features = ["test-support"] }
+# E1 names the pinned `cards-ext` by its SHA-256 (`tests/pages_e1.rs`).
+# Already in the tree through cards-spec, the same version.
+sha2 = "0.10"
+
+# E1 (agent pages §7.2): the pages reader against the real `cards-ext`,
+# named by `DESK_PINNED_CARDS_EXT`. Its own harness, so a skip is reported
+# as one and never counted as passed: it lists itself to nextest (libtest's
+# `--list`) as `e1`, `#[ignore]`d when no binary is named, and fails if it
+# is run by name without one.
+[[test]]
+name = "pages_e1"
+harness = false

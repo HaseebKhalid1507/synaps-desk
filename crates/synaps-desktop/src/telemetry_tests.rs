@@ -545,10 +545,13 @@ fn a_method_and_its_params_as_the_dashs_path() {
 
 /// The launcher's tunnel (`scripts/synaps-desktop-remote`), its `ssh` a
 /// stand-in: an ssh that makes the daemon's forward and dies before the
-/// telemetry's (the app never started, exit 1), an app that exits 23
-/// (kept), and a tunnel that dies while the app runs. On every exit both
-/// forwards' paths are gone (Shady #135 P3: an ssh already dead stopped
-/// the cleanup before them).
+/// others (the app never started, exit 1), an app that exits 23 (kept),
+/// and a tunnel that dies while the app runs. On every exit every
+/// forward's path is gone (Shady #135 P3: an ssh already dead stopped the
+/// cleanup before them). The pages lane's forward (agent pages §7.2, R2b)
+/// is carried through the whole life as telemetry's is: named by host and
+/// profile, removed before, forwarded on the same `ssh`, waited for, given
+/// the app as `$SYNAPS_PAGES_SOCKET`, and removed on every exit.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_launchers_tunnel_leaves_nothing_behind_on_any_exit() {
@@ -575,25 +578,28 @@ fn the_launchers_tunnel_leaves_nothing_behind_on_any_exit() {
 socks=(); prev=
 for a in "$@"; do [ "$prev" = -L ] && socks+=("${a%%:*}"); prev=$a; done
 mk() { python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1"; }
+printf '%s\n' "$@" > "$(dirname "$0")/ssh-args"
 case "$SSH_MODE" in
   partial) mk "${socks[0]}"; exit 255 ;;
-  dies) mk "${socks[0]}"; mk "${socks[1]}"; sleep 0.5; exit 255 ;;
-  *) mk "${socks[0]}"; mk "${socks[1]}"; exec sleep 60 ;;
+  dies) for s in "${socks[@]}"; do mk "$s"; done; sleep 0.5; exit 255 ;;
+  *) for s in "${socks[@]}"; do mk "$s"; done; exec sleep 60 ;;
 esac
 "#,
     );
     let app = write(
         "app",
         r#"#!/bin/bash
-echo "$SYNAPS_TELEMETRY_SOCKET $*" > "$(dirname "$0")/app-ran"
+echo "$SYNAPS_TELEMETRY_SOCKET $SYNAPS_PAGES_SOCKET $*" > "$(dirname "$0")/app-ran"
 sleep "${APP_WAIT:-0}"
 exit "${APP_STATUS:-0}"
 "#,
     );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-    let (sock, tsock) = (run.join("synaps-h.sock"), run.join("synaps-telemetry-h.sock"));
+    let (sock, tsock, psock) = (run.join("synaps-h.sock"), run.join("synaps-telemetry-h.sock"), run.join("synaps-pages-h.sock"));
     for (mode, wait, status, want, ran) in [("partial", "0", "0", 1, false), ("", "0", "23", 23, true), ("dies", "1.5", "0", 0, true)] {
         let _ = std::fs::remove_file(bin.join("app-ran"));
+        // A stale forward of an earlier run: removed before the tunnel.
+        drop(std::os::unix::net::UnixListener::bind(&psock).unwrap());
         let out = Command::new("bash")
             .arg(&script)
             .arg("h")
@@ -611,9 +617,31 @@ exit "${APP_STATUS:-0}"
         assert_eq!(bin.join("app-ran").exists(), ran, "{at}: the app run");
         if ran {
             let said = std::fs::read_to_string(bin.join("app-ran")).unwrap();
-            assert_eq!(said.trim(), format!("{} --socket {}", tsock.display(), sock.display()), "{at}");
+            assert_eq!(said.trim(), format!("{} {} --socket {}", tsock.display(), psock.display(), sock.display()), "{at}");
         }
-        assert!(!sock.exists() && !tsock.exists(), "{at}: both forwards' paths gone");
+        let args = std::fs::read_to_string(bin.join("ssh-args")).unwrap();
+        assert!(
+            args.lines().any(|a| a == format!("{}:/home/remote/.synaps-cli/run/synaps-pages.sock", psock.display())),
+            "{at}: the pages forward isn't on the tunnel: {args}"
+        );
+        assert!(!sock.exists() && !tsock.exists() && !psock.exists(), "{at}: every forward's path gone");
     }
+    // A profile's: the pages forward names it at both ends.
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg("h")
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &run)
+        .env("SYNAPS_DESKTOP_BIN", &app)
+        .env("SYNAPS_PROFILE", "work")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let said = std::fs::read_to_string(bin.join("app-ran")).unwrap();
+    let pw = run.join("synaps-pages-h-work.sock");
+    assert!(said.contains(&format!(" {} ", pw.display())), "{said}");
+    let args = std::fs::read_to_string(bin.join("ssh-args")).unwrap();
+    assert!(args.lines().any(|a| a == format!("{}:/home/remote/.synaps-cli/run/synaps-pages-work.sock", pw.display())), "{args}");
+    assert!(!pw.exists());
     let _ = std::fs::remove_dir_all(&d);
 }
