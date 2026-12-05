@@ -15,10 +15,11 @@ use crate::accounts_fixtures::{Broker, EST, NOW0, Set, table, table_at};
 /// 59.03 px), and some.
 const NOW_W: f32 = 60.;
 
-/// One login, read at `read_at`, its windows `wins`, as of [`NOW0`].
-fn solo(wins: &[Window], read_at: u64) -> Login {
-    let f = Facts {
-        key: AccountKey { provider: "anthropic".into(), label: "solo".into() },
+/// What is known of login `label` but its windows: read 10 s ago, nothing
+/// held, none cooling down.
+fn facts(label: &str) -> Facts {
+    Facts {
+        key: AccountKey { provider: "anthropic".into(), label: label.into() },
         identity: None,
         plan: None,
         read: Cell { text: "read 10s ago".into(), tone: Tone::Dim },
@@ -27,8 +28,12 @@ fn solo(wins: &[Window], read_at: u64) -> Login {
         held: false,
         cooling: None,
         credits: None,
-    };
-    login(f, Ok((wins, read_at)), NOW0, EST)
+    }
+}
+
+/// One login, read at `read_at`, its windows `wins`, as of [`NOW0`].
+fn solo(wins: &[Window], read_at: u64) -> Login {
+    login(facts("solo"), Ok((wins, read_at)), NOW0, EST)
 }
 
 fn w(label: &str, used: Option<f64>, reset: Option<u64>, dur: Option<u64>) -> Window {
@@ -261,6 +266,37 @@ fn every_state_sorts_tightest_first() {
     assert_eq!((t.logins[0].who(), t.logins[0].state), ("openai-codex default".into(), State::Limit));
 }
 
+/// What a login is sorts before what it has left: cooling down with 80 %
+/// left before 30 % that can be used; not read before no window, whatever
+/// the broker's order.
+#[test]
+fn what_a_login_is_sorts_before_what_it_has_left() {
+    let five = |used| [w("5h", Some(used), Some(NOW0 + 2 * HOUR + 30 * MIN), Some(5 * HOUR))];
+    let mut cool = facts("cool");
+    cool.cooling = Some("cooling down until Fri 12:49".into());
+    let mut logins = vec![
+        login(facts("none"), Ok((&[], NOW0)), NOW0, EST),
+        login(facts("stale"), Err((vec![("5h".into(), true)], "stale".into())), NOW0, EST),
+        login(facts("low"), Ok((&five(70.), NOW0)), NOW0, EST),
+        login(cool, Ok((&five(20.), NOW0)), NOW0, EST),
+    ];
+    sort(&mut logins);
+    let labels: Vec<&str> = logins.iter().map(|l| l.key.label.as_str()).collect();
+    assert_eq!(labels, ["cool", "low", "stale", "none"]);
+}
+
+/// A refresh held (refused: sign in again) cannot be used, its windows
+/// read or not: not read, hollow, and its line says why.
+#[test]
+fn a_held_refresh_is_never_usable() {
+    let mut f = facts("held");
+    f.held = true;
+    f.lines = vec![Line { text: "refresh held: refresh_rejected 401".into(), more: "sign in again: synaps login".into(), tone: Tone::Err }];
+    let l = login(f, Ok((&[w("5h", Some(10.), Some(NOW0 + 2 * HOUR), Some(5 * HOUR))], NOW0)), NOW0, EST);
+    assert_eq!((l.state, l.square), (State::Unknown, Square::Hollow));
+    assert_eq!((l.tail.text.as_str(), l.tail.tone), ("refresh held: refresh_rejected 401, sign in again: synaps login", Tone::Err));
+}
+
 /// The honest states: stale shows none of its old figures, a refused
 /// token and the broker down say why, and none of them is ever 0 or full.
 #[test]
@@ -327,6 +363,18 @@ fn over_four_logins_the_quiet_fold_to_lines() {
     assert_eq!(who(&full), ["anthropic work", "anthropic inference2", "anthropic default"], "by hand; lab has nothing to open");
     let a = table(Set::Avante);
     assert_eq!(split(&a.logins, &BTreeMap::new(), false).0, [0, 1, 2], "three logins: all in full");
+}
+
+/// On course to run out with plenty left (60 %, in plain ink) is never
+/// quiet: over four logins it stays in full.
+#[test]
+fn running_out_is_never_quiet() {
+    let one = |label: &str, used, reset| login(facts(label), Ok((&[w("5h", Some(used), Some(reset), Some(5 * HOUR))], NOW0)), NOW0, EST);
+    let quiet = |label| one(label, 10., NOW0 + 2 * HOUR + 30 * MIN);
+    let out = one("out", 40., NOW0 + 4 * HOUR);
+    assert!(out.wins[0].runs_out() && out.wins[0].tone == Tone::Plain, "{:?}", out.wins[0]);
+    let logins = [quiet("a"), quiet("b"), quiet("c"), quiet("d"), out];
+    assert_eq!(split(&logins, &BTreeMap::new(), false).0, [4]);
 }
 
 #[test]
@@ -436,31 +484,52 @@ fn the_band_moves_only_by_the_minute() {
     assert_ne!(words(&a), words(&c));
 }
 
-/// The labels placed: none crosses another label or stem on its level,
-/// each inside the clock, the same each time.
+/// The labels placed: none crosses another label on its level, and no
+/// stem up to a label crosses a label under it; each inside the clock, the
+/// same each time.
 #[test]
 fn the_labels_settle_without_crossing() {
+    let clear = |marks: &[Mark], w: f32| -> Vec<Option<Place>> {
+        let (places, levels) = settle(marks, w);
+        assert!((1..=LEVELS).contains(&levels));
+        assert_eq!(places, settle(marks, w).0, "the same each time");
+        let mut spans: Vec<(&str, u8, f32, f32)> = Vec::new();
+        for (m, p) in marks.iter().zip(&places) {
+            let Some(p) = p else { continue };
+            let (x, lw) = (m.x * w, m.text.chars().count() as f32 * LABEL_ADVANCE + LABEL_PAD);
+            let (a, b) = if p.flip { (x - lw, x + 3.) } else { (x - 3., x + lw) };
+            assert!(a >= -3. && b <= w + 3., "{}: inside the clock: {a}..{b} of {w}", m.text);
+            for &(_, l, c, d) in &spans {
+                assert!(!(l == p.level && a < d && b > c), "{} crosses a label at {c}..{d}", m.text);
+            }
+            spans.push((&m.text, p.level, a, b));
+        }
+        for (m, p) in marks.iter().zip(&places) {
+            let (Some(p), x) = (p, m.x * w) else { continue };
+            for &(who, _, c, d) in spans.iter().filter(|s| s.1 < p.level) {
+                assert!(!(x - 3. < d && x + 3. > c), "at {w} px: {}'s stem crosses {who}'s label at {c}..{d}", m.text);
+            }
+        }
+        places
+    };
     for (set, step, w) in [(Set::Every, 0, 1048.), (Set::Every, 8 * HOUR, 844.), (Set::Every, 0, 728.), (Set::Avante, 0, 1048.)] {
         let t = table_at(set, Broker::Up, step);
         for r in &t.strip {
-            let (places, levels) = settle(&r.marks, w);
-            assert!((1..=LEVELS).contains(&levels));
-            assert_eq!(places, settle(&r.marks, w).0, "the same each time");
-            let mut spans: Vec<(u8, f32, f32)> = Vec::new();
-            for (m, p) in r.marks.iter().zip(&places) {
-                let Some(p) = p else { continue };
-                let (x, lw) = (m.x * w, m.text.chars().count() as f32 * LABEL_ADVANCE + LABEL_PAD);
-                let (a, b) = if p.flip { (x - lw, x + 3.) } else { (x - 3., x + lw) };
-                assert!(a >= -3. && b <= w + 3., "{}: inside the clock: {a}..{b} of {w}", m.text);
-                for &(l, c, d) in &spans {
-                    assert!(!(l == p.level && a < d && b > c), "{} crosses a label at {c}..{d}", m.text);
-                }
-                spans.push((p.level, a, b));
-            }
+            let places = clear(&r.marks, w);
             if step == 0 {
                 assert!(places.iter().all(Option::is_some), "{set:?} at {w}: every mark labelled");
             }
         }
+    }
+    // Two resets near each other on a split's clock: the one whose stem
+    // would cross the other's label goes on the other side, or bare.
+    let mark = |x: f32, text: &str| Mark { login: 0, x, at_ms: NOW0, tone: MarkTone::Lit, text: text.into(), aria: String::new() };
+    for (w, pair) in [
+        (320., [mark(0.84, "anthropic default"), mark(0.474, "team")]),
+        (320., [mark(0.086, "lab"), mark(0.07, "team")]),
+        (700., [mark(0.784, "night"), mark(0.94, "openai-codex default")]),
+    ] {
+        clear(&pair, w);
     }
     // Eight resets in one hour on a narrow clock: some bare, never a crossing.
     let crowd: Vec<Mark> = (0..8)

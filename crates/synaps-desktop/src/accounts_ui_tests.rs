@@ -620,12 +620,14 @@ fn pointing_at_a_reset_lights_its_login(cx: &mut TestAppContext) {
     wait(cx, w, &view, 3_000);
     let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
     let meters = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.usage.pane_draws.get(), v.fx.usage.asked_frames.get()));
+    let settles = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.accounts.settles.get());
     assert!(seen(cx, w, "acct-lit").is_none(), "nothing lit");
     lights(cx, &view);
     // inference2's 5h reset, on the strip.
     let k = t.strip[0].marks.iter().position(|m| m.text == "inference2").unwrap();
     let mark = bounds_of(cx, w, &format!("acct-mark 0 {k} inference2"));
     let (d0, f0) = meters(cx);
+    let s0 = settles(cx);
     mouse(cx, w, mark.center(), false);
     settle(cx, w, 8);
     let i = t.logins.iter().position(|l| l.who() == "anthropic inference2").unwrap();
@@ -638,6 +640,7 @@ fn pointing_at_a_reset_lights_its_login(cx: &mut TestAppContext) {
     );
     let (d1, f1) = meters(cx);
     assert_eq!((d1 - d0, f1), (1, f0), "one pane draw, no frame asked");
+    assert_eq!(settles(cx), s0, "the labels not placed again: the same table, the same width");
     assert_eq!(lights(cx, &view), 0, "nothing lit on the layer");
     // Away from it, out of the pane: unlit, one draw.
     mouse(cx, w, gpui_kit::point(px(4.), px(4.)), false);
@@ -649,6 +652,18 @@ fn pointing_at_a_reset_lights_its_login(cx: &mut TestAppContext) {
     mouse(cx, w, b.center(), false);
     settle(cx, w, 8);
     assert_eq!(view.read_with(cx, |v, _| v.accounts.lit.clone()), Some(t.logins[i].key.clone()));
+    // Straight from one login to the next under it: the one come to is told
+    // first (drawn later), then the one left; it stays lit.
+    let up = t.logins.iter().position(|l| l.who() == "anthropic work").unwrap();
+    assert!(up < i, "work over inference2");
+    let work = bounds_of(cx, w, &format!("acct-login {up} anthropic work"));
+    mouse(cx, w, work.center(), false);
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| v.accounts.lit.clone()), Some(t.logins[up].key.clone()));
+    mouse(cx, w, b.center(), false);
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| v.accounts.lit.clone()), Some(t.logins[i].key.clone()), "leaving work unlit nothing");
+    assert_eq!(settles(cx), s0, "nor placed the labels again");
     // anthropic default is a line (eight logins, it has nothing to say):
     // its reset on the strip opens it.
     let j = t.logins.iter().position(|l| l.who() == "anthropic default").unwrap();
@@ -1264,6 +1279,99 @@ fn the_headers_counts_stay_in_the_margin(cx: &mut TestAppContext) {
         }
         if pane == 1100. {
             assert!(lines > t.tally.len(), "1100 px: a count wraps between its words ({lines} lines for {})", t.tally.len());
+        }
+    }
+}
+
+/// A track lights what is left: its spent bricks from the left in `line`,
+/// what is left after them lit (`s1` in plain ink), the brick at the point
+/// split; the quads painted, counted.
+#[gpui_kit::test]
+fn a_track_lights_what_is_left(cx: &mut TestAppContext) {
+    use crate::beat::scene;
+    let (w, view) = window(cx);
+    open_usage(cx, w, &view);
+    pane_at(cx, w, &view, 1640.);
+    landed(cx, w, &view, Set::Every, Broker::Up);
+    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+    let (full, _) = view.read_with(cx, |v, _| crate::accounts_model::split(&t.logins, &v.accounts.open, v.accounts.all));
+    let mut found = None;
+    for &i in &full {
+        for win in &t.logins[i].wins {
+            if found.is_none() && win.tone == crate::accounts::Tone::Plain && win.used.is_some_and(|u| u > 10. && u < 90.) {
+                found = Some((t.logins[i].who(), win.label.clone(), win.used.unwrap()));
+            }
+        }
+    }
+    let (who, label, used) = found.expect("a plain window in use, in full");
+    let col = bounds_of(cx, w, &format!("acct-win {who} {label}"));
+    let col = scene::rect([f32::from(col.origin.x), f32::from(col.origin.y), f32::from(col.size.width), f32::from(col.size.height)]);
+    let tall: Vec<scene::Painted> = scene::quads(cx, w)
+        .into_iter()
+        .filter(|q| q.solid.is_some() && scene::within(q.bounds, col, 0.5) && (q.bounds[3] - q.bounds[1] - 16.).abs() < 0.01)
+        .collect();
+    let top = tall.iter().map(|q| q.bounds[1]).fold(f32::MAX, f32::min);
+    let mut track: Vec<scene::Painted> = tall.into_iter().filter(|q| (q.bounds[1] - top).abs() < 0.01).collect();
+    track.sort_by(|a, b| a.bounds[0].total_cmp(&b.bounds[0]).then(a.rank.cmp(&b.rank)));
+    let p = cx.update(|cx| crate::theme::palette(cx));
+    let u = used / 100.;
+    let spent = (0..20).filter(|&i| f64::from(i + 1) / 20. <= u + 1e-9).count();
+    let left = (0..20).filter(|&i| f64::from(i) / 20. >= u - 1e-9).count();
+    let split = 20 - spent - left;
+    let of = |c| track.iter().filter(|q| q.solid == Some(c)).count();
+    assert_eq!(
+        (of(p.line), of(p.s1)),
+        (spent + split, left + split),
+        "{who} {label}, {used}% used: {spent} spent, {left} lit, {split} split"
+    );
+    assert_eq!(track.first().and_then(|q| q.solid), Some(p.line), "{who} {label}: spent from the left");
+    assert_eq!(track.last().and_then(|q| q.solid), Some(p.s1), "{who} {label}: what is left lit at the right");
+}
+
+/// A read of the broker that changed a figure lights it on Usage's layer,
+/// as a read of the store does (Full, Reduced), and the comet runs the
+/// header while the broker is read (Full); at Off nothing is lit, and
+/// nothing of it comes back with Full.
+#[gpui_kit::test]
+fn a_broker_read_lights_what_changed(cx: &mut TestAppContext) {
+    use crate::motion::Level;
+    for level in [Level::Full, Level::Reduced, Level::Off] {
+        let (w, view) = window(cx);
+        motion_level(cx, &view, level);
+        open_usage(cx, w, &view);
+        pane_at(cx, w, &view, 1640.);
+        landed(cx, w, &view, Set::Every, Broker::Up);
+        wait(cx, w, &view, 3_000);
+        lights(cx, &view);
+        let figures = |cx: &mut TestAppContext| {
+            view.read_with(cx, |v, _| {
+                let t = v.accounts.table.clone().unwrap();
+                t.logins.iter().flat_map(|l| l.wins.iter().map(|w| w.figure.clone())).collect::<Vec<_>>()
+            })
+        };
+        let was = figures(cx);
+        // The next read finds more used (the mock's PLAY › a read lands).
+        view.update(cx, |v, cx| {
+            v.accounts.source = Some(std::sync::Arc::new(Canned { set: Set::Every, broker: Broker::Up, reads: 1 }));
+            v.accounts.read_at = None;
+            v.accounts.asking = true;
+            v.apply_batch(vec![Event::AuthState { report: Box::new(fx::report_at(Set::Every, 0)), rejected: 0 }], cx);
+        });
+        settle(cx, w, 8);
+        assert_ne!(figures(cx), was, "{level:?}: the read changed figures");
+        if level == Level::Off {
+            motion_level(cx, &view, Level::Full);
+        }
+        for _ in 0..90 {
+            fluid_frame(cx, w, &view);
+        }
+        let log = view.update(cx, |v, _| v.fx.usage.log.borrow_mut().replace(Vec::new()).unwrap_or_default());
+        let lit = log.iter().flat_map(|f| f.lights.iter()).filter(|l| l.0.band == crate::usage::Band::Accounts).count();
+        let comet = log.iter().any(|f| !f.comet.is_empty());
+        match level {
+            Level::Full => assert!(lit > 0 && comet, "Full: lit {lit}, comet {comet}"),
+            Level::Reduced => assert!(lit > 0 && !comet, "Reduced: lit {lit}, comet {comet}"),
+            Level::Off => assert_eq!((lit, comet), (0, false), "Off, then Full: nothing lit, no comet"),
         }
     }
 }

@@ -554,3 +554,17 @@ fn a_table_is_known_by_its_build_not_its_address() {
     seen.dedup();
     assert_eq!(seen.len(), revs.len(), "a revision is never reused");
 }
+
+/// The pointer over a login: lit once (the pane draws); over it again, or
+/// over another of its marks, nothing changes and nothing draws; away,
+/// unlit once.
+#[test]
+fn pointing_at_the_lit_login_again_changes_nothing() {
+    let mut a = Accounts::default();
+    let k = AccountKey { provider: "anthropic".into(), label: "work".into() };
+    assert!(a.point(Some(k.clone())), "lit");
+    assert!(!a.point(Some(k.clone())), "the same login: nothing to draw");
+    assert_eq!(a.lit, Some(k));
+    assert!(a.point(None), "unlit");
+    assert!(!a.point(None), "and stays so");
+}

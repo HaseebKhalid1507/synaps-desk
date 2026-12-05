@@ -155,6 +155,41 @@ fn avantes_broker_fills_every_account_and_lists_the_keys() {
     clean(&shown(&s, &got));
 }
 
+/// What a snapshot's windows carry into the band, as the broker gave them:
+/// when each resets, how long it is, what it covers (the model's beside
+/// the account's), the provider's word for how close it is, and the plan.
+#[test]
+fn each_window_carries_its_reset_length_scope_and_severity() {
+    use synaps_client::broker::{Severity, WindowScope};
+    let fake = FakeBroker::start(fake::avante(TOKEN, fake::snapshots()));
+    let d = dir("carried");
+    let got = read(&source(&fake.url(), &d));
+    let by = |provider: &str, label: &str| {
+        let (_, r) = got.readings.iter().find(|(k, _)| k.provider == provider && k.label == label).expect("read");
+        let Reading::Windows { plan, windows, .. } = r else { panic!("{provider} {label}: {r:?}") };
+        let wins: Vec<_> =
+            windows.iter().map(|w| (w.label.as_str(), w.reset_at_ms, w.duration_secs, w.scope.clone(), w.severity)).collect();
+        (plan.clone(), wins)
+    };
+    let fable = WindowScope::Model { model: "fable".into() };
+    let (week, normal) = (Some(604_800), Some(Severity::Normal));
+    assert_eq!(
+        by("anthropic", "work"),
+        (
+            None,
+            vec![
+                ("7d", Some(1_796_675_249_369), week, WindowScope::Account, normal),
+                ("7d fable", Some(1_796_675_249_369), week, fable, normal)
+            ]
+        )
+    );
+    assert_eq!(
+        by("openai-codex", "default"),
+        (Some("pro".into()), vec![("7d", Some(1_796_179_729_018), week, WindowScope::Account, None)]),
+        "Codex: its plan; no limit status, no severity"
+    );
+}
+
 /// Credits and banked resets in words, as given: unlimited, none, a
 /// remainder to the whole credit, each alone.
 #[test]
