@@ -128,6 +128,35 @@ has "$out/run.json" "cold1 (m::cold): exit status 101" "and names it"
 run fail "a watcher that says nothing fails the run" --test m::good --watch "w=$t/watch-none"
 has "$out/run.json" "watcher w: no WATCH-END line" "and says so"
 
+# Shady S3e-P2-4: two binaries of one name, the runner in one's directory, --cwd the other's,
+# --bin relative. What is hashed is what runs: the one --cwd names, by its realpath.
+mkdir -p "$t/two/other"
+for w in A B; do
+  d="$t/two"; [ $w = B ] && d="$t/two/other"
+  cat > "$d/fake" <<FAKE2
+#!/bin/bash
+if [ "\$1" = --list ]; then printf 'm::test: test\nm::cold: test\n'; exit 0; fi
+printf '\nrunning 1 test\ntest \$1 ... EXECUTED_$w\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s\n\n'
+FAKE2
+  chmod +x "$d/fake"
+done
+( cd "$t/two" && python3 "$here/measure-run.py" --bin ./fake --cwd other --out "$t/two/out" --test m::test --cold m::cold --cold-n 1 --env STEP2_FIRST=A --watch "quiet=echo WATCH-END quiet" --rows FRAME > /dev/null 2>&1 )
+echo "rc $?" > "$t/two/rc"
+has "$t/two/rc" '^rc 0$' "a relative --bin under another --cwd runs"
+has "$t/two/out/01-test.log" 'EXECUTED_B' "the binary run is the one --cwd names"
+python3 - "$t/two" <<'PY' > "$t/two/check" 2>&1
+import hashlib, json, os, sys
+t = sys.argv[1]
+r = json.load(open(os.path.join(t, "out", "run.json")))
+b, want = r["bin"], os.path.realpath(os.path.join(t, "other", "fake"))
+sha = hashlib.sha256(open(want, "rb").read()).hexdigest()
+ok = (b["arg"], b["cwd"], b["path"], b["realpath"], b["sha256"], r["cwd"]) == ("./fake", os.path.join(r["cwd"], "other"), os.path.join(r["cwd"], "other", "fake"), want, sha, os.path.realpath(t) if r["cwd"] == os.path.realpath(t) else t)
+ok = ok and all(p["argv"][0] == want for p in r["processes"])
+print("bound" if ok else f"NOT BOUND: {b} {r['cwd']} {[p['argv'][0] for p in r['processes']]}")
+PY
+has "$t/two/check" '^bound$' "what is hashed is what ran: its hash, its realpath, every process's argv"
+HERE="$here" fits "$t/two/out/run.json" "and its run.json is the record the summary reads"
+
 mkdir -p "$t/full" && touch "$t/full/x"
 FAKE_COUNT="$t/c" python3 "$here/measure-run.py" --bin "$t/fake" --out "$t/full" --test m::good > /dev/null 2>&1
 if [ $? = 2 ]; then echo "ok: a run never writes over another"; else echo "FAIL: a non-empty out directory was taken"; bad=1; fi

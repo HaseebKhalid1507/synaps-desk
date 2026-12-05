@@ -7,14 +7,24 @@ what it must be, an update's step without fresh work, telemetry absent,
 unavailable or a bare footer. Every population is reported, a slow one
 seen, and the paired comparisons take the run as their unit.
 
+The made-up runs are what the producers write: each FRAME row's fields
+agree as the harness's do (its phases within its draw, its rest the
+difference, the port's work within the phases, the view on screen its
+population's), each process's log holds its rows as the runner takes
+them, run.json is the runner's record (the binary bound to the one that
+ran) and every watcher's log is its role's records
+(scripts/measure-quiet.py, scripts/measure-env.py).
+
 usage: python3 scripts/pages-gate-summary-test.py
 """
 
+import collections
 import contextlib
 import importlib.util
 import io
 import json
 import os
+import random
 import re
 import shutil
 import sys
@@ -30,6 +40,7 @@ spec.loader.exec_module(summary)
 SHA = "ab" * 32
 TEST = "test_kit::page_gate_tests::step2_real_text"
 COLD = "test_kit::page_gate_tests::step3_first_cold_real_text"
+DASH = [1351837, 3269784]
 MANIFEST = {
     "policy": "POLICY.md revision 4 (test)",
     "build": "gpui-pre 0.3.x (test)",
@@ -39,17 +50,38 @@ MANIFEST = {
     "candidate": {"sha256": SHA, "test": TEST, "cold": COLD, "cold_n": 12},
     "quiet": {"watch": "quiet", "other_max_pct": 20, "end_load_max": 2.0},
     "env": {"watch": "env", "cpu": 6},
-    "watchers": ["quiet", "env"],
+    "dash": {"watch": "dash", "pids": DASH},
+    "watchers": ["quiet", "env", "dash"],
 }
 MS = 1_000_000
 REUSE_APP = "app1/pane0/uncached0/live0/page0"
 FRESH = "app0/pane0/uncached0/live0/page1"
+F = ["proc", "tag", "text", "drive", "win"] + summary.FIELDS
 
 
-def frame(text, proc, drive, win, i, step, port, total=100_000, draw=3 * MS, renders=REUSE_APP, app=MS, n=0):
+def fit(d):
+    """A FRAME row's numbers made to agree as the harness's do: the app's
+    element within its phases, the port's work within the phases, the
+    phases within the draw (the draw grown where they aren't), the rest
+    the difference."""
+    n = {k: int(d[k]) for k in ("draw", "layout", "prepaint", "paint", "app_pre", "app_paint")}
+    n["prepaint"] = max(n["prepaint"], n["app_pre"])
+    n["paint"] = max(n["paint"], n["app_paint"])
+    work = n["layout"] + n["prepaint"] + n["paint"]
+    if d["port"] != "none" and int(d["port_total"]) > work:
+        n["prepaint"] += int(d["port_total"]) - work
+        work = int(d["port_total"])
+    n["draw"] = max(n["draw"], work)
+    n["rest"] = n["draw"] - work
+    d.update({k: str(v) for k, v in n.items()})
+    return d
+
+
+def frame(text, proc, drive, win, i, step, port, total=100_000, draw=3 * MS, renders=REUSE_APP, app=MS, n=0, dest=None):
     views = total * 4 // 5 if port != "none" else 0
     pt, pv = (str(total), str(views)) if port != "none" else ("-", "-")
-    return f"{proc}|FRAME|{text}|{drive}|{win}|{i}|{step}|{n}|page|{renders}|{port}|{draw}|100000|{draw // 2}|{draw // 4}|100000|{pt}|{pv}|{app}|200000"
+    d = dict(zip(F, [proc, "FRAME", text, drive, win, i, step, n, dest or summary.dest(drive, win, step), renders, port, draw, 100000, draw // 2, draw // 4, 0, pt, pv, app, 200000]))
+    return "|".join(str(v) for v in fit({k: str(v) for k, v in d.items()}).values())
 
 
 def rows(proc="step2_real_text", cold_n=12, text="real-text", draw=None):
@@ -94,14 +126,16 @@ def rows(proc="step2_real_text", cold_n=12, text="real-text", draw=None):
                 i += 3
                 out += [f"{p}|TRIAL|{text}|{kind}|-|{n}|first:open|2", f"{p}|TRIAL|{text}|{kind}|-|{n}|first:next|1", f"{p}|TRIAL|{text}|{kind}|-|{n}|first:clock|0"]
                 # Its draws to rest: the trial's draws summed.
-                out.append(f"{p}|FIRST|{text}|{kind}|{n}|300000|20000|{sum(t(kind, p, i - k) for k in (1, 2, 3))}")
+                rest = sum(int(x.split("|")[11]) for x in out[-6:-3])
+                out.append(f"{p}|FIRST|{text}|{kind}|{n}|300000|20000|{rest}")
             out += [f"{p}|STEPS|{text}|{kind}|-|first:open|{2 * trials}", f"{p}|STEPS|{text}|{kind}|-|first:next|{trials}", f"{p}|STEPS|{text}|{kind}|-|first:clock|0"]
     return out
 
 
-STATIC = {"cpu": 6, "governor": "powersave", "epp": "balance_performance", "no_turbo": "0", "sibling": 7, "max_ghz": 4.6, "online": "0-11"}
+STATIC = {"cpu": 6, "governor": "powersave", "epp": "balance_performance", "no_turbo": "0", "sibling": 7, "max_ghz": 4.6, "online": "0-11", "failed": {}}
 PROCS = ["step2_real_text"] + [f"cold{k}" for k in range(1, 13)]
 PID = 1000  # the runner's pids: the principal test's, then each cold process's
+RUNNER = 900  # the runner's own
 
 
 def ticked(a):
@@ -110,15 +144,20 @@ def ticked(a):
     return a
 
 
+def src(n=90, **fields):
+    """A sampled source read in `n` samples of 90, with its spread."""
+    return {"n": n, "absent": 0, "absent_why": None, "failed": 0, "why": None, **(fields if n else {})}
+
+
 def envrun(procs=PROCS):
     """measure-env.py's ENV-RUN record of a whole run of `procs`."""
     by = {name: {"pid": PID + k, "n": 1600 if k == 0 else 15, "failed": 0, "why": None, "cpus": {"6": 1600 if k == 0 else 15}} for k, name in enumerate(procs)}
     return {
         "samples": 90,
-        "freq": {"n": 90, "min": 4.4, "median": 4.6, "max": 4.6},
-        "sibling_busy": {"n": 90, "max": 3.0, "mean": 0.5},
-        "temp_pkg": {"n": 90, "max": 61.0},
-        "temp_core": {"n": 90, "max": 58.0},
+        "freq": src(min=4.4, median=4.6, max=4.6),
+        "sibling_busy": src(max=3.0, mean=0.5),
+        "temp_pkg": src(max=61.0),
+        "temp_core": src(max=58.0),
         "throttle": {"core": 0, "package": 0},
         "affinity": ticked({"tick": 0.1, "ticks": 0, "between": 13, "gone": 3, "starting": 2, "ledger_failed": 0, "ledger_why": None, "by_process": by}),
     }
@@ -148,23 +187,70 @@ def env_log(run=None, static=None, end=True):
     return "\n".join(out + [f"WATCH-END env samples {(ENVRUN if run is None else run).get('samples')}"]) + "\n"
 
 
-def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, cold_n=12, quiet="WATCH-END other-max rustc 4.0%; load-end 0.40; samples 90", env=True, lines=None, ok=True, pid=PID, manifest=MANIFEST):
+def quiet_log(tops=(("rustc", 4242, 4.0), None, ("rustc", 4242, 2.5)), load=0.4, exclude=RUNNER, excepted=DASH, failed=(), end_failed=()):
+    """The quiet watcher's log (scripts/measure-quiet.py watch): a sample's
+    busiest other process (None: none), then its end."""
+    out, best = [], None
+    for k, t in enumerate(tops, 1):
+        top = None if t is None else {"name": t[0], "pid": t[1], "pct": t[2]}
+        out.append("QUIET-SAMPLE " + json.dumps({"k": k, "top": top, "failed": list(failed) if k == 1 else []}))
+        if top and (best is None or top["pct"] > best["pct"]):
+            best = top
+    end = {"samples": len(tops), "most": best, "load_end": load, "exclude": [exclude], "except": list(excepted), "failed": list(end_failed)}
+    return "\n".join(out + ["WATCH-END quiet " + json.dumps(end)]) + "\n"
+
+
+def dash_log(pcts=((12.0, 0.0), (55.0, None), (3.0, 0.5)), pids=DASH, failed=()):
+    """The dashboard's log (scripts/measure-quiet.py pids)."""
+    out, seen_ = [], []
+    for k, vals in enumerate(pcts, 1):
+        out.append("PIDS-SAMPLE " + json.dumps({"k": k, "pct": {str(p): v for p, v in zip(pids, vals)}, "failed": list(failed) if k == 1 else []}))
+        seen_ += [{"pid": p, "pct": v} for p, v in zip(pids, vals) if v is not None]
+    most = max(seen_, key=lambda s: s["pct"]) if seen_ else None
+    return "\n".join(out + ["WATCH-END pids " + json.dumps({"samples": len(pcts), "pids": list(pids), "most": most, "failed": []})]) + "\n"
+
+
+def log_of(test, lines):
+    """A process's log as libtest writes it (--nocapture): its rows, the
+    first on libtest's own line."""
+    body = [f"test {test} ... " + (lines[0] if lines else "ok")] + lines[1:] + (["ok"] if lines else [])
+    return "\n".join(["", "running 1 test"] + body + ["", "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2700 filtered out; finished in 1.50s", ""]) + "\n"
+
+
+CWD, BIN_ARG = "/w/crates/synaps-desktop", "../../target/release/deps/synaps_desktop-0123456789abcdef"
+BIN = os.path.normpath(os.path.join(CWD, BIN_ARG))
+REAL = "/b/deps/synaps_desktop-0123456789abcdef"
+
+
+def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, cold_n=12, quiet=True, env=True, dash=True, lines=None, ok=True, pid=PID, manifest=MANIFEST):
     """A run's directory as scripts/measure-run.py writes it: run.json (the
-    runner's whole record), rows.txt, its watchers' logs."""
+    runner's whole record), rows.txt, each process's log, its watchers'
+    logs (`quiet`, `env`, `dash`: True, the good one; a str, that text;
+    None or False, no log)."""
     d = os.path.join(root, name)
     os.makedirs(d)
     c = manifest["candidate"]
-    pin, b = ["taskset", "-c", "6"], "/b/deps/synaps_desktop-0123456789abcdef"
+    pin = ["taskset", "-c", "6"]
     names = [c["test"].rsplit("::", 1)[-1]] + [f"cold{k}" for k in range(1, cold_n + 1)]
+    lines = own(rows(cold_n=cold_n) if lines is None else lines, name)
+    # As the runner writes them: each process's rows, in their order.
+    at = {p: k for k, p in enumerate(names)}
+    lines = sorted(lines, key=lambda x: at.get(x.split("|", 1)[0], len(names)))
     procs = []
     for k, pname in enumerate(names):
         test = c["test"] if k == 0 else c["cold"]
         bad = not ok and k == 0
+        mine = [x.split("|", 1)[1] for x in lines if x.split("|", 1)[0] == pname]
+        log = log_of(test, mine)
+        if bad:
+            log = log.replace("test result: ok. 1 passed; 0 failed;", "test result: FAILED. 0 passed; 1 failed;")
+        with open(os.path.join(d, f"{k + 1:02d}-{pname}.log"), "w") as f:
+            f.write(log)
         procs.append(
             {
                 "name": pname,
                 "test": test,
-                "argv": pin + [b, test, "--exact", "--ignored", "--nocapture", "--test-threads=1"],
+                "argv": pin + [REAL, test, "--exact", "--ignored", "--nocapture", "--test-threads=1"],
                 "pid": pid + k,
                 "log": f"{k + 1:02d}-{pname}.log",
                 "rc": 101 if bad else 0,
@@ -176,25 +262,34 @@ def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, col
                 "why": ["exit status 101"] if bad else [],
             }
         )
-    cmds = {"quiet": 'python3 quiet.py watch "$MEASURE_STOP" "$MEASURE_PID"', "env": 'python3 scripts/measure-env.py watch "$MEASURE_STOP" --cpu 6'}
-    watched = [w for w in manifest["watchers"] if env or w != "env"]
-    watchers = [{"name": w, "cmd": cmds.get(w, "true"), "log": f"watch-{w}.log", "rc": 0, "ok": True, "why": []} for w in watched]
-    with open(os.path.join(d, "watch-quiet.log"), "w") as f:
-        f.write(f"sample\n{quiet}\n" if quiet else "")
-    if env:
-        with open(os.path.join(d, "watch-env.log"), "w") as f:
-            f.write(env_log() if env is True else env)
-    lines = own(rows(cold_n=cold_n) if lines is None else lines, name)
-    argv = ["/w/scripts/measure-run.py", "--bin", b, "--out", f"/runs/{name}", "--test", c["test"], "--cold", c["cold"], "--cold-n", str(cold_n)]
-    argv += ["--pin", " ".join(pin), "--cwd", "/w/crates/synaps-desktop", "--env", "CARGO_PKG_NAME=synaps-desktop", "--env", f"STEP2_FIRST={order}"]
+    cmds = {
+        "quiet": 'python3 scripts/measure-quiet.py watch "$MEASURE_STOP" --exclude "$MEASURE_PID" --except 1351837 --except 3269784',
+        "env": 'python3 scripts/measure-env.py watch "$MEASURE_STOP" --cpu 6',
+        "dash": 'python3 scripts/measure-quiet.py pids "$MEASURE_STOP" 1351837 3269784',
+    }
+    logs = {"quiet": quiet_log(), "env": env_log(), "dash": dash_log()}
+    given = {"quiet": quiet, "env": env, "dash": dash}
+    watchers = []
+    for w in manifest["watchers"]:
+        role = manifest["roles"][w] if "roles" in manifest else {v["watch"]: k for k, v in manifest.items() if isinstance(v, dict) and "watch" in v}[w]
+        text_ = logs[role] if given[role] is True else given[role]
+        if text_:
+            with open(os.path.join(d, f"watch-{w}.log"), "w") as f:
+                f.write(text_)
+        if given[role] is not False:
+            watchers.append({"name": w, "cmd": cmds.get(role, "true"), "log": f"watch-{w}.log", "rc": 0, "ok": True, "why": []})
+    argv = ["/w/scripts/measure-run.py", "--bin", BIN_ARG, "--out", f"/runs/{name}", "--test", c["test"], "--cold", c["cold"], "--cold-n", str(cold_n)]
+    argv += ["--pin", " ".join(pin), "--cwd", CWD, "--env", "CARGO_PKG_NAME=synaps-desktop", "--env", f"STEP2_FIRST={order}"]
     for w in watchers:
         argv += ["--watch", f"{w['name']}={w['cmd']}"]
     argv += ["--rows", "FRAME,STEPS,FIRST,TRIAL"]
     run = {
         "argv": argv,
+        "cwd": "/w",
+        "pid": RUNNER,
         "started": started,
         "why": [] if ok else [f"{names[0]} ({c['test']}): exit status 101"],
-        "bin": {"path": b, "sha256": sha, "size": 123456789, "mtime": 1790000000},
+        "bin": {"arg": BIN_ARG, "cwd": CWD, "path": BIN, "realpath": REAL, "sha256": sha, "size": 123456789, "mtime": 1790000000},
         "expected": {"tests": [c["test"]], "cold": c["cold"], "cold_n": cold_n, "processes": cold_n + 1},
         "processes": procs,
         "watchers": watchers,
@@ -211,26 +306,30 @@ def make(root, name, order="A", started="2027-01-01T03:00:00+0000", sha=SHA, col
 
 def own(lines, name):
     """`lines` as run `name`'s own: no two runs' rows.txt the same (its
-    first FRAME row's root layout, which nothing reads, its name's)."""
+    first FRAME row's root layout, which nothing reads, its name's; its
+    rest the draw's less its phases)."""
     k = next((k for k, line in enumerate(lines) if line.split("|")[1:2] == ["FRAME"]), None)
     if k is None:
         return lines
-    p = lines[k].split("|")
-    p[12] = str(100_000 + sum(map(ord, name)) * 7 % 99_991)
-    return lines[:k] + ["|".join(p)] + lines[k + 1 :]
+    d = dict(zip(F, lines[k].split("|")))
+    d["layout"] = str(100_000 + sum(map(ord, name)) * 7 % 99_991)
+    return lines[:k] + ["|".join(fit(d).values())] + lines[k + 1 :]
 
 
-def edit(lines, match, **kw):
-    """Every FRAME row `match` (its fields) accepts, rewritten with `kw`;
-    each first show's FIRST row's draws to rest summed again."""
+def edit(lines, match, raw=False, **kw):
+    """Every FRAME row `match` (its fields) accepts, rewritten with `kw`
+    (its numbers then made to agree, unless `raw`); each first show's
+    FIRST row's draws to rest summed again."""
     out = []
     for line in lines:
         p = line.split("|")
         if p[1] == "FRAME":
-            d = dict(zip(["proc", "tag", "text", "drive", "win"] + summary.FIELDS, p))
+            d = dict(zip(F, p))
             if match(d):
                 d.update({k: str(v) for k, v in kw.items()})
-                line = "|".join(d[k] for k in ["proc", "tag", "text", "drive", "win"] + summary.FIELDS)
+                if not raw:
+                    fit(d)
+                line = "|".join(d[k] for k in F)
         out.append(line)
     rest = {}
     for line in out:
@@ -243,6 +342,32 @@ def edit(lines, match, **kw):
         if p[1] == "FIRST":
             out[k] = "|".join(p[:7] + [str(rest.get((p[0], p[2], p[3], p[4]), 0))])
     return out
+
+
+def rewrite(d, name, fn):
+    """File `name` of run `d` rewritten by `fn` (its text -> new text)."""
+    path = os.path.join(d, name)
+    with open(path) as f:
+        s = f.read()
+    with open(path, "w") as f:
+        f.write(fn(s))
+
+
+def set_rows(d, lines):
+    """Run `d`'s rows replaced everywhere they are: rows.txt, each
+    process's log and run.json's count (as the runner would have written
+    them)."""
+    with open(os.path.join(d, "run.json")) as f:
+        run = json.load(f)
+    for p in run["processes"]:
+        mine = [x.split("|", 1)[1] for x in lines if x.split("|", 1)[0] == p["name"]]
+        with open(os.path.join(d, p["log"]), "w") as f:
+            f.write(log_of(p["test"], mine))
+    run["rows"] = len(lines)
+    with open(os.path.join(d, "run.json"), "w") as f:
+        json.dump(run, f, indent=1)
+    with open(os.path.join(d, "rows.txt"), "w") as f:
+        f.write("".join(x + "\n" for x in lines))
 
 
 class Campaign(unittest.TestCase):
@@ -277,7 +402,7 @@ class Campaign(unittest.TestCase):
 
     def test_a_whole_campaign_within_its_budgets_passes(self):
         # A process's name may hold a space.
-        code, out = self.judge(self.five({0: {"quiet": "WATCH-END other-max Web Content(12) 3.0%; load-end 0.40; samples 90"}}))
+        code, out = self.judge(self.five({0: {"quiet": quiet_log(tops=(("Web Content", 12, 3.0), None))}}))
         self.assertEqual(code, 0, out)
         # A PASS is the gated rows', said so.
         self.assertIn("**Campaign: PASS: the gated rows (I5, I6, F6) in every run; F13 and the comparisons are reported, not gated. Not an approval of the product's whole performance**", out)
@@ -291,7 +416,7 @@ class Campaign(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("**Campaign: FAIL**", out)
         self.assertIn("F6 port fresh value (layered) max 8.000", out)
-        self.assertIn("0 valid, complete runs, not the manifest's 5", out)
+        self.assertIn("0 counted runs, not the manifest's 5", out)
         self.assertTrue(self.one(d).data_why, "and it is incomplete")
 
     def test_an_8_ms_fresh_frame_behind_a_small_p99_fails(self):
@@ -336,6 +461,7 @@ class Campaign(unittest.TestCase):
         self.assertEqual(
             r.data_why,
             [
+                "a FRAME row its own fields contradict (a fresh port, no page view rendered) (2 rows; the first 'step2_real_text|FRAME|real-text|resize|layered|18|resize|9|page|app1/pane0/uncached0/live0/page0|fre')",
                 "resize/layered: 1 of 100 steps without fresh page work (step 9 the first)",
                 "first_new: 19 of 20 trials with one fresh first:open draw (trial 2 not)",
             ],
@@ -411,7 +537,7 @@ class Campaign(unittest.TestCase):
         }
         for what, kw in cases.items():
             with self.subTest(what):
-                lines = edit(rows(), lambda d: d["drive"] == "value" and d["win"] == "layered" and d["i"] == "3", **kw)
+                lines = edit(rows(), lambda d: d["drive"] == "value" and d["win"] == "layered" and d["i"] == "3", raw=True, **kw)
                 r = self.one(make(self.root, f"m-{what}".replace(" ", "-").replace("'", ""), lines=lines))
                 self.assertTrue(any(w.startswith("a malformed FRAME row") for w in r.data_why), r.data_why)
 
@@ -425,11 +551,13 @@ class Campaign(unittest.TestCase):
 
     # ── S3b-P2-2: the machine's telemetry, not a footer ──
 
-    def telemetry_says(self, env, says, manifest=None):
+    def telemetry_says(self, env, says, manifest=None, kind="evidence"):
+        """The env log `env` keeps a run from counting, saying `says`: of
+        its evidence (blocking), or of the host (`kind` "host": excused)."""
         d = make(self.root, f"t{len(os.listdir(self.root))}", env=env)
         r = summary.Run(d, summary.load_manifest(manifest or self.manifest))
-        self.assertFalse(r.valid(), r.env_why)
-        self.assertIn(f"machine telemetry: {says}", r.env_why)
+        self.assertEqual(r.status(), "blocking" if kind == "evidence" else "excused", (r.env_why, r.noise_why))
+        self.assertIn(f"machine telemetry: {says}", r.env_why if kind == "evidence" else r.noise_why)
 
     def test_a_bare_watch_end_is_not_telemetry(self):
         # Shady's example: the env log just `WATCH-END`.
@@ -452,33 +580,40 @@ class Campaign(unittest.TestCase):
         self.telemetry_says(env_log(dict(ENVRUN, extra=1)), "a malformed ENV-RUN record (extra not its field)")
 
     def test_an_unavailable_source_is_not_a_zero(self):
-        # What measure-env.py writes for a sensor it can't read.
-        self.telemetry_says(env_log(dict(ENVRUN, temp_pkg={"n": 0, "unavailable": "no Package id 0 sensor"})), "temp_pkg unavailable (no Package id 0 sensor)")
-        self.telemetry_says(env_log(dict(ENVRUN, freq={"n": 88, "min": 4.4, "median": 4.6, "max": 4.6})), "freq unavailable in 2 of 90 samples")
-        self.telemetry_says(env_log(dict(ENVRUN, throttle={"unavailable": "no thermal_throttle counters"})), "throttle counters unavailable (no thermal_throttle counters)")
-        self.telemetry_says(env_log(static=dict(STATIC, governor=None)), "governor unavailable (start)")
+        # What measure-env.py writes for a sensor not there, or not read:
+        # a run re-taken (the host's), never a reading.
+        self.telemetry_says(env_log(dict(ENVRUN, temp_pkg=dict(src(0), absent=90, absent_why="no Package id 0 sensor"))), "temp_pkg not there in 90 of 90 samples (no Package id 0 sensor)", kind="host")
+        self.telemetry_says(env_log(dict(ENVRUN, freq=dict(src(88, min=4.4, median=4.6, max=4.6), failed=2, why="scaling_cur_freq: Permission denied"))), "freq not read in 2 of 90 samples (scaling_cur_freq: Permission denied)", kind="host")
+        self.telemetry_says(env_log(dict(ENVRUN, throttle={"absent": "no thermal_throttle counters"})), "throttle counters not there (no thermal_throttle counters)", kind="host")
+        self.telemetry_says(env_log(dict(ENVRUN, throttle={"failed": "core_throttle_count: Permission denied"})), "throttle counters not read (core_throttle_count: Permission denied)", kind="host")
+        self.telemetry_says(env_log(static=dict(STATIC, governor=None)), "governor not there", kind="host")
+        self.telemetry_says(env_log(static=dict(STATIC, governor=None, failed={"governor": "scaling_governor: Permission denied"})), "governor not read: scaling_governor: Permission denied (start)", kind="host")
 
     # ── S3c-P2-1: each measured process's affinity, by its name ──
 
     def test_a_measured_process_off_the_cpu_is_caught(self):
-        self.telemetry_says(env_log(seen(step2_real_text={"3": 1600})), "step2_real_text seen on cpus ['3'] in 1600 of 1600 looks, not on cpu6 alone")
+        self.telemetry_says(env_log(seen(step2_real_text={"3": 1600})), "step2_real_text seen on cpus ['3'] in 1600 of 1600 looks, not on cpu6 alone", kind="host")
         # One cold process unpinned among twelve pinned.
-        self.telemetry_says(env_log(seen(cold7={"6": 10, "0-11": 5})), "cold7 seen on cpus ['0-11'] in 5 of 15 looks, not on cpu6 alone")
+        self.telemetry_says(env_log(seen(cold7={"6": 10, "0-11": 5})), "cold7 seen on cpus ['0-11'] in 5 of 15 looks, not on cpu6 alone", kind="host")
 
     def test_a_measured_process_never_seen_is_caught(self):
-        self.telemetry_says(env_log(seen(cold12=None)), "cold12 never seen running")
+        self.telemetry_says(env_log(seen(cold12=None)), "cold12 never seen running", kind="host")
         self.telemetry_says(env_log(seen(cold12={})), "a malformed ENV-RUN record (affinity.by_process.cold12.n 0)")
+        # Dropped, its looks no longer the ticks: damage, not the host's.
+        a = json.loads(json.dumps(ENVRUN["affinity"]))
+        del a["by_process"]["cold12"]
+        self.telemetry_says(env_log(dict(ENVRUN, affinity=a)), f"{a['ticks'] - 15} looks, not its {a['ticks']} ticks")
 
     def test_a_process_the_run_did_not_run_is_caught(self):
         self.telemetry_says(env_log(seen(cold13={"6": 4})), "cold13: a process the run did not run")
 
     def test_affinity_without_the_runners_ledger_is_caught(self):
-        self.telemetry_says(env_log(dict(ENVRUN, affinity={"unavailable": "no --active ledger (MEASURE_ACTIVE)"})), "affinity unavailable (no --active ledger (MEASURE_ACTIVE))")
+        self.telemetry_says(env_log(dict(ENVRUN, affinity={"absent": "no --active ledger (MEASURE_ACTIVE)"})), "affinity not watched (no --active ledger (MEASURE_ACTIVE))", kind="host")
         # Step 3c's shape (any pinned descendant) is no longer affinity.
-        self.telemetry_says(env_log(dict(ENVRUN, affinity={"n": 85, "cpus": {"6": 85}})), "a malformed ENV-RUN record (affinity.unavailable missing; affinity.n not its field; affinity.cpus not its field)")
+        self.telemetry_says(env_log(dict(ENVRUN, affinity={"n": 85, "cpus": {"6": 85}})), "a malformed ENV-RUN record (affinity.absent missing; affinity.n not its field; affinity.cpus not its field)")
         # Its looks without their counts: not a record.
         bare = {"by_process": ENVRUN["affinity"]["by_process"]}
-        self.telemetry_says(env_log(dict(ENVRUN, affinity=bare)), "a malformed ENV-RUN record (affinity.unavailable missing; affinity.by_process not its field)")
+        self.telemetry_says(env_log(dict(ENVRUN, affinity=bare)), "a malformed ENV-RUN record (affinity.absent missing; affinity.by_process not its field)")
 
     def test_a_manifest_without_its_cpu_is_refused(self):
         m = dict(MANIFEST, env={"watch": "env"})
@@ -498,7 +633,7 @@ class Campaign(unittest.TestCase):
         self.assertEqual(code, 3, out)
         self.telemetry_says(log, "a malformed ENV-STATIC start record (sibling missing)")
         self.telemetry_says(env_log(static={k: v for k, v in STATIC.items() if k != "online"}), "a malformed ENV-STATIC end record (online missing)")
-        self.telemetry_says(env_log(static=dict(STATIC, max_ghz=None)), "max_ghz unavailable (start)")
+        self.telemetry_says(env_log(static=dict(STATIC, max_ghz=None)), "max_ghz not there", kind="host")
 
     def test_static_facts_changed_or_another_cpu_are_caught(self):
         # Shady's reproduction: the end's cpu 0, sibling 1, online 0-3.
@@ -506,8 +641,12 @@ class Campaign(unittest.TestCase):
         log = env_log().replace(f"ENV-STATIC end {st}", f"ENV-STATIC end {json.dumps(dict(STATIC, cpu=0, sibling=1, online='0-3'))}")
         code, out = self.judge(self.five({k: {"env": log} for k in range(5)}))
         self.assertEqual(code, 3, out)
-        for says in ("the CPU watched 0, not the manifest's cpu6 (end)", "sibling changed during the run (7 to 1)", "online changed during the run (0-11 to 0-3)"):
-            self.telemetry_says(log, says)
+        self.telemetry_says(log, "the CPU watched 0, not the manifest's cpu6 (end)")
+        # On the manifest's CPU, a change is the host's: re-taken.
+        log = env_log().replace(f"ENV-STATIC end {st}", f"ENV-STATIC end {json.dumps(dict(STATIC, sibling=1, online='0-3'))}")
+        self.telemetry_says(log, "sibling changed during the run (7 to 1): its busy share sampled of cpu7 alone")
+        log = env_log().replace(f"ENV-STATIC end {st}", f"ENV-STATIC end {json.dumps(dict(STATIC, online='0-3'))}")
+        self.telemetry_says(log, "online changed during the run (0-11 to 0-3)", kind="host")
         # Bound to the manifest's CPU, not to the record's own first word.
         both = env_log(static=dict(STATIC, cpu=2))
         self.telemetry_says(both, "the CPU watched 2, not the manifest's cpu6 (start)")
@@ -534,13 +673,14 @@ class Campaign(unittest.TestCase):
         self.telemetry_says(log, "a malformed ENV-RUN record (freq.median missing)")
 
     def test_readings_out_of_order_or_range_are_caught(self):
-        self.telemetry_says(env_log(dict(ENVRUN, freq={"n": 90, "min": 4.6, "median": 4.5, "max": 4.4})), "freq not a reading: min 4.6, median 4.5, max 4.4")
-        self.telemetry_says(env_log(dict(ENVRUN, sibling_busy={"n": 90, "max": 130.0, "mean": 2.0})), "sibling_busy not a reading: mean 2.0, max 130.0")
-        self.telemetry_says(env_log(dict(ENVRUN, temp_pkg={"n": 90, "max": float("inf")})), "a malformed ENV-RUN record (Infinity not JSON)")
+        self.telemetry_says(env_log(dict(ENVRUN, freq=src(min=4.6, median=4.5, max=4.4))), "freq not a reading: min 4.6, median 4.5, max 4.4")
+        self.telemetry_says(env_log(dict(ENVRUN, sibling_busy=src(max=130.0, mean=2.0))), "sibling_busy not a reading: mean 2.0, max 130.0")
+        self.telemetry_says(env_log(dict(ENVRUN, temp_pkg=src(max=float("inf")))), "a malformed ENV-RUN record (Infinity not JSON)")
         self.telemetry_says(env_log().replace('"max": 61.0', '"max": 1e999'), "a malformed ENV-RUN record (1e999 not a finite number)")
-        self.telemetry_says(env_log(dict(ENVRUN, freq={"n": 80, "min": 4.4, "median": 4.6, "max": 4.6})), "freq unavailable in 10 of 90 samples")
-        self.telemetry_says(env_log(dict(ENVRUN, freq={"n": 91, "min": 4.4, "median": 4.6, "max": 4.6})), "freq read in 91 samples, more than the 90 taken")
-        self.telemetry_says(env_log().replace("ENV-RUN {", "ENV-RUN {,"), "a malformed ENV-RUN record (not JSON (Expecting property name enclosed in double quotes: line 1 column 2 (char 1)))")
+        self.telemetry_says(env_log(dict(ENVRUN, freq=src(80, min=4.4, median=4.6, max=4.6))), "freq: read 80, absent 0, failed 0: not its 90 samples")
+        self.telemetry_says(env_log(dict(ENVRUN, freq=src(91, min=4.4, median=4.6, max=4.6))), "freq: read 91, absent 0, failed 0: not its 90 samples")
+        self.telemetry_says(env_log(dict(ENVRUN, freq=dict(src(80, min=4.4, median=4.6, max=4.6), absent=10))), "freq: its counts and their whys disagree (absent 10: None; failed 0: None)")
+        self.telemetry_says(env_log().replace("ENV-RUN {", "ENV-RUN {,"), "a malformed ENV-RUN record (not JSON (Expecting property name enclosed in double quotes: line 1 co))")
         self.telemetry_says(re.sub(r"(?m)^ENV-RUN .*$", "ENV-RUN [1, 2]", env_log()), "a malformed ENV-RUN record (it [1, 2], not an object)")
         self.telemetry_says(re.sub(r"(?m)^ENV-STATIC end .*$", "ENV-STATIC end null", env_log()), "a malformed ENV-STATIC end record (it None, not an object)")
         self.telemetry_says(env_log(dict(ENVRUN, throttle={"core": -1, "package": 0})), "a malformed ENV-RUN record (throttle.core -1)")
@@ -552,7 +692,7 @@ class Campaign(unittest.TestCase):
     def test_a_governor_changed_during_the_run_is_caught(self):
         st = json.dumps(STATIC)
         log = env_log().replace(f"ENV-STATIC end {st}", f"ENV-STATIC end {json.dumps(dict(STATIC, governor='performance'))}")
-        self.telemetry_says(log, "governor changed during the run (powersave to performance)")
+        self.telemetry_says(log, "governor changed during the run (powersave to performance)", kind="host")
 
     def test_a_source_the_manifest_exempts_may_be_unavailable(self):
         # A host without a core sensor: the manifest says so before the
@@ -561,25 +701,25 @@ class Campaign(unittest.TestCase):
         path = os.path.join(self.root, "exempt.json")
         with open(path, "w") as f:
             json.dump(m, f)
-        log = env_log(dict(ENVRUN, temp_core={"n": 0, "unavailable": "no Core 3 sensor"}))
+        log = env_log(dict(ENVRUN, temp_core=dict(src(0), absent=90, absent_why="no Core 3 sensor")))
         code, out = self.judge(self.five({k: {"env": log} for k in range(5)}), manifest=path)
         self.assertEqual(code, 0, out)
-        self.assertIn("Telemetry sources exempt by the manifest (a prospective exception): temp_core.", out)
+        self.assertIn("Telemetry sources exempt by the manifest (a prospective exception: excused only where not there): temp_core.", out)
         # Only that one.
-        self.telemetry_says(env_log(dict(ENVRUN, temp_pkg={"n": 0, "unavailable": "x"})), "temp_pkg unavailable (x)", manifest=path)
-        # Excused when unavailable, never when it says something else.
+        self.telemetry_says(env_log(dict(ENVRUN, temp_pkg=dict(src(0), absent=90, absent_why="x"))), "temp_pkg not there in 90 of 90 samples (x)", manifest=path, kind="host")
+        # Excused when not there, never when it says something else.
         m = dict(MANIFEST, env={"watch": "env", "cpu": 6, "exempt": ["epp", "no_turbo", "temp_core", "throttle"]})
         with open(path, "w") as f:
             json.dump(m, f)
         self.telemetry_says(env_log(static=dict(STATIC, no_turbo="7")), "no_turbo not a reading: '7' (start)", manifest=path)
-        self.telemetry_says(env_log(dict(ENVRUN, temp_core={"n": 90, "max": 400.0})), "temp_core not a reading: max 400.0", manifest=path)
+        self.telemetry_says(env_log(dict(ENVRUN, temp_core=src(max=400.0))), "temp_core not a reading: max 400.0", manifest=path)
         self.telemetry_says(env_log(dict(ENVRUN, throttle={"core": 1})), "a malformed ENV-RUN record (throttle.package missing)", manifest=path)
+        self.telemetry_says(env_log(dict(ENVRUN, throttle={"failed": "x"})), "throttle counters not read (x)", manifest=path, kind="host")
 
     def test_a_quiet_watcher_without_a_sample_is_caught(self):
-        r = self.one(make(self.root, "x", quiet="WATCH-END other-max none(0) 0.0%; load-end 0.40; samples 0"))
-        self.assertIn("the quiet watcher took no sample", r.env_why)
-        r = self.one(make(self.root, "y", quiet="WATCH-END other-max none(0) 0.0%; load-end 0.40"))
-        self.assertFalse(r.valid())
+        r = self.one(make(self.root, "x", quiet=quiet_log(tops=())))
+        self.assertIn("the quiet watcher's log: no sample", r.env_why)
+        self.assertEqual(r.status(), "blocking")
 
     # ── S3b-P2-3: every population reported ──
 
@@ -665,7 +805,7 @@ class Campaign(unittest.TestCase):
         same = lambda n: lambda d: d["drive"] == "first_same" and d["n"] == n
         lines = edit(edit(edit(rows(), same("3"), n=99), same("4"), n=3), same("99"), n=4)
         r = self.one(make(self.root, "x", lines=lines))
-        self.assertEqual(r.data_why, ["step2_real_text first_same/-: trials out of order (draw 12: trial 3 after 4)"])
+        self.assertEqual(r.data_why, ["step2_real_text first_same/-: draws out of order (draw 12: trial 3 first:open after trial 4 first:next)"])
 
     def test_a_ledger_row_for_an_undeclared_trial_or_step_is_caught(self):
         lines = rows() + ["step2_real_text|TRIAL|real-text|trip|layered|100|usage:switch|0", "cold3|TRIAL|real-text|first_cold|-|0|first:later|0"]
@@ -763,7 +903,8 @@ class Campaign(unittest.TestCase):
         # good one; alone, the bad one is caught.
         bad = json.loads(json.dumps(ENVRUN))
         bad["affinity"]["by_process"]["cold1"]["cpus"] = {"0-11": 15}
-        self.telemetry_bad(bad, "cold1 seen on cpus ['0-11'] in 15 of 15 looks, not on cpu6 alone")
+        r = self.one(make(self.root, "alone", env=env_log(bad)))
+        self.assertIn("machine telemetry: cold1 seen on cpus ['0-11'] in 15 of 15 looks, not on cpu6 alone", r.noise_why)
         good = env_log().split("\n")
         for what, log in (
             ("bad then good", "\n".join(good[:1] + ["ENV-RUN " + json.dumps(bad)] + good[1:])),
@@ -786,6 +927,7 @@ class Campaign(unittest.TestCase):
         self.assertNotIn("PASS", out)
         r = self.one(make(self.root, "x", lines=lines))
         self.assertEqual(r.data_why, ["2 rows of text 'test-text', not the manifest's 'real-text' (FRAME 1, TRIAL 1)"])
+        self.assertEqual(r.status(), "blocking")
         raw = sum(1 for line in lines if line.split("|")[1] == "FRAME")
         self.assertEqual(raw, 8807)
         self.assertEqual(sum(v[0] for _, v in r.f13 if v), raw)
@@ -833,16 +975,16 @@ class Campaign(unittest.TestCase):
     def test_every_frame_row_is_reported_or_the_run_is_incomplete(self):
         r = self.one(make(self.root, "x"))
         self.assertEqual(r.raw_frames, sum(v[0] for _, v in r.f13 if v))
-        lines = edit(rows(), lambda d: d["drive"] == "app" and d["win"] == "empty" and d["i"] == "5", layout="x")
+        lines = edit(rows(), lambda d: d["drive"] == "app" and d["win"] == "empty" and d["i"] == "5", raw=True, layout="x")
         r = self.one(make(self.root, "y", lines=lines))
-        self.assertIn("8806 FRAME rows in rows.txt, 8805 reported in F13", r.data_why)
+        self.assertIn("8806 FRAME rows, 8805 reported in F13", r.data_why)
 
     def test_a_row_the_gate_does_not_read_is_caught(self):
         # The campaign's rows are FRAME, STEPS, FIRST and TRIAL alone.
         for what, row in (("STEP2", "step2_real_text|STEP2|real-text|stream|layered|draw|550|3.0000|3.0000|3.0000"), ("blank", ""), ("bare", "nonsense")):
             with self.subTest(what):
                 lines = rows() + [row]
-                self.assertFalse(self.one(make(self.root, f"u-{what}", lines=lines)).ok())
+                self.assertFalse(self.one(make(self.root, f"u-{what}", lines=lines)).status() == 'counted')
         r = self.one(make(self.root, "z", lines=rows()[:-1] + ["step2_real_text|STEPS|real-text|value|layered|value|350"]))
         self.assertIn("a STEPS row twice: 'step2_real_text|STEPS|real-text|value|layered|value|350'", r.data_why)
 
@@ -858,8 +1000,9 @@ class Campaign(unittest.TestCase):
         d = make(self.root, "x")
         with open(os.path.join(d, "rows.txt"), "a") as f:
             f.write(rows()[0] + "\n")
-        self.assertFalse(self.one(d).ok())
+        self.assertFalse(self.one(d).status() == 'counted')
         self.assertIn("rows.txt holds 10084 rows, the runner wrote 10083", self.one(d).data_why)
+        self.assertIn("rows.txt is not its logs' rows", self.one(d).data_why[1])
 
     def test_a_run_json_not_the_runners_record_is_invalid(self):
         def bent(fn):
@@ -887,9 +1030,9 @@ class Campaign(unittest.TestCase):
             run["argv"] += ["--test", TEST]
 
         def a_watcher_more(run):
-            # Its --watch flag and its record agree; the manifest names two.
-            run["argv"] += ["--watch", "dash=true"]
-            run["watchers"].append({"name": "dash", "cmd": "true", "log": "watch-dash.log", "rc": 0, "ok": True, "why": []})
+            # Its --watch flag and its record agree; the manifest names three.
+            run["argv"] += ["--watch", "extra=true"]
+            run["watchers"].append({"name": "extra", "cmd": "true", "log": "watch-extra.log", "rc": 0, "ok": True, "why": []})
 
         def a_watch_flag_not_its_watcher(run):
             k = next(k for k, x in enumerate(run["argv"]) if x.startswith("env="))
@@ -899,9 +1042,9 @@ class Campaign(unittest.TestCase):
             (env_twice, "argv: --env ['CARGO_PKG_NAME=synaps-desktop', 'STEP2_FIRST=A', 'STEP2_FIRST=B']: not each KEY=VALUE, each key once"),
             (rows_default, "argv: --rows 'STEP2,BASE,SLOW,FRAME,STEPS,FIRST,TRIAL', not FRAME,STEPS,FIRST,TRIAL"),
             (ended_first, "ended 2027-01-01T02:59:59+0000, before it started 2027-01-01T03:00:00+0000"),
-            (pid_twice, "a pid twice among its processes"),
+            (pid_twice, "a pid twice among the runner and its processes"),
             (a_test_more, "argv: --test not given once"),
-            (a_watcher_more, "watchers ['quiet', 'env', 'dash'], not the manifest's ['quiet', 'env']"),
+            (a_watcher_more, "watchers ['quiet', 'env', 'dash', 'extra'], not the manifest's ['quiet', 'env', 'dash']"),
             (a_watch_flag_not_its_watcher, "its --watch flags not its watchers"),
         ):
             with self.subTest(fn.__name__):
@@ -925,21 +1068,23 @@ class Campaign(unittest.TestCase):
     # ── what was there before ──
 
     def test_four_valid_runs_are_not_a_campaign(self):
-        code, out = self.judge(self.five({3: {"quiet": "WATCH-END other-max bun 30.0%; load-end 0.40; samples 90"}}))
+        code, out = self.judge(self.five({3: {"quiet": quiet_log(tops=(("bun", 77, 30.0),))}}))
         self.assertEqual(code, 3, out)
-        self.assertIn("bun at 30%", out)
-        self.assertIn("4 valid, complete runs, not the manifest's 5", out)
+        self.assertIn("bun(77) at 30% (limit 20%)", out)
+        self.assertIn("| r3 | B | excused |", out)
+        self.assertIn("4 counted runs, not the manifest's 5", out)
 
     def test_a_busy_end_invalidates_a_run(self):
-        code, out = self.judge(self.five({1: {"quiet": "WATCH-END other-max x 3.0%; load-end 2.50; samples 90"}}))
+        code, out = self.judge(self.five({1: {"quiet": quiet_log(load=2.5)}}))
         self.assertEqual(code, 3, out)
-        self.assertIn("load 2.5 at the end", out)
+        self.assertIn("load 2.5 at the end (limit under 2.0)", out)
 
     def test_no_quiet_watcher_or_telemetry_invalidates_a_run(self):
         code, out = self.judge(self.five({0: {"quiet": None}, 4: {"env": False}}))
         self.assertEqual(code, 3, out)
-        self.assertIn("no quiet watcher", out)
-        self.assertIn("no machine telemetry", out)
+        self.assertIn("the quiet watcher's log unreadable (No such file or directory)", out)
+        self.assertIn("the env watcher's log unreadable (No such file or directory)", out)
+        self.assertIn("watchers ['quiet', 'dash'], not the manifest's ['quiet', 'env', 'dash']", out)
 
     def test_a_failed_execution_or_another_binary_invalidates_a_run(self):
         code, out = self.judge(self.five({0: {"ok": False}, 1: {"sha": "cd" * 32}}))
@@ -965,7 +1110,7 @@ class Campaign(unittest.TestCase):
                 d = make(self.root, f"m-{what}".replace(" ", "-").replace("'", ""), lines=lines)
                 r = self.one(d)
                 self.assertTrue(any(says in w for w in r.data_why), f"{says!r} in {r.data_why}")
-                self.assertFalse(r.ok())
+                self.assertFalse(r.status() == 'counted')
 
     def test_the_runs_order_is_the_manifests(self):
         code, out = self.judge(self.five({0: {"order": "B"}, 1: {"order": "A"}}))
@@ -976,7 +1121,7 @@ class Campaign(unittest.TestCase):
         dirs = self.five() + [make(self.root, "r5", order="B", started="2027-01-01T09:00:00+0000")]
         code, out = self.judge(dirs)
         self.assertEqual(code, 3, out)
-        self.assertIn("6 valid, complete runs, not the manifest's 5", out)
+        self.assertIn("6 counted runs, not the manifest's 5", out)
 
     def test_a_manifest_without_its_build_is_refused(self):
         m = dict(MANIFEST)
@@ -988,6 +1133,505 @@ class Campaign(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("manifest: build missing", out)
 
+
+
+class Step3f(unittest.TestCase):
+    """Shady's step-3e findings (S3e-P2-1..6, S3e-P3-1), each his
+    reproduction."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.manifest = os.path.join(self.root, "campaign.json")
+        with open(self.manifest, "w") as f:
+            json.dump(MANIFEST, f)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    judge = Campaign.judge
+    five = Campaign.five
+    one = Campaign.one
+
+    def manifest_with(self, **kw):
+        path = os.path.join(self.root, f"m{len(os.listdir(self.root))}.json")
+        with open(path, "w") as f:
+            json.dump(dict(MANIFEST, **kw), f)
+        return path
+
+    # ── S3e-P2-1: a campaign's verdict never improves as evidence is lost ──
+
+    def test_a_sixth_run_made_incomplete_does_not_pass_five(self):
+        # Shady's reproduction: six complete runs (A/B/A/B/A/B) are not
+        # five; the sixth's TRIAL row deleted (its count with it) left it
+        # valid and incomplete, and the campaign passed.
+        dirs = self.five() + [make(self.root, "r5", order="B", started="2027-01-01T05:00:00+0000")]
+        code, out = self.judge(dirs)
+        self.assertEqual(code, 3, out)
+        with open(os.path.join(dirs[5], "rows.txt")) as f:
+            lines = f.read().splitlines()
+        lines.remove("step2_real_text|TRIAL|real-text|trip|layered|0|usage:switch|1")
+        set_rows(dirs[5], lines)
+        r = self.one(dirs[5])
+        self.assertEqual((r.exec_why, r.env_why, r.status()), ([], [], "blocking"))
+        self.assertIn("step2_real_text trip/layered trial 0 usage:switch: no ledger row", r.data_why)
+        code, out = self.judge(dirs)
+        self.assertEqual(code, 3, out)
+        self.assertIn("r5: blocking (not counted and not excused", out)
+        # rows.txt alone short a row (its logs whole): the same.
+        d = make(self.root, "r6", order="B", started="2027-01-01T06:00:00+0000")
+        rewrite(d, "rows.txt", lambda s: s.replace("step2_real_text|TRIAL|real-text|trip|layered|0|usage:switch|1\n", ""))
+        rewrite(d, "run.json", lambda s: s.replace('"rows": 10083', '"rows": 10082'))
+        self.assertEqual(self.one(d).status(), "blocking")
+        self.assertEqual(self.judge(self.five(name="s") + [d])[0], 3)
+
+    def test_an_excused_attempt_is_re_taken_and_its_damage_blocks(self):
+        # POLICY: a run invalid by the host's measure is re-taken, not
+        # counted. Its evidence must be whole to excuse it.
+        noisy = make(self.root, "a0", order="A", started="2027-01-01T00:00:00+0000", quiet=quiet_log(tops=(("rustc", 77, 98.0),)))
+        dirs = [noisy] + [make(self.root, f"a{k + 1}", order=o, started=f"2027-01-01T0{k + 1}:00:00+0000") for k, o in enumerate(MANIFEST["order"])]
+        self.assertEqual(self.one(noisy).status(), "excused")
+        code, out = self.judge(dirs)
+        self.assertEqual(code, 0, out)
+        self.assertIn("(excused and re-taken: a0)", out)
+        # Its quiet log damaged: no longer an excuse.
+        rewrite(noisy, "watch-quiet.log", lambda s: s.replace('"samples": 1', '"samples": 2'))
+        self.assertEqual(self.one(noisy).status(), "blocking")
+        self.assertEqual(self.judge(dirs)[0], 3)
+
+    def test_a_budget_failed_in_a_damaged_run_still_fails(self):
+        # Damage that blocks a run doesn't hide its budget failure: its
+        # budgets are judged (every run but the excused).
+        lines = edit(rows(), lambda d: d["drive"] == "stream" and d["win"] == "layered" and d["i"] == "7", port_total=400_000)
+        dirs = self.five({2: {"lines": lines}})
+        for name, fn in (
+            ("run.json", lambda s: s[: len(s) // 2]),
+            ("watch-quiet.log", lambda s: ""),
+            ("rows.txt", lambda s: s.replace("|stream|layered|7|", "|stream|layered|x|")),
+            ("01-step2_real_text.log", lambda s: s.replace("|stream|layered|7|", "|stream|layered|x|")),
+        ):
+            with self.subTest(name):
+                path = os.path.join(dirs[2], name)
+                with open(path) as f:
+                    keep = f.read()
+                rewrite(dirs[2], name, fn)
+                code, out = self.judge(dirs)
+                self.assertEqual(code, 1, out)
+                self.assertIn("r2: I6 port reuse stream (layered) max 0.400", out)
+                with open(path, "w") as f:
+                    f.write(keep)
+        # rows.txt gone: its logs' rows judged.
+        os.remove(os.path.join(dirs[2], "rows.txt"))
+        self.assertEqual(self.judge(dirs)[0], 1)
+
+    # ── S3e-P2-2: every declared watcher's log read ──
+
+    def test_the_dashboards_log_is_read(self):
+        # Shady's reproduction: watch-dash.log absent, a directory, not
+        # UTF-8, empty, cut short, or not its records: each passed.
+        for what, fn in (
+            ("absent", None),
+            ("a directory", "dir"),
+            ("not UTF-8", lambda s: s[:20] + "\udcff" + s[20:]),
+            ("empty", lambda s: ""),
+            ("cut short", lambda s: s[:-1]),
+            ("not telemetry", lambda s: "not telemetry\n"),
+            ("WATCH-END dash alone", lambda s: "WATCH-END dash\n"),
+            ("its most not its samples'", lambda s: s.replace('"most": {"pid": 1351837, "pct": 55.0}', '"most": {"pid": 1351837, "pct": 5.0}')),
+            ("another pid", lambda s: s.replace("3269784", "3269785")),
+            ("a sample missing", lambda s: "\n".join(x for x in s.split("\n") if not x.startswith('PIDS-SAMPLE {"k": 2'))),
+        ):
+            with self.subTest(what):
+                dirs = self.five(name=what.replace(" ", "-").replace("'", "") + "-")
+                path = os.path.join(dirs[1], "watch-dash.log")
+                os.remove(path)
+                if fn == "dir":
+                    os.mkdir(path)
+                elif fn is not None:
+                    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+                        f.write(fn(dash_log()))
+                r = self.one(dirs[1])
+                self.assertEqual(r.status(), "blocking", (r.env_why, r.noise_why))
+                code, out = self.judge(dirs)
+                self.assertEqual(code, 3, out)
+        # A read it says failed: whole evidence, a run re-taken.
+        r = self.one(make(self.root, "dash-failed", dash=dash_log(failed=["/proc/77/stat: Permission denied"])))
+        self.assertEqual(r.status(), "excused")
+        self.assertIn("the dashboard's reads failed 1 ways (/proc/77/stat: Permission denied)", r.noise_why)
+
+    def test_every_watcher_has_a_role(self):
+        for kw, says in (
+            (dict(watchers=["quiet", "env", "dash", "extra"]), "watcher extra has no role (quiet, env or dash): its log would have no contract"),
+            (dict(watchers=["quiet", "env"]), "the dash watcher dash is not one of the manifest's watchers"),
+            (dict(watchers=["quiet", "env", "dash", "env"]), "the manifest's watchers name one twice"),
+            (dict(dash={"watch": "env", "pids": [1]}), "the manifest's quiet, env and dash watchers are not each another"),
+            (dict(dash={"watch": "dash", "pids": [1, 1]}), "the manifest's dash names a pid twice"),
+            (dict(dash={"watch": "dash", "pids": []}), "dash.pids: 0 items, not 1.."),
+        ):
+            with self.subTest(says):
+                code, out = self.judge([], manifest=self.manifest_with(**kw))
+                self.assertEqual(code, 2, out)
+                self.assertIn(says, out)
+        # Without a dashboard: two watchers, nothing excepted.
+        m = {k: v for k, v in MANIFEST.items() if k != "dash"}
+        m["watchers"] = ["quiet", "env"]
+        path = os.path.join(self.root, "nodash.json")
+        with open(path, "w") as f:
+            json.dump(m, f)
+        dirs = [make(self.root, f"n{k}", order=o, started=f"2027-01-01T0{k}:00:00+0000", manifest=m, quiet=quiet_log(excepted=[])) for k, o in enumerate(m["order"])]
+        self.assertEqual(self.judge(dirs, manifest=path)[0], 0)
+
+    def test_the_quiet_log_is_its_samples(self):
+        for what, log, says in (
+            ("its busiest raised", quiet_log().replace('"most": {"name": "rustc", "pid": 4242, "pct": 4.0}', '"most": {"name": "rustc", "pid": 4242, "pct": 40.0}'), "its busiest"),
+            ("its busiest lowered", quiet_log(tops=(("bun", 7, 30.0),)).replace('"pct": 30.0}, "load_end"', '"pct": 3.0}, "load_end"'), "its busiest"),
+            ("a sample gone", "\n".join(x for x in quiet_log().split("\n") if not x.startswith('QUIET-SAMPLE {"k": 1'))[: None] + "", "QUIET-SAMPLE 2 where sample 1 is"),
+            ("another runner", quiet_log(exclude=77), "it excluded [77], not the runner's pid 900"),
+            ("another pid excepted", quiet_log(excepted=[1351837, 4242]), "it excepted [1351837, 4242], not the dashboard's pids"),
+            ("no load, no failure", quiet_log(load=None), "no load at the end, and no read failed"),
+            ("the old footer", "sample\nWATCH-END other-max rustc 4.0%; load-end 0.40; samples 90\n", "line 1 not a QUIET-SAMPLE record"),
+        ):
+            with self.subTest(what):
+                r = self.one(make(self.root, what.replace(" ", "-"), quiet=log))
+                self.assertEqual(r.status(), "blocking", (r.env_why, r.noise_why))
+                self.assertTrue(any(says in w for w in r.env_why), r.env_why)
+        # Whole, and saying the host wasn't quiet: re-taken.
+        for what, log, says in (
+            ("busy", quiet_log(tops=(("bun", 7, 30.0),)), "bun(7) at 30% (limit 20%)"),
+            ("loaded", quiet_log(load=2.0), "load 2.0 at the end (limit under 2.0)"),
+            ("a read failed", quiet_log(load=None, end_failed=["/proc/loadavg: Permission denied"]), "the quiet watcher's reads failed 1 ways (/proc/loadavg: Permission denied)"),
+        ):
+            with self.subTest(what):
+                r = self.one(make(self.root, what.replace(" ", "-"), quiet=log))
+                self.assertEqual(r.status(), "excused", (r.env_why, r.noise_why))
+                self.assertIn(says, r.noise_why)
+
+    # ── S3e-P2-3: a value another field contradicts ──
+
+    def norm(self):
+        """Shady's normalised fixture: the rows already agree as the
+        harness's do (fit), each view on screen its population's."""
+        return rows()
+
+    def test_a_slow_draw_zeroed_is_caught(self):
+        # Shady's reproduction: run 2's stream/layered draw 7 at 50 ms
+        # (1 + 30 + 18 ms phases, 1 ms rest), its F13 50 ms; then only its
+        # draw set to 0.
+        slow = edit(rows(), lambda d: d["drive"] == "stream" and d["win"] == "layered" and d["i"] == "7", raw=True, draw=50 * MS, layout=MS, prepaint=30 * MS, paint=18 * MS, rest=MS)
+        dirs = self.five({2: {"lines": slow}})
+        code, out = self.judge(dirs)
+        self.assertEqual(code, 0, out)
+        self.assertIn("| stream (layered) | 3.000 / 3.000 (550) | 3.000 / 3.000 (550) | 3.000 / 50.000 (550) |", out)
+        zero = edit(slow, lambda d: d["drive"] == "stream" and d["win"] == "layered" and d["i"] == "7", raw=True, draw=0)
+        set_rows(dirs[2], own(zero, "r2"))
+        r = self.one(dirs[2])
+        self.assertEqual(r.status(), "blocking")
+        self.assertTrue(any("its phases 49000000 ns, more than its draw 0" in w for w in r.data_why), r.data_why)
+        self.assertEqual(self.judge(dirs)[0], 3)
+
+    def test_each_relation_the_harness_keeps_is_checked(self):
+        at = lambda d: d["drive"] == "value" and d["win"] == "layered" and d["i"] == "3"
+        for what, kw, says in (
+            ("a rest not the draw's less its phases", dict(rest=1), "its rest 1 ns, not its draw less its phases"),
+            ("phases over the draw", dict(draw=1), "more than its draw 1"),
+            ("the app's prepaint over its phase", dict(app_pre=9 * MS), "the app's element 9000000/200000 ns, more than its phases"),
+            ("the app's paint over its phase", dict(app_paint=9 * MS), "the app's element 1000000/9000000 ns, more than its phases"),
+            ("the port's work over the phases", dict(port_total=9 * MS, port_views=MS), "the port's work 9000000 ns, more than the draw's phases"),
+            ("a fresh port, no page view", dict(renders=REUSE_APP), "a fresh port, no page view rendered"),
+        ):
+            with self.subTest(what):
+                r = self.one(make(self.root, what.replace(" ", "-").replace("'", ""), lines=edit(rows(), at, raw=True, **kw)))
+                self.assertEqual(r.status(), "blocking")
+                self.assertTrue(any(says in w for w in r.data_why), r.data_why)
+
+    def test_a_view_on_screen_not_its_populations_is_caught(self):
+        # Shady's probe: a stream draw's view changed to another (its
+        # producer's is the session's: split_page focuses the session's
+        # pane); and every one of them.
+        for what, match in (("one", lambda d: d["drive"] == "stream" and d["win"] == "layered" and d["i"] == "9"), ("all", lambda d: d["drive"] == "stream")):
+            for view in ("page", "usage", "view"):
+                with self.subTest(f"{what} {view}"):
+                    r = self.one(make(self.root, f"v-{what}-{view}", lines=edit(rows(), match, dest=view)))
+                    self.assertEqual(r.status(), "blocking")
+                    self.assertTrue(any(f"with {view} on screen, not session" in w for w in r.data_why), r.data_why)
+        r = self.one(make(self.root, "v-trip", lines=edit(rows(), lambda d: d["drive"] == "trip" and d["step"] == "usage:next" and d["n"] == "5", dest="page")))
+        self.assertTrue(any("with page on screen, not usage" in w for w in r.data_why), r.data_why)
+
+    def test_a_trials_steps_out_of_order_are_caught(self):
+        # Shady's probe: the first trip/layered trial's usage:switch and
+        # usage:next labels swapped; indices, trials and counts intact.
+        first = lambda step: lambda d: d["drive"] == "trip" and d["win"] == "layered" and d["n"] == "0" and d["step"] == step
+        lines = edit(edit(edit(rows(), first("usage:switch"), step="x"), first("usage:next"), step="usage:switch"), first("x"), step="usage:next")
+        r = self.one(make(self.root, "swap", lines=lines))
+        self.assertEqual(r.status(), "blocking")
+        self.assertIn("step2_real_text trip/layered: draws out of order (draw 1: trial 0 usage:switch after trial 0 usage:next)", r.data_why)
+        # A first show's next before its open.
+        lines = edit(edit(edit(rows(), lambda d: d["proc"] == "cold4" and d["i"] == "1", step="x"), lambda d: d["proc"] == "cold4" and d["i"] == "2", step="first:open"), lambda d: d["proc"] == "cold4" and d["step"] == "x", step="first:next")
+        r = self.one(make(self.root, "swap2", lines=lines))
+        self.assertIn("cold4 first_cold/-: draws out of order (draw 2: trial 0 first:open after trial 0 first:next)", r.data_why)
+
+    # ── S3e-P2-4: the binary hashed is the binary run ──
+
+    def test_the_binary_is_bound_to_what_ran(self):
+        def bent(fn):
+            d = make(self.root, f"b{len(os.listdir(self.root))}")
+            with open(os.path.join(d, "run.json")) as f:
+                run = json.load(f)
+            fn(run)
+            with open(os.path.join(d, "run.json"), "w") as f:
+                json.dump(run, f)
+            r = self.one(d)
+            self.assertEqual(r.status(), "blocking")
+            return r.exec_why
+
+        def path(run):
+            # Shady's reproduction A: bin.path another file's.
+            run["bin"]["path"] = "/wrong/other_binary"
+
+        def real(run):
+            run["bin"]["realpath"] = "/b/deps/other"
+
+        def cwd(run):
+            run["bin"]["cwd"] = "/w"
+
+        def arg(run):
+            run["bin"]["arg"] = "./synaps_desktop"
+
+        def proc(run):
+            run["processes"][3]["argv"][3] = "/b/deps/other"
+
+        for fn, says in (
+            (path, "bin.path '/wrong/other_binary': not bin.arg"),
+            (real, "cold3: its argv"),
+            (cwd, "bin.arg '../../target/release/deps/synaps_desktop-0123456789abcdef' from '/w': not --bin"),
+            (arg, "bin.arg './synaps_desktop' from '/w/crates/synaps-desktop': not --bin"),
+            (proc, "cold3: its argv"),
+        ):
+            with self.subTest(fn.__name__):
+                why = bent(fn)
+                self.assertTrue(any(says in w for w in why), why)
+        # A relative path that isn't normal isn't a path the runner wrote.
+        self.assertTrue(any("bin.path" in w for w in bent(lambda run: run["bin"].update(path="/w/crates/../crates/x"))))
+
+    # ── S3e-P2-5: an exemption excuses only a source not there ──
+
+    def test_an_exemption_never_excuses_a_reading_there(self):
+        # Shady's reproduction: exempt temp_core; {n: 90, max: 400} caught,
+        # then n 89 hid it. And an exempt frequency read once, out of order.
+        path = self.manifest_with(env={"watch": "env", "cpu": 6, "exempt": ["temp_core", "freq", "sibling_busy", "temp_pkg"]})
+        for what, run, says in (
+            ("temp_core 400 C, 89 of 90 read", dict(ENVRUN, temp_core=dict(src(89, max=400.0), absent=1, absent_why="x")), "temp_core not a reading: max 400.0"),
+            ("freq once, out of order", dict(ENVRUN, freq=dict(src(1, min=9.0, median=4.0, max=3.0), absent=89, absent_why="x")), "freq not a reading: min 9.0, median 4.0, max 3.0"),
+            ("sibling busy over 100", dict(ENVRUN, sibling_busy=dict(src(1, mean=101.0, max=2.0), absent=89, absent_why="x")), "sibling_busy not a reading"),
+            ("a package at -8 C", dict(ENVRUN, temp_pkg=dict(src(1, max=-8.0), absent=89, absent_why="x")), "temp_pkg not a reading"),
+            ("a core at 300 C", dict(ENVRUN, temp_core=dict(src(1, max=300.0), absent=89, absent_why="x")), "temp_core not a reading"),
+        ):
+            with self.subTest(what):
+                r = summary.Run(make(self.root, what.replace(" ", "-"), env=env_log(run)), summary.load_manifest(path))
+                self.assertEqual(r.status(), "blocking", (r.env_why, r.noise_why))
+                self.assertTrue(any(says in w for w in r.env_why), r.env_why)
+        # Not there in some samples, exempt: excused; read and failed: not.
+        r = summary.Run(make(self.root, "exempt-absent", env=env_log(dict(ENVRUN, temp_core=dict(src(89, max=58.0), absent=1, absent_why="x")))), summary.load_manifest(path))
+        self.assertEqual(r.status(), "counted", (r.env_why, r.noise_why))
+        r = summary.Run(make(self.root, "exempt-failed", env=env_log(dict(ENVRUN, temp_core=dict(src(89, max=58.0), failed=1, why="Permission denied")))), summary.load_manifest(path))
+        self.assertEqual(r.status(), "excused")
+        self.assertIn("machine telemetry: temp_core not read in 1 of 90 samples (Permission denied)", r.noise_why)
+
+    def test_every_source_n_and_value_and_exemption(self):
+        # Each sampled source read in 0, 1, samples-1, samples and
+        # samples+1 samples (the rest not there), its readings good or
+        # contradictory, exempt or not.
+        good = {"freq": dict(min=4.4, median=4.6, max=4.6), "sibling_busy": dict(max=3.0, mean=0.5), "temp_pkg": dict(max=61.0), "temp_core": dict(max=58.0)}
+        badv = {"freq": dict(min=4.6, median=4.4, max=4.6), "sibling_busy": dict(max=3.0, mean=5.0), "temp_pkg": dict(max=0.0), "temp_core": dict(max=151.0)}
+        m = {ex: summary.load_manifest(self.manifest_with(env={"watch": "env", "cpu": 6, **({"exempt": [k for k in good]} if ex else {})})) for ex in (False, True)}
+        k_ = 0
+        for k in good:
+            for n in (0, 1, 89, 90, 91):
+                for vals in (good, badv):
+                    for ex in (False, True):
+                        s = dict(src(n, **vals[k]), absent=max(0, 90 - n), absent_why="no such sensor" if n < 90 else None)
+                        if n == 0:
+                            s = {f: s[f] for f in ("n", "absent", "absent_why", "failed", "why")}
+                        k_ += 1
+                        r = summary.Run(make(self.root, f"e{k_}", env=env_log(dict(ENVRUN, **{k: s}))), m[ex])
+                        want = "blocking" if n > 90 or (n and vals is badv) else "excused" if n < 90 and not ex else "counted"
+                        self.assertEqual(r.status(), want, (k, n, vals is badv, ex, r.env_why, r.noise_why))
+
+    # ── S3e-P3-1: malformed input is a verdict, never a crash ──
+
+    def test_malformed_input_is_a_verdict(self):
+        def bent(fn, name="run.json"):
+            d = make(self.root, f"p{len(os.listdir(self.root))}")
+            rewrite(d, name, fn)
+            r = self.one(d)
+            self.assertEqual(r.status(), "blocking")
+            return r
+
+        # Shady's reproductions: argv [], an integer of 401 digits, a draw
+        # of 400 nines and of 4301 digits.
+        r = bent(lambda s: re.sub(r'"argv": \[[^\]]*\]', '"argv": []', s, count=1))
+        self.assertTrue(any("argv: 0 items" in w for w in r.exec_why), r.exec_why)
+        r = bent(lambda s: s.replace('"seconds": 1.5', '"seconds": 1' + "0" * 400, 1))
+        self.assertTrue(any("past 64 bits" in w for w in r.exec_why), r.exec_why)
+        for digits in (400, 4301):
+            for name in ("rows.txt", "01-step2_real_text.log"):
+                r = bent(lambda s: s.replace("|stream|layered|3|stream|3|session|app1/pane0/uncached0/live0/page0|reuse|3000000|", "|stream|layered|3|stream|3|session|app1/pane0/uncached0/live0/page0|reuse|" + "9" * digits + "|", 1), name)
+                self.assertTrue(r.data_why)
+        self.assertEqual(self.judge(self.five({1: {"env": env_log().replace('"samples": 90', '"samples": 1' + "0" * 30)}}))[0], 3)
+        # The runner is measure-run.py: the same flags after another
+        # program are not its.
+        r = bent(lambda s: s.replace("/measure-run.py", "/measure-runs.py", 1))
+        self.assertTrue(any("not measure-run.py's flags" in w for w in r.exec_why), r.exec_why)
+        # A row's natural is within 64 bits, to the last one: 2^64 - 1 is
+        # one, 2^64 (as many digits) isn't, in a row or as a pid.
+        self.assertEqual((summary.nat_text(str(2**64 - 1)), summary.nat_text(str(2**64)), summary.nat_text("9" * 20)), (True, False, False))
+        for name in ("rows.txt", "01-step2_real_text.log"):
+            r = bent(lambda s: s.replace("|stream|layered|3|stream|3|session|app1/pane0/uncached0/live0/page0|reuse|3000000|", "|stream|layered|3|stream|3|session|app1/pane0/uncached0/live0/page0|reuse|" + str(2**64) + "|", 1), name)
+            self.assertTrue(r.data_why)
+
+
+class Fuzz(unittest.TestCase):
+    """S3e-P3-1: every parser fails closed on any input, with a message,
+    never a traceback: random inputs (seeded) to the JSON reader, the
+    schemas, the CPU lists (the summary's and the collector's), the times,
+    the naturals, the runner's argv and a FRAME row."""
+
+    R = random.Random(1593)
+    ALPHABET = "0123456789-,.eE+x []{}\":'\\n\t²٣ \u00a0abcnulltruefalseNaNInfinity"
+
+    def text(self, n=None):
+        n = self.R.randint(0, 40) if n is None else n
+        return "".join(self.R.choice(self.ALPHABET) for _ in range(n))
+
+    def value(self, depth=0):
+        k = self.R.randint(0, 9 if depth < 3 else 7)
+        return [
+            lambda: None,
+            lambda: self.R.choice([True, False]),
+            lambda: self.R.randint(-(2**70), 2**70),
+            lambda: self.R.choice([self.R.random() * 10.0 ** self.R.randint(-5, 300), float("nan"), float("inf"), -0.0]),
+            lambda: self.text(),
+            lambda: "1" * self.R.randint(1, 5000),
+            lambda: [],
+            lambda: {},
+            lambda: [self.value(depth + 1) for _ in range(self.R.randint(1, 4))],
+            lambda: {self.text(5): self.value(depth + 1) for _ in range(self.R.randint(1, 4))},
+        ][k]()
+
+    def mutate(self, s):
+        s = list(s)
+        for _ in range(self.R.randint(1, 4)):
+            at = self.R.randint(0, len(s))
+            op = self.R.randint(0, 2)
+            if op == 0:
+                s.insert(at, self.text(self.R.randint(1, 6)))
+            elif op == 1 and at < len(s):
+                del s[at]
+            elif at < len(s):
+                s[at] = self.text(1)
+        return "".join(s)
+
+    def test_the_json_reader(self):
+        docs = [json.dumps(ENVRUN), json.dumps(STATIC), quiet_log().split("\n")[0][13:], "[" * 100_000 + "]" * 100_000, "1" * 5000, "-" + "9" * 21, "1e999", "[NaN]"]
+        for k in range(1500):
+            doc = self.mutate(self.R.choice(docs)) if k else docs[3]
+            try:
+                summary.strict_json(doc)
+            except summary.Bad as e:
+                self.assertTrue(str(e))
+
+    def test_the_schemas_and_predicates(self):
+        schemas = [summary.RUN, summary.ENV_RUN, summary.ENV_STATIC, summary.QUIET_SAMPLE, summary.QUIET_END, summary.PIDS_SAMPLE, summary.PIDS_END, summary.MANIFEST]
+        for _ in range(800):
+            v = self.value()
+            for s in schemas:
+                self.assertIsInstance(summary.shape(v, s), list)
+            for p in (summary.cpu_list, summary.count, summary.finite, summary.pct, summary.abspath, summary.hex64, summary.word):
+                self.assertIn(p(v), (True, False))
+            self.assertIsNone(summary.when(v)) if not isinstance(v, str) else summary.when(v)
+
+    def test_the_cpu_lists_naturals_and_times(self):
+        for k in range(8000):
+            s = self.text() if k % 3 else self.mutate(self.R.choice(["0-11", "6", "0-3,6,8-11", "4095", "2024-01-01T03:00:00+0000"]))
+            got = summary.cpu_list(s)
+            self.assertIn(got, (True, False))
+            c = collector_cpus(s)
+            self.assertTrue(c is None or isinstance(c, set))
+            # The two agree: a list to one is a list to the other.
+            self.assertEqual(got, c is not None, s)
+            self.assertIn(summary.nat_text(s), (True, False))
+            w = summary.when(s)
+            self.assertTrue(w is None or w.tzinfo is not None)
+
+    def test_the_runners_argv(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mpath = os.path.join(tmp.name, "m.json")
+        with open(mpath, "w") as f:
+            json.dump(MANIFEST, f)
+        m = summary.load_manifest(mpath)
+        d = make(tmp.name, "x")
+        with open(os.path.join(d, "run.json")) as f:
+            run = json.load(f)
+        flags = list(summary.FLAGS) + ["--bogus", "-", "--"]
+        for k in range(150):
+            argv = list(run["argv"])
+            for _ in range(self.R.randint(1, 4)):
+                op = self.R.randint(0, 3)
+                at = self.R.randint(0, len(argv))
+                if op == 0:
+                    argv.insert(at, self.R.choice(flags + [self.text(), self.value()]))
+                elif op == 1 and argv:
+                    del argv[min(at, len(argv) - 1)]
+                elif op == 2 and argv:
+                    argv[min(at, len(argv) - 1)] = self.R.choice([self.text(), "1" * 5000, "nan", "1e999", "-1", "=", "STEP2_FIRST=", self.value()])
+                else:
+                    argv = argv[: self.R.randint(0, len(argv))]
+            with open(os.path.join(d, "run.json"), "w") as f:
+                json.dump(dict(run, argv=argv), f)
+            r = summary.Run(d, m)
+            # Where the run's output went and its timeouts are its own:
+            # another value is another honest run's. Anything else blocks.
+            if same(argv) != same(run["argv"]):
+                self.assertEqual(r.status(), "blocking", argv)
+                self.assertTrue(r.exec_why)
+            else:
+                self.assertIn(r.status(), ("counted", "blocking"))
+
+    def test_a_frame_row(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mpath = os.path.join(tmp.name, "m.json")
+        with open(mpath, "w") as f:
+            json.dump(MANIFEST, f)
+        m = summary.load_manifest(mpath)
+        base = rows()
+        k0 = next(k for k, x in enumerate(base) if "|stream|layered|3|" in x)
+        for k in range(80):
+            p = base[k0].split("|")
+            for _ in range(self.R.randint(1, 3)):
+                p[self.R.randint(3, len(p) - 1)] = self.R.choice([self.text(), "1" * self.R.choice([19, 20, 21, 400, 4301]), "-0", "0" + str(self.R.randint(1, 9)), "٣", "²"])
+            d = make(tmp.name, f"f{k}", lines=base[:k0] + ["|".join(p)] + base[k0 + 1 :])
+            self.assertEqual(summary.Run(d, m).status(), "blocking", p)
+            shutil.rmtree(d)
+
+
+def same(argv):
+    """The runner's argv as what the summary binds: its flags and values
+    but --out's and the timeouts'."""
+    if not argv or not all(isinstance(x, str) for x in argv) or len(argv) % 2 == 0:
+        return argv
+    pairs = list(zip(argv[1::2], argv[2::2]))
+    return [argv[0]] + [p for p in pairs if p[0] not in ("--out", "--timeout", "--cold-timeout")] + [p[0] for p in pairs]
+
+
+def collector_cpus(s):
+    return COLLECTOR.cpus(s)
+
+
+_spec = importlib.util.spec_from_file_location("collector", os.path.join(os.path.dirname(__file__), "measure-env.py"))
+COLLECTOR = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(COLLECTOR)
 
 
 # ── One property: no single corruption of a good run's evidence passes ──
@@ -1037,12 +1681,13 @@ JUNK = {
 NAMES = ("name", "test", "cold")
 
 
-def json_corruptions(doc):
+def json_corruptions(doc, near=True):
     """(what, its text) for each single corruption of JSON document `doc`:
     every value dropped and replaced by one outside its type or range;
-    every list's element duplicated and moved past its neighbour; every
-    key written twice and renamed; every name (and argv's every flag)
-    renamed; and the whole not its record."""
+    every integer one more and one less (`near`: what a record it agrees
+    with contradicts); every list's element duplicated and moved past its
+    neighbour; every key written twice and renamed; every name (and
+    argv's every flag) renamed; and the whole not its record."""
 
     def walk(v, path):
         for k, x in v.items() if isinstance(v, dict) else enumerate(v) if isinstance(v, list) else ():
@@ -1078,9 +1723,18 @@ def json_corruptions(doc):
                 yield f"{name} {val!r} renamed", variant(path, put(val + "x"))
         for junk in JUNK[type(val)]:
             yield f"{name} {junk!r}", variant(path, put(junk))
+        if near and type(val) is int and name not in INDEPENDENT:
+            for d in (1, -1):
+                if val + d >= 0:
+                    yield f"{name} {val + d} (near)", variant(path, put(val + d))
     text = dumps(doc)
     for what, junk in (("empty", ""), ("a list", "[]"), ("null", "null"), ("cut short", text[: len(text) // 2])):
         yield f"the record {what}", junk
+
+
+# The integers no other record agrees with: a value one off is another
+# honest run's (THREAT-MODEL.md: out of scope), not damage.
+INDEPENDENT = {"bin/size", "bin/mtime", "throttle/core", "throttle/package"} | {f"processes/{k}/seconds" for k in range(13)}
 
 
 def line_corruptions(lines, ids, kin, junk):
@@ -1123,103 +1777,273 @@ def row_kin(line):
     return (p[0], p[1], p[3]) if p[1] == "FIRST" else (p[0], p[1], p[3], p[4])
 
 
+def row_junk(p, f):
+    return ["", "x", "1.5", "-1", "1" + "0" * 30] if f >= 3 else []
+
+
+# A FRAME row's fields another of its fields, its population or its
+# trial's order contradicts, by index (summary.FIELDS after proc, tag,
+# text, drive, win): i, step, n, dest, renders, port, draw, layout,
+# prepaint, paint, rest. Its own measures within their bounds (the port's
+# work, the app's element) are independent: one off is another honest
+# draw's.
+FRAME_DEPENDENT = {F.index(k) for k in ("i", "step", "n", "dest", "renders", "port", "draw", "layout", "prepaint", "paint", "rest")}
+LABELS = {"step": ["usage:next", "page:switch", "first:next", "first:open", "stream"], "dest": ["page", "usage", "session"], "port": ["fresh", "reuse", "none"]}
+
+
+def frame_contradictions(lines):
+    """(what, lines) for each FRAME row's dependent field one off (a
+    number) or another of its labels, everywhere the row is: as the
+    harness itself would have written it wrong. A drive's step (n) has no
+    ledger of its own: there, a step past its last; a page view's renders,
+    the other side of its port's (a page rendered or not)."""
+    for k, line in enumerate(lines):
+        p = line.split("|")
+        if p[1] != "FRAME":
+            continue
+        for f in sorted(FRAME_DEPENDENT):
+            name = F[f]
+            if name == "n" and p[3] in summary.DRIVES:
+                vals = [str(summary.DRIVES[p[3]][0])]
+            elif name == "renders":
+                vals = [p[f][:-1] + ("0" if p[f].endswith("page1") else "1")]
+            else:
+                vals = [x for x in LABELS[name] if x != p[f]] if name in LABELS else [str(int(p[f]) + d) for d in (1, -1) if int(p[f]) + d >= 0]
+            for v in vals:
+                yield f"line {k} {name} {p[f]!r} -> {v!r}", lines[:k] + ["|".join(p[:f] + [v] + p[f + 1 :])] + lines[k + 1 :]
+
+
+def record_lines(lines, kinds, near=True):
+    """(what, lines) for each single corruption of a record log: each
+    line dropped, duplicated, moved; each record's JSON corrupted; each
+    record's tag renamed; `kinds`: line index -> its tag."""
+    for what, new in line_corruptions(lines, lambda p, f: [], lambda x: "rec", lambda p, f: []):
+        yield what, new
+    for k, tag in kinds.items():
+        rec = json.loads(lines[k][len(tag) + 1 :])
+        for what, text in json_corruptions(rec, near):
+            yield f"{tag} {k}: {what}", lines[:k] + [f"{tag} {text}"] + lines[k + 1 :]
+        yield f"{tag} {k} renamed", lines[:k] + [lines[k].replace(tag, tag + "S", 1)] + lines[k + 1 :]
+
+
 def corruptions(files):
-    """(file, what, its new text: None if gone, a list: a directory) for
-    every single corruption of a good run's files."""
+    """(file, what, its new text: None if gone, a list: a directory, and
+    the files it rewrote with it) for every single corruption of a good
+    run's files."""
     rows_ = files["rows.txt"].splitlines()
     run = json.loads(files["run.json"])
-    for what, new in line_corruptions(rows_, row_ids, row_kin, lambda p, f: ["", "x", "1.5", "-1"] if f >= 3 else []):
+    lines_of = lambda text: "".join(x + "\n" for x in text)
+    for what, new in line_corruptions(rows_, row_ids, row_kin, row_junk):
         # As the runner would have written it: its row count the file's.
-        yield "rows.txt", what, "".join(x + "\n" for x in new), dict(run, rows=len(new))
+        yield "rows.txt", what, lines_of(new), {"run.json": json.dumps(dict(run, rows=len(new)))}
+    for what, new in frame_contradictions(rows_):
+        # The harness's own row wrong: rows.txt and its log agree.
+        procs = {p["name"]: p for p in run["processes"]}
+        log = {}
+        for p in procs.values():
+            mine = [x.split("|", 1)[1] for x in new if x.split("|", 1)[0] == p["name"]]
+            log[p["log"]] = log_of(p["test"], mine)
+        yield "rows.txt", f"everywhere: {what}", lines_of(new), log
     for what, text in json_corruptions(run):
-        yield "run.json", what, text, None
+        yield "run.json", what, text, {}
+    for p in run["processes"]:
+        log = files[p["log"]].split("\n")
+        rows_at = [k for k, x in enumerate(log) if "|" in x]
+        for k in rows_at[:4] + rows_at[-2:]:
+            for what, new in ((f"row {k} dropped", log[:k] + log[k + 1 :]), (f"row {k} duplicated", log[: k + 1] + log[k:]), (f"row {k} a field 'x'", log[:k] + [log[k].rsplit("|", 1)[0] + "|x"] + log[k + 1 :])):
+                yield p["log"], what, "\n".join(new), {}
+        for k, x in enumerate(log):
+            if x.startswith(("running ", "test result:")):
+                yield p["log"], f"line {k} dropped", "\n".join(log[:k] + log[k + 1 :]), {}
+                yield p["log"], f"line {k} duplicated", "\n".join(log[: k + 1] + log[k:]), {}
     env = files["watch-env.log"].splitlines()
-    tags = {0: "ENV-STATIC start", 1: "ENV-RUN", 2: "ENV-STATIC end"}
-    for what, new in line_corruptions(env, lambda p, f: [], lambda x: "env", lambda p, f: []):
-        yield "watch-env.log", what, "".join(x + "\n" for x in new), None
-    for k, tag in tags.items():
-        rec = json.loads(env[k][len(tag) + 1 :])
-        for what, text in json_corruptions(rec):
-            yield "watch-env.log", f"{tag}: {what}", "".join(x + "\n" for x in env[:k] + [f"{tag} {text}"] + env[k + 1 :]), None
-        yield "watch-env.log", f"{tag} renamed", "".join(x + "\n" for x in env[:k] + [env[k].replace(tag, tag + "x", 1)] + env[k + 1 :]), None
+    for what, new in record_lines(env[:3] + ["WATCH-END"], {0: "ENV-STATIC start", 1: "ENV-RUN", 2: "ENV-STATIC end"}):
+        yield "watch-env.log", what, lines_of(new[:-1] + [env[3]] if new[-1:] == ["WATCH-END"] else new), {}
     n = env[3].rsplit(" ", 1)[1]
-    for v in ("", "x", "-1", "1.5", str(int(n) + 1), str(int(n) - 1)):
-        yield "watch-env.log", f"WATCH-END samples {v!r}", "".join(x + "\n" for x in env[:3] + [f"WATCH-END env samples {v}"]), None
-    yield "watch-env.log", "WATCH-END renamed", "".join(x + "\n" for x in env[:3] + [env[3].replace("WATCH-END", "WATCH-ENDS")]), None
-    # The quiet watcher's record: its WATCH-END line (its lines before it
-    # are the watcher's notes, read by no one).
-    quiet = files["watch-quiet.log"].splitlines()
-    end = quiet[-1]
-    for what, new in (
-        ("WATCH-END dropped", quiet[:-1]),
-        ("WATCH-END duplicated", quiet + [end]),
-        ("WATCH-END moved past a note", [end] + quiet[:-1]),
-        ("WATCH-END renamed", quiet[:-1] + [end.replace("WATCH-END", "WATCH-ENDS")]),
-        ("WATCH-END cut short", quiet[:-1] + [end[: len(end) // 2]]),
-    ):
-        yield "watch-quiet.log", what, "".join(x + "\n" for x in new), None
-    for num in re.findall(r"[0-9.]+", end):
-        for v in ("", "x", "-1", "1.2.3"):
-            yield "watch-quiet.log", f"WATCH-END {num} {v!r}", "".join(x + "\n" for x in quiet[:-1] + [end.replace(num, v, 1)]), None
-    yield "watch-quiet.log", "WATCH-END samples 0", "".join(x + "\n" for x in quiet[:-1] + [re.sub(r"samples [0-9]+$", "samples 0", end)]), None
+    for v in ("", "x", "-1", "1.5", str(int(n) + 1), str(int(n) - 1), "1" + "0" * 30):
+        yield "watch-env.log", f"WATCH-END samples {v!r}", lines_of(env[:3] + [f"WATCH-END env samples {v}"]), {}
+    yield "watch-env.log", "WATCH-END renamed", lines_of(env[:3] + [env[3].replace("WATCH-END", "WATCH-ENDS")]), {}
+    for name, sample, end in (("watch-quiet.log", "QUIET-SAMPLE", "WATCH-END quiet"), ("watch-dash.log", "PIDS-SAMPLE", "WATCH-END pids")):
+        log = files[name].splitlines()
+        kinds = {k: sample if x.startswith(sample) else end for k, x in enumerate(log)}
+        for what, new in record_lines(log, kinds):
+            yield name, what, lines_of(new), {}
     # Each file unreadable: gone, a directory, not UTF-8, cut short, empty.
     for name, text in files.items():
-        yield name, "gone", None, None
-        yield name, "a directory", [], None
-        yield name, "not UTF-8", text[: len(text) // 2] + "\udcff" + text[len(text) // 2 :], None
-        yield name, "its last line cut short", text[:-2], None
-        yield name, "empty", "", None
+        yield name, "gone", None, {}
+        yield name, "a directory", [], {}
+        yield name, "not UTF-8", text[: len(text) // 2] + "\udcff" + text[len(text) // 2 :], {}
+        yield name, "its last line cut short", text[:-2], {}
+        yield name, "empty", "", {}
 
 
-def passes(r):
-    """A run a campaign passes with: valid, complete, every gate row within."""
-    return r.ok() and all(v is not None and v <= limit for _, limit, v in r.gates)
+def damaged(root, files, name, new, more):
+    """Run `root`'s files as `files`, then `name` as `new` and `more`."""
+    for fname, text in files.items():
+        path = os.path.join(root, fname)
+        if os.path.isdir(path):
+            os.rmdir(path)
+        with open(path, "w") as f:
+            f.write(text)
+    path = os.path.join(root, name)
+    os.remove(path)
+    if isinstance(new, list):
+        os.mkdir(path)
+    elif new is not None:
+        with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(new)
+    for fname, text in more.items():
+        with open(os.path.join(root, fname), "w") as f:
+            f.write(text)
+
+
+def read_dir(d):
+    out = {}
+    for name in sorted(os.listdir(d)):
+        with open(os.path.join(d, name)) as f:
+            out[name] = f.read()
+    return out
+
+
+def campaign_of(runs, m):
+    """summary.judge's verdict on Run objects, sorted as main sorts them."""
+    runs = sorted(runs, key=lambda r: (r.started is None, r.started.timestamp() if r.started else 0))
+    return summary.judge(runs, m)[0]
+
+
+# Corruptions that leave a whole record another honest run could have
+# written, no record contradicting it (THREAT-MODEL.md: out of scope): a
+# sample's reading below its log's most, and a set's order. Each may be
+# counted (never excused).
+PLAUSIBLE = {
+    ("watch-quiet.log", "QUIET-SAMPLE 2: top None"),
+    ("watch-quiet.log", "QUIET-SAMPLE 2: top/name 'rustc' renamed"),
+    ("watch-quiet.log", "QUIET-SAMPLE 2: top/pid 4243 (near)"),
+    ("watch-quiet.log", "QUIET-SAMPLE 2: top/pid 4241 (near)"),
+    ("watch-quiet.log", "WATCH-END quiet 3: except/0 moved past its neighbour"),
+    ("watch-dash.log", "PIDS-SAMPLE 0: pct/1351837 None"),
+    ("watch-dash.log", "PIDS-SAMPLE 0: pct/3269784 None"),
+    ("watch-dash.log", "PIDS-SAMPLE 1: pct/3269784 0"),
+    ("watch-dash.log", "PIDS-SAMPLE 2: pct/1351837 None"),
+    ("watch-dash.log", "PIDS-SAMPLE 2: pct/3269784 None"),
+}
+
+
+# A verdict's rank: damage may lower it, never raise it.
+RANK = {1: 0, 3: 1, 0: 2}
 
 
 class Corruption(unittest.TestCase):
-    def test_no_single_corruption_of_a_good_run_passes(self):
-        """Each kind (drop, duplicate, reorder, rename, malform, fail to
-        read) injected into every record and field of a good run's every
-        file: run.json, rows.txt, the env and quiet watchers' logs. A
-        campaign passes only with every run passing, so a run that never
-        passes keeps it from passing."""
-        with small(), tempfile.TemporaryDirectory() as root:
-            mpath = os.path.join(root, "small.json")
-            with open(mpath, "w") as f:
-                json.dump(SMALL, f)
-            m = summary.load_manifest(mpath)
-            good = make(root, "good", manifest=SMALL, cold_n=2, env=env_log(envrun(SMALL_PROCS)))
-            self.assertTrue(passes(summary.Run(good, m)), summary.Run(good, m).__dict__)
-            files = {}
-            for name in sorted(os.listdir(good)):
-                with open(os.path.join(good, name)) as f:
-                    files[name] = f.read()
-            taken, n = [], 0
-            for name, what, new, run in corruptions(files):
+    def setUp(self):
+        self.small = small()
+        self.small.__enter__()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.small.__exit__(None, None, None)
+
+    def manifest(self, **kw):
+        path = os.path.join(self.root, f"m{len(os.listdir(self.root))}.json")
+        with open(path, "w") as f:
+            json.dump(dict(SMALL, **kw), f)
+        return summary.load_manifest(path)
+
+    def good(self, name, **kw):
+        return make(self.root, name, manifest=SMALL, cold_n=2, env=env_log(envrun(SMALL_PROCS)), **kw)
+
+    def test_no_single_corruption_of_a_good_run_is_counted_or_excused(self):
+        """Each kind (drop, duplicate, reorder, rename, malform, one off
+        against what it agrees with, fail to read) injected into every
+        record and field of a good run's every file: run.json, rows.txt
+        (and a FRAME row wrong everywhere it is), each process's log,
+        every declared watcher's log (quiet, env, dash). Each leaves the
+        run blocking: never counted, never excused (its budgets still
+        judged), never a crash. The env log's under a manifest exempting
+        every source, too: an exemption excuses no damage."""
+        m = self.manifest()
+        exempt = self.manifest(env={"watch": "env", "cpu": 6, "exempt": sorted(summary.SOURCES)})
+        good = self.good("good")
+        files = read_dir(good)
+        self.assertEqual(summary.Run(good, m).status(), "counted")
+        self.assertEqual(summary.Run(good, exempt).status(), "counted")
+        taken, n, kinds, seen = [], 0, collections.Counter(), set()
+        for name, what, new, more in corruptions(files):
+            damaged(good, files, name, new, more)
+            for mm in (m, exempt) if name == "watch-env.log" else (m,):
                 n += 1
-                path = os.path.join(good, name)
-                os.remove(path)
-                if isinstance(new, list):
-                    os.mkdir(path)
-                elif new is not None:
-                    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-                        f.write(new)
-                if run is not None:
-                    with open(os.path.join(good, "run.json"), "w") as f:
-                        json.dump(run, f)
+                kinds[name] += 1
                 try:
-                    if passes(summary.Run(good, m)):
-                        taken.append(f"{name}: {what}: passes")
+                    r = summary.Run(good, mm)
+                    if (name, what) in PLAUSIBLE:
+                        seen.add((name, what))
+                        if r.status() == "excused":
+                            taken.append(f"{name}: {what}: excused")
+                    elif r.status() != "blocking":
+                        taken.append(f"{name}: {what}{' (exempt)' if mm is exempt else ''}: {r.status()} {r.noise_why[:1]}")
+                    elif not r.judged():
+                        taken.append(f"{name}: {what}: not judged")
                 except Exception as e:  # a crash is not a verdict either
                     taken.append(f"{name}: {what}: {type(e).__name__}: {e}")
-                if os.path.isdir(path):
-                    os.rmdir(path)
-                for fname in (name, "run.json"):
-                    with open(os.path.join(good, fname), "w") as f:
-                        f.write(files[fname])
-            self.assertTrue(passes(summary.Run(good, m)))
-            self.assertGreater(n, 5000)
-            self.assertEqual(taken, [], f"{len(taken)} of {n} corruptions taken:\n" + "\n".join(taken[:60]))
+        damaged(good, files, "run.json", files["run.json"], {})
+        self.assertEqual(summary.Run(good, m).status(), "counted")
+        self.assertGreater(n, 15000)
+        self.assertEqual(set(kinds), set(files))
+        self.assertEqual(seen, PLAUSIBLE)
+        self.assertEqual(taken, [], f"{len(taken)} of {n} corruptions taken:\n" + "\n".join(taken[:60]))
+
+    def test_no_damage_to_a_campaign_improves_its_verdict(self):
+        """Campaigns PASS (five), INCOMPLETE (six), FAIL (a budget failed in
+        run 2) and PASS (an attempt excused, then five): any one run given
+        twice, left out or damaged (a sample of every file's every kind),
+        and the verdict is never better. Left out, a FAIL may become
+        INCOMPLETE (a run not given is no evidence), never PASS."""
+        m = self.manifest()
+        starts = lambda k: f"2027-01-01T0{k}:00:00+0000"
+        slow = edit(rows(cold_n=2), lambda d: d["drive"] == "stream" and d["win"] == "layered" and d["i"] == "1", port_total=400_000)
+        five = [self.good(f"p{k}", order=o, started=starts(k)) for k, o in enumerate(SMALL["order"])]
+        six = five + [self.good("p5", order="B", started=starts(5))]
+        fail = five[:2] + [self.good("f2", order="A", started=starts(2), lines=slow)] + five[3:]
+        noisy = self.good("e0", order="A", started="2026-12-31T23:00:00+0000", quiet=quiet_log(tops=(("rustc", 77, 98.0),)))
+        retake = [noisy] + five
+        def sample(files):
+            """Two of each file's each kind of corruption."""
+            out = collections.defaultdict(list)
+            for name, what, new, more in corruptions(files):
+                kind = (name, what.split(":")[0].split(" ")[-1] if ":" in what else what.rsplit(" ", 1)[-1])
+                if len(out[kind]) < 2:
+                    out[kind].append((name, what, new, more))
+            return [x for xs in out.values() for x in xs]
+
+        cases = [("five", five, 0, (0, 4)), ("six", six, 3, (5, 0)), ("fail", fail, 1, (2, 0)), ("retake", retake, 0, (0, 1))]
+        bad, n = [], 0
+        for label, dirs, want, at in cases:
+            runs = [summary.Run(d, m) for d in dirs]
+            self.assertEqual(campaign_of(runs, m), want, label)
+            for k in range(len(dirs)):
+                left = campaign_of(runs[:k] + runs[k + 1 :], m)
+                if label == "six" and k == 5:
+                    # The one more than five left out: five, a campaign.
+                    self.assertEqual(left, 0)
+                elif RANK[left] > RANK[want] and not (want == 1 and left == 3):
+                    bad.append(f"{label}: run {k} left out: {left}")
+                if RANK[campaign_of(runs + [runs[k]], m)] > RANK[want]:
+                    bad.append(f"{label}: run {k} twice")
+            for k in at:
+                files = read_dir(dirs[k])
+                for name, what, new, more in sample(files):
+                    n += 1
+                    damaged(dirs[k], files, name, new, more)
+                    try:
+                        got = campaign_of(runs[:k] + [summary.Run(dirs[k], m)] + runs[k + 1 :], m)
+                        if RANK[got] > RANK[want]:
+                            bad.append(f"{label}: run {k} {name}: {what}: {got}, not {want} or worse")
+                    except Exception as e:
+                        bad.append(f"{label}: run {k} {name}: {what}: {type(e).__name__}: {e}")
+                damaged(dirs[k], files, "run.json", files["run.json"], {})
+        self.assertGreater(n, 1500)
+        self.assertEqual(bad, [], f"{len(bad)} of {n}:\n" + "\n".join(bad[:40]))
 
 
 if __name__ == "__main__":

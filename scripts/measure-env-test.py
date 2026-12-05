@@ -113,7 +113,7 @@ def running(root, name, pid):
     put(root, "/active", json.dumps({"name": name, "pid": pid}) + "\n")
 
 
-def watch(root, plan=((0.8, PRINCIPAL, 104),), bump=None, active=True):
+def watch(root, plan=((0.8, PRINCIPAL, 104),), bump=None, active=True, unreadable_stat=False):
     """A watch over a few samples while `plan`'s processes run in turn
     ((seconds, name, pid); name None: none runs); `bump` at its middle.
     Its records' lines."""
@@ -122,6 +122,10 @@ def watch(root, plan=((0.8, PRINCIPAL, 104),), bump=None, active=True):
         os.remove(stop)
     running(root, None, None)
     tick = Ticker(root)
+    if unreadable_stat:
+        tick.stop()
+        os.remove(os.path.join(root, "proc/stat"))
+        os.makedirs(os.path.join(root, "proc/stat"))
     # Samples 0.15 s apart, looks at the running process 0.03 s apart.
     env = dict(os.environ, MEASURE_ENV_ROOT=root, MEASURE_ENV_INTERVAL="0.15", MEASURE_ENV_TICK="0.03")
     args = [sys.executable, ENV, "watch", stop, "--cpu", "6"] + (["--active", os.path.join(root, "active")] if active else [])
@@ -152,8 +156,15 @@ def record(lines, tag):
 
 
 def judged(lines, procs=None):
-    """The summary's verdict on the records: `procs`, the processes the run
-    ran (name -> pid), the principal test alone unless given."""
+    """What the summary finds in the records, its evidence's faults then
+    the host's: `procs`, the processes the run ran (name -> pid), the
+    principal test alone unless given."""
+    bad, noise, _ = summary.telemetry(lines, 6, procs or {PRINCIPAL: 104})
+    return bad + noise
+
+
+def faults(lines, procs=None):
+    """The records' faults alone: what keeps them from being evidence."""
     return summary.telemetry(lines, 6, procs or {PRINCIPAL: 104})[0]
 
 
@@ -171,12 +182,13 @@ class Env(unittest.TestCase):
         self.assertEqual(lines[0].split(" {")[0], "ENV-STATIC start")
         self.assertEqual(lines[-1].split()[:3], ["WATCH-END", "env", "samples"])
         st = record(lines, "ENV-STATIC start")
-        self.assertEqual(st, {"cpu": 6, "governor": "powersave", "epp": "balance_performance", "no_turbo": "0", "sibling": 7, "max_ghz": 4.6, "online": "0-11"})
+        self.assertEqual(st, {"cpu": 6, "governor": "powersave", "epp": "balance_performance", "no_turbo": "0", "sibling": 7, "max_ghz": 4.6, "online": "0-11", "failed": {}})
         run = record(lines, "ENV-RUN")
         n = run["samples"]
         self.assertGreaterEqual(n, 3)
-        self.assertEqual(run["freq"], {"n": n, "min": 4.5, "median": 4.5, "max": 4.5})
-        self.assertEqual((run["temp_pkg"], run["temp_core"]), ({"n": n, "max": 61.0}, {"n": n, "max": 58.0}))
+        whole = {"absent": 0, "absent_why": None, "failed": 0, "why": None}
+        self.assertEqual(run["freq"], {"n": n, **whole, "min": 4.5, "median": 4.5, "max": 4.5})
+        self.assertEqual((run["temp_pkg"], run["temp_core"]), ({"n": n, **whole, "max": 61.0}, {"n": n, **whole, "max": 58.0}))
         self.assertEqual(run["sibling_busy"]["n"], n)
         self.assertAlmostEqual(run["sibling_busy"]["max"], 25.0, delta=5)
         self.assertEqual(run["throttle"], {"core": 2, "package": 0})
@@ -185,8 +197,8 @@ class Env(unittest.TestCase):
         self.assertEqual(a[PRINCIPAL]["pid"], 104)
         self.assertGreaterEqual(a[PRINCIPAL]["n"], 10)
         self.assertEqual(a[PRINCIPAL]["cpus"], {"6": a[PRINCIPAL]["n"]})
-        why, rec = summary.telemetry(lines, 6, {PRINCIPAL: 104})
-        self.assertEqual(why, [])
+        why, noise, rec = summary.telemetry(lines, 6, {PRINCIPAL: 104})
+        self.assertEqual((why, noise), ([], []))
         self.assertEqual(rec["governor"], "powersave")
 
     # ── S3c-P2-1: the measured process's affinity, not a bystander's ──
@@ -253,8 +265,8 @@ class Env(unittest.TestCase):
     def test_without_the_runners_ledger_no_affinity(self):
         machine(self.root)
         lines = watch(self.root, active=False)
-        self.assertEqual(record(lines, "ENV-RUN")["affinity"], {"unavailable": "no --active ledger (MEASURE_ACTIVE)"})
-        self.assertIn("affinity unavailable (no --active ledger (MEASURE_ACTIVE))", judged(lines))
+        self.assertEqual(record(lines, "ENV-RUN")["affinity"], {"absent": "no --active ledger (MEASURE_ACTIVE)"})
+        self.assertIn("affinity not watched (no --active ledger (MEASURE_ACTIVE))", judged(lines))
 
     # ── S3d-P2-1: a look that fails is not a gap ──
 
@@ -284,8 +296,7 @@ class Env(unittest.TestCase):
         a = record(lines, "ENV-RUN")["affinity"]["by_process"][PRINCIPAL]
         self.assertEqual((a["cpus"], a["failed"]), ({}, a["n"]))
         why = judged(lines)
-        self.assertIn(f"{PRINCIPAL}: {a['n']} of its {a['n']} looks failed (no thread listed)", why)
-        self.assertIn(f"{PRINCIPAL} seen on cpu6 in 0 of {a['n']} looks", why)
+        self.assertIn(f"{PRINCIPAL}: {a['n']} of its {a['n']} looks failed (task: No such file or directory)", why)
 
     def test_an_unreadable_ledger_is_caught(self):
         # The runner's ledger, not JSON midway: not "between processes".
@@ -295,7 +306,7 @@ class Env(unittest.TestCase):
                 lines = watch(self.root, bump=lambda: put(self.root, "/active", bad))
                 a = record(lines, "ENV-RUN")["affinity"]
                 self.assertGreater(a["ledger_failed"], 0)
-                self.assertTrue(any(w.startswith(f"the runner's ledger unreadable in {a['ledger_failed']} of {a['ticks']} looks") for w in judged(lines)), judged(lines))
+                self.assertTrue(any(w.startswith(f"the runner's ledger not read in {a['ledger_failed']} of {a['ticks']} looks") for w in judged(lines)), judged(lines))
 
     def test_a_process_gone_is_a_gap_not_a_failure(self):
         # The runner still names a process that has exited: gone, a gap.
@@ -314,15 +325,15 @@ class Env(unittest.TestCase):
         task = os.path.join(self.root, "proc/104/task")
         listed = [os.path.join(task, "104"), os.path.join(task, "107"), os.path.join(task, "108")]
         os.makedirs(os.path.join(task, "108"))
-        real, collector.ROOT = collector.glob.glob, self.root
+        real, collector.ROOT = os.listdir, self.root
         try:
-            collector.glob.glob = lambda pat: listed if pat.startswith(task) else real(pat)
+            collector.os.listdir = lambda d: [os.path.basename(x) for x in listed] if d == task else real(d)
             shutil.rmtree(os.path.join(task, "107"))
             self.assertEqual(collector.look(104), (["6"], ["thread 108: No such file or directory"]))
             shutil.rmtree(os.path.join(task, "108"))
             self.assertEqual(collector.look(104), (["6"], []))
         finally:
-            collector.glob.glob, collector.ROOT = real, "/"
+            collector.os.listdir, collector.ROOT = real, "/"
 
     def test_a_thread_that_exits_is_not_a_failure(self):
         machine(self.root)
@@ -338,12 +349,12 @@ class Env(unittest.TestCase):
         sib = "/sys/devices/system/cpu/cpu6/topology/thread_siblings_list"
         lines = watch(self.root, bump=lambda: put(self.root, sib, "6,8\n"))
         self.assertEqual((record(lines, "ENV-STATIC start")["sibling"], record(lines, "ENV-STATIC end")["sibling"]), (7, 8))
-        self.assertIn("sibling changed during the run (7 to 8)", judged(lines))
+        self.assertIn("sibling changed during the run (7 to 8): its busy share sampled of cpu7 alone", faults(lines))
         # And gone.
         machine(self.root)
         lines = watch(self.root, bump=lambda: os.unlink(os.path.join(self.root, sib.lstrip("/"))))
         self.assertIsNone(record(lines, "ENV-STATIC end")["sibling"])
-        self.assertIn("sibling unavailable (end)", judged(lines))
+        self.assertIn("sibling read at one end, not there at the end", faults(lines))
 
     # ── S3c-P2-2: the static facts compared, start to end ──
 
@@ -361,24 +372,27 @@ class Env(unittest.TestCase):
         machine(self.root, sensors=False, throttle=False, freq=False, epp=False)
         lines = watch(self.root)
         run = record(lines, "ENV-RUN")
-        self.assertEqual(run["freq"], {"n": 0, "unavailable": "no cpu6 scaling_cur_freq"})
-        self.assertEqual(run["temp_pkg"], {"n": 0, "unavailable": "no one readable Package id 0 sensor"})
-        self.assertEqual(run["temp_core"], {"n": 0, "unavailable": "no one readable Core 3 sensor"})
-        self.assertEqual(run["throttle"], {"unavailable": "no cpu6 thermal_throttle counters"})
+        n = run["samples"]
+        no = lambda why: {"n": 0, "absent": n, "absent_why": why, "failed": 0, "why": None}
+        self.assertEqual(run["freq"], no("no /sys/devices/system/cpu/cpu6/cpufreq/scaling_cur_freq"))
+        self.assertEqual(run["temp_pkg"], no("no Package id 0 sensor"))
+        self.assertEqual(run["temp_core"], no("no Core 3 sensor"))
+        self.assertEqual(run["throttle"], {"absent": "no /sys/devices/system/cpu/cpu6/thermal_throttle/core_throttle_count"})
         self.assertIsNone(record(lines, "ENV-STATIC start")["epp"])
+        # Not there: the host's (a run re-taken), not damaged evidence.
+        self.assertEqual(faults(lines), [])
         self.assertEqual(
             judged(lines),
             [
-                "epp unavailable (start)",
-                "epp unavailable (end)",
-                "freq unavailable (no cpu6 scaling_cur_freq)",
-                "temp_pkg unavailable (no one readable Package id 0 sensor)",
-                "temp_core unavailable (no one readable Core 3 sensor)",
-                "throttle counters unavailable (no cpu6 thermal_throttle counters)",
+                "epp not there",
+                f"freq not there in {n} of {n} samples (no /sys/devices/system/cpu/cpu6/cpufreq/scaling_cur_freq)",
+                f"temp_pkg not there in {n} of {n} samples (no Package id 0 sensor)",
+                f"temp_core not there in {n} of {n} samples (no Core 3 sensor)",
+                "throttle counters not there (no /sys/devices/system/cpu/cpu6/thermal_throttle/core_throttle_count)",
             ],
         )
 
-    def test_a_sensor_twice_or_not_a_number_is_unavailable(self):
+    def test_a_sensor_twice_or_not_a_number_is_a_failed_read(self):
         # Two Package id 0 sensors: which is it? Neither is taken.
         machine(self.root)
         put(self.root, "/sys/class/hwmon/hwmon3/temp1_label", "Package id 0\n")
@@ -388,19 +402,77 @@ class Env(unittest.TestCase):
         put(self.root, "/sys/devices/system/cpu/cpu6/cpufreq/scaling_cur_freq", "45000²0\n")
         lines = watch(self.root)
         run = record(lines, "ENV-RUN")
-        self.assertEqual((run["temp_pkg"]["n"], run["temp_core"]["n"], run["freq"]["n"]), (0, 0, 0))
+        n = run["samples"]
+        self.assertEqual((run["temp_pkg"]["failed"], run["temp_core"]["failed"], run["freq"]["failed"]), (n, n, n))
         why = judged(lines)
-        self.assertIn("temp_pkg unavailable (no one readable Package id 0 sensor)", why)
-        self.assertIn("freq unavailable (no cpu6 scaling_cur_freq)", why)
+        self.assertIn(f"temp_pkg not read in {n} of {n} samples (Package id 0: 2 sensors)", why)
+        self.assertIn(f"freq not read in {n} of {n} samples (/sys/devices/system/cpu/cpu6/cpufreq/scaling_cur_freq: '45000²0', not a number)", why)
+
+    # ── S3e-P2-6: any read that fails is a failure, never a narrowing ──
+
+    def test_a_sensor_label_unreadable_is_a_failed_read(self):
+        # Shady's reproduction: a second "Package id 0" label unreadable
+        # (a directory) left the first sensor the only one: valid.
+        machine(self.root)
+        os.makedirs(os.path.join(self.root, "sys/class/hwmon/hwmon3/temp1_label"))
+        put(self.root, "/sys/class/hwmon/hwmon3/temp1_input", "90000\n")
+        lines = watch(self.root)
+        run = record(lines, "ENV-RUN")
+        n = run["samples"]
+        self.assertEqual((run["temp_pkg"]["n"], run["temp_pkg"]["failed"]), (0, n))
+        self.assertEqual((run["temp_core"]["n"], run["temp_core"]["failed"]), (0, n))
+        self.assertEqual(run["temp_pkg"]["why"], "an unreadable sensor label: /sys/class/hwmon/hwmon3/temp1_label: Is a directory")
+        # Whole evidence of a read that failed: a run re-taken, not counted.
+        self.assertEqual(faults(lines), [])
+        self.assertIn(f"temp_pkg not read in {n} of {n} samples (an unreadable sensor label: /sys/class/hwmon/hwmon3/temp1_label: Is a directory)", judged(lines))
+
+    def test_every_read_that_fails_is_a_failure(self):
+        # Each source there but unreadable (a directory where its file
+        # is): failed, never absent, never a narrowing.
+        c = "/sys/devices/system/cpu/cpu6"
+        for what, path, check in (
+            ("the frequency", f"{c}/cpufreq/scaling_cur_freq", lambda run, st: run["freq"]["failed"] == run["samples"]),
+            ("a throttle counter", f"{c}/thermal_throttle/package_throttle_count", lambda run, st: "failed" in run["throttle"]),
+            ("the governor", f"{c}/cpufreq/scaling_governor", lambda run, st: st["governor"] is None and "governor" in st["failed"]),
+            ("the sibling list", f"{c}/topology/thread_siblings_list", lambda run, st: st["sibling"] is None and "sibling" in st["failed"] and run["sibling_busy"]["failed"] == run["samples"]),
+            ("the core id", f"{c}/topology/core_id", lambda run, st: run["temp_core"]["failed"] == run["samples"]),
+            ("/proc/stat", "/proc/stat", lambda run, st: run["sibling_busy"]["failed"] == run["samples"]),
+            ("the hwmon directory", "/sys/class/hwmon/hwmon2", lambda run, st: run["temp_pkg"]["failed"] == run["samples"]),
+        ):
+            if what == "the hwmon directory" and os.geteuid() == 0:
+                continue  # root reads a directory whatever its mode
+            with self.subTest(what):
+                shutil.rmtree(self.root)
+                os.makedirs(self.root)
+                machine(self.root)
+                p = os.path.join(self.root, path.lstrip("/"))
+                if what == "the hwmon directory":
+                    os.chmod(p, 0)
+                elif what != "/proc/stat":
+                    os.remove(p)
+                    os.makedirs(p)
+                try:
+                    if what == "/proc/stat":
+                        lines = watch(self.root, unreadable_stat=True)
+                    else:
+                        lines = watch(self.root)
+                finally:
+                    os.chmod(p, 0o755) if os.path.isdir(p) else None
+                run, st = record(lines, "ENV-RUN"), record(lines, "ENV-STATIC start")
+                self.assertTrue(check(run, st), (run, st))
+                bad, noise, _ = summary.telemetry(lines, 6, {PRINCIPAL: 104})
+                self.assertEqual(bad, [])
+                self.assertTrue(any(" not read" in w for w in noise), noise)
 
     def test_a_sibling_it_cannot_read_is_unavailable(self):
         machine(self.root)
         put(self.root, "/sys/devices/system/cpu/cpu6/topology/thread_siblings_list", "6\n")
         lines = watch(self.root)
-        self.assertEqual(record(lines, "ENV-RUN")["sibling_busy"], {"n": 0, "unavailable": "no SMT sibling"})
+        n = record(lines, "ENV-RUN")["samples"]
+        self.assertEqual(record(lines, "ENV-RUN")["sibling_busy"], {"n": 0, "absent": n, "absent_why": "no SMT sibling", "failed": 0, "why": None})
         why = judged(lines)
-        self.assertIn("sibling unavailable (start)", why)
-        self.assertIn("sibling_busy unavailable (no SMT sibling)", why)
+        self.assertIn("sibling not there", why)
+        self.assertIn(f"sibling_busy not there in {n} of {n} samples (no SMT sibling)", why)
 
     def test_no_sample_is_no_telemetry(self):
         machine(self.root)
