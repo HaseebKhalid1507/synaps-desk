@@ -801,8 +801,10 @@ impl LiveBand {
 }
 
 impl Render for LiveBand {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        #[cfg(all(test, feature = "measure"))]
+        crate::measure::rendered(_window, crate::measure::What::Live);
         let me = cx.entity_id();
         let (Some(app), Some(lay)) = (self.app.upgrade(), self.place.lay.get()) else { return div().into_any_element() };
         let cx: &App = cx;

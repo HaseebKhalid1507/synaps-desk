@@ -1,0 +1,102 @@
+#!/bin/bash
+# The measuring runner's own tests (scripts/measure-run.py), with fake test binaries: no build.
+# A principal test that fails, times out after printing rows, or isn't there fails the run; so
+# does a cold process that fails before others pass, and a watcher that says nothing. Raw logs
+# are kept, and a row on libtest's own line (`test ID ... ROW|`) is kept. Run by CI's `ci` job.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+bad=0
+
+cat > "$t/fake" <<'FAKE'
+#!/bin/bash
+# A libtest binary's output for tests m::good, m::bad, m::slow, m::zero, m::cold, m::crash.
+if [ "$1" = --list ]; then
+  printf 'm::good: test\nm::bad: test\nm::slow: test\nm::zero: test\nm::cold: test\nm::crash: test\n'
+  exit 0
+fi
+ok() { printf 'ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n\n'; }
+case "$1" in
+  m::good) printf '\nrunning 1 test\ntest m::good ... ROW|good|first\nROW|good|second\n'; ok ;;
+  m::bad)
+    printf '\nrunning 1 test\ntest m::bad ... ROW|bad|first\n'
+    printf "thread 'm::bad' panicked at src/m.rs:1:1:\nno\nFAILED\n\nfailures:\n    m::bad\n\n"
+    printf 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n\n'
+    exit 101 ;;
+  m::slow) printf '\nrunning 1 test\ntest m::slow ... ROW|slow|first\n'; sleep 30; ok ;;
+  m::crash) printf '\nrunning 1 test\ntest m::crash ... ROW|crash|first\n'; ok; kill -ABRT $$ ;;
+  m::zero) printf '\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s\n\n' ;;
+  m::cold)
+    n=$(cat "$FAKE_COUNT" 2>/dev/null || echo 0); echo $((n + 1)) > "$FAKE_COUNT"
+    if [ "$n" = 0 ]; then printf '\nrunning 1 test\ntest m::cold ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n\n'; exit 101; fi
+    printf '\nrunning 1 test\ntest m::cold ... ROW|cold|%s\n' "$n"; ok ;;
+  *) printf '\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s\n\n' ;;
+esac
+FAKE
+cat > "$t/watch-ok" <<'W'
+#!/bin/bash
+while [ ! -e "$MEASURE_STOP" ]; do echo sample; sleep 0.1; done
+echo "WATCH-END quiet"
+W
+cat > "$t/watch-none" <<'W'
+#!/bin/bash
+exit 0
+W
+chmod +x "$t/fake" "$t/watch-ok" "$t/watch-none"
+
+k=0
+# run <want: ok|fail> <what> <runner args...>: the runner's exit status as wanted.
+run() {
+  local want=$1 what=$2; shift 2
+  k=$((k + 1)); out="$t/run$k"
+  FAKE_COUNT="$t/count$k" python3 "$here/measure-run.py" --bin "$t/fake" --out "$out" "$@" > "$t/say$k" 2>&1
+  local rc=$?
+  if { [ "$want" = ok ] && [ $rc = 0 ]; } || { [ "$want" = fail ] && [ $rc = 1 ]; }; then
+    echo "ok: $what (exit $rc)"
+  else
+    echo "FAIL: $what: exit $rc, wanted $want"; sed 's/^/    /' "$t/say$k"; bad=1
+  fi
+}
+# has <file> <pattern> <what>
+has() {
+  if grep -q -- "$2" "$1" 2>/dev/null; then echo "ok: $3"; else echo "FAIL: $3: no '$2' in $1"; bad=1; fi
+}
+
+run ok "a whole run passes" --test m::good --cold m::good --cold-n 2 --watch "w=$t/watch-ok" --rows ROW
+has "$out/rows.txt" '^good|ROW|good|first$' "the row on libtest's own line is kept"
+has "$out/rows.txt" '^cold2|ROW|good|second$' "every process's rows, each after its name"
+has "$out/run.json" '"ok": true' "run.json says ok"
+has "$out/run.json" '"sha256": "' "the binary named by its hash"
+has "$out/watch-w.log" 'WATCH-END' "the watcher's output kept"
+
+run fail "a failing principal test fails the run, though the cold processes after it pass" --test m::bad --cold m::good --cold-n 2 --rows ROW
+has "$out/01-bad.log" "panicked" "its raw log kept"
+has "$out/rows.txt" '^bad|ROW|bad|first$' "its rows kept, and the run still failed"
+
+s0=$(date +%s)
+run fail "a principal test timed out after printing rows fails the run" --test m::slow --timeout 1 --rows ROW
+if [ $(( $(date +%s) - s0 )) -lt 15 ]; then echo "ok: it was killed at its timeout"; else echo "FAIL: the timed-out test ran on"; bad=1; fi
+has "$out/01-slow.log" 'ROW|slow|first' "its partial output kept"
+has "$out/run.json" '"timed_out": true' "run.json says it timed out"
+
+run fail "a test killed by a signal after its result fails the run" --test m::crash
+has "$out/run.json" "killed by signal 6" "and says so"
+
+run fail "a test the binary doesn't have fails the run" --test m::typo
+has "$out/run.json" "m::typo is not in the binary" "and says so"
+run fail "a test that runs zero tests fails the run" --test m::zero
+has "$out/run.json" "libtest ran 0 tests, not 1" "and says so"
+
+run fail "a cold process failing before later ones pass fails the run" --test m::good --cold m::cold --cold-n 3 --rows ROW
+has "$out/run.json" "cold1 (m::cold): exit status 101" "and names it"
+
+run fail "a watcher that says nothing fails the run" --test m::good --watch "w=$t/watch-none"
+has "$out/run.json" "watcher w: no WATCH-END line" "and says so"
+
+mkdir -p "$t/full" && touch "$t/full/x"
+FAKE_COUNT="$t/c" python3 "$here/measure-run.py" --bin "$t/fake" --out "$t/full" --test m::good > /dev/null 2>&1
+if [ $? = 2 ]; then echo "ok: a run never writes over another"; else echo "FAIL: a non-empty out directory was taken"; bad=1; fi
+
+[ $bad = 0 ] && echo "measure-run: all tests passed" || echo "measure-run: TESTS FAILED"
+exit $bad

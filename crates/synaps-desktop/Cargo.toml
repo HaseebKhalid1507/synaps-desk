@@ -29,6 +29,11 @@ split-on-tests = []
 # so default test builds leave it out:
 # `cargo test -p synaps-desktop --features stills -- find_stills::`.
 stills = ["dep:gpui-pre-platform"]
+# Tests only: the measuring harness (`src/measure.rs`): what each draw of a
+# window did, view by view, and marks among its deferred draws that time
+# what GPUI drew between them. Off, the root draws as it ships:
+# `cargo test -p synaps-desktop --features measure -- measure_tests::`.
+measure = []
 
 [dependencies]
 synaps-client.workspace = true

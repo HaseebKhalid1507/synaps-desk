@@ -67,6 +67,9 @@ mod keys_tests;
 mod ledger_ui_tests;
 #[path = "live_ui_tests.rs"]
 mod live_ui_tests;
+#[cfg(feature = "measure")]
+#[path = "measure_tests.rs"]
+mod measure_tests;
 #[cfg(target_os = "linux")]
 #[path = "motion_owner_tests.rs"]
 mod motion_owner_tests;

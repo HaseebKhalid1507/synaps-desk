@@ -56,7 +56,11 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Measuring (tests, `--features measure`): a draw begins, before
+        // any view under the root renders ([`crate::measure`]).
+        #[cfg(all(test, feature = "measure"))]
+        crate::measure::began(_window);
         // The kit's flag held to a pinned level's before anything of this
         // frame reads it: gpui-base's own reader may have written it.
         crate::motion::hold(cx);
@@ -83,11 +87,21 @@ impl Render for Shell {
             self.fx.usage.set_shown(usage);
             a.usage_live.clone().filter(|_| usage)
         };
+        let app = self.app.clone().cached(StyleRefinement::default().size_full()).into_any_element();
+        // Measuring: the app's element timed, and marks A to D among the
+        // deferred draws: A..B the app's own (its view pane), B..C Live
+        // now, C..D the beat layer ([`crate::measure`]).
+        #[cfg(all(test, feature = "measure"))]
+        let (app, mark) = (crate::measure::watched(app), |n: u8| Some(crate::measure::marker(n)));
+        #[cfg(not(all(test, feature = "measure")))]
+        let mark = |_: u8| None::<AnyElement>;
         let shell = div()
             .relative()
             .size_full()
             .child(meter)
-            .child(self.app.clone().cached(StyleRefinement::default().size_full()))
+            .children(mark(0).map(|m| deferred(m).with_priority(z::APART)))
+            .child(app)
+            .children(mark(1).map(|m| deferred(m).with_priority(z::APART)))
             // After the app: drawn over its panel, at the place it keeps,
             // as a view of its own (the app is not its parent).
             .child(crate::rail_stats::port(&self.stats, &self.slot))
@@ -95,12 +109,13 @@ impl Render for Shell {
             // draw after the pane's own ([`z::APART`], in the order
             // deferred), under the beat layer; only while Usage is on
             // screen (its view made when Usage first shows).
-            .when_some(live, |d, live| d.child(deferred(crate::usage_live_view::port(&live, &self.fx)).with_priority(z::APART)));
+            .when_some(live, |d, live| d.child(deferred(crate::usage_live_view::port(&live, &self.fx)).with_priority(z::APART)))
+            .children(mark(2).map(|m| deferred(m).with_priority(z::APART)));
         // Tests: an element's handler, painted after the meter's
         // (`motion::probe_input`).
         #[cfg(test)]
         let shell = shell.child(canvas(|_, _, _| {}, |_, _, window, _| crate::motion::probe_input(window)).absolute().size_0());
-        shell.child(deferred(self.beat.clone()).with_priority(z::BEAT))
+        shell.child(deferred(self.beat.clone()).with_priority(z::BEAT)).children(mark(3).map(|m| deferred(m).with_priority(z::BEAT)))
     }
 }
 

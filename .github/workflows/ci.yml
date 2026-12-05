@@ -55,6 +55,11 @@ jobs:
       # desktop's `[lints]`) and every other lint, as errors.
       - name: Clippy (workspace, all targets, -D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The measuring harness (tests only, `--features measure`): its code
+      # checked as the rest is. Linux only: it is the same on every platform.
+      - name: Clippy (the desktop with the measuring harness)
+        if: runner.os == 'Linux'
+        run: cargo clippy -p synaps-desktop --all-targets --locked --features measure -- -D warnings
       # The client on its own, as a crate that uses it alone builds it:
       # serde_json without `preserve_order` (its maps sort their keys).
       - name: Test synaps-client on its own (fixtures, named-pipe derivation on Windows)
@@ -86,6 +91,38 @@ jobs:
       os: ubuntu-latest
       lane: split-on
       slices: 6
+
+  # The measuring harness (`--features measure`, src/measure.rs): its own
+  # tests, which no other lane builds (off, the root draws as it ships).
+  # One at a time: GPUI's trace of draws is the process's. Its timing
+  # drives are ignored: a timing run takes them (scripts/measure-run.py).
+  measure:
+    name: measuring harness (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      # The test lanes' cache, read only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - name: The harness's own tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p synaps-desktop --locked --features measure -- measure_tests:: --test-threads=1 2>&1 | tee measure.log
+          # A filter that matched nothing would pass: some ran, none failed.
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' measure.log
 
   release:
     name: release build (${{ matrix.os }})
@@ -155,7 +192,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [lint, tests-linux, tests-windows, tests-split-on, release, macos]
+    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, release, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -170,6 +207,9 @@ jobs:
           path: artifacts
       - name: The report's own tests
         run: python3 -W error scripts/ci-tests-test.py
+      # The measuring runner fails closed (fake test binaries, no build).
+      - name: The measuring runner's own tests
+        run: bash scripts/measure-run-test.sh
       - name: Every test of every lane ran once and passed
         id: report
         run: python3 scripts/ci-tests.py artifacts Linux-workspace Windows-workspace Linux-split-on
