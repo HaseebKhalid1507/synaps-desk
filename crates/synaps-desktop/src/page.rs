@@ -998,14 +998,29 @@ impl Render for Block {
             .p(px(4.))
             .child(text(format!("BLOCK {i:02} · v{v}")))
             .children(rows);
+        let gl = g.clone();
         let chart = canvas(
             |_, _, _| {},
             move |b, _, window, _| {
+                // 60 across and 4 down, 1 px wide: 1.5 px apart across and
+                // 6 px down, at most 5 px tall, so no two touch. Layered,
+                // they are one paint layer as big as all of them: one draw
+                // order, no bounds-tree query each (GPUI's
+                // `Window::paint_layer`, for geometry that doesn't overlap).
                 let (x0, y0) = (b.origin.x, b.bottom() - px(24.));
-                for q in 0..CHART {
+                let quads = (0..CHART).map(|q| {
                     let at = point(x0 + px((q % 60) as f32 * 1.5), y0 + px((q / 60) as f32 * 6.));
                     let h = ((q * 7 + v as usize) % 5) as f32 + 1.;
-                    window.paint_quad(fill(Bounds::new(at, size(px(1.), px(h))), fill_of(Surface::Block(i))));
+                    fill(Bounds::new(at, size(px(1.), px(h))), fill_of(Surface::Block(i)))
+                });
+                if gl.layered.get() {
+                    let quads: Vec<_> = quads.collect();
+                    let area = quads.iter().skip(1).fold(quads[0].bounds, |a, q| a.union(&q.bounds));
+                    #[cfg(test)]
+                    gl.chart_layers.set(gl.chart_layers.get() + 1);
+                    window.paint_layer(area, |window| quads.into_iter().for_each(|q| window.paint_quad(q)));
+                } else {
+                    quads.for_each(|q| window.paint_quad(q));
                 }
             },
         )
