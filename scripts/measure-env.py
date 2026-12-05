@@ -12,11 +12,16 @@ runner's file naming the process it runs now): `ENV-STATIC start {json}`,
 then every 2 s until STOPFILE exists a sample: the CPU's frequency, its
 sibling's busy share (/proc/stat), package and core temperature. Every
 0.1 s between, a look at the process the runner says runs: the CPUs each
-of its threads may run on, kept by the process's name (a process still
-taskset, not yet the test, is "starting"; no process running, "between").
-Then `ENV-RUN {json}` (each source's spread, the throttle counters'
-growth, the affinities each measured process was seen with),
-`ENV-STATIC end {json}` and `WATCH-END env samples N`.
+of its threads may run on, kept by the process's name. A look is one of:
+no process named ("between"), the process named gone ("gone": it has
+exited), still taskset, not yet the test ("starting"), the ledger itself
+unreadable ("ledger_failed", with the first why), or the process's
+threads: each read is kept, and a read that failed while the process and
+the thread were there fails the look ("failed", with the first why): a
+failure is never a gap, and what was read beside it is kept. Then
+`ENV-RUN {json}` (each source's spread, the throttle counters' growth,
+the affinities each measured process was seen with), `ENV-STATIC end
+{json}` (every fact read again) and `WATCH-END env samples N`.
 
 A reading it can't take is unavailable, never zero: a sampled source is
 {"n": the samples it was read in, its spread} or {"n": 0, "unavailable":
@@ -29,6 +34,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import statistics
 import time
 
@@ -43,13 +49,16 @@ def rd(p):
     try:
         with open(at(p)) as f:
             return f.read().strip() or None
-    except OSError:
+    except (OSError, ValueError):
         return None
+
+
+NAT = re.compile(r'[0-9]+')
 
 
 def num(p):
     v = rd(p)
-    return int(v) if v is not None and v.isdigit() else None
+    return int(v) if v is not None and NAT.fullmatch(v) else None
 
 
 def cpus(spec):
@@ -67,9 +76,14 @@ class Cpu:
     def __init__(self, n):
         self.n = n
         self.dir = f'/sys/devices/system/cpu/cpu{n}'
-        sib = cpus(rd(f'{self.dir}/topology/thread_siblings_list')) or set()
-        self.sibling = min(sib - {n}) if sib - {n} else None
+        # The sibling sampled is the one read at the start; the end's
+        # static facts read it again (a change, or its loss, is seen there).
+        self.sibling = self.read_sibling()
         self.core = rd(f'{self.dir}/topology/core_id')
+
+    def read_sibling(self):
+        sib = cpus(rd(f'{self.dir}/topology/thread_siblings_list')) or set()
+        return min(sib - {self.n}) if sib - {self.n} else None
 
     def static(self):
         no_turbo = rd('/sys/devices/system/cpu/intel_pstate/no_turbo')
@@ -82,7 +96,7 @@ class Cpu:
             'governor': rd(f'{self.dir}/cpufreq/scaling_governor'),
             'epp': rd(f'{self.dir}/cpufreq/energy_performance_preference'),
             'no_turbo': no_turbo,
-            'sibling': self.sibling,
+            'sibling': self.read_sibling(),
             'max_ghz': mx / 1e6 if mx is not None else None,
             'online': rd('/sys/devices/system/cpu/online'),
         }
@@ -92,22 +106,25 @@ class Cpu:
         return f / 1e6 if f is not None else None
 
     def temps(self):
-        """(package, this core), C; None for a sensor not there."""
-        pkg = mine = None
+        """(package, this core), C; None for a sensor not there, not read,
+        or there twice (which is it?)."""
+        want = {'Package id 0': 0, f'Core {self.core}': 1} if self.core is not None else {'Package id 0': 0}
+        got = [[], []]
         for lab in sorted(glob.glob(at('/sys/class/hwmon/hwmon*/temp*_label'))):
             try:
                 with open(lab) as f:
                     name = f.read().strip()
+            except (OSError, ValueError):
+                continue
+            if name not in want:
+                continue
+            try:
                 with open(lab.replace('_label', '_input')) as f:
                     val = f.read().strip()
-            except OSError:
-                continue
-            if not val.isdigit():
-                continue
-            if name == 'Package id 0':
-                pkg = int(val) / 1000
-            elif self.core is not None and name == f'Core {self.core}':
-                mine = int(val) / 1000
+            except (OSError, ValueError):
+                val = None
+            got[want[name]].append(int(val) / 1000 if val is not None and NAT.fullmatch(val) else None)
+        pkg, mine = (g[0] if len(g) == 1 else None for g in got)
         return pkg, mine
 
     def throttle(self):
@@ -122,36 +139,83 @@ def jiffies(cpu):
         with open(at('/proc/stat')) as f:
             for line in f:
                 if line.startswith(f'cpu{cpu} '):
-                    v = [int(x) for x in line.split()[1:]]
+                    xs = line.split()[1:]
+                    if not all(NAT.fullmatch(x) for x in xs):
+                        return None
+                    v = [int(x) for x in xs]
                     return sum(v), v[3] + v[4]
     except (OSError, ValueError, IndexError):
         pass
     return None
 
 
+def pairs(ps):
+    if len({k for k, _ in ps}) != len(ps):
+        raise ValueError('a key twice')
+    return dict(ps)
+
+
 def running(active):
-    """(name, pid) of the process the runner says runs now, or None."""
+    """What the runner's ledger says runs now: (name, pid); None, no
+    process; or a str, why the ledger can't be read (never a gap)."""
     try:
         with open(active) as f:
-            a = json.loads(f.read())
-    except (OSError, ValueError):
-        return None
-    return (a['name'], a['pid']) if isinstance(a, dict) and isinstance(a.get('pid'), int) else None
-
-
-def threads_allowed(pid):
-    """(its comm, the allowed-CPU list of each of its threads), or None
-    when it is gone."""
+            text = f.read()
+    except OSError as e:
+        return f'unreadable ({e.strerror})'
+    except ValueError:
+        return 'not text'
     try:
-        with open(at(f'/proc/{pid}/comm')) as f:
-            comm = f.read().strip()
-        out = []
-        for d in sorted(glob.glob(at(f'/proc/{pid}/task/[0-9]*'))):
-            with open(os.path.join(d, 'status')) as f:
-                out.append(next((x.split(':', 1)[1].strip() for x in f if x.startswith('Cpus_allowed_list:')), None))
-    except OSError:
+        a = json.loads(text, object_pairs_hook=pairs)
+    except ValueError:
+        return f'not JSON: {text[:40]!r}'
+    if a == {'name': None, 'pid': None}:
         return None
-    return comm, out
+    ok = isinstance(a, dict) and set(a) == {'name', 'pid'} and isinstance(a['name'], str) and a['name']
+    if ok and isinstance(a['pid'], int) and not isinstance(a['pid'], bool) and a['pid'] > 0:
+        return a['name'], a['pid']
+    return f'not a ledger line: {text[:40]!r}'
+
+
+GONE, STARTING = 'gone', 'starting'
+
+
+def look(pid):
+    """GONE (the process has exited), STARTING (still taskset), or (the
+    allowed-CPU list of each thread read, why each read that failed while
+    its process and thread were there failed)."""
+    base = at(f'/proc/{pid}')
+    try:
+        with open(os.path.join(base, 'comm')) as f:
+            comm = f.read().strip()
+    except OSError as e:
+        return GONE if not os.path.isdir(base) else ([], [f'comm: {e.strerror}'])
+    except ValueError:
+        return [], ['comm: not text']
+    if comm == 'taskset':
+        return STARTING
+    got, failed = [], []
+    for d in sorted(glob.glob(os.path.join(base, 'task', '[0-9]*'))):
+        tid = os.path.basename(d)
+        try:
+            with open(os.path.join(d, 'status')) as f:
+                v = next((x.split(':', 1)[1].strip() for x in f if x.startswith('Cpus_allowed_list:')), None)
+        except OSError as e:
+            if os.path.isdir(d):
+                failed.append(f'thread {tid}: {e.strerror}')
+            continue  # else the thread has exited
+        except ValueError:
+            failed.append(f'thread {tid}: not text')
+            continue
+        if cpus(v) is None:
+            failed.append(f'thread {tid}: no Cpus_allowed_list')
+        else:
+            got.append(v)
+    if not got and not failed:
+        if not os.path.isdir(base):
+            return GONE
+        failed.append('no thread listed')
+    return got, failed
 
 
 def spread(vals, samples, why, keys):
@@ -171,28 +235,36 @@ def watch(stop, active, cpu):
     tick = float(os.environ.get('MEASURE_ENV_TICK', '0.1'))
     t0 = c.throttle()
     freqs, sibs, pkgs, cores = [], [], [], []
-    seen, ticks, between, starting = {}, 0, 0, 0
+    seen = {}
+    gaps = {'ticks': 0, 'between': 0, 'gone': 0, 'starting': 0, 'ledger_failed': 0, 'ledger_why': None}
     a = jiffies(c.sibling) if c.sibling is not None else None
     n = 0
     due = time.monotonic() + interval
     while not os.path.exists(stop):
         time.sleep(tick)
         if active:
-            ticks += 1
+            gaps['ticks'] += 1
             r = running(active)
-            look = threads_allowed(r[1]) if r else None
-            if r is None:
-                between += 1
-            elif look is None:
-                between += 1
-            elif look[0] == 'taskset':
-                starting += 1
+            lk = look(r[1]) if isinstance(r, tuple) else None
+            if isinstance(r, str):
+                gaps['ledger_failed'] += 1
+                gaps['ledger_why'] = gaps['ledger_why'] or r
+            elif r is None:
+                gaps['between'] += 1
+            elif lk in (GONE, STARTING):
+                gaps[lk] += 1
             else:
                 name, pid = r
-                p = seen.setdefault(name, {'pid': pid, 'n': 0, 'cpus': {}})
+                got, failed = lk
+                p = seen.setdefault(name, {'pid': pid, 'n': 0, 'failed': 0, 'why': None, 'cpus': {}})
+                if p['pid'] != pid:
+                    failed.append(f'pid {pid} named too (first {p["pid"]})')
                 p['n'] += 1
-                for x in sorted(set(look[1])):
-                    p['cpus'][str(x)] = p['cpus'].get(str(x), 0) + 1
+                for x in sorted(set(got)):
+                    p['cpus'][x] = p['cpus'].get(x, 0) + 1
+                if failed:
+                    p['failed'] += 1
+                    p['why'] = p['why'] or failed[0]
         if time.monotonic() < due:
             continue
         due += interval
@@ -212,10 +284,10 @@ def watch(stop, active, cpu):
         'samples': n,
         'freq': spread(freqs, n, f'no cpu{cpu} scaling_cur_freq', ('min', 'median', 'max')),
         'sibling_busy': spread(sibs, n, 'no SMT sibling' if c.sibling is None else f'no cpu{c.sibling} line in /proc/stat', ('max', 'mean')),
-        'temp_pkg': spread(pkgs, n, 'no Package id 0 sensor', ('max',)),
-        'temp_core': spread(cores, n, f'no Core {c.core} sensor', ('max',)),
+        'temp_pkg': spread(pkgs, n, 'no one readable Package id 0 sensor', ('max',)),
+        'temp_core': spread(cores, n, f'no one readable Core {c.core} sensor', ('max',)),
         'throttle': {'core': t1[0] - t0[0], 'package': t1[1] - t0[1]} if t0 and t1 else {'unavailable': f'no cpu{cpu} thermal_throttle counters'},
-        'affinity': {'tick': tick, 'ticks': ticks, 'between': between, 'starting': starting, 'by_process': seen}
+        'affinity': dict(tick=tick, **gaps, by_process=seen)
         if active
         else {'unavailable': 'no --active ledger (MEASURE_ACTIVE)'},
     }

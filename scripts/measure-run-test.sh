@@ -70,6 +70,24 @@ run() {
 has() {
   if grep -q -- "$2" "$1" 2>/dev/null; then echo "ok: $3"; else echo "FAIL: $3: no '$2' in $1"; bad=1; fi
 }
+# fits <run.json> <what>: the record scripts/pages-gate-summary.py reads
+# it as (its schema, RUN), nothing missing, unknown or malformed.
+fits() {
+  local why
+  why=$(python3 - "$1" <<'PY'
+import importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("summary", os.path.join(os.environ["HERE"], "pages-gate-summary.py"))
+summary = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(summary)
+try:
+    print("; ".join(summary.shape(summary.read_json(sys.argv[1]), summary.RUN)))
+except summary.Bad as e:
+    print(e)
+PY
+)
+  if [ -z "$why" ]; then echo "ok: $2"; else echo "FAIL: $2: $why"; bad=1; fi
+}
 
 run ok "a whole run passes" --test m::good --cold m::good --cold-n 2 --watch "w=$t/watch-ok" --rows ROW
 has "$out/rows.txt" '^good|ROW|good|first$' "the row on libtest's own line is kept"
@@ -77,6 +95,7 @@ has "$out/rows.txt" '^cold2|ROW|good|second$' "every process's rows, each after 
 has "$out/run.json" '"ok": true' "run.json says ok"
 has "$out/run.json" '"sha256": "' "the binary named by its hash"
 has "$out/watch-w.log" 'WATCH-END' "the watcher's output kept"
+HERE="$here" fits "$out/run.json" "its run.json is the record the summary reads (pages-gate-summary.py's RUN)"
 
 run ok "the runner says which process runs, and when none does" --test m::nap --cold m::nap --cold-n 2 --watch "a=$t/watch-active" --rows ROW
 has "$out/watch-a.log" '"name": "nap", "pid": [0-9]' "the principal test named with its pid while it runs"
@@ -96,6 +115,7 @@ has "$out/run.json" '"timed_out": true' "run.json says it timed out"
 
 run fail "a test killed by a signal after its result fails the run" --test m::crash
 has "$out/run.json" "killed by signal 6" "and says so"
+HERE="$here" fits "$out/run.json" "a failed run's run.json is the same record"
 
 run fail "a test the binary doesn't have fails the run" --test m::typo
 has "$out/run.json" "m::typo is not in the binary" "and says so"
