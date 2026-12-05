@@ -498,6 +498,13 @@ impl Slot {
     pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
         self.at.get().map(|(b, _)| b)
     }
+
+    /// Tests: the clip it was laid out in, moved (a pane squeezed to
+    /// nothing as it goes).
+    #[cfg(test)]
+    pub(crate) fn clip_to(&self, mask: Bounds<Pixels>) {
+        self.at.set(self.at.get().map(|(b, _)| (b, ContentMask { bounds: mask })));
+    }
 }
 
 /// A page: its views, its slot, its focus. Not a view: the app's view

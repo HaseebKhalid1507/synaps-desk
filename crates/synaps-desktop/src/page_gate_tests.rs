@@ -674,6 +674,34 @@ fn a_page_hidden_and_shown_again(cx: &mut TestAppContext) {
     assert!(wrong.is_empty(), "blocks not reached: {wrong:?}");
 }
 
+/// Visited or dropped, its slot wholly outside its clip (a pane squeezed
+/// to nothing as it goes): the port draws none of its views, and nothing of
+/// the page is painted, in a frame where the app's view replays (its slot
+/// kept); drawn in full again once the app lays it out in its clip.
+#[gpui_kit::test]
+fn a_slot_outside_its_clip_draws_nothing(cx: &mut TestAppContext) {
+    for ports in [false, true] {
+        let p = page_window(cx, &format!("clipped-out-{ports}"), (1440., 900.), BLOCKS);
+        block_ports(cx, &p, ports);
+        warm(cx, &p);
+        let gate = p.gate(cx);
+        let slot = p.page.read_with(cx, |pg, _| pg.slot.bounds()).expect("the page's pane");
+        p.page.read_with(cx, |pg, _| pg.slot.clip_to(gpui_kit::Bounds::new(slot.origin, gpui_kit::size(px(0.), px(0.)))));
+        assert!(!p.page.read_with(cx, |pg, _| pg.slot.shown()), "the slot outside its clip");
+        let last = gate.last_frame();
+        let d0 = draws(cx, p.view());
+        beat_only(cx, p.w());
+        assert!(draws(cx, p.view()) > d0, "a frame drawn");
+        assert_eq!(gate.last_frame(), last, "ports {ports}: no page view drawn: {:?}", gate.frames_since(last + 1));
+        assert!(painted(cx, p.w(), "page-grid").is_none(), "nothing of it painted");
+        let d1 = draws(cx, p.view());
+        app_frame(cx, p.view());
+        assert!(p.page.read_with(cx, |pg, _| pg.slot.shown()), "laid out in its clip again");
+        assert_eq!(each_frame_drew_the_page(cx, &p, d1), Vec::<String>::new());
+        close(cx, p);
+    }
+}
+
 /// A page's pane closing: from the close on no page view is drawn (the
 /// closing share carries no view tab, as a view pane's on main: it draws
 /// its ground), its slot is cleared, so no port draws it, and what was
