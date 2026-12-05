@@ -674,14 +674,11 @@ mod draw {
             }
             let key = chain_key(g);
             let n = g.entries.len();
-            let chain = Chain { runs: n, open, key: key.clone() };
+            // The chain's line: its sum; with an unpriced run in it, its
+            // priced runs' at least (`≥`), or unpriced if none is priced.
+            let chain = Chain { runs: n, open, key: key.clone(), at_least: g.sum.unpriced > 0 && g.sum.priced > 0 };
             let usage = (g.sum.priced + g.sum.unpriced > 0).then_some(g.sum.usage);
-            // The chain's line: its sum; its cost unknown if a run's is.
-            let total = Entry {
-                secs: Some(g.sum.secs),
-                usage: usage.map(|u| Usage { cost: u.cost.filter(|_| g.sum.unpriced == 0), ..u }),
-                ..head.clone()
-            };
+            let total = Entry { secs: Some(g.sum.secs), usage, ..head.clone() };
             let mut col = v_flex().child(self.render_run(&total, As::Chain(chain), p, frame, cx));
             if open {
                 let mut runs = v_flex().ml(px(4.)).pl(px(12.)).border_l_1().border_color(frame.hair);
@@ -706,6 +703,7 @@ mod draw {
             let (g, _, word, family) = glyph::worker(e.live);
             let (word_c, mark) = glyph::ink(family, Ground::Chrome, p);
             let cost = cost_text(e.usage.as_ref());
+            let cost = if chain.as_ref().is_some_and(|c| c.at_least) { format!("≥{cost}") } else { cost };
             let priced = e.usage.is_some_and(|u| u.cost.is_some());
             let time = time_text(e.secs);
             let what = if chain.is_some() { "workers-chain" } else { "workers-run" };
@@ -783,11 +781,13 @@ mod draw {
         Link,
     }
 
-    /// A chain's line: how many runs, opened, its fold's key.
+    /// A chain's line: how many runs, opened, its fold's key, and whether
+    /// its cost is its priced runs' only.
     struct Chain {
         runs: usize,
         open: bool,
         key: String,
+        at_least: bool,
     }
 }
 
