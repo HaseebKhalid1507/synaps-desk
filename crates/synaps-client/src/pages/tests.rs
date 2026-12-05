@@ -16,6 +16,9 @@ mod lifecycle;
 // none, as `pages_need_a_unix` checks).
 #[cfg(unix)]
 mod looks;
+// One connection's edges, byte by byte: a raw server.
+#[cfg(unix)]
+mod edges;
 mod model;
 mod reads;
 mod walks;

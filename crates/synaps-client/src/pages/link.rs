@@ -4,6 +4,7 @@
 //! are the desk's `telemetry.rs` client's (`connect_by`, `same_user`), as
 //! §7.2 says.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -33,6 +34,8 @@ pub struct Link {
     /// A reply line's most: `info.limits.max_response_bytes`.
     max: usize,
     at: String,
+    /// Each request in flight's method, by id: they go with the link.
+    methods: BTreeMap<u64, &'static str>,
     pub info: Info,
 }
 
@@ -55,7 +58,7 @@ impl Link {
             limits: super::info::Limits { max_response_bytes: INFO_MAX, changes_kept: 0, pages_max: 0, gone_page_max: 0, wait_max_ms: 0 },
             raw: Value::Null,
         };
-        let mut link = Link { stream, got: Vec::new(), max: INFO_MAX, at: at.clone(), info: placeholder };
+        let mut link = Link { stream, got: Vec::new(), max: INFO_MAX, at: at.clone(), methods: BTreeMap::new(), info: placeholder };
         link.send_by(0, "info", &json!({}), by).map_err(|e| unused(said_io(&e), false))?;
         let v = match link.recv(by) {
             Ok(Some((0, _, Ok(v)))) => v,
@@ -69,9 +72,21 @@ impl Link {
         Ok(link)
     }
 
-    /// Send one request line.
-    pub fn send(&mut self, id: u64, method: &str, params: &Value) -> io::Result<()> {
-        self.send_by(id, method, params, Instant::now() + Duration::from_secs(10))
+    /// Send one request line, its method kept until its reply.
+    pub fn send(&mut self, id: u64, method: &'static str, params: &Value) -> io::Result<()> {
+        self.send_by(id, method, params, Instant::now() + Duration::from_secs(10))?;
+        self.methods.insert(id, method);
+        Ok(())
+    }
+
+    /// The method request `id` asked, once: its reply has come.
+    pub fn answered(&mut self, id: u64) -> Option<&'static str> {
+        self.methods.remove(&id)
+    }
+
+    /// Requests sent and not answered.
+    pub fn in_flight(&self) -> usize {
+        self.methods.len()
     }
 
     fn send_by(&mut self, id: u64, method: &str, params: &Value, by: Instant) -> io::Result<()> {

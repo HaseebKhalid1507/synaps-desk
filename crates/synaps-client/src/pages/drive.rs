@@ -40,19 +40,23 @@ pub struct Drive {
     uid: u32,
     start: Instant,
     links: BTreeMap<Conn, Link>,
-    /// Each request in flight's method, by connection and id.
-    methods: BTreeMap<(Conn, u64), &'static str>,
 }
 
 impl Drive {
     pub fn new(path: PathBuf, daemon: Daemon, reader: Reader) -> Drive {
-        Drive { reader, path, daemon, uid: super::link::uid(), start: Instant::now(), links: BTreeMap::new(), methods: BTreeMap::new() }
+        Drive { reader, path, daemon, uid: super::link::uid(), start: Instant::now(), links: BTreeMap::new() }
     }
 
     /// Tests: the server must run as `uid`.
     pub fn as_uid(mut self, uid: u32) -> Drive {
         self.uid = uid;
         self
+    }
+
+    /// Requests sent on the connection now and not answered; none without
+    /// one (what a closed connection asked goes with it).
+    pub fn in_flight(&self) -> usize {
+        self.reader.conn().and_then(|(c, _)| self.links.get(&c)).map_or(0, Link::in_flight)
     }
 
     /// Milliseconds since this drive began: the reader's clock.
@@ -87,11 +91,9 @@ impl Drive {
                         self.reader.closed(conn, why.clone());
                         return Stepped::Closed(conn, why);
                     }
-                    self.methods.insert((conn, id), method);
                 }
                 Out::Close(c) => {
                     self.links.remove(&c);
-                    self.methods.retain(|(k, _), _| *k != c);
                 }
             }
         }
@@ -107,7 +109,7 @@ impl Drive {
         };
         match l.recv(Instant::now() + wait) {
             Ok(Some((id, bytes, answer))) => {
-                let method = self.methods.remove(&(c, id)).unwrap_or_default().to_string();
+                let method = l.answered(id).unwrap_or_default().to_string();
                 self.reader.tick(self.now_ms());
                 self.reader.reply(c, id, bytes, answer);
                 Stepped::Reply { conn: c, id, method, bytes }
@@ -115,7 +117,6 @@ impl Drive {
             Ok(None) => Stepped::Idle,
             Err(why) => {
                 self.links.remove(&c);
-                self.methods.retain(|(k, _), _| *k != c);
                 self.reader.closed(c, why.clone());
                 Stepped::Closed(c, why)
             }
