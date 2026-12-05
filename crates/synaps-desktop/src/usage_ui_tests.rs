@@ -317,7 +317,8 @@ fn folded_unknowns_are_dashes(cx: &mut TestAppContext) {
     assert!(seen(cx, w, "usage-line spend total=—").is_some(), "no spend read: a dash");
 }
 
-/// A 2 px `focus` underline painted at `sel` this frame.
+/// A 2 px `focus` underline painted at `sel` this frame (its bottom
+/// border, as a quad's widths or as its strip: [`crate::beat::scene::edges`]).
 pub(super) fn underlined(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
     let at = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
     let focus = cx.update(|cx| crate::theme::palette(cx).focus);
@@ -326,7 +327,7 @@ pub(super) fn underlined(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str)
         window.painted_quads().iter().any(|q| {
             let (x, y) = (q.bounds.origin.x.as_f32() / s, q.bounds.origin.y.as_f32() / s);
             q.border_color == focus
-                && q.border_widths.bottom.as_f32() / s >= 2.
+                && crate::beat::scene::edges(q)[2] / s >= 2.
                 && (x - f32::from(at.origin.x)).abs() < 1.
                 && (y - f32::from(at.origin.y)).abs() < 1.
         })
@@ -416,21 +417,37 @@ pub(super) fn marked(cx: &mut TestAppContext, w: AnyWindowHandle, s: Stop) -> bo
 /// A 1 px ring in the ring's colour painted this frame, inside `sel`'s own
 /// box (its edges on the box's edges).
 pub(super) fn ringed(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> bool {
-    let at = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
     let p = cx.update(|cx| crate::theme::palette(cx));
     let rings = [crate::usage_view::ring_color(&p, p.canvas), crate::usage_view::ring_color(&p, p.raised)];
+    rings_on(cx, w, sel).iter().any(|(c, e)| rings.contains(c) && e.iter().all(|x| (x - 1.).abs() < 0.01))
+}
+
+/// The borders painted on `sel`'s own box this frame (quads with its
+/// bounds), by colour: each side's width in px. One quad with the widths,
+/// or since gpui-pre 0.3.15 (zed #66811) a plain border's strips, a quad
+/// a side ([`crate::beat::scene::edges`]).
+pub(super) fn rings_on(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Vec<(gpui_kit::Hsla, [f32; 4])> {
+    let at = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
     cx.update_window(w, |_, window, _| {
         let s = window.scale_factor();
         let near = |a: f32, b: Pixels| (a / s - f32::from(b)).abs() < 0.5;
-        window.painted_quads().iter().any(|q| {
-            let e = &q.border_widths;
-            rings.contains(&q.border_color)
-                && [e.top, e.right, e.bottom, e.left].iter().all(|x| (x.as_f32() / s - 1.).abs() < 0.01)
-                && near(q.bounds.origin.x.as_f32(), at.origin.x)
+        let mut out: Vec<(gpui_kit::Hsla, [f32; 4])> = Vec::new();
+        for q in window.painted_quads().iter().filter(|q| {
+            near(q.bounds.origin.x.as_f32(), at.origin.x)
                 && near(q.bounds.origin.y.as_f32(), at.origin.y)
                 && near(q.bounds.size.width.as_f32(), at.size.width)
                 && near(q.bounds.size.height.as_f32(), at.size.height)
-        })
+        }) {
+            let e = crate::beat::scene::edges(q).map(|x| x / s);
+            if e.iter().all(|x| *x == 0.) {
+                continue;
+            }
+            match out.iter_mut().find(|(c, _)| *c == q.border_color) {
+                Some((_, have)) => (0..4).for_each(|i| have[i] = have[i].max(e[i])),
+                None => out.push((q.border_color, e)),
+            }
+        }
+        out
     })
     .unwrap()
 }

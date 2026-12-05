@@ -728,14 +728,6 @@ impl SlideY {
     }
 }
 
-impl IntoElement for SlideY {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for SlideY {
     type RequestLayoutState = ();
     type PrepaintState = ();

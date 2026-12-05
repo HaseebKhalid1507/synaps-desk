@@ -685,24 +685,7 @@ fn the_asides_sit_in_rows(cx: &mut TestAppContext) {
 
 /// The colour of the 1 px ring painted on `sel`'s own box, if one is.
 fn ring_on(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, sel: &str) -> Option<gpui_kit::Hsla> {
-    let at = seen(cx, w, sel).unwrap_or_else(|| panic!("{sel}: not drawn"));
-    cx.update_window(w, |_, window, _| {
-        let s = window.scale_factor();
-        let near = |a: f32, b: Pixels| (a / s - f32::from(b)).abs() < 0.5;
-        window
-            .painted_quads()
-            .iter()
-            .find(|q| {
-                let e = &q.border_widths;
-                [e.top, e.right, e.bottom, e.left].iter().all(|x| (x.as_f32() / s - 1.).abs() < 0.01)
-                    && near(q.bounds.origin.x.as_f32(), at.origin.x)
-                    && near(q.bounds.origin.y.as_f32(), at.origin.y)
-                    && near(q.bounds.size.width.as_f32(), at.size.width)
-                    && near(q.bounds.size.height.as_f32(), at.size.height)
-            })
-            .map(|q| q.border_color)
-    })
-    .unwrap()
+    super::usage_ui_tests::rings_on(cx, w, sel).into_iter().find(|(_, e)| e.iter().all(|x| (x - 1.).abs() < 0.01)).map(|(c, _)| c)
 }
 
 /// The keyboard's ring stands off what it is on (B1-07): the accent at

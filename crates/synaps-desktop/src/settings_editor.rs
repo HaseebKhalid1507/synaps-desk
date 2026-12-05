@@ -354,7 +354,11 @@ impl AppView {
             Field::Find => cx.subscribe_in(input, window, |this: &mut Self, input, ev: &InputEvent, _window, cx| {
                 if let InputEvent::Change = ev {
                     let text = input.read(cx).value().to_string();
-                    this.settings_find(text, cx);
+                    if std::mem::take(&mut this.esc_commit) {
+                        this.settings_find_kept(text, cx);
+                    } else {
+                        this.settings_find(text, cx);
+                    }
                 }
             }),
             Field::Value => cx.subscribe_in(input, window, |this: &mut Self, _input, ev: &InputEvent, window, cx| match ev {

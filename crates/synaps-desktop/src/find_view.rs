@@ -1922,14 +1922,6 @@ struct LineCatch {
     sink: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
 }
 
-impl IntoElement for LineCatch {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for LineCatch {
     type RequestLayoutState = ();
     type PrepaintState = ();

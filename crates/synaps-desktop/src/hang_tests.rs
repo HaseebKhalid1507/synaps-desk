@@ -892,19 +892,14 @@ fn a_folded_strip_lands_with_its_panel(cx: &mut TestAppContext) {
                 .iter()
                 .filter_map(|q| {
                     let at = clip(r(q.bounds), r(q.content_mask.bounds))?;
-                    let e = q.border_widths;
+                    // The border it paints: its widths, or a plain border's
+                    // strip (gpui-pre 0.3.15: the landed strip's hairline,
+                    // opaque, is a quad of its own, `scene::edges`).
+                    let e = crate::beat::scene::edges(q);
                     let c = q.corner_radii;
                     let round = c.top_left.0 + c.top_right.0 + c.bottom_left.0 + c.bottom_right.0 > 0.;
                     let look = format!("{:?} {:?} {:?} {:?}", q.background.as_solid(), q.border_color, e, c);
-                    Some((
-                        r(q.bounds),
-                        at,
-                        look,
-                        q.background.as_solid(),
-                        q.border_color,
-                        [e.top.0, e.right.0, e.bottom.0, e.left.0],
-                        round,
-                    ))
+                    Some((r(q.bounds), at, look, q.background.as_solid(), q.border_color, e, round))
                 })
                 .collect();
             (s, qs)

@@ -1225,10 +1225,9 @@ fn quads_in(cx: &mut TestAppContext, w: AnyWindowHandle, b: gpui_kit::Bounds<gpu
             q.origin.x.0 >= x0 && q.origin.y.0 >= y0 && (q.origin.x + q.size.width).0 <= x1 && (q.origin.y + q.size.height).0 <= y1
         };
         let qs: Vec<_> = window.painted_quads().iter().filter(|q| inside(&q.bounds)).cloned().collect();
-        let outline = qs.iter().any(|q| {
-            let bw = q.border_widths;
-            [bw.top, bw.right, bw.bottom, bw.left].iter().any(|x| x.0 > 0.01)
-        });
+        // Its widths, or a plain border's strips (gpui-pre 0.3.15 paints
+        // those as quads of their own, no widths: `scene::edges`).
+        let outline = qs.iter().any(|q| crate::beat::scene::edges(q).iter().any(|x| *x > 0.01));
         let round = qs.iter().any(|q| {
             let c = q.corner_radii;
             [c.top_left, c.top_right, c.bottom_right, c.bottom_left].iter().any(|r| r.0 > 0.01)

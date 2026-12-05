@@ -709,9 +709,11 @@ fn the_message_box_reads_by_its_fill_alone(cx: &mut TestAppContext) {
                 })
                 .collect();
             assert!(quads.iter().any(|q| q.background.as_solid() == Some(user)), "{what}: the box's fill is `user`");
+            // Its widths, or a plain border's strips (gpui-pre 0.3.15 paints
+            // those as quads of their own, no widths: `scene::edges`).
             for q in &quads {
-                let b = &q.border_widths;
-                assert!([b.top, b.right, b.bottom, b.left].iter().all(|w| w.0 == 0.), "{what}: an outline on the box: {b:?}");
+                let b = crate::beat::scene::edges(q);
+                assert!(b.iter().all(|w| *w == 0.), "{what}: an outline on the box: {b:?}");
             }
         })
         .expect("the window");

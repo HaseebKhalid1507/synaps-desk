@@ -726,14 +726,6 @@ impl ClipY {
     }
 }
 
-impl IntoElement for ClipY {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for ClipY {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1614,14 +1606,6 @@ struct Roll {
     dir: f32,
     x: f32,
     grow: bool,
-}
-
-impl IntoElement for Roll {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Roll {

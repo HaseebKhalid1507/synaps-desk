@@ -1271,6 +1271,17 @@ impl AppView {
         }
     }
 
+    /// The query a composition left when an IME's Esc ended it through the
+    /// kit's `Escape` ([`AppView::esc_commit`]): the list follows it, and
+    /// the menu and the scope stay as they were. That Esc closes nothing
+    /// (Shady #122 R2-P2-2); gpui-base 0.12 reports the commit it makes,
+    /// which [`Self::settings_find`] would take as an edit of the query.
+    pub(crate) fn settings_find_kept(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.settings.view().search.set(Query::parse(&text)) {
+            self.views_changed(cx);
+        }
+    }
+
     /// A scope chosen on the scope bar: the list narrowed to it, a query's
     /// too (PLAN §1.7), from its top.
     pub(crate) fn settings_scope(&mut self, tab: ScopeTab, cx: &mut Context<Self>) {

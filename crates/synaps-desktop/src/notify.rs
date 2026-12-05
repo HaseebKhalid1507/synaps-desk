@@ -246,7 +246,7 @@ impl Gpui {
                 };
                 let Some(op) = op else { return };
                 cx.update(|cx| match op {
-                    Op::Dismiss(t) => cx.dismiss_system_notification(&t),
+                    Op::Dismiss(t) => cx.dismiss_system_notification(&t).detach(),
                     Op::Show(n) => cx.show_system_notification(SystemNotification {
                         tag: n.tag.into(),
                         title: n.title.into(),
@@ -294,7 +294,7 @@ impl Transport for Gpui {
             q.dismiss.drain(..).chain(up).collect()
         };
         for t in down {
-            cx.dismiss_system_notification(&t);
+            cx.dismiss_system_notification(&t).detach();
         }
         Gone(None)
     }

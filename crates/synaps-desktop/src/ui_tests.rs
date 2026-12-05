@@ -6398,7 +6398,7 @@ fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate:
     let glyph_box = |r: Rect| [r[0] + off.0, r[1] + off.1, r[0] + off.0 + 10., r[1] + off.1 + 10.];
     // A glyph's quads (the layer paints its whole pose), with what shows.
     let glyph = |quads: &[scene::Painted], r: Rect| {
-        quads.iter().filter(|q| within(q.bounds, glyph_box(r), 3.)).filter_map(|q| q.shown.map(|s| (q.order, s))).collect::<Vec<_>>()
+        quads.iter().filter(|q| within(q.bounds, glyph_box(r), 3.)).filter_map(|q| q.shown.map(|s| (q.rank, s))).collect::<Vec<_>>()
     };
     assert!(!glyph(&scene::quads(cx, w), r0).is_empty(), "{style:?}: a running row's glyph drawn before the slide");
     view.update(cx, |v, cx| {
@@ -6424,7 +6424,7 @@ fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate:
         let ground = quads
             .iter()
             .filter(|q| same(q.bounds, lr) && q.solid.is_some_and(|c| c.a > 0.999))
-            .max_by_key(|q| q.order)
+            .max_by_key(|q| q.rank)
             .unwrap_or_else(|| panic!("{style:?}, step {step}: the lead's ground at {lr:?}"));
         let over = ground.shown.expect("the lead's ground shows");
         // The lead's own glyph is drawn over its ground: a passed row's is
@@ -6440,16 +6440,16 @@ fn a_lead_row_covers_the_glyphs_it_passes(cx: &mut TestAppContext, style: crate:
             for (o, shown) in glyph(&quads, r) {
                 if meet(shown, over).is_some() {
                     assert!(
-                        o < ground.order,
-                        "{style:?}, step {step}: row {k:x}'s glyph drawn over the lead's ground: a quad at {shown:?} (order {o}) over {over:?} (order {})",
-                        ground.order
+                        o < ground.rank,
+                        "{style:?}, step {step}: row {k:x}'s glyph drawn over the lead's ground: a quad at {shown:?} (rank {o}) over {over:?} (rank {})",
+                        ground.rank
                     );
                 }
             }
         }
         if lead_runs {
-            let own: Vec<_> = glyph(&quads, lr).into_iter().filter(|(o, s)| *o > ground.order && meet(*s, over).is_some()).collect();
-            assert!(!own.is_empty(), "{style:?}, step {step}: the lead's own glyph drawn over its ground ({lr:?}, order {})", ground.order);
+            let own: Vec<_> = glyph(&quads, lr).into_iter().filter(|(o, s)| *o > ground.rank && meet(*s, over).is_some()).collect();
+            assert!(!own.is_empty(), "{style:?}, step {step}: the lead's own glyph drawn over its ground ({lr:?}, rank {})", ground.rank);
             let at = view.read_with(cx, |v, _| {
                 v.fx.sites().iter().filter(|s| s.beat.ten()).map(|s| (f32::from(s.origin.x), f32::from(s.origin.y))).collect::<Vec<_>>()
             });

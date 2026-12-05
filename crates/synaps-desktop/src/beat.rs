@@ -207,12 +207,22 @@ pub(crate) mod scene {
     /// `[left, top, right, bottom]`, in logical px.
     pub(crate) type Rect = [f32; 4];
 
-    /// One quad of the last frame: its draw order (of two that overlap,
-    /// GPUI draws the higher over the lower), its bounds, what of them its
-    /// clip shows, and its fill when solid.
+    /// One quad of the last frame: its rank (of two that overlap, GPUI
+    /// draws the higher rank over the lower), its bounds, what of them its
+    /// mask shows, and its fill when solid.
+    ///
+    /// The rank is the quad's place in the scene, not its draw order. Since
+    /// gpui-pre 0.3.15 (zed #66810) a quad painted over a quad shares its
+    /// order, and GPUI draws the quads of one order in the scene's order
+    /// (the scene sorts them by order, ties kept in paint order; the
+    /// renderer's depth is the index). And a quad with a border or round
+    /// corners (zed #66811) is painted as up to five quads with its bounds,
+    /// each masked to its part: the interior with the fill, and a strip for
+    /// each side (a plain border's strips filled with the border's colour,
+    /// [`edges`]); a lookup by bounds can find them all.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Painted {
-        pub(crate) order: u32,
+        pub(crate) rank: usize,
         pub(crate) bounds: Rect,
         pub(crate) shown: Option<Rect>,
         pub(crate) solid: Option<Hsla>,
@@ -228,13 +238,47 @@ pub(crate) mod scene {
             window
                 .painted_quads()
                 .into_iter()
-                .map(|q| {
+                .enumerate()
+                .map(|(rank, q)| {
                     let bounds = r(q.bounds);
-                    Painted { order: q.order, bounds, shown: meet(bounds, r(q.content_mask.bounds)), solid: q.background.as_solid() }
+                    Painted { rank, bounds, shown: meet(bounds, r(q.content_mask.bounds)), solid: q.background.as_solid() }
                 })
                 .collect()
         })
         .expect("the window")
+    }
+
+    /// The border a quad of the scene paints: `[top, right, bottom, left]`,
+    /// in its bounds' (scaled) px. A quad with border widths paints them
+    /// (all of it, or the strip its mask leaves). Since gpui-pre 0.3.15
+    /// (zed #66811) a plain border (square corners, solid, and opaque or
+    /// over no fill) has none: GPUI paints each side as a quad of the
+    /// border's colour with the box's bounds and no widths, masked to that
+    /// side's strip, so the strip's thickness is that side's width.
+    pub(crate) fn edges(q: &Quad) -> [f32; 4] {
+        let e = &q.border_widths;
+        let w = [e.top.0, e.right.0, e.bottom.0, e.left.0];
+        if w.iter().any(|x| *x > 0.) || q.border_color.is_transparent() || q.background.as_solid() != Some(q.border_color) {
+            return w;
+        }
+        let (b, m) = (q.bounds, q.content_mask.bounds);
+        let [l, t, r, bt] =
+            [b.left().0.max(m.left().0), b.top().0.max(m.top().0), b.right().0.min(m.right().0), b.bottom().0.min(m.bottom().0)];
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let (left, right, top, bottom) = (near(l, b.left().0), near(r, b.right().0), near(t, b.top().0), near(bt, b.bottom().0));
+        if r <= l || bt <= t || (left && right && top && bottom) {
+            [0.; 4]
+        } else if left && right && top {
+            [bt - t, 0., 0., 0.]
+        } else if left && right && bottom {
+            [0., 0., bt - t, 0.]
+        } else if left && !right {
+            [0., 0., 0., r - l]
+        } else if right && !left {
+            [0., r - l, 0., 0.]
+        } else {
+            [0.; 4]
+        }
     }
 
     /// Where `a` and `b` overlap, if they do.

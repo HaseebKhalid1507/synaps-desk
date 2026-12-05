@@ -2804,6 +2804,16 @@ pub struct AppView {
     /// so before the kit's `Escape` ends the composition, and on the path
     /// where no binding runs. The IME's key (Shady #122 R2-P2-2).
     pub(crate) esc_ime: bool,
+    /// The kit's `Escape` (an Esc's binding: the root's action capture saw
+    /// it) is ending a composition in Settings' find: it commits the text,
+    /// and since gpui-base 0.12 reports that as a change, queued as the
+    /// action runs. That change is the IME's: the find takes the committed
+    /// text as its query and keeps the rest as it was
+    /// ([`AppView::settings_find_kept`]). Set for the find's composition
+    /// alone, and over once that Esc's effects are: with no change (the
+    /// composition left the text as it was), none waits for the next.
+    /// Shady #164 P2-1.
+    pub(crate) esc_commit: bool,
     /// The blocks taken and held on this desk, by session (D8,
     /// [`crate::drafts`]): shared by the panes showing a session.
     pub(crate) block_drafts: crate::drafts::Drafts,
@@ -3486,6 +3496,7 @@ impl AppView {
             edit_sends: Vec::new(),
             ask_presses: Default::default(),
             esc_ime: false,
+            esc_commit: false,
             block_drafts: Default::default(),
             #[cfg(test)]
             desires: None,
@@ -10913,6 +10924,16 @@ impl Render for AppView {
         if self.agent_rail.text.as_ref().is_none_or(|t| !Rc::ptr_eq(t, window.text_system())) {
             self.agent_rail.text = Some(window.text_system().clone());
         }
+        // A new scale (the window on another display) rounds every row's
+        // height to its own device pixels. GPUI's list measures again only
+        // the rows it draws: one measured at the old scale keeps that height
+        // until it comes into view, and then moves what is under it by the
+        // difference. Re-measured now, as a text-size change does: the rows
+        // above the view are measured in the list's leading overdraw,
+        // before they are seen.
+        if self.width > 0. && window.scale_factor() != self.scale {
+            self.text_metrics_changed();
+        }
         self.scale = window.scale_factor();
         if let Some(layout) = self.restore_layout.take() {
             self.restore_layout_now(layout, window, cx);
@@ -11452,6 +11473,23 @@ impl Render for AppView {
             // listener) ends an IME composition: whether there was one is
             // read here first, for HALT's Esc below.
             .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
+                // Settings' find composing: the change the kit's `Escape`
+                // queues for the text it commits is the IME's
+                // ([`AppView::esc_commit`]). Over after it: the change is
+                // queued after the first of these deferrals and before the
+                // second.
+                let find = &this.settings_find;
+                if find.read(cx).focus_handle(cx).is_focused(window)
+                    && find.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some()
+                {
+                    this.esc_commit = true;
+                    let me = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        cx.defer(move |cx| {
+                            let _ = me.update(cx, |v, _| v.esc_commit = false);
+                        })
+                    });
+                }
                 this.panes.cur.esc_composing = this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
                     && this.panes.cur.composer.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some();
             }))

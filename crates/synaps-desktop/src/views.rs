@@ -968,14 +968,6 @@ struct Masked {
     mask: Rc<Cell<Option<ContentMask<Pixels>>>>,
 }
 
-impl IntoElement for Masked {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Masked {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1030,14 +1022,6 @@ impl Element for Masked {
 /// by its label's backing (Shady #120 R3-P2-1).
 pub(crate) fn over_panes(el: impl IntoElement) -> AnyElement {
     deferred(el).with_priority(crate::beat::z::OVER).into_any_element()
-}
-
-impl IntoElement for Apart {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Apart {
