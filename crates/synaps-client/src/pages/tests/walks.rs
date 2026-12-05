@@ -580,3 +580,94 @@ fn w18_a_walk_made_again_keeps_the_waits_position() {
     assert!(b.gone_incs().contains(&gone), "the deletion was stepped over");
     assert_eq!(b.ids(), ["a"]);
 }
+
+/// A deletion heard: its row leaves the held index at once, before the
+/// walk it makes owed lands, and every other row stays (rule 8: deleted,
+/// from the feed's word).
+#[test]
+fn a_deletion_heard_leaves_the_held_index_at_once() {
+    let mut m = Model::new();
+    let incs: Vec<String> = ["a", "b", "c"].iter().map(|id| m.make(id)).collect();
+    let mut b = Bench::new(m);
+    b.run();
+    b.m.delete("b");
+    let c = b.conn();
+    assert!(b.deliver(c), "the parked wait didn't answer the deletion");
+    assert_eq!(b.delivered.last().map(|(_, m)| m.as_str()), Some("pages.wait"));
+    assert_eq!(b.r.index().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+    assert_eq!(b.r.fate(&incs[1]), Fate::Deleted);
+    assert!(matches!(b.r.fate(&incs[0]), Fate::Listed(r) if r.id == "a"));
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(b.r.index().len(), 2);
+}
+
+/// A reply of the deleted rows holds at most `limit` rows: a reply of 64
+/// is taken, one of 65 is the lane's fault.
+#[test]
+fn a_reply_of_the_deleted_rows_is_held_to_its_limit() {
+    let ids: Vec<String> = (0..65).map(|i| format!("d{i:02}")).collect();
+    let deleted: Vec<&str> = ids.iter().map(String::as_str).collect();
+    for over in [false, true] {
+        let mut b = Bench::new(with_deleted(&["a"], &deleted));
+        b.run();
+        if over {
+            b.m.tamper_gone.push_back(Box::new(|v: &mut Value| {
+                let rows = v["gone"].as_array_mut().unwrap();
+                let mut extra = rows.last().unwrap().clone();
+                extra["at_ms"] = json!(extra["at_ms"].as_u64().unwrap() - 1);
+                rows.push(extra);
+            }));
+        }
+        b.r.need_gone(true);
+        b.run();
+        if over {
+            assert_eq!(b.r.counts().faults, 1);
+            assert!(b.r.faults()[0].contains("65 rows, over its limit 64"), "{:?}", b.r.faults());
+        } else {
+            assert_eq!((b.r.counts().faults, b.r.gone().len(), b.m.count("pages.gone")), (0, 65, 2), "{:?}", b.r.faults());
+        }
+    }
+}
+
+/// The feed's entries heard are kept, the last 256, in order.
+#[test]
+fn the_entries_heard_are_kept_the_last_256() {
+    let mut m = Model::new();
+    m.make("a");
+    let mut b = Bench::new(m);
+    b.run();
+    let first = b.r.heard().len();
+    for _ in 0..3 {
+        for _ in 0..100 {
+            b.m.edit("a");
+        }
+        b.run();
+    }
+    assert_eq!(first, 0);
+    // Revisions 2 to 301 heard, one entry each: the last 256 kept.
+    let h = b.r.heard();
+    let revs: Vec<u64> = h.iter().map(|e| e["rev"].as_u64().unwrap()).collect();
+    assert_eq!(revs, (46..=301).collect::<Vec<_>>());
+}
+
+/// A row out of form is the lane's fault (rule 9): an id or an `inc`
+/// that is an empty string, a live row with no `rev`.
+#[test]
+fn a_row_out_of_form_is_the_lanes_fault() {
+    type T = fn(&mut Value);
+    let cases: [(&str, T, &str); 3] = [
+        ("an empty id", |v| v["pages"][0]["id"] = json!(""), "with no id"),
+        ("an empty inc", |v| v["pages"][0]["inc"] = json!(""), "an inc that isn't one"),
+        ("live with no rev", |v| v["pages"][0]["rev"] = Value::Null, "live, with no inc or no rev"),
+    ];
+    for (name, t, says) in cases {
+        let mut m = Model::new();
+        m.make("a");
+        m.tamper_index.push_back(Box::new(t));
+        let mut b = Bench::new(m);
+        b.run();
+        assert_eq!(b.r.counts().faults, 1, "{name}");
+        assert!(b.r.faults()[0].contains(says), "{name}: {:?}", b.r.faults());
+    }
+}

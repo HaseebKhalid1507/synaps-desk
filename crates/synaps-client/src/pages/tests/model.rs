@@ -41,8 +41,12 @@ pub enum Unread {
 pub enum Bad {
     /// `ident.inc` another incarnation's.
     Ident,
-    /// The page another identity's.
+    /// The page another identity's: its owner another's.
     Page,
+    /// The page another folder's: its id another's (its inc the same).
+    PageId,
+    /// The page another incarnation's (its id the same).
+    PageInc,
     /// Kept values of another incarnation.
     Saved,
     /// The page at this `rev`.
@@ -560,6 +564,8 @@ impl Model {
             Some(Bad::Page) => {
                 v["page"]["owner"]["cwd"] = json!("/elsewhere");
             }
+            Some(Bad::PageId) => v["page"]["id"] = json!("elsewhere"),
+            Some(Bad::PageInc) => v["page"]["inc"] = json!(other),
             Some(Bad::Saved) => {
                 if v["saved"].is_null() {
                     v["saved"] = json!({ "format": 1, "inc": other, "sgen": 1, "forms": {} });

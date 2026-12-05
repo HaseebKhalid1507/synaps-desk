@@ -544,15 +544,12 @@ impl Reader {
     /// and the lane is retried with its back-off.
     fn lose(&mut self, why: String) {
         let Some(live) = self.live.take() else { return };
+        // An act in flight is answered `Lost` (rule 10: never sent again
+        // by itself). A read in flight needs nothing here: the next
+        // connection asks every page again (`opened`, rule 12).
         for (_, r) in live.inflight {
-            match r {
-                Req::Get { inc } => {
-                    if let Some(p) = self.pages.get_mut(&inc) {
-                        p.inflight = false;
-                    }
-                }
-                Req::Act { n, .. } => self.answered.push((n, ActAnswer::Lost)),
-                _ => {}
+            if let Req::Act { n, .. } = r {
+                self.answered.push((n, ActAnswer::Lost));
             }
         }
         self.walk = None;

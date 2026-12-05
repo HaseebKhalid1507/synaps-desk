@@ -54,11 +54,6 @@ impl GoneRow {
         let at_ms = v.get("at_ms").and_then(Value::as_u64).ok_or_else(|| format!("{id}: no at_ms"))?;
         Ok(GoneRow { id, inc, at_ms, raw: v.clone() })
     }
-
-    /// Its place in the list, newest first: `(at_ms, inc)`.
-    pub fn key(&self) -> (u64, &str) {
-        (self.at_ms, &self.inc)
-    }
 }
 
 /// A field that must be a string, not empty.

@@ -31,7 +31,7 @@ fn text(b: &Bench, inc: &str) -> String {
 /// for again only when the feed names its `inc`, or on a new connection.
 #[test]
 fn w24_a_read_that_isnt_what_was_asked_publishes_nothing() {
-    for bad in [Bad::Ident, Bad::Page, Bad::Saved, Bad::Unavailable, Bad::Stored] {
+    for bad in [Bad::Ident, Bad::Page, Bad::PageId, Bad::PageInc, Bad::Saved, Bad::Unavailable, Bad::Stored] {
         let mut b = Bench::settled(&["a", "b"]);
         let a = b.m.inc("a");
         b.m.bad.entry(a.clone()).or_default().push_back(bad.clone());
@@ -219,4 +219,31 @@ fn w29_a_fault_that_comes_back_is_held_each_time() {
     assert!(!b.r.held(&a));
     assert_eq!(b.r.published(&a).map(|p| p.rev), Some(7));
     assert_eq!(text(&b, &a), had);
+}
+
+/// A page shown is read once, and again only as the feed names it: asked
+/// for again while published or held, it isn't read; let go, it isn't
+/// read again as the feed names it.
+#[test]
+fn a_page_is_read_as_the_feed_names_it_and_only_while_wanted() {
+    let mut b = Bench::settled(&["a", "b"]);
+    let (a, bb) = (b.m.inc("a"), b.m.inc("b"));
+    b.r.want(&a);
+    b.run();
+    assert_eq!((b.sent("pages.get"), b.r.published(&a).map(|p| p.rev)), (1, Some(1)));
+    b.r.want(&a);
+    b.run();
+    assert_eq!(b.sent("pages.get"), 1, "a published page read again with no entry");
+    b.m.bad.entry(bb.clone()).or_default().push_back(Bad::Ident);
+    b.r.want(&bb);
+    b.run();
+    assert!(b.r.held(&bb));
+    b.r.want(&bb);
+    b.run();
+    assert_eq!(b.sent("pages.get"), 2, "a held page read again with no entry");
+    b.r.unwant(&a);
+    assert_eq!(b.r.published(&a), None);
+    b.m.edit("a");
+    b.run();
+    assert_eq!(b.sent("pages.get"), 2, "a page let go was read as the feed named it");
 }

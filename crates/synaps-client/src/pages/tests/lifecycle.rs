@@ -253,3 +253,435 @@ fn w23_rows_without_an_incarnation_and_two_rows_of_one() {
     assert!(b.r.offers(&a).is_empty() && b.r.act(Act::Trash, &a).is_err());
     assert!(b.r.index().iter().all(|r| b.r.acts_for(r).is_empty()));
 }
+
+/// When the reader's next timer fires (what the drive sleeps to): the
+/// lane's back-off while there is no connection; none while a connect is
+/// under way, nor once a timer is due; the budget's wait while a walk is
+/// owed; and none once that walk is let go, or while nothing is owed.
+#[test]
+fn due_is_when_an_owed_timer_fires() {
+    use crate::pages::info::Info;
+    use crate::pages::reader::Out;
+    let mut m = Model::new();
+    m.refuse_connect = Some("down".into());
+    let mut b = Bench::new(m);
+    b.flush();
+    assert!(b.r.conn().is_none());
+    assert_eq!(b.r.due(), Some(1000), "the lane's back-off");
+    b.now = 999;
+    b.r.tick(999);
+    assert!(b.r.next_out().is_none(), "tried again before its back-off");
+    assert_eq!(b.r.due(), Some(1000));
+    b.now = 1000;
+    b.r.tick(1000);
+    assert_eq!(b.r.due(), None, "a timer due now is no timer later");
+    b.m.refuse_connect = None;
+    let Some(Out::Connect(c)) = b.r.next_out() else { panic!("no connect at its back-off") };
+    assert_eq!(b.r.due(), None, "a connect under way");
+    let info = Info::check(&b.m.connect(c).unwrap(), &b.daemon).unwrap();
+    b.open.insert(c);
+    b.r.opened(c, info);
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(b.r.due(), None, "nothing owed");
+    assert_eq!(b.r.counts().connects, 2, "{:?}", b.r.counts());
+
+    // A walk of the deleted rows over its budget (17 replies of one row):
+    // dropped, and owed again after its wait.
+    let ids: Vec<String> = (0..17).map(|i| format!("d{i:02}")).collect();
+    let mut m = Model::new();
+    m.make("a");
+    for id in &ids {
+        m.make(id);
+        m.clock += 1000;
+        m.delete(id);
+    }
+    let mut b = Bench::new(m);
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    b.m.per_reply = 1;
+    b.r.need_gone(true);
+    b.run();
+    assert_eq!((b.r.counts().overruns, b.r.gone_state()), (1, Listing::Stale), "{:?}", b.r.faults());
+    assert_eq!(b.r.due(), Some(b.now + 1000), "the budget's wait, a walk owed");
+    // Over it again in a row: the wait doubles.
+    b.advance(1000);
+    assert_eq!(b.r.counts().overruns, 2);
+    assert_eq!(b.r.due(), Some(b.now + 2000), "the budget's wait, twice in a row");
+    b.r.need_gone(false);
+    assert_eq!(b.r.due(), None, "a walk let go owes no wait");
+}
+
+/// A connection's requests carry ids 1, 2, 3, … in the order sent, each
+/// once; a new connection's start at 1 again.
+#[test]
+fn a_connections_requests_are_numbered_in_order() {
+    use crate::pages::reader::Out;
+    let mut m = Model::new();
+    m.make("a");
+    let mut b = Bench::new(m);
+    let mut ids: Vec<(u64, u64)> = Vec::new();
+    for round in 0..2 {
+        for _ in 0..200 {
+            let Some(out) = b.r.next_out() else {
+                let Some((c, _)) = b.r.conn() else { break };
+                if !b.deliver(c) {
+                    break;
+                }
+                continue;
+            };
+            match out {
+                Out::Connect(c) => {
+                    let info = crate::pages::info::Info::check(&b.m.connect(c).unwrap(), &b.daemon).unwrap();
+                    b.open.insert(c);
+                    b.r.opened(c, info);
+                }
+                Out::Send { conn, id, method, params } => {
+                    ids.push((conn, id));
+                    b.m.take(conn, id, method, params);
+                }
+                Out::Close(c) => {
+                    b.open.remove(&c);
+                    b.m.close(c);
+                }
+            }
+        }
+        assert_eq!(b.r.index_state(), Listing::Settled, "round {round}");
+        if round == 0 {
+            let c = b.conn();
+            b.m.close(c);
+            b.r.closed(c, "gone".into());
+            // The lane's back-off; the loop above does the rest.
+            b.now += 1_000;
+            b.r.tick(b.now);
+        }
+    }
+    let conns: std::collections::BTreeSet<u64> = ids.iter().map(|(c, _)| *c).collect();
+    assert_eq!(conns.len(), 2, "{ids:?}");
+    for c in conns {
+        let of: Vec<u64> = ids.iter().filter(|(k, _)| *k == c).map(|(_, i)| *i).collect();
+        assert!(of.len() >= 3, "{of:?}");
+        assert_eq!(of, (1..=of.len() as u64).collect::<Vec<_>>(), "connection {c}");
+    }
+}
+
+/// A walk dropped while its request is out (a parked wait answered first
+/// with `reset`, rule 2's order, rule 7's start): its reply, when it
+/// comes, is no answer of the walk that follows, and is dropped unread.
+/// The deleted rows aren't taken while the index walks (rule 6).
+#[test]
+fn a_dropped_walks_reply_is_no_answer_of_the_next() {
+    let mut m = Model::new();
+    for id in ["a", "d"] {
+        m.make(id);
+    }
+    m.clock += 1000;
+    let d = m.delete("d");
+    let mut b = Bench::new(m);
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    b.m.resets = true;
+    b.r.need_gone(true);
+    b.flush();
+    assert_eq!(b.m.sent(b.conn()).last().copied(), Some("pages.gone"));
+    let c = b.conn();
+    assert!(b.deliver(c));
+    assert_eq!(b.delivered.last().map(|(_, m)| m.as_str()), Some("pages.wait"));
+    b.m.resets = false;
+    b.flush();
+    assert_eq!(b.m.sent(c).last().copied(), Some("pages.index"), "the index walked again");
+    let dropped = b.r.counts().dropped;
+    assert!(b.deliver(c));
+    assert_eq!(b.delivered.last().map(|(_, m)| m.as_str()), Some("pages.gone"));
+    assert_eq!(b.r.counts().dropped, dropped + 1, "the dropped walk's reply was read");
+    assert_eq!((b.r.gone_state(), b.r.gone().len()), (Listing::Stale, 0), "the deleted rows taken while the index walks");
+    b.run();
+    assert!(b.r.both_settled(), "{:?}", b.r.faults());
+    assert_eq!(b.r.gone().iter().map(|g| g.inc.clone()).collect::<Vec<_>>(), [d]);
+    assert_eq!(b.r.index().len(), 1);
+}
+
+/// The lane's back-off doubles while connects fail in a row, and while
+/// connections are lost in a row before the index settles: 1 s, then 2 s.
+#[test]
+fn the_lanes_back_off_grows_while_it_fails_in_a_row() {
+    use crate::pages::reader::Out;
+    // Two connects refused in a row.
+    let mut m = Model::new();
+    m.refuse_connect = Some("down".into());
+    let mut b = Bench::new(m);
+    b.flush();
+    assert_eq!(b.r.due(), Some(1000));
+    b.now = 1000;
+    b.r.tick(1000);
+    b.flush();
+    assert_eq!((b.m.connects, b.r.due()), (2, Some(3000)), "refused twice: 2 s");
+    // Two connections lost in a row before the index settled.
+    let mut m = Model::new();
+    m.make("a");
+    let mut b = Bench::new(m);
+    for (at, then) in [(0, 1000), (1000, 3000)] {
+        b.now = at;
+        b.r.tick(at);
+        let Some(Out::Connect(c)) = b.r.next_out() else { panic!("no connect at {at}") };
+        let info = crate::pages::info::Info::check(&b.m.connect(c).unwrap(), &b.daemon).unwrap();
+        b.r.opened(c, info);
+        b.m.close(c);
+        b.r.closed(c, "dropped".into());
+        assert_eq!(b.r.due(), Some(then), "lost at {at}");
+        while b.r.next_out().is_some() {}
+    }
+}
+
+/// An act whose connection ends before its answer is answered `Lost`, and
+/// never sent again by itself (rule 10).
+#[test]
+fn an_act_whose_connection_ends_is_lost_and_not_sent_again() {
+    let mut m = Model::new();
+    let inc = m.make("a");
+    let mut b = Bench::new(m);
+    b.run();
+    let n = b.r.act(Act::Trash, &inc).unwrap();
+    b.flush();
+    let c = b.conn();
+    assert_eq!(b.m.sent(c).last().copied(), Some("pages.trash"));
+    b.m.close(c);
+    b.open.remove(&c);
+    b.r.closed(c, "dropped".into());
+    let got = b.r.answers();
+    assert!(matches!(got.as_slice(), [(k, ActAnswer::Lost)] if *k == n), "{got:?}");
+    b.advance(1_000);
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(b.m.count("pages.trash"), 1, "sent again by itself");
+    assert!(b.r.answers().is_empty());
+}
+
+/// The faults the lane made are kept, the last 32, oldest first.
+#[test]
+fn the_lanes_faults_are_kept_the_last_32() {
+    let mut m = Model::new();
+    m.make("a");
+    for k in 0..40 {
+        m.tamper_index.push_back(Box::new(move |v: &mut serde_json::Value| v["next"] = json!(format!("z{k:02}"))));
+    }
+    let mut b = Bench::new(m);
+    b.run_for(1_500_000);
+    assert_eq!(b.r.counts().faults, 40);
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    let f = b.r.faults();
+    assert_eq!(f.len(), 32);
+    assert!(f[0].contains("next z08 "), "{}", f[0]);
+    assert!(f[31].contains("next z39 "), "{}", f[31]);
+}
+
+/// A reply's line is held to `info`'s limit to the byte by the reader too
+/// (its length, newline in it): the limit taken, one byte over the lane's
+/// fault.
+#[test]
+fn the_reader_holds_a_reply_to_the_limit_to_the_byte() {
+    use crate::pages::reader::LaneError;
+    let mut m = Model::new();
+    m.make("a");
+    let mut b = Bench::new(m);
+    b.run();
+    let max = b.m.limit;
+    for (over, faults) in [(0, 0), (1, 1)] {
+        let c = b.conn();
+        b.m.time_out(c);
+        let line = b.m.answer(c).expect("the parked wait");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let answer = match v.get("error") {
+            Some(e) => Err(LaneError::of(e)),
+            None => Ok(v["result"].clone()),
+        };
+        b.r.reply(c, v["id"].as_u64().unwrap(), max + 1 + over, answer);
+        assert_eq!(b.r.counts().faults, faults, "{} bytes over: {:?}", over, b.r.faults());
+        b.flush();
+    }
+    assert!(b.r.faults()[0].contains(&format!("over the {max} info allows")), "{:?}", b.r.faults());
+}
+
+/// Each act's answer, typed (rule 10): a trash done is done, not removed;
+/// `overloaded` is "later" only when it says when, else a failure.
+#[test]
+fn an_acts_answer_is_typed_by_what_it_says() {
+    let mut m = Model::new();
+    let a = m.make("a");
+    m.make("b");
+    let mut b = Bench::new(m);
+    b.run();
+    let r = |code: &'static str, in_ms: Option<u64>| Refuse { code, message: "busy".into(), committed: false, in_ms };
+    b.m.refuse.entry(a.clone()).or_default().push_back(r("overloaded", Some(250)));
+    assert!(matches!(answered(&mut b, Act::Trash, &a), ActAnswer::Later { in_ms: 250, .. }));
+    b.m.refuse.entry(a.clone()).or_default().push_back(r("overloaded", None));
+    let got = answered(&mut b, Act::Trash, &a);
+    assert!(matches!(&got, ActAnswer::Failed { code, .. } if code == "overloaded"), "{got:?}");
+    let got = answered(&mut b, Act::Trash, &a);
+    assert!(matches!(got, ActAnswer::Done(_)), "{got:?}");
+}
+
+/// A trash answered `not_found` while the deleted rows walk makes the
+/// index stale, not the deleted rows' walk again (each list's own).
+#[test]
+fn not_found_makes_its_own_list_stale_whichever_walks() {
+    let mut m = Model::new();
+    let a = m.make("a");
+    for id in ["d1", "d2", "d3"] {
+        m.make(id);
+        m.clock += 1000;
+        m.delete(id);
+    }
+    let mut b = Bench::new(m);
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    b.m.per_reply = 1;
+    b.r.need_gone(true);
+    until(&mut b, "pages.gone");
+    let n = b.r.act(Act::Trash, &a).unwrap();
+    b.m.refuse.entry(a.clone()).or_default().push_back(Refuse {
+        code: "not_found",
+        message: "no live page".into(),
+        committed: false,
+        in_ms: None,
+    });
+    until(&mut b, "pages.trash");
+    let got = b.r.answers();
+    assert!(matches!(got.as_slice(), [(k, ActAnswer::NotFound(_))] if *k == n), "{got:?}");
+    assert_eq!(b.r.gone_state(), Listing::Stale, "the deleted rows' walk is under way");
+    assert_eq!(b.r.index_state(), Listing::Stale, "the index wasn't made stale");
+    let gw = b.r.counts().gone_walks;
+    b.run();
+    assert!(b.r.both_settled(), "{:?}", b.r.faults());
+    assert_eq!(b.r.counts().gone_walks, gw, "the deleted rows walked again");
+}
+
+/// A parked wait that answers nothing while the index walks (rule 2's
+/// order) doesn't settle the index: the walk does, and its own wait.
+#[test]
+fn an_empty_wait_during_a_walk_settles_nothing() {
+    let mut m = Model::new();
+    let a = m.make("a");
+    m.make("b");
+    let mut b = Bench::new(m);
+    b.run();
+    // The index made stale by an act's `not_found`, its parked wait out.
+    b.m.refuse.entry(a.clone()).or_default().push_back(Refuse {
+        code: "not_found",
+        message: "no live page".into(),
+        committed: false,
+        in_ms: None,
+    });
+    b.r.act(Act::Trash, &a).unwrap();
+    b.flush();
+    let c = b.conn();
+    let last = |b: &Bench| b.delivered.last().unwrap().1.clone();
+    // The parked wait (empty), then the act: the index stale, its walk
+    // begun behind a new parked wait.
+    b.m.time_out(c);
+    assert!(b.deliver(c));
+    assert_eq!(last(&b), "pages.wait");
+    b.flush();
+    assert!(b.deliver(c));
+    assert_eq!(last(&b), "pages.trash");
+    b.flush();
+    assert_eq!(b.r.index_state(), Listing::Stale);
+    assert_eq!(b.m.sent(c).last().copied(), Some("pages.index"), "no walk begun");
+    // That wait answers first, empty, while the index walks.
+    b.m.time_out(c);
+    assert!(b.deliver(c));
+    assert_eq!(last(&b), "pages.wait");
+    assert_eq!(b.r.index_state(), Listing::Stale, "settled by a wait while the index walks");
+    assert!(!b.r.both_settled());
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+}
+
+/// Trash is offered on a held row that is live or damaged, by its own
+/// `inc`, while there is a connection: never on an unsupported row (its
+/// `inc` named or not), a row the index doesn't hold as it is, or with no
+/// connection (rule 10).
+#[test]
+fn trash_is_offered_on_a_live_or_damaged_row_of_the_lane_now() {
+    let mut m = Model::new();
+    m.make("a");
+    let dmg = m.make("d");
+    m.unsupported("u");
+    m.pages.get_mut("d").unwrap().state = "damaged";
+    m.pages.get_mut("u").unwrap().inc = Some("pg-0000000000000000000000ff".into());
+    let mut b = Bench::new(m);
+    b.run();
+    let row = |b: &Bench, id: &str| b.r.index().iter().find(|r| r.id == id).cloned().unwrap();
+    assert_eq!(b.r.acts_for(&row(&b, "a")), [Act::Trash]);
+    assert_eq!(b.r.acts_for(&row(&b, "d")), [Act::Trash]);
+    assert_eq!(b.r.offers(&dmg), [Act::Trash]);
+    let u = row(&b, "u");
+    assert_eq!((u.state.as_str(), u.inc.is_some()), ("unsupported", true));
+    assert!(b.r.acts_for(&u).is_empty(), "trash offered on an unsupported row");
+    let mut other = row(&b, "a");
+    other.id = "z".into();
+    assert!(b.r.acts_for(&other).is_empty(), "trash offered on a row the index doesn't hold");
+    let c = b.conn();
+    b.m.close(c);
+    b.r.closed(c, "dropped".into());
+    assert!(b.r.acts_for(&row(&b, "a")).is_empty(), "trash offered with no connection");
+}
+
+/// The deleted rows let go (rule 6): what was held is dropped and stale,
+/// and a walk of them under way is dropped; an index walk under way isn't.
+#[test]
+fn the_deleted_rows_let_go_drop_their_own_walk_only() {
+    let mut m = Model::new();
+    m.make("a");
+    m.make("b");
+    for id in ["d1", "d2"] {
+        m.make(id);
+        m.clock += 1000;
+        m.delete(id);
+    }
+    let mut b = Bench::new(m);
+    b.r.need_gone(true);
+    b.run();
+    assert!(b.r.both_settled());
+    assert_eq!(b.r.gone().len(), 2);
+    b.r.need_gone(false);
+    assert_eq!((b.r.gone().len(), b.r.gone_state()), (0, Listing::Stale));
+    // An index walk under way, the deleted rows let go: the walk goes on.
+    b.m.per_reply = 1;
+    b.m.edit("a");
+    b.r.need_gone(true);
+    until(&mut b, "pages.wait");
+    until(&mut b, "pages.index");
+    assert_eq!(b.r.index_state(), Listing::Stale, "the index walk is under way");
+    b.r.need_gone(false);
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled, "{:?}", b.r.faults());
+    assert_eq!(b.r.counts().dropped, 0, "the index walk was dropped");
+    // A walk of the deleted rows under way, let go: dropped, its reply
+    // dropped unread.
+    b.r.need_gone(true);
+    until(&mut b, "pages.gone");
+    assert_eq!(b.r.gone_state(), Listing::Stale, "the deleted rows' walk is under way");
+    b.flush();
+    b.r.need_gone(false);
+    b.run();
+    assert_eq!(b.r.counts().dropped, 1, "the deleted rows' reply was read");
+    assert_eq!((b.r.gone().len(), b.r.gone_state()), (0, Listing::Stale));
+}
+
+/// Each act asked has a number of its own, in order: its answer is told
+/// apart from another's by it.
+#[test]
+fn each_act_has_its_own_number() {
+    let mut m = Model::new();
+    let a = m.make("a");
+    let bb = m.make("b");
+    let mut b = Bench::new(m);
+    b.run();
+    let n1 = b.r.act(Act::Trash, &a).unwrap();
+    let n2 = b.r.act(Act::Trash, &bb).unwrap();
+    assert_eq!((n1, n2), (1, 2));
+    until(&mut b, "pages.trash");
+    until(&mut b, "pages.trash");
+    let got: Vec<u64> = b.r.answers().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(got, [1, 2]);
+}
