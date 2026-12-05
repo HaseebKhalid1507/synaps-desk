@@ -403,6 +403,9 @@ pub struct UsageSnapshot {
     /// When the provider's answer was received, epoch ms: authoritative
     /// for staleness.
     pub observed_at: u64,
+    /// The provider's plan name (`pro`, `max`), when it gives one.
+    #[serde(default)]
+    pub plan: Option<String>,
     /// The provider says the account is used up.
     #[serde(default)]
     pub limit_reached: Option<bool>,
@@ -429,6 +432,34 @@ pub struct UsageWindow {
     pub reset_at: Option<u64>,
     #[serde(default)]
     pub limit_reached: Option<bool>,
+    /// The provider's own words about this limit (Anthropic `limits[]`):
+    /// display only, never capacity.
+    #[serde(default)]
+    pub limit_status: Option<LimitStatus>,
+}
+
+/// A provider's own words about one limit (SynapsCLI `usage::LimitStatus`,
+/// in part: its `name` is not decoded).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct LimitStatus {
+    #[serde(default)]
+    pub severity: Option<Severity>,
+    /// This limit is the one that binds (at any level: not a sign it is
+    /// used up).
+    #[serde(default)]
+    pub active: Option<bool>,
+}
+
+/// A limit's severity, in the provider's vocabulary (lowercased by the
+/// broker); a word this build does not know is `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Normal,
+    Warning,
+    Critical,
+    #[serde(other)]
+    Other,
 }
 
 /// What a window applies to.
