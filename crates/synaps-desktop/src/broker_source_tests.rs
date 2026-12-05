@@ -16,7 +16,7 @@ use synaps_client::broker::fake::{self, FakeBroker, Reply};
 use synaps_client::protocol::{DaemonFrame, decode_frame};
 
 use super::*;
-use crate::accounts::{Cell, NONE, Table, Tone};
+use crate::accounts::{AccountKey, NONE, Table, Tone};
 
 const AVANTE: &str = include_str!("../../synaps-client/tests/fixtures/auth_state_avante.json");
 
@@ -64,8 +64,33 @@ fn table(got: &SourceRead) -> Table {
     Table::build(&report(), 0, &readings, true, Some(&got.provenance))
 }
 
+/// Each login's left by the table's columns, in the report's order:
+/// `75 %`, `— why`, or empty where it has no such window; a login not
+/// read, `— why` in every column.
 fn lefts(t: &Table) -> Vec<Vec<String>> {
-    t.rows.iter().map(|r| r.left.iter().map(|c| c.text.clone()).collect()).collect()
+    report()
+        .accounts
+        .iter()
+        .map(|a| {
+            let l = t.logins.iter().find(|l| l.key == AccountKey::of(a)).expect("every account a login");
+            if l.wins.is_empty() {
+                return vec![format!("{NONE} {}", l.why.as_deref().unwrap_or_default()); t.columns.len().max(1)];
+            }
+            t.columns
+                .iter()
+                .map(|c| match l.wins.iter().find(|w| &w.label == c) {
+                    None => String::new(),
+                    Some(w) if w.left.is_some() => format!("{} %", w.figure),
+                    Some(w) => format!("{NONE} {}", w.why.as_deref().unwrap_or_default()).trim_end().to_string(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// What the source said of itself.
+fn said(t: &Table) -> Vec<String> {
+    t.source.iter().map(|c| c.text.clone()).collect()
 }
 
 /// Everything the block shows, and everything the read and the source
@@ -91,9 +116,10 @@ fn avantes_broker_fills_every_account_and_lists_the_keys() {
     let s = source(&fake.url(), &d);
     let got = read(&s);
     let t = table(&got);
-    assert_eq!(t.windows, ["7d", "7d fable"]);
+    assert_eq!(t.columns, ["7d", "7d fable"]);
     assert_eq!(lefts(&t), [vec!["100 %", "100 %"], vec!["75 %", "90 %"], vec!["0 %", ""]]);
-    assert_eq!(t.rows[2].left[0], Cell { text: "0 %".into(), tone: Tone::Err }, "Codex: the provider says used up");
+    let codex = t.logins.iter().find(|l| l.key.provider == "openai-codex").unwrap();
+    assert_eq!((codex.wins[0].figure.as_str(), codex.wins[0].tone), ("0", Tone::Err), "Codex: the provider says used up");
     let keys: Vec<(&str, &str)> = t.keys.iter().map(|k| (k.name.as_str(), k.kind)).collect();
     assert_eq!(
         keys,
@@ -106,7 +132,7 @@ fn avantes_broker_fills_every_account_and_lists_the_keys() {
         ]
     );
     assert_eq!(
-        t.notes,
+        said(&t),
         [
             format!("Usage windows from the auth broker at {} (the desk's setting).", fake.addr),
             "19 more providers at the broker have no credential (not shown).".to_string()
@@ -172,7 +198,7 @@ fn each_failure_reads_in_fixed_words() {
         let got = read(&s);
         let t = table(&got);
         assert_eq!(lefts(&t), vec![vec![cell.to_string()]; 3], "{code}");
-        assert_eq!(t.notes, [format!("Usage windows: the auth broker at {} (the desk's setting): {line}.", fake.addr)]);
+        assert_eq!(said(&t), [format!("Usage windows: the auth broker at {} (the desk's setting): {line}.", fake.addr)]);
         assert!(t.keys.is_empty(), "the list unread: no keys said");
         assert_eq!(fake.requests().len(), 1, "the list failed: no snapshot asked");
         let all = shown(&s, &got);
@@ -254,8 +280,8 @@ fn a_window_with_no_percent_or_label_reads_from_the_data() {
     let fake = FakeBroker::start(fake::avante(TOKEN, snaps));
     let d = dir("labels");
     let t = table(&read(&source(&fake.url(), &d)));
-    assert_eq!(t.windows, ["7d", "5h00m", "7d fable"]);
-    assert_eq!(lefts(&t)[0], ["— not given", "100 %", ""]);
+    assert_eq!(t.columns, ["5h00m", "7d", "7d fable"], "the account's by length, then the model's");
+    assert_eq!(lefts(&t)[0], ["100 %", "— not given", ""]);
 }
 
 /// No broker anywhere: said, and every cell unknown; nothing asked.
@@ -266,13 +292,13 @@ fn no_broker_is_said() {
     let got = read(&s);
     let t = table(&got);
     assert_eq!(lefts(&t), vec![vec!["— no broker".to_string()]; 3]);
-    assert!(t.notes[0].starts_with("Usage windows: no auth broker found"), "{:?}", t.notes);
+    assert!(said(&t)[0].starts_with("Usage windows: no auth broker found"), "{:?}", said(&t));
     // The synaps config's broker, named by how it was found; the token it
     // keeps is not shown.
     let fake = FakeBroker::start(fake::avante(TOKEN, fake::snapshots()));
     std::fs::write(d.join("config"), format!("auth.remote_endpoint = {}\nauth.machine_token = {TOKEN}\n", fake.url())).unwrap();
     let got = read(&s);
-    assert_eq!(table(&got).notes[0], format!("Usage windows from the auth broker at {} (the synaps config).", fake.addr));
+    assert_eq!(said(&table(&got))[0], format!("Usage windows from the auth broker at {} (the synaps config).", fake.addr));
     clean(&shown(&s, &got));
 }
 

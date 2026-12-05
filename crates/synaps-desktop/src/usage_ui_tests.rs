@@ -199,17 +199,20 @@ fn fold_all_then_open_all(cx: &mut TestAppContext) {
     assert_eq!(at, 0., "back at the top");
 }
 
-/// Accounts folded is a line a login, as the table has them, and the
-/// API keys.
+/// Accounts folded is a line a login, as the table has them (with the
+/// strip over them, when a reset is known), and the API keys.
 #[gpui_kit::test]
 fn accounts_fold_to_a_line_a_login(cx: &mut TestAppContext) {
     let pg = usage(cx, "ledger-accounts", 760.);
     let w = pg.w;
     assert_eq!(state(cx, w, Band::Accounts), Some("folded"));
-    let lines = pg.view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| crate::accounts_view::folded(t))).expect("the table");
+    let lines = pg
+        .view
+        .read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.logins.iter().map(|l| l.tail.text.clone()).collect::<Vec<_>>()))
+        .expect("the table");
     assert!(!lines.is_empty());
     for (i, l) in lines.iter().enumerate() {
-        assert!(seen(cx, w, &format!("usage-account-line {i} {}", l.what)).is_some(), "login {i}: {}", l.what);
+        assert!(seen(cx, w, &format!("usage-account-line {i} {l}")).is_some(), "login {i}: {l}");
     }
     assert!(seen(cx, w, "usage-accounts").is_none(), "folded: the table is not built");
     click(cx, w, "usage-fold accounts");
@@ -273,9 +276,12 @@ fn a_failed_refresh_is_said_folded(cx: &mut TestAppContext) {
     let (table, error) = pg.view.read_with(cx, |v, _| (v.accounts.table.is_some(), v.accounts.error.clone()));
     assert!(table && error.is_some(), "the last table kept, the failure known: {error:?}");
     assert!(seen(cx, w, "usage-accounts-failed").is_some(), "folded by the width: said");
-    let lines = pg.view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| crate::accounts_view::folded(t))).expect("the table");
+    let lines = pg
+        .view
+        .read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.logins.iter().map(|l| l.tail.text.clone()).collect::<Vec<_>>()))
+        .expect("the table");
     for (i, l) in lines.iter().enumerate() {
-        assert!(seen(cx, w, &format!("usage-account-line {i} {}", l.what)).is_some(), "then the logins as last read: {i}");
+        assert!(seen(cx, w, &format!("usage-account-line {i} {l}")).is_some(), "then the logins as last read: {i}");
     }
     pane_at(cx, &pg, 1640.);
     assert_eq!(state(cx, w, Band::Accounts), Some("open"));

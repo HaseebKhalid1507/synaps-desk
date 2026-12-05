@@ -7,15 +7,13 @@
 use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
-use synaps_client::protocol::{DaemonFrame, decode_frame};
 use synaps_client::{AuthStateError, Event};
 
+use super::usage_ui_tests::seen;
 use super::*;
-use crate::accounts_view::{COLUMNS, KEY_COLUMNS, LINE, PICK_COLUMNS, key_texts, pick_texts, row_texts, table_text};
+use crate::accounts_fixtures::{self as fx, Broker, Canned, EST, Set};
 use crate::app::AppView;
 use crate::tabs::Kind;
-
-const FULL: &str = include_str!("../../synaps-client/tests/fixtures/auth_state_full.json");
 
 /// The demo window, its synthetic transport answering (the kit's client
 /// reaches no daemon).
@@ -66,7 +64,7 @@ fn usage_asks_as_it_opens_and_each_minute_it_stays(cx: &mut TestAppContext) {
     assert_eq!((asks(cx, &view), polling(cx, &view)), (0, false), "Usage never opened: never asked, no timer");
     open_usage(cx, w, &view);
     assert_eq!((asks(cx, &view), polling(cx, &view)), (1, true), "asked as it opens; the minute's timer armed");
-    let rows = view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.rows.len()));
+    let rows = view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.logins.len()));
     assert_eq!(rows, Some(3), "the synthetic daemon's three accounts");
     assert!(!view.read_with(cx, |v, _| v.accounts.asking), "answered");
     wait(cx, w, &view, 59_000);
@@ -335,11 +333,15 @@ mod socket {
         if let Some(t) = &v.accounts.table {
             out.extend(t.notes.iter().cloned());
             out.extend(t.left_note.iter().cloned());
-            for r in &t.rows {
-                out.extend(row_texts(r));
-                out.extend(r.left.iter().map(|c| c.text.clone()));
+            out.extend(t.source.iter().map(|c| c.text.clone()));
+            for l in &t.logins {
+                out.extend(l.meta.iter().map(|c| c.text.clone()));
+                out.extend(l.lines.iter().flat_map(|x| [x.text.clone(), x.more.clone()]));
+                out.push(l.tail.text.clone());
+                out.extend(l.why.iter().cloned());
+                out.extend(l.wins.iter().flat_map(|w| [w.figure.clone(), w.resets.text(), w.words.what.clone()]));
             }
-            out.extend(t.picks.iter().flat_map(pick_texts));
+            out.extend(t.picks.iter().flat_map(|p| [p.model.clone(), p.what.text.clone(), p.age.clone()]));
         }
         out.extend(v.model.lives.iter().filter_map(|l| l.last_error.clone()));
         out.extend(v.usage.error.iter().cloned());
@@ -414,21 +416,13 @@ mod socket {
         drawn.extend(view.read_with(cx, |v, _| shown(v)));
         wait(cx, w, &view, 60_000);
         take(cx, w, &view, &events, &mut seen, "the report", |v| !v.accounts.asking);
-        let rows = view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.rows.len()));
+        let rows = view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.logins.len()));
         assert_eq!((rows, error(cx)), (Some(3), None), "the next ask gets the table");
         assert!(VisualTestContext::from_window(w, cx).debug_bounds("usage-accounts").is_some());
         drawn.extend(view.read_with(cx, |v, _| shown(v)));
         for s in seen.iter().chain(&drawn) {
             assert!(!s.contains("SENTINEL"), "the daemon's words got through: {s}");
         }
-    }
-}
-
-/// The full failure fixture as a reply.
-fn full() -> Event {
-    match decode_frame(FULL.trim()).unwrap() {
-        DaemonFrame::AuthState { report, rejected } => Event::AuthState { report, rejected },
-        other => panic!("{other:?}"),
     }
 }
 
@@ -456,94 +450,314 @@ fn bounds_of(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Bounds<P
     VisualTestContext::from_window(w, cx).debug_bounds(key).unwrap_or_else(|| panic!("{sel} is not drawn"))
 }
 
-/// The lines `text` wraps to in a mono 13 cell `width` px wide, shaped as
-/// GPUI's text element shapes it (`shape_text` at that wrap width).
-fn lines(cx: &mut TestAppContext, w: AnyWindowHandle, text: &str, width: f32) -> usize {
-    cx.update_window(w, |_, window, _| {
-        let run = gpui_kit::TextRun {
-            len: text.len(),
-            font: gpui_kit::font(crate::fonts::MONO),
-            color: gpui_kit::black(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = window.text_system().shape_text(text.to_string().into(), px(13.), &[run], Some(px(width)), None).expect("shaped");
-        shaped.iter().map(|l| l.wrap_boundaries().len() + 1).sum()
-    })
-    .expect("the window")
+/// The mock's logins (`set`) landed as the daemon and the broker say them
+/// at 11:37 (EST), Usage open on them; the minute's ask stopped, so what
+/// lands next is the test's.
+fn landed(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, set: Set, broker: Broker) {
+    // The sessions at rest first, and drawn so: Live now heads the page, and
+    // a Live band that shrank on a later draw would move the band under the
+    // pointer.
+    view.update(cx, |v, cx| {
+        v.model.sessions.clear();
+        v.model.view_dirty = true;
+        v.views_changed(cx);
+    });
+    settle(cx, w, 8);
+    view.update(cx, |v, cx| {
+        v.accounts_poll = None;
+        v.accounts.zone = EST;
+        v.accounts.source = Some(std::sync::Arc::new(Canned { set, broker, reads: 0 }));
+        v.accounts.read_at = None;
+        v.accounts.asking = true;
+        v.apply_batch(vec![Event::AuthState { report: Box::new(fx::report(set)), rejected: 0 }], cx);
+    });
+    settle(cx, w, 8);
+    let read = view.read_with(cx, |v, _| v.accounts.table.as_ref().map(|t| t.logins.len()));
+    assert_eq!(read, Some(if set == Set::Every { 8 } else { 3 }), "the fixture's logins");
+    assert!(view.read_with(cx, |v, _| v.accounts.provenance.is_some()), "and the broker's read landed");
+    // The page scrolled to the band (Live now and Budget are over it).
+    let band = ["open", "folded"].into_iter().find_map(|s| seen(cx, w, &format!("usage-band accounts {s}"))).expect("Accounts drawn");
+    let head = seen(cx, w, "usage-header").expect("the header");
+    view.update(cx, |v, cx| {
+        let y = v.usage.scroll.offset().y - (band.origin.y - (head.origin.y + head.size.height));
+        v.usage.scroll.set_offset(gpui_kit::point(px(0.), y.min(px(0.))));
+        v.views_changed(cx);
+    });
+    settle(cx, w, 8);
+    let band = ["open", "folded"].into_iter().find_map(|s| seen(cx, w, &format!("usage-band accounts {s}"))).unwrap();
+    assert!(band.origin.y + px(0.5) >= head.origin.y + head.size.height, "the band's top on screen: {band:?} under {head:?}");
 }
 
-/// Shady #136 P2-B: the full failure fixture (a held refresh with its
-/// HTTP status, a failed read with its Retry-After, a model's cooldown, a
-/// pick whose token was not vended) in a split's pane (320 px), a narrow
-/// centre (480), 760 and 1640 px. Every cell is inside the pane, at least
-/// 64 px wide, and as tall as its whole text wraps to: nothing is cut. A
-/// table from 760 px; under it each account and pick is a stack of lines.
+/// What Usage's layer painted of Usage's since this was last asked (from
+/// now on, logged).
+fn painted(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+    view.update(cx, |v, _| v.fx.usage.log.borrow_mut().replace(Vec::new()).map_or(0, |l| l.len()))
+}
+
+/// The figures Usage's layer lit since this was last asked (from now on,
+/// logged).
+fn lights(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+    view.update(cx, |v, _| {
+        let mut log = v.fx.usage.log.borrow_mut();
+        let n = log.as_ref().map_or(0, |l| l.iter().map(|f| f.lights.len()).sum());
+        *log = Some(Vec::new());
+        n
+    })
+}
+
+/// The band at a split's pane (320 px), a narrow centre (480), 760, 1100
+/// and 1640 px, opened: every login (in full or as a line), every reset
+/// on the strip and its label, inside the pane.
 #[gpui_kit::test]
-fn every_account_cell_reads_whole_at_every_width(cx: &mut TestAppContext) {
+fn the_band_reads_inside_the_pane_at_every_width(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     motion_level(cx, &view, crate::motion::Level::Off);
     open_usage(cx, w, &view);
-    view.update(cx, |v, cx| {
-        v.accounts.asking = true;
-        v.apply_batch(vec![full()], cx);
-    });
-    settle(cx, w, 8);
-    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).expect("the full fixture's table");
-    let mut cells: Vec<(String, String)> = Vec::new();
-    for (i, r) in t.rows.iter().enumerate() {
-        cells.extend(COLUMNS.iter().zip(row_texts(r)).map(|(c, s)| (format!("acct {i} {c}"), s)));
-        cells.extend(r.left.iter().enumerate().map(|(j, c)| (format!("acct {i} left {j}"), c.text.clone())));
-    }
-    for (i, k) in t.picks.iter().enumerate() {
-        cells.extend(PICK_COLUMNS.iter().zip(pick_texts(k)).map(|(c, s)| (format!("pick {i} {c}"), s)));
-    }
-    for long in [
-        "refresh held: refresh_rejected 400",
-        "usage_rate_limited 429, retry 120s · 12s ago (last ok 6m ago)",
-        "1h00m left (anthropic_quota_exhausted); claude-fable-5 2h00m left",
-        "default, token not vended: refresh_transient 503, retry 30s",
-        "none: usage_read_failed (claude5 usage_rate_limited)",
-    ] {
-        assert!(cells.iter().any(|(_, s)| s == long), "{long} is a cell");
-    }
-    for pane in [320., 480., 760., 1640.] {
+    landed(cx, w, &view, Set::Every, Broker::Up);
+    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+    for pane in [320., 480., 760., 1100., 1640.] {
         let (got, win) = pane_at(cx, w, &view, pane);
         assert!((got - pane).abs() < 0.5, "Usage's pane at {pane} px: {got}");
         let (left, right) = (win - pane, win);
-        for (sel, s) in &cells {
+        let inside = |cx: &mut TestAppContext, sel: &str| {
             let b = bounds_of(cx, w, sel);
-            let (x, width, height) = (f32::from(b.origin.x), f32::from(b.size.width), f32::from(b.size.height));
+            let (x, width) = (f32::from(b.origin.x), f32::from(b.size.width));
             assert!(x >= left - 0.5 && x + width <= right + 0.5, "{pane} px: {sel} is outside the pane ({left}..{right}): {b:?}");
-            assert!(width >= 64., "{pane} px: {sel} is {width} px wide");
-            let n = lines(cx, w, s, width);
-            assert!(height + 0.5 >= n as f32 * LINE, "{pane} px: {sel} “{s}” wraps to {n} lines in {width} px, drawn {height} px tall");
-        }
-        // Each account and pick below the one before: a row is as tall as
-        // its tallest cell.
-        let span = |cx: &mut TestAppContext, pre: String| {
-            let mut ys = Vec::new();
-            for (sel, _) in cells.iter().filter(|(sel, _)| sel.starts_with(&pre)) {
-                let b = bounds_of(cx, w, sel);
-                ys.push((f32::from(b.origin.y), f32::from(b.origin.y + b.size.height)));
-            }
-            (ys.iter().map(|y| y.0).fold(f32::MAX, f32::min), ys.iter().map(|y| y.1).fold(0., f32::max))
         };
-        for (kind, n) in [("acct", t.rows.len()), ("pick", t.picks.len())] {
-            for i in 1..n {
-                let (above, below) = (span(cx, format!("{kind} {} ", i - 1)), span(cx, format!("{kind} {i} ")));
-                assert!(
-                    below.0 + 0.5 >= above.1,
-                    "{pane} px: {kind} {i} starts at {} over {kind} {} ending at {}",
-                    below.0,
-                    i - 1,
-                    above.1
-                );
+        let (full, _) = view.read_with(cx, |v, _| crate::accounts_model::split(&t.logins, &v.accounts.open, v.accounts.all));
+        for (i, l) in t.logins.iter().enumerate() {
+            match full.iter().position(|&f| f == i) {
+                Some(_) => inside(cx, &format!("acct-login {i} {}", l.who())),
+                None => inside(cx, &format!("usage-account-line {i} {}", l.tail.text)),
             }
         }
-        let block = f32::from(bounds_of(cx, w, "usage-accounts").size.width);
-        assert_eq!(table_text(block, t.windows.len().max(1)).is_some(), pane >= 760., "{pane} px: a table from 760 px, lines under it");
+        for (r, row) in t.strip.iter().enumerate() {
+            for (k, m) in row.marks.iter().enumerate() {
+                inside(cx, &format!("acct-mark {r} {k} {}", m.text));
+                if seen(cx, w, &format!("acct-mark-label {r} {k}")).is_some() {
+                    inside(cx, &format!("acct-mark-label {r} {k}"));
+                }
+            }
+        }
+    }
+}
+
+/// Countdowns ask for no frames: at rest Usage asks none, and the
+/// minute's report is one draw of the pane (the strip's labels placed
+/// again once, for the new table); nothing between.
+#[gpui_kit::test]
+fn a_minute_is_one_pane_draw_and_rest_asks_nothing(cx: &mut TestAppContext) {
+    for level in [crate::motion::Level::Full, crate::motion::Level::Reduced, crate::motion::Level::Off] {
+        let (w, view) = window(cx);
+        motion_level(cx, &view, level);
+        open_usage(cx, w, &view);
+        pane_at(cx, w, &view, 1640.);
+        landed(cx, w, &view, Set::Every, Broker::Up);
+        wait(cx, w, &view, 3_000);
+        let meters = |cx: &mut TestAppContext| {
+            view.read_with(cx, |v, _| {
+                (v.usage.pane_draws.get(), v.fx.usage.asked_frames.get(), v.accounts.settles.get(), v.fx.layer_paints.get())
+            })
+        };
+        lights(cx, &view);
+        let (d0, f0, s0, _) = meters(cx);
+        for _ in 0..59 {
+            wait(cx, w, &view, 1_000);
+        }
+        let (d, f, st, _) = meters(cx);
+        assert_eq!((d, f, st), (d0, f0, s0), "{level:?}: a minute at rest: no draw, no frame, no new labels");
+        assert_eq!(
+            painted(cx, &view),
+            0,
+            "{level:?}: nothing of Usage's on the layer (it may paint as the window draws the rail's minute)"
+        );
+        let first = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.accounts.table.as_ref().unwrap().strip[0].first.clone());
+        assert_eq!(first(cx), "first in 1h 12m");
+        view.update(cx, |v, cx| {
+            v.accounts.asking = true;
+            v.apply_batch(vec![Event::AuthState { report: Box::new(fx::report_at(Set::Every, 60_000)), rejected: 0 }], cx);
+        });
+        settle(cx, w, 8);
+        let (d1, f1, s1, _) = meters(cx);
+        assert_eq!(first(cx), "first in 1h 11m", "{level:?}: the minute's report moved the countdowns");
+        assert_eq!(d1 - d0, 1, "{level:?}: the minute is one pane draw");
+        assert_eq!(f1, f0, "{level:?}: no frame asked at the display's rate");
+        assert_eq!(s1 - s0, 1, "{level:?}: the labels placed once, for the new table");
+        assert_eq!(lights(cx, &view), 0, "{level:?}: nothing changed a figure: nothing lit");
+        for _ in 0..5 {
+            wait(cx, w, &view, 1_000);
+        }
+        let (d, f, st, _) = meters(cx);
+        assert_eq!((d, f, st, painted(cx, &view)), (d1, f1, s1, 0), "{level:?}: and at rest again");
+    }
+}
+
+/// Pointing at a reset lights its login (a bar at its left edge), at a
+/// login its resets: one draw of the pane, nothing on the layer; away,
+/// unlit. A reset of a login folded to a line opens it when clicked.
+#[gpui_kit::test]
+fn pointing_at_a_reset_lights_its_login(cx: &mut TestAppContext) {
+    use super::settings_continuity_tests::mouse;
+    let (w, view) = window(cx);
+    // Off: the scrollbar shows at once as the pointer comes (under Full it
+    // fades in, the pane's frames, not the light's).
+    motion_level(cx, &view, crate::motion::Level::Off);
+    open_usage(cx, w, &view);
+    pane_at(cx, w, &view, 1640.);
+    landed(cx, w, &view, Set::Every, Broker::Up);
+    wait(cx, w, &view, 3_000);
+    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+    let meters = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.usage.pane_draws.get(), v.fx.usage.asked_frames.get()));
+    assert!(seen(cx, w, "acct-lit").is_none(), "nothing lit");
+    lights(cx, &view);
+    // inference2's 5h reset, on the strip.
+    let k = t.strip[0].marks.iter().position(|m| m.text == "inference2").unwrap();
+    let mark = bounds_of(cx, w, &format!("acct-mark 0 {k} inference2"));
+    let (d0, f0) = meters(cx);
+    mouse(cx, w, mark.center(), false);
+    settle(cx, w, 8);
+    let i = t.logins.iter().position(|l| l.who() == "anthropic inference2").unwrap();
+    assert_eq!(view.read_with(cx, |v, _| v.accounts.lit.clone()), Some(t.logins[i].key.clone()));
+    let bar = bounds_of(cx, w, "acct-lit");
+    let block = bounds_of(cx, w, &format!("acct-login {i} anthropic inference2"));
+    assert!(
+        bar.origin.y >= block.origin.y - px(0.5) && bar.origin.x < block.origin.x,
+        "the bar at its login's left edge: {bar:?} {block:?}"
+    );
+    let (d1, f1) = meters(cx);
+    assert_eq!((d1 - d0, f1), (1, f0), "one pane draw, no frame asked");
+    assert_eq!(lights(cx, &view), 0, "nothing lit on the layer");
+    // Away from it, out of the pane: unlit, one draw.
+    mouse(cx, w, gpui_kit::point(px(4.), px(4.)), false);
+    settle(cx, w, 8);
+    assert!(view.read_with(cx, |v, _| v.accounts.lit.is_none()) && seen(cx, w, "acct-lit").is_none());
+    assert_eq!(meters(cx).0 - d1, 1);
+    // A login in full: its resets lit.
+    let b = bounds_of(cx, w, &format!("acct-login {i} anthropic inference2"));
+    mouse(cx, w, b.center(), false);
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| v.accounts.lit.clone()), Some(t.logins[i].key.clone()));
+    // anthropic default is a line (eight logins, it has nothing to say):
+    // its reset on the strip opens it.
+    let j = t.logins.iter().position(|l| l.who() == "anthropic default").unwrap();
+    assert!(seen(cx, w, &format!("acct-login {j} anthropic default")).is_none(), "a line");
+    let k = t.strip[0].marks.iter().position(|m| m.text == "anthropic default").unwrap();
+    super::settings_continuity_tests::click(cx, w, &format!("acct-mark 0 {k} anthropic default"));
+    assert!(seen(cx, w, &format!("acct-login {j} anthropic default")).is_some(), "opened from its reset");
+    // Its name folds it again.
+    super::settings_continuity_tests::click(cx, w, "acct-who anthropic default");
+    assert!(seen(cx, w, &format!("acct-login {j} anthropic default")).is_none(), "folded by its name");
+}
+
+/// Every state as the mock draws it: the figures of a login known, `—`
+/// for one not; the header's count; OPEN ALL over four logins; the broker
+/// down, every login a line, no strip, and the header says so.
+#[gpui_kit::test]
+fn every_state_is_said(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    motion_level(cx, &view, crate::motion::Level::Off);
+    open_usage(cx, w, &view);
+    pane_at(cx, w, &view, 1640.);
+    landed(cx, w, &view, Set::Every, Broker::Up);
+    for sel in [
+        "acct-fig anthropic inference2 7d=7",
+        "acct-fig openai-codex default 5h=0",
+        "acct-fig anthropic work 7d fable=0",
+        "acct-tally COOLING DOWN",
+        "acct-tally ON COURSE TO RUN OUT",
+        "acct-tally NOT READ",
+        "acct-open-all O P E N   A L L",
+        "acct-strip RESETS · NEXT 5 H",
+        "acct-strip RESETS · NEXT 7 D",
+        "acct-legend",
+        "acct-key 3",
+    ] {
+        assert!(seen(cx, w, sel).is_some(), "{sel}");
+    }
+    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+    for (i, l) in t.logins.iter().enumerate().skip(3) {
+        assert!(seen(cx, w, &format!("usage-account-line {i} {}", l.tail.text)).is_some(), "{}: a line", l.who());
+    }
+    super::settings_continuity_tests::click(cx, w, "acct-open-all O P E N   A L L");
+    assert!(seen(cx, w, "acct-fig anthropic default 5h=59").is_some(), "OPEN ALL: the quiet in full");
+    assert!(seen(cx, w, "acct-fig openai-codex team 5h=—").is_some(), "a percent not read: a dash");
+    assert!(seen(cx, w, "acct-open-all F O L D   T H E   Q U I E T").is_some());
+    // The broker down.
+    landed(cx, w, &view, Set::Every, Broker::Down);
+    assert!(seen(cx, w, "acct-tally BROKER NOT ANSWERING").is_some());
+    assert!(seen(cx, w, "acct-strip").is_none(), "no strip");
+    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+    for (i, l) in t.logins.iter().enumerate() {
+        assert!(l.tail.text.starts_with("— offline") || l.tail.text.starts_with("cooling"), "{}", l.tail.text);
+        assert!(seen(cx, w, &format!("usage-account-line {i} {}", l.tail.text)).is_some());
+    }
+}
+
+/// Haseeb: when each window resets is in its own row, for every window
+/// of every login, healthy or used up, with nothing pointed at or opened:
+/// the active login (the latest pick's), healthy and far from its limit,
+/// says `resets in 2d 13h · Mon 00:59` whether drawn in full (three
+/// logins) or folded to its line (eight; and the band folded under 900
+/// px). A window the broker gave no reset says `reset not given`.
+#[gpui_kit::test]
+fn a_healthy_active_login_shows_when_it_resets(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    motion_level(cx, &view, crate::motion::Level::Off);
+    open_usage(cx, w, &view);
+    for (set, pane) in [(Set::Avante, 1640.), (Set::Every, 1640.), (Set::Every, 760.), (Set::Every, 480.)] {
+        let (_, right) = pane_at(cx, w, &view, pane);
+        landed(cx, w, &view, set, Broker::Up);
+        let report = fx::report(set);
+        let active = report.selections.iter().filter(|s| s.chosen.is_some()).max_by_key(|s| s.at_ms).expect("a pick");
+        let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+        let l = t.logins.iter().find(|l| l.key.provider == active.provider && active.chosen.as_ref() == Some(&l.key.label)).unwrap();
+        assert_eq!((l.who().as_str(), l.state), ("anthropic default", crate::accounts_model::State::Ok), "{set:?}: healthy");
+        assert!(l.wins.iter().all(|x| !x.at_limit && x.left.is_some_and(|left| left > 50.)), "{set:?}: far from its limit");
+        assert!(
+            view.read_with(cx, |v, _| v.accounts.lit.is_none() && v.accounts.open.is_empty() && !v.accounts.all),
+            "nothing pointed at or opened"
+        );
+        let in_full = seen(cx, w, &format!("acct-login 0 {}", l.who())).is_some() || t.logins.len() <= 4;
+        for x in &l.wins {
+            let text = x.resets.text();
+            assert!(text.starts_with("resets in "), "{set:?} {}: {text}", x.label);
+            let b = bounds_of(cx, w, &format!("acct-reset {} {}={text}", l.who(), x.label));
+            assert!(f32::from(b.size.width) > 150. && f32::from(b.size.height) >= 15., "{pane} px: drawn whole: {b:?}");
+            assert!(f32::from(b.origin.x + b.size.width) <= right + 0.5, "{pane} px: inside the pane: {b:?}");
+        }
+        if set == Set::Avante {
+            assert!(in_full, "three logins: in full");
+            assert!(seen(cx, w, "acct-reset anthropic default 7d=resets in 2d 13h · Mon 00:59").is_some());
+        } else {
+            assert!(seen(cx, w, &format!("usage-account-line 4 {}", l.tail.text)).is_some(), "{pane} px: folded to its line");
+            assert!(seen(cx, w, "acct-reset anthropic default 5h=resets in 2h 14m · Fri 13:51").is_some());
+            assert!(seen(cx, w, "acct-reset openai-codex team 7d=reset not given").is_some(), "{pane} px: none given, said");
+        }
+        // Every window of every login, in its row.
+        for o in &t.logins {
+            for x in &o.wins {
+                let sel = format!("acct-reset {} {}={}", o.who(), x.label, x.resets.text());
+                assert!(seen(cx, w, &sel).is_some(), "{set:?} at {pane} px: {sel}");
+            }
+        }
+    }
+}
+
+/// Under 900 px the band arrives folded: its strip over a line a login.
+#[gpui_kit::test]
+fn under_900_the_band_arrives_folded_with_its_strip(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
+    settle(cx, w, 8);
+    pane_at(cx, w, &view, 760.);
+    landed(cx, w, &view, Set::Every, Broker::Up);
+    assert!(seen(cx, w, "usage-band accounts folded").is_some());
+    assert!(seen(cx, w, "usage-accounts-folded").is_some() && seen(cx, w, "acct-strip").is_some());
+    assert!(seen(cx, w, "acct-keys-line").is_some());
+    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+    for (i, l) in t.logins.iter().enumerate() {
+        assert!(seen(cx, w, &format!("usage-account-line {i} {}", l.tail.text)).is_some(), "{}", l.who());
     }
 }
 
@@ -589,9 +803,18 @@ fn the_broker_is_read_as_usage_opens_and_every_five_minutes_never_hidden(cx: &mu
     open_usage(cx, w, &view);
     assert_eq!(fake.requests().len(), 4, "as it opens: the list and three snapshots");
     let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
-    assert_eq!(t.windows, ["7d", "7d fable"]);
-    let lefts: Vec<Vec<&str>> = t.rows.iter().map(|r| r.left.iter().map(|c| c.text.as_str()).collect()).collect();
-    assert_eq!(lefts, [vec!["100 %", "100 %"], vec!["75 %", "90 %"], vec!["0 %", ""]]);
+    assert_eq!(t.columns, ["7d", "7d fable"]);
+    let mut lefts: Vec<(String, Vec<&str>)> =
+        t.logins.iter().map(|l| (l.who(), l.wins.iter().map(|w| w.figure.as_str()).collect())).collect();
+    lefts.sort();
+    assert_eq!(
+        lefts,
+        [
+            ("anthropic default".to_string(), vec!["100", "100"]),
+            ("anthropic work".to_string(), vec!["75", "90"]),
+            ("openai-codex default".to_string(), vec!["0"])
+        ]
+    );
     assert_eq!(t.keys.len(), 5, "four API keys and the local endpoint");
     let all = format!("{t:?}");
     for s in [crate::broker_source::tests::TOKEN].iter().chain(crate::broker_source::tests::IDENTITY.iter()) {
@@ -713,43 +936,4 @@ fn a_read_draws_the_usage_pane_and_builds_no_row(cx: &mut TestAppContext) {
         break;
     }
     assert!(checked, "measured inside one minute");
-}
-
-/// The broker's columns, a failure's words, and the providers with no
-/// quota read whole at a split's pane (320 px), a narrow centre (480),
-/// 760 and 1640 px: inside the pane, at least 64 px wide, as tall as their
-/// text wraps to.
-#[gpui_kit::test]
-fn broker_cells_read_whole_at_every_width(cx: &mut TestAppContext) {
-    use synaps_client::broker::fake::Reply;
-    let (w, view) = window(cx);
-    motion_level(cx, &view, crate::motion::Level::Off);
-    let _fake = broker_on(cx, &view, "widths", |r| {
-        r.target.contains("account=work").then(|| Reply::error(502, "usage: usage request failed: HTTP 500"))
-    });
-    open_usage(cx, w, &view);
-    let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
-    let mut cells: Vec<(String, String)> = Vec::new();
-    for (i, r) in t.rows.iter().enumerate() {
-        cells.extend(COLUMNS.iter().zip(row_texts(r)).map(|(c, s)| (format!("acct {i} {c}"), s)));
-        cells.extend(r.left.iter().enumerate().map(|(j, c)| (format!("acct {i} left {j}"), c.text.clone())));
-    }
-    for (i, k) in t.keys.iter().enumerate() {
-        cells.extend(KEY_COLUMNS.iter().zip(key_texts(k)).map(|(c, s)| (format!("key {i} {c}"), s)));
-    }
-    assert!(cells.iter().any(|(_, s)| s == "— provider failed"), "{cells:?}");
-    assert!(cells.iter().any(|(_, s)| s == "connected, no quota data"));
-    for pane in [320., 480., 760., 1640.] {
-        let (got, win) = pane_at(cx, w, &view, pane);
-        assert!((got - pane).abs() < 0.5, "Usage's pane at {pane} px: {got}");
-        let (left, right) = (win - pane, win);
-        for (sel, s) in cells.iter().filter(|(_, s)| !s.is_empty()) {
-            let b = bounds_of(cx, w, sel);
-            let (x, width, height) = (f32::from(b.origin.x), f32::from(b.size.width), f32::from(b.size.height));
-            assert!(x >= left - 0.5 && x + width <= right + 0.5, "{pane} px: {sel} is outside the pane ({left}..{right}): {b:?}");
-            assert!(width >= 64., "{pane} px: {sel} is {width} px wide");
-            let n = lines(cx, w, s, width);
-            assert!(height + 0.5 >= n as f32 * LINE, "{pane} px: {sel} “{s}” wraps to {n} lines in {width} px, drawn {height} px tall");
-        }
-    }
 }

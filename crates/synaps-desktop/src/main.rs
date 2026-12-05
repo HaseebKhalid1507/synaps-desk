@@ -43,6 +43,8 @@
 // (#102's, one copy of it), whose accounts the kit-input gates read
 // (settings-overhaul PLAN §3.4, `settings_editor_tests.rs`).
 mod accounts;
+#[cfg(test)]
+mod accounts_fixtures;
 mod accounts_view;
 mod agent_rail;
 mod agent_rail_view;
