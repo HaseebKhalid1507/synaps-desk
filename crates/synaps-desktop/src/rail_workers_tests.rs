@@ -335,6 +335,12 @@ fn running_workers_list_first_and_chain() {
     assert_eq!(g.iter().flat_map(|g| &g.entries).filter(|e| e.id == 1).count(), 1);
     assert_eq!(g.iter().flat_map(|g| &g.entries).filter(|e| e.id == 7).count(), 0);
     assert_eq!(groups(&l, &ended).iter().map(|g| g.sum.unreported).sum::<usize>(), 1);
+    // Stopped by a daemon reload: cancelled, and its carry is a completion
+    // (status `cancelled`): the run, once.
+    l.live(&frame("e-4", &data(4, "carried", "cancelled", 9., None, None)));
+    let reload = [Current { id: 4, name: "carried".into(), live: Liveness::Cancelled, secs: Some(9.), from: None, call: None }];
+    let g = groups(&l, &reload);
+    assert_eq!(g.iter().flat_map(|g| &g.entries).filter(|e| e.id == 4).count(), 1, "{g:#?}");
 }
 
 #[test]
