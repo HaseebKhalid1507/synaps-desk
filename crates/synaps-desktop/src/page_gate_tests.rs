@@ -1078,7 +1078,7 @@ fn rows(text: &str, drive: &str, names: &[&str], pops: Vec<Pop>) {
         }
         if let Some(d) = pop.draws {
             let h = &d.draw_duration_histogram;
-            if h.len() > 0 {
+            if !h.is_empty() {
                 println!(
                     "STEP2|{text}|{drive}|{name}|window_draw|{}|{:.4}|{:.4}|{:.4}",
                     h.len(),
@@ -1204,7 +1204,11 @@ fn step2_test_text(cx: &mut TestAppContext) {
 }
 
 /// Step 2's drives with the real Linux text system: the app's fonts
-/// shaped, their glyphs rasterized and painted.
+/// shaped, their glyphs rasterized and painted. It links the real platform,
+/// so, as find's stills, only with the `stills` feature:
+/// `cargo test -p synaps-desktop --release --features stills -- --ignored
+/// page_gate_tests::step2_real_text`.
+#[cfg(feature = "stills")]
 #[test]
 #[ignore]
 fn step2_real_text() {
