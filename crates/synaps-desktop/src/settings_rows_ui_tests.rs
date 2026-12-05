@@ -659,6 +659,47 @@ fn thumb(cx: &mut TestAppContext, pg: &Page) -> [f32; 4] {
     pg.view.read_with(cx, |v, _| v.bars.settings.thumbs().last().and_then(|t| t.2)).expect("a thumb painted")
 }
 
+/// Settings' thumb held and dragged, Motion Off: the bar takes each move
+/// in the capture phase (`scrollbar.rs`: no element's handler meets it)
+/// and no glide follows it to draw; the window hears each as it is
+/// dispatched, ahead of the bar (Shady #162 R3-P3-03).
+#[gpui_kit::test]
+#[cfg(unix)]
+fn a_thumb_drag_is_heard_before_the_bar_takes_it(cx: &mut TestAppContext) {
+    let pg = page(cx, "thumb-heard", NARROW);
+    changed(cx, &pg, |v| v.settings.more_open = true);
+    motion_level(cx, &pg.view, Level::Off);
+    settle(cx, pg.w, 8);
+    pg.view.update(cx, |v, _| v.fx.pin_clock());
+    let [x, y0, w, h] = thumb(cx, &pg);
+    let from = point(px(x + w / 2.), px(y0 + h / 2.));
+    button(cx, pg.w, from, true);
+    let top0 = top(cx, &pg);
+    for k in 1..=4 {
+        let t = pg.view.read_with(cx, |v, _| {
+            v.fx.set_clock(v.fx.clock() + std::time::Duration::from_secs(1));
+            v.fx.clock()
+        });
+        let at = point(from.x, px(y0 + h / 2. + 30. * k as f32));
+        cx.update(|cx| cx.set_global(crate::motion::Met(None)));
+        let view = pg.view.clone();
+        cx.update_window(pg.w, |_, window, cx| {
+            let ev = gpui_kit::MouseMoveEvent {
+                position: at,
+                pressed_button: Some(gpui_kit::MouseButton::Left),
+                modifiers: Modifiers::default(),
+            };
+            window.dispatch_event(PlatformInput::MouseMove(ev), cx);
+            assert_eq!(view.read(cx).fx.busy_at(), Some(t), "move {k}: heard as it is dispatched");
+            assert_eq!(cx.try_global::<crate::motion::Met>().copied(), Some(crate::motion::Met(None)), "move {k}: the bar took it");
+        })
+        .expect("the window");
+        cx.run_until_parked();
+    }
+    button(cx, pg.w, point(from.x, px(y0 + h / 2. + 120.)), false);
+    assert!(top(cx, &pg) > top0, "the thumb dragged the list");
+}
+
 /// The left button down or up at `at`.
 #[cfg(unix)]
 fn button(cx: &mut TestAppContext, w: AnyWindowHandle, at: gpui_kit::Point<Pixels>, down: bool) {

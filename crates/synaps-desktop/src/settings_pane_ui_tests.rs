@@ -219,6 +219,48 @@ fn input_over_a_view_pane_marks_the_window_active(cx: &mut TestAppContext) {
     assert_eq!(mark(cx), Some(t), "a key");
 }
 
+/// An IME's composition in Settings' find field (a view pane's), through
+/// the platform's input handler with no key event: each preedit, the
+/// commit and a cancel mark the window active as they land; the field
+/// redrawn alone (its caret's blink) does not (Shady #162 R3-P2-01, its
+/// view-pane case).
+#[gpui_kit::test]
+fn an_ime_composition_in_a_view_pane_marks_the_window_active(cx: &mut TestAppContext) {
+    let pg = super::settings_continuity_tests::page(cx, "pane-ime", (1440., 900.));
+    motion_level(cx, &pg.view, Level::Off);
+    pg.view.update(cx, |v, _| v.fx.pin_clock());
+    let step = |cx: &mut TestAppContext| {
+        pg.view.read_with(cx, |v, _| v.fx.set_clock(v.fx.clock() + Duration::from_secs(1)));
+        pg.view.read_with(cx, |v, _| v.fx.clock())
+    };
+    let mark = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.fx.busy_at());
+    let i = pg.view.read_with(cx, |v, _| v.settings_find.clone());
+    cx.update_window(pg.w, |_, window, cx| i.update(cx, |s, cx| s.focus(window, cx))).expect("the window");
+    settle(cx, pg.w, 8);
+    let bounds = i.read_with(cx, |s, _| s.text_bounds()).expect("the find field drawn");
+    let mut h = super::images_ui_tests::ime(cx, pg.w, &i, bounds);
+    for (k, text) in ["に", "にほ", "二ほ"].into_iter().enumerate() {
+        let t = step(cx);
+        h.replace_and_mark_text_in_range(None, text, None);
+        assert!(h.marked_text_range().is_some(), "preedit {k}: composing");
+        assert_eq!(mark(cx), Some(t), "preedit {k}: heard as it lands");
+    }
+    let t = step(cx);
+    h.replace_text_in_range(None, "日");
+    assert_eq!(h.marked_text_range(), None, "committed");
+    assert_eq!(mark(cx), Some(t), "the commit");
+    step(cx);
+    h.replace_and_mark_text_in_range(None, "a", None);
+    let t = step(cx);
+    h.replace_and_mark_text_in_range(None, "", None);
+    assert_eq!(h.marked_text_range(), None, "cancelled");
+    assert_eq!(mark(cx), Some(t), "the cancel");
+    step(cx);
+    i.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(mark(cx), Some(t), "a redraw alone: not");
+}
+
 fn click_at(cx: &mut TestAppContext, w: AnyWindowHandle, at: Point<Pixels>) {
     mouse(cx, w, at, false);
     let m = Modifiers::default();
