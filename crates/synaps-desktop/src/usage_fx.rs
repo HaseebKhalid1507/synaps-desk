@@ -215,6 +215,9 @@ pub(crate) struct UsageFx {
     /// What a figure showed when it was last drawn.
     seen: RefCell<HashMap<FigKey, SharedString>>,
     mode: Cell<Mode>,
+    /// The accounts' own (a read or report of them landed: their figures
+    /// only; the rest of the page as it is).
+    accounts: Cell<Mode>,
     /// Bands folded since the last draw: their line lit as it paints (from
     /// when, its τ); and the draw's own.
     lines: RefCell<Vec<(Band, Instant, Duration)>>,
@@ -248,6 +251,7 @@ impl Default for UsageFx {
             ords: RefCell::default(),
             seen: RefCell::default(),
             mode: Cell::new(Mode::Seed),
+            accounts: Cell::new(Mode::Seed),
             lines: RefCell::default(),
             lines_now: RefCell::default(),
             lights: RefCell::default(),
@@ -309,6 +313,7 @@ impl UsageFx {
                 _ => {}
             }
         }
+        self.accounts.set(Mode::Seed);
         *self.lines_now.borrow_mut() = std::mem::take(&mut *self.lines.borrow_mut());
         self.reading.set(match (self.reading.get(), full && loading) {
             (_, false) if !full => None,
@@ -317,6 +322,15 @@ impl UsageFx {
             (Some((began, None)), false) => Some((began, Some(now))),
             (r, false) => r,
         });
+    }
+
+    /// A read or a report of the accounts landed since the pane last drew
+    /// (at `now`): what differs of their figures is lit as a read's, on
+    /// `level`'s τ (Off: nothing).
+    pub(crate) fn accounts_landed(&self, now: Instant, level: Level) {
+        if level != Level::Off {
+            self.accounts.set(Mode::Change { at: now, tau: light_tau(level), ripple: level == Level::Full });
+        }
     }
 
     /// A band folded (`open`: opened) by hand: printed, or its line lit.
@@ -383,7 +397,11 @@ impl UsageFx {
         let key = FigKey { band, shut, ord };
         let was = self.seen.borrow_mut().insert(key, text.clone());
         let mut lights = self.lights.borrow_mut();
-        if let Mode::Change { at, tau, ripple } = self.mode.get()
+        let mode = match (band, self.accounts.get()) {
+            (Band::Accounts, m @ Mode::Change { .. }) => m,
+            _ => self.mode.get(),
+        };
+        if let Mode::Change { at, tau, ripple } = mode
             && let Some(was) = was.filter(|w| *w != text)
         {
             let delay = if ripple {

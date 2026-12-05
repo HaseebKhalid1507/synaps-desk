@@ -45,6 +45,7 @@
 mod accounts;
 #[cfg(test)]
 mod accounts_fixtures;
+mod accounts_model;
 mod accounts_view;
 mod agent_rail;
 mod agent_rail_view;

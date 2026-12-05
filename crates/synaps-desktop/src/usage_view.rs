@@ -428,6 +428,8 @@ impl Element for KeepTitle {
 /// and under 168 / 288 / 24; under 900 one column.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Lay {
+    /// The pane's width.
+    pub pane: f32,
     pub narrow: bool,
     pub side: f32,
     pub w: f32,
@@ -451,7 +453,7 @@ impl Lay {
             (200., 328., 32.)
         };
         let (top, bottom) = if narrow { (16., 24.) } else { (24., 32.) };
-        Lay { narrow, side, w, margin, aside, gap, top, bottom }
+        Lay { pane, narrow, side, w, margin, aside, gap, top, bottom }
     }
 
     /// The instrument's width: what the margin (and the aside) leave.
@@ -928,7 +930,13 @@ impl AppView {
             let (n, frame) = (self.usage.pane_draws.get(), self.fx.frames());
             crate::wakes::note(|| format!("USAGE PANE DRAWS (#{n}, in app frame {frame})"));
         }
-        self.fx.usage.pane_render(self.usage_landed(), self.usage.loading, self.fx.now(), self.fx.level());
+        // The comet runs while the store or the auth broker is read; a
+        // read or report of the accounts that landed since the last draw
+        // lights their figures that changed.
+        self.fx.usage.pane_render(self.usage_landed(), self.usage.loading || self.accounts.reading, self.fx.now(), self.fx.level());
+        if self.accounts.landed_since_drawn() {
+            self.fx.usage.accounts_landed(self.fx.now(), self.fx.level());
+        }
         let lay = Lay::of(pane);
         let left = ((pane - lay.w) / 2.).floor().max(0.);
         let header = self.usage_header(left, &lay, p, cx);
@@ -974,8 +982,9 @@ impl AppView {
                 out.push((Band::Budget, "B U D G E T", Ok(Parts { controls: None, note: None, body, aside: None })));
             }
         }
-        let accounts = if shut(Band::Accounts) { Err(self.accounts_folded(p)) } else { Ok(self.accounts_parts(lay, p)) };
-        out.push((Band::Accounts, "A C C O U N T S", accounts));
+        // Folded, Accounts keeps its margin and its strip over a line a
+        // login (`band` draws its title folded).
+        out.push((Band::Accounts, "A C C O U N T S", Ok(self.accounts_parts(shut(Band::Accounts), lay, p, cx))));
         out.push((Band::Live, "L I V E   N O W", Ok(self.live_parts(lay, p))));
         let Some(b) = board else { return out };
         let range = b.range.label();
@@ -1035,7 +1044,7 @@ impl AppView {
         if id != Band::Live {
             self.usage.band_draws.set(self.usage.band_draws.get() + 1);
         }
-        let shut = parts.is_err();
+        let shut = parts.is_err() || (id == Band::Accounts && self.panels.usage_folds.shut(id, lay.narrow));
         let state = if shut { "folded" } else { "open" };
         let head = self.band_title(id, title, shut, lay, p, cx);
         // Where it paints, for Usage's effects (its title row ends a line
@@ -1315,60 +1324,19 @@ impl AppView {
 
     // ── the bands ──────────────────────────────────────────────────────
 
-    fn accounts_parts(&self, lay: &Lay, p: &Palette) -> Parts {
+    /// Accounts, open or folded (`shut`): its counts in the margin, and
+    /// the strip over the logins (in full, or a line each).
+    fn accounts_parts(&self, shut: bool, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {
         Parts {
-            controls: None,
+            controls: self.accounts_controls(shut, lay.narrow, p, cx),
             note: Some(
-                "What is left in each window, from the daemon's auth broker. A dash is a window that was not read, not an empty one."
+                "What is left in each window and when it resets, from the daemon's auth broker. A dash is a window that was not \
+                 read, not an empty one. A pace (≈) is the window's own so far, carried on in a straight line."
                     .into(),
             ),
-            body: self.accounts_block(lay.instrument(false), p),
+            body: self.accounts_block(lay.instrument(false), lay.pane, lay.narrow, shut, p, cx),
             aside: None,
         }
-    }
-
-    /// Accounts folded: a login a line (its tightest window, its cooldown,
-    /// or a dash and why), then the API keys. A read that failed says so
-    /// first, as the open band does; what follows is the last read.
-    fn accounts_folded(&self, p: &Palette) -> AnyElement {
-        let a = &self.accounts;
-        let mut out = h_flex().flex_wrap().gap_x(px(16.)).items_center().min_h(px(20.)).debug_selector(|| "usage-accounts-folded".into());
-        let failed = a.error.as_ref().map(|e| ro(e.clone(), p.err).debug_selector(|| "usage-accounts-failed".into()));
-        let Some(t) = &a.table else {
-            return match failed {
-                Some(f) => out.child(f),
-                None => out.child(ro(if a.asking { "Reading account state…" } else { NONE }, p.dim)),
-            }
-            .into_any_element();
-        };
-        if let Some(f) = failed {
-            out = out.child(f).child(ro("as last read:", p.dim));
-        }
-        for (i, f) in crate::accounts_view::folded(t).into_iter().enumerate() {
-            let sq = match f.square {
-                crate::accounts_view::Square::Ok => swatch(p.ok),
-                crate::accounts_view::Square::Warn => swatch(p.warn_mark),
-                crate::accounts_view::Square::Unknown => hollow(p),
-            };
-            let tone = match f.tone {
-                crate::accounts::Tone::Warn | crate::accounts::Tone::Err => p.warn,
-                crate::accounts::Tone::Dim => p.dim,
-                crate::accounts::Tone::Plain => p.ink,
-            };
-            out = out.child(
-                h_flex()
-                    .debug_selector(|| format!("usage-account-line {i} {}", f.what))
-                    .gap(px(6.))
-                    .items_center()
-                    .child(sq)
-                    .child(ro(f.who, p.dim))
-                    .child(ro(f.what, tone)),
-            );
-        }
-        if !t.keys.is_empty() {
-            out = out.child(h_flex().gap(px(6.)).child(ro("api keys", p.dim)).child(ro(format!("{}, no quota data", t.keys.len()), p.ink)));
-        }
-        out.into_any_element()
     }
 
     fn spend(&self, b: &Board, lay: &Lay, p: &Palette, cx: &ViewCx) -> Parts {

@@ -129,8 +129,9 @@ fn column(w: &UsageWindow) -> String {
     }
 }
 
-/// A snapshot's windows. A percent the broker could not read is unknown
-/// (`not given`), never 0.
+/// A snapshot's windows, with when each resets, how long it is, what it
+/// covers and the provider's word for it. A percent the broker could not
+/// read is unknown (`not given`), never 0.
 pub(crate) fn reading(s: &UsageSnapshot) -> Reading {
     let windows = s
         .windows
@@ -140,10 +141,19 @@ pub(crate) fn reading(s: &UsageSnapshot) -> Reading {
                 UsedPercent::Valid { percent } => Some(percent),
                 UsedPercent::Unknown { .. } | UsedPercent::Other => None,
             };
-            Window { label: column(w), used_percent: used, limit_reached: w.limit_reached, unknown: used.is_none().then_some("not given") }
+            Window {
+                label: column(w),
+                used_percent: used,
+                limit_reached: w.limit_reached,
+                unknown: used.is_none().then_some("not given"),
+                reset_at_ms: w.reset_at,
+                duration_secs: w.duration_secs,
+                scope: w.scope.clone(),
+                severity: w.limit_status.as_ref().and_then(|l| l.severity),
+            }
         })
         .collect();
-    Reading::Windows { observed_at_ms: Some(s.observed_at), windows }
+    Reading::Windows { observed_at_ms: Some(s.observed_at), plan: s.plan.clone(), windows }
 }
 
 /// Nothing read: every account of the report unknown for `e`.
