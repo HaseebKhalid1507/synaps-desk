@@ -157,6 +157,10 @@ pub struct Stats {
     pub files: Ledger,
     /// Its subagents, by the call that started each.
     pub subagents: Subagents,
+    /// Its background workers' runs, with what each used
+    /// ([`crate::rail_workers`]): from this attach's history and what is
+    /// heard live after it, until another conversation.
+    pub workers: crate::rail_workers::Ledger,
     /// The attachment ended: these are the last numbers seen, not live.
     pub detached: bool,
     /// Its keep-warm, as its last `Status` said ([`crate::warm`]); kept
@@ -255,6 +259,11 @@ impl Stats {
         let pace = std::mem::take(&mut self.pace);
         let mut contents = std::mem::take(&mut self.contents);
         contents.reset(&a.conversation.api_messages);
+        // From the history the attach has, never a store's earlier runs: a
+        // `/clear` while detached is another conversation, and the replay
+        // and the history say a run again, once.
+        let mut workers = crate::rail_workers::Ledger::default();
+        workers.history(&a.conversation.api_messages);
         *self = Stats {
             session: Some(a.meta.id.clone()),
             view: RuntimeInfo::from_value(&a.view),
@@ -265,6 +274,7 @@ impl Stats {
             cwd,
             files,
             subagents,
+            workers,
             detached: false,
             warm,
             daemon: a.daemon.clone(),
@@ -339,12 +349,16 @@ impl Stats {
             HistoryUpdate::Append { messages, .. } => {
                 self.files.append(messages);
                 self.subagents.append(messages);
+                self.workers.history(messages);
                 self.contents.append(messages);
             }
             HistoryUpdate::Replace { messages } => {
                 let cwd = self.cwd.clone();
                 self.files.reset(messages, cwd.as_deref(), true);
                 self.subagents.reset(messages, true);
+                // A compaction's or a resync's: the runs heard stay (a
+                // compacted one is gone from it, not from what it cost).
+                self.workers.history(messages);
                 self.contents.reset(messages);
             }
             _ => {}
@@ -385,7 +399,13 @@ impl Stats {
             SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolUse { tool_name, tool_id, input }) } => {
                 self.files.tool_use(tool_name, tool_id, input);
             }
+            SessionEvent::External { event } => self.workers.live(event),
             SessionEvent::Cleared { .. } | SessionEvent::Resumed { .. } | SessionEvent::CompactionApplied { .. } => {
+                // Another conversation, its spend from zero (or its own):
+                // its workers' too. A compaction's is the same one.
+                if !matches!(ev, SessionEvent::CompactionApplied { .. }) {
+                    self.workers.clear();
+                }
                 // A compaction: where it stood is kept (the meter's mark).
                 self.context_before = match ev {
                     SessionEvent::CompactionApplied { .. } => self.context.or(self.context_before),

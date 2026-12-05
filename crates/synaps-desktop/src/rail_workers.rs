@@ -2,7 +2,7 @@
 //! (`subagent_start`, `subagent_resume`), finished and running, with what
 //! each used, and the sum the Session section adds to the session's own
 //! spend and tokens. Pure: no GPUI here but the section's drawing
-//! ([`AppView::render_workers`]).
+//! (`AppView::render_workers`).
 //!
 //! **Where the numbers come from.** Each finished run's completion event
 //! (agent-engine `tools/subagent/finalize.rs`, `build_completion_event`):
@@ -38,7 +38,7 @@
 use serde_json::{Map, Value};
 use synaps_client::events::ExternalEvent;
 
-use crate::stats::Tokens;
+use crate::stats::{Tokens, compact};
 use crate::subagents::Liveness;
 
 /// What one run used (`WorkerUsage`).
@@ -90,9 +90,106 @@ pub(crate) struct Run {
     pub(crate) live: bool,
 }
 
-/// The run in a completion event, if it is one.
-pub(crate) fn completion(_ev: &ExternalEvent) -> Option<Run> {
-    None
+/// The run in a completion event, if it is one: from its data, else
+/// (data the history's form cut, a reload's word) from its text.
+pub(crate) fn completion(ev: &ExternalEvent) -> Option<Run> {
+    if ev.content.content_type != "subagent_completion" || ev.source.source_type != "subagent" {
+        return None;
+    }
+    let data = ev.content.data.as_ref().and_then(Value::as_object).and_then(|d| of_data(&ev.id, d));
+    data.or_else(|| of_text(&ev.id, &ev.content.text))
+}
+
+fn of_data(event: &str, d: &Map<String, Value>) -> Option<Run> {
+    let handle = d.get("handle_id")?.as_str()?.to_string();
+    let id = d.get("subagent_id").and_then(Value::as_u64).or_else(|| handle_n(&handle))?;
+    let end = End::word(d.get("status")?.as_str()?)?;
+    Some(Run {
+        id,
+        event: event.to_string(),
+        name: d.get("agent_name").and_then(Value::as_str).unwrap_or("").to_string(),
+        end,
+        secs: d.get("duration_secs").and_then(Value::as_f64).filter(|s| s.is_finite() && *s >= 0.),
+        usage: d.get("usage").and_then(Usage::of),
+        resumed_from: d.get("resumed_from").and_then(Value::as_str).filter(|h| !h.is_empty()).map(str::to_string),
+        handle,
+        order: 0,
+        live: false,
+    })
+}
+
+/// `Subagent 'x' (sa_2) finished with status 'failed' after 3.5s. …`, or
+/// a reload's `Subagent 'x' (sa_2) was stopped after 12s by a daemon
+/// reload …` (cancelled).
+fn of_text(event: &str, text: &str) -> Option<Run> {
+    let rest = text.trim_start().strip_prefix("Subagent '")?;
+    let (name, rest) = rest.split_once("' (")?;
+    let (handle, rest) = rest.split_once(") ")?;
+    let id = handle_n(handle)?;
+    let (end, secs) = if let Some(r) = rest.strip_prefix("finished with status '") {
+        let (status, r) = r.split_once("' after ")?;
+        (End::word(status)?, r.split_once("s.").and_then(|(s, _)| s.parse().ok()))
+    } else {
+        let r = rest.strip_prefix("was stopped after ")?;
+        (End::Cancelled, r.split_once("s by a daemon reload").and_then(|(s, _)| s.parse().ok()))
+    };
+    Some(Run {
+        handle: handle.to_string(),
+        id,
+        event: event.to_string(),
+        name: name.to_string(),
+        end,
+        secs: secs.filter(|s: &f64| s.is_finite() && *s >= 0.),
+        usage: None,
+        resumed_from: None,
+        order: 0,
+        live: false,
+    })
+}
+
+/// `sa_7` → 7.
+fn handle_n(h: &str) -> Option<u64> {
+    h.strip_prefix("sa_")?.parse().ok()
+}
+
+impl End {
+    fn word(s: &str) -> Option<Self> {
+        Some(match s {
+            "completed" => End::Completed,
+            "timed_out" => End::TimedOut,
+            "failed" => End::Failed,
+            "cancelled" => End::Cancelled,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn liveness(self) -> Liveness {
+        match self {
+            End::Completed => Liveness::Done,
+            End::TimedOut => Liveness::TimedOut,
+            End::Failed => Liveness::Failed,
+            End::Cancelled => Liveness::Cancelled,
+        }
+    }
+}
+
+impl Usage {
+    /// `WorkerUsage`'s fields. A cost that is no price (absent, not a
+    /// number, negative) is unpriced, unless nothing was used: then nothing
+    /// was spent.
+    fn of(v: &Value) -> Option<Self> {
+        let o = v.as_object()?;
+        let n = |k: &str| o.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let u = Usage {
+            requests: n("requests"),
+            input: n("input_tokens"),
+            output: n("output_tokens"),
+            cache_read: n("cache_read_tokens"),
+            cache_write: n("cache_write_tokens"),
+            cost: o.get("cost_usd").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.),
+        };
+        Some(Usage { cost: u.cost.or((u.tokens() == 0).then_some(0.)), ..u })
+    }
 }
 
 /// The runs of the session on view, as heard.
@@ -104,26 +201,92 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
-    /// History messages: the completions in its user messages.
-    pub(crate) fn history(&mut self, _messages: &[Value]) {}
+    /// History messages: the completions in its user messages (a string,
+    /// or text blocks; one event or more each).
+    pub(crate) fn history(&mut self, messages: &[Value]) {
+        for m in messages {
+            if m.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            match m.get("content") {
+                Some(Value::String(s)) => self.forms(s),
+                Some(Value::Array(blocks)) => {
+                    for b in blocks.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("text")) {
+                        self.forms(b.get("text").and_then(Value::as_str).unwrap_or(""));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The event forms in a user message's text, read as the history's
+    /// own parser reads them.
+    fn forms(&mut self, text: &str) {
+        if !text.contains("subagent_completion") {
+            return;
+        }
+        for piece in text.split("<event ").skip(1) {
+            let Some(end) = piece.find("</event>") else { continue };
+            let form = format!("<event {}</event>", &piece[..end]);
+            if let Some(r) = ExternalEvent::from_payload(&form).as_ref().and_then(completion) {
+                self.add(r);
+            }
+        }
+    }
 
     /// A live `External` frame.
-    pub(crate) fn live(&mut self, _ev: &ExternalEvent) {}
+    pub(crate) fn live(&mut self, ev: &ExternalEvent) {
+        if let Some(r) = completion(ev) {
+            self.add(Run { live: true, ..r });
+        }
+    }
 
-    /// Another conversation (`/clear`, `/resume`, another session).
-    pub(crate) fn clear(&mut self) {}
+    /// A run heard: new, or what the one heard before lacked.
+    fn add(&mut self, r: Run) {
+        if let Some(have) = self.runs.iter_mut().find(|h| h.handle == r.handle && h.id == r.id && h.event == r.event) {
+            let before = have.clone();
+            have.usage = have.usage.or(r.usage);
+            have.secs = have.secs.or(r.secs);
+            if have.name.is_empty() {
+                have.name = r.name;
+            }
+            if have.resumed_from.is_none() {
+                have.resumed_from = r.resumed_from;
+            }
+            have.live |= r.live;
+            if *have != before {
+                self.rev += 1;
+            }
+            return;
+        }
+        self.runs.push(Run { order: self.next, ..r });
+        self.next += 1;
+        self.rev += 1;
+    }
+
+    /// Another conversation (`/clear`, `/resume`).
+    pub(crate) fn clear(&mut self) {
+        self.runs.clear();
+        self.rev += 1;
+    }
 
     pub(crate) fn runs(&self) -> &[Run] {
         &self.runs
     }
 
+    /// Moves on every change.
     pub(crate) fn rev(&self) -> u64 {
         self.rev
     }
 
     /// Every run's sum.
     pub(crate) fn sum(&self) -> Sum {
-        Sum::default()
+        let mut s = Sum::default();
+        for r in &self.runs {
+            s.add(r.usage.as_ref(), r.secs, false);
+        }
+        s
     }
 }
 
@@ -134,8 +297,9 @@ pub(crate) struct Sum {
     pub(crate) runs: usize,
     pub(crate) priced: usize,
     pub(crate) unpriced: usize,
-    /// Usage not reported (and a running worker's, not yet).
+    /// Ended, its usage not reported.
     pub(crate) unreported: usize,
+    /// Running: its usage comes with its end.
     pub(crate) running: usize,
     /// `cost`: the priced runs' (`None`: none priced).
     pub(crate) usage: Usage,
@@ -143,7 +307,34 @@ pub(crate) struct Sum {
     pub(crate) secs: f64,
 }
 
-/// A worker as the session's list knows it now ([`crate::subagents::Subagents::live`]).
+impl Sum {
+    fn add(&mut self, u: Option<&Usage>, secs: Option<f64>, running: bool) {
+        self.runs += 1;
+        match u {
+            Some(u) => {
+                let t = &mut self.usage;
+                t.requests += u.requests;
+                t.input += u.input;
+                t.output += u.output;
+                t.cache_read += u.cache_read;
+                t.cache_write += u.cache_write;
+                match u.cost {
+                    Some(c) => {
+                        self.priced += 1;
+                        t.cost = Some(t.cost.unwrap_or(0.) + c);
+                    }
+                    None => self.unpriced += 1,
+                }
+            }
+            None if running => self.running += 1,
+            None => self.unreported += 1,
+        }
+        self.secs += secs.unwrap_or(0.);
+    }
+}
+
+/// A worker as the session's list knows it now ([`crate::subagents::Subagents::live`]):
+/// a background one (`sa_N`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Current {
     pub(crate) id: u64,
@@ -153,6 +344,12 @@ pub(crate) struct Current {
     /// The worker it resumes (`sa_N`'s N).
     pub(crate) from: Option<u64>,
     pub(crate) call: Option<gpui_kit::SharedString>,
+}
+
+impl Current {
+    fn running(&self) -> bool {
+        matches!(self.live, Liveness::Started | Liveness::Running | Liveness::Cancelling | Liveness::LastSeen)
+    }
 }
 
 /// A row of the section.
@@ -166,7 +363,8 @@ pub(crate) struct Entry {
     pub(crate) live: Liveness,
     pub(crate) secs: Option<f64>,
     pub(crate) usage: Option<Usage>,
-    /// The worker the session's list has under its id now is this run.
+    /// The worker the session's list has under its id now, when it is this
+    /// run: its view can be opened.
     pub(crate) current: Option<Current>,
 }
 
@@ -178,9 +376,97 @@ pub(crate) struct Group {
     pub(crate) sum: Sum,
 }
 
-/// The section's groups, newest first.
-pub(crate) fn groups(_ledger: &Ledger, _now: &[Current]) -> Vec<Group> {
-    Vec::new()
+/// The section's groups, newest first: the ledger's runs, and the workers
+/// the session's list has that no run stands for (running; ended with no
+/// completion, as a cancel). A running worker whose completion was heard
+/// live is that run already (its rows lag it).
+pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
+    let runs = ledger.runs();
+    // (entry, rank): running first, then ended with no run, then the runs
+    // by when they were heard; each newest first.
+    let mut all: Vec<(Entry, (u8, u64))> = Vec::new();
+    for r in runs {
+        let newest = !runs.iter().any(|o| o.handle == r.handle && o.order > r.order);
+        let current = now.iter().find(|c| newest && c.id == r.id && !c.running() && c.name == r.name).cloned();
+        let e = Entry {
+            handle: r.handle.clone(),
+            id: r.id,
+            event: r.event.clone(),
+            name: r.name.clone(),
+            live: r.end.liveness(),
+            secs: r.secs,
+            usage: r.usage,
+            current,
+        };
+        all.push((e, (0, r.order)));
+    }
+    for c in now {
+        let handle = format!("sa_{}", c.id);
+        let stands = if c.running() {
+            runs.iter().any(|r| r.handle == handle && r.live)
+        } else {
+            matches!(c.live, Liveness::Gone) || runs.iter().any(|r| r.handle == handle && r.name == c.name)
+        };
+        if stands {
+            continue;
+        }
+        let e = Entry {
+            handle,
+            id: c.id,
+            event: String::new(),
+            name: c.name.clone(),
+            live: c.live,
+            secs: c.secs,
+            usage: None,
+            current: Some(c.clone()),
+        };
+        all.push((e, (if c.running() { 2 } else { 1 }, c.id)));
+    }
+    // Chains: each entry to the run it continues.
+    let n = all.len();
+    let mut up: Vec<usize> = (0..n).collect();
+    fn root(up: &mut [usize], mut i: usize) -> usize {
+        while up[i] != i {
+            up[i] = up[up[i]];
+            i = up[i];
+        }
+        i
+    }
+    let latest = |handle: &str, before: Option<u64>| {
+        (0..runs.len()).filter(|&j| runs[j].handle == handle && before.is_none_or(|b| runs[j].order < b)).max_by_key(|&j| runs[j].order)
+    };
+    for i in 0..n {
+        let from = if i < runs.len() {
+            let r = &runs[i];
+            r.resumed_from.as_deref().and_then(|h| latest(h, Some(r.order)).or_else(|| latest(h, None).filter(|&j| j != i)))
+        } else {
+            all[i].0.current.as_ref().and_then(|c| c.from).and_then(|f| latest(&format!("sa_{f}"), None))
+        };
+        if let Some(j) = from {
+            let (a, b) = (root(&mut up, i), root(&mut up, j));
+            up[a] = b;
+        }
+    }
+    let mut by_root: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for i in 0..n {
+        let r = root(&mut up, i);
+        by_root.entry(r).or_default().push(i);
+    }
+    let mut out: Vec<((u8, u64), Group)> = by_root
+        .into_values()
+        .map(|mut members| {
+            members.sort_by_key(|&i| std::cmp::Reverse(all[i].1));
+            let mut sum = Sum::default();
+            for &i in &members {
+                let e = &all[i].0;
+                sum.add(e.usage.as_ref(), e.secs, e.usage.is_none() && e.current.as_ref().is_some_and(Current::running));
+            }
+            let rank = all[members[0]].1;
+            (rank, Group { entries: members.into_iter().map(|i| all[i].0.clone()).collect(), sum })
+        })
+        .collect();
+    out.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    out.into_iter().map(|(_, g)| g).collect()
 }
 
 /// The session's figures with the workers'.
@@ -191,33 +477,297 @@ pub(crate) struct Totals {
 }
 
 /// The session's own `cost` and `tokens` with `w`'s added: an unknown
-/// stays unknown.
-pub(crate) fn with_workers(cost: Option<f64>, tokens: Option<Tokens>, _w: &Sum) -> Totals {
-    Totals { cost, tokens }
+/// stays unknown (never the workers' alone, as if it were the whole).
+pub(crate) fn with_workers(cost: Option<f64>, tokens: Option<Tokens>, w: &Sum) -> Totals {
+    let u = &w.usage;
+    Totals {
+        cost: cost.map(|c| c + u.cost.unwrap_or(0.)),
+        tokens: tokens.map(|t| Tokens {
+            input: t.input + u.input,
+            output: t.output + u.output,
+            cache_read: t.cache_read + u.cache_read,
+            cache_creation: t.cache_creation + u.cache_write,
+        }),
+    }
 }
 
 /// The split the Session section says under its spend, when the workers
-/// reported any usage.
-pub(crate) fn split(_w: &Sum) -> Option<String> {
-    None
+/// reported any usage: their spend and tokens in it, and the unpriced runs
+/// whose tokens are in it and whose cost is not.
+pub(crate) fn split(w: &Sum) -> Option<String> {
+    if w.priced + w.unpriced == 0 {
+        return None;
+    }
+    let mut s = format!("incl. workers ${:.2} · {} tokens", w.usage.cost.unwrap_or(0.), compact(w.usage.tokens()));
+    if w.unpriced > 0 {
+        s.push_str(&format!(" · {} unpriced, not in $", w.unpriced));
+    }
+    Some(s)
 }
 
 /// A run's cost: `$2.97`, `<$0.01`, `unpriced`, `—` (not reported).
-pub(crate) fn cost_text(_u: Option<&Usage>) -> String {
-    String::new()
+pub(crate) fn cost_text(u: Option<&Usage>) -> String {
+    match u.map(|u| u.cost) {
+        None => "—".into(),
+        Some(None) => "unpriced".into(),
+        Some(Some(c)) if c > 0. && c < 0.005 => "<$0.01".into(),
+        Some(Some(c)) => format!("${c:.2}"),
+    }
 }
 
-/// A run's tokens by kind.
-pub(crate) fn token_facts(_u: Option<&Usage>) -> [(&'static str, String); 4] {
-    Default::default()
+/// A run's tokens by kind (`—`: not reported).
+pub(crate) fn token_facts(u: Option<&Usage>) -> [(&'static str, String); 4] {
+    let f = |n: Option<u64>| n.map_or_else(|| "—".to_string(), compact);
+    [
+        ("in", f(u.map(|u| u.input))),
+        ("out", f(u.map(|u| u.output))),
+        ("read", f(u.map(|u| u.cache_read))),
+        ("write", f(u.map(|u| u.cache_write))),
+    ]
 }
 
-pub(crate) fn time_text(_secs: Option<f64>) -> String {
-    String::new()
+/// A run's time: `3.4s`, `2m 05s`, `1h 02m`; `—` unknown.
+pub(crate) fn time_text(secs: Option<f64>) -> String {
+    secs.map_or_else(|| "—".into(), crate::subagents::fmt_secs)
 }
 
-#[allow(dead_code)]
-fn _unused(_: &Map<String, Value>) {}
+// ── the section ──────────────────────────────────────────────────────────
+
+/// Groups shown before `+N more`.
+pub(crate) const SHOWN: usize = 4;
+/// Under the section's title: what its runs are.
+pub(crate) const SCOPE: &str = "background runs in this conversation; any compacted away before this window saw them aren't counted";
+const UNPRICED_NOTE: &str = "unpriced: no list price for its model; its tokens are in the totals, its cost is not";
+const UNREPORTED_NOTE: &str = "—: usage not reported (a cancel, a reload, an older daemon)";
+
+/// The section's folds: every group, and each chain opened. In memory only.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ui {
+    pub(crate) all: bool,
+    pub(crate) open: std::collections::HashSet<String>,
+}
+
+/// A chain's key for its fold: its first run's, which a resume keeps.
+pub(crate) fn chain_key(g: &Group) -> String {
+    let e = g.entries.last().expect("a group has a run");
+    format!("{}:{}", e.handle, e.event)
+}
+
+/// The workers the session's list has now, as the section takes them: the
+/// background ones (the blocking `subagent`'s usage is the session's own).
+pub(crate) fn current(subagents: &crate::subagents::Subagents, attached: bool) -> Vec<Current> {
+    subagents
+        .live()
+        .into_iter()
+        .filter(|l| l.watchable)
+        .map(|l| Current {
+            id: l.id,
+            live: crate::glyph::steady(Liveness::of(Some(l.status), attached, true), l.demoted),
+            secs: l.elapsed,
+            from: subagents.resumes(l.id),
+            name: l.name,
+            call: l.call,
+        })
+        .collect()
+}
+
+mod draw {
+    use gpui_kit::component::{h_flex, v_flex};
+    use gpui_kit::prelude::FluentBuilder as _;
+    use gpui_kit::*;
+
+    use super::*;
+    use crate::app::{AppView, mono};
+    use crate::fonts::{label, size};
+    use crate::glyph::{self, Ground};
+    use crate::rail_stats::statement as st;
+    use crate::theme::Palette;
+    use crate::wtabs::Who;
+
+    impl AppView {
+        /// WORKERS (`sec`: the section's frame, its rule and padding).
+        pub(crate) fn render_workers(&self, sec: Div, attached: bool, p: &Palette, frame: &Palette, cx: &Context<Self>) -> Div {
+            let s = &self.model.lives[self.panes.cur.live].stats;
+            let now = current(&s.subagents, attached);
+            let groups = groups(&s.workers, &now);
+            let runs: usize = groups.iter().map(|g| g.entries.len()).sum();
+            let running: usize = groups.iter().map(|g| g.sum.running).sum();
+            crate::rail_stats::facts::begin("workers");
+            let lead = (runs > 0).then(|| {
+                let t = if running > 0 {
+                    format!("{runs} runs · {running} running")
+                } else {
+                    format!("{runs} run{}", if runs == 1 { "" } else { "s" })
+                };
+                crate::rail_stats::facts::drawn("workers-count", None, &t);
+                let sel = format!("workers-count {t}");
+                mono(t, size::META, p.dim_ch).flex_none().debug_selector(move || sel.clone())
+            });
+            let mut sec = sec.debug_selector(|| "right-workers".into()).child(st::head(label::WORKERS, lead, p));
+            if groups.is_empty() {
+                return sec.child(
+                    div()
+                        .mt(px(10.))
+                        .text_px(size::TITLE)
+                        .text_color(p.dim_ch)
+                        .debug_selector(|| "workers-empty".into())
+                        .child("No background workers in this session"),
+                );
+            }
+            sec = sec.child(mono(SCOPE, 12., p.dim_ch).whitespace_normal().mt(px(6.)).mb(px(4.)));
+            let ui = &self.workers_ui;
+            let shown = if ui.all { groups.len() } else { groups.len().min(SHOWN) };
+            for g in &groups[..shown] {
+                sec = sec.child(self.render_group(g, ui.open.contains(&chain_key(g)), p, frame, cx));
+            }
+            let hidden: usize = groups[shown..].iter().map(|g| g.entries.len()).sum();
+            if groups.len() > SHOWN {
+                let (t, sel) = if ui.all {
+                    ("fewer".to_string(), "workers-fewer".to_string())
+                } else {
+                    (format!("+{hidden} more"), format!("workers-more {hidden}"))
+                };
+                sec = sec.child(
+                    h_flex()
+                        .id("workers-more")
+                        .mt(px(6.))
+                        .h(px(22.))
+                        .items_center()
+                        .cursor_pointer()
+                        .debug_selector(move || sel.clone())
+                        .child(mono(t, size::META, p.dim_ch))
+                        .hover(|d| d.bg(frame.raised))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workers_ui.all = !this.workers_ui.all;
+                            cx.notify();
+                        })),
+                );
+            }
+            let sum = groups.iter().fold((0, 0), |(u, n), g| (u + g.sum.unpriced, n + g.sum.unreported));
+            if sum.0 > 0 {
+                sec = sec.child(st::note(UNPRICED_NOTE, p.dim_ch).mt(px(8.)).debug_selector(|| "workers-note unpriced".into()));
+            }
+            if sum.1 > 0 {
+                sec = sec.child(st::note(UNREPORTED_NOTE, p.dim_ch).mt(px(4.)).debug_selector(|| "workers-note unreported".into()));
+            }
+            sec
+        }
+
+        /// A run alone, or a chain: its newest run's state and name, its
+        /// runs' sum, and (opened) each run under it.
+        fn render_group(&self, g: &Group, open: bool, p: &Palette, frame: &Palette, cx: &Context<Self>) -> AnyElement {
+            let head = &g.entries[0];
+            if g.entries.len() == 1 {
+                return self.render_run(head, None, p, frame, cx);
+            }
+            let key = chain_key(g);
+            let n = g.entries.len();
+            let chain = Chain { runs: n, open, key: key.clone() };
+            let usage = (g.sum.priced + g.sum.unpriced > 0).then_some(g.sum.usage);
+            // The chain's line: its sum; its cost unknown if a run's is.
+            let total = Entry {
+                secs: Some(g.sum.secs),
+                usage: usage.map(|u| Usage { cost: u.cost.filter(|_| g.sum.unpriced == 0), ..u }),
+                ..head.clone()
+            };
+            let mut col = v_flex().child(self.render_run(&total, Some(chain), p, frame, cx));
+            if open {
+                let mut runs = v_flex().ml(px(4.)).pl(px(12.)).border_l_1().border_color(frame.hair);
+                for e in &g.entries {
+                    runs = runs.child(self.render_run(e, None, p, frame, cx));
+                }
+                col = col.child(runs);
+            }
+            col.into_any_element()
+        }
+
+        /// A run's two lines: its state, name, time and cost; its state's
+        /// word and its tokens. One the session's list has now opens its
+        /// view.
+        fn render_run(&self, e: &Entry, chain: Option<Chain>, p: &Palette, frame: &Palette, cx: &Context<Self>) -> AnyElement {
+            let (g, _, word, family) = glyph::worker(e.live);
+            let (word_c, mark) = glyph::ink(family, Ground::Chrome, p);
+            let cost = cost_text(e.usage.as_ref());
+            let priced = e.usage.is_some_and(|u| u.cost.is_some());
+            let time = time_text(e.secs);
+            let what = if chain.is_some() { "workers-chain" } else { "workers-run" };
+            let sel = format!("{what} {} {} {word} {time} {cost}", e.handle, e.name);
+            let line = h_flex()
+                .w_full()
+                .h(px(22.))
+                .gap(px(8.))
+                .items_center()
+                .when_some(chain.as_ref(), |d, c| {
+                    d.child(
+                        div()
+                            .size(px(10.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .child(glyph::turn(if c.open { 1. } else { 0. }, p.dim_ch)),
+                    )
+                })
+                .child(div().size(px(10.)).flex().flex_none().items_center().justify_center().child(glyph::draw(g, mark)))
+                .child(
+                    mono(SharedString::from(e.name.clone()), st::VALUE, p.prose_ch)
+                        .flex_shrink(1.)
+                        .min_w(px(20.))
+                        .overflow_hidden()
+                        .text_ellipsis(),
+                )
+                .when_some(chain.as_ref(), |d, c| d.child(mono(format!("{} runs", c.runs), size::META, p.dim_ch).flex_none()))
+                .child(st::spacer())
+                .child(mono(SharedString::from(time), size::META, p.dim_ch).flex_none())
+                .child(mono(SharedString::from(cost), st::VALUE, if priced { p.cost_ch } else { p.dim_ch }).flex_none());
+            let facts = h_flex()
+                .w_full()
+                .pl(px(if chain.is_some() { 36. } else { 18. }))
+                .flex_wrap()
+                .gap_x(px(10.))
+                .child(mono(word, size::META, word_c).flex_none());
+            let facts = match (&e.usage, e.current.as_ref().is_some_and(Current::running)) {
+                (Some(u), _) => facts.children(token_facts(Some(u)).into_iter().map(|(k, v)| {
+                    h_flex().flex_none().gap(px(4.)).child(mono(k, size::META, p.dim_ch)).child(mono(v, size::META, p.prose_ch))
+                })),
+                (None, true) => facts.child(mono("usage when it ends", size::META, p.dim_ch).flex_none()),
+                (None, false) => facts.child(mono("usage not reported", size::META, p.dim_ch).flex_none()),
+            };
+            let row = v_flex().w_full().py(px(3.)).debug_selector(move || sel.clone()).child(line).child(facts);
+            let who = e.current.as_ref().map(|c| Who::new(c.id, c.name.clone(), c.call.clone()));
+            let id = SharedString::from(format!("worker-run-{}-{}-{}", what, e.handle, e.event));
+            match (chain, who) {
+                // A chain's line opens and folds it; its runs open their views.
+                (Some(c), _) => row
+                    .id(id)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(frame.raised))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.workers_ui.open.remove(&c.key) {
+                            this.workers_ui.open.insert(c.key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                (None, Some(who)) => row
+                    .id(id)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(frame.raised))
+                    .tooltip(|window, cx| crate::overlay::tip("Open its view", window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.watch_worker(&who, cx)))
+                    .into_any_element(),
+                (None, None) => row.into_any_element(),
+            }
+        }
+    }
+
+    /// A chain's line: how many runs, opened, its fold's key.
+    struct Chain {
+        runs: usize,
+        open: bool,
+        key: String,
+    }
+}
 
 #[cfg(test)]
 #[path = "rail_workers_tests.rs"]

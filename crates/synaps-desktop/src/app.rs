@@ -2609,6 +2609,8 @@ pub struct AppView {
     pub(crate) rail_stats: Option<Entity<crate::rail_stats::RailStats>>,
     pub(crate) stats_slot: Rc<crate::rail_stats::Slot>,
     pub(crate) stats_ui: crate::rail_stats::Ui,
+    /// The right panel's WORKERS' folds ([`crate::rail_workers`]).
+    pub(crate) workers_ui: crate::rail_workers::Ui,
     /// Usage's Live now ([`crate::usage_live_view::LiveBand`]): its view,
     /// drawn by the window's root while Usage is on screen (`None` until
     /// Usage first shows: `AppView::view_shown`), and the place the Usage
@@ -3417,6 +3419,7 @@ impl AppView {
             rail_stats: None,
             stats_slot: Default::default(),
             stats_ui: Default::default(),
+            workers_ui: Default::default(),
             usage_live: None,
             live_place: Default::default(),
             cache_seen: Cell::new(None),

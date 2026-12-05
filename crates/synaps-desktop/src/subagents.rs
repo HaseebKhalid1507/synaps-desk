@@ -565,6 +565,8 @@ struct Call {
     model: String,
     /// Its result came: no live start can be its any more.
     answered: bool,
+    /// A resume's: the ended worker it continues (`sa_N`'s N).
+    from: Option<u64>,
     /// Its worker is the one its own result named, not a match: no other
     /// call ever takes it.
     named: bool,
@@ -595,6 +597,7 @@ impl Call {
             task_full: keep(task_full),
             arg: arg.into(),
             model: s("model").map(str::trim).unwrap_or("").to_string(),
+            from: (kind == Kind::Resume).then(|| s("handle_id").and_then(handle_id)).flatten(),
             w: Worker::default(),
             label,
             answered: false,
@@ -956,6 +959,12 @@ impl Subagents {
             Some(c) => c.w.demoted,
             None => self.orphans.get(&id).is_some_and(|w| w.demoted),
         }
+    }
+
+    /// The worker that worker `id` resumes (its `subagent_resume`'s
+    /// `handle_id`), if it is a resume's (the newest call's that has it).
+    pub fn resumes(&self, id: u64) -> Option<u64> {
+        self.calls.get(self.by_id.get(&id)?)?.from
     }
 
     /// What is known of worker `id` (the newest call's that has it).

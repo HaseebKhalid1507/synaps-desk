@@ -121,6 +121,8 @@ mod rail;
 mod rail_stats;
 mod rail_wishes;
 mod rail_workers;
+#[cfg(all(test, feature = "stills"))]
+mod rail_workers_stills;
 mod recall;
 #[cfg(test)]
 mod receipt_tests;
