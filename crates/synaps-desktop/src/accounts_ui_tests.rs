@@ -1217,3 +1217,41 @@ fn a_picks_words_never_run_over_its_age(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// The header's counts stay in the band's margin: at 1100 px it is 168 px
+/// wide and `1 ON COURSE TO RUN OUT` (197 px with its square) or `BROKER
+/// NOT ANSWERING` wraps between its words, never past the margin into the
+/// strip; at 1640 and under 900 px they fit as they are. Each word's own
+/// box, measured.
+#[gpui_kit::test]
+fn the_headers_counts_stay_in_the_margin(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    open_usage(cx, w, &view);
+    for (pane, broker) in [(1100., Broker::Up), (1100., Broker::Down), (1640., Broker::Up), (480., Broker::Up)] {
+        let (_, right) = pane_at(cx, w, &view, pane);
+        landed(cx, w, &view, Set::Every, broker);
+        let t = view.read_with(cx, |v, _| v.accounts.table.clone()).unwrap();
+        let body = bounds_of(cx, w, "usage-accounts");
+        let mut lines = 0;
+        for x in &t.tally {
+            let text = match x.n {
+                Some(n) => format!("{n}   {}", crate::usage::tracked(x.text)),
+                None => crate::usage::tracked(x.text),
+            };
+            let mut tops = Vec::new();
+            for (k, word) in text.split("   ").enumerate() {
+                let b = words_at(cx, w, &format!("acct-tally-word {} {k}", x.text), word, Face::Display(12.), false);
+                if pane >= 900. {
+                    assert!(b.right() <= body.left(), "{pane} px: “{word}” of {} {b:?} past the margin into {body:?}", x.text);
+                }
+                assert!(b.right() <= px(right) + px(0.5), "{pane} px: “{word}” {b:?} inside the pane");
+                tops.push(b.top());
+            }
+            tops.dedup();
+            lines += tops.len();
+        }
+        if pane == 1100. {
+            assert!(lines > t.tally.len(), "1100 px: a count wraps between its words ({lines} lines for {})", t.tally.len());
+        }
+    }
+}

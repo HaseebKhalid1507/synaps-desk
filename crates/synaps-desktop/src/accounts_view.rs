@@ -154,11 +154,16 @@ impl AppView {
                 None => usage::tracked(x.text),
             };
             let said = format!("acct-tally {}", x.text);
+            let mut words = h_flex();
+            for (k, word) in text.split("   ").enumerate() {
+                let said = format!("acct-tally-word {} {k}", x.text);
+                words = words.child(cap(word.to_string(), tone(x.tone, p)).debug_selector(move || said.clone()));
+            }
             out = out.child(
                 h_flex()
                     .items_center()
                     .child(square_of(x.tone, p).mr(px(8.)))
-                    .child(cap(text, tone(x.tone, p)))
+                    .child(words.gap_x(px(WORD_GAP)))
                     .debug_selector(move || said.clone()),
             );
         }
@@ -687,6 +692,9 @@ fn resets(l: &Login, w: &Win, p: &Palette) -> Div {
         .children(rest.map(|r| piece(r, p.dim)))
         .debug_selector(move || said.clone())
 }
+
+/// Between two tracked words: three of the display face's spaces at 12 px.
+const WORD_GAP: f32 = 8.6;
 
 /// The strip's heading column, and its gap, beside the clock from this
 /// pane width (under it, over the clock: the labels keep the width).
