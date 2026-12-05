@@ -3,7 +3,7 @@
 //! page waits on the feed alone.
 
 use super::Bench;
-use super::model::{Bad, Unread};
+use super::model::{Bad, Model, Unread};
 use crate::pages::reader::{Act, Listing};
 
 /// `a` (and `b`) settled, `a` at r7, read and published.
@@ -371,4 +371,192 @@ fn a_read_in_flight_at_a_reset_is_read_once_more_after_it() {
     assert_eq!(b.r.published(&bb).map(|p| p.rev), Some(258));
     b.time_out();
     assert_eq!((gets_of(&b, &a), gets_of(&b, &bb)), (2, 2));
+}
+
+/// Steps the connection until the next reply it gives is a `pages.index`
+/// with no position held (the baseline a start's walk takes), then
+/// `then`: the latest moment before that baseline, whatever order the
+/// reader sent its requests in.
+fn just_before_the_baseline(b: &mut Bench, then: impl FnOnce(&mut Bench)) {
+    b.flush();
+    for _ in 0..64 {
+        let c = b.conn();
+        let next = b.m.conns.get(&c).and_then(|q| q.front()).map(|(_, m, _)| m.clone());
+        if next.as_deref() == Some("pages.index") && b.r.position().is_none() {
+            return then(b);
+        }
+        assert!(b.step(), "no index walked after the start (next: {next:?})");
+    }
+    panic!("no baseline");
+}
+
+/// Shady, round 2, P2-R2-1 (his recipe, the order left to the reader): a
+/// start's read of what is shown stands only from the start's new
+/// position. `a` is published at r7; 257 changes make the parked wait
+/// answer `reset`; then `a` changes at its rev at the last moment before
+/// the walk's first reply takes the position. That change is behind the
+/// position, never heard: a read before the baseline would leave `a` stale
+/// for good and say it current. Read once, after it: the new content.
+#[test]
+fn a_change_between_a_resets_read_and_its_baseline_is_read() {
+    let (mut b, a) = at_r7();
+    let gets = gets_of(&b, &a);
+    for _ in 0..257 {
+        b.m.edit("b");
+    }
+    let starts = b.r.counts().starts;
+    assert!(b.step(), "the parked wait didn't answer");
+    assert_eq!(b.r.counts().starts, starts + 1, "not a reset");
+    just_before_the_baseline(&mut b, |b| b.m.touch("a", "changed between the reset and its baseline", None));
+    assert!(b.r.last_good(&a));
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(text(&b, &a), "changed between the reset and its baseline", "a read before the baseline stood for the start's");
+    assert!(!b.r.last_good(&a));
+    assert_eq!(gets_of(&b, &a), gets + 1, "read once, from the new position");
+    b.time_out();
+    b.time_out();
+    assert_eq!(gets_of(&b, &a), gets + 1, "read again with no entry and no start");
+}
+
+/// Shady, round 2, P2-R2-1, held: `a` is held (`unavailable`, its check
+/// owed). A reset; then, before the walk's first reply, the check passes,
+/// its entry for `a` behind the position to come. Read from the new
+/// position, `a` is published, no longer held: a refusal read before the
+/// baseline would hold it for good.
+#[test]
+fn a_held_page_recovered_before_the_baseline_is_read() {
+    let (mut b, a) = at_r7();
+    let had = text(&b, &a);
+    b.m.page("a").unread = Some(Unread::Mismatch);
+    b.m.name("a");
+    b.run();
+    assert!(b.r.held(&a));
+    let gets = gets_of(&b, &a);
+    for _ in 0..257 {
+        b.m.edit("b");
+    }
+    assert!(b.step(), "the parked wait didn't answer");
+    just_before_the_baseline(&mut b, |b| {
+        b.m.page("a").unread = None;
+        b.m.check(true);
+    });
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert!(!b.r.held(&a), "recovered before the baseline, and held");
+    assert_eq!(text(&b, &a), had);
+    assert_eq!(gets_of(&b, &a), gets + 1);
+}
+
+/// Shady, round 2, P2-R2-1, a lower `seq`: a walk's reply says a `seq`
+/// below the position (rule 7's start), and `a` changes at its rev before
+/// the walk made again takes its position. Read from that position: the
+/// new content.
+#[test]
+fn a_change_before_a_lower_seqs_baseline_is_read() {
+    use serde_json::json;
+    let (mut b, a) = at_r7();
+    let (starts, gets) = (b.r.counts().starts, gets_of(&b, &a));
+    b.m.edit("b");
+    assert!(b.step(), "the parked wait didn't answer");
+    assert_eq!(b.r.index_state(), Listing::Stale);
+    let pos = b.r.position().unwrap().1;
+    b.m.tamper_index.push_back(Box::new(move |v| v["seq"] = json!(pos - 1)));
+    just_before_the_baseline(&mut b, |b| b.m.touch("a", "changed before the walk made again", None));
+    assert_eq!(b.r.counts().starts, starts + 1, "the lower seq wasn't a start");
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(text(&b, &a), "changed before the walk made again", "a read before the baseline stood for the start's");
+    assert_eq!(gets_of(&b, &a), gets + 1);
+}
+
+/// Shady, round 2, P2-R2-1, a first connection: `a` is wanted before
+/// there is one, and changes at its rev before the first walk's first
+/// reply. Read from the position that reply takes: the new content.
+#[test]
+fn a_first_connection_reads_from_its_baseline() {
+    let mut m = Model::new();
+    m.make("a");
+    let mut b = Bench::new(m);
+    let a = b.m.inc("a");
+    b.r.want(&a);
+    just_before_the_baseline(&mut b, |b| b.m.touch("a", "changed before the first baseline", None));
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(text(&b, &a), "changed before the first baseline", "read before the baseline");
+    assert_eq!(gets_of(&b, &a), 1);
+}
+
+/// Shady, round 2, P2-R2-1, a new connection (rule 7's third start): `a`
+/// is published at r7, the connection drops, and on the next one `a`
+/// changes at its rev before the first walk's first reply. Read from that
+/// position: the new content.
+#[test]
+fn a_new_connection_reads_what_is_shown_from_its_baseline() {
+    let (mut b, a) = at_r7();
+    let (conn, gets) = (b.conn(), gets_of(&b, &a));
+    b.drop_conn();
+    b.now += 1_000;
+    b.r.tick(b.now);
+    just_before_the_baseline(&mut b, |b| b.m.touch("a", "changed before the new connection's baseline", None));
+    assert_ne!(b.conn(), conn);
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(text(&b, &a), "changed before the new connection's baseline", "read before the baseline");
+    assert_eq!(gets_of(&b, &a), gets + 1);
+}
+
+/// W5 with pages shown (Shady, round 2): a `reset` after every walk, two
+/// pages wanted. Each start reads each page once, and only after its walk
+/// took the position: the requests are one pattern, nine times over (the
+/// walks at 0, 1, 3, 7, 15, 31, 61, 91 and 121 s), and no read waits on a
+/// start's back-off unanswered.
+#[test]
+fn resets_in_a_row_read_each_page_shown_once_a_start_from_its_baseline() {
+    let mut m = Model::new();
+    m.make("a");
+    m.make("b");
+    m.resets = true;
+    let mut b = Bench::new(m);
+    let (a, bb) = (b.m.inc("a"), b.m.inc("b"));
+    b.r.want(&a);
+    b.r.want(&bb);
+    b.run_for(120_000);
+    assert_eq!(b.sent("pages.index"), 9, "{:?}", b.r.counts());
+    assert_eq!((gets_of(&b, &a), gets_of(&b, &bb)), (9, 9), "{:?}", b.r.counts());
+    assert_eq!(b.m.sent(b.conn()), ["pages.index", "pages.get", "pages.get", "pages.wait"].repeat(9));
+    assert_eq!(b.r.counts().requests(), 36, "{:?}", b.r.counts());
+    assert!(b.r.last_good(&a) && b.r.last_good(&bb), "a start's read owed, and what is shown current");
+}
+
+/// Shady, round 2, P3-R2-2: with no connection, what is published draws
+/// as last good: when the connection ends, through the lane's back-off
+/// and a refused retry, and on the new connection until its read answers.
+/// Then current again.
+#[test]
+fn what_is_shown_is_last_good_while_the_lane_is_down() {
+    let (mut b, a) = at_r7();
+    let connects = b.m.connects;
+    assert!(!b.r.last_good(&a), "last good before the connection ended");
+    b.drop_conn();
+    assert!(b.r.conn().is_none());
+    assert!(b.r.last_good(&a), "no connection, and what is shown is said current");
+    assert_eq!(text(&b, &a), "a r7", "last good was let go");
+    b.advance(999);
+    assert!(b.r.conn().is_none());
+    assert!(b.r.last_good(&a), "in the lane's back-off");
+    b.m.refuse_connect = Some("the lane refused".into());
+    b.advance(1);
+    assert_eq!((b.m.connects, b.r.conn().is_none()), (connects + 1, true), "not tried again, and refused");
+    assert!(b.r.last_good(&a), "a retry refused");
+    b.m.refuse_connect = None;
+    b.now += 2_000;
+    b.r.tick(b.now);
+    b.flush();
+    assert!(b.r.conn().is_some(), "not connected again");
+    assert!(b.r.last_good(&a), "connected again, its read not answered");
+    b.run();
+    assert_eq!(b.r.index_state(), Listing::Settled);
+    assert!(!b.r.last_good(&a), "read on the new connection, and still last good");
+    assert_eq!(text(&b, &a), "a r7");
 }

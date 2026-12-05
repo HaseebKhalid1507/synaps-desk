@@ -789,8 +789,10 @@ fn until_catch_up(b: &mut Bench) {
 /// store as small as it was): the index is walked again and again and
 /// never settles, 300 times. What a `gone:true` entry said is kept for
 /// the pages the desk shows, and for the last 256 others; one let go is
-/// unknown (rule 8), never live. Once a catch-up wait answers empty, the
-/// index settles, and says each of them deleted.
+/// unknown (rule 8), never live. A page no longer shown is kept for no
+/// more (Shady, round 2, P3-R2-1): let go, the bound holds at once. Once a
+/// catch-up wait answers empty, the index settles, and says each of them
+/// deleted.
 #[test]
 fn deletion_evidence_is_bounded_under_churn_that_never_settles() {
     let mut b = Bench::settled(&["a"]);
@@ -799,7 +801,7 @@ fn deletion_evidence_is_bounded_under_churn_that_never_settles() {
         let inc = b.m.make("churn");
         b.m.delete("churn");
         b.m.purge(&inc);
-        if round == 0 {
+        if round < 3 {
             b.r.want(&inc);
         }
         incs.push(inc);
@@ -807,9 +809,26 @@ fn deletion_evidence_is_bounded_under_churn_that_never_settles() {
     }
     assert_ne!(b.r.index_state(), Listing::Settled);
     assert!(b.r.heard().len() <= 256);
-    assert_eq!(b.r.deleted_kept(), 1 + crate::pages::reader::DELETED_KEPT, "the page shown, and the last 256 others");
-    assert_eq!(b.r.fate(&incs[0]), Fate::Deleted, "a page shown lost its deletion");
-    assert_eq!(b.r.fate(&incs[1]), Fate::Unknown, "every deletion heard is kept, without end");
+    let kept = crate::pages::reader::DELETED_KEPT;
+    assert_eq!(b.r.deleted_kept(), 3 + kept, "the pages shown, and the last 256 others");
+    for inc in &incs[..3] {
+        assert_eq!(b.r.fate(inc), Fate::Deleted, "a page shown lost its deletion");
+    }
+    assert_eq!(b.r.fate(&incs[3]), Fate::Unknown, "every deletion heard is kept, without end");
+    for inc in &incs[300 - 256..] {
+        assert_eq!(b.r.fate(inc), Fate::Deleted, "one of the last 256 was let go");
+    }
+    // No longer shown: what was kept for each page goes as it does.
+    b.r.unwant(&incs[1]);
+    assert_eq!(b.r.deleted_kept(), 2 + kept, "a page let go is still kept for");
+    assert_eq!(b.r.fate(&incs[1]), Fate::Unknown, "a page let go is still kept for");
+    assert_eq!((b.r.fate(&incs[0]), b.r.fate(&incs[2])), (Fate::Deleted, Fate::Deleted), "a page shown lost its deletion");
+    b.r.unwant(&incs[0]);
+    b.r.unwant(&incs[2]);
+    assert_eq!(b.r.deleted_kept(), kept, "past the bound, after the pages shown were let go");
+    for inc in &incs[..3] {
+        assert_eq!(b.r.fate(inc), Fate::Unknown, "a page let go is still kept for");
+    }
     for inc in &incs[300 - 256..] {
         assert_eq!(b.r.fate(inc), Fate::Deleted, "one of the last 256 was let go");
     }
