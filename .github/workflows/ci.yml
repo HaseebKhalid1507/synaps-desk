@@ -214,6 +214,10 @@ jobs:
       # (made-up runs, no build).
       - name: The pages gate summary's own tests
         run: python3 -W error scripts/pages-gate-summary-test.py
+      # The machine's telemetry: what it can't read is unavailable, never a
+      # zero, and the summary takes only whole records (a made-up machine).
+      - name: The measuring telemetry's own tests
+        run: python3 -W error scripts/measure-env-test.py
       - name: Every test of every lane ran once and passed
         id: report
         run: python3 scripts/ci-tests.py artifacts Linux-workspace Windows-workspace Linux-split-on
