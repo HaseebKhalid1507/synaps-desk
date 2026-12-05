@@ -523,10 +523,14 @@ fn a_minimised_window_wakes_live_for_nothing(cx: &mut TestAppContext) {
         let until = |t: std::time::Instant| std::thread::sleep(t.saturating_duration_since(std::time::Instant::now()));
         until(turn - std::time::Duration::from_millis(150));
         crate::wakes::start();
+        // Live's clocks held through the step: its asks in it are of one
+        // moment, whatever the runner's clocks do meanwhile.
+        crate::warm::freeze();
         pg.view.update(cx, |v, cx| v.visibility_changed(true, cx));
         until(turn + std::time::Duration::from_millis(5));
         pg.view.update(cx, |v, cx| v.usage_live_due(cx));
         super::settle(cx, pg.w, 8);
+        crate::warm::thaw();
         let asks: Vec<String> = crate::wakes::take().into_iter().filter(|n| n.starts_with("Live asked")).collect();
         let (a3, _, arms3, _) = at(cx);
         assert_eq!(a3, asked + 1, "{level:?}: shown again, the tapes due asked at once");
@@ -560,8 +564,14 @@ fn a_late_tape_behind_another_tab_arms_nothing(cx: &mut TestAppContext) {
     assert_eq!(pg.view.read_with(cx, |v, _| v.usage.tapes[&j].misses), 1, "the late miss kept");
     assert!(!tick(cx), "a late round behind another tab: no timer");
     assert_eq!(arms(cx), n, "a late round behind another tab: nothing armed");
+    // Live's clocks held through the step, as the minimised window's are:
+    // shown again, its next change is FLAKY's miss on its backoff, but a
+    // runner that takes 5 s to get here asks that again, and the next is an
+    // age (whole seconds after each ask: a second sooner once it turns).
+    crate::warm::freeze();
     pg.view.update(cx, |v, cx| v.open_view(Kind::Usage, cx));
     super::settle(cx, pg.w, 8);
+    crate::warm::thaw();
     assert!(tick(cx), "shown again: Live's next draw armed");
     assert_eq!(arms(cx), n + 1, "shown again: armed once");
 }
