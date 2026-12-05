@@ -164,6 +164,8 @@ mod tray;
 mod turns;
 #[cfg(test)]
 mod ui_tests;
+#[cfg(all(test, feature = "stills"))]
+mod upgrade_stills;
 mod usage;
 mod usage_fx;
 mod usage_live;
