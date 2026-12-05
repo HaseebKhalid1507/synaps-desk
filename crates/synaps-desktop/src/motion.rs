@@ -1950,7 +1950,10 @@ impl Motion {
         self.stale.set(None);
         #[cfg(test)]
         self.paint_log.borrow_mut().clear();
-        self.now.set(now);
+        // Within a gap of the frame before: drawn at display rate.
+        if now.saturating_duration_since(self.now.replace(now)) <= BUSY_GAP {
+            self.busy.set(Some(now));
+        }
         let frame = self.frame.get() + 1;
         self.frame.set(frame);
         self.in_frame.set(true);
@@ -2181,6 +2184,9 @@ impl Motion {
         let mut w = self.pane_wants.get();
         let wanted = std::mem::take(&mut w[slot]);
         self.pane_wants.set(w);
+        if wanted {
+            self.busy.set(Some(self.clock()));
+        }
         wanted
     }
 

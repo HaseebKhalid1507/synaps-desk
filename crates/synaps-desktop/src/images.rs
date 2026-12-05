@@ -725,12 +725,15 @@ impl Trim {
     /// decides), one is in flight (`flying`: its end will), or this one's
     /// wait trimmed already; later, if the window has not been quiet for
     /// [`TRIM_IDLE`].
-    pub(crate) fn due(&mut self, n: u64, flying: bool, _quiet: std::time::Duration) -> Due {
-        let due = n == self.ended && !flying && self.trimmed < n;
-        if due {
-            self.trimmed = n;
+    pub(crate) fn due(&mut self, n: u64, flying: bool, quiet: std::time::Duration) -> Due {
+        if n != self.ended || flying || self.trimmed >= n {
+            return Due::No;
         }
-        if due { Due::Now } else { Due::No }
+        if quiet < TRIM_IDLE {
+            return Due::Later(TRIM_IDLE - quiet);
+        }
+        self.trimmed = n;
+        Due::Now
     }
 }
 
@@ -1407,18 +1410,26 @@ impl AppView {
     }
 
     /// A decode ended: [`TRIM_IDLE`] later, if it was the last and none is
-    /// in flight, the heap is trimmed on a background thread.
+    /// in flight, the heap is trimmed on a background thread, once the
+    /// window too has drawn nothing at display rate for [`TRIM_IDLE`]
+    /// (asked again then: one timer a wait while it draws, none at rest).
     pub(crate) fn decode_ended(&self, cx: &Context<Self>) {
         let n = self.images.borrow_mut().trim.ended();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TRIM_IDLE).await;
-            let due = this.update(cx, |v, _| {
-                let mut s = v.images.borrow_mut();
-                let flying = !s.flight.is_empty();
-                s.trim.due(n, flying, TRIM_IDLE)
-            });
-            if matches!(due, Ok(Due::Now)) {
-                cx.background_spawn(async { crate::mem::trim() }).await;
+            let mut wait = TRIM_IDLE;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let due = this.update(cx, |v, _| {
+                    let quiet = v.fx.busy_at().map_or(std::time::Duration::MAX, |at| v.fx.clock().saturating_duration_since(at));
+                    let mut s = v.images.borrow_mut();
+                    let flying = !s.flight.is_empty();
+                    (s.trim.due(n, flying, quiet), s.trim.op.clone())
+                });
+                match due {
+                    Ok((Due::Later(d), _)) => wait = d,
+                    Ok((Due::Now, op)) => return cx.background_spawn(async move { op() }).await,
+                    _ => return,
+                }
             }
         })
         .detach();

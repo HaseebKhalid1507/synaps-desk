@@ -88,8 +88,10 @@ pub fn sample() -> Value {
 }
 
 /// The allocator hands its free pages back to the system (glibc's
-/// `malloc_trim`; elsewhere nothing). It walks every arena: never on the
-/// UI thread.
+/// `malloc_trim`; elsewhere a no-op). It walks every arena, each under its
+/// lock (the UI thread's too): the image decodes' trim calls it on a
+/// background thread, the window quiet ([`crate::images::Trim`]); the
+/// bench's measure ([`trimmed_rss_kb`]) on the UI thread.
 pub fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
