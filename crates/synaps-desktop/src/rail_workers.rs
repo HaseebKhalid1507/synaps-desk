@@ -29,6 +29,19 @@
 //! again: the same handle with another event is another run. A resume is
 //! a new run whose usage starts at zero: a chain's sum is its runs'.
 //!
+//! **This conversation's.** An attach's replay is the actor's last turn,
+//! which the daemon keeps until another begins: across an idle `/clear` or
+//! `/resume` too. A completion in it is this conversation's while that turn
+//! runs (after the replay's own last clear or resume); else only a run this
+//! history has (or this window heard here) takes from it.
+//!
+//! **A resume's run before.** The call it resumed (recorded as it came),
+//! the call's past runs under an id a cold-started daemon gave again
+//! included. With no call to follow, of its handle's: the latest run
+//! heard before it, or its one worker with no run, when only one of these
+//! is; never one heard after it. Not found: alone, its run before unknown,
+//! its sum at least.
+//!
 //! **What it does not know.** A worker the user cancelled sends no
 //! completion: it is listed, its usage not reported. A running worker's
 //! usage comes with its end. Runs before the history's last compaction
@@ -209,6 +222,9 @@ pub(crate) struct Ledger {
     cleared: HashSet<String>,
     /// Every run's, kept as they are heard.
     total: Sum,
+    /// While an attach's replay is applied: whether what it says is proven
+    /// this conversation's ([`Ledger::replaying`]).
+    replay: Option<bool>,
     /// The section as last built ([`Ledger::view`]).
     memo: RefCell<Memo>,
 }
@@ -248,11 +264,30 @@ impl Ledger {
         }
     }
 
-    /// A live `External` frame.
+    /// A live `External` frame. One an attach's replay says, not proven
+    /// this conversation's: a run heard here takes from it, none is added.
     pub(crate) fn live(&mut self, ev: &ExternalEvent) {
         if let Some(r) = completion(ev) {
-            self.add(Run { live: true, ..r });
+            if self.replay != Some(false) || self.at.contains_key(&(r.handle.clone(), r.id, r.event.clone())) {
+                self.add(Run { live: true, ..r });
+            }
         }
+    }
+
+    /// An attach's replay is applied (`Some`: what follows is, or is not
+    /// proven, this conversation's), or done (`None`).
+    pub(crate) fn replaying(&mut self, ours: Option<bool>) {
+        self.replay = ours;
+    }
+
+    /// An attach's replay is applied ([`Ledger::replaying`]).
+    pub(crate) fn in_replay(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    /// What an attach's replay says now is not proven this conversation's.
+    pub(crate) fn unproven(&self) -> bool {
+        self.replay == Some(false)
     }
 
     /// A run heard: new, or what the one heard before lacked.
@@ -538,7 +573,7 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
                 secs: r.secs,
                 usage: r.usage,
                 running: false,
-                opens: c.map(Opens::of),
+                opens: c.filter(|c| !c.superseded).map(Opens::of),
             },
             rank: (0, r.order),
             key: c.and_then(|c| c.key.as_deref()),
@@ -551,7 +586,10 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
         if c.event.is_some() {
             continue;
         }
-        let listed = c.running() || (c.live == Liveness::Cancelled && !ledger.cleared.contains(&ident(c.key.as_deref(), c.id)));
+        // A past call's running is a word no row will change (its id is
+        // another's now): not listed.
+        let listed =
+            (c.running() && !c.superseded) || (c.live == Liveness::Cancelled && !ledger.cleared.contains(&ident(c.key.as_deref(), c.id)));
         if !listed {
             continue;
         }
@@ -565,7 +603,7 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
                 secs: c.secs,
                 usage: None,
                 running: c.running(),
-                opens: Some(Opens::of(c)),
+                opens: (!c.superseded).then(|| Opens::of(c)),
             },
             rank: (if c.running() { 2 } else { 1 }, i as u64),
             key: c.key.as_deref(),
@@ -574,29 +612,36 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
         });
     }
     let n = items.len();
-    // The run each continues: the one its resume's call found, else of its
-    // handle the latest heard before it, the list's worker under it with no
-    // run, the latest heard.
+    // The run each continues: the one its resume's call found (not found:
+    // unknown). No call to follow: of its handle's, the latest heard before
+    // it (a run; on the list, its run to come: any heard), or its one
+    // worker with no run, when only one of these is; when it has a call,
+    // none a call has (its resume found no call holding the handle: any
+    // came after it). Else unknown: never one heard after it, never a guess.
     let by_key: HashMap<&str, usize> = items.iter().enumerate().filter_map(|(i, it)| Some((it.key?, i))).collect();
-    let mut by_handle: HashMap<&str, (Vec<usize>, Option<usize>)> = HashMap::new();
+    let mut by_handle: HashMap<&str, (Vec<usize>, Vec<usize>)> = HashMap::new();
     for (i, it) in items.iter().enumerate() {
         let h = by_handle.entry(it.e.handle.as_str()).or_default();
-        if it.rank.0 == 0 { h.0.push(i) } else { h.1 = Some(i) }
+        if it.rank.0 == 0 { h.0.push(i) } else { h.1.push(i) }
     }
-    let pred: Vec<Option<usize>> = (0..n)
-        .map(|i| {
-            let it = &items[i];
-            if let Some(j) = it.resumes.and_then(|k| by_key.get(k)).copied().filter(|&j| j != i) {
-                return Some(j);
-            }
-            let (heard, unheard) = by_handle.get(it.from.as_deref()?)?;
-            let before = if it.rank.0 == 0 { heard.partition_point(|&j| items[j].rank.1 < it.rank.1) } else { 0 };
-            (before > 0)
-                .then(|| heard[before - 1])
-                .or(unheard.filter(|&j| j != i))
-                .or_else(|| heard.iter().rev().copied().find(|&j| j != i))
-        })
-        .collect();
+    let link = |i: usize| -> Link {
+        let it = &items[i];
+        if let Some(k) = it.resumes {
+            return by_key.get(k).copied().filter(|&j| j != i).map_or(Link::Unknown, Link::To);
+        }
+        let Some(from) = it.from.as_deref() else { return Link::None };
+        let Some((heard, unheard)) = by_handle.get(from) else { return Link::Unknown };
+        let upto = if it.rank.0 == 0 { heard.partition_point(|&j| items[j].rank.1 < it.rank.1) } else { heard.len() };
+        let other = |j: usize| j != i && !(it.key.is_some() && items[j].key.is_some());
+        let run = heard[..upto].iter().rev().copied().find(|&j| other(j));
+        let mut unheard = unheard.iter().copied().filter(|&j| other(j));
+        match (run, unheard.next(), unheard.next()) {
+            (Some(j), None, _) | (None, Some(j), None) => Link::To(j),
+            _ => Link::Unknown,
+        }
+    };
+    let links: Vec<Link> = (0..n).map(link).collect();
+    let pred: Vec<Option<usize>> = links.iter().map(|l| if let Link::To(j) = *l { Some(j) } else { None }).collect();
     // Each entry's first run and how far it is from it, each walk stopping
     // at one known (a loop's last is a first): linear.
     const UNKNOWN: usize = usize::MAX;
@@ -637,7 +682,8 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
         .map(|(r, mut m)| {
             // Newest first: the furthest from the first run, then the latest.
             m.sort_by_key(|&i| std::cmp::Reverse((depth[i], items[i].rank)));
-            let sum = Sum::of(m.iter().map(|&i| (items[i].e.usage.as_ref(), items[i].e.secs, items[i].e.running)));
+            let mut sum = Sum::of(m.iter().map(|&i| (items[i].e.usage.as_ref(), items[i].e.secs, items[i].e.running)));
+            sum.unlinked = usize::from(links[r] == Link::Unknown);
             let running: Vec<u64> = m.iter().filter(|&&i| items[i].e.running).map(|&i| items[i].e.id).collect();
             let key = format!("{}:{}", items[r].e.handle, items[r].e.event);
             let rank = (!running.is_empty(), items[m[0]].rank);
@@ -646,6 +692,15 @@ pub(crate) fn groups(ledger: &Ledger, now: &[Current]) -> Vec<Group> {
         .collect();
     out.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
     out.into_iter().map(|(_, g)| g).collect()
+}
+
+/// What a run continues: nothing (no resume), the run found, or a run not
+/// known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Link {
+    None,
+    To(usize),
+    Unknown,
 }
 
 /// The session's figures with the workers'.
@@ -728,7 +783,7 @@ pub(crate) struct ChainText {
 pub(crate) fn chain_text(s: &Sum) -> ChainText {
     let reported = s.priced + s.unpriced > 0;
     let cost = cost_text(reported.then_some(&s.usage));
-    let partial = s.unpriced + s.unreported + s.running > 0;
+    let partial = s.unpriced + s.unreported + s.running + s.unlinked > 0;
     let cost = if s.priced > 0 && partial { format!("≥{cost}") } else { cost };
     let mut missing = Vec::new();
     if s.unreported > 0 {
@@ -737,9 +792,12 @@ pub(crate) fn chain_text(s: &Sum) -> ChainText {
     if s.running > 0 {
         missing.push(format!("{} running", s.running));
     }
+    if s.unlinked > 0 {
+        missing.push("predecessor unknown".into());
+    }
     ChainText {
         cost,
-        tokens_at_least: reported && s.unreported + s.running > 0,
+        tokens_at_least: reported && s.unreported + s.running + s.unlinked > 0,
         missing: (!missing.is_empty()).then(|| missing.join(" · ")),
     }
 }
@@ -753,7 +811,7 @@ pub(crate) const LINKS: usize = 10;
 pub(crate) const SCOPE: &str = "background runs in this conversation; any compacted away unseen aren't counted";
 const UNPRICED_NOTE: &str = "unpriced: no list price for its model; its tokens are in the totals, its cost is not";
 const UNREPORTED_NOTE: &str = "—: usage not reported (a cancel, a reload, an older daemon)";
-const AT_LEAST_NOTE: &str = "≥: a chain's sum so far: its runs unpriced, not reported or running aren't in it";
+const AT_LEAST_NOTE: &str = "≥: a sum so far: runs unpriced, not reported or running, or a resume's unknown predecessor, aren't in it";
 
 /// The section's folds: the pages shown past the first groups, and each
 /// chain opened (its pages). In memory only.
@@ -794,7 +852,7 @@ pub(crate) fn current(subagents: &Subagents, attached: bool) -> Vec<Current> {
                 key: b.key.map(|k| k.to_string()),
                 resumes: b.resumes.map(str::to_string),
                 event: b.event.map(str::to_string),
-                superseded: false,
+                superseded: !b.current,
             }
         })
         .collect()
@@ -892,7 +950,7 @@ mod draw {
             for g in shown {
                 unpriced += g.sum.unpriced;
                 unreported += g.sum.unreported;
-                at_least |= g.entries.len() > 1 && {
+                at_least |= (g.entries.len() > 1 || g.sum.unlinked > 0) && {
                     let t = chain_text(&g.sum);
                     t.cost.starts_with('≥') || t.tokens_at_least
                 };
@@ -922,7 +980,9 @@ mod draw {
         ) -> AnyElement {
             let head = &g.entries[0];
             if g.entries.len() == 1 {
-                return self.render_run(head, As::Run, list, p, frame, cx);
+                // Alone; a resume whose run before is unknown says its sum is at least.
+                let shape = if g.sum.unlinked > 0 { As::Partial(chain_text(&g.sum), g.key.clone()) } else { As::Run };
+                return self.render_run(head, shape, list, p, frame, cx);
             }
             let n = g.entries.len();
             // The chain's line: its sum, said as what it is (`≥`, what it
@@ -967,13 +1027,16 @@ mod draw {
         fn render_run(&self, e: &Entry, shape: As, list: &Subagents, p: &Palette, frame: &Palette, cx: &Context<Self>) -> AnyElement {
             // A chain's run is named by its handle: its name is the chain's.
             let shown = if matches!(shape, As::Link) { e.handle.clone() } else { e.name.clone() };
-            let chain = match shape {
-                As::Chain(c) => Some(c),
-                As::Run | As::Link => None,
+            let (chain, partial) = match shape {
+                As::Chain(c) => (Some(c), None),
+                As::Partial(t, key) => (None, Some((t, key))),
+                As::Run | As::Link => (None, None),
             };
+            // What its line says of a sum: a chain's, or a lone resume's.
+            let said = chain.as_ref().map(|c| (&c.text, &c.key)).or(partial.as_ref().map(|(t, k)| (t, k)));
             let (g, _, word, family) = glyph::worker(e.live);
             let (word_c, mark) = glyph::ink(family, Ground::Chrome, p);
-            let cost = chain.as_ref().map_or_else(|| cost_text(e.usage.as_ref()), |c| c.text.cost.clone());
+            let cost = said.map_or_else(|| cost_text(e.usage.as_ref()), |(t, _)| t.cost.clone());
             let priced = e.usage.is_some_and(|u| u.cost.is_some());
             let time = time_text(if e.running { list.elapsed(e.id).or(e.secs) } else { e.secs });
             let what = if chain.is_some() { "workers-chain" } else { "workers-run" };
@@ -1010,8 +1073,8 @@ mod draw {
                 // A chain's count under its name: its line keeps the room.
                 .when_some(chain.as_ref(), |d, c| d.child(mono(format!("{} runs", c.runs), size::META, p.dim_ch).flex_none()));
             // A chain's tokens: its reported runs' (`≥` when one is not).
-            let at_least = chain.as_ref().is_some_and(|c| c.text.tokens_at_least);
-            let missing = chain.as_ref().and_then(|c| c.text.missing.clone().map(|m| (m, c.key.clone())));
+            let at_least = said.is_some_and(|(t, _)| t.tokens_at_least);
+            let missing = said.and_then(|(t, key)| t.missing.clone().map(|m| (m, key.clone())));
             let facts = match (&e.usage, e.running) {
                 (Some(u), _) => facts.children(token_facts(Some(u)).into_iter().map(|(k, v)| {
                     let v = if at_least { format!("≥{v}") } else { v };
@@ -1057,6 +1120,8 @@ mod draw {
     /// an opened chain's runs.
     enum As {
         Run,
+        /// Alone, what its sum lacks said (its fold's key).
+        Partial(ChainText, String),
         Chain(Chain),
         Link,
     }

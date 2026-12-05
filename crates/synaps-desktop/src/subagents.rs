@@ -823,6 +823,8 @@ pub struct Live {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Background<'a> {
     pub id: u64,
+    /// The id's worker now: no later call holds it.
+    pub current: bool,
     /// Its call's tool id (`None`: a worker no call claimed).
     pub key: Option<&'a SharedString>,
     /// Its call's tool id, when the call's own result named it.
@@ -993,14 +995,17 @@ impl Subagents {
     }
 
     /// The background workers, as the right panel's Workers take them:
-    /// each id's newest call's (as [`Subagents::live`] lists them), in the
-    /// order the calls came, then those no call claimed; no lines built.
+    /// each call's, in the order the calls came (an id's newest call's is
+    /// its worker now, `current`, as [`Subagents::live`] lists them; an
+    /// older call's is a past run under the id a cold-started daemon gave
+    /// again), then those no call claimed; no lines built.
     pub fn background(&self) -> impl Iterator<Item = Background<'_>> {
         let calls = self.order.iter().filter_map(move |t| {
             let c = self.calls.get(t)?;
-            let id = c.w.id.filter(|n| c.kind != Kind::Oneshot && self.by_id.get(n) == Some(t))?;
+            let id = c.w.id.filter(|_| c.kind != Kind::Oneshot)?;
             Some(Background {
                 id,
+                current: self.by_id.get(&id) == Some(t),
                 key: Some(&c.tool_id),
                 call: c.named.then_some(&c.tool_id),
                 name: if c.w.name.is_empty() { &c.label } else { &c.w.name },
@@ -1017,6 +1022,7 @@ impl Subagents {
         calls.chain(orphans.into_iter().filter_map(|(&id, w)| {
             Some(Background {
                 id,
+                current: true,
                 key: None,
                 call: None,
                 name: if w.name.is_empty() { "subagent" } else { w.name.as_str() },

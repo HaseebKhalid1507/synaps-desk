@@ -312,11 +312,20 @@ impl Stats {
         // is the gauge's (nothing measured this history).
         self.context = self.pace.confirmed.map(prompt).filter(|&t| t > 0);
         self.subagents.replaying(true);
-        for env in &a.replay {
+        // The replay is the actor's last turn, kept until another begins
+        // (across an idle `/clear` or `/resume` too): this conversation's
+        // while that turn runs, after the replay's own last clear or
+        // resume. Else only a run heard here takes from a completion in it.
+        let boundary =
+            |e: &synaps_client::protocol::Envelope| matches!(e.event.get("ev").and_then(Value::as_str), Some("cleared" | "resumed"));
+        let fence = a.replay.iter().rposition(boundary);
+        for (i, env) in a.replay.iter().enumerate() {
             if let Ok(ev) = env.decode() {
+                self.workers.replaying(Some(a.streaming && fence.is_none_or(|f| i > f)));
                 self.on_session(&ev, &env.event);
             }
         }
+        self.workers.replaying(None);
         self.subagents.replaying(false);
     }
 
@@ -386,7 +395,11 @@ impl Stats {
     /// What it says of the session's prompt cache: not what it was (the
     /// countdown is dropped), or a ping booked.
     pub fn on_session(&mut self, ev: &SessionEvent, raw: &Value) -> CacheNews {
-        self.subagents.on_session(ev);
+        // A completion an attach's replay says, not proven this
+        // conversation's: not its list's worker's run either.
+        if !(self.workers.unproven() && matches!(ev, SessionEvent::External { .. })) {
+            self.subagents.on_session(ev);
+        }
         // A streamed delta is the pace's ([`crate::pace`]), not a change.
         if !matches!(ev, SessionEvent::Stream { event: StreamEvent::Llm(_) }) {
             self.rev += 1;
@@ -419,7 +432,10 @@ impl Stats {
             SessionEvent::Cleared { .. } | SessionEvent::Resumed { .. } | SessionEvent::CompactionApplied { .. } => {
                 // Another conversation, its spend from zero (or its own):
                 // its workers' too. A compaction's is the same one.
-                if !matches!(ev, SessionEvent::CompactionApplied { .. }) {
+                // An attach's replay's came before its snapshot, whose
+                // history and journal are the conversation after it.
+                let replayed = self.workers.in_replay();
+                if !replayed && !matches!(ev, SessionEvent::CompactionApplied { .. }) {
                     let known = self.subagents.background().map(|b| crate::rail_workers::ident(b.key.map(|k| &**k), b.id));
                     self.workers.clear(known.collect::<Vec<_>>());
                 }
@@ -427,6 +443,7 @@ impl Stats {
                 if let SessionEvent::Cleared { session_id: j, .. }
                 | SessionEvent::Resumed { new_id: j, .. }
                 | SessionEvent::CompactionApplied { session_id: j, .. } = ev
+                    && !replayed
                 {
                     self.journal.clone_from(j);
                 }
