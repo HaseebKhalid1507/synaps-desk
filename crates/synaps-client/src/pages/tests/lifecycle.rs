@@ -685,3 +685,50 @@ fn each_act_has_its_own_number() {
     let got: Vec<u64> = b.r.answers().into_iter().map(|(n, _)| n).collect();
     assert_eq!(got, [1, 2]);
 }
+
+/// Removed is said only when the lane says `removed: true` of a purge
+/// (§7.2: "a purge answers `{removed:true}` only once the removal is
+/// finished"): a purge's answer without it is done, not removed, and a
+/// trash's row that says it is done all the same.
+#[test]
+fn removed_only_when_a_purge_says_so() {
+    use crate::pages::reader::LaneError;
+    let mut m = Model::new();
+    let a = m.make("a");
+    let mut d = Vec::new();
+    for id in ["d1", "d2"] {
+        m.make(id);
+        m.clock += 1000;
+        d.push(m.delete(id));
+    }
+    let mut b = Bench::new(m);
+    b.r.need_gone(true);
+    b.run();
+    for (act, inc, result) in [
+        (Act::Purge, d[0].clone(), json!({})),
+        (Act::Purge, d[1].clone(), json!({ "removed": false })),
+        (Act::Trash, a.clone(), json!({ "id": "a", "removed": true })),
+    ] {
+        let n = b.r.act(act, &inc).unwrap();
+        b.flush();
+        let c = b.conn();
+        // The parked wait answers first; then the act, its answer replaced.
+        loop {
+            let front = b.m.conns.get(&c).and_then(|q| q.front_method()).expect("a request in flight");
+            if front == act.method() {
+                break;
+            }
+            b.m.time_out(c);
+            assert!(b.deliver(c));
+            b.flush();
+        }
+        let line = b.m.answer(c).expect("the act's answer");
+        let id = serde_json::from_str::<serde_json::Value>(&line).unwrap()["id"].as_u64().unwrap();
+        let answer: Result<serde_json::Value, LaneError> = Ok(result.clone());
+        b.r.reply(c, id, line.len(), answer);
+        let got = b.r.answers();
+        assert!(matches!(got.as_slice(), [(k, ActAnswer::Done(_))] if *k == n), "{act:?} answered {result}: {got:?}");
+        b.flush();
+        b.run();
+    }
+}

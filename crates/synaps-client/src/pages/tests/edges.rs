@@ -296,6 +296,7 @@ fn the_drive_finds_a_lane_that_comes_later() {
     let t = Tmp::new();
     let mut d = Drive::new(t.sock(), daemon(), Reader::new(200));
     assert!(matches!(d.step(Duration::from_millis(10)), Stepped::Failed(1, _)));
+    assert_eq!(d.in_flight(), 0, "no connection, nothing in flight");
     let m = std::sync::Arc::new(std::sync::Mutex::new(Model::new()));
     m.lock().unwrap().make("a");
     let l = UnixListener::bind(t.sock()).unwrap();
@@ -431,4 +432,46 @@ fn nonblocking_connect(path: &Path) -> Option<std::os::fd::OwnedFd> {
         let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
         (libc::connect(fd.as_raw_fd(), (&raw const a).cast(), len) == 0).then_some(fd)
     }
+}
+
+/// A full backlog is tried again until the deadline, not given up at once:
+/// room made in it before then, the connect gets through.
+#[test]
+fn a_full_backlog_is_tried_again_until_there_is_room() {
+    use std::os::fd::AsRawFd as _;
+    let t = Tmp::new();
+    let l = UnixListener::bind(t.sock()).unwrap();
+    // SAFETY: a listening socket this owns; its backlog made none.
+    assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 0) }, 0);
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        match nonblocking_connect(&t.sock()) {
+            Some(s) => held.push(s),
+            None => break,
+        }
+    }
+    assert!(nonblocking_connect(&t.sock()).is_none(), "the backlog isn't full");
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        // Room: the queued connects accepted and let go; then ours, its
+        // `info` answered.
+        let mut n = held.len();
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            if n > 0 {
+                n -= 1;
+                drop(s);
+                continue;
+            }
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            s.write_all(info_line(1 << 20).as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            return;
+        }
+    });
+    let start = Instant::now();
+    let l = Link::open(&t.sock(), &daemon(), link::uid(), soon(3000)).unwrap();
+    assert_eq!(l.info.boot, "b-1");
+    assert!(start.elapsed() >= Duration::from_millis(150), "connected while the backlog was full: {:?}", start.elapsed());
 }
