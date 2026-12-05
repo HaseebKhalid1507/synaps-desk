@@ -529,13 +529,30 @@ pub(crate) struct View {
     pub(crate) groups: Vec<Group>,
     pub(crate) runs: usize,
     pub(crate) running: usize,
+    pub(crate) coverage: Coverage,
 }
 
 impl View {
     fn of(ledger: &Ledger, now: &[Current]) -> Self {
         let groups = groups(ledger, now);
         let (runs, running) = groups.iter().fold((0, 0), |(n, r), g| (n + g.entries.len(), r + g.sum.running));
-        View { groups, runs, running }
+        View { groups, runs, running, coverage: Coverage::default() }
+    }
+}
+
+/// How much of the conversation the history read covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Coverage {
+    #[default]
+    Unread,
+    Whole,
+    Compacted,
+}
+
+impl Coverage {
+    /// The line under the section's title, and what it says with no runs.
+    pub(crate) fn words(self) -> (&'static str, &'static str) {
+        (SCOPE, "No background workers in this session")
     }
 }
 
@@ -894,17 +911,26 @@ mod draw {
             });
             let mut sec = sec.debug_selector(|| "right-workers".into()).child(st::head(label::WORKERS, lead, p));
             let groups = &view.groups;
+            let (scope, none) = view.coverage.words();
             if groups.is_empty() {
+                crate::rail_stats::facts::drawn("workers-empty", None, none);
                 return sec.child(
                     div()
                         .mt(px(10.))
                         .text_px(size::TITLE)
                         .text_color(p.dim_ch)
-                        .debug_selector(|| "workers-empty".into())
-                        .child("No background workers in this session"),
+                        .debug_selector(move || format!("workers-empty {none}"))
+                        .child(none),
                 );
             }
-            sec = sec.child(mono(SCOPE, 12., p.dim_ch).whitespace_normal().mt(px(6.)).mb(px(4.)));
+            crate::rail_stats::facts::drawn("workers-scope", None, scope);
+            sec = sec.child(
+                mono(scope, 12., p.dim_ch)
+                    .whitespace_normal()
+                    .mt(px(6.))
+                    .mb(px(4.))
+                    .debug_selector(move || format!("workers-scope {scope}")),
+            );
             let ui = &self.workers_ui;
             let shown = &groups[..ui.shown(groups.len())];
             for g in shown {

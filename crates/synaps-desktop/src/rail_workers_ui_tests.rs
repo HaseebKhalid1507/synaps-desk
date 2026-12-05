@@ -72,10 +72,33 @@ fn message(id: &str, d: &Value) -> Value {
 
 /// A re-attach whose history is `messages`, the session's own spend `cost`.
 fn attach_with(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, messages: Vec<Value>, cost: f64) {
+    attach_to(cx, w, view, None, messages, vec![], cost);
+}
+
+/// The same, of journal `journal` (`None`: the demo's), its idle actor's
+/// replay `replay` (the wire's events).
+fn attach_to(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    journal: Option<&str>,
+    messages: Vec<Value>,
+    replay: Vec<Value>,
+    cost: f64,
+) {
     let (seq, sid) = attachment(cx, view);
     let mut evs = crate::demo::attach(&sid, seq);
     evs.truncate(1);
     if let Some(synaps_client::Event::Attached { attached, reconnect, .. }) = evs.first_mut() {
+        if let Some(j) = journal {
+            attached.conversation.header["id"] = json!(j);
+        }
+        attached.streaming = false;
+        attached.replay = replay
+            .into_iter()
+            .enumerate()
+            .map(|(k, event)| synaps_client::protocol::Envelope { session_id: sid.clone(), seq: k as u64 + 1, ts: "t".into(), event })
+            .collect();
         attached.conversation.api_messages = messages;
         attached.conversation.cost = cost;
         attached.conversation.tokens = json!({"input": 1_000, "output": 2_000, "cache_read": 30_000, "cache_creation": 4_000});
@@ -88,6 +111,20 @@ fn attach_with(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppVie
     view.update(cx, |v, cx| v.apply_batch(all, cx));
     cx.run_until_parked();
     settle(cx, w, 8);
+}
+
+/// Worker `name`'s call `t{n}` (a start, or a resume of `sa_{from}`) and
+/// its result naming `sa_{n}`.
+fn calls(n: u64, name: &str, from: Option<u64>) -> Vec<Value> {
+    let (tool, input) = match from {
+        Some(f) => ("subagent_resume", json!({"handle_id": format!("sa_{f}"), "instructions": "go on"})),
+        None => ("subagent_start", json!({"agent": name, "task": "build it"})),
+    };
+    vec![
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": format!("t{n}"), "name": tool, "input": input}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t{n}"),
+            "content": format!("{{\"agent_name\":\"{name}\",\"handle_id\":\"sa_{n}\",\"status\":\"running\"}}")}]}),
+    ]
 }
 
 /// Messages appended to the history on view.
@@ -191,7 +228,7 @@ fn the_sessions_figures_add_the_workers_once(cx: &mut TestAppContext) {
     all_drawn(cx, w, &["session-cost $11.55", "workers-count 3 runs"]);
     // `/clear`: another conversation, its spend from zero; its workers' too.
     heard(cx, w, &view, vec![json!({"ev": "cleared", "session_id": "s2"})]);
-    assert!(has(cx, w, "workers-empty".into()), "cleared");
+    assert!(has(cx, w, "workers-empty No background workers in this conversation".into()), "cleared: an empty conversation");
 }
 
 /// No workers: the section says so, and the spend is the session's alone,
@@ -200,9 +237,10 @@ fn the_sessions_figures_add_the_workers_once(cx: &mut TestAppContext) {
 fn no_workers_is_said_and_adds_nothing(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     attach_with(cx, w, &view, vec![json!({"role": "user", "content": "hello"})], 0.35);
-    all_drawn(cx, w, &["workers-empty", "session-cost $0.35", "session-tokens 37.0k"]);
+    all_drawn(cx, w, &["workers-empty No background workers in this conversation", "session-cost $0.35", "session-tokens 37.0k"]);
     let facts = crate::rail_stats::facts::all();
     assert!(!facts.iter().any(|(_, f)| f.name == "session-split" || f.name == "workers-count"), "{facts:?}");
+    assert!(!facts.iter().any(|(_, f)| f.name == "workers-scope"), "a whole history: no caveat {facts:?}");
 }
 
 /// A resumed worker's runs: one line, their sum; opened, each run; a run
@@ -232,10 +270,10 @@ fn a_chain_opens_and_a_run_opens_its_view(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_chain_with_an_unpriced_run_says_at_least(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
-    let history = vec![
-        message("e-1", &data(1, "spike", "timed_out", 5400., None, Some(5.0))),
-        message("e-2", &data(2, "spike", "completed", 600., Some("sa_1"), None)),
-    ];
+    let mut history = calls(1, "spike", None);
+    history.push(message("e-1", &data(1, "spike", "timed_out", 5400., None, Some(5.0))));
+    history.extend(calls(2, "spike", Some(1)));
+    history.push(message("e-2", &data(2, "spike", "completed", 600., Some("sa_1"), None)));
     attach_with(cx, w, &view, history, 1.0);
     all_drawn(cx, w, &["workers-chain sa_2 spike completed 1h 40m ≥$5.00", "session-cost $6.00"]);
 }
@@ -288,7 +326,10 @@ fn a_chain_missing_a_runs_usage_says_so(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     let mut second = data(2, "spike", "completed", 600., Some("sa_1"), Some(1.0));
     second.as_object_mut().unwrap().remove("usage");
-    let history = vec![message("e-1", &data(1, "spike", "timed_out", 5400., None, Some(5.0))), message("e-2", &second)];
+    let mut history = calls(1, "spike", None);
+    history.push(message("e-1", &data(1, "spike", "timed_out", 5400., None, Some(5.0))));
+    history.extend(calls(2, "spike", Some(1)));
+    history.push(message("e-2", &second));
     attach_with(cx, w, &view, history, 1.0);
     all_drawn(
         cx,
@@ -301,11 +342,14 @@ fn a_chain_missing_a_runs_usage_says_so(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn many_runs_show_a_page_at_a_time(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
-    // A chain of fifteen, older than thirty runs.
+    // A chain of fifteen (each run's call, then its completion), older
+    // than thirty runs.
     let history: Vec<Value> = (101..=115)
-        .map(|n| {
+        .flat_map(|n| {
             let from = (n > 101).then(|| format!("sa_{}", n - 1));
-            message(&format!("e-{n}"), &data(n, "long", "completed", 1., from.as_deref(), Some(0.1)))
+            let mut m = calls(n, "long", (n > 101).then(|| n - 1));
+            m.push(message(&format!("e-{n}"), &data(n, "long", "completed", 1., from.as_deref(), Some(0.1))));
+            m
         })
         .chain((1..=30).map(|n| message(&format!("e-{n}"), &data(n, &format!("w{n}"), "completed", 10., None, Some(0.5)))))
         .collect();
@@ -342,4 +386,35 @@ fn a_resume_whose_run_before_is_unknown_says_so(cx: &mut TestAppContext) {
             "session-cost $1.50",
         ],
     );
+}
+
+/// Shady #167 R3-2 in the window: a run shown in j1; compacted to j2 while
+/// detached (its completion gone from the history, the replay idle with
+/// it): no run left, and the section says none since the compaction and
+/// what the history no longer covers, never none in the conversation. A
+/// fresh attach to the same snapshot alike. With runs, the caveat stays.
+#[gpui_kit::test]
+fn no_runs_after_a_missed_compaction_say_what_the_history_covers(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let compacted =
+        "workers-scope this conversation was compacted: runs before a compaction this window missed aren't counted, even ones it showed";
+    let summary = json!({"role": "user", "content": "<context-summary>\nEarlier: the parser.\n</context-summary>"});
+    let d = data(1, "scout", "completed", 60., None, Some(2.0));
+    attach_to(cx, w, &view, Some("j1"), vec![message("e-1", &d)], vec![], 1.0);
+    all_drawn(cx, w, &["workers-count 1 run", "workers-scope background runs in this conversation", "session-cost $3.00"]);
+    attach_to(cx, w, &view, Some("j2"), vec![summary.clone()], vec![frame("e-1", &d)], 1.0);
+    all_drawn(cx, w, &["workers-empty No background workers since the last compaction", compacted, "session-cost $1.00"]);
+    assert!(!has(cx, w, "workers-empty No background workers in this conversation".into()));
+    // A fresh attach (another window's ledger) to the same snapshot.
+    view.update(cx, |v, _| {
+        let live = v.panes.cur.live;
+        v.model.lives[live].stats.subagents = Default::default();
+        v.model.lives[live].stats.workers = Default::default();
+    });
+    attach_to(cx, w, &view, Some("j2"), vec![summary.clone()], vec![frame("e-1", &d)], 1.0);
+    all_drawn(cx, w, &["workers-empty No background workers since the last compaction", compacted]);
+    // A run since the compaction: listed, the caveat under the title still.
+    let e = data(2, "spike", "completed", 30., None, Some(0.5));
+    attach_to(cx, w, &view, Some("j2"), vec![summary, message("e-2", &e)], vec![], 1.0);
+    all_drawn(cx, w, &["workers-count 1 run", compacted, "workers-run sa_2 spike completed 30.0s $0.50"]);
 }

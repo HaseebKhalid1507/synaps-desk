@@ -216,19 +216,24 @@ fn a_reused_handle_is_another_run() {
 
 /// A resumed worker's runs are one chain (each run's usage is its own, the
 /// daemon's `WorkerUsage` starts at zero on a resume): its sum is theirs.
-/// A link goes to the latest earlier run of that handle.
+/// A run continues the run of the call its resume's call resumed; with no
+/// call to follow (its calls compacted away), it stands alone: its
+/// handle is no proof. Shady #167 R3-1.
 #[test]
 fn a_resumed_workers_runs_chain_with_their_sum() {
     let u = |c| Some(usage(10, 20, 300, 40, Some(c)));
-    let runs = [
-        frame("e-1", &data(1, "spike", "timed_out", 5400., None, u(5.0))),
-        frame("e-2", &data(2, "shady", "completed", 300., None, u(0.5))),
-        frame("e-3", &data(3, "spike", "completed", 100., Some("sa_1"), u(1.0))),
-        frame("e-4", &data(4, "spike", "completed", 50., Some("sa_3"), Some(usage(1, 2, 3, 4, None)))),
-    ];
+    let run = |id: &str, d: Value| message(&frame(id, &d));
+    let mut h = started("t1", "subagent_start", json!({"agent": "spike", "task": "a"}), 1, "spike").to_vec();
+    h.push(run("e-1", data(1, "spike", "timed_out", 5400., None, u(5.0))));
+    h.extend(started("t2", "subagent_start", json!({"agent": "shady", "task": "b"}), 2, "shady"));
+    h.push(run("e-2", data(2, "shady", "completed", 300., None, u(0.5))));
+    h.extend(resume("t3", 3, "spike", 1));
+    h.push(run("e-3", data(3, "spike", "completed", 100., Some("sa_1"), u(1.0))));
+    h.extend(resume("t4", 4, "spike", 3));
+    h.push(run("e-4", data(4, "spike", "completed", 50., Some("sa_3"), Some(usage(1, 2, 3, 4, None)))));
     let mut l = Ledger::default();
-    l.history(&runs.iter().map(message).collect::<Vec<_>>());
-    let g = groups(&l, &[]);
+    l.history(&h);
+    let g = l.view(&listed(&h), true).groups.clone();
     assert_eq!(g.len(), 2, "{g:#?}");
     // Newest first: the chain's newest run is the newest of all.
     let chain = &g[0];
@@ -242,16 +247,24 @@ fn a_resumed_workers_runs_chain_with_their_sum() {
     assert!((chain.sum.secs - 5550.).abs() < 1e-9);
     assert_eq!(g[1].entries.len(), 1);
     assert_eq!(g[1].entries[0].name, "shady");
+    // No call to follow (the calls compacted away): each run alone, a
+    // resume's run before unknown, not its handle's.
+    let g = groups(&l, &[]);
+    assert_eq!(g.len(), 4, "{g:#?}");
+    let alone = |event: &str| g.iter().find(|g| g.entries[0].event == event).map(|g| (g.entries.len(), g.sum.unlinked));
+    assert_eq!([alone("e-4"), alone("e-3"), alone("e-1")], [Some((1, 1)), Some((1, 1)), Some((1, 0))]);
+    assert!((l.sum().usage.cost.unwrap() - 6.5).abs() < 1e-9, "each counted once all the same");
 
     // sa_1 reused by a cold-started daemon, after the first chain: a resume
-    // of sa_1 now continues the newer sa_1.
+    // of sa_1 now continues the newer sa_1 (the call holding it when the
+    // resume came).
+    h.extend(started("t5", "subagent_start", json!({"agent": "other", "task": "c"}), 1, "other"));
+    h.push(run("e-5", data(1, "other", "completed", 9., None, u(0.25))));
+    h.extend(resume("t6", 6, "other", 1));
+    h.push(run("e-6", data(6, "other", "completed", 9., Some("sa_1"), u(0.25))));
     let mut l = Ledger::default();
-    let more = [
-        frame("e-5", &data(1, "other", "completed", 9., None, u(0.25))),
-        frame("e-6", &data(6, "other", "completed", 9., Some("sa_1"), u(0.25))),
-    ];
-    l.history(&runs.iter().chain(&more).map(message).collect::<Vec<_>>());
-    let g = groups(&l, &[]);
+    l.history(&h);
+    let g = l.view(&listed(&h), true).groups.clone();
     assert_eq!(g[0].entries.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(), ["e-6", "e-5"]);
     assert_eq!(g[1].entries.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(), ["e-4", "e-3", "e-1"]);
 }
@@ -305,16 +318,28 @@ fn no_workers_change_nothing() {
     assert_eq!(groups(&l, &[]).len(), 1);
 }
 
-/// A running worker is listed first, under its chain when it continues
-/// one; a live completion of its handle stands for it at once (its rows
-/// still say running for a moment). A run of that handle from the history
-/// (a reused id) does not.
+/// A running worker is listed first, under its chain when its call
+/// resumed one; a live completion of its handle stands for it at once (its
+/// rows still say running for a moment). A run of that handle from the
+/// history (a reused id) does not. With no call to follow, alone.
 #[test]
 fn running_workers_list_first_and_chain() {
     let mut l = Ledger::default();
     l.history(&[message(&frame("e-1", &priced(1, "spike", 1.))), message(&frame("e-2", &priced(2, "shady", 2.)))]);
     // In the order their calls came: sa_3 the newest.
-    let now = [cur(2, "fresh", Liveness::Running), Current { from: Some(1), secs: Some(12.), ..cur(3, "spike", Liveness::Running) }];
+    let one = Current { key: Some("t1".into()), event: Some("e-1".into()), secs: Some(60.), ..cur(1, "spike", Liveness::Done) };
+    let three = Current {
+        key: Some("t3".into()),
+        resumes: Some("t1".into()),
+        from: Some(1),
+        secs: Some(12.),
+        ..cur(3, "spike", Liveness::Running)
+    };
+    let now = [one, cur(2, "fresh", Liveness::Running), three.clone()];
+    // Its call gone: alone, its run before unknown.
+    let g = groups(&l, &[Current { key: None, resumes: None, ..three }]);
+    assert_eq!(g.len(), 3, "{g:#?}");
+    assert_eq!((g[0].entries[0].handle.as_str(), g[0].entries.len(), g[0].sum.unlinked), ("sa_3", 1, 1));
     let g = groups(&l, &now);
     let heads: Vec<_> = g.iter().map(|g| (g.entries[0].handle.as_str(), g.entries[0].live)).collect();
     assert_eq!(heads, [("sa_3", Liveness::Running), ("sa_2", Liveness::Running), ("sa_2", Liveness::Done)], "{g:#?}");
@@ -325,7 +350,7 @@ fn running_workers_list_first_and_chain() {
     // sa_2's completion heard live (the list has its event): the running row
     // is that run now.
     l.live(&frame("e-2b", &priced(2, "fresh", 0.5)));
-    let now = [Current { event: Some("e-2b".into()), ..now[0].clone() }, now[1].clone()];
+    let now = [now[0].clone(), Current { event: Some("e-2b".into()), ..now[1].clone() }, now[2].clone()];
     let g = groups(&l, &now);
     assert_eq!(g.iter().filter(|g| g.entries.iter().any(|e| e.live == Liveness::Running && e.id == 2)).count(), 0, "{g:#?}");
     assert_eq!(g.iter().map(|g| g.entries.len()).sum::<usize>(), 4);
@@ -404,6 +429,18 @@ fn started(call: &str, tool: &str, input: Value, n: u64, name: &str) -> [Value; 
     ]
 }
 
+/// A resume of `sa_{from}` (its call) and its result naming `sa_{n}`.
+fn resume(call: &str, n: u64, name: &str, from: u64) -> [Value; 2] {
+    started(call, "subagent_resume", json!({"handle_id": format!("sa_{from}"), "instructions": "go on"}), n, name)
+}
+
+/// The session's list as it reads history `h`.
+fn listed(h: &[Value]) -> crate::subagents::Subagents {
+    let mut list = crate::subagents::Subagents::default();
+    list.reset(h, false);
+    list
+}
+
 /// The daemon's worker rows: `(n, name, status, elapsed)`.
 fn rows(list: &[(u64, &str, &str, f64)]) -> SessionEvent {
     let rows: Vec<Value> = list
@@ -438,18 +475,26 @@ fn a_redraw_reads_what_was_built() {
         assert_eq!(l.view(&list, true).runs, 1_001);
     }
     assert_eq!(l.memo_counts(), (2, 2), "a new run: built again, once");
-    // One chain of 1,000 runs, each resuming the last.
+    // One chain of 1,000 runs, each resuming the last (its call, then its
+    // completion).
+    let mut h = Vec::new();
+    for n in 1..=1_000u64 {
+        let from = (n > 1).then(|| format!("sa_{}", n - 1));
+        let call = format!("t{n}");
+        h.extend(match n {
+            1 => started(&call, "subagent_start", json!({"agent": "spike", "task": "a"}), n, "spike"),
+            _ => resume(&call, n, "spike", n - 1),
+        });
+        h.push(message(&frame(
+            &format!("e-{n}"),
+            &data(n, "spike", "completed", 1., from.as_deref(), Some(usage(1, 1, 1, 1, Some(0.01)))),
+        )));
+    }
     let mut c = Ledger::default();
-    c.history(
-        &(1..=1_000u64)
-            .map(|n| {
-                let from = (n > 1).then(|| format!("sa_{}", n - 1));
-                message(&frame(&format!("e-{n}"), &data(n, "spike", "completed", 1., from.as_deref(), Some(usage(1, 1, 1, 1, Some(0.01))))))
-            })
-            .collect::<Vec<_>>(),
-    );
+    c.history(&h);
+    let calls = listed(&h);
     for _ in 0..100 {
-        let v = c.view(&list, true);
+        let v = c.view(&calls, true);
         assert_eq!((v.groups.len(), v.groups[0].entries.len()), (1, 1_000));
         assert_eq!(v.groups[0].entries[0].handle, "sa_1000", "the newest heads it");
     }
@@ -598,7 +643,8 @@ fn a_reused_handle_and_name_is_not_the_old_run() {
 /// A resume of a worker the user cancelled chains to it: cancelled →
 /// resumed (running, then done) → resumed again; done → cancelled resume
 /// → resumed. One chain, its newest run its head, the cancelled run's
-/// usage unknown; by the list's calls, or by handle with none.
+/// usage unknown; by the list's calls. With none, no chain: by handle is
+/// a guess (Shady #167 R3-1).
 #[test]
 fn a_resume_chains_through_a_cancelled_run() {
     let u = |c| Some(usage(10, 20, 300, 40, Some(c)));
@@ -620,14 +666,17 @@ fn a_resume_chains_through_a_cancelled_run() {
         event: Some("e-3".into()),
         ..cur(3, "spike", Liveness::Done)
     };
-    for now in [vec![sa1.clone(), sa2, sa3], vec![sa1.clone()]] {
-        let g = groups(&l, &now);
-        assert_eq!(g.len(), 1, "{g:#?}");
-        assert_eq!(handles(&g[0]), ["sa_3", "sa_2", "sa_1"]);
-        assert_eq!((g[0].sum.runs, g[0].sum.priced, g[0].sum.unreported), (3, 2, 1));
-        assert!((g[0].sum.usage.cost.unwrap() - 1.5).abs() < 1e-9);
-        assert_eq!(g[0].entries[2].usage, None, "the cancelled run's: unknown");
-    }
+    let g = groups(&l, &[sa1.clone(), sa2, sa3]);
+    assert_eq!(g.len(), 1, "{g:#?}");
+    assert_eq!(handles(&g[0]), ["sa_3", "sa_2", "sa_1"]);
+    assert_eq!((g[0].sum.runs, g[0].sum.priced, g[0].sum.unreported), (3, 2, 1));
+    assert!((g[0].sum.usage.cost.unwrap() - 1.5).abs() < 1e-9);
+    assert_eq!(g[0].entries[2].usage, None, "the cancelled run's: unknown");
+    // The resumes' calls gone: three alone, two runs before unknown.
+    let g = groups(&l, std::slice::from_ref(&sa1));
+    assert_eq!(g.len(), 3, "{g:#?}");
+    // The cancelled sa_1 (ended, no run), then the runs: each alone.
+    assert_eq!(g.iter().map(|g| (g.entries.len(), g.sum.unlinked)).collect::<Vec<_>>(), [(1, 0), (1, 1), (1, 1)], "{g:#?}");
     // A cold-started daemon between: the old sa_1's run, a new sa_1 (also
     // spike) cancelled, and a resume of the new one: the resume's call says
     // which (its handle alone would name the old one).
@@ -670,7 +719,20 @@ fn a_resume_chains_through_a_cancelled_run() {
     l.live(&frame("e-2", &data(2, "spike", "completed", 60., Some("sa_1"), u(1.0))));
     l.live(&frame("e-3", &data(3, "spike", "completed", 60., Some("sa_2"), u(1.0))));
     l.live(&frame("e-9", &data(9, "other", "completed", 60., None, u(1.0))));
-    let g = groups(&l, &[Current { from: Some(1), ..cur(4, "spike", Liveness::Running) }]);
+    let call = |n: u64, from: Option<u64>, live| Current {
+        key: Some(format!("t{n}")),
+        resumes: from.map(|f| format!("t{f}")),
+        from,
+        event: (live == Liveness::Done).then(|| format!("e-{n}")),
+        ..cur(n, "spike", live)
+    };
+    let calls = [
+        call(1, None, Liveness::Done),
+        call(2, Some(1), Liveness::Done),
+        call(3, Some(2), Liveness::Done),
+        call(4, Some(1), Liveness::Running),
+    ];
+    let g = groups(&l, &calls);
     assert_eq!(g.len(), 2, "{g:#?}");
     assert_eq!(handles(&g[0]), ["sa_3", "sa_4", "sa_2", "sa_1"], "running: first");
     // Done → a cancelled resume → its resume.
@@ -686,13 +748,15 @@ fn a_resume_chains_through_a_cancelled_run() {
         event: Some("e-3".into()),
         ..cur(3, "spike", Liveness::Done)
     };
-    for now in [vec![sa1, sa2.clone(), sa3], vec![Current { key: None, resumes: None, ..sa2 }]] {
-        let g = groups(&l, &now);
-        assert_eq!(g.len(), 1, "{g:#?}");
-        assert_eq!(handles(&g[0]), ["sa_3", "sa_2", "sa_1"], "the cancelled run is not its head");
-        assert_eq!(g[0].entries[1].live, Liveness::Cancelled);
-        assert_eq!((g[0].sum.priced, g[0].sum.unreported), (2, 1));
-    }
+    let g = groups(&l, &[sa1, sa2.clone(), sa3]);
+    assert_eq!(g.len(), 1, "{g:#?}");
+    assert_eq!(handles(&g[0]), ["sa_3", "sa_2", "sa_1"], "the cancelled run is not its head");
+    assert_eq!(g[0].entries[1].live, Liveness::Cancelled);
+    assert_eq!((g[0].sum.priced, g[0].sum.unreported), (2, 1));
+    // No calls: no chain.
+    let g = groups(&l, &[Current { key: None, resumes: None, ..sa2 }]);
+    assert_eq!(g.len(), 3, "{g:#?}");
+    assert_eq!(g.iter().map(|g| g.sum.unlinked).sum::<usize>(), 2);
 }
 
 /// A chain's line never says a part as the whole: a run not reported or
@@ -700,10 +764,23 @@ fn a_resume_chains_through_a_cancelled_run() {
 /// run its cost alone (its tokens are known).
 #[test]
 fn a_chains_line_says_what_its_sum_lacks() {
+    // Each run's call (`t{n}`, a resume's the call it resumed).
     let chain = |runs: &[Value], now: &[Current]| {
         let mut l = Ledger::default();
         l.history(&runs.iter().enumerate().map(|(i, d)| message(&frame(&format!("e-{i}"), d))).collect::<Vec<_>>());
-        let g = groups(&l, now);
+        let calls = runs.iter().enumerate().map(|(i, d)| {
+            let n = d["subagent_id"].as_u64().unwrap();
+            let from = d["resumed_from"].as_str().map(|h| h.trim_start_matches("sa_").parse::<u64>().unwrap());
+            Current {
+                key: Some(format!("t{n}")),
+                resumes: from.map(|f| format!("t{f}")),
+                from,
+                event: Some(format!("e-{i}")),
+                ..cur(n, d["agent_name"].as_str().unwrap(), Liveness::Done)
+            }
+        });
+        let now: Vec<Current> = calls.chain(now.iter().cloned()).collect();
+        let g = groups(&l, &now);
         assert_eq!(g.len(), 1, "{g:#?}");
         chain_text(&g[0].sum)
     };
@@ -715,7 +792,8 @@ fn a_chains_line_says_what_its_sum_lacks() {
     let t = chain(&[first.clone(), data(2, "spike", "completed", 600., Some("sa_1"), Some(usage(1, 2, 3, 4, None)))], &[]);
     assert_eq!(t, ChainText { cost: "≥$5.00".into(), tokens_at_least: false, missing: None });
     // Priced + running.
-    let t = chain(std::slice::from_ref(&first), &[Current { from: Some(1), ..cur(2, "spike", Liveness::Running) }]);
+    let running = Current { key: Some("t2".into()), resumes: Some("t1".into()), from: Some(1), ..cur(2, "spike", Liveness::Running) };
+    let t = chain(std::slice::from_ref(&first), &[running]);
     assert_eq!(t, ChainText { cost: "≥$5.00".into(), tokens_at_least: true, missing: Some("1 running".into()) });
     // Whole: exact.
     let t = chain(&[first.clone(), data(2, "spike", "completed", 600., Some("sa_1"), Some(usage(1, 2, 3, 4, Some(1.))))], &[]);
@@ -872,8 +950,9 @@ fn a_resume_keeps_its_run_before_across_a_reused_handle() {
 }
 
 /// A resume whose run before it cannot be found is no one's continuation:
-/// its call names a call the list no longer has, or (no call) its handle's
-/// only run came after it. Alone, its run before unknown, its sum at least.
+/// its call names a call the list no longer has, or it has no call (its
+/// handle's runs, before it or after, are no proof). Alone, its run before
+/// unknown, its sum at least.
 #[test]
 fn a_resume_whose_run_before_is_unknown_stands_alone() {
     let u = |c| Some(usage(1, 1, 1, 1, Some(c)));
@@ -899,12 +978,13 @@ fn a_resume_whose_run_before_is_unknown_stands_alone() {
         let new = g.iter().find(|g| g.entries[0].event == "e-new").unwrap();
         assert_eq!((new.entries.len(), new.sum.unlinked, chain_text(&new.sum).cost.as_str()), (1, 0, "$2.00"));
     }
-    // Its handle's run heard before it: that one.
+    // Its handle's run heard before it, no call: not that one either.
     let mut l = Ledger::default();
     l.live(&frame("e-1", &priced(1, "spike", 1.)));
     l.live(&frame("e-2", &data(2, "spike", "completed", 30., Some("sa_1"), u(0.5))));
     let g = groups(&l, &[]);
-    assert_eq!((g.len(), g[0].entries.len(), g[0].sum.unlinked), (1, 2, 0), "{g:#?}");
+    assert_eq!(g.len(), 2, "{g:#?}");
+    assert_eq!((g[0].entries[0].event.as_str(), g[0].entries.len(), g[0].sum.unlinked), ("e-2", 1, 1), "{g:#?}");
     // The list's resume whose call came before any call of its handle (no
     // call it resumes): not the later call's run.
     let mut l = Ledger::default();
@@ -976,7 +1056,7 @@ fn a_resumes_run_before_is_never_a_guess() {
     let g = groups(&l, &[a.clone(), b.clone()]);
     assert_eq!(unlinked(&g, "e-2"), (1, 1), "{g:#?}");
     let g = groups(&l, &[b]);
-    assert_eq!(unlinked(&g, "e-2"), (2, 0), "one: that one {g:#?}");
+    assert_eq!(unlinked(&g, "e-2"), (1, 1), "one, no call to say so: no proof {g:#?}");
     // A call's resume that found no call holding the handle: a later
     // call's worker is not its run before.
     let resume = Current { key: Some("t2".into()), from: Some(1), ..cur(2, "spike", Liveness::Running) };
@@ -989,4 +1069,108 @@ fn a_resumes_run_before_is_never_a_guess() {
     let g = groups(&Ledger::default(), &[a.clone(), Current { live: Liveness::Running, ..a }]);
     assert_eq!(g.len(), 1, "{g:#?}");
     assert_eq!((g[0].entries[0].live, g[0].entries[0].opens.as_ref()), (Liveness::Cancelled, None));
+}
+
+// ── round 4 (Shady #167 R3): a resume chains only through its call; the
+// empty state and the scope line say what the history covers.
+
+/// A compaction's summary, the first message of its successor's history.
+fn summary() -> Value {
+    json!({"role": "user", "content": "<context-summary>\nEarlier: the parser, its tests.\n</context-summary>"})
+}
+
+fn coverage(s: &crate::stats::Stats) -> Coverage {
+    s.workers.view(&s.subagents, true).coverage
+}
+
+/// Shady #167 R3-1, as the session meets it: a resume whose calls a
+/// compaction took (its completion alone in the history), then a
+/// cold-started daemon's unrelated `sa_1`, started and cancelled. The
+/// resume is not its continuation: two groups, the resume's run before
+/// unknown; the spend its own, once.
+#[test]
+fn a_resume_without_its_call_is_no_later_workers_continuation() {
+    let u = |c| Some(usage(1, 1, 1, 1, Some(c)));
+    let h = vec![summary(), message(&frame("e-2", &data(2, "spike", "completed", 30., Some("sa_1"), u(0.5))))];
+    let mut s = crate::stats::Stats::default();
+    s.on_attached(&snapshot("j2", h.clone()));
+    let v = s.workers.view(&s.subagents, true);
+    assert_eq!(v.groups.iter().map(|g| (g.entries.len(), g.sum.unlinked)).collect::<Vec<_>>(), [(1, 1)], "{v:#?}");
+    let later = started("t-new", "subagent_start", json!({"agent": "spike", "task": "b"}), 1, "spike").to_vec();
+    s.on_history(&synaps_client::HistoryUpdate::Append { base_len: h.len(), messages: later });
+    s.on_session(&rows(&[(1, "spike", "cancelled", 4.)]), &json!({}));
+    let v = s.workers.view(&s.subagents, true);
+    assert_eq!(v.groups.len(), 2, "{v:#?}");
+    let resume = v.groups.iter().find(|g| g.entries.iter().any(|e| e.event == "e-2")).expect("the resume");
+    assert_eq!((resume.entries.len(), resume.sum.unlinked), (1, 1), "not t-new's continuation {v:#?}");
+    assert_eq!(chain_text(&resume.sum).missing.as_deref(), Some("predecessor unknown"));
+    let new = v.groups.iter().find(|g| g.entries[0].live == Liveness::Cancelled).expect("the new sa_1");
+    assert_eq!((new.entries.len(), new.sum.unlinked, new.entries[0].handle.as_str()), (1, 0, "sa_1"));
+    assert_eq!(s.workers.sum().usage.cost, Some(0.5));
+}
+
+/// What the history covers (Shady #167 R3-2): the conversation from its
+/// start (no compaction's summary heads it), or since a compaction; a
+/// `/clear`'s new conversation is whole, a `/resume`'s unread until its
+/// history comes. A replay's clear or compaction is not the snapshot's.
+#[test]
+fn the_history_says_how_much_of_the_conversation_it_covers() {
+    let hello = json!({"role": "user", "content": "hello"});
+    let mut s = crate::stats::Stats::default();
+    assert_eq!(coverage(&s), Coverage::Unread, "nothing read");
+    s.on_attached(&snapshot("j1", vec![hello.clone()]));
+    assert_eq!(coverage(&s), Coverage::Whole);
+    s.on_history(&synaps_client::HistoryUpdate::Append { base_len: 1, messages: vec![hello.clone()] });
+    assert_eq!(coverage(&s), Coverage::Whole);
+    // Compacted here: the history that follows is the summary's.
+    let compacted = json!({"ev": "compaction_applied", "previous_session_id": "j1", "session_id": "j2", "msg_count": 2});
+    s.on_session(&decode_event(&compacted).unwrap(), &compacted);
+    s.on_history(&synaps_client::HistoryUpdate::Replace { messages: vec![summary(), hello.clone()] });
+    assert_eq!(coverage(&s), Coverage::Compacted);
+    // `/clear`: an empty conversation, whole (its history may not come:
+    // the mirror's was already empty).
+    s.on_session(&decode_event(&cleared("j3")).unwrap(), &cleared("j3"));
+    assert_eq!(coverage(&s), Coverage::Whole);
+    // `/resume`: unread until its history, whatever the last one was.
+    let resumed = json!({"ev": "resumed", "id": 0, "old_id": "j3", "new_id": "j4"});
+    s.on_session(&decode_event(&resumed).unwrap(), &resumed);
+    assert_eq!(coverage(&s), Coverage::Unread);
+    s.on_history(&synaps_client::HistoryUpdate::Replace { messages: vec![summary()] });
+    assert_eq!(coverage(&s), Coverage::Compacted);
+    s.on_history(&synaps_client::HistoryUpdate::Replace { messages: vec![hello.clone()] });
+    assert_eq!(coverage(&s), Coverage::Whole, "a rewind past it, or a resync: what it says now");
+    // An attach: the snapshot's history says; its replay's clear does not.
+    s.on_detached();
+    s.on_attached(&replayed("j5", vec![summary()], false, vec![cleared("j9")]));
+    assert_eq!(coverage(&s), Coverage::Compacted);
+    s.on_detached();
+    s.on_attached(&replayed("j5", vec![hello.clone()], true, vec![turn_started(), cleared("j6")]));
+    assert_eq!(coverage(&s), Coverage::Whole);
+}
+
+/// Shady #167 R3-2's repro: a run heard in j1; compacted to j2 while
+/// detached, its completion gone from the history; re-attached idle, the
+/// old completion in the replay. No run is left, and the section says
+/// none since the compaction, never none in the conversation; a fresh
+/// attach to the same snapshot alike. A whole history with none says so.
+#[test]
+fn no_runs_after_a_missed_compaction_say_what_the_history_covers() {
+    let d = priced(1, "scout", 2.);
+    let mut s = crate::stats::Stats::default();
+    s.on_attached(&snapshot("j1", vec![message(&frame("e-1", &d))]));
+    assert_eq!((s.workers.sum().usage.cost, coverage(&s)), (Some(2.), Coverage::Whole));
+    s.on_detached();
+    s.on_attached(&replayed("j2", vec![summary()], false, vec![wire("e-1", &d)]));
+    let v = s.workers.view(&s.subagents, true);
+    assert_eq!((v.runs, v.coverage), (0, Coverage::Compacted), "{v:#?}");
+    assert_eq!(Coverage::Compacted.words().1, "No background workers since the last compaction");
+    let mut fresh = crate::stats::Stats::default();
+    fresh.on_attached(&replayed("j2", vec![summary()], false, vec![wire("e-1", &d)]));
+    assert_eq!((fresh.workers.view(&fresh.subagents, true).runs, coverage(&fresh)), (0, Coverage::Compacted));
+    // Only a whole history is proof that none ran.
+    assert_eq!(Coverage::Whole.words().1, "No background workers in this conversation");
+    for c in [Coverage::Compacted, Coverage::Unread] {
+        assert!(!c.words().1.contains("in this conversation"), "{c:?}");
+        assert_ne!(c.words().0, Coverage::Whole.words().0, "{c:?}: its caveat");
+    }
 }
