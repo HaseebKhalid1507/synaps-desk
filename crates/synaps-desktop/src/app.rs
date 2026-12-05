@@ -2804,6 +2804,13 @@ pub struct AppView {
     /// so before the kit's `Escape` ends the composition, and on the path
     /// where no binding runs. The IME's key (Shady #122 R2-P2-2).
     pub(crate) esc_ime: bool,
+    /// That Esc ran the kit's `Escape` (the key's binding: the root's action
+    /// capture saw it), which ends the composition with its text committed
+    /// and, since gpui-base 0.12, reports that as a change. Settings' find
+    /// takes the committed text as its query and keeps the rest as it was:
+    /// the Esc is the IME's ([`AppView::settings_find_kept`]). Cleared at
+    /// the next key.
+    pub(crate) esc_commit: bool,
     /// The blocks taken and held on this desk, by session (D8,
     /// [`crate::drafts`]): shared by the panes showing a session.
     pub(crate) block_drafts: crate::drafts::Drafts,
@@ -3486,6 +3493,7 @@ impl AppView {
             edit_sends: Vec::new(),
             ask_presses: Default::default(),
             esc_ime: false,
+            esc_commit: false,
             block_drafts: Default::default(),
             #[cfg(test)]
             desires: None,
@@ -11452,6 +11460,7 @@ impl Render for AppView {
             // listener) ends an IME composition: whether there was one is
             // read here first, for HALT's Esc below.
             .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
+                this.esc_commit = this.esc_ime;
                 this.panes.cur.esc_composing = this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
                     && this.panes.cur.composer.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some();
             }))
