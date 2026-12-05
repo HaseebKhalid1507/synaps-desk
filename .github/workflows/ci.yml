@@ -60,6 +60,13 @@ jobs:
       - name: Clippy (the desktop with the measuring harness)
         if: runner.os == 'Linux'
         run: cargo clippy -p synaps-desktop --all-targets --locked --features measure -- -D warnings
+      # With the stills too (tests only, `--features measure,stills`: the
+      # pages gate's campaign binary, its real-text drives and its pictures),
+      # which no other lane builds: they rot unseen otherwise (#164's
+      # gpui-pre 0.3.15 broke page_stills.rs, and nothing said so).
+      - name: Clippy (the desktop with the measuring harness and the stills)
+        if: runner.os == 'Linux'
+        run: cargo clippy -p synaps-desktop --all-targets --locked --features measure,stills -- -D warnings
       # The client on its own, as a crate that uses it alone builds it:
       # serde_json without `preserve_order` (its maps sort their keys).
       - name: Test synaps-client on its own (fixtures, named-pipe derivation on Windows)
@@ -123,6 +130,12 @@ jobs:
           cargo test -p synaps-desktop --locked --features measure -- measure_tests:: page_gate_tests::harness_ --test-threads=1 2>&1 | tee measure.log
           # A filter that matched nothing would pass: some ran, none failed.
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' measure.log
+      # The pages gate's campaign binary (`--features measure,stills`: its
+      # real-text drives and its pictures) built and linked, though not run
+      # (its stills need a GPU): no other lane builds it (#164's gpui-pre
+      # 0.3.15 broke page_stills.rs, and nothing said so).
+      - name: Build the harness with the stills (not run)
+        run: cargo test -p synaps-desktop --locked --features measure,stills --no-run
 
   release:
     name: release build (${{ matrix.os }})

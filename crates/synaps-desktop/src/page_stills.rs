@@ -12,13 +12,13 @@
 //!
 //! The picture ([`Picture`]) is this chart's check, not a general scene
 //! oracle (Shady #159 S3-P3-1): it keeps every primitive's whole payload
-//! but its draw order (a path's vertices too) and refuses a surface (its
-//! content is not in the scene); identical primitives are told apart by
-//! their occurrence, so a sequence of repeated identical primitives keeps
-//! its order. The pixels are the backstop. Each case checks that what it
-//! compares was drawn: the grid rendered, each way as asked (a layer a
-//! block's chart, or none), the port's frame fresh. And a change to one
-//! block is seen by both.
+//! but its draw order (a path's vertices too) and refuses a surface or a
+//! native view (its content is not in the scene); identical primitives are
+//! told apart by their occurrence, so a sequence of repeated identical
+//! primitives keeps its order. The pixels are the backstop. Each case
+//! checks that what it compares was drawn: the grid rendered, each way as
+//! asked (a layer a block's chart, or none), the port's frame fresh. And a
+//! change to one block is seen by both.
 //!
 //! `cargo test -p synaps-desktop --features stills -- page_stills::` (a
 //! GPU, no display needed: the feature links the real platform).
@@ -94,9 +94,16 @@ fn drawn(scene: &Scene) -> Drawn {
             PrimitiveBatch::Quads(r) => {
                 out.extend(scene.quads[r].iter().map(|p| (painted_as("quad", format!("{p:?}")), shown(&p.bounds, &p.content_mask))))
             }
-            PrimitiveBatch::Paths(r) => {
-                out.extend(scene.paths[r].iter().map(|p| (painted_as("path", format!("{p:?}")), shown(&p.bounds, &p.content_mask))))
-            }
+            // gpui-pre 0.3.15 keeps a painted path's fields private; its paint
+            // (public) is what it appends for the renderer. Its bounds are the
+            // path's own extent (0.3.12's `Path::bounds`), not the painted
+            // one's antialiasing margin.
+            PrimitiveBatch::Paths(r) => out.extend(scene.paths[r].iter().map(|p| {
+                let (mut paints, mut curves, mut tiles) = (Vec::new(), Vec::new(), Vec::new());
+                p.append_to(&mut paints, &mut curves, &mut tiles);
+                let paint = paints.last().expect("a path's paint");
+                (painted_as("path", format!("{p:?}")), shown(&paint.bounds, &paint.content_mask))
+            })),
             PrimitiveBatch::Underlines(r) => out
                 .extend(scene.underlines[r].iter().map(|p| (painted_as("underline", format!("{p:?}")), shown(&p.bounds, &p.content_mask)))),
             PrimitiveBatch::MonochromeSprites { range, .. } => out.extend(
@@ -111,6 +118,9 @@ fn drawn(scene: &Scene) -> Drawn {
             // A surface's content (a video frame) is not in the scene: a
             // picture with one would compare its place alone.
             PrimitiveBatch::Surfaces(r) => assert!(r.is_empty(), "a surface: its content can't be compared"),
+            // A platform view (gpui-pre 0.3.15) shows through the scene: its
+            // content isn't in it either.
+            PrimitiveBatch::NativeViews(r) => assert!(r.is_empty(), "a native view: its content can't be compared"),
         }
     }
     out
