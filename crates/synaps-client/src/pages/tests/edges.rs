@@ -160,7 +160,8 @@ fn an_idle_read_is_no_fault() {
 }
 
 /// The far end gone with a request unread (a reset): the end of the link,
-/// said as the system says it, at once.
+/// said as the system says it, at once: Linux says the connection was
+/// reset (`ECONNRESET`); macOS ends the stream (seen natively, round 2).
 #[test]
 fn a_reset_ends_the_link_and_says_so() {
     let t = Tmp::new();
@@ -176,7 +177,8 @@ fn a_reset_ends_the_link_and_says_so() {
     tx.send(()).unwrap();
     let start = Instant::now();
     let e = l.recv(soon(3000)).unwrap_err();
-    assert!(e.to_lowercase().contains("reset"), "{e}");
+    let word = if cfg!(target_os = "linux") { "reset" } else { "closed" };
+    assert!(e.to_lowercase().contains(word), "{e}");
     assert!(start.elapsed() < Duration::from_millis(2000), "{:?}", start.elapsed());
 }
 
@@ -446,23 +448,34 @@ fn fd_0_is_a_socket_like_any_and_no_fd_left_is_said() {
     assert_eq!(why, Some(format!("{}: {}", sock.display(), std::io::Error::from_raw_os_error(libc::EMFILE))));
 }
 
-/// A lane that never accepts (its backlog full) is left by the deadline,
-/// never waited on past it: the connect is tried again, not blocked in.
-#[test]
-fn a_lane_that_never_accepts_is_left_by_its_deadline() {
+/// A listener at `path` whose backlog is full: connects never accepted,
+/// made until one is refused, and that refusal's errno (Linux: `EAGAIN`).
+/// Its backlog asked as 1, as XNU makes 0 its most (round 2: on macOS two
+/// connects didn't fill a backlog of 0).
+fn full_backlog(path: &Path) -> (UnixListener, Vec<std::os::fd::OwnedFd>, i32) {
     use std::os::fd::AsRawFd as _;
-    let t = Tmp::new();
-    let l = UnixListener::bind(t.sock()).unwrap();
-    // SAFETY: a listening socket this owns; its backlog made none.
-    assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 0) }, 0);
-    // Fill it: connects that are never accepted.
+    let l = UnixListener::bind(path).unwrap();
+    // SAFETY: a listening socket this owns; its backlog made small.
+    assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 1) }, 0);
     let mut held = Vec::new();
-    for _ in 0..2 {
-        match nonblocking_connect(&t.sock()) {
-            Some(s) => held.push(s),
-            None => break,
+    for _ in 0..64 {
+        match nonblocking_connect(path) {
+            Ok(s) => held.push(s),
+            Err(full) => return (l, held, full),
         }
     }
+    panic!("64 connects, and the backlog isn't full");
+}
+
+/// A lane that never accepts (its backlog full) is left by the deadline,
+/// never waited on past it: `EAGAIN` (Linux's) is tried again to the
+/// deadline, not blocked in; any other refusal is said at once.
+#[test]
+fn a_lane_that_never_accepts_is_left_by_its_deadline() {
+    let t = Tmp::new();
+    let (l, held, full) = full_backlog(&t.sock());
+    #[cfg(target_os = "linux")]
+    assert_eq!(full, libc::EAGAIN, "Linux's full backlog");
     let (tx, rx) = mpsc::channel();
     let p = t.sock();
     std::thread::spawn(move || {
@@ -471,16 +484,17 @@ fn a_lane_that_never_accepts_is_left_by_its_deadline() {
         let _ = tx.send((r, start.elapsed()));
     });
     let (why, took) = rx.recv_timeout(Duration::from_secs(3)).expect("blocked in a connect past its deadline");
-    assert_eq!(why, Some(format!("{}: not in time", t.sock().display())));
+    let said = if full == libc::EAGAIN { "not in time".to_string() } else { std::io::Error::from_raw_os_error(full).to_string() };
+    assert_eq!(why, Some(format!("{}: {said}", t.sock().display())));
     assert!(took < Duration::from_millis(1000), "{took:?}");
     drop((held, l));
 }
 
-/// A connect that never waits: `None` once the listener's backlog is full
-/// (`EAGAIN` on Linux). Portable (Shady, round 2, P2-3): `socket` checked
-/// before its descriptor is owned, and made nonblocking by `fcntl`, not
-/// Linux's `SOCK_NONBLOCK`.
-fn nonblocking_connect(path: &Path) -> Option<std::os::fd::OwnedFd> {
+/// A connect that never waits: its errno once the listener's backlog is
+/// full. Portable (Shady, round 2, P2-3): `socket` checked before its
+/// descriptor is owned, and made nonblocking by `fcntl`, not Linux's
+/// `SOCK_NONBLOCK`.
+fn nonblocking_connect(path: &Path) -> Result<std::os::fd::OwnedFd, i32> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
     let bytes = path.as_os_str().as_bytes();
@@ -502,27 +516,30 @@ fn nonblocking_connect(path: &Path) -> Option<std::os::fd::OwnedFd> {
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
         assert!(flags >= 0 && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0);
-        (libc::connect(fd.as_raw_fd(), (&raw const a).cast(), len) == 0).then_some(fd)
+        if libc::connect(fd.as_raw_fd(), (&raw const a).cast(), len) == 0 {
+            return Ok(fd);
+        }
     }
+    Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
 }
 
 /// A full backlog is tried again until the deadline, not given up at once:
-/// room made in it before then, the connect gets through.
+/// room made in it before then, the connect gets through. That is Linux's
+/// (`EAGAIN`); a platform that refuses a full backlog is said at once, and
+/// the lane's back-off tries it again (the drive's).
 #[test]
 fn a_full_backlog_is_tried_again_until_there_is_room() {
-    use std::os::fd::AsRawFd as _;
     let t = Tmp::new();
-    let l = UnixListener::bind(t.sock()).unwrap();
-    // SAFETY: a listening socket this owns; its backlog made none.
-    assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 0) }, 0);
-    let mut held = Vec::new();
-    for _ in 0..2 {
-        match nonblocking_connect(&t.sock()) {
-            Some(s) => held.push(s),
-            None => break,
-        }
+    let (l, held, full) = full_backlog(&t.sock());
+    #[cfg(target_os = "linux")]
+    assert_eq!(full, libc::EAGAIN, "Linux's full backlog");
+    if full != libc::EAGAIN {
+        let start = Instant::now();
+        let why = Link::open(&t.sock(), &daemon(), link::uid(), soon(3000)).err().map(|u| u.why);
+        assert_eq!(why, Some(format!("{}: {}", t.sock().display(), std::io::Error::from_raw_os_error(full))));
+        assert!(start.elapsed() < Duration::from_millis(1000), "{:?}", start.elapsed());
+        return;
     }
-    assert!(nonblocking_connect(&t.sock()).is_none(), "the backlog isn't full");
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
         // Room: the queued connects accepted and let go; then ours, its

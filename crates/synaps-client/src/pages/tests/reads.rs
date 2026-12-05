@@ -268,7 +268,12 @@ fn a_reset_reads_the_pages_shown_again() {
     for _ in 0..256 {
         b.m.edit("b");
     }
+    assert!(!b.r.last_good(&a));
+    assert!(b.step());
+    assert!(b.r.last_good(&a), "what is shown isn't last good after a reset");
+    assert_eq!(text(&b, &a), "a r7", "last good was let go");
     b.run();
+    assert!(!b.r.last_good(&a), "still last good after its read");
     assert_eq!((b.conn(), b.r.counts().starts), (conn, starts + 1), "not a reset on the same connection");
     assert_eq!((b.r.index_state(), b.r.position()), (Listing::Settled, Some(("b-1", b.m.seq))));
     assert_eq!(b.sent("pages.get"), gets + 1, "a reset didn't read the page shown again");

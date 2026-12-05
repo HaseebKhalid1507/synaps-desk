@@ -1,8 +1,9 @@
 //! One connection to the pages socket (Unix): connect by a deadline, check
 //! the server is this user before a byte is sent, ask `info` and check it,
-//! then lines out and lines in, in order. The connect and the peer check
-//! are the desk's `telemetry.rs` client's (`connect_by`, `same_user`), as
-//! §7.2 says.
+//! then lines out and lines in, in order. The connect is the desk's
+//! `telemetry.rs` client's (`connect_by`), as §7.2 says; the peer check is
+//! the connection's own credentials on every Unix (`same_user`), where
+//! that client reads the socket file's owner off Linux.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
@@ -47,7 +48,7 @@ impl Link {
         let unused = |why: String, nothing_there: bool| Unused { why: format!("{at}: {why}"), nothing_there };
         let stream = connect_by(path, by)
             .map_err(|e| unused(said_io(&e), matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)))?;
-        same_user(&stream, path, uid).map_err(|e| unused(e, false))?;
+        same_user(&stream, uid).map_err(|e| unused(e, false))?;
         let placeholder = Info {
             store: String::new(),
             boot: String::new(),
@@ -166,19 +167,21 @@ fn said_io(e: &io::Error) -> String {
     }
 }
 
-/// The server is this user (`SO_PEERCRED`), as the daemon client checks
-/// `daemon.sock`'s, before a byte is sent. Elsewhere on Unix, the socket
-/// file's owner.
-pub(super) fn same_user(s: &UnixStream, path: &Path, me: u32) -> Result<(), String> {
-    let server = peer_uid(s, path).map_err(|e| format!("whose socket it is is unknown ({e})"))?;
+/// The server is this user, asked of the connection before a byte is
+/// sent, as the daemon client checks `daemon.sock`'s: never of the socket's
+/// path, which names whatever is there now, not who is on this connection
+/// (Shady, round 2, P2-2).
+pub(super) fn same_user(s: &UnixStream, me: u32) -> Result<(), String> {
+    let server = peer_uid(s).map_err(|e| format!("whose socket it is is unknown ({e})"))?;
     if server != me {
         return Err(format!("served by uid {server}, not this user (uid {me}); refused"));
     }
     Ok(())
 }
 
+/// The connected peer's uid: `SO_PEERCRED`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(s: &UnixStream, _path: &Path) -> io::Result<u32> {
+fn peer_uid(s: &UnixStream) -> io::Result<u32> {
     use std::os::fd::AsRawFd as _;
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -188,10 +191,29 @@ fn peer_uid(s: &UnixStream, _path: &Path) -> io::Result<u32> {
     if r == 0 { Ok(cred.uid) } else { Err(io::Error::last_os_error()) }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn peer_uid(_s: &UnixStream, path: &Path) -> io::Result<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-    Ok(std::fs::metadata(path)?.uid())
+/// The connected peer's uid: `getpeereid`, as cards' own lane reads its
+/// clients' (`cards-ext` `page/sys.rs`).
+#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+fn peer_uid(s: &UnixStream) -> io::Result<u32> {
+    use std::os::fd::AsRawFd as _;
+    let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+    // SAFETY: a connected socket's fd, and two out-values of their types.
+    let r = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
+    if r == 0 { Ok(uid) } else { Err(io::Error::last_os_error()) }
+}
+
+/// No way to ask the connection: refused, never the path's owner instead.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn peer_uid(_s: &UnixStream) -> io::Result<u32> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "no way to ask a connection's peer here"))
 }
 
 /// A connection to the socket at `path`, made by `by` and never past it

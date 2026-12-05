@@ -807,6 +807,7 @@ fn deletion_evidence_is_bounded_under_churn_that_never_settles() {
     }
     assert_ne!(b.r.index_state(), Listing::Settled);
     assert!(b.r.heard().len() <= 256);
+    assert_eq!(b.r.deleted_kept(), 1 + crate::pages::reader::DELETED_KEPT, "the page shown, and the last 256 others");
     assert_eq!(b.r.fate(&incs[0]), Fate::Deleted, "a page shown lost its deletion");
     assert_eq!(b.r.fate(&incs[1]), Fate::Unknown, "every deletion heard is kept, without end");
     for inc in &incs[300 - 256..] {
@@ -814,6 +815,7 @@ fn deletion_evidence_is_bounded_under_churn_that_never_settles() {
     }
     b.run();
     assert_eq!(b.r.index_state(), Listing::Settled);
+    assert_eq!(b.r.deleted_kept(), 0);
     assert!(incs.iter().all(|i| b.r.fate(i) == Fate::Deleted));
 }
 

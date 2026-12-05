@@ -188,13 +188,13 @@ fn the_peer_is_the_connections_never_the_paths() {
     let _l = UnixListener::bind(&p).unwrap();
     let s = UnixStream::connect(&p).unwrap();
     std::fs::remove_file(&p).unwrap();
-    assert_eq!(link::same_user(&s, &p, link::uid()), Ok(()), "the path gone, the connection's own server was refused");
+    assert_eq!(link::same_user(&s, link::uid()), Ok(()), "the path gone, the connection's own server was refused");
     std::fs::write(&p, b"a file by the socket's name").unwrap();
-    let e = link::same_user(&s, &p, link::uid() + 1).unwrap_err();
+    let e = link::same_user(&s, link::uid() + 1).unwrap_err();
     assert!(e.contains("not this user"), "{e}");
     let (r, _w) = std::io::pipe().unwrap();
     let not_a_socket = UnixStream::from(OwnedFd::from(r));
-    let e = link::same_user(&not_a_socket, &p, link::uid()).unwrap_err();
+    let e = link::same_user(&not_a_socket, link::uid()).unwrap_err();
     assert!(e.starts_with("whose socket it is is unknown"), "{e}");
 }
 

@@ -22,10 +22,14 @@
 //! 6. The deleted rows are walked when needed and only while the index is
 //!    settled, and judged by the same `wait`.
 //! 7. Starting again (`reset`, a walk's lower `seq`, a new connection): the
-//!    position and a walk in hand dropped, both lists stale; a second start
-//!    in a row waits (1 s, doubling to 30 s).
+//!    position and a walk in hand dropped, both lists stale, and every page
+//!    shown read again (what it showed drawn as last good until then); a
+//!    second start in a row waits (1 s, doubling to 30 s).
 //! 8. Nothing is final before it is settled: an incarnation not held is
-//!    unknown until then, not deleted.
+//!    unknown until then, not deleted, unless a `gone:true` entry since the
+//!    position named it. That evidence is the position's, and goes with it;
+//!    it is kept for the pages shown and the last 256 others, and one let
+//!    go is unknown again.
 //! 9. A walk out of form is the lane's fault: dropped, the connection
 //!    closed, the lane retried with its back-off. A walk's 17th reply is the
 //!    desk's budget, and no fault: dropped whole, walked again after rule
@@ -37,7 +41,7 @@
 //!     that was held.
 //! 12. A page read is published only if it is what was asked, and not of
 //!     a lower `rev` within one `boot`; else the page is held, and asked
-//!     again only when the feed names its `inc`, or on a new connection.
+//!     again only when the feed names its `inc`, or at a start (rule 7).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -197,6 +201,12 @@ impl Counts {
 /// its caps (the index in five, the deleted rows in seven).
 pub const BUDGET: u32 = 16;
 
+/// Deletion evidence kept beyond the pages shown (rule 8): the newest 256
+/// incarnations a `gone:true` entry named, a wait's most. A store churning
+/// pages faster than the index settles makes no more than this (Shady,
+/// round 2, P2-4); one let go is unknown until the index settles.
+pub const DELETED_KEPT: usize = 256;
+
 /// A list's walk (rules 2, 4 and 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum List {
@@ -244,6 +254,12 @@ struct PageState {
     held: bool,
     ask: bool,
     inflight: bool,
+    /// A start (rule 7) since its last read was answered: what is
+    /// published draws as last good until a read sent since answers.
+    owed: bool,
+    /// A start came while a read was in flight: that read doesn't stand
+    /// for the start's, and one more is sent once it answers.
+    again: bool,
 }
 
 /// The reader. See the module's rules.
@@ -271,8 +287,9 @@ pub struct Reader {
     gone: Vec<GoneRow>,
     gone_state: Listing,
     need_gone: bool,
-    /// Incarnations a `gone:true` entry named since the index last settled.
-    deleted: BTreeSet<String>,
+    /// Incarnations a `gone:true` entry named since the index last settled,
+    /// and since the position was taken: oldest first, bounded (rule 8).
+    deleted: VecDeque<String>,
     walk: Option<Walk>,
     walks: u64,
     pages: BTreeMap<String, PageState>,
@@ -322,7 +339,7 @@ impl Reader {
             gone: Vec::new(),
             gone_state: Listing::Stale,
             need_gone: false,
-            deleted: BTreeSet::new(),
+            deleted: VecDeque::new(),
             walk: None,
             walks: 0,
             pages: BTreeMap::new(),
@@ -512,9 +529,14 @@ impl Reader {
         self.gone_state = Listing::Stale;
         self.pos = None;
         self.walk = None;
+        self.deleted.clear();
+        // An ended connection's reads are dropped unread (rule 11): each
+        // page is asked on this one.
         for p in self.pages.values_mut() {
             p.ask = true;
             p.inflight = false;
+            p.again = false;
+            p.owed = true;
         }
         self.counts.starts += 1;
         self.streak += 1;
@@ -574,13 +596,26 @@ impl Reader {
     }
 
     /// Rule 7 on this connection: the position and a walk in hand dropped,
-    /// both lists stale; a second start in a row waits.
+    /// both lists stale; a second start in a row waits. What the entries
+    /// since the position said goes with it: the deletion evidence, and
+    /// what they'd have named to read. So every page shown is read again
+    /// ("after a reset … reads what it shows again", Shady, round 2, P2-1),
+    /// a read in flight never sent twice, and never taken for this one.
     fn start_again(&mut self) {
         self.counts.starts += 1;
         self.pos = None;
         self.walk = None;
         self.index_state = Listing::Stale;
         self.gone_state = Listing::Stale;
+        self.deleted.clear();
+        for p in self.pages.values_mut() {
+            p.owed = true;
+            if p.inflight {
+                p.again = true;
+            } else {
+                p.ask = true;
+            }
+        }
         self.walk_at = self.now + if self.streak == 0 { 0 } else { backoff(self.streak - 1) };
         self.streak += 1;
     }
@@ -803,13 +838,13 @@ impl Reader {
                 gone_stale = true;
                 if let Some(inc) = inc {
                     self.index.retain(|r| r.inc.as_deref() != Some(inc));
-                    self.deleted.insert(inc.to_string());
+                    self.deleted_by(inc);
                 }
             } else if let Some(inc) = inc {
                 if self.gone.iter().any(|g| g.inc == inc) {
                     gone_stale = true;
                 }
-                self.deleted.remove(inc);
+                self.deleted.retain(|d| d != inc);
                 named.insert(inc.to_string());
             }
         }
@@ -849,6 +884,11 @@ impl Reader {
         let Some(boot) = self.info().map(|i| i.boot.clone()) else { return };
         let Some(p) = self.pages.get_mut(&inc) else { return };
         p.inflight = false;
+        if std::mem::take(&mut p.again) {
+            p.ask = true;
+        } else {
+            p.owed = false;
+        }
         let read = answer.ok().and_then(|v| checked(&v, &inc).ok().map(|rev| (v, rev)));
         match read {
             Some((v, rev)) if !p.published.as_ref().is_some_and(|was| was.boot == boot && rev < was.rev) => {
@@ -856,6 +896,20 @@ impl Reader {
                 p.held = false;
             }
             _ => p.held = true,
+        }
+    }
+
+    /// A `gone:true` entry named `inc` (rule 8): kept as the newest, and
+    /// past [`DELETED_KEPT`] the oldest not shown let go.
+    fn deleted_by(&mut self, inc: &str) {
+        self.deleted.retain(|d| d != inc);
+        self.deleted.push_back(inc.to_string());
+        let shown = |d: &String| self.pages.contains_key(d);
+        let mut others = self.deleted.iter().filter(|d| !shown(d)).count();
+        while others > DELETED_KEPT {
+            let Some(i) = self.deleted.iter().position(|d| !shown(d)) else { break };
+            self.deleted.remove(i);
+            others -= 1;
         }
     }
 
@@ -1002,7 +1056,7 @@ impl Reader {
         if let Some(r) = self.row(inc) {
             return Fate::Listed(r);
         }
-        if self.deleted.contains(inc) {
+        if self.deleted.iter().any(|d| d == inc) {
             return Fate::Deleted;
         }
         if self.index_state == Listing::Settled && !self.index.iter().any(|r| r.inc.as_deref() == Some(inc)) {
@@ -1059,6 +1113,18 @@ impl Reader {
     /// Page `inc`'s last read published nothing: it waits on the feed.
     pub fn held(&self, inc: &str) -> bool {
         self.pages.get(inc).is_some_and(|p| p.held)
+    }
+
+    /// Page `inc`'s publication draws as last good, stepped down: held, or
+    /// owed a read since a start (rule 7) that hasn't answered yet.
+    pub fn last_good(&self, inc: &str) -> bool {
+        self.pages.get(inc).is_some_and(|p| p.published.is_some() && (p.held || p.owed))
+    }
+
+    /// Deletion evidence held (rule 8): the tests' measure of its bound.
+    #[cfg(test)]
+    pub(crate) fn deleted_kept(&self) -> usize {
+        self.deleted.len()
     }
 }
 

@@ -28,6 +28,63 @@
 
 #[cfg(unix)]
 mod unix {
+    /// The heap in use, as asked of the allocator: rule 5's measure of what
+    /// the desk holds (bytes requested; not resident pages, and no
+    /// allocator overhead).
+    mod heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+        pub struct Counting;
+
+        // SAFETY: each call is the system allocator's, as asked; the count
+        // is a side note.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+                // SAFETY: as the caller of `alloc` promises.
+                let p = unsafe { System.alloc(l) };
+                if !p.is_null() {
+                    LIVE.fetch_add(l.size(), Ordering::Relaxed);
+                }
+                p
+            }
+
+            unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+                // SAFETY: as the caller of `alloc_zeroed` promises.
+                let p = unsafe { System.alloc_zeroed(l) };
+                if !p.is_null() {
+                    LIVE.fetch_add(l.size(), Ordering::Relaxed);
+                }
+                p
+            }
+
+            unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+                // SAFETY: as the caller of `dealloc` promises.
+                unsafe { System.dealloc(p, l) };
+                LIVE.fetch_sub(l.size(), Ordering::Relaxed);
+            }
+
+            unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+                // SAFETY: as the caller of `realloc` promises.
+                let q = unsafe { System.realloc(p, l, n) };
+                if !q.is_null() {
+                    LIVE.fetch_add(n, Ordering::Relaxed);
+                    LIVE.fetch_sub(l.size(), Ordering::Relaxed);
+                }
+                q
+            }
+        }
+
+        #[global_allocator]
+        static HEAP: Counting = Counting;
+
+        pub fn live() -> usize {
+            LIVE.load(Ordering::Relaxed)
+        }
+    }
+
     use std::fs;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt as _;
@@ -294,10 +351,22 @@ mod unix {
             }
         }
         let ms = start.elapsed().as_secs_f64() * 1000.0;
-        let held: usize = d.reader.index().iter().map(|r| r.raw.to_string().len()).sum();
+        let rows = d.reader.index().len();
+        // The rows written as JSON again (not memory: a path's control
+        // character is six bytes there, one held; Shady, round 2, P3-3).
+        let serialized: usize = d.reader.index().iter().map(|r| r.raw.to_string().len()).sum();
+        // The heap the rows take decoded: a copy's allocations.
+        let before = heap::live();
+        let copy = d.reader.index().to_vec();
+        let decoded = heap::live().saturating_sub(before);
+        drop(copy);
+        // The heap the drive holds at settled: what dropping it frees (the
+        // rows, the link's read buffer as grown, info, the feed's window).
+        let before = heap::live();
+        drop(d);
+        let held = before.saturating_sub(heap::live());
         format!(
-            "{what}: {} rows in {replies} replies, {bytes} bytes (the largest {biggest}), {ms:.1} ms from the first request to settled; the desk holds {held} bytes of rows",
-            d.reader.index().len(),
+            "{what}: {rows} rows in {replies} replies, {bytes} bytes (the largest {biggest}), {ms:.1} ms from the first request to settled; the rows are {serialized} bytes as JSON written again, {decoded} bytes of heap decoded, and the drive holds {held} bytes of heap at settled (bytes asked of the allocator: not resident pages, its overhead not counted)",
         )
     }
 
