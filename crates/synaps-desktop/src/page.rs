@@ -285,6 +285,10 @@ pub(crate) struct Gate {
     /// fills and their text's glyphs ([`OneLayer`], [`LayerText`]). Off:
     /// each text line in a layer of its own, GPUI's way (A's A/B).
     pub(crate) one_layer: Cell<bool>,
+    /// On (the page's way; R3 optimisation step C): a block's rows (its
+    /// header and its rows) are one text element ([`BlockLines`]). Off: a
+    /// div and a text element a row ([`line`]), as step A (C's A/B).
+    pub(crate) one_text: Cell<bool>,
     /// A [`OneLayer`] is being painted: its lines paint into it.
     painting_one: Cell<bool>,
     /// Tests: the charts painted in a layer.
@@ -299,6 +303,12 @@ pub(crate) struct Gate {
     pub(crate) text_in_layer: Cell<u64>,
     #[cfg(test)]
     pub(crate) text_own_layer: Cell<u64>,
+    /// Tests: text elements laid out: a block's rows as one
+    /// ([`BlockLines`]), and a line as one ([`LayerText`]).
+    #[cfg(test)]
+    pub(crate) block_texts: Cell<u64>,
+    #[cfg(test)]
+    pub(crate) line_texts: Cell<u64>,
     /// Tests: glyphs step A's painter left unpainted, wholly outside their
     /// clip (as GPUI's `paint_line` leaves them).
     #[cfg(test)]
@@ -327,6 +337,7 @@ impl Gate {
             block_ports: Cell::new(false),
             layered: Cell::new(true),
             one_layer: Cell::new(true),
+            one_text: Cell::new(true),
             painting_one: Cell::new(false),
             #[cfg(test)]
             chart_layers: Cell::new(0),
@@ -336,6 +347,10 @@ impl Gate {
             text_in_layer: Cell::new(0),
             #[cfg(test)]
             text_own_layer: Cell::new(0),
+            #[cfg(test)]
+            block_texts: Cell::new(0),
+            #[cfg(test)]
+            line_texts: Cell::new(0),
             #[cfg(test)]
             glyphs_culled: Cell::new(0),
             #[cfg(test)]
@@ -538,7 +553,159 @@ fn text(s: impl Into<SharedString>) -> Div {
 
 /// A line of a surface painted in one layer ([`OneLayer`], [`LayerText`]).
 fn line(gate: &Rc<Gate>, s: impl Into<SharedString>) -> Div {
-    div().h(px(14.)).text_px(12.).whitespace_nowrap().child(LayerText { text: s.into(), gate: gate.clone() })
+    div().h(px(ROW_H)).text_px(12.).whitespace_nowrap().child(LayerText { text: s.into(), gate: gate.clone() })
+}
+
+/// A row's height ([`line`], [`BlockLines`]).
+const ROW_H: f32 = 14.;
+
+/// `rows` as `el`'s children, each a row [`ROW_H`] tall, its text 12 px
+/// and not wrapped: one text element ([`BlockLines`]: step C,
+/// [`Gate::one_text`]), or a div and a text element a row ([`line`]).
+fn with_rows(el: Stateful<Div>, gate: &Rc<Gate>, rows: Vec<SharedString>) -> Stateful<Div> {
+    if gate.one_text.get() {
+        el.child(div().flex().flex_col().text_px(12.).whitespace_nowrap().child(BlockLines { rows, row_h: px(ROW_H), gate: gate.clone() }))
+    } else {
+        el.children(rows.into_iter().map(|s| line(gate, s)))
+    }
+}
+
+// ── step C: a block's rows in one text element ────────────────────────
+
+/// A block's rows (its header and its rows) as one element (R3
+/// optimisation step C): one element where each row was a div and a text
+/// element ([`line`]).
+///
+/// - **Placed** as the rows were: a layout node a row, `row_h` tall, its
+///   width its parent's, one under another (as the divs, each in the
+///   body's column), so `Window::layout_bounds` gives each row the bounds
+///   its div and its text had, on the device-pixel grid alike (gpui-pre
+///   0.3.15 `taffy.rs:577-680`, `window.rs:5880-5893`). A text's node
+///   filled its div at the div's origin.
+/// - **Shaped** as GPUI's text element shapes a row (`elements/text.rs`
+///   `TextLayout::measurement`, `TextMeasure::measure`): the text style's
+///   one run, its font size, its line height snapped, no wrap and no
+///   truncation, by `WindowTextSystem::shape_text` (the same line-layout
+///   cache), in the draw that lays the block out. Rows don't wrap: their
+///   text style is `nowrap` ([`with_rows`]). Nothing is kept between
+///   frames: a row unchanged is shaped again from GPUI's cache, where
+///   GPUI's element took its last frame's measurement over.
+/// - **Painted** as [`LayerText`] paints a line: a row of one plain line
+///   into the surface's one layer ([`glyphs_in_layer`]); any other GPUI's
+///   way, each of its lines' background then its glyphs, the next line
+///   under the last (`TextLayout::paint_lines`), aligned in the row's
+///   width (a text's node's width: its div's).
+/// - **Nothing else**: no hitbox, listener, focus or accessibility node.
+///   The rows had none (plain divs; `SharedString`'s element has no id).
+pub(crate) struct BlockLines {
+    rows: Vec<SharedString>,
+    row_h: Pixels,
+    gate: Rc<Gate>,
+}
+
+/// [`BlockLines`]' layout: each row's node and its shaped lines; their
+/// line height; the colour of a plain row (none: not plain).
+pub(crate) struct Rows {
+    rows: Vec<(LayoutId, Vec<WrappedLine>)>,
+    line_height: Pixels,
+    plain: Option<Hsla>,
+}
+
+impl Element for BlockLines {
+    type RequestLayoutState = Rows;
+    /// Each row's bounds.
+    type PrepaintState = Vec<Bounds<Pixels>>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Rows) {
+        #[cfg(test)]
+        self.gate.block_texts.set(self.gate.block_texts.get() + 1);
+        let style = Window::text_style(window);
+        let plain = (style.underline.is_none() && style.strikethrough.is_none() && style.background_color.is_none()).then_some(style.color);
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = window.pixel_snap(style.line_height.to_pixels(font_size.into(), window.rem_size()));
+        let row = Style { size: Size { width: Length::Auto, height: self.row_h.into() }, ..Style::default() };
+        let rows: Vec<_> = self
+            .rows
+            .iter()
+            .map(|s| {
+                let lines = match window.text_system().shape_text(s.clone(), font_size, &[style.to_run(s.len())], None, None) {
+                    Ok(lines) => lines.into_iter().collect(),
+                    Err(e) => {
+                        log::warn!(target: "synaps_desktop::page", "a page row's text: {e}");
+                        Vec::new()
+                    }
+                };
+                (window.request_layout(row.clone(), None, cx), lines)
+            })
+            .collect();
+        let column = Style { display: Display::Flex, flex_direction: FlexDirection::Column, ..Style::default() };
+        let id = window.request_layout(column, rows.iter().map(|(id, _)| *id), cx);
+        (id, Rows { rows, line_height, plain })
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        rows: &mut Rows,
+        window: &mut Window,
+        _: &mut App,
+    ) -> Vec<Bounds<Pixels>> {
+        rows.rows.iter().map(|(id, _)| window.layout_bounds(*id)).collect()
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        rows: &mut Rows,
+        at: &mut Vec<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let g = &self.gate;
+        let line_height = rows.line_height;
+        for ((_, lines), row) in rows.rows.iter().zip(at.iter()) {
+            if g.painting_one.get()
+                && let Some(color) = rows.plain
+                && let [line] = lines.as_slice()
+                && glyphs_in_layer(line, row.origin, line_height, color, g, window, cx)
+            {
+                #[cfg(test)]
+                g.text_in_layer.set(g.text_in_layer.get() + 1);
+                continue;
+            }
+            #[cfg(test)]
+            g.text_own_layer.set(g.text_own_layer.get() + 1);
+            let align = Window::text_style(window).text_align;
+            let mut origin = row.origin;
+            for line in lines {
+                if let Err(e) = line.paint_background(origin, line_height, align, Some(*row), window, cx) {
+                    log::warn!(target: "synaps_desktop::page", "a page row's background: {e}");
+                }
+                if let Err(e) = line.paint(origin, line_height, align, Some(*row), window, cx) {
+                    log::warn!(target: "synaps_desktop::page", "a page row's text: {e}");
+                }
+                origin.y += line.size(line_height).height;
+            }
+        }
+    }
 }
 
 /// A surface painted in one paint layer ([`Gate::one_layer`]; step A): its
@@ -657,6 +824,8 @@ impl Element for LayerText {
         // `fonts::TextPx`: style_tests).
         let style = Window::text_style(window);
         let plain = (style.underline.is_none() && style.strikethrough.is_none() && style.background_color.is_none()).then_some(style.color);
+        #[cfg(test)]
+        self.gate.line_texts.set(self.gate.line_texts.get() + 1);
         let (id, layout) = Element::request_layout(&mut self.text, id, inspector_id, window, cx);
         (id, (layout, plain))
     }
@@ -703,13 +872,30 @@ impl Element for LayerText {
 #[cfg(test)]
 pub(crate) const MARKS: &str = "marks Q\u{0302} b\u{0304} d\u{0307} h\u{0306} k\u{0301} l\u{0323}\u{0302} x\u{0323}\u{0302}";
 
+/// Tests: font sizes and line heights (in device pixels) a hundredth of
+/// a pixel from half way between two, so the snap to the device pixel
+/// moves the baseline (half the line height's move) by just under a
+/// quarter of a pixel, down and up, from an even and an odd number of
+/// pixels: wherever the unsnapped baseline falls in its pixel, bar a
+/// hundredth's band at a quarter and three quarters, one of the four
+/// rounds its glyphs elsewhere if the line height isn't snapped as GPUI's
+/// text element snaps it; two font sizes, so a band missed at one is
+/// caught at the other.
+#[cfg(test)]
+const ODD_LINE_HEIGHTS: [(f32, f32); 8] =
+    [(12., 40.49), (12., 41.49), (12., 40.51), (12., 41.51), (13., 40.49), (13., 41.49), (13., 40.51), (13., 41.51)];
+
 /// Tests: step A's painter given what it paints plainly and what it
-/// leaves to GPUI, in one layer ([`OneLayer`]): a plain line, one with
-/// emoji, one with marks moved up or down ([`MARKS`]) and one clipped by a
-/// box narrower than it (plain: painted into the layer); one underlined, one struck
-/// through, one on a background, one centred, two lines in one text, a
-/// line wrapped in a narrow box (each GPUI's way); and a plain line outside
-/// any one layer (GPUI's way).
+/// leaves to GPUI, in one layer ([`OneLayer`]): three plain rows, one with
+/// emoji, one with marks moved up or down ([`MARKS`]), one at 14 px, eight
+/// at line heights the device pixel's snap moves ([`ODD_LINE_HEIGHTS`]) and
+/// one clipped by a box narrower than it (plain: painted into the layer);
+/// one underlined, one struck through, one on a background, one centred,
+/// two lines in one row's text, a line wrapped in a narrow box (each GPUI's
+/// way); and a plain line outside any one layer (GPUI's way). All of it in
+/// a 420 × 760 window. Each case is its rows,
+/// 28 px tall: one text element (step C, [`Gate::one_text`]) or a div and
+/// a text element a row; the wrapped line is a text element either way.
 #[cfg(test)]
 pub(crate) struct LinesProbe {
     pub(crate) gate: Rc<Gate>,
@@ -724,10 +910,23 @@ impl LinesProbe {
 
 #[cfg(test)]
 impl Render for LinesProbe {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let g = &self.gate;
+        let scale = window.scale_factor();
         let t = |s: &str| LayerText { text: SharedString::from(s.to_string()), gate: g.clone() };
-        let row = || div().h(px(28.)).text_px(12.).whitespace_nowrap();
+        // A case: `d`'s rows, each 28 px tall, its text `size` px: one text
+        // element (step C's way), or a div and a text element a row (step
+        // A's, [`line`]'s).
+        let one = g.one_text.get();
+        let sized = |d: Div, size: f32, rows: &[&str]| {
+            let texts: Vec<SharedString> = rows.iter().map(|s| SharedString::from(s.to_string())).collect();
+            if one {
+                d.flex().flex_col().text_px(size).whitespace_nowrap().child(BlockLines { rows: texts, row_h: px(28.), gate: g.clone() })
+            } else {
+                d.flex().flex_col().children(texts.into_iter().map(|s| div().h(px(28.)).text_px(size).whitespace_nowrap().child(t(&s))))
+            }
+        };
+        let rows = |d: Div, rows: &[&str]| sized(d, 12., rows);
         div()
             .size_full()
             .flex()
@@ -737,43 +936,61 @@ impl Render for LinesProbe {
                     .flex()
                     .flex_col()
                     .bg(fill_of(Surface::Grid))
-                    .child(row().child(t("plain")))
-                    .child(row().child(t("emoji \u{1F600} \u{2705} plain")))
-                    .child(row().child(t(MARKS)))
-                    .child(row().w(px(90.)).overflow_hidden().child(t("a plain line far longer than the narrow box that clips it")))
-                    .child(row().underline().child(t("underlined")))
-                    .child(row().line_through().child(t("struck through")))
-                    .child(row().text_bg(hsla(0.5, 0.5, 0.5, 1.)).child(t("on a background")))
-                    .child(row().w(px(300.)).text_center().child(t("centred")))
-                    .child(row().child(t("two\nlines")))
+                    .child(rows(div(), &["plain", "three plain rows", "in one block"]))
+                    .child(rows(div(), &["emoji \u{1F600} \u{2705} plain"]))
+                    .child(rows(div(), &[MARKS]))
+                    .child(sized(div(), 14., &["fourteen px"]))
+                    .children(
+                        ODD_LINE_HEIGHTS.iter().map(|&(size, h)| sized(div().line_height(px(h / scale)), size, &["an odd line height"])),
+                    )
+                    .child(rows(div().w(px(90.)).overflow_hidden(), &["a plain line far longer than the narrow box that clips it"]))
+                    .child(rows(div().underline(), &["underlined"]))
+                    .child(rows(div().line_through(), &["struck through"]))
+                    .child(rows(div().text_bg(hsla(0.5, 0.5, 0.5, 1.)), &["on a background"]))
+                    .child(rows(div().w(px(300.)).text_center(), &["centred"]))
+                    .child(rows(div(), &["two\nlines"]))
                     .child(div().w(px(60.)).text_px(12.).child(t("a line that wraps in a narrow box"))),
                 g,
             ))
-            .child(row().child(t("outside")))
+            .child(rows(div(), &["outside"]))
     }
 }
 
-/// Paints `layout`'s line as GPUI's `paint_line` does (gpui-pre 0.3.15
+/// A text element's line painted into the layer being painted
+/// ([`glyphs_in_layer`]): false, nothing painted, for text of more than
+/// one line.
+fn paint_in_layer(layout: &TextLayout, color: Hsla, g: &Gate, window: &mut Window, cx: &mut App) -> bool {
+    let lines = layout.line_layouts();
+    let [wrapped] = lines.as_slice() else { return false };
+    glyphs_in_layer(wrapped, layout.bounds().origin, layout.line_height(), color, g, window, cx)
+}
+
+/// Paints a line as GPUI's `paint_line` does (gpui-pre 0.3.15
 /// `text_system/line.rs:528-750`), into the layer being painted: each
-/// glyph at the same place (the line's origin, its baseline, each glyph's
+/// glyph at the same place (the line's `origin`, its baseline, each glyph's
 /// offset summed in the same order), in `color` (a plain line's one run's),
 /// culled to the same clip; an emoji by `Window::paint_emoji`, any other
 /// glyph by `Window::paint_glyph`. Plain lines only (no underline,
-/// strikethrough or background: [`LayerText`]): false, nothing painted,
-/// for an alignment but the left (read where GPUI's text reads it, at
-/// paint) or wrapped text (more than one line, or a wrap in it), which
-/// GPUI paints in their own layer.
-fn paint_in_layer(layout: &TextLayout, color: Hsla, g: &Gate, window: &mut Window, cx: &mut App) -> bool {
+/// strikethrough or background: [`LayerText`], [`BlockLines`]): false,
+/// nothing painted, for an alignment but the left (read where GPUI's text
+/// reads it, at paint) or a wrap in it, which GPUI paints in their own
+/// layer.
+fn glyphs_in_layer(
+    wrapped: &WrappedLineLayout,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    color: Hsla,
+    g: &Gate,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     if Window::text_style(window).text_align != TextAlign::Left {
         return false;
     }
-    let lines = layout.line_layouts();
-    let [wrapped] = lines.as_slice() else { return false };
     if !wrapped.wrap_boundaries.is_empty() {
         return false;
     }
     let l = &wrapped.unwrapped_layout;
-    let (origin, line_height) = (layout.bounds().origin, layout.line_height());
     let padding_top = (line_height - l.ascent - l.descent) / 2.;
     let baseline = point(px(0.), padding_top + l.ascent);
     let clip = window.content_mask().bounds;
@@ -1303,16 +1520,17 @@ impl Render for Block {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let (g, i, v) = (self.gate.clone(), self.i, self.value);
         g.rendered(Which::Block(i));
-        let rows = (0..ROWS).map(|r| line(&g, format!("{r:02} {:>6} {:>4}", (v + 1) * 7919 % 99991 + r as u64, i * r)));
+        let rows = std::iter::once(SharedString::from(format!("BLOCK {i:02} · v{v}")))
+            .chain((0..ROWS).map(|r| SharedString::from(format!("{r:02} {:>6} {:>4}", (v + 1) * 7919 % 99991 + r as u64, i * r))))
+            .collect();
         let body = listen(div().id(("page-body", i)).debug_selector(move || format!("page-body {i}")), Surface::Block(i), &g)
             .absolute()
             .inset_0()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .p(px(4.))
-            .child(line(&g, format!("BLOCK {i:02} · v{v}")))
-            .children(rows);
+            .p(px(4.));
+        let body = with_rows(body, &g, rows);
         // Its fill and its lines: one layer. The chart (over its last row),
         // the button and block 0's field, scroll pane and grab are painted
         // after it, outside it.

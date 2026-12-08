@@ -359,9 +359,16 @@ fn pixels_apart(a: &image::RgbaImage, b: &image::RgbaImage) -> (usize, u8) {
     })
 }
 
-/// The page's three ways (name, the chart layered, its text in one layer
-/// a surface): step A's first, step 2's, step 1b's.
-const WAYS: [(&str, bool, bool); 3] = [("a", true, true), ("layered", true, false), ("quads", false, false)];
+/// The page's ways (name, the chart layered, its text in one layer a
+/// surface, a block's rows one text element): step C's first, step A's,
+/// step C's rows with GPUI's line painter, step 2's, step 1b's.
+const WAYS: [(&str, bool, bool, bool); 5] = [
+    ("c", true, true, true),
+    ("a", true, true, false),
+    ("c-gpui", true, false, true),
+    ("layered", true, false, false),
+    ("quads", false, false, false),
+];
 
 /// In a drawn scene, for every two primitives that overlap where they
 /// show, one `top` and the other a glyph `glyph` takes (by its index in
@@ -490,11 +497,12 @@ fn case(
     let mut got = Vec::new();
     let mut cover = [(0, 0); 3];
     let mut census = Vec::new();
-    for (way, layered, one) in WAYS {
+    for (way, layered, one, text) in WAYS {
         let (renders, layers, n) = (gate.renders(pages::Which::Grid), gate.chart_layers.get(), gate.samples.borrow().len());
-        let (base, own) = (gate.base_layers.get(), gate.text_own_layer.get());
+        let (base, own, blocks) = (gate.base_layers.get(), gate.text_own_layer.get(), gate.block_texts.get());
         gate.layered.set(layered);
         gate.one_layer.set(one);
+        gate.one_text.set(text);
         grid.update(cx, |_, cx| cx.notify());
         head.update(cx, |_, cx| cx.notify());
         dock.update(cx, |_, cx| cx.notify());
@@ -509,6 +517,8 @@ fn case(
         assert!(if layered { painted > 0 } else { painted == 0 }, "{name} {way}: {painted} chart layers painted");
         let (base, own) = (gate.base_layers.get() - base, gate.text_own_layer.get() - own);
         assert!(if one { base > 0 && own == 0 } else { base == 0 && own > 0 }, "{name} {way}: {base} one layers, {own} lines in their own");
+        let blocks = gate.block_texts.get() - blocks;
+        assert!(if text { blocks > 0 } else { blocks == 0 }, "{name} {way}: {blocks} blocks' rows laid out as one text element");
         assert!(gate.samples.borrow()[n..].iter().any(|s| s.rendered), "{name} {way}: the port's frame fresh");
         let fresh = shot(cx, w, last, &format!("page-{name}-{way}"));
         census.push(LAYERS.with(|l| l.get()));
@@ -525,18 +535,20 @@ fn case(
         got.push(fresh);
     }
     let (a, ai) = &got[0];
-    for ((p, pi), (way, _, _)) in got.iter().zip(WAYS).skip(1) {
-        assert!(a == p, "{name}: the same picture step A's way and {way}'s: {}", a.diff(p));
-        assert_eq!(pixels_apart(ai, pi), (0, 0), "{name}: the same pixels step A's way and {way}'s");
+    for ((p, pi), (way, _, _, _)) in got.iter().zip(WAYS).skip(1) {
+        assert!(a == p, "{name}: the same picture step C's way and {way}'s: {}", a.diff(p));
+        assert_eq!(pixels_apart(ai, pi), (0, 0), "{name}: the same pixels step C's way and {way}'s");
     }
     // GPUI's scene's own census: step A's way has a layer a surface where
     // step 2's had one a line (303 lines, 27 surfaces), and step 2's a layer
     // a chart more than step 1b's.
     let (lines, surfaces) = (BLOCKS * (pages::ROWS + 1) + 12 + 3 + pages::TAIL, BLOCKS + 3);
-    assert_eq!(census[1] - census[0], lines - surfaces, "{name}: layers step 2's way {} and step A's {}", census[1], census[0]);
-    assert_eq!(census[1] - census[2], BLOCKS, "{name}: layers step 2's way {} and step 1b's {}", census[1], census[2]);
+    assert_eq!(census[0], census[1], "{name}: layers step C's way and step A's");
+    assert_eq!(census[2], census[3], "{name}: layers step C's rows with GPUI's lines and step 2's way");
+    assert_eq!(census[3] - census[1], lines - surfaces, "{name}: layers step 2's way {} and step A's {}", census[3], census[1]);
+    assert_eq!(census[3] - census[4], BLOCKS, "{name}: layers step 2's way {} and step 1b's {}", census[3], census[4]);
     eprintln!(
-        "PAGE-STILL {name}: {} primitives ({} quads, {} glyphs, {} other), {} overlapping pairs; over glyphs (over, under): chart {:?}, grab {:?}, overlay {:?}; pixels apart (0, 0) every way; the scene's layers (A, step 2, step 1b) {census:?}",
+        "PAGE-STILL {name}: {} primitives ({} quads, {} glyphs, {} other), {} overlapping pairs; over glyphs (over, under): chart {:?}, grab {:?}, overlay {:?}; pixels apart (0, 0) every way; the scene's layers (C, A, C with GPUI's lines, step 2, step 1b) {census:?}",
         a.keys.len(),
         a.count("quad"),
         a.count("glyph"),
@@ -549,6 +561,7 @@ fn case(
     assert!(a.count("glyph") > 100, "{name}: the page's glyphs drawn");
     gate.layered.set(true);
     gate.one_layer.set(true);
+    gate.one_text.set(true);
     grid.update(cx, |_, cx| cx.notify());
     head.update(cx, |_, cx| cx.notify());
     dock.update(cx, |_, cx| cx.notify());
@@ -562,7 +575,9 @@ fn case(
 /// shaper moves up or down, clipped by a narrower box, underlined, struck
 /// through, on a background, centred, two lines, wrapped, and a line
 /// outside any one layer): the same picture and pixels with the probe's one
-/// layer on and off, its emoji drawn as images both ways, the clipped
+/// layer on and off, each with its cases drawn as step C's one text
+/// element ([`pages::BlockLines`]: all but the wrapped one) and as a text
+/// element a row; its emoji drawn as images every way, the clipped
 /// line's glyphs past its box left unpainted (as GPUI leaves them), and the
 /// marks moved (so a glyph's own vertical offset is in the picture).
 #[test]
@@ -571,7 +586,7 @@ fn step_a_lines_draw_what_gpuis_did() {
     let mut cx = app(last.clone());
     init(&mut cx);
     let (w, probe) = cx.update(|cx| {
-        let bounds = Bounds { origin: Default::default(), size: size(px(420.), px(320.)) };
+        let bounds = Bounds { origin: Default::default(), size: size(px(420.), px(760.)) };
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
         let w = cx.open_window(options, |window, cx| cx.new(|_| pages::LinesProbe::new(window))).expect("a window");
         let probe = w.update(cx, |_, _, cx| cx.entity()).expect("the probe");
@@ -589,26 +604,31 @@ fn step_a_lines_draw_what_gpuis_did() {
         .expect("the window");
     assert!(moved > 0, "a mark the shaper moves up or down: {:?}", pages::MARKS);
     let mut got = Vec::new();
-    for one in [true, false] {
+    for (one, text) in [(true, true), (true, false), (false, true), (false, false)] {
         let culled = gate.glyphs_culled.get();
-        let (base, inl) = (gate.base_layers.get(), gate.text_in_layer.get());
+        let (base, inl, blocks) = (gate.base_layers.get(), gate.text_in_layer.get(), gate.block_texts.get());
         gate.one_layer.set(one);
+        gate.one_text.set(text);
         probe.update(&mut cx, |_, cx| cx.notify());
         cx.run_until_parked();
         for _ in 0..3 {
             cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
             cx.run_until_parked();
         }
-        let s = shot(&mut cx, w, &last, &format!("lines-one-{one}"));
+        let s = shot(&mut cx, w, &last, &format!("lines-one-{one}-text-{text}"));
+        let blocks = gate.block_texts.get() - blocks;
+        assert!(if text { blocks > 0 } else { blocks == 0 }, "one layer {one}, one text {text}: {blocks} cases as one text element");
         let (base, inl) = (gate.base_layers.get() - base, gate.text_in_layer.get() - inl);
         assert!(if one { base > 0 && inl > 0 } else { base == 0 && inl == 0 }, "one layer {one}: {base} one layers, {inl} lines in one");
         let culled = gate.glyphs_culled.get() - culled;
         assert!(if one { culled > 0 } else { culled == 0 }, "one layer {one}: {culled} glyphs left unpainted past their clip");
         got.push(s);
     }
-    let ((a, ai), (b, bi)) = (&got[0], &got[1]);
-    assert!(a == b, "the same picture either way: {}", a.diff(b));
-    assert_eq!(pixels_apart(ai, bi), (0, 0), "the same pixels either way");
+    let (a, ai) = &got[0];
+    for (k, (b, bi)) in got.iter().enumerate().skip(1) {
+        assert!(a == b, "the same picture every way ({k}): {}", a.diff(b));
+        assert_eq!(pixels_apart(ai, bi), (0, 0), "the same pixels every way ({k})");
+    }
     eprintln!(
         "PAGE-STILL lines: {moved} marks moved; {} primitives ({} glyphs, {} images, {} quads, {} underlines)",
         a.keys.len(),
