@@ -195,7 +195,7 @@ fn orders(scene: &Scene) -> Vec<(u32, [f32; 4])> {
 /// Identical primitives are told apart by their occurrence in the draw
 /// order (`#k`): each has an identity of its own, so every overlapping
 /// pair is kept, a repeated one's included.
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, Debug, Clone)]
 struct Picture {
     keys: Vec<String>,
     /// (lower key's index, higher's, the lower drawn first).
@@ -249,6 +249,37 @@ impl Picture {
     fn count(&self, class: &str) -> usize {
         // `class ` then its payload: "quad Quad { .. } #0".
         self.keys.iter().filter(|k| k.starts_with(class)).count()
+    }
+
+    /// DIAG: everything that differs from `other`, one a line.
+    fn diff_all(&self, other: &Picture) -> String {
+        let only = |a: &Vec<String>, b: &Vec<String>| a.iter().filter(|k| b.binary_search(k).is_err()).cloned().collect::<Vec<_>>();
+        let pairs = |a: &Picture, b: &Picture| {
+            a.pairs
+                .iter()
+                .filter(|p| b.pairs.binary_search(p).is_err())
+                .map(|&(i, j, first)| format!("{} {} {}", a.keys[i as usize], if first { "under" } else { "over" }, a.keys[j as usize]))
+                .collect::<Vec<_>>()
+        };
+        let mut out = format!(
+            "{} and {} primitives, {} and {} overlapping pairs\n",
+            self.keys.len(),
+            other.keys.len(),
+            self.pairs.len(),
+            other.pairs.len()
+        );
+        for (what, v) in [
+            ("ONLY-FIRST", only(&self.keys, &other.keys)),
+            ("ONLY-SECOND", only(&other.keys, &self.keys)),
+            ("PAIR-ONLY-FIRST", pairs(self, other)),
+            ("PAIR-ONLY-SECOND", pairs(other, self)),
+        ] {
+            out += &format!("{what} {}\n", v.len());
+            for k in v {
+                out += &format!("{what} {k}\n");
+            }
+        }
+        out
     }
 
     /// What differs from `other`, a few of each.
@@ -307,6 +338,7 @@ fn open(cx: &mut HeadlessAppContext, w: f32, h: f32) -> (AnyWindowHandle, Entity
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
         crate::beat::open_window(options, cx, true, |window, cx| {
             cx.new(|cx| {
+                OPENED.with(|o| o.set(Some(std::time::Instant::now())));
                 let v = AppView::new(None, Some(crate::demo::events()), window, cx);
                 v.fx.pin_clock();
                 v
@@ -336,6 +368,37 @@ fn init(cx: &mut HeadlessAppContext) {
         cx.set_global(crate::motion::Setting { level: Some(crate::motion::Level::Off), lock: None });
         crate::motion::Level::apply(cx);
     });
+}
+
+thread_local! {
+    /// DIAG: when the last window was opened (the demo's sessions' `now`).
+    static OPENED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// DIAG: the wall clock as the rail reads it, and the time since the window opened.
+fn clock() -> String {
+    let now = crate::chrome::now_secs();
+    let ahead = crate::chrome::WALL_AHEAD.with(std::cell::Cell::get);
+    let since = OPENED.with(std::cell::Cell::get).map_or(-1., |t| t.elapsed().as_secs_f64());
+    format!("wall {now} (second {} of its minute, {ahead} s ahead), {since:.3} s since the window opened", now.rem_euclid(60))
+}
+
+/// DIAG: a mismatch's evidence kept under a name of its own: both stills,
+/// every difference, and the clocks.
+fn keep(what: &str, first: &(Picture, image::RgbaImage), second: &(Picture, image::RgbaImage), apart: (usize, usize), when: &str) {
+    let dir = std::env::var_os("SYNAPS_STILLS").map_or_else(|| std::env::temp_dir().join("page-stills"), PathBuf::from);
+    let k = FAILS.with(|f| {
+        f.set(f.get() + 1);
+        f.get()
+    });
+    let dir = dir.join(format!("fail-{}-{k}-{what}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("the failure's directory");
+    first.1.save(dir.join("first.png")).expect("a still");
+    second.1.save(dir.join("second.png")).expect("a still");
+    let text = format!("{what}\npixels apart {apart:?}\n{when}\n{}", first.0.diff_all(&second.0));
+    std::fs::write(dir.join("diff.txt"), text).expect("the diff");
+    eprintln!("STILLS-FAIL kept {}", dir.display());
 }
 
 /// The window's last frame: its picture and its pixels, the still saved.
@@ -511,8 +574,15 @@ fn case(
         assert!(if one { base > 0 && own == 0 } else { base == 0 && own > 0 }, "{name} {way}: {base} one layers, {own} lines in their own");
         assert!(gate.samples.borrow()[n..].iter().any(|s| s.rendered), "{name} {way}: the port's frame fresh");
         let fresh = shot(cx, w, last, &format!("page-{name}-{way}"));
+        let fresh_at = clock();
         census.push(LAYERS.with(|l| l.get()));
         cover = covers(&last.lock().expect("the record"), name, way);
+        // DIAG: PAGES_STILLS_WALL_JUMP=<case>-<way> puts the wall clock 61 s
+        // ahead (a new minute) before that way's reused frame.
+        if std::env::var("PAGES_STILLS_WALL_JUMP").is_ok_and(|j| j == format!("{name}-{way}")) {
+            crate::chrome::WALL_AHEAD.with(|a| a.set(a.get() + 61));
+            eprintln!("STILLS-JUMP {name} {way}: the wall clock 61 s ahead");
+        }
         let n = gate.samples.borrow().len();
         view.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
@@ -520,14 +590,28 @@ fn case(
         let s = gate.samples.borrow()[n..].to_vec();
         assert!(!s.is_empty() && s.iter().all(|s| !s.rendered), "{name} {way}: the next frame reused the page: {s:?}");
         let reused = shot(cx, w, last, &format!("page-{name}-{way}-reused"));
-        assert!(reused.0 == fresh.0, "{name} {way}: the reused frame's picture is the rendered one's: {}", reused.0.diff(&fresh.0));
-        assert_eq!(pixels_apart(&reused.1, &fresh.1), (0, 0), "{name} {way}: the reused frame's pixels are the rendered one's");
+        let reused_at = clock();
+        let (same, apart) = (reused.0 == fresh.0, pixels_apart(&reused.1, &fresh.1));
+        eprintln!("STILLS-TIME {name} {way}: fresh at {fresh_at}; reused at {reused_at}; same picture {same}, pixels apart {apart:?}");
+        if !same || apart != (0, 0) {
+            keep(&format!("{name}-{way}-reused-vs-fresh"), &reused, &fresh, apart, &format!("fresh at {fresh_at}\nreused at {reused_at}"));
+        }
+        assert!(
+            same,
+            "{name} {way}: the reused frame's picture is the rendered one's: {}; pixels apart {apart:?}",
+            reused.0.diff(&fresh.0)
+        );
+        assert_eq!(apart, (0, 0), "{name} {way}: the reused frame's pixels are the rendered one's");
         got.push(fresh);
     }
     let (a, ai) = &got[0];
     for ((p, pi), (way, _, _)) in got.iter().zip(WAYS).skip(1) {
-        assert!(a == p, "{name}: the same picture step A's way and {way}'s: {}", a.diff(p));
-        assert_eq!(pixels_apart(ai, pi), (0, 0), "{name}: the same pixels step A's way and {way}'s");
+        let (same, apart) = (a == p, pixels_apart(ai, pi));
+        if !same || apart != (0, 0) {
+            keep(&format!("{name}-a-vs-{way}"), &got[0], &(p.clone(), pi.clone()), apart, &format!("compared at {}", clock()));
+        }
+        assert!(same, "{name}: the same picture step A's way and {way}'s: {}; pixels apart {apart:?}", a.diff(p));
+        assert_eq!(apart, (0, 0), "{name}: the same pixels step A's way and {way}'s");
     }
     // GPUI's scene's own census: step A's way has a layer a surface where
     // step 2's had one a line (303 lines, 27 surfaces), and step 2's a layer
