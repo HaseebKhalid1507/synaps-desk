@@ -1630,13 +1630,6 @@ mod diag {
         child: gpui_kit::AnyElement,
     }
 
-    impl gpui_kit::IntoElement for Split {
-        type Element = Self;
-        fn into_element(self) -> Self {
-            self
-        }
-    }
-
     impl gpui_kit::Element for Split {
         type RequestLayoutState = ();
         type PrepaintState = ();
