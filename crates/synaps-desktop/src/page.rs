@@ -657,6 +657,7 @@ impl Element for LayerText {
         // `fonts::TextPx`: style_tests).
         let style = Window::text_style(window);
         let plain = (style.underline.is_none() && style.strikethrough.is_none() && style.background_color.is_none()).then_some(style.color);
+        diag::count(0);
         let (id, layout) = Element::request_layout(&mut self.text, id, inspector_id, window, cx);
         (id, (layout, plain))
     }
@@ -684,10 +685,13 @@ impl Element for LayerText {
         cx: &mut App,
     ) {
         let g = &self.gate;
+        let t = Instant::now();
         if g.painting_one.get()
             && let Some(color) = *plain
             && paint_in_layer(layout, color, g, window, cx)
         {
+            diag::count(1);
+            diag::add_text_ns(t.elapsed().as_nanos() as u64);
             #[cfg(test)]
             g.text_in_layer.set(g.text_in_layer.get() + 1);
             return;
@@ -695,6 +699,8 @@ impl Element for LayerText {
         #[cfg(test)]
         g.text_own_layer.set(g.text_own_layer.get() + 1);
         Element::paint(&mut self.text, id, inspector_id, bounds, layout, state, window, cx);
+        diag::count(2);
+        diag::add_text_ns(t.elapsed().as_nanos() as u64);
     }
 }
 
@@ -1098,7 +1104,20 @@ impl Element for Port {
         let mut el = el?;
         let before = gate.all_renders();
         gate.views_ns.set(0);
-        window.with_content_mask(Some(mask), |window| el.prepaint_as_root(b.origin, b.size.into(), window, cx));
+        // DIAG (r3-opt step 2, not for merge): `prepaint_as_root` taken
+        // apart (gpui-pre 0.3.15 `element.rs:713-746`): request_layout,
+        // layout_as_root (compute_layout), prepaint at the origin.
+        let (t0, t1, t2) = window.with_content_mask(Some(mask), |window| {
+            let t0 = Instant::now();
+            el.request_layout(window, cx);
+            let t1 = Instant::now();
+            el.layout_as_root(b.size.into(), window, cx);
+            let t2 = Instant::now();
+            el.prepaint_at(b.origin, window, cx);
+            (t0, t1, t2)
+        });
+        let t3 = Instant::now();
+        diag::PRE.with(|d| d.set([self.built, (t1 - t0).as_nanos() as u64, (t2 - t1).as_nanos() as u64, (t3 - t2).as_nanos() as u64]));
         Some((el, mask, self.built + t.elapsed().as_nanos() as u64, before))
     }
 
@@ -1115,12 +1134,14 @@ impl Element for Port {
         let Some((el, mask, pre, before)) = state else { return };
         let t = Instant::now();
         window.with_content_mask(Some(*mask), |window| el.paint(window, cx));
+        let paint_ns = t.elapsed().as_nanos() as u64;
         let gate = self.page.read(cx).gate.clone();
         let sample = PortSample {
             total_ns: *pre + t.elapsed().as_nanos() as u64,
             views_ns: gate.views_ns.get(),
             rendered: gate.all_renders() != *before,
         };
+        diag::row(sample.total_ns, sample.rendered, paint_ns);
         gate.samples.borrow_mut().push(sample);
         #[cfg(all(test, feature = "measure"))]
         crate::measure::port(
@@ -1481,5 +1502,48 @@ impl Render for Popup {
             .flex_col()
             .p(px(6.))
             .children((0..self.rows).map(|r| text(format!("option {r}"))))
+    }
+}
+
+/// DIAG (r3-opt step 2, not for merge): with `PAGES_DIAG=1`, a row a port
+/// draw, `DIAG|total|rendered|built|request_layout|layout|prepaint|paint|
+/// texts laid out|lines in a layer|lines GPUI's way|the lines' paint` (ns),
+/// joined to the harness's FRAME rows by its total (`port_total`).
+mod diag {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+
+    thread_local! {
+        pub(super) static PRE: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+        static COUNTS: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+    }
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PAGES_DIAG").as_deref() == Ok("1"))
+    }
+
+    pub(super) fn count(k: usize) {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v[k] += 1;
+            c.set(v);
+        });
+    }
+
+    pub(super) fn add_text_ns(ns: u64) {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v[3] += ns;
+            c.set(v);
+        });
+    }
+
+    pub(super) fn row(total: u64, rendered: bool, paint: u64) {
+        let [built, req, lay, pre] = PRE.with(|d| d.replace([0; 4]));
+        let [texts, inl, own, text_ns] = COUNTS.with(|c| c.replace([0; 4]));
+        if on() {
+            println!("DIAG|{total}|{}|{built}|{req}|{lay}|{pre}|{paint}|{texts}|{inl}|{own}|{text_ns}", u8::from(rendered));
+        }
     }
 }
