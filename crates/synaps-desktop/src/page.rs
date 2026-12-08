@@ -456,7 +456,7 @@ impl Element for Timed {
     ) -> (LayoutId, ()) {
         let child = &mut self.child;
         let t = Instant::now();
-        let id = child.request_layout(window, cx);
+        let id = diag::within(diag::VIEW_RL, || child.request_layout(window, cx));
         self.gate.views_ns.set(self.gate.views_ns.get() + t.elapsed().as_nanos() as u64);
         (id, ())
     }
@@ -479,7 +479,7 @@ impl Element for Timed {
         g.rounds.borrow_mut().insert(self.which, crate::beat::at().round);
         let child = &mut self.child;
         let t = Instant::now();
-        child.prepaint(window, cx);
+        diag::within(diag::VIEW_PP, || child.prepaint(window, cx));
         g.views_ns.set(g.views_ns.get() + t.elapsed().as_nanos() as u64);
         g.drawing.set(outer);
     }
@@ -500,7 +500,7 @@ impl Element for Timed {
         }
         self.gate.visit(self.which, Phase::Paint);
         let t = Instant::now();
-        self.child.paint(window, cx);
+        diag::within(diag::VIEW_PAINT, || self.child.paint(window, cx));
         self.gate.views_ns.set(self.gate.views_ns.get() + t.elapsed().as_nanos() as u64);
     }
 }
@@ -1234,8 +1234,8 @@ pub(crate) struct Head {
     pub(crate) button: FocusHandle,
 }
 
-impl Render for Head {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+impl Head {
+    fn render_inner(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let g = self.gate.clone();
         g.rendered(Which::Head);
         let head = listen(div().id("page-head").debug_selector(|| "page-head".into()), Surface::Head, &g)
@@ -1263,6 +1263,12 @@ impl Render for Head {
     }
 }
 
+impl Render for Head {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        diag::split(|| self.render_inner(window, cx).into_any_element())
+    }
+}
+
 /// The grid: its scroll area, a slot a block, the blocks in it (each a
 /// view, drawn in the grid's own draw: a value renders the grid), block
 /// 1's overlay after them. With block ports, empty slots.
@@ -1273,8 +1279,8 @@ pub(crate) struct Grid {
     pub(crate) scroll: ScrollHandle,
 }
 
-impl Render for Grid {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Grid {
+    fn render_inner(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let g = self.gate.clone();
         g.rendered(Which::Grid);
         let geo = self.geometry.borrow();
@@ -1306,6 +1312,12 @@ impl Render for Grid {
     }
 }
 
+impl Render for Grid {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        diag::split(|| self.render_inner(window, cx).into_any_element())
+    }
+}
+
 /// A stand-in block: its header, rows, a chart of quads; a button; block
 /// 0's field, scroll and grab.
 pub(crate) struct Block {
@@ -1320,8 +1332,8 @@ pub(crate) struct Block {
     pub(crate) overlay: bool,
 }
 
-impl Render for Block {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+impl Block {
+    fn render_inner(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let (g, i, v) = (self.gate.clone(), self.i, self.value);
         g.rendered(Which::Block(i));
         let rows = (0..ROWS).map(|r| line(&g, format!("{r:02} {:>6} {:>4}", (v + 1) * 7919 % 99991 + r as u64, i * r)));
@@ -1407,6 +1419,12 @@ impl Render for Block {
     }
 }
 
+impl Render for Block {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        diag::split(|| self.render_inner(window, cx).into_any_element())
+    }
+}
+
 /// Block `i`'s grab (block 0's, the last block's): a press on it captures
 /// the pointer until its release, as a drag begun on the page.
 fn grab(gate: &Rc<Gate>, i: usize) -> impl IntoElement {
@@ -1453,8 +1471,8 @@ pub(crate) struct Dock {
     pub(crate) menu: bool,
 }
 
-impl Render for Dock {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+impl Dock {
+    fn render_inner(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let g = self.gate.clone();
         g.rendered(Which::Dock);
         let first = self.lines.saturating_sub(TAIL as u64);
@@ -1485,14 +1503,20 @@ impl Render for Dock {
     }
 }
 
+impl Render for Dock {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        diag::split(|| self.render_inner(window, cx).into_any_element())
+    }
+}
+
 /// The dock's menu (a stand-in for the composer's pickers).
 pub(crate) struct Popup {
     gate: Rc<Gate>,
     rows: usize,
 }
 
-impl Render for Popup {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+impl Popup {
+    fn render_inner(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let g = self.gate.clone();
         g.rendered(Which::Popup);
         listen(div().id("page-popup").debug_selector(|| "page-popup".into()), Surface::Popup, &g)
@@ -1502,6 +1526,12 @@ impl Render for Popup {
             .flex_col()
             .p(px(6.))
             .children((0..self.rows).map(|r| text(format!("option {r}"))))
+    }
+}
+
+impl Render for Popup {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        diag::split(|| self.render_inner(window, cx).into_any_element())
     }
 }
 
@@ -1542,8 +1572,111 @@ mod diag {
     pub(super) fn row(total: u64, rendered: bool, paint: u64) {
         let [built, req, lay, pre] = PRE.with(|d| d.replace([0; 4]));
         let [texts, inl, own, text_ns] = COUNTS.with(|c| c.replace([0; 4]));
+        let x = EXCL.with(|c| c.replace([0; N]));
+        let views = VIEWS.with(|c| c.replace(0));
         if on() {
-            println!("DIAG|{total}|{}|{built}|{req}|{lay}|{pre}|{paint}|{texts}|{inl}|{own}|{text_ns}", u8::from(rendered));
+            let x = x.map(|v| v.to_string()).join("|");
+            println!("DIAG|{total}|{}|{built}|{req}|{lay}|{pre}|{paint}|{texts}|{inl}|{own}|{text_ns}|{views}|{x}", u8::from(rendered));
+        }
+    }
+
+    // DIAG v2: the page views' time, each part exclusive of the parts
+    // inside it (a view drawn inside another is its own): their render
+    // (RENDER), their element trees' layout requests (RL), their cached
+    // view's prepaint less what is inside it (VIEW_PP: `layout_as_root`,
+    // taffy and the text measures, i.e. shaping; the cache's own work),
+    // their elements' prepaint (PP) and paint (PAINT), and the view
+    // element's own request_layout and paint (VIEW_RL; VIEW_PAINT: a
+    // reused view's replay).
+    pub(super) const RENDER: usize = 0;
+    pub(super) const RL: usize = 1;
+    pub(super) const VIEW_PP: usize = 2;
+    pub(super) const PP: usize = 3;
+    pub(super) const PAINT: usize = 4;
+    pub(super) const VIEW_RL: usize = 5;
+    pub(super) const VIEW_PAINT: usize = 6;
+    const N: usize = 7;
+
+    thread_local! {
+        static EXCL: Cell<[u64; N]> = const { Cell::new([0; N]) };
+        static STACK: std::cell::RefCell<Vec<(usize, std::time::Instant, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static VIEWS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn within<R>(k: usize, f: impl FnOnce() -> R) -> R {
+        STACK.with(|s| s.borrow_mut().push((k, std::time::Instant::now(), 0)));
+        let r = f();
+        let (k, t, inner) = STACK.with(|s| s.borrow_mut().pop()).expect("a diag frame");
+        let all = t.elapsed().as_nanos() as u64;
+        EXCL.with(|c| {
+            let mut v = c.get();
+            v[k] += all.saturating_sub(inner);
+            c.set(v);
+        });
+        STACK.with(|s| {
+            if let Some(top) = s.borrow_mut().last_mut() {
+                top.2 += all;
+            }
+        });
+        r
+    }
+
+    pub(super) fn split(f: impl FnOnce() -> gpui_kit::AnyElement) -> Split {
+        VIEWS.with(|c| c.set(c.get() + 1));
+        Split { child: within(RENDER, f) }
+    }
+
+    pub(super) struct Split {
+        child: gpui_kit::AnyElement,
+    }
+
+    impl gpui_kit::IntoElement for Split {
+        type Element = Self;
+        fn into_element(self) -> Self {
+            self
+        }
+    }
+
+    impl gpui_kit::Element for Split {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+        fn id(&self) -> Option<gpui_kit::ElementId> {
+            None
+        }
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+        fn request_layout(
+            &mut self,
+            _: Option<&gpui_kit::GlobalElementId>,
+            _: Option<&gpui_kit::InspectorElementId>,
+            window: &mut gpui_kit::Window,
+            cx: &mut gpui_kit::App,
+        ) -> (gpui_kit::LayoutId, ()) {
+            (within(RL, || self.child.request_layout(window, cx)), ())
+        }
+        fn prepaint(
+            &mut self,
+            _: Option<&gpui_kit::GlobalElementId>,
+            _: Option<&gpui_kit::InspectorElementId>,
+            _: gpui_kit::Bounds<gpui_kit::Pixels>,
+            _: &mut (),
+            window: &mut gpui_kit::Window,
+            cx: &mut gpui_kit::App,
+        ) {
+            within(PP, || self.child.prepaint(window, cx));
+        }
+        fn paint(
+            &mut self,
+            _: Option<&gpui_kit::GlobalElementId>,
+            _: Option<&gpui_kit::InspectorElementId>,
+            _: gpui_kit::Bounds<gpui_kit::Pixels>,
+            _: &mut (),
+            _: &mut (),
+            window: &mut gpui_kit::Window,
+            cx: &mut gpui_kit::App,
+        ) {
+            within(PAINT, || self.child.paint(window, cx));
         }
     }
 }
