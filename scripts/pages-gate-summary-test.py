@@ -2830,5 +2830,380 @@ class Step3h(unittest.TestCase):
                 self.assertIn("lone surrogate", out)
 
 
+
+# ── POLICY revision 6: set S, F13-CPU on the page's frames ─────────────
+
+# Haseeb chose S (2026-12-07 23:03 EST). P and L were the draft's other
+# sets: not chosen, so not a set a manifest may name.
+SETS = ("rev6-S",)
+NOT_CHOSEN = ("rev6-P", "rev6-L")
+
+
+def one(match):
+    """The first row `match` takes, and no other."""
+    seen = []
+    return lambda d: match(d) and (seen.append(1) or len(seen) == 1)
+
+
+def stream_reuse(ms):
+    """The layered stream's reused draws, the port's total at `ms`."""
+    return lambda lines: edit(lines, lambda d: d["drive"] == "stream" and d["win"] == "layered", port_total=round(ms * MS), port_views=0)
+
+
+class Rev6(unittest.TestCase):
+    setUp, tearDown, judge, five = Campaign.setUp, Campaign.tearDown, Campaign.judge, Campaign.five
+
+    def manifest_of(self, gates):
+        m = json.loads(json.dumps(MANIFEST))
+        if gates is not None:
+            m["gates"] = gates
+            m["policy"] = "POLICY.md revision 6 (test)"
+        path = os.path.join(self.root, f"campaign-{gates}.json")
+        with open(path, "w") as f:
+            json.dump(m, f)
+        return path
+
+    def campaign(self, gates, lines=None, at=0, name=None):
+        """Five runs judged by `gates`' set; run `at` with `lines`."""
+        name = name or f"{gates}-{len(os.listdir(self.root))}-"
+        return self.judge(self.five({at: {"lines": lines}} if lines is not None else None, name=name), self.manifest_of(gates))
+
+    def test_the_set_is_revision_6s_allocation(self):
+        # Revision 6 §1: F, R, W = F - R, S, k = 4, tail 1.25, every limit
+        # rounded down to 0.01 ms (never in the page's favour).
+        # The order (R6-P3-2): a p99 is rounded down first; its max is the
+        # tail of that published p99, rounded down again.
+        from fractions import Fraction as Q
+
+        down = lambda x: Q(int(x * 100), 100)
+        F, R, S, tail = Q("6.94"), Q("1.94"), Q("3.3"), Q("1.25")
+        W = F - R
+        self.assertEqual(W, 5)
+        both = lambda p99: (float(down(p99)), float(down(tail * down(p99))))
+        want = {
+            "rev5": {"i6": (0.25, 0.25), "update": (None, 4.0), "first": 4.0, "steady": None, "transition": None},
+            "rev6-S": {"i6": both((W - S) / 4), "update": both(4 / tail), "first": 4.0, "steady": both(W), "transition": float(W)},
+        }
+        self.assertEqual(summary.GATES, want)
+        # The policy's table, spelled out.
+        self.assertEqual(summary.GATES["rev6-S"], {"i6": (0.42, 0.52), "update": (3.2, 4.0), "first": 4.0, "steady": (5.0, 6.25), "transition": 5.0})
+
+    def test_every_max_beside_a_p99_is_the_tail_of_the_published_p99(self):
+        # R6-P3-2: the 1.25 rule holds between the numbers as published,
+        # in every revision-6 row with both budgets (I6, an update, F13-CPU
+        # steady); max-only rows (a first show, a transition) have no tail.
+        from fractions import Fraction as Q
+
+        for gates in SETS:
+            for key in ("i6", "update", "steady"):
+                with self.subTest(gates=gates, row=key):
+                    p99, mx = (Q(str(v)) for v in summary.GATES[gates][key])
+                    self.assertLessEqual(mx, Q("1.25") * p99)
+                    self.assertGreater(mx + Q(1, 100), Q("1.25") * p99)  # rounded down, by less than 0.01
+        # A lone reuse at S's old 0.53 with every p99 within: S's max fails it.
+        lines = edit(rows(), lambda d: d["drive"] == "stream" and d["win"] == "layered", port_total=400_000)
+        lines = edit(lines, lambda d: d["drive"] == "stream" and d["win"] == "layered" and d["i"] == "3", port_total=530_000)
+        code, out = self.campaign("rev6-S", lines)
+        self.assertEqual(code, 1, out)
+        self.assertIn("| I6 port reuse stream (layered) max | 0.52 | 0.530 | " + " | ".join(["0.100"] * 4) + " | **FAIL** (0.530, 1.0×) |", out)
+        self.assertIn("| I6 port reuse stream (layered) p99 | 0.42 | 0.400 | " + " | ".join(["0.100"] * 4) + " | pass |", out)
+
+    def test_a_set_that_isnt_a_name_is_refused_not_a_traceback(self):
+        # R6-P3-1: `gates` is a string naming a set; any other JSON value is
+        # the manifest refused, said, exit 2: in the process and at the CLI.
+        d = make(self.root, "m")
+        for gates in ([], {}, ["rev6-S"], {"rev6-S": 1}, [[]], 1, 0, 1.5, True, False, "", "REV6-S", " rev6-S", "rev6-S\n") + NOT_CHOSEN:
+            with self.subTest(gates=gates):
+                path = self.manifest_of(gates)
+                code, out = self.judge([d], path)
+                self.assertEqual(code, 2, out)
+                self.assertIn("manifest: gates ", out)
+                code, out, err = Step3h.cli(self, "--manifest", path, d)
+                self.assertEqual((code, err), (2, ""), out)
+                self.assertIn("manifest: gates ", out)
+        # JSON null: not "no set" (the key absent), a malformed one.
+        m = json.loads(json.dumps(MANIFEST))
+        m["gates"] = None
+        path = os.path.join(self.root, "null.json")
+        with open(path, "w") as f:
+            json.dump(m, f)
+        code, out = self.judge([d], path)
+        self.assertEqual(code, 2, out)
+        self.assertIn("manifest: gates None", out)
+
+    def test_every_manifest_field_as_any_json_value_is_refused_or_taken(self):
+        # R6-P3-1's class: each field of a valid manifest (a set named),
+        # each in turn replaced by each JSON type: load_manifest refuses it
+        # (ValueError) or takes it; never another exception.
+        base = json.loads(json.dumps(MANIFEST))
+        base["gates"] = "rev6-S"
+        values = (None, True, False, 0, 1, -1, 1.5, "", "x", [], [[]], [{}], ["x"], {}, {"x": 1}, {"": []})
+
+        def paths(v, at=()):
+            yield at
+            if isinstance(v, dict):
+                for k, x in v.items():
+                    yield from paths(x, at + (k,))
+            elif isinstance(v, list):
+                for k, x in enumerate(v):
+                    yield from paths(x, at + (k,))
+
+        path = os.path.join(self.root, "field.json")
+        seen = 0
+        for at in paths(base):
+            for v in values:
+                m = json.loads(json.dumps(base))
+                if at:
+                    o = m
+                    for k in at[:-1]:
+                        o = o[k]
+                    o[at[-1]] = v
+                else:
+                    m = v
+                with open(path, "w") as f:
+                    json.dump(m, f)
+                with self.subTest(at=at, value=v):
+                    try:
+                        summary.load_manifest(path)
+                    except ValueError:
+                        pass
+                seen += 1
+        self.assertGreater(seen, 400)
+
+    def test_a_manifest_names_a_set_it_has_or_none(self):
+        d = make(self.root, "m")
+        for gates in ("rev6-X",) + NOT_CHOSEN:
+            with self.subTest(gates):
+                code, out = self.judge([d], self.manifest_of(gates))
+                self.assertEqual(code, 2, out)
+                self.assertIn(f"manifest: gates {gates!r}", out)
+        for gates in (None, "rev5") + SETS:
+            with self.subTest(gates):
+                code, out = self.judge([d], self.manifest_of(gates))
+                self.assertEqual(code, 3, out)  # one run: incomplete, not refused
+
+    def test_without_a_set_the_rows_and_the_pass_are_revision_5s(self):
+        code, out = self.campaign(None)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("F13-CPU", out)
+        self.assertNotIn("F6 port fresh value (layered) p99", out)
+        self.assertIn("| I6 port reuse stream (layered) p99 | 0.25 |", out)
+        self.assertIn("**Campaign: PASS: the gated rows (I5, I6, F6) in every run; F13 and the comparisons are reported, not gated. Not an approval of the product's whole performance**", out)
+        self.assertIn("## F13, whole-window draw (CPU side only): reported, not gated", out)
+
+    def test_each_set_passes_a_whole_campaign_and_says_its_scope(self):
+        for gates in SETS:
+            with self.subTest(gates):
+                code, out = self.campaign(gates)
+                self.assertEqual(code, 0, out)
+                self.assertIn(
+                    f"**Campaign: PASS (revision 6, set {gates}): the gated rows (I5, I6, F6, and F13-CPU on the frames the page draws in) in every run, for the measured scene only, on this host's CPU test platform. Not the renderer or the present, not F8's cap, not the product's F13: the frames the page isn't drawn in (the Usage switch among them) are reported, not gated**",
+                    out,
+                )
+                g = summary.GATES[gates]
+                self.assertIn(f"| I6 port reuse stream (layered) p99 | {g['i6'][0]} |", out)
+                self.assertIn(f"| I6 port reuse stream (layered) max | {g['i6'][1]} |", out)
+                self.assertIn(f"| F6 first show first_cold max (the cold processes pooled) | {g['first']} |", out)
+                self.assertIn(f"| F13-CPU trip (layered) page:switch max | {g['transition']} |", out)
+                self.assertIn("| F6 port fresh value (layered) p99 | 3.2 |", out)
+                self.assertIn("| F13-CPU stream (layered) p99 | 5.0 |", out)
+                self.assertIn("| F13-CPU stream (layered) max | 6.25 |", out)
+
+    def test_i6_is_held_at_the_sets_p99_and_max(self):
+        for gates in SETS:
+            p99, mx = summary.GATES[gates]["i6"]
+            with self.subTest(gates, at="under"):
+                code, out = self.campaign(gates, stream_reuse(p99 - 0.005)(rows()))
+                self.assertEqual(code, 0, out)
+            with self.subTest(gates, at="p99 over"):
+                code, out = self.campaign(gates, stream_reuse(p99 + 0.005)(rows()))
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"I6 port reuse stream (layered) p99 {p99 + 0.005:.3f} ms (limit {p99})", out)
+                self.assertNotIn("I6 port reuse stream (layered) max", out.split("**Campaign")[1])
+            with self.subTest(gates, at="max over"):
+                lines = edit(rows(), lambda d: d["drive"] == "stream" and d["win"] == "layered" and d["i"] == "9", port_total=round((mx + 0.005) * MS), port_views=0)
+                code, out = self.campaign(gates, lines)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"I6 port reuse stream (layered) max {mx + 0.005:.3f} ms (limit {mx})", out)
+
+    def test_each_p99_is_the_nearest_rank_not_the_median_or_the_max(self):
+        # Nearest rank round((n-1) 0.99): the top 6 of 550 draws (stream),
+        # the top 4 of 350 (value), over the limit move the p99 past it; one
+        # draw over moves only the max (still within its own limit).
+        p99, mx = summary.GATES["rev6-S"]["i6"]
+        cases = (
+            ("I6 port reuse stream (layered) p99", 6, lambda d: d["drive"] == "stream" and d["win"] == "layered", dict(port_total=round((p99 + 0.005) * MS), port_views=0), p99 + 0.005),
+            ("F6 port fresh value (layered) p99", 4, lambda d: d["drive"] == "value" and d["win"] == "layered" and d["port"] == "fresh", dict(port_total=3_300_000, port_views=MS), 3.3),
+            ("F13-CPU stream (layered) p99", 6, lambda d: d["drive"] == "stream" and d["win"] == "layered", dict(draw=5_500_000), 5.5),
+        )
+        for row, top, match, kw, v in cases:
+            for n, fails in ((top, True), (1, False)):
+                with self.subTest(row, over=n):
+                    seen = []
+                    pick = lambda d: match(d) and (seen.append(1) or len(seen) <= n)
+                    code, out = self.campaign("rev6-S", edit(rows(), pick, **kw))
+                    self.assertEqual(code, 1 if fails else 0, out)
+                    if fails:
+                        self.assertIn(f"{row} {v:.3f} ms", out)
+
+    def test_an_updates_p99_is_gated_in_revision_6_only(self):
+        lines = edit(rows(), lambda d: d["drive"] == "value" and d["win"] == "layered" and d["port"] == "fresh", port_total=3_300_000, port_views=MS)
+        code, out = self.campaign(None, lines)
+        self.assertEqual(code, 0, out)  # revision 5: its max, 3.3, within 4
+        for gates in SETS:
+            with self.subTest(gates):
+                code, out = self.campaign(gates, lines)
+                self.assertEqual(code, 1, out)
+                self.assertIn("F6 port fresh value (layered) p99 3.300 ms (limit 3.2)", out)
+        # And its max, 4, as before.
+        lines = edit(rows(), lambda d: d["drive"] == "scroll" and d["win"] == "layered" and d["port"] == "fresh" and d["i"] == "4", port_total=4_100_000, port_views=MS)
+        code, out = self.campaign("rev6-S", lines)
+        self.assertEqual(code, 1, out)
+        self.assertIn("F6 port fresh scroll (layered) max 4.100 ms (limit 4.0)", out)
+
+    def test_a_first_show_is_held_at_its_sets_max(self):
+        # One cold process's first show: its page's draw 5 ms, the window's 5.2.
+        lines = edit(rows(), lambda d: d["proc"] == "cold7" and d["step"] == "first:open" and d["port"] == "fresh", port_total=5 * MS, port_views=MS, draw=5_200_000)
+        code, out = self.campaign("rev6-S", lines)
+        self.assertEqual(code, 1, out)
+        self.assertIn("F6 first show first_cold max (the cold processes pooled) 5.000 ms (limit 4.0)", out)
+        self.assertIn("F13-CPU first_cold first:open (the cold processes pooled) max 5.200 ms (limit 5.0)", out)
+        # Each kind at its page's 4.0: 4.01 over; 3.99 in a 4.99 window within.
+        for kind in ("first_new", "first_same", "first_cold"):
+            fresh = one(lambda d: d["drive"] == kind and d["step"] == "first:open" and d["port"] == "fresh")
+            name = f"F6 first show {kind} max" + (" (the cold processes pooled)" if kind == "first_cold" else "")
+            with self.subTest(kind, at="over"):
+                code, out = self.campaign("rev6-S", edit(rows(), fresh, port_total=4_010_000, port_views=MS))
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{name} 4.010 ms (limit 4.0)", out)
+            fresh = one(lambda d: d["drive"] == kind and d["step"] == "first:open" and d["port"] == "fresh")
+            with self.subTest(kind, at="within"):
+                code, out = self.campaign("rev6-S", edit(rows(), fresh, port_total=3_990_000, port_views=MS, draw=4_990_000))
+                self.assertEqual(code, 0, out)
+                self.assertIn(f"| {name} | 4.0 | ", out)
+
+    def test_f13_cpu_holds_the_pages_steady_frames(self):
+        slow = lambda drive, win: edit(rows(), lambda d: d["drive"] == drive and d["win"] == win, draw=5_500_000)
+        for gates in SETS:
+            with self.subTest(gates):
+                code, out = self.campaign(gates, slow("stream", "layered"))
+                self.assertEqual(code, 1, out)
+                self.assertIn("F13-CPU stream (layered) p99 5.500 ms (limit 5.0)", out)
+                for drive, win in (("app", "layered"), ("beat", "layered"), ("value", "layered"), ("scroll", "layered"), ("resize", "layered"), ("i5", "page")):
+                    code, out = self.campaign(gates, slow(drive, win))
+                    self.assertEqual(code, 1, out)
+                    self.assertIn(f"F13-CPU {drive} ({win}) p99 5.500 ms (limit 5.0)", out)
+        # Revision 5: reported, not gated.
+        self.assertEqual(self.campaign(None, slow("stream", "layered"))[0], 0)
+        # One steady draw over 1.25 W: its max, its p99 holding.
+        lines = edit(rows(), lambda d: d["drive"] == "beat" and d["win"] == "layered" and d["i"] == "77", draw=6_300_000)
+        code, out = self.campaign("rev6-S", lines)
+        self.assertEqual(code, 1, out)
+        self.assertIn("F13-CPU beat (layered) max 6.300 ms (limit 6.25)", out)
+        self.assertNotIn("F13-CPU beat (layered) p99", out.split("**Campaign")[1])
+
+    def test_f13_cpu_holds_a_transitions_continuation(self):
+        # A continuation is steady (p99 5.0, max 6.25), not a transition
+        # (max 5.0): one draw at 6 is within the trip's 100 (its p99 the
+        # 99th of them), and over only the p99 of a first show's 20 (nearest
+        # rank: their p99 is their max), never a max of 5.0; one at 7 is over
+        # the steady max.
+        for drive, step, row in (
+            ("trip", "page:next", "F13-CPU trip (layered) page:next"),
+            ("first_new", "first:next", "F13-CPU first_new first:next"),
+            ("first_same", "first:next", "F13-CPU first_same first:next"),
+            ("first_cold", "first:next", "F13-CPU first_cold first:next (the cold processes pooled)"),
+        ):
+            match = lambda d: d["drive"] == drive and d["step"] == step and d["win"] in ("layered", "-")
+            with self.subTest(row, at=6):
+                code, out = self.campaign("rev6-S", edit(rows(), one(match), draw=6 * MS))
+                verdict = out.split("**Campaign")[1]
+                if drive == "trip":
+                    self.assertEqual(code, 0, out)
+                else:
+                    self.assertEqual(code, 1, out)
+                    self.assertIn(f"{row} p99 6.000 ms (limit 5.0)", verdict)
+                self.assertNotIn(f"{row} max", verdict)
+            with self.subTest(row, at=7):
+                code, out = self.campaign("rev6-S", edit(rows(), one(match), draw=7 * MS))
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{row} max 7.000 ms (limit 6.25)", out)
+
+    def test_f13_cpu_holds_a_transition_at_its_sets_max(self):
+        # Each transition's window draw at T = W = 5.0, a ceiling on one draw:
+        # 5.01 over, 4.99 within.
+        for drive, step, row in (
+            ("trip", "page:switch", "F13-CPU trip (layered) page:switch"),
+            ("first_new", "first:open", "F13-CPU first_new first:open"),
+            ("first_same", "first:open", "F13-CPU first_same first:open"),
+            ("first_cold", "first:open", "F13-CPU first_cold first:open (the cold processes pooled)"),
+        ):
+            match = lambda d: d["drive"] == drive and d["step"] == step and d["win"] in ("layered", "-")
+            with self.subTest(row, at="over"):
+                code, out = self.campaign("rev6-S", edit(rows(), one(match), draw=5_010_000))
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{row} max 5.010 ms (limit 5.0)", out)
+            with self.subTest(row, at="within"):
+                code, out = self.campaign("rev6-S", edit(rows(), one(match), draw=4_990_000))
+                self.assertEqual(code, 0, out)
+        # Not 6.25, the steady max: a draw at 6 is over.
+        lines = edit(rows(), lambda d: d["drive"] == "trip" and d["win"] == "layered" and d["step"] == "page:switch" and d["n"] == "40", draw=6 * MS)
+        code, out = self.campaign("rev6-S", lines)
+        self.assertEqual(code, 1, out)
+        self.assertIn("F13-CPU trip (layered) page:switch max 6.000 ms (limit 5.0)", out)
+
+    def test_f13_cpu_is_the_frames_the_page_draws_in_alone(self):
+        # The Usage switch (no page drawn), the controls (not the topology
+        # that ships) and Usage's I5 window: over, reported, never gated.
+        lines = edit(
+            rows(),
+            lambda d: (d["drive"] == "trip" and d["step"].startswith("usage:")) or d["win"] in ("unlayered", "empty", "usage"),
+            draw=12 * MS,
+        )
+        for gates in SETS:
+            with self.subTest(gates):
+                code, out = self.campaign(gates, lines)
+                self.assertEqual(code, 0, out)
+                self.assertIn("| trip (layered) usage:switch | 12.000 / 12.000 (100) | " + " | ".join(["3.000 / 3.000 (100)"] * 4) + " | over: p99 12.000, max 12.000 |", out)
+                self.assertIn("| stream (unlayered) | 12.000 / 12.000 (550) | ", out)
+                self.assertNotIn("F13-CPU trip (layered) usage", out)
+                self.assertNotIn("F13-CPU stream (unlayered)", out)
+                self.assertNotIn("F13-CPU i5 (usage)", out)
+
+    def test_a_gate_row_whose_steps_may_draw_nothing_may_be_empty(self):
+        # The made-up runs draw nothing at page:clock and first:clock (their
+        # minimum is 0): nothing to judge, and the run whole.
+        code, out = self.campaign("rev6-S")
+        self.assertEqual(code, 0, out)
+        self.assertIn("| F13-CPU trip (layered) page:clock p99 | 5.0 | – | – | – | – | – | no draws (its steps may draw none) |", out)
+        self.assertIn("| F13-CPU first_cold first:clock (the cold processes pooled) max | 6.25 | – | – | – | – | – | no draws (its steps may draw none) |", out)
+        # A row whose steps must draw, without draws: incomplete, as before.
+        lines = [x for x in rows() if not (x.split("|")[1] == "FRAME" and x.split("|")[3] == "trip" and x.split("|")[4] == "layered" and x.split("|")[6] == "page:switch")]
+        run = summary.Run(make(self.root, "no-switch", lines=lines), summary.load_manifest(self.manifest_of("rev6-S")))
+        self.assertIn("F13-CPU trip (layered) page:switch max: no draws to judge", run.data_why)
+        self.assertFalse([w for w in run.data_why if "page:clock" in w and "no draws to judge" in w], run.data_why)
+
+    def test_the_f13_report_says_which_rows_are_gated(self):
+        code, out = self.campaign("rev6-S")
+        self.assertEqual(code, 0, out)
+        self.assertIn("## F13, whole-window draw (CPU side only): every population reported; F13-CPU gates the frames the page draws in (layered), above", out)
+        self.assertIn("| stream (layered) | " + " | ".join(["3.000 / 3.000 (550)"] * 5) + " | within (gated) |", out)
+        self.assertIn("| stream (unlayered) | " + " | ".join(["3.000 / 3.000 (550)"] * 5) + " | within |", out)
+        self.assertIn("| trip (layered) page:switch | " + " | ".join(["3.000 / 3.000 (100)"] * 5) + " | within (gated) |", out)
+        self.assertIn("| trip (layered) usage:switch | " + " | ".join(["3.000 / 3.000 (100)"] * 5) + " | within |", out)
+
+    def test_a_failure_in_the_other_copy_of_the_rows_fails_under_revision_6(self):
+        # The F13-CPU rows are budgets like the rest: judged in both copies
+        # (rows.txt whole and within; its logs' rows over).
+        dirs = self.five(name="alt")
+        bad = edit(rows(), lambda d: d["drive"] == "stream" and d["win"] == "layered", draw=5_500_000)
+        set_rows(dirs[1], own(bad, "alt1"))
+        with open(os.path.join(dirs[1], "rows.txt"), "w") as f:
+            f.write("".join(x + "\n" for x in own(rows(), "alt1")))
+        code, out = self.judge(dirs, self.manifest_of("rev6-S"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("alt1: F13-CPU stream (layered) p99 5.500 ms (limit 5.0) (in its other copy of its rows)", out)
+
+
 if __name__ == "__main__":
     unittest.main()

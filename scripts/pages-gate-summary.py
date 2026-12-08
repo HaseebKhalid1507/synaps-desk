@@ -66,14 +66,24 @@ summary and its samples). Four things are judged apart, run by run:
   the ledger's order, no row undeclared, rows.txt its logs' rows, and
   every FRAME row reported in F13;
 - budgets, from each draw (never from printed quantiles; nearest rank,
-  round((n-1)q)): I5 the port's own work p99 <= 0.05 ms and the app's
-  element with the page minus with Usage, p50 and p99, <= 0.05 ms; I6
-  the port's reused frames p99 and max <= 0.25 ms; F6 the port's fresh
-  frames at most 4 ms (their max: "at most", not a p99).
+  round((n-1)q)), at the limits of the manifest's gate set (`gates`, a
+  set's name; revision 5's without one): I5 the port's own work p99 <= 0.05 ms and
+  the app's element with the page minus with Usage, p50 and p99, <=
+  0.05 ms; I6 the port's reused frames p99 and max (revision 5: 0.25 ms);
+  F6 the port's fresh frames at their max (revision 5: 4 ms, "at most",
+  not a p99), and in revision 6 an update's p99 too. Revision 6 (POLICY
+  rev 6, set S) also gates F13-CPU on the frames the page draws in, in
+  the topology that ships (layered): a steady population's whole draw
+  at p99 and max, a transition's (the page shown again, a first show) at
+  its max: a ceiling on each draw, not on an open's latency or its
+  presents. A row whose steps may draw nothing (their declared minimum 0)
+  may be empty; any other gate row without draws makes the run
+  incomplete.
 
 Reported, not gated: F13, every population's and every step's whole-draw
-p99 and max (CPU side only; 6.94 ms beside them), and the paired
-comparisons, run by run, with their median, min and max.
+p99 and max (CPU side only; 6.94 ms beside them; revision 6 marks the
+populations F13-CPU gates), and the paired comparisons, run by run, with
+their median, min and max.
 
 Each run is one of three (POLICY revisions 4.2, 4.3):
 - counted: it executed, its evidence is whole and agrees, the host was
@@ -100,7 +110,8 @@ the run); a failure found in a copy not whole is said so. It PASSES only
 with no blocking run, exactly the manifest's number of counted runs, each
 one run once (its run.json and its rows.txt its own), in its order, every
 gate row present and passing in each; a PASS is the gated rows' (I5, I6,
-F6), not the product's performance. Anything else is INCOMPLETE: not
+F6; revision 6: and F13-CPU on the page's frames, for the measured scene
+only), not the product's performance. Anything else is INCOMPLETE: not
 certified. So the verdict is monotone: removing or damaging any evidence
 never moves it toward PASS (PASS > INCOMPLETE > FAIL), but by losing every
 copy of the failing draws themselves: a draw over its budget whose row
@@ -133,6 +144,24 @@ CLASSES = {
 }
 # Fresh page work: the port's draw fresh, a page view rendered in it.
 FRESH = lambda f: f['port'] == 'fresh' and f['did']['page'] == 1
+# The gate sets (ms). A manifest names one (`gates`); one without it is
+# judged by revision 5's. Revision 6 (POLICY rev 6, frozen with set S,
+# Haseeb's pick, 2026-12-07 23:03 EST; P and L were not chosen and aren't
+# here): F 6.94 (144 Hz), R 1.94 kept for what the test platform doesn't
+# time, W = F - R the window's CPU draw, S 3.3 a streaming session's share
+# of W (calibrated on revision 5's campaign); a resting page's reuse p99
+# (W - S) / k, k = 4 (an allocation, not a measured capacity); a
+# transition's window draw T = W and a first show's page F6's 4; each
+# rounded down to 0.01. A row with a p99 and a max: the p99 rounded down
+# first, the max 1.25 x that published p99, rounded down again (I6: 0.42,
+# 0.525 -> 0.52). An update's p99 is 4 / 1.25, its max F6's 4.
+# `i6` and `update`: (p99, max), a p99 None not gated; `first`: the first
+# show's max; `steady` (p99, max) and `transition` (max): F13-CPU on the
+# frames the page draws in (None: F13 reported, not gated).
+GATES = {
+    'rev5': {'i6': (0.25, 0.25), 'update': (None, 4.0), 'first': 4.0, 'steady': None, 'transition': None},
+    'rev6-S': {'i6': (0.42, 0.52), 'update': (3.2, 4.0), 'first': 4.0, 'steady': (5.0, 6.25), 'transition': 5.0},
+}
 # The populations the gate reads (step 3b's harness): drive -> (steps a
 # window measures: its measured blocks x 50; what each window's draws
 # are; what each step must hold: a draw, or fresh page work).
@@ -463,6 +492,7 @@ MANIFEST = {
     'env': {'watch': word, 'cpu': lambda v: count(v) and v < 4096, 'exempt?': [lambda v: v in SOURCES]},
     'dash?': {'watch': word, 'pids': many(pos, 1)},
     'watchers': many(word, 1),
+    'gates?': lambda v: isinstance(v, str) and v in GATES,
 }
 # run.json, as scripts/measure-run.py writes it.
 RUN = {
@@ -765,6 +795,7 @@ class Run:
         self.started = None
         self.machine, self.machine_quiet, self.machine_dash = {}, None, None
         self.gates, self.alt_gates, self.f13, self.pairs = [], [], [], []
+        self.empty_ok = set()
         self.part = self.alt_part = False  # its copies of its rows not whole
         self.reset()
         try:
@@ -782,7 +813,7 @@ class Run:
         self.completeness()
         self.gates = self.gate_rows()
         for name, _, v in self.gates:
-            if v is None:
+            if v is None and name not in self.empty_ok:
                 self.data_why.append(f'{name}: no draws to judge')
         self.f13 = self.f13_rows()
         reported = sum(v[0] for _, v in self.f13 if v)
@@ -1377,8 +1408,12 @@ class Run:
         return [f for key, fs in self.frames.items() if key[1] == 'first_cold' for f in fs]
 
     def gate_rows(self):
-        """(row, limit, value in ms or None: no draws) for every gate row,
-        always each of them."""
+        """(row, limit, value in ms or None: no draws) for every gate row
+        of the manifest's set, always each of them. The rows whose steps
+        may draw nothing (their declared minimum 0) are named in
+        `empty_ok`: no draws there is nothing to judge, not a gap."""
+        g = GATES[self.m.get('gates', 'rev5')]
+        self.empty_ok = set()
         out = []
         reuse = lambda fs: [f for f in fs if f['port'] == 'reuse']
         fresh = lambda fs: [f for f in fs if f['port'] == 'fresh']
@@ -1391,16 +1426,53 @@ class Run:
             out.append((f'I5 AppView page - Usage {name}', 0.05, (q(app['page'], p) - q(app['usage'], p)) / MS if both else None))
         for drive, win in (('stream', 'layered'), ('app', 'layered'), ('beat', 'layered'), ('i5', 'page')):
             t = self.ns(reuse(self.pop(drive, win)), 'port_total')
-            out.append((f'I6 port reuse {drive} ({win}) p99', 0.25, q(t, 0.99) / MS if t else None))
-            out.append((f'I6 port reuse {drive} ({win}) max', 0.25, max(t) / MS if t else None))
+            out.append((f'I6 port reuse {drive} ({win}) p99', g['i6'][0], q(t, 0.99) / MS if t else None))
+            out.append((f'I6 port reuse {drive} ({win}) max', g['i6'][1], max(t) / MS if t else None))
         for drive in ('value', 'scroll', 'resize'):
             t = self.ns(fresh(self.pop(drive, 'layered')), 'port_total')
-            out.append((f'F6 port fresh {drive} (layered) max', 4.0, max(t) / MS if t else None))
+            if g['update'][0] is not None:
+                out.append((f'F6 port fresh {drive} (layered) p99', g['update'][0], q(t, 0.99) / MS if t else None))
+            out.append((f'F6 port fresh {drive} (layered) max', g['update'][1], max(t) / MS if t else None))
         for kind in ('first_new', 'first_same'):
             t = self.ns([f for f in fresh(self.pop(kind, '-')) if f['step'] == 'first:open'], 'port_total')
-            out.append((f'F6 first show {kind} max', 4.0, max(t) / MS if t else None))
+            out.append((f'F6 first show {kind} max', g['first'], max(t) / MS if t else None))
         t = self.ns([f for f in fresh(self.cold()) if f['step'] == 'first:open'], 'port_total')
-        out.append(('F6 first show first_cold max (the cold processes pooled)', 4.0, max(t) / MS if t else None))
+        out.append(('F6 first show first_cold max (the cold processes pooled)', g['first'], max(t) / MS if t else None))
+        if g['steady'] is not None:
+            out += self.f13_gates(g)
+        return out
+
+    def f13_populations(self):
+        """F13-CPU's scope (POLICY rev 6 §3): the frames the page draws in,
+        in the topology that ships: (its F13 row's name, steady or
+        transition, its steps' declared minimum, its draws). Every other
+        population (the unlayered and empty controls, Usage's I5 window,
+        the round trip's Usage steps) is reported, never gated."""
+        P = self.principal()
+        out = []
+        for drive in ('stream', 'app', 'beat', 'value', 'scroll', 'resize'):
+            out.append((f'{drive} (layered)', 'steady', 1, self.pop(drive, 'layered')))
+        out.append(('i5 (page)', 'steady', 1, self.pop('i5', 'page')))
+        trip = self.pop('trip', 'layered')
+        for step in ('page:switch', 'page:next', 'page:clock'):
+            out.append((f'trip (layered) {step}', 'transition' if step == 'page:switch' else 'steady', TRIP[step], [f for f in trip if f['step'] == step]))
+        for kind, fs, tail in (('first_new', self.pop('first_new', '-', P), ''), ('first_same', self.pop('first_same', '-', P), ''), ('first_cold', self.cold(), ' (the cold processes pooled)')):
+            for step in FIRST:
+                out.append((f'{kind} {step}{tail}', 'transition' if step == 'first:open' else 'steady', FIRST[step], [f for f in fs if f['step'] == step]))
+        return out
+
+    def f13_gates(self, g):
+        """F13-CPU's rows: a steady population's whole draw at p99 and
+        max, a transition's at max."""
+        out = []
+        for name, kind, least, fs in self.f13_populations():
+            t = self.ns(fs, 'draw')
+            rows = [('p99', g['steady'][0], q(t, 0.99) if t else None), ('max', g['steady'][1], max(t) if t else None)] if kind == 'steady' else [('max', g['transition'], max(t) if t else None)]
+            for stat, limit, v in rows:
+                row = f'F13-CPU {name} {stat}'
+                if least == 0:
+                    self.empty_ok.add(row)
+                out.append((row, limit, v / MS if v is not None else None))
         return out
 
     def f13_rows(self):
@@ -1569,6 +1641,7 @@ def main(argv=None):
         print(f'manifest: {e}')
         return 2
     runs = sorted((Run(p, m) for p in a.runs), key=lambda r: (r.started is None, r.started.timestamp() if r.started else 0))
+    g = GATES[m.get('gates', 'rev5')]
     print(f"# Agent pages' timing campaign: {m['policy']}; {m['build']}; {m['text']}\n")
     ex = m['env'].get('exempt', [])
     if ex:
@@ -1605,12 +1678,16 @@ def main(argv=None):
             worst = max(seen) if seen else None
             if worst is not None and worst > limit:
                 verdict = f'**FAIL** ({worst:.3f}, {worst / limit:.1f}×)'
+            elif len(seen) < len(vals) and name in judged[0].empty_ok:
+                verdict = 'no draws (its steps may draw none)' if not seen else 'pass (no draws in ' + ', '.join(r.name for r, v in zip(judged, vals) if v is None) + ': its steps may draw none)'
             elif len(seen) < len(vals):
                 verdict = '**no draws** in ' + ', '.join(r.name for r, v in zip(judged, vals) if v is None)
             else:
                 verdict = 'pass'
             print(f'| {name} | {limit} | ' + ' | '.join('–' if v is None else f'{v:.3f}' for v in vals) + f' | {verdict} |')
-        print(f'\n## F13, whole-window draw (CPU side only): reported, not gated\n\nEach cell: p99 / max (draws). {F13} ms beside them.\n\n| population | {names} | report |\n|---|' + '---|' * (len(judged) + 1))
+        gated = {name for name, _, _, _ in judged[0].f13_populations()} if g['steady'] is not None else set()
+        head = 'every population reported; F13-CPU gates the frames the page draws in (layered), above' if gated else 'reported, not gated'
+        print(f'\n## F13, whole-window draw (CPU side only): {head}\n\nEach cell: p99 / max (draws). {F13} ms beside them.\n\n| population | {names} | report |\n|---|' + '---|' * (len(judged) + 1))
         names13 = list(collections.OrderedDict.fromkeys(name for r in judged for name, _ in r.f13))
         for name in names13:
             vals = [dict(r.f13).get(name) for r in judged]
@@ -1623,7 +1700,7 @@ def main(argv=None):
             else:
                 report = 'within'
             cells = ['0 draws' if v is None else f'{v[1]:.3f} / {v[2]:.3f} ({v[0]})' for v in vals]
-            print(f'| {name} | ' + ' | '.join(cells) + f' | {report} |')
+            print(f'| {name} | ' + ' | '.join(cells) + f" | {report}{' (gated)' if name in gated else ''} |")
         print('\nFRAME rows reported / read: ' + ', '.join(f'{r.name} {sum(v[0] for _, v in r.f13 if v)} / {r.raw_frames}' for r in judged) + '.')
         print(f'\n## Paired comparisons (ms), run by run: reported, not gated\n\nThe run is the unit: median, min and max over the runs judged.\n\n| comparison | {names} | median | min | max |\n|---|' + '---|' * (len(judged) + 3))
         for k, (name, _) in enumerate(judged[0].pairs):
@@ -1631,7 +1708,12 @@ def main(argv=None):
             seen = [v for v in vals if v is not None]
             spread = [f'{statistics.median(seen):.3f}', f'{min(seen):.3f}', f'{max(seen):.3f}'] if seen else ['–'] * 3
             print(f'| {name} | ' + ' | '.join('–' if v is None else f'{v:.3f}' for v in vals) + ' | ' + ' | '.join(spread) + ' |')
-    verdict = {1: 'FAIL', 3: 'INCOMPLETE (not certified)', 0: "PASS: the gated rows (I5, I6, F6) in every run; F13 and the comparisons are reported, not gated. Not an approval of the product's whole performance"}[code]
+    passed = (
+        "PASS: the gated rows (I5, I6, F6) in every run; F13 and the comparisons are reported, not gated. Not an approval of the product's whole performance"
+        if g['steady'] is None
+        else f"PASS (revision 6, set {m['gates']}): the gated rows (I5, I6, F6, and F13-CPU on the frames the page draws in) in every run, for the measured scene only, on this host's CPU test platform. Not the renderer or the present, not F8's cap, not the product's F13: the frames the page isn't drawn in (the Usage switch among them) are reported, not gated"
+    )
+    verdict = {1: 'FAIL', 3: 'INCOMPLETE (not certified)', 0: passed}[code]
     excused = [r.name for r in runs if r.status() == 'excused']
     print(f'\n**Campaign: {verdict}**' + (f" (excused and re-taken: {', '.join(excused)})" if excused else ''))
     for w in failed + why:
