@@ -273,9 +273,23 @@ pub(crate) struct Gate {
     /// On (the page's way): each block's chart painted in one paint layer
     /// ([`Block`]). Off: quad by quad, as step 1b (step 2's A/B).
     pub(crate) layered: Cell<bool>,
+    /// On (the page's way; R3 optimisation step A): each block's body, the
+    /// head and the dock's tail are each painted in one paint layer, their
+    /// fills and their text's glyphs ([`OneLayer`], [`LayerText`]). Off:
+    /// each text line in a layer of its own, GPUI's way (A's A/B).
+    pub(crate) one_layer: Cell<bool>,
     /// Tests: the charts painted in a layer.
     #[cfg(test)]
     pub(crate) chart_layers: Cell<u64>,
+    /// Tests: the one layers painted ([`OneLayer`]).
+    #[cfg(test)]
+    pub(crate) base_layers: Cell<u64>,
+    /// Tests: text lines painted into their one layer (no layer of their
+    /// own), and lines painted GPUI's way (a layer each).
+    #[cfg(test)]
+    pub(crate) text_in_layer: Cell<u64>,
+    #[cfg(test)]
+    pub(crate) text_own_layer: Cell<u64>,
     /// Tests: this view's element prepainted and not painted (the wrapper
     /// [`Gate::unpaired`] has to catch).
     #[cfg(test)]
@@ -299,8 +313,15 @@ impl Gate {
             flat: Cell::new(false),
             block_ports: Cell::new(false),
             layered: Cell::new(true),
+            one_layer: Cell::new(true),
             #[cfg(test)]
             chart_layers: Cell::new(0),
+            #[cfg(test)]
+            base_layers: Cell::new(0),
+            #[cfg(test)]
+            text_in_layer: Cell::new(0),
+            #[cfg(test)]
+            text_own_layer: Cell::new(0),
             #[cfg(test)]
             skip_paint: Cell::new(None),
         }
