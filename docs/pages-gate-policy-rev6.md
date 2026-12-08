@@ -138,7 +138,8 @@ The measured scene is the stand-in dense page at the candidate's commit: 24 bloc
 ## 5. A campaign under revision 6
 
 - **Its build is named first.** A later dated revision (6.1, as revision 5 named revision 4's build) names the candidate's commit and its release test binary's SHA-256, before its first run. That revision also holds the campaign's manifest.
-- **The manifest** is revision 5's, with `"policy"` naming revision 6 and that build, and `"gates": "rev6-S"`. A manifest without `gates` is judged by revision 5. One naming any other set, or a `gates` that isn't a string, is refused (exit 2).
+- **The manifest** is revision 5's, with `"policy"` naming revision 6 and that build, and `"gates": "rev6-S"`.
+- **The selectors.** The summary supports exactly two: `rev5` and `rev6-S`. A manifest without `gates` is judged by revision 5, as is one with `"gates": "rev5"` (kept on purpose, for revision 5's campaigns). A revision-6 campaign's manifest must select `rev6-S` explicitly. P, L, any other name, and a `gates` that isn't a string are refused (exit 2).
 - **Every attempt is published.** Excused runs are re-taken with the same letter; a blocking run stops the job; at most 10 attempts per binary; the window rule is revision 5's.
 - **A revision-6 FAIL stays a FAIL.** No number in this file changes after any revision-6 sample is seen, unless a new dated revision that Haseeb approves comes before its first run. No retuning.
 
