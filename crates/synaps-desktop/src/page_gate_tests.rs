@@ -1152,7 +1152,7 @@ fn the_page_paints_its_text_in_one_layer_a_surface(cx: &mut TestAppContext) {
 }
 
 /// Step A's painter takes plain lines only: in a one layer, a plain line
-/// (emoji or not) paints into it; one underlined, struck through, on a
+/// (emoji, marks, clipped or not) paints into it; one underlined, struck through, on a
 /// background, centred, of two lines or wrapped is painted GPUI's way (a
 /// layer of its own), as is a line outside any one layer.
 #[gpui_kit::test]
@@ -1165,14 +1165,14 @@ fn a_line_it_cant_paint_plainly_is_painted_gpuis_way(cx: &mut TestAppContext) {
     assert!(first.0 > 0, "drawn: {first:?}");
     assert_eq!(
         first,
-        (first.0, 2 * first.0, 7 * first.0),
-        "(one layers, lines in one, lines in their own): the two plain lines in it, the other seven GPUI's way"
+        (first.0, 4 * first.0, 7 * first.0),
+        "(one layers, lines in one, lines in their own): the four plain lines in it, the other seven GPUI's way"
     );
     w.update(cx, |_, _, cx| cx.notify()).expect("the window");
     settle(cx, w.into(), 4);
     let k = n(&gate).0;
     assert!(k > first.0, "drawn again");
-    assert_eq!(n(&gate), (k, 2 * k, 7 * k), "each draw the same");
+    assert_eq!(n(&gate), (k, 4 * k, 7 * k), "each draw the same");
 }
 
 /// Step A's page takes the pointer where it did: points across the page

@@ -34,7 +34,8 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, ContentMask, DevicePixels, Entity, HeadlessAppContext, PlatformAtlas,
-    PlatformHeadlessRenderer, PrimitiveBatch, ScaledPixels, Scene, Size, WindowBounds, WindowOptions, point, px, size,
+    PlatformHeadlessRenderer, PrimitiveBatch, ScaledPixels, Scene, SharedString, Size, Window, WindowBounds, WindowOptions, point, px,
+    size,
 };
 
 use crate::app::AppView;
@@ -557,10 +558,13 @@ fn case(
 }
 
 /// Step A's painter beside GPUI's on lines it paints and lines it leaves
-/// to GPUI ([`pages::LinesProbe`]: plain, with emoji, underlined, struck
+/// to GPUI ([`pages::LinesProbe`]: plain, with emoji, with marks the
+/// shaper moves up or down, clipped by a narrower box, underlined, struck
 /// through, on a background, centred, two lines, wrapped, and a line
 /// outside any one layer): the same picture and pixels with the probe's one
-/// layer on and off, its emoji drawn as images both ways.
+/// layer on and off, its emoji drawn as images both ways, the clipped
+/// line's glyphs past its box left unpainted (as GPUI leaves them), and the
+/// marks moved (so a glyph's own vertical offset is in the picture).
 #[test]
 fn step_a_lines_draw_what_gpuis_did() {
     let last = Arc::new(Mutex::new(Vec::new()));
@@ -575,8 +579,18 @@ fn step_a_lines_draw_what_gpuis_did() {
     });
     cx.run_until_parked();
     let gate = cx.update(|cx| probe.read(cx).gate.clone());
+    let moved = cx
+        .update_window(w, |_, window, _| {
+            let marks = SharedString::from(pages::MARKS);
+            let run = Window::text_style(window).to_run(marks.len());
+            let line = window.text_system().shape_line(marks, px(12.), &[run], None);
+            line.runs.iter().flat_map(|r| &r.glyphs).filter(|g| g.position.y != px(0.)).count()
+        })
+        .expect("the window");
+    assert!(moved > 0, "a mark the shaper moves up or down: {:?}", pages::MARKS);
     let mut got = Vec::new();
     for one in [true, false] {
+        let culled = gate.glyphs_culled.get();
         let (base, inl) = (gate.base_layers.get(), gate.text_in_layer.get());
         gate.one_layer.set(one);
         probe.update(&mut cx, |_, cx| cx.notify());
@@ -588,13 +602,15 @@ fn step_a_lines_draw_what_gpuis_did() {
         let s = shot(&mut cx, w, &last, &format!("lines-one-{one}"));
         let (base, inl) = (gate.base_layers.get() - base, gate.text_in_layer.get() - inl);
         assert!(if one { base > 0 && inl > 0 } else { base == 0 && inl == 0 }, "one layer {one}: {base} one layers, {inl} lines in one");
+        let culled = gate.glyphs_culled.get() - culled;
+        assert!(if one { culled > 0 } else { culled == 0 }, "one layer {one}: {culled} glyphs left unpainted past their clip");
         got.push(s);
     }
     let ((a, ai), (b, bi)) = (&got[0], &got[1]);
     assert!(a == b, "the same picture either way: {}", a.diff(b));
     assert_eq!(pixels_apart(ai, bi), (0, 0), "the same pixels either way");
     eprintln!(
-        "PAGE-STILL lines: {} primitives ({} glyphs, {} images, {} quads, {} underlines)",
+        "PAGE-STILL lines: {moved} marks moved; {} primitives ({} glyphs, {} images, {} quads, {} underlines)",
         a.keys.len(),
         a.count("glyph"),
         a.count("image"),

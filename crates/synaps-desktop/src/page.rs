@@ -299,6 +299,10 @@ pub(crate) struct Gate {
     pub(crate) text_in_layer: Cell<u64>,
     #[cfg(test)]
     pub(crate) text_own_layer: Cell<u64>,
+    /// Tests: glyphs step A's painter left unpainted, wholly outside their
+    /// clip (as GPUI's `paint_line` leaves them).
+    #[cfg(test)]
+    pub(crate) glyphs_culled: Cell<u64>,
     /// Tests: this view's element prepainted and not painted (the wrapper
     /// [`Gate::unpaired`] has to catch).
     #[cfg(test)]
@@ -333,8 +337,17 @@ impl Gate {
             #[cfg(test)]
             text_own_layer: Cell::new(0),
             #[cfg(test)]
+            glyphs_culled: Cell::new(0),
+            #[cfg(test)]
             skip_paint: Cell::new(None),
         }
+    }
+
+    /// A glyph step A's painter left unpainted (tests count them:
+    /// [`Gate::glyphs_culled`]).
+    fn culled(&self) {
+        #[cfg(test)]
+        self.glyphs_culled.set(self.glyphs_culled.get() + 1);
     }
 
     pub(crate) fn renders(&self, w: Which) -> u64 {
@@ -673,7 +686,7 @@ impl Element for LayerText {
         let g = &self.gate;
         if g.painting_one.get()
             && let Some(color) = *plain
-            && paint_in_layer(layout, color, window, cx)
+            && paint_in_layer(layout, color, g, window, cx)
         {
             #[cfg(test)]
             g.text_in_layer.set(g.text_in_layer.get() + 1);
@@ -685,9 +698,15 @@ impl Element for LayerText {
     }
 }
 
+/// Tests: combining marks the shaper moves up or down from their base
+/// (a glyph's offset across the line), in a plain line of the probe.
+#[cfg(test)]
+pub(crate) const MARKS: &str = "marks Q\u{0302} b\u{0304} d\u{0307} h\u{0306} k\u{0301} l\u{0323}\u{0302} x\u{0323}\u{0302}";
+
 /// Tests: step A's painter given what it paints plainly and what it
-/// leaves to GPUI, in one layer ([`OneLayer`]): a plain line and one with
-/// emoji (plain: painted into the layer); one underlined, one struck
+/// leaves to GPUI, in one layer ([`OneLayer`]): a plain line, one with
+/// emoji, one with marks moved up or down ([`MARKS`]) and one clipped by a
+/// box narrower than it (plain: painted into the layer); one underlined, one struck
 /// through, one on a background, one centred, two lines in one text, a
 /// line wrapped in a narrow box (each GPUI's way); and a plain line outside
 /// any one layer (GPUI's way).
@@ -720,6 +739,8 @@ impl Render for LinesProbe {
                     .bg(fill_of(Surface::Grid))
                     .child(row().child(t("plain")))
                     .child(row().child(t("emoji \u{1F600} \u{2705} plain")))
+                    .child(row().child(t(MARKS)))
+                    .child(row().w(px(90.)).overflow_hidden().child(t("a plain line far longer than the narrow box that clips it")))
                     .child(row().underline().child(t("underlined")))
                     .child(row().line_through().child(t("struck through")))
                     .child(row().text_bg(hsla(0.5, 0.5, 0.5, 1.)).child(t("on a background")))
@@ -742,7 +763,7 @@ impl Render for LinesProbe {
 /// for an alignment but the left (read where GPUI's text reads it, at
 /// paint) or wrapped text (more than one line, or a wrap in it), which
 /// GPUI paints in their own layer.
-fn paint_in_layer(layout: &TextLayout, color: Hsla, window: &mut Window, cx: &mut App) -> bool {
+fn paint_in_layer(layout: &TextLayout, color: Hsla, g: &Gate, window: &mut Window, cx: &mut App) -> bool {
     if Window::text_style(window).text_align != TextAlign::Left {
         return false;
     }
@@ -766,6 +787,7 @@ fn paint_in_layer(layout: &TextLayout, color: Hsla, window: &mut Window, cx: &mu
                 at.x += glyph.position.x - last.x;
                 last = glyph.position;
                 if !(Bounds { origin: at, size }).intersects(&clip) {
+                    g.culled();
                     continue;
                 }
                 let to = at + baseline + point(px(0.), glyph.position.y);
