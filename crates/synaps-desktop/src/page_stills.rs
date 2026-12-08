@@ -53,9 +53,39 @@ struct Recorder {
     last: Arc<Mutex<Drawn>>,
 }
 
+thread_local! {
+    /// The last recorded scene's draw order and clip of each primitive, in
+    /// [`Drawn`]'s sequence ([`orders`]).
+    static ORDERS: std::cell::RefCell<Vec<(u32, [f32; 4])>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The last recorded scene's paint layers ([`layers`]).
+    static LAYERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The paint layers a scene was made with, fresh or replayed (empty ones
+/// too): GPUI's scene records each kept primitive once, and a layer's
+/// start and its end (`Scene::len`, its paint operations; gpui-pre 0.3.15
+/// `scene.rs:131-150`, `:220-250`), so what isn't a primitive is a layer's
+/// two operations.
+fn layers(scene: &Scene) -> usize {
+    let kept = scene.shadows.len()
+        + scene.quads.len()
+        + scene.paths.len()
+        + scene.underlines.len()
+        + scene.monochrome_sprites.len()
+        + scene.subpixel_sprites.len()
+        + scene.polychrome_sprites.len()
+        + scene.surfaces.len()
+        + scene.native_views.len();
+    let ops = scene.len() - kept;
+    assert_eq!(ops % 2, 0, "a layer's start and its end: {ops}");
+    ops / 2
+}
+
 impl PlatformHeadlessRenderer for Recorder {
     fn render_scene_to_image(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<image::RgbaImage> {
         *self.last.lock().expect("the record") = drawn(scene);
+        ORDERS.with(|o| *o.borrow_mut() = orders(scene));
+        LAYERS.with(|l| l.set(layers(scene)));
         self.inner.render_scene_to_image(scene, size)
     }
 
@@ -126,6 +156,34 @@ fn drawn(scene: &Scene) -> Drawn {
             // A platform view (gpui-pre 0.3.15) shows through the scene: its
             // content isn't in it either.
             PrimitiveBatch::NativeViews(r) => assert!(r.is_empty(), "a native view: its content can't be compared"),
+        }
+    }
+    out
+}
+
+/// Each primitive's draw order and clip (its content mask), in [`drawn`]'s
+/// sequence (a path's order is private: `u32::MAX`). The clip tells a
+/// block's own lines ([`covers`]).
+fn orders(scene: &Scene) -> Vec<(u32, [f32; 4])> {
+    let m = |m: &ContentMask<ScaledPixels>| shown(&m.bounds, m);
+    let mut out = Vec::new();
+    for batch in scene.batches() {
+        match batch {
+            PrimitiveBatch::Shadows(r) => out.extend(scene.shadows[r].iter().map(|p| (p.order, m(&p.content_mask)))),
+            PrimitiveBatch::Quads(r) => out.extend(scene.quads[r].iter().map(|p| (p.order, m(&p.content_mask)))),
+            PrimitiveBatch::Paths(r) => out.extend(scene.paths[r].iter().map(|_| (u32::MAX, [0.; 4]))),
+            PrimitiveBatch::Underlines(r) => out.extend(scene.underlines[r].iter().map(|p| (p.order, m(&p.content_mask)))),
+            PrimitiveBatch::MonochromeSprites { range, .. } => {
+                out.extend(scene.monochrome_sprites[range].iter().map(|p| (p.order, m(&p.content_mask))))
+            }
+            PrimitiveBatch::SubpixelSprites { range, .. } => {
+                out.extend(scene.subpixel_sprites[range].iter().map(|p| (p.order, m(&p.content_mask))))
+            }
+            PrimitiveBatch::PolychromeSprites { range, .. } => {
+                out.extend(scene.polychrome_sprites[range].iter().map(|p| (p.order, m(&p.content_mask))))
+            }
+            PrimitiveBatch::Surfaces(r) => assert!(r.is_empty()),
+            PrimitiveBatch::NativeViews(r) => assert!(r.is_empty()),
         }
     }
     out
@@ -305,13 +363,20 @@ fn pixels_apart(a: &image::RgbaImage, b: &image::RgbaImage) -> (usize, u8) {
 const WAYS: [(&str, bool, bool); 3] = [("a", true, true), ("layered", true, false), ("quads", false, false)];
 
 /// In a drawn scene, for every two primitives that overlap where they
-/// show, one `top` and the other a glyph: how many draw the `top` one
-/// after the glyph (over it), and how many before (under it).
-fn over_glyphs(drawn: &Drawn, top: impl Fn(&str, [f32; 4]) -> bool) -> (usize, usize) {
-    let glyph = |k: &str| k.starts_with("glyph ") || k.starts_with("subpixel ");
+/// show, one `top` and the other a glyph `glyph` takes (by its index in
+/// the scene), `pair` taking the two (the top's index, the glyph's): how
+/// many draw the `top` one after the glyph (over it), and how many before
+/// (under it).
+fn over_glyphs(
+    drawn: &Drawn,
+    top: impl Fn(&str, [f32; 4]) -> bool,
+    glyph: impl Fn(usize) -> bool,
+    pair: impl Fn(usize, usize) -> bool,
+) -> (usize, usize) {
+    let glyph = |i: usize| (drawn[i].0.starts_with("glyph ") || drawn[i].0.starts_with("subpixel ")) && glyph(i);
     let mut cells: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
     for (i, (k, r)) in drawn.iter().enumerate() {
-        if r[2] - r[0] <= 0.01 || r[3] - r[1] <= 0.01 || !(glyph(k) || top(k, *r)) {
+        if r[2] - r[0] <= 0.01 || r[3] - r[1] <= 0.01 || !(glyph(i) || top(k, *r)) {
             continue;
         }
         for x in (r[0] / 32.).floor() as i32..=(r[2] / 32.).floor() as i32 {
@@ -330,9 +395,9 @@ fn over_glyphs(drawn: &Drawn, top: impl Fn(&str, [f32; 4]) -> bool) -> (usize, u
                     continue;
                 }
                 // i is drawn before j (each cell's list is in draw order).
-                if top(ki, *ri) && glyph(kj) {
+                if top(ki, *ri) && glyph(j) && pair(i, j) {
                     pairs.insert((i, j, false));
-                } else if glyph(ki) && top(kj, *rj) {
+                } else if glyph(i) && top(kj, *rj) && pair(j, i) {
                     pairs.insert((j, i, true));
                 }
             }
@@ -342,28 +407,75 @@ fn over_glyphs(drawn: &Drawn, top: impl Fn(&str, [f32; 4]) -> bool) -> (usize, u
     (after, pairs.len() - after)
 }
 
-/// What must cover a block's text, and does: the chart's quads (1 px wide,
-/// a block's fill) over its last row; the grab's fill over the rows it
-/// crosses; block 1's overlay over block 2's text, where it is drawn.
+/// Each block's body fill on screen: (the block, its index in the scene,
+/// where it shows). A block's own lines are clipped to its body, so their
+/// clip is where its fill shows.
+fn bodies(drawn: &Drawn) -> Vec<(usize, usize, [f32; 4])> {
+    let fills: Vec<String> = (0..BLOCKS).map(|i| format!("Solid({:?})", fill_of(Surface::Block(i)))).collect();
+    let mut out = Vec::new();
+    for (n, (k, r)) in drawn.iter().enumerate() {
+        if k.starts_with("quad ")
+            && r[2] - r[0] > 50.
+            && r[3] - r[1] > 4.
+            && let Some(i) = fills.iter().position(|f| k.contains(f.as_str()))
+        {
+            out.push((i, n, *r));
+        }
+    }
+    out
+}
+
+fn same_rect(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.5)
+}
+
+/// What must cover a block's text, and does: its chart's quads (1 px
+/// wide, its fill) over its rows; a grab's fill over its block's rows it
+/// crosses; block 1's overlay over the text of any block it crosses. A
+/// block's text is its lines' glyphs (clipped to its body: [`bodies`]);
+/// the app's menu or palette over the page, and their text, are not the
+/// page's, and a block's chart under a sibling's text (a narrow block's
+/// chart past its edge, painted before the sibling) is not its own.
 fn covers(drawn: &Drawn, name: &str, way: &str) -> [(usize, usize); 3] {
     let solid = |s: Surface| format!("Solid({:?})", fill_of(s));
     let blocks: Vec<String> = (0..BLOCKS).map(|i| solid(Surface::Block(i))).collect();
     let (grab, overlay) = (solid(Surface::Grab), solid(Surface::Overlay));
-    let chart = over_glyphs(drawn, |k, r| k.starts_with("quad ") && r[2] - r[0] < 4. && blocks.iter().any(|b| k.contains(b.as_str())));
-    let grab = over_glyphs(drawn, |k, _| k.starts_with("quad ") && k.contains(grab.as_str()));
-    let overlay = over_glyphs(drawn, |k, _| k.starts_with("quad ") && k.contains(overlay.as_str()));
+    let bodies = bodies(drawn);
+    let mine = ORDERS.with(|o| o.borrow().clone());
+    assert_eq!(mine.len(), drawn.len(), "{name} {way}: the orders are the picture's");
+    // The block whose text glyph `i` is; the block whose chart quad `i` is;
+    // the block a grab `i` is on.
+    let text_of = |i: usize| bodies.iter().find(|(_, _, r)| same_rect(*r, mine[i].1)).map(|(b, _, _)| *b);
+    let chart_of = |i: usize| blocks.iter().position(|b| drawn[i].0.contains(b.as_str()));
+    let inside = |a: [f32; 4], b: [f32; 4]| a[0] >= b[0] - 0.5 && a[1] >= b[1] - 0.5 && a[2] <= b[2] + 0.5 && a[3] <= b[3] + 0.5;
+    let grab_on = |i: usize| bodies.iter().find(|(_, _, r)| inside(drawn[i].1, *r)).map(|(b, _, _)| *b);
+    let text = |i: usize| text_of(i).is_some();
+    let chart = over_glyphs(
+        drawn,
+        |k, r| k.starts_with("quad ") && r[2] - r[0] < 4. && blocks.iter().any(|b| k.contains(b.as_str())),
+        text,
+        |q, g| chart_of(q) == text_of(g),
+    );
+    let grab = over_glyphs(drawn, |k, _| k.starts_with("quad ") && k.contains(grab.as_str()), text, |q, g| grab_on(q) == text_of(g));
+    let overlay = over_glyphs(drawn, |k, _| k.starts_with("quad ") && k.contains(overlay.as_str()), text, |_, _| true);
     for (what, (over, under)) in [("a chart", chart), ("a grab", grab), ("the overlay", overlay)] {
-        assert_eq!(under, 0, "{name} {way}: {what} under a glyph it crosses ({over} over)");
+        assert_eq!(under, 0, "{name} {way}: {what} under a block's glyphs it crosses ({over} over)");
     }
-    assert!(chart.0 > 0 && grab.0 > 0, "{name} {way}: a chart and a grab over the text they cross: {chart:?} {grab:?}");
+    assert!(chart.0 > 0, "{name} {way}: a chart over the text it crosses: {chart:?}");
     [chart, grab, overlay]
 }
 
 /// The page drawn its three ways ([`WAYS`]: each page view rendered each
 /// way, and checked drawn so), then the frame after each (the app's view
 /// rendered, the page reused): the same picture and pixels every way,
-/// glyphs in it; and in each, what must cover the text over it
-/// ([`covers`]).
+/// glyphs in it; and in each, what must cover a block's text over it
+/// ([`covers`]); and GPUI's scene made with a layer a surface step A's way,
+/// where step 2's has one a line ([`layers`]). The picture can't tell the
+/// two apart: GPUI 0.3.15's bounds tree already gives a line overlapping
+/// only its block's fill the fill's draw order (`bounds_tree.rs:205-220`: a
+/// later glyph shares the order of an earlier quad it covers, drawn first
+/// by kind), so step A changes how many layers (and bounds-tree inserts)
+/// make the scene, not what it draws.
 fn case(
     cx: &mut HeadlessAppContext,
     w: AnyWindowHandle,
@@ -376,6 +488,7 @@ fn case(
         cx.update(|cx| (page.read(cx).gate.clone(), page.read(cx).grid.clone(), page.read(cx).head.clone(), page.read(cx).dock.clone()));
     let mut got = Vec::new();
     let mut cover = [(0, 0); 3];
+    let mut census = Vec::new();
     for (way, layered, one) in WAYS {
         let (renders, layers, n) = (gate.renders(pages::Which::Grid), gate.chart_layers.get(), gate.samples.borrow().len());
         let (base, own) = (gate.base_layers.get(), gate.text_own_layer.get());
@@ -397,6 +510,7 @@ fn case(
         assert!(if one { base > 0 && own == 0 } else { base == 0 && own > 0 }, "{name} {way}: {base} one layers, {own} lines in their own");
         assert!(gate.samples.borrow()[n..].iter().any(|s| s.rendered), "{name} {way}: the port's frame fresh");
         let fresh = shot(cx, w, last, &format!("page-{name}-{way}"));
+        census.push(LAYERS.with(|l| l.get()));
         cover = covers(&last.lock().expect("the record"), name, way);
         let n = gate.samples.borrow().len();
         view.update(cx, |_, cx| cx.notify());
@@ -414,8 +528,14 @@ fn case(
         assert!(a == p, "{name}: the same picture step A's way and {way}'s: {}", a.diff(p));
         assert_eq!(pixels_apart(ai, pi), (0, 0), "{name}: the same pixels step A's way and {way}'s");
     }
+    // GPUI's scene's own census: step A's way has a layer a surface where
+    // step 2's had one a line (303 lines, 27 surfaces), and step 2's a layer
+    // a chart more than step 1b's.
+    let (lines, surfaces) = (BLOCKS * (pages::ROWS + 1) + 12 + 3 + pages::TAIL, BLOCKS + 3);
+    assert_eq!(census[1] - census[0], lines - surfaces, "{name}: layers step 2's way {} and step A's {}", census[1], census[0]);
+    assert_eq!(census[1] - census[2], BLOCKS, "{name}: layers step 2's way {} and step 1b's {}", census[1], census[2]);
     eprintln!(
-        "PAGE-STILL {name}: {} primitives ({} quads, {} glyphs, {} other), {} overlapping pairs; over glyphs (over, under): chart {:?}, grab {:?}, overlay {:?}; pixels apart (0, 0) every way",
+        "PAGE-STILL {name}: {} primitives ({} quads, {} glyphs, {} other), {} overlapping pairs; over glyphs (over, under): chart {:?}, grab {:?}, overlay {:?}; pixels apart (0, 0) every way; the scene's layers (A, step 2, step 1b) {census:?}",
         a.keys.len(),
         a.count("quad"),
         a.count("glyph"),
@@ -436,6 +556,54 @@ fn case(
     cover
 }
 
+/// Step A's painter beside GPUI's on lines it paints and lines it leaves
+/// to GPUI ([`pages::LinesProbe`]: plain, with emoji, underlined, struck
+/// through, on a background, centred, two lines, wrapped, and a line
+/// outside any one layer): the same picture and pixels with the probe's one
+/// layer on and off, its emoji drawn as images both ways.
+#[test]
+fn step_a_lines_draw_what_gpuis_did() {
+    let last = Arc::new(Mutex::new(Vec::new()));
+    let mut cx = app(last.clone());
+    init(&mut cx);
+    let (w, probe) = cx.update(|cx| {
+        let bounds = Bounds { origin: Default::default(), size: size(px(420.), px(320.)) };
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        let w = cx.open_window(options, |window, cx| cx.new(|_| pages::LinesProbe::new(window))).expect("a window");
+        let probe = w.update(cx, |_, _, cx| cx.entity()).expect("the probe");
+        (AnyWindowHandle::from(w), probe)
+    });
+    cx.run_until_parked();
+    let gate = cx.update(|cx| probe.read(cx).gate.clone());
+    let mut got = Vec::new();
+    for one in [true, false] {
+        let (base, inl) = (gate.base_layers.get(), gate.text_in_layer.get());
+        gate.one_layer.set(one);
+        probe.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+            cx.run_until_parked();
+        }
+        let s = shot(&mut cx, w, &last, &format!("lines-one-{one}"));
+        let (base, inl) = (gate.base_layers.get() - base, gate.text_in_layer.get() - inl);
+        assert!(if one { base > 0 && inl > 0 } else { base == 0 && inl == 0 }, "one layer {one}: {base} one layers, {inl} lines in one");
+        got.push(s);
+    }
+    let ((a, ai), (b, bi)) = (&got[0], &got[1]);
+    assert!(a == b, "the same picture either way: {}", a.diff(b));
+    assert_eq!(pixels_apart(ai, bi), (0, 0), "the same pixels either way");
+    eprintln!(
+        "PAGE-STILL lines: {} primitives ({} glyphs, {} images, {} quads, {} underlines)",
+        a.keys.len(),
+        a.count("glyph"),
+        a.count("image"),
+        a.count("quad"),
+        a.count("underline")
+    );
+    assert!(a.count("image") > 0 && a.count("glyph") > 50, "the emoji and the text drawn");
+}
+
 /// What [`covers`] counts is order: the same quad and glyph drawn the other
 /// way round are counted under, and a quad that isn't one is not counted.
 #[test]
@@ -443,10 +611,13 @@ fn over_glyphs_counts_the_order_both_ways() {
     let (q, g, other) = ("quad Q".to_string(), "glyph G".to_string(), "quad R".to_string());
     let at = [0., 0., 10., 10.];
     let is_q = |k: &str, _: [f32; 4]| k == "quad Q";
-    assert_eq!(over_glyphs(&vec![(g.clone(), at), (q.clone(), at)], is_q), (1, 0), "over");
-    assert_eq!(over_glyphs(&vec![(q.clone(), at), (g.clone(), at)], is_q), (0, 1), "under");
-    assert_eq!(over_glyphs(&vec![(g.clone(), at), (other, at)], is_q), (0, 0), "not a top");
-    assert_eq!(over_glyphs(&vec![(g, at), (q, [20., 20., 30., 30.])], is_q), (0, 0), "apart");
+    let (any, both) = (|_: usize| true, |_: usize, _: usize| true);
+    assert_eq!(over_glyphs(&vec![(g.clone(), at), (q.clone(), at)], is_q, any, both), (1, 0), "over");
+    assert_eq!(over_glyphs(&vec![(q.clone(), at), (g.clone(), at)], is_q, any, both), (0, 1), "under");
+    assert_eq!(over_glyphs(&vec![(q.clone(), at), (g.clone(), at)], is_q, |_| false, both), (0, 0), "not a glyph it takes");
+    assert_eq!(over_glyphs(&vec![(q.clone(), at), (g.clone(), at)], is_q, any, |_, _| false), (0, 0), "not a pair it takes");
+    assert_eq!(over_glyphs(&vec![(g.clone(), at), (other, at)], is_q, any, both), (0, 0), "not a top");
+    assert_eq!(over_glyphs(&vec![(g, at), (q, [20., 20., 30., 30.])], is_q, any, both), (0, 0), "apart");
 }
 
 /// Repeated identical translucent primitives keep their order: two
@@ -499,6 +670,7 @@ fn a_layered_chart_draws_the_same_picture_and_pixels() {
     init(&mut cx);
     let (w, view, page) = open(&mut cx, 1440., 900.);
     let full = case(&mut cx, w, &view, &page, &last, "full");
+    assert!(full[1].0 > 0, "full: a grab over its block's text: {:?}", full[1]);
     assert_eq!(full[2], (0, 0), "full: no overlay drawn");
     let b1 = cx.update(|cx| page.read(cx).blocks[1].clone());
     b1.update(&mut cx, |b, cx| {

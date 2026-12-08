@@ -44,6 +44,13 @@
 //! GPUI paints a text line's glyphs): one bounds-tree insert for the chart,
 //! not one per quad, when it is painted and each time it is replayed.
 //!
+//! **One layer a surface** (R3 optimisation step A, Shady's §8 ruling):
+//! each block's body, block 0's scroll pane, the head and the dock's tail
+//! is painted in one paint layer ([`OneLayer`]), its fill and its lines'
+//! glyphs ([`LayerText`]), not a layer a line as GPUI paints text. What
+//! must cover a surface's text (a chart, a button, a field, a grab, an
+//! overlay) is painted after it, outside its layer, as before.
+//!
 //! Every view counts its renders and its visits ([`Gate`]); the port times
 //! its own work and its views' ([`PortSample`]).
 
@@ -278,6 +285,8 @@ pub(crate) struct Gate {
     /// fills and their text's glyphs ([`OneLayer`], [`LayerText`]). Off:
     /// each text line in a layer of its own, GPUI's way (A's A/B).
     pub(crate) one_layer: Cell<bool>,
+    /// A [`OneLayer`] is being painted: its lines paint into it.
+    painting_one: Cell<bool>,
     /// Tests: the charts painted in a layer.
     #[cfg(test)]
     pub(crate) chart_layers: Cell<u64>,
@@ -314,6 +323,7 @@ impl Gate {
             block_ports: Cell::new(false),
             layered: Cell::new(true),
             one_layer: Cell::new(true),
+            painting_one: Cell::new(false),
             #[cfg(test)]
             chart_layers: Cell::new(0),
             #[cfg(test)]
@@ -509,6 +519,269 @@ fn listen(el: Stateful<Div>, s: Surface, gate: &Rc<Gate>) -> Stateful<Div> {
 
 fn text(s: impl Into<SharedString>) -> Div {
     div().h(px(14.)).text_px(12.).whitespace_nowrap().child(s.into())
+}
+
+// ── step A: a surface's text in its one layer ─────────────────────────
+
+/// A line of a surface painted in one layer ([`OneLayer`], [`LayerText`]).
+fn line(gate: &Rc<Gate>, s: impl Into<SharedString>) -> Div {
+    div().h(px(14.)).text_px(12.).whitespace_nowrap().child(LayerText { text: s.into(), gate: gate.clone() })
+}
+
+/// A surface painted in one paint layer ([`Gate::one_layer`]; step A): its
+/// fills and its lines' glyphs ([`LayerText`]) share one draw order, so one
+/// bounds-tree insert when it is painted and each time it is replayed, not
+/// one a line. Inside a layer GPUI draws by kind, quads under glyphs, not
+/// in paint order (gpui-pre 0.3.15 `scene.rs:157-172`), so only a surface
+/// whose fills are under its text is one: what covers its text is painted
+/// after it, outside it (Shady's §8 ruling). Laid out and prepainted as its
+/// child; off, painted as its child.
+struct OneLayer {
+    child: AnyElement,
+    gate: Rc<Gate>,
+}
+
+impl OneLayer {
+    fn new(child: impl IntoElement, gate: &Rc<Gate>) -> Self {
+        OneLayer { child: child.into_any_element(), gate: gate.clone() }
+    }
+}
+
+impl Element for OneLayer {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let g = self.gate.clone();
+        if !g.one_layer.get() {
+            self.child.paint(window, cx);
+            return;
+        }
+        #[cfg(test)]
+        g.base_layers.set(g.base_layers.get() + 1);
+        let outer = g.painting_one.replace(true);
+        window.paint_layer(|window| self.child.paint(window, cx));
+        g.painting_one.set(outer);
+    }
+}
+
+/// A line of text that, in a [`OneLayer`], paints its glyphs into that
+/// layer: GPUI's line paint opens a layer a line (gpui-pre 0.3.15
+/// `text_system/line.rs:528-786`, `paint_line`). It is GPUI's text element
+/// (`SharedString`'s) in its layout and prepaint, and paints what it paints
+/// ([`paint_in_layer`]). Elsewhere, and for a line it can't paint so,
+/// GPUI's paint. Its colour is the text style's where it is laid out, as
+/// GPUI's line keeps it (`elements/text.rs:827-855`): at paint, a deferred
+/// draw (the page's port) has lost its ancestors' text styles (GPUI
+/// restores them for a deferred prepaint, `window.rs:4338-4341`, not for
+/// its paint, `:4389-4430`).
+struct LayerText {
+    text: SharedString,
+    gate: Rc<Gate>,
+}
+
+impl Element for LayerText {
+    /// GPUI's layout, and the colour of a plain line (none: not plain).
+    type RequestLayoutState = (TextLayout, Option<Hsla>);
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, (TextLayout, Option<Hsla>)) {
+        // What GPUI's line will be decorated with: this style's (its one
+        // run, `TextStyle::to_run`). Read, not set (sizes are set only by
+        // `fonts::TextPx`: style_tests).
+        let style = Window::text_style(window);
+        let plain = (style.underline.is_none() && style.strikethrough.is_none() && style.background_color.is_none()).then_some(style.color);
+        let (id, layout) = Element::request_layout(&mut self.text, id, inspector_id, window, cx);
+        (id, (layout, plain))
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        (layout, _): &mut (TextLayout, Option<Hsla>),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Element::prepaint(&mut self.text, id, inspector_id, bounds, layout, window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        (layout, plain): &mut (TextLayout, Option<Hsla>),
+        state: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let g = &self.gate;
+        if g.painting_one.get()
+            && let Some(color) = *plain
+            && paint_in_layer(layout, color, window, cx)
+        {
+            #[cfg(test)]
+            g.text_in_layer.set(g.text_in_layer.get() + 1);
+            return;
+        }
+        #[cfg(test)]
+        g.text_own_layer.set(g.text_own_layer.get() + 1);
+        Element::paint(&mut self.text, id, inspector_id, bounds, layout, state, window, cx);
+    }
+}
+
+/// Tests: step A's painter given what it paints plainly and what it
+/// leaves to GPUI, in one layer ([`OneLayer`]): a plain line and one with
+/// emoji (plain: painted into the layer); one underlined, one struck
+/// through, one on a background, one centred, two lines in one text, a
+/// line wrapped in a narrow box (each GPUI's way); and a plain line outside
+/// any one layer (GPUI's way).
+#[cfg(test)]
+pub(crate) struct LinesProbe {
+    pub(crate) gate: Rc<Gate>,
+}
+
+#[cfg(test)]
+impl LinesProbe {
+    pub(crate) fn new(window: &mut Window) -> Self {
+        LinesProbe { gate: Rc::new(Gate::new(Rc::new(Motion::default()), window.window_handle().window_id())) }
+    }
+}
+
+#[cfg(test)]
+impl Render for LinesProbe {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let g = &self.gate;
+        let t = |s: &str| LayerText { text: SharedString::from(s.to_string()), gate: g.clone() };
+        let row = || div().h(px(28.)).text_px(12.).whitespace_nowrap();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(OneLayer::new(
+                div()
+                    .flex()
+                    .flex_col()
+                    .bg(fill_of(Surface::Grid))
+                    .child(row().child(t("plain")))
+                    .child(row().child(t("emoji \u{1F600} \u{2705} plain")))
+                    .child(row().underline().child(t("underlined")))
+                    .child(row().line_through().child(t("struck through")))
+                    .child(row().text_bg(hsla(0.5, 0.5, 0.5, 1.)).child(t("on a background")))
+                    .child(row().w(px(300.)).text_center().child(t("centred")))
+                    .child(row().child(t("two\nlines")))
+                    .child(div().w(px(60.)).text_px(12.).child(t("a line that wraps in a narrow box"))),
+                g,
+            ))
+            .child(row().child(t("outside")))
+    }
+}
+
+/// Paints `layout`'s line as GPUI's `paint_line` does (gpui-pre 0.3.15
+/// `text_system/line.rs:528-750`), into the layer being painted: each
+/// glyph at the same place (the line's origin, its baseline, each glyph's
+/// offset summed in the same order), in `color` (a plain line's one run's),
+/// culled to the same clip; an emoji by `Window::paint_emoji`, any other
+/// glyph by `Window::paint_glyph`. Plain lines only (no underline,
+/// strikethrough or background: [`LayerText`]): false, nothing painted,
+/// for an alignment but the left (read where GPUI's text reads it, at
+/// paint) or wrapped text (more than one line, or a wrap in it), which
+/// GPUI paints in their own layer.
+fn paint_in_layer(layout: &TextLayout, color: Hsla, window: &mut Window, cx: &mut App) -> bool {
+    if Window::text_style(window).text_align != TextAlign::Left {
+        return false;
+    }
+    let lines = layout.line_layouts();
+    let [wrapped] = lines.as_slice() else { return false };
+    if !wrapped.wrap_boundaries.is_empty() {
+        return false;
+    }
+    let l = &wrapped.unwrapped_layout;
+    let (origin, line_height) = (layout.bounds().origin, layout.line_height());
+    let padding_top = (line_height - l.ascent - l.descent) / 2.;
+    let baseline = point(px(0.), padding_top + l.ascent);
+    let clip = window.content_mask().bounds;
+    let text = cx.text_system().clone();
+    let mut at = origin;
+    let mut last = Point::default();
+    let painted = (|| -> anyhow::Result<()> {
+        for run in &l.runs {
+            let size = text.bounding_box(run.font_id, l.font_size).size;
+            for glyph in &run.glyphs {
+                at.x += glyph.position.x - last.x;
+                last = glyph.position;
+                if !(Bounds { origin: at, size }).intersects(&clip) {
+                    continue;
+                }
+                let to = at + baseline + point(px(0.), glyph.position.y);
+                if glyph.is_emoji {
+                    window.paint_emoji(to, run.font_id, glyph.id, l.font_size)?;
+                } else {
+                    window.paint_glyph(to, run.font_id, glyph.id, l.font_size, color)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = painted {
+        log::warn!(target: "synaps_desktop::page", "a page line's glyphs: {e}");
+    }
+    true
 }
 
 // ── the page, its slot and its ports ──────────────────────────────────
@@ -920,16 +1193,17 @@ pub(crate) struct Head {
 
 impl Render for Head {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.gate.rendered(Which::Head);
-        listen(div().id("page-head").debug_selector(|| "page-head".into()), Surface::Head, &self.gate)
+        let g = self.gate.clone();
+        g.rendered(Which::Head);
+        let head = listen(div().id("page-head").debug_selector(|| "page-head".into()), Surface::Head, &g)
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .p(px(6.))
-            .child(text("AGENT PAGE · avante · ~/Projects/stand-in · r14 · 10:42 · …3f9a"))
-            .child(text("A stand-in page: 24 blocks at their caps"))
-            .child(text(format!("state · line {}", self.line)))
+            .child(line(&g, "AGENT PAGE · avante · ~/Projects/stand-in · r14 · 10:42 · …3f9a"))
+            .child(line(&g, "A stand-in page: 24 blocks at their caps"))
+            .child(line(&g, format!("state · line {}", self.line)))
             .child(
                 div()
                     .id("page-head-button")
@@ -940,7 +1214,9 @@ impl Render for Head {
                     .top(px(6.))
                     .w(px(28.))
                     .h(px(16.)),
-            )
+            );
+        // Its button paints nothing: the head is one surface.
+        OneLayer::new(head, &g)
     }
 }
 
@@ -1005,7 +1281,7 @@ impl Render for Block {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let (g, i, v) = (self.gate.clone(), self.i, self.value);
         g.rendered(Which::Block(i));
-        let rows = (0..ROWS).map(|r| text(format!("{r:02} {:>6} {:>4}", (v + 1) * 7919 % 99991 + r as u64, i * r)));
+        let rows = (0..ROWS).map(|r| line(&g, format!("{r:02} {:>6} {:>4}", (v + 1) * 7919 % 99991 + r as u64, i * r)));
         let body = listen(div().id(("page-body", i)).debug_selector(move || format!("page-body {i}")), Surface::Block(i), &g)
             .absolute()
             .inset_0()
@@ -1013,8 +1289,12 @@ impl Render for Block {
             .flex()
             .flex_col()
             .p(px(4.))
-            .child(text(format!("BLOCK {i:02} · v{v}")))
+            .child(line(&g, format!("BLOCK {i:02} · v{v}")))
             .children(rows);
+        // Its fill and its lines: one layer. The chart (over its last row),
+        // the button and block 0's field, scroll pane and grab are painted
+        // after it, outside it.
+        let body = OneLayer::new(body, &g);
         let gl = g.clone();
         let chart = canvas(
             |_, _, _| {},
@@ -1065,7 +1345,7 @@ impl Render for Block {
                         .h(px(24.))
                         .child(Input::new(f).appearance(false)),
                 )
-                .child(
+                .child(OneLayer::new(
                     listen(div().id("page-scroll").debug_selector(|| "page-scroll".into()), Surface::Scroll, &g)
                         .absolute()
                         .left(px(4.))
@@ -1074,8 +1354,9 @@ impl Render for Block {
                         .h(px(48.))
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
-                        .child(div().flex().flex_col().children((0..12).map(|r| text(format!("s{r}"))))),
-                )
+                        .child(div().flex().flex_col().children((0..12).map(|r| line(&g, format!("s{r}"))))),
+                    &g,
+                ))
                 .child(grab(&g, i))
             })
             // The last block's grab: where I8's captured drag begins.
@@ -1134,12 +1415,12 @@ impl Render for Dock {
         let g = self.gate.clone();
         g.rendered(Which::Dock);
         let first = self.lines.saturating_sub(TAIL as u64);
-        let rows = (first..self.lines.max(TAIL as u64)).map(|n| text(format!("{n:05} streamed words of the session, row {n}")));
+        let rows = (first..self.lines.max(TAIL as u64)).map(|n| line(&g, format!("{n:05} streamed words of the session, row {n}")));
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(
+            .child(OneLayer::new(
                 listen(div().id("page-tail").debug_selector(|| "page-tail".into()), Surface::Tail, &g)
                     .flex_1()
                     .min_h_0()
@@ -1149,7 +1430,8 @@ impl Render for Dock {
                     .overflow_y_scroll()
                     .track_scroll(&self.tail)
                     .children(rows),
-            )
+                &g,
+            ))
             .child(
                 listen(div().id("page-composer").debug_selector(|| "page-composer".into()), Surface::Composer, &g)
                     .flex_none()

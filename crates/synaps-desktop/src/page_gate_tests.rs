@@ -1018,7 +1018,12 @@ fn a_layered_chart_draws_the_same_quads_in_every_case(cx: &mut TestAppContext) {
         let (ak, ap) = &got[0];
         for ((k, pairs), (way, _, _)) in got.iter().zip(WAYS).skip(1) {
             assert!(ak == k, "{case}: the same quads step A's way and {way}'s ({} and {})", ak.len(), k.len());
-            assert!(ap == pairs, "{case}: the same overlaps, the same way up, step A's way and {way}'s ({} and {} pairs)", ap.len(), pairs.len());
+            assert!(
+                ap == pairs,
+                "{case}: the same overlaps, the same way up, step A's way and {way}'s ({} and {} pairs)",
+                ap.len(),
+                pairs.len()
+            );
         }
         let chart = format!("{:?}", Some(fill_of(Surface::Block(0))));
         assert!(ak.iter().any(|k| k.ends_with(&chart)), "{case}: a chart's quads in it");
@@ -1146,6 +1151,30 @@ fn the_page_paints_its_text_in_one_layer_a_surface(cx: &mut TestAppContext) {
     close(cx, p);
 }
 
+/// Step A's painter takes plain lines only: in a one layer, a plain line
+/// (emoji or not) paints into it; one underlined, struck through, on a
+/// background, centred, of two lines or wrapped is painted GPUI's way (a
+/// layer of its own), as is a line outside any one layer.
+#[gpui_kit::test]
+fn a_line_it_cant_paint_plainly_is_painted_gpuis_way(cx: &mut TestAppContext) {
+    let w = cx.add_window(|window, _| pages::LinesProbe::new(window));
+    settle(cx, w.into(), 4);
+    let gate = w.update(cx, |p, _, _| p.gate.clone()).expect("the window");
+    let n = |g: &pages::Gate| (g.base_layers.get(), g.text_in_layer.get(), g.text_own_layer.get());
+    let first = n(&gate);
+    assert!(first.0 > 0, "drawn: {first:?}");
+    assert_eq!(
+        first,
+        (first.0, 2 * first.0, 7 * first.0),
+        "(one layers, lines in one, lines in their own): the two plain lines in it, the other seven GPUI's way"
+    );
+    w.update(cx, |_, _, cx| cx.notify()).expect("the window");
+    settle(cx, w.into(), 4);
+    let k = n(&gate).0;
+    assert!(k > first.0, "drawn again");
+    assert_eq!(n(&gate), (k, 2 * k, 7 * k), "each draw the same");
+}
+
 /// Step A's page takes the pointer where it did: points across the page
 /// (the head's text and its edge; each block's header, a row, its last row
 /// over its chart, its chart, its button; block 0's field, scroll pane and
@@ -1177,11 +1206,16 @@ fn the_page_in_one_layer_a_surface_is_reached_where_it_was(cx: &mut TestAppConte
             point(b.right() - px(18.), b.top() + px(12.)),
         ]);
     }
-    for sel in ["page-field", "page-scroll", "page-grab 0", &format!("page-grab {}", BLOCKS - 1), "page-overlay", "page-tail", "page-composer"] {
+    for sel in
+        ["page-field", "page-scroll", "page-grab 0", &format!("page-grab {}", BLOCKS - 1), "page-overlay", "page-tail", "page-composer"]
+    {
         let r = painted(cx, w, sel).unwrap_or_else(|| panic!("{sel} painted"));
         at.extend([r.center(), point(r.right() - px(6.), r.center().y)]);
     }
-    let presses = ["page-field", "page-scroll", "page-overlay", "page-composer"].iter().map(|s| painted(cx, w, s).expect("painted").center()).collect::<Vec<_>>();
+    let presses = ["page-field", "page-scroll", "page-overlay", "page-composer"]
+        .iter()
+        .map(|s| painted(cx, w, s).expect("painted").center())
+        .collect::<Vec<_>>();
     let mut got = Vec::new();
     for (way, layered, one) in WAYS.into_iter().take(2) {
         page_again(cx, &p, layered, one, "reach", way);
