@@ -1201,7 +1201,8 @@ fn a_blocks_rows_are_one_text_element(cx: &mut TestAppContext) {
 }
 
 /// Step A's painter takes plain lines only: in a one layer, a plain line
-/// (emoji, marks, clipped or not; three rows in one case) paints into it;
+/// (emoji, marks, 14 px, clipped or not; three rows in one case) paints
+/// into it;
 /// one underlined, struck through, on a background, centred, of two lines
 /// or wrapped is painted GPUI's way (a layer of its own), as is a line
 /// outside any one layer. The same with step C's rows ([`pages::LinesProbe`]
@@ -1222,10 +1223,10 @@ fn a_line_it_cant_paint_plainly_is_painted_gpuis_way(cx: &mut TestAppContext) {
         assert!(k > 0, "one text {text}: drawn");
         assert_eq!(
             (inl, own),
-            (6 * k, 7 * k),
-            "one text {text}: (lines in one, lines in their own): the six plain lines in it, the other seven GPUI's way"
+            (7 * k, 7 * k),
+            "one text {text}: (lines in one, lines in their own): the seven plain lines in it, the other seven GPUI's way"
         );
-        let want = if text { (10 * k, k) } else { (0, 13 * k) };
+        let want = if text { (11 * k, k) } else { (0, 14 * k) };
         assert_eq!((blocks, lines), want, "one text {text}: (cases as one text element, lines as one)");
     }
 }
