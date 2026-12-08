@@ -386,7 +386,7 @@ fn clock() -> String {
 
 /// DIAG: a mismatch's evidence kept under a name of its own: both stills,
 /// every difference, and the clocks.
-fn keep(what: &str, first: &(Picture, image::RgbaImage), second: &(Picture, image::RgbaImage), apart: (usize, usize), when: &str) {
+fn keep(what: &str, first: &(Picture, image::RgbaImage), second: &(Picture, image::RgbaImage), apart: (usize, u8), when: &str) {
     let dir = std::env::var_os("SYNAPS_STILLS").map_or_else(|| std::env::temp_dir().join("page-stills"), PathBuf::from);
     let k = FAILS.with(|f| {
         f.set(f.get() + 1);
