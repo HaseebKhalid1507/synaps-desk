@@ -742,7 +742,7 @@ impl AppView {
                 let y = ((seed >> (i * 16)) & 0xFFFF) as f32 / 65535. * (h - 3.);
                 out = out.child(div().absolute().left_0().right_0().top(px(y.floor())).h(px(thick)).bg(p.err_mark_ch));
             }
-            return Some(deferred(out).with_priority(crate::beat::z::TOP));
+            return Some(crate::beat::over(out, crate::beat::z::TOP));
         }
         let t = self.link.scan(&self.fx)?;
         let y = (t * (h + 48.)).floor();
@@ -755,7 +755,7 @@ impl AppView {
             self.scan_line = Some(live.run_mark_ch);
         }
         out = out.child(div().absolute().left_0().right_0().top(px(y)).h(px(1.)).bg(live.run_mark_ch));
-        Some(deferred(out).with_priority(crate::beat::z::TOP))
+        Some(crate::beat::over(out, crate::beat::z::TOP))
     }
 
     /// The tracer's line on its way (motion.md §6.2): its head `base` `out`
@@ -778,24 +778,22 @@ impl AppView {
         let d = to - from;
         let len = f32::from(d.x).hypot(f32::from(d.y)).max(1.);
         let tail = (t - crate::motion::TRACER_LEN / len).max(0.);
-        Some(
-            deferred(
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, window, _| {
-                        let mut path = PathBuilder::stroke(px(2.));
-                        path.move_to(from + d * tail);
-                        path.line_to(from + d * t);
-                        if let Ok(path) = path.build() {
-                            window.paint_path(path, color);
-                        }
-                    },
-                )
-                .absolute()
-                .size_0(),
+        Some(crate::beat::over(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let mut path = PathBuilder::stroke(px(2.));
+                    path.move_to(from + d * tail);
+                    path.line_to(from + d * t);
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                },
             )
-            .with_priority(crate::beat::z::TOP),
-        )
+            .absolute()
+            .size_0(),
+            crate::beat::z::TOP,
+        ))
     }
 
     pub(crate) fn render_top(&self, p: &Palette, rail: Side, cx: &Context<Self>) -> impl IntoElement {
@@ -1775,7 +1773,7 @@ impl AppView {
                     .h(vp.height)
                     .overflow_hidden()
                     .child(div().absolute().left_0().top(px(top)).w(vp.width).child(el));
-                div().w_full().h(px(h)).child(deferred(over).with_priority(crate::beat::z::APART)).into_any_element()
+                div().w_full().h(px(h)).child(crate::beat::layer(over, crate::beat::z::APART)).into_any_element()
             }
             None => el,
         }
@@ -2350,14 +2348,12 @@ impl AppView {
             .absolute()
             .top_0()
             .left_0()
-            .child(
-                deferred(
-                    anchored()
-                        .offset(point(px(self.panel_fx.sides[0].shown + 12. + dx), px(2. + dy)))
-                        .child(crate::motion::appear(body, strength)),
-                )
-                .with_priority(crate::beat::z::GEAR),
-            )
+            .child(crate::beat::over(
+                anchored()
+                    .offset(point(px(self.panel_fx.sides[0].shown + 12. + dx), px(2. + dy)))
+                    .child(crate::motion::appear(body, strength)),
+                crate::beat::z::GEAR,
+            ))
             .into_any_element()
     }
 

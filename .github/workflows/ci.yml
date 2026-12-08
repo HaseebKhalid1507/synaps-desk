@@ -60,6 +60,13 @@ jobs:
       - name: Clippy (the desktop with the measuring harness)
         if: runner.os == 'Linux'
         run: cargo clippy -p synaps-desktop --all-targets --locked --features measure -- -D warnings
+      # With the stills too (tests only, `--features measure,stills`: the
+      # pages gate's campaign binary, its real-text drives and its pictures),
+      # which no other lane builds: they rot unseen otherwise (#164's
+      # gpui-pre 0.3.15 broke page_stills.rs, and nothing said so).
+      - name: Clippy (the desktop with the measuring harness and the stills)
+        if: runner.os == 'Linux'
+        run: cargo clippy -p synaps-desktop --all-targets --locked --features measure,stills -- -D warnings
       # The client on its own, as a crate that uses it alone builds it:
       # serde_json without `preserve_order` (its maps sort their keys).
       - name: Test synaps-client on its own (fixtures, named-pipe derivation on Windows)
@@ -120,9 +127,15 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test -p synaps-desktop --locked --features measure -- measure_tests:: --test-threads=1 2>&1 | tee measure.log
+          cargo test -p synaps-desktop --locked --features measure -- measure_tests:: page_gate_tests::harness_ --test-threads=1 2>&1 | tee measure.log
           # A filter that matched nothing would pass: some ran, none failed.
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' measure.log
+      # The pages gate's campaign binary (`--features measure,stills`: its
+      # real-text drives and its pictures) built and linked, though not run
+      # (its stills need a GPU): no other lane builds it (#164's gpui-pre
+      # 0.3.15 broke page_stills.rs, and nothing said so).
+      - name: Build the harness with the stills (not run)
+        run: cargo test -p synaps-desktop --locked --features measure,stills --no-run
 
   release:
     name: release build (${{ matrix.os }})
@@ -194,7 +207,10 @@ jobs:
     if: always()
     needs: [lint, tests-linux, tests-windows, tests-split-on, measure, release, macos]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The pages gate summary's 116 tests take 6 to 12 minutes (384 s here on
+    # f4c30c4; over 600 s twice on 129cbea, cut off by a 10-minute limit;
+    # 691 s on avante).
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -210,6 +226,19 @@ jobs:
       # The measuring runner fails closed (fake test binaries, no build).
       - name: The measuring runner's own tests
         run: bash scripts/measure-run-test.sh
+      # Agent pages' timing summary judges a campaign as its policy says
+      # (made-up runs, no build).
+      - name: The pages gate summary's own tests
+        run: python3 -W error scripts/pages-gate-summary-test.py
+      # The machine's telemetry: what isn't there or can't be read is said,
+      # never a zero, and the summary takes only whole records (a made-up
+      # machine).
+      - name: The measuring telemetry's own tests
+        run: python3 -W error scripts/measure-env-test.py
+      # The quiet watcher and the dashboard's: their records the summary's
+      # (a made-up /proc).
+      - name: The quiet watchers' own tests
+        run: python3 -W error scripts/measure-quiet-test.py
       - name: Every test of every lane ran once and passed
         id: report
         run: python3 scripts/ci-tests.py artifacts Linux-workspace Windows-workspace Linux-split-on
