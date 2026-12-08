@@ -586,7 +586,7 @@ fn step_a_lines_draw_what_gpuis_did() {
     let mut cx = app(last.clone());
     init(&mut cx);
     let (w, probe) = cx.update(|cx| {
-        let bounds = Bounds { origin: Default::default(), size: size(px(420.), px(320.)) };
+        let bounds = Bounds { origin: Default::default(), size: size(px(420.), px(760.)) };
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
         let w = cx.open_window(options, |window, cx| cx.new(|_| pages::LinesProbe::new(window))).expect("a window");
         let probe = w.update(cx, |_, _, cx| cx.entity()).expect("the probe");

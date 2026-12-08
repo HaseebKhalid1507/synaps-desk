@@ -872,14 +872,28 @@ impl Element for LayerText {
 #[cfg(test)]
 pub(crate) const MARKS: &str = "marks Q\u{0302} b\u{0304} d\u{0307} h\u{0306} k\u{0301} l\u{0323}\u{0302} x\u{0323}\u{0302}";
 
+/// Tests: font sizes and line heights (in device pixels) a hundredth of
+/// a pixel from half way between two, so the snap to the device pixel
+/// moves the baseline (half the line height's move) by just under a
+/// quarter of a pixel, down and up, from an even and an odd number of
+/// pixels: wherever the unsnapped baseline falls in its pixel, bar a
+/// hundredth's band at a quarter and three quarters, one of the four
+/// rounds its glyphs elsewhere if the line height isn't snapped as GPUI's
+/// text element snaps it; two font sizes, so a band missed at one is
+/// caught at the other.
+#[cfg(test)]
+const ODD_LINE_HEIGHTS: [(f32, f32); 8] =
+    [(12., 40.49), (12., 41.49), (12., 40.51), (12., 41.51), (13., 40.49), (13., 41.49), (13., 40.51), (13., 41.51)];
+
 /// Tests: step A's painter given what it paints plainly and what it
 /// leaves to GPUI, in one layer ([`OneLayer`]): three plain rows, one with
-/// emoji, one with marks moved up or down ([`MARKS`]), one at 14 px and
+/// emoji, one with marks moved up or down ([`MARKS`]), one at 14 px, eight
+/// at line heights the device pixel's snap moves ([`ODD_LINE_HEIGHTS`]) and
 /// one clipped by a box narrower than it (plain: painted into the layer);
-/// one underlined,
-/// one struck through, one on a background, one centred, two lines in one
-/// row's text, a line wrapped in a narrow box (each GPUI's way); and a
-/// plain line outside any one layer (GPUI's way). Each case is its rows,
+/// one underlined, one struck through, one on a background, one centred,
+/// two lines in one row's text, a line wrapped in a narrow box (each GPUI's
+/// way); and a plain line outside any one layer (GPUI's way). All of it in
+/// a 420 × 760 window. Each case is its rows,
 /// 28 px tall: one text element (step C, [`Gate::one_text`]) or a div and
 /// a text element a row; the wrapped line is a text element either way.
 #[cfg(test)]
@@ -896,8 +910,9 @@ impl LinesProbe {
 
 #[cfg(test)]
 impl Render for LinesProbe {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let g = &self.gate;
+        let scale = window.scale_factor();
         let t = |s: &str| LayerText { text: SharedString::from(s.to_string()), gate: g.clone() };
         // A case: `d`'s rows, each 28 px tall, its text `size` px: one text
         // element (step C's way), or a div and a text element a row (step
@@ -925,6 +940,9 @@ impl Render for LinesProbe {
                     .child(rows(div(), &["emoji \u{1F600} \u{2705} plain"]))
                     .child(rows(div(), &[MARKS]))
                     .child(sized(div(), 14., &["fourteen px"]))
+                    .children(
+                        ODD_LINE_HEIGHTS.iter().map(|&(size, h)| sized(div().line_height(px(h / scale)), size, &["an odd line height"])),
+                    )
                     .child(rows(div().w(px(90.)).overflow_hidden(), &["a plain line far longer than the narrow box that clips it"]))
                     .child(rows(div().underline(), &["underlined"]))
                     .child(rows(div().line_through(), &["struck through"]))
