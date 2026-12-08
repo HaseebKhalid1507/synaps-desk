@@ -285,6 +285,10 @@ pub(crate) struct Gate {
     /// fills and their text's glyphs ([`OneLayer`], [`LayerText`]). Off:
     /// each text line in a layer of its own, GPUI's way (A's A/B).
     pub(crate) one_layer: Cell<bool>,
+    /// On (the page's way; R3 optimisation step C): a block's rows (its
+    /// header and its rows) are one text element ([`BlockLines`]). Off: a
+    /// div and a text element a row ([`line`]), as step A (C's A/B).
+    pub(crate) one_text: Cell<bool>,
     /// A [`OneLayer`] is being painted: its lines paint into it.
     painting_one: Cell<bool>,
     /// Tests: the charts painted in a layer.
@@ -299,6 +303,12 @@ pub(crate) struct Gate {
     pub(crate) text_in_layer: Cell<u64>,
     #[cfg(test)]
     pub(crate) text_own_layer: Cell<u64>,
+    /// Tests: text elements laid out: a block's rows as one
+    /// ([`BlockLines`]), and a line as one ([`LayerText`]).
+    #[cfg(test)]
+    pub(crate) block_texts: Cell<u64>,
+    #[cfg(test)]
+    pub(crate) line_texts: Cell<u64>,
     /// Tests: glyphs step A's painter left unpainted, wholly outside their
     /// clip (as GPUI's `paint_line` leaves them).
     #[cfg(test)]
@@ -327,6 +337,7 @@ impl Gate {
             block_ports: Cell::new(false),
             layered: Cell::new(true),
             one_layer: Cell::new(true),
+            one_text: Cell::new(true),
             painting_one: Cell::new(false),
             #[cfg(test)]
             chart_layers: Cell::new(0),
@@ -336,6 +347,10 @@ impl Gate {
             text_in_layer: Cell::new(0),
             #[cfg(test)]
             text_own_layer: Cell::new(0),
+            #[cfg(test)]
+            block_texts: Cell::new(0),
+            #[cfg(test)]
+            line_texts: Cell::new(0),
             #[cfg(test)]
             glyphs_culled: Cell::new(0),
             #[cfg(test)]
@@ -538,7 +553,16 @@ fn text(s: impl Into<SharedString>) -> Div {
 
 /// A line of a surface painted in one layer ([`OneLayer`], [`LayerText`]).
 fn line(gate: &Rc<Gate>, s: impl Into<SharedString>) -> Div {
-    div().h(px(14.)).text_px(12.).whitespace_nowrap().child(LayerText { text: s.into(), gate: gate.clone() })
+    div().h(px(ROW_H)).text_px(12.).whitespace_nowrap().child(LayerText { text: s.into(), gate: gate.clone() })
+}
+
+/// A row's height ([`line`], [`BlockLines`]).
+const ROW_H: f32 = 14.;
+
+/// `rows` as `el`'s children, each a row [`ROW_H`] tall: a div and a text
+/// element a row ([`line`]).
+fn with_rows(el: Stateful<Div>, gate: &Rc<Gate>, rows: Vec<SharedString>) -> Stateful<Div> {
+    el.children(rows.into_iter().map(|s| line(gate, s)))
 }
 
 /// A surface painted in one paint layer ([`Gate::one_layer`]; step A): its
@@ -657,6 +681,8 @@ impl Element for LayerText {
         // `fonts::TextPx`: style_tests).
         let style = Window::text_style(window);
         let plain = (style.underline.is_none() && style.strikethrough.is_none() && style.background_color.is_none()).then_some(style.color);
+        #[cfg(test)]
+        self.gate.line_texts.set(self.gate.line_texts.get() + 1);
         let (id, layout) = Element::request_layout(&mut self.text, id, inspector_id, window, cx);
         (id, (layout, plain))
     }
@@ -704,12 +730,14 @@ impl Element for LayerText {
 pub(crate) const MARKS: &str = "marks Q\u{0302} b\u{0304} d\u{0307} h\u{0306} k\u{0301} l\u{0323}\u{0302} x\u{0323}\u{0302}";
 
 /// Tests: step A's painter given what it paints plainly and what it
-/// leaves to GPUI, in one layer ([`OneLayer`]): a plain line, one with
+/// leaves to GPUI, in one layer ([`OneLayer`]): three plain rows, one with
 /// emoji, one with marks moved up or down ([`MARKS`]) and one clipped by a
-/// box narrower than it (plain: painted into the layer); one underlined, one struck
-/// through, one on a background, one centred, two lines in one text, a
-/// line wrapped in a narrow box (each GPUI's way); and a plain line outside
-/// any one layer (GPUI's way).
+/// box narrower than it (plain: painted into the layer); one underlined,
+/// one struck through, one on a background, one centred, two lines in one
+/// row's text, a line wrapped in a narrow box (each GPUI's way); and a
+/// plain line outside any one layer (GPUI's way). Each case is its rows,
+/// 28 px tall: one text element (step C, [`Gate::one_text`]) or a div and
+/// a text element a row; the wrapped line is a text element either way.
 #[cfg(test)]
 pub(crate) struct LinesProbe {
     pub(crate) gate: Rc<Gate>,
@@ -727,7 +755,11 @@ impl Render for LinesProbe {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let g = &self.gate;
         let t = |s: &str| LayerText { text: SharedString::from(s.to_string()), gate: g.clone() };
-        let row = || div().h(px(28.)).text_px(12.).whitespace_nowrap();
+        // A case: `d`'s rows, each 28 px tall: a div and a text element a
+        // row (step A's way, [`line`]'s).
+        let rows = |d: Div, rows: &[&str]| {
+            d.flex().flex_col().children(rows.iter().map(|s| div().h(px(28.)).text_px(12.).whitespace_nowrap().child(t(s))))
+        };
         div()
             .size_full()
             .flex()
@@ -737,19 +769,19 @@ impl Render for LinesProbe {
                     .flex()
                     .flex_col()
                     .bg(fill_of(Surface::Grid))
-                    .child(row().child(t("plain")))
-                    .child(row().child(t("emoji \u{1F600} \u{2705} plain")))
-                    .child(row().child(t(MARKS)))
-                    .child(row().w(px(90.)).overflow_hidden().child(t("a plain line far longer than the narrow box that clips it")))
-                    .child(row().underline().child(t("underlined")))
-                    .child(row().line_through().child(t("struck through")))
-                    .child(row().text_bg(hsla(0.5, 0.5, 0.5, 1.)).child(t("on a background")))
-                    .child(row().w(px(300.)).text_center().child(t("centred")))
-                    .child(row().child(t("two\nlines")))
+                    .child(rows(div(), &["plain", "three plain rows", "in one block"]))
+                    .child(rows(div(), &["emoji \u{1F600} \u{2705} plain"]))
+                    .child(rows(div(), &[MARKS]))
+                    .child(rows(div().w(px(90.)).overflow_hidden(), &["a plain line far longer than the narrow box that clips it"]))
+                    .child(rows(div().underline(), &["underlined"]))
+                    .child(rows(div().line_through(), &["struck through"]))
+                    .child(rows(div().text_bg(hsla(0.5, 0.5, 0.5, 1.)), &["on a background"]))
+                    .child(rows(div().w(px(300.)).text_center(), &["centred"]))
+                    .child(rows(div(), &["two\nlines"]))
                     .child(div().w(px(60.)).text_px(12.).child(t("a line that wraps in a narrow box"))),
                 g,
             ))
-            .child(row().child(t("outside")))
+            .child(rows(div(), &["outside"]))
     }
 }
 
@@ -1303,16 +1335,17 @@ impl Render for Block {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let (g, i, v) = (self.gate.clone(), self.i, self.value);
         g.rendered(Which::Block(i));
-        let rows = (0..ROWS).map(|r| line(&g, format!("{r:02} {:>6} {:>4}", (v + 1) * 7919 % 99991 + r as u64, i * r)));
+        let rows = std::iter::once(SharedString::from(format!("BLOCK {i:02} · v{v}")))
+            .chain((0..ROWS).map(|r| SharedString::from(format!("{r:02} {:>6} {:>4}", (v + 1) * 7919 % 99991 + r as u64, i * r))))
+            .collect();
         let body = listen(div().id(("page-body", i)).debug_selector(move || format!("page-body {i}")), Surface::Block(i), &g)
             .absolute()
             .inset_0()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .p(px(4.))
-            .child(line(&g, format!("BLOCK {i:02} · v{v}")))
-            .children(rows);
+            .p(px(4.));
+        let body = with_rows(body, &g, rows);
         // Its fill and its lines: one layer. The chart (over its last row),
         // the button and block 0's field, scroll pane and grab are painted
         // after it, outside it.

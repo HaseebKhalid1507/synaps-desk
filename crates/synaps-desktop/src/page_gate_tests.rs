@@ -1003,8 +1003,8 @@ fn a_layered_chart_draws_the_same_quads_in_every_case(cx: &mut TestAppContext) {
     let gate = p.gate(cx);
     let all = |cx: &mut TestAppContext, case: &str| {
         let mut got = Vec::new();
-        for (way, layered, one) in WAYS {
-            page_again(cx, &p, layered, one, case, way);
+        for (way, layered, one, text) in WAYS {
+            page_again(cx, &p, (layered, one, text), case, way);
             let fresh = picture(cx, p.w());
             let n = gate.samples.borrow().len();
             app_frame(cx, p.view());
@@ -1016,11 +1016,11 @@ fn a_layered_chart_draws_the_same_quads_in_every_case(cx: &mut TestAppContext) {
             got.push(fresh);
         }
         let (ak, ap) = &got[0];
-        for ((k, pairs), (way, _, _)) in got.iter().zip(WAYS).skip(1) {
-            assert!(ak == k, "{case}: the same quads step A's way and {way}'s ({} and {})", ak.len(), k.len());
+        for ((k, pairs), (way, _, _, _)) in got.iter().zip(WAYS).skip(1) {
+            assert!(ak == k, "{case}: the same quads step C's way and {way}'s ({} and {})", ak.len(), k.len());
             assert!(
                 ap == pairs,
-                "{case}: the same overlaps, the same way up, step A's way and {way}'s ({} and {} pairs)",
+                "{case}: the same overlaps, the same way up, step C's way and {way}'s ({} and {} pairs)",
                 ap.len(),
                 pairs.len()
             );
@@ -1078,9 +1078,17 @@ fn a_layered_chart_draws_the_same_quads_in_every_case(cx: &mut TestAppContext) {
 
 // ── step A: the page's text in one layer a surface ────────────────────
 
-/// The page's three ways: (name, the chart layered, the text in one layer
-/// a surface). Step A's first.
-const WAYS: [(&str, bool, bool); 3] = [("step A", true, true), ("step 2", true, false), ("quads", false, false)];
+/// The page's ways: (name, the chart layered, the text in one layer a
+/// surface, a block's rows one text element). Step C's first; then step
+/// A's; step C's rows with GPUI's line painter (a layer a line); step 2's;
+/// step 1b's.
+const WAYS: [(&str, bool, bool, bool); 5] = [
+    ("step C", true, true, true),
+    ("step A", true, true, false),
+    ("step C, GPUI's lines", true, false, true),
+    ("step 2", true, false, false),
+    ("quads", false, false, false),
+];
 
 /// The page's lines on a full draw: a block's 11 (its header and rows),
 /// block 0's scroll pane's 12, the head's 3, the dock's tail's.
@@ -1089,17 +1097,21 @@ const HEAD_LINES: usize = 3;
 const TAIL_LINES: usize = pages::TAIL;
 
 /// Every page view rendered again (the grid, its blocks with it; the head;
-/// the dock), `layered` and `one` as asked, and checked drawn so: in step
-/// A's way each surface's one layer (the grid's 25: 24 bodies, block 0's
-/// scroll pane; the head's; the tail's), every line in one and none in a
-/// layer of its own; otherwise no one layer and every line in its own. And
-/// the charts in a layer each, or none.
-fn page_again(cx: &mut TestAppContext, p: &Pg, layered: bool, one: bool, case: &str, way: &str) {
+/// the dock), `layered`, `one` and `text` as asked, and checked drawn so:
+/// in step A's way each surface's one layer (the grid's 25: 24 bodies,
+/// block 0's scroll pane; the head's; the tail's), every line in one and
+/// none in a layer of its own; otherwise no one layer and every line in
+/// its own. The charts in a layer each, or none. Step C's way, a block's
+/// rows laid out as one text element (24), the other lines one each (39);
+/// otherwise every line one (303).
+fn page_again(cx: &mut TestAppContext, p: &Pg, (layered, one, text): (bool, bool, bool), case: &str, way: &str) {
     let gate = p.gate(cx);
     let before = (gate.base_layers.get(), gate.text_in_layer.get(), gate.text_own_layer.get(), gate.chart_layers.get());
+    let texts = (gate.block_texts.get(), gate.line_texts.get());
     let n = gate.samples.borrow().len();
     gate.layered.set(layered);
     gate.one_layer.set(one);
+    gate.one_text.set(text);
     let (grid, head, dock) = p.page.read_with(cx, |pg, _| (pg.grid.clone(), pg.head.clone(), pg.dock.clone()));
     grid.update(cx, |_, cx| cx.notify());
     head.update(cx, |_, cx| cx.notify());
@@ -1118,7 +1130,14 @@ fn page_again(cx: &mut TestAppContext, p: &Pg, layered: bool, one: bool, case: &
     let charts = if layered { BLOCKS as u64 } else { 0 };
     let want = if one { ((BLOCKS + 3) as u64, lines, 0, charts) } else { (0, 0, lines, charts) };
     assert_eq!(got, want, "{case}, {way}: (one layers, lines in one, lines in their own, chart layers)");
+    let texts = (gate.block_texts.get() - texts.0, gate.line_texts.get() - texts.1);
+    let rest = lines - BLOCK_ROWS as u64;
+    let want = if text { (BLOCKS as u64, rest) } else { (0, lines) };
+    assert_eq!(texts, want, "{case}, {way}: (a block's rows as one text element, lines as one)");
 }
+
+/// A block's rows: its header and its rows.
+const BLOCK_ROWS: usize = BLOCKS * (pages::ROWS + 1);
 
 /// The page's text in one layer a surface, counted: a block's body (its
 /// fill and its 11 lines), block 0's scroll pane (its 12), the head (its
@@ -1151,28 +1170,64 @@ fn the_page_paints_its_text_in_one_layer_a_surface(cx: &mut TestAppContext) {
     close(cx, p);
 }
 
+/// Step C: a block's rows (its header and its 10 rows) are laid out as
+/// one text element, not a div and a text element a row; block 0's scroll
+/// pane's 12, the head's 3 and the tail's 24 stay a text element each. The
+/// lines painted are the same either way: each block's 11 in its body's
+/// one layer. Off, every line its own text element, as step A.
+#[gpui_kit::test]
+fn a_blocks_rows_are_one_text_element(cx: &mut TestAppContext) {
+    let p = page_window(cx, "one-text", (1440., 900.), BLOCKS);
+    warm(cx, &p);
+    let gate = p.gate(cx);
+    let grid = p.page.read_with(cx, |pg, _| pg.grid.clone());
+    for text in [true, false] {
+        gate.one_text.set(text);
+        let before = (gate.block_texts.get(), gate.line_texts.get(), gate.text_in_layer.get(), gate.text_own_layer.get());
+        grid.update(cx, |_, cx| cx.notify());
+        settle(cx, p.w(), 8);
+        let got = (
+            gate.block_texts.get() - before.0,
+            gate.line_texts.get() - before.1,
+            gate.text_in_layer.get() - before.2,
+            gate.text_own_layer.get() - before.3,
+        );
+        let want = if text { (BLOCKS as u64, 12, GRID_LINES as u64, 0) } else { (0, GRID_LINES as u64, GRID_LINES as u64, 0) };
+        assert_eq!(got, want, "one text {text}: (blocks' rows as one text element, lines as one, lines in one layer, in their own)");
+    }
+    gate.one_text.set(true);
+    num("step C census (a full grid: blocks' text elements, other lines' text elements)", (BLOCKS, 12));
+    close(cx, p);
+}
+
 /// Step A's painter takes plain lines only: in a one layer, a plain line
-/// (emoji, marks, clipped or not) paints into it; one underlined, struck through, on a
-/// background, centred, of two lines or wrapped is painted GPUI's way (a
-/// layer of its own), as is a line outside any one layer.
+/// (emoji, marks, clipped or not; three rows in one case) paints into it;
+/// one underlined, struck through, on a background, centred, of two lines
+/// or wrapped is painted GPUI's way (a layer of its own), as is a line
+/// outside any one layer. The same with step C's rows ([`pages::LinesProbe`]
+/// draws each case but the wrapped one as one text element) and without.
 #[gpui_kit::test]
 fn a_line_it_cant_paint_plainly_is_painted_gpuis_way(cx: &mut TestAppContext) {
     let w = cx.add_window(|window, _| pages::LinesProbe::new(window));
     settle(cx, w.into(), 4);
     let gate = w.update(cx, |p, _, _| p.gate.clone()).expect("the window");
-    let n = |g: &pages::Gate| (g.base_layers.get(), g.text_in_layer.get(), g.text_own_layer.get());
-    let first = n(&gate);
-    assert!(first.0 > 0, "drawn: {first:?}");
-    assert_eq!(
-        first,
-        (first.0, 4 * first.0, 7 * first.0),
-        "(one layers, lines in one, lines in their own): the four plain lines in it, the other seven GPUI's way"
-    );
-    w.update(cx, |_, _, cx| cx.notify()).expect("the window");
-    settle(cx, w.into(), 4);
-    let k = n(&gate).0;
-    assert!(k > first.0, "drawn again");
-    assert_eq!(n(&gate), (k, 4 * k, 7 * k), "each draw the same");
+    let n = |g: &pages::Gate| (g.base_layers.get(), g.text_in_layer.get(), g.text_own_layer.get(), g.block_texts.get(), g.line_texts.get());
+    for text in [true, false] {
+        gate.one_text.set(text);
+        let before = n(&gate);
+        w.update(cx, |_, _, cx| cx.notify()).expect("the window");
+        settle(cx, w.into(), 4);
+        let now = n(&gate);
+        let (k, inl, own, blocks, lines) = (now.0 - before.0, now.1 - before.1, now.2 - before.2, now.3 - before.3, now.4 - before.4);
+        assert!(k > 0, "one text {text}: drawn");
+        assert_eq!(
+            (inl, own),
+            (6 * k, 7 * k),
+            "one text {text}: (lines in one, lines in their own): the six plain lines in it, the other seven GPUI's way"
+        );
+        let want = if text { (10 * k, k) } else { (0, 13 * k) };
+        assert_eq!((blocks, lines), want, "one text {text}: (cases as one text element, lines as one)");
+    }
 }
 
 /// Step A's page takes the pointer where it did: points across the page
@@ -1217,8 +1272,8 @@ fn the_page_in_one_layer_a_surface_is_reached_where_it_was(cx: &mut TestAppConte
         .map(|s| painted(cx, w, s).expect("painted").center())
         .collect::<Vec<_>>();
     let mut got = Vec::new();
-    for (way, layered, one) in WAYS.into_iter().take(2) {
-        page_again(cx, &p, layered, one, "reach", way);
+    for (way, layered, one, text) in WAYS.into_iter().take(4) {
+        page_again(cx, &p, (layered, one, text), "reach", way);
         move_to(cx, w, point(px(1.), px(1.)), false);
         log(cx, &page);
         let mut seen = Vec::new();
@@ -1233,8 +1288,10 @@ fn the_page_in_one_layer_a_surface_is_reached_where_it_was(cx: &mut TestAppConte
         }
         got.push(seen);
     }
-    let differ: Vec<_> = at.iter().zip(got[0].iter().zip(&got[1])).filter(|(_, (a, b))| a != b).take(5).collect();
-    assert!(differ.is_empty(), "where step A's way and step 2's reach differently: {differ:?}");
+    for (seen, (way, _, _, _)) in got.iter().zip(WAYS).skip(1) {
+        let differ: Vec<_> = at.iter().zip(got[0].iter().zip(seen)).filter(|(_, (a, b))| a != b).take(5).collect();
+        assert!(differ.is_empty(), "where step C's way and {way}'s reach differently: {differ:?}");
+    }
     assert!(got[0].iter().all(|g| !g.is_empty()), "every point reached a page surface");
     num("step A reach (points, events)", (at.len(), got[0].iter().map(Vec::len).sum::<usize>()));
     close(cx, p);
