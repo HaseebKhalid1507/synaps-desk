@@ -736,12 +736,13 @@ fn b_nine_shown_four_hidden_and_the_lru_evicted() {
         draw(cx, w.into());
         let (text, texts) = e.read_with(cx, |m, cx| (m.text.clone(), m.pages.iter().map(|p| p.read(cx).text.clone()).collect::<Vec<_>>()));
         show(cx, (4..13).collect());
-        let refused: u64 = texts.iter().map(|t| t.counts().refused).sum();
         let holding = texts.iter().filter(|t| t.rows() > 0).count();
         eprintln!(
-            "B-MANY 9+4: {holding} pages keep text, window {} (steady cap {WINDOW_STEADY}), each {:?}; refused {refused}",
+            "B-MANY 9+4: {holding} pages keep text, window {} (steady cap {WINDOW_STEADY}), peak {} (cap {WINDOW_PEAK}), each {:?}, refused {:?}",
             text.live(),
-            texts.iter().map(|t| t.live()).collect::<Vec<_>>()
+            text.peak(),
+            texts.iter().map(|t| t.live()).collect::<Vec<_>>(),
+            texts.iter().map(|t| t.counts().refused).collect::<Vec<_>>()
         );
         assert_eq!(holding, 13, "nine shown and four hidden keep their text");
         for t in &texts {
@@ -800,51 +801,85 @@ fn b_the_charge_covers_the_heap() {
     });
 }
 
-/// Repeated edits, hides and shows, page swaps and closes: after each
-/// cycle the window keeps nothing (nothing left retiring), and the heap is
-/// back to where the first cycle left it (no retired graph piling up).
+/// The window's page made (or shown again) with B on or off, the page's
+/// tab on screen.
+fn show(cx: &mut TestAppContext, pg: &Win, retain: bool) -> Entity<crate::page::Page> {
+    cx.update_window(pg.w, |_, window, cx| {
+        pg.view.update(cx, |v, cx| {
+            v.open_page(BLOCKS, window, cx);
+            if let Some(p) = &v.page {
+                p.read(cx).gate.retain.set(retain);
+            }
+        })
+    })
+    .expect("the window");
+    open_page(cx, pg, BLOCKS)
+}
+
+/// One cycle on the window's page: three edits, hidden and shown again,
+/// swapped (dropped and made again), closed; every page made in it with B
+/// on or off. The layouts its pages kept, and the heap at its end.
+fn cycle(cx: &mut TestAppContext, pg: &Win, retain: bool) -> (Vec<std::sync::Weak<LineLayout>>, isize) {
+    let mut kept = Vec::new();
+    let page = show(cx, pg, retain);
+    kept.extend(page.read_with(cx, |p, _| p.text.layouts()));
+    for i in [3, 11, 19] {
+        value(cx, &page, i);
+    }
+    settle(cx, pg.w, 4);
+    drop(page);
+    away(cx, pg, 4);
+    drop(show(cx, pg, retain));
+    away(cx, pg, 0);
+    drop_page(cx, pg, 2);
+    let page = show(cx, pg, retain);
+    kept.extend(page.read_with(cx, |p, _| p.text.layouts()));
+    drop(page);
+    away(cx, pg, 0);
+    drop_page(cx, pg, TURNOVER as usize + 3);
+    (kept, crate::heap::held())
+}
+
+/// Repeated edits, hides and shows, page swaps and closes return to the
+/// baseline: after each cycle the window keeps nothing (nothing left
+/// retiring) and every layout its pages kept is freed; and over four
+/// cycles the heap grows by no more with B on than with B off (what the app
+/// itself grows by, its entities and maps' room, is the same both ways: no
+/// retired graph piles up).
 #[test]
 fn b_cycles_return_to_baseline() {
     shapes("b_cycles_return_to_baseline", |cx, _| {
         crate::heap::mine();
         let Pg { pg, page } = page_window(cx, "b-cycles", (1440., 900.), BLOCKS);
+        page.read_with(cx, |p, _| p.text.release_all());
         drop(page);
+        away(cx, &pg, 0);
+        drop_page(cx, &pg, TURNOVER as usize + 3);
         let w = pg.view.read_with(cx, |v, _| v.page_text.clone());
-        let mut base = None;
-        let mut seen = Vec::new();
-        let mut held_layouts = Vec::new();
-        for k in 0..5 {
-            let page = pg.view.read_with(cx, |v, _| v.page.clone()).expect("a page");
-            held_layouts.extend(page.read_with(cx, |p, _| p.text.layouts()));
-            // An edit.
-            for i in [3, 11, 19] {
-                value(cx, &page, i);
+        let peak0 = w.peak();
+        let mut heap: [Vec<isize>; 2] = [Vec::new(), Vec::new()];
+        for (pass, retain) in [(0, false), (1, true)] {
+            cycle(cx, &pg, retain);
+            for k in 0..4 {
+                let (kept, held) = cycle(cx, &pg, retain);
+                assert_eq!((w.live(), w.retiring()), (0, 0), "B {retain}, cycle {k}: the window keeps nothing");
+                assert!(kept.iter().all(|l| l.strong_count() == 0), "B {retain}, cycle {k}: every layout its pages kept freed");
+                assert_eq!(kept.is_empty(), !retain, "B {retain}: its pages kept rows, or none");
+                heap[pass].push(held);
             }
-            settle(cx, pg.w, 4);
-            drop(page);
-            // Hidden and shown again.
-            away(cx, &pg, 4);
-            drop(open_page(cx, &pg, BLOCKS));
-            // Swapped: the page dropped and made again.
-            away(cx, &pg, 0);
-            drop_page(cx, &pg, 2);
-            let page = open_page(cx, &pg, BLOCKS);
-            held_layouts.extend(page.read_with(cx, |p, _| p.text.layouts()));
-            drop(page);
-            // Closed.
-            away(cx, &pg, 0);
-            drop_page(cx, &pg, TURNOVER as usize + 3);
-            assert_eq!((w.live(), w.retiring()), (0, 0), "cycle {k}: the window keeps nothing");
-            assert!(held_layouts.iter().all(|l| l.strong_count() == 0), "cycle {k}: every layout its pages kept freed");
-            let held = crate::heap::held();
-            seen.push(held);
-            let base = *base.get_or_insert(held);
-            // A page's kept graph is about 256 KiB: what the app itself
-            // grows by a cycle (its entities, maps' room) is well under it.
-            assert!(held - base < (k as isize + 1) * 64 * 1024, "cycle {k}: the heap {held} past the first cycle's {base}");
-            drop(open_page(cx, &pg, BLOCKS));
+            if !retain {
+                assert_eq!(w.peak(), peak0, "B off: nothing kept");
+            }
         }
-        eprintln!("B-CYCLES: the heap after each cycle {seen:?}; the window's peak {}", w.peak());
+        let grew = |h: &[isize]| h[3] - h[0];
+        let (off, on) = (grew(&heap[0]), grew(&heap[1]));
+        eprintln!(
+            "B-CYCLES: the heap after each cycle, B off {:?}, B on {:?}; grew {off} off, {on} on over three cycles; the window's peak {}",
+            heap[0],
+            heap[1],
+            w.peak()
+        );
+        assert!(on <= off + 64 * 1024, "B on grows the heap past B off: {on} vs {off}");
         assert!(w.peak() <= WINDOW_PEAK, "the window's peak");
     });
 }
