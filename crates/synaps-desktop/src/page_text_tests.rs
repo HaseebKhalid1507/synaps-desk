@@ -1,0 +1,862 @@
+//! Agent pages, R3 optimisation step B: a page's kept text
+//! ([`crate::page_text`]), held to Shady's B preconditions
+//! (`review-pr-desk159-shady.md`, "Diagnostic and experiment C", §5) and
+//! SPEC §8.4's retained-text row (approved 2026-12-10, card cdo0paz).
+//!
+//! Shapes are counted where they happen: the platform text system's
+//! `layout_line` ([`Counting`]), what GPUI's line cache calls on a miss.
+//! B's own counts ([`page_text::Counts`]) say what it took and what it
+//! asked for; the platform's say what was really shaped.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Context, DevicePixels, Div, Entity, Font, FontFallbacks, FontFeatures, FontId, FontMetrics,
+    FontRun, FontWeight, GlyphId, Hsla, IntoElement, LineLayout, NoopTextSystem, ParentElement as _, Pixels, PlatformTextSystem, Render,
+    RenderGlyphParams, SharedString, Size, Styled as _, TestAppContext, TextRenderingMode, Window, WindowHandle, div, hsla, px,
+};
+
+use super::keys_tests::press;
+use super::page_gate_tests::{Pg, app_frame, close, open_page, page_window, value};
+use super::settings_continuity_tests::Page as Win;
+use super::settle;
+use crate::motion::Motion;
+use crate::page::{self as pages, BLOCKS, ROWS, TextProbe};
+use crate::page_text::{self, Counts, HIDDEN, PAGE_PEAK, PAGE_STEADY, PageText, TURNOVER, WINDOW_PEAK, WINDOW_STEADY, WindowText};
+
+// ── the platform's shapes, counted ────────────────────────────────────
+
+/// The test platform's text system, each line it lays out (a shape GPUI's
+/// cache didn't have) counted by its text.
+pub(super) struct Counting {
+    inner: Arc<dyn PlatformTextSystem>,
+    shaped: Mutex<HashMap<String, u64>>,
+}
+
+impl Counting {
+    pub(super) fn over(inner: Arc<dyn PlatformTextSystem>) -> Self {
+        Counting { inner, shaped: Mutex::default() }
+    }
+
+    /// Lines shaped whose text is one of `texts`.
+    pub(super) fn of<S: AsRef<str>>(&self, texts: &[S]) -> u64 {
+        let m = self.shaped.lock().expect("the counts");
+        texts.iter().map(|t| m.get(t.as_ref()).copied().unwrap_or(0)).sum()
+    }
+
+    /// Every line shaped.
+    pub(super) fn all(&self) -> u64 {
+        self.shaped.lock().expect("the counts").values().sum()
+    }
+}
+
+impl PlatformTextSystem for Counting {
+    fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+        self.inner.add_fonts(fonts)
+    }
+    fn all_font_names(&self) -> Vec<String> {
+        self.inner.all_font_names()
+    }
+    fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
+        self.inner.font_id(descriptor)
+    }
+    fn prewarm_fonts(&self, font_ids: &[FontId]) {
+        self.inner.prewarm_fonts(font_ids)
+    }
+    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+        self.inner.font_metrics(font_id)
+    }
+    fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Bounds<f32>> {
+        self.inner.typographic_bounds(font_id, glyph_id)
+    }
+    fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+        self.inner.advance(font_id, glyph_id)
+    }
+    fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+        self.inner.glyph_for_char(font_id, ch)
+    }
+    fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> anyhow::Result<Bounds<DevicePixels>> {
+        self.inner.glyph_raster_bounds(params)
+    }
+    fn rasterize_glyph(
+        &self,
+        params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
+    ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+        self.inner.rasterize_glyph(params, raster_bounds)
+    }
+    fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        *self.shaped.lock().expect("the counts").entry(text.to_string()).or_default() += 1;
+        self.inner.layout_line(text, font_size, runs)
+    }
+    fn recommended_rendering_mode(&self, font_id: FontId, font_size: Pixels) -> TextRenderingMode {
+        self.inner.recommended_rendering_mode(font_id, font_size)
+    }
+    fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
+        self.inner.glyph_dilation_for_color(color)
+    }
+}
+
+/// `f` in a test app whose text system's shapes are counted.
+fn shapes(name: &'static str, f: fn(&mut TestAppContext, &Counting)) {
+    gpui_kit::run_test(
+        1,
+        &[],
+        0,
+        &mut |dispatcher, _| {
+            let text = Arc::new(Counting::over(Arc::new(NoopTextSystem)));
+            let mut cx = TestAppContext::build_with_text_system(dispatcher.clone(), Some(name), text.clone());
+            f(&mut cx, &text);
+            cx.run_until_parked();
+            cx.update(|cx| {
+                cx.background_executor().forbid_parking();
+                cx.quit();
+            });
+            cx.run_until_parked();
+        },
+        None,
+    );
+}
+
+// ── a page's rows ─────────────────────────────────────────────────────
+
+/// The page's kept text, and its window's.
+fn kept(cx: &mut TestAppContext, p: &Pg) -> (Rc<PageText>, Rc<WindowText>) {
+    (p.page.read_with(cx, |pg, _| pg.text.clone()), p.view().read_with(cx, |v, _| v.page_text.clone()))
+}
+
+/// Every block's rows as drawn now.
+fn texts(cx: &mut TestAppContext, page: &Entity<pages::Page>) -> Vec<SharedString> {
+    page.read_with(cx, |pg, cx| pg.blocks.iter().enumerate().flat_map(|(i, b)| pages::rows_of(i, b.read(cx).value)).collect())
+}
+
+const KEPT: usize = BLOCKS * (ROWS + 1);
+
+/// Usage on screen (the page hidden), then `n` of the app's frames.
+fn away(cx: &mut TestAppContext, p: &Win, n: usize) {
+    press(cx, p.w, crate::views::view_keys(cfg!(target_os = "macos"), cfg!(target_os = "linux")).1);
+    settle(cx, p.w, 8);
+    assert_eq!(p.view.read_with(cx, |v, _| v.model.tabs.view()), Some(crate::tabs::Kind::Usage), "Usage on screen");
+    others(cx, p, n);
+}
+
+/// `n` of the app's frames.
+fn others(cx: &mut TestAppContext, p: &Win, n: usize) {
+    for _ in 0..n {
+        app_frame(cx, &p.view);
+        settle(cx, p.w, 4);
+    }
+}
+
+/// The window's page dropped (closed: no page in it), and `n` frames.
+fn drop_page(cx: &mut TestAppContext, p: &Win, n: usize) {
+    p.view.update(cx, |v, cx| {
+        v.page = None;
+        cx.notify();
+    });
+    others(cx, p, n);
+}
+
+/// The grid drawn fresh, nothing in it changed.
+fn fresh(cx: &mut TestAppContext, p: &Pg) {
+    let grid = p.page.read_with(cx, |pg, _| pg.grid.clone());
+    grid.update(cx, |_, cx| cx.notify());
+    settle(cx, p.w(), 4);
+}
+
+/// The window's and the page's charges within the envelope.
+fn within(page: &PageText, w: &WindowText, what: &str) {
+    assert!(page.live() <= PAGE_STEADY, "{what}: the page keeps {} > {PAGE_STEADY}", page.live());
+    assert!(page.peak() <= PAGE_PEAK, "{what}: the page's peak {} > {PAGE_PEAK}", page.peak());
+    assert!(w.live() <= WINDOW_STEADY, "{what}: the window keeps {} > {WINDOW_STEADY}", w.live());
+    assert!(w.peak() <= WINDOW_PEAK, "{what}: the window's peak {} > {WINDOW_PEAK}", w.peak());
+}
+
+// ── the kept page ─────────────────────────────────────────────────────
+
+/// A page made and never drawn keeps nothing and shapes nothing (SPEC
+/// §8.4: a page never shown is its index row; B shapes nothing in the
+/// background).
+#[test]
+fn b_a_page_never_drawn_keeps_nothing() {
+    shapes("b_a_page_never_drawn_keeps_nothing", |cx, shaped| {
+        let pg = super::settings_continuity_tests::window(cx, "b-never", (1440., 900.));
+        let page = cx
+            .update_window(pg.w, |_, window, cx| {
+                pg.view.update(cx, |v, cx| {
+                    let page = pages::Page::make(v.fx.clone(), &v.page_text, BLOCKS, window, cx);
+                    v.page = Some(page.clone());
+                    cx.notify();
+                    page
+                })
+            })
+            .expect("the window");
+        settle(cx, pg.w, 8);
+        let rows = texts(cx, &page);
+        let (text, w) = (page.read_with(cx, |p, _| p.text.clone()), pg.view.read_with(cx, |v, _| v.page_text.clone()));
+        assert_eq!((text.rows(), text.live(), w.live()), (0, 0, 0), "nothing kept");
+        assert_eq!(text.counts(), Counts::default(), "nothing asked for");
+        assert_eq!(shaped.of(&rows), 0, "no block row shaped");
+    });
+}
+
+/// The page's first show shapes each block row once and keeps it; the
+/// page within its 256 KiB.
+#[test]
+fn b_the_first_show_shapes_each_row_once_and_keeps_it() {
+    shapes("b_the_first_show_shapes_each_row_once_and_keeps_it", |cx, shaped| {
+        let p = page_window(cx, "b-first", (1440., 900.), BLOCKS);
+        let (text, w) = kept(cx, &p);
+        let rows = texts(cx, &p.page);
+        let c = text.counts();
+        eprintln!(
+            "B-FIRST: {c:?}; kept {} rows, {} bytes ({} a row); window {}",
+            text.rows(),
+            text.live(),
+            text.live() / KEPT.max(1),
+            w.live()
+        );
+        assert_eq!(text.rows(), KEPT, "every block row kept");
+        assert_eq!(c.misses, KEPT as u64, "each row asked for once");
+        assert_eq!(c.refused, 0, "none refused");
+        for r in &rows {
+            assert_eq!(shaped.of(&[r]), 1, "{r:?} shaped once");
+        }
+        within(&text, &w, "first show");
+    });
+}
+
+/// A fresh layout of rows unchanged, after many of the app's frames: B
+/// takes every row and asks GPUI's cache for none. B off, the platform
+/// shapes none of them either: while the page is on screen GPUI carries
+/// a replayed view's layouts from frame to frame (`reuse_layouts`), so B
+/// saves no shaping here, only GPUI's cache lookups.
+#[test]
+fn b_a_fresh_layout_of_unchanged_rows_shapes_none() {
+    shapes("b_a_fresh_layout_of_unchanged_rows_shapes_none", |cx, shaped| {
+        let p = page_window(cx, "b-unchanged", (1440., 900.), BLOCKS);
+        let (text, _) = kept(cx, &p);
+        let rows = texts(cx, &p.page);
+        for retain in [true, false] {
+            p.page.read_with(cx, |pg, _| pg.gate.retain.set(retain));
+            fresh(cx, &p);
+            others(cx, &p.pg, 10);
+            let (c0, s0) = (text.counts(), shaped.of(&rows));
+            fresh(cx, &p);
+            let (c, s) = (text.counts().since(&c0), shaped.of(&rows) - s0);
+            eprintln!("B-UNCHANGED retain {retain}: {c:?}, {s} block rows shaped");
+            if retain {
+                assert_eq!((c.hits, c.misses, s), (KEPT as u64, 0, 0), "kept: every row taken, none shaped");
+            } else {
+                assert_eq!((c.hits, c.misses, s), (0, 0, 0), "B off: nothing asked of B, GPUI's cache had every row");
+            }
+        }
+    });
+}
+
+/// The kept page shown again after Usage and many of the app's frames
+/// (`page:switch`, B's target) shapes no block row; B off, every one.
+#[test]
+fn b_the_kept_page_shown_again_shapes_no_block_row() {
+    shapes("b_the_kept_page_shown_again_shapes_no_block_row", |cx, shaped| {
+        let p = page_window(cx, "b-switch", (1440., 900.), BLOCKS);
+        let (text, w) = kept(cx, &p);
+        let rows = texts(cx, &p.page);
+        for retain in [true, false] {
+            p.page.read_with(cx, |pg, _| pg.gate.retain.set(retain));
+            fresh(cx, &p);
+            let live = text.live();
+            away(cx, &p.pg, 20);
+            assert!(!text.shown(), "hidden");
+            if retain {
+                assert_eq!(text.live(), live, "kept while hidden");
+            }
+            let (c0, s0) = (text.counts(), shaped.of(&rows));
+            open_page(cx, &p.pg, BLOCKS);
+            assert!(text.shown(), "shown");
+            let (c, s) = (text.counts().since(&c0), shaped.of(&rows) - s0);
+            eprintln!("B-SWITCH retain {retain}: {c:?}, {s} block rows shaped; kept {} bytes, window {}", text.live(), w.live());
+            if retain {
+                assert_eq!((c.misses, s), (0, 0), "kept: no row shaped");
+                assert!(c.hits >= KEPT as u64, "every row taken: {c:?}");
+            } else {
+                assert_eq!(s, KEPT as u64, "B off: every row shaped again");
+            }
+        }
+    });
+}
+
+/// One block's value: its rows shaped and kept, every other row taken;
+/// the old rows retiring until GPUI lets them go, then freed.
+#[test]
+fn b_one_changed_block_shapes_only_its_rows() {
+    shapes("b_one_changed_block_shapes_only_its_rows", |cx, shaped| {
+        let p = page_window(cx, "b-one-block", (1440., 900.), BLOCKS);
+        let (text, w) = kept(cx, &p);
+        others(cx, &p.pg, 10);
+        let old = text.layouts();
+        let (c0, s0, live) = (text.counts(), shaped.all(), text.live());
+        value(cx, &p.page, 7);
+        cx.run_until_parked();
+        cx.update_window(p.w(), |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+        cx.run_until_parked();
+        let c = text.counts().since(&c0);
+        let mine = pages::rows_of(7, 1);
+        assert_eq!((c.misses, c.released), ((ROWS + 1) as u64, (ROWS + 1) as u64), "block 7's rows: {c:?}");
+        assert_eq!(c.hits, (KEPT - ROWS - 1) as u64, "every other row taken: {c:?}");
+        assert_eq!(shaped.of(&mine), (ROWS + 1) as u64, "block 7's new rows shaped once");
+        assert_eq!(shaped.all() - s0, (ROWS + 1) as u64, "nothing else shaped on the page's account (the app shaped nothing new)");
+        assert!(text.retiring() > 0, "the old rows retiring");
+        settle(cx, p.w(), 8);
+        others(cx, &p.pg, TURNOVER as usize + 1);
+        assert_eq!((text.retiring(), w.retiring()), (0, 0), "let go of");
+        // Block 7's old layouts freed, but one another kept row shares (row
+        // 0 at value 0 is "00   7919    0" in every block: GPUI's cache gave
+        // each the same layout).
+        let now: Vec<*const LineLayout> = text.layouts().iter().filter_map(|l| l.upgrade()).map(|l| Arc::as_ptr(&l)).collect();
+        let (mut freed, mut shared) = (0, 0);
+        for l in &old {
+            match l.upgrade() {
+                None => freed += 1,
+                Some(l) if now.contains(&Arc::as_ptr(&l)) => shared += 1,
+                Some(_) => {}
+            }
+        }
+        assert_eq!(freed + shared, old.len(), "every old layout freed, or another kept row's: {freed} freed, {shared} shared");
+        assert!(freed >= ROWS, "block 7's own old layouts freed: {freed}");
+        assert!(text.live().abs_diff(live) < 2048, "the page's charge back to about what it was: {live} → {}", text.live());
+        within(&text, &w, "one block");
+    });
+}
+
+/// A page closed: its rows released and, within a few draws, let go of
+/// (window back to nothing, every layout freed); a page made again starts
+/// with nothing of the last one's (its first show asks for every row).
+#[test]
+fn b_a_closed_page_lets_go_and_a_new_one_starts_empty() {
+    shapes("b_a_closed_page_lets_go_and_a_new_one_starts_empty", |cx, _| {
+        let Pg { pg, page } = page_window(cx, "b-close", (1440., 900.), BLOCKS);
+        let (text, w) = (page.read_with(cx, |p, _| p.text.clone()), pg.view.read_with(cx, |v, _| v.page_text.clone()));
+        let held = text.layouts();
+        assert_eq!(held.len(), KEPT, "kept");
+        away(cx, &pg, 0);
+        drop((text, page));
+        drop_page(cx, &pg, 0);
+        let mut draws = 0;
+        while (w.live() > 0 || w.retiring() > 0 || held.iter().any(|l| l.strong_count() > 0)) && draws < 10 {
+            others(cx, &pg, 1);
+            draws += 1;
+        }
+        eprintln!("B-CLOSE: let go of within {draws} draws");
+        assert_eq!((w.live(), w.retiring()), (0, 0), "the window keeps nothing");
+        assert!(held.iter().all(|l| l.strong_count() == 0), "every layout freed");
+        assert!(draws <= TURNOVER as usize + 2, "within a bounded turnover: {draws} draws");
+        let page = open_page(cx, &pg, BLOCKS);
+        let text = page.read_with(cx, |p, _| p.text.clone());
+        let c = text.counts();
+        assert_eq!((c.hits, c.misses), (0, KEPT as u64), "the new page asked for every row: {c:?}");
+        close(cx, Pg { pg, page });
+    });
+}
+
+/// Two windows: each its own pages' sum. A scale change in one purges its
+/// page (kept again at the next layout), not the other's.
+#[test]
+fn b_windows_are_apart_and_a_scale_change_purges() {
+    shapes("b_windows_are_apart_and_a_scale_change_purges", |cx, _| {
+        let a = page_window(cx, "b-win-a", (1440., 900.), BLOCKS);
+        let b = page_window(cx, "b-win-b", (1440., 900.), BLOCKS);
+        let ((ta, wa), (tb, wb)) = (kept(cx, &a), kept(cx, &b));
+        assert!(!Rc::ptr_eq(&wa, &wb), "a window's own sum");
+        assert_eq!((wa.live(), wb.live()), (ta.live(), tb.live()), "each window holds its own page's");
+        let (ca, cb) = (ta.counts(), tb.counts());
+        cx.simulate_window_scale_factor_change(a.w(), 1.);
+        settle(cx, a.w(), 8);
+        others(cx, &a.pg, 2);
+        others(cx, &b.pg, 2);
+        let (da, db) = (ta.counts().since(&ca), tb.counts().since(&cb));
+        eprintln!("B-SCALE: a {da:?}, b {db:?}");
+        assert_eq!(da.purged, 1, "a's page purged");
+        assert_eq!(da.misses, KEPT as u64, "a's rows asked for again at the new scale");
+        assert_eq!(ta.rows(), KEPT, "and kept");
+        assert_eq!((db.purged, db.misses), (0, 0), "b's untouched");
+        assert_eq!(tb.rows(), KEPT, "b keeps its rows");
+    });
+}
+
+/// The font database changed (the app's fonts added again): every page
+/// purged, its rows shaped again (GPUI cleared its cache too).
+#[test]
+fn b_a_font_change_purges() {
+    shapes("b_a_font_change_purges", |cx, shaped| {
+        let p = page_window(cx, "b-fonts", (1440., 900.), BLOCKS);
+        let (text, _) = kept(cx, &p);
+        let rows = texts(cx, &p.page);
+        let (c0, s0) = (text.counts(), shaped.of(&rows));
+        let g0 = cx.update(|cx| crate::fonts::generation(cx));
+        cx.update(crate::fonts::register);
+        assert_eq!(cx.update(|cx| crate::fonts::generation(cx)), g0 + 1, "the generation moved");
+        fresh(cx, &p);
+        let (c, s) = (text.counts().since(&c0), shaped.of(&rows) - s0);
+        assert_eq!(c.purged, 1, "purged: {c:?}");
+        assert_eq!((c.hits, c.misses), (0, KEPT as u64), "every row asked for again: {c:?}");
+        assert_eq!(s, KEPT as u64, "and shaped again");
+    });
+}
+
+/// The app's only add to the font database is [`crate::fonts::register`]:
+/// [`crate::fonts::generation`] counts every one.
+#[test]
+fn b_the_font_generation_sees_every_add() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // A call of the app's text system's add (a platform text system's own
+    // method, delegated by a test's, isn't one).
+    let needle = concat!(".add_", "fonts(");
+    let mut at = Vec::new();
+    for e in std::fs::read_dir(&src).expect("the sources") {
+        let path = e.expect("an entry").path();
+        if path.extension().is_some_and(|x| x == "rs") {
+            let s = std::fs::read_to_string(&path).expect("a source");
+            for (n, l) in s.lines().enumerate() {
+                let l = l.trim_start();
+                if l.contains(needle) && !l.starts_with("//") && !l.contains("self.inner.") {
+                    at.push(format!("{}:{}", path.file_name().unwrap().to_string_lossy(), n + 1));
+                }
+            }
+        }
+    }
+    assert_eq!(at.len(), 1, "one add to the font database: {at:?}");
+    assert!(at[0].starts_with("fonts.rs:"), "fonts::register's: {at:?}");
+}
+
+// ── each key and paint input, on a probe ──────────────────────────────
+
+/// The kit's setup a page's window needs (as the app's test windows).
+fn kit(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        crate::fonts::register(cx);
+        let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
+        let text = crate::theme::Panels::default().text_size;
+        crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
+    });
+}
+
+/// A probe of `blocks` in a 600 × 900 window, drawn.
+fn probe(cx: &mut TestAppContext, blocks: Vec<Vec<SharedString>>) -> (WindowHandle<TextProbe>, Entity<TextProbe>, Rc<WindowText>) {
+    let text = WindowText::new();
+    let t = text.clone();
+    let w = cx.add_window(move |window, _| TextProbe::new(window, &t, blocks));
+    let e = w.root(cx).expect("the probe");
+    draw(cx, w.into());
+    (w, e, text)
+}
+
+/// A probe's style over its surface's.
+type Restyle = Rc<dyn Fn(Div) -> Div>;
+
+/// One draw of the window, its root laid out again.
+fn draw(cx: &mut TestAppContext, w: AnyWindowHandle) {
+    cx.run_until_parked();
+    cx.update_window(w, |_, window, cx| {
+        window.refresh();
+        window.simulate_next_frame(cx)
+    })
+    .expect("the window");
+    cx.run_until_parked();
+}
+
+fn rows(b: usize, n: usize, len: usize) -> Vec<SharedString> {
+    (0..n).map(|r| SharedString::from(format!("{b:02}.{r:02} {}", "x".repeat(len)))).collect()
+}
+
+/// The probe restyled (`f` over its surface), drawn; what B did.
+fn restyle(cx: &mut TestAppContext, w: &WindowHandle<TextProbe>, e: &Entity<TextProbe>, f: impl Fn(Div) -> Div + 'static) -> Counts {
+    let t = e.read_with(cx, |p, _| p.kept.clone().expect("kept"));
+    let c0 = t.counts();
+    e.update(cx, |p, _| p.styled = Rc::new(f));
+    draw(cx, (*w).into());
+    t.counts().since(&c0)
+}
+
+/// Each shaping input of the key misses every row; each paint input
+/// (colour, line height) misses none and is painted at once; a row's text
+/// misses that row; a decoration or an alignment releases the rows and
+/// shapes them GPUI's way, kept again when plain.
+// The cases set a size in rems and a font's features and fallbacks, which
+// the kit's `text_px` (12 px floor) doesn't: every size here is over 12 px.
+#[allow(clippy::disallowed_methods)]
+#[test]
+fn b_every_input_invalidates_or_is_painted_fresh() {
+    shapes("b_every_input_invalidates_or_is_painted_fresh", |cx, _| {
+        kit(cx);
+        let blocks: Vec<Vec<SharedString>> = (0..3).map(|b| rows(b, 4, 8)).collect();
+        let n = 12u64;
+        let (w, e, _) = probe(cx, blocks);
+        let (t, gate) = e.read_with(cx, |p, _| (p.kept.clone().expect("kept"), p.gate.clone()));
+        assert_eq!((t.rows(), t.counts().misses), (12, 12), "kept");
+        let same = restyle(cx, &w, &e, |d| d);
+        assert_eq!((same.hits, same.misses), (n, 0), "unchanged: taken");
+        let family = |f: &'static str| move |d: Div| d.font_family(f);
+        let misses: [(&str, Restyle); 7] = [
+            ("family", Rc::new(family("Hybrid Mono"))),
+            ("weight", Rc::new(|d: Div| d.font_weight(FontWeight::BOLD))),
+            ("style", Rc::new(|d: Div| d.italic())),
+            ("size", Rc::new(|d: Div| d.text_size(px(13.)))),
+            (
+                "features",
+                Rc::new(|d: Div| {
+                    let mut d = d;
+                    d.text_style().font_features = Some(FontFeatures(Arc::new(vec![("calt".into(), 0)])));
+                    d
+                }),
+            ),
+            (
+                "fallbacks",
+                Rc::new(|d: Div| {
+                    let mut d = d;
+                    d.text_style().font_fallbacks = Some(FontFallbacks::from_fonts(vec!["Hybrid Sans".into()]));
+                    d
+                }),
+            ),
+            ("rem", Rc::new(|d: Div| d.text_size(gpui_kit::rems(0.8)))),
+        ];
+        for (what, f) in misses {
+            let f2 = f.clone();
+            let c = restyle(cx, &w, &e, move |d| f2(d));
+            assert_eq!((c.hits, c.misses), (0, n), "{what}: every row asked for again: {c:?}");
+            let c = restyle(cx, &w, &e, move |d| f(d));
+            assert_eq!((c.hits, c.misses), (n, 0), "{what}: then taken: {c:?}");
+            restyle(cx, &w, &e, |d| d);
+        }
+        // The rem's size: the window's rem changed under the same style.
+        restyle(cx, &w, &e, |d| d.text_size(gpui_kit::rems(0.8)));
+        let c0 = t.counts();
+        cx.update_window(w.into(), |_, window, _| window.set_rem_size(px(20.))).expect("the window");
+        draw(cx, w.into());
+        let c = t.counts().since(&c0);
+        assert_eq!((c.hits, c.misses), (0, n), "the window's rem: every row asked for again: {c:?}");
+        restyle(cx, &w, &e, |d| d);
+        // Paint inputs: no row shaped (painted in the new state: the stills,
+        // `page_stills::b_hard_text_kept_draws_what_it_did_and_its_charge_covers_it`).
+        let red = hsla(0., 0.9, 0.5, 1.);
+        let c = restyle(cx, &w, &e, move |d| d.text_color(red));
+        assert_eq!((c.hits, c.misses), (n, 0), "colour: taken");
+        let c = restyle(cx, &w, &e, |d| d.line_height(px(19.)));
+        assert_eq!((c.hits, c.misses), (n, 0), "line height: taken (laid out fresh)");
+        // Decorations and alignment: released, GPUI's way, kept again when plain.
+        for (what, f) in [
+            ("underline", Rc::new(|d: Div| d.underline()) as Rc<dyn Fn(Div) -> Div>),
+            ("strikethrough", Rc::new(|d: Div| d.line_through())),
+            ("background", Rc::new(|d: Div| d.text_bg(hsla(0.5, 0.5, 0.5, 1.)))),
+            ("centred", Rc::new(|d: Div| d.text_center())),
+        ] {
+            let own = gate.text_own_layer.get();
+            let c = restyle(cx, &w, &e, move |d| f(d));
+            assert_eq!((c.hits, c.misses, c.released), (0, 0, n), "{what}: released, none kept: {c:?}");
+            assert_eq!(t.rows(), 0, "{what}: nothing kept");
+            assert!(gate.text_own_layer.get() >= own + n, "{what}: painted GPUI's way");
+            let c = restyle(cx, &w, &e, |d| d);
+            assert_eq!((c.hits, c.misses), (0, n), "{what}: plain again, kept again: {c:?}");
+        }
+        // A row's text: that row; a row of two lines: not kept, the rest are.
+        e.update(cx, |p, _| {
+            p.blocks[1][2] = "changed".into();
+        });
+        let c0 = t.counts();
+        draw(cx, w.into());
+        let c = t.counts().since(&c0);
+        assert_eq!((c.hits, c.misses, c.released), (n - 1, 1, 1), "one row's text: that row: {c:?}");
+        e.update(cx, |p, _| {
+            p.blocks[1][2] = "two\nlines".into();
+        });
+        let c0 = t.counts();
+        draw(cx, w.into());
+        let c = t.counts().since(&c0);
+        assert_eq!((c.hits, c.misses, c.released), (n - 1, 0, 1), "two lines: not kept: {c:?}");
+        assert_eq!(t.rows(), 11, "the rest kept");
+        // Fewer rows: those past released.
+        e.update(cx, |p, _| {
+            p.blocks[0].truncate(1);
+        });
+        let c0 = t.counts();
+        draw(cx, w.into());
+        let c = t.counts().since(&c0);
+        assert_eq!(c.released, 3, "block 0's three rows past its one released: {c:?}");
+        // B off: released, and shaped every layout.
+        gate.retain.set(false);
+        let c = restyle(cx, &w, &e, |d| d);
+        assert_eq!((c.hits, c.misses), (0, 0), "B off: nothing asked");
+        assert_eq!(t.rows(), 0, "B off: nothing kept");
+    });
+}
+
+/// Over a page's 256 KiB: rows refused, shaped GPUI's way every layout and
+/// painted all the same (never truncated); the page under its cap.
+#[test]
+fn b_pressure_refuses_and_falls_back() {
+    shapes("b_pressure_refuses_and_falls_back", |cx, shaped| {
+        kit(cx);
+        // 24 blocks of 24 rows of 400 characters: far over a page's room.
+        let blocks: Vec<Vec<SharedString>> = (0..24).map(|b| rows(b, 24, 400)).collect();
+        let all: Vec<SharedString> = blocks.iter().flatten().cloned().collect();
+        let (w, e, wt) = probe(cx, blocks);
+        let (t, gate) = e.read_with(cx, |p, _| (p.kept.clone().expect("kept"), p.gate.clone()));
+        let c = t.counts();
+        eprintln!("B-PRESSURE: {c:?}; kept {} of {} rows, {} bytes", t.rows(), all.len(), t.live());
+        assert!(c.refused > 0, "some refused");
+        within(&t, &wt, "pressure");
+        let (c0, s0, inl) = (t.counts(), shaped.of(&all), gate.text_in_layer.get());
+        restyle(cx, &w, &e, |d| d);
+        let (c, s) = (t.counts().since(&c0), shaped.of(&all) - s0);
+        assert_eq!(c.hits as usize, t.rows(), "the kept rows taken");
+        assert_eq!(
+            (c.misses, c.refused),
+            ((all.len() - t.rows()) as u64, (all.len() - t.rows()) as u64),
+            "the rest asked for again and refused: {c:?}"
+        );
+        assert_eq!(gate.text_in_layer.get() - inl, all.len() as u64, "every row painted");
+        eprintln!("B-PRESSURE again: {c:?}; {s} rows shaped by the platform");
+        within(&t, &wt, "pressure, again");
+    });
+}
+
+/// The window's one replacement allowance: two pages at their cap both
+/// replacing every row in one draw; one may hold old and new (up to 512
+/// KiB), the other is refused for that draw; the window under 3.5 MiB;
+/// the allowance given back once the old rows are let go of.
+#[test]
+fn b_one_replacement_at_a_time() {
+    shapes("b_one_replacement_at_a_time", |cx, _| {
+        kit(cx);
+        let blocks = |k: usize, len: usize| -> Vec<Vec<SharedString>> {
+            (0..24).map(|b| (0..10).map(|r| SharedString::from(format!("{k}:{b:02}.{r:02} {}", "y".repeat(len)))).collect()).collect()
+        };
+        let text = WindowText::new();
+        let (t1, t2) = (text.clone(), text.clone());
+        let w1 = cx.add_window(move |window, _| TextProbe::new(window, &t1, blocks(1, 22)));
+        let e1 = w1.root(cx).expect("a probe");
+        let e2 = cx
+            .update_window(w1.into(), |_, window, cx| {
+                let mut p = TextProbe::new(window, &t2, blocks(2, 22));
+                p.text = None;
+                cx.new(|_| p)
+            })
+            .expect("the window");
+        // Both probes drawn in one window: the second inside the first.
+        let inner = e2.clone();
+        e1.update(cx, |p, cx| {
+            p.styled = Rc::new(move |d| d.child(inner.clone()));
+            cx.notify();
+        });
+        draw(cx, w1.into());
+        let (k1, k2) = (e1.read_with(cx, |p, _| p.kept.clone().expect("kept")), e2.read_with(cx, |p, _| p.kept.clone().expect("kept")));
+        eprintln!("B-REPLACE before: {} and {} kept, window {}", k1.live(), k2.live(), text.live());
+        assert!(k1.live() > PAGE_STEADY / 2 && k2.live() > PAGE_STEADY / 2, "both pages hold much");
+        let (c1, c2) = (k1.counts(), k2.counts());
+        e1.update(cx, |p, _| p.blocks = blocks(3, 22));
+        e2.update(cx, |p, _| p.blocks = blocks(4, 22));
+        for f in 0..4 {
+            draw(cx, w1.into());
+            eprintln!(
+                "B-REPLACE draw {f}: page 1 {} kept {} retiring, page 2 {} kept {} retiring; window {} + {}; token {:?}",
+                k1.live(),
+                k1.retiring(),
+                k2.live(),
+                k2.retiring(),
+                text.live(),
+                text.retiring(),
+                text.token()
+            );
+        }
+        let (d1, d2) = (k1.counts().since(&c1), k2.counts().since(&c2));
+        eprintln!("B-REPLACE: {d1:?} / {d2:?}; peaks {} {} window {}; token {:?}", k1.peak(), k2.peak(), text.peak(), text.token());
+        let over = [&k1, &k2].iter().filter(|k| k.peak() > PAGE_STEADY).count();
+        assert!(over <= 1, "at most one page over its steady room");
+        assert!(k1.peak() <= PAGE_PEAK && k2.peak() <= PAGE_PEAK, "each under 512 KiB");
+        assert!(text.peak() <= WINDOW_PEAK, "the window under 3.5 MiB");
+        assert_eq!(text.retiring(), 0, "the old rows let go of");
+        assert_eq!(text.token(), None, "the allowance given back");
+    });
+}
+
+// ── nine pages on screen, four hidden ─────────────────────────────────
+
+/// A window of pages, those `shown` drawn (each in place, 480 × 300),
+/// the others hidden; the window's draw begun as the root begins one.
+struct Many {
+    text: Rc<WindowText>,
+    pages: Vec<Entity<pages::Page>>,
+    shown: Vec<usize>,
+}
+
+impl Render for Many {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for (i, p) in self.pages.iter().enumerate() {
+            p.read(cx).text.set_shown(self.shown.contains(&i));
+        }
+        self.text.tick(crate::fonts::generation(cx), window.scale_factor());
+        div().size_full().flex().flex_wrap().children(
+            self.shown
+                .iter()
+                .map(|&i| div().relative().w(px(480.)).h(px(300.)).overflow_hidden().child(pages::drawn_in_place(&self.pages[i], cx))),
+        )
+    }
+}
+
+/// Fourteen pages in one window, each its own values: nine shown and four
+/// hidden keep their text within the window's 3.25 MiB; a fifth hidden
+/// evicts the one shown longest ago; its rows let go of.
+#[test]
+fn b_nine_shown_four_hidden_and_the_lru_evicted() {
+    shapes("b_nine_shown_four_hidden_and_the_lru_evicted", |cx, _| {
+        kit(cx);
+        let w = cx.add_window(|window, cx| {
+            let text = WindowText::new();
+            let pages: Vec<_> = (0..14).map(|_| pages::Page::make(Rc::new(Motion::default()), &text, BLOCKS, window, cx)).collect();
+            for (k, p) in pages.iter().enumerate() {
+                for b in p.read(cx).blocks.clone() {
+                    b.update(cx, |b, _| b.value = k as u64 * 1000);
+                }
+            }
+            Many { text, pages, shown: (0..9).collect() }
+        });
+        let e = w.root(cx).expect("the window");
+        let show = |cx: &mut TestAppContext, shown: Vec<usize>| {
+            e.update(cx, |m, cx| {
+                m.shown = shown;
+                cx.notify();
+            });
+            draw(cx, w.into());
+        };
+        draw(cx, w.into());
+        let (text, texts) = e.read_with(cx, |m, cx| (m.text.clone(), m.pages.iter().map(|p| p.read(cx).text.clone()).collect::<Vec<_>>()));
+        show(cx, (4..13).collect());
+        let refused: u64 = texts.iter().map(|t| t.counts().refused).sum();
+        let holding = texts.iter().filter(|t| t.rows() > 0).count();
+        eprintln!(
+            "B-MANY 9+4: {holding} pages keep text, window {} (steady cap {WINDOW_STEADY}), each {:?}; refused {refused}",
+            text.live(),
+            texts.iter().map(|t| t.live()).collect::<Vec<_>>()
+        );
+        assert_eq!(holding, 13, "nine shown and four hidden keep their text");
+        for t in &texts {
+            within(t, &text, "nine and four");
+        }
+        let hidden: Vec<usize> = (0..14).filter(|i| !texts[*i].shown() && texts[*i].rows() > 0).collect();
+        assert_eq!(hidden, vec![0, 1, 2, 3], "four hidden");
+        let old = texts[0].layouts();
+        show(cx, (5..14).collect());
+        let hidden: Vec<usize> = (0..14).filter(|i| !texts[*i].shown() && texts[*i].rows() > 0).collect();
+        assert_eq!(hidden.len(), HIDDEN, "four hidden at most: {hidden:?}");
+        assert_eq!(hidden, vec![1, 2, 3, 4], "the one shown longest ago evicted (page 0)");
+        assert_eq!(texts[0].counts().evicted, 1, "page 0 evicted once");
+        for t in &texts {
+            within(t, &text, "a fifth hidden");
+        }
+        for _ in 0..TURNOVER + 1 {
+            draw(cx, w.into());
+        }
+        assert_eq!(texts[0].retiring(), 0, "its rows let go of");
+        assert!(old.iter().all(|l| l.strong_count() == 0), "its layouts freed");
+    });
+}
+
+// ── memory: the charge against the heap ───────────────────────────────
+
+/// The charge covers what the kept rows really hold: the page hidden (so
+/// GPUI's cache no longer carries its rows: only B holds them), the heap
+/// freed when its rows are released and GPUI has let go of them is no more
+/// than their charge (the charge counts the allocator's blocks; the heap
+/// counts requests). Printed for the PR: the page's rows, their charge,
+/// what they held.
+#[test]
+fn b_the_charge_covers_the_heap() {
+    shapes("b_the_charge_covers_the_heap", |cx, _| {
+        crate::heap::mine();
+        let p = page_window(cx, "b-heap", (1440., 900.), BLOCKS);
+        let (text, w) = kept(cx, &p);
+        away(cx, &p.pg, 6);
+        let (rows, charged) = (text.rows(), text.live());
+        let before = crate::heap::held();
+        text.release_all();
+        others(cx, &p.pg, TURNOVER as usize + 2);
+        assert_eq!((w.live(), w.retiring()), (0, 0), "released and let go of");
+        let freed = before - crate::heap::held();
+        eprintln!(
+            "B-HEAP: {rows} rows charged {charged} bytes ({} a row); the heap freed {freed} ({} a row); charge / heap {:.2}",
+            charged / rows,
+            freed / rows as isize,
+            charged as f64 / freed as f64
+        );
+        assert_eq!(rows, KEPT, "every row kept");
+        assert!(freed > 0, "the rows held memory");
+        assert!(freed as usize <= charged, "the charge covers the heap: {freed} > {charged}");
+        assert!(charged <= 2 * freed as usize, "and isn't a guess far over it: {charged} vs {freed}");
+    });
+}
+
+/// Repeated edits, hides and shows, page swaps and closes: after each
+/// cycle the window keeps nothing (nothing left retiring), and the heap is
+/// back to where the first cycle left it (no retired graph piling up).
+#[test]
+fn b_cycles_return_to_baseline() {
+    shapes("b_cycles_return_to_baseline", |cx, _| {
+        crate::heap::mine();
+        let Pg { pg, page } = page_window(cx, "b-cycles", (1440., 900.), BLOCKS);
+        drop(page);
+        let w = pg.view.read_with(cx, |v, _| v.page_text.clone());
+        let mut base = None;
+        let mut seen = Vec::new();
+        let mut held_layouts = Vec::new();
+        for k in 0..5 {
+            let page = pg.view.read_with(cx, |v, _| v.page.clone()).expect("a page");
+            held_layouts.extend(page.read_with(cx, |p, _| p.text.layouts()));
+            // An edit.
+            for i in [3, 11, 19] {
+                value(cx, &page, i);
+            }
+            settle(cx, pg.w, 4);
+            drop(page);
+            // Hidden and shown again.
+            away(cx, &pg, 4);
+            drop(open_page(cx, &pg, BLOCKS));
+            // Swapped: the page dropped and made again.
+            away(cx, &pg, 0);
+            drop_page(cx, &pg, 2);
+            let page = open_page(cx, &pg, BLOCKS);
+            held_layouts.extend(page.read_with(cx, |p, _| p.text.layouts()));
+            drop(page);
+            // Closed.
+            away(cx, &pg, 0);
+            drop_page(cx, &pg, TURNOVER as usize + 3);
+            assert_eq!((w.live(), w.retiring()), (0, 0), "cycle {k}: the window keeps nothing");
+            assert!(held_layouts.iter().all(|l| l.strong_count() == 0), "cycle {k}: every layout its pages kept freed");
+            let held = crate::heap::held();
+            seen.push(held);
+            let base = *base.get_or_insert(held);
+            // A page's kept graph is about 256 KiB: what the app itself
+            // grows by a cycle (its entities, maps' room) is well under it.
+            assert!(held - base < (k as isize + 1) * 64 * 1024, "cycle {k}: the heap {held} past the first cycle's {base}");
+            drop(open_page(cx, &pg, BLOCKS));
+        }
+        eprintln!("B-CYCLES: the heap after each cycle {seen:?}; the window's peak {}", w.peak());
+        assert!(w.peak() <= WINDOW_PEAK, "the window's peak");
+    });
+}
+
+/// [`page_text::block`] is glibc's block: 8 bytes of header, 16-byte
+/// steps, 32 at least.
+#[test]
+fn b_the_allocators_block() {
+    assert_eq!(page_text::block(0), 0);
+    assert_eq!(page_text::block(1), 32);
+    assert_eq!(page_text::block(24), 32);
+    assert_eq!(page_text::block(25), 48);
+    assert_eq!(page_text::block(40), 48);
+    assert_eq!(page_text::block(41), 64);
+}

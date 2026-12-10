@@ -51,6 +51,11 @@
 //! must cover a surface's text (a chart, a button, a field, a grab, an
 //! overlay) is painted after it, outside its layer, as before.
 //!
+//! **Kept text** (R3 optimisation step B, [`crate::page_text`]): a block's
+//! plain rows keep their line layouts, the page's own, so a fresh layout of
+//! rows unchanged (the kept page shown again, another block's update)
+//! doesn't shape them again.
+//!
 //! Every view counts its renders and its visits ([`Gate`]); the port times
 //! its own work and its views' ([`PortSample`]).
 
@@ -59,6 +64,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::component::input::{Input, InputState};
@@ -67,6 +73,7 @@ use gpui_kit::*;
 
 use crate::fonts::TextPx as _;
 use crate::motion::Motion;
+use crate::page_text::{self, PageText, WindowText};
 
 /// Blocks on a page at its cap (SPEC §1.8).
 pub(crate) const BLOCKS: usize = 24;
@@ -289,6 +296,10 @@ pub(crate) struct Gate {
     /// header and its rows) are one text element ([`BlockLines`]). Off: a
     /// div and a text element a row ([`line`]), as step A (C's A/B).
     pub(crate) one_text: Cell<bool>,
+    /// On (the page's way; R3 optimisation step B): a block's plain rows
+    /// keep their line layouts ([`crate::page_text`]). Off: shaped in every
+    /// layout, as step C (B's A/B).
+    pub(crate) retain: Cell<bool>,
     /// A [`OneLayer`] is being painted: its lines paint into it.
     painting_one: Cell<bool>,
     /// Tests: the charts painted in a layer.
@@ -338,6 +349,7 @@ impl Gate {
             layered: Cell::new(true),
             one_layer: Cell::new(true),
             one_text: Cell::new(true),
+            retain: Cell::new(true),
             painting_one: Cell::new(false),
             #[cfg(test)]
             chart_layers: Cell::new(0),
@@ -561,10 +573,17 @@ const ROW_H: f32 = 14.;
 
 /// `rows` as `el`'s children, each a row [`ROW_H`] tall, its text 12 px
 /// and not wrapped: one text element ([`BlockLines`]: step C,
-/// [`Gate::one_text`]), or a div and a text element a row ([`line`]).
-fn with_rows(el: Stateful<Div>, gate: &Rc<Gate>, rows: Vec<SharedString>) -> Stateful<Div> {
+/// [`Gate::one_text`]; its plain rows kept in `kept`, block `b`'s: step B),
+/// or a div and a text element a row ([`line`]).
+fn with_rows(el: Stateful<Div>, gate: &Rc<Gate>, kept: Option<(&Rc<PageText>, usize)>, rows: Vec<SharedString>) -> Stateful<Div> {
     if gate.one_text.get() {
-        el.child(div().flex().flex_col().text_px(12.).whitespace_nowrap().child(BlockLines { rows, row_h: px(ROW_H), gate: gate.clone() }))
+        let kept = kept.map(|(t, b)| (t.clone(), b));
+        el.child(div().flex().flex_col().text_px(12.).whitespace_nowrap().child(BlockLines {
+            rows,
+            row_h: px(ROW_H),
+            gate: gate.clone(),
+            kept,
+        }))
     } else {
         el.children(rows.into_iter().map(|s| line(gate, s)))
     }
@@ -587,28 +606,55 @@ fn with_rows(el: Stateful<Div>, gate: &Rc<Gate>, rows: Vec<SharedString>) -> Sta
 ///   one run, its font size, its line height snapped, no wrap and no
 ///   truncation, by `WindowTextSystem::shape_text` (the same line-layout
 ///   cache), in the draw that lays the block out. Rows don't wrap: their
-///   text style is `nowrap` ([`with_rows`]). Nothing is kept between
-///   frames: a row unchanged is shaped again from GPUI's cache, where
+///   text style is `nowrap` ([`with_rows`]). Step C kept nothing between
+///   frames: a row unchanged was shaped again from GPUI's cache, where
 ///   GPUI's element took its last frame's measurement over.
+/// - **Kept** (step B, [`Gate::retain`], `kept`: its page's text and its
+///   block): a plain row of one line, its block's text aligned left in a
+///   one-layer surface ([`Gate::one_layer`]), is laid out by
+///   `WindowTextSystem::layout_line` (the line `shape_text` would lay out:
+///   the same key in GPUI's cache) and its layout kept by its page
+///   ([`crate::page_text`]); the next layout of the same text under the
+///   same style takes it from there. Any other row is shaped as step C
+///   shapes it, and a block whose rows aren't plain keeps none.
 /// - **Painted** as [`LayerText`] paints a line: a row of one plain line
 ///   into the surface's one layer ([`glyphs_in_layer`]); any other GPUI's
 ///   way, each of its lines' background then its glyphs, the next line
 ///   under the last (`TextLayout::paint_lines`), aligned in the row's
-///   width (a text's node's width: its div's).
+///   width (a text's node's width: its div's). A kept row painted outside a
+///   one layer is shaped then and painted GPUI's way.
 /// - **Nothing else**: no hitbox, listener, focus or accessibility node.
 ///   The rows had none (plain divs; `SharedString`'s element has no id).
 pub(crate) struct BlockLines {
     rows: Vec<SharedString>,
     row_h: Pixels,
     gate: Rc<Gate>,
+    kept: Option<(Rc<PageText>, usize)>,
 }
 
-/// [`BlockLines`]' layout: each row's node and its shaped lines; their
-/// line height; the colour of a plain row (none: not plain).
+/// A row's lines: shaped ([`WindowTextSystem::shape_text`]), or one line
+/// laid out (kept, or shaped and refused: [`crate::page_text`]).
+pub(crate) enum Line {
+    Shaped(Vec<WrappedLine>),
+    Laid(SharedString, Arc<LineLayout>),
+}
+
+/// [`BlockLines`]' layout: each row's node and its lines; their line
+/// height; the colour of a plain row (none: not plain); the font size and
+/// the run a row is shaped with.
 pub(crate) struct Rows {
-    rows: Vec<(LayoutId, Vec<WrappedLine>)>,
+    rows: Vec<(LayoutId, Line)>,
     line_height: Pixels,
     plain: Option<Hsla>,
+    size: Pixels,
+    run: TextRun,
+}
+
+impl Rows {
+    /// The run of a row of `len` bytes.
+    fn run(&self, len: usize) -> TextRun {
+        TextRun { len, ..self.run.clone() }
+    }
 }
 
 impl Element for BlockLines {
@@ -637,24 +683,69 @@ impl Element for BlockLines {
         let plain = (style.underline.is_none() && style.strikethrough.is_none() && style.background_color.is_none()).then_some(style.color);
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.pixel_snap(style.line_height.to_pixels(font_size.into(), window.rem_size()));
+        let run = style.to_run(0);
         let row = Style { size: Size { width: Length::Auto, height: self.row_h.into() }, ..Style::default() };
+        // Kept (step B): the page's text, its block, the rows' key but
+        // their text; none where the block's rows can't be kept (and what
+        // it kept released).
+        let keeps = self.gate.retain.get() && plain.is_some() && self.gate.one_layer.get() && style.text_align == TextAlign::Left;
+        if let Some((t, b)) = &self.kept
+            && !keeps
+        {
+            t.release_block(*b);
+        }
+        let key = self.kept.as_ref().filter(|_| keeps).map(|(t, b)| {
+            let key = page_text::Style {
+                font: style.font(),
+                size: font_size,
+                generation: crate::fonts::generation(cx),
+                scale: window.scale_factor(),
+            };
+            (t, *b, key)
+        });
+        let shape = |s: &SharedString, window: &mut Window| match window.text_system().shape_text(
+            s.clone(),
+            font_size,
+            &[TextRun { len: s.len(), ..run.clone() }],
+            None,
+            None,
+        ) {
+            Ok(lines) => lines.into_iter().collect(),
+            Err(e) => {
+                log::warn!(target: "synaps_desktop::page", "a page row's text: {e}");
+                Vec::new()
+            }
+        };
         let rows: Vec<_> = self
             .rows
             .iter()
-            .map(|s| {
-                let lines = match window.text_system().shape_text(s.clone(), font_size, &[style.to_run(s.len())], None, None) {
-                    Ok(lines) => lines.into_iter().collect(),
-                    Err(e) => {
-                        log::warn!(target: "synaps_desktop::page", "a page row's text: {e}");
-                        Vec::new()
+            .enumerate()
+            .map(|(r, s)| {
+                let line = match &key {
+                    Some((t, b, key)) if !s.contains('\n') => match t.get(*b, r, key, s) {
+                        Some(l) => Line::Laid(s.clone(), l),
+                        None => {
+                            let l =
+                                window.text_system().layout_line(s.clone(), font_size, &[TextRun { len: s.len(), ..run.clone() }], None);
+                            t.put(*b, r, self.rows.len(), key, s.clone(), l.clone());
+                            Line::Laid(s.clone(), l)
+                        }
+                    },
+                    Some((t, b, _)) => {
+                        t.forget(*b, r);
+                        Line::Shaped(shape(s, window))
                     }
+                    None => Line::Shaped(shape(s, window)),
                 };
-                (window.request_layout(row.clone(), None, cx), lines)
+                (window.request_layout(row.clone(), None, cx), line)
             })
             .collect();
+        if let Some((t, b, _)) = &key {
+            t.trim(*b, self.rows.len());
+        }
         let column = Style { display: Display::Flex, flex_direction: FlexDirection::Column, ..Style::default() };
         let id = window.request_layout(column, rows.iter().map(|(id, _)| *id), cx);
-        (id, Rows { rows, line_height, plain })
+        (id, Rows { rows, line_height, plain, size: font_size, run })
     }
 
     fn prepaint(
@@ -681,11 +772,18 @@ impl Element for BlockLines {
     ) {
         let g = &self.gate;
         let line_height = rows.line_height;
-        for ((_, lines), row) in rows.rows.iter().zip(at.iter()) {
+        for ((_, line), row) in rows.rows.iter().zip(at.iter()) {
+            let one = match line {
+                Line::Shaped(lines) => match lines.as_slice() {
+                    [line] if line.wrap_boundaries.is_empty() => Some(&line.unwrapped_layout),
+                    _ => None,
+                },
+                Line::Laid(_, layout) => Some(layout),
+            };
             if g.painting_one.get()
                 && let Some(color) = rows.plain
-                && let [line] = lines.as_slice()
-                && glyphs_in_layer(line, row.origin, line_height, color, g, window, cx)
+                && let Some(layout) = one
+                && glyphs_in_layer(layout, row.origin, line_height, color, g, window, cx)
             {
                 #[cfg(test)]
                 g.text_in_layer.set(g.text_in_layer.get() + 1);
@@ -693,18 +791,34 @@ impl Element for BlockLines {
             }
             #[cfg(test)]
             g.text_own_layer.set(g.text_own_layer.get() + 1);
-            let align = Window::text_style(window).text_align;
-            let mut origin = row.origin;
-            for line in lines {
-                if let Err(e) = line.paint_background(origin, line_height, align, Some(*row), window, cx) {
-                    log::warn!(target: "synaps_desktop::page", "a page row's background: {e}");
+            match line {
+                Line::Shaped(lines) => paint_lines(lines, *row, line_height, window, cx),
+                // A kept row outside a one-layer surface: shaped now, and
+                // painted GPUI's way.
+                Line::Laid(text, _) => {
+                    match window.text_system().shape_text(text.clone(), rows.size, &[rows.run(text.len())], None, None) {
+                        Ok(lines) => paint_lines(&lines, *row, line_height, window, cx),
+                        Err(e) => log::warn!(target: "synaps_desktop::page", "a page row's text: {e}"),
+                    }
                 }
-                if let Err(e) = line.paint(origin, line_height, align, Some(*row), window, cx) {
-                    log::warn!(target: "synaps_desktop::page", "a page row's text: {e}");
-                }
-                origin.y += line.size(line_height).height;
             }
         }
+    }
+}
+
+/// A row's lines painted GPUI's way: each line's background then its
+/// glyphs, the next line under the last, aligned in the row's width.
+fn paint_lines(lines: &[WrappedLine], row: Bounds<Pixels>, line_height: Pixels, window: &mut Window, cx: &mut App) {
+    let align = Window::text_style(window).text_align;
+    let mut origin = row.origin;
+    for line in lines {
+        if let Err(e) = line.paint_background(origin, line_height, align, Some(row), window, cx) {
+            log::warn!(target: "synaps_desktop::page", "a page row's background: {e}");
+        }
+        if let Err(e) = line.paint(origin, line_height, align, Some(row), window, cx) {
+            log::warn!(target: "synaps_desktop::page", "a page row's text: {e}");
+        }
+        origin.y += line.size(line_height).height;
     }
 }
 
@@ -899,12 +1013,14 @@ const ODD_LINE_HEIGHTS: [(f32, f32); 8] =
 #[cfg(test)]
 pub(crate) struct LinesProbe {
     pub(crate) gate: Rc<Gate>,
+    /// Step B: each case's rows kept here, a block a case (none: as C).
+    pub(crate) kept: Option<Rc<PageText>>,
 }
 
 #[cfg(test)]
 impl LinesProbe {
     pub(crate) fn new(window: &mut Window) -> Self {
-        LinesProbe { gate: Rc::new(Gate::new(Rc::new(Motion::default()), window.window_handle().window_id())) }
+        LinesProbe { gate: Rc::new(Gate::new(Rc::new(Motion::default()), window.window_handle().window_id())), kept: None }
     }
 }
 
@@ -918,10 +1034,17 @@ impl Render for LinesProbe {
         // element (step C's way), or a div and a text element a row (step
         // A's, [`line`]'s).
         let one = g.one_text.get();
+        let case = Cell::new(0);
         let sized = |d: Div, size: f32, rows: &[&str]| {
             let texts: Vec<SharedString> = rows.iter().map(|s| SharedString::from(s.to_string())).collect();
+            let kept = self.kept.clone().map(|t| (t, case.replace(case.get() + 1)));
             if one {
-                d.flex().flex_col().text_px(size).whitespace_nowrap().child(BlockLines { rows: texts, row_h: px(28.), gate: g.clone() })
+                d.flex().flex_col().text_px(size).whitespace_nowrap().child(BlockLines {
+                    rows: texts,
+                    row_h: px(28.),
+                    gate: g.clone(),
+                    kept,
+                })
             } else {
                 d.flex().flex_col().children(texts.into_iter().map(|s| div().h(px(28.)).text_px(size).whitespace_nowrap().child(t(&s))))
             }
@@ -956,13 +1079,63 @@ impl Render for LinesProbe {
     }
 }
 
+/// Tests (step B): blocks of rows, each a [`BlockLines`] kept in `kept`
+/// (block `b` the `b`th), all in one one-layer surface under `styled`'s
+/// style (12 px, not wrapped, then the test's); `text`'s draw begun as the
+/// window's root begins one ([`WindowText::tick`]).
+#[cfg(test)]
+pub(crate) struct TextProbe {
+    pub(crate) gate: Rc<Gate>,
+    pub(crate) text: Option<Rc<WindowText>>,
+    pub(crate) kept: Option<Rc<PageText>>,
+    pub(crate) blocks: Vec<Vec<SharedString>>,
+    pub(crate) row_h: f32,
+    pub(crate) styled: Rc<dyn Fn(Div) -> Div>,
+}
+
+#[cfg(test)]
+impl TextProbe {
+    pub(crate) fn new(window: &mut Window, text: &Rc<WindowText>, blocks: Vec<Vec<SharedString>>) -> Self {
+        TextProbe {
+            gate: Rc::new(Gate::new(Rc::new(Motion::default()), window.window_handle().window_id())),
+            text: Some(text.clone()),
+            kept: Some(PageText::new(text, blocks.len())),
+            blocks,
+            row_h: ROW_H,
+            styled: Rc::new(|d| d),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Render for TextProbe {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(t) = &self.text {
+            t.tick(crate::fonts::generation(cx), window.scale_factor());
+        }
+        let g = &self.gate;
+        let surface = (self.styled)(div().flex().flex_col().bg(fill_of(Surface::Grid)).text_px(12.).whitespace_nowrap()).children(
+            self.blocks.iter().enumerate().map(|(b, rows)| {
+                div().flex().flex_col().child(BlockLines {
+                    rows: rows.clone(),
+                    row_h: px(self.row_h),
+                    gate: g.clone(),
+                    kept: self.kept.clone().map(|t| (t, b)),
+                })
+            }),
+        );
+        div().size_full().child(OneLayer::new(surface, g))
+    }
+}
+
 /// A text element's line painted into the layer being painted
 /// ([`glyphs_in_layer`]): false, nothing painted, for text of more than
 /// one line.
 fn paint_in_layer(layout: &TextLayout, color: Hsla, g: &Gate, window: &mut Window, cx: &mut App) -> bool {
     let lines = layout.line_layouts();
     let [wrapped] = lines.as_slice() else { return false };
-    glyphs_in_layer(wrapped, layout.bounds().origin, layout.line_height(), color, g, window, cx)
+    wrapped.wrap_boundaries.is_empty()
+        && glyphs_in_layer(&wrapped.unwrapped_layout, layout.bounds().origin, layout.line_height(), color, g, window, cx)
 }
 
 /// Paints a line as GPUI's `paint_line` does (gpui-pre 0.3.15
@@ -971,12 +1144,12 @@ fn paint_in_layer(layout: &TextLayout, color: Hsla, g: &Gate, window: &mut Windo
 /// offset summed in the same order), in `color` (a plain line's one run's),
 /// culled to the same clip; an emoji by `Window::paint_emoji`, any other
 /// glyph by `Window::paint_glyph`. Plain lines only (no underline,
-/// strikethrough or background: [`LayerText`], [`BlockLines`]): false,
-/// nothing painted, for an alignment but the left (read where GPUI's text
-/// reads it, at paint) or a wrap in it, which GPUI paints in their own
-/// layer.
+/// strikethrough or background: [`LayerText`], [`BlockLines`]) and
+/// unwrapped (its callers see to it: a wrap GPUI paints in its own layer):
+/// false, nothing painted, for an alignment but the left (read where GPUI's
+/// text reads it, at paint).
 fn glyphs_in_layer(
-    wrapped: &WrappedLineLayout,
+    l: &LineLayout,
     origin: Point<Pixels>,
     line_height: Pixels,
     color: Hsla,
@@ -987,10 +1160,6 @@ fn glyphs_in_layer(
     if Window::text_style(window).text_align != TextAlign::Left {
         return false;
     }
-    if !wrapped.wrap_boundaries.is_empty() {
-        return false;
-    }
-    let l = &wrapped.unwrapped_layout;
     let padding_top = (line_height - l.ascent - l.descent) / 2.;
     let baseline = point(px(0.), padding_top + l.ascent);
     let clip = window.content_mask().bounds;
@@ -1071,6 +1240,9 @@ pub(crate) struct Page {
     /// it is focused.
     pub(crate) focus: FocusHandle,
     pub(crate) slot: Rc<Slot>,
+    /// Its kept text (step B, [`crate::page_text`]): this incarnation's,
+    /// its blocks' rows; released as it closes.
+    pub(crate) text: Rc<PageText>,
 }
 
 /// The page's key context (§6.9: the prompt's keys stop here).
@@ -1082,9 +1254,11 @@ pub(crate) const PAGE_CTX: &str = "AgentPage";
 const PAGE_TABS: isize = 1 << 20;
 
 impl Page {
-    /// A stand-in page of `blocks` blocks (at most [`BLOCKS`]).
-    pub(crate) fn make(fx: Rc<Motion>, blocks: usize, window: &mut Window, cx: &mut App) -> Entity<Page> {
+    /// A stand-in page of `blocks` blocks (at most [`BLOCKS`]), its kept
+    /// text its window's (`text`: the window's pages' sum and envelope).
+    pub(crate) fn make(fx: Rc<Motion>, text: &Rc<WindowText>, blocks: usize, window: &mut Window, cx: &mut App) -> Entity<Page> {
         let gate = Rc::new(Gate::new(fx, window.window_handle().window_id()));
+        let text = PageText::new(text, blocks.min(BLOCKS));
         // The head's button first in the page's Tab order (its group, [`body`]),
         // though the head is drawn after the grid.
         let head = cx.new(|cx| Head { gate: gate.clone(), line: 0, button: cx.focus_handle().tab_stop(true).tab_index(-1) });
@@ -1093,6 +1267,7 @@ impl Page {
                 let field = (i == 0).then(|| cx.new(|cx| InputState::new(window, cx)));
                 cx.new(|cx| Block {
                     gate: gate.clone(),
+                    text: text.clone(),
                     i,
                     value: 0,
                     button: cx.focus_handle().tab_stop(true),
@@ -1117,6 +1292,7 @@ impl Page {
             geometry,
             focus: cx.focus_handle().tab_index(PAGE_TABS),
             slot: Rc::default(),
+            text,
         })
     }
 
@@ -1214,6 +1390,13 @@ fn body(p: &Page, cached: bool, cx: &App) -> Stateful<Div> {
         .children(blocks)
         .child(head)
         .child(dock)
+}
+
+/// Tests: the page's three views drawn in place, uncached (B's window of
+/// many pages).
+#[cfg(test)]
+pub(crate) fn drawn_in_place(page: &Entity<Page>, cx: &App) -> AnyElement {
+    body(page.read(cx), false, cx).into_any_element()
 }
 
 /// The page in its pane, in the app's view: its slot (where the pane was
@@ -1506,6 +1689,8 @@ impl Render for Grid {
 /// 0's field, scroll and grab.
 pub(crate) struct Block {
     gate: Rc<Gate>,
+    /// Its page's kept text (step B): its rows', as block `i`.
+    text: Rc<PageText>,
     i: usize,
     /// Its value (I1: a value lands).
     pub(crate) value: u64,
@@ -1520,9 +1705,7 @@ impl Render for Block {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let (g, i, v) = (self.gate.clone(), self.i, self.value);
         g.rendered(Which::Block(i));
-        let rows = std::iter::once(SharedString::from(format!("BLOCK {i:02} · v{v}")))
-            .chain((0..ROWS).map(|r| SharedString::from(format!("{r:02} {:>6} {:>4}", (v + 1) * 7919 % 99991 + r as u64, i * r))))
-            .collect();
+        let rows = rows_of(i, v);
         let body = listen(div().id(("page-body", i)).debug_selector(move || format!("page-body {i}")), Surface::Block(i), &g)
             .absolute()
             .inset_0()
@@ -1530,7 +1713,7 @@ impl Render for Block {
             .flex()
             .flex_col()
             .p(px(4.));
-        let body = with_rows(body, &g, rows);
+        let body = with_rows(body, &g, Some((&self.text, i)), rows);
         // Its fill and its lines: one layer. The chart (over its last row),
         // the button and block 0's field, scroll pane and grab are painted
         // after it, outside it.
@@ -1602,6 +1785,13 @@ impl Render for Block {
             // The last block's grab: where I8's captured drag begins.
             .when(i + 1 == BLOCKS, |d| d.child(grab(&g, i)))
     }
+}
+
+/// Block `i`'s rows at value `v`: its header, then [`ROWS`] rows.
+pub(crate) fn rows_of(i: usize, v: u64) -> Vec<SharedString> {
+    std::iter::once(SharedString::from(format!("BLOCK {i:02} · v{v}")))
+        .chain((0..ROWS).map(|r| SharedString::from(format!("{r:02} {:>6} {:>4}", (v + 1) * 7919 % 99991 + r as u64, i * r))))
+        .collect()
 }
 
 /// Block `i`'s grab (block 0's, the last block's): a press on it captures

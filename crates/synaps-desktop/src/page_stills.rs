@@ -577,7 +577,10 @@ fn case(
 /// outside any one layer): the same picture and pixels with the probe's one
 /// layer on and off, each with its cases drawn as step C's one text
 /// element ([`pages::BlockLines`]: all but the wrapped one) and as a text
-/// element a row; its emoji drawn as images every way, the clipped
+/// element a row, and as one text element its rows kept (step B,
+/// [`crate::page_text`]: drawn twice, the second from what it kept; the
+/// line outside the one layer shaped again and painted GPUI's way); its
+/// emoji drawn as images every way, the clipped
 /// line's glyphs past its box left unpainted (as GPUI leaves them), and the
 /// marks moved (so a glyph's own vertical offset is in the picture).
 #[test]
@@ -604,20 +607,35 @@ fn step_a_lines_draw_what_gpuis_did() {
         .expect("the window");
     assert!(moved > 0, "a mark the shaper moves up or down: {:?}", pages::MARKS);
     let mut got = Vec::new();
-    for (one, text) in [(true, true), (true, false), (false, true), (false, false)] {
+    let kept = crate::page_text::PageText::new(&crate::page_text::WindowText::new(), 32);
+    for (one, text, keep) in [(true, true, false), (true, false, false), (false, true, false), (false, false, false), (true, true, true)] {
         let culled = gate.glyphs_culled.get();
         let (base, inl, blocks) = (gate.base_layers.get(), gate.text_in_layer.get(), gate.block_texts.get());
         gate.one_layer.set(one);
         gate.one_text.set(text);
-        probe.update(&mut cx, |_, cx| cx.notify());
+        probe.update(&mut cx, |p, cx| {
+            p.kept = keep.then(|| kept.clone());
+            cx.notify();
+        });
         cx.run_until_parked();
         for _ in 0..3 {
             cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
             cx.run_until_parked();
         }
-        let s = shot(&mut cx, w, &last, &format!("lines-one-{one}-text-{text}"));
+        if keep {
+            // Drawn again, fresh: from what it kept.
+            let c0 = kept.counts();
+            probe.update(&mut cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+            cx.run_until_parked();
+            let c = kept.counts().since(&c0);
+            assert!(c.hits > 10 && c.misses == 0, "kept: the rows taken, none shaped: {c:?}");
+        }
+        let s = shot(&mut cx, w, &last, &format!("lines-one-{one}-text-{text}-kept-{keep}"));
         let blocks = gate.block_texts.get() - blocks;
         assert!(if text { blocks > 0 } else { blocks == 0 }, "one layer {one}, one text {text}: {blocks} cases as one text element");
+        assert_eq!(kept.rows() > 0, keep, "kept {keep}: {} rows kept", kept.rows());
         let (base, inl) = (gate.base_layers.get() - base, gate.text_in_layer.get() - inl);
         assert!(if one { base > 0 && inl > 0 } else { base == 0 && inl == 0 }, "one layer {one}: {base} one layers, {inl} lines in one");
         let culled = gate.glyphs_culled.get() - culled;
@@ -751,4 +769,138 @@ fn a_layered_chart_draws_the_same_picture_and_pixels() {
     case(&mut cx, w, &view, &page, &last, "palette");
     let (n, nview, npage) = open(&mut cx, 1000., 700.);
     case(&mut cx, n, &nview, &npage, &last, "narrow");
+}
+
+/// Step B ([`crate::page_text`]): the kept page shown again (Usage between,
+/// its frames) draws from what it kept, and what it draws is what the page
+/// draws with B off (every row shaped by the platform again): the same
+/// picture and pixels. (Its first show isn't the reference: Usage's tab,
+/// opened between, is in the window's chrome from then on.)
+#[test]
+fn b_the_kept_page_shown_again_draws_what_it_did() {
+    let last = Arc::new(Mutex::new(Vec::new()));
+    let mut cx = app(last.clone());
+    init(&mut cx);
+    let (w, view, page) = open(&mut cx, 1440., 900.);
+    let text = cx.update(|cx| page.read(cx).text.clone());
+    assert_eq!(text.rows(), BLOCKS * (pages::ROWS + 1), "every block row kept");
+    let first = shot(&mut cx, w, &last, "b-first");
+    let glyphs = first.0.count("glyph");
+    cx.update(|cx| view.update(cx, |v, cx| v.open_view(Kind::Usage, cx)));
+    cx.run_until_parked();
+    settle(&mut cx, w, &view);
+    assert_eq!(cx.update(|cx| view.read(cx).model.tabs.view()), Some(Kind::Usage), "Usage on screen");
+    for _ in 0..6 {
+        view.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        settle(&mut cx, w, &view);
+    }
+    let c0 = text.counts();
+    cx.update_window(w, |_, win, cx| view.update(cx, |v, cx| v.open_page(BLOCKS, win, cx))).expect("the window");
+    cx.run_until_parked();
+    settle(&mut cx, w, &view);
+    let c = text.counts().since(&c0);
+    assert!(c.hits >= (BLOCKS * (pages::ROWS + 1)) as u64 && c.misses == 0, "shown again from what it kept: {c:?}");
+    let again = shot(&mut cx, w, &last, "b-again");
+    let (gate, grid) = cx.update(|cx| (page.read(cx).gate.clone(), page.read(cx).grid.clone()));
+    gate.retain.set(false);
+    grid.update(&mut cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    settle(&mut cx, w, &view);
+    assert_eq!(text.rows(), 0, "B off: nothing kept");
+    let off = shot(&mut cx, w, &last, "b-off");
+    assert!(again.0 == off.0, "the kept page draws what B off draws: {}", again.0.diff(&off.0));
+    assert_eq!(pixels_apart(&again.1, &off.1), (0, 0), "and the same pixels");
+    assert!(again.0.count("glyph") >= glyphs, "the page's text drawn again");
+    eprintln!("PAGE-STILL b: shown again {c:?}; {glyphs} glyphs at the first show, {} again", again.0.count("glyph"));
+}
+
+/// Rows the platform shapes hardest (fallback fonts: CJK, Arabic, emoji
+/// with modifiers and flags, stacked marks, ligatures, a long row), kept
+/// (step B) and drawn again from what was kept, recoloured from what was
+/// kept: the same picture and pixels as with nothing kept; and what was
+/// kept charged at least what it held on the heap.
+#[test]
+fn b_hard_text_kept_draws_what_it_did_and_its_charge_covers_it() {
+    let last = Arc::new(Mutex::new(Vec::new()));
+    let mut cx = app(last.clone());
+    init(&mut cx);
+    crate::heap::mine();
+    let hard: Vec<SharedString> = [
+        "日本語のテキストと漢字の行、全角。".to_string(),
+        "مرحبا بالعالم — نص عربي متصل".to_string(),
+        "emoji \u{1F600}\u{1F389}\u{1F44D}\u{1F3FD} flags \u{1F1EF}\u{1F1F5}\u{1F1EB}\u{1F1F7}".to_string(),
+        "Z\u{0351}\u{0352}\u{0357}a\u{0353}\u{0354}l\u{0355}g\u{0356}o stacked marks".to_string(),
+        "ffi ffl fi fl ligatures office affluent".to_string(),
+        "한국어 문장과 ไทย ภาษา และ हिन्दी पाठ".to_string(),
+        format!("long {}", "the quick brown fox jumps over the lazy dog ".repeat(14)),
+    ]
+    .into_iter()
+    .map(SharedString::from)
+    .collect();
+    let blocks: Vec<Vec<SharedString>> = (0..4).map(|_| hard.clone()).collect();
+    let wt = crate::page_text::WindowText::new();
+    let (w, probe) = cx.update(|cx| {
+        let bounds = Bounds { origin: Default::default(), size: size(px(900.), px(700.)) };
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        let w = cx.open_window(options, |window, cx| cx.new(|_| pages::TextProbe::new(window, &wt, blocks))).expect("a window");
+        let probe = w.update(cx, |_, _, cx| cx.entity()).expect("the probe");
+        (AnyWindowHandle::from(w), probe)
+    });
+    let frames = |cx: &mut HeadlessAppContext, n: usize| {
+        for _ in 0..n {
+            probe.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+            cx.run_until_parked();
+        }
+    };
+    frames(&mut cx, 2);
+    let (kept, gate) = cx.update(|cx| (probe.read(cx).kept.clone().expect("kept"), probe.read(cx).gate.clone()));
+    let c = kept.counts();
+    assert!(kept.rows() > 0, "kept: {c:?}");
+    let shown = shot(&mut cx, w, &last, "b-hard-kept");
+    let red = gpui_kit::hsla(0., 0.8, 0.6, 1.);
+    probe.update(&mut cx, |p, cx| {
+        p.styled = std::rc::Rc::new(move |d| gpui_kit::Styled::text_color(d, red));
+        cx.notify();
+    });
+    let c0 = kept.counts();
+    frames(&mut cx, 1);
+    let rc = kept.counts().since(&c0);
+    assert_eq!(rc.misses, 0, "recoloured from what it kept: {rc:?}");
+    let red_kept = shot(&mut cx, w, &last, "b-hard-red-kept");
+    gate.retain.set(false);
+    frames(&mut cx, 2);
+    let red_off = shot(&mut cx, w, &last, "b-hard-red-off");
+    probe.update(&mut cx, |p, cx| {
+        p.styled = std::rc::Rc::new(|d| d);
+        cx.notify();
+    });
+    frames(&mut cx, 2);
+    let off = shot(&mut cx, w, &last, "b-hard-off");
+    assert!(shown.0 == off.0, "kept and not: the same picture: {}", shown.0.diff(&off.0));
+    assert_eq!(pixels_apart(&shown.1, &off.1), (0, 0), "and pixels");
+    assert!(red_kept.0 == red_off.0, "recoloured, kept and not: the same picture: {}", red_kept.0.diff(&red_off.0));
+    assert_eq!(pixels_apart(&red_kept.1, &red_off.1), (0, 0), "and pixels");
+    assert!(red_kept.0 != shown.0, "the colour is seen");
+    // The charge against the heap: kept again; the probe then drawing no
+    // rows (so GPUI's cache lets go of its own and nothing is kept again),
+    // released and let go of.
+    gate.retain.set(true);
+    frames(&mut cx, 3);
+    probe.update(&mut cx, |p, _| p.blocks = Vec::new());
+    frames(&mut cx, 3);
+    let (rows, charged) = (kept.rows(), kept.live());
+    let before = crate::heap::held();
+    kept.release_all();
+    frames(&mut cx, crate::page_text::TURNOVER as usize + 2);
+    let freed = before - crate::heap::held();
+    eprintln!(
+        "PAGE-STILL b-hard: {rows} rows (of {}), {c:?}; charged {charged}, the heap freed {freed}; charge / heap {:.2}",
+        4 * hard.len(),
+        charged as f64 / freed.max(1) as f64
+    );
+    assert_eq!((wt.live(), wt.retiring()), (0, 0), "let go of");
+    assert!(freed > 0 && freed as usize <= charged, "the charge covers the heap: {freed} of {charged}");
 }

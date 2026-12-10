@@ -1235,7 +1235,7 @@ impl AppView {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_page(&mut self, blocks: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.page.is_none() {
-            self.page = Some(crate::page::Page::make(self.fx.clone(), blocks, window, cx));
+            self.page = Some(crate::page::Page::make(self.fx.clone(), &self.page_text, blocks, window, cx));
         }
         self.open_view(Kind::Page, cx);
     }

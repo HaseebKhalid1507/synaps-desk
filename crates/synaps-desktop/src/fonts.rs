@@ -60,12 +60,29 @@ const FILES: [&[u8]; 4] = [
 ];
 
 /// Register the embedded faces (borrowed: the bytes stay in the binary).
+/// The app's only add to the font database ([`generation`]).
 pub fn register(cx: &mut App) {
-    if let Err(e) = cx.text_system().add_fonts(FILES.iter().map(|b| Cow::Borrowed(*b)).collect()) {
-        eprintln!("synaps-desktop: embedded fonts not loaded: {e}");
+    match cx.text_system().add_fonts(FILES.iter().map(|b| Cow::Borrowed(*b)).collect()) {
+        Ok(()) => cx.default_global::<Generation>().0 += 1,
+        Err(e) => eprintln!("synaps-desktop: embedded fonts not loaded: {e}"),
     }
     #[cfg(test)]
     cx.set_global(Registered);
+}
+
+/// The font database's generation, as GPUI's line cache keeps its own
+/// (`TextSystem::add_fonts` advances it on every add that succeeds; it
+/// isn't public): the app's adds counted ([`register`] is the only one,
+/// `page_text_tests` checks). Pages' kept text is keyed by it
+/// ([`crate::page_text`]).
+#[derive(Default)]
+struct Generation(usize);
+
+impl gpui_kit::Global for Generation {}
+
+/// [`Generation`]'s count (0: nothing added).
+pub(crate) fn generation(cx: &App) -> usize {
+    cx.try_global::<Generation>().map_or(0, |g| g.0)
 }
 
 /// Tests: [`register`] ran (the test platform's text system loads no font,

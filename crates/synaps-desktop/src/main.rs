@@ -114,6 +114,7 @@ mod pace;
 mod page;
 #[cfg(all(test, feature = "stills"))]
 mod page_stills;
+mod page_text;
 mod palette;
 mod palettes;
 mod pane;

@@ -77,6 +77,8 @@ mod motion_owner_tests;
 mod narrow_tests;
 #[path = "page_gate_tests.rs"]
 mod page_gate_tests;
+#[path = "page_text_tests.rs"]
+mod page_text_tests;
 #[path = "pane_cache_tests.rs"]
 mod pane_cache_tests;
 #[path = "rail_stats_tests.rs"]

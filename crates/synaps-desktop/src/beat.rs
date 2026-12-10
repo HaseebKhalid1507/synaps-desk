@@ -62,11 +62,11 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Measuring (tests, `--features measure`): a draw begins, before
         // any view under the root renders ([`crate::measure`]).
         #[cfg(all(test, feature = "measure"))]
-        crate::measure::began(_window);
+        crate::measure::began(window);
         // The kit's flag held to a pinned level's before anything of this
         // frame reads it: gpui-base's own reader may have written it.
         crate::motion::hold(cx);
@@ -96,6 +96,14 @@ impl Render for Shell {
         };
         let page = {
             let a = self.app.read(cx);
+            // The window's kept page text (step B, [`crate::page_text`]): its
+            // page on screen or not, then a draw begins (retiring rows let
+            // go of, hidden pages past four evicted, a font or scale change
+            // purged), before any page view lays its rows out.
+            if let Some(p) = &a.page {
+                p.read(cx).text.set_shown(a.visible_on_screen(crate::tabs::Kind::Page));
+            }
+            a.page_text.tick(crate::fonts::generation(cx), window.scale_factor());
             a.page.clone().map(|page| (page, a.page_key_context()))
         };
         let page = page.map(|(page, ctx)| crate::page::ports(&page, &crate::app::Keys(self.app.downgrade()), ctx, cx)).unwrap_or_default();
