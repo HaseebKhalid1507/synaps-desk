@@ -556,10 +556,6 @@ impl PageText {
     /// unless this page holds the allowance (then [`WINDOW_PEAK`]). The
     /// allowance is taken here if it is free and needed.
     fn admit(&self, n: usize) -> bool {
-        // Red: B keeps nothing (every row refused).
-        if n > 0 {
-            return false;
-        }
         let w = &self.window;
         if self.live.get() + n > PAGE_STEADY {
             return false;
