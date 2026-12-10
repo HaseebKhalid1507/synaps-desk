@@ -32,6 +32,33 @@ pub(crate) trait TextPx: Styled + Sized {
     }
 }
 
+/// Tests: a text size in rems (`rem` at the default 16 px rem never under
+/// [`size::FLOOR`]), for a test of what follows the window's rem.
+#[cfg(test)]
+pub(crate) fn text_rems<S: Styled>(s: S, rem: f32) -> S {
+    debug_assert!(rem * 16. >= size::FLOOR, "text under {} px: {rem} rem", size::FLOOR);
+    #[allow(clippy::disallowed_methods)]
+    s.text_size(gpui_kit::rems(rem))
+}
+
+/// Tests: a font's OpenType features and fallbacks set on `s` (no size).
+#[cfg(test)]
+pub(crate) fn font_features<S: Styled>(
+    mut s: S,
+    features: Option<gpui_kit::FontFeatures>,
+    fallbacks: Option<gpui_kit::FontFallbacks>,
+) -> S {
+    #[allow(clippy::disallowed_methods)]
+    let t = s.text_style();
+    if features.is_some() {
+        t.font_features = features;
+    }
+    if fallbacks.is_some() {
+        t.font_fallbacks = fallbacks;
+    }
+    s
+}
+
 impl<E: Styled> TextPx for E {}
 
 pub mod size {

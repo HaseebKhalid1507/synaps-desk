@@ -23,6 +23,7 @@ use super::keys_tests::press;
 use super::page_gate_tests::{Pg, app_frame, close, open_page, page_window, value};
 use super::settings_continuity_tests::Page as Win;
 use super::settle;
+use crate::fonts::{self, TextPx as _};
 use crate::motion::Motion;
 use crate::page::{self as pages, BLOCKS, ROWS, TextProbe};
 use crate::page_text::{self, Counts, HIDDEN, PAGE_PEAK, PAGE_STEADY, PageText, TURNOVER, WINDOW_PEAK, WINDOW_STEADY, WindowText};
@@ -487,9 +488,6 @@ fn restyle(cx: &mut TestAppContext, w: &WindowHandle<TextProbe>, e: &Entity<Text
 /// (colour, line height) misses none and is painted at once; a row's text
 /// misses that row; a decoration or an alignment releases the rows and
 /// shapes them GPUI's way, kept again when plain.
-// The cases set a size in rems and a font's features and fallbacks, which
-// the kit's `text_px` (12 px floor) doesn't: every size here is over 12 px.
-#[allow(clippy::disallowed_methods)]
 #[test]
 fn b_every_input_invalidates_or_is_painted_fresh() {
     shapes("b_every_input_invalidates_or_is_painted_fresh", |cx, _| {
@@ -506,24 +504,10 @@ fn b_every_input_invalidates_or_is_painted_fresh() {
             ("family", Rc::new(family("Hybrid Mono"))),
             ("weight", Rc::new(|d: Div| d.font_weight(FontWeight::BOLD))),
             ("style", Rc::new(|d: Div| d.italic())),
-            ("size", Rc::new(|d: Div| d.text_size(px(13.)))),
-            (
-                "features",
-                Rc::new(|d: Div| {
-                    let mut d = d;
-                    d.text_style().font_features = Some(FontFeatures(Arc::new(vec![("calt".into(), 0)])));
-                    d
-                }),
-            ),
-            (
-                "fallbacks",
-                Rc::new(|d: Div| {
-                    let mut d = d;
-                    d.text_style().font_fallbacks = Some(FontFallbacks::from_fonts(vec!["Hybrid Sans".into()]));
-                    d
-                }),
-            ),
-            ("rem", Rc::new(|d: Div| d.text_size(gpui_kit::rems(0.8)))),
+            ("size", Rc::new(|d: Div| d.text_px(13.))),
+            ("features", Rc::new(|d: Div| fonts::font_features(d, Some(FontFeatures(Arc::new(vec![("calt".into(), 0)]))), None))),
+            ("fallbacks", Rc::new(|d: Div| fonts::font_features(d, None, Some(FontFallbacks::from_fonts(vec!["Hybrid Sans".into()]))))),
+            ("rem", Rc::new(|d: Div| fonts::text_rems(d, 0.8))),
         ];
         for (what, f) in misses {
             let f2 = f.clone();
@@ -534,7 +518,7 @@ fn b_every_input_invalidates_or_is_painted_fresh() {
             restyle(cx, &w, &e, |d| d);
         }
         // The rem's size: the window's rem changed under the same style.
-        restyle(cx, &w, &e, |d| d.text_size(gpui_kit::rems(0.8)));
+        restyle(cx, &w, &e, |d| fonts::text_rems(d, 0.8));
         let c0 = t.counts();
         cx.update_window(w.into(), |_, window, _| window.set_rem_size(px(20.))).expect("the window");
         draw(cx, w.into());
