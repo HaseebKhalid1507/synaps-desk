@@ -801,6 +801,8 @@ fn b_the_kept_page_shown_again_draws_what_it_did() {
     settle(&mut cx, w, &view);
     let c = text.counts().since(&c0);
     assert!(c.hits >= (BLOCKS * (pages::ROWS + 1)) as u64 && c.misses == 0, "shown again from what it kept: {c:?}");
+    let (kept_rows, kept_bytes) = (text.rows(), text.live());
+    assert!(kept_bytes <= crate::page_text::PAGE_STEADY, "the page within its room: {kept_bytes}");
     let again = shot(&mut cx, w, &last, "b-again");
     let (gate, grid) = cx.update(|cx| (page.read(cx).gate.clone(), page.read(cx).grid.clone()));
     gate.retain.set(false);
@@ -812,7 +814,12 @@ fn b_the_kept_page_shown_again_draws_what_it_did() {
     assert!(again.0 == off.0, "the kept page draws what B off draws: {}", again.0.diff(&off.0));
     assert_eq!(pixels_apart(&again.1, &off.1), (0, 0), "and the same pixels");
     assert!(again.0.count("glyph") >= glyphs, "the page's text drawn again");
-    eprintln!("PAGE-STILL b: shown again {c:?}; {glyphs} glyphs at the first show, {} again", again.0.count("glyph"));
+    eprintln!(
+        "PAGE-STILL b: shown again {c:?}; {glyphs} glyphs at the first show, {} again; kept {} rows, {} bytes (the platform's fonts)",
+        again.0.count("glyph"),
+        kept_rows,
+        kept_bytes
+    );
 }
 
 /// Rows the platform shapes hardest (fallback fonts: CJK, Arabic, emoji

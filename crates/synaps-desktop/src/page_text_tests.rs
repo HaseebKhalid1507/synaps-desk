@@ -16,7 +16,8 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Context, DevicePixels, Div, Entity, Font, FontFallbacks, FontFeatures, FontId, FontMetrics,
     FontRun, FontWeight, GlyphId, Hsla, IntoElement, LineLayout, NoopTextSystem, ParentElement as _, Pixels, PlatformTextSystem, Render,
-    RenderGlyphParams, SharedString, Size, Styled as _, TestAppContext, TextRenderingMode, Window, WindowHandle, div, hsla, px,
+    RenderGlyphParams, ShapedGlyph, ShapedRun, SharedString, Size, Styled as _, TestAppContext, TextRenderingMode, Window, WindowHandle,
+    div, hsla, px,
 };
 
 use super::keys_tests::press;
@@ -865,6 +866,267 @@ fn b_cycles_return_to_baseline() {
         );
         assert!(on <= off + 64 * 1024, "B on grows the heap past B off: {on} vs {off}");
         assert!(w.peak() <= WINDOW_PEAK, "the window's peak");
+    });
+}
+
+// ── the envelope's arithmetic: page_text alone ─────────────────────────
+
+/// A row's layout with room for `glyphs` glyphs (its charge's size).
+fn fake(glyphs: usize) -> Arc<LineLayout> {
+    Arc::new(LineLayout { runs: vec![ShapedRun { font_id: FontId(0), glyphs: Vec::with_capacity(glyphs) }], ..Default::default() })
+}
+
+/// One key for every fake row.
+fn key() -> page_text::Style {
+    page_text::Style { font: gpui_kit::font(crate::fonts::SANS), size: px(12.), generation: 0, scale: 1. }
+}
+
+/// Glyphs' room that makes a row's charge about 8 KiB (48 of them are
+/// over a page's room).
+const G: usize = 320;
+
+/// Block 0 of `p` given `n` rows `tag`0.. (each a fresh layout the test
+/// holds in `held`, so a released one stays retiring until the turnover):
+/// how many were kept.
+fn fill(p: &PageText, tag: &str, n: usize, held: &mut Vec<Arc<LineLayout>>) -> usize {
+    (0..n)
+        .filter(|&r| {
+            let l = fake(G);
+            held.push(l.clone());
+            p.put(0, r, n, &key(), SharedString::from(format!("{tag}{r}")), l)
+        })
+        .count()
+}
+
+/// The charge is the row's whole graph, term by term
+/// (`docs/pages-retained-text.md`, "What is charged"): the layout in its
+/// `Arc`; its runs and glyphs at capacity; GPUI's cache key in its `Arc`
+/// (96 bytes) and its two map slots (80); the key's font runs when there
+/// are more than one (16 bytes a run); the text twice, ours and the key's,
+/// each in an `Arc`; every allocation at glibc's block.
+#[test]
+fn b_the_charge_is_the_row_s_whole_graph() {
+    use std::mem::size_of;
+    let b = page_text::block;
+    let arc = |n: usize| b(16 + n);
+    let run = |n: usize, cap: usize| {
+        let mut glyphs = Vec::with_capacity(cap);
+        glyphs.extend((0..n).map(|i| ShapedGlyph { id: GlyphId(1), position: Default::default(), index: i, is_emoji: false }));
+        ShapedRun { font_id: FontId(0), glyphs }
+    };
+    let one = LineLayout { runs: vec![run(5, 8)], len: 5, ..Default::default() };
+    assert_eq!(one.runs.capacity(), 1);
+    let want =
+        arc(size_of::<LineLayout>()) + b(size_of::<ShapedRun>()) + b(8 * size_of::<ShapedGlyph>()) + arc(96) + 80 + 2 * arc("hello".len());
+    assert_eq!(page_text::row_charge("hello", &one), want, "one run");
+    let mut runs = Vec::with_capacity(3);
+    runs.extend([run(3, 3), run(2, 4)]);
+    let two = LineLayout { runs, len: 5, ..Default::default() };
+    let want = arc(size_of::<LineLayout>())
+        + b(3 * size_of::<ShapedRun>())
+        + b(3 * size_of::<ShapedGlyph>())
+        + b(4 * size_of::<ShapedGlyph>())
+        + arc(96)
+        + b(2 * 16)
+        + 80
+        + 2 * arc("a much longer row's text".len());
+    assert_eq!(page_text::row_charge("a much longer row's text", &two), want, "two runs: the key's font runs");
+}
+
+/// A page's charge is its rows' and their containers': the containers are
+/// charged, and admitted with the row that grows them (a row that would
+/// take the page past its room with its container is refused).
+#[test]
+fn b_the_containers_are_charged_and_admitted() {
+    let w = WindowText::new();
+    let p = PageText::new(&w, 1);
+    p.set_shown(true);
+    let l = fake(G);
+    let row = page_text::row_charge("r0", &l);
+    assert!(p.put(0, 0, 1, &key(), "r0".into(), l));
+    let small = p.live();
+    assert!(small > row, "a container charged: {small} vs the row's {row}");
+    // A block of 5000 rows: its row container is 5000 slots, at least a
+    // pointer each.
+    let q = PageText::new(&w, 1);
+    q.set_shown(true);
+    assert!(q.put(0, 0, 5000, &key(), "r0".into(), fake(G)));
+    assert!(q.live() >= row + 5000 * 8, "the 5000-row container charged: {}", q.live());
+    // Near the page's room, a row whose container would take it past is
+    // refused: it never holds more than its room.
+    let z = PageText::new(&w, 1);
+    z.set_shown(true);
+    let mut held = Vec::new();
+    let mut r = 0;
+    while z.live() + 2 * row < PAGE_STEADY - 64 * 1024 {
+        let l = fake(G);
+        held.push(l.clone());
+        assert!(z.put(1, r, 40, &key(), format!("z{r}").into(), l));
+        r += 1;
+    }
+    let before = z.live();
+    let l = fake(G);
+    held.push(l.clone());
+    assert!(!z.put(2, 0, 9000, &key(), "big".into(), l), "the row and its 9000-slot container refused ({before} kept)");
+    assert!(z.live() <= PAGE_STEADY, "the page within its room: {}", z.live());
+}
+
+/// A page past its room keeps what fits and refuses the rest; replacing
+/// its text, it holds the window's allowance and may hold old and new up
+/// to 512 KiB; replacing it again while the old rows are still held, it is
+/// refused past 512 KiB; the allowance comes back once the old rows go.
+#[test]
+fn b_the_envelope_a_page_s_peak() {
+    let w = WindowText::new();
+    let x = PageText::new(&w, 1);
+    x.set_shown(true);
+    let mut held = Vec::new();
+    let a = fill(&x, "a", 48, &mut held);
+    assert!(a < 48 && x.live() <= PAGE_STEADY, "a page's room: {a} of 48 kept, {} bytes", x.live());
+    let b = fill(&x, "b", 48, &mut held);
+    assert_eq!(b, a, "the replacement kept as much (the allowance)");
+    assert!(w.token().is_some(), "the page holds the allowance");
+    // A draw on: the old rows, still held (here, by the test), stay charged.
+    w.tick(0, 1.);
+    assert!(x.retiring() > 0, "the old rows still held stay retiring for the turnover");
+    let c = fill(&x, "c", 48, &mut held);
+    eprintln!("B-PEAK: kept {a}, {b}, {c}; the page's peak {} (cap {PAGE_PEAK})", x.peak());
+    assert!(c < a, "refused past 512 KiB: {c} of {a}");
+    assert!(x.peak() <= PAGE_PEAK, "the page's peak {} > {PAGE_PEAK}", x.peak());
+    // Let go of at the next draw once freed, not a turnover later.
+    drop(held);
+    w.tick(0, 1.);
+    assert_eq!((x.retiring(), w.token()), (0, None), "the old rows let go of once freed, the allowance back");
+}
+
+/// Thirteen pages fill the window; one lets its text go (its rows still
+/// held, so retiring) and another takes the room: it holds the allowance
+/// and the window goes over 3.25 MiB, never over 3.5; its replacement then
+/// is refused at the window's peak.
+#[test]
+fn b_the_envelope_the_window_s_peak() {
+    let w = WindowText::new();
+    let mut held = Vec::new();
+    let pages: Vec<_> = (0..13)
+        .map(|k| {
+            let p = PageText::new(&w, 1);
+            p.set_shown(true);
+            fill(&p, &format!("p{k}."), 48, &mut held);
+            p
+        })
+        .collect();
+    assert!(w.live() <= WINDOW_STEADY && w.live() > WINDOW_STEADY - 13 * PAGE_STEADY / 20, "the window nearly full: {}", w.live());
+    pages[0].release_all();
+    let x = PageText::new(&w, 1);
+    x.set_shown(true);
+    let a = fill(&x, "a", 48, &mut held);
+    assert!(a > 0 && w.token().is_some(), "the room taken, over the steady sum with the allowance: {a}");
+    let b = fill(&x, "b", 48, &mut held);
+    eprintln!("B-WINDOW-PEAK: kept {a} then {b}; the window's peak {} (cap {WINDOW_PEAK})", w.peak());
+    assert!(b < a, "the replacement refused at the window's peak: {b} of {a}");
+    assert!(w.peak() <= WINDOW_PEAK, "the window's peak {} > {WINDOW_PEAK}", w.peak());
+    assert!(w.live() <= WINDOW_STEADY, "the window keeps {} > {WINDOW_STEADY}", w.live());
+}
+
+/// Thirteen pages fill the window: a fourteenth on screen is refused (no
+/// page hidden to make room); with one of them hidden, the hidden one is
+/// evicted for it, and it keeps its rows.
+#[test]
+fn b_the_envelope_the_window_s_room() {
+    let w = WindowText::new();
+    let mut held = Vec::new();
+    let pages: Vec<_> = (0..13)
+        .map(|k| {
+            let p = PageText::new(&w, 1);
+            p.set_shown(true);
+            fill(&p, &format!("p{k}."), 48, &mut held);
+            p
+        })
+        .collect();
+    let full = pages[1].rows();
+    let z = PageText::new(&w, 1);
+    z.set_shown(true);
+    let kept = fill(&z, "z", 48, &mut held);
+    assert!(kept < full, "no room: {kept} of {full} kept");
+    assert!(w.live() <= WINDOW_STEADY, "the window keeps {} > {WINDOW_STEADY}", w.live());
+    pages[5].set_shown(false);
+    let again = fill(&z, "y", 48, &mut held);
+    eprintln!("B-WINDOW-ROOM: the fourteenth kept {kept} with none hidden, {again} with one hidden (evicted {:?})", pages[5].counts());
+    assert_eq!(pages[5].counts().evicted, 1, "the hidden page evicted for the room");
+    assert_eq!(pages[5].live(), 0, "and keeps nothing");
+    assert_eq!(again, full, "the fourteenth keeps a page's rows");
+    assert!(w.live() <= WINDOW_STEADY, "the window keeps {} > {WINDOW_STEADY}", w.live());
+}
+
+/// Five hidden pages with room to spare: a draw evicts the one shown
+/// longest ago, and only it.
+#[test]
+fn b_the_fifth_hidden_page_is_evicted_at_a_draw() {
+    let w = WindowText::new();
+    let mut held = Vec::new();
+    let pages: Vec<_> = (0..5)
+        .map(|k| {
+            let p = PageText::new(&w, 1);
+            p.set_shown(true);
+            w.tick(0, 1.);
+            fill(&p, &format!("p{k}."), 3, &mut held);
+            p
+        })
+        .collect();
+    // Shown last in the order 2, 0, 3, 4, 1: page 2 was shown longest ago.
+    for k in [2, 0, 3, 4, 1] {
+        pages[k].set_shown(true);
+        w.tick(0, 1.);
+    }
+    for p in &pages {
+        p.set_shown(false);
+    }
+    w.tick(0, 1.);
+    let evicted: Vec<u64> = pages.iter().map(|p| p.counts().evicted).collect();
+    assert_eq!(evicted, vec![0, 0, 1, 0, 0], "page 2, shown longest ago, and only it");
+    assert!(pages.iter().enumerate().all(|(k, p)| (p.rows() == 0) == (k == 2)), "the others keep their rows");
+}
+
+/// A row kept under a new key releases its block's rows kept under the
+/// old one: none of them is ever taken under the new key.
+#[test]
+fn b_a_row_kept_under_a_new_key_releases_its_block() {
+    let w = WindowText::new();
+    let p = PageText::new(&w, 1);
+    p.set_shown(true);
+    let (a, b) = (key(), page_text::Style { size: px(13.), ..key() });
+    assert!(p.put(0, 0, 2, &a, "r0".into(), fake(G)));
+    assert!(p.put(0, 1, 2, &a, "r1".into(), fake(G)));
+    assert!(p.put(0, 0, 2, &b, "r0".into(), fake(G)));
+    assert!(p.get(0, 1, &b, "r1").is_none(), "row 1, kept under the old key, not taken under the new");
+    assert_eq!(p.counts().released, 2, "both old rows released");
+}
+
+/// The key alone holds the font generation and the window's scale: a probe
+/// that begins no draw for its window's text (so no purge) misses every
+/// row after a font add, and again after a scale change.
+#[test]
+fn b_the_key_alone_holds_the_generation_and_the_scale() {
+    shapes("b_the_key_alone_holds_the_generation_and_the_scale", |cx, _| {
+        kit(cx);
+        let blocks: Vec<Vec<SharedString>> = (0..2).map(|b| rows(b, 4, 8)).collect();
+        let (w, e, _) = probe(cx, blocks);
+        e.update(cx, |p, _| p.text = None);
+        let same = restyle(cx, &w, &e, |d| d);
+        assert_eq!((same.hits, same.misses), (8, 0), "kept");
+        cx.update(crate::fonts::register);
+        let c = restyle(cx, &w, &e, |d| d);
+        assert_eq!((c.hits, c.misses, c.purged), (0, 8, 0), "a font add: every row asked for again, by its key: {c:?}");
+        let c = restyle(cx, &w, &e, |d| d);
+        assert_eq!((c.hits, c.misses), (8, 0), "then taken");
+        // The resize the scale change makes draws the window at once.
+        let t = e.read_with(cx, |p, _| p.kept.clone().expect("kept"));
+        let c0 = t.counts();
+        let scale = cx.update_window(w.into(), |_, window, _| window.scale_factor()).expect("the window");
+        cx.simulate_window_scale_factor_change(w.into(), scale + 1.);
+        draw(cx, w.into());
+        let c = t.counts().since(&c0);
+        assert_eq!((c.misses, c.purged), (8, 0), "a scale change: every row asked for again, by its key: {c:?}");
     });
 }
 
