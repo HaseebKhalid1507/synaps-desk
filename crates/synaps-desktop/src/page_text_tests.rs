@@ -1141,3 +1141,178 @@ fn b_the_allocators_block() {
     assert_eq!(page_text::block(40), 48);
     assert_eq!(page_text::block(41), 64);
 }
+
+// ── memory: the allocator's own count against the ledger ──────────────
+//
+// Independent witnesses (Shady's B-P2-1): what this thread's allocations
+// hold, counted by the test binary's allocator (`crate::heap`: requested
+// bytes, allocator-independent), never by the charge's own formula. Each
+// row's text and layout are made just before they are handed over, and the
+// test keeps no other hold of them, so what is held is what B holds.
+
+/// A page of `n` blocks' kept text in `w`.
+fn page(w: &Rc<WindowText>, n: usize) -> Rc<PageText> {
+    PageText::new(w, n)
+}
+
+/// What this thread holds above `base`: every block allocated since, not
+/// freed.
+fn resident(base: isize) -> usize {
+    usize::try_from(crate::heap::held() - base).unwrap_or(0)
+}
+
+/// The window's whole ledger: kept and retiring.
+fn ledger(w: &WindowText) -> usize {
+    w.live() + w.retiring()
+}
+
+/// A font whose fallbacks' list has room for 16384 names (384 KiB) and
+/// holds one: the same key's text and glyphs, far more memory.
+fn spare_style() -> page_text::Style {
+    let mut names = Vec::with_capacity(16 * 1024);
+    names.push("Noto Sans".to_string());
+    page_text::Style { font: Font { fallbacks: Some(FontFallbacks(Arc::new(names))), ..key().font }, ..key() }
+}
+
+/// A window, and pages that keep nothing: what they hold (their own
+/// blocks, the window's list of its pages) is in the ledger; so with 63 of
+/// 64 pages closed, and after the turnover.
+#[test]
+fn b_witness_empty_pages_and_their_window() {
+    crate::heap::mine();
+    let base = crate::heap::held();
+    let w = WindowText::new();
+    let one = page(&w, 24);
+    let (held, charged) = (resident(base), ledger(&w));
+    eprintln!("B-WITNESS empty: a window and a page hold {held}, charged {charged}");
+    assert!(held > 0 && held <= charged, "an empty page and its window: {held} held, {charged} charged");
+    let more: Vec<_> = (0..63).map(|_| page(&w, 24)).collect();
+    assert!(resident(base) <= ledger(&w), "64 pages: {} held, {} charged", resident(base), ledger(&w));
+    drop(more);
+    assert!(resident(base) <= ledger(&w), "63 closed: {} held, {} charged", resident(base), ledger(&w));
+    for _ in 0..=TURNOVER {
+        w.tick(0, 1.);
+    }
+    assert!(resident(base) <= ledger(&w), "a turnover on: {} held, {} charged", resident(base), ledger(&w));
+    drop((one, w));
+    assert_eq!(resident(base), 0, "all of it let go of");
+}
+
+/// A row under a style whose fallbacks' list has 384 KiB of room: the room
+/// the block pins with the style is charged, so the row is refused (more
+/// than a page's room), and nothing of the style stays once its caller
+/// lets go of it.
+#[test]
+fn b_witness_a_style_s_spare_room() {
+    crate::heap::mine();
+    let base = crate::heap::held();
+    let w = WindowText::new();
+    let p = page(&w, 1);
+    p.set_shown(true);
+    let big = spare_style();
+    let kept = p.put(0, 0, 1, &big, "r0".into(), fake(8));
+    drop(big);
+    let (held, charged) = (resident(base), ledger(&w));
+    eprintln!("B-WITNESS style: kept {kept}, {held} held, {charged} charged");
+    assert!(held <= charged, "the style's room charged: {held} held, {charged} charged");
+    assert!(!kept && p.live() <= PAGE_STEADY, "refused: the page within its room");
+}
+
+/// Asked for a row under a new style, a block keeps nothing of it unless a
+/// row under it is admitted: a style asked about, then let go of by its
+/// caller, pins nothing uncharged.
+#[test]
+fn b_witness_a_style_asked_about_is_not_kept() {
+    crate::heap::mine();
+    let base = crate::heap::held();
+    let w = WindowText::new();
+    let p = page(&w, 1);
+    p.set_shown(true);
+    assert!(p.put(0, 0, 1, &key(), "r0".into(), fake(8)));
+    let big = spare_style();
+    assert!(p.get(0, 0, &big, "r0").is_none(), "not kept under the new style");
+    drop(big);
+    assert!(resident(base) <= ledger(&w), "nothing of the style held uncharged: {} held, {} charged", resident(base), ledger(&w));
+}
+
+/// A page replaces its 256 rows eight times, a draw between, then lets them
+/// all go: what B holds (its bookkeeping for the rows it let go of too) is
+/// in the ledger at every step, and after the turnover.
+#[test]
+fn b_witness_released_rows_leave_nothing_uncharged() {
+    crate::heap::mine();
+    let base = crate::heap::held();
+    let w = WindowText::new();
+    let p = page(&w, 1);
+    p.set_shown(true);
+    for round in 0..8 {
+        for r in 0..256 {
+            p.put(0, r, 256, &key(), SharedString::from(format!("{round}.{r}")), fake(4));
+        }
+        w.tick(0, 1.);
+        assert!(resident(base) <= ledger(&w), "round {round}: {} held, {} charged", resident(base), ledger(&w));
+    }
+    p.release_all();
+    for _ in 0..=TURNOVER {
+        w.tick(0, 1.);
+    }
+    let (held, charged) = (resident(base), ledger(&w));
+    eprintln!("B-WITNESS released: {held} held, {charged} charged after the turnover");
+    assert!(held <= charged, "after the turnover: {held} held, {charged} charged");
+}
+
+/// The most B holds at once (the allocator's high-water, each row's text
+/// and layout made just before it is handed over) is within the ledger's
+/// peak and the one row in flight, while a block grows from 4 rows to 3000
+/// then is trimmed, a page replaces its text, thirteen pages fill the
+/// window, a hidden one is evicted for a fourteenth's room, and they close.
+#[test]
+fn b_witness_the_peak() {
+    crate::heap::mine();
+    let base = crate::heap::held();
+    let w = WindowText::new();
+    let mut most = 0;
+    let mut put = |p: &PageText, b: usize, r: usize, n: usize, tag: &str, glyphs: usize| {
+        let at = resident(base);
+        let (text, layout) = (SharedString::from(format!("{tag}.{r}.{}", "x".repeat(24))), fake(glyphs));
+        let inflight = resident(base) - at;
+        let (kept, rise) = crate::heap::rise(|| p.put(b, r, n, &key(), text, layout));
+        let during = at + inflight + usize::try_from(rise).unwrap_or(0);
+        assert!(during <= w.peak().max(ledger(&w)) + inflight, "{tag} row {r}: {during} held at most, the ledger's peak {}", w.peak());
+        assert!(resident(base) <= ledger(&w), "{tag} row {r}: {} held, {} charged", resident(base), ledger(&w));
+        most = most.max(during);
+        kept
+    };
+    let z = page(&w, 2);
+    z.set_shown(true);
+    for r in 0..4 {
+        put(&z, 1, r, 4, "small", 8);
+    }
+    put(&z, 1, 5, 3000, "grown", 8);
+    z.trim(1, 2);
+    for tag in ["a", "b"] {
+        for r in 0..16 {
+            put(&z, 0, r, 16, tag, G);
+        }
+    }
+    let pages: Vec<_> = (0..12).map(|_| page(&w, 1)).collect();
+    for (k, p) in pages.iter().enumerate() {
+        p.set_shown(true);
+        for r in 0..32 {
+            put(p, 0, r, 32, &format!("p{k}"), G);
+        }
+    }
+    pages[3].set_shown(false);
+    let y = page(&w, 1);
+    y.set_shown(true);
+    for r in 0..32 {
+        put(&y, 0, r, 32, "y", G);
+    }
+    assert_eq!(pages[3].counts().evicted, 1, "the hidden page evicted for room");
+    drop((pages, z, y));
+    for _ in 0..=TURNOVER {
+        w.tick(0, 1.);
+    }
+    eprintln!("B-WITNESS peak: {most} held at most; the ledger's peak {}; now {} held, {} charged", w.peak(), resident(base), ledger(&w));
+    assert!(resident(base) <= ledger(&w), "at the end: {} held, {} charged", resident(base), ledger(&w));
+}
