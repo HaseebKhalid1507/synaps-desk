@@ -53,6 +53,7 @@ The test binary's counting allocator (`crate::heap`), never the charge's formula
 | 64 pages, then 63 closed, then the turnover | ≤ the ledger at every step | |
 | A row under a style whose fallbacks' list has 384 KiB of room | 384 B (the row and its style refused) | 416 B |
 | A style only asked about, then let go of by its caller | ≤ the ledger | |
+| A row kept under a style that owns its heap (its family's own text, a fallbacks' list with room for 256 names), the caller's copy let go of | 6,985 B | 7,504 B |
 | 256 rows replaced 8 times, then released and the turnover | 384 B | 416 B |
 | The most held at once while a block grows 4 → 3000 rows and is trimmed, a page replaces its text, 13 pages fill the window and a hidden one is evicted for a 14th | 3,275,216 B | the ledger's peak 3,533,968 B |
 

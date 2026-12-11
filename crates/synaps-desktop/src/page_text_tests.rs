@@ -1269,6 +1269,103 @@ fn b_witness_a_style_asked_about_is_not_kept() {
     assert!(p.get(0, 0, &big, "r0").is_none(), "not kept under the new style");
     drop(big);
     assert!(resident(base) <= ledger(&w), "nothing of the style held uncharged: {} held, {} charged", resident(base), ledger(&w));
+    assert!(
+        p.live() <= PAGE_STEADY && ledger(&w) < 64 * 1024,
+        "nothing of the style kept: the page {}, the window {}",
+        p.live(),
+        ledger(&w)
+    );
+}
+
+/// A row kept under a style that owns its heap (its family a `String`'s
+/// text, a fallbacks' list of its own with room for 256 names): once its
+/// caller lets go of the style, what the block holds of it is in the ledger.
+#[test]
+fn b_witness_a_kept_style_is_charged() {
+    let base = counting();
+    let w = WindowText::new();
+    let p = page(&w, 1);
+    p.set_shown(true);
+    let mut names = Vec::with_capacity(256);
+    names.push("Noto Sans".to_string());
+    let font =
+        Font { family: SharedString::from(String::from("Owned Sans")), fallbacks: Some(FontFallbacks(Arc::new(names))), ..key().font };
+    let style = page_text::Style { font, ..key() };
+    assert!(p.put(0, 0, 1, &style, "r0".into(), fake(8)), "kept");
+    drop(style);
+    let (held, charged) = (resident(base), ledger(&w));
+    assert!(held > 6 * 1024, "the block holds the style's room: {held}");
+    assert!(held <= charged, "the kept style charged: {held} held, {charged} charged");
+    drop((p, w));
+    assert_eq!(resident(base), 0, "all of it let go of");
+    eprintln!("B-WITNESS kept style: {held} held, {charged} charged");
+}
+
+/// A closed page's rows are released, not only dropped: the window charges
+/// them as retiring for the turnover (GPUI's frame cache may hold their
+/// layouts that long), then lets them go.
+#[test]
+fn b_a_closed_page_s_rows_retire_for_the_turnover() {
+    let w = WindowText::new();
+    let p = page(&w, 1);
+    p.set_shown(true);
+    let l = fake(8);
+    let one = page_text::row_charge("r0", &l);
+    assert!(p.put(0, 0, 2, &key(), "r0".into(), l));
+    assert!(p.put(0, 1, 2, &key(), "r1".into(), fake(8)));
+    drop(p);
+    assert_eq!((w.live(), w.retiring()), (WINDOW_OWN, 2 * one), "closed: its two rows retiring, the rest freed");
+    w.tick(0, 1.);
+    assert_eq!(w.retiring(), 2 * one, "a draw on: still charged");
+    w.tick(0, 1.);
+    assert_eq!(w.retiring(), 0, "the turnover: let go of");
+}
+
+/// A new page's admission counts the window's old list of pages beside the
+/// new one while the list grows. A window whose sum leaves room, under its
+/// steady 3.25 MiB, for the page's own block and the new list but not for
+/// the old list too must take the replacement allowance for that moment.
+#[test]
+fn b_a_growing_list_counts_its_old_self() {
+    use std::mem::size_of;
+    let w = WindowText::new();
+    let slot = size_of::<std::rc::Weak<PageText>>();
+    let pages: Vec<_> = (0..16).map(|_| page(&w, 1)).collect();
+    let making = page_text::block(16 * slot);
+    let n = PAGE_OWN + page_text::block(32 * slot) - making;
+    let target = WINDOW_STEADY - n;
+    let big = page_text::row_charge("big.000", &fake(G));
+    let mut last = None;
+    'fill: for (i, p) in pages.iter().enumerate() {
+        p.set_shown(true);
+        for r in 0..64 {
+            if ledger(&w) + big + 8 * 1024 > target {
+                break 'fill;
+            }
+            if p.live() + big + 24 * 1024 > PAGE_STEADY {
+                break;
+            }
+            assert!(p.put(0, r, 64, &key(), format!("big.{r:03}").into(), fake(G)), "page {i} row {r} kept");
+            last = Some((i, r + 1));
+        }
+    }
+    // One more row brings the window's sum into the band: room for the new
+    // page and its new list, not for the old list as well.
+    let (i, r) = last.expect("rows kept");
+    let rem = target - ledger(&w);
+    let (text, g) = (0..4096)
+        .find_map(|g| {
+            let l = fake(g);
+            (1..64).map(|len| "t".repeat(len)).find(|t| (rem - making + 1..=rem).contains(&page_text::row_charge(t, &l))).map(|t| (t, g))
+        })
+        .expect("a row of that charge");
+    assert!(pages[i].put(0, r, 64, &key(), text.into(), fake(g)), "the last row kept");
+    let sum = ledger(&w);
+    assert!(sum + n <= WINDOW_STEADY && sum + n + making > WINDOW_STEADY, "the band: {sum} + {n} (+ {making})");
+    assert_eq!(w.token(), None, "nobody holds the allowance");
+    let probe = page(&w, 1);
+    assert!(w.token().is_some(), "the old list beside the new: over the steady room for a moment, the allowance taken");
+    drop((probe, pages));
 }
 
 /// A page replaces its 256 rows eight times, a draw between, then lets them
