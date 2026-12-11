@@ -1391,6 +1391,9 @@ fn b_a_page_s_ledger_is_every_term() {
     assert!(lists > 0, "the lists charged");
     assert!(p.put(1, 1, 5, &key(), "r1".into(), fake(8)));
     assert_eq!(p.live(), PAGE_OWN + lists + 2 * row + page_text::style_charge(&key().font), "a second row: its charge alone");
+    let before = p.live();
+    assert!(!p.put(3, 0, 1, &key(), "r0".into(), fake(8)), "a block past the page's count refused");
+    assert_eq!(p.live(), before, "and nothing of it kept");
     p.release_block(1);
     let left = p.live();
     assert!(left > PAGE_OWN && left < PAGE_OWN + lists, "an emptied block frees its row list and style; the block list stays: {left}");
