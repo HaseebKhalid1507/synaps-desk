@@ -32,6 +32,33 @@ pub(crate) trait TextPx: Styled + Sized {
     }
 }
 
+/// Tests: a text size in rems (`rem` at the default 16 px rem never under
+/// [`size::FLOOR`]), for a test of what follows the window's rem.
+#[cfg(test)]
+pub(crate) fn text_rems<S: Styled>(s: S, rem: f32) -> S {
+    debug_assert!(rem * 16. >= size::FLOOR, "text under {} px: {rem} rem", size::FLOOR);
+    #[allow(clippy::disallowed_methods)]
+    s.text_size(gpui_kit::rems(rem))
+}
+
+/// Tests: a font's OpenType features and fallbacks set on `s` (no size).
+#[cfg(test)]
+pub(crate) fn font_features<S: Styled>(
+    mut s: S,
+    features: Option<gpui_kit::FontFeatures>,
+    fallbacks: Option<gpui_kit::FontFallbacks>,
+) -> S {
+    #[allow(clippy::disallowed_methods)]
+    let t = s.text_style();
+    if features.is_some() {
+        t.font_features = features;
+    }
+    if fallbacks.is_some() {
+        t.font_fallbacks = fallbacks;
+    }
+    s
+}
+
 impl<E: Styled> TextPx for E {}
 
 pub mod size {
@@ -60,12 +87,29 @@ const FILES: [&[u8]; 4] = [
 ];
 
 /// Register the embedded faces (borrowed: the bytes stay in the binary).
+/// The app's only add to the font database ([`generation`]).
 pub fn register(cx: &mut App) {
-    if let Err(e) = cx.text_system().add_fonts(FILES.iter().map(|b| Cow::Borrowed(*b)).collect()) {
-        eprintln!("synaps-desktop: embedded fonts not loaded: {e}");
+    match cx.text_system().add_fonts(FILES.iter().map(|b| Cow::Borrowed(*b)).collect()) {
+        Ok(()) => cx.default_global::<Generation>().0 += 1,
+        Err(e) => eprintln!("synaps-desktop: embedded fonts not loaded: {e}"),
     }
     #[cfg(test)]
     cx.set_global(Registered);
+}
+
+/// The font database's generation, as GPUI's line cache keeps its own
+/// (`TextSystem::add_fonts` advances it on every add that succeeds; it
+/// isn't public): the app's adds counted ([`register`] is the only one,
+/// `page_text_tests` checks). Pages' kept text is keyed by it
+/// ([`crate::page_text`]).
+#[derive(Default)]
+struct Generation(usize);
+
+impl gpui_kit::Global for Generation {}
+
+/// [`Generation`]'s count (0: nothing added).
+pub(crate) fn generation(cx: &App) -> usize {
+    cx.try_global::<Generation>().map_or(0, |g| g.0)
 }
 
 /// Tests: [`register`] ran (the test platform's text system loads no font,

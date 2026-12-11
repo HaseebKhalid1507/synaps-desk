@@ -27,17 +27,17 @@ use crate::tabs::Kind;
 
 // ── the page in a window ──────────────────────────────────────────────
 
-struct Pg {
-    pg: Page,
-    page: Entity<pages::Page>,
+pub(super) struct Pg {
+    pub(super) pg: Page,
+    pub(super) page: Entity<pages::Page>,
 }
 
 impl Pg {
-    fn w(&self) -> AnyWindowHandle {
+    pub(super) fn w(&self) -> AnyWindowHandle {
         self.pg.w
     }
 
-    fn view(&self) -> &Entity<AppView> {
+    pub(super) fn view(&self) -> &Entity<AppView> {
         &self.pg.view
     }
 
@@ -47,7 +47,7 @@ impl Pg {
 }
 
 /// The page tab opened in the focused pane: `blocks` stand-in blocks.
-fn open_page(cx: &mut TestAppContext, pg: &Page, blocks: usize) -> Entity<pages::Page> {
+pub(super) fn open_page(cx: &mut TestAppContext, pg: &Page, blocks: usize) -> Entity<pages::Page> {
     cx.update_window(pg.w, |_, window, cx| pg.view.update(cx, |v, cx| v.open_page(blocks, window, cx))).expect("the window");
     // Its tab's motion played out (the motion clock moves only when a test
     // moves it: in flight, the app asks for frame after frame).
@@ -57,14 +57,14 @@ fn open_page(cx: &mut TestAppContext, pg: &Page, blocks: usize) -> Entity<pages:
 }
 
 /// The demo window at `size` (Reduced: nothing moves), its page open.
-fn page_window(cx: &mut TestAppContext, name: &str, size: (f32, f32), blocks: usize) -> Pg {
+pub(super) fn page_window(cx: &mut TestAppContext, name: &str, size: (f32, f32), blocks: usize) -> Pg {
     let pg = window(cx, name, size);
     let page = open_page(cx, &pg, blocks);
     Pg { pg, page }
 }
 
 /// The window closed and its views gone (I8 opens hundreds).
-fn close(cx: &mut TestAppContext, p: Pg) {
+pub(super) fn close(cx: &mut TestAppContext, p: Pg) {
     // A drag still up (I8's drop layer) is the app's, not the window's: it
     // would hold off the next window's.
     cx.update_window(p.w(), |_, window, cx| {
@@ -171,7 +171,7 @@ fn draws(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
 }
 
 /// A value lands on block `i`.
-fn value(cx: &mut TestAppContext, page: &Entity<pages::Page>, i: usize) {
+pub(super) fn value(cx: &mut TestAppContext, page: &Entity<pages::Page>, i: usize) {
     let b = page.read_with(cx, |p, _| p.blocks[i].clone());
     b.update(cx, |b, cx| {
         b.value += 1;
@@ -230,14 +230,14 @@ fn rail_only(cx: &mut TestAppContext, w: AnyWindowHandle) {
 }
 
 /// A frame of the app's own (something else changed in it).
-fn app_frame(cx: &mut TestAppContext, view: &Entity<AppView>) {
+pub(super) fn app_frame(cx: &mut TestAppContext, view: &Entity<AppView>) {
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
 }
 
 /// A warm start (Shady §6.3): the app's frames back to back, so each page
 /// view was drawn from its record in consecutive frames.
-fn warm(cx: &mut TestAppContext, p: &Pg) {
+pub(super) fn warm(cx: &mut TestAppContext, p: &Pg) {
     for _ in 0..3 {
         app_frame(cx, p.view());
         settle(cx, p.w(), 4);
@@ -1759,7 +1759,7 @@ fn first_show(
         cx.update_window(w, |_, window, cx| {
             view.update(cx, |v, cx| {
                 let t = std::time::Instant::now();
-                let page = pages::Page::make(v.fx.clone(), BLOCKS, window, cx);
+                let page = pages::Page::make(v.fx.clone(), &v.page_text, BLOCKS, window, cx);
                 let t1 = std::time::Instant::now();
                 v.page = Some(page);
                 v.open_view(Kind::Page, cx);

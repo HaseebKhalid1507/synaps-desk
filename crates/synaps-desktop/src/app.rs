@@ -2606,6 +2606,9 @@ pub struct AppView {
     /// A page tab's page (agent pages R3 step 1b: one stand-in page a
     /// window, made as its tab first opens, [`AppView::open_page`]).
     pub(crate) page: Option<Entity<crate::page::Page>>,
+    /// The window's pages' kept text (agent pages R3 optimisation step B,
+    /// [`crate::page_text`]): their sum, held to SPEC §8.4's envelope.
+    pub(crate) page_text: Rc<crate::page_text::WindowText>,
     /// Tests: the keys the AppView's own key-down listener heard, while a
     /// test holds a record here (`None`: nothing kept, so no other test's
     /// heap grows by a key).
@@ -3425,6 +3428,7 @@ impl AppView {
             settings_pane: i.settings_pane,
             usage_pane: i.usage_pane,
             page: None,
+            page_text: crate::page_text::WindowText::new(),
             #[cfg(test)]
             keys_heard: RefCell::default(),
             rail_stats: None,
