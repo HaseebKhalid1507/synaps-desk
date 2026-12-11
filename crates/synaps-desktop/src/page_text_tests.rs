@@ -1163,7 +1163,9 @@ fn b_the_allocators_block() {
 // hold, counted by the test binary's allocator (`crate::heap`: requested
 // bytes, allocator-independent), never by the charge's own formula. Each
 // row's text and layout are made just before they are handed over, and the
-// test keeps no other hold of them, so what is held is what B holds.
+// test keeps no other hold of them, so what is held is what B holds. A
+// witness prints only after its last measure: libtest's capture of a
+// test's output is a buffer this thread allocates and holds.
 
 /// A page of `n` blocks' kept text in `w`.
 fn page(w: &Rc<WindowText>, n: usize) -> Rc<PageText> {
@@ -1199,7 +1201,6 @@ fn b_witness_empty_pages_and_their_window() {
     let w = WindowText::new();
     let one = page(&w, 24);
     let (held, charged) = (resident(base), ledger(&w));
-    eprintln!("B-WITNESS empty: a window and a page hold {held}, charged {charged}");
     assert!(held > 0 && held <= charged, "an empty page and its window: {held} held, {charged} charged");
     let more: Vec<_> = (0..63).map(|_| page(&w, 24)).collect();
     assert!(resident(base) <= ledger(&w), "64 pages: {} held, {} charged", resident(base), ledger(&w));
@@ -1211,6 +1212,7 @@ fn b_witness_empty_pages_and_their_window() {
     assert!(resident(base) <= ledger(&w), "a turnover on: {} held, {} charged", resident(base), ledger(&w));
     drop((one, w));
     assert_eq!(resident(base), 0, "all of it let go of");
+    eprintln!("B-WITNESS empty: a window and a page hold {held}, charged {charged}");
 }
 
 /// A row under a style whose fallbacks' list has 384 KiB of room: the room
@@ -1331,8 +1333,9 @@ fn b_witness_the_peak() {
     for _ in 0..=TURNOVER {
         w.tick(0, 1.);
     }
-    eprintln!("B-WITNESS peak: {most} held at most; the ledger's peak {}; now {} held, {} charged", w.peak(), resident(base), ledger(&w));
-    assert!(resident(base) <= ledger(&w), "at the end: {} held, {} charged", resident(base), ledger(&w));
+    let (now, charged) = (resident(base), ledger(&w));
+    assert!(now <= charged, "at the end: {now} held, {charged} charged");
+    eprintln!("B-WITNESS peak: {most} held at most; the ledger's peak {}; now {now} held, {charged} charged", w.peak());
 }
 
 // ── the ledger's terms (Shady's B-P2-1) ───────────────────────────────
