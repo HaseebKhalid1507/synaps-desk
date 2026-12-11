@@ -1172,6 +1172,28 @@ fn page(w: &Rc<WindowText>, n: usize) -> Rc<PageText> {
     PageText::new(w, n).expect("room for its own block")
 }
 
+/// This thread's own count from now on, every lazy first use the witnessed
+/// code makes already made: the count's start. A test alone in its process
+/// (as under nextest) makes them on its own thread, and they live as long
+/// as the process: GPUI's shared empty font features (`FontFeatures::
+/// default`, a `LazyLock`) is one, and it isn't B's.
+fn counting() -> isize {
+    let w = WindowText::new();
+    let p = page(&w, 2);
+    p.set_shown(true);
+    let (style, spare) = (key(), spare_style());
+    let _ = p.put(0, 0, 1, &style, "warm".into(), fake(8));
+    let _ = p.put(1, 0, 1, &spare, "warm".into(), fake(8));
+    let _ = p.get(0, 0, &style, "warm");
+    p.release_all();
+    for _ in 0..=TURNOVER {
+        w.tick(0, 1.);
+    }
+    drop((p, w, style, spare));
+    crate::heap::mine();
+    crate::heap::held()
+}
+
 /// What this thread holds above `base`: every block allocated since, not
 /// freed.
 fn resident(base: isize) -> usize {
@@ -1196,8 +1218,7 @@ fn spare_style() -> page_text::Style {
 /// 64 pages closed, and after the turnover.
 #[test]
 fn b_witness_empty_pages_and_their_window() {
-    crate::heap::mine();
-    let base = crate::heap::held();
+    let base = counting();
     let w = WindowText::new();
     let one = page(&w, 24);
     let (held, charged) = (resident(base), ledger(&w));
@@ -1221,8 +1242,7 @@ fn b_witness_empty_pages_and_their_window() {
 /// lets go of it.
 #[test]
 fn b_witness_a_style_s_spare_room() {
-    crate::heap::mine();
-    let base = crate::heap::held();
+    let base = counting();
     let w = WindowText::new();
     let p = page(&w, 1);
     p.set_shown(true);
@@ -1240,8 +1260,7 @@ fn b_witness_a_style_s_spare_room() {
 /// caller, pins nothing uncharged.
 #[test]
 fn b_witness_a_style_asked_about_is_not_kept() {
-    crate::heap::mine();
-    let base = crate::heap::held();
+    let base = counting();
     let w = WindowText::new();
     let p = page(&w, 1);
     p.set_shown(true);
@@ -1257,8 +1276,7 @@ fn b_witness_a_style_asked_about_is_not_kept() {
 /// in the ledger at every step, and after the turnover.
 #[test]
 fn b_witness_released_rows_leave_nothing_uncharged() {
-    crate::heap::mine();
-    let base = crate::heap::held();
+    let base = counting();
     let w = WindowText::new();
     let p = page(&w, 1);
     p.set_shown(true);
@@ -1285,8 +1303,7 @@ fn b_witness_released_rows_leave_nothing_uncharged() {
 /// window, a hidden one is evicted for a fourteenth's room, and they close.
 #[test]
 fn b_witness_the_peak() {
-    crate::heap::mine();
-    let base = crate::heap::held();
+    let base = counting();
     let w = WindowText::new();
     let mut most = 0;
     let mut put = |p: &PageText, b: usize, r: usize, n: usize, tag: &str, glyphs: usize| {

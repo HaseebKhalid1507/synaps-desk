@@ -300,12 +300,6 @@ impl WindowText {
         WINDOW_OWN + self.list() + self.pages.borrow().len() * PAGE_OWN
     }
 
-    #[cfg(test)]
-    /// The window's live pages, oldest first.
-    pub(crate) fn pages(&self) -> Vec<Rc<PageText>> {
-        self.pages.borrow().iter().filter_map(Weak::upgrade).collect()
-    }
-
     fn total(&self) -> usize {
         self.live.get() + self.retiring()
     }
