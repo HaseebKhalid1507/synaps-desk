@@ -1099,7 +1099,7 @@ impl TextProbe {
         TextProbe {
             gate: Rc::new(Gate::new(Rc::new(Motion::default()), window.window_handle().window_id())),
             text: Some(text.clone()),
-            kept: Some(PageText::new(text, blocks.len())),
+            kept: PageText::new(text, blocks.len()),
             blocks,
             row_h: ROW_H,
             styled: Rc::new(|d| d),
@@ -1241,8 +1241,9 @@ pub(crate) struct Page {
     pub(crate) focus: FocusHandle,
     pub(crate) slot: Rc<Slot>,
     /// Its kept text (step B, [`crate::page_text`]): this incarnation's,
-    /// its blocks' rows; released as it closes.
-    pub(crate) text: Rc<PageText>,
+    /// its blocks' rows; released as it closes. None: no room in its
+    /// window for it (it keeps nothing).
+    pub(crate) text: Option<Rc<PageText>>,
 }
 
 /// The page's key context (§6.9: the prompt's keys stop here).
@@ -1690,7 +1691,7 @@ impl Render for Grid {
 pub(crate) struct Block {
     gate: Rc<Gate>,
     /// Its page's kept text (step B): its rows', as block `i`.
-    text: Rc<PageText>,
+    text: Option<Rc<PageText>>,
     i: usize,
     /// Its value (I1: a value lands).
     pub(crate) value: u64,
@@ -1713,7 +1714,7 @@ impl Render for Block {
             .flex()
             .flex_col()
             .p(px(4.));
-        let body = with_rows(body, &g, Some((&self.text, i)), rows);
+        let body = with_rows(body, &g, self.text.as_ref().map(|t| (t, i)), rows);
         // Its fill and its lines: one layer. The chart (over its last row),
         // the button and block 0's field, scroll pane and grab are painted
         // after it, outside it.

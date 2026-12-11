@@ -100,8 +100,8 @@ impl Render for Shell {
             // page on screen or not, then a draw begins (retiring rows let
             // go of, hidden pages past four evicted, a font or scale change
             // purged), before any page view lays its rows out.
-            if let Some(p) = &a.page {
-                p.read(cx).text.set_shown(a.visible_on_screen(crate::tabs::Kind::Page));
+            if let Some(t) = a.page.as_ref().and_then(|p| p.read(cx).text.as_ref()) {
+                t.set_shown(a.visible_on_screen(crate::tabs::Kind::Page));
             }
             a.page_text.tick(crate::fonts::generation(cx), window.scale_factor());
             a.page.clone().map(|page| (page, a.page_key_context()))

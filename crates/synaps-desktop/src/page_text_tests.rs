@@ -27,7 +27,9 @@ use super::settle;
 use crate::fonts::{self, TextPx as _};
 use crate::motion::Motion;
 use crate::page::{self as pages, BLOCKS, ROWS, TextProbe};
-use crate::page_text::{self, Counts, HIDDEN, PAGE_PEAK, PAGE_STEADY, PageText, TURNOVER, WINDOW_PEAK, WINDOW_STEADY, WindowText};
+use crate::page_text::{
+    self, Counts, HIDDEN, PAGE_OWN, PAGE_PEAK, PAGE_STEADY, PageText, TURNOVER, WINDOW_OWN, WINDOW_PEAK, WINDOW_STEADY, WindowText,
+};
 
 // ── the platform's shapes, counted ────────────────────────────────────
 
@@ -127,7 +129,7 @@ fn shapes(name: &'static str, f: fn(&mut TestAppContext, &Counting)) {
 
 /// The page's kept text, and its window's.
 fn kept(cx: &mut TestAppContext, p: &Pg) -> (Rc<PageText>, Rc<WindowText>) {
-    (p.page.read_with(cx, |pg, _| pg.text.clone()), p.view().read_with(cx, |v, _| v.page_text.clone()))
+    (p.page.read_with(cx, |pg, _| pg.text.clone().expect("its kept text")), p.view().read_with(cx, |v, _| v.page_text.clone()))
 }
 
 /// Every block's rows as drawn now.
@@ -198,8 +200,9 @@ fn b_a_page_never_drawn_keeps_nothing() {
             .expect("the window");
         settle(cx, pg.w, 8);
         let rows = texts(cx, &page);
-        let (text, w) = (page.read_with(cx, |p, _| p.text.clone()), pg.view.read_with(cx, |v, _| v.page_text.clone()));
-        assert_eq!((text.rows(), text.live(), w.live()), (0, 0, 0), "nothing kept");
+        let (text, w) =
+            (page.read_with(cx, |p, _| p.text.clone().expect("its kept text")), pg.view.read_with(cx, |v, _| v.page_text.clone()));
+        assert_eq!((text.rows(), text.live(), w.live()), (0, PAGE_OWN, w.fixed()), "nothing kept but its own block");
         assert_eq!(text.counts(), Counts::default(), "nothing asked for");
         assert_eq!(shaped.of(&rows), 0, "no block row shaped");
     });
@@ -341,23 +344,24 @@ fn b_one_changed_block_shapes_only_its_rows() {
 fn b_a_closed_page_lets_go_and_a_new_one_starts_empty() {
     shapes("b_a_closed_page_lets_go_and_a_new_one_starts_empty", |cx, _| {
         let Pg { pg, page } = page_window(cx, "b-close", (1440., 900.), BLOCKS);
-        let (text, w) = (page.read_with(cx, |p, _| p.text.clone()), pg.view.read_with(cx, |v, _| v.page_text.clone()));
+        let (text, w) =
+            (page.read_with(cx, |p, _| p.text.clone().expect("its kept text")), pg.view.read_with(cx, |v, _| v.page_text.clone()));
         let held = text.layouts();
         assert_eq!(held.len(), KEPT, "kept");
         away(cx, &pg, 0);
         drop((text, page));
         drop_page(cx, &pg, 0);
         let mut draws = 0;
-        while (w.live() > 0 || w.retiring() > 0 || held.iter().any(|l| l.strong_count() > 0)) && draws < 10 {
+        while (w.live() > w.fixed() || w.retiring() > 0 || held.iter().any(|l| l.strong_count() > 0)) && draws < 10 {
             others(cx, &pg, 1);
             draws += 1;
         }
         eprintln!("B-CLOSE: let go of within {draws} draws");
-        assert_eq!((w.live(), w.retiring()), (0, 0), "the window keeps nothing");
+        assert_eq!((w.live(), w.retiring()), (WINDOW_OWN, 0), "the window keeps nothing but its own block");
         assert!(held.iter().all(|l| l.strong_count() == 0), "every layout freed");
         assert!(draws <= TURNOVER as usize + 2, "within a bounded turnover: {draws} draws");
         let page = open_page(cx, &pg, BLOCKS);
-        let text = page.read_with(cx, |p, _| p.text.clone());
+        let text = page.read_with(cx, |p, _| p.text.clone().expect("its kept text"));
         let c = text.counts();
         assert_eq!((c.hits, c.misses), (0, KEPT as u64), "the new page asked for every row: {c:?}");
         close(cx, Pg { pg, page });
@@ -373,7 +377,11 @@ fn b_windows_are_apart_and_a_scale_change_purges() {
         let b = page_window(cx, "b-win-b", (1440., 900.), BLOCKS);
         let ((ta, wa), (tb, wb)) = (kept(cx, &a), kept(cx, &b));
         assert!(!Rc::ptr_eq(&wa, &wb), "a window's own sum");
-        assert_eq!((wa.live(), wb.live()), (ta.live(), tb.live()), "each window holds its own page's");
+        assert_eq!(
+            (wa.live() - wa.fixed(), wb.live() - wb.fixed()),
+            (ta.live() - PAGE_OWN, tb.live() - PAGE_OWN),
+            "each window holds its own page's"
+        );
         let (ca, cb) = (ta.counts(), tb.counts());
         cx.simulate_window_scale_factor_change(a.w(), 1.);
         settle(cx, a.w(), 8);
@@ -682,7 +690,9 @@ struct Many {
 impl Render for Many {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for (i, p) in self.pages.iter().enumerate() {
-            p.read(cx).text.set_shown(self.shown.contains(&i));
+            if let Some(t) = &p.read(cx).text {
+                t.set_shown(self.shown.contains(&i));
+            }
         }
         self.text.tick(crate::fonts::generation(cx), window.scale_factor());
         div().size_full().flex().flex_wrap().children(
@@ -719,7 +729,9 @@ fn b_nine_shown_four_hidden_and_the_lru_evicted() {
             draw(cx, w.into());
         };
         draw(cx, w.into());
-        let (text, texts) = e.read_with(cx, |m, cx| (m.text.clone(), m.pages.iter().map(|p| p.read(cx).text.clone()).collect::<Vec<_>>()));
+        let (text, texts) = e.read_with(cx, |m, cx| {
+            (m.text.clone(), m.pages.iter().map(|p| p.read(cx).text.clone().expect("its kept text")).collect::<Vec<_>>())
+        });
         show(cx, (4..13).collect());
         let holding = texts.iter().filter(|t| t.rows() > 0).count();
         eprintln!(
@@ -767,11 +779,11 @@ fn b_the_charge_covers_the_heap() {
         let p = page_window(cx, "b-heap", (1440., 900.), BLOCKS);
         let (text, w) = kept(cx, &p);
         away(cx, &p.pg, 6);
-        let (rows, charged) = (text.rows(), text.live());
+        let (rows, charged) = (text.rows(), text.live() - PAGE_OWN);
         let before = crate::heap::held();
         text.release_all();
         others(cx, &p.pg, TURNOVER as usize + 2);
-        assert_eq!((w.live(), w.retiring()), (0, 0), "released and let go of");
+        assert_eq!((text.live(), w.live(), w.retiring()), (PAGE_OWN, w.fixed(), 0), "released and let go of");
         let freed = before - crate::heap::held();
         eprintln!(
             "B-HEAP: {rows} rows charged {charged} bytes ({} a row); the heap freed {freed} ({} a row); charge / heap {:.2}",
@@ -807,7 +819,7 @@ fn show(cx: &mut TestAppContext, pg: &Win, retain: bool) -> Entity<crate::page::
 fn cycle(cx: &mut TestAppContext, pg: &Win, retain: bool) -> (Vec<std::sync::Weak<LineLayout>>, isize) {
     let mut kept = Vec::new();
     let page = show(cx, pg, retain);
-    kept.extend(page.read_with(cx, |p, _| p.text.layouts()));
+    kept.extend(page.read_with(cx, |p, _| p.text.as_ref().map(|t| t.layouts()).unwrap_or_default()));
     for i in [3, 11, 19] {
         value(cx, &page, i);
     }
@@ -818,7 +830,7 @@ fn cycle(cx: &mut TestAppContext, pg: &Win, retain: bool) -> (Vec<std::sync::Wea
     away(cx, pg, 0);
     drop_page(cx, pg, 2);
     let page = show(cx, pg, retain);
-    kept.extend(page.read_with(cx, |p, _| p.text.layouts()));
+    kept.extend(page.read_with(cx, |p, _| p.text.as_ref().map(|t| t.layouts()).unwrap_or_default()));
     drop(page);
     away(cx, pg, 0);
     drop_page(cx, pg, TURNOVER as usize + 3);
@@ -826,17 +838,19 @@ fn cycle(cx: &mut TestAppContext, pg: &Win, retain: bool) -> (Vec<std::sync::Wea
 }
 
 /// Repeated edits, hides and shows, page swaps and closes return to the
-/// baseline: after each cycle the window keeps nothing (nothing left
-/// retiring) and every layout its pages kept is freed; and over four
-/// cycles the heap grows by no more with B on than with B off (what the app
-/// itself grows by, its entities and maps' room, is the same both ways: no
-/// retired graph piles up).
+/// baseline: after each cycle the window's ledger is its own block and
+/// nothing retiring, and every layout its pages kept is freed. With B on,
+/// once four cycles have grown the app's and GPUI's maps to their size (a
+/// page swap holds the old page's lines and the new one's in a frame; the
+/// heap grows once, in the third cycle, both ways), three more cycles grow
+/// the heap by at most 4 KiB: nothing B made or pinned piles up. B off is
+/// measured alike and printed (its growth isn't B's to bound).
 #[test]
 fn b_cycles_return_to_baseline() {
     shapes("b_cycles_return_to_baseline", |cx, _| {
         crate::heap::mine();
         let Pg { pg, page } = page_window(cx, "b-cycles", (1440., 900.), BLOCKS);
-        page.read_with(cx, |p, _| p.text.release_all());
+        page.read_with(cx, |p, _| p.text.as_ref().map(|t| t.release_all()));
         drop(page);
         away(cx, &pg, 0);
         drop_page(cx, &pg, TURNOVER as usize + 3);
@@ -844,10 +858,9 @@ fn b_cycles_return_to_baseline() {
         let peak0 = w.peak();
         let mut heap: [Vec<isize>; 2] = [Vec::new(), Vec::new()];
         for (pass, retain) in [(0, false), (1, true)] {
-            cycle(cx, &pg, retain);
-            for k in 0..4 {
+            for k in 0..7 {
                 let (kept, held) = cycle(cx, &pg, retain);
-                assert_eq!((w.live(), w.retiring()), (0, 0), "B {retain}, cycle {k}: the window keeps nothing");
+                assert_eq!((w.live(), w.retiring()), (WINDOW_OWN, 0), "B {retain}, cycle {k}: the window keeps nothing but its own block");
                 assert!(kept.iter().all(|l| l.strong_count() == 0), "B {retain}, cycle {k}: every layout its pages kept freed");
                 assert_eq!(kept.is_empty(), !retain, "B {retain}: its pages kept rows, or none");
                 heap[pass].push(held);
@@ -856,15 +869,15 @@ fn b_cycles_return_to_baseline() {
                 assert_eq!(w.peak(), peak0, "B off: nothing kept");
             }
         }
-        let grew = |h: &[isize]| h[3] - h[0];
+        let grew = |h: &[isize]| h[6] - h[3];
         let (off, on) = (grew(&heap[0]), grew(&heap[1]));
         eprintln!(
-            "B-CYCLES: the heap after each cycle, B off {:?}, B on {:?}; grew {off} off, {on} on over three cycles; the window's peak {}",
+            "B-CYCLES: the heap after each cycle, B off {:?}, B on {:?}; over the last three, {off} off, {on} on; the window's peak {}",
             heap[0],
             heap[1],
             w.peak()
         );
-        assert!(on <= off + 64 * 1024, "B on grows the heap past B off: {on} vs {off}");
+        assert!(on <= 4 * 1024, "B on grows the heap cycle after cycle: {on} over three ({:?})", heap[1]);
         assert!(w.peak() <= WINDOW_PEAK, "the window's peak");
     });
 }
@@ -939,7 +952,7 @@ fn b_the_charge_is_the_row_s_whole_graph() {
 #[test]
 fn b_the_containers_are_charged_and_admitted() {
     let w = WindowText::new();
-    let p = PageText::new(&w, 1);
+    let p = page(&w, 1);
     p.set_shown(true);
     let l = fake(G);
     let row = page_text::row_charge("r0", &l);
@@ -948,13 +961,13 @@ fn b_the_containers_are_charged_and_admitted() {
     assert!(small > row, "a container charged: {small} vs the row's {row}");
     // A block of 5000 rows: its row container is 5000 slots, at least a
     // pointer each.
-    let q = PageText::new(&w, 1);
+    let q = page(&w, 1);
     q.set_shown(true);
     assert!(q.put(0, 0, 5000, &key(), "r0".into(), fake(G)));
     assert!(q.live() >= row + 5000 * 8, "the 5000-row container charged: {}", q.live());
     // Near the page's room, a row whose container would take it past is
     // refused: it never holds more than its room.
-    let z = PageText::new(&w, 1);
+    let z = page(&w, 3);
     z.set_shown(true);
     let mut held = Vec::new();
     let mut r = 0;
@@ -978,7 +991,7 @@ fn b_the_containers_are_charged_and_admitted() {
 #[test]
 fn b_the_envelope_a_page_s_peak() {
     let w = WindowText::new();
-    let x = PageText::new(&w, 1);
+    let x = page(&w, 1);
     x.set_shown(true);
     let mut held = Vec::new();
     let a = fill(&x, "a", 48, &mut held);
@@ -993,10 +1006,12 @@ fn b_the_envelope_a_page_s_peak() {
     eprintln!("B-PEAK: kept {a}, {b}, {c}; the page's peak {} (cap {PAGE_PEAK})", x.peak());
     assert!(c < a, "refused past 512 KiB: {c} of {a}");
     assert!(x.peak() <= PAGE_PEAK, "the page's peak {} > {PAGE_PEAK}", x.peak());
-    // Let go of at the next draw once freed, not a turnover later.
+    // Charged for the turnover, freed or not; then let go of.
     drop(held);
     w.tick(0, 1.);
-    assert_eq!((x.retiring(), w.token()), (0, None), "the old rows let go of once freed, the allowance back");
+    assert!(x.retiring() > 0, "the old rows still charged a draw on, though freed");
+    w.tick(0, 1.);
+    assert_eq!((x.retiring(), w.token()), (0, None), "the old rows let go of at the turnover, the allowance back");
 }
 
 /// Thirteen pages fill the window; one lets its text go (its rows still
@@ -1009,7 +1024,7 @@ fn b_the_envelope_the_window_s_peak() {
     let mut held = Vec::new();
     let pages: Vec<_> = (0..13)
         .map(|k| {
-            let p = PageText::new(&w, 1);
+            let p = page(&w, 1);
             p.set_shown(true);
             fill(&p, &format!("p{k}."), 48, &mut held);
             p
@@ -1017,7 +1032,7 @@ fn b_the_envelope_the_window_s_peak() {
         .collect();
     assert!(w.live() <= WINDOW_STEADY && w.live() > WINDOW_STEADY - 13 * PAGE_STEADY / 20, "the window nearly full: {}", w.live());
     pages[0].release_all();
-    let x = PageText::new(&w, 1);
+    let x = page(&w, 1);
     x.set_shown(true);
     let a = fill(&x, "a", 48, &mut held);
     assert!(a > 0 && w.token().is_some(), "the room taken, over the steady sum with the allowance: {a}");
@@ -1037,14 +1052,14 @@ fn b_the_envelope_the_window_s_room() {
     let mut held = Vec::new();
     let pages: Vec<_> = (0..13)
         .map(|k| {
-            let p = PageText::new(&w, 1);
+            let p = page(&w, 1);
             p.set_shown(true);
             fill(&p, &format!("p{k}."), 48, &mut held);
             p
         })
         .collect();
     let full = pages[1].rows();
-    let z = PageText::new(&w, 1);
+    let z = page(&w, 1);
     z.set_shown(true);
     let kept = fill(&z, "z", 48, &mut held);
     assert!(kept < full, "no room: {kept} of {full} kept");
@@ -1053,7 +1068,7 @@ fn b_the_envelope_the_window_s_room() {
     let again = fill(&z, "y", 48, &mut held);
     eprintln!("B-WINDOW-ROOM: the fourteenth kept {kept} with none hidden, {again} with one hidden (evicted {:?})", pages[5].counts());
     assert_eq!(pages[5].counts().evicted, 1, "the hidden page evicted for the room");
-    assert_eq!(pages[5].live(), 0, "and keeps nothing");
+    assert_eq!(pages[5].live(), PAGE_OWN, "and keeps nothing but its own block");
     assert_eq!(again, full, "the fourteenth keeps a page's rows");
     assert!(w.live() <= WINDOW_STEADY, "the window keeps {} > {WINDOW_STEADY}", w.live());
 }
@@ -1066,7 +1081,7 @@ fn b_the_fifth_hidden_page_is_evicted_at_a_draw() {
     let mut held = Vec::new();
     let pages: Vec<_> = (0..5)
         .map(|k| {
-            let p = PageText::new(&w, 1);
+            let p = page(&w, 1);
             p.set_shown(true);
             w.tick(0, 1.);
             fill(&p, &format!("p{k}."), 3, &mut held);
@@ -1092,7 +1107,7 @@ fn b_the_fifth_hidden_page_is_evicted_at_a_draw() {
 #[test]
 fn b_a_row_kept_under_a_new_key_releases_its_block() {
     let w = WindowText::new();
-    let p = PageText::new(&w, 1);
+    let p = page(&w, 1);
     p.set_shown(true);
     let (a, b) = (key(), page_text::Style { size: px(13.), ..key() });
     assert!(p.put(0, 0, 2, &a, "r0".into(), fake(G)));
@@ -1152,7 +1167,7 @@ fn b_the_allocators_block() {
 
 /// A page of `n` blocks' kept text in `w`.
 fn page(w: &Rc<WindowText>, n: usize) -> Rc<PageText> {
-    PageText::new(w, n)
+    PageText::new(w, n).expect("room for its own block")
 }
 
 /// What this thread holds above `base`: every block allocated since, not
@@ -1295,6 +1310,9 @@ fn b_witness_the_peak() {
             put(&z, 0, r, 16, tag, G);
         }
     }
+    for _ in 0..=TURNOVER {
+        w.tick(0, 1.);
+    }
     let pages: Vec<_> = (0..12).map(|_| page(&w, 1)).collect();
     for (k, p) in pages.iter().enumerate() {
         p.set_shown(true);
@@ -1315,4 +1333,156 @@ fn b_witness_the_peak() {
     }
     eprintln!("B-WITNESS peak: {most} held at most; the ledger's peak {}; now {} held, {} charged", w.peak(), resident(base), ledger(&w));
     assert!(resident(base) <= ledger(&w), "at the end: {} held, {} charged", resident(base), ledger(&w));
+}
+
+// ── the ledger's terms (Shady's B-P2-1) ───────────────────────────────
+
+/// A block's style is charged term by term: the family in its `Arc`, the
+/// features' list in its `Arc` at its capacity and each name at its
+/// capacity, the fallbacks' alike.
+#[test]
+fn b_a_style_s_charge_is_its_graph() {
+    use std::mem::size_of;
+    let b = page_text::block;
+    let arc = |n: usize| b(16 + n);
+    let mut features = Vec::with_capacity(5);
+    features.push((String::with_capacity(40), 1));
+    let mut fallbacks = Vec::with_capacity(9);
+    fallbacks.extend([String::with_capacity(70), "Noto".to_string()]);
+    let font = Font {
+        family: "A family name longer than its inline room".into(),
+        features: FontFeatures(Arc::new(features)),
+        fallbacks: Some(FontFallbacks(Arc::new(fallbacks))),
+        ..key().font
+    };
+    let want = arc("A family name longer than its inline room".len())
+        + arc(size_of::<Vec<(String, u32)>>())
+        + b(5 * size_of::<(String, u32)>())
+        + b(40)
+        + arc(size_of::<Vec<String>>())
+        + b(9 * size_of::<String>())
+        + b(70)
+        + b(4);
+    assert_eq!(page_text::style_charge(&font), want);
+    let none = Font { fallbacks: None, ..font.clone() };
+    assert_eq!(
+        page_text::style_charge(&none),
+        want - arc(size_of::<Vec<String>>()) - b(9 * size_of::<String>()) - b(70) - b(4),
+        "no fallbacks"
+    );
+}
+
+/// A page's own block, its lists and its style are in its ledger: a page
+/// keeping nothing is its own block; a kept row adds its charge, its block
+/// list (made at once at the page's count), its row list and its style.
+#[test]
+fn b_a_page_s_ledger_is_every_term() {
+    use std::mem::size_of;
+    let w = WindowText::new();
+    assert_eq!(w.live(), WINDOW_OWN, "the window: its own block");
+    let p = page(&w, 3);
+    assert_eq!(p.live(), PAGE_OWN, "a page keeping nothing: its own block");
+    assert_eq!(w.live(), WINDOW_OWN + page_text::block(4 * size_of::<std::rc::Weak<PageText>>()) + PAGE_OWN, "the window's list of pages");
+    p.set_shown(true);
+    let l = fake(8);
+    let row = page_text::row_charge("r0", &l);
+    assert!(p.put(1, 0, 5, &key(), "r0".into(), l));
+    let lists = p.live() - PAGE_OWN - row - page_text::style_charge(&key().font);
+    assert!(lists > 0, "the lists charged");
+    assert!(p.put(1, 1, 5, &key(), "r1".into(), fake(8)));
+    assert_eq!(p.live(), PAGE_OWN + lists + 2 * row + page_text::style_charge(&key().font), "a second row: its charge alone");
+    p.release_block(1);
+    let left = p.live();
+    assert!(left > PAGE_OWN && left < PAGE_OWN + lists, "an emptied block frees its row list and style; the block list stays: {left}");
+    p.release_all();
+    assert_eq!(p.live(), PAGE_OWN, "all let go of: its own block");
+}
+
+/// A block's row list too short for its rows is released and made again at
+/// the new count (never grown beside its old self); its style stays,
+/// charged once.
+#[test]
+fn b_a_block_grown_is_made_again() {
+    let w = WindowText::new();
+    let p = page(&w, 1);
+    p.set_shown(true);
+    for r in 0..4 {
+        assert!(p.put(0, r, 4, &key(), format!("r{r}").into(), fake(8)));
+    }
+    let c0 = p.counts();
+    assert!(p.put(0, 5, 8, &key(), "r5".into(), fake(8)));
+    assert_eq!(p.counts().since(&c0).released, 4, "its four rows released");
+    assert_eq!(p.rows(), 1, "the new row kept");
+    let l = fake(8);
+    let row = page_text::row_charge("r5", &l);
+    let one = p.live();
+    let q = page(&w, 1);
+    q.set_shown(true);
+    assert!(q.put(0, 5, 8, &key(), "r5".into(), l));
+    assert_eq!(q.live(), one, "as a block made at 8 at once: {} vs {one}", q.live());
+    assert!(one > PAGE_OWN + row, "with its lists and style");
+    q.trim(0, 0);
+    assert!(q.live() < one - row, "trimmed to none: its row list and style let go of");
+}
+
+/// Released rows stay charged for exactly the turnover, freed or not: no
+/// per-row bookkeeping to keep.
+#[test]
+fn b_released_rows_are_charged_for_the_turnover() {
+    let w = WindowText::new();
+    let p = page(&w, 1);
+    p.set_shown(true);
+    let l = fake(8);
+    let gone = page_text::row_charge("r0", &l);
+    assert!(p.put(0, 0, 1, &key(), "r0".into(), l));
+    p.release_all();
+    assert_eq!(p.live(), PAGE_OWN, "its lists and style freed at once");
+    assert_eq!((p.retiring(), w.retiring()), (gone, gone), "the row retiring at once");
+    w.tick(0, 1.);
+    assert_eq!((p.retiring(), w.retiring()), (gone, gone), "a draw on: still charged (its layout long freed)");
+    w.tick(0, 1.);
+    assert_eq!((p.retiring(), w.retiring()), (0, 0), "the turnover: let go of");
+    drop(p);
+    assert_eq!(w.retiring(), 0);
+}
+
+/// The window's list of pages: charged at its capacity, grown as `Vec`
+/// would with the old list beside the new in the peak, and freed when
+/// its last page closes. A closed page takes itself out at once: its own
+/// block is freed with it.
+#[test]
+fn b_the_window_s_list_of_pages() {
+    use std::mem::size_of;
+    let w = WindowText::new();
+    let slot = size_of::<std::rc::Weak<PageText>>();
+    let pages: Vec<_> = (0..5).map(|_| page(&w, 1)).collect();
+    assert_eq!(w.live(), WINDOW_OWN + page_text::block(8 * slot) + 5 * PAGE_OWN, "five pages: a list of 8");
+    assert!(w.peak() >= w.live() + page_text::block(4 * slot), "the old list of 4 beside the new in the peak: {}", w.peak());
+    assert_eq!(w.fixed(), w.live(), "nothing kept: all fixed");
+    drop(pages);
+    assert_eq!(w.live(), WINDOW_OWN, "all closed: the list freed");
+}
+
+/// A window with no room for another page's own block: the page keeps
+/// nothing (no `PageText`), and the window stays within its room.
+#[test]
+fn b_a_page_without_room_keeps_nothing() {
+    let w = WindowText::new();
+    let mut held = Vec::new();
+    let pages: Vec<_> = (0..13)
+        .map(|k| {
+            let p = page(&w, 1);
+            p.set_shown(true);
+            fill(&p, &format!("p{k}."), 48, &mut held);
+            p
+        })
+        .collect();
+    let mut more = Vec::new();
+    while let Some(p) = PageText::new(&w, 1) {
+        more.push(p);
+        assert!(more.len() < 10_000, "a window's room ends");
+    }
+    eprintln!("B-NO-ROOM: {} more pages' own blocks, then none; the window keeps {}", more.len(), w.live());
+    assert!(w.live() <= WINDOW_STEADY, "the window keeps {} > {WINDOW_STEADY}", w.live());
+    drop((pages, more));
 }

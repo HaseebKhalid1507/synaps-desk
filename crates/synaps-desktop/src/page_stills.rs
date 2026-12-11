@@ -607,7 +607,7 @@ fn step_a_lines_draw_what_gpuis_did() {
         .expect("the window");
     assert!(moved > 0, "a mark the shaper moves up or down: {:?}", pages::MARKS);
     let mut got = Vec::new();
-    let kept = crate::page_text::PageText::new(&crate::page_text::WindowText::new(), 32);
+    let kept = crate::page_text::PageText::new(&crate::page_text::WindowText::new(), 32).expect("room for it");
     for (one, text, keep) in [(true, true, false), (true, false, false), (false, true, false), (false, false, false), (true, true, true)] {
         let culled = gate.glyphs_culled.get();
         let (base, inl, blocks) = (gate.base_layers.get(), gate.text_in_layer.get(), gate.block_texts.get());
@@ -782,7 +782,7 @@ fn b_the_kept_page_shown_again_draws_what_it_did() {
     let mut cx = app(last.clone());
     init(&mut cx);
     let (w, view, page) = open(&mut cx, 1440., 900.);
-    let text = cx.update(|cx| page.read(cx).text.clone());
+    let text = cx.update(|cx| page.read(cx).text.clone().expect("its kept text"));
     assert_eq!(text.rows(), BLOCKS * (pages::ROWS + 1), "every block row kept");
     let first = shot(&mut cx, w, &last, "b-first");
     let glyphs = first.0.count("glyph");
@@ -898,7 +898,7 @@ fn b_hard_text_kept_draws_what_it_did_and_its_charge_covers_it() {
     frames(&mut cx, 3);
     probe.update(&mut cx, |p, _| p.blocks = Vec::new());
     frames(&mut cx, 3);
-    let (rows, charged) = (kept.rows(), kept.live());
+    let (rows, charged) = (kept.rows(), kept.live() - crate::page_text::PAGE_OWN);
     let before = crate::heap::held();
     kept.release_all();
     frames(&mut cx, crate::page_text::TURNOVER as usize + 2);
@@ -908,6 +908,6 @@ fn b_hard_text_kept_draws_what_it_did_and_its_charge_covers_it() {
         4 * hard.len(),
         charged as f64 / freed.max(1) as f64
     );
-    assert_eq!((wt.live(), wt.retiring()), (0, 0), "let go of");
+    assert_eq!((wt.live(), wt.retiring()), (wt.fixed(), 0), "let go of");
     assert!(freed > 0 && freed as usize <= charged, "the charge covers the heap: {freed} of {charged}");
 }
