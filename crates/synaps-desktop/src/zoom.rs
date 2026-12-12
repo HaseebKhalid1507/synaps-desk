@@ -37,9 +37,10 @@ pub(crate) const SETTLE: Duration = Duration::from_millis(200);
 
 /// How a platform's pinch events carry the gesture's own scale (1 as it
 /// begins: [`View::pinched`]). GPUI's X11 and Wayland backends send each
-/// event's change in it (`new − last`), and AppKit's magnification adds up
-/// the same way; Windows' (Direct Manipulation) sends its ratio to the
-/// last, less 1 (`new / last − 1`).
+/// event's change in it (`new − last`). AppKit's magnification is the
+/// event's own factor less 1 (Apple's example sizes by `magnification + 1`
+/// an event; GPUI passes it through), and so is Windows' (Direct
+/// Manipulation): `new / last − 1` (Shady #174 R2-P2-02).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Pinch {
     Sum,
@@ -53,7 +54,7 @@ impl Pinch {
     /// Platform `os`'s ([`std::env::consts::OS`]'s names).
     pub(crate) const fn of(os: &str) -> Pinch {
         match os.as_bytes() {
-            b"windows" => Pinch::Ratio,
+            b"macos" | b"windows" => Pinch::Ratio,
             _ => Pinch::Sum,
         }
     }
@@ -138,20 +139,23 @@ impl Room {
         Placed { origin: (self.port.0 / 2. - c.0 * s, self.port.1 / 2. - c.1 * s), scale: s }
     }
 
-    /// What is drawn at `p` as a zoom (a scale, not Fit): an easing's or a
-    /// gesture's start, from where the image is.
+    /// What is drawn at `p` as a zoom (a scale, not Fit), its centre as
+    /// drawn (not held in bounds).
     pub(crate) fn unplace(&self, p: Placed) -> Zoom {
         let s = p.scale.max(f32::MIN_POSITIVE);
         Zoom { scale: Some(p.scale), centre: ((self.port.0 / 2. - p.origin.0) / s, (self.port.1 / 2. - p.origin.1) / s) }
     }
 
     /// The image point (image px) under viewport point `q` as `z` draws it.
+    #[cfg(test)]
     pub(crate) fn at(&self, z: Zoom, q: (f32, f32)) -> (f32, f32) {
         self.place(z).at(q)
     }
 
     /// `z` at scale `to` (`None`: Fit), the image point under viewport point
-    /// `q` kept under it as far as the bounds let it.
+    /// `q` kept under it as far as the bounds let it (input goes by
+    /// [`View::zoom_to`], from where it is drawn).
+    #[cfg(test)]
     pub(crate) fn zoom_to(&self, z: Zoom, to: Option<f32>, q: (f32, f32)) -> Zoom {
         self.keep(self.at(z, q), to, q)
     }
@@ -245,22 +249,20 @@ pub struct View {
 }
 
 impl View {
-    /// Where it is now, as a zoom: at rest, where it rests; easing, where
-    /// it was last drawn (a gesture goes on from what the hand sees).
-    pub(crate) fn now(&self, room: &Room) -> Zoom {
-        if self.from.is_some() { room.unplace(self.drawn) } else { self.zoom }
-    }
-
     /// Where it is drawn now: at rest, where it rests; easing, where the
-    /// last frame drew it.
+    /// last frame drew it, as it drew it (input goes on from what the hand
+    /// sees). An ease from a centred Fit to a scale held at an edge passes
+    /// places no rest has, a margin over the image as it grows: held in
+    /// bounds again, the point read there is another (Shady #174 R2-P2-01).
     pub(crate) fn shown(&self, room: &Room) -> Placed {
         if self.from.is_some() { self.drawn } else { room.place(self.zoom) }
     }
 
     /// At scale `to` (`None`: Fit), the image point drawn under viewport
-    /// point `q` now kept under it, as far as the bounds let it.
+    /// point `q` now kept under it, as far as the bounds let it: only where
+    /// it goes is held in them.
     pub(crate) fn zoom_to(&self, room: &Room, to: Option<f32>, q: (f32, f32)) -> Zoom {
-        room.zoom_to(self.now(room), to, q)
+        room.keep(self.shown(room).at(q), to, q)
     }
 
     /// `n` notches ([`Room::stepped`]) about viewport point `q` (a key, a
@@ -286,7 +288,12 @@ impl View {
     /// The image moved `d` (logical px) from where it is drawn now (a
     /// drag, a pad's scroll), held in bounds. Fit at rest stays.
     pub(crate) fn panned(&self, room: &Room, d: (f32, f32)) -> Zoom {
-        room.pan(self.now(room), d)
+        if self.from.is_none() {
+            return room.pan(self.zoom, d);
+        }
+        let s = self.drawn.scale.clamp(room.floor(), MAX);
+        let c = room.unplace(self.drawn).centre;
+        Zoom { scale: Some(s), centre: room.clamp(s, (c.0 - d.0 / s, c.1 - d.1 / s)) }
     }
 
     /// A pinch's event (`d`, as `how` carries it) about `q`: the scale the
