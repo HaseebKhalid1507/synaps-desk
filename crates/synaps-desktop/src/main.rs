@@ -186,6 +186,9 @@ mod wakes;
 mod walk;
 mod warm;
 mod watch;
+// Open files P1a: capture and the ledger, no UI yet (P1b's file tabs read it).
+#[cfg_attr(not(test), expect(dead_code, reason = "open files P1a: P1b's file tabs read it"))]
+mod wirefiles;
 mod wtabs;
 mod zoom;
 #[cfg(all(test, feature = "stills"))]
