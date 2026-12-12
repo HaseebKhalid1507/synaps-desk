@@ -2684,6 +2684,10 @@ pub struct AppView {
     pub(crate) took: std::cell::RefCell<HashMap<u64, Duration>>,
     /// The transcript's images, decoded and kept ([`crate::images`]).
     pub(crate) images: std::cell::RefCell<crate::images::Store>,
+    /// The image viewers' zoom settles ([`crate::zoom::SETTLE`] after the
+    /// last change of a scale): their decode boxes move then, not before.
+    /// One for the window, put back by each change: none at rest.
+    pub(crate) zoom_settle: Option<Task<()>>,
     /// Calls drawn running in this session (the finish gate of #23, item 6):
     /// a call that has started never steps back to Queued (a `tool_queued`
     /// after its `tool_use` put it running).
@@ -3450,6 +3454,7 @@ impl AppView {
             card_presses: 0,
             took: Default::default(),
             images: Default::default(),
+            zoom_settle: None,
             ran: Default::default(),
             tray: crate::tray::TrayCache::default(),
             tray_due: None,
@@ -11726,6 +11731,12 @@ impl Render for AppView {
             // secret ([`AppView::text_keys_blocked`]). With a card's keys
             // live, Ctrl/Cmd+Enter answers yes and Esc no, once armed.
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                // The focused pane's image viewer, the surface having the
+                // keys: its bare zoom and pan keys ([`AppView::viewer_key`]).
+                if this.focus.is_focused(window) && this.viewer_key(&ev.keystroke, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let m = &ev.keystroke.modifiers;
                 let blocked = this.focus.is_focused(window) && this.text_keys_blocked(Instant::now());
                 let card = card_key(&ev.keystroke).filter(|_| this.card_keys_live(window, cx) == Some(false));

@@ -187,6 +187,9 @@ mod walk;
 mod warm;
 mod watch;
 mod wtabs;
+mod zoom;
+#[cfg(all(test, feature = "stills"))]
+mod zoom_stills;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

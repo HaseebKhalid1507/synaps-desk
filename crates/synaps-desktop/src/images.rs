@@ -52,6 +52,7 @@ use synaps_client::transcript::{Gone, ImageSource, Item, ItemKind, READ_IMAGE};
 use crate::app::{AppView, mono};
 use crate::tabs::ImageTab;
 use crate::theme::{Metrics, Palette};
+use crate::zoom;
 
 /// An inline image is at most this tall (logical px).
 pub(crate) const MAX_H: f32 = 320.;
@@ -106,7 +107,7 @@ const MAX_ALLOC: u64 = 256 << 20;
 pub(crate) const FULL_EDGE: u32 = 4096;
 /// The viewer's decode box steps (device px, each way): a pane resized
 /// within a step decodes nothing again.
-const VIEW_STEP: u32 = 256;
+pub(crate) const VIEW_STEP: u32 = 256;
 /// The most image places, sizes learned and captions a [`Store`] keeps
 /// beside its images: past it, it forgets them all and learns again.
 const NOTES_MAX: usize = 4096;
@@ -427,12 +428,20 @@ pub(crate) fn inside(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
 }
 
 /// `(w, h)` drawn inside `max_w` × `max_h` (logical px): its aspect kept,
-/// never scaled up, whole pixels (rounded), at least 1.
+/// never scaled up ([`fit_scale`]), whole pixels (rounded), at least 1.
 pub(crate) fn fit(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    let k = fit_scale(dims, max_w, max_h);
     let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
     let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
-    let k = (mw / w).min(mh / h).min(1.);
     ((w * k).round().clamp(1., mw), (h * k).round().clamp(1., mh))
+}
+
+/// The scale [`fit`] draws `dims` at inside `max_w` × `max_h`: the least of
+/// each way's, at most 1, before its pixels are rounded.
+pub(crate) fn fit_scale(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    (mw / w).min(mh / h).min(1.)
 }
 
 /// A strip's images are at least this tall (logical px): more than fit
@@ -801,16 +810,30 @@ impl Store {
     /// at `scale`, each way a step up, at most [`FULL_EDGE`], and at most
     /// its share of the viewers' `cap` ([`VIEWER_BYTES`]) with `viewers` on
     /// screen (made smaller, its aspect kept).
+    #[cfg(test)]
     pub(crate) fn viewer_box(shown: (f32, f32), scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        Self::viewer_box_of(shown, None, scale, viewers, cap)
+    }
+
+    /// [`Store::viewer_box`], each way at most the image's own size too
+    /// (`native`, if known) before its share: zoomed past it, the GPU
+    /// scales it, and the box stays (no decode again for a scale it can't
+    /// show better).
+    pub(crate) fn viewer_box_of(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
         let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
-        let (w, h) = (step(shown.0), step(shown.1));
-        let share = (cap / viewers.max(1)) as f64;
-        let bytes = f64::from(w) * f64::from(h) * 4.;
-        if bytes <= share {
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
             return (w, h);
         }
-        let k = (share / bytes).sqrt();
+        let k = ((cap / viewers.max(1)) as f64 / (f64::from(w) * f64::from(h) * 4.)).sqrt();
         (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    /// Box `b` (RGBA) is inside a viewer's share of `cap`, `viewers` on
+    /// screen.
+    pub(crate) fn in_share(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        f64::from(b.0) * f64::from(b.1) * 4. <= (cap / viewers.max(1)) as f64
     }
 
     /// The inline images' cap ([`THUMB_BYTES`]).
@@ -1320,7 +1343,7 @@ impl AppView {
         let Some(r) = self.images.borrow_mut().resolve(s) else { return };
         let Some((_, hash)) = r.data() else { return };
         let label = r.name.rsplit(['/', '\\']).find(|l| !l.is_empty()).unwrap_or("Image").to_string();
-        let tab = ImageTab { key: r.key.clone(), hash, dims: r.dims, caption: r.caption.to_string(), own };
+        let tab = ImageTab { key: r.key.clone(), hash, dims: r.dims, caption: r.caption.to_string(), own, view: Default::default() };
         if self.model.tabs.open_image(tab, &label) {
             self.model.rail_gen += 1;
             self.reconcile(None);
@@ -1329,20 +1352,92 @@ impl AppView {
     }
 
     /// The image tab on screen in this pane (`w` × `h`, logical px): its
-    /// caption over its image, the image a pixel a pixel, scaled down to
-    /// fit and never up, decoded at that size ([`Store::viewer_box`]: at
-    /// most [`FULL_EDGE`], its share of [`VIEWER_BYTES`]). Until it is
-    /// decoded, a stand-in stretched to that size, else a placeholder. Its
-    /// source gone from this desk and never decoded: one line.
-    pub(crate) fn render_viewer(&self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
-        let Some(t) = self.model.tabs.visible().and_then(|t| t.image.clone()) else { return div().into_any_element() };
+    /// caption over its image, the zoom's readout at the caption's end
+    /// (`Fit · 63%`; a click: Fit ↔ 100%). It opens at Fit: a pixel a
+    /// pixel, scaled down to fit and never up. Zoomed ([`crate::zoom`]), it
+    /// is drawn at its scale where its pan puts it, clipped to the pane;
+    /// a step eases there ([`zoom::EASE`], `motion`'s: Reduced and Off
+    /// jump), a pinch or a drag follows the hand. It is decoded for the
+    /// size it is drawn at, at most its own ([`Store::viewer_box`]: at most
+    /// [`FULL_EDGE`], its share of [`VIEWER_BYTES`]); a zoom past that is
+    /// the GPU's. A new scale's box is asked once it settles
+    /// ([`zoom::SETTLE`]): until then the image held is drawn stretched.
+    /// Until it is decoded, a stand-in stretched to its size, else a
+    /// placeholder. Its source gone from this desk and never decoded: one
+    /// line.
+    pub(crate) fn render_viewer(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
         let pad = 16.;
         let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
         let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
-        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), w - 2. * pad, h - cap_h - 2. * pad);
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
         let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
         let cap = self.images.borrow().viewer_cap();
-        let target = Store::viewer_box((iw, ih), self.scale, viewers, cap);
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
         let (pic, want) = self.images.borrow_mut().full(t.hash, target);
         // Its source, sought only when it is needed: to decode, or to say
         // there is none.
@@ -1355,30 +1450,322 @@ impl AppView {
         }
         let failed = self.images.borrow().failed(t.hash);
         let key = t.key.clone();
-        let body = match (failed, pic) {
-            (Some(e), _) => mono(e.words(), m.meta, p.dim).into_any_element(),
-            (None, Some(i)) => {
-                img(i).object_fit(ObjectFit::Fill).w(px(iw)).h(px(ih)).debug_selector(move || format!("viewer {key}")).into_any_element()
-            }
-            (None, None) if source.is_none() => mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
-                .debug_selector(move || format!("viewer-line {key}"))
-                .into_any_element(),
-            (None, None) => div().w(px(iw)).h(px(ih)).bg(p.well).debug_selector(move || format!("viewer-wait {key}")).into_any_element(),
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
         };
-        v_flex()
-            .size_full()
-            .bg(p.canvas)
-            .child(
-                mono(t.caption.clone(), m.meta, p.dim)
-                    .h(px(cap_h))
-                    .px(px(pad))
-                    .pt(px(8.))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .debug_selector(|| "viewer-caption".into()),
-            )
-            .child(div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body))
-            .into_any_element()
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    /// The viewer's pointer over its viewport (`tab`'s, drawn last over
+    /// its image): a wheel, a pinch, a press, a drag, each to
+    /// [`AppView::zoom_by`] in the viewport's own px. A grab's cursor while
+    /// it pans; the pointer held by the viewport while it drags.
+    fn viewer_input(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// Image tab `tab`'s viewer, in whichever pane its tab is.
+    pub(crate) fn viewer_mut(&mut self, tab: u64) -> Option<&mut zoom::View> {
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            return Some(&mut i.view);
+        }
+        self.panes.rest.iter_mut().find_map(|p| p.parked.tabs.image_mut(tab)).map(|i| &mut i.view)
+    }
+
+    /// Image tab `tab`'s zoom moved to what `to` makes of its room and
+    /// view (`None`: nothing): eased from where it is drawn (a step), or
+    /// there at once (a gesture: the hand's). A new scale holds its decode
+    /// box until it settles ([`AppView::zoom_settled`]). Whether it moved.
+    pub(crate) fn zoom_by(
+        &mut self,
+        tab: u64,
+        eased: bool,
+        to: impl FnOnce(&zoom::Room, &zoom::View) -> Option<zoom::Zoom>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = self.fx.clock();
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        let Some(room) = v.room else { return false };
+        let Some(z) = to(&room, v).filter(|z| *z != v.zoom) else { return false };
+        let scaled = z.is_fit() != v.zoom.is_fit() || room.scale(z) != room.scale(v.zoom);
+        v.from = eased.then_some((v.drawn, now));
+        v.zoom = z;
+        if scaled {
+            v.settling = true;
+            self.zoom_settle = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(zoom::SETTLE).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.zoom_settled();
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+        true
+    }
+
+    /// Every viewer's zoom has settled (none moved its scale for
+    /// [`zoom::SETTLE`]): each asks the box its scale is drawn at.
+    pub(crate) fn zoom_settled(&mut self) {
+        self.zoom_settle = None;
+        let parked = self.panes.rest.iter_mut().map(|p| &mut p.parked.tabs);
+        for tabs in std::iter::once(&mut self.model.tabs).chain(parked) {
+            for i in tabs.images_mut() {
+                i.view.settling = false;
+            }
+        }
+    }
+
+    /// A wheel over `tab`'s viewer at `q` (its viewport's px): with Ctrl or
+    /// Cmd it zooms about `q` (a wheel's notch a step, eased; a pad's
+    /// scroll at once, [`zoom::NOTCH_PX`] a step); else it pans an image
+    /// bigger than its pane (Shift: across), a notch eased, a pad's at once.
+    /// At Fit a plain wheel does nothing. Whether the viewer took it.
+    pub(crate) fn viewer_wheel(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        true
+    }
+
+    /// A pinch over `tab`'s viewer at `q`: it begins a gesture, moves it
+    /// (the gesture's own scale, as this platform's events carry it:
+    /// [`zoom::Pinch::NATIVE`]) or ends it. The image follows the hand, no
+    /// ease.
+    pub(crate) fn viewer_pinch(&mut self, tab: u64, ev: &PinchEvent, q: (f32, f32), cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        if ev.phase == TouchPhase::Started {
+            v.pinch = None;
+        }
+        if ev.delta != 0.
+            && let Some(room) = v.room
+        {
+            let to = v.pinched(&room, zoom::Pinch::NATIVE, ev.delta, q);
+            self.zoom_by(tab, false, |_, _| Some(to), cx);
+        }
+        if ev.phase == TouchPhase::Ended
+            && let Some(v) = self.viewer_mut(tab)
+        {
+            v.pinch = None;
+        }
+    }
+
+    /// A left press on `tab`'s viewer at `q`: a double-click flips Fit ↔
+    /// 100% about it; a press on an image bigger than its pane grabs it.
+    /// Whether it grabbed (the viewport holds the pointer then).
+    pub(crate) fn viewer_press(&mut self, tab: u64, ev: &MouseDownEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        if ev.click_count >= 2 {
+            if let Some(v) = self.viewer_mut(tab) {
+                v.grab = None;
+            }
+            self.zoom_by(tab, true, |r, v| Some(v.toggle(r, q)), cx);
+            return false;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        v.grab = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+        cx.notify();
+        true
+    }
+
+    /// The pointer at `at` (window px) during `tab`'s grab: the image
+    /// follows it, 1:1, while the button is `held`; let go, the grab ends.
+    pub(crate) fn viewer_drag(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if !held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 - was.0, at.1 - was.1);
+        self.zoom_by(tab, false, |r, v| Some(r.pan(v.now(r), d)), cx);
+    }
+
+    /// A key for the focused pane's image viewer (the window's surface
+    /// has the keys): `+` or `=` in, `-` out, `0` Fit, `1` 100%, each a
+    /// step about its middle, eased; the arrows pan an image bigger than
+    /// its pane. Bare keys only: Ctrl/Cmd with `=`, `-`, `0` are the text
+    /// size's, with a digit a tab's. Whether it was the viewer's.
+    pub(crate) fn viewer_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
     }
 
     /// Image `hash`'s source while this desk has it: kept, else in the
