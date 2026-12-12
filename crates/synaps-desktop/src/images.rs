@@ -1530,7 +1530,7 @@ impl AppView {
     /// its image): a wheel, a pinch, a press, a drag, each to
     /// [`AppView::zoom_by`] in the viewport's own px. A grab's cursor while
     /// it pans; the pointer held by the viewport while it drags.
-    fn viewer_input(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> impl IntoElement {
+    fn viewer_input(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
         let view = cx.weak_entity();
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -1592,6 +1592,7 @@ impl AppView {
         .top_0()
         .left_0()
         .size_full()
+        .into_any_element()
     }
 
     /// Image tab `tab`'s viewer, in whichever pane its tab is.
@@ -1651,7 +1652,17 @@ impl AppView {
     /// scroll at once, [`zoom::NOTCH_PX`] a step); else it pans an image
     /// bigger than its pane (Shift: across), a notch eased, a pad's at once.
     /// At Fit a plain wheel does nothing. Whether the viewer took it.
+    #[allow(clippy::all)]
     pub(crate) fn viewer_wheel(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                0 => return self.viewer_wheel_m0(tab, ev, q, cx),
+                1 => return self.viewer_wheel_m1(tab, ev, q, cx),
+                2 => return self.viewer_wheel_m2(tab, ev, q, cx),
+                3 => return self.viewer_wheel_m3(tab, ev, q, cx),
+                _ => {}
+            }
+        }
         let m = &ev.modifiers;
         let notches = match ev.delta {
             ScrollDelta::Lines(l) => Some(l),
@@ -1662,6 +1673,74 @@ impl AppView {
                 (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
                 (None, d) => {
                     let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(v.scaled(r, k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(if eased { r.pan(v.zoom, d) } else { v.panned(r, d) }), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m0(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        true /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m1(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        false /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m2(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) % /* ~ changed by cargo-mutants ~ */ zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(v.scaled(r, k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(if eased { r.pan(v.zoom, d) } else { v.panned(r, d) }), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m3(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) * /* ~ changed by cargo-mutants ~ */ zoom::NOTCH_PX);
                     self.zoom_by(tab, false, |r, v| Some(v.scaled(r, k, q)), cx)
                 }
             };
@@ -1723,7 +1802,18 @@ impl AppView {
 
     /// The pointer at `at` (window px) during `tab`'s grab: the image
     /// follows it, 1:1, while the button is `held`; let go, the grab ends.
+    #[allow(clippy::all)]
     pub(crate) fn viewer_drag(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                4 => return self.viewer_drag_m4(tab, held, at, cx),
+                5 => return self.viewer_drag_m5(tab, held, at, cx),
+                6 => return self.viewer_drag_m6(tab, held, at, cx),
+                7 => return self.viewer_drag_m7(tab, held, at, cx),
+                8 => return self.viewer_drag_m8(tab, held, at, cx),
+                _ => {}
+            }
+        }
         let Some(v) = self.viewer_mut(tab) else { return };
         let Some(was) = v.grab else { return };
         if !held {
@@ -1737,12 +1827,87 @@ impl AppView {
         self.zoom_by(tab, false, |r, v| Some(v.panned(r, d)), cx);
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m4(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        () /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m5(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if !held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 + /* ~ changed by cargo-mutants ~ */ was.0, at.1 - was.1);
+        self.zoom_by(tab, false, |r, v| Some(v.panned(r, d)), cx);
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m6(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if !held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 / /* ~ changed by cargo-mutants ~ */ was.0, at.1 - was.1);
+        self.zoom_by(tab, false, |r, v| Some(v.panned(r, d)), cx);
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m7(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if !held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 - was.0, at.1 + /* ~ changed by cargo-mutants ~ */ was.1);
+        self.zoom_by(tab, false, |r, v| Some(v.panned(r, d)), cx);
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m8(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if !held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 - was.0, at.1 / /* ~ changed by cargo-mutants ~ */ was.1);
+        self.zoom_by(tab, false, |r, v| Some(v.panned(r, d)), cx);
+    }
+
     /// A key for the focused pane's image viewer (the window's surface
     /// has the keys): `+` or `=` in, `-` out, `0` Fit, `1` 100%, each a
     /// step about its middle, eased; the arrows pan an image bigger than
     /// its pane. Bare keys only: Ctrl/Cmd with `=`, `-`, `0` are the text
     /// size's, with a digit a tab's. Whether it was the viewer's.
+    #[allow(clippy::all)]
     pub(crate) fn viewer_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                9 => return self.viewer_key_m9(ks, cx),
+                10 => return self.viewer_key_m10(ks, cx),
+                11 => return self.viewer_key_m11(ks, cx),
+                12 => return self.viewer_key_m12(ks, cx),
+                _ => {}
+            }
+        }
         let m = &ks.modifiers;
         if m.control || m.alt || m.platform || m.function {
             return false;
@@ -1757,6 +1922,70 @@ impl AppView {
             ("-", false) => v.step(&room, -1., mid),
             ("0", false) => zoom::Zoom::FIT,
             ("1", false) => v.zoom_to(&room, Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m9(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        true /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m10(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        false /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m11(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            /* ~ changed by cargo-mutants ~ */
+            ("1", false) => v.zoom_to(&room, Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m12(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            /* ~ changed by cargo-mutants ~ */
             // An arrow: the image moves the other way, if it pans.
             ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
             ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
