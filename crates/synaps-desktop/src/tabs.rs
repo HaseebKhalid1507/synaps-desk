@@ -336,13 +336,32 @@ impl Tabs {
 
     /// Image tab `id`'s image, to move its viewer's zoom (no change of the
     /// tabs: nothing is saved or redrawn for it).
+    #[allow(clippy::all)]
     pub fn image_mut(&mut self, id: u64) -> Option<&mut ImageTab> {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                166 => return self.image_mut_m166(id),
+                168 => return self.image_mut_m168(id),
+                _ => {}
+            }
+        }
         self.tabs.iter_mut().find(|t| t.id == id)?.image.as_mut()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub fn image_mut_m166(&mut self, id: u64) -> Option<&mut ImageTab> {
+        None /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub fn image_mut_m168(&mut self, id: u64) -> Option<&mut ImageTab> {
+        self.tabs.iter_mut().find(|t| t.id != /* ~ changed by cargo-mutants ~ */ id)?.image.as_mut()
     }
 
     /// Every image tab's image, to move its viewer's zoom ([`Tabs::image_mut`]).
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut ImageTab> {
-        self.tabs.iter_mut().filter_map(|t| t.image.as_mut())
+        let none = crate::mutant::on(169);
+        self.tabs.iter_mut().filter_map(|t| t.image.as_mut()).filter(move |_| !none)
     }
 
     /// The view on screen, if one is.

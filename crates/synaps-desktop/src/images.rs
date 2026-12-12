@@ -429,19 +429,171 @@ pub(crate) fn inside(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
 
 /// `(w, h)` drawn inside `max_w` × `max_h` (logical px): its aspect kept,
 /// never scaled up ([`fit_scale`]), whole pixels (rounded), at least 1.
+#[allow(clippy::all)]
 pub(crate) fn fit(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    if let Some(k) = crate::mutant::active() {
+        match k {
+            2 => return fit_m2(dims, max_w, max_h),
+            3 => return fit_m3(dims, max_w, max_h),
+            4 => return fit_m4(dims, max_w, max_h),
+            5 => return fit_m5(dims, max_w, max_h),
+            6 => return fit_m6(dims, max_w, max_h),
+            7 => return fit_m7(dims, max_w, max_h),
+            8 => return fit_m8(dims, max_w, max_h),
+            9 => return fit_m9(dims, max_w, max_h),
+            10 => return fit_m10(dims, max_w, max_h),
+            11 => return fit_m11(dims, max_w, max_h),
+            12 => return fit_m12(dims, max_w, max_h),
+            13 => return fit_m13(dims, max_w, max_h),
+            14 => return fit_m14(dims, max_w, max_h),
+            _ => {}
+        }
+    }
     let k = fit_scale(dims, max_w, max_h);
     let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
     let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
     ((w * k).round().clamp(1., mw), (h * k).round().clamp(1., mh))
 }
 
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m2(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    (0.0, 0.0) /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m3(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    (0.0, 1.0) /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m4(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    (0.0, -1.0) /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m5(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    (1.0, 0.0) /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m6(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    (1.0, 1.0) /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m7(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    (1.0, -1.0) /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m8(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    (-1.0, 0.0) /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m9(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    (-1.0, 1.0) /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m10(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    (-1.0, -1.0) /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m11(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    let k = fit_scale(dims, max_w, max_h);
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    ((w + /* ~ changed by cargo-mutants ~ */ k).round().clamp(1., mw), (h * k).round().clamp(1., mh))
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m12(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    let k = fit_scale(dims, max_w, max_h);
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    ((w / /* ~ changed by cargo-mutants ~ */ k).round().clamp(1., mw), (h * k).round().clamp(1., mh))
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m13(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    let k = fit_scale(dims, max_w, max_h);
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    ((w * k).round().clamp(1., mw), (h + /* ~ changed by cargo-mutants ~ */ k).round().clamp(1., mh))
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_m14(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    let k = fit_scale(dims, max_w, max_h);
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    ((w * k).round().clamp(1., mw), (h / /* ~ changed by cargo-mutants ~ */ k).round().clamp(1., mh))
+}
+
 /// The scale [`fit`] draws `dims` at inside `max_w` × `max_h`: the least of
 /// each way's, at most 1, before its pixels are rounded.
+#[allow(clippy::all)]
 pub(crate) fn fit_scale(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    if let Some(k) = crate::mutant::active() {
+        match k {
+            15 => return fit_scale_m15(dims, max_w, max_h),
+            16 => return fit_scale_m16(dims, max_w, max_h),
+            17 => return fit_scale_m17(dims, max_w, max_h),
+            18 => return fit_scale_m18(dims, max_w, max_h),
+            19 => return fit_scale_m19(dims, max_w, max_h),
+            20 => return fit_scale_m20(dims, max_w, max_h),
+            21 => return fit_scale_m21(dims, max_w, max_h),
+            _ => {}
+        }
+    }
     let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
     let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
     (mw / w).min(mh / h).min(1.)
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_scale_m15(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    0.0 /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_scale_m16(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    1.0 /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_scale_m17(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    -1.0 /* ~ changed by cargo-mutants ~ */
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_scale_m18(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    (mw % /* ~ changed by cargo-mutants ~ */ w).min(mh / h).min(1.)
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_scale_m19(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    (mw * /* ~ changed by cargo-mutants ~ */ w).min(mh / h).min(1.)
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_scale_m20(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    (mw / w).min(mh % /* ~ changed by cargo-mutants ~ */ h).min(1.)
+}
+
+#[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+pub(crate) fn fit_scale_m21(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    (mw / w).min(mh * /* ~ changed by cargo-mutants ~ */ h).min(1.)
 }
 
 /// A strip's images are at least this tall (logical px): more than fit
@@ -819,7 +971,27 @@ impl Store {
     /// (`native`, if known) before its share: zoomed past it, the GPU
     /// scales it, and the box stays (no decode again for a scale it can't
     /// show better).
+    #[allow(clippy::all)]
     pub(crate) fn viewer_box_of(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                22 => return Self::viewer_box_of_m22(shown, native, scale, viewers, cap),
+                23 => return Self::viewer_box_of_m23(shown, native, scale, viewers, cap),
+                24 => return Self::viewer_box_of_m24(shown, native, scale, viewers, cap),
+                25 => return Self::viewer_box_of_m25(shown, native, scale, viewers, cap),
+                26 => return Self::viewer_box_of_m26(shown, native, scale, viewers, cap),
+                27 => return Self::viewer_box_of_m27(shown, native, scale, viewers, cap),
+                28 => return Self::viewer_box_of_m28(shown, native, scale, viewers, cap),
+                29 => return Self::viewer_box_of_m29(shown, native, scale, viewers, cap),
+                30 => return Self::viewer_box_of_m30(shown, native, scale, viewers, cap),
+                31 => return Self::viewer_box_of_m31(shown, native, scale, viewers, cap),
+                32 => return Self::viewer_box_of_m32(shown, native, scale, viewers, cap),
+                33 => return Self::viewer_box_of_m33(shown, native, scale, viewers, cap),
+                34 => return Self::viewer_box_of_m34(shown, native, scale, viewers, cap),
+                35 => return Self::viewer_box_of_m35(shown, native, scale, viewers, cap),
+                _ => {}
+            }
+        }
         let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
         let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
         let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
@@ -830,10 +1002,220 @@ impl Store {
         (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m22(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        (0, 0) /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m23(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        (0, 1) /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m24(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        (1, 0) /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m25(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        (1, 1) /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m26(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| {
+            ((v + /* ~ changed by cargo-mutants ~ */ scale).ceil().max(1.) as u32)
+                .div_ceil(VIEW_STEP)
+                .saturating_mul(VIEW_STEP)
+                .min(FULL_EDGE)
+        };
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap / viewers.max(1)) as f64 / (f64::from(w) * f64::from(h) * 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m27(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| {
+            ((v / /* ~ changed by cargo-mutants ~ */ scale).ceil().max(1.) as u32)
+                .div_ceil(VIEW_STEP)
+                .saturating_mul(VIEW_STEP)
+                .min(FULL_EDGE)
+        };
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap / viewers.max(1)) as f64 / (f64::from(w) * f64::from(h) * 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m28(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap / viewers.max(1)) as f64 % /* ~ changed by cargo-mutants ~ */ (f64::from(w) * f64::from(h) * 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m29(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap / viewers.max(1)) as f64 * /* ~ changed by cargo-mutants ~ */ (f64::from(w) * f64::from(h) * 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m30(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap % /* ~ changed by cargo-mutants ~ */ viewers.max(1)) as f64 / (f64::from(w) * f64::from(h) * 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m31(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap * /* ~ changed by cargo-mutants ~ */ viewers.max(1)) as f64 / (f64::from(w) * f64::from(h) * 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m32(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap / viewers.max(1)) as f64 / (f64::from(w) * f64::from(h) + /* ~ changed by cargo-mutants ~ */ 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m33(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap / viewers.max(1)) as f64 / (f64::from(w) * f64::from(h) / /* ~ changed by cargo-mutants ~ */ 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m34(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap / viewers.max(1)) as f64 / (f64::from(w) + /* ~ changed by cargo-mutants ~ */ f64::from(h) * 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_box_of_m35(shown: (f32, f32), native: Option<(u32, u32)>, scale: f32, viewers: usize, cap: usize) -> (u32, u32) {
+        let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
+        let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
+        let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
+        if Self::in_share((w, h), viewers, cap) {
+            return (w, h);
+        }
+        let k = ((cap / viewers.max(1)) as f64 / (f64::from(w) / /* ~ changed by cargo-mutants ~ */ f64::from(h) * 4.)).sqrt();
+        (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
     /// Box `b` (RGBA) is inside a viewer's share of `cap`, `viewers` on
     /// screen.
+    #[allow(clippy::all)]
     pub(crate) fn in_share(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                36 => return Self::in_share_m36(b, viewers, cap),
+                37 => return Self::in_share_m37(b, viewers, cap),
+                38 => return Self::in_share_m38(b, viewers, cap),
+                39 => return Self::in_share_m39(b, viewers, cap),
+                40 => return Self::in_share_m40(b, viewers, cap),
+                41 => return Self::in_share_m41(b, viewers, cap),
+                42 => return Self::in_share_m42(b, viewers, cap),
+                43 => return Self::in_share_m43(b, viewers, cap),
+                44 => return Self::in_share_m44(b, viewers, cap),
+                _ => {}
+            }
+        }
         f64::from(b.0) * f64::from(b.1) * 4. <= (cap / viewers.max(1)) as f64
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn in_share_m36(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        true /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn in_share_m37(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        false /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn in_share_m38(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        f64::from(b.0) * f64::from(b.1) * 4. > /* ~ changed by cargo-mutants ~ */ (cap / viewers.max(1)) as f64
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn in_share_m39(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        f64::from(b.0) * f64::from(b.1) + /* ~ changed by cargo-mutants ~ */ 4. <= (cap / viewers.max(1)) as f64
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn in_share_m40(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        f64::from(b.0) * f64::from(b.1) / /* ~ changed by cargo-mutants ~ */ 4. <= (cap / viewers.max(1)) as f64
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn in_share_m41(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        f64::from(b.0) + /* ~ changed by cargo-mutants ~ */ f64::from(b.1) * 4. <= (cap / viewers.max(1)) as f64
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn in_share_m42(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        f64::from(b.0) / /* ~ changed by cargo-mutants ~ */ f64::from(b.1) * 4. <= (cap / viewers.max(1)) as f64
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn in_share_m43(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        f64::from(b.0) * f64::from(b.1) * 4. <= (cap % /* ~ changed by cargo-mutants ~ */ viewers.max(1)) as f64
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn in_share_m44(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        f64::from(b.0) * f64::from(b.1) * 4. <= (cap * /* ~ changed by cargo-mutants ~ */ viewers.max(1)) as f64
     }
 
     /// The inline images' cap ([`THUMB_BYTES`]).
@@ -1339,10 +1721,36 @@ impl AppView {
 
     /// Open slot `s`'s image in the image tab, or (`own`) a tab of its own.
     /// The tab owns no source: it shows what this desk keeps of it.
+    #[allow(clippy::all)]
     pub(crate) fn open_image(&mut self, s: &Slot, own: bool, cx: &mut Context<Self>) {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                45 => return self.open_image_m45(s, own, cx),
+                46 => return self.open_image_m46(s, own, cx),
+                _ => {}
+            }
+        }
         let Some(r) = self.images.borrow_mut().resolve(s) else { return };
         let Some((_, hash)) = r.data() else { return };
         let label = r.name.rsplit(['/', '\\']).find(|l| !l.is_empty()).unwrap_or("Image").to_string();
+        let tab = ImageTab { key: r.key.clone(), hash, dims: r.dims, caption: r.caption.to_string(), own, view: Default::default() };
+        if self.model.tabs.open_image(tab, &label) {
+            self.model.rail_gen += 1;
+            self.reconcile(None);
+        }
+        cx.notify();
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn open_image_m45(&mut self, s: &Slot, own: bool, cx: &mut Context<Self>) {
+        () /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn open_image_m46(&mut self, s: &Slot, own: bool, cx: &mut Context<Self>) {
+        let Some(r) = self.images.borrow_mut().resolve(s) else { return };
+        let Some((_, hash)) = r.data() else { return };
+        let label = r.name.rsplit(['/', '\\']).find(|l|  /* ~ changed by cargo-mutants ~ */l.is_empty()).unwrap_or("Image").to_string();
         let tab = ImageTab { key: r.key.clone(), hash, dims: r.dims, caption: r.caption.to_string(), own, view: Default::default() };
         if self.model.tabs.open_image(tab, &label) {
             self.model.rail_gen += 1;
@@ -1365,7 +1773,53 @@ impl AppView {
     /// Until it is decoded, a stand-in stretched to its size, else a
     /// placeholder. Its source gone from this desk and never decoded: one
     /// line.
+    #[allow(clippy::all)]
     pub(crate) fn render_viewer(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                48 => return self.render_viewer_m48(w, h, p, m, cx),
+                49 => return self.render_viewer_m49(w, h, p, m, cx),
+                50 => return self.render_viewer_m50(w, h, p, m, cx),
+                51 => return self.render_viewer_m51(w, h, p, m, cx),
+                52 => return self.render_viewer_m52(w, h, p, m, cx),
+                53 => return self.render_viewer_m53(w, h, p, m, cx),
+                54 => return self.render_viewer_m54(w, h, p, m, cx),
+                55 => return self.render_viewer_m55(w, h, p, m, cx),
+                56 => return self.render_viewer_m56(w, h, p, m, cx),
+                57 => return self.render_viewer_m57(w, h, p, m, cx),
+                58 => return self.render_viewer_m58(w, h, p, m, cx),
+                59 => return self.render_viewer_m59(w, h, p, m, cx),
+                60 => return self.render_viewer_m60(w, h, p, m, cx),
+                61 => return self.render_viewer_m61(w, h, p, m, cx),
+                62 => return self.render_viewer_m62(w, h, p, m, cx),
+                63 => return self.render_viewer_m63(w, h, p, m, cx),
+                64 => return self.render_viewer_m64(w, h, p, m, cx),
+                65 => return self.render_viewer_m65(w, h, p, m, cx),
+                66 => return self.render_viewer_m66(w, h, p, m, cx),
+                67 => return self.render_viewer_m67(w, h, p, m, cx),
+                68 => return self.render_viewer_m68(w, h, p, m, cx),
+                69 => return self.render_viewer_m69(w, h, p, m, cx),
+                70 => return self.render_viewer_m70(w, h, p, m, cx),
+                71 => return self.render_viewer_m71(w, h, p, m, cx),
+                72 => return self.render_viewer_m72(w, h, p, m, cx),
+                73 => return self.render_viewer_m73(w, h, p, m, cx),
+                74 => return self.render_viewer_m74(w, h, p, m, cx),
+                75 => return self.render_viewer_m75(w, h, p, m, cx),
+                76 => return self.render_viewer_m76(w, h, p, m, cx),
+                77 => return self.render_viewer_m77(w, h, p, m, cx),
+                78 => return self.render_viewer_m78(w, h, p, m, cx),
+                79 => return self.render_viewer_m79(w, h, p, m, cx),
+                80 => return self.render_viewer_m80(w, h, p, m, cx),
+                81 => return self.render_viewer_m81(w, h, p, m, cx),
+                82 => return self.render_viewer_m82(w, h, p, m, cx),
+                83 => return self.render_viewer_m83(w, h, p, m, cx),
+                84 => return self.render_viewer_m84(w, h, p, m, cx),
+                85 => return self.render_viewer_m85(w, h, p, m, cx),
+                86 => return self.render_viewer_m86(w, h, p, m, cx),
+                87 => return self.render_viewer_m87(w, h, p, m, cx),
+                _ => {}
+            }
+        }
         let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
             return div().into_any_element();
         };
@@ -1526,11 +1980,6504 @@ impl AppView {
         v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m48(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h + /* ~ changed by cargo-mutants ~ */ cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m49(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h / /* ~ changed by cargo-mutants ~ */ cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m50(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 + /* ~ changed by cargo-mutants ~ */ 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m51(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 / /* ~ changed by cargo-mutants ~ */ 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m52(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. + /* ~ changed by cargo-mutants ~ */ pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m53(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. / /* ~ changed by cargo-mutants ~ */ pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m54(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 + /* ~ changed by cargo-mutants ~ */ 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m55(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 / /* ~ changed by cargo-mutants ~ */ 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m56(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. + /* ~ changed by cargo-mutants ~ */ pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m57(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. / /* ~ changed by cargo-mutants ~ */ pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m58(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            /* ~ changed by cargo-mutants ~ */
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m59(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k < /* ~ changed by cargo-mutants ~ */ 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m60(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() || /* ~ changed by cargo-mutants ~ */ v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m61(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if true /* ~ changed by cargo-mutants ~ */ => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m62(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if false /* ~ changed by cargo-mutants ~ */ => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m63(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if  /* ~ changed by cargo-mutants ~ */at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m64(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) + /* ~ changed by cargo-mutants ~ */ pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m65(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) / /* ~ changed by cargo-mutants ~ */ pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m66(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) + /* ~ changed by cargo-mutants ~ */ pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m67(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) / /* ~ changed by cargo-mutants ~ */ pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m68(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) % /* ~ changed by cargo-mutants ~ */ 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m69(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) * /* ~ changed by cargo-mutants ~ */ 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m70(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 + /* ~ changed by cargo-mutants ~ */ iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m71(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 / /* ~ changed by cargo-mutants ~ */ iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m72(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) % /* ~ changed by cargo-mutants ~ */ 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m73(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) * /* ~ changed by cargo-mutants ~ */ 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m74(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 + /* ~ changed by cargo-mutants ~ */ ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m75(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 / /* ~ changed by cargo-mutants ~ */ ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m76(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_|  /* ~ changed by cargo-mutants ~ */v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m77(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 + /* ~ changed by cargo-mutants ~ */ r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m78(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 / /* ~ changed by cargo-mutants ~ */ r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m79(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 + /* ~ changed by cargo-mutants ~ */ r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m80(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 / /* ~ changed by cargo-mutants ~ */ r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m81(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if true /* ~ changed by cargo-mutants ~ */ => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m82(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if false /* ~ changed by cargo-mutants ~ */ => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m83(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling || /* ~ changed by cargo-mutants ~ */ Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m84(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if true /* ~ changed by cargo-mutants ~ */ => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m85(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if false /* ~ changed by cargo-mutants ~ */ => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m86(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_|  /* ~ changed by cargo-mutants ~ */line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if !line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn render_viewer_m87(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, t)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.image.clone()?))) else {
+            return div().into_any_element();
+        };
+        let pad = 16.;
+        let cap_h = m.mono_line + 8.;
+        let port = (w.max(1.), (h - cap_h).max(1.));
+        let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
+        let mut v = t.view;
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
+        let rest = v.room.map(|r| r.place(v.zoom));
+        let placed = match (v.room, v.from) {
+            (Some(_), Some((from, since))) => {
+                let k = self.fx.shot(
+                    Some(since),
+                    std::time::Duration::ZERO,
+                    zoom::EASE,
+                    &crate::motion::ease::OUT,
+                    crate::motion::Kind::Spatial,
+                );
+                if k >= 1. {
+                    v.from = None;
+                    rest
+                } else {
+                    rest.map(|to| zoom::mix(from, to, k))
+                }
+            }
+            _ => rest,
+        };
+        // At Fit at rest, as it always was: its size `fit`'s, centred.
+        let at_fit = v.zoom.is_fit() && v.from.is_none();
+        let (x, y, dw, dh) = match placed {
+            Some(pl) if !at_fit => {
+                v.drawn = pl;
+                (
+                    self.fx.snap(pl.origin.0),
+                    self.fx.snap(pl.origin.1),
+                    (v.room.map_or(iw, |r| r.img.0) * pl.scale),
+                    (v.room.map_or(ih, |r| r.img.1) * pl.scale),
+                )
+            }
+            _ => {
+                if let Some(pl) = placed {
+                    v.drawn = pl;
+                }
+                (self.fx.snap((port.0 - iw) / 2.), self.fx.snap((port.1 - ih) / 2.), iw, ih)
+            }
+        };
+        // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
+        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let cap = self.images.borrow().viewer_cap();
+        let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
+            Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),
+            None => (iw, ih),
+        };
+        let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
+        let target = match v.held {
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
+            _ => want,
+        };
+        v.held = Some(target);
+        let pannable = v.room.is_some_and(|r| r.pans(v.zoom));
+        let (grabbing, words) = (v.grab.is_some(), v.room.map(|r| r.words(v.zoom)));
+        if let Some(i) = self.model.tabs.image_mut(tab) {
+            i.view = v;
+        }
+        let (pic, want) = self.images.borrow_mut().full(t.hash, target);
+        // Its source, sought only when it is needed: to decode, or to say
+        // there is none.
+        let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
+        if want
+            && let Some(data) = source.clone()
+            && self.images.borrow_mut().start(t.hash, true)
+        {
+            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+        }
+        let failed = self.images.borrow().failed(t.hash);
+        let key = t.key.clone();
+        // One line (it can't be drawn), centred; else the image (or its
+        // placeholder) where its zoom puts it, in its viewport.
+        let (body, line) = match (failed, pic) {
+            (Some(e), _) => (mono(e.words(), m.meta, p.dim).into_any_element(), true),
+            (None, Some(i)) => (
+                img(i)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .debug_selector(move || format!("viewer {key}"))
+                    .into_any_element(),
+                false,
+            ),
+            (None, None) if source.is_none() => (
+                mono("image no longer kept by this desk: open it again from its row", m.meta, p.dim)
+                    .debug_selector(move || format!("viewer-line {key}"))
+                    .into_any_element(),
+                true,
+            ),
+            (None, None) => (
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(dw))
+                    .h(px(dh))
+                    .bg(p.well)
+                    .debug_selector(move || format!("viewer-wait {key}"))
+                    .into_any_element(),
+                false,
+            ),
+        };
+        let key = t.key.clone();
+        let readout = words.filter(|_| !line).map(|words| {
+            let ink = p.ink;
+            mono(words, m.meta, p.dim)
+                .id(("viewer-zoom", tab))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(ink))
+                .debug_selector(move || format!("viewer-zoom {key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
+                }))
+        });
+        let caption = h_flex()
+            .w_full()
+            .h(px(cap_h))
+            .px(px(pad))
+            .pt(px(8.))
+            .gap(px(12.))
+            .child(mono(t.caption.clone(), m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis())
+            .children(readout)
+            .debug_selector(|| "viewer-caption".into());
+        let well = if
+        /* ~ changed by cargo-mutants ~ */
+        line {
+            div()
+                .id(("viewer-port", tab))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .relative()
+                .overflow_hidden()
+                .debug_selector(|| "viewer-port".into())
+                .child(body)
+                .child(self.viewer_input(tab, pannable, grabbing, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().items_center().justify_center().p(px(pad)).child(body).into_any_element()
+        };
+        v_flex().size_full().bg(p.canvas).child(caption).child(well).into_any_element()
+    }
+
     /// The viewer's pointer over its viewport (`tab`'s, drawn last over
     /// its image): a wheel, a pinch, a press, a drag, each to
     /// [`AppView::zoom_by`] in the viewport's own px. A grab's cursor while
     /// it pans; the pointer held by the viewport while it drags.
-    fn viewer_input(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> impl IntoElement {
+    #[allow(clippy::all)]
+    fn viewer_input(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                88 => return self.viewer_input_m88(tab, pannable, grabbing, cx),
+                89 => return self.viewer_input_m89(tab, pannable, grabbing, cx),
+                90 => return self.viewer_input_m90(tab, pannable, grabbing, cx),
+                91 => return self.viewer_input_m91(tab, pannable, grabbing, cx),
+                92 => return self.viewer_input_m92(tab, pannable, grabbing, cx),
+                93 => return self.viewer_input_m93(tab, pannable, grabbing, cx),
+                94 => return self.viewer_input_m94(tab, pannable, grabbing, cx),
+                95 => return self.viewer_input_m95(tab, pannable, grabbing, cx),
+                96 => return self.viewer_input_m96(tab, pannable, grabbing, cx),
+                97 => return self.viewer_input_m97(tab, pannable, grabbing, cx),
+                98 => return self.viewer_input_m98(tab, pannable, grabbing, cx),
+                99 => return self.viewer_input_m99(tab, pannable, grabbing, cx),
+                100 => return self.viewer_input_m100(tab, pannable, grabbing, cx),
+                101 => return self.viewer_input_m101(tab, pannable, grabbing, cx),
+                102 => return self.viewer_input_m102(tab, pannable, grabbing, cx),
+                103 => return self.viewer_input_m103(tab, pannable, grabbing, cx),
+                104 => return self.viewer_input_m104(tab, pannable, grabbing, cx),
+                105 => return self.viewer_input_m105(tab, pannable, grabbing, cx),
+                106 => return self.viewer_input_m106(tab, pannable, grabbing, cx),
+                _ => {}
+            }
+        }
         let view = cx.weak_entity();
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -1592,20 +8539,1300 @@ impl AppView {
         .top_0()
         .left_0()
         .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m88(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) + /* ~ changed by cargo-mutants ~ */ o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m89(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) / /* ~ changed by cargo-mutants ~ */ o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m90(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) + /* ~ changed by cargo-mutants ~ */ o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m91(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) / /* ~ changed by cargo-mutants ~ */ o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m92(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        || /* ~ changed by cargo-mutants ~ */ v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m93(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        || /* ~ changed by cargo-mutants ~ */ hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m94(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase != /* ~ changed by cargo-mutants ~ */ DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m95(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble || /* ~ changed by cargo-mutants ~ */ hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m96(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase != /* ~ changed by cargo-mutants ~ */ DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m97(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        || /* ~ changed by cargo-mutants ~ */ v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m98(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        || /* ~ changed by cargo-mutants ~ */ hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m99(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        || /* ~ changed by cargo-mutants ~ */ ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m100(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase != /* ~ changed by cargo-mutants ~ */ DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m101(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button != /* ~ changed by cargo-mutants ~ */ MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m102(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase != /* ~ changed by cargo-mutants ~ */ DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m103(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = v.update(cx, |this, cx| {
+                            this.viewer_drag(
+                                tab,
+                                ev.pressed_button != /* ~ changed by cargo-mutants ~ */ Some(MouseButton::Left),
+                                ev.position,
+                                cx,
+                            )
+                        });
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m104(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble || /* ~ changed by cargo-mutants ~ */ ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m105(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase != /* ~ changed by cargo-mutants ~ */ DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    fn viewer_input_m106(&self, tab: u64, pannable: bool, grabbing: bool, cx: &Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let o = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let q = move |p: Point<Pixels>| (f32::from(p.x) - o.0, f32::from(p.y) - o.1);
+                if grabbing {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                } else if pannable {
+                    window.set_cursor_style(CursorStyle::OpenHand, &hitbox);
+                }
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hb.should_handle_scroll(window)
+                        && v.update(cx, |this, cx| this.viewer_wheel(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
+                window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let (v, hb) = (view.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && ev.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                        && v.update(cx, |this, cx| this.viewer_press(tab, ev, q(ev.position), cx)).unwrap_or(false)
+                    {
+                        window.capture_pointer(hb.id);
+                    }
+                });
+                // A grab's moves and its release, wherever the pointer is
+                // (the viewport holds it: `capture_pointer`).
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ =
+                            v.update(cx, |this, cx| this.viewer_drag(tab, ev.pressed_button == Some(MouseButton::Left), ev.position, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button != /* ~ changed by cargo-mutants ~ */ MouseButton::Left {
+                        let _ = v.update(cx, |this, cx| this.viewer_drag(tab, false, ev.position, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
     }
 
     /// Image tab `tab`'s viewer, in whichever pane its tab is.
+    #[allow(clippy::all)]
     pub(crate) fn viewer_mut(&mut self, tab: u64) -> Option<&mut zoom::View> {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                107 => return self.viewer_mut_m107(tab),
+                108 => return self.viewer_mut_m108(tab),
+                _ => {}
+            }
+        }
         if let Some(i) = self.model.tabs.image_mut(tab) {
             return Some(&mut i.view);
         }
         self.panes.rest.iter_mut().find_map(|p| p.parked.tabs.image_mut(tab)).map(|i| &mut i.view)
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_mut_m107(&mut self, tab: u64) -> Option<&mut zoom::View> {
+        None /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_mut_m108(&mut self, tab: u64) -> Option<&mut zoom::View> {
+        Some(Box::leak(Box::new(Default::default()))) /* ~ changed by cargo-mutants ~ */
+    }
+
     /// Image tab `tab`'s zoom moved to what `to` makes of its room and
     /// view (`None`: nothing): eased from where it is drawn (a step), or
     /// there at once (a gesture: the hand's). A new scale holds its decode
     /// box until it settles ([`AppView::zoom_settled`]). Whether it moved.
+    #[allow(clippy::all)]
     pub(crate) fn zoom_by(
         &mut self,
         tab: u64,
@@ -1613,6 +9840,17 @@ impl AppView {
         to: impl FnOnce(&zoom::Room, &zoom::View) -> Option<zoom::Zoom>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                109 => return self.zoom_by_m109(tab, eased, to, cx),
+                110 => return self.zoom_by_m110(tab, eased, to, cx),
+                111 => return self.zoom_by_m111(tab, eased, to, cx),
+                112 => return self.zoom_by_m112(tab, eased, to, cx),
+                113 => return self.zoom_by_m113(tab, eased, to, cx),
+                114 => return self.zoom_by_m114(tab, eased, to, cx),
+                _ => {}
+            }
+        }
         let now = self.fx.clock();
         let Some(v) = self.viewer_mut(tab) else { return false };
         let Some(room) = v.room else { return false };
@@ -1634,9 +9872,154 @@ impl AppView {
         true
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn zoom_by_m109(
+        &mut self,
+        tab: u64,
+        eased: bool,
+        to: impl FnOnce(&zoom::Room, &zoom::View) -> Option<zoom::Zoom>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        true /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn zoom_by_m110(
+        &mut self,
+        tab: u64,
+        eased: bool,
+        to: impl FnOnce(&zoom::Room, &zoom::View) -> Option<zoom::Zoom>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        false /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn zoom_by_m111(
+        &mut self,
+        tab: u64,
+        eased: bool,
+        to: impl FnOnce(&zoom::Room, &zoom::View) -> Option<zoom::Zoom>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = self.fx.clock();
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        let Some(room) = v.room else { return false };
+        let Some(z) = to(&room, v).filter(|z| *z == /* ~ changed by cargo-mutants ~ */ v.zoom) else { return false };
+        let scaled = z.is_fit() != v.zoom.is_fit() || room.scale(z) != room.scale(v.zoom);
+        v.from = eased.then_some((v.drawn, now));
+        v.zoom = z;
+        if scaled {
+            v.settling = true;
+            self.zoom_settle = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(zoom::SETTLE).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.zoom_settled();
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn zoom_by_m112(
+        &mut self,
+        tab: u64,
+        eased: bool,
+        to: impl FnOnce(&zoom::Room, &zoom::View) -> Option<zoom::Zoom>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = self.fx.clock();
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        let Some(room) = v.room else { return false };
+        let Some(z) = to(&room, v).filter(|z| *z != v.zoom) else { return false };
+        let scaled = z.is_fit() != v.zoom.is_fit() && /* ~ changed by cargo-mutants ~ */ room.scale(z) != room.scale(v.zoom);
+        v.from = eased.then_some((v.drawn, now));
+        v.zoom = z;
+        if scaled {
+            v.settling = true;
+            self.zoom_settle = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(zoom::SETTLE).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.zoom_settled();
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn zoom_by_m113(
+        &mut self,
+        tab: u64,
+        eased: bool,
+        to: impl FnOnce(&zoom::Room, &zoom::View) -> Option<zoom::Zoom>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = self.fx.clock();
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        let Some(room) = v.room else { return false };
+        let Some(z) = to(&room, v).filter(|z| *z != v.zoom) else { return false };
+        let scaled = z.is_fit() == /* ~ changed by cargo-mutants ~ */ v.zoom.is_fit() || room.scale(z) != room.scale(v.zoom);
+        v.from = eased.then_some((v.drawn, now));
+        v.zoom = z;
+        if scaled {
+            v.settling = true;
+            self.zoom_settle = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(zoom::SETTLE).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.zoom_settled();
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn zoom_by_m114(
+        &mut self,
+        tab: u64,
+        eased: bool,
+        to: impl FnOnce(&zoom::Room, &zoom::View) -> Option<zoom::Zoom>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = self.fx.clock();
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        let Some(room) = v.room else { return false };
+        let Some(z) = to(&room, v).filter(|z| *z != v.zoom) else { return false };
+        let scaled = z.is_fit() != v.zoom.is_fit() || room.scale(z) == /* ~ changed by cargo-mutants ~ */ room.scale(v.zoom);
+        v.from = eased.then_some((v.drawn, now));
+        v.zoom = z;
+        if scaled {
+            v.settling = true;
+            self.zoom_settle = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(zoom::SETTLE).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.zoom_settled();
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+        true
+    }
+
     /// Every viewer's zoom has settled (none moved its scale for
     /// [`zoom::SETTLE`]): each asks the box its scale is drawn at.
+    #[allow(clippy::all)]
     pub(crate) fn zoom_settled(&mut self) {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                115 => return self.zoom_settled_m115(),
+                _ => {}
+            }
+        }
         self.zoom_settle = None;
         let parked = self.panes.rest.iter_mut().map(|p| &mut p.parked.tabs);
         for tabs in std::iter::once(&mut self.model.tabs).chain(parked) {
@@ -1646,12 +10029,33 @@ impl AppView {
         }
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn zoom_settled_m115(&mut self) {
+        () /* ~ changed by cargo-mutants ~ */
+    }
+
     /// A wheel over `tab`'s viewer at `q` (its viewport's px): with Ctrl or
     /// Cmd it zooms about `q` (a wheel's notch a step, eased; a pad's
     /// scroll at once, [`zoom::NOTCH_PX`] a step); else it pans an image
     /// bigger than its pane (Shift: across), a notch eased, a pad's at once.
     /// At Fit a plain wheel does nothing. Whether the viewer took it.
+    #[allow(clippy::all)]
     pub(crate) fn viewer_wheel(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                116 => return self.viewer_wheel_m116(tab, ev, q, cx),
+                117 => return self.viewer_wheel_m117(tab, ev, q, cx),
+                118 => return self.viewer_wheel_m118(tab, ev, q, cx),
+                119 => return self.viewer_wheel_m119(tab, ev, q, cx),
+                120 => return self.viewer_wheel_m120(tab, ev, q, cx),
+                121 => return self.viewer_wheel_m121(tab, ev, q, cx),
+                122 => return self.viewer_wheel_m122(tab, ev, q, cx),
+                123 => return self.viewer_wheel_m123(tab, ev, q, cx),
+                124 => return self.viewer_wheel_m124(tab, ev, q, cx),
+                125 => return self.viewer_wheel_m125(tab, ev, q, cx),
+                _ => {}
+            }
+        }
         let m = &ev.modifiers;
         let notches = match ev.delta {
             ScrollDelta::Lines(l) => Some(l),
@@ -1679,11 +10083,269 @@ impl AppView {
         true
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m116(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        true /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m117(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        false /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m118(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control && /* ~ changed by cargo-mutants ~ */ m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m119(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => {
+                    self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y % /* ~ changed by cargo-mutants ~ */ zoom::NOTCH_LINES, q)), cx)
+                }
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m120(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => {
+                    self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y * /* ~ changed by cargo-mutants ~ */ zoom::NOTCH_LINES, q)), cx)
+                }
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m121(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) % /* ~ changed by cargo-mutants ~ */ zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m122(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) * /* ~ changed by cargo-mutants ~ */ zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m123(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if
+        /* ~ changed by cargo-mutants ~ */
+        v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m124(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift || /* ~ changed by cargo-mutants ~ */ dx == 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_wheel_m125(&mut self, tab: u64, ev: &ScrollEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        let m = &ev.modifiers;
+        let notches = match ev.delta {
+            ScrollDelta::Lines(l) => Some(l),
+            ScrollDelta::Pixels(_) => None,
+        };
+        if m.control || m.platform {
+            match (notches, ev.delta) {
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
+                (None, d) => {
+                    let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
+                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                }
+            };
+            return true;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        let d = ev.delta.pixel_delta(px(crate::scroll::LINE_PX));
+        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let d = if m.shift && dx != /* ~ changed by cargo-mutants ~ */ 0. { (dy, 0.) } else { (dx, dy) };
+        let eased = notches.is_some();
+        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        true
+    }
+
     /// A pinch over `tab`'s viewer at `q`: it begins a gesture, moves it
     /// (the gesture's own scale, as this platform's events carry it:
     /// [`zoom::Pinch::NATIVE`]) or ends it. The image follows the hand, no
     /// ease.
+    #[allow(clippy::all)]
     pub(crate) fn viewer_pinch(&mut self, tab: u64, ev: &PinchEvent, q: (f32, f32), cx: &mut Context<Self>) {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                126 => return self.viewer_pinch_m126(tab, ev, q, cx),
+                127 => return self.viewer_pinch_m127(tab, ev, q, cx),
+                129 => return self.viewer_pinch_m129(tab, ev, q, cx),
+                131 => return self.viewer_pinch_m131(tab, ev, q, cx),
+                _ => {}
+            }
+        }
         let Some(v) = self.viewer_mut(tab) else { return };
         if ev.phase == TouchPhase::Started {
             v.pinch = None;
@@ -1701,10 +10363,82 @@ impl AppView {
         }
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_pinch_m126(&mut self, tab: u64, ev: &PinchEvent, q: (f32, f32), cx: &mut Context<Self>) {
+        () /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_pinch_m127(&mut self, tab: u64, ev: &PinchEvent, q: (f32, f32), cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        if ev.phase != /* ~ changed by cargo-mutants ~ */ TouchPhase::Started {
+            v.pinch = None;
+        }
+        if ev.delta != 0.
+            && let Some(room) = v.room
+        {
+            let to = v.pinched(&room, zoom::Pinch::NATIVE, ev.delta, q);
+            self.zoom_by(tab, false, |_, _| Some(to), cx);
+        }
+        if ev.phase == TouchPhase::Ended
+            && let Some(v) = self.viewer_mut(tab)
+        {
+            v.pinch = None;
+        }
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_pinch_m129(&mut self, tab: u64, ev: &PinchEvent, q: (f32, f32), cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        if ev.phase == TouchPhase::Started {
+            v.pinch = None;
+        }
+        if ev.delta == /* ~ changed by cargo-mutants ~ */ 0.
+            && let Some(room) = v.room
+        {
+            let to = v.pinched(&room, zoom::Pinch::NATIVE, ev.delta, q);
+            self.zoom_by(tab, false, |_, _| Some(to), cx);
+        }
+        if ev.phase == TouchPhase::Ended
+            && let Some(v) = self.viewer_mut(tab)
+        {
+            v.pinch = None;
+        }
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_pinch_m131(&mut self, tab: u64, ev: &PinchEvent, q: (f32, f32), cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        if ev.phase == TouchPhase::Started {
+            v.pinch = None;
+        }
+        if ev.delta != 0.
+            && let Some(room) = v.room
+        {
+            let to = v.pinched(&room, zoom::Pinch::NATIVE, ev.delta, q);
+            self.zoom_by(tab, false, |_, _| Some(to), cx);
+        }
+        if ev.phase != /* ~ changed by cargo-mutants ~ */ TouchPhase::Ended
+            && let Some(v) = self.viewer_mut(tab)
+        {
+            v.pinch = None;
+        }
+    }
+
     /// A left press on `tab`'s viewer at `q`: a double-click flips Fit ↔
     /// 100% about it; a press on an image bigger than its pane grabs it.
     /// Whether it grabbed (the viewport holds the pointer then).
+    #[allow(clippy::all)]
     pub(crate) fn viewer_press(&mut self, tab: u64, ev: &MouseDownEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                132 => return self.viewer_press_m132(tab, ev, q, cx),
+                133 => return self.viewer_press_m133(tab, ev, q, cx),
+                134 => return self.viewer_press_m134(tab, ev, q, cx),
+                135 => return self.viewer_press_m135(tab, ev, q, cx),
+                _ => {}
+            }
+        }
         if ev.click_count >= 2 {
             if let Some(v) = self.viewer_mut(tab) {
                 v.grab = None;
@@ -1721,9 +10455,69 @@ impl AppView {
         true
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_press_m132(&mut self, tab: u64, ev: &MouseDownEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        true /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_press_m133(&mut self, tab: u64, ev: &MouseDownEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        false /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_press_m134(&mut self, tab: u64, ev: &MouseDownEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        if ev.click_count < /* ~ changed by cargo-mutants ~ */ 2 {
+            if let Some(v) = self.viewer_mut(tab) {
+                v.grab = None;
+            }
+            self.zoom_by(tab, true, |r, v| Some(v.toggle(r, q)), cx);
+            return false;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if !v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        v.grab = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+        cx.notify();
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_press_m135(&mut self, tab: u64, ev: &MouseDownEvent, q: (f32, f32), cx: &mut Context<Self>) -> bool {
+        if ev.click_count >= 2 {
+            if let Some(v) = self.viewer_mut(tab) {
+                v.grab = None;
+            }
+            self.zoom_by(tab, true, |r, v| Some(v.toggle(r, q)), cx);
+            return false;
+        }
+        let Some(v) = self.viewer_mut(tab) else { return false };
+        if
+        /* ~ changed by cargo-mutants ~ */
+        v.room.is_some_and(|r| r.pans(v.zoom)) {
+            return false;
+        }
+        v.grab = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+        cx.notify();
+        true
+    }
+
     /// The pointer at `at` (window px) during `tab`'s grab: the image
     /// follows it, 1:1, while the button is `held`; let go, the grab ends.
+    #[allow(clippy::all)]
     pub(crate) fn viewer_drag(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                136 => return self.viewer_drag_m136(tab, held, at, cx),
+                137 => return self.viewer_drag_m137(tab, held, at, cx),
+                138 => return self.viewer_drag_m138(tab, held, at, cx),
+                139 => return self.viewer_drag_m139(tab, held, at, cx),
+                140 => return self.viewer_drag_m140(tab, held, at, cx),
+                141 => return self.viewer_drag_m141(tab, held, at, cx),
+                _ => {}
+            }
+        }
         let Some(v) = self.viewer_mut(tab) else { return };
         let Some(was) = v.grab else { return };
         if !held {
@@ -1737,12 +10531,124 @@ impl AppView {
         self.zoom_by(tab, false, |r, v| Some(r.pan(v.now(r), d)), cx);
     }
 
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m136(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        () /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m137(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if
+        /* ~ changed by cargo-mutants ~ */
+        held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 - was.0, at.1 - was.1);
+        self.zoom_by(tab, false, |r, v| Some(r.pan(v.now(r), d)), cx);
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m138(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if !held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 + /* ~ changed by cargo-mutants ~ */ was.0, at.1 - was.1);
+        self.zoom_by(tab, false, |r, v| Some(r.pan(v.now(r), d)), cx);
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m139(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if !held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 / /* ~ changed by cargo-mutants ~ */ was.0, at.1 - was.1);
+        self.zoom_by(tab, false, |r, v| Some(r.pan(v.now(r), d)), cx);
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m140(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if !held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 - was.0, at.1 + /* ~ changed by cargo-mutants ~ */ was.1);
+        self.zoom_by(tab, false, |r, v| Some(r.pan(v.now(r), d)), cx);
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_drag_m141(&mut self, tab: u64, held: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        let Some(was) = v.grab else { return };
+        if !held {
+            v.grab = None;
+            cx.notify();
+            return;
+        }
+        let at = (f32::from(at.x), f32::from(at.y));
+        v.grab = Some(at);
+        let d = (at.0 - was.0, at.1 / /* ~ changed by cargo-mutants ~ */ was.1);
+        self.zoom_by(tab, false, |r, v| Some(r.pan(v.now(r), d)), cx);
+    }
+
     /// A key for the focused pane's image viewer (the window's surface
     /// has the keys): `+` or `=` in, `-` out, `0` Fit, `1` 100%, each a
     /// step about its middle, eased; the arrows pan an image bigger than
     /// its pane. Bare keys only: Ctrl/Cmd with `=`, `-`, `0` are the text
     /// size's, with a digit a tab's. Whether it was the viewer's.
+    #[allow(clippy::all)]
     pub(crate) fn viewer_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if let Some(k) = crate::mutant::active() {
+            match k {
+                142 => return self.viewer_key_m142(ks, cx),
+                143 => return self.viewer_key_m143(ks, cx),
+                144 => return self.viewer_key_m144(ks, cx),
+                145 => return self.viewer_key_m145(ks, cx),
+                146 => return self.viewer_key_m146(ks, cx),
+                147 => return self.viewer_key_m147(ks, cx),
+                148 => return self.viewer_key_m148(ks, cx),
+                149 => return self.viewer_key_m149(ks, cx),
+                150 => return self.viewer_key_m150(ks, cx),
+                151 => return self.viewer_key_m151(ks, cx),
+                152 => return self.viewer_key_m152(ks, cx),
+                153 => return self.viewer_key_m153(ks, cx),
+                154 => return self.viewer_key_m154(ks, cx),
+                155 => return self.viewer_key_m155(ks, cx),
+                156 => return self.viewer_key_m156(ks, cx),
+                157 => return self.viewer_key_m157(ks, cx),
+                158 => return self.viewer_key_m158(ks, cx),
+                159 => return self.viewer_key_m159(ks, cx),
+                160 => return self.viewer_key_m160(ks, cx),
+                161 => return self.viewer_key_m161(ks, cx),
+                162 => return self.viewer_key_m162(ks, cx),
+                163 => return self.viewer_key_m163(ks, cx),
+                164 => return self.viewer_key_m164(ks, cx),
+                165 => return self.viewer_key_m165(ks, cx),
+                _ => {}
+            }
+        }
         let m = &ks.modifiers;
         if m.control || m.alt || m.platform || m.function {
             return false;
@@ -1762,6 +10668,610 @@ impl AppView {
             ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
             ("up", false) if room.pans(z) => room.pan(z, (0., down)),
             ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m142(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        true /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m143(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        false /* ~ changed by cargo-mutants ~ */
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m144(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform && /* ~ changed by cargo-mutants ~ */ m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m145(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt && /* ~ changed by cargo-mutants ~ */ m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m146(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control && /* ~ changed by cargo-mutants ~ */ m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m147(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 + /* ~ changed by cargo-mutants ~ */ zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m148(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 / /* ~ changed by cargo-mutants ~ */ zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m149(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 + /* ~ changed by cargo-mutants ~ */ zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m150(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 / /* ~ changed by cargo-mutants ~ */ zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m151(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            /* ~ changed by cargo-mutants ~ */
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m152(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            /* ~ changed by cargo-mutants ~ */
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m153(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            /* ~ changed by cargo-mutants ~ */
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m154(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            /* ~ changed by cargo-mutants ~ */
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m155(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if true /* ~ changed by cargo-mutants ~ */ => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m156(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if false /* ~ changed by cargo-mutants ~ */ => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m157(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if true /* ~ changed by cargo-mutants ~ */ => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m158(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if false /* ~ changed by cargo-mutants ~ */ => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m159(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if true /* ~ changed by cargo-mutants ~ */ => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m160(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if false /* ~ changed by cargo-mutants ~ */ => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m161(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if true /* ~ changed by cargo-mutants ~ */ => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m162(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if false /* ~ changed by cargo-mutants ~ */ => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m163(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, /* ~ changed by cargo-mutants ~ */ 1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m164(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (/* ~ changed by cargo-mutants ~ */ across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., -down)),
+            _ => return false,
+        };
+        self.zoom_by(tab, true, |_, _| Some(to), cx);
+        true
+    }
+
+    #[allow(clippy::all, unused_variables, unused_mut, unreachable_code, dead_code, unused_imports)]
+    pub(crate) fn viewer_key_m165(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
+        let mid = room.middle();
+        let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
+        let to = match (ks.key.as_str(), m.shift) {
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
+            ("0", false) => zoom::Zoom::FIT,
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            // An arrow: the image moves the other way, if it pans.
+            ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
+            ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),
+            ("up", false) if room.pans(z) => room.pan(z, (0., down)),
+            ("down", false) if room.pans(z) => room.pan(z, (0., /* ~ changed by cargo-mutants ~ */ down)),
             _ => return false,
         };
         self.zoom_by(tab, true, |_, _| Some(to), cx);

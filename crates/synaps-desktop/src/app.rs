@@ -11733,7 +11733,11 @@ impl Render for AppView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 // The focused pane's image viewer, the surface having the
                 // keys: its bare zoom and pan keys ([`AppView::viewer_key`]).
-                if this.focus.is_focused(window) && this.viewer_key(&ev.keystroke, cx) {
+                if if crate::mutant::on(1) {
+                    this.focus.is_focused(window) || this.viewer_key(&ev.keystroke, cx)
+                } else {
+                    this.focus.is_focused(window) && this.viewer_key(&ev.keystroke, cx)
+                } {
                     cx.stop_propagation();
                     return;
                 }

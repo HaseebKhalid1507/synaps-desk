@@ -111,6 +111,7 @@ mod model_list;
 mod motion;
 #[cfg(target_os = "linux")]
 mod motion_portal;
+mod mutant;
 mod named;
 mod notify;
 mod oplog;
