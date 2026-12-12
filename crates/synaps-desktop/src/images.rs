@@ -823,13 +823,17 @@ impl Store {
         let (nw, nh) = native.map_or((u32::MAX, u32::MAX), |n| (n.0.max(1), n.1.max(1)));
         let step = |v: f32| ((v * scale).ceil().max(1.) as u32).div_ceil(VIEW_STEP).saturating_mul(VIEW_STEP).min(FULL_EDGE);
         let (w, h) = (step(shown.0).min(nw), step(shown.1).min(nh));
-        let share = (cap / viewers.max(1)) as f64;
-        let bytes = f64::from(w) * f64::from(h) * 4.;
-        if bytes <= share {
+        if Self::in_share((w, h), viewers, cap) {
             return (w, h);
         }
-        let k = (share / bytes).sqrt();
+        let k = ((cap / viewers.max(1)) as f64 / (f64::from(w) * f64::from(h) * 4.)).sqrt();
         (((f64::from(w) * k).floor() as u32).max(1), ((f64::from(h) * k).floor() as u32).max(1))
+    }
+
+    /// Box `b` (RGBA) is inside a viewer's share of `cap`, `viewers` on
+    /// screen.
+    pub(crate) fn in_share(b: (u32, u32), viewers: usize, cap: usize) -> bool {
+        f64::from(b.0) * f64::from(b.1) * 4. <= (cap / viewers.max(1)) as f64
     }
 
     /// The inline images' cap ([`THUMB_BYTES`]).
@@ -1369,10 +1373,12 @@ impl AppView {
         let cap_h = m.mono_line + 8.;
         let port = (w.max(1.), (h - cap_h).max(1.));
         let dims = t.dims.or_else(|| self.images.borrow().learned.get(&t.hash).copied());
-        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), port.0 - 2. * pad, port.1 - 2. * pad);
+        let inside = (port.0 - 2. * pad, port.1 - 2. * pad);
+        let (iw, ih) = fit(dims.unwrap_or(UNKNOWN), inside.0, inside.1);
         let mut v = t.view;
-        // Its size known: it zooms.
-        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: iw / d.0.max(1) as f32 });
+        // Its size known: it zooms, from Fit's own scale (both ways', not
+        // a rounded width's: Shady #174 P2-03).
+        v.room = dims.map(|d| zoom::Room { img: (d.0 as f32, d.1 as f32), port, fit: fit_scale(d, inside.0, inside.1) });
         let rest = v.room.map(|r| r.place(v.zoom));
         let placed = match (v.room, v.from) {
             (Some(_), Some((from, since))) => {
@@ -1412,7 +1418,9 @@ impl AppView {
             }
         };
         // The box it is decoded for: its scale's at rest (Fit's: `fit`'s
-        // size), held while a new scale settles.
+        // size), held while a new scale settles, if its share still has
+        // room for it (a viewer come on screen since: its share at once,
+        // Shady #174 P2-04).
         let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
         let cap = self.images.borrow().viewer_cap();
         let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
@@ -1421,7 +1429,7 @@ impl AppView {
         };
         let want = Store::viewer_box_of(shown, dims, self.scale, viewers, cap);
         let target = match v.held {
-            Some(b) if v.settling => b,
+            Some(b) if v.settling && Store::in_share(b, viewers, cap) => b,
             _ => want,
         };
         v.held = Some(target);
@@ -1544,12 +1552,12 @@ impl AppView {
                     }
                 });
                 let (v, hb) = (view.clone(), hitbox.clone());
+                // A pinch is the wheel's kind: over the viewport whatever
+                // the last input was (a key's leaves `is_hovered` false
+                // until the pointer moves).
                 window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
-                        let (d, at) = (ev.delta, q(ev.position));
-                        let _ = v.update(cx, |this, cx| {
-                            this.zoom_by(tab, false, |r, z| Some({ *z }.pinched(r, zoom::Pinch::NATIVE, d, at)), cx)
-                        });
+                    if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                        let _ = v.update(cx, |this, cx| this.viewer_pinch(tab, ev, q(ev.position), cx));
                         cx.stop_propagation();
                     }
                 });
@@ -1671,6 +1679,28 @@ impl AppView {
         true
     }
 
+    /// A pinch over `tab`'s viewer at `q`: it begins a gesture, moves it
+    /// (the gesture's own scale, as this platform's events carry it:
+    /// [`zoom::Pinch::NATIVE`]) or ends it. The image follows the hand, no
+    /// ease.
+    pub(crate) fn viewer_pinch(&mut self, tab: u64, ev: &PinchEvent, q: (f32, f32), cx: &mut Context<Self>) {
+        let Some(v) = self.viewer_mut(tab) else { return };
+        if ev.phase == TouchPhase::Started {
+            v.pinch = None;
+        }
+        if ev.delta != 0.
+            && let Some(room) = v.room
+        {
+            let to = v.pinched(&room, zoom::Pinch::NATIVE, ev.delta, q);
+            self.zoom_by(tab, false, |_, _| Some(to), cx);
+        }
+        if ev.phase == TouchPhase::Ended
+            && let Some(v) = self.viewer_mut(tab)
+        {
+            v.pinch = None;
+        }
+    }
+
     /// A left press on `tab`'s viewer at `q`: a double-click flips Fit ↔
     /// 100% about it; a press on an image bigger than its pane grabs it.
     /// Whether it grabbed (the viewport holds the pointer then).
@@ -1726,7 +1756,7 @@ impl AppView {
             ("+" | "=", _) => v.step(&room, 1., mid),
             ("-", false) => v.step(&room, -1., mid),
             ("0", false) => zoom::Zoom::FIT,
-            ("1", false) => room.zoom_to(z, Some(1.), mid),
+            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
             // An arrow: the image moves the other way, if it pans.
             ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
             ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),

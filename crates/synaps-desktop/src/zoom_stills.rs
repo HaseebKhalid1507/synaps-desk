@@ -8,7 +8,7 @@
 //! `zoom-stills` in the temp dir):
 //!
 //! - `zoom-fit`: as it opens, the whole image in its pane, the readout
-//!   `Fit · 40%`;
+//!   `Fit · 55%`;
 //! - `zoom-100`: 100% (the readout's flip), about the pane's middle;
 //! - `zoom-400`: 400% about a point of its code, its decode settled at
 //!   the image's own size and the GPU scaling it up.

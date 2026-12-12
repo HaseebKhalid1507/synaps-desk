@@ -84,8 +84,10 @@ pub struct Placed {
 }
 
 /// Where one image is drawn: its size (image px), the viewport's (logical
-/// px), and Fit's scale there (the viewer's own, [`crate::images::fit`]:
-/// the padding and its rounding are its).
+/// px), and Fit's scale there (the viewer's own, its padding's:
+/// [`crate::images::fit_scale`], each way's least before any rounding; at
+/// rest at Fit it is drawn [`crate::images::fit`]'s whole pixels of it,
+/// under a pixel off each way).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Room {
     pub img: (f32, f32),
@@ -154,21 +156,10 @@ impl Room {
         (to != self.fit).then_some(to)
     }
 
-    /// `z` stepped `n` notches ([`Room::stepped`]) about viewport point `q`.
-    pub(crate) fn step(&self, z: Zoom, n: f32, q: (f32, f32)) -> Zoom {
-        self.zoom_to(z, self.stepped(self.scale(z), n), q)
-    }
-
     /// `z`'s scale times `k` (a pinch, a pad's Ctrl+scroll: no stop at Fit
     /// or 100%) about viewport point `q`.
     pub(crate) fn scaled(&self, z: Zoom, k: f32, q: (f32, f32)) -> Zoom {
         self.zoom_to(z, Some(self.scale(z) * k), q)
-    }
-
-    /// Fit ↔ 100% (a double-click, the readout): 100% about `q` from Fit,
-    /// else Fit.
-    pub(crate) fn toggle(&self, z: Zoom, q: (f32, f32)) -> Zoom {
-        if z.is_fit() { self.zoom_to(z, Some(1.), q) } else { Zoom::FIT }
     }
 
     /// `z` with the image moved `d` (logical px) in the viewport, held in
@@ -248,21 +239,30 @@ impl View {
     }
 
     /// `n` notches ([`Room::stepped`]) about viewport point `q` (a key, a
-    /// wheel's notch).
+    /// wheel's notch): the scale from where input put it (notches add up
+    /// while one eases), about the point drawn under `q` now ([`View::now`]:
+    /// the one the pointer is on, Shady #174 P2-02).
     pub(crate) fn step(&self, room: &Room, n: f32, q: (f32, f32)) -> Zoom {
-        room.step(self.zoom, n, q)
+        room.zoom_to(self.now(room), room.stepped(room.scale(self.zoom), n), q)
     }
 
-    /// Fit ↔ 100% (a double-click, the readout) about `q`.
+    /// Fit ↔ 100% (a double-click, the readout): from Fit (or on the way
+    /// there) 100% about the point drawn under `q` now, else Fit.
     pub(crate) fn toggle(&self, room: &Room, q: (f32, f32)) -> Zoom {
-        room.toggle(self.zoom, q)
+        if self.zoom.is_fit() { room.zoom_to(self.now(room), Some(1.), q) } else { Zoom::FIT }
     }
 
-    /// A pinch's event (`d`, as `how` carries it) about `q`.
+    /// A pinch's event (`d`, as `how` carries it) about `q`: the scale the
+    /// gesture began at times its own since, about the point drawn under
+    /// `q`. However many events it takes, the hand's scale is the zoom's:
+    /// back where it began, back to the scale it began at (Shady #174
+    /// P2-01). Its first event begins it.
     pub(crate) fn pinched(&mut self, room: &Room, how: Pinch, d: f32, q: (f32, f32)) -> Zoom {
-        let _ = how;
         let now = self.now(room);
-        room.zoom_to(now, Some(Pinch::Ratio.next(room.scale(now), d.max(-0.99))), q)
+        let (from, hand) = self.pinch.unwrap_or((room.scale(now), 1.));
+        let hand = how.next(hand, d);
+        self.pinch = Some((from, hand));
+        room.zoom_to(now, Some(from * hand), q)
     }
 }
 
