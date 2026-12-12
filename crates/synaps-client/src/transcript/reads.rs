@@ -31,7 +31,6 @@
 //!
 //! A hook can return text that parses: recognizing the framing is not
 //! proof of what is on disk, and nothing here says it is.
-#![allow(unused_variables, unused_imports, unused_mut, dead_code, reason = "red: P1a's stubs")]
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -92,7 +91,12 @@ pub struct ReadRequest {
 impl ReadRequest {
     /// From a `read`'s input.
     pub fn of(input: &Value) -> Self {
-        todo!("red: P1a")
+        let limit = input.get("limit").filter(|l| !l.is_null());
+        ReadRequest {
+            offset: input.get("offset").and_then(Value::as_u64).unwrap_or(0),
+            limit: limit.and_then(Value::as_u64),
+            ranged: limit.is_some(),
+        }
     }
 }
 
@@ -128,7 +132,7 @@ pub struct Span {
 impl Span {
     /// Its last line's number.
     pub fn last(&self) -> u64 {
-        todo!("red: P1a")
+        self.first + self.count - 1
     }
 }
 
@@ -154,12 +158,15 @@ impl ReadLines {
     /// Every line of the file, from line 1, nothing cut. Lines, not bytes:
     /// its line endings and its final newline are unknown.
     pub fn complete(&self) -> bool {
-        todo!("red: P1a")
+        matches!(self.spans.as_slice(), [s] if s.first == 1 && self.total == Some(s.count))
+            && self.gap.is_none()
+            && !self.stopped
+            && !self.cut
     }
 
     /// How many lines it shows.
     pub fn shown(&self) -> u64 {
-        todo!("red: P1a")
+        self.spans.iter().map(|s| s.count).sum()
     }
 
     /// Its lines in `text` (the result it was read from): number, line.
@@ -174,20 +181,56 @@ impl ReadLines {
     /// before it stay, the rest goes; its end is no longer known, and no
     /// gap is shown past what is kept.
     pub fn clip(&mut self, text: &str, at: usize) {
-        todo!("red: P1a")
+        let mut spans = Vec::new();
+        for s in self.spans.drain(..) {
+            if s.bytes.end <= at {
+                spans.push(s);
+                continue;
+            }
+            let kept = text.get(s.bytes.start..at).and_then(|t| t.rfind('\n')).map(|i| s.bytes.start + i + 1);
+            if let Some(end) = kept {
+                let count = text[s.bytes.start..end].bytes().filter(|&b| b == b'\n').count() as u64;
+                spans.push(Span { first: s.first, count, bytes: s.bytes.start..end });
+            }
+            break;
+        }
+        if spans.len() < 2 {
+            self.gap = None;
+        }
+        self.spans = spans;
+        self.total = None;
+        self.cut = true;
     }
 }
 
 /// Read a `read`'s history result (`text`, its whole content string) as
 /// the call `req` asked it.
 pub fn read_view(text: &str, req: &ReadRequest) -> ReadView {
-    todo!("red: P1a")
+    if text == DROPPED_STUB {
+        return ReadView::Dropped;
+    }
+    if let Some(id) = unchanged_target(text) {
+        return ReadView::Unchanged(Arc::from(id));
+    }
+    if text.is_empty() {
+        return if req.offset == 0 && !req.ranged { ReadView::EmptyFile } else { ReadView::NoLines };
+    }
+    let lines = if let Some((marker, at)) = note_start(text) {
+        virtualised(text, marker, at, req)
+    } else if let Some(prefix) = truncated(text) {
+        cut(prefix, req)
+    } else {
+        whole(text, req)
+    };
+    lines.map_or(ReadView::Unrecognized, ReadView::Lines)
 }
 
 /// The earlier call a stub names, if `text` is exactly the stub for it
 /// (`read_dedupe.rs` `stub_target`: the id runs to the first `)`).
 pub fn unchanged_target(text: &str) -> Option<&str> {
-    todo!("red: P1a")
+    let id = text.strip_prefix(UNCHANGED.0)?.split(')').next()?;
+    let exact = text.len() == UNCHANGED.0.len() + id.len() + UNCHANGED.1.len() && text.ends_with(UNCHANGED.1);
+    (!id.is_empty() && exact).then_some(id)
 }
 
 // ── lines ─────────────────────────────────────────────────────────────
@@ -195,75 +238,134 @@ pub fn unchanged_target(text: &str) -> Option<&str> {
 /// `s` as the CLI writes a number (`{}`): digits, no sign, no leading
 /// zero, no overflow.
 fn number(s: &str) -> Option<u64> {
-    todo!("red: P1a")
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// A numbered line's number (`N\t…`, without its `\n`).
 fn numbered(line: &str) -> Option<u64> {
-    todo!("red: P1a")
+    number(line.split_once('\t')?.0)
 }
 
 /// The trailer's line (`... (K more lines)`, without its leading `\n`): K.
 fn trailer(line: &str) -> Option<u64> {
-    todo!("red: P1a")
+    let k = number(line.strip_prefix(&MORE_LINES.0[1..])?.strip_suffix(MORE_LINES.1)?)?;
+    (k > 0).then_some(k)
 }
 
 /// The numbered lines from `first` at the start of `text`, each with its
 /// `\n` (a line with none after it is not whole): how many, and the byte
 /// they end at.
 fn run(text: &str, first: u64) -> Option<(u64, usize)> {
-    todo!("red: P1a")
+    let (mut n, mut end) = (0u64, 0usize);
+    while let Some(nl) = text[end..].find('\n') {
+        if numbered(&text[end..end + nl]) != Some(first.checked_add(n)?) {
+            break;
+        }
+        n += 1;
+        end += nl + 1;
+    }
+    Some((n, end))
 }
 
 /// The first line a read shows: `offset + 1`.
 fn first_line(req: &ReadRequest) -> Option<u64> {
-    todo!("red: P1a")
+    req.offset.checked_add(1)
 }
 
 /// What a limit allows of `n` lines shown: at most L, exactly L if it
 /// stopped short; with no limit (the tool's default, at least one line
 /// when there are any), never none before a trailer.
 fn fits(req: &ReadRequest, n: u64, stopped: bool) -> bool {
-    todo!("red: P1a")
+    match req.limit {
+        Some(l) => n <= l && (!stopped || n == l),
+        None => !(stopped && n == 0),
+    }
 }
 
 /// The span of `count` lines from `first` in `bytes` (none if empty).
 fn span(first: u64, count: u64, bytes: Range<usize>) -> Option<Span> {
-    todo!("red: P1a")
+    (count > 0).then_some(Span { first, count, bytes })
 }
 
 /// A result shaped by nothing: lines, then the trailer or the end.
 fn whole(text: &str, req: &ReadRequest) -> Option<ReadLines> {
-    todo!("red: P1a")
+    let first = first_line(req)?;
+    let (n, end) = run(text, first)?;
+    let last = req.offset.checked_add(n)?;
+    let rest = &text[end..];
+    let (total, stopped) = match rest {
+        "" => (last, false),
+        _ => (last.checked_add(trailer(rest.strip_prefix('\n')?)?)?, true),
+    };
+    if !fits(req, n, stopped) {
+        return None;
+    }
+    Some(ReadLines { spans: span(first, n, 0..end).into_iter().collect(), total: Some(total), gap: None, stopped, cut: false })
 }
 
 /// The legacy cut's prefix, if `text` ends with [`TRUNCATED`], its `M` is
 /// the prefix's length and its `N` more.
 fn truncated(text: &str) -> Option<&str> {
-    todo!("red: P1a")
+    let at = text.rfind(TRUNCATED.0)?;
+    let (prefix, note) = text.split_at(at);
+    let (n, m) = note.strip_prefix(TRUNCATED.0)?.strip_suffix(TRUNCATED.2)?.split_once(TRUNCATED.1)?;
+    let (n, m) = (number(n)?, number(m)?);
+    (m == prefix.len() as u64 && n > m).then_some(prefix)
 }
 
 /// Whether `piece` (no `\n`) is the start of numbered line `n`, cut.
 fn starts_line(piece: &str, n: u64) -> bool {
-    todo!("red: P1a")
+    let digits = n.to_string();
+    digits.starts_with(piece) || piece.strip_prefix(digits.as_str()).is_some_and(|r| r.starts_with('\t'))
 }
 
 /// Whether `piece` is the start of the trailer (`\n... (K more lines)`),
 /// cut before its end.
 fn starts_trailer(piece: &str) -> bool {
-    todo!("red: P1a")
+    let (open, close) = MORE_LINES;
+    if piece.len() <= open.len() {
+        return open.starts_with(piece);
+    }
+    let Some(rest) = piece.strip_prefix(open) else { return false };
+    let d = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, after) = rest.split_at(d);
+    !digits.is_empty() && !digits.starts_with('0') && after.len() < close.len() && close.starts_with(after)
 }
 
 /// Whether `piece` (no `\n`) is the end of the trailer's line
 /// (`... (K more lines)`), cut after its start.
 fn ends_trailer(piece: &str) -> bool {
-    todo!("red: P1a")
+    let (open, close) = (&MORE_LINES.0[1..], MORE_LINES.1);
+    if piece.is_empty() {
+        return false;
+    }
+    if close.ends_with(piece) {
+        return true;
+    }
+    let Some(head) = piece.strip_suffix(close) else { return false };
+    let d = head.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+    let (before, digits) = head.split_at(d);
+    // The digits' end alone, or all of K after part of `... (` (a proper
+    // part: the whole line is the trailer, read before this is asked).
+    !digits.is_empty() && (before.is_empty() || open[1..].ends_with(before) && !digits.starts_with('0'))
 }
 
 /// The legacy cut's prefix: whole lines, then a piece of the next line or
 /// of the trailer.
 fn cut(prefix: &str, req: &ReadRequest) -> Option<ReadLines> {
-    todo!("red: P1a")
+    let first = first_line(req)?;
+    let (n, end) = run(prefix, first)?;
+    let rest = &prefix[end..];
+    let next = req.offset.checked_add(n)?.checked_add(1)?;
+    let stopped = rest.starts_with('\n');
+    let piece = if stopped { starts_trailer(rest) } else { !rest.contains('\n') && starts_line(rest, next) };
+    if !piece || !fits(req, n, stopped) {
+        return None;
+    }
+    Some(ReadLines { spans: span(first, n, 0..end).into_iter().collect(), total: None, gap: None, stopped, cut: true })
 }
 
 // ── virtualised ───────────────────────────────────────────────────────
@@ -273,12 +375,31 @@ fn cut(prefix: &str, req: &ReadRequest) -> Option<ReadLines> {
 /// read's output does), the note the first [`VIRTUALISED`] after it that
 /// follows a blank line.
 fn note_start(text: &str) -> Option<(Range<usize>, usize)> {
-    todo!("red: P1a")
+    let mut start = 0;
+    let marker = loop {
+        let nl = text[start..].find('\n')?;
+        if text[start..].starts_with('[') {
+            break start..start + nl + 1;
+        }
+        start += nl + 1;
+    };
+    let mut from = marker.end;
+    while let Some(k) = text[from..].find(VIRTUALISED) {
+        let at = from + k;
+        // (Right after the marker: an empty tail, which no form reads.)
+        if text[..at].ends_with("\n\n") {
+            return Some((marker, at));
+        }
+        from = at + 1;
+    }
+    None
 }
 
 /// A gap marker's numbers in its form (`A-B`).
 fn gap(line: &str, form: (&str, &str)) -> Option<(u64, u64)> {
-    todo!("red: P1a")
+    let (a, b) = line.strip_prefix(form.0)?.strip_suffix(form.1)?.split_once('-')?;
+    let (a, b) = (number(a)?, number(b)?);
+    (a >= 1 && a <= b).then_some((a, b))
 }
 
 /// The marker and its note in either form.
@@ -293,7 +414,23 @@ enum Form {
 /// The note (`text` from [`VIRTUALISED`] on): `N` and its form, if it
 /// agrees with the marker's numbers. Its path may hold anything.
 fn note(text: &str, marker: &str) -> Option<(u64, Form)> {
-    todo!("red: P1a")
+    let body = text.strip_prefix(VIRTUALISED)?;
+    if let Some((a, b)) = gap(marker, FILE_GAP) {
+        let (n, rest) = body.split_once(FILE_NOTE[0])?;
+        let (range, rest) = rest.split_once(FILE_NOTE[1])?;
+        let (_path, rest) = rest.rsplit_once(FILE_NOTE[2])?;
+        let (offset, rest) = rest.split_once(FILE_NOTE[3])?;
+        let limit = number(rest.strip_suffix(FILE_NOTE[4])?)?;
+        let ok = range == format!("{a}-{b}") && number(offset)? == a - 1 && Some(limit) == (b - a).checked_add(1);
+        return ok.then_some((number(n)?, Form::File(a, b)));
+    }
+    let (a, b) = gap(marker, LINE_GAP)?;
+    let (n, rest) = body.split_once(LINE_NOTE[0])?;
+    let (t, rest) = rest.split_once(LINE_NOTE[1])?;
+    let (range, rest) = rest.split_once(LINE_NOTE[2])?;
+    rest.strip_suffix(LINE_NOTE[3])?;
+    let t = number(t)?;
+    (range == format!("{a}-{b}") && b <= t).then_some((number(n)?, Form::Output(a, b, t)))
 }
 
 /// What a tail shows: its lines (first number, count, where), the file's
@@ -310,7 +447,11 @@ struct Tail {
 /// what follows the first line, each line with its `\n` (the trailer's
 /// added). How many lines, where they end, K.
 fn rest_lines(rest: &str, from: u64) -> Option<(u64, usize, Option<u64>)> {
-    todo!("red: P1a")
+    let (n, end) = run(rest, from)?;
+    match &rest[end..] {
+        "" => Some((n, end, None)),
+        more => Some((n, end, Some(trailer(more.strip_prefix('\n')?.strip_suffix('\n')?)?))),
+    }
 }
 
 /// The tail of the file-line form, whose last omitted line is `b`: its
@@ -320,7 +461,39 @@ fn rest_lines(rest: &str, from: u64) -> Option<(u64, usize, Option<u64>)> {
 /// than it). `tail` is the tail as shown, every line with its `\n` (the
 /// trailer's added); `at` is where it starts in the text.
 fn tail_file(tail: &str, at: usize, b: u64) -> Option<Tail> {
-    todo!("red: P1a")
+    let nl = tail.find('\n')?;
+    let (t0, rest) = (&tail[..nl], &tail[nl + 1..]);
+    let next = b.checked_add(1)?;
+    let boundary = (numbered(t0) == Some(next)).then(|| rest_lines(rest, next.checked_add(1)?)).flatten();
+    let blank = (t0.is_empty()).then(|| rest.strip_suffix('\n').and_then(trailer)).flatten();
+    let piece = rest_lines(rest, next).filter(|&(_, _, k)| {
+        // What followed the piece (the trailer had no `\n` of its own).
+        let after = rest.len() - usize::from(k.is_some());
+        after < t0.len() + 1
+    });
+    let total = |last: u64, k: Option<u64>| match k {
+        Some(k) => last.checked_add(k),
+        None => Some(last),
+    };
+    match (boundary, blank, piece) {
+        (Some((n, end, k)), None, None) => {
+            let count = n.checked_add(1)?;
+            let lines = Span { first: next, count, bytes: at..at + nl + 1 + end };
+            Some(Tail { total: total(lines.last(), k), lines: Some(lines), stopped: k.is_some() })
+        }
+        (None, Some(k), None) => Some(Tail { lines: None, total: total(b, Some(k)), stopped: true }),
+        (None, None, Some((n, end, k))) => {
+            let start = at + nl + 1;
+            let lines = span(next, n, start..start + end);
+            let last = lines.as_ref().map_or(b, Span::last);
+            Some(Tail { total: total(last, k), lines, stopped: k.is_some() })
+        }
+        // A first line `b + 1` with nothing numbered after it, short
+        // enough to be a piece of line `b`: which it is, nothing tells.
+        // Neither it nor the end is shown.
+        (Some((0, _, k)), None, Some((0, _, _))) => Some(Tail { lines: None, total: None, stopped: k.is_some() }),
+        _ => None,
+    }
 }
 
 /// The head of either form (`head`: as shown, every line with its `\n`,
@@ -335,13 +508,76 @@ fn tail_file(tail: &str, at: usize, b: u64) -> Option<Tail> {
 /// only ever line 1's (any line before is longer than the next number),
 /// and a cut in the trailer always moves back to the blank line.
 fn head(head: &str, first: u64, offset: u64, a: u64, n: Option<u64>) -> Option<(u64, usize)> {
-    todo!("red: P1a")
+    let (h, end) = run(head, first)?;
+    let after = &head[end..];
+    // Whole output lines in the head, if the last one is whole.
+    let lines = h + after.bytes().filter(|&b| b == b'\n').count() as u64;
+    let line1 = offset.checked_add(1)?;
+    let kept = match (after, n) {
+        // Whole up to `a - 1`, or its last line a piece of line `a`.
+        ("", _) if lines.checked_add(1)? == a => h,
+        ("", _) if lines == a && h > 0 => h - 1,
+        // A piece of line 1's number.
+        (piece, _)
+            if h == 0
+                && lines == a
+                && piece.strip_suffix('\n').is_some_and(|p| !p.contains('\n') && !p.is_empty() && starts_line(p, line1)) =>
+        {
+            0
+        }
+        // The output-line form: every numbered line, then the blank.
+        ("\n", Some(n)) if h == n && lines.checked_add(1)? == a => h,
+        _ => return None,
+    };
+    let bytes = if kept == h { end } else { head[..end - 1].rfind('\n').map_or(0, |i| i + 1) };
+    Some((kept, bytes))
 }
 
 /// A virtualised result: the head, the marker at `marker`, the tail, the
 /// note at `at`.
 fn virtualised(text: &str, marker: Range<usize>, at: usize, req: &ReadRequest) -> Option<ReadLines> {
-    todo!("red: P1a")
+    // A read with a limit is never virtualised: this one ran otherwise.
+    if req.ranged {
+        return None;
+    }
+    let first = first_line(req)?;
+    let (n_bytes, form) = note(&text[at..], text[marker.clone()].strip_suffix('\n')?)?;
+    let shown = &text[..marker.start];
+    // The tail as shown: everything to the note's blank line.
+    let tail = &text[marker.end..at - 1];
+    // Something was left out: more than what is shown, less the two
+    // `\n`s the spill may add.
+    if n_bytes.checked_add(2)? <= (shown.len() + tail.len()) as u64 {
+        return None;
+    }
+    let (kept, head_end, tail) = match form {
+        Form::File(a, b) => {
+            // Its gap is the marker's: a piece at either cut is in it.
+            let (kept, end) = head(shown, first, req.offset, a.checked_sub(req.offset)?, None)?;
+            (kept, end, tail_file(tail, marker.end, b)?)
+        }
+        Form::Output(a, b, t) => {
+            // Output lines past the numbered ones are the blank and the
+            // trailer, so a gap in them means the read stopped short: the
+            // numbered lines are T - 2.
+            let n = t.checked_sub(2)?;
+            let (kept, end) = head(shown, first, req.offset, a, Some(n))?;
+            let tv = output_tail(tail, b, t, req.offset.checked_add(n)?)?;
+            (kept, end, tv)
+        }
+    };
+    let mut spans: Vec<Span> = span(first, kept, 0..head_end).into_iter().collect();
+    let gap_first = first.checked_add(kept)?;
+    let gap_last = match &tail.lines {
+        Some(s) => s.first - 1,
+        None => match form {
+            Form::File(_, b) => b,
+            Form::Output(_, _, t) => req.offset.checked_add(t - 2)?,
+        },
+    };
+    spans.extend(tail.lines);
+    let gap = (gap_last >= gap_first).then_some((gap_first, gap_last));
+    Some(ReadLines { spans, total: tail.total, gap, stopped: tail.stopped, cut: false })
 }
 
 /// The tail of the output-line form (`B` of `T` output lines omitted):
@@ -349,5 +585,16 @@ fn virtualised(text: &str, marker: Range<usize>, at: usize, req: &ReadRequest) -
 /// a numbered line, and the tail comes after the head), so it shows no
 /// lines. `last`: the file's last numbered line in the output.
 fn output_tail(tail: &str, b: u64, t: u64, last: u64) -> Option<Tail> {
-    todo!("red: P1a")
+    let line = tail.strip_suffix('\n')?;
+    if line.contains('\n') {
+        return None;
+    }
+    match trailer(line) {
+        // The trailer's line whole: the blank line was the last omitted.
+        Some(k) if b.checked_add(1)? == t => Some(Tail { lines: None, total: last.checked_add(k), stopped: true }),
+        Some(_) => None,
+        // A piece of it: the trailer's own line was cut, K with it.
+        None if b == t && ends_trailer(line) => Some(Tail { lines: None, total: None, stopped: true }),
+        None => None,
+    }
 }

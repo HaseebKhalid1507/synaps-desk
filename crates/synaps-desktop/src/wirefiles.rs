@@ -18,8 +18,6 @@
 //! - **Honest lines** ([`caption`], [`stale_line`], [`attempt_line`]):
 //!   none says "current" or "on disk". A hook can rewrite an input or a
 //!   result; what the CLI wrote is not proof of what ran.
-#![allow(unused_variables, unused_imports, unused_mut, reason = "red: P1a's stubs")]
-#![cfg_attr(test, allow(dead_code, reason = "red: P1a's stubs"))]
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -77,7 +75,7 @@ pub(crate) struct Lineage {
 
 impl Lineage {
     fn session_key(&self) -> (Arc<str>, Arc<str>) {
-        todo!("red: P1a")
+        (self.endpoint.clone(), self.session.clone())
     }
 }
 
@@ -91,29 +89,64 @@ pub(crate) struct PathKey(Arc<str>);
 
 impl PathKey {
     pub(crate) fn new(cwd: &str, raw: &str) -> Self {
-        todo!("red: P1a")
+        let windows = cwd.starts_with(r"\\") || drive(cwd);
+        let key = if windows {
+            win_key(cwd, raw)
+        } else if cwd.starts_with('/') || raw.starts_with('/') {
+            posix_key(cwd, raw)
+        } else {
+            None
+        };
+        // Unsure: the raw spelling, apart from every normalized key.
+        PathKey(key.unwrap_or_else(|| format!("?{raw}")).into())
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        todo!("red: P1a")
+        &self.0
     }
 }
 
 /// `C:` and the like at its start.
 fn drive(s: &str) -> bool {
-    todo!("red: P1a")
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 /// POSIX: absolute, or joined to an absolute cwd; `~…` its own.
 fn posix_key(cwd: &str, raw: &str) -> Option<String> {
-    todo!("red: P1a")
+    let (root, rest) = if raw.starts_with('~') {
+        ("~", raw.split_once('/').map_or("", |(_, r)| r))
+    } else if raw.starts_with('/') {
+        ("", raw)
+    } else if cwd.starts_with('/') {
+        return posix_key("", &format!("{cwd}/{raw}"));
+    } else {
+        return None;
+    };
+    let head = if raw.starts_with('~') { raw.split('/').next().unwrap_or("~") } else { root };
+    let parts: Vec<&str> = rest.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    Some(format!("{head}/{}", parts.join("/")))
 }
 
 /// Windows: `\` and `/` both separate; a drive's absolute path or a UNC
 /// one, or a relative path joined to such a cwd. A drive-relative `C:x`,
 /// a rooted `\x` and a verbatim `\\?\` path are unsure.
 fn win_key(cwd: &str, raw: &str) -> Option<String> {
-    todo!("red: P1a")
+    let sep = |c: char| c == '\\' || c == '/';
+    let abs = |p: &str| (drive(p) && p[2..].starts_with(sep)) || (p.starts_with(sep) && p[1..].starts_with(sep));
+    if raw.starts_with(r"\\?\") || cwd.starts_with(r"\\?\") {
+        return None;
+    }
+    let path = if abs(raw) {
+        raw.to_string()
+    } else if drive(raw) || raw.starts_with(sep) || !abs(cwd) {
+        return None;
+    } else {
+        format!("{cwd}\\{raw}")
+    };
+    let (head, rest) = if drive(&path) { (path[..2].to_string(), &path[2..]) } else { (r"\".to_string(), &path[1..]) };
+    let parts: Vec<&str> = rest.split(sep).filter(|c| !c.is_empty() && *c != ".").collect();
+    Some(format!("{head}\\{}", parts.join("\\")))
 }
 
 // ── the ledger ────────────────────────────────────────────────────────
@@ -147,7 +180,16 @@ impl Source {
     /// Its eviction class, lowest first; `None`: never evicted (on screen,
     /// borrowed, or a row's payload open in a tab).
     fn class(&self, shown_sessions: &HashSet<(Arc<str>, Arc<str>)>) -> Option<u8> {
-        todo!("red: P1a")
+        if self.shown > 0 || self.jobs > 0 {
+            return None;
+        }
+        match (self.rows, self.tabs > 0) {
+            (false, false) => Some(0),
+            (false, true) => Some(1),
+            (true, false) if !shown_sessions.contains(&self.owner.session_key()) => Some(2),
+            (true, false) => Some(3),
+            (true, true) => None,
+        }
     }
 }
 
@@ -171,42 +213,57 @@ pub(crate) struct SourceStore {
 
 impl Default for SourceStore {
     fn default() -> Self {
-        todo!("red: P1a")
+        Self::with_caps(FILE_SOURCE_BYTES, FILE_KEEP_BYTES, FILE_PAYLOAD_MAX)
     }
 }
 
 impl SourceStore {
     /// A ledger with these caps (the constants in a window; smaller in tests).
     pub(crate) fn with_caps(budget: usize, keep: usize, payload_max: usize) -> Self {
-        todo!("red: P1a")
+        SourceStore {
+            sources: HashMap::new(),
+            held: 0,
+            reserved: 0,
+            next: 1,
+            shown_sessions: HashSet::new(),
+            peak: 0,
+            budget,
+            keep,
+            payload_max,
+        }
     }
 
     /// Bytes held (reservations included).
     pub(crate) fn used(&self) -> usize {
-        todo!("red: P1a")
+        self.held + self.reserved
     }
 
     pub(crate) fn peak(&self) -> usize {
-        todo!("red: P1a")
+        self.peak
     }
 
     /// Bytes held by orphans (sources no row holds).
     pub(crate) fn orphans(&self) -> usize {
-        todo!("red: P1a")
+        self.sources.values().filter(|s| !s.rows).map(|s| s.bytes).sum()
     }
 
     /// A source's text, while it is kept.
     pub(crate) fn get(&self, id: SourceId) -> Option<&[Arc<str>]> {
-        todo!("red: P1a")
+        self.sources.get(&id).map(|s| &*s.parts)
     }
 
     pub(crate) fn contains(&self, id: SourceId) -> bool {
-        todo!("red: P1a")
+        self.sources.contains_key(&id)
     }
 
     /// A session is shown in a pane (its rows are live), or no longer.
     pub(crate) fn set_shown(&mut self, endpoint: &Arc<str>, session: &Arc<str>, on: bool) {
-        todo!("red: P1a")
+        let key = (endpoint.clone(), session.clone());
+        if on {
+            self.shown_sessions.insert(key);
+        } else {
+            self.shown_sessions.remove(&key);
+        }
     }
 
     /// What may be kept of `len` bytes of `what`, decided before anything
@@ -214,12 +271,33 @@ impl SourceStore {
     /// eviction only when eviction can make it all: a refusal evicts
     /// nothing.
     pub(crate) fn admit(&mut self, len: usize, what: Prov) -> Admission {
-        todo!("red: P1a")
+        if len > self.payload_max && !what.excerpts() {
+            return Admission::Refuse(Refused::OverMax);
+        }
+        let need = len.min(self.payload_max);
+        if !self.room(need) {
+            return Admission::Refuse(Refused::NoRoom);
+        }
+        self.reserved += need;
+        self.peak = self.peak.max(self.used());
+        if len > self.payload_max { Admission::Excerpt(self.payload_max) } else { Admission::Keep }
     }
 
     /// Room for `need` more bytes, evicting in order if that makes it.
     fn room(&mut self, need: usize) -> bool {
-        todo!("red: P1a")
+        let over = (self.used() + need).saturating_sub(self.budget);
+        if over == 0 {
+            return true;
+        }
+        let evictable: usize = self.sources.values().filter(|s| s.class(&self.shown_sessions).is_some()).map(|s| s.bytes).sum();
+        if evictable < over {
+            return false;
+        }
+        while self.used() + need > self.budget {
+            let Some(id) = self.victim(|_| true) else { return false };
+            self.evict(id);
+        }
+        true
     }
 
     /// The next source to let go of among those `among` allows: orphans
@@ -227,63 +305,109 @@ impl SourceStore {
     /// payloads not open; the shown sessions' not open. Oldest first in
     /// each. Never what is on screen or borrowed.
     fn victim(&self, among: impl Fn(&Source) -> bool) -> Option<SourceId> {
-        todo!("red: P1a")
+        self.sources
+            .iter()
+            .filter(|(_, s)| among(s))
+            .filter_map(|(id, s)| Some(((s.class(&self.shown_sessions)?, s.age), *id)))
+            .min()
+            .map(|(_, id)| id)
     }
 
     fn evict(&mut self, id: SourceId) {
-        todo!("red: P1a")
+        if let Some(s) = self.sources.remove(&id) {
+            self.held -= s.bytes;
+        }
     }
 
     /// A row's payload, admitted: held from now on, its reservation spent.
     pub(crate) fn hold(&mut self, parts: Vec<Arc<str>>, owner: &Lineage) -> SourceId {
-        todo!("red: P1a")
+        let bytes = parts.iter().map(|p| p.len()).sum();
+        let id = SourceId(self.next);
+        self.next += 1;
+        self.reserved = self.reserved.saturating_sub(bytes);
+        self.held += bytes;
+        self.peak = self.peak.max(self.used());
+        let source =
+            Source { parts: parts.into(), bytes, owner: owner.clone(), rows: true, tabs: 0, shown: 0, jobs: 0, opened: false, age: id.0 };
+        self.sources.insert(id, source);
+        id
     }
 
     /// A batch is folded: what was admitted and never held (an excerpt
     /// shorter than allowed, a payload dropped) is let go.
     pub(crate) fn settle(&mut self) {
-        todo!("red: P1a")
+        self.reserved = 0;
     }
 
     /// Its row let go of it: kept as an orphan if a tab has it or it was
     /// opened this run, within [`FILE_KEEP_BYTES`]; else gone.
     pub(crate) fn drop_row(&mut self, id: SourceId) {
-        todo!("red: P1a")
+        let Some(s) = self.sources.get_mut(&id) else { return };
+        s.rows = false;
+        if s.tabs == 0 && !s.opened && s.jobs == 0 {
+            self.evict(id);
+        }
+        self.trim_orphans();
     }
 
     /// Every row of `owner`'s lineage let go (closed, replaced).
     pub(crate) fn drop_rows(&mut self, owner: &Lineage) {
-        todo!("red: P1a")
+        let ids: Vec<SourceId> = self.sources.iter().filter(|(_, s)| &s.owner == owner && s.rows).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.drop_row(id);
+        }
     }
 
     /// Orphans within [`FILE_KEEP_BYTES`]: the evictable ones go, in order.
     fn trim_orphans(&mut self) {
-        todo!("red: P1a")
+        while self.orphans() > self.keep {
+            let Some(id) = self.victim(|s| !s.rows) else { return };
+            self.evict(id);
+        }
     }
 
     /// A tab opened it (on screen or not).
     pub(crate) fn open(&mut self, id: SourceId, shown: bool) -> bool {
-        todo!("red: P1a")
+        let Some(s) = self.sources.get_mut(&id) else { return false };
+        s.tabs += 1;
+        s.shown += u32::from(shown);
+        s.opened = true;
+        true
     }
 
     /// A tab of it came on screen or went off.
     pub(crate) fn show(&mut self, id: SourceId, on: bool) {
-        todo!("red: P1a")
+        if let Some(s) = self.sources.get_mut(&id) {
+            s.shown = if on { s.shown + 1 } else { s.shown.saturating_sub(1) };
+        }
     }
 
     /// A tab of it closed (`shown`: it was on screen).
     pub(crate) fn close(&mut self, id: SourceId, shown: bool) {
-        todo!("red: P1a")
+        if let Some(s) = self.sources.get_mut(&id) {
+            s.tabs = s.tabs.saturating_sub(1);
+            if shown {
+                s.shown = s.shown.saturating_sub(1);
+            }
+        }
+        self.trim_orphans();
     }
 
     /// A job borrows its text: charged until [`SourceStore::give_back`].
     pub(crate) fn borrow(&mut self, id: SourceId) -> Option<Box<[Arc<str>]>> {
-        todo!("red: P1a")
+        let s = self.sources.get_mut(&id)?;
+        s.jobs += 1;
+        Some(s.parts.clone())
     }
 
     /// A job let go of it. A late one changes nothing it can't find.
     pub(crate) fn give_back(&mut self, id: SourceId) {
-        todo!("red: P1a")
+        let Some(s) = self.sources.get_mut(&id) else { return };
+        s.jobs = s.jobs.saturating_sub(1);
+        if !s.rows && s.tabs == 0 && !s.opened && s.jobs == 0 {
+            self.evict(id);
+        }
+        self.trim_orphans();
     }
 }
 
@@ -292,7 +416,7 @@ struct Admitter<'a>(&'a mut SourceStore);
 
 impl Admit for Admitter<'_> {
     fn admit(&mut self, len: usize, what: Prov) -> Admission {
-        todo!("red: P1a")
+        self.0.admit(len, what)
     }
 }
 
@@ -311,11 +435,19 @@ pub(crate) enum Held {
 
 impl Held {
     fn of(p: Payload, store: &mut SourceStore, owner: &Lineage) -> Self {
-        todo!("red: P1a")
+        match p {
+            Payload::None => Held::None,
+            Payload::Kept(t) => Held::Kept(store.hold(vec![t], owner)),
+            Payload::Excerpt { text, len } => Held::Excerpt(store.hold(vec![text], owner), len),
+            Payload::Refused { len, why } => Held::Refused(why, len),
+        }
     }
 
     fn id(self) -> Option<SourceId> {
-        todo!("red: P1a")
+        match self {
+            Held::Kept(id) | Held::Excerpt(id, _) => Some(id),
+            Held::None | Held::Refused(..) => None,
+        }
     }
 }
 
@@ -383,69 +515,196 @@ pub(crate) struct Files {
 
 impl Files {
     pub(crate) fn new(lineage: Lineage, cwd: &str) -> Self {
-        todo!("red: P1a")
+        Files {
+            lineage,
+            cwd: cwd.into(),
+            fold: FileFold::new(),
+            calls: HashMap::new(),
+            paths: HashMap::new(),
+            heard: HashMap::new(),
+            projections: HashMap::new(),
+            forgot: 0,
+        }
     }
 
     /// History messages appended, one at a time: what one admitted is
     /// held (and so evictable) before the next is asked for.
     pub(crate) fn history(&mut self, messages: &[Value], store: &mut SourceStore) {
-        todo!("red: P1a")
+        for m in messages {
+            let events = self.fold.history(std::slice::from_ref(m), &mut Admitter(store));
+            for e in events {
+                self.take(e, store);
+            }
+            store.settle();
+        }
     }
 
     /// A live event (`ts`: its envelope's).
     pub(crate) fn event(&mut self, ev: &SessionEvent, ts: &str, store: &mut SourceStore) {
-        todo!("red: P1a")
+        let SessionEvent::Stream { event: StreamEvent::Llm(llm) } = ev else { return };
+        self.llm(llm, ts, store);
     }
 
     fn llm(&mut self, ev: &LlmEvent, ts: &str, store: &mut SourceStore) {
-        todo!("red: P1a")
+        let events = self.fold.live(ev, ts, &mut Admitter(store));
+        for e in events {
+            self.take(e, store);
+        }
+        store.settle();
     }
 
     /// An attach: its history, then its replay of the turn in flight.
     pub(crate) fn attach(&mut self, a: &Attached, store: &mut SourceStore) {
-        todo!("red: P1a")
+        self.history(&a.conversation.api_messages, store);
+        self.fold.set_replaying(true);
+        for env in &a.replay {
+            if let Ok(SessionEvent::Stream { event: StreamEvent::Llm(ev) }) = env.decode() {
+                self.llm(&ev, &env.ts, store);
+            }
+        }
+        self.fold.set_replaying(false);
     }
 
     /// Path keys held.
     pub(crate) fn path_count(&self) -> usize {
-        todo!("red: P1a")
+        self.paths.len()
     }
 
     /// Calls held (each consumed once).
     pub(crate) fn call_count(&self) -> usize {
-        todo!("red: P1a")
+        self.calls.len()
     }
 
     /// A call's input as held (P1c's Changes shows it, or says it isn't kept).
     pub(crate) fn input(&self, call: &str) -> Option<Held> {
-        todo!("red: P1a")
+        self.calls.get(call).map(|c| c.input)
     }
 
     fn take(&mut self, e: FileEvent<'_>, store: &mut SourceStore) {
-        todo!("red: P1a")
+        match e {
+            FileEvent::Call(c) => {
+                if c.replaces {
+                    self.remove(&c.call, store);
+                }
+                let input = match c.input {
+                    Input::None => Held::None,
+                    Input::Text(p) => Held::of(p, store, &self.lineage),
+                    // Admitted together: kept both, or neither.
+                    Input::Edit { old: Payload::Kept(o), new: Payload::Kept(n) } => Held::Kept(store.hold(vec![o, n], &self.lineage)),
+                    Input::Edit { old, new } => match old {
+                        Payload::Refused { why, .. } => Held::Refused(why, old.len() + new.len()),
+                        _ => Held::None,
+                    },
+                };
+                let paths: Vec<PathKey> = c.paths.iter().map(|p| PathKey::new(&self.cwd, p)).collect();
+                let id = c.call.split('#').next().unwrap_or(&c.call).into();
+                let call =
+                    Call { op: Op::File(c.op), paths, verbs: Vec::new(), input, step: c.step, place: c.place, at: c.at, res: None, id };
+                self.insert(c.call, call, store);
+            }
+            FileEvent::Shell(s) => {
+                let touches = shell::writes(s.command).unwrap_or_default();
+                let mut paths = Vec::new();
+                let mut verbs = Vec::new();
+                for t in touches {
+                    let key = PathKey::new(&self.cwd, &t.path);
+                    if !paths.contains(&key) {
+                        paths.push(key);
+                        verbs.push(t.verb);
+                    }
+                }
+                if s.replaces {
+                    self.remove(&s.call, store);
+                }
+                let id = s.call.split('#').next().unwrap_or(&s.call).into();
+                let call =
+                    Call { op: Op::Shell(s.tool), paths, verbs, input: Held::None, step: s.step, place: s.place, at: s.at, res: None, id };
+                self.insert(s.call, call, store);
+            }
+            FileEvent::Again { call, step, place, at } => {
+                if let Some(c) = self.calls.get_mut(&call) {
+                    c.step = step;
+                    c.place = place;
+                    if c.at.is_none() {
+                        c.at = at;
+                    }
+                }
+            }
+            FileEvent::Heard { call, what, n } => {
+                let e = self.heard.entry(call).or_default();
+                match what {
+                    capture::Heard::Started => e.started = e.started.or(Some(n)),
+                    capture::Heard::Result => e.result = e.result.or(Some(n)),
+                    capture::Heard::Queued => {}
+                }
+            }
+            FileEvent::Result(r) => {
+                let Some(c) = self.calls.get_mut(&r.call) else {
+                    // A forgotten call's payload: never held.
+                    return;
+                };
+                // The history's result is the whole text: it replaces a
+                // live one's outcome; a live one never replaces it.
+                if r.live && c.res.as_ref().is_some_and(|old| !old.live) {
+                    return;
+                }
+                let (view, text) = match r.read {
+                    Some(rr) => (Some(rr.view), Held::of(rr.text, store, &self.lineage)),
+                    None => (None, Held::None),
+                };
+                if let Some(old) = c.res.take().and_then(|o| o.text.id()) {
+                    store.drop_row(old);
+                }
+                c.res = Some(Res { outcome: r.outcome, ran: r.ran, live: r.live, view, text, said: r.said, binary: r.binary, at: r.at });
+            }
+            FileEvent::Dropped { call } => self.remove(&call, store),
+        }
     }
 
     fn insert(&mut self, key: Arc<str>, call: Call, store: &mut SourceStore) {
-        todo!("red: P1a")
+        for p in &call.paths {
+            if !self.paths.contains_key(p) && self.paths.len() >= PATHS_MAX {
+                self.forget(store);
+            }
+            self.paths.entry(p.clone()).or_default().push(key.clone());
+        }
+        self.calls.insert(key, call);
     }
 
     /// Past [`PATHS_MAX`]: every path, and the calls' payloads, let go.
     fn forget(&mut self, store: &mut SourceStore) {
-        todo!("red: P1a")
+        for (_, c) in self.calls.drain() {
+            release(&c, store);
+        }
+        for (_, p) in self.projections.drain() {
+            if let Some(id) = p.id() {
+                store.drop_row(id);
+            }
+        }
+        self.paths.clear();
+        self.forgot += 1;
     }
 
     fn remove(&mut self, key: &str, store: &mut SourceStore) {
-        todo!("red: P1a")
+        let Some(c) = self.calls.remove(key) else { return };
+        for p in &c.paths {
+            if let Some(v) = self.paths.get_mut(p) {
+                v.retain(|k| &**k != key);
+            }
+        }
+        release(&c, store);
     }
 
     /// Its rows let go of everything (closed, replaced).
     pub(crate) fn close(self, store: &mut SourceStore) {
-        todo!("red: P1a")
+        store.drop_rows(&self.lineage);
     }
 }
 
 fn release(c: &Call, store: &mut SourceStore) {
-    todo!("red: P1a")
+    for id in [c.input.id(), c.res.as_ref().and_then(|r| r.text.id())].into_iter().flatten() {
+        store.drop_row(id);
+    }
 }
 
 // ── versions ──────────────────────────────────────────────────────────
@@ -541,11 +800,26 @@ impl Version {
     /// Its id: kind, chain, spans, completeness, status and content. Any
     /// change is another version, even with the same bytes.
     pub(crate) fn id(&self, store: &SourceStore) -> u64 {
-        todo!("red: P1a")
+        let mut h = DefaultHasher::new();
+        (self.kind, &self.chain, self.completeness, &self.status, &self.confirmed).hash(&mut h);
+        if let Some(l) = &self.lines {
+            for s in &l.spans {
+                (s.first, s.count).hash(&mut h);
+            }
+            (l.total, l.gap).hash(&mut h);
+        }
+        match self.content {
+            Content::Kept(id) => store.get(id).into_iter().flatten().for_each(|p| p.hash(&mut h)),
+            Content::NotKept(why, len) => (1u8, why, len).hash(&mut h),
+            Content::Gone => 2u8.hash(&mut h),
+            Content::Empty => 3u8.hash(&mut h),
+            Content::Lost => 4u8.hash(&mut h),
+        }
+        h.finish()
     }
 
     fn latest(&self) -> bool {
-        todo!("red: P1a")
+        self.status == Status::Latest
     }
 }
 
@@ -578,7 +852,7 @@ pub(crate) struct FileView {
 impl FileView {
     /// The version a file opens at.
     pub(crate) fn newest(&self) -> Option<&Version> {
-        todo!("red: P1a")
+        self.versions.last()
     }
 }
 
@@ -603,31 +877,273 @@ enum Effect {
 impl Files {
     /// `key`'s versions in this lineage.
     pub(crate) fn view_key(&mut self, key: &PathKey, store: &mut SourceStore) -> FileView {
-        todo!("red: P1a")
+        let mut keys: Vec<Arc<str>> = self.paths.get(key).cloned().unwrap_or_default();
+        keys.sort_by_key(|k| self.calls.get(k).map(|c| (c.step, c.place)));
+        let mut out = FileView::default();
+        let mut base: Option<usize> = None;
+        let mut i = 0;
+        while i < keys.len() {
+            let step = self.calls[&keys[i]].step;
+            let mut j = i;
+            let mut touches = Vec::new();
+            while j < keys.len() && self.calls[&keys[j]].step == step {
+                if let Some(t) = self.touch(&keys[j], key) {
+                    touches.push(t);
+                }
+                j += 1;
+            }
+            self.step(touches, &mut out, &mut base, store);
+            i = j;
+        }
+        // What the ledger let go of is gone, whatever made it.
+        for v in &mut out.versions {
+            if let Content::Kept(id) = v.content
+                && !store.contains(id)
+            {
+                v.content = Content::Gone;
+                v.seeds = false;
+            }
+        }
+        out
     }
 
     /// One call's touch of `key`; `None`: in flight, or not this viewer's.
     fn touch(&self, k: &Arc<str>, key: &PathKey) -> Option<Touch> {
-        todo!("red: P1a")
+        let c = &self.calls[k];
+        let r = c.res.as_ref()?;
+        let k = k.clone();
+        if !r.ran {
+            return Some(Touch::Attempt(k, Attempt::NotRun));
+        }
+        let op = match c.op {
+            // Whatever its outcome, once it ran.
+            Op::Shell(tool) => {
+                let verb = c.paths.iter().position(|p| p == key).and_then(|i| c.verbs.get(i)).copied().unwrap_or("");
+                return Some(Touch::Change(k, Effect::Shell(tool, verb)));
+            }
+            Op::File(op) => op,
+        };
+        let cause = match op {
+            FileOp::Read(_) => None,
+            FileOp::Write => Some(Cause::Write),
+            FileOp::Edit => Some(Cause::Edit),
+            FileOp::MultiEdit => Some(Cause::MultiEdit),
+        };
+        Some(match (op, r.outcome) {
+            (FileOp::Read(_), ToolOutcome::Ok) => match &r.view {
+                Some(ReadView::Lines(_) | ReadView::EmptyFile | ReadView::Unchanged(_)) => Touch::Read(k),
+                Some(ReadView::Unrecognized) => Touch::Attempt(k, Attempt::Unrecognized(r.text)),
+                Some(ReadView::NoLines) => Touch::Attempt(k, Attempt::NoLines),
+                Some(ReadView::Dropped) => Touch::Attempt(k, Attempt::Dropped),
+                // An image is the image viewer's; a live result alone says
+                // nothing of content.
+                Some(ReadView::Image) | None => return None,
+            },
+            (FileOp::Read(_), ToolOutcome::Failed) if r.binary => Touch::Attempt(k, Attempt::Binary),
+            (FileOp::Read(_), ToolOutcome::Failed) => Touch::Attempt(k, Attempt::ReadFailed(r.said.clone().unwrap_or_default())),
+            (FileOp::Read(_), _) => return None,
+            (FileOp::Write, ToolOutcome::Ok) => Touch::Change(k, Effect::Write),
+            (FileOp::Edit, ToolOutcome::Ok) => Touch::Change(k, Effect::Edit),
+            (FileOp::MultiEdit, ToolOutcome::Ok) => Touch::Change(k, Effect::MultiEdit),
+            (FileOp::Write | FileOp::Edit, ToolOutcome::Failed) => Touch::Attempt(k, Attempt::Unchanged),
+            (FileOp::MultiEdit, ToolOutcome::Failed) => Touch::Change(k, Effect::MultiEditFailed),
+            // Cancelled, interrupted, unclassified.
+            (_, _) => Touch::Change(k, Effect::Unsure(cause?)),
+        })
     }
 
     /// One step's touches of a path.
     fn step(&mut self, touches: Vec<Touch>, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore) {
-        todo!("red: P1a")
+        let changes = touches.iter().filter(|t| matches!(t, Touch::Change(..))).count();
+        let reads = touches.iter().filter(|t| matches!(t, Touch::Read(..))).count();
+        if changes + reads < 2 || changes == 0 {
+            for t in touches {
+                self.apply(t, out, base, store);
+            }
+            return;
+        }
+        let ordered: Vec<(Arc<str>, Evidence)> = touches
+            .iter()
+            .filter_map(|t| match t {
+                Touch::Read(k) | Touch::Change(k, _) => Some((k.clone(), self.heard.get(k).copied().unwrap_or_default())),
+                Touch::Attempt(..) => None,
+            })
+            .collect();
+        if let Some(order) = proved(&ordered) {
+            let mut touches = touches;
+            let mut sorted: Vec<Touch> = Vec::new();
+            for k in order.iter().map(|&i| &ordered[i].0) {
+                if let Some(at) = touches.iter().position(|t| matches!(t, Touch::Read(x) | Touch::Change(x, _) if x == k)) {
+                    sorted.push(touches.remove(at));
+                }
+            }
+            for t in sorted.into_iter().chain(touches) {
+                self.apply(t, out, base, store);
+            }
+            return;
+        }
+        // Unproved: stale after the step; its reads and writes are kept,
+        // never latest.
+        let why = Stale::Order { changes };
+        stale_all(out, &why);
+        *base = None;
+        for t in touches {
+            match t {
+                Touch::Read(k) => {
+                    if let Some(mut v) = self.read_version(&k, out, store) {
+                        v.status = Status::Stale(why.clone());
+                        out.versions.push(v);
+                    }
+                }
+                Touch::Change(k, Effect::Write) => {
+                    let mut v = self.write_version(&k, store);
+                    v.status = Status::Stale(why.clone());
+                    v.seeds = false;
+                    out.versions.push(v);
+                }
+                Touch::Change(..) => {}
+                Touch::Attempt(k, a) => out.attempts.push((k, a)),
+            }
+        }
     }
 
     fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore) {
-        todo!("red: P1a")
+        match t {
+            Touch::Read(k) => {
+                if let Some(v) = self.read_version(&k, out, store) {
+                    out.versions.push(v);
+                }
+            }
+            Touch::Attempt(k, a) => out.attempts.push((k, a)),
+            Touch::Change(k, effect) => {
+                // When it was reported: its result's time, else its call's.
+                let c = &self.calls[&k];
+                let at = c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone());
+                match effect {
+                    Effect::Write => {
+                        stale_all(out, &Stale::Changed { by: Cause::Write, at });
+                        let v = self.write_version(&k, store);
+                        *base = v.seeds.then_some(out.versions.len());
+                        out.versions.push(v);
+                    }
+                    Effect::Edit => {
+                        let projected = base.and_then(|b| self.project(&out.versions[b], &k, store));
+                        match projected {
+                            Some(Ok(v)) => {
+                                stale_all(out, &Stale::Changed { by: Cause::Edit, at });
+                                *base = v.seeds.then_some(out.versions.len());
+                                out.versions.push(v);
+                            }
+                            Some(Err(())) => {
+                                stale_all(out, &Stale::Mismatch { at });
+                                *base = None;
+                            }
+                            None => {
+                                stale_all(out, &Stale::Changed { by: Cause::Edit, at });
+                                *base = None;
+                            }
+                        }
+                    }
+                    Effect::MultiEdit => {
+                        stale_all(out, &Stale::Changed { by: Cause::MultiEdit, at });
+                        *base = None;
+                    }
+                    Effect::MultiEditFailed => {
+                        stale_all(out, &Stale::Failed { at });
+                        *base = None;
+                    }
+                    Effect::Unsure(by) => {
+                        stale_all(out, &Stale::Unsure { by, at });
+                        *base = None;
+                    }
+                    Effect::Shell(tool, verb) => {
+                        stale_all(out, &Stale::Changed { by: Cause::Shell(tool, verb), at });
+                        *base = None;
+                    }
+                }
+            }
+        }
     }
 
     /// A read's version: its lines, or a stub's target's, confirmed.
     fn read_version(&self, k: &Arc<str>, out: &FileView, store: &SourceStore) -> Option<Version> {
-        todo!("red: P1a")
+        let c = &self.calls[k];
+        let r = c.res.as_ref()?;
+        let at = r.at.clone().or_else(|| c.at.clone());
+        let mut v = Version {
+            kind: Kind::ReadSnapshot,
+            completeness: Completeness::Complete,
+            status: Status::Latest,
+            chain: vec![k.clone()],
+            at,
+            content: Content::Empty,
+            lines: None,
+            len: 0,
+            confirmed: None,
+            seeds: false,
+        };
+        match r.view.as_ref()? {
+            ReadView::Unchanged(id) => {
+                // The newest earlier read with that id, in this lineage, as
+                // it showed it; none: lost, never a guess by path.
+                let named = |v: &&Version| {
+                    v.kind == Kind::ReadSnapshot && v.chain.first().and_then(|t| self.calls.get(t)).is_some_and(|t| t.id == *id)
+                };
+                match out.versions.iter().rev().find(named) {
+                    Some(t) => {
+                        let confirmed = v.at.take();
+                        v = Version {
+                            chain: [t.chain.as_slice(), std::slice::from_ref(k)].concat(),
+                            status: Status::Latest,
+                            confirmed,
+                            ..t.clone()
+                        };
+                    }
+                    None => {
+                        v.completeness = Completeness::Partial;
+                        v.content = Content::Lost;
+                    }
+                }
+            }
+            ReadView::EmptyFile => {}
+            ReadView::Lines(lines) => {
+                let partial = if lines.complete() { Completeness::Complete } else { Completeness::Partial };
+                (v.content, v.completeness, v.len) = match r.text {
+                    Held::Kept(id) => (Content::Kept(id), partial, bytes(store, id)),
+                    Held::Excerpt(id, len) => (Content::Kept(id), Completeness::Excerpt, len),
+                    Held::Refused(why, len) => (Content::NotKept(why, len), partial, len),
+                    Held::None => (Content::Gone, partial, 0),
+                };
+                v.lines = Some(lines.clone());
+            }
+            _ => return None,
+        }
+        Some(v)
     }
 
     /// A write's version: its content, complete unless excerpted.
     fn write_version(&self, k: &Arc<str>, store: &SourceStore) -> Version {
-        todo!("red: P1a")
+        let c = &self.calls[k];
+        let at = c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone());
+        let (content, completeness, len) = match c.input {
+            Held::Kept(id) => (Content::Kept(id), Completeness::Complete, bytes(store, id)),
+            Held::Excerpt(id, len) => (Content::Kept(id), Completeness::Excerpt, len),
+            Held::Refused(why, len) => (Content::NotKept(why, len), Completeness::Complete, len),
+            Held::None => (Content::Gone, Completeness::Complete, 0),
+        };
+        let seeds = completeness == Completeness::Complete && matches!(content, Content::Kept(_));
+        Version {
+            kind: Kind::WritePayload,
+            completeness,
+            status: Status::Latest,
+            chain: vec![k.clone()],
+            at,
+            content,
+            lines: None,
+            len,
+            confirmed: None,
+            seeds,
+        }
     }
 
     /// An edit on a seed (the walk's `base`: a latest, complete write or
@@ -635,26 +1151,87 @@ impl Files {
     /// projection (kept or refused), `Some(Err)` its `old_string` isn't once
     /// in it, `None`: no replay (the seed or the edit's strings let go of).
     fn project(&mut self, seed: &Version, edit: &Arc<str>, store: &mut SourceStore) -> Option<Result<Version, ()>> {
-        todo!("red: P1a")
+        let Content::Kept(base) = seed.content else { return None };
+        let c = &self.calls[edit];
+        let (Some(text), Some(strings)) =
+            (store.get(base).map(<[Arc<str>]>::to_vec), c.input.id().and_then(|i| store.get(i)).map(<[Arc<str>]>::to_vec))
+        else {
+            return None;
+        };
+        let [old, new] = strings.as_slice() else { return None };
+        let at = c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone());
+        let mut chain = seed.chain.clone();
+        chain.push(edit.clone());
+        let mut v = Version {
+            kind: Kind::EditProjection,
+            completeness: Completeness::Complete,
+            status: Status::Latest,
+            chain,
+            at,
+            content: Content::Gone,
+            lines: None,
+            len: 0,
+            confirmed: None,
+            seeds: false,
+        };
+        let held = match self.projections.get(&(base, edit.clone())) {
+            // Made before and still kept (or refused): the same one.
+            Some(&h) if h.id().is_none_or(|id| store.contains(id)) => h,
+            _ => {
+                let text = text.first()?;
+                // As the tool: exactly once, `matches().count()`.
+                if old.is_empty() || text.matches(&**old).count() != 1 {
+                    return Some(Err(()));
+                }
+                let len = text.len() - old.len() + new.len();
+                let h = match store.admit(len, Prov::Projection) {
+                    Admission::Keep => Held::Kept(store.hold(vec![text.replacen(&**old, new, 1).into()], &self.lineage)),
+                    Admission::Refuse(why) => Held::Refused(why, len),
+                    Admission::Excerpt(_) => Held::Refused(Refused::OverMax, len),
+                };
+                store.settle();
+                self.projections.insert((base, edit.clone()), h);
+                h
+            }
+        };
+        match held {
+            Held::Kept(id) => {
+                (v.content, v.len, v.seeds) = (Content::Kept(id), bytes(store, id), true);
+            }
+            Held::Refused(why, len) => (v.content, v.len) = (Content::NotKept(why, len), len),
+            Held::None | Held::Excerpt(..) => {}
+        }
+        Some(Ok(v))
     }
 }
 
 /// A kept source's bytes.
 fn bytes(store: &SourceStore, id: SourceId) -> usize {
-    todo!("red: P1a")
+    store.get(id).map_or(0, |p| p.iter().map(|t| t.len()).sum())
 }
 
 /// Every latest version stale for `why` (the first reason stays): none
 /// seeds a replay again.
 fn stale_all(out: &mut FileView, why: &Stale) {
-    todo!("red: P1a")
+    for v in &mut out.versions {
+        if v.latest() {
+            v.status = Status::Stale(why.clone());
+        }
+        v.seeds = false;
+    }
 }
 
 /// The order of these touches, proved by what was heard: X before Y when
 /// X's result came before Y started. A lane's leader gets no start, so it
 /// can only come first; every consecutive pair must be proved.
 fn proved(touches: &[(Arc<str>, Evidence)]) -> Option<Vec<usize>> {
-    todo!("red: P1a")
+    let mut order: Vec<usize> = (0..touches.len()).collect();
+    order.sort_by_key(|&i| touches[i].1.started);
+    if order.iter().filter(|&&i| touches[i].1.started.is_none()).count() > 1 {
+        return None;
+    }
+    let ok = order.windows(2).all(|w| matches!((touches[w[0]].1.result, touches[w[1]].1.started), (Some(r), Some(s)) if r < s));
+    ok.then_some(order)
 }
 
 // ── a window's files ──────────────────────────────────────────────────
@@ -693,63 +1270,127 @@ pub(crate) enum PinState {
 impl Wire {
     /// A session's index, made for `lineage` (a new generation replaces it).
     pub(crate) fn files(&mut self, lineage: &Lineage, cwd: &str) -> &mut Files {
-        todo!("red: P1a")
+        let key = lineage.session_key();
+        if self.files.get(&key).is_some_and(|f| f.lineage != *lineage) {
+            let old = self.files.remove(&key).expect("present");
+            old.close(&mut self.store);
+        }
+        self.files.entry(key).or_insert_with(|| Files::new(lineage.clone(), cwd))
     }
 
     pub(crate) fn history(&mut self, lineage: &Lineage, cwd: &str, messages: &[Value]) {
-        todo!("red: P1a")
+        let key = lineage.session_key();
+        self.files(lineage, cwd);
+        let f = self.files.get_mut(&key).expect("made");
+        f.history(messages, &mut self.store);
     }
 
     pub(crate) fn event(&mut self, lineage: &Lineage, cwd: &str, ev: &SessionEvent, ts: &str) {
-        todo!("red: P1a")
+        let key = lineage.session_key();
+        self.files(lineage, cwd);
+        let f = self.files.get_mut(&key).expect("made");
+        f.event(ev, ts, &mut self.store);
     }
 
     /// An attach: its snapshot is the whole history, so a re-attach (a
     /// reload) folds it anew, never on top of what was folded.
     pub(crate) fn attach(&mut self, lineage: &Lineage, a: &Attached) {
-        todo!("red: P1a")
+        let key = lineage.session_key();
+        let cwd = a.meta.cwd.clone().unwrap_or_default();
+        self.closed(&lineage.endpoint, &lineage.session);
+        self.files(lineage, &cwd);
+        let f = self.files.get_mut(&key).expect("made");
+        f.attach(a, &mut self.store);
     }
 
     /// A session closed: its rows let go.
     pub(crate) fn closed(&mut self, endpoint: &Arc<str>, session: &Arc<str>) {
-        todo!("red: P1a")
+        if let Some(f) = self.files.remove(&(endpoint.clone(), session.clone())) {
+            f.close(&mut self.store);
+        }
     }
 
     /// A path's versions in a session (`raw` as spelled there), other
     /// sessions' changes on the same endpoint marking its latest ones stale.
     pub(crate) fn view(&mut self, lineage: &Lineage, raw: &str) -> FileView {
-        todo!("red: P1a")
+        let Some(cwd) = self.files.get(&lineage.session_key()).map(|f| f.cwd.clone()) else { return FileView::default() };
+        self.view_key(lineage, &PathKey::new(&cwd, raw))
     }
 
     fn view_key(&mut self, lineage: &Lineage, key: &PathKey) -> FileView {
-        todo!("red: P1a")
+        let Some(f) = self.files.get_mut(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return FileView::default() };
+        let mut view = f.view_key(key, &mut self.store);
+        let elsewhere = self.elsewhere(lineage, key);
+        for v in &mut view.versions {
+            let mine = v.at.clone();
+            let after = |theirs: &&Arc<str>| mine.as_deref().is_some_and(|mine| later(theirs, mine));
+            if let (Status::Latest, Some(at)) = (&v.status, elsewhere.iter().find(after)) {
+                v.status = Status::Stale(Stale::Elsewhere { at: at.clone() });
+            }
+        }
+        view
     }
 
     /// Times other sessions on `lineage`'s endpoint changed `key`: what
     /// would make a version stale there (a change, as [`Files::touch`]).
     fn elsewhere(&self, lineage: &Lineage, key: &PathKey) -> Vec<Arc<str>> {
-        todo!("red: P1a")
+        let mut out = Vec::new();
+        for f in self.files.values().filter(|f| f.lineage.endpoint == lineage.endpoint && f.lineage.session != lineage.session) {
+            // Their keys are their cwd's: the same file has the same key.
+            for k in f.paths.get(key).into_iter().flatten() {
+                let c = &f.calls[k];
+                if let (Some(Touch::Change(..)), Some(at)) =
+                    (f.touch(k, key), c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone()))
+                {
+                    out.push(at);
+                }
+            }
+        }
+        out
     }
 
     /// A tab opens a path at its newest version.
     pub(crate) fn open(&mut self, lineage: &Lineage, raw: &str, shown: bool) -> Option<Pin> {
-        todo!("red: P1a")
+        let cwd = self.files.get(&lineage.session_key())?.cwd.clone();
+        let key = PathKey::new(&cwd, raw);
+        let view = self.view_key(lineage, &key);
+        let v = view.newest()?;
+        let source = match v.content {
+            Content::Kept(id) => self.store.open(id, shown).then_some(id),
+            _ => None,
+        };
+        Some(Pin { lineage: lineage.clone(), key, chain: v.chain.clone(), source, shown })
     }
 
     pub(crate) fn close_tab(&mut self, pin: &Pin) {
-        todo!("red: P1a")
+        if let Some(id) = pin.source {
+            self.store.close(id, pin.shown);
+        }
     }
 
     /// What a tab's version is now: no current-state claim once its
     /// lineage is replaced or closed, or its text let go of.
     pub(crate) fn pin_state(&mut self, pin: &Pin) -> PinState {
-        todo!("red: P1a")
+        match self.files.get(&pin.lineage.session_key()) {
+            None => return PinState::Closed,
+            Some(f) if f.lineage != pin.lineage => return PinState::Replaced,
+            Some(_) => {}
+        }
+        let view = self.view_key(&pin.lineage, &pin.key);
+        match view.versions.iter().find(|v| v.chain == pin.chain) {
+            Some(Version { content: Content::Gone, .. }) | None => PinState::Gone,
+            Some(Version { status: Status::Latest, .. }) => PinState::Latest,
+            Some(Version { status: Status::Stale(s), .. }) => PinState::Stale(s.clone()),
+        }
     }
 }
 
 /// Whether RFC 3339 time `a` is after `b` (unreadable: no).
 fn later(a: &str, b: &str) -> bool {
-    todo!("red: P1a")
+    match (DateTime::parse_from_rfc3339(a), DateTime::parse_from_rfc3339(b)) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => false,
+    }
 }
 
 // ── honest lines ──────────────────────────────────────────────────────
@@ -758,46 +1399,148 @@ fn later(a: &str, b: &str) -> bool {
 pub(crate) type Clock<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 fn hhmm(at: Option<&Arc<str>>, clock: Clock<'_>) -> Option<String> {
-    todo!("red: P1a")
+    at.and_then(|a| clock(a))
 }
 
 /// `1,204`.
 fn grouped(n: u64) -> String {
-    todo!("red: P1a")
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `8 MiB`, `812 KiB`, `512 B`.
 pub(crate) fn size(n: usize) -> String {
-    todo!("red: P1a")
+    match n {
+        n if n >= 1 << 20 && n % (1 << 20) == 0 => format!("{} MiB", n >> 20),
+        n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / f64::from(1 << 20)),
+        n if n >= 1 << 10 => format!("{} KiB", n >> 10),
+        n => format!("{n} B"),
+    }
 }
 
 /// The spans a read showed: `1–500`, `1–120, 481–1,204`.
 fn spans(l: &ReadLines) -> String {
-    todo!("red: P1a")
+    l.spans
+        .iter()
+        .map(|s| if s.count == 1 { grouped(s.first) } else { format!("{}–{}", grouped(s.first), grouped(s.last())) })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A version's caption (§3.4): what it is, never "current" or "on disk".
 pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
-    todo!("red: P1a")
+    let mut parts: Vec<String> = Vec::new();
+    match v.kind {
+        Kind::ReadSnapshot => match (&v.lines, v.completeness) {
+            (Some(l), Completeness::Complete) => {
+                parts.push("read snapshot".into());
+                parts.push(format!("{} lines", grouped(l.shown())));
+            }
+            (Some(l), _) if !l.spans.is_empty() => {
+                let of = l.total.map(|t| format!(" of {}", grouped(t))).unwrap_or_default();
+                parts.push(format!("lines {}{of}", spans(l)));
+                parts.push("read snapshot".into());
+            }
+            // No lines and complete: an empty file.
+            (None, Completeness::Complete) => {
+                parts.push("read snapshot".into());
+                parts.push("empty file".into());
+            }
+            _ => parts.push("read snapshot".into()),
+        },
+        Kind::WritePayload => {
+            parts.push("write payload".into());
+            parts.push("reported successful".into());
+        }
+        Kind::EditProjection => {
+            parts.push("reconstructed from tool inputs".into());
+            parts.push("disk state unverified".into());
+        }
+    }
+    if v.completeness == Completeness::Excerpt {
+        parts.push(format!("excerpt: the first {} of {}", size(FILE_PAYLOAD_MAX), size(v.len)));
+    }
+    if let Some(t) = hhmm(v.at.as_ref(), clock) {
+        parts.push(t);
+    }
+    if let Some(t) = hhmm(v.confirmed.as_ref(), clock) {
+        parts.push(format!("confirmed {t} (as that read showed it)"));
+    }
+    parts.join(" · ")
 }
 
 /// A stale version's line (§3.6), `None` when it is the latest.
 pub(crate) fn stale_line(v: &Version, clock: Clock<'_>) -> Option<String> {
-    todo!("red: P1a")
+    let Status::Stale(why) = &v.status else { return None };
+    let when = hhmm(v.at.as_ref(), clock).map(|t| format!(" ({t})")).unwrap_or_default();
+    let at = |a: &Option<Arc<str>>| hhmm(a.as_ref(), clock).map(|t| format!(" at {t}")).unwrap_or_default();
+    let reason = match why {
+        Stale::Changed { by: Cause::Edit, at: a } => format!("edited{}", at(a)),
+        Stale::Changed { by, at: a } => format!("changed after it by {}{}", cause_words(*by), at(a)),
+        Stale::Mismatch { .. } => "this edit doesn't match the version shown: the file changed in a way the desk didn't see".into(),
+        Stale::Order { changes } => format!("{changes} changes in one step; the order they ran in isn't known"),
+        Stale::Failed { at: a } => format!("multi_edit{} may have changed it before the operation failed", at(a)),
+        Stale::Unsure { by, at: a } => format!("{}{} may or may not have landed", cause_words(*by), at(a)),
+        Stale::Elsewhere { at: a } => format!("changed in another session{}", at(&Some(a.clone()))),
+    };
+    Some(format!("older snapshot{when} · {reason}"))
 }
 
 fn cause_words(c: Cause) -> String {
-    todo!("red: P1a")
+    match c {
+        Cause::Write => "write".into(),
+        Cause::Edit => "edit".into(),
+        Cause::MultiEdit => "multi_edit".into(),
+        Cause::Shell(tool, verb) => format!("{tool}: {verb} …"),
+    }
 }
 
 /// What a version can't show (§3.6): its gap, its range, its text not kept.
 pub(crate) fn content_line(v: &Version) -> Option<String> {
-    todo!("red: P1a")
+    match v.content {
+        Content::NotKept(Refused::OverMax, _) => return Some(format!("not kept: over {}", size(FILE_PAYLOAD_MAX))),
+        Content::NotKept(Refused::NoRoom, _) => return Some("not kept: too large with the other open files".into()),
+        Content::Lost => return Some(NOT_KEPT_HISTORY.into()),
+        Content::Gone => return Some(EVICTED.into()),
+        Content::Kept(_) | Content::Empty => {}
+    }
+    let l = v.lines.as_ref()?;
+    if let Some((a, b)) = l.gap {
+        let gap = if a == b { format!("line {} wasn't", grouped(a)) } else { format!("lines {}–{} weren't", grouped(a), grouped(b)) };
+        return Some(format!("{gap} sent: the read sent its head and tail"));
+    }
+    if v.completeness == Completeness::Partial {
+        let of = l.total.map(|t| format!(" (of {})", grouped(t))).unwrap_or_default();
+        return Some(match l.spans.as_slice() {
+            [] => format!("no lines were read{of}"),
+            [s] if s.count == 1 => format!("only line {} was read{of}", spans(l)),
+            _ => format!("only lines {} were read{of}", spans(l)),
+        });
+    }
+    None
 }
 
 /// An attempt's line (§3.6); `path` for a PDF's added sentence.
 pub(crate) fn attempt_line(a: &Attempt, path: &str) -> Option<String> {
-    todo!("red: P1a")
+    Some(match a {
+        Attempt::ReadFailed(said) => format!("the agent's read failed: {said}"),
+        Attempt::Binary => {
+            let pdf = std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            let more = if pdf { " It opens here when it's attached, or (when available) from this machine." } else { "" };
+            format!("a read of this file sends no bytes: Synaps reads text and images.{more}")
+        }
+        Attempt::Unrecognized(_) => UNRECOGNIZED.into(),
+        Attempt::NoLines => "no lines in that range".into(),
+        Attempt::Dropped => NOT_KEPT_HISTORY.into(),
+        Attempt::NotRun | Attempt::Unchanged => return None,
+    })
 }
 
 #[cfg(test)]
