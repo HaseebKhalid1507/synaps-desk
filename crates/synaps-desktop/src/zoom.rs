@@ -10,7 +10,6 @@
 //! the pane is. Scales run from Fit's or [`FLOOR`] (the smaller) to [`MAX`];
 //! on an axis the image is bigger than the viewport, it covers it (it can't
 //! be dragged away); on one it is not, it is centred.
-#![allow(unused_variables, dead_code)] // red: the maths not written yet
 
 use std::time::{Duration, Instant};
 
@@ -73,100 +72,121 @@ pub struct Room {
 impl Room {
     /// The least scale here: Fit's, or [`FLOOR`] if that is less.
     pub(crate) fn floor(&self) -> f32 {
-        unimplemented!("red: the zoom's maths")
+        self.fit.min(FLOOR)
     }
 
     /// `z`'s scale here (Fit's at Fit), held in range.
     pub(crate) fn scale(&self, z: Zoom) -> f32 {
-        unimplemented!("red: the zoom's maths")
+        z.scale.map_or(self.fit, |s| s.clamp(self.floor(), MAX))
     }
 
     /// The centre `c` at scale `s` held in bounds: on each axis the image
     /// is bigger than the viewport its edges stay outside it; on one it is
     /// not, it is centred.
     pub(crate) fn clamp(&self, s: f32, c: (f32, f32)) -> (f32, f32) {
-        unimplemented!("red: the zoom's maths")
+        (axis(c.0, s, self.img.0, self.port.0), axis(c.1, s, self.img.1, self.port.1))
     }
 
     /// Where `z` draws the image here.
     pub(crate) fn place(&self, z: Zoom) -> Placed {
-        unimplemented!("red: the zoom's maths")
+        let s = self.scale(z);
+        let c = match z.scale {
+            None => (self.img.0 / 2., self.img.1 / 2.),
+            Some(_) => self.clamp(s, z.centre),
+        };
+        Placed { origin: (self.port.0 / 2. - c.0 * s, self.port.1 / 2. - c.1 * s), scale: s }
     }
 
     /// What is drawn at `p` as a zoom (a scale, not Fit): an easing's or a
     /// gesture's start, from where the image is.
     pub(crate) fn unplace(&self, p: Placed) -> Zoom {
-        unimplemented!("red: the zoom's maths")
+        let s = p.scale.max(f32::MIN_POSITIVE);
+        Zoom { scale: Some(p.scale), centre: ((self.port.0 / 2. - p.origin.0) / s, (self.port.1 / 2. - p.origin.1) / s) }
     }
 
     /// The image point (image px) under viewport point `q` as `z` draws it.
     pub(crate) fn at(&self, z: Zoom, q: (f32, f32)) -> (f32, f32) {
-        unimplemented!("red: the zoom's maths")
+        let p = self.place(z);
+        ((q.0 - p.origin.0) / p.scale, (q.1 - p.origin.1) / p.scale)
     }
 
     /// `z` at scale `to` (`None`: Fit), the image point under viewport point
     /// `q` kept under it as far as the bounds let it.
     pub(crate) fn zoom_to(&self, z: Zoom, to: Option<f32>, q: (f32, f32)) -> Zoom {
-        unimplemented!("red: the zoom's maths")
+        let Some(s) = to.map(|s| s.clamp(self.floor(), MAX)) else { return Zoom::FIT };
+        let p = self.at(z, q);
+        let c = (p.0 - (q.0 - self.port.0 / 2.) / s, p.1 - (q.1 - self.port.1 / 2.) / s);
+        Zoom { scale: Some(s), centre: self.clamp(s, c) }
     }
 
     /// Scale `s` stepped `n` notches ([`STEP`] each; in for `n` > 0), held
     /// in range and stopping at the first of Fit and 100% it passes on the
     /// way (`None`: Fit).
     pub(crate) fn stepped(&self, s: f32, n: f32) -> Option<f32> {
-        unimplemented!("red: the zoom's maths")
+        let to = (s * STEP.powf(n)).clamp(self.floor(), MAX);
+        let passed = |m: f32| if to > s { m > s && m <= to } else { m < s && m >= to };
+        let stop = [self.fit, 1.].into_iter().filter(|&m| passed(m)).min_by(|a, b| (a - s).abs().total_cmp(&(b - s).abs()));
+        let to = stop.unwrap_or(to);
+        (to != self.fit).then_some(to)
     }
 
     /// `z` stepped `n` notches ([`Room::stepped`]) about viewport point `q`.
     pub(crate) fn step(&self, z: Zoom, n: f32, q: (f32, f32)) -> Zoom {
-        unimplemented!("red: the zoom's maths")
+        self.zoom_to(z, self.stepped(self.scale(z), n), q)
     }
 
     /// `z`'s scale times `k` (a pinch, a pad's Ctrl+scroll: no stop at Fit
     /// or 100%) about viewport point `q`.
     pub(crate) fn scaled(&self, z: Zoom, k: f32, q: (f32, f32)) -> Zoom {
-        unimplemented!("red: the zoom's maths")
+        self.zoom_to(z, Some(self.scale(z) * k), q)
     }
 
     /// Fit ↔ 100% (a double-click, the readout): 100% about `q` from Fit,
     /// else Fit.
     pub(crate) fn toggle(&self, z: Zoom, q: (f32, f32)) -> Zoom {
-        unimplemented!("red: the zoom's maths")
+        if z.is_fit() { self.zoom_to(z, Some(1.), q) } else { Zoom::FIT }
     }
 
     /// `z` with the image moved `d` (logical px) in the viewport, held in
     /// bounds. Fit stays.
     pub(crate) fn pan(&self, z: Zoom, d: (f32, f32)) -> Zoom {
-        unimplemented!("red: the zoom's maths")
+        let Some(s) = z.scale else { return z };
+        let s = s.clamp(self.floor(), MAX);
+        let c = self.clamp(s, z.centre);
+        Zoom { scale: Some(s), centre: self.clamp(s, (c.0 - d.0 / s, c.1 - d.1 / s)) }
     }
 
     /// The image is bigger than the viewport on an axis at `z` (it pans).
     pub(crate) fn pans(&self, z: Zoom) -> bool {
-        unimplemented!("red: the zoom's maths")
+        let s = self.scale(z);
+        z.scale.is_some() && (self.img.0 * s > self.port.0 || self.img.1 * s > self.port.1)
     }
 
     /// The middle of the viewport (keys and the readout zoom about it).
     pub(crate) fn middle(&self) -> (f32, f32) {
-        unimplemented!("red: the zoom's maths")
+        (self.port.0 / 2., self.port.1 / 2.)
     }
 
     /// The readout: `Fit · 63%`, `125%`.
     pub(crate) fn words(&self, z: Zoom) -> String {
-        unimplemented!("red: the zoom's maths")
+        let pct = (self.scale(z) * 100.).round();
+        if z.is_fit() { format!("Fit · {pct}%") } else { format!("{pct}%") }
     }
 }
 
 /// One axis's centre at scale `s`: the image (`img` px) covers the viewport
 /// (`port` px) if it is bigger, else is centred.
 fn axis(c: f32, s: f32, img: f32, port: f32) -> f32 {
-    unimplemented!("red: the zoom's maths")
+    let half = port / (2. * s);
+    if img * s <= port { img / 2. } else { c.clamp(half, img - half) }
 }
 
 /// `a` and `b` mixed at `t` (0: `a`, 1: `b`): their origins and scales
 /// together, so any point both draw in one place stays there all the way
 /// (the cursor's under a zoom about it).
 pub(crate) fn mix(a: Placed, b: Placed, t: f32) -> Placed {
-    unimplemented!("red: the zoom's maths")
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    Placed { origin: (l(a.origin.0, b.origin.0), l(a.origin.1, b.origin.1)), scale: l(a.scale, b.scale) }
 }
 
 /// One image tab's zoom as its viewer keeps it ([`crate::tabs::ImageTab`]):

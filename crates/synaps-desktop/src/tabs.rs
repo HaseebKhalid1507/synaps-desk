@@ -19,7 +19,6 @@
 //! handle does not survive a park or a daemon restart). The rail lists
 //! sessions only. A session tab keeps the worker its view showed in place
 //! ([`Tab::watching`]) while another tab is on screen.
-#![allow(dead_code)] // red: nothing zooms yet
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
