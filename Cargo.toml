@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# The vendored Markdown parser and its fuzz target are not members: the
+# parser is a patched dependency (below), the fuzz target its own workspace.
+exclude = ["vendor/markdown", "fuzz/markdown"]
 
 [workspace.package]
 version = "0.0.1"
@@ -26,6 +29,16 @@ anyhow = "1"
 # agent pages) reads `cards_spec::page` from afc97b5 (cards #23, R2a.1b) on:
 # §7.2 names R2a.1b as its first reader's pin.
 cards-spec = { git = "https://github.com/HaseebKhalid1507/synaps-cards", rev = "afc97b5cba888d49cee50fd5dbfacbe44ca24f06" }
+
+# The Markdown parser the kit renders with (`markdown` 1.0.0, the newest
+# release; upstream has had no commit since), vendored with its panic fixes
+# (file-viewer DESIGN §7.2, D14): `vendor/markdown/PATCHES.md` lists each
+# fix and the upstream issue or PR it comes from. Same version, so the
+# kit's `markdown = "1.0.0"` resolves to it with no kit fork. The lockfile
+# test (`render_policy::tests::the_lockfile_pins_the_vendored_parser`)
+# fails if an update drops it. Goes once a release has every fix.
+[patch.crates-io]
+markdown = { path = "vendor/markdown" }
 
 [profile.release]
 opt-level = 3
