@@ -120,6 +120,8 @@ mod usage_fx_tests;
 mod usage_ui_tests;
 #[path = "walk_tests.rs"]
 mod walk_tests;
+#[path = "zoom_ui_tests.rs"]
+mod zoom_ui_tests;
 
 /// The `--offline` demo's window, `size` px at text step `text`, a client
 /// whose daemon is nowhere ([`open_with`], the beat on the layer).
