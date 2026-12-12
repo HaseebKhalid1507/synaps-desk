@@ -19,6 +19,7 @@
 //! handle does not survive a park or a daemon restart). The rail lists
 //! sessions only. A session tab keeps the worker its view showed in place
 //! ([`Tab::watching`]) while another tab is on screen.
+#![allow(dead_code)] // red: nothing zooms yet
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -123,6 +124,9 @@ pub struct ImageTab {
     /// Opened in a tab of its own (a middle click): a left click's image
     /// never takes its place.
     pub own: bool,
+    /// Its viewer's zoom and pan ([`crate::zoom::View`]): the tab's while
+    /// it is open, wherever it goes; not what the tab is (never compared).
+    pub view: crate::zoom::View,
 }
 
 impl PartialEq for ImageTab {
@@ -329,6 +333,17 @@ impl Tabs {
     /// rail row is the one on screen then).
     pub fn visible_session(&self) -> Option<&str> {
         self.visible()?.session.as_deref()
+    }
+
+    /// Image tab `id`'s image, to move its viewer's zoom (no change of the
+    /// tabs: nothing is saved or redrawn for it).
+    pub fn image_mut(&mut self, id: u64) -> Option<&mut ImageTab> {
+        self.tabs.iter_mut().find(|t| t.id == id)?.image.as_mut()
+    }
+
+    /// Every image tab's image, to move its viewer's zoom ([`Tabs::image_mut`]).
+    pub fn images_mut(&mut self) -> impl Iterator<Item = &mut ImageTab> {
+        self.tabs.iter_mut().filter_map(|t| t.image.as_mut())
     }
 
     /// The view on screen, if one is.
@@ -2381,7 +2396,14 @@ mod tests {
     /// as a tab of its own if this strip has its left click's tab already.
     #[test]
     fn an_image_tab_coming_in_is_kept_apart_unless_its_image_is_here() {
-        let img = |key: &str, hash: u64, own: bool| ImageTab { key: Arc::from(key), hash, dims: None, caption: key.to_string(), own };
+        let img = |key: &str, hash: u64, own: bool| ImageTab {
+            key: Arc::from(key),
+            hash,
+            dims: None,
+            caption: key.to_string(),
+            own,
+            view: Default::default(),
+        };
         let tab = |id: u64, i: ImageTab| {
             let mut t = Tab::new(id, Kind::Image, None, i.key.to_string());
             t.image = Some(i);
@@ -2417,6 +2439,7 @@ mod tests {
             dims: Some((4, 3)),
             caption: key.to_string(),
             own,
+            view: Default::default(),
         };
         let mut t = Tabs::default();
         t.open("a", "a", Place::Current);

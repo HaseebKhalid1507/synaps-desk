@@ -106,7 +106,7 @@ const MAX_ALLOC: u64 = 256 << 20;
 pub(crate) const FULL_EDGE: u32 = 4096;
 /// The viewer's decode box steps (device px, each way): a pane resized
 /// within a step decodes nothing again.
-const VIEW_STEP: u32 = 256;
+pub(crate) const VIEW_STEP: u32 = 256;
 /// The most image places, sizes learned and captions a [`Store`] keeps
 /// beside its images: past it, it forgets them all and learns again.
 const NOTES_MAX: usize = 4096;
@@ -1320,7 +1320,7 @@ impl AppView {
         let Some(r) = self.images.borrow_mut().resolve(s) else { return };
         let Some((_, hash)) = r.data() else { return };
         let label = r.name.rsplit(['/', '\\']).find(|l| !l.is_empty()).unwrap_or("Image").to_string();
-        let tab = ImageTab { key: r.key.clone(), hash, dims: r.dims, caption: r.caption.to_string(), own };
+        let tab = ImageTab { key: r.key.clone(), hash, dims: r.dims, caption: r.caption.to_string(), own, view: Default::default() };
         if self.model.tabs.open_image(tab, &label) {
             self.model.rail_gen += 1;
             self.reconcile(None);
@@ -1450,6 +1450,20 @@ impl AppView {
     pub(crate) fn release_viewer(&self, window: Option<&mut Window>, cx: &mut App) {
         self.images.borrow_mut().retain_full();
         self.drop_gone(window, cx);
+    }
+}
+
+impl AppView {
+    /// Red: no zoom yet.
+    #[allow(dead_code)]
+    pub(crate) fn zoom_by(
+        &mut self,
+        _tab: u64,
+        _eased: bool,
+        _to: impl FnOnce(&crate::zoom::Room, &crate::zoom::View) -> Option<crate::zoom::Zoom>,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        false
     }
 }
 

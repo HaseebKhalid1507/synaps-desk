@@ -31,7 +31,7 @@ type Window = (AnyWindowHandle, Entity<AppView>, async_channel::Receiver<synaps_
 
 /// The demo's window, `h` px tall, showing its session `id` (no client:
 /// nothing is sent).
-fn open(cx: &mut TestAppContext, id: &str, h: f32) -> Window {
+pub(super) fn open(cx: &mut TestAppContext, id: &str, h: f32) -> Window {
     let (w, view, events) = open_at(cx, (1440., h), crate::theme::Panels::default().text_size);
     view.update(cx, |v, cx| {
         v.client = None;
@@ -47,7 +47,7 @@ fn open(cx: &mut TestAppContext, id: &str, h: f32) -> Window {
 
 /// Until no decode is under way (each landing draws the frame that asks
 /// for the next).
-fn decoded(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+pub(super) fn decoded(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     for _ in 0..40 {
         cx.run_until_parked();
         settle(cx, w, 8);
@@ -58,7 +58,7 @@ fn decoded(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) 
     panic!("decodes still under way");
 }
 
-fn bounds(cx: &mut TestAppContext, w: AnyWindowHandle, sel: String) -> Option<Bounds<Pixels>> {
+pub(super) fn bounds(cx: &mut TestAppContext, w: AnyWindowHandle, sel: String) -> Option<Bounds<Pixels>> {
     VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel))
 }
 
@@ -93,7 +93,7 @@ fn press(cx: &mut TestAppContext, w: AnyWindowHandle, sel: String, button: Mouse
 
 /// The key of the user's image in [`IMAGES`] (no journal in the demo's
 /// header: its session's id; its message's place and words).
-fn user_key() -> String {
+pub(super) fn user_key() -> String {
     let words = "The dashboard's cards overlap at this width. Screenshot attached.";
     format!("{IMAGES}@0:{:08x}#0", synaps_client::transcript::image_hash(words) as u32)
 }
@@ -299,7 +299,7 @@ fn line_of(cx: &mut TestAppContext, view: &Entity<AppView>, key: &str) -> String
 }
 
 /// Slot `key` of the focused pane's rows.
-fn slot_of(v: &AppView, key: &str) -> images::Slot {
+pub(super) fn slot_of(v: &AppView, key: &str) -> images::Slot {
     v.panes.cur.rows.iter().flat_map(|r| r.images.as_deref().unwrap_or_default()).find(|s| &*s.key == key).cloned().expect("its slot")
 }
 
@@ -456,7 +456,7 @@ fn a_folded_run_keeps_its_images_in_sight(cx: &mut TestAppContext) {
 
 /// The window split in two, the session in both, the new pane focused and
 /// `wide` of the room (its divider dragged there).
-fn split(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, wide: f32) {
+pub(super) fn split(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, wide: f32) {
     view.update(cx, |v, _| v.app_settings.split = true);
     let _ = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(Some(crate::split::Side::Right), window, cx)));
     cx.run_until_parked();
@@ -1488,7 +1488,7 @@ fn counted(cx: &mut TestAppContext, view: &Entity<AppView>) -> std::sync::Arc<st
 }
 
 /// `ms` on: the motion clock and the executor's.
-fn later(cx: &mut TestAppContext, view: &Entity<AppView>, ms: u64) {
+pub(super) fn later(cx: &mut TestAppContext, view: &Entity<AppView>, ms: u64) {
     let d = std::time::Duration::from_millis(ms);
     view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
     cx.executor().advance_clock(d);
