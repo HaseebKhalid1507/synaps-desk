@@ -1662,7 +1662,7 @@ impl AppView {
                 (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
                 (None, d) => {
                     let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
-                    self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
+                    self.zoom_by(tab, false, |r, v| Some(v.scaled(r, k, q)), cx)
                 }
             };
             return true;
@@ -1675,7 +1675,7 @@ impl AppView {
         let (dx, dy) = (f32::from(d.x), f32::from(d.y));
         let d = if m.shift && dx == 0. { (dy, 0.) } else { (dx, dy) };
         let eased = notches.is_some();
-        self.zoom_by(tab, eased, |r, v| Some(r.pan(if eased { v.zoom } else { v.now(r) }, d)), cx);
+        self.zoom_by(tab, eased, |r, v| Some(if eased { r.pan(v.zoom, d) } else { v.panned(r, d) }), cx);
         true
     }
 
@@ -1734,7 +1734,7 @@ impl AppView {
         let at = (f32::from(at.x), f32::from(at.y));
         v.grab = Some(at);
         let d = (at.0 - was.0, at.1 - was.1);
-        self.zoom_by(tab, false, |r, v| Some(r.pan(v.now(r), d)), cx);
+        self.zoom_by(tab, false, |r, v| Some(v.panned(r, d)), cx);
     }
 
     /// A key for the focused pane's image viewer (the window's surface
@@ -1756,7 +1756,7 @@ impl AppView {
             ("+" | "=", _) => v.step(&room, 1., mid),
             ("-", false) => v.step(&room, -1., mid),
             ("0", false) => zoom::Zoom::FIT,
-            ("1", false) => room.zoom_to(v.now(&room), Some(1.), mid),
+            ("1", false) => v.zoom_to(&room, Some(1.), mid),
             // An arrow: the image moves the other way, if it pans.
             ("left", false) if room.pans(z) => room.pan(z, (across, 0.)),
             ("right", false) if room.pans(z) => room.pan(z, (-across, 0.)),

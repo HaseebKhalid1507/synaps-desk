@@ -13,9 +13,10 @@
 //! opened in the image tab. Most run at Motion Off (a step lands at once);
 //! the motion tests pin the clock. Shady's #174 review: a pinch goes by its
 //! gesture however its events come, a step while one eases keeps the point
-//! under the pointer, a thin image's Fit is its true scale, a viewer coming
-//! on screen takes its share from a held box, and an arrow where the image
-//! fits keeps its pan.
+//! under the pointer (an ease from Fit, the point drawn over its margin
+//! too), a thin image's Fit is its true scale, a viewer coming on screen
+//! takes its share from a held box, and an arrow where the image fits keeps
+//! its pan.
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -966,13 +967,14 @@ fn nothing_runs_at_rest(cx: &mut TestAppContext) {
 
 /// A pinch at `at`, as this platform's backend sends one for the gesture's
 /// own scales `hand` (from 1): X11's and Wayland's events each the change in
-/// it, Windows' its ratio to the last less 1 ([`zoom::Pinch`]).
+/// it; AppKit's and Windows' its ratio to the last, less 1 (Shady #174
+/// R2-P2-02: [`zoom::Pinch`]).
 fn pinch(cx: &mut TestAppContext, w: AnyWindowHandle, at: Point<Pixels>, hand: &[f32]) {
     let ev = |delta: f32, phase| PlatformInput::Pinch(PinchEvent { position: at, delta, modifiers: Modifiers::default(), phase });
     input(cx, w, ev(0., TouchPhase::Started));
     let mut last = 1.;
     for &h in hand {
-        let d = if cfg!(target_os = "windows") { h / last - 1. } else { h - last };
+        let d = if cfg!(any(target_os = "windows", target_os = "macos")) { h / last - 1. } else { h - last };
         last = h;
         input(cx, w, ev(d, TouchPhase::Moved));
     }
@@ -1040,6 +1042,47 @@ fn a_notch_or_a_double_click_while_it_eases_keeps_the_point_under_the_pointer(cx
     press_at(cx, w, c, 2);
     ease(cx, c, Some(p));
     assert_eq!(readout(cx, &view).0, 1.);
+}
+
+#[gpui_kit::test]
+fn a_notch_while_it_eases_from_fit_keeps_the_point_drawn_over_its_margin(cx: &mut TestAppContext) {
+    // Shady #174 R2-P2-01: a 3:2 image in the demo's near-square pane, its
+    // Fit by its width (a margin over and under it), a double-click near
+    // its top to 100% (held at the edge); a quarter of its time in, a
+    // margin still over it, a notch in about the same point. That place held in bounds
+    // before the point under the pointer was read, the notch moved it.
+    const WIDE: (u32, u32) = (3000, 2000);
+    let (w, view) = viewer(cx, Level::Off);
+    read_and_open(cx, (w, view.clone()), "toolu_wide", WIDE, &picture(WIDE.0, WIDE.1, 6));
+    let key_ = "toolu_wide#0";
+    let under = |b: Bounds<Pixels>, q: Point<Pixels>| {
+        let (x, y, k) = (f32::from(b.origin.x), f32::from(b.origin.y), WIDE.0 as f32 / f32::from(b.size.width));
+        ((f32::from(q.x) - x) * k, (f32::from(q.y) - y) * k)
+    };
+    motion_level(cx, &view, Level::Full);
+    view.update(cx, |v, _| v.fx.pin_clock());
+    frames(cx, w);
+    let (b, pane) = (drawn_of(cx, w, key_), port(cx, w));
+    assert!(b.origin.y - pane.origin.y > px(100.), "Fit: a margin over it, {b:?} in {pane:?}");
+    let q = point(b.origin.x + b.size.width * 0.05, b.origin.y + b.size.height * 0.05);
+    press_at(cx, w, q, 2);
+    later(cx, &view, zoom::EASE.as_millis() as u64 / 4);
+    next_frame(cx, w);
+    let early = drawn_of(cx, w, key_);
+    assert!(
+        early.origin.y - pane.origin.y > px(10.) && early.size.height > pane.size.height,
+        "on its way: bigger than its pane, a margin still over it: {early:?} in {pane:?}"
+    );
+    let p = under(early, q);
+    wheel(cx, w, q, lines(0., zoom::NOTCH_LINES), ctrl());
+    for _ in 0..12 {
+        later(cx, &view, 16);
+        next_frame(cx, w);
+        let at = under(drawn_of(cx, w, key_), q);
+        assert!(close(at, p, 1.), "the point drawn under the pointer stays: {at:?} for {p:?}");
+    }
+    assert!(zoom_of(cx, &view).from.is_none(), "there");
+    assert_eq!(readout(cx, &view).0, zoom::STEP, "a notch on from 100%");
 }
 
 #[gpui_kit::test]

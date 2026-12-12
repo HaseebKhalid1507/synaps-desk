@@ -48,7 +48,15 @@ pub(crate) enum Pinch {
 
 impl Pinch {
     /// This platform's.
-    pub(crate) const NATIVE: Pinch = if cfg!(target_os = "windows") { Pinch::Ratio } else { Pinch::Sum };
+    pub(crate) const NATIVE: Pinch = Pinch::of(std::env::consts::OS);
+
+    /// Platform `os`'s ([`std::env::consts::OS`]'s names).
+    pub(crate) const fn of(os: &str) -> Pinch {
+        match os.as_bytes() {
+            b"windows" => Pinch::Ratio,
+            _ => Pinch::Sum,
+        }
+    }
 
     /// The gesture's scale `was`, after an event's `d`.
     pub(crate) fn next(self, was: f32, d: f32) -> f32 {
@@ -81,6 +89,13 @@ impl Zoom {
 pub struct Placed {
     pub origin: (f32, f32),
     pub scale: f32,
+}
+
+impl Placed {
+    /// The image point (image px) drawn under viewport point `q`.
+    pub(crate) fn at(&self, q: (f32, f32)) -> (f32, f32) {
+        ((q.0 - self.origin.0) / self.scale, (q.1 - self.origin.1) / self.scale)
+    }
 }
 
 /// Where one image is drawn: its size (image px), the viewport's (logical
@@ -132,15 +147,19 @@ impl Room {
 
     /// The image point (image px) under viewport point `q` as `z` draws it.
     pub(crate) fn at(&self, z: Zoom, q: (f32, f32)) -> (f32, f32) {
-        let p = self.place(z);
-        ((q.0 - p.origin.0) / p.scale, (q.1 - p.origin.1) / p.scale)
+        self.place(z).at(q)
     }
 
     /// `z` at scale `to` (`None`: Fit), the image point under viewport point
     /// `q` kept under it as far as the bounds let it.
     pub(crate) fn zoom_to(&self, z: Zoom, to: Option<f32>, q: (f32, f32)) -> Zoom {
+        self.keep(self.at(z, q), to, q)
+    }
+
+    /// At scale `to` (`None`: Fit), image point `p` under viewport point
+    /// `q`, as far as the bounds let it.
+    pub(crate) fn keep(&self, p: (f32, f32), to: Option<f32>, q: (f32, f32)) -> Zoom {
         let Some(s) = to.map(|s| s.clamp(self.floor(), MAX)) else { return Zoom::FIT };
-        let p = self.at(z, q);
         let c = (p.0 - (q.0 - self.port.0 / 2.) / s, p.1 - (q.1 - self.port.1 / 2.) / s);
         Zoom { scale: Some(s), centre: self.clamp(s, c) }
     }
@@ -154,12 +173,6 @@ impl Room {
         let stop = [self.fit, 1.].into_iter().filter(|&m| passed(m)).min_by(|a, b| (a - s).abs().total_cmp(&(b - s).abs()));
         let to = stop.unwrap_or(to);
         (to != self.fit).then_some(to)
-    }
-
-    /// `z`'s scale times `k` (a pinch, a pad's Ctrl+scroll: no stop at Fit
-    /// or 100%) about viewport point `q`.
-    pub(crate) fn scaled(&self, z: Zoom, k: f32, q: (f32, f32)) -> Zoom {
-        self.zoom_to(z, Some(self.scale(z) * k), q)
     }
 
     /// `z` with the image moved `d` (logical px) in the viewport, held in
@@ -238,18 +251,42 @@ impl View {
         if self.from.is_some() { room.unplace(self.drawn) } else { self.zoom }
     }
 
+    /// Where it is drawn now: at rest, where it rests; easing, where the
+    /// last frame drew it.
+    pub(crate) fn shown(&self, room: &Room) -> Placed {
+        if self.from.is_some() { self.drawn } else { room.place(self.zoom) }
+    }
+
+    /// At scale `to` (`None`: Fit), the image point drawn under viewport
+    /// point `q` now kept under it, as far as the bounds let it.
+    pub(crate) fn zoom_to(&self, room: &Room, to: Option<f32>, q: (f32, f32)) -> Zoom {
+        room.zoom_to(self.now(room), to, q)
+    }
+
     /// `n` notches ([`Room::stepped`]) about viewport point `q` (a key, a
     /// wheel's notch): the scale from where input put it (notches add up
-    /// while one eases), about the point drawn under `q` now ([`View::now`]:
-    /// the one the pointer is on, Shady #174 P2-02).
+    /// while one eases), about the point drawn under `q` now (the one the
+    /// pointer is on, Shady #174 P2-02).
     pub(crate) fn step(&self, room: &Room, n: f32, q: (f32, f32)) -> Zoom {
-        room.zoom_to(self.now(room), room.stepped(room.scale(self.zoom), n), q)
+        self.zoom_to(room, room.stepped(room.scale(self.zoom), n), q)
     }
 
     /// Fit ↔ 100% (a double-click, the readout): from Fit (or on the way
     /// there) 100% about the point drawn under `q` now, else Fit.
     pub(crate) fn toggle(&self, room: &Room, q: (f32, f32)) -> Zoom {
-        if self.zoom.is_fit() { room.zoom_to(self.now(room), Some(1.), q) } else { Zoom::FIT }
+        if self.zoom.is_fit() { self.zoom_to(room, Some(1.), q) } else { Zoom::FIT }
+    }
+
+    /// The scale drawn now times `k` (a pad's Ctrl+scroll: no stop at Fit
+    /// or 100%) about viewport point `q`.
+    pub(crate) fn scaled(&self, room: &Room, k: f32, q: (f32, f32)) -> Zoom {
+        self.zoom_to(room, Some(self.shown(room).scale * k), q)
+    }
+
+    /// The image moved `d` (logical px) from where it is drawn now (a
+    /// drag, a pad's scroll), held in bounds. Fit at rest stays.
+    pub(crate) fn panned(&self, room: &Room, d: (f32, f32)) -> Zoom {
+        room.pan(self.now(room), d)
     }
 
     /// A pinch's event (`d`, as `how` carries it) about `q`: the scale the
@@ -258,11 +295,10 @@ impl View {
     /// back where it began, back to the scale it began at (Shady #174
     /// P2-01). Its first event begins it.
     pub(crate) fn pinched(&mut self, room: &Room, how: Pinch, d: f32, q: (f32, f32)) -> Zoom {
-        let now = self.now(room);
-        let (from, hand) = self.pinch.unwrap_or((room.scale(now), 1.));
+        let (from, hand) = self.pinch.unwrap_or((self.shown(room).scale, 1.));
         let hand = how.next(hand, d);
         self.pinch = Some((from, hand));
-        room.zoom_to(now, Some(from * hand), q)
+        self.zoom_to(room, Some(from * hand), q)
     }
 }
 
@@ -307,7 +343,7 @@ mod tests {
                 assert!(near(r.at(z, q), p), "a step of {n} about {q:?}: {p:?} → {:?}", r.at(z, q));
             }
             let p = r.at(z, q);
-            let pinched = r.scaled(z, 1.37, q);
+            let pinched = rest(z).scaled(&r, 1.37, q);
             assert!(near(r.at(pinched, q), p), "a pinch about {q:?}");
             assert!((r.scale(pinched) - r.scale(z) * 1.37).abs() < 1e-4);
         }
@@ -320,7 +356,7 @@ mod tests {
     #[test]
     fn scales_are_held_in_range() {
         let r = room();
-        assert_eq!(r.scale(r.scaled(Zoom::FIT, 1000., r.middle())), MAX, "at most 16×");
+        assert_eq!(r.scale(rest(Zoom::FIT).scaled(&r, 1000., r.middle())), MAX, "at most 16×");
         assert_eq!(r.scale(r.zoom_to(Zoom::FIT, Some(0.001), r.middle())), FLOOR, "at least 10% (Fit is more)");
         // Fit less than 10%: Fit is the floor.
         let big = Room { img: (8000., 8000.), port: (500., 500.), fit: 0.05 };
@@ -445,11 +481,10 @@ mod tests {
         let r = room();
         let z = r.zoom_to(Zoom::FIT, Some(2.), (300., 260.));
         let at_rest = View { zoom: z, ..View::default() };
-        assert_eq!(at_rest.now(&r), z, "at rest: where it rests");
+        assert_eq!(at_rest.shown(&r), r.place(z), "at rest: where it rests");
         let drawn = mix(r.place(Zoom::FIT), r.place(z), 0.5);
         let easing = View { zoom: z, from: Some((r.place(Zoom::FIT), Instant::now())), drawn, ..View::default() };
-        let now = easing.now(&r);
-        assert!(near(r.place(now).origin, drawn.origin) && (r.scale(now) - drawn.scale).abs() < 1e-6, "easing: where it is drawn");
+        assert_eq!(easing.shown(&r), drawn, "easing: where it is drawn");
     }
 
     #[test]
@@ -550,5 +585,78 @@ mod tests {
             let again = pinch(once, &[1.25, 1.5]);
             assert!((r.scale(again.zoom) - 2.25).abs() < 1e-4, "{how:?}: {:?}", again.zoom);
         }
+    }
+
+    fn nearly(a: (f32, f32), b: (f32, f32)) -> bool {
+        (a.0 - b.0).abs() < 1e-2 && (a.1 - b.1).abs() < 1e-2
+    }
+
+    #[test]
+    fn an_ease_from_fit_keeps_the_point_drawn_over_its_margin() {
+        // Shady #174 R2-P2-01: a 2000×2000 image in an 800×632 viewport
+        // (Fit 0.3, at (100, 16)), a double-click at (110, 316) to 100%
+        // (held at the edge: (0, −684)); half way there (0.65 at (50, −334),
+        // a margin no rest has), a notch in about the same point. Held in
+        // bounds before it was read, the point under the pointer was
+        // (169.23, 1000), not (92.31, 1000): the notch moved it 96 px.
+        let r = Room { img: (2000., 2000.), port: (800., 632.), fit: 0.3 };
+        let q = (110., 316.);
+        let fit = r.place(Zoom::FIT);
+        assert_eq!(fit, Placed { origin: (100., 16.), scale: 0.3 });
+        let one = rest(Zoom::FIT).toggle(&r, q);
+        assert!(nearly(r.place(one).origin, (0., -684.)) && one.scale == Some(1.), "held at the edge: {one:?}");
+        let drawn = mix(fit, r.place(one), 0.5);
+        assert!(nearly(drawn.origin, (50., -334.)) && (drawn.scale - 0.65).abs() < 1e-6, "{drawn:?}");
+        let v = View { zoom: one, from: Some((fit, Instant::now())), drawn, ..View::default() };
+        let p = under(drawn, q);
+        assert!(nearly(p, (1200. / 13., 1000.)), "{p:?}");
+        let notch = v.step(&r, 1., q);
+        assert_eq!(notch.scale, Some(1.25));
+        let to = r.place(notch);
+        assert!(nearly(to.origin, (-70. / 13., -934.)), "the point drawn under it kept: {:?}", to.origin);
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            assert!(nearly(under(mix(drawn, to, t), q), p), "at {t}: {:?} for {p:?}", under(mix(drawn, to, t), q));
+        }
+        // Drawn there on its way back to Fit: a double-click, a pad's
+        // Ctrl+scroll and a pinch keep the point drawn under them; a drag
+        // moves it from where it is drawn.
+        let back = View { zoom: Zoom::FIT, from: Some((r.place(one), Instant::now())), ..v };
+        let q = (300., 316.);
+        let p = under(drawn, q);
+        let full = back.toggle(&r, q);
+        assert_eq!(full.scale, Some(1.));
+        assert!(nearly(r.at(full, q), p), "a double-click: {:?} for {p:?}", r.at(full, q));
+        let pad = back.scaled(&r, 1.25, q);
+        assert!((r.scale(pad) - 0.8125).abs() < 1e-6 && nearly(r.at(pad, q), p), "a pad: {:?} for {p:?}", r.at(pad, q));
+        let pinch = { back }.pinched(&r, Pinch::Sum, 0.25, q);
+        assert!((r.scale(pinch) - 0.8125).abs() < 1e-6 && nearly(r.at(pinch, q), p), "a pinch: {:?} for {p:?}", r.at(pinch, q));
+        let dragged = r.place(back.panned(&r, (-80., 30.)));
+        assert!(nearly(dragged.origin, (-30., -304.)) && dragged.scale == drawn.scale, "a drag: {dragged:?}");
+    }
+
+    #[test]
+    fn a_platform_s_pinch_is_read_as_it_sends_it() {
+        // Shady #174 R2-P2-02: AppKit's magnification is an event's factor
+        // less 1 (Apple's own example sizes by `magnification + 1` each
+        // event), as Windows' is; X11's and Wayland's, the change in the
+        // gesture's scale.
+        assert_eq!(Pinch::of("macos"), Pinch::Ratio);
+        assert_eq!(Pinch::of("windows"), Pinch::Ratio);
+        assert_eq!(Pinch::of("linux"), Pinch::Sum);
+        assert_eq!(Pinch::of("freebsd"), Pinch::Sum);
+        assert_eq!(Pinch::NATIVE, Pinch::of(std::env::consts::OS));
+        // His sequence at 100%: factors 1.25, 1.2, 5/6 and 0.8 (their
+        // product 1), the gesture 1 → 1.25 → 1.5 → 1.25 → 1. Summed it
+        // ended at 108.33%.
+        let r = room();
+        let q = r.middle();
+        let mut v = rest(r.zoom_to(Zoom::FIT, Some(1.), q));
+        let mut seen = vec![];
+        for d in [0.25, 0.2, -1. / 6., -0.2] {
+            v.zoom = v.pinched(&r, Pinch::of("macos"), d, q);
+            seen.push(r.scale(v.zoom));
+        }
+        let want = [1.25, 1.5, 1.25, 1.];
+        assert!(seen.iter().zip(want).all(|(s, w)| (s - w).abs() < 1e-5), "{seen:?} for {want:?}");
     }
 }
