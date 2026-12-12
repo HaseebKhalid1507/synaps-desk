@@ -35,6 +35,30 @@ pub(crate) const EASE: Duration = Duration::from_millis(140);
 /// (one decode for a run of notches, none a frame).
 pub(crate) const SETTLE: Duration = Duration::from_millis(200);
 
+/// How a platform's pinch events carry the gesture's own scale (1 as it
+/// begins: [`View::pinched`]). GPUI's X11 and Wayland backends send each
+/// event's change in it (`new − last`), and AppKit's magnification adds up
+/// the same way; Windows' (Direct Manipulation) sends its ratio to the
+/// last, less 1 (`new / last − 1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Pinch {
+    Sum,
+    Ratio,
+}
+
+impl Pinch {
+    /// This platform's.
+    pub(crate) const NATIVE: Pinch = if cfg!(target_os = "windows") { Pinch::Ratio } else { Pinch::Sum };
+
+    /// The gesture's scale `was`, after an event's `d`.
+    pub(crate) fn next(self, was: f32, d: f32) -> f32 {
+        match self {
+            Pinch::Sum => was + d,
+            Pinch::Ratio => was * (1. + d),
+        }
+    }
+}
+
 /// Where an image tab's zoom rests: a scale (`None`: Fit) and the image
 /// point at the viewport's middle (image px; Fit's is the image's middle).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -211,6 +235,9 @@ pub struct View {
     pub room: Option<Room>,
     /// A left drag under way: the pointer's last place (window px).
     pub grab: Option<(f32, f32)>,
+    /// A pinch under way: the scale it began at, and the gesture's own
+    /// scale since (1 as it began).
+    pub pinch: Option<(f32, f32)>,
 }
 
 impl View {
@@ -218,6 +245,24 @@ impl View {
     /// it was last drawn (a gesture goes on from what the hand sees).
     pub(crate) fn now(&self, room: &Room) -> Zoom {
         if self.from.is_some() { room.unplace(self.drawn) } else { self.zoom }
+    }
+
+    /// `n` notches ([`Room::stepped`]) about viewport point `q` (a key, a
+    /// wheel's notch).
+    pub(crate) fn step(&self, room: &Room, n: f32, q: (f32, f32)) -> Zoom {
+        room.step(self.zoom, n, q)
+    }
+
+    /// Fit ↔ 100% (a double-click, the readout) about `q`.
+    pub(crate) fn toggle(&self, room: &Room, q: (f32, f32)) -> Zoom {
+        room.toggle(self.zoom, q)
+    }
+
+    /// A pinch's event (`d`, as `how` carries it) about `q`.
+    pub(crate) fn pinched(&mut self, room: &Room, how: Pinch, d: f32, q: (f32, f32)) -> Zoom {
+        let _ = how;
+        let now = self.now(room);
+        room.zoom_to(now, Some(Pinch::Ratio.next(room.scale(now), d.max(-0.99))), q)
     }
 }
 
@@ -235,6 +280,16 @@ mod tests {
         (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3
     }
 
+    /// At rest at `z`.
+    fn rest(z: Zoom) -> View {
+        View { zoom: z, ..View::default() }
+    }
+
+    /// The image point under viewport point `q` where `p` draws it.
+    fn under(p: Placed, q: (f32, f32)) -> (f32, f32) {
+        ((q.0 - p.origin.0) / p.scale, (q.1 - p.origin.1) / p.scale)
+    }
+
     #[test]
     fn a_zoom_keeps_the_point_under_the_cursor() {
         let r = room();
@@ -248,7 +303,7 @@ mod tests {
             let mut z = to;
             for n in [1., 1., -1., 2., -1.] {
                 let p = r.at(z, q);
-                z = r.step(z, n, q);
+                z = rest(z).step(&r, n, q);
                 assert!(near(r.at(z, q), p), "a step of {n} about {q:?}: {p:?} → {:?}", r.at(z, q));
             }
             let p = r.at(z, q);
@@ -353,11 +408,11 @@ mod tests {
     fn fit_and_100_toggle() {
         let r = room();
         let q = (220., 380.);
-        let full = r.toggle(Zoom::FIT, q);
+        let full = rest(Zoom::FIT).toggle(&r, q);
         assert_eq!(full.scale, Some(1.));
         assert!(near(r.at(full, q), r.at(Zoom::FIT, q)), "about the click");
-        assert_eq!(r.toggle(full, q), Zoom::FIT);
-        assert_eq!(r.toggle(r.zoom_to(Zoom::FIT, Some(4.), q), q), Zoom::FIT, "any scale: back to Fit");
+        assert_eq!(rest(full).toggle(&r, q), Zoom::FIT);
+        assert_eq!(rest(r.zoom_to(Zoom::FIT, Some(4.), q)).toggle(&r, q), Zoom::FIT, "any scale: back to Fit");
         assert_eq!(r.words(Zoom::FIT), "Fit · 30%");
         assert_eq!(r.words(full), "100%");
         assert_eq!(r.words(r.zoom_to(Zoom::FIT, Some(1.25), q)), "125%");
@@ -412,5 +467,88 @@ mod tests {
         let wide = Room { port: (1600., 600.), ..r };
         let p = wide.place(z);
         assert_eq!(p.origin.0 + 2000., 1600., "its right edge at the viewport's");
+    }
+
+    #[test]
+    fn a_step_while_one_eases_keeps_the_point_drawn_under_the_pointer() {
+        // Shady #174 P2-02: at 100%, a notch in about x 300; half way
+        // there, the pointer at x 600, a notch again.
+        let r = room();
+        let one = r.zoom_to(Zoom::FIT, Some(1.), r.middle());
+        let first = rest(one).step(&r, 1., (300., 300.));
+        let drawn = mix(r.place(one), r.place(first), 0.5);
+        let v = View { zoom: first, from: Some((r.place(one), Instant::now())), drawn, ..View::default() };
+        let q = (600., 300.);
+        let p = under(drawn, q);
+        let second = v.step(&r, 1., q);
+        assert!((r.scale(second) - 1.5625).abs() < 1e-6, "notches add up from where input put it: {second:?}");
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            let m = mix(drawn, r.place(second), t);
+            assert!(near(under(m, q), p), "at {t}: {:?} for {p:?}, the point drawn under it", under(m, q));
+        }
+        // On its way to Fit, a double-click: 100% about the point drawn
+        // under it, not Fit's.
+        let to_fit = View {
+            zoom: Zoom::FIT,
+            from: Some((r.place(second), Instant::now())),
+            drawn: mix(r.place(second), r.place(Zoom::FIT), 0.5),
+            ..v
+        };
+        let q = (500., 320.);
+        let back = to_fit.toggle(&r, q);
+        assert_eq!(back.scale, Some(1.));
+        assert!(near(r.at(back, q), under(to_fit.drawn, q)), "{:?} for {:?}", r.at(back, q), under(to_fit.drawn, q));
+        // At rest, the point under it is where it rests.
+        assert_eq!(rest(one).step(&r, 1., q), r.zoom_to(one, Some(1.25), q));
+        assert_eq!(rest(Zoom::FIT).toggle(&r, q), r.zoom_to(Zoom::FIT, Some(1.), q));
+    }
+
+    /// A gesture's own scales `hand` (from 1) as `how`'s events carry them.
+    fn events(how: Pinch, hand: &[f32]) -> Vec<f32> {
+        let mut last = 1.;
+        hand.iter()
+            .map(|&h| {
+                let d = match how {
+                    Pinch::Sum => h - last,
+                    Pinch::Ratio => h / last - 1.,
+                };
+                last = h;
+                d
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pinch_follows_its_gesture_however_its_events_come() {
+        // Shady #174 P2-01: X11's and Wayland's events (the change in the
+        // gesture's own scale) and Windows' (its ratio, less 1).
+        let r = room();
+        let q = (420., 310.);
+        for how in [Pinch::Sum, Pinch::Ratio] {
+            let from = |s: f32| rest(r.zoom_to(Zoom::FIT, Some(s), r.middle()));
+            let pinch = |mut v: View, hand: &[f32]| {
+                for d in events(how, hand) {
+                    v.zoom = v.pinched(&r, how, d, q);
+                }
+                v.pinch = None;
+                v
+            };
+            let one = from(1.);
+            let once = pinch(one, &[1.5]);
+            let twice = pinch(one, &[1.25, 1.5]);
+            assert!((r.scale(once.zoom) - 1.5).abs() < 1e-5, "{how:?}: {:?}", once.zoom);
+            assert!((r.scale(twice.zoom) - 1.5).abs() < 1e-5, "{how:?}: in two events, the same: {:?}", twice.zoom);
+            assert!(near(r.at(twice.zoom, q), r.at(one.zoom, q)), "{how:?}: about the hand");
+            let back = pinch(one, &[1.25, 1.5, 1.25, 1.]);
+            assert!((r.scale(back.zoom) - 1.).abs() < 1e-5, "{how:?}: out and back, where it began: {:?}", back.zoom);
+            assert!(near(r.at(back.zoom, q), r.at(one.zoom, q)), "{how:?}: the point under the hand too");
+            // Past the most and back: where it began.
+            let eight = from(8.);
+            let over = pinch(eight, &[1.5, 3., 1.5, 1.]);
+            assert!((r.scale(over.zoom) - 8.).abs() < 1e-4, "{how:?}: {:?}", over.zoom);
+            // A new gesture: its own 1 at the scale it begins at.
+            let again = pinch(once, &[1.25, 1.5]);
+            assert!((r.scale(again.zoom) - 2.25).abs() < 1e-4, "{how:?}: {:?}", again.zoom);
+        }
     }
 }

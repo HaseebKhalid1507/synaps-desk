@@ -428,12 +428,20 @@ pub(crate) fn inside(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
 }
 
 /// `(w, h)` drawn inside `max_w` × `max_h` (logical px): its aspect kept,
-/// never scaled up, whole pixels (rounded), at least 1.
+/// never scaled up ([`fit_scale`]), whole pixels (rounded), at least 1.
 pub(crate) fn fit(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    let k = fit_scale(dims, max_w, max_h);
     let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
     let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
-    let k = (mw / w).min(mh / h).min(1.);
     ((w * k).round().clamp(1., mw), (h * k).round().clamp(1., mh))
+}
+
+/// The scale [`fit`] draws `dims` at inside `max_w` × `max_h`: the least of
+/// each way's, at most 1, before its pixels are rounded.
+pub(crate) fn fit_scale(dims: (u32, u32), max_w: f32, max_h: f32) -> f32 {
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let (mw, mh) = (max_w.max(1.).floor(), max_h.max(1.).floor());
+    (mw / w).min(mh / h).min(1.)
 }
 
 /// A strip's images are at least this tall (logical px): more than fit
@@ -1480,7 +1488,7 @@ impl AppView {
                 .debug_selector(move || format!("viewer-zoom {key}"))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    this.zoom_by(tab, true, |r, v| Some(r.toggle(v.zoom, r.middle())), cx);
+                    this.zoom_by(tab, true, |r, v| Some(v.toggle(r, r.middle())), cx);
                 }))
         });
         let caption = h_flex()
@@ -1538,8 +1546,10 @@ impl AppView {
                 let (v, hb) = (view.clone(), hitbox.clone());
                 window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
-                        let k = (1. + ev.delta).max(0.01);
-                        let _ = v.update(cx, |this, cx| this.zoom_by(tab, false, |r, z| Some(r.scaled(z.now(r), k, q(ev.position))), cx));
+                        let (d, at) = (ev.delta, q(ev.position));
+                        let _ = v.update(cx, |this, cx| {
+                            this.zoom_by(tab, false, |r, z| Some({ *z }.pinched(r, zoom::Pinch::NATIVE, d, at)), cx)
+                        });
                         cx.stop_propagation();
                     }
                 });
@@ -1641,7 +1651,7 @@ impl AppView {
         };
         if m.control || m.platform {
             match (notches, ev.delta) {
-                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(r.step(v.zoom, l.y / zoom::NOTCH_LINES, q)), cx),
+                (Some(l), _) => self.zoom_by(tab, true, |r, v| Some(v.step(r, l.y / zoom::NOTCH_LINES, q)), cx),
                 (None, d) => {
                     let k = zoom::STEP.powf(f32::from(d.pixel_delta(px(1.)).y) / zoom::NOTCH_PX);
                     self.zoom_by(tab, false, |r, v| Some(r.scaled(v.now(r), k, q)), cx)
@@ -1669,7 +1679,7 @@ impl AppView {
             if let Some(v) = self.viewer_mut(tab) {
                 v.grab = None;
             }
-            self.zoom_by(tab, true, |r, v| Some(r.toggle(v.zoom, q)), cx);
+            self.zoom_by(tab, true, |r, v| Some(v.toggle(r, q)), cx);
             return false;
         }
         let Some(v) = self.viewer_mut(tab) else { return false };
@@ -1708,12 +1718,13 @@ impl AppView {
             return false;
         }
         let Some(tab) = self.model.tabs.visible().filter(|t| t.image.is_some()).map(|t| t.id) else { return false };
-        let Some((room, z)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, v.zoom))) else { return false };
+        let Some((room, v)) = self.viewer_mut(tab).and_then(|v| Some((v.room?, *v))) else { return false };
+        let z = v.zoom;
         let mid = room.middle();
         let (across, down) = (room.port.0 * zoom::KEY_PAN, room.port.1 * zoom::KEY_PAN);
         let to = match (ks.key.as_str(), m.shift) {
-            ("+" | "=", _) => room.step(z, 1., mid),
-            ("-", false) => room.step(z, -1., mid),
+            ("+" | "=", _) => v.step(&room, 1., mid),
+            ("-", false) => v.step(&room, -1., mid),
             ("0", false) => zoom::Zoom::FIT,
             ("1", false) => room.zoom_to(z, Some(1.), mid),
             // An arrow: the image moves the other way, if it pans.

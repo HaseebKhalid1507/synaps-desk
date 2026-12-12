@@ -11,11 +11,16 @@
 //!
 //! The demo's [`IMAGES`] session: its read's image (`toolu_i1#0`, 1280×720)
 //! opened in the image tab. Most run at Motion Off (a step lands at once);
-//! the motion test pins the clock.
+//! the motion tests pin the clock. Shady's #174 review: a pinch goes by its
+//! gesture however its events come, a step while one eases keeps the point
+//! under the pointer, a thin image's Fit is its true scale, a viewer coming
+//! on screen takes its share from a held box, and an arrow where the image
+//! fits keeps its pan.
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PinchEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase, point, px,
+    PinchEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext, point,
+    px, size,
 };
 use serde_json::json;
 
@@ -39,7 +44,12 @@ type Window = (AnyWindowHandle, Entity<AppView>);
 /// motion `level`, decoded and settled; the keys on the window's surface
 /// (the composer gone with its tab: [`AppView::viewer_key`]).
 fn viewer(cx: &mut TestAppContext, level: Level) -> Window {
-    let (w, view, _e) = open(cx, IMAGES, 1200.);
+    viewer_at(cx, level, 1200.)
+}
+
+/// [`viewer`], the window `h` tall.
+fn viewer_at(cx: &mut TestAppContext, level: Level, h: f32) -> Window {
+    let (w, view, _e) = open(cx, IMAGES, h);
     motion_level(cx, &view, level);
     view.update(cx, |v, cx| {
         let s = slot_of(v, KEY);
@@ -95,6 +105,19 @@ fn scale_of(b: Bounds<Pixels>) -> f32 {
 /// A frame (or eight) drawn.
 fn frames(cx: &mut TestAppContext, w: AnyWindowHandle) {
     settle(cx, w, 8);
+}
+
+/// The next frame, drawn.
+fn next_frame(cx: &mut TestAppContext, w: AnyWindowHandle) {
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    cx.run_until_parked();
+}
+
+/// The window made `ww` × `wh`, drawn.
+fn resize(cx: &mut TestAppContext, w: AnyWindowHandle, (ww, wh): (f32, f32)) {
+    VisualTestContext::from_window(w, cx).simulate_resize(size(px(ww), px(wh)));
+    cx.run_until_parked();
+    frames(cx, w);
 }
 
 fn wheel(cx: &mut TestAppContext, w: AnyWindowHandle, at: Point<Pixels>, delta: ScrollDelta, modifiers: Modifiers) {
@@ -939,4 +962,236 @@ fn nothing_runs_at_rest(cx: &mut TestAppContext) {
     }
     assert_eq!(view.read_with(cx, |v, _| v.images.borrow().asked), asked, "nothing decodes");
     assert_eq!(zoom_of(cx, &view).zoom, v.zoom, "and nothing moves");
+}
+
+/// A pinch at `at`, as this platform's backend sends one for the gesture's
+/// own scales `hand` (from 1): X11's and Wayland's events each the change in
+/// it, Windows' its ratio to the last less 1 ([`zoom::Pinch`]).
+fn pinch(cx: &mut TestAppContext, w: AnyWindowHandle, at: Point<Pixels>, hand: &[f32]) {
+    let ev = |delta: f32, phase| PlatformInput::Pinch(PinchEvent { position: at, delta, modifiers: Modifiers::default(), phase });
+    input(cx, w, ev(0., TouchPhase::Started));
+    let mut last = 1.;
+    for &h in hand {
+        let d = if cfg!(target_os = "windows") { h / last - 1. } else { h - last };
+        last = h;
+        input(cx, w, ev(d, TouchPhase::Moved));
+    }
+    input(cx, w, ev(0., TouchPhase::Ended));
+    frames(cx, w);
+}
+
+#[gpui_kit::test]
+fn a_pinch_goes_by_its_gesture_however_its_events_come(cx: &mut TestAppContext) {
+    // Shady #174 P2-01: on Wayland an out-and-back pinch left it at 87.89%.
+    let (w, view) = viewer(cx, Level::Off);
+    key(cx, w, "1", Modifiers::default());
+    let at = port(cx, w).center();
+    input(cx, w, PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: Modifiers::default() }));
+    let p = under(drawn(cx, w), at);
+    let scale = |cx: &mut TestAppContext| readout(cx, &view).0;
+    pinch(cx, w, at, &[1.25, 1.5, 1.25, 1.]);
+    assert!((scale(cx) - 1.).abs() < 1e-4, "out and back: 100% again, not {}", scale(cx));
+    assert!(close(under(drawn(cx, w), at), p, 1.), "the point under the hand: {:?} for {p:?}", under(drawn(cx, w), at));
+    assert!(zoom_of(cx, &view).pinch.is_none(), "ended");
+    pinch(cx, w, at, &[1.5]);
+    assert!((scale(cx) - 1.5).abs() < 1e-4, "in one event: {}", scale(cx));
+    key(cx, w, "1", Modifiers::default());
+    pinch(cx, w, at, &[1.2, 1.25, 1.4, 1.5]);
+    assert!((scale(cx) - 1.5).abs() < 1e-4, "in four: the same, {}", scale(cx));
+    // The next gesture: its own 1 at the scale it begins at.
+    pinch(cx, w, at, &[1.25, 1.5]);
+    assert!((scale(cx) - 2.25).abs() < 1e-3, "1.5 again from 150%: {}", scale(cx));
+}
+
+#[gpui_kit::test]
+fn a_notch_or_a_double_click_while_it_eases_keeps_the_point_under_the_pointer(cx: &mut TestAppContext) {
+    // Shady #174 P2-02: a notch on the way to the last one's scale, the
+    // pointer moved, anchored the point the last one's end put under it.
+    let (w, view) = viewer(cx, Level::Full);
+    view.update(cx, |v, _| v.fx.pin_clock());
+    let ease = |cx: &mut TestAppContext, q: Point<Pixels>, p: Option<(f32, f32)>| {
+        for _ in 0..12 {
+            later(cx, &view, 16);
+            next_frame(cx, w);
+            if let Some(p) = p {
+                let at = under(drawn(cx, w), q);
+                assert!(close(at, p, 1.), "the point under the pointer stays: {at:?} for {p:?}");
+            }
+        }
+        assert!(zoom_of(cx, &view).from.is_none(), "there");
+    };
+    let c = port(cx, w).center();
+    key(cx, w, "1", Modifiers::default());
+    ease(cx, c, None);
+    let (q1, q2) = (point(c.x - px(120.), c.y), point(c.x + px(120.), c.y));
+    wheel(cx, w, q1, lines(0., zoom::NOTCH_LINES), ctrl());
+    next_frame(cx, w);
+    later(cx, &view, zoom::EASE.as_millis() as u64 / 2);
+    next_frame(cx, w);
+    let p = under(drawn(cx, w), q2);
+    wheel(cx, w, q2, lines(0., zoom::NOTCH_LINES), ctrl());
+    ease(cx, q2, Some(p));
+    assert!((readout(cx, &view).0 - zoom::STEP * zoom::STEP).abs() < 1e-4, "two notches: {}", readout(cx, &view).0);
+    // On its way back to Fit, a double-click: 100% about the point under it.
+    key(cx, w, "0", Modifiers::default());
+    later(cx, &view, zoom::EASE.as_millis() as u64 / 2);
+    next_frame(cx, w);
+    let p = under(drawn(cx, w), c);
+    press_at(cx, w, c, 2);
+    ease(cx, c, Some(p));
+    assert_eq!(readout(cx, &view).0, 1.);
+}
+
+#[gpui_kit::test]
+fn a_thin_image_zooms_from_its_own_fit(cx: &mut TestAppContext) {
+    // Shady #174 P2-03: 1 or 10 px across, 8192 down, in a pane whose Fit
+    // for them is under 10%: Fit's scale is its height's, not the one a
+    // rounded width of 1 px gives (100%, 10%).
+    let (w, view) = viewer_at(cx, Level::Off, 700.);
+    let mut k = 0.;
+    for (id, pw) in [("toolu_thin", 1u32), ("toolu_slim", 10)] {
+        let key_ = format!("{id}#0");
+        read_and_open(cx, (w, view.clone()), id, (pw, 8192), &picture(pw, 8192, 4));
+        let pane = port(cx, w);
+        let (aw, ah) = (f32::from(pane.size.width) - 32., f32::from(pane.size.height) - 32.);
+        k = images::fit_scale((pw, 8192), aw, ah);
+        assert!(k < zoom::FLOOR && (k - ah.floor() / 8192.).abs() < 1e-6, "its height's: {k}");
+        let b = drawn_of(cx, w, &key_);
+        assert_eq!((f32::from(b.size.width), f32::from(b.size.height)), images::fit((pw, 8192), aw, ah), "Fit drawn as it was");
+        let r = zoom_of(cx, &view).room.expect("its size known");
+        assert!((r.fit - k).abs() < 1e-7, "{pw}×8192: Fit's scale {} for {k}", r.fit);
+        assert_eq!(readout(cx, &view).1, format!("Fit · {}%", (k * 100.).round()));
+        assert_eq!(r.floor(), r.fit, "the least: Fit's, under 10%");
+        key(cx, w, "+", Modifiers::shift());
+        assert!((readout(cx, &view).0 - k * zoom::STEP).abs() < 1e-6, "a step in from Fit: {:?}", readout(cx, &view));
+        let h = f32::from(drawn_of(cx, w, &key_).size.height);
+        assert!((h - 8192. * k * zoom::STEP).abs() <= 1., "drawn at it: {h}");
+        key(cx, w, "0", Modifiers::default());
+        assert!(zoom_of(cx, &view).zoom.is_fit());
+    }
+    // At Full: the step eases from Fit as it is drawn.
+    motion_level(cx, &view, Level::Full);
+    view.update(cx, |v, _| v.fx.pin_clock());
+    frames(cx, w);
+    let fit_h = f32::from(drawn_of(cx, w, "toolu_slim#0").size.height);
+    key(cx, w, "+", Modifiers::shift());
+    let to = 8192. * k * zoom::STEP;
+    let mut seen = vec![f32::from(drawn_of(cx, w, "toolu_slim#0").size.height)];
+    for _ in 0..12 {
+        later(cx, &view, 16);
+        next_frame(cx, w);
+        seen.push(f32::from(drawn_of(cx, w, "toolu_slim#0").size.height));
+    }
+    assert!(seen.iter().all(|h| *h >= fit_h - 1. && *h <= to + 1.), "from {fit_h} to {to}: {seen:?}");
+    assert!(seen.windows(2).all(|p| p[1] >= p[0] - 0.5), "one way: {seen:?}");
+    assert!((seen[seen.len() - 1] - to).abs() <= 1., "there: {seen:?}");
+}
+
+/// Image `key`'s viewer, in whichever pane its tab is.
+fn view_of(cx: &mut TestAppContext, view: &Entity<AppView>, key: &str) -> View {
+    view.read_with(cx, |v, _| {
+        let parked = v.panes.rest.iter().map(|p| &p.parked.tabs);
+        std::iter::once(&v.model.tabs)
+            .chain(parked)
+            .find_map(|ts| ts.iter().find_map(|t| t.image.as_ref().filter(|i| &*i.key == key)))
+            .expect("its tab")
+            .view
+    })
+}
+
+fn bytes(b: (u32, u32)) -> usize {
+    b.0 as usize * b.1 as usize * 4
+}
+
+#[gpui_kit::test]
+fn a_viewer_coming_on_screen_takes_its_share_from_a_held_box(cx: &mut TestAppContext) {
+    // Shady #174 P2-04: a box held while a new scale settles kept its old
+    // share after another viewer came on screen, past the viewers' cap.
+    let (w, view) = viewer(cx, Level::Off);
+    let cap = 2 << 20;
+    view.update(cx, |v, cx| {
+        v.images.borrow_mut().cap_viewers(cap);
+        v.focus_tab(0);
+        cx.notify();
+    });
+    frames(cx, w);
+    // The session beside it; the user's screenshot (960×600) in its own
+    // tab there, zoomed in, settled: its box the whole cap's.
+    split(cx, w, &view, 0.5);
+    let shot = super::images_ui_tests::user_key();
+    view.update(cx, |v, cx| {
+        let s = slot_of(v, &shot);
+        v.open_image(&s, true, cx);
+    });
+    frames(cx, w);
+    decoded(cx, w, &view);
+    surface(cx, (w, view.clone()));
+    for _ in 0..30 {
+        key(cx, w, "=", Modifiers::default());
+    }
+    later(cx, &view, zoom::SETTLE.as_millis() as u64 + 10);
+    frames(cx, w);
+    decoded(cx, w, &view);
+    let alone = view_of(cx, &view, &shot).held.expect("a box");
+    assert!(bytes(alone) > cap / 2 && bytes(alone) <= cap, "alone on screen: the whole cap's {alone:?}");
+    // A step out: its box held while it settles.
+    key(cx, w, "-", Modifiers::default());
+    assert!(view_of(cx, &view, &shot).settling);
+    assert_eq!(view_of(cx, &view, &shot).held, Some(alone));
+    // The first pane shows its image tab before it settles: two viewers.
+    let (first, ix) = view.read_with(cx, |v, _| {
+        let p = &v.panes.rest[0];
+        (p.id, p.parked.tabs.iter().position(|t| t.image.as_ref().is_some_and(|i| &*i.key == KEY)).expect("its image tab"))
+    });
+    view.update(cx, |v, cx| {
+        v.focus_pane(first, crate::pane::KeysTo::Pane, cx);
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    frames(cx, w);
+    assert!(view_of(cx, &view, &shot).settling, "not settled yet");
+    let viewers = view.read_with(cx, |v, _| v.image_tabs_shown().len());
+    assert_eq!(viewers, 2);
+    for k in [KEY, shot.as_str()] {
+        let b = view_of(cx, &view, k).held.expect("a box");
+        assert!(bytes(b) <= cap / 2, "{k}: at most its share of two, {b:?} ({} bytes)", bytes(b));
+    }
+    decoded(cx, w, &view);
+    let held = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.images.borrow().sizes().1);
+    assert!(held(cx) <= cap, "the viewers hold {} bytes, past {cap}", held(cx));
+    for (_, b, _) in view.read_with(cx, |v, _| v.images.borrow().fulls()) {
+        assert!(bytes(b) <= cap / 2, "each decoded for its share: {b:?}");
+    }
+    later(cx, &view, zoom::SETTLE.as_millis() as u64 + 10);
+    frames(cx, w);
+    decoded(cx, w, &view);
+    assert!(held(cx) <= cap, "settled: {} bytes", held(cx));
+}
+
+#[gpui_kit::test]
+fn an_arrow_where_the_image_fits_keeps_its_pan(cx: &mut TestAppContext) {
+    // Shady #174 P2-05: at 100%, panned to its right edge; the window made
+    // wide enough for all of it, it is drawn centred and an arrow pans
+    // nothing; narrow again, it is where it was panned.
+    let (w, view) = viewer(cx, Level::Off);
+    let none = Modifiers::default();
+    key(cx, w, "1", none);
+    for _ in 0..8 {
+        key(cx, w, "right", none);
+    }
+    let (b, pane) = (drawn(cx, w), port(cx, w));
+    assert!((b.right() - pane.right()).abs() <= px(0.5), "at its right edge: {b:?} in {pane:?}");
+    let mid = under(b, pane.center());
+    let z = zoom_of(cx, &view).zoom;
+    resize(cx, w, (2800., 1200.));
+    let (b, pane) = (drawn(cx, w), port(cx, w));
+    assert!(pane.size.width > b.size.width && pane.size.height > b.size.height, "it fits: {b:?} in {pane:?}");
+    assert!((b.center().x - pane.center().x).abs() <= px(0.5), "drawn centred");
+    for k in ["left", "right", "up", "down"] {
+        key(cx, w, k, none);
+        assert_eq!(zoom_of(cx, &view).zoom, z, "{k}: it fits, it pans nothing (its pan kept)");
+    }
+    resize(cx, w, (1440., 1200.));
+    let (b, pane) = (drawn(cx, w), port(cx, w));
+    assert!(close(under(b, pane.center()), mid, 1.), "narrow again, where it was panned: {:?} for {mid:?}", under(b, pane.center()));
 }

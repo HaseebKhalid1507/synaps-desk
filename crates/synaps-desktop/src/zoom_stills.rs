@@ -149,7 +149,7 @@ fn zoom_stills() {
     let mut cx = app();
     let (w, view) = open(&mut cx);
     shot(&mut cx, w, &view, "zoom-fit");
-    zoom(&mut cx, w, &view, |r, v| Some(r.toggle(v.zoom, r.middle())));
+    zoom(&mut cx, w, &view, |r, v| Some(v.toggle(r, r.middle())));
     shot(&mut cx, w, &view, "zoom-100");
     // About a point of its code: the `let upstream` line's start (image px
     // 400, 100), where it is drawn at 100%.
