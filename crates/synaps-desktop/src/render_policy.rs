@@ -245,8 +245,10 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
     use crate::turns::{MdRow, Views};
     let ext = Arc::new(extensions());
     let mut rows = Views::default();
-    let (mut fed, mut ui, mut off, mut rendered): (Option<(String, md_tree::Stream, bool)>, Vec<u128>, Vec<u128>, usize) =
-        (None, Vec::new(), Vec::new(), 0);
+    // What the view has: its source, what it made of it, and whether it
+    // was handed whole.
+    let mut fed: Option<(String, md_tree::Stream, bool)> = None;
+    let (mut ui, mut off, mut rendered): (Vec<u128>, Vec<u128>, usize) = (Vec::new(), Vec::new(), 0);
     let mut cuts: Vec<usize> = (piece..text.len()).step_by(piece.max(1)).filter(|&i| text.is_char_boundary(i)).collect();
     cuts.push(text.len());
     let pieces = cuts.len();
