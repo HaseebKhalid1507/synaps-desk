@@ -59,7 +59,7 @@
 //! [commonmark_block]: https://spec.commonmark.org/0.31/#phase-1-block-structure
 
 use crate::construct::partial_space_or_tab::space_or_tab_min_max;
-use crate::event::{Kind, Name};
+use crate::event::{Event, Kind, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
@@ -370,6 +370,26 @@ pub fn cont_filled(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
+/// The exit of the list item entered at `enter`.
+fn exit_of(events: &[Event], enter: usize) -> usize {
+    let mut depth = 0usize;
+    let mut index = enter;
+    loop {
+        let event = &events[index];
+        if event.name == Name::ListItem {
+            if event.kind == Kind::Enter {
+                depth += 1;
+            } else {
+                depth -= 1;
+                if depth == 0 {
+                    return index;
+                }
+            }
+        }
+        index += 1;
+    }
+}
+
 /// Find adjacent list items with the same marker.
 pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     let mut lists_wip: Vec<(u8, usize, usize, usize)> = vec![];
@@ -383,7 +403,12 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 
         if event.name == Name::ListItem {
             if event.kind == Kind::Enter {
-                let end = skip::opt(&tokenizer.events, index, &[Name::ListItem]) - 1;
+                // This item’s own exit. Not `skip::opt`, which goes on over
+                // the items right after it: an item whose last line ending is
+                // inside it (unclosed fenced code), with the next item right
+                // after it, got the next item’s end, so two lists with other
+                // markers overlapped and their events did not nest (GH-23).
+                let end = exit_of(&tokenizer.events, index);
                 let marker = skip::to(&tokenizer.events, index, &[Name::ListItemMarker]);
                 // Guaranteed to be a valid ASCII byte.
                 let marker = tokenizer.parse_state.bytes[tokenizer.events[marker].point.index];

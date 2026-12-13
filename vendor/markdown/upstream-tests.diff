@@ -1,0 +1,46 @@
+diff --git a/tests/fuzz.rs b/tests/fuzz.rs
+index 98a3f21..7023384 100644
+--- a/tests/fuzz.rs
++++ b/tests/fuzz.rs
+@@ -129,5 +129,41 @@ fn fuzz() -> Result<(), message::Message> {
+         "12: mdx: handle invalid mdx without panic (GH-26)"
+     );
+ 
++    // synaps-desk vendor fixes (vendor/markdown/PATCHES.md).
++    for (input, expected) in [
++        ("[l]:x\n-\n1\n-", "<h2>-\n1</h2>"),
++        ("[l]:x\n=\n1\n=", "<h1>=\n1</h1>"),
++        ("[l]:x\n-\n1\n2\n-", "<h2>-\n1\n2</h2>"),
++        ("[l]:x\n-\n1\n=", "<h1>-\n1</h1>"),
++        ("[l]:x\n-", "<p>-</p>"),
++        ("[l]:x\n[m]:y\n-\n1\n-", "<h2>-\n1</h2>"),
++        ("a\n-\n--\na\n-", "<h2>a</h2>\n<h2>--\na</h2>"),
++        ("x\n=\n=\nx\n=\n", "<h1>x</h1>\n<h1>=\nx</h1>\n"),
++        ("[:]:a\n-\na\n-", "<h2>-\na</h2>"),
++        ("=\n=\n=\na\n=", "<h1>=</h1>\n<h1>=\na</h1>"),
++        ("a\n===\n---\nb\n===", "<h1>a</h1>\n<h1>---\nb</h1>"),
++        ("[](a (a \n))", "<p><a href=\"a\" title=\"a\n\"></a></p>"),
++        ("[x](/x \"> \n\")", "<p><a href=\"/x\" title=\"&gt;\n\">x</a></p>"),
++        // A space before a line ending in a title goes, as in a definition's.
++        ("[a](b \"c \nd\")", "<p><a href=\"b\" title=\"c\nd\">a</a></p>"),
++        ("[][a \n]\n\n[a ]:\0", "<p><a href=\"%EF%BF%BD\"></a></p>\n"),
++    ] {
++        assert_eq!(to_html(input), expected, "{:?}", input);
++        assert!(matches!(to_mdast(input, &Default::default()), Ok(mdast::Node::Root(_))), "{:?}: mdast", input);
++    }
++    for input in ["*\t~~~\n1.", "Foo *bar*\n=========\n---------\nr*\n=========\n--------", "---\n\n- 111\n- 222\n- 333"] {
++        assert!(matches!(to_mdast(input, &Default::default()), Ok(mdast::Node::Root(_))), "{:?}: mdast", input);
++        let _ = to_html(input);
++    }
++    // An unclosed fence in an item keeps its line ending, as upstream
++    // does without the panic (`*\t~~~\n*`); the lists no longer overlap.
++    assert_eq!(to_html("*\t~~~\n1."), "<ul>\n<li>\n<pre><code>\n</code></pre>\n</li>\n</ul>\n<ol>\n<li></li>\n</ol>", "GH-23 html");
++    assert_eq!(to_html("*\t~~~\n*"), "<ul>\n<li>\n<pre><code>\n</code></pre>\n</li>\n<li></li>\n</ul>", "GH-23, one list");
++    assert!(to_html_with_options("[^1]: x\n-\n1\n-", &Options::gfm()).is_ok());
++    assert_eq!(
++        to_html_with_options("![a](b \"c@d.com\ne\")", &Options::gfm()).unwrap(),
++        "<p><img src=\"b\" alt=\"a\" title=\"c@d.com\ne\" /></p>"
++    );
++
+     Ok(())
+ }
