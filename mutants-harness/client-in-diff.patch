@@ -1,5 +1,5 @@
 diff --git a/crates/synaps-client/src/transcript/capture.rs b/crates/synaps-client/src/transcript/capture.rs
-index e143b13..be3c675 100644
+index e143b13e..be3c6752 100644
 --- a/crates/synaps-client/src/transcript/capture.rs
 +++ b/crates/synaps-client/src/transcript/capture.rs
 @@ -410,6 +410,12 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {

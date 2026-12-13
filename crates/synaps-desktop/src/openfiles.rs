@@ -313,9 +313,10 @@ impl OpenFiles {
     /// A frame's file tabs (ids, and whether each is on screen) and the
     /// sessions on screen: what a tab no longer open held is let go, what
     /// one off screen held may go.
-    pub(crate) fn frame(&mut self, tabs: &[(u64, bool)], sessions: &HashSet<Arc<str>>) {
+    pub(crate) fn frame(&mut self, tabs: &[(u64, bool)], sessions: &HashSet<Arc<str>>) -> bool {
         let open: HashMap<u64, bool> = tabs.iter().copied().collect();
         let gone: Vec<u64> = self.held.keys().filter(|t| !open.contains_key(t)).copied().collect();
+        let closed = !gone.is_empty();
         for t in gone {
             let h = self.held.remove(&t).expect("present");
             if let Some(id) = h.source {
@@ -341,12 +342,15 @@ impl OpenFiles {
             }
             self.shown_sessions = sessions.clone();
         }
-        // Views of sources let go of go too.
+        // Views no tab holds go (a closed tab's, a version no longer
+        // shown: §9.1's after-close), and those of sources let go of.
         let store = &self.wire.store;
-        self.views.retain(|k| store.contains(k.source));
+        let held: HashSet<SourceId> = self.held.values().filter_map(|h| h.source).collect();
+        let views = self.views.retain(|k| store.contains(k.source) && held.contains(&k.source));
         // Paths' versions of lineages no longer here go.
         let sessions = &self.sessions;
         self.looked.retain(|(l, _), _| sessions.get(&l.session).is_some_and(|s| s.lineage_gen == l.history_gen));
+        closed || views > 0
     }
 
     /// Paths' versions found and kept (tests).

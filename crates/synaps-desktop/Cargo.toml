@@ -63,10 +63,14 @@ gpui-pre-platform = { version = "=0.3.15", features = ["test-support"], optional
 # version; these formats are a subset of the ones it brings.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # File tabs' highlighting (`src/filetext.rs`): syntect with the two-face
-# syntaxes. Both already in the tree through the kit's `syntect` feature,
-# the same versions and features: the lock gains edges, no package.
-syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
-two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
+# syntaxes, already in the tree through the kit's `syntect` feature, on
+# Oniguruma (`onig`, BSD-2, built from its bundled C source) rather than
+# fancy-regex: a grammar compiles to a sixteenth of the memory and parses
+# three to four times as fast (measured: TypeScript every pattern 7.3 MB,
+# not 116 MB; `filetext::GRAMMAR_MOST`). One engine per build: the kit's
+# code blocks go with it.
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-onig"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-onig"] }
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the

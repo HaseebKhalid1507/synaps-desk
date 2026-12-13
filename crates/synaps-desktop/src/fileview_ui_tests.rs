@@ -17,9 +17,9 @@ use gpui_kit::{
 };
 use serde_json::json;
 
-use super::answer_tests::play;
+use super::answer_tests::{land, play};
 use super::images_ui_tests::{bounds, open, split};
-use super::settle;
+use super::{open_at, settle};
 use crate::app::AppView;
 use crate::demo::{CWD, SID};
 use crate::tabs::{FileMode, Kind};
@@ -277,7 +277,7 @@ fn a_file_tab_is_highlighted_once_then_nothing_runs(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| {
             let of = &v.model.open_files;
             let ready = of.views.keys().iter().filter(|k| matches!(of.views.hl(**k), Some(crate::viewcache::Hl::Ready(_)))).count();
-            let toned = of.views.keys().iter().filter(|k| of.views.window(**k).is_some()).count();
+            let toned = of.views.keys().iter().filter(|k| of.views.window(**k, tab).is_some()).count();
             (v.file_views.started, ready + toned, of.wire.work.held(), of.views.len())
         })
     };
@@ -430,7 +430,7 @@ fn a_long_files_tones_follow_the_rows_on_screen(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| {
             let of = &v.model.open_files;
             let k = of.views.keys().into_iter().find(|k| !k.raw).unwrap();
-            (v.file_views.started, of.views.window(k).map(|(r, _)| r))
+            (v.file_views.started, of.views.window(k, tab).map(|(r, _)| r))
         })
     };
     let row_h = f32::from(bounds(cx, w, "file-line 1".into()).unwrap().size.height);
@@ -454,4 +454,420 @@ fn a_long_files_tones_follow_the_rows_on_screen(cx: &mut TestAppContext) {
     // At rest: nothing more.
     settle(cx, w, 8);
     assert_eq!(state(cx).0, 3);
+}
+
+/// The session writes `text` to `name` (tool id `id`): its path.
+fn wrote(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str, id: &str, text: &str) -> String {
+    let raw = path(name);
+    view.update(cx, |v, cx| {
+        let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
+        let of = &mut v.model.open_files;
+        let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": id, "input": {"path": raw, "content": text}});
+        of.event(SID, &ev(call), "2026-12-12T14:30:00Z");
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:30:01Z");
+        cx.notify();
+    });
+    raw
+}
+
+/// A window wide and tall enough for nine panes, the session open.
+fn roomy(cx: &mut TestAppContext) -> Window {
+    let (w, view, events) = open_at(cx, (2400., 2400.), crate::theme::Panels::default().text_size);
+    view.update(cx, |v, cx| {
+        v.client = None;
+        v.app_settings.split = true;
+        let open = crate::app::Open::Attach { session_id: SID.into(), fallback: None, open: false };
+        v.open_tab(open, crate::tabs::Place::Current);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    (w, view, events)
+}
+
+/// Split into `n` panes (at most nine: three across, each split down
+/// twice), the session in each: their ids, in the order made.
+fn panes(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, n: usize) -> Vec<crate::pane::PaneId> {
+    use crate::split::Side::{Down, Right};
+    let session = view.read_with(cx, |v, _| v.model.tabs.current().map(|t| (SID.to_string(), t.label.to_string())));
+    let split = |cx: &mut TestAppContext, at: crate::pane::PaneId, side| {
+        let new = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_at(at, Some(side), session.clone(), window, cx)));
+        cx.run_until_parked();
+        play(cx, w, view);
+        new.unwrap().expect("room to split")
+    };
+    let a = view.read_with(cx, |v, _| v.panes.focused);
+    let mut ids = vec![a];
+    for (at, side) in [(0, Right), (1, Right), (0, Down), (0, Down), (1, Down), (1, Down), (2, Down), (2, Down)] {
+        if ids.len() == n {
+            break;
+        }
+        let at = ids[at];
+        ids.push(split(cx, at, side));
+    }
+    ids
+}
+
+/// In pane `pane`: `raw`'s file opened at line `line` (its tab's id).
+fn open_in(cx: &mut TestAppContext, view: &Entity<AppView>, pane: crate::pane::PaneId, raw: &str, line: u64) -> u64 {
+    view.update(cx, |v, cx| {
+        v.focus_pane(pane, crate::pane::KeysTo::Pane, cx);
+        assert!(v.open_file(SID, raw, false, Some(line), cx));
+        cx.notify();
+        v.model.tabs.visible().unwrap().id
+    })
+}
+
+/// Jobs started, and every tab's window of its view (by tab id).
+fn windows(cx: &mut TestAppContext, view: &Entity<AppView>, tabs: &[u64]) -> (u64, Vec<Option<std::ops::Range<usize>>>) {
+    view.read_with(cx, |v, _| {
+        let of = &v.model.open_files;
+        let k = of.views.keys().into_iter().find(|k| !k.raw);
+        (v.file_views.started, tabs.iter().map(|t| k.and_then(|k| of.views.window(k, *t)).map(|(r, _)| r)).collect())
+    })
+}
+
+/// R178-02: two panes far apart in one version (Source in both) each keep
+/// the tones of their own rows, and then nothing runs: no window chasing
+/// the other pane's rows.
+#[gpui_kit::test]
+fn distant_panes_on_one_version_keep_their_own_tones_and_settle(cx: &mut TestAppContext) {
+    let (w, view, _e) = roomy(cx);
+    let big: String = (0..3000).map(|i| format!("fn f{i}() -> u32 {{ {i} }}\n")).collect();
+    let raw = wrote(cx, &view, "crates/relay/src/big.rs", "big1", &big);
+    let ids = panes(cx, w, &view, 2);
+    let tabs = [open_in(cx, &view, ids[0], &raw, 1), open_in(cx, &view, ids[1], &raw, 2001)];
+    cx.run_until_parked();
+    highlighted(cx, w, &view);
+    assert!(bounds(cx, w, "file-line 1".into()).is_some() && bounds(cx, w, "file-line 2001".into()).is_some());
+    let (started, win) = windows(cx, &view, &tabs);
+    assert!(win[0].as_ref().is_some_and(|r| r.start == 0 && r.contains(&20)), "{win:?}");
+    assert!(win[1].as_ref().is_some_and(|r| r.contains(&2000) && r.contains(&2020)), "{win:?}");
+    // At rest: frames (the demo's clocks tick) start nothing, keep both.
+    for _ in 0..4 {
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    }
+    assert_eq!(windows(cx, &view, &tabs), (started, win), "settled: no job more, both windows kept");
+    assert_eq!(started, 3, "one preparation, a window for each pane");
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.held()), 0);
+}
+
+/// §7.1's gate in real panes: nine panes on one version, each scrolled to
+/// rows of its own, drawn; one view held (within its cap), a window of
+/// tones for each, and then nothing runs. Then nine panes of an 8 MiB
+/// newline-dense file (past highlighting): its one view, within the cap,
+/// each pane drawing its own rows, no job.
+#[gpui_kit::test]
+fn nine_real_panes_of_one_version_hold_one_view_and_settle(cx: &mut TestAppContext) {
+    let (w, view, _e) = roomy(cx);
+    let big: String = (0..3000).map(|i| format!("fn f{i}() -> u32 {{ {i} }}\n")).collect();
+    let raw = wrote(cx, &view, "crates/relay/src/big.rs", "big1", &big);
+    let ids = panes(cx, w, &view, 9);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 9);
+    let lines: Vec<u64> = (0..9).map(|i| 1 + 330 * i).collect();
+    let tabs: Vec<u64> = ids.iter().zip(&lines).map(|(p, l)| open_in(cx, &view, *p, &raw, *l)).collect();
+    cx.run_until_parked();
+    highlighted(cx, w, &view);
+    for l in &lines {
+        assert!(bounds(cx, w, format!("file-line {l}")).is_some(), "line {l} drawn in its pane");
+    }
+    let (started, win) = windows(cx, &view, &tabs);
+    for (l, r) in lines.iter().zip(&win) {
+        assert!(r.as_ref().is_some_and(|r| r.contains(&(*l as usize - 1))), "pane at {l}: {r:?}");
+    }
+    assert_eq!(started, 10, "one preparation, a window for each pane");
+    let (views, held) = view.read_with(cx, |v, _| (v.model.open_files.views.len(), v.model.open_files.views.held()));
+    assert_eq!(views, 1, "one view for nine panes");
+    assert!(held <= crate::viewcache::FILE_VIEW_STATE_BYTES);
+    for _ in 0..4 {
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    }
+    assert_eq!(windows(cx, &view, &tabs), (started, win), "settled");
+    eprintln!("NINE-PANES highlighted: one view, {held} B held, {started} jobs");
+    // An 8 MiB newline-dense file (within the payload cap): past
+    // highlighting, so plain; one view for all nine.
+    let dense = "x\n".repeat((crate::wirefiles::FILE_PAYLOAD_MAX - 4096) / 2);
+    let raw = wrote(cx, &view, "crates/relay/src/dense.txt", "dense1", &dense);
+    let lines: Vec<u64> = (0..9).map(|i| 1 + 400_000 * i).collect();
+    for (p, l) in ids.iter().zip(&lines) {
+        open_in(cx, &view, *p, &raw, *l);
+    }
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    for l in &lines {
+        assert!(bounds(cx, w, format!("file-line {l}")).is_some(), "line {l} drawn in its pane");
+    }
+    let (views, held, started2) = view.read_with(cx, |v, _| {
+        let of = &v.model.open_files;
+        let dense = of.views.keys().into_iter().filter(|k| of.views.held_layout(*k).is_some_and(|l| l.lines() > 1_000_000)).count();
+        (dense, of.views.held(), v.file_views.started)
+    });
+    assert_eq!((views, started2), (1, started), "one view of it, no job (plain)");
+    assert!(held <= crate::viewcache::FILE_VIEW_STATE_BYTES, "{held}");
+    eprintln!("NINE-PANES 8 MiB newline-dense: one view, {held} B held in all");
+    // A single 8 MiB line, in the nine: each pane draws it up to
+    // `LINE_DRAW_MAX` (and how much more); one view, within the cap, no job.
+    let line = "y".repeat(crate::wirefiles::FILE_PAYLOAD_MAX - 4096);
+    let raw = wrote(cx, &view, "crates/relay/src/one.txt", "one1", &line);
+    for p in &ids {
+        open_in(cx, &view, *p, &raw, 1);
+    }
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let drawn = bounds(cx, w, "file-text 1".into()).expect("its line drawn");
+    let (views, held, started3) = view.read_with(cx, |v, _| {
+        let of = &v.model.open_files;
+        let one = of.views.keys().into_iter().filter(|k| of.views.held_layout(*k).is_some_and(|l| l.lines() == 1)).count();
+        (one, of.views.held(), v.file_views.started)
+    });
+    assert_eq!((views, started3), (1, started), "one view of it, no job");
+    assert!(held <= crate::viewcache::FILE_VIEW_STATE_BYTES, "{held}");
+    let max = cx.update(|cx| crate::theme::metrics(cx).mono) * (crate::filetext::LINE_DRAW_MAX as f32 + 12.);
+    assert!(f32::from(drawn.size.width) <= max, "drawn up to its cap: {:?}", drawn.size.width);
+    eprintln!("NINE-PANES 8 MiB single line: one view, {held} B held in all");
+}
+
+/// R178-06: a path is the wire's: its tab's title and its caption drop
+/// its bidi marks and controls (one line), its key and Copy path keep it
+/// as it came.
+#[gpui_kit::test]
+fn a_hostile_paths_title_and_caption_are_one_safe_line(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let name = "crates/relay/src/report\u{202E}txt.exe\nfake\u{7}.rs";
+    let raw = wrote(cx, &view, name, "evil1", "x\n");
+    view.update(cx, |v, cx| assert!(v.open_file(SID, &raw, false, None, cx)));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let (label, shown_label, kept) = view.read_with(cx, |v, _| {
+        let t = v.model.tabs.visible().unwrap();
+        (t.label.clone(), v.tab_label(t).0.to_string(), t.file.as_ref().unwrap().raw.to_string())
+    });
+    assert_eq!(label, "reporttxt.exe fake.rs");
+    assert_eq!(shown_label, label);
+    assert_eq!(kept, raw, "what it is: as it came");
+    assert!(bounds(cx, w, "file-caption".into()).is_some());
+    assert_eq!(crate::fileview::shown("/w/a\u{202E}b/"), "/w/ab/");
+}
+
+/// R178-07 (Shady's repro): a line of 200 x's has more bytes than one of
+/// 100 tabs and `END`, but the tabs' is drawn four times as wide: the view
+/// scrolls across all of it (its row holds its text, to the end).
+#[gpui_kit::test]
+fn a_view_scrolls_across_its_widest_row_as_drawn(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let text = format!("{}\n{}END\n", "x".repeat(200), "\t".repeat(100));
+    let raw = wrote(cx, &view, "crates/relay/src/tabs.txt", "tabs1", &text);
+    view.update(cx, |v, cx| assert!(v.open_file(SID, &raw, false, None, cx)));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    // How far its rows scroll across: to each line's end, not short of it.
+    let (tab, _) = shown(cx, &view).unwrap();
+    let list = bounds(cx, w, format!("file-rows {tab}")).unwrap();
+    let across = view.read_with(cx, |v, _| v.file_scroll_max(tab)).unwrap().x;
+    for n in [1, 2] {
+        let text = bounds(cx, w, format!("file-text {n}")).unwrap();
+        assert!(
+            text.right() <= list.right() + across + px(0.5),
+            "line {n}: its text ends at {:?}, the rows scroll to {:?}",
+            text.right(),
+            list.right() + across
+        );
+    }
+    let (one, two) = (bounds(cx, w, "file-text 1".into()).unwrap(), bounds(cx, w, "file-text 2".into()).unwrap());
+    assert!(two.size.width > one.size.width * 1.9, "the tabs' line is the wide one: {one:?} {two:?}");
+}
+
+/// R178-08: two reads of one long file at different lines (then a write
+/// of all of it, the version shown): a click on the first's path opens
+/// the file tab at its line; back in the session, a click on the second's
+/// takes the same tab to its line.
+#[gpui_kit::test]
+fn a_second_reads_path_takes_the_tab_to_its_lines(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = path("crates/relay/src/long.rs");
+    let all: String = (1..=3000).map(|i| format!("let v{i} = {i};\n")).collect();
+    let read = |id: &str, from: u64| {
+        let body: String = (from..from + 10).map(|i| format!("{i}\tlet v{i} = {i};\n")).collect();
+        [
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "read", "input": {"path": raw, "offset": from - 1, "limit": 10}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": format!("{body}\n... (2980 more lines)")}]}),
+        ]
+    };
+    let mut messages: Vec<serde_json::Value> = read("toolu_r1", 101).into_iter().chain(read("toolu_r2", 2001)).collect();
+    messages.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_w9", "name": "write", "input": {"path": raw, "content": all}}]}));
+    messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_w9", "content": "ok"}]}));
+    land(cx, w, &view, messages);
+    // The new rows in place (they grow in).
+    play(cx, w, &view);
+    let first = row(cx, &view, "toolu_r1");
+    press(cx, w, &format!("tool-target {first}"), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let (tab, _) = shown(cx, &view).unwrap();
+    assert!(
+        bounds(cx, w, "file-line 101".into()).is_some() && bounds(cx, w, "file-line 2001".into()).is_none(),
+        "at the first read's lines"
+    );
+    back(cx, w, &view);
+    let second = row(cx, &view, "toolu_r2");
+    press(cx, w, &format!("tool-target {second}"), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(shown(cx, &view).map(|s| s.0), Some(tab), "the same tab");
+    assert!(bounds(cx, w, "file-line 2001".into()).is_some(), "at the second read's lines");
+}
+
+/// R178-05 (§5): a tool row's path, dragged to a pane's edge, opens its
+/// file in a new pane there; so do a FILES row (a write's) and a shell's
+/// `$` row; dropped on a pane's centre, a tab of its own there. A click
+/// on the path still opens it, the row still folds (D6).
+#[gpui_kit::test]
+fn a_rows_path_and_files_rows_drag_into_panes(cx: &mut TestAppContext) {
+    // Wide enough for the FILES panel beside three panes.
+    let (w, view, _e) = roomy(cx);
+    // The focused pane's right edge, or its bottom.
+    let edge = |cx: &mut TestAppContext, view: &Entity<AppView>, down: bool| {
+        let id = view.read_with(cx, |v, _| v.panes.focused.index());
+        let b = bounds(cx, w, format!("pane {id}")).or_else(|| bounds(cx, w, "pane-centre".into())).expect("the pane drawn");
+        if down { point(b.center().x, b.bottom() - px(10.)) } else { point(b.right() - px(10.), b.center().y) }
+    };
+    let session_pane = |cx: &mut TestAppContext| {
+        view.update(cx, |v, cx| v.focus_nth(0, cx));
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    };
+    // A write's path to the right edge: a second pane, its file there.
+    let write = row(cx, &view, WRITE);
+    let (from, to) = (at(cx, w, &format!("tool-target {write}")), edge(cx, &view, false));
+    drag(cx, w, from, to);
+    play(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 2, "split off");
+    assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/tests/refresh_race.rs")), "its file, in the new pane");
+    assert!(bounds(cx, w, "file-line 14".into()).is_some());
+    // In the session's pane, a FILES row (the edit's file) to its bottom
+    // edge: a third.
+    session_pane(cx);
+    let (from, to) = (at(cx, w, "files-row crates/relay/src/session.rs"), edge(cx, &view, true));
+    drag(cx, w, from, to);
+    play(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 3);
+    assert_eq!(shown(cx, &view).map(|s| s.1).as_deref(), Some("crates/relay/src/session.rs"), "as FILES spells it");
+    // A shell's row onto the session's pane's centre: a tab of its own
+    // there.
+    session_pane(cx);
+    let centre = view.read_with(cx, |v, _| v.panes.focused.index());
+    let to = bounds(cx, w, format!("pane {centre}")).unwrap().center();
+    let from = at(cx, w, "files-row crates/relay/src/lib.rs");
+    drag(cx, w, from, to);
+    play(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 3, "the centre: no new pane");
+    let own =
+        view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| Some((t.file.as_ref()?.raw.to_string(), t.file.as_ref()?.own))));
+    assert_eq!(own, Some(("crates/relay/src/lib.rs".to_string(), true)), "a tab of its own");
+    // Its drag on it, a click on the path still opens its file.
+    back(cx, w, &view);
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
+    assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/tests/refresh_race.rs")));
+}
+
+/// §9.1's one-shot trim, for files too (G178-01): a file tab's burst of
+/// jobs ending, and its view let go when it closes, each trim the heap
+/// once the window is quiet; nothing after, no recurring poll.
+#[gpui_kit::test]
+fn a_file_tabs_jobs_and_its_closing_trim_once_each(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let c = count.clone();
+    view.update(cx, |v, _| {
+        v.fx.pin_clock();
+        v.images.borrow_mut().trim.op = std::sync::Arc::new(move || {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    let trims = |_: &mut TestAppContext| count.load(std::sync::atomic::Ordering::SeqCst);
+    let later = |cx: &mut TestAppContext, ms: u64| {
+        let d = std::time::Duration::from_millis(ms);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        cx.run_until_parked();
+    };
+    let idle = crate::images::TRIM_IDLE.as_millis() as u64;
+    // Whatever the demo's own decodes ask, over.
+    later(cx, 5 * idle);
+    let before = trims(cx);
+    let write = row(cx, &view, WRITE);
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
+    highlighted(cx, w, &view);
+    assert_eq!(trims(cx), before, "not before the wait");
+    later(cx, idle);
+    assert_eq!(trims(cx), before + 1, "its jobs' burst over: trimmed once");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), before + 1, "nothing since: never again");
+    // Closed: its view let go, one trim more.
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::File).unwrap();
+        v.model.tabs.close(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.views.len()), 0, "let go");
+    later(cx, idle);
+    assert_eq!(trims(cx), before + 2, "its view gone: trimmed once");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), before + 2);
+}
+
+/// §7.1's hostile set (G178-01): 50 changes to the open file, each drawn,
+/// while its jobs pend (none runs between them). Only the latest version's
+/// view is held and prepared; what was queued for the others goes before
+/// it starts, what ran lands on nothing; then nothing runs.
+#[gpui_kit::test]
+fn fifty_rapid_changes_while_jobs_pend_install_only_the_latest(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let version = |n: usize| -> String { (0..3000).map(|i| format!("fn v{n}_{i}() -> u32 {{ {i} }}\n")).collect() };
+    let raw = wrote(cx, &view, "crates/relay/src/churn.rs", "churn0", &version(0));
+    // Opened and drawn: its preparation queued, started, not yet run.
+    view.update(cx, |v, cx| {
+        assert!(v.open_file(SID, &raw, false, None, cx));
+        cx.notify();
+    });
+    let started0 = view.read_with(cx, |v, _| v.file_views.started);
+    assert!(started0 >= 1, "its preparation started");
+    for n in 1..=50 {
+        let (raw2, id) = (raw.clone(), format!("churn{n}"));
+        view.update(cx, |v, cx| {
+            let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
+            let of = &mut v.model.open_files;
+            let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": id, "input": {"path": raw2, "content": version(n)}});
+            of.event(SID, &ev(call), "2026-12-12T14:31:00Z");
+            of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:31:01Z");
+            cx.notify();
+        });
+    }
+    cx.run_until_parked();
+    highlighted(cx, w, &view);
+    let (views, started, held_work, latest) = view.update(cx, |v, _| {
+        let tab = v.model.tabs.visible().cloned().expect("the file tab");
+        let look = v.model.open_files.look(tab.id, tab.file.as_ref().unwrap(), true);
+        let latest = match look.version.map(|x| x.content) {
+            Some(crate::wirefiles::Content::Kept(id)) => Some(id),
+            _ => None,
+        };
+        let of = &v.model.open_files;
+        (of.views.keys(), v.file_views.started, of.wire.work.held(), latest)
+    });
+    assert_eq!(views.len(), 1, "one view held: {views:?}");
+    assert_eq!(Some(views[0].source), latest, "the latest version's");
+    let ready = view.read_with(cx, |v, _| matches!(v.model.open_files.views.hl(views[0]), Some(crate::viewcache::Hl::Ready(_))));
+    assert!(ready, "it is highlighted");
+    assert!(started - started0 <= 3, "the queued jobs of versions gone went before they started: {} more", started - started0);
+    assert_eq!(held_work, 0);
+    for _ in 0..4 {
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    }
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.started), started, "then nothing runs");
 }

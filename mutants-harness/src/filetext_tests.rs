@@ -39,19 +39,44 @@ fn a_whole_text_is_its_lines_from_one() {
     assert_eq!(styled("x\r", &[]).text, "x␍");
 }
 
-/// The row a view's width is measured from: the longest line's, the
-/// first of equals; a gap is never it.
+/// The row a view's width is measured from, and at least its columns:
+/// the widest as drawn (R178-07), not the longest in bytes: tabs to
+/// their stops, controls as labels, wide chars two, a long line its cut
+/// and `…+N`, a gap its words; the first of equals.
 #[test]
-fn the_widest_row_is_the_longest_lines() {
-    assert_eq!(Layout::whole("ab\nabcd\nabc\nabcd\n").widest_row(), 1);
-    assert_eq!(Layout::whole("a\nb\nlonger at the end").widest_row(), 2, "no newline after it");
-    assert_eq!(Layout::whole("").widest_row(), 0);
+fn the_widest_row_is_the_widest_drawn() {
+    assert_eq!(Layout::whole("ab\nabcd\nabc\nabcd\n").widest(), (4, 1));
+    assert_eq!(Layout::whole("a\nb\nlonger at the end").widest(), (17, 2), "no newline after it");
+    assert_eq!(Layout::whole("").widest(), (0, 0));
+    // Shady's: 200 x's, then 100 tabs and END (fewer bytes, 403 columns).
+    let text = format!("{}\n{}END\n", "x".repeat(200), "\t".repeat(100));
+    assert_eq!(Layout::whole(&text).widest(), (403, 1));
+    assert_eq!(styled(&format!("{}END", "\t".repeat(100)), &[]).text.chars().count(), 403);
+    // Controls as their labels; wide chars two; a tab from where it is.
+    assert_eq!(drawn_cols("a\u{202E}b"), 2 + 2 * 2 + 3);
+    assert_eq!(drawn_cols("\u{1}x"), 2 + 1);
+    assert_eq!(drawn_cols("日本\tx"), 4 + 2 + 1, "the tab at styled's column 2: two to its stop");
+    // Past the cap: what's drawn, then `…+N` (N at most the bytes left).
+    let long = "y".repeat(LINE_DRAW_MAX + 1234);
+    assert_eq!(drawn_cols(&long), LINE_DRAW_MAX + 2 + 1 + "1,234".len());
+    assert_eq!(styled(&long, &[]).text.chars().count(), LINE_DRAW_MAX + 2 + "1,234".len());
+    // Never under what's drawn, whatever it is.
+    for line in ["\t\u{7f}\u{85}x\u{200B}", "é\tü\u{FEFF}", &"\u{1}".repeat(LINE_DRAW_MAX + 3)] {
+        let d = styled(line, &[]);
+        let drawn: usize = d.text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+        assert!(drawn_cols(line) >= drawn, "{line:?}: {} < {drawn}", drawn_cols(line));
+    }
+    // A read's: after its number; a gap's words count too.
     let (head, h) = numbered(1, &["a"]);
-    let (tail, t) = numbered(9, &["the longest line"]);
+    let (tail, t) = numbered(9, &["the longest line of them all"]);
     let text = format!("{head}\n... [lines 2-8 not shown] ...\n{tail}");
     let t = Span { bytes: text.len() - tail.len()..text.len(), ..t };
     let lines = ReadLines { spans: vec![h, t], total: Some(9), gap: Some((2, 8)), stopped: false, cut: false };
-    assert_eq!(Layout::read(&text, &lines).widest_row(), 2, "after the gap's row");
+    assert_eq!(Layout::read(&text, &lines).widest(), (28, 2), "after the gap's row");
+    let lines = ReadLines { spans: vec![numbered(9, &["short"]).1], total: Some(1_000_000), gap: None, stopped: false, cut: false };
+    let (text, _) = numbered(9, &["short"]);
+    let l = Layout::read(&text, &lines);
+    assert_eq!(l.widest(), (drawn_cols("lines 10–1,000,000 weren't read"), 2), "a gap's words wider than its lines");
 }
 
 #[test]
@@ -104,6 +129,40 @@ fn a_range_has_what_it_didnt_read_around_it() {
     // No lines: no rows.
     let none = ReadLines { spans: Vec::new(), total: Some(0), gap: None, stopped: false, cut: false };
     assert_eq!(Layout::read("", &none).rows(), 0);
+}
+
+/// R178-09: a result cut (the history's legacy cut, or the desk's
+/// excerpt) says the lines past what's kept weren't kept, never that they
+/// weren't read; a hole between a head and a tail is always "not sent",
+/// whatever its trailer said; before a range, "not read".
+#[test]
+fn a_cut_result_says_not_kept_not_not_read() {
+    // A read that reached the end (9 lines), kept to its 4th line.
+    let all: Vec<String> = (1..=9).map(|n| format!("l{n}")).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let (text, s) = numbered(1, &all);
+    let mut lines = ReadLines { spans: vec![s], total: Some(9), gap: None, stopped: false, cut: false };
+    assert_eq!(Layout::read(&text, &lines).rows(), 9, "whole: no gap");
+    let at = text.match_indices('\n').nth(3).unwrap().0 + 3;
+    lines.clip(&text, at);
+    let l = Layout::read(&text, &lines);
+    let gap = Gap { first: 5, last: None, why: GapWhy::NotKept };
+    assert_eq!((l.rows(), l.row(&text, 4)), (5, Some(Row::Gap(gap))));
+    assert_eq!(gap.words(), "lines from 5 weren't kept");
+    // The legacy cut, its total said: to it, not kept.
+    let (text, s) = numbered(40, &["forty"]);
+    let cut = ReadLines { spans: vec![s.clone()], total: Some(90), gap: None, stopped: false, cut: true };
+    let l = Layout::read(&text, &cut);
+    assert_eq!(l.row(&text, 2), Some(Row::Gap(Gap { first: 41, last: Some(90), why: GapWhy::NotKept })));
+    assert_eq!(l.row(&text, 0), Some(Row::Gap(Gap { first: 1, last: Some(39), why: GapWhy::NotRead })), "before its range: not read");
+    // Stopped and cut: not kept (its trailer may be what was cut).
+    let both = ReadLines { spans: vec![s], total: None, gap: None, stopped: true, cut: true };
+    assert_eq!(Layout::read(&text, &both).row(&text, 2), Some(Row::Gap(Gap { first: 41, last: None, why: GapWhy::NotKept })));
+    // A head and a tail whose trailer named another hole: still not sent.
+    let (text, mut lines) = head_and_tail(&["a", "b"], 9, &["z"], 9);
+    lines.gap = Some((4, 8));
+    let l = Layout::read(&text, &lines);
+    assert_eq!(l.row(&text, 2), Some(Row::Gap(Gap { first: 3, last: Some(8), why: GapWhy::NotSent })));
 }
 
 /// Every row of a text of many lines is the line it says, wherever the
@@ -437,10 +496,9 @@ fn a_layout_holds_what_it_says_and_its_estimate_is_never_below() {
 #[test]
 fn a_preparation_holds_at_most_its_estimate_and_reaches_it() {
     crate::heap::mine();
-    // Go's grammar (no other test's: its regexes' caches this thread's
-    // alone), held warm: the same text prepared first (what parsing it
-    // compiles, compiled).
-    let warm = prepare("/w/a.go", &rust(2000), &Layout::whole(&rust(2000)), &|| false);
+    // Each preparation's grammar its own, gone with it: what's left is
+    // its states (the same text prepared first, so the scopes it names
+    // are named).
     for n in [1, 256, 257, 3 * 256 + 1, 2000] {
         let text = rust(n);
         let l = Layout::whole(&text);
@@ -460,65 +518,215 @@ fn a_preparation_holds_at_most_its_estimate_and_reaches_it() {
     let p = prepare("/w/a.rs", &text, &l, &|| false);
     assert_eq!((l.run_count(), p.states()), (2, 4));
     assert_eq!(Prepared::estimate(l.lines(), l.run_count()), p.bytes());
-    drop(warm);
 }
 
 /// A preparation's and a highlight's scratch (their work reservations):
-/// what they keep, the parse's own and, cold, the grammar's; the heap
-/// they rise to, measured, within it.
+/// what they keep, the parse's own and the grammar's; the heap they rise
+/// to, measured, within it: the parse's own with a grammar warm, the
+/// whole job's (its grammar made and dropped) too.
 #[test]
 fn a_preparation_stays_within_its_scratch() {
     crate::heap::mine();
-    assert_eq!(prepare_scratch(1000, 2, false), PREP_FIXED + Prepared::estimate(1000, 2));
-    assert_eq!(prepare_scratch(1000, 2, true), prepare_scratch(1000, 2, false) + GRAMMAR_BYTES);
-    let row = std::mem::size_of::<Vec<(Range<usize>, Tone)>>() + LINE_DRAW_MAX * std::mem::size_of::<(Range<usize>, Tone)>();
-    assert_eq!((tones_scratch(0), tones_scratch(3)), (PREP_FIXED, PREP_FIXED + 3 * row));
-    // Languages no other test parses (their regexes' caches this
-    // thread's alone), each held warm while it's measured.
+    assert_eq!(prepare_scratch(1000, 2, "Rust"), PREP_FIXED + Prepared::estimate(1000, 2) + GRAMMAR_DEFAULT);
+    assert_eq!(prepare_scratch(1000, 2, "TypeScript"), PREP_FIXED + Prepared::estimate(1000, 2) + grammar_bytes("TypeScript"));
+    // Tones: a row's runs at most its chars drawn, as a `Vec` grows (4, 8,
+    // 16 …); a gap's none.
+    let (row, run) = (std::mem::size_of::<Vec<(Range<usize>, Tone)>>(), std::mem::size_of::<(Range<usize>, Tone)>());
+    let text = format!("ab\n\nabcdefghi\n{}\n", "x".repeat(3 * LINE_DRAW_MAX));
+    let l = Layout::whole(&text);
+    assert_eq!(tones_scratch(&l, &text, 0..0, "Go"), PREP_FIXED + GRAMMAR_DEFAULT);
+    assert_eq!(tones_scratch(&l, &text, 0..3, "Go"), PREP_FIXED + 3 * row + (4 + 16) * run + GRAMMAR_DEFAULT);
+    assert_eq!(tones_scratch(&l, &text, 3..4, "Ruby"), PREP_FIXED + row + 2048 * run + grammar_bytes("Ruby"));
     let samples = [
         ("/w/a.md", "# T\n\nsome *text* `code` [l](u)\n```rust\nfn a() {}\n```\n> q\n"),
         ("/w/a.java", "class A { String s = \"x\"; /* c */ }\n"),
         ("/w/a.yaml", "a:\n  - b: [1, \"s\"] # c\n"),
     ];
-    let mut most = (0, "");
+    let (mut most, mut job) = ((0, ""), (0, ""));
     for (path, src) in samples {
+        let set = grammar();
         let warm = src.repeat(20);
-        let warm = prepare(path, &warm, &Layout::whole(&warm), &|| false);
+        drop(prepare_in(&set, path, &warm, &Layout::whole(&warm), &|| false));
         for reps in [1, 100, 3000] {
             let text = src.repeat(reps);
             let l = Layout::whole(&text);
-            let (p, rose) = crate::heap::rise(|| prepare(path, &text, &l, &|| false));
+            let lang = language(path, &text, &l).unwrap().name.as_str();
+            let (p, rose) = crate::heap::rise(|| prepare_in(&set, path, &text, &l, &|| false));
             let rose = rose as usize;
-            assert!(rose <= prepare_scratch(l.lines(), l.run_count(), false), "{path} ×{reps}: {rose}");
+            assert!(rose <= prepare_scratch(l.lines(), l.run_count(), lang) - grammar_bytes(lang), "{path} ×{reps}: {rose}");
             most = most.max((rose.saturating_sub(p.bytes()), path));
             let rows = l.rows().min(450);
-            let (_, rose) = crate::heap::rise(|| highlight(&p, &l, &text, 0..rows));
-            assert!((rose as usize) <= tones_scratch(rows), "{path} ×{reps}: tones {rose}");
+            let (_, rose) = crate::heap::rise(|| highlight_in(&set, &p, &l, &text, 0..rows));
+            assert!((rose as usize) <= tones_scratch(&l, &text, 0..rows, lang) - grammar_bytes(lang), "{path} ×{reps}: tones {rose}");
+            // The whole job: its grammar made, parsed with, dropped.
+            let (q, rose) = crate::heap::rise(|| prepare(path, &text, &l, &|| false));
+            assert!((rose as usize) <= prepare_scratch(l.lines(), l.run_count(), lang), "{path} ×{reps}: job {rose}");
+            job = job.max((rose as usize, path));
+            let (_, rose) = crate::heap::rise(|| highlight(&q, &l, &text, 0..rows));
+            assert!((rose as usize) <= tones_scratch(&l, &text, 0..rows, lang), "{path} ×{reps}: tones job {rose}");
         }
-        drop(warm);
     }
-    eprintln!("PREP-SCRATCH the parse's own, at most {} B ({}); PREP_FIXED {PREP_FIXED}", most.0, most.1);
+    eprintln!(
+        "PREP-SCRATCH the parse's own, at most {} B ({}); PREP_FIXED {PREP_FIXED}; a whole job's Rust heap at most {} B ({})",
+        most.0, most.1, job.0, job.1
+    );
 }
 
-/// A language's grammar compiles as it parses, once, into its own set:
-/// held while a preparation of it is, gone with the last (measured: the
-/// first preparation's rise, within [`GRAMMAR_BYTES`]).
+/// Run `body` (test `name`'s) in a process of its own, the test binary
+/// again with only it (malloc's counts are the process's: the other tests'
+/// threads would be counted too), and pass on what it says.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn alone(name: &str, body: impl FnOnce()) {
+    const ALONE: &str = "SYNAPS_TEST_ALONE";
+    if std::env::var(ALONE).is_ok_and(|n| n == name) {
+        return body();
+    }
+    let test = format!("filetext::tests::{name}");
+    let out = std::process::Command::new(crate::test_exe::this_binary())
+        .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+        .env(ALONE, name)
+        .output()
+        .expect("the test binary again");
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{name}, alone: {said}");
+}
+
+/// The heap malloc has in use (Linux, glibc): Oniguruma's compiled
+/// patterns are C's, which the counting allocator never sees.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn malloc_used() -> isize {
+    // SAFETY: glibc's, no arguments; it only reads the allocator's counts.
+    let m = unsafe { libc::mallinfo2() };
+    (m.uordblks + m.hblkhd) as isize
+}
+
+/// A grammar is its job's: made when the job starts, all of it gone when
+/// the job ends (nothing of one held between jobs, Shady #178 R178-01);
+/// what a preparation keeps is its parse states, what it says it holds.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn a_grammar_is_compiled_once_and_goes_with_its_views() {
-    crate::heap::mine();
-    let text = "procedure A is begin null; end A; -- c\n".repeat(50);
-    let l = Layout::whole(&text);
-    assert!(!grammar_held("Ada"));
-    let (p, cold) = crate::heap::rise(|| prepare("/w/a.adb", &text, &l, &|| false));
-    assert_eq!(p.language(), Some("Ada"));
-    assert!(grammar_held("Ada"));
-    let (q, warm) = crate::heap::rise(|| prepare("/w/b.adb", &text, &l, &|| false));
-    eprintln!("GRAMMAR Ada: the first preparation rose {cold} B, the next {warm} B");
-    assert!(warm < cold && (cold as usize) <= GRAMMAR_BYTES + prepare_scratch(l.lines(), 1, false));
-    drop(p);
-    assert!(grammar_held("Ada"), "one still holds it");
-    drop(q);
-    assert!(!grammar_held("Ada"), "the last let go");
+fn a_grammar_goes_with_its_job() {
+    alone("a_grammar_goes_with_its_job", || {
+        let text = "export class A<T> extends B { private x = 1; f(y: string): void { const z = `t${y}`; } }\n// c\n".repeat(400);
+        let l = Layout::whole(&text);
+        // The scopes the parse names, named once for the process.
+        drop(prepare("/w/a.ts", &text, &l, &|| false));
+        let before = malloc_used();
+        let p = prepare("/w/a.ts", &text, &l, &|| false);
+        let tones = highlight(&p, &l, &text, 300..700);
+        let kept = malloc_used() - before;
+        let tb = tones.capacity() * std::mem::size_of::<Vec<(Range<usize>, Tone)>>()
+            + tones.iter().map(|r| r.capacity() * std::mem::size_of::<(Range<usize>, Tone)>()).sum::<usize>();
+        eprintln!("GRAMMAR TypeScript: after a preparation and a highlight, {kept} B held: states {} B, tones {tb} B", p.bytes());
+        assert_eq!(p.language(), Some("TypeScript"));
+        assert!((kept as usize) <= p.bytes() + 2 * tb + (64 << 10), "{kept} B held: a grammar stayed");
+    });
+}
+
+/// Every language's grammar within what its job reserves for it
+/// ([`grammar_bytes`]): its set, and every pattern of it and of the
+/// languages it embeds or includes deserialized and compiled (more than a
+/// job can reach). Measured with malloc's counts (Linux, glibc).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn every_grammar_is_within_its_bound() {
+    alone("every_grammar_is_within_its_bound", || {
+        use std::collections::{HashMap, HashSet};
+        use syntect::parsing::syntax_definition::{ContextReference, MatchOperation, Pattern};
+        let before = malloc_used();
+        let set = grammar();
+        let skeleton = malloc_used() - before;
+        drop(set);
+        let b = grammar().into_builder();
+        let defs = b.syntaxes();
+        // A linked reference is to a syntax by its position (`ContextId` says
+        // it only in its `Debug`).
+        let target = |r: &ContextReference| -> Option<usize> {
+            match r {
+                ContextReference::ByScope { scope, .. } => defs.iter().position(|d| d.scope == *scope),
+                ContextReference::File { name, .. } => defs.iter().position(|d| d.name == *name),
+                _ => {
+                    let t = format!("{r:?}");
+                    t.split("syntax_index: ").nth(1)?.split([',', ' ', '}']).next()?.parse().ok()
+                }
+            }
+        };
+        let (mut own, mut refs) = (HashMap::new(), HashMap::new());
+        for (i, d) in defs.iter().enumerate() {
+            let before = malloc_used();
+            let copy = d.clone();
+            let mut to = HashSet::new();
+            for c in copy.contexts.values() {
+                for p in &c.patterns {
+                    let mut push = |r: &ContextReference| to.extend(target(r));
+                    match p {
+                        Pattern::Match(m) => {
+                            // Not one that refers back to a capture (compiled
+                            // per match, then dropped: the parse's scratch).
+                            if syntect::parsing::Regex::try_compile(m.regex.regex_str()).is_none() {
+                                m.regex.is_match("");
+                            }
+                            if let MatchOperation::Push(v) | MatchOperation::Set(v) = &m.operation {
+                                v.iter().for_each(&mut push);
+                            }
+                            m.with_prototype.iter().for_each(&mut push);
+                        }
+                        Pattern::Include(r) => push(r),
+                    }
+                }
+            }
+            own.insert(i, malloc_used() - before);
+            drop(copy);
+            to.remove(&i);
+            refs.insert(i, to);
+        }
+        // Over its bound: what the table should say (a quarter more than
+        // measured: malloc's counts vary run to run by a few per cent).
+        let mut over = Vec::new();
+        let mut most = (0, String::new());
+        let mut tightest = (0.0f64, String::new());
+        for (i, d) in defs.iter().enumerate() {
+            let (mut seen, mut todo) = (HashSet::from([i]), vec![i]);
+            while let Some(j) = todo.pop() {
+                todo.extend(refs[&j].iter().filter(|k| seen.insert(**k)));
+            }
+            let need = (skeleton + seen.iter().map(|j| own[j]).sum::<isize>()) as usize;
+            most = most.max((need, d.name.clone()));
+            let ratio = need as f64 / grammar_bytes(&d.name) as f64;
+            if ratio > tightest.0 {
+                tightest = (ratio, d.name.clone());
+            }
+            if need > grammar_bytes(&d.name) {
+                over.push(format!("(\"{}\", {} << 20),", d.name, (need + need / 4).div_ceil(1 << 20)));
+            }
+        }
+        eprintln!(
+            "GRAMMAR-BOUND {} languages, the set {skeleton} B, the most {} B ({}); the tightest at {:.0} % of its bound ({})",
+            defs.len(),
+            most.0,
+            most.1,
+            tightest.0 * 100.,
+            tightest.1
+        );
+        assert!(over.is_empty(), "past their bound:\n{}", over.join("\n"));
+    });
+}
+
+/// The language index holds what it says, loaded and its first-line
+/// patterns compiled (a copy of it measured: the index is the process's).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn the_language_index_is_what_it_says() {
+    alone("the_language_index_is_what_it_says", || {
+        let before = malloc_used();
+        let index = grammar();
+        assert!(index.find_syntax_by_first_line("#!/usr/bin/env python3").is_some());
+        let _ = index.find_syntax_by_first_line("no language says this");
+        let held = malloc_used() - before;
+        eprintln!("INDEX {held} B; INDEX_BYTES {INDEX_BYTES}");
+        assert!(held as usize <= INDEX_BYTES, "{held}");
+    });
 }
 
 /// Tabs go to the next stop from the column they're at, whatever came

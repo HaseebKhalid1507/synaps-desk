@@ -49,7 +49,8 @@ fn a_view_is_reserved_built_once_and_shared() {
     assert_eq!(c.len(), 2);
     books(&c);
     assert!(c.peak() >= c.held());
-    assert_eq!(ViewCache::default().cap, FILE_VIEW_STATE_BYTES);
+    // The language index's resident bytes out of the window's budget.
+    assert_eq!(ViewCache::default().cap, FILE_VIEW_STATE_BYTES - filetext::INDEX_BYTES);
 }
 
 #[test]
@@ -129,7 +130,7 @@ fn a_window_of_tones_is_held_until_the_next_lands() {
     let lay = std::mem::size_of::<Entry>() + l.bytes();
     let mut c = ViewCache::with_cap(8 << 20);
     c.layout(key(1), l.bytes(), || l.clone()).unwrap();
-    assert!(c.prepared(key(1)).is_none() && c.window(key(1)).is_none(), "not prepared: no tones");
+    assert!(c.prepared(key(1)).is_none() && c.window(key(1), 7).is_none(), "not prepared: no tones");
     assert!(c.pend(key(1), 1 << 20));
     c.ready(key(1), prepared(&text, &l));
     let p = c.prepared(key(1)).unwrap();
@@ -138,8 +139,8 @@ fn a_window_of_tones_is_held_until_the_next_lands() {
     assert_eq!(want, 0..240);
     let tones = make(want.clone());
     let first = tones_bytes(&tones);
-    assert!(c.store_tones(key(1), &p, want, tones));
-    let (r, t) = c.window(key(1)).unwrap();
+    assert!(c.store_tones(key(1), 7, &p, want, tones));
+    let (r, t) = c.window(key(1), 7).unwrap();
     assert_eq!((r.clone(), t.len()), (0..240, 240));
     assert_eq!(t[0].first().map(|x| x.1), Some(crate::filetext::Tone::Keyword));
     assert_eq!(c.bytes_of(key(1)), Some(lay + p.bytes() + first));
@@ -150,17 +151,17 @@ fn a_window_of_tones_is_held_until_the_next_lands() {
     assert_eq!(next, 30..470);
     let tones = make(next.clone());
     let second = tones_bytes(&tones);
-    assert!(c.store_tones(key(1), &p, next, tones));
-    assert_eq!(c.window(key(1)).unwrap().0, 30..470);
+    assert!(c.store_tones(key(1), 7, &p, next, tones));
+    assert_eq!(c.window(key(1), 7).unwrap().0, 30..470);
     assert_eq!(c.bytes_of(key(1)), Some(lay + p.bytes() + second));
     books(&c);
     // From a preparation it no longer has, or for a view let go of: dropped.
     let other = Arc::new(prepared(&text, &l));
-    assert!(!c.store_tones(key(1), &other, 0..10, make(0..10)));
-    assert_eq!(c.window(key(1)).unwrap().0, 30..470);
+    assert!(!c.store_tones(key(1), 7, &other, 0..10, make(0..10)));
+    assert_eq!(c.window(key(1), 7).unwrap().0, 30..470);
     assert!(Arc::ptr_eq(&c.held_layout(key(1)).unwrap(), &c.layout(key(1), 0, || unreachable!()).unwrap()));
     c.retain(|_| false);
-    assert!(!c.store_tones(key(1), &p, 0..10, make(0..10)));
+    assert!(!c.store_tones(key(1), 7, &p, 0..10, make(0..10)));
     assert!(c.held_layout(key(1)).is_none());
     assert_eq!(c.held(), 0);
 }
@@ -184,9 +185,9 @@ fn tones_with_no_room_are_refused_and_the_view_is_plain() {
         let tones = filetext::highlight(&p, &l, &text, rows.clone());
         let tb = tones_bytes(&tones);
         assert!(tb > 64 && (tb <= pb + 64) == (rows.end == 10), "{rows:?}: {tb} B of {pb}");
-        assert!(!c.store_tones(key(1), &p, rows.clone(), tones));
+        assert!(!c.store_tones(key(1), 7, &p, rows.clone(), tones));
         assert!(matches!(c.hl(key(1)), Some(Hl::Plain)));
-        assert_eq!((c.held(), c.refused, c.window(key(1)).is_none()), (lay, 1, true), "{rows:?}");
+        assert_eq!((c.held(), c.refused, c.window(key(1), 7).is_none()), (lay, 1, true), "{rows:?}");
         books(&c);
     }
 }
@@ -212,9 +213,9 @@ fn room_for_tones_is_made_from_the_others_first() {
     }
     let p = c.prepared(key(1)).unwrap();
     let tones = filetext::highlight(&p, &l, &text, 0..240);
-    assert!(c.store_tones(key(1), &p, 0..240, tones));
+    assert!(c.store_tones(key(1), 7, &p, 0..240, tones));
     assert!(matches!(c.hl(key(2)), Some(Hl::Plain)), "the other's let go");
-    assert!(matches!(c.hl(key(1)), Some(Hl::Ready(_))) && c.window(key(1)).is_some());
+    assert!(matches!(c.hl(key(1)), Some(Hl::Ready(_))) && c.window(key(1), 7).is_some());
     books(&c);
 }
 
@@ -253,60 +254,50 @@ fn tones_hold_what_they_are_charged() {
     let text = rust(600);
     let l = Layout::whole(&text);
     let p = filetext::prepare("/w/a.pl", &text, &l, &|| false);
+    // The process's one-time tables (a scope's tone) made first: a test
+    // run alone (nextest) makes them here.
+    drop(filetext::highlight(&p, &l, &text, 0..600));
     for want in [0..0, 0..1, 0..240, 100..600] {
         let before = crate::heap::here();
         let tones = filetext::highlight(&p, &l, &text, want.clone());
         let held = (crate::heap::here() - before) as usize;
-        assert_eq!(tones_bytes(&tones), std::mem::size_of_val(&tones) + held, "{want:?}");
+        assert_eq!(tones_bytes(&tones), WINDOW_SLOT + std::mem::size_of_val(&tones) + held, "{want:?}");
     }
 }
 
-/// Views highlighted in more than [`LANGUAGES_HELD`] languages: the
-/// least recently used off screen of another language goes plain (its
-/// grammar with it); on screen, none.
+/// Each tab showing a view keeps a window of its own (two panes far apart
+/// in one version both stay covered: nothing more to ask, R178-02), each
+/// charged; a closed tab's goes, given back; plain, none.
 #[test]
-fn views_of_more_languages_than_held_go_plain_off_screen() {
-    let files = [
-        ("/w/a.hs", "main = print 1 -- c\n"),
-        ("/w/a.erl", "-module(a). % c\n"),
-        ("/w/a.lua", "local a = 1 -- c\n"),
-        ("/w/a.clj", "(def a 1) ; c\n"),
-        ("/w/b.hs", "f x = x -- c\n"),
-    ];
+fn each_tab_keeps_its_own_window_until_it_closes() {
+    let text = rust(3000);
+    let l = Layout::whole(&text);
     let mut c = ViewCache::with_cap(64 << 20);
-    let lang = |c: &ViewCache, n: u64| c.prepared(key(n)).and_then(|p| p.language().map(str::to_string));
-    let add = |c: &mut ViewCache, n: u64| {
-        let (path, line) = files[n as usize];
-        let text = line.repeat(3);
-        let l = Layout::whole(&text);
-        c.layout(key(n), l.bytes(), || l.clone()).unwrap();
-        assert!(c.pend(key(n), 1 << 20));
-        assert!(c.ready(key(n), filetext::prepare(path, &text, &l, &|| false)));
-    };
-    for n in 0..3 {
-        add(&mut c, n);
-    }
-    assert_eq!((0..3).filter_map(|n| lang(&c, n)).count(), 3);
-    assert!(filetext::grammar_held("Haskell"));
-    // A fourth language: the oldest off screen (Haskell's) goes, and its grammar.
-    add(&mut c, 3);
-    assert!(matches!(c.hl(key(0)), Some(Hl::Plain)));
-    assert_eq!((1..4).filter_map(|n| lang(&c, n)).count(), 3);
-    assert!(!filetext::grammar_held("Haskell"), "its last view went: so did its grammar");
-    // On screen, none goes: four held.
-    c.set_shown(HashSet::from([key(1), key(2), key(3)]));
-    add(&mut c, 4);
-    assert_eq!((1..5).filter_map(|n| lang(&c, n)).count(), 4, "on screen: kept");
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.pend(key(1), 1 << 20));
+    assert!(c.ready(key(1), prepared(&text, &l)));
+    let lay = c.held();
+    let p = c.prepared(key(1)).unwrap();
+    let (top, far) = (0..250, 1800..2250);
+    let (a, b) = (filetext::highlight(&p, &l, &text, top.clone()), filetext::highlight(&p, &l, &text, far.clone()));
+    let (ab, bb) = (tones_bytes(&a), tones_bytes(&b));
+    assert!(c.store_tones(key(1), 1, &p, top.clone(), a));
+    assert!(c.store_tones(key(1), 2, &p, far.clone(), b));
+    // Both held, each its own tab's.
+    assert_eq!(c.window(key(1), 1).unwrap().0, top);
+    assert_eq!(c.window(key(1), 2).unwrap().0, far);
+    assert!(c.window(key(1), 3).is_none());
+    assert_eq!(c.held(), lay + ab + bb);
+    assert!(covers(&c.window(key(1), 1).unwrap().0, &(10..60)) && covers(&c.window(key(1), 2).unwrap().0, &(1900..1950)));
     books(&c);
-    // Of the language landing: never one that goes.
-    let mut c = ViewCache::with_cap(64 << 20);
-    for n in [1, 2, 3] {
-        add(&mut c, n);
-    }
-    c.set_shown(HashSet::from([key(1), key(2), key(3)]));
-    add(&mut c, 0);
-    add(&mut c, 4);
-    assert!(matches!((c.hl(key(0)), c.hl(key(4))), (Some(Hl::Ready(_)), Some(Hl::Ready(_)))), "Haskell's, as the one landing: kept");
+    // Tab 2 closed: its window given back; tab 1's stays.
+    c.keep_tabs(|t| t != 2);
+    assert!(c.window(key(1), 2).is_none() && c.window(key(1), 1).is_some());
+    assert_eq!(c.held(), lay + ab);
+    books(&c);
+    // Plain: no window at all.
+    c.plain(key(1));
+    assert!(c.window(key(1), 1).is_none());
     books(&c);
 }
 

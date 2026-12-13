@@ -52,8 +52,9 @@ pub(crate) struct FileViews {
     running: Option<(FileJob, Arc<AtomicBool>)>,
     /// Each queued preparation's path (its language).
     paths: HashMap<ViewKey, Arc<str>>,
-    /// Each queued tones job's rows: the latest asked for.
-    want: HashMap<ViewKey, Range<usize>>,
+    /// Each queued tones job's rows (by view and tab): the latest asked
+    /// for.
+    want: HashMap<(ViewKey, u64), Range<usize>>,
     /// Views drawn this frame (kept first, §9.1).
     drawn: HashSet<ViewKey>,
     /// Jobs started (tests).
@@ -63,6 +64,14 @@ pub(crate) struct FileViews {
 /// A time as the honest lines show it: local `HH:MM`.
 fn clock(at: &str) -> Option<String> {
     crate::times::Stamp::local(at).map(|s| s.hhmm.to_string())
+}
+
+/// `s` as one line of display text (the cards' sanitizer, §10: controls,
+/// bidi marks and other invisibles dropped, newlines and tabs spaces): a
+/// path is the wire's, never trusted to draw as it is (R178-06). What it
+/// is (its key, Copy path) stays as it came.
+pub(crate) fn shown(s: &str) -> String {
+    cards_spec::ui_sanitize(s, cards_spec::Lines::Single)
 }
 
 /// `path`'s folder (with its separator) and its name.
@@ -84,9 +93,22 @@ struct Rows {
     size: f32,
     colors: [Hsla; 8],
     tab: u64,
+    /// The row the list measures its width from, and a ruler for it: at
+    /// least as wide as any row draws ([`Layout::widest`], R178-07).
+    ruler: (usize, SharedString),
 }
 
 impl Rows {
+    /// Row `ix`'s text; the measured row's with the ruler under it (no
+    /// height, not seen): the list scrolls across the widest row drawn.
+    fn ruled(&self, ix: usize, text: Div) -> AnyElement {
+        if ix != self.ruler.0 {
+            return text.into_any_element();
+        }
+        let ruler = div().h(px(0.)).overflow_hidden().text_color(gpui_kit::transparent_black()).child(self.ruler.1.clone());
+        v_flex().flex_none().child(text).child(ruler).into_any_element()
+    }
+
     fn row(&self, ix: usize, view: &WeakEntity<AppView>) -> AnyElement {
         let [fg, dim, sel_bg, kw, string, num, com, warn] = self.colors;
         let tone_ink = |t: Tone| match t {
@@ -127,14 +149,23 @@ impl Rows {
                             })
                             .child(n.to_string()),
                     )
-                    .child(div().flex_none().text_color(fg).child(StyledText::new(d.text).with_highlights(runs)))
+                    .child(
+                        self.ruled(
+                            ix,
+                            div()
+                                .flex_none()
+                                .text_color(fg)
+                                .debug_selector(move || format!("file-text {n}"))
+                                .child(StyledText::new(d.text).with_highlights(runs)),
+                        ),
+                    )
                     .into_any_element()
             }
             Some(Row::Gap(g)) => {
                 let first = g.first;
                 base.debug_selector(move || format!("file-gap {first}"))
                     .child(div().flex_none().w(px(self.gutter)).pr(px(12.)).flex().justify_end().text_color(dim).child("⋯"))
-                    .child(div().flex_none().text_color(dim).child(g.words()))
+                    .child(self.ruled(ix, div().flex_none().text_color(dim).child(g.words())))
                     .into_any_element()
             }
             None => base.into_any_element(),
@@ -147,17 +178,31 @@ impl AppView {
     /// tab, or (`own`) a tab of its own, at line `anchor`. `false`: its
     /// session's files aren't here (nothing of it was folded).
     pub(crate) fn open_file(&mut self, session: &str, raw: &str, own: bool, anchor: Option<u64>, cx: &mut Context<Self>) -> bool {
-        let of = &self.model.open_files;
-        let (Some(lineage), Some(cwd)) = (of.lineage(session), of.cwd(session)) else { return false };
-        let key = PathKey::new(&cwd, raw);
-        let label = split(raw).1.to_string();
-        let tab = FileTab { lineage, key, raw: raw.into(), mode: FileMode::Source, own, anchor, sel: None };
-        if self.model.tabs.open_file(tab, if label.is_empty() { raw } else { &label }) {
+        let Some((tab, label)) = self.file_tab_for(session, raw, own, anchor) else { return false };
+        if self.model.tabs.open_file(tab, &label) {
             self.model.rail_gen += 1;
             self.reconcile(None);
         }
         cx.notify();
         true
+    }
+
+    /// The file tab for `raw` (as session `session`'s calls spelled it),
+    /// and its title; none if its session's files aren't here.
+    pub(crate) fn file_tab_for(&self, session: &str, raw: &str, own: bool, anchor: Option<u64>) -> Option<(FileTab, String)> {
+        let of = &self.model.open_files;
+        let (lineage, cwd) = (of.lineage(session)?, of.cwd(session)?);
+        let key = PathKey::new(&cwd, raw);
+        let label = shown(match split(raw).1 {
+            "" => raw,
+            name => name,
+        });
+        Some((FileTab { lineage, key, raw: raw.into(), mode: FileMode::Source, own, anchor, sel: None }, label))
+    }
+
+    /// Whether a file tab's job runs (a trim waits for it).
+    pub(crate) fn files_busy(&self) -> bool {
+        self.file_views.running.is_some()
     }
 
     /// The session the focused pane shows its own calls of (not a
@@ -168,6 +213,12 @@ impl AppView {
             return None;
         }
         live.active.as_ref().map(|a| a.session_id.clone())
+    }
+
+    /// Tests: how far file tab `tab`'s rows scroll, across and down.
+    #[cfg(test)]
+    pub(crate) fn file_scroll_max(&self, tab: u64) -> Option<Point<Pixels>> {
+        self.file_views.scroll.get(&tab).map(|s| s.0.borrow().base_handle.max_offset())
     }
 
     /// File tab `tab`'s file, in whichever pane it is.
@@ -250,7 +301,7 @@ impl AppView {
     /// This frame's file tabs (every pane's, and whether each is on
     /// screen) and the sessions on screen: what the window's open files
     /// hold follows them; views and jobs no longer wanted go.
-    pub(crate) fn files_frame(&mut self) {
+    pub(crate) fn files_frame(&mut self, cx: &Context<Self>) {
         let cur = self.panes.cur.id;
         let on_screen: HashSet<u64> = self.tabs_on_screen().filter_map(|t| t.visible()).map(|t| t.id).collect();
         let mut tabs: Vec<(u64, bool)> = Vec::new();
@@ -270,20 +321,27 @@ impl AppView {
             }
         }
         let of = &mut self.model.open_files;
-        of.frame(&tabs, &sessions);
+        // Tabs closed, views let go: a trim once the window is quiet
+        // (§9.1's one-shot, as an image decode's).
+        if of.frame(&tabs, &sessions) {
+            self.decode_ended(cx);
+        }
+        let of = &mut self.model.open_files;
         let fv = &mut self.file_views;
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
+        // A closed tab's tones go with it.
+        of.views.keep_tabs(|t| tabs.iter().any(|(id, _)| *id == t));
         // Jobs for views let go of: dropped before they start, stopped if
         // running (a late one lands on nothing).
         let views = &of.views;
         let wanted = |j: &FileJob| match j {
             FileJob::Prepare(k) => views.hl(*k).is_some(),
-            FileJob::Tones(k) => views.prepared(*k).is_some(),
+            FileJob::Tones(k, _) => views.prepared(*k).is_some(),
         };
         of.wire.work.cancel(wanted);
         fv.paths.retain(|k, _| views.hl(*k).is_some());
-        fv.want.retain(|k, _| views.prepared(*k).is_some());
+        fv.want.retain(|(k, _), _| views.prepared(*k).is_some());
         if let Some((j, stop)) = &fv.running
             && !wanted(j)
         {
@@ -308,7 +366,7 @@ impl AppView {
                 Err(j) => {
                     of.views.plain(j.view());
                     fv.paths.remove(&j.view());
-                    fv.want.remove(&j.view());
+                    fv.want.retain(|(k, _), _| *k != j.view());
                     continue;
                 }
             };
@@ -317,7 +375,7 @@ impl AppView {
             let prepared = of.views.prepared(key);
             let input = match job {
                 FileJob::Prepare(_) => fv.paths.remove(&key).map(Ok),
-                FileJob::Tones(_) => fv.want.remove(&key).zip(prepared).map(Err),
+                FileJob::Tones(_, tab) => fv.want.remove(&(key, tab)).zip(prepared).map(|(w, p)| Err((tab, w, p))),
             };
             let parts = layout.as_ref().and(input.as_ref()).and_then(|_| of.wire.store.borrow(key.source));
             let (Some(layout), Some(input), Some(parts)) = (layout, input, parts) else {
@@ -336,9 +394,9 @@ impl AppView {
                         let text = parts.first().cloned().unwrap_or_default();
                         let done = match input {
                             Ok(path) => Ok(filetext::prepare(&path, &text, &layout, &|| stop.load(Ordering::Relaxed))),
-                            Err((want, p)) => {
+                            Err((tab, want, p)) => {
                                 let tones = filetext::highlight(&p, &layout, &text, want.clone());
-                                Err((want, p, tones))
+                                Err((tab, want, p, tones))
                             }
                         };
                         drop(parts);
@@ -353,12 +411,16 @@ impl AppView {
                         Ok(p) => {
                             of.views.ready(key, p);
                         }
-                        Err((want, p, tones)) => {
-                            of.views.store_tones(key, &p, want, tones);
+                        Err((tab, want, p, tones)) => {
+                            of.views.store_tones(key, tab, &p, want, tones);
                         }
                     }
                     v.file_views.running = None;
                     v.file_pump(cx);
+                    // The burst's last job: a trim once the window is quiet.
+                    if v.file_views.running.is_none() {
+                        v.decode_ended(cx);
+                    }
                     cx.notify();
                 });
             })
@@ -419,13 +481,13 @@ impl AppView {
         };
         let raw_ok = look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_)))
             || matches!(look.attempt, Some((_, Attempt::Unrecognized(Held::Kept(_) | Held::Excerpt(..)))));
-        let caption = self.file_caption(tab, &f, says, raw_ok, p, m, cx);
+        let caption = self.file_caption(tab, &f, shown(&says), raw_ok, p, m, cx);
         let cap_h = m.mono_line + 16.;
         let banners: Vec<AnyElement> = lines
             .into_iter()
             .enumerate()
             .map(|(k, l)| {
-                mono(l, m.meta, p.dim)
+                mono(shown(&l), m.meta, p.dim)
                     .px(px(16.))
                     .py(px(4.))
                     .w_full()
@@ -461,7 +523,7 @@ impl AppView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let (dir, name) = split(&f.raw);
-        let (dir, name) = (dir.to_string(), name.to_string());
+        let (dir, name) = (shown(dir), shown(name));
         let mode = |which: FileMode, words: &'static str| {
             let on = f.mode == which;
             let ink = if on { p.ink } else { p.dim };
@@ -559,12 +621,16 @@ impl AppView {
         if matches!(of.views.hl(key), Some(Hl::Unasked)) {
             if key.raw || layout.binary || text.len() > filetext::HL_MAX {
                 of.views.plain(key);
-            } else if of.views.pend(key, filetext::Prepared::estimate(layout.lines(), layout.run_count())) {
-                // Its grammar compiled too if no view of its language holds it.
-                let compile = filetext::language(&f.raw, &text, &layout).is_some_and(|s| !filetext::grammar_held(&s.name));
-                of.wire.work.queue(FileJob::Prepare(key), filetext::prepare_scratch(layout.lines(), layout.run_count(), compile));
-                self.file_views.paths.insert(key, f.raw.clone());
-                self.file_pump(cx);
+            } else if let Some(lang) = filetext::language(&f.raw, &text, &layout) {
+                if of.views.pend(key, filetext::Prepared::estimate(layout.lines(), layout.run_count())) {
+                    // Its grammar is the job's: reserved with it.
+                    let scratch = filetext::prepare_scratch(layout.lines(), layout.run_count(), &lang.name);
+                    of.wire.work.queue(FileJob::Prepare(key), scratch);
+                    self.file_views.paths.insert(key, f.raw.clone());
+                    self.file_pump(cx);
+                }
+            } else {
+                of.views.plain(key);
             }
         }
         // The rows on screen (from the scroll), and the tones around them.
@@ -573,16 +639,21 @@ impl AppView {
         // Their tones: the window held; one around them made off the UI
         // thread if it doesn't hold them all (meanwhile, what it holds).
         let of = &mut self.model.open_files;
-        let tones = of.views.window(key);
-        if of.views.prepared(key).is_some() && !tones.as_ref().is_some_and(|(r, _)| viewcache::covers(r, &shown)) {
+        let tones = of.views.window(key, tab);
+        if let Some(lang) = of.views.prepared(key).and_then(|p| p.language())
+            && !tones.as_ref().is_some_and(|(r, _)| viewcache::covers(r, &shown))
+        {
             let want = filetext::margin(shown, rows);
-            of.wire.work.queue(FileJob::Tones(key), filetext::tones_scratch(want.len()));
-            self.file_views.want.insert(key, want);
+            // Queued once; asked again, its rows and its reservation the
+            // latest (R178-04).
+            of.wire.work.queue(FileJob::Tones(key, tab), filetext::tones_scratch(&layout, &text, want.clone(), lang));
+            self.file_views.want.insert((key, tab), want);
             self.file_pump(cx);
         }
         if layout.binary {
             return mono(filetext::BINARY, m.meta, p.dim).px(px(16.)).py(px(8.)).into_any_element();
         }
+        let widest = layout.widest();
         let digits = layout.last_number().max(1).to_string().len().max(3) as f32;
         let gutter = (digits * m.mono * 0.62).ceil() + 24.;
         let r = Rows {
@@ -595,11 +666,12 @@ impl AppView {
             size: m.mono,
             colors: [p.code_fg, p.dim, p.sel, p.kw, p.string, p.num, p.com, p.warn],
             tab,
+            ruler: (widest.1, "0".repeat(widest.0).into()),
         };
         let view = cx.entity().downgrade();
         uniform_list(("file-rows", tab), rows, move |range, _, _| range.map(|ix| r.row(ix, &view)).collect::<Vec<_>>())
             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-            .with_width_from_item(Some(layout.widest_row()))
+            .with_width_from_item(Some(widest.1))
             .track_scroll(&scroll)
             .flex_1()
             .w(px(room.0))

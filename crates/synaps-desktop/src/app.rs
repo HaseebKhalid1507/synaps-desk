@@ -10923,7 +10923,7 @@ impl Render for AppView {
         self.drop_gone(Some(window), cx);
         // The file tabs this frame has, and the sessions on screen: what
         // the window's open files hold follows them.
-        self.files_frame();
+        self.files_frame(cx);
         // The LIVE section's place is this frame's panel's, if it draws one;
         // its folded line fitted beside NOW's title as drawn.
         self.stats_slot.clear();
