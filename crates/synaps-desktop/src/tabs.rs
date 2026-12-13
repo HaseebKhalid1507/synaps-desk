@@ -498,7 +498,9 @@ impl Tabs {
     /// Show `file` (its tab called `label`): a tab of its own if it says
     /// so (focused if one shows it already), else in the file tab a left
     /// click opened (in its place), else in a new one at the end of the
-    /// strip. `false`: it was on screen there already.
+    /// strip. A tab showing it already takes its anchor, if it has one (its
+    /// mode and selection stay, R178-08). `false`: it was on screen there
+    /// already, nothing new to show.
     pub fn open_file(&mut self, file: FileTab, label: &str) -> bool {
         let at = if file.own {
             self.tabs.iter().position(|t| t.file.as_ref().is_some_and(|f| f.same(&file)))
@@ -508,12 +510,15 @@ impl Tabs {
         if let Some(ix) = at {
             let t = &mut self.tabs[ix];
             let same = t.file.as_ref().is_some_and(|f| f.same(&file));
+            let anchor = file.anchor;
             if !same {
                 t.file = Some(file);
                 t.label = label.to_string();
                 self.changed();
+            } else if let (Some(f), Some(n)) = (t.file.as_mut(), anchor) {
+                f.anchor = Some(n);
             }
-            return self.focus(ix) || !same;
+            return self.focus(ix) || !same || anchor.is_some();
         }
         self.next_id += 1;
         let id = self.next_id;

@@ -14,41 +14,35 @@
 //!   held is dropped ([`ViewCache::ready`]), never brought back; so are
 //!   tones made from a preparation it no longer has
 //!   ([`ViewCache::store_tones`]).
-//! - **Grammars:** views of at most [`LANGUAGES_HELD`] languages are kept
-//!   highlighted off screen ([`ViewCache::ready`]): a language's grammar
-//!   (megabytes, compiled as it parses) goes with its last view.
+//! - **Tones by tab:** each file tab showing a view has a window of its
+//!   own ([`ViewCache::store_tones`]), so panes far apart in one version
+//!   each keep theirs and settle (Shady #178 R178-02); a closed tab's goes
+//!   ([`ViewCache::keep_tabs`]). A grammar is no view's: it is a job's
+//!   ([`crate::filetext::grammar_bytes`]).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::filetext::{Layout, Prepared, Tone};
+use crate::filetext::{self, Layout, Prepared, Tone};
 use crate::wirefiles::SourceId;
 
 /// Per window: all open files' view state.
 pub(crate) const FILE_VIEW_STATE_BYTES: usize = 32 << 20;
 
-/// Languages whose views are kept highlighted off screen: past them, the
-/// least recently used off screen of another language is drawn plain, so
-/// its grammar can go ([`crate::filetext::Grammar`]).
-pub(crate) const LANGUAGES_HELD: usize = 3;
-
-/// Red shim (R178-02).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const WINDOW_SLOT: usize = 128;
-
 /// A background job of a view's (one at a time, [`crate::work::Work`]):
-/// its preparation, or the tones of the rows around those on screen.
+/// its preparation, or the tones of the rows around those on screen in a
+/// tab (by its id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FileJob {
     Prepare(ViewKey),
-    Tones(ViewKey),
+    Tones(ViewKey, u64),
 }
 
 impl FileJob {
     pub(crate) fn view(&self) -> ViewKey {
         match self {
-            FileJob::Prepare(k) | FileJob::Tones(k) => *k,
+            FileJob::Prepare(k) | FileJob::Tones(k, _) => *k,
         }
     }
 }
@@ -90,10 +84,12 @@ pub(crate) enum Hl {
 struct Entry {
     layout: Arc<Layout>,
     hl: Hl,
-    /// The rows highlighted last, and their tones.
-    window: Option<(Range<usize>, Tones)>,
+    /// By tab: the rows highlighted last for it, and their tones.
+    windows: HashMap<u64, (Range<usize>, Tones)>,
     /// Reserved for its preparation while it's pending (its estimate).
     reserved: usize,
+    /// Plain for want of room (its caption says so), not by what it is.
+    no_room: bool,
     bytes: usize,
     used: u64,
 }
@@ -112,15 +108,24 @@ pub(crate) struct ViewCache {
 }
 
 impl Default for ViewCache {
+    /// The window's: [`FILE_VIEW_STATE_BYTES`] less the language index's
+    /// (resident once a file is first looked at, for the process's life:
+    /// [`filetext::INDEX_BYTES`]).
     fn default() -> Self {
-        Self::with_cap(FILE_VIEW_STATE_BYTES)
+        Self::with_cap(FILE_VIEW_STATE_BYTES - filetext::INDEX_BYTES)
     }
 }
 
-/// What a window's tones hold (their capacities: a `Vec`'s, not a slice's).
+/// What a tab's window costs beside its tones: its slot in the view's map
+/// of them (at most two a window, as a map grows) and its `Arc`'s counts.
+pub(crate) const WINDOW_SLOT: usize = 128;
+
+/// What a window's tones hold (their capacities: a `Vec`'s, not a slice's)
+/// and its slot.
 #[allow(clippy::ptr_arg)]
 fn tones_bytes(t: &Vec<Vec<(Range<usize>, Tone)>>) -> usize {
-    std::mem::size_of::<Vec<Vec<(Range<usize>, Tone)>>>()
+    WINDOW_SLOT
+        + std::mem::size_of::<Vec<Vec<(Range<usize>, Tone)>>>()
         + t.capacity() * std::mem::size_of::<Vec<(Range<usize>, Tone)>>()
         + t.iter().map(|r| r.capacity() * std::mem::size_of::<(Range<usize>, Tone)>()).sum::<usize>()
 }
@@ -174,11 +179,11 @@ impl ViewCache {
             let light = self
                 .entries
                 .iter()
-                .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || e.window.is_some())
+                .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || !e.windows.is_empty())
                 .min_by_key(|(k, e)| (**k == keep, e.used))
                 .map(|(k, _)| *k);
             let Some(k) = light else { return false };
-            self.plain(k);
+            self.short(k);
         }
         true
     }
@@ -190,10 +195,24 @@ impl ViewCache {
         let Some(e) = self.entries.get_mut(&key) else { return };
         let before = e.bytes;
         e.hl = Hl::Plain;
-        e.window = None;
+        e.windows = HashMap::new();
         e.reserved = 0;
         e.bytes = std::mem::size_of::<Entry>() + e.layout.bytes();
         self.held -= before - e.bytes;
+    }
+
+    /// `key` drawn plain for want of room (refused, or downgraded to make
+    /// it): [`ViewCache::plain`], and its caption says why.
+    pub(crate) fn short(&mut self, key: ViewKey) {
+        self.plain(key);
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.no_room = true;
+        }
+    }
+
+    /// Whether `key` is plain for want of room ([`ViewCache::short`]).
+    pub(crate) fn no_room(&self, key: ViewKey) -> bool {
+        self.entries.get(&key).is_some_and(|e| e.no_room)
     }
 
     /// `key`'s layout, built by `build` if it isn't held: `estimate` (at
@@ -215,7 +234,18 @@ impl ViewCache {
         let bytes = std::mem::size_of::<Entry>() + layout.bytes();
         self.held -= reserve;
         self.charge(bytes);
-        self.entries.insert(key, Entry { layout: layout.clone(), hl: Hl::Unasked, window: None, reserved: 0, bytes, used: self.clock });
+        self.entries.insert(
+            key,
+            Entry {
+                layout: layout.clone(),
+                hl: Hl::Unasked,
+                windows: HashMap::new(),
+                reserved: 0,
+                no_room: false,
+                bytes,
+                used: self.clock,
+            },
+        );
         Some(layout)
     }
 
@@ -238,7 +268,7 @@ impl ViewCache {
         }
         if !self.make_room(estimate, key) {
             self.refused += 1;
-            self.plain(key);
+            self.short(key);
             return false;
         }
         self.charge(estimate);
@@ -268,45 +298,36 @@ impl ViewCache {
         let bytes = p.bytes();
         if !self.make_room(bytes, key) {
             self.refused += 1;
-            self.plain(key);
+            self.short(key);
             return true;
         }
         self.charge(bytes);
         let e = self.entries.get_mut(&key).expect("present");
         e.hl = Hl::Ready(Arc::new(p));
         e.bytes += bytes;
-        self.languages(key);
         true
     }
 
-    /// Views highlighted in more than [`LANGUAGES_HELD`] languages: the
-    /// least recently used off screen of a language not `keep`'s drawn
-    /// plain, until they aren't (or all of them are on screen).
-    fn languages(&mut self, keep: ViewKey) {
-        let lang = |e: &Entry| match &e.hl {
-            Hl::Ready(p) => p.language().map(str::to_string),
-            _ => None,
-        };
-        let mine = self.entries.get(&keep).and_then(lang);
-        loop {
-            let held: HashSet<String> = self.entries.values().filter_map(lang).collect();
-            if held.len() <= LANGUAGES_HELD {
-                return;
-            }
-            let other = self
-                .entries
-                .iter()
-                .filter(|(k, e)| !self.shown.contains(k) && lang(e).is_some_and(|l| Some(&l) != mine.as_ref()))
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| *k);
-            let Some(k) = other else { return };
-            self.plain(k);
-        }
+    /// `key`'s tones in tab `tab`: the rows of its window and theirs.
+    pub(crate) fn window(&self, key: ViewKey, tab: u64) -> Option<(Range<usize>, Tones)> {
+        self.entries.get(&key)?.windows.get(&tab).cloned()
     }
 
-    /// `key`'s tones: the rows of its window and theirs.
-    pub(crate) fn window(&self, key: ViewKey, _tab: u64) -> Option<(Range<usize>, Tones)> {
-        self.entries.get(&key)?.window.clone()
+    /// Windows of tabs `keep` says no to (closed) let go.
+    pub(crate) fn keep_tabs(&mut self, keep: impl Fn(u64) -> bool) {
+        let mut freed = 0;
+        for e in self.entries.values_mut() {
+            e.windows.retain(|t, (_, tones)| {
+                let kept = keep(*t);
+                if !kept {
+                    let b = tones_bytes(tones);
+                    e.bytes -= b;
+                    freed += b;
+                }
+                kept
+            });
+        }
+        self.held -= freed;
     }
 
     /// `key`'s preparation, if it's highlighted (what a tones job makes
@@ -318,25 +339,16 @@ impl ViewCache {
         }
     }
 
-    /// The tones of rows `want` made from `p` (a job's) landed: `key`'s
-    /// window from now on, if `key` is still highlighted from `p` and
-    /// there's room (its old window's first; then room made, this view
-    /// downgraded last). `false`: dropped (a late job's), or refused, the
-    /// view plain from now on (so no job asks again).
-    /// Red shim (R178-01).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn no_room(&self, _key: ViewKey) -> bool {
-        todo!()
-    }
-
-    /// Red shim (R178-02): no tab's own.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn keep_tabs(&mut self, _keep: impl Fn(u64) -> bool) {}
-
+    /// The tones of rows `want` made from `p` (a job's) landed for tab
+    /// `tab`: its window of `key` from now on, if `key` is still
+    /// highlighted from `p` and there's room (its old window's first; then
+    /// room made, this view downgraded last). `false`: dropped (a late
+    /// job's), or refused, the view plain from now on (so no job asks
+    /// again).
     pub(crate) fn store_tones(
         &mut self,
         key: ViewKey,
-        _tab: u64,
+        tab: u64,
         p: &Arc<Prepared>,
         want: Range<usize>,
         tones: Vec<Vec<(Range<usize>, Tone)>>,
@@ -345,29 +357,30 @@ impl ViewCache {
         if !matches!(&e.hl, Hl::Ready(q) if Arc::ptr_eq(q, p)) {
             return false;
         }
-        let old = e.window.take().map_or(0, |(_, t)| tones_bytes(&t));
+        let old = e.windows.remove(&tab).map_or(0, |(_, t)| tones_bytes(&t));
         e.bytes -= old;
         self.held -= old;
         let bytes = tones_bytes(&tones);
         if !self.make_room(bytes, key) || !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Ready(_))) {
             self.refused += 1;
-            self.plain(key);
+            self.short(key);
             return false;
         }
         self.charge(bytes);
         let e = self.entries.get_mut(&key).expect("present");
-        e.window = Some((want, Arc::new(tones)));
+        e.windows.insert(tab, (want, Arc::new(tones)));
         e.bytes += bytes;
         true
     }
 
-    /// Views whose source is gone (`keep` says no) let go.
-    pub(crate) fn retain(&mut self, keep: impl Fn(&ViewKey) -> bool) {
+    /// Views whose source is gone (`keep` says no) let go: how many.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&ViewKey) -> bool) -> usize {
         let gone: Vec<ViewKey> = self.entries.keys().filter(|k| !keep(k)).copied().collect();
-        for k in gone {
-            let e = self.entries.remove(&k).expect("present");
+        for k in &gone {
+            let e = self.entries.remove(k).expect("present");
             self.held -= e.bytes;
         }
+        gone.len()
     }
 
     /// Every view held (tests).

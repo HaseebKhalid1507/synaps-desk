@@ -2669,9 +2669,12 @@ impl AppView {
         let files_of = self.files_session();
         let opens = |row: Div, k: usize, path: &str| {
             let Some(session) = files_of.clone() else { return row.id(("files-row", k)) };
+            // Dragged: to a pane's edge, a split with it (§5, R178-05).
+            let drag = self.split_on().then(|| self.file_drag(&session, path, None, p)).flatten();
             let (path, s2, p2) = (Arc::<str>::from(path), session.clone(), Arc::<str>::from(path));
             let sel = format!("files-row {path}");
             row.id(("files-row", k))
+                .when_some(drag, |d, drag| d.on_drag(drag, crate::dnd::FileDrag::start(cx.weak_entity())))
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover))
                 .debug_selector(move || sel.clone())

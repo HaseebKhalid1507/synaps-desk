@@ -203,7 +203,10 @@ impl AppView {
             let (session, _) = self.session_tab_label(t);
             return (format!("{} · {session}", w.name).into(), false);
         }
-        if matches!(t.kind, Kind::Image | Kind::File) {
+        if t.kind == Kind::File {
+            return (crate::fileview::shown(&t.label).into(), false);
+        }
+        if t.kind == Kind::Image {
             return (t.label.clone().into(), false);
         }
         if t.kind != Kind::Session {
@@ -827,6 +830,8 @@ impl AppView {
             .drag_over::<crate::dnd::RailDrag>(move |s, _, _, _| s.border_l_2().border_color(mark))
             .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| this.drop_on_tab(d, id, window, cx)))
             .on_drop(cx.listener(move |this, d: &crate::dnd::RailDrag, window, cx| this.drop_row_on_tab(d, id, window, cx)))
+            .drag_over::<crate::dnd::FileDrag>(move |s, _, _, _| s.border_l_2().border_color(mark))
+            .on_drop(cx.listener(move |this, d: &crate::dnd::FileDrag, window, cx| this.drop_file_on_tab(d, id, window, cx)))
     }
 }
 
