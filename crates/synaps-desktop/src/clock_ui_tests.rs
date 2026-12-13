@@ -317,7 +317,8 @@ fn nothing_but_the_clock_wakes_a_window_at_rest(cx: &mut TestAppContext) {
 /// Settings › Look › Clock: off, HH:MM, HH:MM:SS, HH:MM:SS unless chosen
 /// (its default said so). A pick applies at once to every window's clock
 /// and top bar, and saves `"clock"` with the app's writer; the next launch
-/// reads it. Its ↺ unsets it: HH:MM:SS again, now and at the next launch.
+/// reads it. HH:MM:SS picked is set, the same as the default (its meta
+/// says so). Its ↺ unsets it: HH:MM:SS again, now and at the next launch.
 #[gpui_kit::test]
 fn the_clock_row_picks_saves_and_resets(cx: &mut TestAppContext) {
     let pg = page(cx, "clock-row", NARROW);
@@ -340,6 +341,7 @@ fn the_clock_row_picks_saves_and_resets(cx: &mut TestAppContext) {
     assert_eq!((text(cx, &c1).len(), text(cx, &c2).len()), (5, 5), "every window's clock: HH:MM");
     saved(cx, &pg);
     assert!(drawn(cx, w, "choice clock = HH:MM") && drawn(cx, w, "changed clock"), "shown, changed");
+    assert!(drawn(cx, w, "default clock = default HH:MM:SS"), "not the default: its default said");
     assert_eq!(crate::theme::load_value(&pg.home.0, crate::clock::SETTING), Some(serde_json::json!("HH:MM")), "saved by its word");
     assert_eq!(relaunch(&pg), Mode::Minutes, "read back");
     click(cx, w, "choice clock off");
@@ -348,6 +350,14 @@ fn the_clock_row_picks_saves_and_resets(cx: &mut TestAppContext) {
     settle(cx, w2, 8);
     assert!(!c1.read_with(cx, |c, _| c.ticking()) && !c2.read_with(cx, |c, _| c.ticking()), "off: no window's clock ticks");
     assert!(bounds(cx, w2, "top-clock").is_none(), "off: the other window's bar has none");
+    click(cx, w, "choice clock HH:MM:SS");
+    saved(cx, &pg);
+    assert_eq!(
+        crate::theme::load_value(&pg.home.0, crate::clock::SETTING),
+        Some(serde_json::json!("HH:MM:SS")),
+        "set to the default's value"
+    );
+    assert!(drawn(cx, w, "changed clock") && drawn(cx, w, "default clock = set · same as the default"), "set: the same as the default");
     click(cx, w, "reset clock");
     saved(cx, &pg);
     assert_eq!(crate::theme::load_value(&pg.home.0, crate::clock::SETTING), None, "the ↺ unset it: no key");
