@@ -1,0 +1,68 @@
+# Throwaway (branch fuzz/files-p0 only, never merged): the Markdown fuzz
+# target (fuzz/markdown, parse.rs: the whole text, then streamed, against
+# the kit modelled apart) for Shady's #176 review, round 2. Two jobs, each
+# fork = nproc for 25 min; CPU time from GNU time (the fork children are
+# waited for, so counted).
+name: Fuzz (Files P0)
+on:
+  push:
+    branches: ["fuzz/files-p0"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  parse:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and cargo-fuzz
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo install cargo-fuzz --locked --version 0.13.1
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev time
+      - name: Build (-s none, release frames)
+        working-directory: fuzz/markdown
+        run: RUSTC_BOOTSTRAP=1 cargo fuzz build --fuzz-dir . -O -s none parse
+      - name: The corpus through the oracle, once
+        working-directory: fuzz/markdown
+        run: |
+          B=target/x86_64-unknown-linux-gnu/release/parse
+          $B -runs=0 -rss_limit_mb=1024 -timeout=20 corpus > corpus.log 2>&1
+          tail -3 corpus.log
+      - name: Fuzz
+        working-directory: fuzz/markdown
+        run: |
+          B=target/x86_64-unknown-linux-gnu/release/parse
+          mkdir -p work artifacts && cp corpus/*.md work/
+          nproc
+          /usr/bin/time -v -o time.txt $B -fork=$(nproc) -ignore_crashes=1 -max_total_time=900 \
+            -rss_limit_mb=1024 -max_len=16384 -timeout=20 -seed=${{ matrix.part }}7 \
+            -artifact_prefix=artifacts/ -print_final_stats=1 work > fuzz.log 2>&1 || true
+          grep -E "User time|System time|Elapsed|Maximum resident" time.txt
+          grep -E "oom/timeout/crash" fuzz.log | tail -1
+          echo "artifacts: $(ls artifacts | wc -l)"
+          echo "error lines: $(grep -cE '==ERROR|deadly signal|panicked at|has overflowed|stack overflow|SUMMARY:' fuzz.log)"
+          [ "$(ls artifacts | grep -cv '^timeout-')" = 0 ] && ! grep -qE '==ERROR|deadly signal|panicked at|has overflowed|SUMMARY:' fuzz.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-${{ matrix.part }}
+          path: |
+            fuzz/markdown/fuzz.log
+            fuzz/markdown/corpus.log
+            fuzz/markdown/time.txt
+            fuzz/markdown/artifacts/
