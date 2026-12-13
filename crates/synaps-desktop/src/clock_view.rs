@@ -13,13 +13,19 @@
 //!
 //! **Ticking.** One timer, to the wall clock's next whole second
 //! (`HH:MM:SS`) or minute (`HH:MM`), armed again as it fires: never a
-//! fixed interval that drifts off the boundary. It runs only while the
-//! clock is on, the window's frames are shown (GPUI's visibility: not
-//! minimised, not wholly covered) and the top bar keeps its place in
-//! sight (a narrow bar drops the clock: [`crate::fit::fit_top`]). Off, it
-//! has none. Shown again, it reads the time at once and arms the next.
-//! A tick that finds the same text (a timer that fired early) draws
-//! nothing and waits for the boundary again.
+//! fixed interval that drifts off the boundary. Its text and its wait
+//! come from one reading of the time ([`Clock::sync`]). It runs only
+//! while the clock is on, GPUI reports the window visible and the top bar
+//! keeps its place in sight (a narrow bar drops the clock:
+//! [`crate::fit::fit_top`]). Off, it has none. GPUI's visibility is the
+//! platform's: minimised is hidden on every platform; a window wholly
+//! covered is hidden where the platform says so (macOS's occlusion
+//! state, X11's fully obscured, which compositing window managers seldom
+//! report, Wayland's suspended state where the compositor sends it) and
+//! visible on Windows, which has no such notification. Shown again, it
+//! reads the time at once and arms the next. A tick that finds the same
+//! text (a timer that fired early) draws nothing and waits for the
+//! boundary again.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -265,7 +271,7 @@ impl Clock {
             #[cfg(test)]
             script: Default::default(),
         };
-        c.read(cx);
+        c.sync(cx);
         c
     }
 
@@ -278,12 +284,24 @@ impl Clock {
         self.source.wall(cx)
     }
 
-    /// Reads the time now: whether its text changed.
-    fn read(&mut self, cx: &App) -> bool {
+    /// Reads the time once, and from that one reading takes both its text
+    /// and, if it runs with no timer, its timer's wait: to the boundary
+    /// after that reading. Two readings could fall either side of a
+    /// boundary, the text from the first and from the second a whole
+    /// unit's wait: a minute or a second missed (Shady #177 P2-1). The
+    /// time between the reading and the timer's start only moves its tick
+    /// past the boundary, never before it. Whether its text changed.
+    fn sync(&mut self, cx: &mut Context<Self>) -> bool {
         let now = self.now(cx);
         let t: SharedString = clock::text(self.mode, now).unwrap_or_default().into();
         let changed = t != self.text;
         self.text = t;
+        if self.tick.is_none()
+            && self.runs()
+            && let Some(wait) = clock::wait(self.mode, now)
+        {
+            self.arm(wait, cx);
+        }
         changed
     }
 
@@ -292,13 +310,8 @@ impl Clock {
         self.mode != Mode::Off && self.visible && self.shown
     }
 
-    /// Its timer, to the next boundary, if it runs and none is armed.
-    fn arm(&mut self, cx: &mut Context<Self>) {
-        if self.tick.is_some() || !self.runs() {
-            return;
-        }
-        let now = self.now(cx);
-        let Some(wait) = clock::wait(self.mode, now) else { return };
+    /// Its timer, `wait` on: there, the time read again, and the next.
+    fn arm(&mut self, wait: std::time::Duration, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
             self.due = Some(cx.background_executor().now() + wait);
@@ -309,10 +322,9 @@ impl Clock {
             let _ = this.update(cx, |c, cx| {
                 c.tick = None;
                 c.ticks += 1;
-                if c.read(cx) {
+                if c.sync(cx) {
                     cx.notify();
                 }
-                c.arm(cx);
             });
         }));
     }
@@ -328,14 +340,13 @@ impl Clock {
     /// The root's port at a draw: the top bar's place `shown` or not.
     /// Whether to draw the clock there (off, the bar keeps no place).
     fn seen(&mut self, shown: bool, cx: &mut Context<Self>) -> bool {
-        if shown && !self.shown {
-            // Back in sight: the time moved on while it was not.
-            self.read(cx);
-        }
+        let back = shown && !self.shown;
         self.shown = shown;
-        if self.runs() {
-            self.arm(cx);
-        } else {
+        if back {
+            // Back in sight: the time moved on while it was not; it reads
+            // it, and runs again from that reading.
+            self.sync(cx);
+        } else if !self.runs() {
             self.stop();
         }
         shown
@@ -349,10 +360,9 @@ impl Clock {
             self.stop();
             return;
         }
-        if self.read(cx) {
+        if self.sync(cx) {
             cx.notify();
         }
-        self.arm(cx);
     }
 
     /// The setting changed: the new mode's text and timer (none, off).
@@ -363,9 +373,8 @@ impl Clock {
         }
         self.mode = m;
         self.stop();
-        self.read(cx);
+        self.sync(cx);
         cx.notify();
-        self.arm(cx);
     }
 
     /// Tests: what it reads.

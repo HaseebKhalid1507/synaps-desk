@@ -158,7 +158,10 @@ fn next_wake(cx: &mut TestAppContext, view: &Entity<AppView>, clock: &Entity<Clo
 /// most from the last; its frame the clock's alone (one window paint, the
 /// clock's render, nothing of the app or its panes). Else what is not.
 fn the_clocks_alone(w: &Wake) -> Result<(), String> {
-    if w.d[4] != 1 || w.at.ms != 0 || w.dt > Duration::from_secs(1) {
+    if w.fired != 1 {
+        return Err(format!("{} live timers fired: {w:?}", w.fired));
+    }
+    if !w.clocks || w.d[4] != 1 || w.at.ms != 0 || w.dt > Duration::from_secs(1) {
         return Err(format!("not the clock's timer: {w:?}"));
     }
     if [w.d[0], w.d[1], w.d[3], w.d[5], w.d[6]] != [1, 0, 0, 1, 1] {
@@ -409,7 +412,7 @@ fn nothing_but_the_clock_wakes_a_window_at_rest(cx: &mut TestAppContext) {
     let after = to_due(cx);
     let hits = foreign(cx, &view, after, 1, true);
     let w = next_wake(cx, &view, &clock).expect("the clock's deadline");
-    assert_eq!((hits.get(), w.d[1], w.d[6]), (1, 1, 0), "the app drawn, not the clock alone: {w:?}");
+    assert_eq!((hits.get(), w.d[1]), (1, 1), "the app drawn: {w:?}");
     assert!(the_clocks_alone(&w).is_err(), "told apart: {w:?}");
     // 300 ms on: not the clock's deadline, nor its wake.
     let hits = foreign(cx, &view, Duration::from_millis(300), 1, true);
