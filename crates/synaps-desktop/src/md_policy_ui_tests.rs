@@ -204,6 +204,20 @@ fn a_view_is_handed_more_once_its_parse_has_landed(cx: &mut TestAppContext) {
     assert_eq!(drawn(cx, &view, id).map(|(s, _)| s).as_deref(), Some("first second third"));
 }
 
+/// Plain rows: the agent's prose draws as plain text, with no view and no
+/// plan; a user's message is still Markdown.
+#[gpui_kit::test]
+fn plain_rows_draw_the_agents_prose_with_no_view(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    view.update(cx, |v, cx| {
+        v.plain_rows = true;
+        cx.notify();
+    });
+    let id = reply(cx, w, &view, "some *prose*");
+    assert!(drawn(cx, &view, id).is_none(), "no view");
+    assert!(plan(cx, &view, id).is_none(), "no plan");
+}
+
 /// Too deep: plain text, the line saying why over it, no view made.
 #[gpui_kit::test]
 fn a_reply_over_a_cap_is_drawn_as_text(cx: &mut TestAppContext) {
