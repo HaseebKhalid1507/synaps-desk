@@ -404,3 +404,27 @@ fn a_view_plain_for_want_of_room_says_so() {
     assert!(c.no_room(key(5)));
     books(&c);
 }
+
+/// Off-screen views go strictly least recently used first: eight, used in
+/// a shuffled order, then a new one each time evicts the next in it.
+#[test]
+fn evictions_follow_the_order_views_were_last_used() {
+    let text = "x\n".repeat(64 * 10);
+    let one = std::mem::size_of::<Entry>() + Layout::estimate(text.len());
+    let mut c = ViewCache::with_cap(64 * one);
+    for n in 1..=8 {
+        c.layout(key(n), Layout::estimate(text.len()), || Layout::whole(&text)).unwrap();
+    }
+    let order = [5, 2, 8, 1, 7, 3, 6, 4];
+    for n in order {
+        c.layout(key(n), 0, || unreachable!());
+    }
+    c.cap = c.held() + one - 1;
+    for (k, gone) in order.iter().enumerate() {
+        let fresh = 100 + k as u64;
+        c.layout(key(fresh), Layout::estimate(text.len()), || Layout::whole(&text)).unwrap();
+        assert!(!c.keys().contains(&key(*gone)), "{gone} next: {:?}", c.keys());
+        assert_eq!(c.keys().len(), 8);
+    }
+    books(&c);
+}

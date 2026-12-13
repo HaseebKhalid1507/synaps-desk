@@ -10,6 +10,7 @@ use synaps_client::protocol::{Attached, DaemonFrame, SessionEvent, decode_event,
 
 use super::*;
 use crate::tabs::{FileMode, FileTab};
+use crate::viewcache::ViewKey;
 use crate::wirefiles::{Kind, Stale, Status};
 
 const CWD: &str = "/w";
@@ -360,4 +361,62 @@ fn a_replaced_history_keeps_its_changes_known_to_the_others() {
     let ts = tab(&o, "s", "/w/a.rs");
     let v = o.look(2, &ts, true).version.unwrap();
     assert_eq!((text(&o, &v), v.status), ("s\n".to_string(), Status::Latest));
+}
+
+/// What a frame let go of (§9.1's trim after it): a tab closed, a view no
+/// tab holds (its source still kept); a frame that lets nothing go says so.
+#[test]
+fn a_frame_says_whether_it_let_anything_go() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "a\n"), &[]));
+    o.attached(&attached("u", "c9", &write_call(2, "w2", "/w/b", "b\n"), &[]));
+    let kept = |o: &mut OpenFiles, n: u64, t: &FileTab| match o.look(n, t, true).version.unwrap().content {
+        Content::Kept(id) => id,
+        c => panic!("{c:?}"),
+    };
+    let (ta, tb) = (tab(&o, "s", "/w/a"), tab(&o, "u", "/w/b"));
+    let (a, b) = (kept(&mut o, 1, &ta), kept(&mut o, 2, &tb));
+    let view = |o: &mut OpenFiles, source| {
+        let key = ViewKey { source, raw: false };
+        o.views.layout(key, 64, || crate::filetext::Layout::whole("x\n")).unwrap();
+    };
+    view(&mut o, a);
+    view(&mut o, b);
+    assert!(!o.frame(&[(1, true), (2, true)], &HashSet::new()), "nothing let go");
+    assert_eq!(o.views.len(), 2);
+    // Tab 2 closed: its view goes with it (its source still kept).
+    assert!(o.frame(&[(1, true)], &HashSet::new()), "a tab closed");
+    assert!(o.wire.store.contains(b), "kept, held by no tab");
+    assert_eq!(o.views.len(), 1, "no tab holds its view");
+    // A tab closed that had no view: still said.
+    kept(&mut o, 3, &tb);
+    assert!(o.frame(&[(1, true)], &HashSet::new()), "a tab closed, no view");
+    // A view no tab holds, no tab closed: let go, said.
+    view(&mut o, b);
+    assert!(o.frame(&[(1, true)], &HashSet::new()), "a view let go");
+    assert_eq!(o.views.len(), 1);
+    assert!(!o.frame(&[(1, true)], &HashSet::new()), "then nothing");
+}
+
+/// A session no longer listed: what other tabs show follows the wire at
+/// once (its changes now kept as one span: `Wire::closed`), not what was
+/// found before.
+#[test]
+fn a_session_unlisted_is_seen_at_once_by_the_others() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("u", "c9", &write_call(1, "w9", "/w/a.rs", "u\n"), &[]));
+    let mut two = write_call(3, "w1", "/w/a.rs", "s\n").to_vec();
+    two.extend(write_call(5, "w2", "/w/a.rs", "t\n"));
+    o.attached(&attached("s", "c1", &two, &[]));
+    let tu = tab(&o, "u", "/w/a.rs");
+    let status = |o: &mut OpenFiles| o.look(1, &tu, true).version.unwrap().status;
+    let fresh = |o: &mut OpenFiles| {
+        let l = o.lineage("u").unwrap();
+        o.wire.view_key(&l, &tu.key).newest().unwrap().status.clone()
+    };
+    assert_eq!(status(&mut o), fresh(&mut o));
+    o.listed(&HashSet::from(["u"]), &HashSet::new());
+    let (now, wire) = (status(&mut o), fresh(&mut o));
+    assert!(matches!(now, Status::Stale(Stale::Elsewhere { .. })), "{now:?}");
+    assert_eq!(now, wire, "what the wire says now");
 }

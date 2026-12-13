@@ -1880,3 +1880,17 @@ fn changes_by_sessions_gone_are_kept_bounded() {
     g.add(&e, &u, &key(3), t(90, 95));
     assert_eq!((g.spans, g.walls[&e].ran.to), (1, Some(95)));
 }
+
+/// Two of a session's changes merged into one span keep the time of the
+/// one that ended later (the first's on a tie; whichever has one).
+#[test]
+fn a_merged_span_keeps_the_later_changes_time() {
+    let t = |to: i64, at: Option<&str>| Theirs { ran: Ran { from: Some(to - 1), to: Some(to) }, at: at.map(Arc::from) };
+    let at = |x: &Theirs| x.at.as_deref().map(str::to_string);
+    assert_eq!(at(&t(10, Some("10")).merge(&t(20, Some("20")))), Some("20".into()), "the other ended later");
+    assert_eq!(at(&t(20, Some("20")).merge(&t(10, Some("10")))), Some("20".into()), "this one did");
+    assert_eq!(at(&t(20, Some("a")).merge(&t(20, Some("b")))), Some("a".into()), "a tie: this one's");
+    assert_eq!(at(&t(20, None).merge(&t(10, Some("10")))), Some("10".into()), "the only time");
+    let open = Theirs { ran: Ran { from: Some(1), to: None }, at: Some(Arc::from("o")) };
+    assert_eq!(at(&open.merge(&t(10, Some("10")))), Some("o".into()), "an end unknown: this one's");
+}
