@@ -84,7 +84,7 @@ fn stream(text: &str, whole_first: bool) {
         let rw = md_prepass::rewrite(&piece);
         let measured = rw.as_ref().map_or(piece.to_string(), |r| r.text.clone());
         let source = rw.as_ref().map_or(text[..c].to_string(), |r| r.text.clone());
-        let Ok(st) = md_tree::Stream::hand(fed.as_ref().map(|(old, s, _, _)| (old.as_str(), s)), &measured) else {
+        let Ok(st) = md_tree::Stream::hand(fed.as_ref().map(|(old, s, _, _)| (old.as_str(), s)), &source, &measured) else {
             fed = None;
             continue;
         };
