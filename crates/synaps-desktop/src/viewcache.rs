@@ -33,6 +33,10 @@ pub(crate) const FILE_VIEW_STATE_BYTES: usize = 32 << 20;
 /// its grammar can go ([`crate::filetext::Grammar`]).
 pub(crate) const LANGUAGES_HELD: usize = 3;
 
+/// Red shim (R178-02).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const WINDOW_SLOT: usize = 128;
+
 /// A background job of a view's (one at a time, [`crate::work::Work`]):
 /// its preparation, or the tones of the rows around those on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -301,7 +305,7 @@ impl ViewCache {
     }
 
     /// `key`'s tones: the rows of its window and theirs.
-    pub(crate) fn window(&self, key: ViewKey) -> Option<(Range<usize>, Tones)> {
+    pub(crate) fn window(&self, key: ViewKey, _tab: u64) -> Option<(Range<usize>, Tones)> {
         self.entries.get(&key)?.window.clone()
     }
 
@@ -319,9 +323,20 @@ impl ViewCache {
     /// there's room (its old window's first; then room made, this view
     /// downgraded last). `false`: dropped (a late job's), or refused, the
     /// view plain from now on (so no job asks again).
+    /// Red shim (R178-01).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn no_room(&self, _key: ViewKey) -> bool {
+        todo!()
+    }
+
+    /// Red shim (R178-02): no tab's own.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn keep_tabs(&mut self, _keep: impl Fn(u64) -> bool) {}
+
     pub(crate) fn store_tones(
         &mut self,
         key: ViewKey,
+        _tab: u64,
         p: &Arc<Prepared>,
         want: Range<usize>,
         tones: Vec<Vec<(Range<usize>, Tone)>>,

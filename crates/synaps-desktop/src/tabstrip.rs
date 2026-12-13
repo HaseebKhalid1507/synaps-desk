@@ -198,7 +198,7 @@ impl AppView {
     /// What a tab shows: the session's name, else its title, else "New
     /// session" or its id (the rail's rules); not listed: what the tab last
     /// knew.
-    fn tab_label(&self, t: &Tab) -> (SharedString, bool) {
+    pub(crate) fn tab_label(&self, t: &Tab) -> (SharedString, bool) {
         if let (Kind::Worker, Some(w)) = (t.kind, &t.worker) {
             let (session, _) = self.session_tab_label(t);
             return (format!("{} · {session}", w.name).into(), false);

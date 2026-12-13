@@ -10,7 +10,7 @@ use synaps_client::protocol::{Attached, DaemonFrame, SessionEvent, decode_event,
 
 use super::*;
 use crate::tabs::{FileMode, FileTab};
-use crate::wirefiles::{Kind, Status};
+use crate::wirefiles::{Kind, Stale, Status};
 
 const CWD: &str = "/w";
 
@@ -308,4 +308,56 @@ fn what_was_found_before_a_change_is_never_found_again() {
     o.listed(&HashSet::from(["s"]), &HashSet::new());
     let v = o.look(1, &t, true).version.unwrap();
     assert_eq!(text(&o, &v), "two\n");
+}
+
+/// R178-03 (Shady's repro): another session's change keeps a snapshot
+/// stale after that session is gone (closed, no store holding it), and no
+/// replay runs through it: an edit after is not built on the old text.
+#[test]
+fn a_change_by_a_session_gone_stays_known() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a.rs", "x=1\nshared=A\n"), &[]));
+    o.attached(&attached("u", "c9", &write_call(3, "w9", "/w/a.rs", "x=1\nshared=B\n"), &[]));
+    let t = tab(&o, "s", "/w/a.rs");
+    let elsewhere = |o: &mut OpenFiles| matches!(o.look(1, &t, true).version.unwrap().status, Status::Stale(Stale::Elsewhere { .. }));
+    assert!(elsewhere(&mut o), "changed in another session");
+    // B leaves the listing; nothing holds it.
+    o.listed(&HashSet::from(["s"]), &HashSet::new());
+    assert!(o.lineage("u").is_none());
+    assert!(elsewhere(&mut o), "still: B's change is known, whatever B is now");
+    // A edits it after: not built on A's old text (B's came between).
+    let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "edit", "tool_id": "e1", "input": {"path": "/w/a.rs", "old_string": "x=1", "new_string": "x=2"}});
+    o.event("s", &ev(call), &at(5));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "e1", "result": "ok"})), &at(5));
+    let l = o.look(1, &t, true);
+    let v = l.version.unwrap();
+    assert_eq!(l.versions, 1, "no version built from A's old text and the edit");
+    assert_eq!(
+        (text(&o, &v), matches!(v.status, Status::Stale(Stale::Elsewhere { .. }))),
+        ("x=1\nshared=A\n".into(), true),
+        "the old one, stale"
+    );
+}
+
+/// A session's history replaced (a summary in place of its calls): its
+/// changes stay known to the others; to itself, its own are never
+/// "another session's".
+#[test]
+fn a_replaced_history_keeps_its_changes_known_to_the_others() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("u", "c9", &write_call(1, "w9", "/w/a.rs", "u\n"), &[]));
+    o.attached(&attached("s", "c1", &write_call(3, "w1", "/w/a.rs", "s\n"), &[]));
+    let tu = tab(&o, "u", "/w/a.rs");
+    let elsewhere =
+        |o: &mut OpenFiles, t: &FileTab| matches!(o.look(1, t, true).version.unwrap().status, Status::Stale(Stale::Elsewhere { .. }));
+    assert!(elsewhere(&mut o, &tu));
+    o.history("s", &HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
+    assert!(elsewhere(&mut o, &tu), "s's write gone from its index, still known");
+    // Alone: s's history replaced by the same calls; its write is its own.
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(3, "w1", "/w/a.rs", "s\n"), &[]));
+    o.history("s", &HistoryUpdate::Replace { messages: write_call(3, "w1", "/w/a.rs", "s\n").to_vec() });
+    let ts = tab(&o, "s", "/w/a.rs");
+    let v = o.look(2, &ts, true).version.unwrap();
+    assert_eq!((text(&o, &v), v.status), ("s\n".to_string(), Status::Latest));
 }

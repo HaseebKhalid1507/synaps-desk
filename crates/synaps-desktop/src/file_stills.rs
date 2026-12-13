@@ -14,6 +14,11 @@
 //!
 //! `cargo test -p synaps-desktop --features stills -- file_stills::` (a GPU,
 //! no display needed).
+//!
+//! And §7.1's first paint, measured (G178-01: [`file_first_paint`]): a
+//! click on a 1 MiB source to its first frame drawn and rendered, cold and
+//! warm, run in release:
+//! `cargo test --release -p synaps-desktop --features stills -- file_stills::file_first_paint --nocapture`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -123,4 +128,139 @@ fn file_stills() {
     shot(&mut cx, w, &view, "file-raw");
     let work = cx.update(|cx| view.read(cx).model.open_files.wire.work.held());
     assert_eq!(work, 0, "nothing held at rest");
+}
+
+/// A write of `text` at `path` (under the demo's folder) by the demo's
+/// session, on the wire as the daemon sends it: its call, its result.
+fn wrote(cx: &mut HeadlessAppContext, view: &Entity<AppView>, path: &str, id: &str, text: &str) -> String {
+    use serde_json::json;
+    let raw = format!("{CWD}/{path}");
+    view.update(cx, |v, cx| {
+        let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
+        let of = &mut v.model.open_files;
+        let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": id, "input": {"path": raw, "content": text}});
+        of.event(SID, &ev(call), "2026-12-12T14:30:00Z");
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:30:01Z");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    raw
+}
+
+/// The process's RSS, in KiB (Linux; else 0).
+fn rss_kb() -> u64 {
+    crate::mem::sample()["rss_kb"].as_u64().unwrap_or(0)
+}
+
+/// §7.1's first paint (G178-01): a 1 MiB Rust source opened (as a click
+/// opens it) to its first frame: drawn (the frame's layout, prepaint and
+/// paint, its text indexed on the way) in the update that opens it, as the
+/// window draws a dirty frame, and then rendered by the GPU (the scene
+/// rasterized and read back: an upper bound on presenting it). Cold: the
+/// process's first file tab. Warm: another 1 MiB file once one has been
+/// seen. Shared: the first file again, a tab of its own (its view held).
+/// Then its tones settle, every tab closes, and what's held goes: RSS at
+/// each step, the ledger's view state at its peak and after.
+#[test]
+fn file_first_paint() {
+    let mut cx = app();
+    let (w, view) = open(&mut cx);
+    let source = |seed: usize| -> String {
+        let mut s = String::new();
+        let mut i = 0;
+        while s.len() < (1 << 20) - 128 {
+            s.push_str(&format!("pub fn f{seed}_{i}(x: u64) -> u64 {{ x.wrapping_mul({i}).rotate_left(7) ^ 0x{i:08x} }}\n"));
+            i += 1;
+        }
+        s
+    };
+    let (a, b) = (source(1), source(2));
+    let ra = wrote(&mut cx, &view, "crates/relay/src/big_a.rs", "big_a", &a);
+    let rb = wrote(&mut cx, &view, "crates/relay/src/big_b.rs", "big_b", &b);
+    cx.update(|_| crate::mem::trim());
+    let rss0 = rss_kb();
+    let paint = |cx: &mut HeadlessAppContext, raw: &str, own: bool| -> (f64, f64, f64) {
+        let t = std::time::Instant::now();
+        view.update(cx, |v, cx| {
+            assert!(v.open_file(SID, raw, own, None, cx));
+            cx.notify();
+        });
+        let drawn = t.elapsed();
+        let t = std::time::Instant::now();
+        cx.capture_screenshot(w).expect("the frame rendered");
+        let rendered = t.elapsed();
+        // The same scene again: its raster and read-back alone (no glyph
+        // new), what of `rendered` isn't the first frame's own.
+        let t = std::time::Instant::now();
+        cx.capture_screenshot(w).expect("the frame rendered");
+        let again = t.elapsed();
+        let lines = cx.update(|cx| {
+            let of = &view.read(cx).model.open_files;
+            of.views.keys().into_iter().filter_map(|k| of.views.held_layout(k)).map(|l| l.lines()).max()
+        });
+        assert!(lines.is_some_and(|n| n > 10_000), "its rows laid out on that frame: {lines:?}");
+        (drawn.as_secs_f64() * 1e3, rendered.as_secs_f64() * 1e3, again.as_secs_f64() * 1e3)
+    };
+    let cold = paint(&mut cx, &ra, false);
+    let rss_cold = rss_kb();
+    settle(&mut cx, w, &view);
+    let warm = paint(&mut cx, &rb, false);
+    settle(&mut cx, w, &view);
+    let shared = paint(&mut cx, &ra, true);
+    settle(&mut cx, w, &view);
+    let (peak_views, peak_held, peak_rss) = cx.update(|cx| {
+        let of = &view.read(cx).model.open_files;
+        (of.views.len(), of.views.held(), rss_kb())
+    });
+    // Every file tab closed: what they held goes; the heap trimmed.
+    view.update(&mut cx, |v, cx| {
+        loop {
+            let Some(ix) = v.model.tabs.iter().position(|t| t.kind == crate::tabs::Kind::File) else { break };
+            v.model.tabs.close(ix);
+        }
+        cx.notify();
+    });
+    settle(&mut cx, w, &view);
+    let (views, held, work) = cx.update(|cx| {
+        let of = &view.read(cx).model.open_files;
+        (of.views.len(), of.views.held(), of.wire.work.held())
+    });
+    cx.update(|_| crate::mem::trim());
+    let rss_closed = rss_kb();
+    // The same again, from closed: what stays after the first time is the
+    // process's once (its glyphs, its tables), not each file's.
+    paint(&mut cx, &ra, false);
+    settle(&mut cx, w, &view);
+    paint(&mut cx, &rb, false);
+    settle(&mut cx, w, &view);
+    let rss_peak2 = rss_kb();
+    view.update(&mut cx, |v, cx| {
+        loop {
+            let Some(ix) = v.model.tabs.iter().position(|t| t.kind == crate::tabs::Kind::File) else { break };
+            v.model.tabs.close(ix);
+        }
+        cx.notify();
+    });
+    settle(&mut cx, w, &view);
+    cx.update(|_| crate::mem::trim());
+    let rss_closed2 = rss_kb();
+    let mode = if cfg!(debug_assertions) { "debug" } else { "release" };
+    eprintln!(
+        "FIRST-PAINT {mode} 1 MiB ({} lines): cold drawn {:.1} ms + rendered {:.1} ms (again {:.1}); warm {:.1} + {:.1} ({:.1}) ms; shared view {:.1} + {:.1} ({:.1}) ms",
+        a.lines().count(),
+        cold.0,
+        cold.1,
+        cold.2,
+        warm.0,
+        warm.1,
+        warm.2,
+        shared.0,
+        shared.1,
+        shared.2
+    );
+    eprintln!(
+        "FILE-MEMORY {mode}: RSS before {rss0} KiB, after the first paint {rss_cold} KiB, peak (3 tabs, {peak_views} views, {peak_held} B view state) {peak_rss} KiB; all closed: {views} views, {held} B view state, {work} B work, RSS {rss_closed} KiB; again: peak {rss_peak2} KiB, closed {rss_closed2} KiB"
+    );
+    assert_eq!((views, held, work), (0, 0, 0), "nothing held once closed");
+    assert!(peak_held <= crate::viewcache::FILE_VIEW_STATE_BYTES);
 }

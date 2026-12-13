@@ -53,11 +53,15 @@ pub(crate) const BINARY: &str = "this text has a NUL byte: binary, not drawn as 
 
 /// Why lines aren't in a version's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // each a way a line isn't here: "not …"
 pub(crate) enum GapWhy {
     /// The read's virtualised middle: it sent its head and tail.
     NotSent,
     /// Outside the range the read asked for, or past where it stopped.
     NotRead,
+    /// Red shim (R178-09).
+    #[cfg_attr(not(test), allow(dead_code))]
+    NotKept,
 }
 
 /// Lines not in the text: `first..=last` (`last` unknown: to the end).
@@ -74,6 +78,7 @@ impl Gap {
         let what = match self.why {
             GapWhy::NotSent => "sent",
             GapWhy::NotRead => "read",
+            GapWhy::NotKept => todo!(),
         };
         match self.last {
             Some(l) if l == self.first => format!("line {} wasn't {what}", grouped(self.first)),
@@ -186,6 +191,12 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    /// Red shim (R178-07).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn widest(&self) -> (usize, usize) {
+        todo!()
+    }
+
     fn of(segs: Vec<Seg>, binary: bool) -> Self {
         let mut starts = Vec::with_capacity(segs.len());
         let mut rows = 0;
@@ -531,15 +542,96 @@ impl Prepared {
 /// The work a [`prepare`] of `lines` lines in `runs` runs reserves: what
 /// it keeps and the parse's scratch beside it, and (`compile`) what its
 /// language's grammar compiles if it isn't held.
-pub(crate) fn prepare_scratch(lines: u64, runs: usize, compile: bool) -> usize {
-    PREP_FIXED + Prepared::estimate(lines, runs) + if compile { GRAMMAR_BYTES } else { 0 }
+pub(crate) fn prepare_scratch(lines: u64, runs: usize, language: &str) -> usize {
+    PREP_FIXED + Prepared::estimate(lines, runs) + if !grammar_held(language) { GRAMMAR_BYTES } else { 0 }
+}
+
+/// Red shims (R178-01, R178-04, R178-07).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const INDEX_BYTES: usize = 3 << 19;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const GRAMMAR_DEFAULT: usize = 4 << 20;
+#[allow(dead_code)]
+pub(crate) const GRAMMAR_MOST: &[(&str, usize)] = &[
+    ("ASP", 6 << 20),
+    ("C#", 5 << 20),
+    ("C++", 6 << 20),
+    ("CFML", 15 << 20),
+    ("CFML Script", 15 << 20),
+    ("CFML Script (Tags)", 15 << 20),
+    ("CMake C++ Header", 6 << 20),
+    ("Crystal", 11 << 20),
+    ("Email", 5 << 20),
+    ("Graphviz (DOT)", 5 << 20),
+    ("Groovy", 5 << 20),
+    ("HTML", 5 << 20),
+    ("HTML (ASP)", 6 << 20),
+    ("HTML (EEx)", 5 << 20),
+    ("HTML (Erlang)", 5 << 20),
+    ("HTML (Jinja2)", 5 << 20),
+    ("HTML (Rails)", 8 << 20),
+    ("HTML (Tcl)", 5 << 20),
+    ("HTML (Twig)", 9 << 20),
+    ("HTTP Request and Response", 5 << 20),
+    ("Java", 6 << 20),
+    ("Java Server Page (JSP)", 6 << 20),
+    ("Javadoc", 5 << 20),
+    ("JavaScript", 7 << 20),
+    ("JavaScript (Rails)", 8 << 20),
+    ("LaTeX", 32 << 20),
+    ("Less", 5 << 20),
+    ("Literate Haskell", 32 << 20),
+    ("Markdown", 35 << 20),
+    ("MediaWiki", 50 << 20),
+    ("MultiMarkdown", 35 << 20),
+    ("Objective-C++", 11 << 20),
+    ("orgmode", 33 << 20),
+    ("Perl", 7 << 20),
+    ("PHP", 12 << 20),
+    ("PHP Source", 12 << 20),
+    ("Rd (R Documentation)", 33 << 20),
+    ("reStructuredText", 5 << 20),
+    ("Ruby", 8 << 20),
+    ("Ruby Haml", 8 << 20),
+    ("Ruby on Rails", 8 << 20),
+    ("Ruby Slim", 42 << 20),
+    ("Sass", 5 << 20),
+    ("Scala", 8 << 20),
+    ("SCSS", 6 << 20),
+    ("SQL (Rails)", 8 << 20),
+    ("Svelte", 26 << 20),
+    ("Textile", 5 << 20),
+    ("TypeScript", 11 << 20),
+    ("TypeScriptReact", 11 << 20),
+    ("Vue Component", 22 << 20),
+];
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn grammar_bytes(_name: &str) -> usize {
+    todo!()
+}
+#[cfg_attr(not(test), allow(dead_code))]
+fn grammar() -> SyntaxSet {
+    todo!()
+}
+#[cfg_attr(not(test), allow(dead_code))]
+fn prepare_in(_set: &SyntaxSet, _path: &str, _text: &str, _layout: &Layout, _stop: &dyn Fn() -> bool) -> Prepared {
+    todo!()
+}
+#[cfg_attr(not(test), allow(dead_code))]
+fn highlight_in(_set: &SyntaxSet, _p: &Prepared, _layout: &Layout, _text: &str, _rows: Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>> {
+    todo!()
+}
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn drawn_cols(_line: &str) -> usize {
+    todo!()
 }
 
 /// The work a [`highlight`] of `rows` rows reserves: its tones (a run of
 /// at most every char drawn, [`LINE_DRAW_MAX`] a row) and the parse's
 /// scratch.
-pub(crate) fn tones_scratch(rows: usize) -> usize {
-    PREP_FIXED + rows * (std::mem::size_of::<Vec<(Range<usize>, Tone)>>() + LINE_DRAW_MAX * std::mem::size_of::<(Range<usize>, Tone)>())
+pub(crate) fn tones_scratch(_layout: &Layout, _text: &str, rows: Range<usize>, _language: &str) -> usize {
+    PREP_FIXED
+        + rows.len() * (std::mem::size_of::<Vec<(Range<usize>, Tone)>>() + LINE_DRAW_MAX * std::mem::size_of::<(Range<usize>, Tone)>())
 }
 
 /// The distance between two parse states for `lines` lines.

@@ -142,7 +142,36 @@ impl Rows {
     }
 }
 
+/// Red shims (R178-01, G178-02).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const NO_ROOM: &str = "not highlighted: no room for it with the other open files";
+#[allow(dead_code)]
+pub(crate) struct FileWords {
+    pub(crate) says: String,
+    pub(crate) lines: Vec<String>,
+    pub(crate) body: Option<(ViewKey, Arc<str>, Arc<Layout>)>,
+    pub(crate) raw_ok: bool,
+}
+
+/// Red shim (R178-06).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn shown(_s: &str) -> String {
+    todo!()
+}
+
 impl AppView {
+    /// Red shim (G178-02).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn file_words(&mut self, _tab: u64, _f: &FileTab) -> FileWords {
+        todo!()
+    }
+
+    /// Red shim (R178-07).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn file_scroll_max(&self, _tab: u64) -> Option<gpui_kit::Point<gpui_kit::Pixels>> {
+        todo!()
+    }
+
     /// Open `raw` (as session `session`'s calls spelled it) in the file
     /// tab, or (`own`) a tab of its own, at line `anchor`. `false`: its
     /// session's files aren't here (nothing of it was folded).
@@ -354,7 +383,7 @@ impl AppView {
                             of.views.ready(key, p);
                         }
                         Err((want, p, tones)) => {
-                            of.views.store_tones(key, &p, want, tones);
+                            of.views.store_tones(key, 0, &p, want, tones);
                         }
                     }
                     v.file_views.running = None;
@@ -561,8 +590,8 @@ impl AppView {
                 of.views.plain(key);
             } else if of.views.pend(key, filetext::Prepared::estimate(layout.lines(), layout.run_count())) {
                 // Its grammar compiled too if no view of its language holds it.
-                let compile = filetext::language(&f.raw, &text, &layout).is_some_and(|s| !filetext::grammar_held(&s.name));
-                of.wire.work.queue(FileJob::Prepare(key), filetext::prepare_scratch(layout.lines(), layout.run_count(), compile));
+                let language = filetext::language(&f.raw, &text, &layout).map_or("", |s| s.name.as_str());
+                of.wire.work.queue(FileJob::Prepare(key), filetext::prepare_scratch(layout.lines(), layout.run_count(), language));
                 self.file_views.paths.insert(key, f.raw.clone());
                 self.file_pump(cx);
             }
@@ -573,10 +602,10 @@ impl AppView {
         // Their tones: the window held; one around them made off the UI
         // thread if it doesn't hold them all (meanwhile, what it holds).
         let of = &mut self.model.open_files;
-        let tones = of.views.window(key);
+        let tones = of.views.window(key, 0);
         if of.views.prepared(key).is_some() && !tones.as_ref().is_some_and(|(r, _)| viewcache::covers(r, &shown)) {
             let want = filetext::margin(shown, rows);
-            of.wire.work.queue(FileJob::Tones(key), filetext::tones_scratch(want.len()));
+            of.wire.work.queue(FileJob::Tones(key), filetext::tones_scratch(&layout, &text, want.clone(), ""));
             self.file_views.want.insert(key, want);
             self.file_pump(cx);
         }

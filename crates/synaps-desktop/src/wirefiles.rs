@@ -593,6 +593,30 @@ struct Theirs {
     at: Option<Arc<str>>,
 }
 
+/// Red shims (R178-03).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const GONE_MAX: usize = PATHS_MAX;
+#[derive(Debug, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct Gone {
+    #[allow(dead_code)]
+    paths: HashMap<(Arc<str>, PathKey), Spans>,
+    spans: usize,
+    walls: HashMap<Arc<str>, Theirs>,
+}
+#[cfg_attr(not(test), allow(dead_code))]
+impl Gone {
+    fn add(&mut self, _endpoint: &Arc<str>, _session: &Arc<str>, _key: &PathKey, _t: Theirs) {
+        todo!()
+    }
+    fn of(&self, _endpoint: &Arc<str>, _session: &Arc<str>, _key: &PathKey) -> std::iter::Empty<&Theirs> {
+        todo!()
+    }
+}
+
+/// Each session's span of a path ([`Gone`]).
+type Spans = Vec<(Arc<str>, Theirs)>;
+
 /// What was heard live of a call: when it started, when its result came
 /// (the fold's arrival numbers).
 #[derive(Clone, Copy, Debug, Default)]

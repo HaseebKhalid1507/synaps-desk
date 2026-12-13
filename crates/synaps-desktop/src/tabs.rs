@@ -2639,6 +2639,35 @@ mod tests {
         unique(&t);
     }
 
+    /// R178-08: the same file opened again from another call (another
+    /// read's line) takes that line, in a left click's tab and in a tab of
+    /// its own; its mode and selection stay; with no line, nothing moves.
+    #[test]
+    fn the_same_file_opened_again_takes_its_new_anchor() {
+        let at = |own: bool, n: Option<u64>| FileTab { anchor: n, ..file("a", "src/x.rs", own) };
+        let mut t = Tabs::default();
+        t.open("a", "a", Place::Current);
+        assert!(t.open_file(at(false, Some(101)), "x.rs"));
+        let id = t.visible().unwrap().id;
+        // Shown, its anchor consumed (as a frame does); a mode and lines set.
+        let f = t.file_mut(id).unwrap();
+        (f.anchor, f.mode, f.sel) = (None, FileMode::Raw, Some((3, 4)));
+        assert!(t.open_file(at(false, Some(2001)), "x.rs"), "on screen already, but a line to go to");
+        let f = t.visible().unwrap().file.clone().unwrap();
+        assert_eq!((f.anchor, f.mode, f.sel), (Some(2001), FileMode::Raw, Some((3, 4))));
+        assert!(!t.open_file(at(false, None), "x.rs"), "no line: nothing new");
+        assert_eq!(t.visible().unwrap().file.as_ref().unwrap().anchor, Some(2001), "and the one waiting stays");
+        // A tab of its own, focused from elsewhere: the same.
+        let z = |n: u64| FileTab { anchor: Some(n), ..file("a", "src/z.rs", true) };
+        assert!(t.open_file(z(7), "z.rs"));
+        let own = t.visible().unwrap().id;
+        t.file_mut(own).unwrap().anchor = None;
+        t.focus(0);
+        assert!(t.open_file(z(40), "z.rs"));
+        assert_eq!((t.visible().unwrap().id, t.visible().unwrap().file.as_ref().unwrap().anchor), (own, Some(40)));
+        assert_eq!(t.len(), 3);
+    }
+
     /// A file tab coming in from another pane is the tab here only if this
     /// one shows the same file; else it's kept, as a tab of its own if this
     /// strip has its left click's file tab already.

@@ -74,3 +74,36 @@ fn queued_jobs_no_longer_wanted_go_before_they_start() {
     w.done(&99, j);
     assert_eq!(w.held(), 0);
 }
+
+/// R178-04: a job asked for again while it waits keeps its place, its
+/// reservation the latest asked for (smaller to larger): what it reserves
+/// when it starts is what its input now needs, refused if that's past the
+/// room.
+#[test]
+fn a_waiting_job_asked_again_reserves_the_latest() {
+    let mut w: Work<&str> = Work::with_cap(100);
+    w.queue("blocker", 10);
+    let Some(Ok((_, blocker))) = w.next() else { panic!("the blocker runs") };
+    w.queue("tones", 20);
+    w.queue("other", 5);
+    w.queue("tones", 60);
+    assert_eq!(w.queued(), 2, "one each, in place");
+    w.done(&"blocker", blocker);
+    let Some(Ok((k, j))) = w.next() else { panic!("tones start") };
+    assert_eq!((k, j.bytes(), w.held()), ("tones", 60, 60), "the latest asked for");
+    w.done(&"tones", j);
+    let Some(Ok((_, j))) = w.next() else { panic!("other starts") };
+    w.done(&"other", j);
+    // Grown past the room while it waited: refused when it would start.
+    let held = w.reserve(50).unwrap();
+    w.queue("tones", 40);
+    w.queue("tones", 51);
+    assert_eq!(w.next(), Some(Err("tones")), "refused at its latest size");
+    w.queue("tones", 30);
+    w.queue("tones", 10);
+    let Some(Ok((_, j))) = w.next() else { panic!("and smaller again: fits") };
+    assert_eq!(j.bytes(), 10);
+    w.done(&"tones", j);
+    w.release(held);
+    assert_eq!(w.held(), 0);
+}
