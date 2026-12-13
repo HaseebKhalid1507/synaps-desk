@@ -6348,11 +6348,11 @@ fn reduced_and_off_land_splits_closes_and_equalise_in_one_frame_with_nothing_arm
     // next frame: `apply_keys`).
     const OFF_DRAWS: (usize, usize, usize) = (2, 1, 1);
     // The top bar's clock off: its tick would be the first draw at rest,
-    // and an equalise's or a close's last frame (at Reduced) leaves the
-    // app's view notified in the draw, no draw asked for: on main too, the
-    // window's next draw, whatever draws it, renders the app once (a beat
-    // layer's notify shows it, the clock off). This case counts the move's
-    // own frames and paints, nothing else's.
+    // and a move of the panes leaves the app's view notified inside a draw,
+    // no draw asked for: on main too, the window's next draw, whatever draws
+    // it, renders the app once (a beat layer's notify shows it, the clock
+    // off). This case counts the move's own frames and paints, nothing
+    // else's; the next, the clock on, bounds that one frame.
     cx.update(|cx| cx.set_global(crate::clock_view::Setting(crate::clock::Mode::Off)));
     let (window, view, client, _a, _attaches, _events) = on_a(cx, "step6-levels", None);
     let _ = cx.update_window(window, |_, window, _| window.activate_window());
@@ -6449,6 +6449,91 @@ fn reduced_and_off_land_splits_closes_and_equalise_in_one_frame_with_nothing_arm
             assert_eq!(seen.borrow().len(), at_rest, "{l:?}, {what}: paints at rest: {:?}", &seen.borrow()[at_rest..]);
             assert!(!view.read_with(cx, |v, _| v.fx.pending().0), "{l:?}, {what}: a frame asked for at rest");
             view.update(cx, |v, _| v.on_draw = None);
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1, "{l:?}: one pane again");
+    }
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// [`reduced_and_off_land_splits_closes_and_equalise_in_one_frame_with_nothing_armed`]
+/// with the top bar's clock on, as by default (Shady #177 P2-3): a split,
+/// an equalise and a close at Reduced and at Off, each landed and at rest
+/// (the window's focus on its root, a Reduced fade's `quick` over, no
+/// frame asked for), then the clock's next four ticks, the first a whole
+/// second after its act's. Each tick draws the window once, the clock's
+/// render in it, and nothing of the app but once: a move of the panes
+/// leaves the app's view notified inside a draw, which asks for no frame
+/// (GPUI's invalidator then marks the view and wakes nothing), so the
+/// window's next draw, whatever draws it, renders the app; with the clock
+/// on, its first tick. On main too, the clock off: the case above sets it
+/// apart. Not a rail's fold, a key that does nothing, nor an app frame.
+/// Bounded: that one frame, none of its view panes rendered, then none.
+#[gpui_kit::test]
+fn after_a_split_equalise_and_close_the_clocks_ticks_draw_the_app_at_most_once(cx: &mut TestAppContext) {
+    use crate::palette::AppAct;
+    let (window, view, client, _a, _attaches, _events) = on_a(cx, "step6-clock", None);
+    let _ = cx.update_window(window, |_, window, _| window.activate_window());
+    let clock = crate::test_kit::clock_ui_tests::clock_of(cx, window);
+    let ticks = |cx: &mut TestAppContext| clock.read_with(cx, |c, _| c.ticks);
+    // On to the clock's next tick, timer by timer (`idle_step`): what that
+    // drew, the app's frames, its view panes' renders, the window's paints
+    // and the clock's renders.
+    let tick = |cx: &mut TestAppContext| {
+        let meters = |cx: &mut TestAppContext| {
+            let r = clock.read_with(cx, |c, _| c.renders);
+            view.read_with(cx, |v, _| [v.fx.frames(), v.fx.pane_renders.get(), v.fx.window_paints.get(), r])
+        };
+        let (t0, m0) = (ticks(cx), meters(cx));
+        let due = clock.read_with(cx, |c, _| c.due).expect("its timer") - cx.executor().now();
+        idle_step(cx, window, &view, due);
+        assert_eq!(ticks(cx), t0 + 1, "the clock's tick");
+        let m = meters(cx);
+        [m[0] - m0[0], m[1] - m0[1], m[2] - m0[2], m[3] - m0[3]]
+    };
+    for l in [crate::motion::Level::Reduced, crate::motion::Level::Off] {
+        level(cx, l);
+        type Step<'a> = (&'a str, Box<dyn Fn(&mut TestAppContext) + 'a>, Box<dyn Fn(&mut TestAppContext) + 'a>);
+        let steps: [Step; 3] = [
+            ("split", Box::new(|_: &mut TestAppContext| {}), Box::new(|cx: &mut TestAppContext| key(cx, window, "ctrl-\\"))),
+            (
+                "equalise",
+                Box::new(|cx: &mut TestAppContext| {
+                    view.update(cx, |v, cx| {
+                        if let crate::split::Node::Split { ratios, .. } = &mut v.panes.tree {
+                            *ratios = vec![0.3, 0.7];
+                        }
+                        v.panes.drawn = v.panes.tree.clone();
+                        cx.notify();
+                    });
+                    frame(cx, window);
+                    idle_step(cx, window, &view, Duration::from_millis(300));
+                }),
+                Box::new(|cx: &mut TestAppContext| {
+                    let _ = cx.update_window(window, |_, w, cx| view.update(cx, |v, cx| v.app_act(AppAct::Equalise, w, cx)));
+                    frame(cx, window);
+                }),
+            ),
+            ("close", Box::new(|_: &mut TestAppContext| {}), Box::new(|cx: &mut TestAppContext| press(cx, window, "ctrl-w"))),
+        ];
+        for (what, setup, act) in steps.iter() {
+            setup(cx);
+            // Its act just after a tick: landed and at rest before the next.
+            let _ = tick(cx);
+            let t0 = ticks(cx);
+            act(cx);
+            asked_frame(cx, window, &view);
+            let _ = cx.update_window(window, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx)));
+            idle_step(cx, window, &view, Duration::from_millis(300));
+            assert_eq!(ticks(cx), t0, "{l:?}, {what}: at rest before the clock's next tick");
+            assert!(!view.read_with(cx, |v, _| v.fx.pending().0), "{l:?}, {what}: a frame asked for at rest");
+            let seen: [[u64; 4]; 4] = std::array::from_fn(|_| tick(cx));
+            assert!(seen.iter().all(|s| (s[2], s[3]) == (1, 1)), "{l:?}, {what}: each tick, one paint, the clock drawn: {seen:?}");
+            assert_eq!(
+                (seen.map(|s| s[0]), seen.map(|s| s[1])),
+                ([1, 0, 0, 0], [0; 4]),
+                "{l:?}, {what}: the app's frames and its view panes' renders at the clock's ticks: the first renders the app once, then none"
+            );
         }
         assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1, "{l:?}: one pane again");
     }

@@ -2,12 +2,16 @@
 //! three modes and their timers, the window hidden and the bar too narrow,
 //! Settings' Clock row, and the at-rest carve-out: at rest the clock's
 //! one timer, once a second on the second, is the only thing that wakes
-//! the window, and its frame draws the clock alone.
+//! the window, and its frame draws the clock alone: told apart timer by
+//! timer, a live timer by the task it wakes, so another at the clock's
+//! own deadline is not the clock's.
 //!
 //! The clock reads a pinned wall time in tests ([`TEST_EPOCH_MS`],
 //! 17:43:07.250 UTC when the window opens) that moves with the executor's
 //! clock, the one its timer runs on.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, WindowVisibility, px, size};
@@ -18,7 +22,7 @@ use crate::app::AppView;
 use crate::clock::Mode;
 use crate::clock_view::{Clock, Setting, TEST_EPOCH_MS};
 
-fn clock_of(cx: &mut TestAppContext, w: AnyWindowHandle) -> Entity<Clock> {
+pub(crate) fn clock_of(cx: &mut TestAppContext, w: AnyWindowHandle) -> Entity<Clock> {
     cx.update_window(w, |root, _, cx| {
         let root = root.downcast::<gpui_kit::base::Root>().unwrap_or_else(|_| panic!("a Base root"));
         let shell = root.read(cx).view().clone().downcast::<crate::beat::Shell>().unwrap_or_else(|_| panic!("the app's shell"));
@@ -34,6 +38,26 @@ fn text(cx: &mut TestAppContext, clock: &Entity<Clock>) -> String {
 /// The clock's wall time now (its pinned source).
 fn wall(cx: &mut TestAppContext, clock: &Entity<Clock>) -> crate::clock::Wall {
     cx.update(|cx| clock.read(cx).source.wall(cx))
+}
+
+/// The clock's pinned time now, epoch ms.
+fn epoch(cx: &mut TestAppContext, clock: &Entity<Clock>) -> u64 {
+    cx.update(|cx| {
+        let (ms, at) = clock.read(cx).source.pinned.expect("a test's pinned time");
+        ms + (cx.background_executor().now() - at).as_millis() as u64
+    })
+}
+
+/// The executor's clock on `ms` (what is due on the way runs).
+fn on(cx: &mut TestAppContext, ms: u64) {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+/// The executor's clock on to the clock's pinned time `ms`, epoch ms.
+fn to(cx: &mut TestAppContext, clock: &Entity<Clock>, ms: u64) {
+    let now = epoch(cx, clock);
+    on(cx, ms - now);
 }
 
 fn set_mode(cx: &mut TestAppContext, m: Mode) {
@@ -88,19 +112,82 @@ fn delta(a: [u64; 7], b: [u64; 7]) -> [u64; 7] {
     std::array::from_fn(|i| b[i] - a[i])
 }
 
+/// One wake of the window: how far the executor went to it, the clock's
+/// wall time there, what drew ([`meters`]), the live timers that fired
+/// there, and whether it was the clock's own timer's deadline.
+#[derive(Debug)]
+struct Wake {
+    dt: Duration,
+    at: crate::clock::Wall,
+    d: [u64; 7],
+    fired: usize,
+    clocks: bool,
+}
+
+/// The tasks queued to run, foreground and background.
+fn queued(cx: &TestAppContext) -> usize {
+    let (fg, bg) = cx.dispatcher.scheduler().pending_task_counts();
+    fg + bg
+}
+
 /// The executor on to its next timer (the motion clock with it, as the
-/// kit's helpers move it), what that ran, run: how far it went, the
-/// clock's wall time there, and what drew.
-fn next_wake(cx: &mut TestAppContext, view: &Entity<AppView>, clock: &Entity<Clock>) -> Option<(Duration, crate::clock::Wall, [u64; 7])> {
+/// kit's helpers move it), what that ran, run. The timers fired are
+/// counted by what they wake: the scheduler's first step there drains
+/// every timer due and runs nothing, and each live one has queued the task
+/// that awaits it (GPUI's timer is a task of its own). A dropped timer,
+/// still in the test scheduler's queue until its time, wakes nothing.
+fn next_wake(cx: &mut TestAppContext, view: &Entity<AppView>, clock: &Entity<Clock>) -> Option<Wake> {
+    cx.run_until_parked();
     let m0 = meters(cx, view, clock);
+    let due = clock.read_with(cx, |c, _| c.due);
     let (t0, c0) = (cx.executor().now(), view.read_with(cx, |v, _| v.fx.clock()));
     if !cx.dispatcher.advance_clock_to_next_timer() {
         return None;
     }
-    let dt = cx.executor().now() - t0;
-    view.read_with(cx, |v, _| v.fx.set_clock(c0 + dt));
+    let now = cx.executor().now();
+    view.read_with(cx, |v, _| v.fx.set_clock(c0 + (now - t0)));
+    let q0 = queued(cx);
+    assert!(cx.dispatcher.tick(false), "the timers due, drained");
+    let fired = queued(cx) - q0;
     cx.run_until_parked();
-    Some((dt, wall(cx, clock), delta(m0, meters(cx, view, clock))))
+    Some(Wake { dt: now - t0, at: wall(cx, clock), d: delta(m0, meters(cx, view, clock)), fired, clocks: due == Some(now) })
+}
+
+/// The at-rest gate on one wake: one live timer fired, at its deadline
+/// the clock's own, and woke the clock; on a whole second, a second at
+/// most from the last; its frame the clock's alone (one window paint, the
+/// clock's render, nothing of the app or its panes). Else what is not.
+fn the_clocks_alone(w: &Wake) -> Result<(), String> {
+    if w.d[4] != 1 || w.at.ms != 0 || w.dt > Duration::from_secs(1) {
+        return Err(format!("not the clock's timer: {w:?}"));
+    }
+    if [w.d[0], w.d[1], w.d[3], w.d[5], w.d[6]] != [1, 0, 0, 1, 1] {
+        return Err(format!("not a clock-only frame: {w:?}"));
+    }
+    Ok(())
+}
+
+/// A timer not the clock's, in the app's view: due `after` from now, then
+/// `n - 1` more a second apart; each counts in `hits` and, `notify`,
+/// notifies the app.
+fn foreign(cx: &mut TestAppContext, view: &Entity<AppView>, after: Duration, n: usize, notify: bool) -> Rc<Cell<usize>> {
+    let hits = Rc::new(Cell::new(0));
+    let h = hits.clone();
+    view.update(cx, |_, cx| {
+        cx.spawn(async move |this, cx| {
+            for i in 0..n {
+                let d = if i == 0 { after } else { Duration::from_secs(1) };
+                cx.background_executor().timer(d).await;
+                h.set(h.get() + 1);
+                if notify {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            }
+        })
+        .detach();
+    });
+    cx.run_until_parked();
+    hits
 }
 
 /// The clock reads the time, HH:MM:SS by default, at the top bar's right
@@ -143,10 +230,10 @@ fn seconds_tick_on_the_second(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let t = text(cx, &clock);
     for i in 0..10 {
-        let (dt, at, d) = next_wake(cx, &view, &clock).expect("a timer");
-        assert_eq!(at.ms, 0, "tick {i}: on a whole second ({at:?})");
-        assert_eq!(dt, Duration::from_millis(if i == 0 { 1 } else { 1000 }), "tick {i}: {dt:?}");
-        assert_eq!(d[4], 1, "tick {i}: the clock's wake");
+        let w = next_wake(cx, &view, &clock).expect("a timer");
+        assert_eq!(w.at.ms, 0, "tick {i}: on a whole second ({w:?})");
+        assert_eq!(w.dt, Duration::from_millis(if i == 0 { 1 } else { 1000 }), "tick {i}: {w:?}");
+        assert_eq!((w.fired, w.clocks, w.d[4]), (1, true, 1), "tick {i}: the clock's wake");
     }
     assert_ne!(text(cx, &clock), t);
     let w1 = wall(cx, &clock);
@@ -173,16 +260,15 @@ fn the_three_modes_and_off_has_no_timer(cx: &mut TestAppContext) {
     assert_eq!(due.as_millis() as u32, 60_000 - at.s * 1000 - at.ms, "to the next whole minute from {at:?}");
     // The second's timer it dropped still sits in the test executor's
     // queue (a dropped timer is not taken out of it) until its time: it
-    // runs nothing.
-    let m0 = meters(cx, &view, &clock);
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    assert_eq!((delta(m0, meters(cx, &view, &clock))[4], text(cx, &clock).as_str()), (0, "17:43"), "no wake in the minute");
+    // fires nothing, runs nothing.
+    let dead = next_wake(cx, &view, &clock).expect("the dropped timer's place");
+    assert!(dead.dt < Duration::from_secs(1) && !dead.clocks, "the dropped second's: {dead:?}");
+    assert_eq!((dead.fired, dead.d, text(cx, &clock).as_str()), (0, [0; 7], "17:43"), "no wake in the minute");
     for i in 0..3 {
-        let (dt, at, d) = next_wake(cx, &view, &clock).expect("a timer");
-        assert_eq!((at.s, at.ms), (0, 0), "wake {i}: on a whole minute ({at:?})");
-        assert!(i == 0 || dt == Duration::from_secs(60), "wake {i}: a minute on: {dt:?}");
-        assert_eq!((d[4], d[1]), (1, 0), "wake {i}: the clock's, no app frame");
+        let w = next_wake(cx, &view, &clock).expect("a timer");
+        assert_eq!((w.at.s, w.at.ms), (0, 0), "wake {i}: on a whole minute ({w:?})");
+        assert!(i == 0 || w.dt == Duration::from_secs(60), "wake {i}: a minute on: {w:?}");
+        assert_eq!((w.fired, w.clocks, w.d[4], w.d[1]), (1, true, 1, 0), "wake {i}: the clock's, no app frame");
     }
     assert_eq!(text(cx, &clock), "17:46");
     // Off.
@@ -200,8 +286,8 @@ fn the_three_modes_and_off_has_no_timer(cx: &mut TestAppContext) {
     set_mode(cx, Mode::Seconds);
     settle(cx, w, 8);
     assert!(clock.read_with(cx, |c, _| c.ticking()), "on again: its timer");
-    let (_, at, d) = next_wake(cx, &view, &clock).expect("a timer");
-    assert_eq!((at.ms, d[4]), (0, 1), "on the second again");
+    let on = next_wake(cx, &view, &clock).expect("a timer");
+    assert_eq!((on.at.ms, on.fired, on.d[4]), (0, 1, 1), "on the second again");
     assert_eq!(f32::from(bounds(cx, w, "top-clock").expect("its place").size.width), eight);
 }
 
@@ -214,7 +300,7 @@ fn a_tick_draws_the_clock_alone(cx: &mut TestAppContext) {
     let (w, view, _events) = at_rest(cx, NARROW);
     let clock = clock_of(cx, w);
     for i in 0..5 {
-        let (_, _, d) = next_wake(cx, &view, &clock).expect("a timer");
+        let d = next_wake(cx, &view, &clock).expect("a timer").d;
         assert_eq!(
             [d[0], d[1], d[3], d[4], d[5], d[6]],
             [1, 0, 0, 1, 1, 1],
@@ -228,9 +314,10 @@ fn a_tick_draws_the_clock_alone(cx: &mut TestAppContext) {
     assert_eq!([d[0], d[1], d[4], d[5], d[6]], [1, 1, 0, 1, 0], "an app frame: the clock drawn in it, not its own");
 }
 
-/// Hidden (minimised, wholly covered), the window's clock has no timer
-/// and nothing of it wakes the window; shown again, it reads the time at
-/// once (ten seconds on) and ticks on the second again.
+/// Hidden (as GPUI reports it: minimised; wholly covered where the
+/// platform says so), the window's clock has no timer and nothing of it
+/// wakes the window; shown again, it reads the time at once (ten seconds
+/// on) and ticks on the second again.
 #[gpui_kit::test]
 fn a_hidden_window_runs_no_clock(cx: &mut TestAppContext) {
     let (w, view, _events) = at_rest(cx, NARROW);
@@ -250,8 +337,8 @@ fn a_hidden_window_runs_no_clock(cx: &mut TestAppContext) {
     assert_eq!(Some(text(cx, &clock)), crate::clock::text(Mode::Seconds, now), "shown: the time now, at once");
     assert_ne!(text(cx, &clock), before);
     assert!(clock.read_with(cx, |c, _| c.ticking()), "shown: its timer back");
-    let (_, at, d) = next_wake(cx, &view, &clock).expect("a timer");
-    assert_eq!((at.ms, d[4]), (0, 1), "on the second");
+    let w = next_wake(cx, &view, &clock).expect("a timer");
+    assert_eq!((w.at.ms, w.fired, w.d[4]), (0, 1, 1), "on the second");
 }
 
 /// A window too narrow for it drops the clock (`fit_top`'s order) and
@@ -283,35 +370,111 @@ fn a_bar_too_narrow_drops_the_clock_and_its_timer(cx: &mut TestAppContext) {
 
 /// The at-rest carve-out (the desk runs nothing at rest; the clock is the
 /// one exception): a window at rest, timer by timer for a minute, every
-/// wake is the clock's: on a whole second of its wall time, one clock
-/// wake and render, one window paint, nothing of the app or its panes.
-/// The control: any other timer in the same span (a 300 ms notify) is a
-/// wake this check tells apart, off the second and not the clock's.
+/// wake is the clock's own timer, alone ([`the_clocks_alone`]): one live
+/// timer fired, at the clock's deadline, a whole second; one clock wake
+/// and render, one window paint, nothing of the app or its panes.
+///
+/// The controls, each a timer not the clock's, told apart (Shady #177
+/// P2-2): one due at the clock's own deadline that only counts (its wake
+/// draws what the clock's alone would: one frame, the clock's), the same
+/// again each second for three, one there that notifies the app, and one
+/// 300 ms on.
 #[gpui_kit::test]
 fn nothing_but_the_clock_wakes_a_window_at_rest(cx: &mut TestAppContext) {
     let (w, view, _events) = at_rest(cx, NARROW);
     let clock = clock_of(cx, w);
-    let mut wakes = 0;
-    while wakes < 60 {
-        let (dt, at, d) = next_wake(cx, &view, &clock).expect("the clock's timer, at least");
-        assert!(at.ms == 0 && d[4] == 1, "wake {wakes} ({dt:?} on, at {at:?}) is not the clock's: {d:?}");
-        assert_eq!([d[0], d[1], d[3], d[5], d[6]], [1, 0, 0, 1, 1], "wake {wakes}: a clock-only frame: {d:?}");
-        assert!(dt <= Duration::from_secs(1), "wake {wakes}: {dt:?} apart");
-        wakes += 1;
+    for i in 0..60 {
+        let w = next_wake(cx, &view, &clock).expect("the clock's timer, at least");
+        assert_eq!(the_clocks_alone(&w), Ok(()), "wake {i}");
     }
-    // The control: another timer's wake is told apart.
-    view.update(cx, |_, cx| {
-        let timer = cx.background_executor().timer(Duration::from_millis(300));
-        cx.spawn(async move |this, cx| {
-            timer.await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-    });
+    let to_due = |cx: &mut TestAppContext| clock.read_with(cx, |c, _| c.due).expect("its timer") - cx.executor().now();
+    // At the clock's deadline, a timer that only counts.
+    let after = to_due(cx);
+    let hits = foreign(cx, &view, after, 1, false);
+    let w = next_wake(cx, &view, &clock).expect("the clock's deadline");
+    assert_eq!((w.dt, hits.get(), w.clocks), (after, 1, true), "the control fired at the clock's deadline: {w:?}");
+    assert_eq!([w.d[0], w.d[1], w.d[3], w.d[4], w.d[5], w.d[6]], [1, 0, 0, 1, 1, 1], "what drew is the clock's frame alone");
+    assert!(the_clocks_alone(&w).is_err_and(|e| e.starts_with("2 live timers")), "told apart: {w:?}");
+    assert_eq!(the_clocks_alone(&next_wake(cx, &view, &clock).expect("the clock's")), Ok(()), "then the clock's alone");
+    // The same, each second, three times.
+    let after = to_due(cx);
+    let hits = foreign(cx, &view, after, 3, false);
+    for i in 0..3 {
+        let w = next_wake(cx, &view, &clock).expect("the clock's deadline");
+        assert_eq!(hits.get(), i + 1, "{w:?}");
+        assert!(the_clocks_alone(&w).is_err_and(|e| e.starts_with("2 live timers")), "second {i}, told apart: {w:?}");
+    }
+    assert_eq!(the_clocks_alone(&next_wake(cx, &view, &clock).expect("the clock's")), Ok(()), "then the clock's alone");
+    // At the clock's deadline, a timer that notifies the app.
+    let after = to_due(cx);
+    let hits = foreign(cx, &view, after, 1, true);
+    let w = next_wake(cx, &view, &clock).expect("the clock's deadline");
+    assert_eq!((hits.get(), w.d[1], w.d[6]), (1, 1, 0), "the app drawn, not the clock alone: {w:?}");
+    assert!(the_clocks_alone(&w).is_err(), "told apart: {w:?}");
+    // 300 ms on: not the clock's deadline, nor its wake.
+    let hits = foreign(cx, &view, Duration::from_millis(300), 1, true);
+    let w = next_wake(cx, &view, &clock).expect("the control's timer");
+    assert_eq!((w.dt, w.at.ms, w.fired, w.clocks, w.d[4], hits.get()), (Duration::from_millis(300), 300, 1, false, 0, 1), "{w:?}");
+    assert!(the_clocks_alone(&w).is_err_and(|e| e.starts_with("not the clock's")), "told apart: {w:?}");
+}
+
+/// One reading of the time for both what the clock shows and when it
+/// next looks (Shady #177 P2-1). Two readings could fall either side of a
+/// boundary: the text from the first, and from the second (on the
+/// boundary: its unit shown already, as it reads) a whole unit's wait, so
+/// a minute or a second missed. The test executor's time never moves
+/// between two readings, so here they are scripted to: one a millisecond
+/// short of a boundary, the next on it. Every way the clock reads and
+/// arms: a tick (its timer a millisecond early), the window shown again,
+/// the bar's place back in sight, HH:MM picked; each reads the new unit
+/// just past the boundary, not a unit later.
+#[gpui_kit::test]
+fn one_reading_for_the_text_and_the_wait(cx: &mut TestAppContext) {
+    let (w, _view, _events) = at_rest(cx, NARROW);
+    let clock = clock_of(cx, w);
+    let script = |cx: &mut TestAppContext, b: u64| clock.update(cx, |c, _| c.script.extend([b - 1, b]));
+    // Each way: what it read just past the boundary, if not its new unit.
+    let misses = std::cell::RefCell::new(Vec::new());
+    let past = |cx: &mut TestAppContext, what: &str| {
+        on(cx, 2);
+        let (now, mode) = (wall(cx, &clock), cx.update(|cx| crate::clock_view::mode(cx)));
+        if Some(text(cx, &clock)) != crate::clock::text(mode, now) {
+            misses.borrow_mut().push(format!("{what}: {} at {now:?}", text(cx, &clock)));
+        }
+        assert!(clock.read_with(cx, |c, _| c.script.is_empty() && c.ticking()), "{what}: the readings read, ticking");
+    };
+    // A tick on the second that reads a millisecond short of it.
+    let due = clock.read_with(cx, |c, _| c.due).expect("its timer") - cx.executor().now();
+    let b = epoch(cx, &clock) + due.as_millis() as u64;
+    script(cx, b);
+    on(cx, due.as_millis() as u64);
+    past(cx, "a tick");
+    // Hidden, then shown again a millisecond short of a second.
+    VisualTestContext::from_window(w, cx).simulate_visibility_change(WindowVisibility::Hidden);
     cx.run_until_parked();
-    let (dt, at, d) = next_wake(cx, &view, &clock).expect("the control's timer");
-    assert_eq!((dt, at.ms, d[4]), (Duration::from_millis(300), 300, 0), "the control's wake: not the clock's");
-    assert_eq!((d[1], d[6]), (1, 0), "the control drew the app: a draw not the clock's");
+    let b = (epoch(cx, &clock) / 1000 + 3) * 1000;
+    to(cx, &clock, b - 1);
+    script(cx, b);
+    VisualTestContext::from_window(w, cx).simulate_visibility_change(WindowVisibility::Visible);
+    cx.run_until_parked();
+    past(cx, "shown again");
+    // Too narrow, then wide again a millisecond short of a second.
+    VisualTestContext::from_window(w, cx).simulate_resize(size(px(480.), px(900.)));
+    settle(cx, w, 8);
+    assert!(!clock.read_with(cx, |c, _| c.ticking()), "dropped");
+    let b = (epoch(cx, &clock) / 1000 + 3) * 1000;
+    to(cx, &clock, b - 1);
+    script(cx, b);
+    VisualTestContext::from_window(w, cx).simulate_resize(size(px(1440.), px(900.)));
+    settle(cx, w, 8);
+    past(cx, "back in sight");
+    // HH:MM picked a millisecond short of a minute.
+    let b = (epoch(cx, &clock) / 60_000 + 1) * 60_000;
+    to(cx, &clock, b - 1);
+    script(cx, b);
+    set_mode(cx, Mode::Minutes);
+    past(cx, "HH:MM picked");
+    assert!(misses.borrow().is_empty(), "a unit missed: {:?}", misses.borrow());
 }
 
 /// Settings › Look › Clock: off, HH:MM, HH:MM:SS, HH:MM:SS unless chosen

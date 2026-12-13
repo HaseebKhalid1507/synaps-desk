@@ -235,6 +235,11 @@ pub(crate) struct Clock {
     /// Tests: when its timer fires, on the executor's clock.
     #[cfg(test)]
     pub(crate) due: Option<std::time::Instant>,
+    /// Tests: what its next readings of the time are (epoch ms), before
+    /// its source's again: time that moves between two readings, as the
+    /// test executor's never does.
+    #[cfg(test)]
+    pub(crate) script: std::collections::VecDeque<u64>,
 }
 
 impl Clock {
@@ -257,14 +262,26 @@ impl Clock {
             renders: 0,
             #[cfg(test)]
             due: None,
+            #[cfg(test)]
+            script: Default::default(),
         };
         c.read(cx);
         c
     }
 
+    /// One reading of the wall time (a test's scripted one first).
+    fn now(&mut self, cx: &App) -> Wall {
+        #[cfg(test)]
+        if let Some(ms) = self.script.pop_front() {
+            return wall_at(self.source.zone, ms);
+        }
+        self.source.wall(cx)
+    }
+
     /// Reads the time now: whether its text changed.
     fn read(&mut self, cx: &App) -> bool {
-        let t: SharedString = clock::text(self.mode, self.source.wall(cx)).unwrap_or_default().into();
+        let now = self.now(cx);
+        let t: SharedString = clock::text(self.mode, now).unwrap_or_default().into();
         let changed = t != self.text;
         self.text = t;
         changed
@@ -280,7 +297,8 @@ impl Clock {
         if self.tick.is_some() || !self.runs() {
             return;
         }
-        let Some(wait) = clock::wait(self.mode, self.source.wall(cx)) else { return };
+        let now = self.now(cx);
+        let Some(wait) = clock::wait(self.mode, now) else { return };
         #[cfg(test)]
         {
             self.due = Some(cx.background_executor().now() + wait);

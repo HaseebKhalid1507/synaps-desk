@@ -31,7 +31,7 @@ mod caret_rest_ui_tests;
 #[path = "change_tests.rs"]
 mod change_tests;
 #[path = "clock_ui_tests.rs"]
-mod clock_ui_tests;
+pub(crate) mod clock_ui_tests;
 #[path = "drafts_edge_ui_tests.rs"]
 mod drafts_edge_ui_tests;
 #[path = "drafts_ui_tests.rs"]
