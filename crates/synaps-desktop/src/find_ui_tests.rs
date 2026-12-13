@@ -1809,3 +1809,177 @@ fn a_reveal_whose_match_a_landing_cut_scrolls_nothing(cx: &mut TestAppContext) {
     cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.find_step(false, window, cx))).expect("the window");
     assert_eq!(current(cx, &view), Some(a), "Enter goes on: round to A's first");
 }
+
+// ── Files P0: the render policy's rows (file-viewer DESIGN §7.2) ──────
+
+/// The quads painted inside row `id`'s markdown view in `wash`.
+fn washed(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, id: u64, wash: gpui_kit::Hsla) -> usize {
+    let b = view.read_with(cx, |v, cx| v.panes.cur.texts.borrow().view_of(id).map(|t| t.read(cx).bounds())).expect("its view");
+    let (top, bottom) = (f32::from(b.top()), f32::from(b.bottom()));
+    crate::beat::scene::quads(cx, w).into_iter().filter(|q| q.solid == Some(wash) && q.bounds[1] >= top && q.bounds[3] <= bottom).count()
+}
+
+/// A match in a markdown reply is lit in its view, through its plan (the
+/// allowlist rewrote its text): a wash behind its text, the current
+/// match's. Find closed, the wash goes.
+#[gpui_kit::test]
+fn a_markdown_match_is_lit_in_its_view(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    land(
+        cx,
+        w,
+        &view,
+        vec![json!({"role": "assistant", "content": [{"type": "text", "text": "a <b>bold</b> reply with the zebra marker"}]})],
+    );
+    play(cx, w, &view);
+    let id = id_of(cx, &view, "a <b>bold</b> reply");
+    let wash = view.read_with(cx, |_, cx| {
+        let p = crate::theme::palette(cx);
+        gpui_kit::Hsla { a: 0.55, ..p.acc }
+    });
+    assert_eq!(washed(cx, w, &view, id, wash), 0, "nothing lit");
+    press(cx, w, find_key());
+    query(cx, w, &view, "zebra marker");
+    assert_eq!(current(cx, &view), Some(id));
+    assert_eq!(washed(cx, w, &view, id, wash), 1, "the match lit");
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.find_close(window, cx))).expect("the window");
+    settle(cx, w, 8);
+    assert_eq!(washed(cx, w, &view, id, wash), 0, "find closed: unlit");
+}
+
+/// A markdown row the list scrolled past after find's step brought it in
+/// (above the view again, not laid out) has its view's parse of the match:
+/// it is brought in again at once, not waited on.
+#[gpui_kit::test]
+fn a_parsed_markdown_row_scrolled_past_is_brought_in_at_once(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let mut msgs = vec![json!({"role": "user", "content": "an old zebra note"})];
+    msgs.extend((0..40).map(|k| json!({"role": "assistant", "content": [{"type": "text", "text": format!("filler {k}")}]})));
+    land(cx, w, &view, msgs);
+    settle(cx, w, 8);
+    let id = id_of(cx, &view, "an old zebra");
+    press(cx, w, find_key());
+    view.update(cx, |v, _| v.panes.cur.search.held = true);
+    query(cx, w, &view, "zebra");
+    assert_eq!(current(cx, &view), Some(id));
+    assert!(on_screen(cx, &view, id), "brought in by the step");
+    let parsed = view.read_with(cx, |v, cx| {
+        v.panes.cur.texts.borrow().view_of(id).is_some_and(|t| t.read(cx).rendered_text().source().contains("zebra"))
+    });
+    assert!(parsed, "its view's parse has the match");
+    let last = view.read_with(cx, |v, _| v.panes.cur.disp.len() - 1);
+    scroll_into(cx, w, &view, last, 0.);
+    let ix = row_of(cx, &view, id);
+    assert!(view.read_with(cx, |v, _| v.panes.cur.list.bounds_for_item(ix).is_none()), "above the view, not laid out");
+    view.update(cx, |v, cx| {
+        v.panes.cur.search.held = false;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert!(on_screen(cx, &view, id), "brought in at once");
+}
+
+/// The same row, its text grown with a second match whose parse is still
+/// to land: stepped to that match, the row above the view, find waits
+/// for the parse (it has the first match, not this one): nothing
+/// scrolls. Once it lands, the row is brought in.
+#[gpui_kit::test]
+fn a_row_scrolled_past_waits_for_the_parse_of_its_match(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    land(
+        cx,
+        w,
+        &view,
+        (0..40).map(|k| json!({"role": "assistant", "content": [{"type": "text", "text": format!("filler {k}")}]})).collect(),
+    );
+    let id = stream(cx, w, &view, &tall(30, 0));
+    play(cx, w, &view);
+    press(cx, w, find_key());
+    query(cx, w, &view, "zebra marker");
+    assert_eq!(count(cx, &view), "1 of 1");
+    // The second match streamed in, searched; the row off screen (the list
+    // at its top), so its view still has the old parse.
+    scroll_into(cx, w, &view, 0, 0.);
+    heard(cx, w, &view, vec![llm(json!({"kind": "llm", "llm": "text", "text": "\n\nparagraph with the zebra marker"}))]);
+    wait(cx, w, &view, 400);
+    assert_eq!(total(cx, &view), 2, "the appended match found");
+    let parsed = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, cx| {
+            v.panes.cur.texts.borrow().view_of(id).map(|t| t.read(cx).rendered_text().source().matches("zebra").count())
+        })
+    };
+    assert_eq!(parsed(cx), Some(1), "its parse has the first match only");
+    // Stepped to the second, its reveal held: the step brings the row in
+    // and the frame draws it (its append's parse started, not run); then
+    // the list goes back to its top, the row far below it, not measured.
+    view.update(cx, |v, _| v.panes.cur.search.held = true);
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.find_step(false, window, cx))).expect("the window");
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    assert_eq!(parsed(cx), Some(1), "the append's parse to land");
+    let ix = row_of(cx, &view, id);
+    view.update(cx, |v, cx| {
+        v.panes.cur.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        v.panes.cur.list.remeasure_items(ix..ix + 1);
+        v.panes.cur.search.held = false;
+        cx.notify();
+    });
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    assert!(view.read_with(cx, |v, _| v.panes.cur.list.bounds_for_item(ix).is_none()), "not measured");
+    let at = top(cx, &view);
+    for _ in 0..4 {
+        cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+        assert_eq!(top(cx, &view), at, "nothing scrolls while its parse is pending");
+    }
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    wait(cx, w, &view, 300);
+    assert_eq!(parsed(cx), Some(2), "the parse landed");
+    assert!(on_screen(cx, &view, id), "brought in");
+}
+
+/// A long row drawn as text below the view, its match far down: find
+/// shows the match's line. Ignored: it fails (Files P0, for Shady). A
+/// text row not drawn has no line to read, and find shows its first line
+/// and is done, the match still below. Main's plain rows (`plain_rows`)
+/// do the same: [`a_match_deep_in_a_plain_row_below_is_shown`].
+#[gpui_kit::test]
+#[ignore = "fails: find shows a text row's first line, not its match (P0 review)"]
+fn a_match_in_a_reply_drawn_as_text_is_shown(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let mut text = vec![format!("{} deep", ">".repeat(200))];
+    text.push(tall(60, 50));
+    land(cx, w, &view, vec![json!({"role": "assistant", "content": [{"type": "text", "text": text.join("\n\n")}]})]);
+    play(cx, w, &view);
+    let id = id_of(cx, &view, ">>>>");
+    assert!(view.read_with(cx, |v, _| matches!(v.panes.cur.texts.borrow().plan_of(id), Some(crate::render_policy::Plan::Text(_)))));
+    deep_match_shown(cx, w, &view, id);
+}
+
+/// The same on main's own path: a reply drawn as plain text by the
+/// setting. Ignored: it fails as the above does.
+#[gpui_kit::test]
+#[ignore = "fails: find shows a text row's first line, not its match (P0 review)"]
+fn a_match_deep_in_a_plain_row_below_is_shown(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    view.update(cx, |v, cx| {
+        v.plain_rows = true;
+        cx.notify();
+    });
+    let (id, _) = tall_reply(cx, w, &view, 60, 50);
+    deep_match_shown(cx, w, &view, id);
+}
+
+/// Row `id` below the view (the list at its top): find's match in it,
+/// far down, is shown.
+fn deep_match_shown(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, id: u64) {
+    from_top(cx, w, view);
+    assert!(!on_screen(cx, view, id), "below the view");
+    press(cx, w, find_key());
+    query(cx, w, view, "zebra marker");
+    assert_eq!(current(cx, view), Some(id));
+    wait(cx, w, view, 300);
+    let (lo, hi) = viewport(cx, view);
+    let y = view.read_with(cx, |v, _| v.panes.cur.search.spot.get()).map(|(t, b)| (t + b) / 2.);
+    let y = y.expect("its line drawn");
+    assert!(lo <= y && y <= hi, "the match's line shown: {y} in {lo}..{hi}");
+}

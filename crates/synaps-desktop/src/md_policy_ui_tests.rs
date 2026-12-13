@@ -5,13 +5,17 @@
 //! row is plain text with a line saying why; Render again parses it; a
 //! link not opened says so, with Copy link; a `data:` image decodes into
 //! the store, an SVG or a bomb never draws; no HTTP client is installed.
+//! Also: a `<`-free view made with its text, and made again when it gains
+//! a `<`; a row waiting for its parse at its estimated height; a link
+//! answering the left button only; the refused link's line; a picture
+//! waking its window; a user message in the user style.
 
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 use serde_json::json;
 
 use super::answer_tests::{has, land, open, play};
 use super::keys_tests::at_rest;
-use super::settle;
+use super::{settle, wait};
 use crate::app::AppView;
 use crate::render_policy::{self, Plan, Why};
 use crate::turns::Kind;
@@ -217,6 +221,187 @@ fn data_images_decode_into_the_store_and_bombs_fail(cx: &mut TestAppContext) {
     assert_eq!(ok, (true, false), "the PNG is ready");
     assert_eq!(bomb, (false, true), "the bomb failed");
     assert_eq!(svg, (false, false), "the SVG never asked for");
+}
+
+/// A `<`-free source's view is made with its text (no layout of its own:
+/// it can hold no raw HTML). When its text gains a `<`, the view is made
+/// again with the desk's extensions, and the tag shows as written.
+#[gpui_kit::test]
+fn a_tagless_view_is_made_again_when_its_text_gains_a_tag(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    crate::wakes::start();
+    let id = reply(cx, w, &view, "plain words");
+    let notes = crate::wakes::take();
+    assert!(!notes.iter().any(|n| n.starts_with(&format!("markdown view {id} made"))), "made with its text: {notes:?}");
+    let entity = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id).map(|t| t.entity_id())).expect("its view")
+    };
+    let before = entity(cx);
+    let grown: gpui_kit::SharedString = "plain words <script>alert(1)</script>".into();
+    view.update(cx, |v, cx| {
+        let ix = v.panes.cur.disp.iter().position(|d| d.id == id && d.kind == Kind::Prose).expect("its row");
+        let item = v.panes.cur.disp[ix].item;
+        v.panes.cur.rows[item].text = grown.clone();
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert_ne!(entity(cx), before, "made again");
+    let notes = crate::wakes::take();
+    assert!(notes.iter().any(|n| n.starts_with(&format!("markdown view {id} made"))), "laid out on its own first: {notes:?}");
+    let (source, text) = drawn(cx, &view, id).expect("its view");
+    assert_eq!(source, grown.as_ref());
+    assert!(text.contains("<script>alert(1)</script>"), "{text:?}");
+}
+
+/// A row whose parse has not landed (its text over what is parsed in the
+/// frame) holds its text's estimated height, a line a source line at
+/// least, not its empty view's (a user message: its block is the row).
+#[gpui_kit::test]
+fn a_row_waiting_for_its_parse_holds_its_estimated_height(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let text = (0..240).map(|k| format!("paragraph {k} of the tall message")).collect::<Vec<_>>().join("\n\n");
+    assert!(text.len() > 4096, "parsed off the frame");
+    land(cx, w, &view, vec![json!({"role": "user", "content": text.clone()})]);
+    play(cx, w, &view);
+    let id = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().last().expect("an item").id);
+    // Its view gone, as a row far off screen's goes: made again as it is
+    // drawn, its parse pending (nothing run after the frame).
+    view.update(cx, |v, cx| {
+        v.panes.cur.texts.borrow_mut().clear();
+        cx.notify();
+    });
+    frame(cx, w);
+    let (pending, line) = view.read_with(cx, |v, cx| {
+        let pending = v.panes.cur.texts.borrow().view_of(id).is_some_and(|t| t.read(cx).rendered_text().source().is_empty());
+        (pending, crate::theme::metrics(cx).body_line)
+    });
+    assert!(pending, "its parse pending");
+    let block = VisualTestContext::from_window(w, cx).debug_bounds(String::leak(format!("user-block {id}"))).expect("its block");
+    let (h, lines) = (f32::from(block.size.height), text.lines().count() as f32);
+    assert!(h >= lines * line, "its estimate: {h} for {lines} lines of {line}");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let (source, _) = drawn(cx, &view, id).expect("its view");
+    assert_eq!(source, text, "landed");
+}
+
+/// A link in a reply answers the left button only: a refused one's line
+/// comes on a left click, never on a right or middle one.
+#[gpui_kit::test]
+fn a_link_answers_the_left_button_only(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let url = "file:///etc/passwd";
+    let id = reply(cx, w, &view, &format!("[{}]({url})", "a".repeat(40)));
+    let (b, line) = view
+        .read_with(cx, |v, cx| v.panes.cur.texts.borrow().view_of(id).map(|t| (t.read(cx).bounds(), crate::theme::metrics(cx).body_line)))
+        .expect("its view");
+    let at = point(b.left() + px(20.), b.top() + px(line / 2.));
+    let refused = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.link_refused.clone());
+    for button in [MouseButton::Right, MouseButton::Middle] {
+        let mut vcx = VisualTestContext::from_window(w, cx);
+        vcx.simulate_mouse_move(at, None, Modifiers::none());
+        vcx.simulate_mouse_down(at, button, Modifiers::none());
+        vcx.simulate_mouse_up(at, button, Modifiers::none());
+        cx.run_until_parked();
+        settle(cx, w, 8);
+        assert_eq!(refused(cx), None, "{button:?}");
+    }
+    let mut vcx = VisualTestContext::from_window(w, cx);
+    vcx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(refused(cx).as_deref(), Some(url), "the left button");
+}
+
+/// The refused link's line shows the URL as written, its controls
+/// dropped, an ellipsis when anything was: what it shows is that long
+/// (the Copy link button after it moves by as many characters).
+#[gpui_kit::test]
+fn a_refused_links_line_shows_what_it_dropped(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let mut at = |url: &str| -> f32 {
+        view.update(cx, |v, cx| {
+            v.link_refused = Some(url.into());
+            cx.notify();
+        });
+        settle(cx, w, 8);
+        let mut vcx = VisualTestContext::from_window(w, cx);
+        let line = vcx.debug_bounds("link-refused").expect("the line");
+        let copy = vcx.debug_bounds("link-refused-copy").expect("Copy link");
+        f32::from(copy.left() - line.left())
+    };
+    let (six, ten, control) = (at("x:aaaa"), at("x:aaaaaaaa"), at("x:aaaa\u{7}"));
+    let ch = (ten - six) / 4.;
+    assert!(ch > 1., "a character a character: {six} {ten}");
+    // Laid out to whole pixels: within half a character.
+    assert!((control - (six + ch)).abs() < ch / 2., "the control dropped, an ellipsis for it: {six} {control}, {ch} a character");
+}
+
+/// A picture drawn in a still window wakes it: the frame it draws asks
+/// the window's store, which decodes it.
+#[gpui_kit::test]
+fn a_picture_drawn_wakes_its_window(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    // Past the caret's blink: still.
+    for _ in 0..30 {
+        wait(cx, w, &view, 500);
+    }
+    let f0 = view.read_with(cx, |v, _| v.fx.frames());
+    wait(cx, w, &view, 500);
+    assert_eq!(view.read_with(cx, |v, _| v.fx.frames()), f0, "still");
+    let png = {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 128, 255, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).expect("a png");
+        out.into_inner()
+    };
+    let data = crate::images::b64_encode(&png);
+    let hash = synaps_client::transcript::image_hash(&data);
+    let uri = gpui_kit::SharedUri::from(format!("data:image/png;base64,{data}"));
+    // As a view's resolver asks, laid out.
+    view.read_with(cx, |v, _| {
+        let _ = v.pictures.resolve(&uri);
+    });
+    settle(cx, w, 8);
+    assert!(view.read_with(cx, |v, _| v.fx.frames()) > f0, "woken");
+    for _ in 0..4 {
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    }
+    let held = view.update(cx, |v, _| v.images.borrow_mut().thumb(hash, render_policy::PICTURE_BOX).0.is_some());
+    assert!(held, "asked for and decoded");
+}
+
+/// A user message's Markdown is drawn in the user surface's style, a
+/// reply's in the transcript's: each's struck text has its line in its
+/// style's text colour.
+#[gpui_kit::test]
+fn a_user_messages_markdown_has_the_user_style(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    land(cx, w, &view, vec![json!({"role": "user", "content": "some ~~struck~~ words"})]);
+    play(cx, w, &view);
+    let user = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().last().expect("an item").id);
+    let reply = reply(cx, w, &view, "more ~~struck~~ words");
+    settle(cx, w, 8);
+    let p = view.read_with(cx, |_, cx| crate::theme::palette(cx));
+    assert_ne!(p.ink, p.prose, "the two text colours differ");
+    // The lines (underlines, strikethroughs) painted inside row `id`'s view.
+    let lines = |cx: &mut TestAppContext, id: u64| {
+        let b = view.read_with(cx, |v, cx| v.panes.cur.texts.borrow().view_of(id).map(|t| t.read(cx).bounds())).expect("its view");
+        cx.update_window(w, |_, window, _| {
+            let s = window.scale_factor();
+            let (top, bottom) = (f32::from(b.top()), f32::from(b.bottom()));
+            window
+                .painted_underlines()
+                .into_iter()
+                .filter(|u| (top..=bottom).contains(&(u.bounds.origin.y.0 / s)))
+                .map(|u| u.color)
+                .collect::<Vec<_>>()
+        })
+        .expect("the window")
+    };
+    assert_eq!(lines(cx, user), [p.ink], "the user's");
+    assert_eq!(lines(cx, reply), [p.prose], "the reply's");
 }
 
 /// No network: the desk installs no HTTP client, so GPUI's
