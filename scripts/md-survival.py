@@ -21,7 +21,8 @@ the kit makes of a piece rendered (an append, from its document's last
 block) run through the kit on the smallest stack; a clean exit is
 required. And the plan's time a streamed piece (the UI thread's share:
 the allowlist, and each parse the kit will make measured) on a long
-generated reply, 256 KiB and 1 MiB: p50, p99 and max, reported.
+generated reply, 256 KiB and 1 MiB, and on the worst shapes the caps let
+through: p50, p99 and max, reported.
 
 Then each shape's limit: the deepest tree it parses into with no pre-pass
 on the smallest stack (bisected, `--raw`), in tree levels as the binary
@@ -127,13 +128,32 @@ def reply(size):
     return "".join(parts)[:size]
 
 
+def tagged(size):
+    """A long reply with a `<b>...</b>` in each paragraph: each pair's
+    closer rewrites bytes the view was handed, so the next source is not an
+    append and is planned whole."""
+    out = reply(size * 2).replace("keeps **every** caller", "keeps <b>every</b> caller")
+    return out[:size]
+
+
 def timing(binary):
+    """The plan's time a streamed piece: a long reply; the worst the caps
+    let through (Shady's #176 review, round 3, P2-R3-1): a paragraph of
+    close-only emphasis runs at the node cap, a tag pair per paragraph;
+    and a reply handed whole, one piece."""
+    shapes = [
+        ("a 256 KiB reply", reply(256 << 10), 48),
+        ("a 1024 KiB reply", reply(1 << 20), 256),
+        ("close-only runs, 24,999 (75 KB, one paragraph)", "a* " * 24_999, 256),
+        ("a 256 KiB reply, a <b> pair a paragraph", tagged(256 << 10), 48),
+        ("a 256 KiB reply, whole", reply(256 << 10), 256 << 10),
+    ]
     with tempfile.TemporaryDirectory() as d:
-        for size, n in [(256 << 10, 48), (1 << 20, 256)]:
-            f = Path(d) / f"reply-{size}.md"
-            f.write_text(reply(size), newline="")
+        for k, (name, text, n) in enumerate(shapes):
+            f = Path(d) / f"timing-{k}.md"
+            f.write_text(text, newline="")
             code, out, err = run(binary, f, d, stream=n)
-            print(f"a {size >> 10} KiB reply, {n} bytes a piece: {out if code == 0 else f'exit {code} {err[-300:]}'}")
+            print(f"{name}, {n} bytes a piece: {out if code == 0 else f'exit {code} {err[-300:]}'}", flush=True)
             if code != 0:
                 return False
     return True
