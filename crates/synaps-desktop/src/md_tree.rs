@@ -237,15 +237,18 @@ impl Stream {
         Ok(Stream { states, whole: false })
     }
 
-    /// A view handed `source`, having been handed `prev` (its source and
-    /// what it made of it), or none: what it makes of it, each parse it
-    /// makes measured. The same text is nothing; one that extends its own
-    /// an append ([`appends`]); any other, whole.
-    pub fn hand(prev: Option<(&str, &Stream)>, source: &str) -> Result<Stream, Refusal> {
+    /// A view handed `source`, having been handed `prev` (the source it
+    /// was handed and what it made of it), or none: what it makes of it,
+    /// each parse it makes measured on `measured` (`source` with its lone
+    /// CRs made line endings, [`normalize`]: the same bytes but those, the
+    /// same tree). The same text is nothing; one that extends its own an
+    /// append ([`appends`]); any other, whole. Whether it appends is the
+    /// view's call on what it is handed, so it is made on `source`.
+    pub fn hand(prev: Option<(&str, &Stream)>, source: &str, measured: &str) -> Result<Stream, Refusal> {
         match prev {
             Some((old, s)) if old == source => Ok(s.clone()),
-            Some((old, s)) if appends(old, source) => s.append(old.len(), source),
-            _ => check(source).map(|(_, blocks)| Stream::whole(blocks)),
+            Some((old, s)) if appends(old, source) => s.append(old.len(), measured),
+            _ => check(measured).map(|(_, blocks)| Stream::whole(blocks)),
         }
     }
 

@@ -140,12 +140,15 @@ pub(crate) fn plan_stream(text: &str, safe: bool, fed: Option<Fed<'_>>) -> (Plan
     if safe {
         return (Plan::Text(Why::Safe), None);
     }
-    let text = md_tree::normalize(text);
-    let rw = md_prepass::rewrite(&text);
-    let source = rw.as_ref().map_or(&*text, |r| r.text.as_str());
+    let normal = md_tree::normalize(text);
+    let rw = md_prepass::rewrite(&normal);
+    let measured = rw.as_ref().map_or(&*normal, |r| r.text.as_str());
+    // What the view is handed ([`Plan::source`]): the text as written, or
+    // its rewrite.
+    let source = rw.as_ref().map_or(text, |r| r.text.as_str());
     // A tagless view handed a `<` is made again: handed it whole.
     let fed = fed.filter(|f| !f.tagless || tagless(source)).map(|f| (f.source, f.stream));
-    match md_tree::Stream::hand(fed, source) {
+    match md_tree::Stream::hand(fed, source, measured) {
         Ok(s) => (Plan::Render(rw.map(Arc::new)), Some(s)),
         Err(e) => (Plan::Text(Why::Complex(e)), None),
     }

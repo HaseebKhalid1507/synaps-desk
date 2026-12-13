@@ -897,9 +897,9 @@ fn a_view_appends_only_a_text_that_extends_its_own() {
     }
     let st = md_tree::Stream::whole(md_tree::parse("a\n\nb").1);
     let more = st.append(4, "a\n\nb c").expect("shallow");
-    assert_eq!(md_tree::Stream::hand(Some(("a\n\nb c", &more)), "a\n\nb c"), Ok(more.clone()), "the same text");
-    assert_eq!(md_tree::Stream::hand(Some(("a\n\nb", &st)), "x y z w").map(|s| s.from()), Ok(vec![Some(0)]), "another, whole");
-    assert_eq!(md_tree::Stream::hand(Some(("a\n\nb", &st)), "a\n\nb c").map(|s| s.from()), Ok(vec![Some(3)]), "more, appended");
+    assert_eq!(md_tree::Stream::hand(Some(("a\n\nb c", &more)), "a\n\nb c", "a\n\nb c"), Ok(more.clone()), "the same text");
+    assert_eq!(md_tree::Stream::hand(Some(("a\n\nb", &st)), "x y z w", "x y z w").map(|s| s.from()), Ok(vec![Some(0)]), "another, whole");
+    assert_eq!(md_tree::Stream::hand(Some(("a\n\nb", &st)), "a\n\nb c", "a\n\nb c").map(|s| s.from()), Ok(vec![Some(3)]), "more, appended");
 }
 
 /// A view made tagless (the kit's defaults) and handed a `<` is made
