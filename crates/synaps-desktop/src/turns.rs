@@ -4469,23 +4469,39 @@ mod tests {
         ));
     }
 
-    /// A row an append made text (the kit's parse of it over a cap) stays
-    /// text while it streams on; made again (a new transcript, or its view
-    /// let go), it is planned whole.
+    /// A row a cap made text (an append's parse, or the whole text's) stays
+    /// text while it streams on, not planned again each piece (Shady's
+    /// review of #176, round 3, P2-R3-1: past the node cap, each piece was
+    /// scanned whole); made again (a new transcript, or its view let go),
+    /// it is planned whole.
     #[test]
-    fn a_row_its_append_made_text_stays_text_while_it_streams() {
-        let mut rows = Views::default();
+    fn a_row_a_cap_made_text_stays_text_while_it_streams() {
         let idle = |_: &MdRow, _: usize| false;
-        let a = SharedString::from("a *b*");
-        let refused = Plan::Text(render_policy::Why::Complex(Refusal::Streamed { depth: 99, nodes: 9 }));
-        rows.put(1, a.clone(), MdRow { plan: refused.clone(), view: None, tagless: false, stream: None }, Instant::now());
-        let grown = SharedString::from("a *b* and c");
-        assert_eq!(rows.plan(1, &grown, false, idle), (Keep::Append, refused.clone(), None, false));
-        assert_eq!(rows.plan_of(1), Some(&refused));
-        assert_eq!(rows.kept().find(|&(id, _)| id == 1).map(|(_, t)| t.clone()), Some(grown));
-        // Another text: planned whole.
-        let other = SharedString::from("another");
-        assert!(matches!(rows.plan(1, &other, false, idle), (Keep::Fresh, Plan::Render(None), Some(_), true)));
+        for why in [
+            Refusal::Streamed { depth: 99, nodes: 9 },
+            Refusal::Nodes(60_000),
+            Refusal::Walk(5_000_000),
+            Refusal::Deep { depth: 99, bound: 99 },
+            Refusal::Tree { depth: 99, nodes: 9 },
+            Refusal::Large(2 << 20),
+        ] {
+            let mut rows = Views::default();
+            let a = SharedString::from("a *b*");
+            let refused = Plan::Text(render_policy::Why::Complex(why));
+            rows.put(1, a.clone(), MdRow { plan: refused.clone(), view: None, tagless: false, stream: None }, Instant::now());
+            let grown = SharedString::from("a *b* and c");
+            assert_eq!(rows.plan(1, &grown, false, idle), (Keep::Append, refused.clone(), None, false), "{why:?}");
+            assert_eq!(rows.plan_of(1), Some(&refused));
+            assert_eq!(rows.kept().find(|&(id, _)| id == 1).map(|(_, t)| t.clone()), Some(grown));
+            // Another text: planned whole.
+            let other = SharedString::from("another");
+            assert!(matches!(rows.plan(1, &other, false, idle), (Keep::Fresh, Plan::Render(None), Some(_), true)));
+        }
+        // Safe mode's text is not a cap's: planned again.
+        let mut rows = Views::default();
+        let safe = Plan::Text(render_policy::Why::Safe);
+        rows.put(1, "a".into(), MdRow { plan: safe, view: None, tagless: false, stream: None }, Instant::now());
+        assert!(matches!(rows.plan(1, &"a b".into(), false, idle), (Keep::Append, Plan::Render(None), Some(_), true)));
     }
 
     /// A row is Markdown if a user's, or the agent's prose unless rows are
