@@ -802,3 +802,29 @@ fn only_toned_runs_are_coloured() {
     let toned: Vec<(Range<usize>, Tone)> = d.toned().cloned().collect();
     assert_eq!(toned, [(0..3, Tone::Keyword), (5..8, Tone::Control)]);
 }
+
+/// `drawn_cols`, exactly (mutants on #178 round 2): a line of exactly
+/// `LINE_DRAW_MAX` bytes has no `…+N`; past it, N's digits are the bytes
+/// left; a wide char's line past the cap counts what's drawn then `…+N`;
+/// a tab after an ASCII char or a control goes to its stop from the column
+/// it's at, and the next tab from there.
+#[test]
+fn drawn_cols_counts_exactly() {
+    assert_eq!(drawn_cols(&"y".repeat(LINE_DRAW_MAX)), LINE_DRAW_MAX, "at the cap: nothing more");
+    // `…` two columns, `+` one, then N's digits.
+    assert_eq!(drawn_cols(&"y".repeat(LINE_DRAW_MAX + 5)), LINE_DRAW_MAX + 3 + 1, "+5");
+    assert_eq!(drawn_cols(&"y".repeat(LINE_DRAW_MAX + 12_345)), LINE_DRAW_MAX + 3 + "12,345".len());
+    // Wide chars past the cap: two columns each drawn, N's digits the
+    // bytes left's (14: at least the chars left, `…+7` as drawn).
+    let wide = "é".repeat(LINE_DRAW_MAX + 7);
+    assert_eq!(drawn_cols(&wide), 2 * LINE_DRAW_MAX + 3 + "14".len());
+    assert_eq!(styled(&wide, &[]).text, format!("{}…+7", "é".repeat(LINE_DRAW_MAX)));
+    // Tabs from the column they're at.
+    assert_eq!(drawn_cols("a\t\tx"), 4 + 4 + 1);
+    assert_eq!(drawn_cols("é\t\tx"), 2 + 3 + 4 + 1);
+    assert_eq!(drawn_cols("\u{1}\tx"), 2 + 3 + 1, "a control's label is a column");
+    for line in ["a\t\tx", "é\t\tx", "\u{1}\tx"] {
+        let d = styled(line, &[]);
+        assert_eq!(d.text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>(), drawn_cols(line), "{line:?}");
+    }
+}
