@@ -1,0 +1,392 @@
+//! File tabs in the window ([`crate::fileview`], DESIGN §5, §6, §7.1): a
+//! file tool row's target opens its file in the file tab, a middle or
+//! Ctrl/Cmd click in a tab of its own, and the rest of the row still
+//! folds (D6); FILES' rows open theirs; a file tab splits, drags to
+//! another pane and survives tab switches, its lines drawn with their true
+//! numbers and gaps, highlighted off the UI thread once and then nothing
+//! at rest; whole lines are selected from the gutter and copied; Raw shows
+//! the text as it came.
+//!
+//! The demo's [`SID`] session: a range read of `token_store.rs` (lines
+//! 41–50 of 213), an edit of it, an edit of `session.rs` (never read) and
+//! a write of `tests/refresh_race.rs` (14 lines).
+
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    TestAppContext, VisualTestContext, point, px,
+};
+
+use super::answer_tests::play;
+use super::images_ui_tests::{bounds, open, split};
+use super::settle;
+use crate::app::AppView;
+use crate::demo::{CWD, SID};
+use crate::tabs::{FileMode, Kind};
+
+type Window = (AnyWindowHandle, Entity<AppView>, async_channel::Receiver<synaps_client::Event>);
+
+const READ: &str = "toolu_d1";
+const EDIT: &str = "toolu_d3";
+const WRITE: &str = "toolu_d4";
+
+fn path(f: &str) -> String {
+    format!("{CWD}/{f}")
+}
+
+fn at(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) -> Point<Pixels> {
+    bounds(cx, w, sel.into()).unwrap_or_else(|| panic!("{sel} drawn")).center()
+}
+
+fn press(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str, button: MouseButton, modifiers: Modifiers) {
+    let position = at(cx, w, sel);
+    let mut vcx = VisualTestContext::from_window(w, cx);
+    vcx.simulate_event(MouseMoveEvent { position, pressed_button: None, modifiers });
+    vcx.simulate_event(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false });
+    vcx.simulate_event(MouseUpEvent { button, position, modifiers, click_count: 1 });
+    vcx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+/// The row of call `call`.
+fn row(cx: &mut TestAppContext, view: &Entity<AppView>, call: &str) -> u64 {
+    view.read_with(cx, |v, _| {
+        v.model.lives[v.panes.cur.live]
+            .transcript
+            .items()
+            .iter()
+            .find(|i| i.tool.as_ref().is_some_and(|t| t.tool_id == call))
+            .map(|i| i.id)
+            .expect("the call")
+    })
+}
+
+/// Every pane's file tabs: the path as spelled, and whether it's a tab of
+/// its own; the focused pane's first.
+fn files(cx: &mut TestAppContext, view: &Entity<AppView>) -> Vec<(String, bool)> {
+    view.read_with(cx, |v, _| {
+        let cur = v.panes.cur.id;
+        let mut out: Vec<(String, bool)> =
+            v.model.tabs.iter().filter_map(|t| t.file.as_ref()).map(|f| (f.raw.to_string(), f.own)).collect();
+        for p in v.panes.iter().filter(|p| p.id != cur) {
+            out.extend(p.parked.tabs.iter().filter_map(|t| t.file.as_ref()).map(|f| (f.raw.to_string(), f.own)));
+        }
+        out
+    })
+}
+
+/// The session's tab on screen again.
+fn back(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session && t.session.as_deref() == Some(SID)).unwrap();
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+/// The file tab on screen: its id, and its file's path.
+fn shown(cx: &mut TestAppContext, view: &Entity<AppView>) -> Option<(u64, String)> {
+    view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| Some((t.id, t.file.as_ref()?.raw.to_string()))))
+}
+
+/// Until no highlighting job is queued or running.
+fn highlighted(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    for _ in 0..40 {
+        cx.run_until_parked();
+        settle(cx, w, 8);
+        let busy = view.read_with(cx, |v, _| {
+            let work = &v.model.open_files.wire.work;
+            work.queued() + usize::from(work.running().is_some())
+        });
+        if busy == 0 {
+            return;
+        }
+    }
+    panic!("highlighting still under way");
+}
+
+fn demo(cx: &mut TestAppContext) -> Window {
+    open(cx, SID, 2400.)
+}
+
+/// D6: the target opens its file and the row doesn't fold; the rest of
+/// the row folds as it did.
+#[gpui_kit::test]
+fn a_click_on_a_rows_path_opens_the_file_tab_and_the_row_still_folds(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let id = row(cx, &view, WRITE);
+    let chose = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panes.cur.toggled.chose(id));
+    let before = chose(cx);
+    press(cx, w, &format!("tool-file-link {id}"), MouseButton::Left, Modifiers::default());
+    assert_eq!(files(cx, &view), [(path("crates/relay/tests/refresh_race.rs"), false)]);
+    assert_eq!(view.read_with(cx, |v, _| v.model.tabs.view()), Some(Kind::File), "on screen");
+    assert_eq!(view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.label.clone())).as_deref(), Some("refresh_race.rs"));
+    let (tab, _) = shown(cx, &view).unwrap();
+    assert!(bounds(cx, w, format!("file-tab {tab}")).is_some());
+    for sel in ["file-caption", "file-name", "file-says", "file-line 1", "file-line 14", "file-mode Source", "file-mode Raw"] {
+        assert!(bounds(cx, w, sel.into()).is_some(), "{sel} drawn");
+    }
+    assert!(bounds(cx, w, "file-line 15".into()).is_none(), "14 lines");
+    // Its caption: what it is, never "on disk".
+    let says = view.update(cx, |v, _| {
+        let f = v.model.tabs.visible().and_then(|t| t.file.clone()).unwrap();
+        let look = v.model.open_files.look(tab, &f, true);
+        crate::wirefiles::caption(look.version.as_ref().unwrap(), &|_| Some("14:00".into()))
+    });
+    assert_eq!(says, "write payload · reported successful · 14:00");
+    back(cx, w, &view);
+    assert_eq!(chose(cx), before, "the link's click never folds its row");
+    press(cx, w, &format!("tool-status {id}"), MouseButton::Left, Modifiers::default());
+    assert_ne!(chose(cx), before, "the rest of the row still folds");
+    assert_eq!(files(cx, &view).len(), 1, "and opens nothing");
+}
+
+/// A left click reuses the file tab; a middle click and a Ctrl/Cmd click
+/// open tabs of their own; the same file is focused, never opened twice.
+#[gpui_kit::test]
+fn middle_and_ctrl_clicks_open_tabs_of_their_own(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let (read, edit, write) = (row(cx, &view, READ), row(cx, &view, EDIT), row(cx, &view, WRITE));
+    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    back(cx, w, &view);
+    press(cx, w, &format!("tool-file-link {edit}"), MouseButton::Left, Modifiers::default());
+    assert_eq!(files(cx, &view), [(path("crates/relay/src/session.rs"), false)], "the same tab, another file");
+    back(cx, w, &view);
+    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Middle, Modifiers::default());
+    back(cx, w, &view);
+    let ctrl = cx.update(|cx| Modifiers::secondary_key(cx));
+    press(cx, w, &format!("tool-file-link {read}"), MouseButton::Left, ctrl);
+    assert_eq!(
+        files(cx, &view),
+        [
+            (path("crates/relay/src/session.rs"), false),
+            (path("crates/relay/tests/refresh_race.rs"), true),
+            (path("crates/relay/src/token_store.rs"), true)
+        ]
+    );
+    assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/src/token_store.rs")));
+    back(cx, w, &view);
+    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Middle, Modifiers::default());
+    assert_eq!(files(cx, &view).len(), 3, "its own tab, focused");
+    assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/tests/refresh_race.rs")));
+    // Never saved, never reopened: closed, they're gone.
+    view.update(cx, |v, cx| {
+        loop {
+            let Some(ix) = v.model.tabs.iter().position(|t| t.kind == Kind::File) else { break };
+            v.close_tab(ix);
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert!(files(cx, &view).is_empty());
+    assert!(view.read_with(cx, |v, _| v.model.tabs.saved().sessions.contains(&SID.to_string())));
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.holds()), 0, "nothing held for a closed tab");
+}
+
+/// A read's lines are drawn with their numbers in the file, its gaps as
+/// rows; Raw shows the result as it came; the gutter selects whole lines
+/// and Ctrl/Cmd+C copies them.
+#[gpui_kit::test]
+fn a_reads_lines_have_their_numbers_and_gaps_and_copy_whole(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let read = row(cx, &view, READ);
+    press(cx, w, &format!("tool-file-link {read}"), MouseButton::Left, Modifiers::default());
+    for sel in ["file-gap 1", "file-line 41", "file-line 50", "file-gap 51"] {
+        assert!(bounds(cx, w, sel.into()).is_some(), "{sel} drawn");
+    }
+    assert!(bounds(cx, w, "file-line 40".into()).is_none() && bounds(cx, w, "file-line 1".into()).is_none());
+    // Its honest lines: the edit after it made it an older snapshot, and
+    // what it didn't read is said.
+    assert!(bounds(cx, w, "file-note 0".into()).is_some() && bounds(cx, w, "file-note 1".into()).is_some());
+    press(cx, w, "file-gutter 42", MouseButton::Left, Modifiers::default());
+    press(cx, w, "file-gutter 44", MouseButton::Left, Modifiers { shift: true, ..Default::default() });
+    let (tab, _) = shown(cx, &view).unwrap();
+    let sel = view.read_with(cx, |v, _| v.model.tabs.iter().find(|t| t.id == tab).and_then(|t| t.file.as_ref()?.sel));
+    assert_eq!(sel, Some((42, 44)));
+    // The window's surface has the keys (as once the composer left the tree).
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
+    cx.run_until_parked();
+    VisualTestContext::from_window(w, cx).simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" });
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some("    inner: Mutex<Inner>,\n    rotation: Mutex<()>,\n}"));
+    // Raw: the result as the wire carried it, numbers and trailer too.
+    press(cx, w, "file-mode Raw", MouseButton::Left, Modifiers::default());
+    let mode = view.read_with(cx, |v, _| v.model.tabs.iter().find(|t| t.id == tab).and_then(|t| Some(t.file.as_ref()?.mode)));
+    assert_eq!(mode, Some(FileMode::Raw));
+    assert!(bounds(cx, w, "file-gap 1".into()).is_none(), "no gaps: the text as it came");
+    assert!(bounds(cx, w, "file-line 1".into()).is_some() && bounds(cx, w, "file-line 12".into()).is_some());
+    press(cx, w, "file-mode Source", MouseButton::Left, Modifiers::default());
+    assert!(bounds(cx, w, "file-line 41".into()).is_some());
+}
+
+/// A file never read or written whole has no version: its tab says so,
+/// and claims nothing.
+#[gpui_kit::test]
+fn a_file_only_edited_says_what_the_wire_has(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let edit = row(cx, &view, EDIT);
+    press(cx, w, &format!("tool-file-link {edit}"), MouseButton::Left, Modifiers::default());
+    assert!(bounds(cx, w, "file-note 0".into()).is_some(), "its line");
+    assert!(bounds(cx, w, "file-line 1".into()).is_none(), "no lines");
+    assert!(bounds(cx, w, "file-mode Raw".into()).is_none(), "nothing raw to show");
+    let (tab, _) = shown(cx, &view).unwrap();
+    let look = view.update(cx, |v, _| {
+        let f = v.model.tabs.visible().and_then(|t| t.file.clone()).unwrap();
+        v.model.open_files.look(tab, &f, true)
+    });
+    assert_eq!((look.version, look.attempt), (None, None));
+}
+
+/// The right rail's FILES rows open their files: a click the file tab, a
+/// middle click a tab of its own.
+#[gpui_kit::test]
+fn the_files_rows_open_their_files(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    press(cx, w, "files-row crates/relay/tests/refresh_race.rs", MouseButton::Left, Modifiers::default());
+    assert_eq!(files(cx, &view), [("crates/relay/tests/refresh_race.rs".to_string(), false)]);
+    assert!(bounds(cx, w, "file-line 14".into()).is_some(), "the same file as the row's: its key is the path's");
+    back(cx, w, &view);
+    press(cx, w, "files-row crates/relay/src/lib.rs", MouseButton::Middle, Modifiers::default());
+    assert_eq!(files(cx, &view).len(), 2);
+    assert_eq!(shown(cx, &view).map(|s| s.1).as_deref(), Some("crates/relay/src/lib.rs"));
+    assert!(bounds(cx, w, "file-note 0".into()).is_some(), "a shell's file: what the wire has said");
+}
+
+/// Highlighting is prepared once, off the UI thread, its text borrowed
+/// and its scratch reserved while it runs; then nothing is held or runs.
+/// Tab switches keep it; a second pane on the same version shares it.
+#[gpui_kit::test]
+fn a_file_tab_is_highlighted_once_then_nothing_runs(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let write = row(cx, &view, WRITE);
+    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    highlighted(cx, w, &view);
+    let (tab, _) = shown(cx, &view).unwrap();
+    let state = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let of = &v.model.open_files;
+            let ready = of.views.keys().iter().filter(|k| matches!(of.views.hl(**k), Some(crate::viewcache::Hl::Ready(_)))).count();
+            (v.file_views.started, ready, of.wire.work.held(), of.views.len())
+        })
+    };
+    assert_eq!(state(cx), (1, 1, 0, 1), "one job, ready, nothing held after");
+    // Tab switches: nothing again.
+    back(cx, w, &view);
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.id == tab).unwrap();
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    highlighted(cx, w, &view);
+    assert_eq!(state(cx), (1, 1, 0, 1), "the same view, no second job");
+    // Its source held while it's open; frames after (the demo's clocks
+    // tick) start nothing.
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.holds()), 1);
+    settle(cx, w, 8);
+    assert_eq!(state(cx), (1, 1, 0, 1), "frames start no job");
+}
+
+/// A file tab splits off to a new pane (the tab menu's Move to new pane),
+/// is dragged into another pane by its tab, and each pane keeps its own
+/// mode while sharing the version's view.
+#[gpui_kit::test]
+fn a_file_tab_splits_and_drags_between_panes(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    view.update(cx, |v, _| v.app_settings.split = true);
+    let write = row(cx, &view, WRITE);
+    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    let _ = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.move_tab_to_new_pane(window, cx)));
+    cx.run_until_parked();
+    play(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 2, "split off");
+    let (tab, p) = shown(cx, &view).expect("shown in the new pane");
+    assert_eq!(p, path("crates/relay/tests/refresh_race.rs"));
+    let body = bounds(cx, w, format!("file-tab {tab}")).expect("drawn");
+    assert!(f32::from(body.size.width) > 300., "its pane's width: {body:?}");
+    assert!(bounds(cx, w, "file-line 14".into()).is_some());
+    assert_eq!(view.read_with(cx, |v, _| v.model.tabs.iter().filter(|t| t.kind == Kind::File).count()), 1, "moved, not copied");
+    // Another file in the first pane, dragged by its tab into this one.
+    view.update(cx, |v, cx| v.focus_nth(0, cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let read = row(cx, &view, READ);
+    press(cx, w, &format!("tool-file-link {read}"), MouseButton::Left, Modifiers::default());
+    let (moving, _) = shown(cx, &view).unwrap();
+    // Its tab in place (a new tab grows into the strip).
+    play(cx, w, &view);
+    let from = at(cx, w, &format!("tab {moving}"));
+    let to = at(cx, w, &format!("file-tab {tab}"));
+    drag(cx, w, from, to);
+    let mut all = files(cx, &view);
+    all.sort();
+    assert_eq!(
+        all,
+        [(path("crates/relay/src/token_store.rs"), true), (path("crates/relay/tests/refresh_race.rs"), false)],
+        "dragged in beside the left click's tab: a tab of its own there; nothing lost"
+    );
+    assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/src/token_store.rs")), "shown where it was dropped");
+    assert!(bounds(cx, w, "file-line 41".into()).is_some());
+}
+
+/// A drag by real mouse input from `from` (pressed there, past GPUI's
+/// threshold) to `to`, let go there, frames drawn between.
+fn drag(cx: &mut TestAppContext, w: AnyWindowHandle, from: Point<Pixels>, to: Point<Pixels>) {
+    let none = Modifiers::default();
+    let step = |cx: &mut TestAppContext, position: Point<Pixels>, pressed: bool| {
+        let mut vcx = VisualTestContext::from_window(w, cx);
+        vcx.simulate_event(MouseMoveEvent { position, pressed_button: pressed.then_some(MouseButton::Left), modifiers: none });
+        vcx.run_until_parked();
+        settle(cx, w, 2);
+    };
+    step(cx, from, false);
+    VisualTestContext::from_window(w, cx).simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: from,
+        modifiers: none,
+        click_count: 1,
+        first_mouse: false,
+    });
+    step(cx, point(from.x + px(8.), from.y + px(6.)), true);
+    step(cx, point((from.x + to.x) / 2., (from.y + to.y) / 2.), true);
+    step(cx, to, true);
+    VisualTestContext::from_window(w, cx).simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: to,
+        modifiers: none,
+        click_count: 1,
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+/// Split from the split helper (the session in both): a file opened in
+/// each pane shows its own mode, one version's view shared.
+#[gpui_kit::test]
+fn panes_on_one_version_share_its_view_with_their_own_modes(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    split(cx, w, &view, 0.5);
+    let write = row(cx, &view, WRITE);
+    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, "file-mode Raw", MouseButton::Left, Modifiers::default());
+    view.update(cx, |v, cx| v.focus_nth(0, cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let write = row(cx, &view, WRITE);
+    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    highlighted(cx, w, &view);
+    let modes = view.read_with(cx, |v, _| {
+        let cur = v.panes.cur.id;
+        let mut m: Vec<FileMode> = v.model.tabs.iter().filter_map(|t| Some(t.file.as_ref()?.mode)).collect();
+        for p in v.panes.iter().filter(|p| p.id != cur) {
+            m.extend(p.parked.tabs.iter().filter_map(|t| Some(t.file.as_ref()?.mode)));
+        }
+        m
+    });
+    assert_eq!(modes, [FileMode::Source, FileMode::Raw], "each pane its own mode");
+    let (views, holds) = view.read_with(cx, |v, _| (v.model.open_files.views.len(), v.model.open_files.holds()));
+    assert_eq!((views, holds), (2, 2), "Source and Raw, one each, whatever the panes");
+}

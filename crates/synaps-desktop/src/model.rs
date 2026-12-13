@@ -457,6 +457,9 @@ pub struct Model {
     /// gone from every store, and a tab's numbers restored from before
     /// ([`Stats::cache_epoch`]) keep none (Shady #100 F2).
     pub cache_epoch: u64,
+    /// The window's open files (DESIGN §3, §9): fed what the transcripts
+    /// are; what file tabs show ([`crate::openfiles`]).
+    pub open_files: crate::openfiles::OpenFiles,
     /// When the batch being applied was handed over (the window's clock,
     /// [`crate::app::AppView::apply_batch`]): what a live event's pace is
     /// timed by ([`crate::pace`]). `None`: the wall clock.
@@ -529,6 +532,7 @@ impl Model {
             cache_expiry: false,
             expiry_query: false,
             cache_epoch: 0,
+            open_files: Default::default(),
             now: None,
         }
     }
@@ -1923,6 +1927,12 @@ impl Model {
                 self.tabs.listed(&s);
                 // A row leaving OPEN (closed, or evicted to history).
                 let left = self.sessions.iter().any(|o| !s.iter().any(|n| n.id == o.id));
+                // A session gone from the list: its files' rows go (a store
+                // attached to it keeps them).
+                let listed: HashSet<&str> = s.iter().map(|m| m.id.as_str()).collect();
+                let held: HashSet<String> =
+                    self.lives.ids().into_iter().filter_map(|l| self.lives[l].active.as_ref().map(|a| a.session_id.clone())).collect();
+                self.open_files.listed(&listed, &held.iter().map(String::as_str).collect());
                 self.sessions = s;
                 if left && !self.named.pages {
                     self.refresh_saved(&mut effects);
@@ -2099,6 +2109,7 @@ impl Model {
                 if let Err(e) = self.lives[lid].transcript.load_attached(&attached) {
                     self.lives[lid].last_error = Some(e.to_string());
                 }
+                self.open_files.attached(&attached);
                 // A card's answer out when the link dropped (or the tab was
                 // left) may be lost: its memo checks it on this view.
                 let now = std::time::Instant::now();
@@ -2114,7 +2125,8 @@ impl Model {
                     self.view_dirty = true;
                 }
             }
-            Event::Session { attach_seq, seq, ts, event, meta, raw, .. } if self.lives[lid].current(attach_seq) => {
+            Event::Session { attach_seq, session_id, seq, ts, event, meta, raw, .. } if self.lives[lid].current(attach_seq) => {
+                self.open_files.event(&session_id, &event, &ts);
                 // The engine's note of a worker steer in the main conversation.
                 if raw["ev"] == "external" && raw["event"]["content"]["content_type"] == "subagent_steer" {
                     self.lives[lid].watch.steer_accepted(raw["event"]["content"]["data"]["handle_id"].as_str().unwrap_or(""));
@@ -2181,7 +2193,8 @@ impl Model {
                     l.answered.retain(|(_, id)| pending.iter().any(|p| p.id == *id));
                 }
             }
-            Event::History { attach_seq, update, .. } if self.lives[lid].current(attach_seq) => {
+            Event::History { attach_seq, session_id, update, .. } if self.lives[lid].current(attach_seq) => {
+                self.open_files.history(&session_id, &update);
                 if self.lives[lid].transcript.apply_update(&update).is_err() {
                     effects.push(Effect::Resync(attach_seq));
                 } else {

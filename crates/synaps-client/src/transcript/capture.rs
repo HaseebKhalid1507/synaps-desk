@@ -410,6 +410,12 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
+/// The paths file tool `name`'s call names (raw, as spelled), each once,
+/// in order: none if it isn't a file tool's (a tool row's link, the desk).
+pub fn file_paths(name: &str, input: &Value) -> Vec<Arc<str>> {
+    FileOp::of(name, input).map_or_else(Vec::new, |op| paths(op, input))
+}
+
 /// The paths a file call's input names, each once, in order.
 fn paths(op: FileOp, input: &Value) -> Vec<Arc<str>> {
     let mut out: Vec<Arc<str>> = Vec::new();
@@ -739,6 +745,17 @@ mod tests {
         assert_ne!(digest(&a), digest(&c));
         assert_ne!(digest(&Value::Null), digest(&Value::Bool(false)));
         assert_ne!(digest(&serde_json::json!([1, 2])), digest(&serde_json::json!([[1], 2])));
+    }
+
+    #[test]
+    fn a_file_tools_paths_are_its_inputs_each_once() {
+        let edits = serde_json::json!({"edits": [{"path": "a"}, {"path": "b"}, {"path": "a"}, {"path": ""}]});
+        assert_eq!(file_paths("multi_edit", &edits), [Arc::from("a"), Arc::from("b")]);
+        for tool in ["read", "write", "edit"] {
+            assert_eq!(file_paths(tool, &serde_json::json!({"path": "src/x.rs"})), [Arc::from("src/x.rs")], "{tool}");
+        }
+        assert!(file_paths("read", &serde_json::json!({})).is_empty());
+        assert!(file_paths("bash", &serde_json::json!({"path": "x"})).is_empty());
     }
 
     #[test]

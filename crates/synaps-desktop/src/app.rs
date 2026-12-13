@@ -67,6 +67,9 @@ pub(crate) struct RowCache {
     pub(crate) event: Option<Arc<crate::events::EventView>>,
     /// The images it shows ([`crate::images::slots`]).
     pub(crate) images: Option<Arc<[crate::images::Slot]>>,
+    /// A file tool's first path, as its call spelled it, and the line a
+    /// read started at: its target opens it ([`crate::fileview`]).
+    pub(crate) file: Option<(Arc<str>, Option<u64>)>,
 }
 
 impl RowCache {
@@ -2684,6 +2687,8 @@ pub struct AppView {
     pub(crate) took: std::cell::RefCell<HashMap<u64, Duration>>,
     /// The transcript's images, decoded and kept ([`crate::images`]).
     pub(crate) images: std::cell::RefCell<crate::images::Store>,
+    /// File tabs' scrolls and highlighting jobs ([`crate::fileview`]).
+    pub(crate) file_views: crate::fileview::FileViews,
     /// The image viewers' zoom settles ([`crate::zoom::SETTLE`] after the
     /// last change of a scale): their decode boxes move then, not before.
     /// One for the window, put back by each change: none at rest.
@@ -3454,6 +3459,7 @@ impl AppView {
             card_presses: 0,
             took: Default::default(),
             images: Default::default(),
+            file_views: Default::default(),
             zoom_settle: None,
             ran: Default::default(),
             tray: crate::tray::TrayCache::default(),
@@ -9602,6 +9608,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         started: None,
         event: None,
         images: None,
+        file: None,
     };
     r.retime(item);
     match item.kind {
@@ -9617,6 +9624,10 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
                 r.counts = turns::Counts::of(r.delta.unwrap_or_default());
             }
             let input = input_of(&t.input);
+            r.file = input.as_ref().and_then(|i| {
+                let path = synaps_client::transcript::capture::file_paths(&t.name, i).into_iter().next()?;
+                Some((path, i.get("offset").and_then(serde_json::Value::as_u64).filter(|_| t.name == "read")))
+            });
             r.arg = match (&r.preview, subs.arg(&t.tool_id)) {
                 (Some(pv), _) if !pv.title.is_empty() => pv.title.clone().into(),
                 // A subagent's call: its label and its task's first line.
@@ -10140,6 +10151,10 @@ impl AppView {
             // An image tab: its image, drawn here (nothing in it moves).
             if k == crate::tabs::Kind::Image {
                 return self.render_viewer(view_pane, g.win_h - crate::chrome::TOP - crate::tabstrip::TAB_H, &p, &m, cx);
+            }
+            // A file tab: drawn here too (its rows are a list of their own).
+            if k == crate::tabs::Kind::File {
+                return self.render_file(view_pane, g.win_h - crate::chrome::TOP - crate::tabstrip::TAB_H, &p, &m, cx);
             }
             self.view_width[crate::views::pane_slot(k)] = view_pane;
             self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;
@@ -10904,6 +10919,9 @@ impl Render for AppView {
         // those it let go of to stay under its cap leave the atlas.
         self.images.get_mut().frame();
         self.drop_gone(Some(window), cx);
+        // The file tabs this frame has, and the sessions on screen: what
+        // the window's open files hold follows them.
+        self.files_frame();
         // The LIVE section's place is this frame's panel's, if it draws one;
         // its folded line fitted beside NOW's title as drawn.
         self.stats_slot.clear();
@@ -11734,6 +11752,11 @@ impl Render for AppView {
                 // The focused pane's image viewer, the surface having the
                 // keys: its bare zoom and pan keys ([`AppView::viewer_key`]).
                 if this.focus.is_focused(window) && this.viewer_key(&ev.keystroke, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                // The focused pane's file tab: Ctrl/Cmd+C copies its lines.
+                if this.focus.is_focused(window) && this.file_key(&ev.keystroke, cx) {
                     cx.stop_propagation();
                     return;
                 }

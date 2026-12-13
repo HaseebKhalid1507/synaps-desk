@@ -10,6 +10,7 @@ use gpui_kit::*;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::{AppView, EdgeDrag, STRIP, Side, ToggleRail, ToggleRight, count, display, mono, section, tbtn};
@@ -2663,41 +2664,61 @@ impl AppView {
                 .mt(px(6.)),
             )
             .child(div().h(px(12.)));
-        for f in ledger.files().iter().take(FILES_SHOWN) {
-            files = files.child(
-                h_flex()
-                    .h(px(27.))
-                    .gap(px(10.))
-                    .items_center()
-                    .child(
-                        mono(
-                            f.kind.letter(),
-                            size::META,
-                            match f.kind {
-                                crate::files::FileKind::Modified => p.edit_ch,
-                                crate::files::FileKind::Written => p.write_ch,
-                            },
-                        )
-                        .w(px(10.))
-                        .flex_none(),
+        // A row opens its file (DESIGN §5): a click in the file tab, Ctrl/Cmd
+        // or a middle click in a tab of its own.
+        let files_of = self.files_session();
+        let opens = |row: Div, k: usize, path: &str| {
+            let Some(session) = files_of.clone() else { return row.id(("files-row", k)) };
+            let (path, s2, p2) = (Arc::<str>::from(path), session.clone(), Arc::<str>::from(path));
+            let sel = format!("files-row {path}");
+            row.id(("files-row", k))
+                .cursor_pointer()
+                .hover(|d| d.bg(p.hover))
+                .debug_selector(move || sel.clone())
+                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
+                    this.open_file(&session, &path, own, None, cx);
+                }))
+                .on_aux_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    if ev.is_middle_click() {
+                        cx.stop_propagation();
+                        this.open_file(&s2, &p2, true, None, cx);
+                    }
+                }))
+        };
+        for (k, f) in ledger.files().iter().take(FILES_SHOWN).enumerate() {
+            let row = h_flex()
+                .h(px(27.))
+                .gap(px(10.))
+                .items_center()
+                .child(
+                    mono(
+                        f.kind.letter(),
+                        size::META,
+                        match f.kind {
+                            crate::files::FileKind::Modified => p.edit_ch,
+                            crate::files::FileKind::Written => p.write_ch,
+                        },
                     )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(
-                                mono(f.dir.clone(), size::META, p.dim_ch).flex_shrink(1.).min_w(px(14.)).overflow_hidden().text_ellipsis(),
-                            )
-                            .child(mono(f.name.clone(), size::META, p.ink).flex_none()),
-                    )
-                    // A write is the lines written, not a delta (`~`).
-                    .when(f.written > 0, |d| d.child(mono(format!("~{}", f.written), size::META, p.dim_ch).flex_none()))
-                    .when(f.added > 0 || f.written == 0, |d| {
-                        d.child(mono(format!("{}+{}", tilde(f.approx), f.added), size::META, p.ok_ch).flex_none())
-                    })
-                    .when(f.removed > 0, |d| d.child(mono(format!("−{}", f.removed), size::META, p.err_ch).flex_none())),
-            );
+                    .w(px(10.))
+                    .flex_none(),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(mono(f.dir.clone(), size::META, p.dim_ch).flex_shrink(1.).min_w(px(14.)).overflow_hidden().text_ellipsis())
+                        .child(mono(f.name.clone(), size::META, p.ink).flex_none()),
+                )
+                // A write is the lines written, not a delta (`~`).
+                .when(f.written > 0, |d| d.child(mono(format!("~{}", f.written), size::META, p.dim_ch).flex_none()))
+                .when(f.added > 0 || f.written == 0, |d| {
+                    d.child(mono(format!("{}+{}", tilde(f.approx), f.added), size::META, p.ok_ch).flex_none())
+                })
+                .when(f.removed > 0, |d| d.child(mono(format!("−{}", f.removed), size::META, p.err_ch).flex_none()));
+            files = files.child(opens(row, k, &f.path));
         }
         let n = ledger.files().len();
         if n > FILES_SHOWN {
@@ -2722,29 +2743,24 @@ impl AppView {
                 // The FILES note's size (design.md §8.18); it wraps.
                 .child(mono("bash commands that succeeded; no counts", 12., p.dim_ch).whitespace_normal().mt(px(6.)))
                 .child(div().h(px(8.)));
-            for f in shell.iter().take(FILES_SHOWN) {
-                files = files.child(
-                    h_flex()
-                        .h(px(25.))
-                        .gap(px(10.))
-                        .items_center()
-                        .child(mono("$", size::META, p.dim_ch).w(px(10.)).flex_none())
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(
-                                    mono(f.dir.clone(), size::META, p.dim_ch)
-                                        .flex_shrink(1.)
-                                        .min_w(px(14.))
-                                        .overflow_hidden()
-                                        .text_ellipsis(),
-                                )
-                                .child(mono(f.name.clone(), size::META, p.prose_ch).flex_none()),
-                        )
-                        .child(mono(f.verb, size::META, p.dim_ch).flex_none()),
-                );
+            for (k, f) in shell.iter().take(FILES_SHOWN).enumerate() {
+                let row = h_flex()
+                    .h(px(25.))
+                    .gap(px(10.))
+                    .items_center()
+                    .child(mono("$", size::META, p.dim_ch).w(px(10.)).flex_none())
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                mono(f.dir.clone(), size::META, p.dim_ch).flex_shrink(1.).min_w(px(14.)).overflow_hidden().text_ellipsis(),
+                            )
+                            .child(mono(f.name.clone(), size::META, p.prose_ch).flex_none()),
+                    )
+                    .child(mono(f.verb, size::META, p.dim_ch).flex_none());
+                files = files.child(opens(row, FILES_SHOWN + k, &f.path));
             }
             if shell.len() > FILES_SHOWN {
                 files = files.child(mono(format!("+{} more", shell.len() - FILES_SHOWN), size::META, p.dim_ch).mt(px(6.)));
