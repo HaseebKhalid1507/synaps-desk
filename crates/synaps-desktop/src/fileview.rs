@@ -58,6 +58,10 @@ pub(crate) struct FileWords {
 /// (§9: plain, never over a budget).
 pub(crate) const NO_ROOM: &str = "not highlighted: no room for it with the other open files";
 
+/// Its honest line when its preparation declined it (a line too long, or
+/// its parse too large for what's reserved: R178-10).
+pub(crate) const TOO_COMPLEX: &str = "not highlighted: a line too long, or too complex to highlight";
+
 /// The window's file tabs' state that isn't the tabs' (GPUI's): each
 /// tab's scroll (per tab, so per pane), the highlighting job running and
 /// the paths jobs are queued for.
@@ -486,6 +490,9 @@ impl AppView {
         }
         if f.mode == FileMode::Source && body.as_ref().is_some_and(|(key, ..)| self.model.open_files.views.no_room(*key)) {
             lines.push(NO_ROOM.into());
+        }
+        if f.mode == FileMode::Source && body.as_ref().is_some_and(|(key, ..)| self.model.open_files.views.too_complex(*key)) {
+            lines.push(TOO_COMPLEX.into());
         }
         let facts = body.as_ref().filter(|_| f.mode == FileMode::Source).map(|(_, _, l)| match l.lines() {
             1 => "1 line".to_string(),

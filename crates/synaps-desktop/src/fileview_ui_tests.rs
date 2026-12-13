@@ -1011,3 +1011,40 @@ fn a_file_tabs_mode_and_lines_change_in_its_own_pane(cx: &mut TestAppContext) {
     assert_eq!(of(cx, tabs[1]).1, Some((200, 205)), "extended in its own pane");
     assert_eq!(of(cx, tabs[0]).1, Some((3, 3)));
 }
+
+/// R178-10 in the window: Shady's raw-string file opened: its preparation
+/// declines it, drawn plain and saying why; no job after (no retry); closed,
+/// nothing of it held.
+#[gpui_kit::test]
+fn a_file_too_complex_to_highlight_is_plain_and_says_so(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let text = format!("let s = r#\"{}{}", "x".repeat(600 * 1024), "\n".repeat(65_536));
+    let raw = wrote(cx, &view, "crates/relay/src/big.rs", "big1", &text);
+    view.update(cx, |v, cx| assert!(v.open_file(SID, &raw, false, None, cx)));
+    highlighted(cx, w, &view);
+    let state = |cx: &mut TestAppContext| {
+        view.update(cx, |v, _| {
+            let t = v.model.tabs.visible().cloned().unwrap();
+            let words = v.file_words(t.id, t.file.as_ref().unwrap());
+            let key = words.body.as_ref().map(|b| b.0).unwrap();
+            let c = &v.model.open_files.views;
+            let plain = matches!(c.hl(key), Some(crate::viewcache::Hl::Plain));
+            (words.lines.iter().any(|l| l == crate::fileview::TOO_COMPLEX), plain, c.no_room(key), v.file_views.started)
+        })
+    };
+    let (says, plain, no_room, started) = state(cx);
+    assert_eq!((says, plain, no_room), (true, true, false), "plain, saying why");
+    for _ in 0..4 {
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    }
+    assert_eq!(state(cx).3, started, "no retry");
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::File).unwrap();
+        v.model.tabs.close(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| (v.model.open_files.views.len(), v.model.open_files.wire.work.held())), (0, 0));
+}

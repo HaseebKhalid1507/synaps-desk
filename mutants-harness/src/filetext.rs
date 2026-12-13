@@ -46,6 +46,15 @@ pub(crate) const HL_CHECKPOINTS: usize = 256;
 pub(crate) const HL_MARGIN: usize = 200;
 /// The least distance between two parse states (lines).
 const HL_EVERY_MIN: usize = 256;
+/// A line longer than this anywhere: the version isn't highlighted (plain,
+/// [`Prepared::declined`]), found before any line is parsed. A parse state
+/// can keep a copy of a line (a context that refers back to its match
+/// keeps the line it matched in), so this bounds each such copy, and what
+/// one line's parse holds (R178-10).
+pub(crate) const HL_LINE_MAX: usize = 4 << 10;
+/// The most a parse state may be charged ([`Prepared::bytes`]); one
+/// metered above it, kept or not, and the version isn't highlighted.
+pub(crate) const STATE_CAP: usize = 64 << 10;
 
 /// What a version with a NUL byte says instead of its text.
 pub(crate) const BINARY: &str = "this text has a NUL byte: binary, not drawn as text";
@@ -217,31 +226,62 @@ impl Layout {
         Layout::of(segs, false)
     }
 
-    /// A read's spans of `text` (its result), and its gaps: before its
-    /// first, lines it didn't read (its range began later); between its
-    /// head and tail, lines it didn't send; after its last, lines it didn't
-    /// read to the total if said (else, if it stopped, to the end), or, its
-    /// result cut, lines not kept (read or not: not known).
+    /// A read's spans of `text` (its result), and its gaps: the lines the
+    /// parser says its result left out (`gap`), lines it didn't send,
+    /// wherever they are; else before its first span, lines it didn't read
+    /// (its range began later); between its head and tail, not sent; after
+    /// its last, not read to the total if said (else, if it stopped, to the
+    /// end), or, its result cut, not kept (read or not: not known). A hole
+    /// is split where its reason changes (R178-09).
     pub(crate) fn read(text: &str, lines: &ReadLines) -> Self {
         let body = |s: &synaps_client::transcript::reads::Span| text.get(s.bytes.clone()).unwrap_or("");
         if lines.spans.iter().any(|s| body(s).contains('\0')) {
             return Layout { binary: true, ..Default::default() };
         }
-        let mut segs = Vec::new();
+        let mut segs: Vec<Seg> = Vec::new();
+        // A gap after a gap of the same reason: one.
+        let gap = |segs: &mut Vec<Seg>, g: Gap| match segs.last_mut() {
+            Some(Seg::Gap(p)) if p.why == g.why && p.last.is_some_and(|l| l + 1 == g.first) => p.last = g.last,
+            _ => segs.push(Seg::Gap(g)),
+        };
+        // Lines `first..=last` (`None`: on) missing, for `why` but those
+        // the parser says were left out of what was sent.
+        let hole = |segs: &mut Vec<Seg>, first: u64, last: Option<u64>, why: GapWhy| {
+            let mut first = first;
+            if let Some((a, b)) = lines.gap
+                && a.max(first) <= last.map_or(b, |l| b.min(l))
+            {
+                let (a, b) = (a.max(first), last.map_or(b, |l| b.min(l)));
+                if a > first {
+                    gap(segs, Gap { first, last: Some(a - 1), why });
+                }
+                gap(segs, Gap { first: a, last: Some(b), why: GapWhy::NotSent });
+                if last == Some(b) {
+                    return;
+                }
+                first = b + 1;
+            }
+            gap(segs, Gap { first, last, why });
+        };
         let mut next = 1u64;
         for s in lines.spans.iter().filter(|s| s.count > 0) {
             if s.first > next {
                 // A read is one range: a hole after a span is its middle.
                 let why = if segs.is_empty() { GapWhy::NotRead } else { GapWhy::NotSent };
-                segs.push(Seg::Gap(Gap { first: next, last: Some(s.first - 1), why }));
+                hole(&mut segs, next, Some(s.first - 1), why);
             }
             segs.push(Seg::Lines(Run::new(text, s.first, s.count, s.bytes.clone(), true)));
             next = s.last() + 1;
         }
         let why = if lines.cut { GapWhy::NotKept } else { GapWhy::NotRead };
         match lines.total {
-            Some(t) if t >= next => segs.push(Seg::Gap(Gap { first: next, last: Some(t), why })),
-            None if (lines.stopped || lines.cut) && next > 1 => segs.push(Seg::Gap(Gap { first: next, last: None, why })),
+            Some(t) if t >= next => hole(&mut segs, next, Some(t), why),
+            None if (lines.stopped || lines.cut) && (next > 1 || lines.gap.is_some()) => hole(&mut segs, next, None, why),
+            // Lines left out after the last shown, no more known.
+            None => match lines.gap {
+                Some((_, b)) if b >= next => hole(&mut segs, next, Some(b), why),
+                _ => {}
+            },
             _ => {}
         }
         Layout::of(segs, false)
@@ -589,11 +629,57 @@ pub(crate) struct Prepared {
     syntax: Option<usize>,
     every: usize,
     states: Vec<Vec<State>>,
+    /// What its states hold beyond themselves, metered ([`state_heap`]).
+    held: usize,
+    /// Plain though its language is known: a line too long, a state too
+    /// large, or its states over what was reserved for them (R178-10).
+    declined: bool,
 }
 
-/// The measured heap of one parse state (a test pins it,
-/// `a_parse_state_is_measured`): what [`Prepared::bytes`] charges each.
-pub(crate) const STATE_BYTES: usize = 2048;
+/// What a version's states are reserved a state ([`Prepared::estimate`]):
+/// at least what the states of ordinary code are charged on average (a
+/// test pins it, `a_parse_state_is_measured`). More, and the version isn't
+/// highlighted.
+pub(crate) const STATE_BYTES: usize = 4096;
+
+/// What a parse state holds on the heap beyond itself, or `None`: more than
+/// `cap`. Metered by what its `Debug` says, never by a copy: every string
+/// it holds is said whole (a line copied in, a scope's name), every level
+/// and every list is said; a level's capture region is C's (Oniguruma's
+/// arrays), charged [`REGION_BYTES`] each. So it costs what it is, at most
+/// `cap` (the meter stops there). Tests compare it with what a clone of it
+/// takes from the allocator and from malloc (`a_states_charge_covers_its_clone`).
+fn state_heap(s: &State, cap: usize) -> Option<usize> {
+    use std::fmt::Write;
+    struct Meter {
+        said: usize,
+        lists: usize,
+        regions: usize,
+        cap: usize,
+    }
+    impl Meter {
+        fn bytes(&self) -> usize {
+            self.said * METER_BYTE + self.lists * METER_LIST + self.regions * REGION_BYTES
+        }
+    }
+    impl Write for Meter {
+        fn write_str(&mut self, piece: &str) -> std::fmt::Result {
+            self.said += piece.len();
+            self.lists += usize::from(piece == "[" || piece == "\"");
+            self.regions += usize::from(piece == "Region");
+            if self.bytes() > self.cap { Err(std::fmt::Error) } else { Ok(()) }
+        }
+    }
+    let mut m = Meter { said: 0, lists: 0, regions: 0, cap };
+    write!(m, "{:?}{:?}", s.parse, s.scopes).ok().map(|()| m.bytes())
+}
+
+/// A state's heap charged a byte its `Debug` says ([`state_heap`]).
+const METER_BYTE: usize = 1;
+/// And a list or a string it says (an allocation: the allocator's own).
+const METER_LIST: usize = 32;
+/// A capture region's C arrays (Oniguruma's `onig_region_copy`).
+const REGION_BYTES: usize = 256;
 
 impl Prepared {
     /// Its language's name, if it has one.
@@ -602,13 +688,29 @@ impl Prepared {
     }
 
     /// Parse states kept.
+    #[cfg(test)]
     pub(crate) fn states(&self) -> usize {
         self.states.iter().map(Vec::len).sum()
     }
 
-    /// What it holds (view state, §9.1).
+    /// What it holds (view state, §9.1): itself, its lists of states, and
+    /// what they hold, metered.
     pub(crate) fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.states() * STATE_BYTES
+        std::mem::size_of::<Self>()
+            + self.states.capacity() * std::mem::size_of::<Vec<State>>()
+            + self.states.iter().map(|v| v.capacity() * std::mem::size_of::<State>()).sum::<usize>()
+            + self.held
+    }
+
+    /// Plain though its language is known (R178-10): too complex for the
+    /// states reserved for it, or a line too long.
+    pub(crate) fn declined(&self) -> bool {
+        self.declined
+    }
+
+    /// Plain: no syntax, no states.
+    fn plain(every: usize, declined: bool) -> Self {
+        Prepared { syntax: None, every, states: Vec::new(), held: 0, declined }
     }
 
     /// What preparing `lines` lines in `runs` runs holds at most: a state
@@ -664,37 +766,53 @@ pub(crate) fn language(path: &str, text: &str, layout: &Layout) -> Option<&'stat
 /// language not known: no syntax, plain.
 pub(crate) fn prepare(path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -> bool) -> Prepared {
     match language(path, text, layout) {
+        Some(_) if too_long(text, layout) => Prepared::plain(every(layout.lines()), true),
         Some(_) => prepare_in(&grammar(), path, text, layout, stop),
-        None => Prepared { syntax: None, every: every(layout.lines()), states: Vec::new() },
+        None => Prepared::plain(every(layout.lines()), false),
     }
+}
+
+/// Whether a line of `text` (laid out as `layout`) is longer than
+/// [`HL_LINE_MAX`].
+fn too_long(text: &str, layout: &Layout) -> bool {
+    layout.runs().any(|r| (0..r.count).any(|k| r.line(text, k).len() > HL_LINE_MAX))
 }
 
 /// [`prepare`] with `set` (a job's grammar).
 fn prepare_in(set: &SyntaxSet, path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -> bool) -> Prepared {
     let every = every(layout.lines());
-    let mut states = Vec::new();
     let Some(ix) = language(path, text, layout).and_then(|l| INDEX.syntaxes().iter().position(|s| std::ptr::eq(s, l))) else {
-        return Prepared { syntax: None, every, states };
+        return Prepared::plain(every, false);
     };
+    // What its states may hold: what was reserved for them. Each state
+    // metered before it's kept, and the parse's own after every line: one
+    // over [`STATE_CAP`], or the states over what's reserved, and it's
+    // plain, at once (R178-10).
+    let budget = Prepared::estimate(layout.lines(), layout.run_count());
+    let mut p = Prepared { syntax: Some(ix), every, states: Vec::with_capacity(layout.run_count()), held: 0, declined: false };
     for r in layout.runs() {
         let mut s = State { parse: ParseState::new(&set.syntaxes()[ix]), scopes: ScopeStack::new() };
-        let mut kept = Vec::with_capacity(r.count as usize / every + 1);
-        let mut line = String::new();
+        p.states.push(Vec::with_capacity(r.count as usize / every + 1));
+        let mut line = String::with_capacity(HL_LINE_MAX + 1);
         for k in 0..r.count {
+            let Some(heap) = state_heap(&s, STATE_CAP) else { return Prepared::plain(every, true) };
             if (k as usize).is_multiple_of(every) {
                 if stop() {
-                    return Prepared { syntax: None, every, states: Vec::new() };
+                    return Prepared::plain(every, false);
                 }
-                kept.push(s.clone());
+                p.held += heap;
+                if p.bytes() > budget {
+                    return Prepared::plain(every, true);
+                }
+                p.states.last_mut().expect("pushed").push(s.clone());
             }
             line.clear();
             line.push_str(r.line(text, k));
             line.push('\n');
             step(&mut s, &line, set, |_, _| {});
         }
-        states.push(kept);
     }
-    Prepared { syntax: Some(ix), every, states }
+    p
 }
 
 /// One line through the parse: each run of it, with the scopes over it.

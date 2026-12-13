@@ -90,6 +90,9 @@ struct Entry {
     reserved: usize,
     /// Plain for want of room (its caption says so), not by what it is.
     no_room: bool,
+    /// Plain: its preparation declined it, too complex (its caption says
+    /// so; never asked again: R178-10).
+    too_complex: bool,
     bytes: usize,
     used: u64,
 }
@@ -215,6 +218,12 @@ impl ViewCache {
         self.entries.get(&key).is_some_and(|e| e.no_room)
     }
 
+    /// Whether `key` is plain, its preparation having declined it
+    /// ([`Prepared::declined`]).
+    pub(crate) fn too_complex(&self, key: ViewKey) -> bool {
+        self.entries.get(&key).is_some_and(|e| e.too_complex)
+    }
+
     /// `key`'s layout, built by `build` if it isn't held: `estimate` (at
     /// least what it will hold) is reserved first, what it holds charged
     /// after. `None`: refused, there's no room.
@@ -242,6 +251,7 @@ impl ViewCache {
                 windows: HashMap::new(),
                 reserved: 0,
                 no_room: false,
+                too_complex: false,
                 bytes,
                 used: self.clock,
             },
@@ -293,6 +303,8 @@ impl ViewCache {
         self.held -= reserved;
         if p.language().is_none() {
             self.plain(key);
+            let e = self.entries.get_mut(&key).expect("present");
+            e.too_complex = p.declined();
             return true;
         }
         let bytes = p.bytes();
