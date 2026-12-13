@@ -1,0 +1,3 @@
+# The corpus is bytes, not text: the same on every checkout (fuzz seeds,
+# CommonMark examples, the raw shapes the tests compare).
+corpus/** -text

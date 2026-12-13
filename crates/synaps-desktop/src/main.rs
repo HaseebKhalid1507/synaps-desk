@@ -109,6 +109,7 @@ mod images;
 mod lease;
 mod live;
 mod lock;
+mod md_prepass;
 #[cfg(all(test, feature = "measure"))]
 mod measure;
 mod mem;
@@ -140,6 +141,7 @@ mod rail_workers_stills;
 mod recall;
 #[cfg(test)]
 mod receipt_tests;
+mod render_policy;
 mod revisions;
 mod scroll;
 mod scrollbar;
@@ -214,6 +216,13 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--b5-desk") {
         std::process::exit(b5_desk::main(std::env::args().skip(2)));
     }
+    // The desk's Markdown entry, headless (`scripts/md-survival.py`).
+    if std::env::args().nth(1).as_deref() == Some("--md-survival") {
+        std::process::exit(render_policy::survival_main(std::env::args().skip(2)));
+    }
+    // Markdown safe mode: a marker left by a parser panic makes Markdown
+    // plain text; the hook leaves one (file-viewer DESIGN §7.2).
+    render_policy::safe::init(render_policy::safe::default_dir());
     let t_main = Instant::now();
     diag::init(t_main);
     let exec_to_main_ms = mem::process_age_ms();

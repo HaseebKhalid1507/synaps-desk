@@ -2692,6 +2692,12 @@ pub struct AppView {
     pub(crate) images: std::cell::RefCell<crate::images::Store>,
     /// File tabs' scrolls and highlighting jobs ([`crate::fileview`]).
     pub(crate) file_views: crate::fileview::FileViews,
+    /// The Markdown views' images ([`crate::render_policy::Pictures`]):
+    /// decoded into `images`, answered from here.
+    pub(crate) pictures: Arc<crate::render_policy::Pictures>,
+    /// A link a click did not open (not `http(s)`): the dock's line says
+    /// so, with Copy link (file-viewer D12).
+    pub(crate) link_refused: Option<String>,
     /// The image viewers' zoom settles ([`crate::zoom::SETTLE`] after the
     /// last change of a scale): their decode boxes move then, not before.
     /// One for the window, put back by each change: none at rest.
@@ -3269,6 +3275,8 @@ impl AppView {
         };
         // A card's notification clicked: this window, that card (D3).
         crate::presence::listen(&mut v, window, cx);
+        // A Markdown image asked for: a frame, which hands it to the store.
+        v.wake_pictures(cx);
         // An edit landing in any text field of the window (an IME's too),
         // its size changing: the window is active. Its fields made so far
         // are in this update's effects, still to come
@@ -3466,6 +3474,8 @@ impl AppView {
             took: Default::default(),
             images: Default::default(),
             file_views: Default::default(),
+            pictures: Default::default(),
+            link_refused: None,
             zoom_settle: None,
             ran: Default::default(),
             tray: crate::tray::TrayCache::default(),
@@ -10006,13 +10016,13 @@ impl AppView {
         let seen = drawn.clone();
         let list = list(
             self.panes.cur.list.clone(),
-            cx.processor(move |this, ix, _window, cx| {
+            cx.processor(move |this, ix, window, cx| {
                 #[cfg(test)]
                 ROWS_BUILT.with(|n| n.set(n.get() + 1));
                 if let Some(seen) = &seen {
                     seen.borrow_mut().push(ix);
                 }
-                this.in_drawn(id, |this| this.pane_row(ix, &gaps, slack, geo, cx)).unwrap_or_else(|| div().into_any_element())
+                this.in_drawn(id, |this| this.pane_row(ix, &gaps, slack, geo, window, cx)).unwrap_or_else(|| div().into_any_element())
             }),
         )
         .size_full()
@@ -10189,8 +10199,9 @@ impl AppView {
         let stub = session.then(|| self.render_stub(&p, &m, cx).map(IntoElement::into_any_element)).flatten();
         let lead = stub.is_some().then_some(p.warn_mark);
         let notice = session.then(|| self.render_notice(&p, &m).map(IntoElement::into_any_element)).flatten();
+        let refused = session.then(|| self.render_link_refused(&p, &m, cx)).flatten();
         let tray = session.then(|| self.render_tray(&p, &m, cx).map(IntoElement::into_any_element)).flatten();
-        let dock = session.then(|| self.dock([stub, notice, tray].into_iter().flatten().collect(), lead)).flatten();
+        let dock = session.then(|| self.dock([stub, notice, refused, tray].into_iter().flatten().collect(), lead)).flatten();
         let over = dock.is_some().then(|| self.panes.cur.over_composer.clone());
         if over.is_none() {
             self.panes.cur.over_composer.set(f32::INFINITY);
@@ -10297,9 +10308,17 @@ impl AppView {
 
     /// Row `ix` of the pane acted on's list, with a folding run's room under
     /// its summary and the room an answered card gave up under the last.
-    fn pane_row(&mut self, ix: usize, gaps: &[(FoldGap, f32)], slack: f32, geo: crate::cards::Geo, cx: &mut Context<Self>) -> AnyElement {
+    fn pane_row(
+        &mut self,
+        ix: usize,
+        gaps: &[(FoldGap, f32)],
+        slack: f32,
+        geo: crate::cards::Geo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let this = self;
-        let row = this.render_disp(ix, cx);
+        let row = this.render_disp(ix, window, cx);
         let mut el = this.arrive(ix, row);
         // A folding run's room, under its summary (N1): its card goes
         // on, its bottom edge riding up over the rows it had.
@@ -10926,6 +10945,8 @@ impl Render for AppView {
         // The images this frame draws are this frame's (`images::Store::frame`);
         // those it let go of to stay under its cap leave the atlas.
         self.images.get_mut().frame();
+        // The Markdown views' images, from the store (`render_policy`).
+        self.pump_pictures(cx);
         self.drop_gone(Some(window), cx);
         // The file tabs this frame has, and the sessions on screen: what
         // the window's open files hold follows them.

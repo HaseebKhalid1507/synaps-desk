@@ -25,6 +25,7 @@ use crate::fonts::TextPx as _;
 use crate::fonts::{self, label};
 use crate::glyph::{self, Family, Glyph, Ground};
 use crate::motion::{self, Kind as Mk, Motion, Tag, ease};
+use crate::render_policy::{self, Plan};
 use crate::subagents::{self, Subagents};
 use crate::theme::{self, Metrics, Palette};
 
@@ -59,8 +60,25 @@ pub(crate) struct TextRows<V> {
     cpl: f32,
 }
 
-/// The transcript's: a view, and its redraw when it changes (a parse lands).
-pub(crate) type Views = TextRows<(Entity<TextViewState>, Subscription)>;
+/// The transcript's: each row's Markdown ([`MdRow`]).
+pub(crate) type Views = TextRows<MdRow>;
+
+/// A transcript row's Markdown as kept: how it is drawn
+/// ([`render_policy::plan`]), and its view unless that is plain text.
+pub(crate) struct MdRow {
+    pub(crate) plan: Plan,
+    /// The view, and its redraw when it changes (a parse lands). A view is
+    /// made empty, laid out once as a root of its own (which installs the
+    /// desk's extensions, raw HTML off), and only then handed its text, all
+    /// in the frame that draws it. Made with its text, it would parse it
+    /// first with the kit's defaults (raw HTML on), handing any tag to the
+    /// HTML parser (§7.2, D13). A source with no `<` can hold
+    /// no raw HTML ([`render_policy::tagless`]): its view is made with its
+    /// text and the kit's defaults, and made again when its text gains one.
+    pub(crate) view: Option<(Entity<TextViewState>, Subscription)>,
+    /// Its view was made tagless (the kit's defaults).
+    pub(crate) tagless: bool,
+}
 
 struct Kept<V> {
     text: SharedString,
@@ -134,6 +152,8 @@ impl<V> TextRows<V> {
     /// A frame begins, its column `column` px wide (the list's item width).
     pub(crate) fn frame(&mut self, column: f32, m: &Metrics) {
         self.frame += 1;
+        #[cfg(test)]
+        crate::wakes::note(|| format!("transcript frame {} begins", self.frame));
         self.waiting.clear();
         self.cpl = cpl(column, m);
     }
@@ -162,6 +182,7 @@ impl<V> TextRows<V> {
         }
     }
 
+    #[cfg(test)]
     fn view(&self, id: u64) -> Option<&V> {
         self.kept.get(&id).map(|k| &k.view)
     }
@@ -235,21 +256,43 @@ impl<V> TextRows<V> {
 impl Views {
     /// Item `id`'s kept view.
     pub(crate) fn view_of(&self, id: u64) -> Option<Entity<TextViewState>> {
-        self.kept.get(&id).map(|k| k.view.0.clone())
+        self.kept.get(&id).and_then(|k| k.view.view.as_ref()).map(|v| v.0.clone())
+    }
+
+    /// Item `id`'s plan, if its row was drawn with this text.
+    pub(crate) fn plan_of(&self, id: u64) -> Option<&Plan> {
+        self.kept.get(&id).map(|k| &k.view.plan)
     }
 
     /// The kept views, each with its item id.
     pub(crate) fn views(&self) -> impl Iterator<Item = (&Entity<TextViewState>, u64)> {
-        self.kept.iter().map(|(&id, k)| (&k.view.0, id))
+        self.kept.iter().filter_map(|(&id, k)| Some((&k.view.view.as_ref()?.0, id)))
     }
 
     /// The kept views: item id and the view's entity, sorted by id.
     #[cfg(test)]
     pub(crate) fn entities(&self) -> Vec<(u64, gpui_kit::EntityId)> {
-        let mut out: Vec<_> = self.kept.iter().map(|(&id, k)| (id, k.view.0.entity_id())).collect();
+        let mut out: Vec<_> = self.views().map(|(v, id)| (id, v.entity_id())).collect();
         out.sort_unstable();
         out
     }
+
+    /// Row `id` drawn with `text` (`keep`: what [`TextRows::take`] said):
+    /// its plan, the kept one for the text it has, else made. A plan that
+    /// is not the kept one's kind makes the row again.
+    fn plan(&mut self, id: u64, text: &SharedString, keep: Keep, safe: bool) -> (Plan, bool) {
+        // Not yet planned (red).
+        let _ = (text, safe);
+        (Plan::Render(None), keep == Keep::Fresh || !self.kept.contains_key(&id))
+    }
+}
+
+/// What a transcript row's Markdown is drawn as.
+pub(crate) enum Md {
+    /// Its view (boxed: a TextView is kilobytes).
+    View(Box<TextView>),
+    /// Plain text, and why ([`render_policy::Why`]).
+    Text(render_policy::Why),
 }
 
 /// A transcript list asks `rows` whether a row's layout is its height.
@@ -1640,16 +1683,28 @@ pub(crate) fn cpl(column: f32, m: &Metrics) -> f32 {
 impl AppView {
     /// Row `ix`'s markdown (item `id`) in its kept view ([`TextRows`]), and
     /// the height it holds while the view's parse is pending (0 once landed).
-    fn markdown(&self, ix: usize, item: usize, id: u64, text: &SharedString, m: &Metrics, cx: &mut Context<Self>) -> (TextView, Pixels) {
+    /// Through the render policy ([`render_policy`]): planned (the
+    /// allowlist, the pre-pass, safe mode), drawn as plain text over a cap;
+    /// a view is made empty and handed its text a frame later ([`MdRow`]).
+    #[allow(clippy::too_many_arguments)]
+    fn markdown(
+        &self,
+        ix: usize,
+        item: usize,
+        id: u64,
+        text: &SharedString,
+        m: &Metrics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Md, Pixels) {
+        // Not yet (red): main's, the view made with its text, no policy.
+        let _ = window;
         let now = Instant::now();
         let keep = self.panes.cur.texts.borrow_mut().take(id, text);
-        let kept = self.panes.cur.texts.borrow().view(id).map(|(v, _)| v.clone());
+        let kept = self.panes.cur.texts.borrow().view_of(id);
         let view = match (keep, kept) {
             (Keep::Same, Some(v)) => v,
             (Keep::Append, Some(v)) => {
-                // Text streamed in: its words start at 70 % and reach full
-                // colour (fluid.md §3.4; `motion::text_motion`, the one
-                // policy). Not in low power (the agent's motion stops).
                 let motion = if self.fx.fluid() { motion::text_motion() } else { Default::default() };
                 v.update(cx, |s, cx| {
                     s.set_motion(motion);
@@ -1658,21 +1713,58 @@ impl AppView {
                 v
             }
             _ => {
-                // A view made with its text (history, a new row) has no
-                // motion policy: what it starts with is not streamed, and
-                // history never animates.
                 let v = cx.new(|cx| TextViewState::markdown(text, cx));
                 let redraw = cx.observe(&v, |_, _, cx| cx.notify());
-                self.panes.cur.texts.borrow_mut().put(id, text.clone(), (v.clone(), redraw), now);
+                let row = MdRow { plan: Plan::Render(None), view: Some((v.clone(), redraw)), tagless: true };
+                self.panes.cur.texts.borrow_mut().put(id, text.clone(), row, now);
                 v
             }
         };
-        // Its matches lit, when find has any here (or had).
         self.find_paint_markdown(item, id, &view, cx);
         let mut rows = self.panes.cur.texts.borrow_mut();
-        let wait = rows.wait(ix, id, now, |(v, _)| !v.read(cx).rendered_text().source().is_empty());
+        let wait = rows.wait(ix, id, now, |k| k.view.as_ref().is_none_or(|(v, _)| !v.read(cx).rendered_text().source().is_empty()));
         let h = if wait { text_lines(text, rows.cpl) * m.body_line } else { 0. };
-        (TextView::new(&view), px(h))
+        (Md::View(Box::new(render_policy::text_view(&view, true, &self.pictures, |_, _, _| {}))), px(h))
+    }
+
+    /// A row's Markdown drawn as plain text ([`render_policy::Plan::Text`]):
+    /// a line saying why over its text as written, find's matches lit.
+    fn md_as_text(
+        &self,
+        id: u64,
+        why: render_policy::Why,
+        text: &SharedString,
+        p: &Palette,
+        m: &Metrics,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let line = h_flex()
+            .gap(px(8.))
+            .pb(px(4.))
+            .debug_selector(move || format!("md-as-text {id}"))
+            .child(mono(why.words(), m.meta, p.dim))
+            .when(why == render_policy::Why::Safe, |d| {
+                d.child(
+                    div()
+                        .id(("md-render-again", id))
+                        .debug_selector(|| "md-render-again".into())
+                        .cursor_pointer()
+                        .child(mono("Render again", m.meta, p.you))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.render_again(cx))),
+                )
+            });
+        v_flex().w_full().child(line).child(self.find_lit(id, crate::find::Slot::Body, text.clone(), p)).into_any_element()
+    }
+
+    /// Safe mode's Render again: the marker gone, every row's Markdown
+    /// planned again.
+    pub(crate) fn render_again(&mut self, cx: &mut Context<Self>) {
+        render_policy::safe::clear();
+        for pane in self.panes.iter_mut() {
+            pane.texts.borrow_mut().clear();
+            pane.list.remeasure();
+        }
+        cx.notify();
     }
 
     /// A folding run's rows (N1), as they were drawn: the blocks inside its
@@ -1690,7 +1782,7 @@ impl AppView {
     }
 
     /// One display row: its gap, its label and the block.
-    pub(crate) fn render_disp(&self, ix: usize, cx: &mut Context<Self>) -> RowParts {
+    pub(crate) fn render_disp(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> RowParts {
         let Some(&d) = self.panes.cur.disp.get(ix) else { return RowParts::empty() };
         let items = self.model.lives[self.panes.cur.live].shown().items();
         let (Some(item), Some(row)) = (items.get(d.item), self.panes.cur.rows.get(d.item)) else { return RowParts::empty() };
@@ -1702,11 +1794,19 @@ impl AppView {
         // view's parse is pending ([`TextRows`]).
         let (md, min_h) = match d.kind {
             Kind::User | Kind::Prose if d.kind == Kind::User || !self.plain_rows => {
-                let (v, h) = self.markdown(ix, d.item, d.id, &row.text, &m, cx);
+                let (v, h) = self.markdown(ix, d.item, d.id, &row.text, &m, window, cx);
                 (Some(v), h)
             }
             _ => (None, px(0.)),
         };
+        let md: Option<AnyElement> = md.map(|md| match md {
+            Md::View(v) => {
+                let v = *v;
+                let v = if d.kind == Kind::User { v.style(cx.global::<theme::Scheme>().user_text.clone()) } else { v };
+                self.find_catch(d.id, v)
+            }
+            Md::Text(why) => self.md_as_text(d.id, why, &row.text, &p, &m, cx),
+        });
         let block: AnyElement = match d.kind {
             Kind::User => {
                 // The you bar over its left edge (design.md §8.11): the
@@ -1734,7 +1834,7 @@ impl AppView {
                     .line_height(px(m.body_line))
                     .text_color(p.ink)
                     .min_h(min_h)
-                    .children(md.map(|v| self.find_catch(d.id, v.style(cx.global::<theme::Scheme>().user_text.clone()))))
+                    .children(md)
                     // Its images (pasted, attached), under its words.
                     .children(row.images.as_ref().map(|s| {
                         let max_w = lay.column - 2. * m.pad_x;
@@ -1749,7 +1849,7 @@ impl AppView {
             Kind::Prose => {
                 let body = div().w_full().min_h(min_h).text_px(m.body).line_height(px(m.body_line)).text_color(p.prose);
                 match md {
-                    Some(v) => body.child(self.find_catch(d.id, v)).into_any_element(),
+                    Some(v) => body.child(v).into_any_element(),
                     None => body.child(self.find_lit(d.id, crate::find::Slot::Body, row.text.clone(), &p)).into_any_element(),
                 }
             }
@@ -3177,8 +3277,8 @@ mod tests {
     use synaps_client::transcript::ItemKind;
 
     use super::{
-        Counts, DAY_ID, Disp, Gap, Hue, KEEP, KEEP_BYTES, Keep, Kind, Layout, MAX_WAIT, Metrics, Reveal, RowCache, RunSummary, Summaries,
-        Tally, TextRows, Who, diff, digits, plus, tally_fit, text_lines, text_w, turn_start,
+        Counts, DAY_ID, Disp, Gap, Hue, KEEP, KEEP_BYTES, Keep, Kind, Layout, MAX_WAIT, MdRow, Metrics, Plan, Reveal, RowCache, RunSummary,
+        Summaries, Tally, TextRows, Views, Who, diff, digits, plus, render_policy, tally_fit, text_lines, text_w, turn_start,
     };
     use crate::files::{CallDelta, Ledger};
     use crate::subagents::Subagents;
@@ -4175,5 +4275,38 @@ mod tests {
         assert_eq!(text_lines(&"x".repeat(80), 80.), 1.);
         assert_eq!(text_lines(&"x".repeat(81), 80.), 2.);
         assert_eq!(text_lines("a\n\nb", 80.), 3.);
+    }
+
+    /// A row's plan is kept for the text it has and made again for a new
+    /// one; one of another kind makes the row again.
+    #[test]
+    fn a_plan_is_kept_for_its_text_and_made_again_for_a_new_one() {
+        let mut rows = Views::default();
+        let t = |s: &str| SharedString::from(s.to_string());
+        let (a, deep) = (t("a<br>b"), t(&">".repeat(300)));
+        // None kept: made, the row made too.
+        let (p, again) = rows.plan(1, &a, Keep::Fresh, false);
+        assert!(matches!(p, Plan::Render(Some(_))) && again);
+        // Over a cap: text, a row with no view.
+        let (p, again) = rows.plan(2, &deep, Keep::Fresh, false);
+        assert!(matches!(p, Plan::Text(render_policy::Why::Complex(_))) && again);
+        rows.put(2, deep.clone(), MdRow { plan: p, view: None, tagless: false }, Instant::now());
+        // Its text: kept.
+        let keep = rows.take(2, &deep);
+        assert_eq!(keep, Keep::Same);
+        assert!(matches!(rows.plan(2, &deep, keep, false), (Plan::Text(_), false)));
+        // Grown, still over: planned again, still text, the row kept.
+        let grown = t(&format!("{}\n\nmore <br>", ">".repeat(300)));
+        let keep = rows.take(2, &grown);
+        assert_eq!(keep, Keep::Append);
+        assert!(matches!(rows.plan(2, &grown, keep, false), (Plan::Text(_), false)));
+        // Grown under the caps (a text row that would now render): made again.
+        rows.put(3, a.clone(), MdRow { plan: Plan::Text(render_policy::Why::Safe), view: None, tagless: false }, Instant::now());
+        let longer = t("a<br>b c");
+        let keep = rows.take(3, &longer);
+        assert_eq!(keep, Keep::Append);
+        assert!(matches!(rows.plan(3, &longer, keep, false), (Plan::Render(Some(_)), true)));
+        // Safe mode: text, whatever it is.
+        assert!(matches!(rows.plan(4, &deep, Keep::Fresh, true), (Plan::Text(render_policy::Why::Safe), true)));
     }
 }

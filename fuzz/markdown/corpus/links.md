@@ -1,0 +1,1 @@
+[a](javascript:alert(1)) [b](file:///etc/passwd) [c](ms-msdt:x) [d](vscode://x) [e](mailto:a@b.c) [f](https://xn--80ak6aa92e.com) [g](#frag) <https://example.com>

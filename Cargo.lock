@@ -6984,6 +6984,7 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "markdown",
  "regex",
  "serde",
  "serde_json",
@@ -6991,6 +6992,7 @@ dependencies = [
  "synaps-client",
  "syntect",
  "two-face",
+ "url",
  "windows-sys 0.61.2",
  "zbus 6.2.1",
 ]
