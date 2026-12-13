@@ -448,21 +448,24 @@ fn a_landed_plan_older_than_its_row_catches_up_by_itself(cx: &mut TestAppContext
 }
 
 /// A plan made off the UI thread holds its transcript's rows weakly: a
-/// pane let go while it is made is let go then, and the plan landing finds
-/// none.
+/// pane let go while it is made is not kept for it (the plan landing finds
+/// none, and is dropped).
 #[gpui_kit::test]
 fn a_plan_made_off_the_frame_holds_its_rows_weakly(cx: &mut TestAppContext) {
     let (w, view) = idle(cx);
     let text = "word ".repeat(1000);
     let id = reply(cx, w, &view, &text);
+    let held = |cx: &mut TestAppContext| view.read_with(cx, |v, _| std::rc::Rc::strong_count(&v.panes.cur.texts));
+    let before = held(cx);
+    let more = format!("{text} more");
     crate::wakes::start();
-    grow(cx, &view, id, &format!("{text} more"));
+    grow(cx, &view, id, &more);
     let notes = crate::wakes::take();
-    assert!(notes.iter().any(|n| n.starts_with(&format!("markdown plan {id} off the frame"))), "{notes:?}");
-    let gone = view.update(cx, |v, _| std::rc::Rc::downgrade(&std::mem::take(&mut v.panes.cur.texts)));
-    assert!(gone.upgrade().is_none(), "let go while its plan is made");
+    assert!(notes.contains(&format!("markdown plan {id} off the frame, {} bytes", more.len())), "{notes:?}");
+    assert_eq!(held(cx), before, "its plan holds no row");
     cx.run_until_parked();
     settle(cx, w, 8);
+    assert_eq!(handed(cx, &view, id), Some(more), "landed");
 }
 
 /// A link in a reply answers the left button only: a refused one's line

@@ -356,7 +356,9 @@ impl Views {
     ///   ([`render_policy::Why::Pending`]), and is planned no more: once
     ///   it has landed ([`Views::landed`]) the row is drawn with it, with
     ///   the text it was made for (its view's parse landed first, as
-    ///   above). A text that does not extend that one drops it.
+    ///   above), and a newer text asks a frame for the rest
+    ///   ([`Drawn::catch_up`]). A text that does not extend that one
+    ///   drops it.
     pub(crate) fn plan(&mut self, id: u64, text: &SharedString, safe: bool, busy: impl FnOnce(&MdRow, usize) -> bool) -> Drawn {
         let mut busy = Some(busy);
         let mut busy = |row: &MdRow, fed: usize| busy.take().is_some_and(|f| f(row, fed));
@@ -378,7 +380,9 @@ impl Views {
                 self.took(id, None);
                 return d;
             } else if let Some(planned) = k.view.job.take().and_then(|j| j.landed) {
-                return self.land(id, planned);
+                let mut d = self.land(id, planned);
+                d.catch_up = d.text.len() < text.len();
+                return d;
             }
         }
         let keep = self.peek(id, text);
@@ -1897,9 +1901,16 @@ impl AppView {
         // has, not yet all committed.
         let busy = |row: &MdRow, fed: usize| row.view.as_ref().is_some_and(|(v, _)| v.read(cx).rendered_text().source().len() != fed);
         let drawn = self.panes.cur.texts.borrow_mut().plan(id, text, render_policy::safe::on(), busy);
-        let Drawn { keep, plan, stream, again, text, job, catch_up: _ } = drawn;
+        let Drawn { keep, plan, stream, again, text, job, catch_up } = drawn;
         if let Some(job) = job {
             self.plan_off(job, cx);
+        }
+        // Drawn with a plan landed for an older text: a frame for the rest.
+        if catch_up {
+            let this = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            });
         }
         if let Plan::Text(why) = plan {
             let mut rows = self.panes.cur.texts.borrow_mut();
@@ -1998,15 +2009,16 @@ impl AppView {
     /// ([`render_policy::Job`]); landed in the transcript's rows it was made
     /// for, if the row still waits for it ([`Views::landed`]), which draws
     /// again.
+    /// The rows are held weakly: a pane let go meanwhile drops the plan.
     fn plan_off(&self, job: render_policy::Job, cx: &mut Context<Self>) {
-        let rows = self.panes.cur.texts.clone();
+        let rows = Rc::downgrade(&self.panes.cur.texts);
         let (id, seq) = (job.id, job.seq);
         #[cfg(test)]
         crate::wakes::note(|| format!("markdown plan {id} off the frame, {} bytes", job.text.len()));
         let made = cx.background_spawn(async move { job.run() });
         cx.spawn(async move |this, cx| {
             let planned = made.await;
-            if rows.borrow_mut().landed(id, seq, planned) {
+            if rows.upgrade().is_some_and(|rows| rows.borrow_mut().landed(id, seq, planned)) {
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
         })
