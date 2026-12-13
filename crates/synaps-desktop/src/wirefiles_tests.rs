@@ -1438,13 +1438,92 @@ fn another_sessions_change_is_ordered_only_by_what_the_stamps_prove() {
     let p = v.newest().unwrap();
     assert_eq!((p.kind, &p.status, p.seeds), (Kind::EditProjection, &elsewhere(6), false));
     assert_eq!(text(&wire, p), "bar\n");
-    // A live call: its ToolUse's time starts it (14:30 here).
+    // A live call: its time (14:30 here) is its forwarding's, no start;
+    // once its history lands, the stamp before it is (14:02, after B's).
     let mut wire = Wire::default();
     wire.history(&b, CWD, &b_write(0, 1));
-    wire.history(&a, CWD, &[prompt(0)]);
+    wire.history(&a, CWD, &[prompt(2)]);
     live(&mut wire, &a, json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w9", "input": write("/w/a", "live\n")}));
     live(&mut wire, &a, json!({"kind": "llm", "llm": "tool_result", "tool_id": "w9", "result": "ok"}));
+    assert_eq!(wire.view(&a, "/w/a").versions[0].status, elsewhere(1));
+    wire.history(&a, CWD, &[calls(31, json!([call("w9", "write", write("/w/a", "live\n"))])), results(31, json!([ok("w9", "ok")]))]);
     assert_eq!(wire.view(&a, "/w/a").versions[0].status, Status::Latest);
+}
+
+/// Shady's R175-02, round 2: a live event's time is when A's session actor
+/// forwarded it, which can be after the call ran. A writes at 14:01, B
+/// changes the file (its result at 14:04), and A's write is forwarded at
+/// 14:05 (or replayed by an attach at 14:30); A's round is stamped at 14:07
+/// (a slow tool kept it open), then A edits. A's write is never proved
+/// after B's change: before its history, after it, and after the edit, it
+/// is stale and nothing replays through it.
+#[test]
+fn a_live_events_time_never_proves_its_call_ran_after_another_sessions_change() {
+    let (a, b) = (lineage("a", 0), lineage("b", 0));
+    let b_write =
+        [prompt(3), calls(4, json!([call("wb", "write", write("/w/a", "foo\nexternal\n"))])), results(4, json!([ok("wb", "ok")]))];
+    let forwarded = [
+        json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "wa", "input": write("/w/a", "foo\n")}),
+        json!({"kind": "llm", "llm": "tool_result", "tool_id": "wa", "result": "ok"}),
+    ];
+    let landed = [calls(7, json!([call("wa", "write", write("/w/a", "foo\n"))])), results(7, json!([ok("wa", "ok")]))];
+    let a_edit = [calls(8, json!([call("ea", "edit", edit("/w/a", "foo", "bar"))])), results(9, json!([ok("ea", "ok")]))];
+    let only_the_write_stale = |wire: &mut Wire, why: &str| {
+        let v = wire.view(&a, "/w/a");
+        assert_eq!(v.versions.len(), 1, "{why}: no replay through B's change: {v:?}");
+        let w = &v.versions[0];
+        let b_at = Status::Stale(Stale::Elsewhere { at: Some(at(4).into()) });
+        assert_eq!((w.kind, &w.status, w.seeds), (Kind::WritePayload, &b_at, false), "{why}");
+    };
+    for attach in [false, true] {
+        let mut wire = Wire::default();
+        wire.history(&b, CWD, &b_write);
+        if attach {
+            wire.attach(&a, &attached(&[prompt(0)], &forwarded));
+        } else {
+            wire.history(&a, CWD, &[prompt(0)]);
+            for e in &forwarded {
+                wire.event(&a, CWD, &ev(e.clone()), &at(5));
+            }
+        }
+        only_the_write_stale(&mut wire, &format!("attach {attach}: live"));
+        wire.history(&a, CWD, &landed);
+        only_the_write_stale(&mut wire, &format!("attach {attach}: its history"));
+        wire.history(&a, CWD, &a_edit);
+        let used = wire.store.used();
+        only_the_write_stale(&mut wire, &format!("attach {attach}: the edit"));
+        assert_eq!(wire.store.used(), used, "no projection made");
+    }
+}
+
+/// The history's copy of a live call: its times replace the live ones,
+/// whatever they were (none kept, a known one or none).
+#[test]
+fn a_calls_history_copy_replaces_its_live_times() {
+    let l = lineage("a", 0);
+    let mut wire = Wire::default();
+    wire.history(&l, CWD, &[prompt(0)]);
+    let f = wire.files.get_mut(&l.session_key()).unwrap();
+    let cases = [(Some(at(2)), Some(at(3))), (None, None), (Some(at(2)), None), (None, Some(at(3)))];
+    for (k, (since, at_)) in cases.into_iter().enumerate() {
+        let id: Arc<str> = format!("w{k}").into();
+        let live = capture::FileCall {
+            call: id.clone(),
+            op: FileOp::Write,
+            paths: vec!["/w/a".into()],
+            input: Input::None,
+            step: capture::LIVE_STEP,
+            place: 0,
+            at: Some(at(5).into()),
+            since: Some(at(5).into()),
+            replaces: false,
+        };
+        f.take(FileEvent::Call(live), &mut wire.store);
+        let (since, at_): (Option<Arc<str>>, Option<Arc<str>>) = (since.map(Into::into), at_.map(Into::into));
+        f.take(FileEvent::Again { call: id.clone(), step: 1, place: 0, at: at_.clone(), since: since.clone() }, &mut wire.store);
+        let c = &f.calls[&id];
+        assert_eq!((&c.since, &c.at, c.step), (&since, &at_, 1));
+    }
 }
 
 /// The ledger's books: what it says it holds is what its sources hold, and

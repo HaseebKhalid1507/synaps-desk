@@ -483,11 +483,12 @@ fn a_shell_call_carries_its_command_and_tool() {
 }
 
 /// When a call ran, no earlier than (its `since`): the last time the
-/// history stamped before its own message, or the live `ToolUse`'s. The
-/// CLI stamps a round's call and its results together, after they ran, so
-/// a call's own time bounds it only from above; its round's request went
-/// out after the message before it was stamped. With no earlier stamp
-/// (a legacy history's start), unknown.
+/// history stamped before its own message. The CLI stamps a round's call
+/// and its results together, after they ran, so a call's own time bounds it
+/// only from above; its round's request went out after the message before
+/// it was stamped. With no earlier stamp (a legacy history's start), or
+/// live, unknown: a live event's time is when the session's actor
+/// forwarded it, which can be after the call ran (Shady, #175 round 2).
 #[test]
 fn a_call_ran_no_earlier_than_the_last_stamp_before_its_message() {
     let at = |s: u32| format!("2026-12-12T14:0{s}:00Z");
@@ -515,13 +516,15 @@ fn a_call_ran_no_earlier_than_the_last_stamp_before_its_message() {
     let append = [stamped("assistant", json!([call("c4", "read", json!({"path": "/w/a"}))]), 7)];
     let events = fold.history(&append, &mut ledger);
     assert_eq!(the_calls(&events)[0].since.as_deref(), Some(&*at(5)));
-    // Live: the ToolUse's own time (it streams before the call runs).
+    // Live: its time is the forwarding's, which can follow the run; nor is
+    // the history's last stamp (14:07) proved before it. Unknown.
     let (c5, c6) = (tool_use("c5", "read", json!({"path": "/w/a"})), tool_use("c6", "read", json!({"path": "/w/b"})));
     let live = fold.live(&c5, "2026-12-12T14:08:30.250Z", &mut ledger);
-    assert_eq!(the_calls(&live)[0].since.as_deref(), Some("2026-12-12T14:08:30.250Z"));
+    let c = the_calls(&live);
+    assert_eq!((c[0].since.as_deref(), c[0].at.as_deref()), (None, Some("2026-12-12T14:08:30.250Z")));
     let live = fold.live(&c6, "", &mut ledger);
-    assert_eq!(the_calls(&live)[0].since, None, "no time is never now");
-    // Its history copy says the history's bound; the desk keeps the first.
+    assert_eq!((the_calls(&live)[0].since.as_deref(), the_calls(&live)[0].at.as_deref()), (None, None), "no time is never now");
+    // Its history copy says the history's bound, which the desk takes.
     let landed = [stamped("user", json!("go on"), 8), stamped("assistant", json!([call("c5", "read", json!({"path": "/w/a"}))]), 9)];
     let copy = fold.history(&landed, &mut ledger);
     let again = copy.iter().find_map(|e| if let FileEvent::Again { since, at, .. } = e { Some((since.clone(), at.clone())) } else { None });
