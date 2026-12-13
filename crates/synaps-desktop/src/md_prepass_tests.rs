@@ -799,14 +799,19 @@ fn a_block_at_the_walk_cap_is_measured() {
     assert_eq!(assess(&"a* ".repeat(2_001)), Err(Refusal::Walk(2_001 * 2_001)));
 }
 
-/// Runs are squared a block at a time: two paragraphs of 1,400 are
-/// measured; the same with no blank line between, one paragraph, is over.
-/// A run is counted once, whatever its length or marker.
+/// The walk is counted a block at a time: two paragraphs of 1,400
+/// close-only runs are measured; the same with no blank line between, one
+/// paragraph, is over. A closing run is tried a marker at a time and walks
+/// back over runs, each once; one that can't close (after whitespace, or
+/// `_` in a word) isn't tried.
 #[test]
-fn runs_are_squared_a_block_at_a_time() {
+fn the_walk_is_counted_a_block_at_a_time() {
     let half = "a* ".repeat(1_400);
     assert_eq!(ok(&format!("{half}\n\n{half}")).walk, 2 * 1_400 * 1_400);
     assert_eq!(assess(&format!("{half}\n{half}")), Err(Refusal::Walk(2_800 * 2_800)));
-    assert_eq!(ok("a** b_ c~~ d").walk, 9);
-    assert_eq!(ok("# a*\n- b* c*\n").walk, 1 + 4);
+    assert_eq!(ok("a** b_ c~~ d").walk, (2 + 1 + 2) * 3);
+    assert_eq!(ok("# a*\n- b* c*\n").walk, 1 + 2 * 2);
+    assert_eq!(ok("*a _b snake_case").walk, 0, "openers and a word's _ walk nothing");
+    let snake: String = (0..2000).map(|k| format!("a_snake_case_name_{k} ")).collect();
+    assert_eq!(ok(&format!("{snake}x*")).walk, 8001, "a closer walks back over a word's _");
 }
