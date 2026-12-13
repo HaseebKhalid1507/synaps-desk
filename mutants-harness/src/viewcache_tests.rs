@@ -226,11 +226,13 @@ fn a_preparation_landing_with_no_room_is_refused() {
     let text = rust(600);
     let l = Layout::whole(&text);
     let lay = std::mem::size_of::<Entry>() + l.bytes();
-    let mut c = ViewCache::with_cap(lay + 100);
+    // Room for its reservation, and then for an empty view's entry.
+    let slack = std::mem::size_of::<Entry>().next_multiple_of(64);
+    let mut c = ViewCache::with_cap(lay + slack);
     c.layout(key(1), l.bytes(), || l.clone()).unwrap();
     c.set_shown(HashSet::from([key(1)]));
-    assert!(c.pend(key(1), 100));
-    assert_eq!(c.held(), lay + 100);
+    assert!(c.pend(key(1), slack));
+    assert_eq!(c.held(), lay + slack);
     assert!(c.ready(key(1), prepared(&text, &l)));
     assert!(matches!(c.hl(key(1)), Some(Hl::Plain)));
     assert_eq!((c.held(), c.refused), (lay, 1));
