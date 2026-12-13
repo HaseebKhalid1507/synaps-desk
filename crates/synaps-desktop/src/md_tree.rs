@@ -27,6 +27,7 @@
 use std::borrow::Cow;
 
 use markdown::ParseOptions;
+use markdown::mdast::Node;
 
 use crate::md_prepass::{self, Assessment, Refusal};
 
@@ -71,7 +72,19 @@ pub fn prose_options() -> ParseOptions {
 /// `text` with each lone `\r` (not before `\n`) a `\n`, as the parser reads
 /// it; borrowed if it has none.
 pub fn normalize(text: &str) -> Cow<'_, str> {
-    Cow::Borrowed(text)
+    let b = text.as_bytes();
+    let lone = |i: usize| b[i] == b'\r' && b.get(i + 1) != Some(&b'\n');
+    if !(0..b.len()).any(lone) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = b.to_vec();
+    for (i, c) in out.iter_mut().enumerate() {
+        if lone(i) {
+            *c = b'\n';
+        }
+    }
+    // Only ASCII bytes changed: still UTF-8.
+    Cow::Owned(String::from_utf8(out).unwrap_or_default())
 }
 
 /// The tree the kit builds from `source`: parsed with [`options`], each
@@ -85,6 +98,13 @@ pub fn measure(source: &str) -> Tree {
     while let Some((mut node, depth)) = stack.pop() {
         t.nodes += 1;
         t.depth = t.depth.max(depth);
+        if let Node::InlineMath(m) = &node
+            && let Some(p) = m.position.as_ref()
+            && let Some(literal) = source.get(p.start.offset..p.end.offset)
+            && let Ok(prose) = markdown::to_mdast(literal, &prose_options())
+        {
+            stack.push((prose, depth + 1));
+        }
         if let Some(children) = node.children_mut() {
             stack.extend(std::mem::take(children).into_iter().map(|c| (c, depth + 1)));
         }
@@ -96,5 +116,9 @@ pub fn measure(source: &str) -> Tree {
 /// applied) is rendered: the pre-pass first, then its tree measured.
 pub fn check(source: &str) -> Result<(Assessment, Tree), Refusal> {
     let a = md_prepass::assess(source)?;
-    Ok((a, Tree::default()))
+    let t = measure(source);
+    if t.depth > TREE_DEPTH_MAX || t.nodes > RENDER_NODES_MAX {
+        return Err(Refusal::Tree { depth: t.depth, nodes: t.nodes });
+    }
+    Ok((a, t))
 }
