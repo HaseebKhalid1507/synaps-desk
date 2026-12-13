@@ -277,7 +277,7 @@ fn a_source_with_no_tag_parses_the_same_either_way() {
         for e in std::fs::read_dir(&dir).expect("the corpus") {
             let p = e.expect("an entry").path();
             let text = std::fs::read_to_string(&p).unwrap_or_default();
-            if !tagless(&text) || md_prepass::assess(&text).is_err() {
+            if !tagless(&text) || !matches!(plan(&text, false), Plan::Render(None)) {
                 continue;
             }
             let kit = editor_host::parse_markdown(&text, Arc::new(MarkdownExtensions::default()));
@@ -333,8 +333,9 @@ fn a_plan_maps_find_ranges_into_the_rewrite() {
 }
 
 /// The corpus at its caps (`fuzz/markdown/corpus`): the desk's entry on
-/// the smallest stack a parse runs on, here unwinding (the release-profile
-/// run is `scripts/md-survival.py`).
+/// the smallest stack a parse runs on, here unwinding, in a debug build
+/// four times it (its frames are several times a release build's: the
+/// release-profile run on the smallest stack is `scripts/md-survival.py`).
 #[test]
 fn the_corpus_survives_the_smallest_stack() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/markdown/corpus");
@@ -345,7 +346,8 @@ fn the_corpus_survives_the_smallest_stack() {
     for f in files {
         let text = String::from_utf8_lossy(&std::fs::read(&f).expect("read")).into_owned();
         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let run = std::thread::Builder::new().stack_size(SMALLEST_STACK_KIB << 10).spawn(move || survive(&text, false));
+        let kib = if cfg!(debug_assertions) { 4 * SMALLEST_STACK_KIB } else { SMALLEST_STACK_KIB };
+        let run = std::thread::Builder::new().name(name.clone()).stack_size(kib << 10).spawn(move || survive(&text, false));
         let r = run.expect("a thread").join().unwrap_or_else(|_| panic!("{name}: panicked"));
         match r {
             Ok(Survived::Tree(_)) => assert!(!name.contains("twice") && !name.contains("over-cap"), "{name}: over a cap, rendered"),
@@ -370,11 +372,15 @@ fn a_panic_is_markdown_by_its_file() {
         "/home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/markdown-1.0.0/src/to_mdast.rs",
         "/home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-base-0.12.0/src/text/format/markdown.rs",
         "/home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-base-0.12.0/src/text/markdown_ext.rs",
+        // The kit's text code at large (P2-3): a content-made panic in its
+        // tree, layout or document loops as one in its parse does.
+        "/home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-base-0.12.0/src/text/node.rs",
+        "/home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-base-0.12.0/src/text/inline.rs",
+        "C:\\c\\gpui-base-0.12.0\\src\\text\\document.rs",
     ] {
         assert!(safe::is_markdown(f), "{f}");
     }
-    for f in ["crates/synaps-desktop/src/app.rs", "/x/gpui-base-0.12.0/src/text/format/html.rs", "/x/markdown-it/src/lib.rs", "src/main.rs"]
-    {
+    for f in ["crates/synaps-desktop/src/app.rs", "/x/gpui-base-0.12.0/src/input/state.rs", "/x/markdown-it/src/lib.rs", "src/main.rs"] {
         assert!(!safe::is_markdown(f), "{f}");
     }
 }
@@ -386,6 +392,40 @@ fn the_marker_is_one_line_in_the_state_dir() {
     let marker = std::fs::read_to_string(state.join(safe::MARKER)).expect("the marker");
     assert_eq!(marker.lines().count(), 1, "{marker:?}");
     assert!(marker.starts_with("markdown renderer panic at vendor/markdown/src/x.rs:1"), "{marker}");
+    let _ = std::fs::remove_dir_all(state.parent().expect("its parent"));
+}
+
+/// A launch that died before it ran clean (a stack overflow: no hook runs)
+/// leaves its sentinel, its lock gone with it; the next launch finds it and
+/// is safe, its marker written. One that ran clean leaves none, and another
+/// desk running holds its own. An overflow costs one crash.
+#[test]
+fn a_launch_that_died_makes_the_next_one_safe() {
+    let state = std::env::temp_dir().join(format!("synaps-md-launch-{}", std::process::id())).join("state");
+    let _ = std::fs::remove_dir_all(&state);
+    // A first launch: nothing before it.
+    let (died, a) = safe::launch_in(&state, 1);
+    assert!(!died, "nothing died");
+    let a = a.expect("its sentinel, held");
+    assert!(state.join(format!("{}-1", safe::SENTINEL)).exists());
+    // Another desk, launched while it runs: its sentinel is held.
+    let (died, b) = safe::launch_in(&state, 2);
+    assert!(!died, "a running desk is no death");
+    // That one runs clean: its sentinel goes.
+    b.expect("held").ran_clean();
+    assert!(!state.join(format!("{}-2", safe::SENTINEL)).exists(), "gone");
+    assert!(!state.join(safe::MARKER).exists());
+    // The first dies before it runs clean (dropped: its lock goes, its file
+    // stays). The next launch is safe, its marker there (Render again
+    // clears it, as a panic's).
+    drop(a);
+    let (died, c) = safe::launch_in(&state, 3);
+    assert!(died, "the first died");
+    let marker = std::fs::read_to_string(state.join(safe::MARKER)).expect("the marker");
+    assert_eq!(marker.lines().count(), 1, "{marker:?}");
+    assert!(!state.join(format!("{}-1", safe::SENTINEL)).exists(), "found once");
+    c.expect("held").ran_clean();
+    assert!(!safe::launch_in(&state, 4).0, "counted once");
     let _ = std::fs::remove_dir_all(state.parent().expect("its parent"));
 }
 
@@ -422,51 +462,96 @@ fn the_lockfile_pins_the_vendored_parser() {
     }
 }
 
-/// What the pre-pass lets reach the parser at its deepest parses into a
+/// What the bound lets reach the kit at its deepest parses into a
 /// tree, here on the UI thread's stack (8 MiB; a debug build's frames are
 /// several times a release build's). On the smallest stack, in the release
 /// profile, with each shape's limit: `scripts/md-survival.py` (`--raw`).
 #[test]
-fn the_parser_takes_nest_max_nesting() {
-    for (name, text) in nest_max_shapes() {
+fn the_kit_takes_trees_at_the_cap() {
+    for (name, text) in cap_shapes() {
         let run = std::thread::Builder::new().stack_size(8 << 20).spawn(move || parse_raw(&text));
         let r = run.expect("a thread").join().unwrap_or_else(|_| panic!("{name}: panicked"));
         assert!(r.is_ok_and(|n| n > 0), "{name}");
     }
 }
 
-/// What the pre-pass lets reach the parser at its deepest,
-/// [`md_prepass::NEST_MAX`] tree levels in all: inline nesting alone (the
-/// bound's cap: the model may count less), emphasis, #280's image label,
-/// brackets; and containers as deep as the model lets them be (it counts
-/// their levels as they are), block quotes or a list, with emphasis inside
-/// (`fuzz/markdown/corpus/raw-*`).
-pub(crate) fn nest_max_shapes() -> [(&'static str, String); 5] {
-    let n = md_prepass::NEST_MAX;
-    let c = md_prepass::RENDER_DEPTH_MAX - 4;
-    let em = |k: usize| format!("{}x{}", "*".repeat(k), "*".repeat(k));
-    let list: String = (0..c / 2).map(|k| format!("{}- x\n", "  ".repeat(k))).collect();
-    [
-        ("emphasis", em(n)),
-        ("image-label", format!("![{}x{}](y)", "**".repeat(n / 2), "**".repeat(n / 2))),
-        ("brackets", format!("{}x{}", "[".repeat(n), "](y)".repeat(n))),
-        ("quotes-emphasis", format!("{} {}", ">".repeat(c), em(n - c))),
-        ("list-emphasis", format!("{list}{}{}", "  ".repeat(c / 2), em(n - c))),
+/// A shape: its name, and its text `k` levels of its kind deep.
+type Shape = (&'static str, fn(usize) -> String);
+
+/// The shapes a tree is deep in, each `k` levels of its kind deep: inline
+/// nesting (emphasis one `*` a side a level, strong, strikethrough; in a
+/// link, a table cell, a heading, a math span the kit parses as prose),
+/// containers (quotes, lists, footnote definitions), and containers with
+/// emphasis inside (`scripts/md-survival.py` has them too).
+pub(crate) fn shapes() -> Vec<Shape> {
+    fn em(k: usize) -> String {
+        "*a ".repeat(k) + "x" + &" a*".repeat(k)
+    }
+    fn list(k: usize) -> String {
+        (0..k).map(|j| format!("{}- x\n", "  ".repeat(j))).collect()
+    }
+    vec![
+        ("emphasis", em),
+        ("strong", |k| "**a ".repeat(k) + "x" + &" a**".repeat(k)),
+        ("strikethrough", |k| "~~a ".repeat(k) + "x" + &" a~~".repeat(k)),
+        ("link-emphasis", |k| format!("[{}](y)", em(k))),
+        ("table-emphasis", |k| format!("| {} |\n|---|\n| x |", em(k))),
+        ("heading-emphasis", |k| format!("# {}", em(k))),
+        ("math-emphasis", |k| format!("${}$", em(k))),
+        ("quotes", |k| ">".repeat(k) + " x"),
+        ("list", |k| list(k) + &"  ".repeat(k) + "x"),
+        ("footnotes", |k| "[^a]: ".repeat(k) + "x"),
+        ("quotes-emphasis", |k| ">".repeat(20) + " " + &em(k)),
+        ("list-emphasis", |k| list(10) + &"  ".repeat(10) + &em(k)),
     ]
 }
 
-/// The corpus's `raw-*` files are [`nest_max_shapes`].
+/// What the bound lets reach the kit at its deepest: each shape as deep as
+/// it goes at [`md_tree::TREE_DEPTH_MAX`] levels or under, measured
+/// (`fuzz/markdown/corpus/raw-*`).
+pub(crate) fn cap_shapes() -> Vec<(&'static str, String)> {
+    let t = md_tree::TREE_DEPTH_MAX;
+    shapes()
+        .into_iter()
+        .map(|(name, f)| {
+            let k = (1..400).take_while(|&k| md_tree::measure(&f(k)).depth <= t).last().unwrap_or(0);
+            let text = f(k);
+            let d = md_tree::measure(&text).depth;
+            assert!(d + 2 >= t, "{name}: {d} levels at most");
+            (name, text)
+        })
+        .collect()
+}
+
+/// The corpus's `raw-*` files are [`cap_shapes`].
 #[test]
-fn the_raw_corpus_is_the_nest_max_shapes() {
+fn the_raw_corpus_is_the_cap_shapes() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/markdown/corpus");
     let raw = std::fs::read_dir(&dir)
         .expect("the corpus")
         .filter(|e| e.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().starts_with("raw-")))
         .count();
-    assert_eq!(raw, 5);
-    for (name, text) in nest_max_shapes() {
-        let file = std::fs::read_to_string(dir.join(format!("raw-nest-max-{name}.md"))).expect("the file");
+    let shapes = cap_shapes();
+    assert_eq!(raw, shapes.len());
+    for (name, text) in shapes {
+        let file = std::fs::read_to_string(dir.join(format!("raw-cap-{name}.md"))).expect("the file");
         assert_eq!(file, text, "{name}");
+    }
+}
+
+/// Writes the corpus's `raw-*` files ([`cap_shapes`]); run by hand when the
+/// cap or a shape changes.
+#[test]
+#[ignore = "writes the corpus"]
+fn write_the_raw_corpus() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/markdown/corpus");
+    for e in std::fs::read_dir(&dir).expect("the corpus").flatten() {
+        if e.file_name().to_string_lossy().starts_with("raw-") {
+            std::fs::remove_file(e.path()).expect("removed");
+        }
+    }
+    for (name, text) in cap_shapes() {
+        std::fs::write(dir.join(format!("raw-cap-{name}.md")), text).expect("written");
     }
 }
 
@@ -494,8 +579,8 @@ fn the_parser_never_panics_on_the_corpus() {
     for e in std::fs::read_dir(&dir).expect("the corpus") {
         let f = e.expect("an entry").path();
         let text = String::from_utf8_lossy(&std::fs::read(&f).expect("read")).into_owned();
-        // The deep ones are the pre-pass's (a stack overflow is no panic).
-        if md_prepass::assess(&text).is_err() {
+        // The deep ones are the bound's (a stack overflow is no panic).
+        if md_tree::check(&md_tree::normalize(&text)).is_err() {
             continue;
         }
         for o in options() {
@@ -508,4 +593,82 @@ fn the_parser_never_panics_on_the_corpus() {
     panics.sort();
     panics.dedup();
     assert!(panics.is_empty(), "{} panic: {panics:?}", panics.len());
+}
+
+// ── the bound (Shady's review of #176: P1-1 to P1-4, P2-2) ─────────────
+
+/// `n` nested emphasis, one `*` a side a level: one level a delimiter.
+fn one_to_one(n: usize) -> String {
+    "*a ".repeat(n) + "x" + &" a*".repeat(n)
+}
+
+/// Shady's repros, made here (none kept in a file), each at a size well
+/// over the caps: the review names each one.
+fn repros() -> Vec<(&'static str, String)> {
+    // P1-3: line 0 opens `c` items; each later line continues all before it
+    // by indentation, then opens a quote and `c` items in it.
+    let (c, q) = (5, 10);
+    let mut indented = vec!["- ".repeat(c) + "a"];
+    for j in 1..=q {
+        indented.push(" ".repeat(2 * c) + &(">".to_string() + &" ".repeat(2 * c + 1)).repeat(j - 1) + ">" + &" -".repeat(c) + " a");
+    }
+    vec![
+        ("P1-1: a lone CR before quotes", "x\r".to_string() + &">".repeat(1000) + " y"),
+        ("P1-2a: $$ with a $ in its meta", "$$ $\n".to_string() + &one_to_one(300)),
+        ("P1-2b: a fence in a list item", "- a\n  ```\n".to_string() + &one_to_one(300)),
+        ("P1-2c: a fence closed by a lone CR", "```\n```\r".to_string() + &one_to_one(300)),
+        ("P1-3: indentation before quotes", indented.join("\n")),
+        ("P1-4: a code span's backslash", "`\\` ".to_string() + &one_to_one(100) + " `"),
+        ("P2-2: lone CR paragraphs", "a\r\r".repeat(30_000)),
+        ("P2-2: www autolinks", "www.a.b ".repeat(30_000)),
+    ]
+}
+
+/// No source is rendered whose tree, as the parser builds it, is over the
+/// caps: whatever the pre-pass makes of it, the tree is measured.
+#[test]
+fn no_plan_renders_a_tree_over_the_caps() {
+    for (name, text) in repros() {
+        if let Plan::Render(rw) = plan(&text, false) {
+            let source = rw.as_ref().map_or(text.as_str(), |r| r.text.as_str());
+            let t = md_tree::measure(source);
+            assert!(t.depth <= md_tree::TREE_DEPTH_MAX && t.nodes <= md_tree::RENDER_NODES_MAX, "{name}: rendered, {t:?}");
+        }
+    }
+}
+
+/// The 1:1 shape at the cap renders, one level past it does not: the cap
+/// is in the tree's levels.
+#[test]
+fn the_cap_is_in_tree_levels() {
+    // root, paragraph, n emphasis, text: n + 3 levels.
+    let at = md_tree::TREE_DEPTH_MAX - 3;
+    assert_eq!(md_tree::measure(&one_to_one(at)).depth, md_tree::TREE_DEPTH_MAX);
+    assert!(matches!(plan(&one_to_one(at), false), Plan::Render(_)));
+    assert!(matches!(plan(&one_to_one(at + 1), false), Plan::Text(Why::Complex(_))));
+}
+
+/// A lone CR is a line ending to the parser: the pre-pass reads the text
+/// as the parser does, CRs made `\n` byte for byte.
+#[test]
+fn a_lone_cr_is_a_line_ending() {
+    assert_eq!(md_tree::normalize("a\rb\r\nc\r"), "a\nb\r\nc\n");
+    assert!(matches!(md_tree::normalize("a\r\nb"), std::borrow::Cow::Borrowed(_)));
+    let deep = "x\r".to_string() + &">".repeat(200) + " y";
+    assert!(matches!(plan(&deep, false), Plan::Text(Why::Complex(_))), "its quotes counted");
+    // Its rewrite's ranges are the text's, CRs and all.
+    let p = plan("a<br>b\rc <kbd>k</kbd>", false);
+    let Plan::Render(Some(rw)) = &p else { panic!("{p:?}") };
+    assert_eq!(rw.text, "a\\\nb\nc `k`");
+    assert_eq!(p.map(9..21), 7..10, "the <kbd> pair, its code span");
+}
+
+/// The measure counts what the kit builds: an inline math span no plugin
+/// claims is parsed again as prose, its tree where the span was.
+#[test]
+fn the_tree_counts_a_math_span_parsed_as_prose() {
+    let plain = md_tree::measure("a *b* c");
+    let math = md_tree::measure("a $*b*$ c");
+    assert!(math.depth > plain.depth, "{plain:?} {math:?}");
+    assert_eq!(md_tree::measure("> > x").depth, 5, "root, two quotes, paragraph, text");
 }

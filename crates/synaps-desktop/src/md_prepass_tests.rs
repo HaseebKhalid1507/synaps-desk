@@ -723,3 +723,50 @@ fn golden_write() {
     let out: String = golden_inputs().iter().enumerate().map(|(i, t)| format!("{i} {:016x}\n", fnv(&answers(t)))).collect();
     std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/md_prepass_golden.txt"), out).expect("written");
 }
+
+// ── Shady's review of #176 (P1-2, P1-3, P1-4): the early-out's model ────
+
+/// `n` nested emphasis, one `*` a side a level.
+fn one_to_one(n: usize) -> String {
+    "*a ".repeat(n) + "x" + &" a*".repeat(n)
+}
+
+/// P1-3: the columns before a `>` or a footnote definition count as a
+/// list's levels, as they do before a list marker: a line that continues
+/// list items by indentation and then opens a quote is in all of them.
+#[test]
+fn indentation_before_a_quote_counts_its_lists() {
+    let base = count(b"b").depth;
+    assert_eq!(count(b"- a\n  > b").depth - base, 3, "list, item, quote");
+    assert_eq!(prefix(b"  > b").levels, 3);
+    assert_eq!(prefix(b"    [^a]: b").levels, 5);
+    assert_eq!(prefix(b">     > b").levels, 6, "a quote, four columns (two lists), a quote");
+}
+
+/// P1-2a: a `$` fence's meta has no `$` (else the line is a paragraph):
+/// what follows is not code.
+#[test]
+fn a_dollar_fence_has_no_dollar_in_its_meta() {
+    assert!(!info_ok(b"$$ $", (b'$', 2)));
+    assert!(!info_ok(b"$$ a$b", (b'$', 2)));
+    assert!(info_ok(b"$$ tex", (b'$', 2)));
+    assert!(assess(&format!("$$ $\n{}", one_to_one(70))).is_err(), "counted");
+}
+
+/// P1-2b: a fence indented past column 0 may be in a list item (it ends
+/// with the item): not code for the bound.
+#[test]
+fn an_indented_fence_is_code_for_the_model_only() {
+    let a = count(format!("- a\n  ```\n{}", one_to_one(120)).as_bytes());
+    assert!(a.bound > NEST_MAX, "{a:?}");
+    let a = count(format!("```\n{}", one_to_one(120)).as_bytes());
+    assert!(a.bound < 10, "at column 0, code: {a:?}");
+}
+
+/// P1-4: a backslash escapes nothing in a code span, so `` `\` `` is a
+/// whole one; what follows it is not in a span.
+#[test]
+fn a_backslash_in_a_code_span_escapes_nothing() {
+    assert_eq!(code_spans(b"`\\` x"), vec![0..3]);
+    assert!(count(format!("`\\` {} `", one_to_one(70)).as_bytes()).depth > RENDER_DEPTH_MAX);
+}

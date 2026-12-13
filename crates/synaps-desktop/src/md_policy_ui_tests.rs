@@ -102,9 +102,15 @@ fn a_view_gets_its_text_after_its_first_layout(cx: &mut TestAppContext) {
     // Made in a frame and fed in it, after its first layout (the desk's
     // extensions installed): its text draws in that frame, and the still
     // window draws no frame more for it.
-    let (at, fed) =
-        (find(&format!("markdown view {id} made in frame {made}")), find(&format!("markdown view {id} fed after frame {made}")));
+    let (at, fed) = (find(&format!("markdown view {id} made in frame {made}")), find(&format!("markdown view {id} fed in frame {made}")));
     assert!(at < fed, "no text before its first layout: {notes:?}");
+    // What its first parse of the text made, read as it was fed (a source
+    // under 4 KiB parses there and then): every tag as text. Parsed with
+    // raw HTML on (the kit's defaults, its extensions not yet installed),
+    // the script element would be gone from it, whatever a later parse
+    // made of it (Shady's P2-4 on #176).
+    let first = notes.iter().find_map(|n| n.strip_prefix(&format!("markdown view {id} parsed: "))).expect("its first parse");
+    assert!(first.contains("<script>alert(1)</script>"), "{first:?}");
     let more = format!("transcript frame {} begins", made + 1);
     assert!(!notes.contains(&more), "a frame more for its text: {notes:?}");
     let (source, text) = drawn(cx, &view, id).expect("its view");
