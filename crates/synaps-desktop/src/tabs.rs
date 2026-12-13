@@ -1558,6 +1558,21 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
 mod tests {
     use super::*;
 
+    /// A view's tab says what it is (a file's and an image's say their
+    /// names instead: `tabstrip`'s `tab_label`).
+    #[test]
+    fn a_views_tab_says_its_kind() {
+        let mut t = Tabs::default();
+        for (kind, says) in [(Kind::Settings, "Settings"), (Kind::Usage, "Usage"), (Kind::Image, "Image"), (Kind::File, "File")] {
+            assert_eq!(kind.label(), says);
+            if matches!(kind, Kind::Settings | Kind::Usage) {
+                t.open_view(kind);
+                assert_eq!(t.visible().map(|v| v.label.as_str()), Some(says));
+            }
+        }
+        assert_eq!((Kind::Session.label(), Kind::Worker.label()), ("", ""));
+    }
+
     fn ids(t: &Tabs) -> Vec<&str> {
         t.iter().map(|t| t.session.as_deref().unwrap_or("…")).collect()
     }

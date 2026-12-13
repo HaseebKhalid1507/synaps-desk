@@ -1119,3 +1119,53 @@ fn an_unrecognized_reads_result_is_shown_in_raw_only(cx: &mut TestAppContext) {
     press(cx, w, "file-mode Raw", MouseButton::Left, Modifiers::default());
     assert_eq!(body(cx), (Some("[hook] this file is not shown".to_string()), true), "Raw: the result as it came");
 }
+
+/// The FILES rows' counts, as P1a's rail drew them (now in rows that open
+/// their files): a write its lines written (`~N`); added lines (`+N`,
+/// `~+N` approximate) if any, or if it was never written; removed (`−N`)
+/// if any. The demo's three, a file written then added to, and a file
+/// only cut.
+#[gpui_kit::test]
+fn a_files_rows_counts_are_its_changes(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let (both, cut) = (path("crates/relay/src/both.rs"), path("crates/relay/src/cut.rs"));
+    let call = |id: &str, name: &str, input: serde_json::Value| {
+        [
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}),
+        ]
+    };
+    let messages = [
+        call("toolu_c1", "write", json!({"path": both, "content": "a\nb\n"})),
+        call("toolu_c2", "edit", json!({"path": both, "old_string": "a", "new_string": "a\nx\ny"})),
+        call("toolu_c3", "edit", json!({"path": cut, "old_string": "p\nq\nr", "new_string": "r"})),
+    ];
+    land(cx, w, &view, messages.into_iter().flatten().collect());
+    play(cx, w, &view);
+    let rows = view.read_with(cx, |v, _| {
+        let l = &v.model.lives[v.panes.cur.live].stats.files;
+        l.files().iter().map(|f| (f.path.to_string(), f.written, f.added, f.removed, f.approx)).collect::<Vec<_>>()
+    });
+    let mut shown = Vec::new();
+    for (path, written, added, removed, approx) in &rows {
+        let t = if *approx { "~" } else { "" };
+        let mut all = vec![format!("~{written}"), format!("{t}+{added}"), format!("−{removed}"), "~0".into(), "+0".into(), "−0".into()];
+        all.dedup_by(|a, b| a == b);
+        all.sort();
+        all.dedup();
+        let mut on: Vec<String> = all.into_iter().filter(|c| bounds(cx, w, format!("files-count {path} {c}")).is_some()).collect();
+        on.sort();
+        shown.push((path.rsplit('/').next().unwrap_or(path).to_string(), on));
+    }
+    shown.sort();
+    let want = [
+        ("both.rs", vec!["+2", "~2"]),
+        ("cut.rs", vec!["+0", "−2"]),
+        ("refresh_race.rs", vec!["~14"]),
+        ("session.rs", vec!["+1", "−6"]),
+        ("token_store.rs", vec!["+4"]),
+    ];
+    let want: Vec<(String, Vec<String>)> =
+        want.into_iter().map(|(n, c)| (n.to_string(), c.into_iter().map(String::from).collect())).collect();
+    assert_eq!(shown, want);
+}

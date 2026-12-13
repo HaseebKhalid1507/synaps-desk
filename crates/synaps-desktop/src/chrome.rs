@@ -2691,6 +2691,11 @@ impl AppView {
                 }))
         };
         for (k, f) in ledger.files().iter().take(FILES_SHOWN).enumerate() {
+            // A count, named for the tests by its row's path and its words.
+            let count = |text: String, color| {
+                let sel = format!("files-count {} {text}", f.path);
+                mono(text, size::META, color).flex_none().debug_selector(move || sel)
+            };
             let row = h_flex()
                 .h(px(27.))
                 .gap(px(10.))
@@ -2716,11 +2721,9 @@ impl AppView {
                         .child(mono(f.name.clone(), size::META, p.ink).flex_none()),
                 )
                 // A write is the lines written, not a delta (`~`).
-                .when(f.written > 0, |d| d.child(mono(format!("~{}", f.written), size::META, p.dim_ch).flex_none()))
-                .when(f.added > 0 || f.written == 0, |d| {
-                    d.child(mono(format!("{}+{}", tilde(f.approx), f.added), size::META, p.ok_ch).flex_none())
-                })
-                .when(f.removed > 0, |d| d.child(mono(format!("−{}", f.removed), size::META, p.err_ch).flex_none()));
+                .when(f.written > 0, |d| d.child(count(format!("~{}", f.written), p.dim_ch)))
+                .when(f.added > 0 || f.written == 0, |d| d.child(count(format!("{}+{}", tilde(f.approx), f.added), p.ok_ch)))
+                .when(f.removed > 0, |d| d.child(count(format!("−{}", f.removed), p.err_ch)));
             files = files.child(opens(row, k, &f.path));
         }
         let n = ledger.files().len();
