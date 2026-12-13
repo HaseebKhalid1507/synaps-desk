@@ -49,6 +49,11 @@ impl FileJob {
     }
 }
 
+/// Row `ix`'s tones in a window, if it holds them (else none: plain).
+pub(crate) fn row_tones(window: Option<&(Range<usize>, Tones)>, ix: usize) -> &[(Range<usize>, Tone)] {
+    window.filter(|(r, _)| r.contains(&ix)).and_then(|(r, t)| t.get(ix - r.start)).map_or(&[], Vec::as_slice)
+}
+
 /// Whether a window of rows holds every row on screen.
 pub(crate) fn covers(window: &Range<usize>, shown: &Range<usize>) -> bool {
     window.start <= shown.start && shown.end <= window.end

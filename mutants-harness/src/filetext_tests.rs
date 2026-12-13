@@ -586,3 +586,11 @@ fn each_run_is_highlighted_from_its_own_states() {
     let head_row = highlight(&p, &l, &text, 300..301);
     assert_eq!(head_row[0].first().map(|(_, t)| *t), Some(Tone::Comment));
 }
+
+/// What's drawn in a tone of its own: the runs not plain.
+#[test]
+fn only_toned_runs_are_coloured() {
+    let d = styled("let a\u{1}", &[(0..3, Tone::Keyword), (3..5, Tone::Plain)]);
+    let toned: Vec<(Range<usize>, Tone)> = d.toned().cloned().collect();
+    assert_eq!(toned, [(0..3, Tone::Keyword), (5..8, Tone::Control)]);
+}

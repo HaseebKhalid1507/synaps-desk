@@ -36,7 +36,7 @@ use crate::watch::{Moved, Step, Watch};
 /// Per-row strings derived from a transcript item, rebuilt only when the
 /// item's `rev` changes (so a frame never re-allocates unchanged rows).
 pub(crate) struct RowCache {
-    id: u64,
+    pub(crate) id: u64,
     rev: u64,
     pub(crate) text: SharedString,
     /// Tool rows: the tool's name (lower case, as sent) and its colour
@@ -9626,7 +9626,9 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
             let input = input_of(&t.input);
             r.file = input.as_ref().and_then(|i| {
                 let path = synaps_client::transcript::capture::file_paths(&t.name, i).into_iter().next()?;
-                Some((path, i.get("offset").and_then(serde_json::Value::as_u64).filter(|_| t.name == "read")))
+                // A range read opens at its first line: `offset + 1`.
+                let first = i.get("offset").and_then(serde_json::Value::as_u64).filter(|_| t.name == "read");
+                Some((path, first.and_then(|o| o.checked_add(1))))
             });
             r.arg = match (&r.preview, subs.arg(&t.tool_id)) {
                 (Some(pv), _) if !pv.title.is_empty() => pv.title.clone().into(),

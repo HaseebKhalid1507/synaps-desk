@@ -287,3 +287,25 @@ fn versions_are_kept_while_their_lineage_is_current() {
     let after = o.look(1, &t, true).version.unwrap().status;
     assert_eq!(after, o.wire.view_key(&t.lineage, &t.key).newest().unwrap().status, "the wire's, found again");
 }
+
+/// The generation a path's versions are found at only goes forward: a
+/// change, then sessions closing, never brings back what was found before
+/// the change.
+#[test]
+fn what_was_found_before_a_change_is_never_found_again() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    for u in ["u1", "u2"] {
+        o.attached(&attached(u, u, &write_call(2, u, "/w/z", "z\n"), &[]));
+    }
+    let t = tab(&o, "s", "/w/a");
+    let v = o.look(1, &t, true).version.unwrap();
+    assert_eq!(text(&o, &v), "one\n");
+    let call =
+        json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w2", "input": {"path": "/w/a", "content": "two\n"}});
+    o.event("s", &ev(call), &at(3));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "w2", "result": "ok"})), &at(3));
+    o.listed(&HashSet::from(["s"]), &HashSet::new());
+    let v = o.look(1, &t, true).version.unwrap();
+    assert_eq!(text(&o, &v), "two\n");
+}

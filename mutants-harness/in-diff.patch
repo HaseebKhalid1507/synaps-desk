@@ -1,9 +1,9 @@
 diff --git a/src/filetext.rs b/src/filetext.rs
 new file mode 100644
-index 0000000..f84b346
+index 0000000..c7a3d0f
 --- /dev/null
 +++ b/src/filetext.rs
-@@ -0,0 +1,686 @@
+@@ -0,0 +1,694 @@
 +//! A file version's text as a file tab draws it (DESIGN §7.1, view B).
 +//! No GPUI: what is drawn is decided here, and drawn by
 +//! [`crate::fileview`].
@@ -346,6 +346,13 @@ index 0000000..f84b346
 +    pub(crate) more: usize,
 +}
 +
++impl Drawn {
++    /// Its runs drawn in a tone of their own (not the text's colour).
++    pub(crate) fn toned(&self) -> impl Iterator<Item = &(Range<usize>, Tone)> {
++        self.runs.iter().filter(|(_, t)| *t != Tone::Plain)
++    }
++}
++
 +/// How a char is drawn visibly, if it isn't drawn as itself.
 +fn visible(c: char) -> Option<String> {
 +    let name = match c {
@@ -450,8 +457,8 @@ index 0000000..f84b346
 +    /// Language `name`'s grammar: the set its preparations hold, else a
 +    /// new one.
 +    fn of(name: &str) -> Option<Self> {
++        // At most one entry a language the set knows (199).
 +        let mut held = GRAMMARS.lock().unwrap_or_else(PoisonError::into_inner);
-+        held.retain(|_, w| w.strong_count() > 0);
 +        let set = held.get(name).and_then(Weak::upgrade).unwrap_or_else(|| {
 +            let set = Arc::new(two_face::syntax::extra_newlines());
 +            held.insert(name.to_string(), Arc::downgrade(&set));
@@ -662,12 +669,13 @@ index 0000000..f84b346
 +            line.push('\n');
 +            let keep = k >= k0;
 +            let mut runs: Vec<(Range<usize>, Tone)> = Vec::new();
-+            // Up to what's drawn of it ([`LINE_DRAW_MAX`] chars).
-+            let n = line[..line.len() - 1].char_indices().nth(LINE_DRAW_MAX).map_or(line.len() - 1, |(i, _)| i);
++            // Up to what's drawn of it ([`LINE_DRAW_MAX`] chars; never
++            // its newline).
++            let n = line.char_indices().nth(LINE_DRAW_MAX).map_or(line.len() - 1, |(i, _)| i);
 +            step(&mut s, &line, set, |range, scopes| {
-+                if range.start < n {
++                let range = range.start..range.end.min(n);
++                if !range.is_empty() {
 +                    let t = tone(scopes);
-+                    let range = range.start..range.end.min(n);
 +                    match runs.last_mut() {
 +                        Some((last, lt)) if *lt == t && last.end == range.start => last.end = range.end,
 +                        _ => runs.push((range, t)),
@@ -1065,10 +1073,10 @@ index 0000000..6f0e897
 +mod tests;
 diff --git a/src/viewcache.rs b/src/viewcache.rs
 new file mode 100644
-index 0000000..f4b0edd
+index 0000000..40b2e8f
 --- /dev/null
 +++ b/src/viewcache.rs
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,375 @@
 +//! Open files' view state (DESIGN §9.1): every file tab's line index,
 +//! parse states and highlighted rows in one budget per window,
 +//! [`FILE_VIEW_STATE_BYTES`], shared per version across panes (nine panes
@@ -1118,6 +1126,11 @@ index 0000000..f4b0edd
 +            FileJob::Prepare(k) | FileJob::Tones(k) => *k,
 +        }
 +    }
++}
++
++/// Row `ix`'s tones in a window, if it holds them (else none: plain).
++pub(crate) fn row_tones(window: Option<&(Range<usize>, Tones)>, ix: usize) -> &[(Range<usize>, Tone)] {
++    window.filter(|(r, _)| r.contains(&ix)).and_then(|(r, t)| t.get(ix - r.start)).map_or(&[], Vec::as_slice)
 +}
 +
 +/// Whether a window of rows holds every row on screen.

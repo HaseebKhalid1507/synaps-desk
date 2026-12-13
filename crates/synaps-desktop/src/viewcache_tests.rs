@@ -165,26 +165,30 @@ fn a_window_of_tones_is_held_until_the_next_lands() {
     assert_eq!(c.held(), 0);
 }
 
-/// Tones with no room even after every other view's highlighting is let
-/// go: refused, the view plain (no job asks again), nothing charged.
+/// Tones with no room but what their own view's highlighting holds (or
+/// not even then): refused, the view plain (no job asks again), nothing
+/// charged.
 #[test]
 fn tones_with_no_room_are_refused_and_the_view_is_plain() {
     let text = rust(600);
     let l = Layout::whole(&text);
     let lay = std::mem::size_of::<Entry>() + l.bytes();
     let pb = prepared(&text, &l).bytes();
-    let mut c = ViewCache::with_cap(lay + pb + 64);
-    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
-    c.set_shown(HashSet::from([key(1)]));
-    assert!(c.pend(key(1), pb));
-    assert!(c.ready(key(1), prepared(&text, &l)));
-    let p = c.prepared(key(1)).unwrap();
-    let tones = filetext::highlight(&p, &l, &text, 0..240);
-    assert!(tones_bytes(&tones) > 64);
-    assert!(!c.store_tones(key(1), &p, 0..240, tones));
-    assert!(matches!(c.hl(key(1)), Some(Hl::Plain)));
-    assert_eq!((c.held(), c.refused, c.window(key(1)).is_none()), (lay, 1, true));
-    books(&c);
+    for rows in [0..10, 0..240] {
+        let mut c = ViewCache::with_cap(lay + pb + 64);
+        c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+        c.set_shown(HashSet::from([key(1)]));
+        assert!(c.pend(key(1), pb));
+        assert!(c.ready(key(1), prepared(&text, &l)));
+        let p = c.prepared(key(1)).unwrap();
+        let tones = filetext::highlight(&p, &l, &text, rows.clone());
+        let tb = tones_bytes(&tones);
+        assert!(tb > 64 && (tb <= pb + 64) == (rows.end == 10), "{rows:?}: {tb} B of {pb}");
+        assert!(!c.store_tones(key(1), &p, rows.clone(), tones));
+        assert!(matches!(c.hl(key(1)), Some(Hl::Plain)));
+        assert_eq!((c.held(), c.refused, c.window(key(1)).is_none()), (lay, 1, true), "{rows:?}");
+        books(&c);
+    }
 }
 
 /// Room for a view's tones is made from the others' highlighting first,
@@ -355,4 +359,15 @@ fn a_preparation_with_no_room_is_refused_before_it_runs() {
     assert!(c.ready(key(1), p));
     assert_eq!(c.held(), lay + bytes);
     books(&c);
+}
+
+/// A row's tones are its window's, by its place in the window; a row
+/// outside it has none (drawn plain until the next window lands).
+#[test]
+fn a_rows_tones_are_its_windows() {
+    let t = |n: usize| vec![(0..n, crate::filetext::Tone::Keyword)];
+    let window: (Range<usize>, Tones) = (100..103, Arc::new(vec![t(1), t(2), t(3)]));
+    assert_eq!(row_tones(Some(&window), 100), &t(1)[..]);
+    assert_eq!(row_tones(Some(&window), 102), &t(3)[..]);
+    assert!(row_tones(Some(&window), 99).is_empty() && row_tones(Some(&window), 103).is_empty() && row_tones(None, 100).is_empty());
 }

@@ -340,6 +340,13 @@ pub(crate) struct Drawn {
     pub(crate) more: usize,
 }
 
+impl Drawn {
+    /// Its runs drawn in a tone of their own (not the text's colour).
+    pub(crate) fn toned(&self) -> impl Iterator<Item = &(Range<usize>, Tone)> {
+        self.runs.iter().filter(|(_, t)| *t != Tone::Plain)
+    }
+}
+
 /// How a char is drawn visibly, if it isn't drawn as itself.
 fn visible(c: char) -> Option<String> {
     let name = match c {
@@ -444,8 +451,8 @@ impl Grammar {
     /// Language `name`'s grammar: the set its preparations hold, else a
     /// new one.
     fn of(name: &str) -> Option<Self> {
+        // At most one entry a language the set knows (199).
         let mut held = GRAMMARS.lock().unwrap_or_else(PoisonError::into_inner);
-        held.retain(|_, w| w.strong_count() > 0);
         let set = held.get(name).and_then(Weak::upgrade).unwrap_or_else(|| {
             let set = Arc::new(two_face::syntax::extra_newlines());
             held.insert(name.to_string(), Arc::downgrade(&set));
@@ -656,12 +663,13 @@ pub(crate) fn highlight(p: &Prepared, layout: &Layout, text: &str, rows: Range<u
             line.push('\n');
             let keep = k >= k0;
             let mut runs: Vec<(Range<usize>, Tone)> = Vec::new();
-            // Up to what's drawn of it ([`LINE_DRAW_MAX`] chars).
-            let n = line[..line.len() - 1].char_indices().nth(LINE_DRAW_MAX).map_or(line.len() - 1, |(i, _)| i);
+            // Up to what's drawn of it ([`LINE_DRAW_MAX`] chars; never
+            // its newline).
+            let n = line.char_indices().nth(LINE_DRAW_MAX).map_or(line.len() - 1, |(i, _)| i);
             step(&mut s, &line, set, |range, scopes| {
-                if range.start < n {
+                let range = range.start..range.end.min(n);
+                if !range.is_empty() {
                     let t = tone(scopes);
-                    let range = range.start..range.end.min(n);
                     match runs.last_mut() {
                         Some((last, lt)) if *lt == t && last.end == range.start => last.end = range.end,
                         _ => runs.push((range, t)),

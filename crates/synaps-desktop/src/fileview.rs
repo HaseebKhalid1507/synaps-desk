@@ -100,19 +100,9 @@ impl Rows {
         let base = h_flex().h(px(self.row_h)).w_full().flex_none().font_family(fonts::MONO).text_px(self.size).whitespace_nowrap();
         match self.layout.row(&self.text, ix) {
             Some(Row::Line { n, text }) => {
-                let tones = self
-                    .tones
-                    .as_ref()
-                    .filter(|(r, _)| r.contains(&ix))
-                    .and_then(|(r, t)| t.get(ix - r.start))
-                    .map_or(&[][..], |t| t.as_slice());
-                let d = filetext::styled(text, tones);
-                let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = d
-                    .runs
-                    .iter()
-                    .filter(|(_, t)| *t != Tone::Plain)
-                    .map(|(r, t)| (r.clone(), HighlightStyle { color: Some(tone_ink(*t)), ..Default::default() }))
-                    .collect();
+                let d = filetext::styled(text, viewcache::row_tones(self.tones.as_ref(), ix));
+                let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> =
+                    d.toned().map(|(r, t)| (r.clone(), HighlightStyle { color: Some(tone_ink(*t)), ..Default::default() })).collect();
                 let selected = self.sel.is_some_and(|(a, b)| (a..=b).contains(&n));
                 let (tab, view) = (self.tab, view.clone());
                 base.when(selected, |d| d.bg(sel_bg))

@@ -13,8 +13,9 @@
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    TestAppContext, VisualTestContext, point, px,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
 };
+use serde_json::json;
 
 use super::answer_tests::play;
 use super::images_ui_tests::{bounds, open, split};
@@ -192,7 +193,15 @@ fn middle_and_ctrl_clicks_open_tabs_of_their_own(cx: &mut TestAppContext) {
 fn a_reads_lines_have_their_numbers_and_gaps_and_copy_whole(cx: &mut TestAppContext) {
     let (w, view, _e) = demo(cx);
     let read = row(cx, &view, READ);
+    // It opens at its first line (`offset` 40: line 41), once.
+    let target = view.read_with(cx, |v, _| v.panes.cur.rows.iter().find(|r| r.id == read).and_then(|r| r.file.clone()));
+    assert_eq!(target, Some((path("crates/relay/src/token_store.rs").into(), Some(41))));
+    let write = row(cx, &view, WRITE);
+    let target = view.read_with(cx, |v, _| v.panes.cur.rows.iter().find(|r| r.id == write).and_then(|r| r.file.clone()));
+    assert_eq!(target, Some((path("crates/relay/tests/refresh_race.rs").into(), None)), "a write: from the top");
     press(cx, w, &format!("tool-target {read}"), MouseButton::Left, Modifiers::default());
+    let anchor = view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| t.file.as_ref()?.anchor));
+    assert_eq!(anchor, None, "its line found: the anchor spent");
     for sel in ["file-gap 1", "file-line 41", "file-line 50", "file-gap 51"] {
         assert!(bounds(cx, w, sel.into()).is_some(), "{sel} drawn");
     }
@@ -391,4 +400,58 @@ fn panes_on_one_version_share_its_view_with_their_own_modes(cx: &mut TestAppCont
     assert_eq!(modes, [FileMode::Source, FileMode::Raw], "each pane its own mode");
     let (views, holds) = view.read_with(cx, |v, _| (v.model.open_files.views.len(), v.model.open_files.holds()));
     assert_eq!((views, holds), (2, 2), "Source and Raw, one each, whatever the panes");
+}
+
+/// A long file's tones: the rows on screen (as many as the list's own
+/// height holds) and [`crate::filetext::HL_MARGIN`] around them, toned by
+/// a job off the UI thread; scrolled past them, drawn at once (plain where
+/// the window has no tones) and one job more moves the window; at rest,
+/// nothing.
+#[gpui_kit::test]
+fn a_long_files_tones_follow_the_rows_on_screen(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let big: String = (0..3000).map(|i| format!("fn f{i}() -> u32 {{ {i} }}\n")).collect();
+    let raw = path("crates/relay/src/big.rs");
+    view.update(cx, |v, cx| {
+        let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
+        let of = &mut v.model.open_files;
+        let call =
+            json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "big1", "input": {"path": raw, "content": big}});
+        of.event(SID, &ev(call), "2026-12-12T14:30:00Z");
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "big1", "result": "ok"})), "2026-12-12T14:30:01Z");
+        assert!(v.open_file(SID, &raw, false, None, cx));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    highlighted(cx, w, &view);
+    let (tab, _) = shown(cx, &view).unwrap();
+    let state = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let of = &v.model.open_files;
+            let k = of.views.keys().into_iter().find(|k| !k.raw).unwrap();
+            (v.file_views.started, of.views.window(k).map(|(r, _)| r))
+        })
+    };
+    let row_h = f32::from(bounds(cx, w, "file-line 1".into()).unwrap().size.height);
+    let list = bounds(cx, w, format!("file-rows {tab}")).unwrap();
+    let on_screen = (f32::from(list.size.height) / row_h).ceil() as usize + 1;
+    let margin = crate::filetext::HL_MARGIN;
+    assert_eq!(state(cx), (2, Some(0..on_screen + margin)), "its preparation, then the tones of the rows on screen and below");
+    // Far down: drawn at once, then one job more.
+    let mut vcx = VisualTestContext::from_window(w, cx);
+    let wheel =
+        ScrollEvent { position: list.center(), delta: ScrollDelta::Pixels(point(px(0.), px(-row_h * 2000.))), ..Default::default() };
+    vcx.simulate_event(wheel);
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert!(bounds(cx, w, "file-line 2001".into()).is_some(), "drawn at once");
+    highlighted(cx, w, &view);
+    let (started, window) = state(cx);
+    let window = window.unwrap();
+    assert_eq!(started, 3, "one job more");
+    assert!(window.contains(&2000) && window.contains(&(2000 + on_screen - 2)) && window.start == 2000 - margin, "{window:?}");
+    // At rest: nothing more.
+    settle(cx, w, 8);
+    assert_eq!(state(cx).0, 3);
 }
