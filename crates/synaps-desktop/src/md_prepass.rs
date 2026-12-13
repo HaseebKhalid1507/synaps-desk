@@ -55,12 +55,12 @@ pub const RENDER_DEPTH_MAX: usize = 64;
 pub const NEST_MAX: usize = 112;
 
 /// The most the parser's emphasis resolver may walk ([`Assessment::walk`]):
-/// 2,000 delimiter runs in one block. Each closing run walks back over the
-/// runs before it in its block for an opener (markdown 1.0.0
-/// `attention::resolve`, no lower bound), so a block of n runs costs up
-/// to n² / 2 steps: a paragraph of close-only runs at the node cap
-/// (`a* ` × 24,999) is 312 million, about 0.6 s a parse (Shady's review
-/// of #176, round 3, P2-R3-1). At the cap, about 2 ms.
+/// a block of 2,000 close-only runs. Each run that can close walks back
+/// over the runs before it in its block for an opener (markdown 1.0.0
+/// `attention::resolve`, no lower bound), so a paragraph of close-only
+/// runs at the node cap (`a* ` × 24,999) is 312 million steps, about 0.6 s
+/// a parse (Shady's review of #176, round 3, P2-R3-1). At the cap, a few
+/// ms.
 pub const WALK_MAX: usize = 2_000 * 2_000;
 
 /// Why a source is shown as text.
@@ -94,8 +94,10 @@ pub struct Assessment {
     pub depth: usize,
     /// Its depth, an upper bound.
     pub bound: usize,
-    /// The emphasis resolver's walk, an upper bound: each block's
-    /// delimiter runs (of `*`, `_`, `~`), squared, summed.
+    /// The emphasis resolver's walk, an upper bound: in each block, the
+    /// tries of its runs that may close (a try a marker: each try but the
+    /// last matches one at least) times its runs (of `*`, `_`, `~`, each
+    /// once: what a try walks back over), summed.
     pub walk: usize,
 }
 
@@ -141,8 +143,7 @@ pub fn count(b: &[u8]) -> Assessment {
             let bytes = &b[s..to];
             let model = if code { 0 } else { modelled(bytes) };
             *inline = max2(*inline, (model, bounded(bytes, defs)));
-            let n = runs(bytes);
-            *walk = walk.saturating_add(n.saturating_mul(n));
+            *walk = walk.saturating_add(walked(bytes));
         }
     };
     let mut at = 0;
@@ -351,6 +352,14 @@ fn specials(b: &[u8]) -> usize {
         prev = c;
     }
     n
+}
+
+/// [`Assessment::walk`] for a block: the markers of its runs that may close
+/// (by [`units`]: not after whitespace, not `_` between letters or digits)
+/// times its runs.
+fn walked(b: &[u8]) -> usize {
+    let tries: usize = units(b, false).iter().filter(|u| u.kind < 3 && u.closes).map(|u| u.len).sum();
+    tries.saturating_mul(runs(b))
 }
 
 /// A block's delimiter runs: each run of `*`, `_` or `~` once, whatever

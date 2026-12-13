@@ -24,7 +24,6 @@ use crate::files::{CallDelta, LineKind, Preview};
 use crate::fonts::TextPx as _;
 use crate::fonts::{self, label};
 use crate::glyph::{self, Family, Glyph, Ground};
-use crate::md_prepass::Refusal;
 use crate::md_tree;
 use crate::motion::{self, Kind as Mk, Motion, Tag, ease};
 use crate::render_policy::{self, Plan};
@@ -303,9 +302,11 @@ impl Views {
     ///   has: handed more, the kit would parse the two appends as one, from
     ///   where neither was measured ([`md_tree::Stream`]). Its parse
     ///   landing draws the row again, which hands it the rest;
-    /// - a row its append made text stays text while it streams on (made
-    ///   again, it would render the whole text, and its next append be
-    ///   text again);
+    /// - a row a cap made text (its append's parse, or the whole text's)
+    ///   stays text while it streams on, until it is made again (evicted,
+    ///   let go by find, a new transcript): planned again, an append's
+    ///   refusal would render the whole text, and its next append be text
+    ///   again; the whole text's would be scanned again each piece;
     /// - else planned, as an append to what its view has.
     fn plan(
         &mut self,
@@ -319,7 +320,7 @@ impl Views {
         if let Some(k) = kept {
             let row = &k.view;
             let held = keep == Keep::Append && row.stream.is_some() && busy(row, row.plan.source(&k.text).len());
-            let streamed = keep == Keep::Append && matches!(row.plan, Plan::Text(render_policy::Why::Complex(Refusal::Streamed { .. })));
+            let streamed = keep == Keep::Append && matches!(row.plan, Plan::Text(render_policy::Why::Complex(_)));
             if keep == Keep::Same || held || streamed {
                 let plan = row.plan.clone();
                 self.took(id, (!held).then_some(text));
@@ -3409,11 +3410,12 @@ mod tests {
     use synaps_client::transcript::ItemKind;
 
     use super::{
-        Counts, DAY_ID, Disp, Gap, Hue, KEEP, KEEP_BYTES, Keep, Kind, Layout, MAX_WAIT, MdRow, Metrics, Plan, Refusal, Reveal, RowCache,
-        RunSummary, Summaries, Tally, TextRows, Views, Who, diff, digits, found_in_view, markdown_kind, md_tree, plus, render_policy,
-        tally_fit, text_lines, text_w, turn_start,
+        Counts, DAY_ID, Disp, Gap, Hue, KEEP, KEEP_BYTES, Keep, Kind, Layout, MAX_WAIT, MdRow, Metrics, Plan, Reveal, RowCache, RunSummary,
+        Summaries, Tally, TextRows, Views, Who, diff, digits, found_in_view, markdown_kind, md_tree, plus, render_policy, tally_fit,
+        text_lines, text_w, turn_start,
     };
     use crate::files::{CallDelta, Ledger};
+    use crate::md_prepass::Refusal;
     use crate::subagents::Subagents;
     use crate::times::{Stamp, utc_in, zones};
     use chrono::FixedOffset;
