@@ -132,8 +132,8 @@ pub fn parse(source: &str) -> (Tree, Vec<Block>) {
 
 /// Whether a tree is over a cap: more than [`TREE_DEPTH_MAX`] levels or
 /// [`RENDER_NODES_MAX`] nodes.
-pub fn over(_t: Tree) -> bool {
-    false
+pub fn over(t: Tree) -> bool {
+    t.depth > TREE_DEPTH_MAX || t.nodes > RENDER_NODES_MAX
 }
 
 /// Whether `source` (what the parser is handed: normalized, the allowlist
@@ -142,7 +142,7 @@ pub fn over(_t: Tree) -> bool {
 pub fn check(source: &str) -> Result<(Tree, Vec<Block>), Refusal> {
     md_prepass::assess(source)?;
     let (t, blocks) = parse(source);
-    if t.depth > TREE_DEPTH_MAX || t.nodes > RENDER_NODES_MAX {
+    if over(t) {
         return Err(Refusal::Tree { depth: t.depth, nodes: t.nodes });
     }
     Ok((t, blocks))
@@ -200,8 +200,41 @@ impl Stream {
     /// states the view may be in after. An append's parse over a cap (the
     /// early-out's or the tree's) is `Streamed`; the whole text's, as
     /// [`check`] refuses it; over [`md_prepass::RENDER_MAX`] bytes, `Large`.
-    pub fn append(&self, _fed: usize, _source: &str) -> Result<Stream, Refusal> {
-        Ok(Stream { states: self.states.clone(), whole: false })
+    pub fn append(&self, fed: usize, source: &str) -> Result<Stream, Refusal> {
+        if source.len() > md_prepass::RENDER_MAX {
+            return Err(Refusal::Large(source.len()));
+        }
+        let mut states: Vec<Vec<Block>> = Vec::with_capacity(self.states.len() + 1);
+        for blocks in &self.states {
+            // From its last block; with none, what came after.
+            let (kept, from) = match blocks.split_last() {
+                Some((last, kept)) => (kept, last.start),
+                None => (&blocks[..], fed),
+            };
+            let part = source.get(from..).unwrap_or_default();
+            md_prepass::assess(part).map_err(|r| match r {
+                Refusal::Deep { depth, bound } => Refusal::Streamed { depth: depth.max(bound), nodes: 0 },
+                Refusal::Nodes(nodes) => Refusal::Streamed { depth: 0, nodes },
+                r => r,
+            })?;
+            let (t, new) = parse(part);
+            let nodes = t.nodes + kept.iter().map(|b| b.nodes).sum::<usize>();
+            if over(Tree { depth: t.depth, nodes }) {
+                return Err(Refusal::Streamed { depth: t.depth, nodes });
+            }
+            let mut next = kept.to_vec();
+            next.extend(new.into_iter().map(|b| Block { start: from + b.start, nodes: b.nodes }));
+            if !states.contains(&next) {
+                states.push(next);
+            }
+        }
+        if self.whole {
+            let (_, blocks) = check(source)?;
+            if !states.contains(&blocks) {
+                states.push(blocks);
+            }
+        }
+        Ok(Stream { states, whole: false })
     }
 
     /// A view handed `source`, having been handed `prev` (its source and

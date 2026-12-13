@@ -1542,11 +1542,8 @@ impl AppView {
         let entry = self.panes.cur.search.corpus.get(self.panes.cur.search.ids.get(&m.id).copied().unwrap_or(usize::MAX)).cloned();
         let slot = entry.as_ref().and_then(|e| e.fields.get(m.field as usize)).map(|f| f.0);
         // A row drawn as markdown (its view made as it is drawn).
-        let md_kind = match self.panes.cur.disp[ix].kind {
-            Kind::User => true,
-            Kind::Prose => !self.plain_rows,
-            _ => false,
-        } && !matches!(self.panes.cur.texts.borrow().plan_of(m.id), Some(Plan::Text(_)));
+        let md_kind =
+            crate::turns::found_in_view(self.panes.cur.disp[ix].kind, self.plain_rows, self.panes.cur.texts.borrow().plan_of(m.id));
         let markdown = slot == Some(Slot::Body) && md_kind && spot.is_none();
         let (top, bottom) = match spot {
             Some(s) => s,
