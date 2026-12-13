@@ -2,36 +2,31 @@
 //! parser: one pass over the bytes a block at a time, no recursion, and no
 //! allocation but the answer's.
 //!
-//! - **[`assess`]**, the complexity pre-pass. A source the parser would
-//!   build too big or too deep a tree from opens as text instead
-//!   ([`Refusal`]): with `panic = "abort"` a stack overflow in the parser,
-//!   its drop, or the kit's recursive conversion ends the desk, and no
-//!   handler catches one. It counts lines, container depth in tree levels
-//!   (a block quote or footnote definition one, a list item two: its list
-//!   and itself, and two more each two columns of indentation before it),
-//!   and bracket and emphasis-delimiter nesting per block, a
-//!   delimiter run of n characters as n levels (`![` `**`×n `x` `**`×n
-//!   `](y)` nests 2n deep: upstream #280's shape). Two measures, each with
-//!   its cap:
+//! - **[`assess`]**, the complexity pre-pass: a cheap early-out, not the
+//!   bound. A source it refuses opens as text without being parsed (deep
+//!   markup costs the parser time quadratic in its depth); what it passes,
+//!   `md_tree::check` parses and measures, and that is the bound (Shady's
+//!   review of #176: a model of the parser always has gaps). It counts
+//!   lines, container depth in tree levels (a block quote or footnote
+//!   definition one, a list item two: its list and itself, and two more
+//!   each two columns of indentation before any of them), and bracket and
+//!   emphasis-delimiter nesting per block, a delimiter run of n characters
+//!   as n levels (`![` `**`×n `x` `**`×n `](y)` nests 2n deep: upstream
+//!   #280's shape). Two measures, each with its cap:
 //!   - **depth**, [`RENDER_DEPTH_MAX`]: the nesting as the parser would see
 //!     it, closers closing (code spans and escapes skipped, flanking as
 //!     CommonMark says). Close to the tree, but a model of the parser.
-//!   - **bound**, [`NEST_MAX`]: an upper bound that needs no model of how
-//!     the parser pairs. Nothing is skipped (code spans and escapes count),
-//!     and the nesting at a place is at most what opened before it and can
-//!     close after it, per kind, summed. All it takes from CommonMark is
-//!     what no pairing reads otherwise: a delimiter run followed by
-//!     whitespace opens nothing, one preceded by whitespace closes nothing,
-//!     `_` between letters or digits does neither, and `]` closes a link
-//!     only before `(` unless the text has a definition (`]:`). Whatever
-//!     the parser does, its tree is no deeper. The kit's parse and tree
-//!     survive a quarter past [`NEST_MAX`] on the smallest stack in the
-//!     release build, each shape that reaches it (`scripts/md-survival.py`
-//!     finds each one's limit: emphasis, the dearest a level, 160 on Linux
-//!     x86-64 and 142 on Windows; 256 overflowed). The bound is loose on a
-//!     long block: a paragraph of more than about 70 bold and italic pairs,
-//!     or a table of more than about 100 bold cells, is over it, and shows
-//!     as text.
+//!   - **bound**, [`NEST_MAX`]: what no pairing can nest deeper than, by a
+//!     model of what opens and closes. Nothing is skipped (code spans and
+//!     escapes count), and the nesting at a place is at most what opened
+//!     before it and can close after it, per kind, summed. All it takes
+//!     from CommonMark is what no pairing reads otherwise: a delimiter run
+//!     followed by whitespace opens nothing, one preceded by whitespace
+//!     closes nothing, `_` between letters or digits does neither, and `]`
+//!     closes a link only before `(` unless the text has a definition
+//!     (`]:`). It is loose on a long block: a paragraph of more than about
+//!     70 bold and italic pairs, or a table of more than about 100 bold
+//!     cells, is over it, and shows as text.
 //! - **[`rewrite`]**, the raw-HTML allowlist (D13). Raw HTML is off in the
 //!   desk's Markdown, so a tag shows as the text it is. A few that agents
 //!   write become their Markdown: `<br>` a hard break, `<kbd>x</kbd>` code,
@@ -52,9 +47,11 @@ use std::ops::Range;
 pub const RENDER_MAX: usize = 1 << 20;
 /// The most nodes the tree may have, by an upper estimate.
 pub const RENDER_NODES_MAX: usize = 50_000;
-/// The deepest the tree may be, by the parser's model ([`Assessment::depth`]).
+/// The early-out's depth, by the parser's model ([`Assessment::depth`]):
+/// over it, refused unparsed. The tree's own cap is `md_tree`'s.
 pub const RENDER_DEPTH_MAX: usize = 64;
-/// The deepest the tree may be, by the upper bound ([`Assessment::bound`]).
+/// The early-out's depth, by the bound ([`Assessment::bound`], in
+/// delimiters: a `**` run nests half as deep): over it, refused unparsed.
 pub const NEST_MAX: usize = 112;
 
 /// Why a source is shown as text.
@@ -113,7 +110,8 @@ pub fn count(b: &[u8]) -> Assessment {
     // The block being read: where it starts, and whether its lines are a
     // fence's (the model skips them; the bound does not).
     let mut block: Option<(usize, bool)> = None;
-    // A fence at the top level: its lines are code, for both measures (it
+    // A fence at the top level (at column 0: one indented may be in a list
+    // item, and end with it): its lines are code, for both measures (it
     // ends only at its closing fence). One in a container: for the model.
     let mut top: Option<(u8, usize)> = None;
     let mut nested: Option<(u8, usize)> = None;
@@ -138,7 +136,7 @@ pub fn count(b: &[u8]) -> Assessment {
                 top = None;
             }
         } else if p.markers == 0
-            && p.indent <= 3
+            && p.indent == 0
             && let Some(f) = fence(content).filter(|f| info_ok(content, *f))
         {
             close(&mut block, at, &mut inline);
@@ -175,11 +173,11 @@ pub fn count(b: &[u8]) -> Assessment {
     a
 }
 
-/// A backtick fence's info string has no backtick (else the line is no
-/// fence).
+/// A backtick fence's info string has no backtick, and a math fence's
+/// meta no `$` (else the line is no fence).
 fn info_ok(content: &[u8], (c, n): (u8, usize)) -> bool {
     let lead = content.iter().take_while(|&&x| x == b' ').count();
-    c != b'`' || memchr(b'`', &content[lead + n..]).is_none()
+    !matches!(c, b'`' | b'$') || memchr(c, &content[lead + n..]).is_none()
 }
 
 /// A line that starts a block wherever it is, ending any paragraph before
@@ -283,6 +281,7 @@ fn prefix(line: &[u8]) -> Prefix {
         let rest = &line[i..];
         let gap = |k: usize| matches!(rest.get(k), None | Some(b' ' | b'\t' | b'\r'));
         let n = if rest.first() == Some(&b'>') {
+            p.levels += cols / 2 * 2;
             1
         } else if matches!(rest.first(), Some(b'-' | b'+' | b'*')) && gap(1) {
             p.list = true;
@@ -299,6 +298,7 @@ fn prefix(line: &[u8]) -> Prefix {
             && let Some(close) = memchr(b']', rest)
             && rest.get(close + 1) == Some(&b':')
         {
+            p.levels += cols / 2 * 2;
             close + 2
         } else {
             p.end = i;
@@ -315,12 +315,14 @@ fn prefix(line: &[u8]) -> Prefix {
 fn specials(b: &[u8]) -> usize {
     let mut n = 0;
     let mut prev = 0u8;
-    for &c in b {
+    for (k, &c) in b.iter().enumerate() {
         n += match c {
             // A delimiter run, counted once; a bracket; an autolink's `<`;
             // a literal's `@` or scheme `:`; a table cell's `|`.
             b'*' | b'_' | b'~' | b'`' | b'$' if c != prev => 2,
             b'[' | b']' | b'<' | b'@' | b':' | b'|' | b'!' | b'&' | b'\\' => 2,
+            // A `www.` literal: a link and its text.
+            b'w' if prev != b'w' && b[k..].starts_with(b"www.") => 2,
             _ => 0,
         };
         prev = c;
@@ -509,15 +511,14 @@ fn next_char(b: &[u8], i: usize) -> Option<char> {
 
 /// A block's code spans (byte ranges, backticks included), as CommonMark
 /// matches them: a run of n backticks opens a span that the next run of n
-/// closes; a run with no match is text. Escaped backticks open nothing.
+/// closes; a run with no match is text. A backslash escapes a backtick
+/// only outside a span: a run's first backtick after an odd number of
+/// backslashes is text, the rest of the run may open; inside a span a
+/// backslash is itself (`` `\` `` is a whole span).
 fn code_spans(b: &[u8]) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'\\' {
-            i += 2;
-            continue;
-        }
         if b[i] == b'`' {
             let s = i;
             while b.get(i) == Some(&b'`') {
@@ -528,25 +529,28 @@ fn code_spans(b: &[u8]) -> Vec<Range<usize>> {
         }
         i += 1;
     }
-    // Each run's next run of its length.
-    let mut next = vec![usize::MAX; runs.len()];
-    let mut last: HashMap<usize, usize> = HashMap::new();
-    for (k, r) in runs.iter().enumerate().rev() {
-        let n = r.len();
-        if let Some(&j) = last.get(&n) {
-            next[k] = j;
-        }
-        last.insert(n, k);
+    // Each length's runs, in order.
+    let mut by_len: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (k, r) in runs.iter().enumerate() {
+        by_len.entry(r.len()).or_default().push(k);
     }
+    // The first run after run `k` of length `n`.
+    let next = |k: usize, n: usize| {
+        let v = by_len.get(&n)?;
+        v.get(v.partition_point(|&j| j <= k)).copied()
+    };
     let mut out = Vec::new();
     let mut k = 0;
     while k < runs.len() {
-        match next[k] {
-            usize::MAX => k += 1,
-            j => {
-                out.push(runs[k].start..runs[j].end);
+        let r = runs[k].clone();
+        let slashes = b[..r.start].iter().rev().take_while(|&&c| c == b'\\').count();
+        let start = r.start + slashes % 2;
+        match next(k, r.end - start).filter(|_| start < r.end) {
+            Some(j) => {
+                out.push(start..runs[j].end);
                 k = j + 1;
             }
+            None => k += 1,
         }
     }
     out

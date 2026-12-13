@@ -1691,8 +1691,10 @@ impl AppView {
     /// Row `ix`'s markdown (item `id`) in its kept view ([`TextRows`]), and
     /// the height it holds while the view's parse is pending (0 once landed).
     /// Through the render policy ([`render_policy`]): planned (the
-    /// allowlist, the pre-pass, safe mode), drawn as plain text over a cap;
-    /// a view is made empty and handed its text a frame later ([`MdRow`]).
+    /// allowlist, the bound, safe mode), drawn as plain text over a cap; a
+    /// view whose source has a `<` is made empty, laid out once on its own
+    /// (the desk's extensions installed), then handed its text, in the
+    /// frame that draws it ([`MdRow`]).
     #[allow(clippy::too_many_arguments)]
     fn markdown(
         &self,
@@ -1758,7 +1760,9 @@ impl AppView {
                 // as a view made with its text does ([`MdRow`]).
                 let v = cx.new(|cx| TextViewState::markdown("", cx));
                 let redraw = cx.observe(&v, |_, _, cx| cx.notify());
-                TextView::new(&v).markdown_extensions(render_policy::extensions()).into_any_element().layout_as_root(
+                // As it is drawn (its handlers too: none is taken away for
+                // the moment), so the layout installs what it draws with.
+                render_policy::text_view(&v, false, &self.pictures, |_, _, _| {}).into_any_element().layout_as_root(
                     size(AvailableSpace::MinContent, AvailableSpace::MinContent),
                     window,
                     cx,
@@ -1768,8 +1772,14 @@ impl AppView {
                 #[cfg(test)]
                 crate::wakes::note(|| format!("markdown view {id} made in frame {frame}"));
                 #[cfg(test)]
-                crate::wakes::note(|| format!("markdown view {id} fed after frame {frame}"));
+                crate::wakes::note(|| format!("markdown view {id} fed in frame {frame}"));
                 v.update(cx, |s, cx| s.set_text(source, cx));
+                // Tests: what its first parse made, read as it was fed.
+                #[cfg(test)]
+                {
+                    let parsed = v.read(cx).rendered_text().as_str().to_string();
+                    crate::wakes::note(|| format!("markdown view {id} parsed: {parsed}"));
+                }
                 let row = MdRow { plan: plan.clone(), view: Some((v.clone(), redraw)), tagless: false };
                 self.panes.cur.texts.borrow_mut().put(id, text.clone(), row, now);
                 (v, false)

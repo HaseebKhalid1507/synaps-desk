@@ -308,17 +308,78 @@ pub(crate) mod safe {
     /// once it has run clean ([`launch_in`], [`Launch::ran_clean`]).
     pub(crate) const SENTINEL: &str = "markdown-launch";
 
-    /// A launch's sentinel, held.
-    pub(crate) struct Launch;
+    /// A launch's sentinel, held: its file, locked. Dropped without
+    /// [`Launch::ran_clean`] (as a crash drops it), the lock goes and the
+    /// file stays.
+    pub(crate) struct Launch {
+        path: PathBuf,
+        _file: std::fs::File,
+    }
 
     impl Launch {
         /// It ran clean: its sentinel gone.
-        pub(crate) fn ran_clean(self) {}
+        pub(crate) fn ran_clean(self) {
+            let Launch { path, _file } = self;
+            drop(_file);
+            let _ = std::fs::remove_file(path);
+        }
     }
 
-    /// At a launch, in `dir`: whether a launch died before it ran clean.
-    pub(crate) fn launch_in(_dir: &Path, _id: u32) -> (bool, Option<Launch>) {
-        (false, None)
+    /// At a launch, in `dir`: whether a launch died before it ran clean (a
+    /// crash no hook sees: a stack overflow), that is, a sentinel there
+    /// that no running desk holds (another desk running holds its own). If
+    /// so, the marker is written (this launch is safe, until Render again)
+    /// and the sentinel goes. Then this launch's (`id`), held.
+    pub(crate) fn launch_in(dir: &Path, id: u32) -> (bool, Option<Launch>) {
+        let _ = std::fs::create_dir_all(dir);
+        let mut died = false;
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !e.file_name().to_string_lossy().starts_with(SENTINEL) {
+                continue;
+            }
+            let free = std::fs::File::options().read(true).write(true).open(e.path()).is_ok_and(|f| f.try_lock().is_ok());
+            if free {
+                died = true;
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        if died {
+            let _ = mark(dir, "a launch that ended before it ran clean (a crash no hook saw)");
+        }
+        let path = dir.join(format!("{SENTINEL}-{id}"));
+        let held = std::fs::File::create(&path).ok().filter(|f| f.try_lock().is_ok()).map(|_file| Launch { path, _file });
+        (died, held)
+    }
+
+    /// How long a launch runs before it is clean: a session's rows are
+    /// drawn (and a source that overflows has ended it) well before.
+    pub(crate) const CLEAN_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// This process's launch, held until it runs clean.
+    static LAUNCH: std::sync::Mutex<Option<Launch>> = std::sync::Mutex::new(None);
+
+    /// This launch ran clean (after [`CLEAN_AFTER`], or at a quit).
+    pub(crate) fn ran_clean() {
+        if let Some(l) = LAUNCH.lock().ok().and_then(|mut l| l.take()) {
+            l.ran_clean();
+        }
+    }
+
+    /// The desk's launch ([`launch_in`] in its state directory, after
+    /// [`init`]): safe if a launch died before it ran clean.
+    pub(crate) fn launch() {
+        let Some(Some(dir)) = DIR.get() else { return };
+        let (died, held) = launch_in(dir, std::process::id());
+        if died {
+            ON.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut l) = LAUNCH.lock() {
+            *l = held;
+        }
+        let _ = std::thread::Builder::new().name("markdown-launch".into()).spawn(|| {
+            std::thread::sleep(CLEAN_AFTER);
+            ran_clean();
+        });
     }
 
     /// The marker written in `dir`: one line, where the panic was.
@@ -337,7 +398,7 @@ pub(crate) mod safe {
         f.contains("vendor/markdown/src/")
             || f.contains("/markdown-1.0.0/src/")
             || f.starts_with("markdown-1.0.0/src/")
-            || (f.contains("gpui-base-") && (f.contains("/text/format/markdown") || f.contains("/text/markdown_ext")))
+            || (f.contains("gpui-base-") && f.contains("/src/text/"))
     }
 }
 
