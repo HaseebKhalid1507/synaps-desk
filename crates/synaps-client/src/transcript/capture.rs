@@ -364,6 +364,8 @@ pub struct FileFold {
     /// An attach's replay is applied: a call heard again is the same call
     /// ([`FileFold::set_replaying`]).
     replaying: bool,
+    /// The last time the history stamped ([`FileCall::since`]).
+    stamped: Option<Arc<str>>,
 }
 
 /// A file or shell tool's call in a `tool_use` (`name`, `input`).
@@ -517,6 +519,12 @@ impl FileFold {
             let step = self.folded;
             self.folded += 1;
             let at = message_at(m).map(Arc::from);
+            // Its calls ran after the last stamp before it: their round's
+            // request went out after that message was stamped.
+            let since = self.stamped.clone();
+            if at.is_some() {
+                self.stamped.clone_from(&at);
+            }
             let Some(blocks) = m.get("content").and_then(Value::as_array) else { continue };
             let mut place = 0u32;
             for b in blocks {
@@ -524,7 +532,7 @@ impl FileFold {
                     Some("tool_use") => {
                         let (id, name) = (str_of(b, "id"), str_of(b, "name"));
                         let input = b.get("input").unwrap_or(&Value::Null);
-                        if let Some(e) = self.call(id, name, input, step, place, at.clone(), true, admit) {
+                        if let Some(e) = self.call(id, name, input, step, place, (at.clone(), since.clone()), true, admit) {
                             out.push(e);
                         }
                         place += 1;
@@ -564,7 +572,8 @@ impl FileFold {
             LlmEvent::ToolUse { tool_name, tool_id, input } => {
                 let place = self.response.len() as u32;
                 let step = LIVE_STEP + self.live_step;
-                self.call(tool_id, tool_name, input, step, place, at, false, admit).into_iter().collect()
+                // It streams before it runs: its own time bounds it below.
+                self.call(tool_id, tool_name, input, step, place, (at.clone(), at), false, admit).into_iter().collect()
             }
             LlmEvent::ToolQueued { tool_id } => self.heard(tool_id, Heard::Queued).into_iter().collect(),
             LlmEvent::ToolStarted { tool_id } => self.heard(tool_id, Heard::Started).into_iter().collect(),
@@ -604,7 +613,7 @@ impl FileFold {
         input: &'a Value,
         step: u64,
         place: u32,
-        at: Option<Arc<str>>,
+        (at, since): (Option<Arc<str>>, Option<Arc<str>>),
         history: bool,
         admit: &mut dyn Admit,
     ) -> Option<FileEvent<'a>> {
@@ -621,7 +630,7 @@ impl FileFold {
             Some((k, seen)) if history && !seen.history => {
                 if same(&seen) {
                     self.calls.insert(k.clone(), Seen { history: true, ..seen });
-                    return Some(FileEvent::Again { call: k, step, place, at, since: None });
+                    return Some(FileEvent::Again { call: k, step, place, at, since });
                 }
                 replaces = true;
                 k
@@ -645,7 +654,7 @@ impl FileFold {
         }
         Some(match kind {
             Kind::Shell(tool) => {
-                FileEvent::Shell(ShellCall { call: key, tool, command: str_of(input, "command"), step, place, at, since: None, replaces })
+                FileEvent::Shell(ShellCall { call: key, tool, command: str_of(input, "command"), step, place, at, since, replaces })
             }
             Kind::File(op) => FileEvent::Call(FileCall {
                 call: key,
@@ -655,7 +664,7 @@ impl FileFold {
                 step,
                 place,
                 at,
-                since: None,
+                since,
                 replaces,
             }),
         })

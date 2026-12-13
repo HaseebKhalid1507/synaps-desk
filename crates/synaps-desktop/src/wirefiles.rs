@@ -12,9 +12,10 @@
 //! - **Identity**: a [`Lineage`] (endpoint, session, history generation), a
 //!   [`PathKey`] (the raw spelling, with the session's cwd; when unsure,
 //!   two keys stay apart), call keys from the fold.
-//! - **Versions** ([`Files::view`]): a path's sightings walked step by
+//! - **Versions** ([`Wire::view`]): a path's sightings walked step by
 //!   step, each outcome applied as §3.5 says, two changes in one step
-//!   ordered only by what was heard live.
+//!   ordered only by what was heard live, another session's changes placed
+//!   where their stamps allow (never a replay through one).
 //! - **Honest lines** ([`caption`], [`stale_line`], [`attempt_line`]):
 //!   none says "current" or "on disk". A hook can rewrite an input or a
 //!   result; what the CLI wrote is not proof of what ran.
@@ -195,6 +196,13 @@ impl Source {
 
 /// One window's retained file sources: admission before copying, one
 /// eviction order, refusals said on the row (DESIGN §9.1).
+///
+/// The whole is a hard cap: admission refuses what eviction can't make
+/// room for. The orphans' cap is enforced on what may be evicted: an
+/// orphan on screen or borrowed is never evicted, so such orphans may hold
+/// more than [`FILE_KEEP_BYTES`] (never more than the whole) while they
+/// are; the trim runs whenever that protection ends (off screen, a tab
+/// closed, a job's text given back, a row let go).
 #[derive(Debug)]
 pub(crate) struct SourceStore {
     sources: HashMap<SourceId, Source>,
@@ -375,10 +383,14 @@ impl SourceStore {
         true
     }
 
-    /// A tab of it came on screen or went off.
+    /// A tab of it came on screen or went off (an orphan off screen may
+    /// go: the orphans are trimmed).
     pub(crate) fn show(&mut self, id: SourceId, on: bool) {
         if let Some(s) = self.sources.get_mut(&id) {
             s.shown = if on { s.shown + 1 } else { s.shown.saturating_sub(1) };
+        }
+        if !on {
+            self.trim_orphans();
         }
     }
 
@@ -406,8 +418,20 @@ impl SourceStore {
     ///
     /// [`borrow`]: SourceStore::borrow
     pub(crate) fn lease<R>(&mut self, ids: &[SourceId], job: impl FnOnce(&mut Self, &[Box<[Arc<str>]>]) -> R) -> Option<R> {
-        let _ = (ids, job);
-        todo!("red: R175-03")
+        let mut parts = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let Some(p) = self.borrow(id) else {
+                let got = parts.len();
+                drop(parts);
+                ids[..got].iter().for_each(|&id| self.give_back(id));
+                return None;
+            };
+            parts.push(p);
+        }
+        let done = job(self, &parts);
+        drop(parts);
+        ids.iter().for_each(|&id| self.give_back(id));
+        Some(done)
     }
 
     /// A job let go of it. A late one changes nothing it can't find.
@@ -495,9 +519,61 @@ struct Call {
     step: u64,
     place: u32,
     at: Option<Arc<str>>,
+    /// It ran no earlier than this ([`capture::FileCall::since`]).
+    since: Option<Arc<str>>,
     res: Option<Res>,
     /// Its tool_use id (the stub names it), as the history spelled it.
     id: Arc<str>,
+}
+
+impl Call {
+    /// When it ran, as far as its stamps prove: after `since` (unless that
+    /// is later than its own time: a history out of order), by its
+    /// result's time.
+    fn ran(&self) -> Ran {
+        let from = secs(self.since.as_deref()).filter(|&s| secs(self.at.as_deref()).is_some_and(|at| s <= at));
+        Ran { from, to: secs(self.res.as_ref().and_then(|r| r.at.as_deref())) }
+    }
+}
+
+/// When something ran, in whole seconds (history stamps are whole seconds;
+/// a live time is cut to them): no earlier than the second `from`, before
+/// the end of the second `to`. `None`: unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Ran {
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+impl Ran {
+    /// Proved all before `then`: it ended in an earlier second than the one
+    /// `then` began in.
+    fn before(self, then: Ran) -> bool {
+        match (self.to, then.from) {
+            (Some(end), Some(start)) => end < start,
+            _ => false,
+        }
+    }
+
+    /// Both, as one: from the earlier start to the later end, unknown if
+    /// either's is.
+    fn and(self, o: Ran) -> Ran {
+        let both = |a: Option<i64>, b: Option<i64>, f: fn(i64, i64) -> i64| Some(f(a?, b?));
+        Ran { from: both(self.from, o.from, i64::min), to: both(self.to, o.to, i64::max) }
+    }
+}
+
+/// An RFC 3339 time's second (unreadable: unknown).
+fn secs(at: Option<&str>) -> Option<i64> {
+    DateTime::parse_from_rfc3339(at?).ok().map(|t| t.timestamp())
+}
+
+/// Another session's change of a path: when it ran, and its result's time
+/// (its call's if none) for the line.
+#[derive(Clone, Debug)]
+struct Theirs {
+    ran: Ran,
+    at: Option<Arc<str>>,
 }
 
 /// What was heard live of a call: when it started, when its result came
@@ -608,8 +684,18 @@ impl Files {
                 };
                 let paths: Vec<PathKey> = c.paths.iter().map(|p| PathKey::new(&self.cwd, p)).collect();
                 let id = c.call.split('#').next().unwrap_or(&c.call).into();
-                let call =
-                    Call { op: Op::File(c.op), paths, verbs: Vec::new(), input, step: c.step, place: c.place, at: c.at, res: None, id };
+                let call = Call {
+                    op: Op::File(c.op),
+                    paths,
+                    verbs: Vec::new(),
+                    input,
+                    step: c.step,
+                    place: c.place,
+                    at: c.at,
+                    since: c.since,
+                    res: None,
+                    id,
+                };
                 self.insert(c.call, call, store);
             }
             FileEvent::Shell(s) => {
@@ -627,16 +713,29 @@ impl Files {
                     self.remove(&s.call, store);
                 }
                 let id = s.call.split('#').next().unwrap_or(&s.call).into();
-                let call =
-                    Call { op: Op::Shell(s.tool), paths, verbs, input: Held::None, step: s.step, place: s.place, at: s.at, res: None, id };
+                let call = Call {
+                    op: Op::Shell(s.tool),
+                    paths,
+                    verbs,
+                    input: Held::None,
+                    step: s.step,
+                    place: s.place,
+                    at: s.at,
+                    since: s.since,
+                    res: None,
+                    id,
+                };
                 self.insert(s.call, call, store);
             }
-            FileEvent::Again { call, step, place, at, since: _ } => {
+            FileEvent::Again { call, step, place, at, since } => {
                 if let Some(c) = self.calls.get_mut(&call) {
                     c.step = step;
                     c.place = place;
                     if c.at.is_none() {
                         c.at = at;
+                    }
+                    if c.since.is_none() {
+                        c.since = since;
                     }
                 }
             }
@@ -886,25 +985,45 @@ enum Effect {
 }
 
 impl Files {
-    /// `key`'s versions in this lineage.
-    pub(crate) fn view_key(&mut self, key: &PathKey, store: &mut SourceStore) -> FileView {
+    /// `key`'s versions in this lineage; `theirs`: other sessions' changes
+    /// of it, each placed in the walk where its stamps allow. One not proved
+    /// after a step comes before it (so it stops any replay through it),
+    /// one not proved before it either comes after it too.
+    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, theirs: &[Theirs]) -> FileView {
         let mut keys: Vec<Arc<str>> = self.paths.get(key).cloned().unwrap_or_default();
         keys.sort_by_key(|k| self.calls.get(k).map(|c| (c.step, c.place)));
         let mut out = FileView::default();
         let mut base: Option<usize> = None;
+        let mut placed = vec![false; theirs.len()];
         let mut i = 0;
         while i < keys.len() {
             let step = self.calls[&keys[i]].step;
             let mut j = i;
             let mut touches = Vec::new();
+            let mut ran: Option<Ran> = None;
             while j < keys.len() && self.calls[&keys[j]].step == step {
                 if let Some(t) = self.touch(&keys[j], key) {
+                    let r = self.calls[&keys[j]].ran();
+                    ran = Some(ran.map_or(r, |a| a.and(r)));
                     touches.push(t);
                 }
                 j += 1;
             }
-            self.step(touches, &mut out, &mut base, store);
             i = j;
+            let Some(ran) = ran else { continue };
+            for (t, placed) in theirs.iter().zip(&mut placed) {
+                if !*placed && !ran.before(t.ran) {
+                    apply_theirs(&mut out, &mut base, t);
+                    *placed = true;
+                }
+            }
+            self.step(touches, &mut out, &mut base, store);
+            for t in theirs.iter().filter(|t| !t.ran.before(ran) && !ran.before(t.ran)) {
+                apply_theirs(&mut out, &mut base, t);
+            }
+        }
+        for (t, _) in theirs.iter().zip(&placed).filter(|(_, placed)| !**placed) {
+            apply_theirs(&mut out, &mut base, t);
         }
         // What the ledger let go of is gone, whatever made it.
         for v in &mut out.versions {
@@ -1161,15 +1280,13 @@ impl Files {
     /// projection, kept; anything stale clears it): `Some(Ok)` its
     /// projection (kept or refused), `Some(Err)` its `old_string` isn't once
     /// in it, `None`: no replay (the seed or the edit's strings let go of).
+    ///
+    /// It reads them leased ([`SourceStore::lease`]): charged, and never
+    /// evicted to make room for it.
     fn project(&mut self, seed: &Version, edit: &Arc<str>, store: &mut SourceStore) -> Option<Result<Version, ()>> {
         let Content::Kept(base) = seed.content else { return None };
         let c = &self.calls[edit];
-        let (Some(text), Some(strings)) =
-            (store.get(base).map(<[Arc<str>]>::to_vec), c.input.id().and_then(|i| store.get(i)).map(<[Arc<str>]>::to_vec))
-        else {
-            return None;
-        };
-        let [old, new] = strings.as_slice() else { return None };
+        let strings = c.input.id()?;
         let at = c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone());
         let mut chain = seed.chain.clone();
         chain.push(edit.clone());
@@ -1186,22 +1303,31 @@ impl Files {
             seeds: false,
         };
         let held = match self.projections.get(&(base, edit.clone())) {
-            // Made before and still kept (or refused): the same one.
-            Some(&h) if h.id().is_none_or(|id| store.contains(id)) => h,
+            // Made before and still kept, or over the cap: the same one.
+            Some(&h @ Held::Kept(id)) if store.contains(id) => h,
+            Some(&h @ Held::Refused(Refused::OverMax, _)) => h,
             _ => {
-                let text = text.first()?;
-                // As the tool: exactly once, `matches().count()`.
-                if old.is_empty() || text.matches(&**old).count() != 1 {
-                    return Some(Err(()));
+                let lineage = &self.lineage;
+                let made = store.lease(&[base, strings], |store, parts| {
+                    let ([text], [old, new]) = (&*parts[0], &*parts[1]) else { return None };
+                    // As the tool: exactly once (`matches().count() == 1`; an
+                    // empty one is everywhere, never once).
+                    let once = text.find(&**old).filter(|&i| !text[i + old.len()..].contains(&**old));
+                    let Some(i) = once else { return Some(Err(())) };
+                    let len = text.len() - old.len() + new.len();
+                    let h = match store.admit(len, Prov::Projection) {
+                        Admission::Keep => Held::Kept(store.hold(vec![replaced(text, i..i + old.len(), new, len)], lineage)),
+                        Admission::Refuse(why) => Held::Refused(why, len),
+                        Admission::Excerpt(_) => Held::Refused(Refused::OverMax, len),
+                    };
+                    store.settle();
+                    Some(Ok(h))
+                })??;
+                let Ok(h) = made else { return Some(Err(())) };
+                // Refused for room: asked again next time.
+                if !matches!(h, Held::Refused(Refused::NoRoom, _)) {
+                    self.projections.insert((base, edit.clone()), h);
                 }
-                let len = text.len() - old.len() + new.len();
-                let h = match store.admit(len, Prov::Projection) {
-                    Admission::Keep => Held::Kept(store.hold(vec![text.replacen(&**old, new, 1).into()], &self.lineage)),
-                    Admission::Refuse(why) => Held::Refused(why, len),
-                    Admission::Excerpt(_) => Held::Refused(Refused::OverMax, len),
-                };
-                store.settle();
-                self.projections.insert((base, edit.clone()), h);
                 h
             }
         };
@@ -1216,9 +1342,26 @@ impl Files {
     }
 }
 
+/// `text` with `range` replaced by `new`: built once, `len` long (a
+/// projection's one copy besides what it keeps, §9's work).
+fn replaced(text: &str, range: std::ops::Range<usize>, new: &str, len: usize) -> Arc<str> {
+    let mut s = String::with_capacity(len);
+    s.push_str(&text[..range.start]);
+    s.push_str(new);
+    s.push_str(&text[range.end..]);
+    Arc::from(s)
+}
+
 /// A kept source's bytes.
 fn bytes(store: &SourceStore, id: SourceId) -> usize {
     store.get(id).map_or(0, |p| p.iter().map(|t| t.len()).sum())
+}
+
+/// Another session's change: every latest version stale, no replay
+/// through it.
+fn apply_theirs(out: &mut FileView, base: &mut Option<usize>, t: &Theirs) {
+    stale_all(out, &Stale::Elsewhere { at: t.at.clone() });
+    *base = None;
 }
 
 /// Every latest version stale for `why` (the first reason stays): none
@@ -1322,41 +1465,33 @@ impl Wire {
     }
 
     /// A path's versions in a session (`raw` as spelled there), other
-    /// sessions' changes on the same endpoint marking its latest ones stale.
+    /// sessions' changes on the same endpoint in its walk ([`Files::view_key`]).
     pub(crate) fn view(&mut self, lineage: &Lineage, raw: &str) -> FileView {
         let Some(cwd) = self.files.get(&lineage.session_key()).map(|f| f.cwd.clone()) else { return FileView::default() };
         self.view_key(lineage, &PathKey::new(&cwd, raw))
     }
 
     fn view_key(&mut self, lineage: &Lineage, key: &PathKey) -> FileView {
+        let theirs = self.elsewhere(lineage, key);
         let Some(f) = self.files.get_mut(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return FileView::default() };
-        let mut view = f.view_key(key, &mut self.store);
-        let elsewhere = self.elsewhere(lineage, key);
-        for v in &mut view.versions {
-            let mine = v.at.clone();
-            let after = |theirs: &&Arc<str>| mine.as_deref().is_some_and(|mine| later(theirs, mine));
-            if let (Status::Latest, Some(at)) = (&v.status, elsewhere.iter().find(after)) {
-                v.status = Status::Stale(Stale::Elsewhere { at: Some(at.clone()) });
-            }
-        }
-        view
+        f.view_key(key, &mut self.store, &theirs)
     }
 
-    /// Times other sessions on `lineage`'s endpoint changed `key`: what
-    /// would make a version stale there (a change, as [`Files::touch`]).
-    fn elsewhere(&self, lineage: &Lineage, key: &PathKey) -> Vec<Arc<str>> {
+    /// Other sessions on `lineage`'s endpoint changing `key` (a change, as
+    /// [`Files::touch`]), stamped or not, the earliest-ending first.
+    fn elsewhere(&self, lineage: &Lineage, key: &PathKey) -> Vec<Theirs> {
         let mut out = Vec::new();
         for f in self.files.values().filter(|f| f.lineage.endpoint == lineage.endpoint && f.lineage.session != lineage.session) {
             // Their keys are their cwd's: the same file has the same key.
             for k in f.paths.get(key).into_iter().flatten() {
                 let c = &f.calls[k];
-                if let (Some(Touch::Change(..)), Some(at)) =
-                    (f.touch(k, key), c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone()))
-                {
-                    out.push(at);
+                if let Some(Touch::Change(..)) = f.touch(k, key) {
+                    let at = c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone());
+                    out.push(Theirs { ran: c.ran(), at });
                 }
             }
         }
+        out.sort_by_key(|t| (t.ran.to, t.ran.from));
         out
     }
 
@@ -1393,14 +1528,6 @@ impl Wire {
             Some(Version { status: Status::Latest, .. }) => PinState::Latest,
             Some(Version { status: Status::Stale(s), .. }) => PinState::Stale(s.clone()),
         }
-    }
-}
-
-/// Whether RFC 3339 time `a` is after `b` (unreadable: no).
-fn later(a: &str, b: &str) -> bool {
-    match (DateTime::parse_from_rfc3339(a), DateTime::parse_from_rfc3339(b)) {
-        (Ok(a), Ok(b)) => a > b,
-        _ => false,
     }
 }
 

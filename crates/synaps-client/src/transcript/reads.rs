@@ -346,8 +346,10 @@ fn ends_trailer(piece: &str) -> bool {
         return true;
     }
     let Some(head) = piece.strip_suffix(close) else { return false };
-    let d = head.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
-    let (before, digits) = head.split_at(d);
+    // K's digits are ASCII, a byte each: what precedes them ends at a
+    // character boundary whatever it is (a hook's text may be anything).
+    let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &head[before.len()..];
     // The digits' end alone, or all of K after part of `... (` (a proper
     // part: the whole line is the trailer, read before this is asked).
     !digits.is_empty() && (before.is_empty() || open[1..].ends_with(before) && !digits.starts_with('0'))
