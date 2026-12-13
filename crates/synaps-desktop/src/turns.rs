@@ -4719,9 +4719,10 @@ mod tests {
         // Short: in the frame, up to the bound.
         let d = rows.plan(2, &SharedString::from("a *b*"), false, idle);
         assert!(d.job.is_none() && matches!(d.plan, Plan::Render(None)), "{d:?}");
-        let at = SharedString::from("a".repeat(render_policy::PLAN_SYNC_MAX));
+        // The bound is the kit's own: 4 KiB parse in the frame.
+        let at = SharedString::from("a".repeat(4 << 10));
         assert!(rows.plan(4, &at, false, idle).job.is_none(), "at the bound");
-        let over = SharedString::from("a".repeat(render_policy::PLAN_SYNC_MAX + 1));
+        let over = SharedString::from("a".repeat((4 << 10) + 1));
         assert!(rows.plan(5, &over, false, idle).job.is_some(), "over it");
         // Safe mode: in the frame, whatever its length.
         let d = rows.plan(3, &text, true, idle);

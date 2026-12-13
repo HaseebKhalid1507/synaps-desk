@@ -1008,3 +1008,12 @@ fn the_stream_run_plans_as_the_transcript_does() {
     let line = stream_survival(&deep, deep.len()).expect("ran");
     assert_eq!((field(&line, "rendered"), field(&line, "off the frame")), (0, 1), "{line}");
 }
+
+/// A run's times at a quantile: the nearest rank.
+#[test]
+fn a_quantile_is_the_nearest_rank() {
+    let mut times: Vec<u128> = (1..=100).rev().collect();
+    assert_eq!([0.5, 0.99, 1.].map(|q| quantile(&mut times, q)), [51, 99, 100]);
+    assert_eq!(quantile(&mut [7], 0.99), 7);
+    assert_eq!(quantile(&mut [], 0.5), 0);
+}

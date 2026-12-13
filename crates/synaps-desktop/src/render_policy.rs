@@ -242,7 +242,7 @@ pub(crate) const SMALLEST_STACK_KIB: usize = 512;
 /// off the UI thread; the UI thread's time a frame (the row's plan, and a
 /// job's landing) and each job's (µs): p50, p99, max.
 pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String> {
-    use crate::turns::{MdRow, Views};
+    use crate::turns::{Keep, MdRow, Views};
     let ext = Arc::new(extensions());
     let mut rows = Views::default();
     // What the view has: its source, what it made of it, and whether it
@@ -254,18 +254,17 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
     let pieces = cuts.len();
     // Then the whole text, until a frame changes nothing.
     cuts.extend([text.len(); 8]);
-    let mut settled = false;
-    for (k, &c) in cuts.iter().enumerate() {
+    let idle = |_: &MdRow, _: usize| false;
+    for &c in &cuts {
         let now = SharedString::from(text[..c].to_string());
         let at = std::time::Instant::now();
-        let drawn = rows.plan(1, &now, false, |_: &MdRow, _: usize| false);
+        let drawn = rows.plan(1, &now, false, idle);
         if drawn.again {
             let row = MdRow { plan: drawn.plan.clone(), view: None, tagless: false, stream: drawn.stream.clone(), job: None };
             rows.put(1, drawn.text.clone(), row, std::time::Instant::now());
         }
         let mut spent = at.elapsed();
-        let still =
-            drawn.job.is_none() && drawn.stream.is_none() && (drawn.text.len() == text.len() || matches!(drawn.plan, Plan::Text(_)));
+        let still = drawn.job.is_none() && drawn.stream.is_none() && drawn.text.len() == text.len();
         if let Some(job) = drawn.job {
             let (seq, at) = (job.seq, std::time::Instant::now());
             let planned = job.run();
@@ -275,8 +274,7 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
             spent += at.elapsed();
         }
         ui.push(spent.as_micros());
-        if k >= pieces && still {
-            settled = true;
+        if still {
             break;
         }
         let (Plan::Render(_), Some(stream)) = (&drawn.plan, drawn.stream) else {
@@ -311,14 +309,23 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
         }
         fed = Some((source, stream, whole));
     }
+    // Settled: the whole text kept, nothing to plan, and its view handed
+    // it (or text, no view).
+    let last = rows.plan(1, &SharedString::from(text.to_string()), false, idle);
+    let has = fed.as_ref().map(|f| f.0.as_str());
+    let settled = last.keep == Keep::Same
+        && last.job.is_none()
+        && match &last.plan {
+            Plan::Render(_) => has == Some(last.plan.source(text)),
+            Plan::Text(why) => *why != Why::Pending && has.is_none(),
+        };
     if !settled {
-        return Err("the row never settled on the whole text".into());
+        return Err(format!("the row never settled on the whole text: {:?}", last.plan));
     }
-    let at = |times: &mut Vec<u128>, q: f64| {
-        times.sort_unstable();
-        times.get(((times.len() as f64 - 1.) * q).round() as usize).copied().unwrap_or(0)
-    };
-    let (u, o) = ((at(&mut ui, 0.5), at(&mut ui, 0.99), at(&mut ui, 1.)), (at(&mut off, 0.5), at(&mut off, 0.99), at(&mut off, 1.)));
+    let (u, o) = (
+        (quantile(&mut ui, 0.5), quantile(&mut ui, 0.99), quantile(&mut ui, 1.)),
+        (quantile(&mut off, 0.5), quantile(&mut off, 0.99), quantile(&mut off, 1.)),
+    );
     Ok(format!(
         "stream {pieces} pieces {rendered} rendered {} off the frame; ui p50 {}us p99 {}us max {}us; off p50 {}us p99 {}us max {}us",
         off.len(),
@@ -329,6 +336,12 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
         o.1,
         o.2
     ))
+}
+
+/// The `q` quantile of `times` (sorted here), the nearest rank; none, 0.
+pub(crate) fn quantile(times: &mut [u128], q: f64) -> u128 {
+    times.sort_unstable();
+    times.get(((times.len() as f64 - 1.) * q).round() as usize).copied().unwrap_or(0)
 }
 
 /// `synaps-desktop --md-survival [--state DIR] [--stack KIB] [--raw |
