@@ -491,8 +491,9 @@ fn a_layout_holds_what_it_says_and_its_estimate_is_never_below() {
 }
 
 /// A preparation keeps at most a state every [`every`] lines of each run
-/// and its first line's: its estimate, reached by runs a state's distance
-/// and a line long; what it holds is never above what it says.
+/// and its first line's, so many reached by runs a state's distance and a
+/// line long; what it holds is never above what it says, nor what it says
+/// above its estimate (R178-10: states are metered, the estimate a cap).
 #[test]
 fn a_preparation_holds_at_most_its_estimate_and_reaches_it() {
     crate::heap::mine();
@@ -509,7 +510,7 @@ fn a_preparation_holds_at_most_its_estimate_and_reaches_it() {
         assert!(p.bytes() >= std::mem::size_of::<Prepared>() + held, "{n}: {} < {held}", p.bytes());
         assert!(Prepared::estimate(l.lines(), 1) >= p.bytes(), "{n}");
         if n % 256 == 1 {
-            assert_eq!(Prepared::estimate(l.lines(), 1), p.bytes(), "{n}: reached");
+            assert_eq!(p.states(), n / 256 + 1, "{n}: reached");
         }
     }
     // Two runs, each a state's distance and a line long: reached.
@@ -517,7 +518,7 @@ fn a_preparation_holds_at_most_its_estimate_and_reaches_it() {
     let l = Layout::read(&text, &lines);
     let p = prepare("/w/a.rs", &text, &l, &|| false);
     assert_eq!((l.run_count(), p.states()), (2, 4));
-    assert_eq!(Prepared::estimate(l.lines(), l.run_count()), p.bytes());
+    assert!(Prepared::estimate(l.lines(), l.run_count()) >= p.bytes());
 }
 
 /// A preparation's and a highlight's scratch (their work reservations):
@@ -769,7 +770,7 @@ fn highlighted_runs_are_whole_and_in_order() {
     }
     assert!(runs > 200, "{runs}");
     // A line past what's drawn: its runs stop there.
-    let long = format!("let s = \"{}\";\n", "x".repeat(3 * LINE_DRAW_MAX));
+    let long = format!("let s = \"{}\";\n", "x".repeat(LINE_DRAW_MAX + 100));
     let l = Layout::whole(&long);
     let p = prepare("/w/a.rs", &long, &l, &|| false);
     let h = highlight(&p, &l, &long, 0..1);
@@ -826,5 +827,330 @@ fn drawn_cols_counts_exactly() {
     for line in ["a\t\tx", "é\t\tx", "\u{1}\tx"] {
         let d = styled(line, &[]);
         assert_eq!(d.text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>(), drawn_cols(line), "{line:?}");
+    }
+}
+
+/// The CLI's read tool and its result's virtualisation, ported as
+/// synaps-client's `tests/reads.rs` ports them (`tools/read.rs` `execute`,
+/// `tool_spill.rs` `read_preview` and `assemble`): what the history holds.
+mod cli {
+    /// A text file's result: `N\tline` each, then `... (K more lines)`.
+    pub(super) fn read(content: &str) -> String {
+        let lines: Vec<&str> = content.lines().collect();
+        let end = 500.min(lines.len());
+        let mut out: String = lines[..end].iter().enumerate().map(|(i, l)| format!("{}\t{l}\n", i + 1)).collect();
+        if lines.len() > end {
+            out.push_str(&format!("\n... ({} more lines)", lines.len() - end));
+        }
+        out
+    }
+
+    fn floor(s: &str, mut i: usize) -> usize {
+        i = i.min(s.len());
+        while !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    fn ceil(s: &str, mut i: usize) -> usize {
+        while i < s.len() && !s.is_char_boundary(i) {
+            i += 1;
+        }
+        i
+    }
+
+    /// `text` virtualised: `head` bytes, a marker, `tail` bytes, a note.
+    pub(super) fn virtualise(text: &str, head: usize, tail: usize) -> String {
+        let (len, bytes) = (text.len(), text.as_bytes());
+        assert!(head + tail < len);
+        let mut head_end = floor(text, head);
+        if let Some(nl) = bytes[..head_end].iter().rposition(|&b| b == b'\n')
+            && 2 * (nl + 1) >= head_end
+        {
+            head_end = nl + 1;
+        }
+        let mut tail_start = ceil(text, len - tail);
+        if tail_start < len
+            && bytes[tail_start - 1] != b'\n'
+            && let Some(off) = bytes[tail_start..].iter().position(|&b| b == b'\n')
+        {
+            let line_start = tail_start + off + 1;
+            if 2 * (len - line_start) >= len - tail_start {
+                tail_start = line_start;
+            }
+        }
+        assert!(text.is_char_boundary(tail_start - 1), "the CLI would panic");
+        let newlines = |r: std::ops::Range<usize>| bytes[r].iter().filter(|&&b| b == b'\n').count();
+        let before = newlines(0..head_end);
+        let within = newlines(head_end..tail_start - 1);
+        let after = newlines(tail_start - 1..len);
+        let total = before + within + after + usize::from(!text.ends_with('\n'));
+        let line_at = |pos: usize| -> Option<usize> {
+            let start = text[..pos].rfind('\n').map_or(0, |nl| nl + 1);
+            text[start..].split('\t').next()?.parse::<usize>().ok().filter(|n| *n > 0)
+        };
+        let (marker, note) = match line_at(head_end).zip(line_at(tail_start - 1)).filter(|(f, l)| f <= l) {
+            Some((f, l)) => (
+                format!("[... file lines {f}-{l} omitted ...]"),
+                format!(
+                    "[Output virtualised: {len} bytes; file lines {f}-{l} are omitted above. Read /w/a.rs with offset={} limit={} to see them.]",
+                    f - 1,
+                    l - f + 1
+                ),
+            ),
+            None => {
+                let (f, l) = (before + 1, before + within + 1);
+                (
+                    format!("[... lines {f}-{l} omitted ...]"),
+                    format!(
+                        "[Output virtualised: {len} bytes, {total} lines; lines {f}-{l} of this output are omitted above. Read /w/a.rs with offset/limit to see the rest.]"
+                    ),
+                )
+            }
+        };
+        let (h, t) = (&text[..head_end], &text[tail_start..]);
+        let mut out = h.to_string();
+        if !h.is_empty() && !h.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&marker);
+        out.push('\n');
+        out.push_str(t);
+        if !t.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(&note);
+        out
+    }
+
+    /// What the parser makes of a result of an unranged read.
+    pub(super) fn lines(result: &str) -> synaps_client::transcript::reads::ReadLines {
+        use synaps_client::transcript::reads::{ReadRequest, ReadView, read_view};
+        match read_view(result, &ReadRequest::of(&serde_json::json!({"path": "/w/a.rs"}))) {
+            ReadView::Lines(l) => l,
+            other => panic!("not lines: {other:?}"),
+        }
+    }
+}
+
+/// Every gap row agrees with the parser: lines it says the result left
+/// out are "not sent", never "not read"; every one of them has a row.
+fn agrees(l: &Layout, text: &str, lines: &ReadLines) {
+    let gaps: Vec<Gap> = rows(l, text).into_iter().filter_map(|r| if let Row::Gap(g) = r { Some(g) } else { None }).collect();
+    if let Some((a, b)) = lines.gap {
+        for n in a..=b {
+            let g = gaps.iter().find(|g| g.first <= n && g.last.is_none_or(|e| n <= e));
+            assert_eq!(g.map(|g| g.why), Some(GapWhy::NotSent), "line {n}: {gaps:?}");
+        }
+    }
+}
+
+/// R178-09 (Shady's repro 1): one enormous line virtualised, both pieces
+/// inside it: the parser keeps no line, says line 1 was left out; the view
+/// says it wasn't sent (it was read).
+#[test]
+fn a_read_with_no_whole_line_says_its_line_wasnt_sent() {
+    let content = format!("{}{}\n", "é".repeat(30_000), "a".repeat(60_000));
+    let v = cli::virtualise(&cli::read(&content), 4096, 2048);
+    let lines = cli::lines(&v);
+    assert_eq!((lines.spans.len(), lines.gap, lines.total, lines.cut), (0, Some((1, 1)), Some(1), false));
+    let l = Layout::read(&v, &lines);
+    let gap = Gap { first: 1, last: Some(1), why: GapWhy::NotSent };
+    assert_eq!(rows(&l, &v), [Row::Gap(gap)]);
+    assert_eq!(gap.words(), "line 1 wasn't sent");
+}
+
+/// R178-09 (Shady's repro 2): the output form, its trailer cut: a whole
+/// head, the lines to 500 left out of what was sent, the rest (after 500)
+/// not read; the two said apart.
+#[test]
+fn a_cut_trailers_omitted_lines_are_not_sent_then_not_read() {
+    let content: String = (1..=700).map(|i| format!("{:<30}\n", format!("line {i}"))).collect();
+    let v = cli::virtualise(&cli::read(&content), 4096, 9);
+    let lines = cli::lines(&v);
+    let h = lines.spans[0].last();
+    assert_eq!((lines.spans.len(), lines.gap, lines.total, lines.stopped), (1, Some((h + 1, 500)), None, true));
+    let l = Layout::read(&v, &lines);
+    let tail: Vec<Row> = rows(&l, &v).into_iter().skip(h as usize).collect();
+    assert_eq!(
+        tail,
+        [
+            Row::Gap(Gap { first: h + 1, last: Some(500), why: GapWhy::NotSent }),
+            Row::Gap(Gap { first: 501, last: None, why: GapWhy::NotRead })
+        ]
+    );
+    agrees(&l, &v, &lines);
+}
+
+/// R178-09: a head cut inside the first line, a whole tail: the lines
+/// before the tail weren't sent (the read began at line 1); a whole head
+/// and a tail cut inside the last line: after the head, not sent.
+#[test]
+fn a_head_only_or_tail_only_read_says_the_rest_wasnt_sent() {
+    // Tail only: line 1 enormous, then 300 short lines.
+    let content = format!("{}\n{}", "x".repeat(20_000), (2..=301).map(|i| format!("line {i}\n")).collect::<String>());
+    let v = cli::virtualise(&cli::read(&content), 4096, 2048);
+    let lines = cli::lines(&v);
+    assert_eq!(lines.spans.len(), 1, "{lines:?}");
+    let s = &lines.spans[0];
+    assert!(s.first > 1 && s.last() == 301 && lines.gap == Some((1, s.first - 1)), "{lines:?}");
+    let l = Layout::read(&v, &lines);
+    assert_eq!(l.row(&v, 0), Some(Row::Gap(Gap { first: 1, last: Some(s.first - 1), why: GapWhy::NotSent })));
+    agrees(&l, &v, &lines);
+    // Head only: 300 short lines, then the last one enormous.
+    let content = format!("{}{}\n", (1..=300).map(|i| format!("line {i}\n")).collect::<String>(), "x".repeat(20_000));
+    let v = cli::virtualise(&cli::read(&content), 2048, 4096);
+    let lines = cli::lines(&v);
+    assert_eq!(lines.spans.len(), 1, "{lines:?}");
+    let s = &lines.spans[0];
+    assert!(s.first == 1 && lines.gap == Some((s.last() + 1, 301)), "{lines:?}");
+    let l = Layout::read(&v, &lines);
+    assert_eq!(l.row(&v, s.count as usize), Some(Row::Gap(Gap { first: s.last() + 1, last: Some(301), why: GapWhy::NotSent })));
+    assert_eq!(l.rows(), s.count as usize + 1, "nothing after line 301 claimed");
+    agrees(&l, &v, &lines);
+}
+
+/// What `prepare` held after it ran (the heap's count: Rust's blocks) and
+/// the most it held at once, `text` named `path`; and the preparation.
+fn witnessed(path: &str, text: &str) -> (Prepared, usize, usize) {
+    crate::heap::mine();
+    // The process's one-time tables (scope names) made first.
+    let warm = "fn a() { let s = r#\"x\"#; }\n[1, [2]]\n";
+    drop(prepare(path, warm, &Layout::whole(warm), &|| false));
+    let l = Layout::whole(text);
+    let before = crate::heap::here();
+    let (p, peak) = crate::heap::rise(|| prepare(path, text, &l, &|| false));
+    let held = (crate::heap::here() - before).max(0) as usize;
+    (p, held, peak.max(0) as usize)
+}
+
+/// R178-10 (Shady's repro): a raw string opened on a 600 KiB line and
+/// left open for 65,536 lines. syntect keeps a copy of the opening line in
+/// the state of a context that refers back to it, so every checkpoint
+/// would hold one (149 MiB charged as 512 KiB). Now: never more held than
+/// charged, never more charged than reserved, the parse within its work
+/// reservation; here, too complex to highlight: plain.
+#[test]
+fn a_raw_strings_opening_line_isnt_kept_in_every_checkpoint() {
+    let text = format!("let s = r#\"{}{}", "x".repeat(600 * 1024), "\n".repeat(65_536));
+    assert!(text.len() < HL_MAX);
+    let l = Layout::whole(&text);
+    let (reserved, work) = (Prepared::estimate(l.lines(), l.run_count()), prepare_scratch(l.lines(), l.run_count(), "Rust"));
+    let (p, held, peak) = witnessed("/w/big.rs", &text);
+    eprintln!("RAW-STRING held {held} B, charged {} B, reserved {reserved} B; peak {peak} B, work {work} B", p.bytes());
+    assert!(held <= p.bytes() + (64 << 10), "{held} B held, {} charged", p.bytes());
+    assert!(p.bytes() <= reserved && peak <= work, "{} of {reserved}; {peak} of {work}", p.bytes());
+    assert!(p.declined() && p.language().is_none(), "too complex: plain");
+}
+
+/// R178-10: deep nesting (a JSON array 4,000 deep, a bracket a line): its
+/// state's stack grows a level a line. Held within what's charged, charged
+/// within what's reserved, the parse within its work: too complex, plain.
+/// Nesting 20 deep is highlighted, its states charged what they hold.
+#[test]
+fn a_deep_parse_state_is_charged_or_declined() {
+    let deep = format!("{}{}", "[\n".repeat(4000), "]\n".repeat(4000));
+    let l = Layout::whole(&deep);
+    let (reserved, work) = (Prepared::estimate(l.lines(), l.run_count()), prepare_scratch(l.lines(), l.run_count(), "JSON"));
+    let (p, held, peak) = witnessed("/w/deep.json", &deep);
+    eprintln!("DEEP-STATE held {held} B, charged {} B, reserved {reserved} B; peak {peak} B, work {work} B", p.bytes());
+    assert!(held <= p.bytes() + (64 << 10) && p.bytes() <= reserved && peak <= work);
+    assert!(p.declined(), "too complex: plain");
+    let some = format!("{}{}", "[1,\n".repeat(20), "2]\n".repeat(20)).repeat(200);
+    let l = Layout::whole(&some);
+    let (p, held, _) = witnessed("/w/some.json", &some);
+    assert!(!p.declined() && p.language() == Some("JSON"), "highlighted");
+    assert!(held <= p.bytes() + (64 << 10) && p.bytes() <= Prepared::estimate(l.lines(), l.run_count()));
+}
+
+/// R178-10: what a state is charged covers what a clone of it holds (the
+/// heap's count of Rust's blocks), across languages and shapes: plain
+/// code, a raw string open over short lines (a copied line a level), a
+/// deep stack, Markdown's embeds.
+#[test]
+fn a_states_charge_covers_its_clone() {
+    crate::heap::mine();
+    let raw = format!("fn a() {{\n    let s = r##\"{}\"##;\n}}\n", "short line\n".repeat(600));
+    let samples = [
+        ("/w/a.rs", rust(800)),
+        ("/w/raw.rs", raw),
+        ("/w/deep.json", format!("{}{}", "[\n".repeat(300), "]\n".repeat(300))),
+        ("/w/a.md", "# T\n\n```rust\nfn a() {}\n```\n\n- [x] *a* `b`\n".repeat(200)),
+        ("/w/a.ts", "export class A<T> { f(y: string): void { const z = `t${y}`; } }\n".repeat(600)),
+    ];
+    let mut most = 0.0f64;
+    for (path, text) in &samples {
+        let l = Layout::whole(text);
+        let p = prepare(path, text, &l, &|| false);
+        for s in p.states.iter().flatten() {
+            let charged = state_heap(s, usize::MAX).expect("no bound");
+            let (kept, rose) = crate::heap::rise(|| s.clone());
+            drop(kept);
+            assert!(rose.max(0) as usize <= charged, "{path}: {rose} B held, {charged} charged");
+            most = most.max(rose as f64 / charged as f64);
+        }
+    }
+    eprintln!("STATE-CHARGE a clone at most {:.0} % of its charge", most * 100.);
+}
+
+/// R178-10: the same with malloc's counts (Rust's blocks, Oniguruma's C
+/// regions, malloc's own overhead), a process of its own: a state that
+/// refers back (a raw string open) is charged at least what its clone
+/// takes from malloc.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_states_charge_covers_its_clone_in_malloc() {
+    alone("a_states_charge_covers_its_clone_in_malloc", || {
+        let raw = format!("fn a() {{\n    let s = r##\"{}\"##;\n}}\n", "short line\n".repeat(600));
+        let l = Layout::whole(&raw);
+        let p = prepare("/w/raw.rs", &raw, &l, &|| false);
+        assert!(p.states() > 1);
+        for s in p.states.iter().flatten() {
+            let charged = state_heap(s, usize::MAX).expect("no bound");
+            let before = malloc_used();
+            let kept = s.clone();
+            let took = malloc_used() - before;
+            drop(kept);
+            assert!(took.max(0) as usize <= charged, "{took} B from malloc, {charged} charged");
+        }
+    });
+}
+
+/// R178-10: a line longer than [`HL_LINE_MAX`] anywhere: the version is
+/// declined before that line is parsed (plain); one at the bound is not.
+#[test]
+fn a_line_over_the_highlighting_bound_declines_the_version() {
+    let over = format!("fn a() {{}}\n// {}\nfn b() {{}}\n", "x".repeat(HL_LINE_MAX));
+    let p = prepare("/w/a.rs", &over, &Layout::whole(&over), &|| false);
+    assert!(p.declined() && p.states() == 0);
+    let at = format!("fn a() {{}}\n//{}\nfn b() {{}}\n", "x".repeat(HL_LINE_MAX - 2));
+    let p = prepare("/w/a.rs", &at, &Layout::whole(&at), &|| false);
+    assert!(!p.declined() && p.language() == Some("Rust"));
+}
+
+/// R178-10: hostile lines at [`HL_LINE_MAX`]: heredocs opened by the
+/// hundred on one line (each a context that keeps the line), raw strings
+/// by the hundred, then lines the states are kept over. Whatever it comes
+/// to (highlighted or declined), it holds no more than it's charged, is
+/// charged no more than reserved, and its parse stays within its work.
+#[test]
+fn hostile_lines_at_the_bound_stay_within_their_budgets() {
+    let lines = [("/w/h.sh", "cat <<A1 "), ("/w/h.rb", "f(<<~A1, "), ("/w/h.pl", "print <<A1, "), ("/w/r.rs", "r#\"x\"# ")];
+    for (path, piece) in lines {
+        let line = piece.repeat(HL_LINE_MAX / piece.len());
+        assert!(line.len() <= HL_LINE_MAX);
+        let text = format!("{line}\n{}", "body\n".repeat(1500));
+        let l = Layout::whole(&text);
+        let name = language(path, &text, &l).map(|s| s.name.as_str()).expect("a language");
+        let (reserved, work) = (Prepared::estimate(l.lines(), 1), prepare_scratch(l.lines(), 1, name));
+        let (p, held, peak) = witnessed(path, &text);
+        eprintln!(
+            "HOSTILE {path}: declined {}, held {held} B, charged {} B, reserved {reserved} B; peak {peak} B, work {work} B",
+            p.declined(),
+            p.bytes()
+        );
+        assert!(held <= p.bytes() + (64 << 10) && p.bytes() <= reserved && peak <= work, "{path}");
     }
 }

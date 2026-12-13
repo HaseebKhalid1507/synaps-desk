@@ -215,6 +215,11 @@ impl ViewCache {
         self.entries.get(&key).is_some_and(|e| e.no_room)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn too_complex(&self, _key: ViewKey) -> bool {
+        todo!()
+    }
+
     /// `key`'s layout, built by `build` if it isn't held: `estimate` (at
     /// least what it will hold) is reserved first, what it holds charged
     /// after. `None`: refused, there's no room.

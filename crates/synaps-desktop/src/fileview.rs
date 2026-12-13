@@ -58,6 +58,9 @@ pub(crate) struct FileWords {
 /// (§9: plain, never over a budget).
 pub(crate) const NO_ROOM: &str = "not highlighted: no room for it with the other open files";
 
+#[allow(dead_code)]
+pub(crate) const TOO_COMPLEX: &str = "not highlighted: a line too long, or too complex to highlight";
+
 /// The window's file tabs' state that isn't the tabs' (GPUI's): each
 /// tab's scroll (per tab, so per pane), the highlighting job running and
 /// the paths jobs are queued for.

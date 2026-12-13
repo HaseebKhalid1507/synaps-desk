@@ -46,6 +46,10 @@ pub(crate) const HL_CHECKPOINTS: usize = 256;
 pub(crate) const HL_MARGIN: usize = 200;
 /// The least distance between two parse states (lines).
 const HL_EVERY_MIN: usize = 256;
+#[allow(dead_code)]
+pub(crate) const HL_LINE_MAX: usize = 4 << 10;
+#[allow(dead_code)]
+pub(crate) const STATE_CAP: usize = 64 << 10;
 
 /// What a version with a NUL byte says instead of its text.
 pub(crate) const BINARY: &str = "this text has a NUL byte: binary, not drawn as text";
@@ -595,7 +599,17 @@ pub(crate) struct Prepared {
 /// `a_parse_state_is_measured`): what [`Prepared::bytes`] charges each.
 pub(crate) const STATE_BYTES: usize = 2048;
 
+#[allow(dead_code)]
+fn state_heap(_s: &State, _cap: usize) -> Option<usize> {
+    todo!()
+}
+
 impl Prepared {
+    #[allow(dead_code)]
+    pub(crate) fn declined(&self) -> bool {
+        todo!()
+    }
+
     /// Its language's name, if it has one.
     pub(crate) fn language(&self) -> Option<&'static str> {
         self.syntax.map(|ix| INDEX.syntaxes()[ix].name.as_str())
