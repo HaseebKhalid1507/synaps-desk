@@ -871,3 +871,143 @@ fn fifty_rapid_changes_while_jobs_pend_install_only_the_latest(cx: &mut TestAppC
     }
     assert_eq!(view.read_with(cx, |v, _| v.file_views.started), started, "then nothing runs");
 }
+
+/// What a tab says, exactly ([`AppView::file_words`]).
+fn words(cx: &mut TestAppContext, view: &Entity<AppView>) -> (String, Vec<String>) {
+    view.update(cx, |v, _| {
+        let t = v.model.tabs.visible().cloned().expect("a tab");
+        let w = v.file_words(t.id, t.file.as_ref().expect("a file tab"));
+        (w.says, w.lines)
+    })
+}
+
+/// R178-01: a file whose highlighting there's no room for is drawn plain
+/// and says so (the work budget refused its job); a file with room says
+/// nothing of it.
+#[gpui_kit::test]
+fn highlighting_with_no_room_is_plain_and_says_so(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let write = row(cx, &view, WRITE);
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
+    highlighted(cx, w, &view);
+    assert!(!words(cx, &view).1.iter().any(|l| l == crate::fileview::NO_ROOM));
+    back(cx, w, &view);
+    // No room for any job now: the next file's preparation is refused.
+    let before = view.read_with(cx, |v, _| v.file_views.started);
+    view.update(cx, |v, _| v.model.open_files.wire.work = crate::work::Work::with_cap(1 << 10));
+    let raw = wrote(cx, &view, "crates/relay/src/tight.rs", "tight1", "fn a() {}\n");
+    view.update(cx, |v, cx| assert!(v.open_file(SID, &raw, false, None, cx)));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let (says, lines) = words(cx, &view);
+    assert!(says.starts_with("write payload · reported successful · ") && says.ends_with(" · 1 line"), "{says}");
+    assert_eq!(lines, [crate::fileview::NO_ROOM]);
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.started), before, "no job ran for it");
+}
+
+/// G178-02: what a tab says, exactly, as its lineage goes (§3.6): a
+/// read's caption and honest lines; Raw has no line about a read's lines;
+/// its history replaced by a summary (the same conversation): its calls
+/// gone, not on the wire; its session gone from the list: let go of.
+#[gpui_kit::test]
+fn a_tabs_words_are_its_versions_exactly(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let read = row(cx, &view, READ);
+    press(cx, w, &format!("tool-target {read}"), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let (says, lines) = words(cx, &view);
+    assert!(says.starts_with("lines 41–50 of 214 · read snapshot · ") && says.ends_with(" · 10 lines"), "{says}");
+    assert_eq!(lines.last().map(String::as_str), Some(crate::wirefiles::LINES_NOT_BYTES), "{lines:?}");
+    // Raw: what the wire carried, so no line about a read's lines.
+    view.update(cx, |v, _| {
+        let t = v.model.tabs.visible().map(|t| t.id).unwrap();
+        v.file_mode(t, FileMode::Raw);
+    });
+    let (raw_says, raw) = words(cx, &view);
+    assert!(!raw.iter().any(|l| l == crate::wirefiles::LINES_NOT_BYTES), "{raw:?}");
+    assert!(!raw_says.ends_with(" lines"), "Raw counts no lines: {raw_says}");
+    // Its history replaced by a summary: its read gone with its calls.
+    view.update(cx, |v, _| {
+        let replace = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] };
+        v.model.open_files.history(SID, &replace);
+    });
+    let (_, replaced) = words(cx, &view);
+    assert_eq!(replaced, [crate::wirefiles::NOT_ON_WIRE]);
+    // Its session gone from the list: let go of, said so; nothing to draw.
+    view.update(cx, |v, _| v.model.open_files.listed(&std::collections::HashSet::new(), &std::collections::HashSet::new()));
+    let (says, closed) = words(cx, &view);
+    assert_eq!((says.as_str(), closed), ("", vec![crate::wirefiles::EVICTED.to_string()]));
+}
+
+/// G178-02: Raw, a binary file and one over `HL_MAX` start no highlighting
+/// work and are plain by what they are (no line says "no room").
+#[gpui_kit::test]
+fn raw_binary_and_over_the_cap_start_no_highlighting(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let started = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.file_views.started);
+    let big = "fn a() {}\n".repeat(crate::filetext::HL_MAX / 10 + 1);
+    let files = [
+        ("crates/relay/src/bin.rs", "bin1", "fn a() {}\n\0\n".to_string(), FileMode::Source),
+        ("crates/relay/src/big.rs", "big1", big, FileMode::Source),
+        ("crates/relay/src/raw.rs", "raw1", "fn a() {}\n".to_string(), FileMode::Raw),
+    ];
+    for (name, id, text, mode) in files {
+        let raw = wrote(cx, &view, name, id, &text);
+        view.update(cx, |v, cx| {
+            assert!(v.open_file(SID, &raw, false, None, cx));
+            let t = v.model.tabs.visible().map(|t| t.id).unwrap();
+            v.file_mode(t, mode);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        settle(cx, w, 8);
+        assert_eq!(started(cx), 0, "{name}: no job");
+        let key = view.update(cx, |v, _| {
+            let t = v.model.tabs.visible().cloned().unwrap();
+            v.file_words(t.id, t.file.as_ref().unwrap()).body.map(|b| b.0)
+        });
+        let key = key.expect("drawn");
+        let (plain, short) = view.read_with(cx, |v, _| {
+            let views = &v.model.open_files.views;
+            (matches!(views.hl(key), Some(crate::viewcache::Hl::Plain)), views.no_room(key))
+        });
+        assert!(plain && !short, "{name}: plain by what it is");
+        assert!(!words(cx, &view).1.iter().any(|l| l == crate::fileview::NO_ROOM));
+    }
+}
+
+/// G178-02: a file tab's mode and selection change in its own pane, the
+/// focused one or another; the other pane's tab stays as it was.
+#[gpui_kit::test]
+fn a_file_tabs_mode_and_lines_change_in_its_own_pane(cx: &mut TestAppContext) {
+    let (w, view, _e) = roomy(cx);
+    let big: String = (0..300).map(|i| format!("fn f{i}() -> u32 {{ {i} }}\n")).collect();
+    let raw = wrote(cx, &view, "crates/relay/src/big.rs", "big1", &big);
+    let ids = panes(cx, w, &view, 2);
+    let tabs = [open_in(cx, &view, ids[0], &raw, 1), open_in(cx, &view, ids[1], &raw, 200)];
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    // Each tab, wherever it is: its mode and selection.
+    let of = |cx: &mut TestAppContext, tab: u64| {
+        view.read_with(cx, |v, _| {
+            let cur = v.model.tabs.iter().find(|t| t.id == tab).cloned();
+            let t = cur.or_else(|| v.panes.iter().find_map(|p| p.parked.tabs.iter().find(|t| t.id == tab).cloned())).expect("the tab");
+            let f = t.file.expect("a file tab");
+            (f.mode, f.sel)
+        })
+    };
+    assert_eq!(view.read_with(cx, |v, _| v.panes.focused), ids[1]);
+    // The other pane's (parked) tab, then the focused one's.
+    view.update(cx, |v, cx| {
+        v.file_mode(tabs[0], FileMode::Raw);
+        v.select_line(tabs[1], 200, false);
+        v.select_line(tabs[0], 3, false);
+        cx.notify();
+    });
+    assert_eq!(of(cx, tabs[0]), (FileMode::Raw, Some((3, 3))));
+    assert_eq!(of(cx, tabs[1]), (FileMode::Source, Some((200, 200))));
+    view.update(cx, |v, _| v.select_line(tabs[1], 205, true));
+    assert_eq!(of(cx, tabs[1]).1, Some((200, 205)), "extended in its own pane");
+    assert_eq!(of(cx, tabs[0]).1, Some((3, 3)));
+}

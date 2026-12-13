@@ -88,6 +88,8 @@ struct Entry {
     windows: HashMap<u64, (Range<usize>, Tones)>,
     /// Reserved for its preparation while it's pending (its estimate).
     reserved: usize,
+    /// Plain for want of room (its caption says so), not by what it is.
+    no_room: bool,
     bytes: usize,
     used: u64,
 }
@@ -181,7 +183,7 @@ impl ViewCache {
                 .min_by_key(|(k, e)| (**k == keep, e.used))
                 .map(|(k, _)| *k);
             let Some(k) = light else { return false };
-            self.plain(k);
+            self.short(k);
         }
         true
     }
@@ -197,6 +199,20 @@ impl ViewCache {
         e.reserved = 0;
         e.bytes = std::mem::size_of::<Entry>() + e.layout.bytes();
         self.held -= before - e.bytes;
+    }
+
+    /// `key` drawn plain for want of room (refused, or downgraded to make
+    /// it): [`ViewCache::plain`], and its caption says why.
+    pub(crate) fn short(&mut self, key: ViewKey) {
+        self.plain(key);
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.no_room = true;
+        }
+    }
+
+    /// Whether `key` is plain for want of room ([`ViewCache::short`]).
+    pub(crate) fn no_room(&self, key: ViewKey) -> bool {
+        self.entries.get(&key).is_some_and(|e| e.no_room)
     }
 
     /// `key`'s layout, built by `build` if it isn't held: `estimate` (at
@@ -218,8 +234,18 @@ impl ViewCache {
         let bytes = std::mem::size_of::<Entry>() + layout.bytes();
         self.held -= reserve;
         self.charge(bytes);
-        self.entries
-            .insert(key, Entry { layout: layout.clone(), hl: Hl::Unasked, windows: HashMap::new(), reserved: 0, bytes, used: self.clock });
+        self.entries.insert(
+            key,
+            Entry {
+                layout: layout.clone(),
+                hl: Hl::Unasked,
+                windows: HashMap::new(),
+                reserved: 0,
+                no_room: false,
+                bytes,
+                used: self.clock,
+            },
+        );
         Some(layout)
     }
 
@@ -242,7 +268,7 @@ impl ViewCache {
         }
         if !self.make_room(estimate, key) {
             self.refused += 1;
-            self.plain(key);
+            self.short(key);
             return false;
         }
         self.charge(estimate);
@@ -272,7 +298,7 @@ impl ViewCache {
         let bytes = p.bytes();
         if !self.make_room(bytes, key) {
             self.refused += 1;
-            self.plain(key);
+            self.short(key);
             return true;
         }
         self.charge(bytes);
@@ -337,7 +363,7 @@ impl ViewCache {
         let bytes = tones_bytes(&tones);
         if !self.make_room(bytes, key) || !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Ready(_))) {
             self.refused += 1;
-            self.plain(key);
+            self.short(key);
             return false;
         }
         self.charge(bytes);

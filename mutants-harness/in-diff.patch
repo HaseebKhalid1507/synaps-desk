@@ -1193,10 +1193,10 @@ index 00000000..f68be22d
 +mod tests;
 diff --git a/src/viewcache.rs b/src/viewcache.rs
 new file mode 100644
-index 00000000..38117332
+index 00000000..c2ed068a
 --- /dev/null
 +++ b/src/viewcache.rs
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,403 @@
 +//! Open files' view state (DESIGN §9.1): every file tab's line index,
 +//! parse states and highlighted rows in one budget per window,
 +//! [`FILE_VIEW_STATE_BYTES`], shared per version across panes (nine panes
@@ -1287,6 +1287,8 @@ index 00000000..38117332
 +    windows: HashMap<u64, (Range<usize>, Tones)>,
 +    /// Reserved for its preparation while it's pending (its estimate).
 +    reserved: usize,
++    /// Plain for want of room (its caption says so), not by what it is.
++    no_room: bool,
 +    bytes: usize,
 +    used: u64,
 +}
@@ -1380,7 +1382,7 @@ index 00000000..38117332
 +                .min_by_key(|(k, e)| (**k == keep, e.used))
 +                .map(|(k, _)| *k);
 +            let Some(k) = light else { return false };
-+            self.plain(k);
++            self.short(k);
 +        }
 +        true
 +    }
@@ -1396,6 +1398,20 @@ index 00000000..38117332
 +        e.reserved = 0;
 +        e.bytes = std::mem::size_of::<Entry>() + e.layout.bytes();
 +        self.held -= before - e.bytes;
++    }
++
++    /// `key` drawn plain for want of room (refused, or downgraded to make
++    /// it): [`ViewCache::plain`], and its caption says why.
++    pub(crate) fn short(&mut self, key: ViewKey) {
++        self.plain(key);
++        if let Some(e) = self.entries.get_mut(&key) {
++            e.no_room = true;
++        }
++    }
++
++    /// Whether `key` is plain for want of room ([`ViewCache::short`]).
++    pub(crate) fn no_room(&self, key: ViewKey) -> bool {
++        self.entries.get(&key).is_some_and(|e| e.no_room)
 +    }
 +
 +    /// `key`'s layout, built by `build` if it isn't held: `estimate` (at
@@ -1417,8 +1433,18 @@ index 00000000..38117332
 +        let bytes = std::mem::size_of::<Entry>() + layout.bytes();
 +        self.held -= reserve;
 +        self.charge(bytes);
-+        self.entries
-+            .insert(key, Entry { layout: layout.clone(), hl: Hl::Unasked, windows: HashMap::new(), reserved: 0, bytes, used: self.clock });
++        self.entries.insert(
++            key,
++            Entry {
++                layout: layout.clone(),
++                hl: Hl::Unasked,
++                windows: HashMap::new(),
++                reserved: 0,
++                no_room: false,
++                bytes,
++                used: self.clock,
++            },
++        );
 +        Some(layout)
 +    }
 +
@@ -1441,7 +1467,7 @@ index 00000000..38117332
 +        }
 +        if !self.make_room(estimate, key) {
 +            self.refused += 1;
-+            self.plain(key);
++            self.short(key);
 +            return false;
 +        }
 +        self.charge(estimate);
@@ -1471,7 +1497,7 @@ index 00000000..38117332
 +        let bytes = p.bytes();
 +        if !self.make_room(bytes, key) {
 +            self.refused += 1;
-+            self.plain(key);
++            self.short(key);
 +            return true;
 +        }
 +        self.charge(bytes);
@@ -1536,7 +1562,7 @@ index 00000000..38117332
 +        let bytes = tones_bytes(&tones);
 +        if !self.make_room(bytes, key) || !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Ready(_))) {
 +            self.refused += 1;
-+            self.plain(key);
++            self.short(key);
 +            return false;
 +        }
 +        self.charge(bytes);

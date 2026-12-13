@@ -42,6 +42,22 @@ pub(crate) const VIEW_REFUSED: &str = "not shown: too large with the other open 
 /// An empty file.
 pub(crate) const EMPTY: &str = "an empty file";
 
+/// What a file tab says ([`AppView::file_words`]).
+pub(crate) struct FileWords {
+    /// Its caption's words: what it is, its lines.
+    pub(crate) says: String,
+    /// Its honest lines, a banner each.
+    pub(crate) lines: Vec<String>,
+    /// Its text to draw, if any: its view's key, the text, its layout.
+    pub(crate) body: Option<(ViewKey, Arc<str>, Arc<Layout>)>,
+    /// Whether Raw has anything to show.
+    pub(crate) raw_ok: bool,
+}
+
+/// Its honest line when its highlighting was refused or let go for room
+/// (§9: plain, never over a budget).
+pub(crate) const NO_ROOM: &str = "not highlighted: no room for it with the other open files";
+
 /// The window's file tabs' state that isn't the tabs' (GPUI's): each
 /// tab's scroll (per tab, so per pane), the highlighting job running and
 /// the paths jobs are queued for.
@@ -364,7 +380,8 @@ impl AppView {
             let (job, budget) = match next {
                 Ok(j) => j,
                 Err(j) => {
-                    of.views.plain(j.view());
+                    // No room in the work budget: plain, and it says so.
+                    of.views.short(j.view());
                     fv.paths.remove(&j.view());
                     fv.want.retain(|(k, _), _| *k != j.view());
                     continue;
@@ -429,14 +446,11 @@ impl AppView {
         }
     }
 
-    /// The file tab on screen in this pane (`w` × `h`): its caption (its
-    /// folder and name, what it is, its modes and Copy), its honest lines,
-    /// then its rows.
-    pub(crate) fn render_file(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
-        let Some((tab, f)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.file.clone()?))) else {
-            return div().into_any_element();
-        };
-        let look = self.model.open_files.look(tab, &f, true);
+    /// What a file tab says (§3.6, §6): its caption's words, its honest
+    /// lines (a banner each), its text to draw, and whether Raw has
+    /// anything to show.
+    pub(crate) fn file_words(&mut self, tab: u64, f: &FileTab) -> FileWords {
+        let look = self.model.open_files.look(tab, f, true);
         let says = look.version.as_ref().map(|v| wirefiles::caption(v, &clock)).unwrap_or_default();
         // Its honest lines (§3.6): one banner each.
         let mut lines: Vec<String> = Vec::new();
@@ -465,10 +479,13 @@ impl AppView {
         {
             lines.push(wirefiles::LINES_NOT_BYTES.into());
         }
-        let body = self.file_text(&look, &f);
-        // Kept, but no room for its view.
+        let body = self.file_text(&look, f);
+        // Kept, but no room for its view; or for its highlighting.
         if body.is_none() && look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_))) {
             lines.push(VIEW_REFUSED.into());
+        }
+        if f.mode == FileMode::Source && body.as_ref().is_some_and(|(key, ..)| self.model.open_files.views.no_room(*key)) {
+            lines.push(NO_ROOM.into());
         }
         let facts = body.as_ref().filter(|_| f.mode == FileMode::Source).map(|(_, _, l)| match l.lines() {
             1 => "1 line".to_string(),
@@ -481,6 +498,17 @@ impl AppView {
         };
         let raw_ok = look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_)))
             || matches!(look.attempt, Some((_, Attempt::Unrecognized(Held::Kept(_) | Held::Excerpt(..)))));
+        FileWords { says, lines, body, raw_ok }
+    }
+
+    /// The file tab on screen in this pane (`w` × `h`): its caption (its
+    /// folder and name, what it is, its modes and Copy), its honest lines,
+    /// then its rows.
+    pub(crate) fn render_file(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((tab, f)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.file.clone()?))) else {
+            return div().into_any_element();
+        };
+        let FileWords { says, lines, body, raw_ok } = self.file_words(tab, &f);
         let caption = self.file_caption(tab, &f, shown(&says), raw_ok, p, m, cx);
         let cap_h = m.mono_line + 16.;
         let banners: Vec<AnyElement> = lines

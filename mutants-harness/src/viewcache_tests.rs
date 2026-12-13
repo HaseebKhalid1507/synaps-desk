@@ -362,3 +362,43 @@ fn a_rows_tones_are_its_windows() {
     assert_eq!(row_tones(Some(&window), 102), &t(3)[..]);
     assert!(row_tones(Some(&window), 99).is_empty() && row_tones(Some(&window), 103).is_empty() && row_tones(None, 100).is_empty());
 }
+
+/// R178-01: a view plain for want of room says so (its caption: refused,
+/// or downgraded to make room for another); one plain by what it is
+/// (another reason: no language, over the cap) doesn't.
+#[test]
+fn a_view_plain_for_want_of_room_says_so() {
+    let text = rust(600);
+    let l = Layout::whole(&text);
+    let lay = std::mem::size_of::<Entry>() + l.bytes();
+    let pb = prepared(&text, &l).bytes();
+    // Its preparation refused: no room.
+    let mut c = ViewCache::with_cap(lay + pb / 2);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(!c.pend(key(1), pb));
+    assert!(matches!(c.hl(key(1)), Some(Hl::Plain)) && c.no_room(key(1)));
+    // Plain by what it is: not for room.
+    let mut c = ViewCache::with_cap(4 * (lay + pb));
+    c.layout(key(2), l.bytes(), || l.clone()).unwrap();
+    c.plain(key(2));
+    assert!(!c.no_room(key(2)));
+    // Downgraded to make room for another's: it says so; the other doesn't.
+    let mut c = ViewCache::with_cap(2 * lay + pb + pb / 2);
+    for k in [key(3), key(4)] {
+        c.layout(k, l.bytes(), || l.clone()).unwrap();
+    }
+    c.set_shown(HashSet::from([key(3), key(4)]));
+    assert!(c.pend(key(3), pb) && c.ready(key(3), prepared(&text, &l)));
+    assert!(c.pend(key(4), pb), "room made from 3's");
+    assert!(c.no_room(key(3)) && !c.no_room(key(4)));
+    // Its tones refused: it says so.
+    let mut c = ViewCache::with_cap(lay + pb + 64);
+    c.layout(key(5), l.bytes(), || l.clone()).unwrap();
+    c.set_shown(HashSet::from([key(5)]));
+    assert!(c.pend(key(5), pb) && c.ready(key(5), prepared(&text, &l)));
+    let p = c.prepared(key(5)).unwrap();
+    let tones = filetext::highlight(&p, &l, &text, 0..240);
+    assert!(!c.store_tones(key(5), 1, &p, 0..240, tones));
+    assert!(c.no_room(key(5)));
+    books(&c);
+}
