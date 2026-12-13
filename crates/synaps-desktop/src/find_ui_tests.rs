@@ -1121,6 +1121,12 @@ fn a_markdown_match_waits_for_its_parse_asking_no_frame(cx: &mut TestAppContext)
     press(cx, w, find_key());
     typed(cx, w, &view, "zebra marker");
     cx.run_until_parked();
+    // A long row: its plan made off the frame first, its source drawn
+    // meanwhile; landed, its view is made as it is drawn.
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    let pending = Some(crate::render_policy::Plan::Text(crate::render_policy::Why::Pending));
+    assert_eq!(view.read_with(cx, |v, _| v.panes.cur.texts.borrow().plan_of(id).cloned()), pending, "its plan off the frame");
+    cx.run_until_parked();
     let mut asked = 0;
     for _ in 0..8 {
         if cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window") == 0 {

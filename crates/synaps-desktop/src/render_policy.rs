@@ -9,7 +9,10 @@
 //! - **Before it** ([`plan`]): the allowlist and the complexity pre-pass
 //!   ([`crate::md_prepass`]). Over a cap, or in [`safe`] mode, a source is
 //!   drawn as plain text with a line saying why: never handed to another
-//!   Markdown view.
+//!   Markdown view. A text over [`PLAN_SYNC_MAX`] is planned off the UI
+//!   thread, on the kit's executor ([`Job`]); the row draws its view as
+//!   it was meanwhile, or its source ([`Why::Pending`]), and the plan
+//!   lands only on the text it was made for (`turns::Views::landed`).
 //! - **Images** ([`Pictures`]): the view's `image_source`, authoritative for
 //!   drawing and for size, never falls back to the URI. A `data:` PNG, JPEG,
 //!   GIF or WebP up to [`DATA_URL_MAX`] is decoded by [`images::decode`]

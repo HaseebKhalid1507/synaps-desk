@@ -964,3 +964,47 @@ fn a_streamed_paragraph_of_close_only_runs_is_refused_for_its_walk() {
     let new = "a* ".repeat(2_500);
     assert_eq!(st.append(old.len(), &new), Err(Refusal::Walk(2_500 * 2_500)));
 }
+
+// ── off the UI thread (Jawz, #176 round 4) ────────────────────────────
+
+/// A job plans as the frame would: [`plan_stream`] on its text, for the
+/// view it was handed.
+#[test]
+fn a_job_plans_as_the_frame_would() {
+    let (a, b) = ("a <b>x</b> *y*", "a <b>x</b> *y* and <kbd>z</kbd>");
+    let (plan, stream) = plan_stream(a, false, None);
+    let whole = Job { id: 1, seq: 1, text: a.into(), safe: false, fed: None }.run();
+    assert_eq!(whole, Planned { text: a.into(), plan: plan.clone(), stream: stream.clone() });
+    let stream = stream.expect("rendered");
+    let fed = Some((SharedString::from(a), plan.clone(), stream.clone(), false));
+    let grown = Job { id: 1, seq: 2, text: b.into(), safe: false, fed }.run();
+    let (p, s) = plan_stream(b, false, Some(Fed { source: plan.source(a), stream: &stream, tagless: false }));
+    assert_eq!((grown.plan, grown.stream), (p, s));
+    let safe = Job { id: 1, seq: 3, text: a.into(), safe: true, fed: None }.run();
+    assert_eq!((safe.plan, safe.stream), (Plan::Text(Why::Safe), None));
+}
+
+/// `field`'s number in a stream line.
+fn field(line: &str, field: &str) -> usize {
+    let at = line.find(field).unwrap_or_else(|| panic!("{field} in {line}"));
+    line[..at].split_whitespace().last().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{field} in {line}"))
+}
+
+/// The streamed survival run drives the transcript's own rows: a long
+/// reply's plans go off the frame and it settles on the whole text; a
+/// short one's are all made in the frame; a long one a cap makes text
+/// settles as text.
+#[test]
+fn the_stream_run_plans_as_the_transcript_does() {
+    let long: String = (0..500).map(|k| format!("w{k} *e*\n\n")).collect();
+    assert!(long.len() > PLAN_SYNC_MAX);
+    let line = stream_survival(&long, 512).expect("ran");
+    assert_eq!(field(&line, "pieces"), long.len().div_ceil(512), "{line}");
+    assert!(field(&line, "rendered") > 1 && field(&line, "off the frame") > 1, "{line}");
+    assert!(line.contains("; ui p50 ") && line.contains("; off p50 "), "{line}");
+    let line = stream_survival("a *b* c", 2).expect("ran");
+    assert_eq!((field(&line, "pieces"), field(&line, "off the frame")), (4, 0), "{line}");
+    let deep = format!("{} x\n\n{long}", ">".repeat(300));
+    let line = stream_survival(&deep, deep.len()).expect("ran");
+    assert_eq!((field(&line, "rendered"), field(&line, "off the frame")), (0, 1), "{line}");
+}

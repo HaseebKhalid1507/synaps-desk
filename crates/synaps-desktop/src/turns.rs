@@ -370,8 +370,7 @@ impl Views {
         }
         let keep = self.peek(id, text);
         let kept = self.kept.get(&id).filter(|_| keep != Keep::Fresh);
-        // Red: nothing off the frame yet.
-        let long = false && !safe && text.len() > render_policy::PLAN_SYNC_MAX;
+        let long = !safe && text.len() > render_policy::PLAN_SYNC_MAX;
         if let Some(k) = kept {
             let row = &k.view;
             let streamed = keep == Keep::Append && matches!(row.plan, Plan::Text(render_policy::Why::Complex(_)));
@@ -4683,7 +4682,7 @@ mod tests {
 
     /// A text over [`render_policy::PLAN_SYNC_MAX`], `k` its words' seed.
     fn long(k: usize) -> SharedString {
-        let t: String = (0..700).map(|j| format!("w{k}.{j} *e* ")).collect();
+        let t: String = (0..400).map(|j| format!("w{k}.{j} *e*\n\n")).collect();
         assert!(t.len() > render_policy::PLAN_SYNC_MAX);
         t.into()
     }
@@ -4713,12 +4712,17 @@ mod tests {
         let d = rows.plan(1, &text, false, idle);
         assert!(d.job.is_none() && d.plan == Plan::Text(Why::Pending), "one job: {d:?}");
         assert!(rows.landed(1, job.seq, job.run()));
-        let d = rows.plan(1, &text, false, idle);
+        // No view: nothing parsing to wait for.
+        let d = rows.plan(1, &text, false, |_: &MdRow, _: usize| true);
         assert!(matches!(d.plan, Plan::Render(None)) && d.stream.is_some() && d.again && d.job.is_none(), "{d:?}");
         assert_eq!(d.text, text);
-        // Short: in the frame.
+        // Short: in the frame, up to the bound.
         let d = rows.plan(2, &SharedString::from("a *b*"), false, idle);
         assert!(d.job.is_none() && matches!(d.plan, Plan::Render(None)), "{d:?}");
+        let at = SharedString::from("a".repeat(render_policy::PLAN_SYNC_MAX));
+        assert!(rows.plan(4, &at, false, idle).job.is_none(), "at the bound");
+        let over = SharedString::from("a".repeat(render_policy::PLAN_SYNC_MAX + 1));
+        assert!(rows.plan(5, &over, false, idle).job.is_some(), "over it");
         // Safe mode: in the frame, whatever its length.
         let d = rows.plan(3, &text, true, idle);
         assert!(d.job.is_none() && d.plan == Plan::Text(Why::Safe), "{d:?}");
@@ -4791,6 +4795,7 @@ mod tests {
         let grown = SharedString::from(format!("{one} more"));
         let job = rows.plan(2, &grown, false, idle).job.expect("a job");
         let d = rows.plan(2, &two, false, idle);
+        assert_eq!(d.plan, Plan::Text(Why::Pending), "another text: its source");
         assert_eq!(d.job.map(|j| j.text), Some(two.clone()), "planned again");
         assert!(!rows.landed(2, job.seq, job.run()), "stale");
     }

@@ -362,10 +362,16 @@ fn a_row_waiting_for_its_parse_holds_its_estimated_height(cx: &mut TestAppContex
     assert!(drawn(cx, &view, id).is_none(), "no view yet");
     assert!(has(cx, w, format!("md-pending {id}")) && !has(cx, w, format!("md-as-text {id}")), "its source, no line");
     assert!(view.read_with(cx, |v, _| v.panes.cur.texts.borrow().pending()), "a layout to come");
-    // Its plan landed: its view made as it is drawn, its parse pending
-    // (nothing run after the frame).
-    cx.run_until_parked();
-    frame(cx, w);
+    // Its plan landed: its view made as it is drawn, its parse pending.
+    // One task at a time, so the view's parse is not run with the plan.
+    for _ in 0..64 {
+        if drawn(cx, &view, id).is_some() {
+            break;
+        }
+        if !cx.executor().tick() {
+            frame(cx, w);
+        }
+    }
     let (pending, line) = view.read_with(cx, |v, cx| {
         let pending = v.panes.cur.texts.borrow().view_of(id).is_some_and(|t| t.read(cx).rendered_text().source().is_empty());
         (pending, crate::theme::metrics(cx).body_line)
