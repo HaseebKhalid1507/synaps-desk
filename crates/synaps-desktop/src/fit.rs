@@ -465,8 +465,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
         gist: (i.gist as f32 * w.cell).min(GIST_MAX),
         conn: (i.conn as f32 * w.cell_conn).min(CONN_MAX),
         systems: true,
-        // Red: the clock never fits yet.
-        clock: false,
+        clock: i.clock > 0,
     };
     f.brand = f.brand.max(f.brand_content(w));
     type Step = fn(&mut TopFit, &TopWords, f32);

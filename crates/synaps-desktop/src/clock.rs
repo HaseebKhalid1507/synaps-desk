@@ -69,18 +69,24 @@ pub(crate) struct Wall {
 
 /// What the clock reads at `w`: none when off.
 pub(crate) fn text(mode: Mode, w: Wall) -> Option<String> {
-    // Red: nothing read yet.
-    let _ = (mode, w.h, w.m, w.s, w.ms);
-    None
+    match mode {
+        Mode::Off => None,
+        Mode::Minutes => Some(format!("{:02}:{:02}", w.h, w.m)),
+        Mode::Seconds => Some(format!("{:02}:{:02}:{:02}", w.h, w.m, w.s)),
+    }
 }
 
 /// How long from `w` until the clock's text changes: to the wall clock's
 /// next whole second (`HH:MM:SS`) or minute (`HH:MM`). Exactly on one, the
 /// next (its text is already this one's). None when off: no timer at all.
 pub(crate) fn wait(mode: Mode, w: Wall) -> Option<Duration> {
-    // Red: no timer yet.
-    let _ = (mode, w.h, w.m, w.s, w.ms);
-    None
+    let ms = u64::from(w.ms.min(999));
+    let left = match mode {
+        Mode::Off => return None,
+        Mode::Seconds => 1000 - ms,
+        Mode::Minutes => 60_000 - u64::from(w.s.min(59)) * 1000 - ms,
+    };
+    Some(Duration::from_millis(left))
 }
 
 #[cfg(test)]
