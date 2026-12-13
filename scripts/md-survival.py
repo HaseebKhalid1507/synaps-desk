@@ -4,7 +4,7 @@
 The desk ships with `panic = "abort"`: a parser panic or a stack overflow
 ends it, and unit tests (which unwind) prove nothing about that. This runs
 the shipped binary's own Markdown entry (`synaps-desktop --md-survival`:
-the allowlist, the pre-pass, the kit's parser and tree, on a thread of the
+lone CRs, the allowlist, the bound, the kit's parser and tree, on a thread of the
 smallest stack a parse runs on) on every file of the corpus, each in a
 child process, and requires a clean exit and the expected answer:
 
@@ -12,15 +12,14 @@ child process, and requires a clean exit and the expected answer:
   upstream panic report, and each shape at its cap: `*-at-cap.md`);
 - `text Complex(...)` for what is over one (`*-twice*.md`, `*over-cap*.md`);
 - `tree N` for `raw-*.md`, run with `--raw`: the parse and tree with no
-  pre-pass, each shape as deep as the pre-pass lets reach the parser
-  (`NEST_MAX` in all), on the smallest stack.
+  pre-pass and no bound, each shape as deep as the bound lets reach the
+  kit (`TREE_DEPTH_MAX` tree levels), on the smallest stack.
 
-Then each shape's limit: the deepest it parses into a tree with no
-pre-pass on the smallest stack (bisected, `--raw`), in tree levels,
-required to be at least 1.25 x `NEST_MAX` for what the pre-pass lets
-through; block quotes and a list alone are shown, not required (the model
-counts container levels as they are, so they never pass deeper than
-`RENDER_DEPTH_MAX`).
+Then each shape's limit: the deepest tree it parses into with no pre-pass
+on the smallest stack (bisected, `--raw`), in tree levels as the binary
+measures them (`tree N depth D`: the root one, each node one below its
+parent), required to be at least 1.25 x `TREE_DEPTH_MAX`, the deepest
+tree the bound lets the kit build.
 
     scripts/md-survival.py BIN [CORPUS]
 
@@ -82,62 +81,70 @@ def survival(binary, corpus):
     return not bad
 
 
-def caps():
-    src = (ROOT / "crates/synaps-desktop/src/md_prepass.rs").read_text()
-    get = lambda name: int(re.search(rf"pub const {name}: usize = (\d+);", src).group(1))
-    return get("RENDER_DEPTH_MAX"), get("NEST_MAX")
+def cap():
+    src = (ROOT / "crates/synaps-desktop/src/md_tree.rs").read_text()
+    return int(re.search(r"pub const TREE_DEPTH_MAX: usize = (\d+);", src).group(1))
 
 
 MARGIN = 1.25
 
 
-def shapes(depth_max, nest_max):
-    """Each shape: its containers' tree levels, and its text with k levels
-    of inline nesting inside them. Required: NEST_MAX in all (what the
-    pre-pass lets reach the parser); shown only: containers alone."""
-    c = depth_max - 4
-    em = lambda k: "*" * k + "x" + "*" * k
-    nested = lambda n: "".join("  " * j + "- x\n" for j in range(n))
+def shapes():
+    """Each shape, k levels of its kind deep (`render_policy::tests::shapes`
+    has them too): inline nesting, containers, and containers with
+    emphasis inside. Its k's top for the bisection."""
+    em = lambda k: "*a " * k + "x" + " a*" * k
+    lst = lambda k: "".join("  " * j + "- x\n" for j in range(k))
     return {
-        "emphasis": (True, 0, em),
-        "image-label": (True, 0, lambda k: "![" + "**" * (k // 2) + "x" + "**" * (k // 2) + "](y)"),
-        "brackets": (True, 0, lambda k: "[" * k + "x" + "](y)" * k),
-        "quotes-emphasis": (True, c, lambda k: ">" * c + " " + em(k)),
-        "list-emphasis": (True, c, lambda k: nested(c // 2) + "  " * (c // 2) + em(k)),
-        "quotes": (False, 0, lambda k: ">" * k + " x"),
-        "list": (False, 0, lambda k: nested(k // 2)),
+        "emphasis": (1024, em),
+        "strong": (1024, lambda k: "**a " * k + "x" + " a**" * k),
+        "strikethrough": (1024, lambda k: "~~a " * k + "x" + " a~~" * k),
+        "link-emphasis": (1024, lambda k: f"[{em(k)}](y)"),
+        "table-emphasis": (1024, lambda k: f"| {em(k)} |\n|---|\n| x |"),
+        "heading-emphasis": (1024, lambda k: f"# {em(k)}"),
+        "math-emphasis": (1024, lambda k: f"${em(k)}$"),
+        "quotes": (2048, lambda k: ">" * k + " x"),
+        "list": (300, lambda k: lst(k) + "  " * k + "x"),
+        "footnotes": (2048, lambda k: "[^a]: " * k + "x"),
+        "quotes-emphasis": (1024, lambda k: ">" * 20 + " " + em(k)),
+        "list-emphasis": (1024, lambda k: lst(10) + "  " * 10 + em(k)),
     }
 
 
 def limits(binary):
-    depth_max, nest_max = caps()
-    need = -(-int(nest_max * MARGIN * 4) // 4)
+    tree_max = cap()
+    need = -(-int(tree_max * MARGIN * 4) // 4)
     print(f"each shape's limit on the smallest stack, no pre-pass, in tree levels "
-          f"(RENDER_DEPTH_MAX {depth_max}, NEST_MAX {nest_max}; required {need}, {MARGIN} x NEST_MAX):")
+          f"(TREE_DEPTH_MAX {tree_max}; required {need}, {MARGIN} x TREE_DEPTH_MAX):")
     ok = True
     with tempfile.TemporaryDirectory() as state:
-        def survives(text):
+        def depth(text):
+            """The tree's levels if it survives, else None."""
             f = Path(state) / "raw-probe.md"
             f.write_text(text)
             try:
                 code, out, _ = run(binary, f, state)
             except subprocess.TimeoutExpired:
-                return False
-            return code == 0 and out.startswith("tree")
+                return None
+            m = re.match(r"tree \d+ depth (\d+)", out)
+            return int(m.group(1)) if code == 0 and m else None
 
-        for name, (required, c, shape) in shapes(depth_max, nest_max).items():
-            top = 1024 if name.startswith("list") else 4096
-            lo, hi = 0, top
-            if survives(shape(hi)):
-                lo = hi
+        for name, (top, shape) in shapes().items():
+            lo, hi, best = 0, top, None
+            d = depth(shape(hi))
+            if d is not None:
+                lo, best = hi, d
             while hi - lo > 1 and lo < top:
                 mid = (lo + hi) // 2
-                lo, hi = (mid, hi) if survives(shape(mid)) else (lo, mid)
-            total = c + lo
-            good = total >= need
-            ok &= good or not required
-            what = f"required {need}" if required else "not required"
-            print(f"  {name}: {'>= ' if lo == top else ''}{total} ({what}){'' if good or not required else '  FAIL'}")
+                d = depth(shape(mid))
+                if d is not None:
+                    lo, best = mid, d
+                else:
+                    hi = mid
+            best = best or 0
+            good = best >= need
+            ok &= good
+            print(f"  {name}: {'>= ' if lo == top else ''}{best} levels (k {lo}){'' if good else '  FAIL'}")
     return ok
 
 

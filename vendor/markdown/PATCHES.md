@@ -19,7 +19,7 @@ here).
 
 | # | Upstream | Panic (1.0.0, release) | Fix | Source |
 |---|---|---|---|---|
-| 1 | #22, #31, #208, #210; Shady's R2-01 input | `Cannot push to non-parent` (`to_mdast.rs:193`), `at least one buffer should exist` (`to_html.rs:197`): an underline that follows no paragraph moves into the next one, whose own underline then makes a heading from the `Enter:Paragraph` the move removed | `construct/heading_setext.rs`: the heading takes the moved underline's start | PR #287, as proposed (8 lines) |
+| 1 | #22, #31, #208, #210, #275 (the mechanism DESIGN §7.2 cites); Shady's R2-01 input | `Cannot push to non-parent` (`to_mdast.rs:193`), `at least one buffer should exist` (`to_html.rs:197`): an underline that follows no paragraph moves into the next one, whose own underline then makes a heading from the `Enter:Paragraph` the move removed | `construct/heading_setext.rs`: the heading takes the moved underline's start | PR #287, as proposed (8 lines) |
 | 2 | #263 | `called Option::unwrap() on a None value` (`subtokenize.rs:218`) on an email address in an image title that spans lines, with GFM | `construct/gfm_autolink_literal.rs`: linked data (string content, such as a title) is not searched for literals | PR #263, as proposed |
 | 3 | #79, #207, #209, #211 | `expected link` (`subtokenize.rs:149`): a title or label with a space before a line ending | `subtokenize.rs` (`divide_events`): a link's new index is computed from the event's own index, not from the previous link's plus 2. The whitespace resolver puts a `SpaceOrTab` between the two (`a ␊`), so the chain pointed at it | Ours, to offer upstream |
 | 4 | #23 | `mismatched (non-jsx): ListUnordered / ListOrdered` (`to_mdast.rs:1817`) on `*\t~~~\n1.` | `construct/list_item.rs`: a list item ends at its own exit. `skip::opt` went on over the next item when nothing was between them (unclosed fenced code keeps the line ending), so two lists with other markers overlapped | Ours, to offer upstream |
@@ -38,12 +38,23 @@ panic:
   covers what the kit does with it.
 - **Stack depth:** #226 (deep trees overflow the stack when dropped,
   cloned or compared) and #280 (deeply formatted image labels): bounded by
-  the desk's complexity pre-pass (`RENDER_DEPTH_MAX`, and `NEST_MAX` for
-  what its model may miss), not by the parser. #280's shape is in the
-  corpus at the cap, at twice the cap and as reported (1000 runs). The
-  caps are set by measurement: `scripts/md-survival.py` bisects how deep
-  each shape parses, with no pre-pass, on the smallest stack in the
-  release build, and requires 1.25 x `NEST_MAX`.
+  the desk, not the parser. The desk parses a source itself before the kit
+  does and measures its tree with an explicit stack, dropping it the same
+  way (`crates/synaps-desktop/src/md_tree.rs`); over `TREE_DEPTH_MAX`
+  levels it is text. The parser builds the tree with no recursion a level
+  (65,536 levels on 512 KiB). `scripts/md-survival.py` bisects how deep
+  each shape's tree may be, with no pre-pass, on the smallest stack in the
+  release build, and requires 1.25 x `TREE_DEPTH_MAX`. #280's shape is in
+  the corpus at the cap, at twice the cap and as reported (1000 runs).
+- **Time, not a panic:** #227 (blank lines parse in quadratic time: 128 KB
+  in 4 s). Deep containers and long delimiter runs do as well (16 KiB of
+  `>` in 2 s). The pre-pass refuses deep markup and over `RENDER_NODES_MAX`
+  nodes before anything is parsed, lone CRs counted as the line endings
+  they are; what it lets through is parsed twice (the bound's and the
+  kit's), at most `RENDER_MAX` bytes.
+- **In the corpus, no panic with these fixes:** #286 and #288 (their
+  inputs are `gh286-*.md` and `gh288-*.md`; the release-profile run parses
+  them).
 - **Not used by the desk:** #271 (`mdast_util_to_markdown`).
 
 ## Proof

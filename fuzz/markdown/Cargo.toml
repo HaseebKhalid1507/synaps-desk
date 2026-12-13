@@ -10,6 +10,13 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 markdown = { path = "../../vendor/markdown" }
+# The kit's Markdown parse and conversion (`editor_host::parse_markdown`),
+# the desk's own: what a rendered source goes through.
+gpui-base = "=0.12.0"
+
+# The kit's `markdown = "1.0.0"`, as in the desk: the vendored parser.
+[patch.crates-io]
+markdown = { path = "../../vendor/markdown" }
 
 # Its own workspace: not built with the desk's.
 [workspace]
