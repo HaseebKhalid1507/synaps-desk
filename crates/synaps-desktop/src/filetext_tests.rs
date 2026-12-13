@@ -437,10 +437,9 @@ fn a_layout_holds_what_it_says_and_its_estimate_is_never_below() {
 #[test]
 fn a_preparation_holds_at_most_its_estimate_and_reaches_it() {
     crate::heap::mine();
-    // Go's grammar (no other test's: its regexes' caches this thread's
-    // alone), held warm: the same text prepared first (what parsing it
-    // compiles, compiled).
-    let warm = prepare("/w/a.go", &rust(2000), &Layout::whole(&rust(2000)), &|| false);
+    // Each preparation's grammar its own, gone with it: what's left is
+    // its states (the same text prepared first, so the scopes it names
+    // are named).
     for n in [1, 256, 257, 3 * 256 + 1, 2000] {
         let text = rust(n);
         let l = Layout::whole(&text);
@@ -460,65 +459,175 @@ fn a_preparation_holds_at_most_its_estimate_and_reaches_it() {
     let p = prepare("/w/a.rs", &text, &l, &|| false);
     assert_eq!((l.run_count(), p.states()), (2, 4));
     assert_eq!(Prepared::estimate(l.lines(), l.run_count()), p.bytes());
-    drop(warm);
 }
 
 /// A preparation's and a highlight's scratch (their work reservations):
-/// what they keep, the parse's own and, cold, the grammar's; the heap
-/// they rise to, measured, within it.
+/// what they keep, the parse's own and the grammar's; the heap they rise
+/// to, measured, within it: the parse's own with a grammar warm, the
+/// whole job's (its grammar made and dropped) too.
 #[test]
 fn a_preparation_stays_within_its_scratch() {
     crate::heap::mine();
-    assert_eq!(prepare_scratch(1000, 2, false), PREP_FIXED + Prepared::estimate(1000, 2));
-    assert_eq!(prepare_scratch(1000, 2, true), prepare_scratch(1000, 2, false) + GRAMMAR_BYTES);
-    let row = std::mem::size_of::<Vec<(Range<usize>, Tone)>>() + LINE_DRAW_MAX * std::mem::size_of::<(Range<usize>, Tone)>();
-    assert_eq!((tones_scratch(0), tones_scratch(3)), (PREP_FIXED, PREP_FIXED + 3 * row));
-    // Languages no other test parses (their regexes' caches this
-    // thread's alone), each held warm while it's measured.
+    assert_eq!(prepare_scratch(1000, 2, "Rust"), PREP_FIXED + Prepared::estimate(1000, 2) + GRAMMAR_DEFAULT);
+    assert_eq!(prepare_scratch(1000, 2, "TypeScript"), PREP_FIXED + Prepared::estimate(1000, 2) + grammar_bytes("TypeScript"));
+    // Tones: a row's runs at most its chars drawn, as a `Vec` grows (4, 8,
+    // 16 …); a gap's none.
+    let (row, run) = (std::mem::size_of::<Vec<(Range<usize>, Tone)>>(), std::mem::size_of::<(Range<usize>, Tone)>());
+    let text = format!("ab\n\nabcdefghi\n{}\n", "x".repeat(3 * LINE_DRAW_MAX));
+    let l = Layout::whole(&text);
+    assert_eq!(tones_scratch(&l, &text, 0..0, "Go"), PREP_FIXED + GRAMMAR_DEFAULT);
+    assert_eq!(tones_scratch(&l, &text, 0..3, "Go"), PREP_FIXED + 3 * row + (4 + 16) * run + GRAMMAR_DEFAULT);
+    assert_eq!(tones_scratch(&l, &text, 3..4, "Ruby"), PREP_FIXED + row + 2048 * run + grammar_bytes("Ruby"));
     let samples = [
         ("/w/a.md", "# T\n\nsome *text* `code` [l](u)\n```rust\nfn a() {}\n```\n> q\n"),
         ("/w/a.java", "class A { String s = \"x\"; /* c */ }\n"),
         ("/w/a.yaml", "a:\n  - b: [1, \"s\"] # c\n"),
     ];
-    let mut most = (0, "");
+    let (mut most, mut job) = ((0, ""), (0, ""));
     for (path, src) in samples {
+        let set = grammar();
         let warm = src.repeat(20);
-        let warm = prepare(path, &warm, &Layout::whole(&warm), &|| false);
+        drop(prepare_in(&set, path, &warm, &Layout::whole(&warm), &|| false));
         for reps in [1, 100, 3000] {
             let text = src.repeat(reps);
             let l = Layout::whole(&text);
-            let (p, rose) = crate::heap::rise(|| prepare(path, &text, &l, &|| false));
+            let lang = language(path, &text, &l).unwrap().name.as_str();
+            let (p, rose) = crate::heap::rise(|| prepare_in(&set, path, &text, &l, &|| false));
             let rose = rose as usize;
-            assert!(rose <= prepare_scratch(l.lines(), l.run_count(), false), "{path} ×{reps}: {rose}");
+            assert!(rose <= prepare_scratch(l.lines(), l.run_count(), lang) - grammar_bytes(lang), "{path} ×{reps}: {rose}");
             most = most.max((rose.saturating_sub(p.bytes()), path));
             let rows = l.rows().min(450);
-            let (_, rose) = crate::heap::rise(|| highlight(&p, &l, &text, 0..rows));
-            assert!((rose as usize) <= tones_scratch(rows), "{path} ×{reps}: tones {rose}");
+            let (_, rose) = crate::heap::rise(|| highlight_in(&set, &p, &l, &text, 0..rows));
+            assert!((rose as usize) <= tones_scratch(&l, &text, 0..rows, lang) - grammar_bytes(lang), "{path} ×{reps}: tones {rose}");
+            // The whole job: its grammar made, parsed with, dropped.
+            let (q, rose) = crate::heap::rise(|| prepare(path, &text, &l, &|| false));
+            assert!((rose as usize) <= prepare_scratch(l.lines(), l.run_count(), lang), "{path} ×{reps}: job {rose}");
+            job = job.max((rose as usize, path));
+            let (_, rose) = crate::heap::rise(|| highlight(&q, &l, &text, 0..rows));
+            assert!((rose as usize) <= tones_scratch(&l, &text, 0..rows, lang), "{path} ×{reps}: tones job {rose}");
         }
-        drop(warm);
     }
-    eprintln!("PREP-SCRATCH the parse's own, at most {} B ({}); PREP_FIXED {PREP_FIXED}", most.0, most.1);
+    eprintln!(
+        "PREP-SCRATCH the parse's own, at most {} B ({}); PREP_FIXED {PREP_FIXED}; a whole job's Rust heap at most {} B ({})",
+        most.0, most.1, job.0, job.1
+    );
 }
 
-/// A language's grammar compiles as it parses, once, into its own set:
-/// held while a preparation of it is, gone with the last (measured: the
-/// first preparation's rise, within [`GRAMMAR_BYTES`]).
+/// The heap malloc has in use (Linux, glibc): Oniguruma's compiled
+/// patterns are C's, which the counting allocator never sees.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn malloc_used() -> isize {
+    // SAFETY: glibc's, no arguments; it only reads the allocator's counts.
+    let m = unsafe { libc::mallinfo2() };
+    (m.uordblks + m.hblkhd) as isize
+}
+
+/// A grammar is its job's: made when the job starts, all of it gone when
+/// the job ends (nothing of one held between jobs, Shady #178 R178-01);
+/// what a preparation keeps is its parse states, what it says it holds.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn a_grammar_is_compiled_once_and_goes_with_its_views() {
-    crate::heap::mine();
-    let text = "procedure A is begin null; end A; -- c\n".repeat(50);
+fn a_grammar_goes_with_its_job() {
+    let text = "export class A<T> extends B { private x = 1; f(y: string): void { const z = `t${y}`; } }\n// c\n".repeat(400);
     let l = Layout::whole(&text);
-    assert!(!grammar_held("Ada"));
-    let (p, cold) = crate::heap::rise(|| prepare("/w/a.adb", &text, &l, &|| false));
-    assert_eq!(p.language(), Some("Ada"));
-    assert!(grammar_held("Ada"));
-    let (q, warm) = crate::heap::rise(|| prepare("/w/b.adb", &text, &l, &|| false));
-    eprintln!("GRAMMAR Ada: the first preparation rose {cold} B, the next {warm} B");
-    assert!(warm < cold && (cold as usize) <= GRAMMAR_BYTES + prepare_scratch(l.lines(), 1, false));
-    drop(p);
-    assert!(grammar_held("Ada"), "one still holds it");
-    drop(q);
-    assert!(!grammar_held("Ada"), "the last let go");
+    // The scopes the parse names, named once for the process.
+    drop(prepare("/w/a.ts", &text, &l, &|| false));
+    let before = malloc_used();
+    let p = prepare("/w/a.ts", &text, &l, &|| false);
+    let tones = highlight(&p, &l, &text, 300..700);
+    let kept = malloc_used() - before;
+    let tb = tones.capacity() * std::mem::size_of::<Vec<(Range<usize>, Tone)>>()
+        + tones.iter().map(|r| r.capacity() * std::mem::size_of::<(Range<usize>, Tone)>()).sum::<usize>();
+    eprintln!("GRAMMAR TypeScript: after a preparation and a highlight, {kept} B held: states {} B, tones {tb} B", p.bytes());
+    assert_eq!(p.language(), Some("TypeScript"));
+    assert!((kept as usize) <= p.bytes() + 2 * tb + (64 << 10), "{kept} B held: a grammar stayed");
+}
+
+/// Every language's grammar within what its job reserves for it
+/// ([`grammar_bytes`]): its set, and every pattern of it and of the
+/// languages it embeds or includes deserialized and compiled (more than a
+/// job can reach). Measured with malloc's counts (Linux, glibc).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn every_grammar_is_within_its_bound() {
+    use std::collections::{HashMap, HashSet};
+    use syntect::parsing::syntax_definition::{ContextReference, MatchOperation, Pattern};
+    let before = malloc_used();
+    let set = grammar();
+    let skeleton = malloc_used() - before;
+    drop(set);
+    let b = grammar().into_builder();
+    let defs = b.syntaxes();
+    // A linked reference is to a syntax by its position (`ContextId` says
+    // it only in its `Debug`).
+    let target = |r: &ContextReference| -> Option<usize> {
+        match r {
+            ContextReference::ByScope { scope, .. } => defs.iter().position(|d| d.scope == *scope),
+            ContextReference::File { name, .. } => defs.iter().position(|d| d.name == *name),
+            _ => {
+                let t = format!("{r:?}");
+                t.split("syntax_index: ").nth(1)?.split([',', ' ', '}']).next()?.parse().ok()
+            }
+        }
+    };
+    let (mut own, mut refs) = (HashMap::new(), HashMap::new());
+    for (i, d) in defs.iter().enumerate() {
+        let before = malloc_used();
+        let copy = d.clone();
+        let mut to = HashSet::new();
+        for c in copy.contexts.values() {
+            for p in &c.patterns {
+                let mut push = |r: &ContextReference| to.extend(target(r));
+                match p {
+                    Pattern::Match(m) => {
+                        // Not one that refers back to a capture (compiled
+                        // per match, then dropped: the parse's scratch).
+                        if syntect::parsing::Regex::try_compile(m.regex.regex_str()).is_none() {
+                            m.regex.is_match("");
+                        }
+                        if let MatchOperation::Push(v) | MatchOperation::Set(v) = &m.operation {
+                            v.iter().for_each(&mut push);
+                        }
+                        m.with_prototype.iter().for_each(&mut push);
+                    }
+                    Pattern::Include(r) => push(r),
+                }
+            }
+        }
+        own.insert(i, malloc_used() - before);
+        drop(copy);
+        to.remove(&i);
+        refs.insert(i, to);
+    }
+    let mut over = Vec::new();
+    let mut most = (0, String::new());
+    for (i, d) in defs.iter().enumerate() {
+        let (mut seen, mut todo) = (HashSet::from([i]), vec![i]);
+        while let Some(j) = todo.pop() {
+            todo.extend(refs[&j].iter().filter(|k| seen.insert(**k)));
+        }
+        let need = (skeleton + seen.iter().map(|j| own[j]).sum::<isize>()) as usize;
+        most = most.max((need, d.name.clone()));
+        if need + need / 4 > grammar_bytes(&d.name) {
+            over.push(format!("(\"{}\", {} << 20),", d.name, (need + need / 4).div_ceil(1 << 20)));
+        }
+    }
+    eprintln!("GRAMMAR-BOUND {} languages, the set {skeleton} B, the most {} B ({})", defs.len(), most.0, most.1);
+    assert!(over.is_empty(), "past their bound:\n{}", over.join("\n"));
+}
+
+/// The language index holds what it says, loaded and its first-line
+/// patterns compiled (a copy of it measured: the index is the process's).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn the_language_index_is_what_it_says() {
+    let before = malloc_used();
+    let index = grammar();
+    assert!(index.find_syntax_by_first_line("#!/usr/bin/env python3").is_some());
+    let _ = index.find_syntax_by_first_line("no language says this");
+    let held = malloc_used() - before;
+    eprintln!("INDEX {held} B; INDEX_BYTES {INDEX_BYTES}");
+    assert!(held as usize <= INDEX_BYTES, "{held}");
 }
 
 /// Tabs go to the next stop from the column they're at, whatever came

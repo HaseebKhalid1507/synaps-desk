@@ -20,15 +20,16 @@
 //!   states at most every max(256, lines ÷ [`HL_CHECKPOINTS`]) lines; the
 //!   rows on screen ± [`HL_MARGIN`] are then highlighted from the nearest
 //!   ([`highlight`]), off the UI thread too. Above [`HL_MAX`], plain.
-//! - **Grammars** ([`Grammar`]): parsing compiles a language's regexes
-//!   into the set it parses with, and they stay there (measured: 0.4 MiB
-//!   for JSON, 16 MiB for Markdown, 42 MiB for TypeScript). Each language
-//!   parses with its own copy of the set, held by its preparations and let
-//!   go with the last, so what was compiled goes with the views it served.
+//! - **Grammars** ([`grammar`]): parsing deserializes a language's
+//!   contexts and compiles its regexes (Oniguruma) into the set it parses
+//!   with, and they stay there. So each job parses with a set of its own,
+//!   made when it starts and gone when it ends: a grammar is work, reserved
+//!   with its job ([`grammar_bytes`], measured per language), and nothing of
+//!   one is held between jobs (Shady #178 R178-01). What stays is the
+//!   language index ([`INDEX_BYTES`]) and parse states ([`Prepared`]).
 
-use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::LazyLock;
 
 use synaps_client::transcript::reads::ReadLines;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
@@ -422,55 +423,92 @@ pub(crate) fn styled(line: &str, tones: &[(Range<usize>, Tone)]) -> Drawn {
 // ── highlighting ──────────────────────────────────────────────────────
 
 /// The two-face syntaxes (with newlines), to find a language by: loaded
-/// once (1 MiB), never parsed with (only its first-line patterns compile).
+/// once, never parsed with (only its first-line patterns compile).
 static INDEX: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
-/// Each language's set while a preparation holds it ([`Grammar`]).
-static GRAMMARS: LazyLock<Mutex<HashMap<String, Weak<SyntaxSet>>>> = LazyLock::new(Default::default);
+/// What the language index holds, for the life of the process (measured:
+/// 1.1 MiB loaded, 0.1 MiB its first-line patterns compiled,
+/// `the_language_index_is_what_it_says`).
+pub(crate) const INDEX_BYTES: usize = 3 << 19;
 
-/// The most a language's grammar compiles into its set as it parses
-/// (measured: TypeScript's 42 MiB the most of the languages tried,
-/// `a_grammar_is_compiled_once_and_goes_with_its_views`): what a
-/// preparation reserves when its language isn't held.
-pub(crate) const GRAMMAR_BYTES: usize = 48 << 20;
+/// A job's grammar: a copy of the set of its own (1.1 MiB, then what
+/// parsing deserializes and compiles into it), dropped when the job ends.
+/// Its syntaxes are the index's, in the same order ([`Prepared`] keeps
+/// one's position).
+fn grammar() -> SyntaxSet {
+    two_face::syntax::extra_newlines()
+}
 
-/// The parse's own scratch beside the states it keeps (measured: 350 KiB
-/// at most, Markdown's; `a_preparation_stays_within_its_scratch`).
+/// The most a job's grammar holds for a language not in [`GRAMMAR_MOST`]
+/// (measured, `every_grammar_is_within_its_bound`).
+pub(crate) const GRAMMAR_DEFAULT: usize = 4 << 20;
+
+/// The most a job's grammar holds, by language, where that's more than
+/// [`GRAMMAR_DEFAULT`]: its set with every pattern of the language and of
+/// the languages it embeds deserialized and compiled, a quarter over
+/// (measured on Linux, `every_grammar_is_within_its_bound`).
+pub(crate) const GRAMMAR_MOST: &[(&str, usize)] = &[
+    ("ASP", 6 << 20),
+    ("C#", 5 << 20),
+    ("C++", 6 << 20),
+    ("CFML", 15 << 20),
+    ("CFML Script", 15 << 20),
+    ("CFML Script (Tags)", 15 << 20),
+    ("CMake C++ Header", 6 << 20),
+    ("Crystal", 11 << 20),
+    ("Email", 5 << 20),
+    ("Graphviz (DOT)", 5 << 20),
+    ("Groovy", 5 << 20),
+    ("HTML", 5 << 20),
+    ("HTML (ASP)", 6 << 20),
+    ("HTML (EEx)", 5 << 20),
+    ("HTML (Erlang)", 5 << 20),
+    ("HTML (Jinja2)", 5 << 20),
+    ("HTML (Rails)", 8 << 20),
+    ("HTML (Tcl)", 5 << 20),
+    ("HTML (Twig)", 9 << 20),
+    ("HTTP Request and Response", 5 << 20),
+    ("Java", 6 << 20),
+    ("Java Server Page (JSP)", 6 << 20),
+    ("Javadoc", 5 << 20),
+    ("JavaScript", 7 << 20),
+    ("JavaScript (Rails)", 8 << 20),
+    ("LaTeX", 32 << 20),
+    ("Less", 5 << 20),
+    ("Literate Haskell", 32 << 20),
+    ("Markdown", 35 << 20),
+    ("MediaWiki", 50 << 20),
+    ("MultiMarkdown", 35 << 20),
+    ("Objective-C++", 11 << 20),
+    ("orgmode", 33 << 20),
+    ("Perl", 7 << 20),
+    ("PHP", 12 << 20),
+    ("PHP Source", 12 << 20),
+    ("Rd (R Documentation)", 33 << 20),
+    ("reStructuredText", 5 << 20),
+    ("Ruby", 8 << 20),
+    ("Ruby Haml", 8 << 20),
+    ("Ruby on Rails", 8 << 20),
+    ("Ruby Slim", 42 << 20),
+    ("Sass", 5 << 20),
+    ("Scala", 8 << 20),
+    ("SCSS", 6 << 20),
+    ("SQL (Rails)", 8 << 20),
+    ("Svelte", 26 << 20),
+    ("Textile", 5 << 20),
+    ("TypeScript", 11 << 20),
+    ("TypeScriptReact", 11 << 20),
+    ("Vue Component", 22 << 20),
+];
+
+/// What a job's grammar for language `name` reserves ([`GRAMMAR_MOST`]).
+pub(crate) fn grammar_bytes(name: &str) -> usize {
+    GRAMMAR_MOST.iter().find(|(n, _)| *n == name).map_or(GRAMMAR_DEFAULT, |(_, b)| *b)
+}
+
+/// The parse's own scratch beside the states it keeps and its grammar
+/// (measured: 350 KiB at most, Markdown's; `a_preparation_stays_within_its_scratch`).
 pub(crate) const PREP_FIXED: usize = 1 << 20;
-
-/// A language to parse with: its own copy of the set (1 MiB, then what
-/// parsing compiles into it), shared by every preparation of the language
-/// and let go with the last.
-#[derive(Clone, Debug)]
-pub(crate) struct Grammar {
-    set: Arc<SyntaxSet>,
-    ix: usize,
-}
-
-impl Grammar {
-    /// Language `name`'s grammar: the set its preparations hold, else a
-    /// new one.
-    fn of(name: &str) -> Option<Self> {
-        // At most one entry a language the set knows (199).
-        let mut held = GRAMMARS.lock().unwrap_or_else(PoisonError::into_inner);
-        let set = held.get(name).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let set = Arc::new(two_face::syntax::extra_newlines());
-            held.insert(name.to_string(), Arc::downgrade(&set));
-            set
-        });
-        let ix = set.syntaxes().iter().position(|s| s.name == name)?;
-        Some(Grammar { set, ix })
-    }
-
-    fn syntax(&self) -> &SyntaxReference {
-        &self.set.syntaxes()[self.ix]
-    }
-}
-
-/// Whether language `name`'s grammar is held (a preparation of it is).
-pub(crate) fn grammar_held(name: &str) -> bool {
-    GRAMMARS.lock().unwrap_or_else(PoisonError::into_inner).get(name).is_some_and(|w| w.strong_count() > 0)
-}
 
 /// The syntax for `path` (its extension, else its name), else for its
 /// first line (a shebang, `<?xml`); `None`: plain text.
@@ -491,11 +529,24 @@ struct State {
     scopes: ScopeStack,
 }
 
+// SAFETY: a `State`'s only part that isn't `Send` and `Sync` is the
+// capture region syntect's `ParseState` keeps for a context that refers
+// back to a match (Oniguruma's `onig::Region`: a C struct owning two
+// malloc'd arrays, raw pointers so neither auto trait). It has no thread
+// affinity and nothing shared or interior-mutable: a `State` kept is only
+// cloned (`onig_region_copy` reads it) or dropped (frees its own arrays),
+// never changed. So moving one to another thread, and reading one from
+// several, is sound.
+unsafe impl Send for State {}
+// SAFETY: as for `Send` above: a kept `State` is read, never written.
+unsafe impl Sync for State {}
+
 /// A version prepared for highlighting: its syntax, and its parse states
 /// every `every` lines of each run (a gap starts the parse over).
 #[derive(Clone, Debug)]
 pub(crate) struct Prepared {
-    grammar: Option<Grammar>,
+    /// Its syntax's position in the set (none: plain).
+    syntax: Option<usize>,
     every: usize,
     states: Vec<Vec<State>>,
 }
@@ -506,8 +557,8 @@ pub(crate) const STATE_BYTES: usize = 2048;
 
 impl Prepared {
     /// Its language's name, if it has one.
-    pub(crate) fn language(&self) -> Option<&str> {
-        self.grammar.as_ref().map(|g| g.syntax().name.as_str())
+    pub(crate) fn language(&self) -> Option<&'static str> {
+        self.syntax.map(|ix| INDEX.syntaxes()[ix].name.as_str())
     }
 
     /// Parse states kept.
@@ -528,18 +579,30 @@ impl Prepared {
     }
 }
 
-/// The work a [`prepare`] of `lines` lines in `runs` runs reserves: what
-/// it keeps and the parse's scratch beside it, and (`compile`) what its
-/// language's grammar compiles if it isn't held.
-pub(crate) fn prepare_scratch(lines: u64, runs: usize, compile: bool) -> usize {
-    PREP_FIXED + Prepared::estimate(lines, runs) + if compile { GRAMMAR_BYTES } else { 0 }
+/// The work a [`prepare`] of `lines` lines in `runs` runs in `language`
+/// reserves: what it keeps, the parse's scratch beside it and its grammar.
+pub(crate) fn prepare_scratch(lines: u64, runs: usize, language: &str) -> usize {
+    PREP_FIXED + Prepared::estimate(lines, runs) + grammar_bytes(language)
 }
 
-/// The work a [`highlight`] of `rows` rows reserves: its tones (a run of
-/// at most every char drawn, [`LINE_DRAW_MAX`] a row) and the parse's
-/// scratch.
-pub(crate) fn tones_scratch(rows: usize) -> usize {
-    PREP_FIXED + rows * (std::mem::size_of::<Vec<(Range<usize>, Tone)>>() + LINE_DRAW_MAX * std::mem::size_of::<(Range<usize>, Tone)>())
+/// The work a [`highlight`] of `rows` of `text` (laid out as `layout`) in
+/// `language` reserves: its tones (a row's runs at most a run a char
+/// drawn, up to [`LINE_DRAW_MAX`], in a `Vec` grown to them), the parse's
+/// scratch and its grammar. From the rows themselves: the latest asked
+/// for is what's reserved (R178-04).
+pub(crate) fn tones_scratch(layout: &Layout, text: &str, rows: Range<usize>, language: &str) -> usize {
+    let grown = |n: usize| if n == 0 { 0 } else { n.next_power_of_two().max(4) };
+    let runs: usize = rows
+        .clone()
+        .map(|ix| match layout.row(text, ix) {
+            Some(Row::Line { text, .. }) => grown(text.len().min(LINE_DRAW_MAX)),
+            _ => 0,
+        })
+        .sum();
+    PREP_FIXED
+        + rows.len() * std::mem::size_of::<Vec<(Range<usize>, Tone)>>()
+        + runs * std::mem::size_of::<(Range<usize>, Tone)>()
+        + grammar_bytes(language)
 }
 
 /// The distance between two parse states for `lines` lines.
@@ -560,20 +623,27 @@ pub(crate) fn language(path: &str, text: &str, layout: &Layout) -> Option<&'stat
 /// between lines (a version no longer wanted). Above [`HL_MAX`], or a
 /// language not known: no syntax, plain.
 pub(crate) fn prepare(path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -> bool) -> Prepared {
+    match language(path, text, layout) {
+        Some(_) => prepare_in(&grammar(), path, text, layout, stop),
+        None => Prepared { syntax: None, every: every(layout.lines()), states: Vec::new() },
+    }
+}
+
+/// [`prepare`] with `set` (a job's grammar).
+fn prepare_in(set: &SyntaxSet, path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -> bool) -> Prepared {
     let every = every(layout.lines());
     let mut states = Vec::new();
-    let Some(grammar) = language(path, text, layout).and_then(|s| Grammar::of(&s.name)) else {
-        return Prepared { grammar: None, every, states };
+    let Some(ix) = language(path, text, layout).and_then(|l| INDEX.syntaxes().iter().position(|s| std::ptr::eq(s, l))) else {
+        return Prepared { syntax: None, every, states };
     };
-    let set = &*grammar.set;
     for r in layout.runs() {
-        let mut s = State { parse: ParseState::new(grammar.syntax()), scopes: ScopeStack::new() };
+        let mut s = State { parse: ParseState::new(&set.syntaxes()[ix]), scopes: ScopeStack::new() };
         let mut kept = Vec::with_capacity(r.count as usize / every + 1);
         let mut line = String::new();
         for k in 0..r.count {
             if (k as usize).is_multiple_of(every) {
                 if stop() {
-                    return Prepared { grammar: None, every, states: Vec::new() };
+                    return Prepared { syntax: None, every, states: Vec::new() };
                 }
                 kept.push(s.clone());
             }
@@ -584,7 +654,7 @@ pub(crate) fn prepare(path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -
         }
         states.push(kept);
     }
-    Prepared { grammar: Some(grammar), every, states }
+    Prepared { syntax: Some(ix), every, states }
 }
 
 /// One line through the parse: each run of it, with the scopes over it.
@@ -642,9 +712,15 @@ fn tone(scopes: &ScopeStack) -> Tone {
 /// nearest parse state: each row's runs (byte ranges of its line as
 /// [`Layout::row`] gives it), empty for a gap or a plain version.
 pub(crate) fn highlight(p: &Prepared, layout: &Layout, text: &str, rows: Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>> {
+    match p.syntax {
+        Some(_) => highlight_in(&grammar(), p, layout, text, rows),
+        None => vec![Vec::new(); rows.len()],
+    }
+}
+
+/// [`highlight`] with `set` (a job's grammar).
+fn highlight_in(set: &SyntaxSet, p: &Prepared, layout: &Layout, text: &str, rows: Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>> {
     let mut out = vec![Vec::new(); rows.len()];
-    let Some(grammar) = &p.grammar else { return out };
-    let set = &*grammar.set;
     let mut line = String::new();
     let mut ri = 0;
     for (seg, &start) in layout.segs.iter().zip(&layout.starts) {

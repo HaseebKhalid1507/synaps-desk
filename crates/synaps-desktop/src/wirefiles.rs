@@ -593,6 +593,76 @@ struct Theirs {
     at: Option<Arc<str>>,
 }
 
+impl Theirs {
+    /// One change somewhere in both's spans: from the earlier start (an
+    /// unknown start unknown) to the later end (an unknown end unknown).
+    fn merge(&self, o: &Theirs) -> Theirs {
+        let from = self.ran.from.zip(o.ran.from).map(|(a, b)| a.min(b));
+        let to = self.ran.to.zip(o.ran.to).map(|(a, b)| a.max(b));
+        let at = match (self.ran.to, o.ran.to) {
+            (Some(a), Some(b)) if b > a => o.at.clone(),
+            _ => self.at.clone().or_else(|| o.at.clone()),
+        };
+        Theirs { ran: Ran { from, to }, at }
+    }
+}
+
+/// The most paths whose changes by sessions gone are kept apart (each a
+/// session's changes of one path merged into one span): past it, an
+/// endpoint's are all one span over every path ([`Gone`]).
+pub(crate) const GONE_MAX: usize = PATHS_MAX;
+
+/// What sessions no longer indexed (closed, or their history replaced)
+/// changed: kept so a version they made stale stays stale and no replay
+/// runs through their change (Shady #178 R178-03). Their content is not
+/// kept, only when: each session's changes of a path one span
+/// ([`Theirs::merge`]), at most [`GONE_MAX`] of them; past it, an
+/// endpoint's are one span over all its paths (a wall: every version on it
+/// it doesn't prove older is stale).
+#[derive(Debug, Default)]
+struct Gone {
+    /// By endpoint and path: each session's span.
+    paths: HashMap<(Arc<str>, PathKey), Vec<(Arc<str>, Theirs)>>,
+    spans: usize,
+    walls: HashMap<Arc<str>, Theirs>,
+}
+
+impl Gone {
+    /// Session `session`'s change `t` of `key` on `endpoint`.
+    fn add(&mut self, endpoint: &Arc<str>, session: &Arc<str>, key: &PathKey, t: Theirs) {
+        if let Some(w) = self.walls.get_mut(endpoint) {
+            *w = w.merge(&t);
+            return;
+        }
+        let spans = self.paths.entry((endpoint.clone(), key.clone())).or_default();
+        match spans.iter_mut().find(|(s, _)| s == session) {
+            Some((_, span)) => *span = span.merge(&t),
+            None => {
+                spans.push((session.clone(), t));
+                self.spans += 1;
+            }
+        }
+        if self.spans > GONE_MAX {
+            // Past the cap: the endpoint's spans one wall, over every path.
+            let mine: Vec<(Arc<str>, PathKey)> = self.paths.keys().filter(|(e, _)| e == endpoint).cloned().collect();
+            let mut wall: Option<Theirs> = None;
+            for k in mine {
+                for (_, t) in self.paths.remove(&k).unwrap_or_default() {
+                    self.spans -= 1;
+                    wall = Some(wall.map_or(t.clone(), |w| w.merge(&t)));
+                }
+            }
+            self.walls.extend(wall.map(|w| (endpoint.clone(), w)));
+        }
+    }
+
+    /// What sessions gone (not `session`) changed of `key` on `endpoint`.
+    fn of(&self, endpoint: &Arc<str>, session: &Arc<str>, key: &PathKey) -> impl Iterator<Item = &Theirs> {
+        let spans = self.paths.get(&(endpoint.clone(), key.clone())).into_iter().flatten();
+        spans.filter(move |(s, _)| s != session).map(|(_, t)| t).chain(self.walls.get(endpoint))
+    }
+}
+
 /// What was heard live of a call: when it started, when its result came
 /// (the fold's arrival numbers).
 #[derive(Clone, Copy, Debug, Default)]
@@ -1004,6 +1074,22 @@ enum Effect {
 }
 
 impl Files {
+    /// Its changes of `key` (as [`Files::touch`]), as another lineage's walk
+    /// places them.
+    fn changes_of(&self, key: &PathKey) -> impl Iterator<Item = Theirs> {
+        self.paths.get(key).into_iter().flatten().filter_map(move |k| {
+            let c = &self.calls[k];
+            let Some(Touch::Change(..)) = self.touch(k, key) else { return None };
+            let at = c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone());
+            Some(Theirs { ran: c.ran(), at })
+        })
+    }
+
+    /// All its changes, by path.
+    fn changes(&self) -> impl Iterator<Item = (&PathKey, Theirs)> {
+        self.paths.keys().flat_map(move |key| self.changes_of(key).map(move |t| (key, t)))
+    }
+
     /// `key`'s versions in this lineage; `theirs`: other sessions' changes
     /// of it, each placed in the walk where its stamps allow. One not proved
     /// after a step comes before it (so it stops any replay through it),
@@ -1439,6 +1525,8 @@ pub(crate) struct Wire {
     /// highlighting ([`crate::work`]).
     pub(crate) work: Work<FileJob>,
     files: HashMap<(Arc<str>, Arc<str>), Files>,
+    /// What sessions no longer indexed changed ([`Gone`]).
+    gone: Gone,
 }
 
 /// A tab's hold on a version: the lineage it came from, the path, the
@@ -1508,9 +1596,13 @@ impl Wire {
         self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage).map(|f| f.fold.folded())
     }
 
-    /// A session closed: its rows let go.
+    /// A session closed (or its history about to be replaced): its rows
+    /// let go, when it changed what kept ([`Gone`]).
     pub(crate) fn closed(&mut self, endpoint: &Arc<str>, session: &Arc<str>) {
         if let Some(f) = self.files.remove(&(endpoint.clone(), session.clone())) {
+            for (key, t) in f.changes() {
+                self.gone.add(endpoint, session, key, t);
+            }
             f.close(&mut self.store);
         }
     }
@@ -1536,14 +1628,10 @@ impl Wire {
         let mut out = Vec::new();
         for f in self.files.values().filter(|f| f.lineage.endpoint == lineage.endpoint && f.lineage.session != lineage.session) {
             // Their keys are their cwd's: the same file has the same key.
-            for k in f.paths.get(key).into_iter().flatten() {
-                let c = &f.calls[k];
-                if let Some(Touch::Change(..)) = f.touch(k, key) {
-                    let at = c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone());
-                    out.push(Theirs { ran: c.ran(), at });
-                }
-            }
+            out.extend(f.changes_of(key));
         }
+        // Sessions gone: what they changed stays known.
+        out.extend(self.gone.of(&lineage.endpoint, &lineage.session, key).cloned());
         out.sort_by_key(|t| (t.ran.to, t.ran.from));
         out
     }

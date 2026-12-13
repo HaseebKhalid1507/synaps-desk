@@ -52,8 +52,9 @@ pub(crate) struct FileViews {
     running: Option<(FileJob, Arc<AtomicBool>)>,
     /// Each queued preparation's path (its language).
     paths: HashMap<ViewKey, Arc<str>>,
-    /// Each queued tones job's rows: the latest asked for.
-    want: HashMap<ViewKey, Range<usize>>,
+    /// Each queued tones job's rows (by view and tab): the latest asked
+    /// for.
+    want: HashMap<(ViewKey, u64), Range<usize>>,
     /// Views drawn this frame (kept first, §9.1).
     drawn: HashSet<ViewKey>,
     /// Jobs started (tests).
@@ -274,16 +275,18 @@ impl AppView {
         let fv = &mut self.file_views;
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
+        // A closed tab's tones go with it.
+        of.views.keep_tabs(|t| tabs.iter().any(|(id, _)| *id == t));
         // Jobs for views let go of: dropped before they start, stopped if
         // running (a late one lands on nothing).
         let views = &of.views;
         let wanted = |j: &FileJob| match j {
             FileJob::Prepare(k) => views.hl(*k).is_some(),
-            FileJob::Tones(k) => views.prepared(*k).is_some(),
+            FileJob::Tones(k, _) => views.prepared(*k).is_some(),
         };
         of.wire.work.cancel(wanted);
         fv.paths.retain(|k, _| views.hl(*k).is_some());
-        fv.want.retain(|k, _| views.prepared(*k).is_some());
+        fv.want.retain(|(k, _), _| views.prepared(*k).is_some());
         if let Some((j, stop)) = &fv.running
             && !wanted(j)
         {
@@ -308,7 +311,7 @@ impl AppView {
                 Err(j) => {
                     of.views.plain(j.view());
                     fv.paths.remove(&j.view());
-                    fv.want.remove(&j.view());
+                    fv.want.retain(|(k, _), _| *k != j.view());
                     continue;
                 }
             };
@@ -317,7 +320,7 @@ impl AppView {
             let prepared = of.views.prepared(key);
             let input = match job {
                 FileJob::Prepare(_) => fv.paths.remove(&key).map(Ok),
-                FileJob::Tones(_) => fv.want.remove(&key).zip(prepared).map(Err),
+                FileJob::Tones(_, tab) => fv.want.remove(&(key, tab)).zip(prepared).map(|(w, p)| Err((tab, w, p))),
             };
             let parts = layout.as_ref().and(input.as_ref()).and_then(|_| of.wire.store.borrow(key.source));
             let (Some(layout), Some(input), Some(parts)) = (layout, input, parts) else {
@@ -336,9 +339,9 @@ impl AppView {
                         let text = parts.first().cloned().unwrap_or_default();
                         let done = match input {
                             Ok(path) => Ok(filetext::prepare(&path, &text, &layout, &|| stop.load(Ordering::Relaxed))),
-                            Err((want, p)) => {
+                            Err((tab, want, p)) => {
                                 let tones = filetext::highlight(&p, &layout, &text, want.clone());
-                                Err((want, p, tones))
+                                Err((tab, want, p, tones))
                             }
                         };
                         drop(parts);
@@ -353,8 +356,8 @@ impl AppView {
                         Ok(p) => {
                             of.views.ready(key, p);
                         }
-                        Err((want, p, tones)) => {
-                            of.views.store_tones(key, &p, want, tones);
+                        Err((tab, want, p, tones)) => {
+                            of.views.store_tones(key, tab, &p, want, tones);
                         }
                     }
                     v.file_views.running = None;
@@ -559,12 +562,16 @@ impl AppView {
         if matches!(of.views.hl(key), Some(Hl::Unasked)) {
             if key.raw || layout.binary || text.len() > filetext::HL_MAX {
                 of.views.plain(key);
-            } else if of.views.pend(key, filetext::Prepared::estimate(layout.lines(), layout.run_count())) {
-                // Its grammar compiled too if no view of its language holds it.
-                let compile = filetext::language(&f.raw, &text, &layout).is_some_and(|s| !filetext::grammar_held(&s.name));
-                of.wire.work.queue(FileJob::Prepare(key), filetext::prepare_scratch(layout.lines(), layout.run_count(), compile));
-                self.file_views.paths.insert(key, f.raw.clone());
-                self.file_pump(cx);
+            } else if let Some(lang) = filetext::language(&f.raw, &text, &layout) {
+                if of.views.pend(key, filetext::Prepared::estimate(layout.lines(), layout.run_count())) {
+                    // Its grammar is the job's: reserved with it.
+                    let scratch = filetext::prepare_scratch(layout.lines(), layout.run_count(), &lang.name);
+                    of.wire.work.queue(FileJob::Prepare(key), scratch);
+                    self.file_views.paths.insert(key, f.raw.clone());
+                    self.file_pump(cx);
+                }
+            } else {
+                of.views.plain(key);
             }
         }
         // The rows on screen (from the scroll), and the tones around them.
@@ -573,11 +580,15 @@ impl AppView {
         // Their tones: the window held; one around them made off the UI
         // thread if it doesn't hold them all (meanwhile, what it holds).
         let of = &mut self.model.open_files;
-        let tones = of.views.window(key);
-        if of.views.prepared(key).is_some() && !tones.as_ref().is_some_and(|(r, _)| viewcache::covers(r, &shown)) {
+        let tones = of.views.window(key, tab);
+        if let Some(lang) = of.views.prepared(key).and_then(|p| p.language())
+            && !tones.as_ref().is_some_and(|(r, _)| viewcache::covers(r, &shown))
+        {
             let want = filetext::margin(shown, rows);
-            of.wire.work.queue(FileJob::Tones(key), filetext::tones_scratch(want.len()));
-            self.file_views.want.insert(key, want);
+            // Queued once; asked again, its rows and its reservation the
+            // latest (R178-04).
+            of.wire.work.queue(FileJob::Tones(key, tab), filetext::tones_scratch(&layout, &text, want.clone(), lang));
+            self.file_views.want.insert((key, tab), want);
             self.file_pump(cx);
         }
         if layout.binary {

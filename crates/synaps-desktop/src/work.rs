@@ -86,12 +86,16 @@ impl<K: PartialEq + Clone> Work<K> {
     }
 
     /// A background job for `key` (its scratch `bytes`), queued unless the
-    /// same is queued or running.
+    /// same is running. Queued already: in its place, its scratch the
+    /// latest asked for (its input is too, R178-04).
     pub(crate) fn queue(&mut self, key: K, bytes: usize) {
-        if self.running.as_ref() == Some(&key) || self.queue.iter().any(|(k, _)| *k == key) {
+        if self.running.as_ref() == Some(&key) {
             return;
         }
-        self.queue.push_back((key, bytes));
+        match self.queue.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, b)) => *b = bytes,
+            None => self.queue.push_back((key, bytes)),
+        }
     }
 
     /// The next background job to start, its scratch reserved: none while
