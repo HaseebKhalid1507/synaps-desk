@@ -67,6 +67,10 @@ pub enum Refusal {
     /// The parse's tree, measured (`md_tree::check`), over a cap: its
     /// levels and nodes.
     Tree { depth: usize, nodes: usize },
+    /// An append's parse, as the kit makes it from its last block
+    /// (`md_tree::Stream::append`), measured, over a cap: its levels, and
+    /// the nodes of the document it is part of.
+    Streamed { depth: usize, nodes: usize },
 }
 
 /// What [`assess`] counted.

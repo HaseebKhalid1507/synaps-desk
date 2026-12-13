@@ -672,3 +672,208 @@ fn the_tree_counts_a_math_span_parsed_as_prose() {
     assert!(math.depth > plain.depth, "{plain:?} {math:?}");
     assert_eq!(md_tree::measure("> > x").depth, 5, "root, two quotes, paragraph, text");
 }
+
+// ── the stream (Shady's review of #176, round 2: P1-R2-1) ─────────────
+
+/// P1-R2-1's shape: a link definition, then a paragraph of `n` openers
+/// the model takes for closers (Ⓐ is punctuation to the parser, a letter
+/// to the model; a zero-width space the reverse) and `n` references to
+/// the definition, each confining the `*` in its label.
+fn defined_then(n: usize) -> (String, String) {
+    ("[a*]: /u\n\n".to_string(), "\u{24b6}*\u{200b} ".repeat(n) + "x" + &" [a*]".repeat(n))
+}
+
+/// A first line, then a fence its next line unmakes (its info string
+/// gains a backtick) and `n` levels the first line's backtick, in the
+/// whole text, makes a code span of.
+fn unmade_fence(n: usize) -> (String, String) {
+    ("`\n```".to_string(), "x``\n".to_string() + &one_to_one(n) + " `")
+}
+
+/// The top-level blocks' starts of `text`'s tree.
+fn roots(text: &str) -> Vec<usize> {
+    md_tree::parse(text).1.iter().map(|b| b.start).collect()
+}
+
+/// The kit's view as a stream is handed to it (gpui-base 0.12.0
+/// `text/state.rs` `parse_content`), made here apart from
+/// [`md_tree::Stream`]: its document's block starts. An append parses
+/// from the last one's start to the end (with none, what came after) and
+/// that block becomes the parse's.
+struct Kit {
+    starts: Vec<usize>,
+    len: usize,
+}
+
+impl Kit {
+    fn whole(text: &str) -> Kit {
+        Kit { starts: roots(text), len: text.len() }
+    }
+
+    /// What it parses of `text`, appended.
+    fn append<'a>(&mut self, text: &'a str) -> &'a str {
+        let from = self.starts.pop().unwrap_or(self.len);
+        self.starts.extend(roots(&text[from..]).into_iter().map(|s| from + s));
+        self.len = text.len();
+        &text[from..]
+    }
+}
+
+/// `text` handed to a row's view a piece at a time, ending at each of
+/// `cuts` and then whole, as the transcript hands it ([`plan_stream`]).
+/// For each piece rendered, every parse the kit makes of it ([`Kit`]; the
+/// first append after a whole text parsed whole with it if `whole_first`)
+/// is within the caps. The pieces rendered.
+fn streamed(name: &str, text: &str, cuts: &[usize], whole_first: bool) -> Vec<bool> {
+    let within = |what: &str, parsed: &str| {
+        let t = md_tree::measure(parsed);
+        assert!(t.depth <= md_tree::TREE_DEPTH_MAX && t.nodes <= md_tree::RENDER_NODES_MAX, "{name}: {what} the kit parses, {t:?}");
+    };
+    let mut fed: Option<(String, md_tree::Stream, Kit, bool)> = None;
+    let mut rendered = Vec::new();
+    for &c in cuts.iter().chain([&text.len()]) {
+        let piece = &text[..c];
+        let (plan, stream) = plan_stream(piece, false, fed.as_ref().map(|(source, stream, _, _)| Fed { source, stream, tagless: false }));
+        rendered.push(matches!(plan, Plan::Render(_)));
+        let Some(stream) = stream.filter(|_| matches!(plan, Plan::Render(_))) else {
+            fed = None;
+            continue;
+        };
+        let source = plan.source(&md_tree::normalize(piece)).to_string();
+        let (kit, whole) = match fed.take() {
+            Some((old, _, kit, whole)) if old == source => (kit, whole),
+            Some((old, _, mut kit, whole)) if md_tree::appends(&old, &source) => {
+                if whole && whole_first {
+                    within("parsed whole with its first append,", &source);
+                    (Kit::whole(&source), false)
+                } else {
+                    within("an append", kit.append(&source));
+                    (kit, false)
+                }
+            }
+            _ => {
+                within("whole,", &source);
+                (Kit::whole(&source), true)
+            }
+        };
+        fed = Some((source, stream, kit, whole));
+    }
+    rendered
+}
+
+/// Byte offsets cutting `text` in about `n` pieces, on char boundaries.
+fn cuts(text: &str, n: usize) -> Vec<usize> {
+    let step = (text.len() / n.max(1)).max(1);
+    (1..text.len()).step_by(step).filter(|&i| text.is_char_boundary(i)).collect()
+}
+
+/// P1-R2-1: whole, the definition confines each label's `*` and the tree
+/// is shallow; streamed, the kit parses the paragraph alone, deep. The
+/// desk measures what the kit parses: the row is text once that is over
+/// a cap, and every parse of a piece rendered is within them.
+#[test]
+fn a_streamed_append_is_measured_as_the_kit_parses_it() {
+    let (d, p) = defined_then(100);
+    let whole = format!("{d}{p}");
+    assert!(matches!(plan(&whole, false), Plan::Render(_)), "whole: shallow");
+    assert!(md_tree::measure(&p).depth > md_tree::TREE_DEPTH_MAX, "the paragraph alone: deep");
+    let cuts: Vec<usize> = (d.len() + 1..whole.len()).step_by(5).filter(|&i| whole.is_char_boundary(i)).collect();
+    for whole_first in [false, true] {
+        let rendered = streamed("P1-R2-1", &whole, &cuts, whole_first);
+        assert!(rendered[0] && rendered.contains(&false), "rendered, then text: {rendered:?}");
+    }
+    // The refusal: the append's parse, measured.
+    let first = &whole[..d.len() + 4];
+    let (_, stream) = plan_stream(first, false, None);
+    let stream = stream.expect("rendered");
+    let (plan, _) = plan_stream(&whole, false, Some(Fed { source: first, stream: &stream, tagless: false }));
+    assert!(matches!(plan, Plan::Text(Why::Complex(Refusal::Streamed { depth, .. })) if depth > md_tree::TREE_DEPTH_MAX), "{plan:?}");
+}
+
+/// The kit splits where its last parse had a block, and a later line can
+/// unmake that block: then where it parses from is no block of the whole
+/// text's (so what is measured is the kit's own split, not the whole
+/// text's blocks).
+#[test]
+fn the_kit_parses_from_its_own_split_not_the_whole_texts() {
+    let (head, tail) = unmade_fence(80);
+    let whole = format!("{head}{tail}");
+    assert_eq!(roots(&head), [0, 2], "a paragraph, then a fence");
+    assert_eq!(roots(&whole), [0], "one paragraph: the fence unmade");
+    assert!(matches!(plan(&whole, false), Plan::Render(_)), "whole: a code span, shallow");
+    for whole_first in [false, true] {
+        assert_eq!(streamed("an unmade fence", &whole, &[head.len()], whole_first), [true, false]);
+    }
+    // The two states the view may be in: the kit's split, or (the first
+    // append parsed with the whole text) the whole text's.
+    let shallow = format!("{head}x``\ny `");
+    let stream = md_tree::Stream::whole(md_tree::parse(&head).1);
+    assert_eq!(stream.append(head.len(), &shallow).map(|s| s.from()), Ok(vec![Some(2), Some(0)]));
+}
+
+/// A text handed whole may be parsed again with the first append, whole:
+/// that parse is measured too. After it, an append is parsed from the last
+/// block only.
+#[test]
+fn the_first_append_may_be_parsed_whole() {
+    // Deep, and passed by the early-out (P1-R2-1's paragraph, alone).
+    let deep = defined_then(100).1;
+    let text = format!("{deep}\n\nb");
+    // A state whose last block is past the deep paragraph.
+    let past = md_tree::Stream::whole(vec![md_tree::Block { start: deep.len() + 2, nodes: 3 }]);
+    assert!(matches!(past.append(text.len(), &format!("{text} c")), Err(Refusal::Tree { .. })));
+    let st = md_tree::Stream::whole(md_tree::parse("a\n\nb").1).append(4, "a\n\nb c").expect("shallow");
+    assert_eq!(st.from(), [Some(3)]);
+    let st = st.append(6, "a\n\nb c\n\nd").expect("shallow");
+    assert_eq!(st.from(), [Some(8)]);
+}
+
+/// An append counts the nodes of the whole document it is part of: the
+/// blocks before its parse as they were, and its own; the cap inclusive.
+#[test]
+fn an_append_counts_the_documents_nodes() {
+    let block = |start, nodes| md_tree::Block { start, nodes };
+    let max = md_tree::RENDER_NODES_MAX;
+    // Past the first append (the whole text's parse done): "b" is a root,
+    // a paragraph and a text.
+    let st = |n| md_tree::Stream::whole(vec![block(0, n), block(3, 1)]).append(4, "a\n\nb").expect("under the cap");
+    // "b *c*": a root, a paragraph, a text, an emphasis and its text.
+    assert!(st(max - 5).append(4, "a\n\nb *c*").is_ok());
+    assert_eq!(st(max - 4).append(4, "a\n\nb *c*"), Err(Refusal::Streamed { depth: 4, nodes: max + 1 }));
+}
+
+/// A tree is over the caps one level or one node past them.
+#[test]
+fn a_tree_at_the_caps_is_not_over_them() {
+    let at = md_tree::Tree { depth: md_tree::TREE_DEPTH_MAX, nodes: md_tree::RENDER_NODES_MAX };
+    assert!(!md_tree::over(at));
+    assert!(md_tree::over(md_tree::Tree { depth: at.depth + 1, ..at }));
+    assert!(md_tree::over(md_tree::Tree { nodes: at.nodes + 1, ..at }));
+}
+
+/// The corpus and the repros streamed: every parse the kit makes of a
+/// piece rendered is within the caps, the first append parsed alone or
+/// whole with the text before it.
+#[test]
+fn every_parse_of_a_streamed_row_is_within_the_caps() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/markdown/corpus");
+    let mut texts: Vec<(String, String)> = std::fs::read_dir(&dir)
+        .expect("the corpus")
+        .map(|e| e.expect("an entry").path())
+        .map(|f| (f.display().to_string(), String::from_utf8_lossy(&std::fs::read(&f).expect("read")).into_owned()))
+        .collect();
+    texts.extend(repros().into_iter().map(|(n, t)| (n.to_string(), t)));
+    let (d, p) = defined_then(100);
+    texts.push(("P1-R2-1".into(), d + &p));
+    let (h, t) = unmade_fence(80);
+    texts.push(("an unmade fence".into(), h + &t));
+    let mut refused = 0;
+    for (name, text) in &texts {
+        let n = if text.len() > 32 << 10 { 4 } else { 12 };
+        for whole_first in [false, true] {
+            let r = streamed(name, text, &cuts(text, n), whole_first);
+            refused += usize::from(r.contains(&true) && r.contains(&false));
+        }
+    }
+    assert!(texts.len() > 700 && refused > 0, "{} texts, {refused} streams partly refused", texts.len());
+}

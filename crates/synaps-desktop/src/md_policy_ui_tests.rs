@@ -17,6 +17,7 @@ use super::answer_tests::{has, land, open, play};
 use super::keys_tests::at_rest;
 use super::{settle, wait};
 use crate::app::AppView;
+use crate::md_prepass::Refusal;
 use crate::render_policy::{self, Plan, Why};
 use crate::turns::Kind;
 
@@ -137,6 +138,70 @@ fn streamed_text_goes_through_the_allowlist(cx: &mut TestAppContext) {
     let (source, text) = drawn(cx, &view, id).expect("its view");
     assert_eq!(source, "first\\\nsecond `Esc`");
     assert!(text.contains("second Esc"), "{text:?}");
+}
+
+/// Row `id`'s text grown to `text`, as a stream grows it (not drawn yet).
+fn grow(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64, text: &str) {
+    let text: gpui_kit::SharedString = text.to_string().into();
+    view.update(cx, |v, cx| {
+        let ix = v.panes.cur.disp.iter().position(|d| d.id == id && d.kind == Kind::Prose).expect("its row");
+        let item = v.panes.cur.disp[ix].item;
+        v.panes.cur.rows[item].text = text;
+        cx.notify();
+    });
+}
+
+/// The text row `id`'s view was handed.
+fn handed(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64) -> Option<String> {
+    view.read_with(cx, |v, _| v.panes.cur.texts.borrow().kept().find(|&(i, _)| i == id).map(|(_, t)| t.to_string()))
+}
+
+/// A reply streamed below a link definition: the kit parses each append
+/// from its last block, the definition not in it, and there 60 openers
+/// the definition confined nest (Shady's review of #176, round 2,
+/// P1-R2-1). The desk measures that parse: the row is text once it is
+/// over a cap, its view let go, and stays text while the reply streams on.
+#[gpui_kit::test]
+fn a_reply_streamed_below_a_definition_is_measured_as_the_kit_parses_it(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let mut text = "[a*]: /u\n\n".to_string() + &"\u{24b6}*\u{200b} ".repeat(60) + "x";
+    let id = reply(cx, w, &view, &text);
+    assert!(matches!(plan(cx, &view, id), Some(Plan::Render(_))));
+    for _ in 0..6 {
+        text += &" [a*]".repeat(10);
+        grow(cx, &view, id, &text);
+        settle(cx, w, 8);
+    }
+    let refused = |p: Option<Plan>| matches!(p, Some(Plan::Text(Why::Complex(Refusal::Streamed { .. }))));
+    assert!(refused(plan(cx, &view, id)), "{:?}", plan(cx, &view, id));
+    assert!(matches!(render_policy::plan(&text, false), Plan::Render(_)), "whole, it renders");
+    assert!(drawn(cx, &view, id).is_none(), "its view let go");
+    assert!(has(cx, w, format!("md-as-text {id}")), "the line");
+    text += " and more";
+    grow(cx, &view, id, &text);
+    settle(cx, w, 8);
+    assert!(refused(plan(cx, &view, id)), "still text: {:?}", plan(cx, &view, id));
+    assert!(drawn(cx, &view, id).is_none(), "no view made");
+}
+
+/// A view still parsing what it was handed is handed nothing more (the kit
+/// would parse two appends as one, from where neither was measured); its
+/// parse landing hands it the rest.
+#[gpui_kit::test]
+fn a_view_is_handed_more_once_its_parse_has_landed(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let id = reply(cx, w, &view, "first");
+    grow(cx, &view, id, "first second");
+    frame(cx, w);
+    assert_eq!(handed(cx, &view, id).as_deref(), Some("first second"), "an append, its parse pending");
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s).as_deref(), Some("first"), "pending");
+    grow(cx, &view, id, "first second third");
+    frame(cx, w);
+    assert_eq!(handed(cx, &view, id).as_deref(), Some("first second"), "held");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(handed(cx, &view, id).as_deref(), Some("first second third"), "handed the rest");
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s).as_deref(), Some("first second third"));
 }
 
 /// Too deep: plain text, the line saying why over it, no view made.
