@@ -1154,3 +1154,60 @@ fn hostile_lines_at_the_bound_stay_within_their_budgets() {
         assert!(held <= p.bytes() + (64 << 10) && p.bytes() <= reserved && peak <= work, "{path}");
     }
 }
+
+/// R178-09: what the parser says was left out after the last line shown,
+/// the total not said, nor stopped nor cut: those lines weren't sent, and
+/// nothing after them is claimed; an interval before the last line shown
+/// adds nothing after it.
+#[test]
+fn lines_left_out_after_the_last_shown_are_not_sent() {
+    let (text, s) = numbered(1, &["a", "b", "c"]);
+    let mut lines = ReadLines { spans: vec![s], total: None, gap: Some((4, 9)), stopped: false, cut: false };
+    let l = Layout::read(&text, &lines);
+    assert_eq!((l.rows(), l.row(&text, 3)), (4, Some(Row::Gap(Gap { first: 4, last: Some(9), why: GapWhy::NotSent }))));
+    lines.gap = Some((2, 3));
+    assert_eq!(Layout::read(&text, &lines).rows(), 3, "nothing after the last shown");
+    lines.gap = Some((4, 4));
+    assert_eq!(Layout::read(&text, &lines).row(&text, 3), Some(Row::Gap(Gap { first: 4, last: Some(4), why: GapWhy::NotSent })));
+}
+
+/// A state's meter, exactly: a byte a byte its `Debug` says, 32 a list or
+/// string it says, 256 a capture region; at its cap, said; a byte under
+/// it, `None`. A fresh state (no string, no region), and one a heredoc's
+/// line is copied into (a region and a string; no `[` or `"` in it).
+#[test]
+fn a_states_meter_is_exact_and_stops_at_its_cap() {
+    let set = grammar();
+    let text = "cat <<EOF\nbody\n";
+    let l = Layout::whole(text);
+    let ix = language("/w/h.sh", text, &l).and_then(|x| INDEX.syntaxes().iter().position(|s| std::ptr::eq(s, x))).unwrap();
+    let mut s = State { parse: ParseState::new(&set.syntaxes()[ix]), scopes: ScopeStack::new() };
+    for n in [0, 1] {
+        if n == 1 {
+            step(&mut s, "cat <<EOF\n", &set, |_, _| {});
+        }
+        let said = format!("{:?}{:?}", s.parse, s.scopes);
+        let regions = said.matches("Region {").count();
+        assert_eq!(regions > 0, n == 1, "{n}");
+        let want = said.len() * METER_BYTE + (said.matches('[').count() + said.matches('"').count()) * METER_LIST + regions * REGION_BYTES;
+        assert_eq!(state_heap(&s, usize::MAX), Some(want), "{n}");
+        assert_eq!(state_heap(&s, want), Some(want), "{n}: at its cap");
+        assert_eq!(state_heap(&s, want - 1), None, "{n}: over");
+    }
+}
+
+/// What a preparation says it holds: itself, its lists' room, and its
+/// states' meters, each kept state metered as it was kept.
+#[test]
+fn a_preparations_bytes_are_its_lists_and_its_states_meters() {
+    let (text, lines) = head_and_tail(&["let a = 1;"; 600], 1000, &["let b = 2;"; 300], 1300);
+    let l = Layout::read(&text, &lines);
+    let p = prepare("/w/a.rs", &text, &l, &|| false);
+    assert!(!p.declined() && p.states() == 3 + 2);
+    let metered: usize = p.states.iter().flatten().map(|s| state_heap(s, usize::MAX).unwrap()).sum();
+    assert_eq!(p.held, metered);
+    let lists = p.states.capacity() * std::mem::size_of::<Vec<State>>()
+        + p.states.iter().map(|v| v.capacity() * std::mem::size_of::<State>()).sum::<usize>();
+    assert_eq!((p.states.capacity(), p.states[0].capacity(), p.states[1].capacity()), (2, 3, 2));
+    assert_eq!(p.bytes(), std::mem::size_of::<Prepared>() + lists + metered);
+}

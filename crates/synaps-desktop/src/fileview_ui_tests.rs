@@ -217,6 +217,9 @@ fn a_reads_lines_have_their_numbers_and_gaps_and_copy_whole(cx: &mut TestAppCont
     // The window's surface has the keys (as once the composer left the tree).
     cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
     cx.run_until_parked();
+    // C alone copies nothing.
+    VisualTestContext::from_window(w, cx).simulate_keystrokes("c");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()), None, "C alone");
     VisualTestContext::from_window(w, cx).simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" });
     let copied = cx.read_from_clipboard().and_then(|c| c.text());
     assert_eq!(copied.as_deref(), Some("    inner: Mutex<Inner>,\n    rotation: Mutex<()>,\n}"));
@@ -918,6 +921,12 @@ fn a_tabs_words_are_its_versions_exactly(cx: &mut TestAppContext) {
     settle(cx, w, 8);
     let (says, lines) = words(cx, &view);
     assert!(says.starts_with("lines 41–50 of 214 · read snapshot · ") && says.ends_with(" · 10 lines"), "{says}");
+    // Between them, when it was read: the local time, HH:MM.
+    let when = says.strip_prefix("lines 41–50 of 214 · read snapshot · ").and_then(|r| r.strip_suffix(" · 10 lines"));
+    assert!(
+        when.is_some_and(|t| t.len() == 5 && t.char_indices().all(|(i, c)| if i == 2 { c == ':' } else { c.is_ascii_digit() })),
+        "{says}"
+    );
     assert_eq!(lines.last().map(String::as_str), Some(crate::wirefiles::LINES_NOT_BYTES), "{lines:?}");
     // Raw: what the wire carried, so no line about a read's lines.
     view.update(cx, |v, _| {
@@ -1047,4 +1056,66 @@ fn a_file_too_complex_to_highlight_is_plain_and_says_so(cx: &mut TestAppContext)
     cx.run_until_parked();
     settle(cx, w, 8);
     assert_eq!(view.read_with(cx, |v, _| (v.model.open_files.views.len(), v.model.open_files.wire.work.held())), (0, 0));
+}
+
+/// R178-05: a FILES row dropped on a tab in another pane's strip: its
+/// file in a tab of its own in that pane, no new pane.
+#[gpui_kit::test]
+fn a_files_row_dropped_on_a_tab_opens_its_file_in_that_pane(cx: &mut TestAppContext) {
+    let (w, view, _e) = roomy(cx);
+    // A write's path to the right edge: a second pane, its file there.
+    let write = row(cx, &view, WRITE);
+    let id = view.read_with(cx, |v, _| v.panes.focused.index());
+    let b = bounds(cx, w, format!("pane {id}")).or_else(|| bounds(cx, w, "pane-centre".into())).expect("the pane drawn");
+    let from = at(cx, w, &format!("tool-target {write}"));
+    drag(cx, w, from, point(b.right() - px(10.), b.center().y));
+    play(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 2, "split off");
+    let (tab, _) = shown(cx, &view).expect("its file");
+    let there = view.read_with(cx, |v, _| v.panes.focused.index());
+    // From the session's pane, a FILES row onto that tab.
+    view.update(cx, |v, cx| v.focus_nth(0, cx));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_ne!(view.read_with(cx, |v, _| v.panes.focused.index()), there);
+    let from = at(cx, w, "files-row crates/relay/src/lib.rs");
+    let to = bounds(cx, w, format!("tab {tab}")).expect("the tab drawn").center();
+    drag(cx, w, from, to);
+    play(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 2, "no new pane");
+    assert_eq!(view.read_with(cx, |v, _| v.panes.focused.index()), there, "in the tab's pane");
+    let own =
+        view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| Some((t.file.as_ref()?.raw.to_string(), t.file.as_ref()?.own))));
+    assert_eq!(own, Some(("crates/relay/src/lib.rs".to_string(), true)), "a tab of its own");
+}
+
+/// A read whose result isn't a read's (a hook changed it): Source has no
+/// text to show (it says why), Raw shows the result as it came.
+#[gpui_kit::test]
+fn an_unrecognized_reads_result_is_shown_in_raw_only(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = path("crates/relay/src/hooked.rs");
+    land(
+        cx,
+        w,
+        &view,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_h1", "name": "read", "input": {"path": raw, "offset": 0, "limit": 10}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_h1", "content": "[hook] this file is not shown"}]}),
+        ],
+    );
+    play(cx, w, &view);
+    view.update(cx, |v, cx| assert!(v.open_file(SID, &raw, false, None, cx)));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let body = |cx: &mut TestAppContext| {
+        view.update(cx, |v, _| {
+            let t = v.model.tabs.visible().cloned().expect("a tab");
+            let words = v.file_words(t.id, t.file.as_ref().expect("a file tab"));
+            (words.body.map(|(_, text, _)| text.to_string()), words.raw_ok)
+        })
+    };
+    assert_eq!(body(cx), (None, true), "Source: nothing to show; Raw has");
+    press(cx, w, "file-mode Raw", MouseButton::Left, Modifiers::default());
+    assert_eq!(body(cx), (Some("[hook] this file is not shown".to_string()), true), "Raw: the result as it came");
 }
