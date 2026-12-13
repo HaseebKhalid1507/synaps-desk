@@ -878,3 +878,48 @@ fn every_parse_of_a_streamed_row_is_within_the_caps() {
     }
     assert!(texts.len() > 700 && refused > 0, "{} texts, {refused} streams partly refused", texts.len());
 }
+
+/// A parse's top-level blocks: each one's start, and its nodes (its own
+/// and all below it), what an append counts the blocks before it by.
+#[test]
+fn a_parse_has_its_blocks_starts_and_nodes() {
+    let (t, blocks) = md_tree::parse("a\n\nb *c*");
+    assert_eq!(t, md_tree::Tree { depth: 4, nodes: 7 });
+    assert_eq!(blocks, [md_tree::Block { start: 0, nodes: 2 }, md_tree::Block { start: 3, nodes: 4 }]);
+}
+
+/// A view appends a text that extends its own, if its own is not empty;
+/// handed the same text it parses nothing, and any other it parses whole.
+#[test]
+fn a_view_appends_only_a_text_that_extends_its_own() {
+    for (old, new, appends) in [("", "a", false), ("a", "a", false), ("a", "ab", true), ("ab", "ac", false), ("ab", "a", false)] {
+        assert_eq!(md_tree::appends(old, new), appends, "{old:?} then {new:?}");
+    }
+    let st = md_tree::Stream::whole(md_tree::parse("a\n\nb").1);
+    let more = st.append(4, "a\n\nb c").expect("shallow");
+    assert_eq!(md_tree::Stream::hand(Some(("a\n\nb c", &more)), "a\n\nb c"), Ok(more.clone()), "the same text");
+    assert_eq!(md_tree::Stream::hand(Some(("a\n\nb", &st)), "x y z w").map(|s| s.from()), Ok(vec![Some(0)]), "another, whole");
+    assert_eq!(md_tree::Stream::hand(Some(("a\n\nb", &st)), "a\n\nb c").map(|s| s.from()), Ok(vec![Some(3)]), "more, appended");
+}
+
+/// A view made tagless (the kit's defaults) and handed a `<` is made
+/// again, handed it whole; one made with the desk's extensions appends it.
+#[test]
+fn a_tagless_view_handed_a_tag_is_planned_whole() {
+    let (old, new) = ("a\n\nb", "a\n\nb <x>");
+    let st = md_tree::Stream::whole(md_tree::parse(old).1);
+    let fed = |tagless| Fed { source: old, stream: &st, tagless };
+    assert_eq!(plan_stream(new, false, Some(fed(false))).1, Some(st.append(old.len(), new).expect("an append")));
+    assert_eq!(plan_stream(new, false, Some(fed(true))).1, Some(md_tree::Stream::whole(md_tree::parse(new).1)));
+}
+
+/// An append over [`md_prepass::RENDER_MAX`] bytes is `Large`; one at it
+/// is measured.
+#[test]
+fn an_append_over_render_max_is_large() {
+    let max = md_prepass::RENDER_MAX;
+    let at = "a".repeat(max);
+    // Its last block a byte from the end.
+    let st = md_tree::Stream::whole(vec![md_tree::Block { start: max - 1, nodes: 2 }]).append(max - 1, &at).expect("at the cap");
+    assert_eq!(st.append(max, &(at + "a")), Err(Refusal::Large(max + 1)));
+}

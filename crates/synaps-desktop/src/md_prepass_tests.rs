@@ -770,3 +770,13 @@ fn a_backslash_in_a_code_span_escapes_nothing() {
     assert_eq!(code_spans(b"`\\` x"), vec![0..3]);
     assert!(count(format!("`\\` {} `", one_to_one(70)).as_bytes()).depth > RENDER_DEPTH_MAX);
 }
+
+/// A `www.` literal counts a link and its text once: not again inside a
+/// longer run of `w`s, nor without its dot.
+#[test]
+fn a_www_literal_counts_once() {
+    assert_eq!(specials(b"www.a"), 2);
+    assert_eq!(specials(b"a www.b"), 2);
+    assert_eq!(specials(b"wwww.a"), 0);
+    assert_eq!(specials(b"www"), 0);
+}
