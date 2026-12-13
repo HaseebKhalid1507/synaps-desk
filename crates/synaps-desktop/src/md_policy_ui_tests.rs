@@ -338,9 +338,11 @@ fn a_tagless_view_is_made_again_when_its_text_gains_a_tag(cx: &mut TestAppContex
     assert!(text.contains("<script>alert(1)</script>"), "{text:?}");
 }
 
-/// A row whose parse has not landed (its text over what is parsed in the
-/// frame) holds its text's estimated height, a line a source line at
-/// least, not its empty view's (a user message: its block is the row).
+/// A row over what is planned in the frame is drawn as its source, no line
+/// over it, while its plan is made off the UI thread; landed, its view is
+/// made, and while the view's parse has not landed the row holds its
+/// text's estimated height, a line a source line at least, not its empty
+/// view's (a user message: its block is the row).
 #[gpui_kit::test]
 fn a_row_waiting_for_its_parse_holds_its_estimated_height(cx: &mut TestAppContext) {
     let (w, view) = idle(cx);
@@ -349,12 +351,20 @@ fn a_row_waiting_for_its_parse_holds_its_estimated_height(cx: &mut TestAppContex
     land(cx, w, &view, vec![json!({"role": "user", "content": text.clone()})]);
     play(cx, w, &view);
     let id = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().last().expect("an item").id);
-    // Its view gone, as a row far off screen's goes: made again as it is
-    // drawn, its parse pending (nothing run after the frame).
+    // Its view gone, as a row far off screen's goes: planned again as it
+    // is drawn, off the frame, its source drawn meanwhile.
     view.update(cx, |v, cx| {
         v.panes.cur.texts.borrow_mut().clear();
         cx.notify();
     });
+    frame(cx, w);
+    assert_eq!(plan(cx, &view, id), Some(Plan::Text(Why::Pending)));
+    assert!(drawn(cx, &view, id).is_none(), "no view yet");
+    assert!(has(cx, w, format!("md-pending {id}")) && !has(cx, w, format!("md-as-text {id}")), "its source, no line");
+    assert!(view.read_with(cx, |v, _| v.panes.cur.texts.borrow().pending()), "a layout to come");
+    // Its plan landed: its view made as it is drawn, its parse pending
+    // (nothing run after the frame).
+    cx.run_until_parked();
     frame(cx, w);
     let (pending, line) = view.read_with(cx, |v, cx| {
         let pending = v.panes.cur.texts.borrow().view_of(id).is_some_and(|t| t.read(cx).rendered_text().source().is_empty());
@@ -368,6 +378,31 @@ fn a_row_waiting_for_its_parse_holds_its_estimated_height(cx: &mut TestAppContex
     settle(cx, w, 8);
     let (source, _) = drawn(cx, &view, id).expect("its view");
     assert_eq!(source, text, "landed");
+}
+
+/// A long reply streamed on draws its view as it was while the append's
+/// plan is made off the frame; landed, the view is handed it.
+#[gpui_kit::test]
+fn a_long_reply_streams_on_its_view_while_its_plan_is_made(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let text = (0..200).map(|k| format!("paragraph {k} of the *long* reply")).collect::<Vec<_>>().join("\n\n");
+    assert!(text.len() > render_policy::PLAN_SYNC_MAX);
+    let id = reply(cx, w, &view, &text);
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(text.clone()), "rendered");
+    let grown = format!("{text} and **more**");
+    crate::wakes::start();
+    grow(cx, &view, id, &grown);
+    frame(cx, w);
+    let notes = crate::wakes::take();
+    let off = format!("markdown plan {id} off the frame, {} bytes", grown.len());
+    assert!(notes.contains(&off), "{notes:?}");
+    assert_eq!(handed(cx, &view, id), Some(text.clone()), "its view as it was");
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(text.clone()));
+    assert!(!has(cx, w, format!("md-pending {id}")), "not its source");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(handed(cx, &view, id), Some(grown.clone()), "landed: handed it");
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(grown));
 }
 
 /// A link in a reply answers the left button only: a refused one's line

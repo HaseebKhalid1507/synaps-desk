@@ -83,14 +83,18 @@ pub(crate) enum Why {
     Complex(Refusal),
     /// [`safe`] mode: the parser crashed the desk.
     Safe,
+    /// Its plan is being made off the UI thread ([`Job`]), and it has no
+    /// view yet: its source, no line over it.
+    Pending,
 }
 
 impl Why {
-    /// The line over the text.
-    pub(crate) fn words(self) -> &'static str {
+    /// The line over the text (none while pending).
+    pub(crate) fn words(self) -> Option<&'static str> {
         match self {
-            Why::Complex(_) => "too complex to render safely; showing the source",
-            Why::Safe => "Markdown is shown as text after a renderer crash",
+            Why::Complex(_) => Some("too complex to render safely; showing the source"),
+            Why::Safe => Some("Markdown is shown as text after a renderer crash"),
+            Why::Pending => None,
         }
     }
 }
@@ -154,6 +158,46 @@ pub(crate) fn plan_stream(text: &str, safe: bool, fed: Option<Fed<'_>>) -> (Plan
     }
 }
 
+/// A text longer than this (bytes) is planned off the UI thread ([`Job`]):
+/// the allowlist, the pre-pass and the parse it measures are linear in it
+/// at best (a 256 KiB reply's whole plan is ~92 ms on Linux, ~160 ms on
+/// Windows). The kit's own bound on a parse in the frame (gpui-base 0.12.0
+/// `MAX_SYNC_FULL_REPLACE_BYTES`): under it the plan costs about a
+/// millisecond at worst, and a view made with it draws in the frame that
+/// made it.
+pub(crate) const PLAN_SYNC_MAX: usize = 4 * 1024;
+
+/// A row's plan to make off the UI thread, on the kit's executor:
+/// [`plan_stream`] on `text`, for a view handed `fed` (its text and plan,
+/// what it made of it, and whether it was made tagless). `seq` tells its
+/// result from any other the row's had ([`crate::turns::Views::landed`]).
+#[derive(Debug)]
+pub(crate) struct Job {
+    pub(crate) id: u64,
+    pub(crate) seq: u64,
+    pub(crate) text: SharedString,
+    pub(crate) safe: bool,
+    pub(crate) fed: Option<(SharedString, Plan, md_tree::Stream, bool)>,
+}
+
+/// What a [`Job`] made: the text it planned, its plan and what its view
+/// makes of it, as [`plan_stream`] answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Planned {
+    pub(crate) text: SharedString,
+    pub(crate) plan: Plan,
+    pub(crate) stream: Option<md_tree::Stream>,
+}
+
+impl Job {
+    /// The plan, made (on whatever thread runs it).
+    pub(crate) fn run(self) -> Planned {
+        let fed = self.fed.as_ref().map(|(text, plan, stream, tagless)| Fed { source: plan.source(text), stream, tagless: *tagless });
+        let (plan, stream) = plan_stream(&self.text, self.safe, fed);
+        Planned { text: self.text, plan, stream }
+    }
+}
+
 /// What the desk's Markdown entry made of a source ([`survive`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Survived {
@@ -185,27 +229,61 @@ pub(crate) fn parse_raw(text: &str) -> Result<usize, String> {
 /// GCD's (macOS); Linux's are 2 MiB, Windows' and every UI thread 8 MB.
 pub(crate) const SMALLEST_STACK_KIB: usize = 512;
 
-/// `FILE` streamed: handed to a view `piece` bytes at a time, as the
-/// transcript hands a streamed reply ([`plan_stream`], each call timed);
-/// for each piece rendered, each parse the kit makes of it (from where
-/// [`md_tree::Stream`] has it parse) through the kit. Its pieces, how
-/// many rendered, and the plan's time a piece (µs): p50, p99, max.
+/// `FILE` streamed: handed to a row `piece` bytes at a time, a frame a
+/// piece, as the transcript hands a streamed reply: its rows' own plan
+/// ([`crate::turns::Views::plan`]), each plan it sends off the UI thread
+/// ([`Job`]) made on this thread and landed before the next frame, then
+/// frames with the whole text until it settles. For each piece rendered,
+/// each parse the kit makes of it (from where [`md_tree::Stream`] has it
+/// parse) through the kit. Its pieces, how many rendered, the plans made
+/// off the UI thread; the UI thread's time a frame (the row's plan, and a
+/// job's landing) and each job's (µs): p50, p99, max.
 pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String> {
+    use crate::turns::{MdRow, Views};
     let ext = Arc::new(extensions());
-    let (mut fed, mut times, mut rendered): (Option<(String, md_tree::Stream, bool)>, Vec<u128>, usize) = (None, Vec::new(), 0);
+    let mut rows = Views::default();
+    let (mut fed, mut ui, mut off, mut rendered): (Option<(String, md_tree::Stream, bool)>, Vec<u128>, Vec<u128>, usize) =
+        (None, Vec::new(), Vec::new(), 0);
     let mut cuts: Vec<usize> = (piece..text.len()).step_by(piece.max(1)).filter(|&i| text.is_char_boundary(i)).collect();
     cuts.push(text.len());
-    for &c in &cuts {
+    let pieces = cuts.len();
+    // Then the whole text, until a frame changes nothing.
+    cuts.extend([text.len(); 8]);
+    let mut settled = false;
+    for (k, &c) in cuts.iter().enumerate() {
+        let now = SharedString::from(text[..c].to_string());
         let at = std::time::Instant::now();
-        let (plan, stream) = plan_stream(&text[..c], false, fed.as_ref().map(|(source, stream, _)| Fed { source, stream, tagless: false }));
-        times.push(at.elapsed().as_micros());
-        let (Plan::Render(_), Some(stream)) = (&plan, stream) else {
-            fed = None;
+        let drawn = rows.plan(1, &now, false, |_: &MdRow, _: usize| false);
+        if drawn.again {
+            let row = MdRow { plan: drawn.plan.clone(), view: None, tagless: false, stream: drawn.stream.clone(), job: None };
+            rows.put(1, drawn.text.clone(), row, std::time::Instant::now());
+        }
+        let mut spent = at.elapsed();
+        let still =
+            drawn.job.is_none() && drawn.stream.is_none() && (drawn.text.len() == text.len() || matches!(drawn.plan, Plan::Text(_)));
+        if let Some(job) = drawn.job {
+            let (seq, at) = (job.seq, std::time::Instant::now());
+            let planned = job.run();
+            off.push(at.elapsed().as_micros());
+            let at = std::time::Instant::now();
+            rows.landed(1, seq, planned);
+            spent += at.elapsed();
+        }
+        ui.push(spent.as_micros());
+        if k >= pieces && still {
+            settled = true;
+            break;
+        }
+        let (Plan::Render(_), Some(stream)) = (&drawn.plan, drawn.stream) else {
+            // Text: no view.
+            if matches!(drawn.plan, Plan::Text(_)) {
+                fed = None;
+            }
             continue;
         };
         rendered += 1;
         // What the view is handed: the text as written, or its rewrite.
-        let source = plan.source(&text[..c]).to_string();
+        let source = drawn.plan.source(&drawn.text).to_string();
         // What the kit parses: from each state's last block, and the whole
         // text with the first append; else the whole text.
         let mut parses: Vec<usize> = Vec::new();
@@ -228,9 +306,24 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
         }
         fed = Some((source, stream, whole));
     }
-    times.sort_unstable();
-    let at = |q: f64| times.get(((times.len() as f64 - 1.) * q).round() as usize).copied().unwrap_or(0);
-    Ok(format!("stream {} pieces {rendered} rendered plan p50 {}us p99 {}us max {}us", cuts.len(), at(0.5), at(0.99), at(1.)))
+    if !settled {
+        return Err("the row never settled on the whole text".into());
+    }
+    let at = |times: &mut Vec<u128>, q: f64| {
+        times.sort_unstable();
+        times.get(((times.len() as f64 - 1.) * q).round() as usize).copied().unwrap_or(0)
+    };
+    let (u, o) = ((at(&mut ui, 0.5), at(&mut ui, 0.99), at(&mut ui, 1.)), (at(&mut off, 0.5), at(&mut off, 0.99), at(&mut off, 1.)));
+    Ok(format!(
+        "stream {pieces} pieces {rendered} rendered {} off the frame; ui p50 {}us p99 {}us max {}us; off p50 {}us p99 {}us max {}us",
+        off.len(),
+        u.0,
+        u.1,
+        u.2,
+        o.0,
+        o.1,
+        o.2
+    ))
 }
 
 /// `synaps-desktop --md-survival [--state DIR] [--stack KIB] [--raw |

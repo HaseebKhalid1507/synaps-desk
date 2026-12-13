@@ -19,10 +19,11 @@ Then the corpus streamed (`--stream N`): each file handed to a view a
 piece at a time, as the transcript hands a streamed reply, and every parse
 the kit makes of a piece rendered (an append, from its document's last
 block) run through the kit on the smallest stack; a clean exit is
-required. And the plan's time a streamed piece (the UI thread's share:
-the allowlist, and each parse the kit will make measured) on a long
-generated reply, 256 KiB and 1 MiB, and on the worst shapes the caps let
-through: p50, p99 and max, reported.
+required. And the UI thread's time a streamed piece (the row's plan, in
+the frame up to 4 KiB, else sent to the kit's executor, and its landing),
+and each plan's made off it, on a long generated reply, 256 KiB and 1 MiB,
+whole and streamed, and on the worst shapes the caps let through: p50, p99
+and max, reported; the UI thread's p99 at most 4 ms on Linux.
 
 Then each shape's limit: the deepest tree it parses into with no pre-pass
 on the smallest stack (bisected, `--raw`), in tree levels as the binary
@@ -136,18 +137,31 @@ def tagged(size):
     return out[:size]
 
 
+# The UI thread's share of a frame a streamed piece, at most (p99, µs), on
+# Linux: under one frame (Jawz, #176 round 4). Elsewhere reported.
+UI_P99_MAX = 4000
+
+
 def timing(binary):
-    """The plan's time a streamed piece: a long reply; the worst the caps
-    let through (Shady's #176 review, round 3, P2-R3-1): a paragraph of
-    close-only emphasis runs at the node cap, a tag pair per paragraph;
-    and a reply handed whole, one piece."""
+    """The UI thread's time a streamed piece, and each plan's made off it
+    (`render_policy::PLAN_SYNC_MAX`, the kit's executor): a long reply;
+    the worst the caps let through (Shady's #176 review, round 3,
+    P2-R3-1): a paragraph of close-only emphasis runs at the node cap, a
+    tag pair per paragraph; a reply handed whole, one piece; and those
+    shapes at the size still planned in the frame (4 KiB). The UI thread's
+    p99 is held to UI_P99_MAX on Linux."""
+    small = 4 << 10
     shapes = [
         ("a 256 KiB reply", reply(256 << 10), 48),
         ("a 1024 KiB reply", reply(1 << 20), 256),
         ("close-only runs, 24,999 (75 KB, one paragraph)", "a* " * 24_999, 256),
         ("a 256 KiB reply, a <b> pair a paragraph", tagged(256 << 10), 48),
         ("a 256 KiB reply, whole", reply(256 << 10), 256 << 10),
+        ("a 256 KiB reply, a <b> pair a paragraph, whole", tagged(256 << 10), 256 << 10),
+        ("close-only runs, 4 KiB (planned in the frame)", ("a* " * 2000)[:small], 16),
+        ("a 4 KiB reply, a <b> pair a paragraph (planned in the frame)", tagged(small), 16),
     ]
+    ok = True
     with tempfile.TemporaryDirectory() as d:
         for k, (name, text, n) in enumerate(shapes):
             f = Path(d) / f"timing-{k}.md"
@@ -156,7 +170,14 @@ def timing(binary):
             print(f"{name}, {n} bytes a piece: {out if code == 0 else f'exit {code} {err[-300:]}'}", flush=True)
             if code != 0:
                 return False
-    return True
+            m = re.search(r"ui p50 \d+us p99 (\d+)us", out)
+            if not m:
+                print("  FAIL: no UI time in", repr(out))
+                ok = False
+            elif sys.platform.startswith("linux") and int(m.group(1)) > UI_P99_MAX:
+                print(f"  FAIL: the UI thread's p99 {m.group(1)}us over {UI_P99_MAX}us")
+                ok = False
+    return ok
 
 
 def cap():

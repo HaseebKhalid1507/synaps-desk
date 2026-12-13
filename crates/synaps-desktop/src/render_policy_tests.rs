@@ -431,8 +431,9 @@ fn a_launch_that_died_makes_the_next_one_safe() {
 
 #[test]
 fn why_says_what_the_design_says() {
-    assert_eq!(Why::Complex(Refusal::Large(1)).words(), "too complex to render safely; showing the source");
-    assert_eq!(Why::Safe.words(), "Markdown is shown as text after a renderer crash");
+    assert_eq!(Why::Complex(Refusal::Large(1)).words(), Some("too complex to render safely; showing the source"));
+    assert_eq!(Why::Safe.words(), Some("Markdown is shown as text after a renderer crash"));
+    assert_eq!(Why::Pending.words(), None, "its source, no line");
 }
 
 // ── the pinned parser ─────────────────────────────────────────────────
@@ -671,6 +672,9 @@ fn the_tree_counts_a_math_span_parsed_as_prose() {
     let math = md_tree::measure("a $*b*$ c");
     assert!(math.depth > plain.depth, "{plain:?} {math:?}");
     assert_eq!(md_tree::measure("> > x").depth, 5, "root, two quotes, paragraph, text");
+    // Parsed as the kit parses it, GFM (a strikethrough is a node), not
+    // CommonMark's defaults.
+    assert!(md_tree::measure("a $~~b~~$ c").depth > md_tree::measure("a $b$ c").depth, "GFM");
 }
 
 // ── the stream (Shady's review of #176, round 2: P1-R2-1) ─────────────
