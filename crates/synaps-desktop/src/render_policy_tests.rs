@@ -1007,6 +1007,12 @@ fn the_stream_run_plans_as_the_transcript_does() {
     let deep = format!("{} x\n\n{long}", ">".repeat(300));
     let line = stream_survival(&deep, deep.len()).expect("ran");
     assert_eq!((field(&line, "rendered"), field(&line, "off the frame")), (0, 1), "{line}");
+    // Rendered, then over a cap with its last piece: settled as text, its
+    // view let go (`one-to-one-over-cap.md` in the corpus streamed).
+    let first = "a".repeat(400) + "\n\n";
+    let over = format!("{first}{} x", ">".repeat(300));
+    let line = stream_survival(&over, first.len()).expect("settled as text");
+    assert_eq!((field(&line, "pieces"), field(&line, "rendered")), (2, 1), "{line}");
 }
 
 /// A run's times at a quantile: the nearest rank.

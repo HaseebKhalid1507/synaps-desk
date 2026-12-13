@@ -274,16 +274,14 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
             spent += at.elapsed();
         }
         ui.push(spent.as_micros());
+        // Text: no view.
+        if matches!(drawn.plan, Plan::Text(_)) {
+            fed = None;
+        }
         if still {
             break;
         }
-        let (Plan::Render(_), Some(stream)) = (&drawn.plan, drawn.stream) else {
-            // Text: no view.
-            if matches!(drawn.plan, Plan::Text(_)) {
-                fed = None;
-            }
-            continue;
-        };
+        let (Plan::Render(_), Some(stream)) = (&drawn.plan, drawn.stream) else { continue };
         rendered += 1;
         // What the view is handed: the text as written, or its rewrite.
         let source = drawn.plan.source(&drawn.text).to_string();
