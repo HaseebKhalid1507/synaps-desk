@@ -855,7 +855,8 @@ fn an_excerpt_keeps_whole_lines_and_a_gap_only_between_what_it_kept() {
 
 /// Every shape a read takes in the history, over files with short, long,
 /// blank and multi-byte lines, ranges, budgets and cuts: recognized, and
-/// never an invented line.
+/// never an invented line. Budgets are sampled (`step_by`), plus the edges
+/// a step skips; not every possible cut.
 #[test]
 fn every_shape_the_cli_makes_is_recognized_and_honest() {
     let files = [
@@ -886,10 +887,10 @@ fn every_shape_the_cli_makes_is_recognized_and_honest() {
                 let view = read_view(&cut, &r);
                 assert!(!matches!(view, ReadView::Unrecognized), "cut {keep}: {cut:?}");
                 honest(&view, &cut, content, &format!("cut {keep}"));
+                // Always lines (the cut keeps the note, so it is never
+                // empty): exactness is never skipped.
                 let kept = truncate_str(&text, keep).len();
-                if let ReadView::Lines(_) = view {
-                    shows_exactly(&view, &cut, sent.iter().filter(|l| l.1.end <= kept).map(|l| l.0), &format!("cut {keep}"));
-                }
+                shows_exactly(&view, &cut, sent.iter().filter(|l| l.1.end <= kept).map(|l| l.0), &format!("cut {keep}"));
                 cases += 1;
             }
             if r.ranged {
@@ -918,6 +919,301 @@ fn every_shape_the_cli_makes_is_recognized_and_honest() {
             }
         }
     }
-    eprintln!("SWEEP {cases} CLI-shaped results: all recognized, every whole line sent shown, no other");
+    eprintln!(
+        "SWEEP {cases} CLI-shaped results (sampled budgets and targeted edges): all recognized, every whole line sent shown, no other"
+    );
     assert!(cases > 10_000, "{cases}");
+}
+
+// ── malformed framing: rejected, never a panic ────────────────────────
+
+/// Characters wider than a byte (two, three, four; a combining mark; the
+/// replacement character) and ones that look like digits but aren't ASCII.
+const WIDE: [&str; 8] = ["é", "ß", "中", "😀", "\u{301}", "\u{FFFD}", "１", "٣"];
+
+/// The output-line form whose trailer's own line is cut (`b == t`): its
+/// tail is `tail`, a piece of that line.
+fn output_form(tail: &str) -> String {
+    format!(
+        "1\tx\n{}2-4{}\n{tail}\n\n{VIRTUALISED}999{}4{}2-4{}/w/a{}",
+        LINE_GAP.0, LINE_GAP.1, LINE_NOTE[0], LINE_NOTE[1], LINE_NOTE[2], LINE_NOTE[3]
+    )
+}
+
+/// `s` with `w` at each of its character boundaries.
+fn with_each_place<'a>(s: &'a str, w: &'a str) -> impl Iterator<Item = String> + 'a {
+    s.char_indices().map(|(i, _)| i).chain([s.len()]).map(move |i| format!("{}{w}{}", &s[..i], &s[i..]))
+}
+
+/// Shady's R175-01: a trailer piece's digits are found by character, its
+/// split must be too. Not the CLI's output (it writes ASCII framing), but a
+/// hook may rewrite a result into anything.
+#[test]
+fn a_wide_character_in_a_trailer_piece_is_not_recognized_nor_a_panic() {
+    let text = concat!(
+        "1\tx\n",
+        "[... lines 2-4 omitted ...]\n",
+        "é more lines)\n\n",
+        "[Output virtualised: 999 bytes, 4 lines; lines 2-4 of this output ",
+        "are omitted above. Read /w/a with offset/limit to see the rest.]",
+    );
+    assert_eq!(text, output_form("é more lines)"));
+    assert_eq!(read_view(text, &ReadRequest::default()), ReadView::Unrecognized);
+    // The form itself is read: a real piece of the trailer's end.
+    assert!(matches!(read_view(&output_form("2 more lines)"), &ReadRequest::default()), ReadView::Lines(_)));
+    let line = &MORE_LINES.0[1..];
+    let trailer = format!("{line}12{}", MORE_LINES.1);
+    let mut cases = 0;
+    for w in WIDE {
+        // A wide character anywhere in any end of the trailer's line (the
+        // output form's tail), or in any start of it (the legacy cut).
+        for (i, _) in trailer.char_indices() {
+            for tail in with_each_place(&trailer[i..], w) {
+                assert_eq!(read_view(&output_form(&tail), &ReadRequest::default()), ReadView::Unrecognized, "{tail:?}");
+                cases += 1;
+            }
+            for piece in with_each_place(&trailer[..i + 1], w) {
+                let cut = cut_of(&format!("1\tx\n\n{piece}"), 4000);
+                assert_eq!(read_view(&cut, &ReadRequest::default()), ReadView::Unrecognized, "{cut:?}");
+                cases += 1;
+            }
+        }
+        // In a piece of a line's number: the next line's (a cut), line 1's
+        // (a virtualised head).
+        for piece in with_each_place("12", w) {
+            let cut = cut_of(&format!("1\tx\n2\ty\n3\tz\n4\tw\n5\tv\n6\tu\n7\tt\n8\ts\n9\tr\n10\tq\n11\tp\n{piece}"), 4000);
+            assert_eq!(read_view(&cut, &ReadRequest::default()), ReadView::Unrecognized, "{cut:?}");
+            cases += 1;
+        }
+    }
+    eprintln!("WIDE {cases} framings with a wide character: none recognized, none a panic");
+}
+
+/// splitmix64: the same inputs on every run and every machine.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+
+    /// A character boundary of `s`, any.
+    fn boundary(&mut self, s: &str) -> usize {
+        let at = self.below(s.len() + 1);
+        (0..=at).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0)
+    }
+}
+
+/// What a mutation splices in: the framing's own words and numbers, wide
+/// characters, line ends, and (elsewhere) arbitrary bytes.
+fn pieces() -> Vec<String> {
+    let mut p: Vec<String> = [
+        "\n",
+        "\n\n",
+        "\t",
+        "\r",
+        "\0",
+        "[",
+        "]",
+        "-",
+        " ",
+        "0",
+        "1",
+        "2",
+        "4",
+        "9",
+        "12",
+        "01",
+        "4294967296",
+        "18446744073709551615",
+        "18446744073709551616",
+        MORE_LINES.0,
+        MORE_LINES.1,
+        FILE_GAP.0,
+        FILE_GAP.1,
+        LINE_GAP.0,
+        LINE_GAP.1,
+        VIRTUALISED,
+        TRUNCATED.0,
+        TRUNCATED.1,
+        TRUNCATED.2,
+        PREVIEW_TRUNCATED.0,
+        PREVIEW_TRUNCATED.1,
+        PREVIEW_TRUNCATED.2,
+        UNCHANGED.0,
+        UNCHANGED.1,
+        DROPPED_STUB,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    p.extend(FILE_NOTE.iter().chain(LINE_NOTE.iter()).map(|s| s.to_string()));
+    p.extend(WIDE.iter().map(|s| s.to_string()));
+    p.push(format!("{}\n", &MORE_LINES.0[1..]));
+    p
+}
+
+/// `s`, changed one to three times at random character boundaries.
+fn mutate(rng: &mut Rng, s: &str, pieces: &[String]) -> String {
+    let mut s = s.to_string();
+    for _ in 0..1 + rng.below(3) {
+        let i = rng.boundary(&s);
+        let j = rng.boundary(&s);
+        let (a, b) = (i.min(j), i.max(j));
+        match rng.below(7) {
+            0 => s.insert_str(i, &pieces[rng.below(pieces.len())]),
+            1 => s.replace_range(a..b, ""),
+            2 => s.replace_range(a..b, &pieces[rng.below(pieces.len())]),
+            3 => s.truncate(i),
+            4 => s = s[i..].to_string(),
+            5 => {
+                let dup = s[a..b].to_string();
+                let k = rng.boundary(&s);
+                s.insert_str(k, &dup);
+            }
+            _ => {
+                let bytes: Vec<u8> = (0..1 + rng.below(12)).map(|_| rng.next() as u8).collect();
+                s.insert_str(i, &String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+    s
+}
+
+/// Whatever `text` is, what the parser shows is lines of it, each with
+/// the number it is shown with, in order, never in its gap.
+fn well_formed(view: &ReadView, text: &str, why: &dyn Fn() -> String) {
+    let ReadView::Lines(l) = view else { return };
+    let mut before: Option<(usize, u64)> = None;
+    for s in &l.spans {
+        let body = text.get(s.bytes.clone()).unwrap_or_else(|| panic!("{}: span {s:?} not in the text", why()));
+        assert!(s.count > 0 && body.ends_with('\n'), "{}: span {s:?}", why());
+        assert!(s.bytes.start == 0 || text.as_bytes()[s.bytes.start - 1] == b'\n', "{}: span {s:?} starts mid-line", why());
+        assert_eq!(body.matches('\n').count() as u64, s.count, "{}: span {s:?}'s count", why());
+        for (line, n) in body.split_terminator('\n').zip(s.first..) {
+            assert!(line.starts_with(&format!("{n}\t")), "{}: line {n} is {line:?}", why());
+        }
+        let last = s.first.checked_add(s.count - 1).unwrap_or_else(|| panic!("{}: span {s:?} past u64", why()));
+        if let Some((end, prev)) = before {
+            assert!(end <= s.bytes.start && prev < s.first, "{}: span {s:?} out of order", why());
+        }
+        before = Some((s.bytes.end, last));
+    }
+    if let Some((a, b)) = l.gap {
+        assert!(1 <= a && a <= b, "{}: gap {a}-{b}", why());
+        for (n, _) in l.lines(text) {
+            assert!(n < a || n > b, "{}: line {n} in the gap {a}-{b}", why());
+        }
+    }
+    if let (Some(t), Some((_, last))) = (l.total, before) {
+        assert!(t >= last, "{}: total {t} before line {last}", why());
+    }
+    if l.complete() {
+        assert_eq!(Some(l.shown()), l.total, "{}: complete", why());
+    }
+}
+
+/// The parser on anything, at any character boundary: it answers (most
+/// often `Unrecognized`), it never panics, and whatever it shows is lines
+/// of the text numbered as shown. Seeded with what the CLI makes, then
+/// changed: framing pieces and wide characters spliced in, ranges cut,
+/// repeated or replaced, arbitrary bytes (lossily decoded). Every boundary
+/// of the small seeds exhaustively, the rest at random (fixed seed).
+#[test]
+fn any_text_at_any_boundary_is_answered_never_a_panic() {
+    let contents = [
+        "a\n".to_string(),
+        "é\nß\n\n中😀\n".to_string(),
+        (1..=30).map(|i| format!("{}\n", "ß".repeat(i % 7))).collect::<String>(),
+        (1..=12).map(|i| format!("{i}\t{}\n", "中".repeat(i % 4))).collect::<String>(),
+        format!("{}\n{}\n", "é".repeat(90), "😀".repeat(40)),
+    ];
+    let mut seeds: Vec<String> = vec![
+        output_form("é more lines)"),
+        output_form("2 more lines)"),
+        cut_of("1\tx\n\n... (1", 4000),
+        format!("{}c1){}", UNCHANGED.0, UNCHANGED.1),
+        DROPPED_STUB.to_string(),
+    ];
+    for content in &contents {
+        for (offset, limit) in [(None, None), (Some(2), None), (Some(0), Some(5))] {
+            let text = read_tool(content, offset, limit);
+            for keep in (0..text.len()).step_by((text.len() / 5).max(1)) {
+                seeds.push(truncate_tool_result(&text, keep));
+            }
+            for (head, tail) in [(1, 2), (3, 7), (8, 8), (text.len() / 2, 9), (2, text.len() / 3)] {
+                seeds.extend(virtualise(&text, 0, head, tail));
+            }
+            seeds.push(text);
+        }
+    }
+    let reqs = [
+        ReadRequest::default(),
+        req(Some(2), None),
+        req(Some(0), Some(5)),
+        req(None, Some(0)),
+        ReadRequest { offset: u64::MAX, limit: None, ranged: false },
+        ReadRequest { offset: u64::MAX - 1, limit: Some(u64::MAX), ranged: true },
+    ];
+    let pieces = pieces();
+    let mut rng = Rng(0x175_0001);
+    let mut cases = 0usize;
+    let mut lines = 0usize;
+    let mut check = |text: &str, r: &ReadRequest, rng: &mut Rng| {
+        let view = read_view(text, r);
+        well_formed(&view, text, &|| format!("{r:?} {text:?}"));
+        if let ReadView::Lines(l) = &view {
+            lines += 1;
+            // The desk's excerpt keeps a start of the text: whatever stays
+            // is still its lines.
+            let at = rng.boundary(text);
+            let mut kept = l.clone();
+            kept.clip(text, at);
+            well_formed(&ReadView::Lines(kept), &text[..at], &|| format!("clip {at} {r:?} {text:?}"));
+        }
+        cases += 1;
+    };
+    // Exhaustive on the small seeds: every boundary, every wide character
+    // and line end there; every start and end.
+    for seed in seeds.iter().filter(|s| s.len() <= 400) {
+        let ends: Vec<usize> = seed.char_indices().map(|(i, _)| i).chain([seed.len()]).collect();
+        for &i in &ends {
+            for w in WIDE.iter().chain(&["\n", "\t", "0", "9"]) {
+                check(&format!("{}{w}{}", &seed[..i], &seed[i..]), &ReadRequest::default(), &mut rng);
+            }
+            check(&seed[..i], &reqs[i % reqs.len()], &mut rng);
+            check(&seed[i..], &reqs[i % reqs.len()], &mut rng);
+        }
+    }
+    // At random: any seed, changed, under any request; and bytes alone.
+    for k in 0..40_000 {
+        let seed = &seeds[rng.below(seeds.len())];
+        let text = if k % 10 == 9 {
+            let bytes: Vec<u8> = (0..rng.below(300))
+                .map(|_| {
+                    *[b'\n', b'\t', b'[', b']', b'1', b'2', b' ', b'.', b'(', b')', 0xC3, 0xA9, 0xE4, 0xF0, 0x80, 0xFF]
+                        .get(rng.below(20))
+                        .unwrap_or(&(rng.next() as u8))
+                })
+                .collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            mutate(&mut rng, seed, &pieces)
+        };
+        let r = reqs[rng.below(reqs.len())];
+        check(&text, &r, &mut rng);
+    }
+    eprintln!(
+        "FUZZ {cases} texts ({} seeds, every boundary of the small ones, then random changes): none a panic; {lines} showed lines, each numbered as shown",
+        seeds.len()
+    );
+    assert!(cases > 100_000 && lines > 1_000, "{cases} {lines}");
 }

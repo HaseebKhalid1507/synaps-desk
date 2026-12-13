@@ -400,6 +400,16 @@ impl SourceStore {
         Some(s.parts.clone())
     }
 
+    /// `job` runs with the text of `ids`, each borrowed for it ([`borrow`]):
+    /// charged and never evicted while it runs, given back once its clones
+    /// are dropped. `None`: one of them isn't kept (nothing is borrowed).
+    ///
+    /// [`borrow`]: SourceStore::borrow
+    pub(crate) fn lease<R>(&mut self, ids: &[SourceId], job: impl FnOnce(&mut Self, &[Box<[Arc<str>]>]) -> R) -> Option<R> {
+        let _ = (ids, job);
+        todo!("red: R175-03")
+    }
+
     /// A job let go of it. A late one changes nothing it can't find.
     pub(crate) fn give_back(&mut self, id: SourceId) {
         let Some(s) = self.sources.get_mut(&id) else { return };
@@ -621,7 +631,7 @@ impl Files {
                     Call { op: Op::Shell(s.tool), paths, verbs, input: Held::None, step: s.step, place: s.place, at: s.at, res: None, id };
                 self.insert(s.call, call, store);
             }
-            FileEvent::Again { call, step, place, at } => {
+            FileEvent::Again { call, step, place, at, since: _ } => {
                 if let Some(c) = self.calls.get_mut(&call) {
                     c.step = step;
                     c.place = place;
@@ -751,8 +761,9 @@ pub(crate) enum Stale {
     Failed { at: Option<Arc<str>> },
     /// A cancelled or unclassified change: it may or may not have landed.
     Unsure { by: Cause, at: Option<Arc<str>> },
-    /// Another session on the same endpoint changed the path.
-    Elsewhere { at: Arc<str> },
+    /// Another session on the same endpoint changed the path (at its
+    /// result's time, if stamped).
+    Elsewhere { at: Option<Arc<str>> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1325,7 +1336,7 @@ impl Wire {
             let mine = v.at.clone();
             let after = |theirs: &&Arc<str>| mine.as_deref().is_some_and(|mine| later(theirs, mine));
             if let (Status::Latest, Some(at)) = (&v.status, elsewhere.iter().find(after)) {
-                v.status = Status::Stale(Stale::Elsewhere { at: at.clone() });
+                v.status = Status::Stale(Stale::Elsewhere { at: Some(at.clone()) });
             }
         }
         view
@@ -1488,7 +1499,7 @@ pub(crate) fn stale_line(v: &Version, clock: Clock<'_>) -> Option<String> {
         Stale::Order { changes } => format!("{changes} changes in one step; the order they ran in isn't known"),
         Stale::Failed { at: a } => format!("multi_edit{} may have changed it before the operation failed", at(a)),
         Stale::Unsure { by, at: a } => format!("{}{} may or may not have landed", cause_words(*by), at(a)),
-        Stale::Elsewhere { at: a } => format!("changed in another session{}", at(&Some(a.clone()))),
+        Stale::Elsewhere { at: a } => format!("changed in another session{}", at(a)),
     };
     Some(format!("older snapshot{when} · {reason}"))
 }

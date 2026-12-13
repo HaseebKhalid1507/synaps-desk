@@ -235,6 +235,11 @@ pub struct FileCall {
     pub place: u32,
     /// Its message's time, or the live event's (RFC 3339).
     pub at: Option<Arc<str>>,
+    /// It ran no earlier than this (RFC 3339): the last time the history
+    /// stamped before its message, or its live `ToolUse`'s. The CLI stamps
+    /// a round's call and results together, after they ran, so `at` bounds
+    /// it only from above. `None`: unknown.
+    pub since: Option<Arc<str>>,
     /// The history's copy of a call heard live, with another input: it
     /// replaces that call's.
     pub replaces: bool,
@@ -251,6 +256,8 @@ pub struct ShellCall<'a> {
     pub step: u64,
     pub place: u32,
     pub at: Option<Arc<str>>,
+    /// As [`FileCall::since`].
+    pub since: Option<Arc<str>>,
     pub replaces: bool,
 }
 
@@ -299,12 +306,14 @@ pub enum FileEvent<'a> {
     Call(FileCall),
     /// A shell call, first seen.
     Shell(ShellCall<'a>),
-    /// The history's copy of a call heard live, the same: its step and time.
+    /// The history's copy of a call heard live, the same: its step and
+    /// times ([`FileCall::since`]).
     Again {
         call: Arc<str>,
         step: u64,
         place: u32,
         at: Option<Arc<str>>,
+        since: Option<Arc<str>>,
     },
     /// Heard live: `what` of `call`, the `n`th thing heard.
     Heard {
@@ -612,7 +621,7 @@ impl FileFold {
             Some((k, seen)) if history && !seen.history => {
                 if same(&seen) {
                     self.calls.insert(k.clone(), Seen { history: true, ..seen });
-                    return Some(FileEvent::Again { call: k, step, place, at });
+                    return Some(FileEvent::Again { call: k, step, place, at, since: None });
                 }
                 replaces = true;
                 k
@@ -636,7 +645,7 @@ impl FileFold {
         }
         Some(match kind {
             Kind::Shell(tool) => {
-                FileEvent::Shell(ShellCall { call: key, tool, command: str_of(input, "command"), step, place, at, replaces })
+                FileEvent::Shell(ShellCall { call: key, tool, command: str_of(input, "command"), step, place, at, since: None, replaces })
             }
             Kind::File(op) => FileEvent::Call(FileCall {
                 call: key,
@@ -646,6 +655,7 @@ impl FileFold {
                 step,
                 place,
                 at,
+                since: None,
                 replaces,
             }),
         })

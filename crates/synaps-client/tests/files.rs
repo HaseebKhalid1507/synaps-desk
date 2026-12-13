@@ -481,3 +481,49 @@ fn a_shell_call_carries_its_command_and_tool() {
         events.iter().filter_map(|e| if let FileEvent::Shell(s) = e { Some((s.tool, s.command)) } else { None }).collect();
     assert_eq!(shells, vec![("bash", "sed -i s/a/b/ /w/a"), ("powershell", "Remove-Item x")]);
 }
+
+/// When a call ran, no earlier than (its `since`): the last time the
+/// history stamped before its own message, or the live `ToolUse`'s. The
+/// CLI stamps a round's call and its results together, after they ran, so
+/// a call's own time bounds it only from above; its round's request went
+/// out after the message before it was stamped. With no earlier stamp
+/// (a legacy history's start), unknown.
+#[test]
+fn a_call_ran_no_earlier_than_the_last_stamp_before_its_message() {
+    let at = |s: u32| format!("2026-12-12T14:0{s}:00Z");
+    let stamped = |role: &str, content: Value, s: u32| json!({"role": role, "content": content, "_synaps_at": at(s)});
+    let mut fold = FileFold::new();
+    let mut ledger = Ledger::default();
+    let first = [
+        json!({"role": "user", "content": "a legacy prompt"}),
+        stamped("assistant", json!([call("c1", "read", json!({"path": "/w/a"}))]), 3),
+        stamped("user", json!([result("c1", json!("1\tx\n"))]), 3),
+        json!({"role": "user", "content": "no time"}),
+        stamped(
+            "assistant",
+            json!([call("c2", "write", json!({"path": "/w/a", "content": "x"})), call("c3", "bash", json!({"command": "rm /w/b"}))]),
+            5,
+        ),
+    ];
+    let events = fold.history(&first, &mut ledger);
+    let c = the_calls(&events);
+    assert_eq!((c[0].since.as_deref(), c[0].at.as_deref()), (None, Some(&*at(3))), "nothing stamped before it");
+    assert_eq!((c[1].since.as_deref(), c[1].at.as_deref()), (Some(&*at(3)), Some(&*at(5))), "the last stamp, not the message's");
+    let shell = events.iter().find_map(|e| if let FileEvent::Shell(s) = e { Some(s) } else { None }).unwrap();
+    assert_eq!(shell.since.as_deref(), Some(&*at(3)));
+    // An append: what was stamped before still counts.
+    let append = [stamped("assistant", json!([call("c4", "read", json!({"path": "/w/a"}))]), 7)];
+    let events = fold.history(&append, &mut ledger);
+    assert_eq!(the_calls(&events)[0].since.as_deref(), Some(&*at(5)));
+    // Live: the ToolUse's own time (it streams before the call runs).
+    let (c5, c6) = (tool_use("c5", "read", json!({"path": "/w/a"})), tool_use("c6", "read", json!({"path": "/w/b"})));
+    let live = fold.live(&c5, "2026-12-12T14:08:30.250Z", &mut ledger);
+    assert_eq!(the_calls(&live)[0].since.as_deref(), Some("2026-12-12T14:08:30.250Z"));
+    let live = fold.live(&c6, "", &mut ledger);
+    assert_eq!(the_calls(&live)[0].since, None, "no time is never now");
+    // Its history copy says the history's bound; the desk keeps the first.
+    let landed = [stamped("user", json!("go on"), 8), stamped("assistant", json!([call("c5", "read", json!({"path": "/w/a"}))]), 9)];
+    let copy = fold.history(&landed, &mut ledger);
+    let again = copy.iter().find_map(|e| if let FileEvent::Again { since, at, .. } = e { Some((since.clone(), at.clone())) } else { None });
+    assert_eq!(again, Some((Some(at(8).into()), Some(at(9).into()))));
+}
