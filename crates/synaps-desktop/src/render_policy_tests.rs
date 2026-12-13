@@ -152,6 +152,58 @@ fn a_pending_image_wakes_the_window_once() {
     assert!(rx.try_recv().is_err());
 }
 
+/// An image the store let go of (ready, then not held) wakes the window
+/// again when it is drawn: its landing ended its ask.
+#[test]
+fn an_image_let_go_wakes_the_window_when_drawn_again() {
+    let pics = Pictures::default();
+    let (tx, rx) = async_channel::bounded(1);
+    pics.waker(tx);
+    let data = format!("data:image/png;base64,{}", b64(&png(2, 2)));
+    let hash = synaps_client::transcript::image_hash(&data["data:image/png;base64,".len()..]);
+    pics.resolve(&uri(&data));
+    assert_eq!(rx.try_recv(), Ok(()));
+    // It lands: drawn, no wake.
+    let _ = pics.take_drawn();
+    let img = Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(2, 2))]));
+    pics.settle(vec![(hash, img.clone())], Vec::new());
+    assert!(matches!(pics.resolve(&uri(&data)), ImageSource::Render(i) if Arc::ptr_eq(&i, &img)));
+    assert!(rx.try_recv().is_err(), "ready: no wake");
+    // The store let it go: the placeholder, and a wake to ask again.
+    let _ = pics.take_drawn();
+    pics.settle(Vec::new(), Vec::new());
+    assert!(is_placeholder(&pics.resolve(&uri(&data))));
+    assert_eq!(rx.try_recv(), Ok(()), "asked again");
+    // Failed after its ask: asked no more, even drawn again after a frame
+    // not drawing it.
+    let _ = pics.take_drawn();
+    pics.settle(Vec::new(), vec![hash]);
+    pics.resolve(&uri(&data));
+    assert!(rx.try_recv().is_err(), "failed");
+    assert_eq!(pics.state(hash), (false, true));
+}
+
+// ── links ─────────────────────────────────────────────────────────────
+
+/// Only a primary click opens: the left button, Enter, a tap; never a
+/// middle or right click, or a long press.
+#[test]
+fn only_a_primary_click_opens() {
+    use gpui_kit::{KeyboardClickEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, TouchClickEvent};
+    let mouse = |button| {
+        ClickEvent::Mouse(MouseClickEvent {
+            down: MouseDownEvent { button, ..Default::default() },
+            up: MouseUpEvent { button, ..Default::default() },
+        })
+    };
+    assert!(primary(&mouse(MouseButton::Left)));
+    assert!(!primary(&mouse(MouseButton::Right)));
+    assert!(!primary(&mouse(MouseButton::Middle)));
+    assert!(primary(&ClickEvent::Keyboard(KeyboardClickEvent::default())));
+    assert!(primary(&ClickEvent::Touch(TouchClickEvent { long_press: false, ..Default::default() })));
+    assert!(!primary(&ClickEvent::Touch(TouchClickEvent { long_press: true, ..Default::default() })));
+}
+
 #[test]
 fn the_placeholder_is_fixed_and_inert() {
     let a = placeholder();

@@ -4372,4 +4372,21 @@ mod tests {
         // Safe mode: text, whatever it is.
         assert!(matches!(rows.plan(4, &deep, Keep::Fresh, true), (Plan::Text(render_policy::Why::Safe), true)));
     }
+
+    /// A plan made again of the same kind (text, for another reason) is the
+    /// row's from then: what its text, unchanged, is drawn with.
+    #[test]
+    fn a_plan_made_again_of_its_kind_is_kept() {
+        let mut rows = Views::default();
+        let deep = SharedString::from(">".repeat(300));
+        rows.put(1, deep.clone(), MdRow { plan: Plan::Text(render_policy::Why::Safe), view: None, tagless: false }, Instant::now());
+        let grown = SharedString::from(format!("{deep}\n\nmore"));
+        let keep = rows.take(1, &grown);
+        let (plan, again) = rows.plan(1, &grown, keep, false);
+        assert!(matches!(plan, Plan::Text(render_policy::Why::Complex(_))) && !again, "{plan:?}");
+        assert_eq!(rows.plan_of(1), Some(&plan), "kept");
+        let keep = rows.take(1, &grown);
+        assert_eq!(keep, Keep::Same);
+        assert_eq!(rows.plan(1, &grown, keep, false), (plan, false), "its text unchanged: the plan kept");
+    }
 }
