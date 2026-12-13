@@ -58,14 +58,12 @@ pub(crate) const PLACEHOLDER: (u32, u32) = (24, 24);
 /// view can be made with its text and the kit's defaults, as it was before
 /// the policy (no extensions to install, no parse again, no frame more).
 pub(crate) fn tagless(source: &str) -> bool {
-    // Not yet (red).
-    let _ = source;
-    false
+    !source.as_bytes().contains(&b'<')
 }
 
 pub(crate) fn extensions() -> MarkdownExtensions {
-    // Not yet (red): the kit's defaults, raw HTML on.
-    MarkdownExtensions::default()
+    static EXT: LazyLock<MarkdownExtensions> = LazyLock::new(|| MarkdownExtensions::default().raw_html(false));
+    EXT.clone()
 }
 
 /// What a Markdown source is drawn as.
@@ -117,9 +115,15 @@ impl Plan {
 /// How `text` is drawn: the allowlist applied, then the pre-pass on what
 /// the parser would be handed.
 pub(crate) fn plan(text: &str, safe: bool) -> Plan {
-    // Not yet planned (red).
-    let _ = (text, safe);
-    Plan::Render(None)
+    if safe {
+        return Plan::Text(Why::Safe);
+    }
+    let rw = md_prepass::rewrite(text);
+    let source = rw.as_ref().map_or(text, |r| r.text.as_str());
+    match md_prepass::assess(source) {
+        Ok(_) => Plan::Render(rw.map(Arc::new)),
+        Err(e) => Plan::Text(Why::Complex(e)),
+    }
 }
 
 /// What the desk's Markdown entry made of a source ([`survive`]).
@@ -240,8 +244,17 @@ pub(crate) mod safe {
     /// At launch: the marker read (safe mode if it is there), and the
     /// panic hook installed, the one there was after it.
     pub(crate) fn init(dir: Option<PathBuf>) {
-        // Not yet (red): no marker read, no hook.
-        let _ = DIR.get_or_init(|| dir);
+        let dir = DIR.get_or_init(|| dir).clone();
+        ON.store(dir.as_ref().is_some_and(|d| d.join(MARKER).exists()), Ordering::Relaxed);
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let (Some(at), Some(dir)) = (info.location(), dir.as_ref())
+                && is_markdown(at.file())
+            {
+                let _ = mark(dir, &format!("{}:{}", at.file(), at.line()));
+            }
+            before(info);
+        }));
     }
 
     /// Whether Markdown is drawn as text.
@@ -280,17 +293,19 @@ pub(crate) mod safe {
 
     /// The marker written in `dir`: one line, where the panic was.
     pub(crate) fn mark(dir: &Path, at: &str) -> std::io::Result<()> {
-        // Not yet (red).
-        let _ = (dir, at);
-        Ok(())
+        std::fs::create_dir_all(dir)?;
+        let line: String = at.chars().filter(|c| !c.is_control()).take(512).collect();
+        std::fs::write(dir.join(MARKER), format!("markdown renderer panic at {line}\n"))
     }
 
     /// A panic's file is the Markdown parser's (vendored or not) or the
     /// kit's Markdown code.
     pub(crate) fn is_markdown(file: &str) -> bool {
-        // Not yet (red).
-        let _ = file;
-        false
+        let f = file.replace('\\', "/");
+        f.contains("vendor/markdown/src/")
+            || f.contains("/markdown-1.0.0/src/")
+            || f.starts_with("markdown-1.0.0/src/")
+            || (f.contains("gpui-base-") && (f.contains("/text/format/markdown") || f.contains("/text/markdown_ext")))
     }
 }
 
@@ -319,8 +334,22 @@ pub(crate) enum Refused {
 
 /// What `uri` is, its length checked first, nothing decoded.
 pub(crate) fn classify(uri: &str) -> Picture {
-    // Not yet classified (red).
-    Picture::Data(uri.into())
+    let Some(rest) = uri.get(..5).filter(|s| s.eq_ignore_ascii_case("data:")).map(|_| &uri[5..]) else {
+        return Picture::Refused(Refused::NotOnTheWire);
+    };
+    if uri.len() > DATA_URL_MAX {
+        return Picture::Refused(Refused::TooLarge);
+    }
+    let Some((head, data)) = rest.split_once(',') else { return Picture::Refused(Refused::NotRaster) };
+    let head = head.to_ascii_lowercase();
+    let mut parts = head.split(';').map(str::trim);
+    let mime = parts.next().unwrap_or_default();
+    let base64 = parts.any(|p| p == "base64");
+    let raster = matches!(mime, "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp");
+    if !raster || !base64 || data.is_empty() {
+        return Picture::Refused(Refused::NotRaster);
+    }
+    Picture::Data(data.into())
 }
 
 /// The placeholder: a fixed-size, inert square (mid grey, its edge darker),
@@ -370,8 +399,20 @@ struct Inner {
 impl Pictures {
     /// The source a view draws for `uri`: never the URI.
     pub(crate) fn resolve(&self, uri: &SharedUri) -> ImageSource {
-        // Not yet (red): the URI, as the kit has it.
-        ImageSource::from(uri.clone())
+        let Picture::Data(data) = classify(uri) else { return ImageSource::Render(placeholder()) };
+        let hash = synaps_client::transcript::image_hash(&data);
+        let Ok(mut s) = self.inner.lock() else { return ImageSource::Render(placeholder()) };
+        let ready = s.ready.get(&hash).cloned();
+        let failed = s.failed.contains(&hash);
+        if s.drawn.insert(hash, data).is_none()
+            && ready.is_none()
+            && !failed
+            && s.asked.insert(hash)
+            && let Some(w) = self.wake.get()
+        {
+            let _ = w.try_send(());
+        }
+        ImageSource::Render(ready.unwrap_or_else(placeholder))
     }
 
     /// The window's waker (set once).
@@ -424,23 +465,93 @@ impl AppView {
     /// the store (marked drawn in this frame, so kept), those not there
     /// decoded at [`PICTURE_BOX`].
     pub(crate) fn pump_pictures(&mut self, cx: &mut Context<Self>) {
-        // Not yet (red).
-        let _ = cx;
+        let drawn = self.pictures.take_drawn();
+        let (mut held, mut failed) = (Vec::new(), Vec::new());
+        {
+            let mut store = self.images.borrow_mut();
+            for (hash, data) in drawn {
+                if store.failed(hash).is_some() {
+                    failed.push(hash);
+                    continue;
+                }
+                let (have, want) = store.thumb(hash, PICTURE_BOX);
+                if let Some(img) = have {
+                    held.push((hash, img));
+                }
+                if want && store.start(hash, false) {
+                    self.decode_picture(data, hash, cx);
+                }
+            }
+        }
+        self.pictures.settle(held, failed);
     }
 
     /// Markdown image `hash` decoded off the frame ([`images::decode`]
     /// under its caps), then every Markdown view laid out again (its size
     /// is the placeholder's until then).
     fn decode_picture(&self, data: Arc<str>, hash: u64, cx: &Context<Self>) {
-        let _ = (data, hash, cx);
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_spawn(async move { images::decode(&data, PICTURE_BOX) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.images.borrow_mut().landed(hash, true, r);
+                for pane in v.panes.iter() {
+                    let views: Vec<_> = pane.texts.borrow().views().map(|(e, _)| e.clone()).collect();
+                    for e in views {
+                        e.update(cx, |s, cx| s.invalidate_inline_layout(cx));
+                    }
+                    pane.list.remeasure();
+                }
+                v.decode_ended(cx);
+                v.drop_gone(None, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The dock's line for a link not opened ([`Link::Refused`]): what it
     /// was, Copy link, Dismiss.
     pub(crate) fn render_link_refused(&self, p: &Palette, m: &Metrics, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // Not yet (red).
-        let _ = (p, m, cx);
-        None
+        let url = self.link_refused.clone()?;
+        let shown: String = url.chars().filter(|c| !c.is_control()).take(160).collect();
+        let more = if shown.len() < url.len() { "…" } else { "" };
+        let copy = url.clone();
+        let line = h_flex()
+            .gap(px(12.))
+            .pt(px(crate::fit::NOTICE_TOP))
+            .debug_selector(|| "link-refused".into())
+            .child(
+                crate::app::mono(format!("not opened (only http and https links open): {shown}{more}"), m.meta, p.dim)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis(),
+            )
+            .child(
+                div()
+                    .id("link-refused-copy")
+                    .debug_selector(|| "link-refused-copy".into())
+                    .flex_none()
+                    .cursor_pointer()
+                    .child(crate::app::mono("Copy link", m.meta, p.you))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        this.link_refused = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("link-refused-dismiss")
+                    .debug_selector(|| "link-refused-dismiss".into())
+                    .flex_none()
+                    .cursor_pointer()
+                    .child(crate::app::mono("Dismiss", m.meta, p.dim))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.link_refused = None;
+                        cx.notify();
+                    })),
+            );
+        Some(crate::app::column(self.panes.cur.layout, line).into_any_element())
     }
 }
 
@@ -461,14 +572,23 @@ impl Link {
     /// What a click on `url` does. A relative link or a path opens a file
     /// tab from P1; here, as any scheme but `http(s)`, it is not opened.
     pub(crate) fn of(url: &str) -> Link {
-        // Not yet (red): every link opens.
-        Link::Open(url.to_string())
+        let url = url.trim();
+        if url.starts_with('#') {
+            return Link::Nothing;
+        }
+        match url::Url::parse(url) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()) => Link::Open(u.to_string()),
+            _ => Link::Refused(url.to_string()),
+        }
     }
 
     /// A link's tooltip: the URL, its host in ASCII (punycode), so a
     /// look-alike host shows as what it is. Not a URL: as written.
     pub(crate) fn tooltip(url: &str) -> String {
-        url.to_string()
+        match url::Url::parse(url.trim()) {
+            Ok(u) => u.to_string(),
+            Err(_) => url.to_string(),
+        }
     }
 }
 
@@ -491,9 +611,21 @@ pub(crate) fn text_view(
     pictures: &Arc<Pictures>,
     refused: impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static,
 ) -> TextView {
-    // Not yet (red): the kit's view, no handler.
-    let _ = (tagless, pictures, refused);
-    TextView::new(view)
+    let pictures = pictures.clone();
+    let view = TextView::new(view);
+    let view = if tagless { view } else { view.markdown_extensions(extensions()) };
+    view.image_source(move |uri| pictures.resolve(uri))
+        .on_link_click(move |url, ev, window, cx| {
+            if !primary(ev) {
+                return;
+            }
+            match Link::of(url) {
+                Link::Open(u) => cx.open_url(&u),
+                Link::Nothing => {}
+                Link::Refused(u) => refused(u, window, cx),
+            }
+        })
+        .link_tooltip(|url, window, cx| crate::overlay::tip(Link::tooltip(url), window, cx))
 }
 
 #[cfg(test)]
