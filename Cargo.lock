@@ -6969,6 +6969,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "synaps-client",
+ "syntect",
+ "two-face",
  "windows-sys 0.61.2",
  "zbus 6.2.1",
 ]

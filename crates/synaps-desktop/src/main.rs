@@ -29,7 +29,7 @@
 //! else the settings file's `spinner`, else Lock.
 //! `--b5-desk` (first): the B5 eval's desk on stdin and stdout, no window
 //! ([`b5_desk`]).
-
+#![allow(dead_code, reason = "red: P1b's stubs leave the new code unreached")]
 // serde_json's `json!` in the synthetic transport and its tests nests deep.
 #![recursion_limit = "256"]
 // The view-level split tests (`split_tests`) need a unix socket, so they only
@@ -81,7 +81,11 @@ mod draft_view;
 mod drafts;
 mod events;
 mod favourites;
+#[cfg(all(test, feature = "stills"))]
+mod file_stills;
 mod files;
+mod filetext;
+mod fileview;
 mod find;
 #[cfg(all(test, feature = "stills"))]
 mod find_stills;
@@ -113,6 +117,7 @@ mod motion;
 mod motion_portal;
 mod named;
 mod notify;
+mod openfiles;
 mod oplog;
 mod overlay;
 mod pace;
@@ -179,6 +184,7 @@ mod usage_fx;
 mod usage_live;
 mod usage_live_view;
 mod usage_view;
+mod viewcache;
 mod views;
 mod waiting;
 #[cfg(test)]
@@ -186,9 +192,8 @@ mod wakes;
 mod walk;
 mod warm;
 mod watch;
-// Open files P1a: capture and the ledger, no UI yet (P1b's file tabs read it).
-#[cfg_attr(not(test), expect(dead_code, reason = "open files P1a: P1b's file tabs read it"))]
 mod wirefiles;
+mod work;
 mod wtabs;
 mod zoom;
 #[cfg(all(test, feature = "stills"))]

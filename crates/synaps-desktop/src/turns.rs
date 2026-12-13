@@ -2112,7 +2112,7 @@ pub(crate) type Lit<'a> = (Vec<(std::ops::Range<usize>, bool)>, &'a crate::find_
 /// come after the target only while its file's name fits whole beside
 /// them; else they take a second line, out of sight, and the name has the
 /// row (a 320 px pane: `Edit token_store.rs`, not `token_store.r +3 −1`).
-fn target_line(target: Div, facts: Div, line: f32, gap: f32, id: u64) -> Div {
+fn target_line(target: AnyElement, facts: Div, line: f32, gap: f32, id: u64) -> Div {
     h_flex()
         .flex_1()
         .min_w_0()
@@ -2348,6 +2348,32 @@ impl AppView {
         } else {
             let find = (self.find_marks(id, crate::find::Slot::Title), &self.panes.cur.search.spot);
             target_el(&row.card, &row.arg, matches!(st, Some(ToolStatus::Cancelled | ToolStatus::Denied)), id, p, m, &find)
+        };
+        // A file tool's target is a link (DESIGN §5, D6): a click opens its
+        // file in the file tab, Ctrl/Cmd or a middle click in a tab of its
+        // own; the rest of the row still folds.
+        let link = row.file.clone().filter(|_| !think).zip(self.files_session());
+        let target = match link {
+            Some(((path, anchor), session)) => {
+                let (path2, session2) = (path.clone(), session.clone());
+                target
+                    .id(("tool-file-link", id))
+                    .cursor_pointer()
+                    .hover(|d| d.underline())
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
+                        this.open_file(&session, &path, own, anchor, cx);
+                    }))
+                    .on_aux_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        if ev.is_middle_click() {
+                            cx.stop_propagation();
+                            this.open_file(&session2, &path2, true, anchor, cx);
+                        }
+                    }))
+                    .into_any_element()
+            }
+            None => target.into_any_element(),
         };
         // The call a prompt waits on ([`waiting_call`]).
         let waiting = !think

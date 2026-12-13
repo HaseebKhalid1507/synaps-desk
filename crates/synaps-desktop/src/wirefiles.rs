@@ -35,6 +35,8 @@ use synaps_client::transcript::capture::{
 use synaps_client::transcript::reads::{ReadLines, ReadView};
 
 use crate::shell;
+use crate::viewcache::FileJob;
+use crate::work::Work;
 
 // ── the ledger's contracts ────────────────────────────────────────────
 
@@ -157,6 +159,14 @@ fn win_key(cwd: &str, raw: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct SourceId(u64);
 
+#[cfg(test)]
+impl SourceId {
+    /// A handle of no source (tests of what keys by it).
+    pub(crate) fn of(n: u64) -> Self {
+        SourceId(n)
+    }
+}
+
 /// A retained source: its text (an edit's two strings are two parts) and
 /// who holds it, by class.
 #[derive(Debug)]
@@ -246,6 +256,7 @@ impl SourceStore {
         self.held + self.reserved
     }
 
+    #[cfg(test)]
     pub(crate) fn peak(&self) -> usize {
         self.peak
     }
@@ -372,6 +383,12 @@ impl SourceStore {
             let Some(id) = self.victim(|s| !s.rows) else { return };
             self.evict(id);
         }
+    }
+
+    /// Its tabs, and those of them on screen (tests).
+    #[cfg(test)]
+    pub(crate) fn tabs_of(&self, id: SourceId) -> Option<(u32, u32)> {
+        self.sources.get(&id).map(|s| (s.tabs, s.shown))
     }
 
     /// A tab opened it (on screen or not).
@@ -652,16 +669,19 @@ impl Files {
     }
 
     /// Path keys held.
+    #[cfg(test)]
     pub(crate) fn path_count(&self) -> usize {
         self.paths.len()
     }
 
     /// Calls held (each consumed once).
+    #[cfg(test)]
     pub(crate) fn call_count(&self) -> usize {
         self.calls.len()
     }
 
     /// A call's input as held (P1c's Changes shows it, or says it isn't kept).
+    #[cfg(test)]
     pub(crate) fn input(&self, call: &str) -> Option<Held> {
         self.calls.get(call).map(|c| c.input)
     }
@@ -907,6 +927,7 @@ pub(crate) struct Version {
 impl Version {
     /// Its id: kind, chain, spans, completeness, status and content. Any
     /// change is another version, even with the same bytes.
+    #[cfg_attr(not(test), expect(dead_code, reason = "P1c: a tab's last-seen version (DESIGN §6 `seen`) is this"))]
     pub(crate) fn id(&self, store: &SourceStore) -> u64 {
         let mut h = DefaultHasher::new();
         (self.kind, &self.chain, self.completeness, &self.status, &self.confirmed).hash(&mut h);
@@ -987,7 +1008,7 @@ impl Files {
     /// of it, each placed in the walk where its stamps allow. One not proved
     /// after a step comes before it (so it stops any replay through it),
     /// one not proved before it either comes after it too.
-    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, theirs: &[Theirs]) -> FileView {
+    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, work: &mut Work<FileJob>, theirs: &[Theirs]) -> FileView {
         let mut keys: Vec<Arc<str>> = self.paths.get(key).cloned().unwrap_or_default();
         keys.sort_by_key(|k| self.calls.get(k).map(|c| (c.step, c.place)));
         let mut out = FileView::default();
@@ -1015,7 +1036,7 @@ impl Files {
                     *placed = true;
                 }
             }
-            self.step(touches, &mut out, &mut base, store);
+            self.step(touches, &mut out, &mut base, store, work);
             for t in theirs.iter().filter(|t| !t.ran.before(ran) && !ran.before(t.ran)) {
                 apply_theirs(&mut out, &mut base, t);
             }
@@ -1081,12 +1102,19 @@ impl Files {
     }
 
     /// One step's touches of a path.
-    fn step(&mut self, touches: Vec<Touch>, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore) {
+    fn step(
+        &mut self,
+        touches: Vec<Touch>,
+        out: &mut FileView,
+        base: &mut Option<usize>,
+        store: &mut SourceStore,
+        work: &mut Work<FileJob>,
+    ) {
         let changes = touches.iter().filter(|t| matches!(t, Touch::Change(..))).count();
         let reads = touches.iter().filter(|t| matches!(t, Touch::Read(..))).count();
         if changes + reads < 2 || changes == 0 {
             for t in touches {
-                self.apply(t, out, base, store);
+                self.apply(t, out, base, store, work);
             }
             return;
         }
@@ -1106,7 +1134,7 @@ impl Files {
                 }
             }
             for t in sorted.into_iter().chain(touches) {
-                self.apply(t, out, base, store);
+                self.apply(t, out, base, store, work);
             }
             return;
         }
@@ -1135,7 +1163,7 @@ impl Files {
         }
     }
 
-    fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore) {
+    fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore, work: &mut Work<FileJob>) {
         match t {
             Touch::Read(k) => {
                 if let Some(v) = self.read_version(&k, out, store) {
@@ -1155,7 +1183,7 @@ impl Files {
                         out.versions.push(v);
                     }
                     Effect::Edit => {
-                        let projected = base.and_then(|b| self.project(&out.versions[b], &k, store));
+                        let projected = base.and_then(|b| self.project(&out.versions[b], &k, store, work));
                         match projected {
                             Some(Ok(v)) => {
                                 stale_all(out, &Stale::Changed { by: Cause::Edit, at });
@@ -1281,7 +1309,13 @@ impl Files {
     ///
     /// It reads them leased ([`SourceStore::lease`]): charged, and never
     /// evicted to make room for it.
-    fn project(&mut self, seed: &Version, edit: &Arc<str>, store: &mut SourceStore) -> Option<Result<Version, ()>> {
+    fn project(
+        &mut self,
+        seed: &Version,
+        edit: &Arc<str>,
+        store: &mut SourceStore,
+        work: &mut Work<FileJob>,
+    ) -> Option<Result<Version, ()>> {
         let Content::Kept(base) = seed.content else { return None };
         let c = &self.calls[edit];
         let strings = c.input.id()?;
@@ -1314,7 +1348,12 @@ impl Files {
                     let Some(i) = once else { return Some(Err(())) };
                     let len = text.len() - old.len() + new.len();
                     let h = match store.admit(len, Prov::Projection) {
-                        Admission::Keep => Held::Kept(store.hold(vec![replaced(text, i..i + old.len(), new, len)], lineage)),
+                        // Its one build copy is work (§9.1, Shady #175 P3):
+                        // reserved before it's made, refused for room.
+                        Admission::Keep => {
+                            let _ = &work;
+                            Held::Kept(store.hold(vec![replaced(text, i..i + old.len(), new, len)], lineage))
+                        }
                         Admission::Refuse(why) => Held::Refused(why, len),
                         Admission::Excerpt(_) => Held::Refused(Refused::OverMax, len),
                     };
@@ -1392,11 +1431,15 @@ fn proved(touches: &[(Arc<str>, Evidence)]) -> Option<Vec<usize>> {
 #[derive(Debug, Default)]
 pub(crate) struct Wire {
     pub(crate) store: SourceStore,
+    /// The window's work budget: a projection's build copy, a view's
+    /// highlighting ([`crate::work`]).
+    pub(crate) work: Work<FileJob>,
     files: HashMap<(Arc<str>, Arc<str>), Files>,
 }
 
 /// A tab's hold on a version: the lineage it came from, the path, the
 /// calls it came from (its identity, whatever its status) and its source.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pin {
     pub(crate) lineage: Lineage,
@@ -1407,6 +1450,7 @@ pub(crate) struct Pin {
 }
 
 /// What a pinned version is now.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PinState {
     Latest,
@@ -1455,6 +1499,11 @@ impl Wire {
         f.attach(a, &mut self.store);
     }
 
+    /// History messages `lineage`'s index has folded, if it's here.
+    pub(crate) fn folded(&self, lineage: &Lineage) -> Option<u64> {
+        self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage).map(|f| f.fold.folded())
+    }
+
     /// A session closed: its rows let go.
     pub(crate) fn closed(&mut self, endpoint: &Arc<str>, session: &Arc<str>) {
         if let Some(f) = self.files.remove(&(endpoint.clone(), session.clone())) {
@@ -1464,15 +1513,17 @@ impl Wire {
 
     /// A path's versions in a session (`raw` as spelled there), other
     /// sessions' changes on the same endpoint in its walk ([`Files::view_key`]).
+    #[cfg(test)]
     pub(crate) fn view(&mut self, lineage: &Lineage, raw: &str) -> FileView {
         let Some(cwd) = self.files.get(&lineage.session_key()).map(|f| f.cwd.clone()) else { return FileView::default() };
         self.view_key(lineage, &PathKey::new(&cwd, raw))
     }
 
-    fn view_key(&mut self, lineage: &Lineage, key: &PathKey) -> FileView {
+    /// A path's versions in a lineage, by its key ([`Wire::view`]).
+    pub(crate) fn view_key(&mut self, lineage: &Lineage, key: &PathKey) -> FileView {
         let theirs = self.elsewhere(lineage, key);
         let Some(f) = self.files.get_mut(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return FileView::default() };
-        f.view_key(key, &mut self.store, &theirs)
+        f.view_key(key, &mut self.store, &mut self.work, &theirs)
     }
 
     /// Other sessions on `lineage`'s endpoint changing `key` (a change, as
@@ -1494,6 +1545,7 @@ impl Wire {
     }
 
     /// A tab opens a path at its newest version.
+    #[cfg(test)]
     pub(crate) fn open(&mut self, lineage: &Lineage, raw: &str, shown: bool) -> Option<Pin> {
         let cwd = self.files.get(&lineage.session_key())?.cwd.clone();
         let key = PathKey::new(&cwd, raw);
@@ -1506,6 +1558,7 @@ impl Wire {
         Some(Pin { lineage: lineage.clone(), key, chain: v.chain.clone(), source, shown })
     }
 
+    #[cfg(test)]
     pub(crate) fn close_tab(&mut self, pin: &Pin) {
         if let Some(id) = pin.source {
             self.store.close(id, pin.shown);
@@ -1514,6 +1567,7 @@ impl Wire {
 
     /// What a tab's version is now: no current-state claim once its
     /// lineage is replaced or closed, or its text let go of.
+    #[cfg(test)]
     pub(crate) fn pin_state(&mut self, pin: &Pin) -> PinState {
         match self.files.get(&pin.lineage.session_key()) {
             None => return PinState::Closed,

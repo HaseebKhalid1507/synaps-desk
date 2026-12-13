@@ -448,6 +448,34 @@ fn an_edit_on_a_complete_write_is_replayed_once() {
     assert_eq!((again, wire.store.used()), (view, used));
 }
 
+/// Shady #175 P3: a projection's one build copy is work (§9.1): reserved
+/// from the window's work budget before it's made and given back after;
+/// with no room there, refused for room (said, and asked again later),
+/// never made outside the budget.
+#[test]
+fn a_projections_build_copy_is_reserved_from_the_work_budget() {
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a.rs", "fn a() {}\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a.rs", "a", "bb"))])),
+        results(5, json!([ok("e1", "ok")])),
+    ];
+    let len = "fn bb() {}\n".len();
+    let (mut wire, l) = wired(&history);
+    wire.work = crate::work::Work::with_cap(len - 1);
+    let v = wire.view(&l, "/w/a.rs");
+    let p = v.newest().unwrap();
+    assert_eq!((p.kind, p.content), (Kind::EditProjection, Content::NotKept(Refused::NoRoom, len)));
+    assert_eq!(content_line(p).as_deref(), Some("not kept: too large with the other open files"));
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (0, 0, 1));
+    // Room: made, its copy reserved while it was made, nothing held after.
+    wire.work = crate::work::Work::with_cap(len);
+    let v = wire.view(&l, "/w/a.rs");
+    let p = v.newest().unwrap();
+    assert_eq!(text(&wire, p), "fn bb() {}\n");
+    assert_eq!((wire.work.held(), wire.work.peak()), (0, len));
+}
+
 #[test]
 fn an_edit_that_doesnt_match_once_marks_it_stale() {
     for old in ["x", "absent", ""] {

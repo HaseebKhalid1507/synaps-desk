@@ -203,7 +203,7 @@ impl AppView {
             let (session, _) = self.session_tab_label(t);
             return (format!("{} · {session}", w.name).into(), false);
         }
-        if t.kind == Kind::Image {
+        if matches!(t.kind, Kind::Image | Kind::File) {
             return (t.label.clone().into(), false);
         }
         if t.kind != Kind::Session {
@@ -722,6 +722,14 @@ impl AppView {
                         .w(px(11.))
                         .h(px(8.))
                         .bg(if on { p.you_bar } else { p.dim_ch })
+                        .debug_selector(|| format!("tab {id} glyph")),
+                    // A file: a page's shape, upright and outlined.
+                    Kind::File => div()
+                        .flex_none()
+                        .w(px(8.))
+                        .h(px(10.))
+                        .border_1()
+                        .border_color(if on { p.you_bar } else { p.dim_ch })
                         .debug_selector(|| format!("tab {id} glyph")),
                     Kind::Session | Kind::Worker => div()
                         .flex()

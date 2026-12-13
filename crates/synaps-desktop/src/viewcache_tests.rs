@@ -1,0 +1,373 @@
+//! The view-state budget ([`super::ViewCache`]): a view reserved before it
+//! is built and settled after; shared per version; room made off screen
+//! first, then by downgrading highlighting, on screen too; refused past
+//! that; a late preparation dropped; nine panes of an 8 MiB newline-dense
+//! file within the cap.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use super::*;
+use crate::filetext::{self, Layout, Prepared};
+
+fn key(n: u64) -> ViewKey {
+    ViewKey { source: SourceId::of(n), raw: false }
+}
+
+fn rust(lines: usize) -> String {
+    (0..lines).map(|i| format!("fn f{i}() {{}} // {i}\n")).collect()
+}
+
+fn prepared(text: &str, l: &Layout) -> Prepared {
+    filetext::prepare("/w/a.rs", text, l, &|| false)
+}
+
+/// What the cache charges is what its views hold.
+fn books(c: &ViewCache) {
+    assert_eq!(c.held(), c.keys().iter().map(|k| c.bytes_of(*k).unwrap()).sum::<usize>());
+    assert!(c.held() <= c.cap);
+}
+
+#[test]
+fn a_view_is_reserved_built_once_and_shared() {
+    let mut c = ViewCache::with_cap(1 << 20);
+    let text = "a\nb\nc";
+    let mut built = 0;
+    let a = c.layout(key(1), Layout::estimate(text.len()), || {
+        built += 1;
+        Layout::whole(text)
+    });
+    let b = c.layout(key(1), Layout::estimate(text.len()), || {
+        built += 1;
+        Layout::whole(text)
+    });
+    assert_eq!(built, 1, "one version, one layout, whatever shows it");
+    assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
+    assert_eq!(c.len(), 1);
+    // Raw is another view of the same source.
+    assert!(c.layout(ViewKey { raw: true, ..key(1) }, 64, || Layout::whole(text)).is_some());
+    assert_eq!(c.len(), 2);
+    books(&c);
+    assert!(c.peak() >= c.held());
+    assert_eq!(ViewCache::default().cap, FILE_VIEW_STATE_BYTES);
+}
+
+#[test]
+fn off_screen_views_go_first_least_recently_used() {
+    let text = "x\n".repeat(64 * 100);
+    let one = std::mem::size_of::<Entry>() + Layout::estimate(text.len());
+    let mut c = ViewCache::with_cap(4 * one);
+    for n in 1..=3 {
+        c.layout(key(n), Layout::estimate(text.len()), || Layout::whole(&text)).unwrap();
+    }
+    // Room for three views and not a fourth's reservation.
+    c.cap = c.held() + one - 1;
+    c.layout(key(1), 0, || unreachable!());
+    c.set_shown(HashSet::from([key(2)]));
+    // Room for a fourth: 3 is off screen and least recently used.
+    c.layout(key(4), Layout::estimate(text.len()), || Layout::whole(&text)).unwrap();
+    assert_eq!(c.keys(), [key(1), key(2), key(4)]);
+    books(&c);
+    // On screen, all of them, and none highlighted: refused, none evicted.
+    c.set_shown(HashSet::from([key(1), key(2), key(4)]));
+    assert!(c.layout(key(5), Layout::estimate(text.len()), || Layout::whole(&text)).is_none());
+    assert_eq!((c.keys(), c.refused), (vec![key(1), key(2), key(4)], 1));
+    books(&c);
+}
+
+#[test]
+fn highlighting_is_kept_until_room_downgrades_it_on_screen_too() {
+    let text = rust(600);
+    let l = Layout::whole(&text);
+    let p = prepared(&text, &l);
+    let lay = std::mem::size_of::<Entry>() + l.bytes();
+    // Room for two layouts and one preparation.
+    let mut c = ViewCache::with_cap(2 * lay + p.bytes() + 64);
+    for n in [1, 2] {
+        c.layout(key(n), l.bytes(), || l.clone()).unwrap();
+    }
+    c.set_shown(HashSet::from([key(1), key(2)]));
+    // A preparation not asked for is dropped.
+    assert!(!c.ready(key(1), p.clone()));
+    assert!(c.pend(key(1), p.bytes()));
+    assert!(matches!(c.hl(key(1)), Some(Hl::Pending)));
+    assert_eq!(c.bytes_of(key(1)), Some(lay + p.bytes()), "its estimate reserved while it runs");
+    books(&c);
+    assert!(c.ready(key(1), p.clone()));
+    assert!(matches!(c.hl(key(1)), Some(Hl::Ready(_))));
+    books(&c);
+    // The second's preparation: room from the first's, on screen or not.
+    assert!(c.pend(key(2), p.bytes()));
+    assert!(c.ready(key(2), p.clone()));
+    assert!(matches!(c.hl(key(1)), Some(Hl::Plain)), "downgraded: plain");
+    assert!(matches!(c.hl(key(2)), Some(Hl::Ready(_))));
+    books(&c);
+    // A late landing for a view let go of: dropped.
+    c.retain(|k| *k != key(2));
+    assert!(!c.ready(key(2), p.clone()));
+    assert_eq!(c.keys(), [key(1)]);
+    books(&c);
+    // A preparation with no language: plain, nothing held.
+    c.layout(key(3), l.bytes(), || l.clone()).unwrap();
+    assert!(c.pend(key(3), 64));
+    let none = filetext::prepare("/w/a.txt", &text, &l, &|| false);
+    assert!(c.ready(key(3), none));
+    assert!(matches!(c.hl(key(3)), Some(Hl::Plain)));
+    assert!(!c.pend(key(3), 64));
+    assert!(matches!(c.hl(key(3)), Some(Hl::Plain)), "asked again only once let go");
+    books(&c);
+}
+
+/// A job's tones of the rows around those on screen: held as the view's
+/// window (charged), replaced by the next (its room the old one's); a
+/// late job's (from a preparation the view no longer has, or for a view
+/// let go of) dropped.
+#[test]
+fn a_window_of_tones_is_held_until_the_next_lands() {
+    let text = rust(2000);
+    let l = Layout::whole(&text);
+    let lay = std::mem::size_of::<Entry>() + l.bytes();
+    let mut c = ViewCache::with_cap(8 << 20);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.prepared(key(1)).is_none() && c.window(key(1)).is_none(), "not prepared: no tones");
+    assert!(c.pend(key(1), 1 << 20));
+    c.ready(key(1), prepared(&text, &l));
+    let p = c.prepared(key(1)).unwrap();
+    let make = |want: Range<usize>| filetext::highlight(&p, &l, &text, want);
+    let want = filetext::margin(0..40, l.rows());
+    assert_eq!(want, 0..240);
+    let tones = make(want.clone());
+    let first = tones_bytes(&tones);
+    assert!(c.store_tones(key(1), &p, want, tones));
+    let (r, t) = c.window(key(1)).unwrap();
+    assert_eq!((r.clone(), t.len()), (0..240, 240));
+    assert_eq!(t[0].first().map(|x| x.1), Some(crate::filetext::Tone::Keyword));
+    assert_eq!(c.bytes_of(key(1)), Some(lay + p.bytes() + first));
+    assert!(covers(&r, &(150..190)) && covers(&r, &(0..240)) && !covers(&r, &(230..270)) && !covers(&(10..240), &(0..5)));
+    books(&c);
+    // Past it: the next window, its room the old one's.
+    let next = filetext::margin(230..270, l.rows());
+    assert_eq!(next, 30..470);
+    let tones = make(next.clone());
+    let second = tones_bytes(&tones);
+    assert!(c.store_tones(key(1), &p, next, tones));
+    assert_eq!(c.window(key(1)).unwrap().0, 30..470);
+    assert_eq!(c.bytes_of(key(1)), Some(lay + p.bytes() + second));
+    books(&c);
+    // From a preparation it no longer has, or for a view let go of: dropped.
+    let other = Arc::new(prepared(&text, &l));
+    assert!(!c.store_tones(key(1), &other, 0..10, make(0..10)));
+    assert_eq!(c.window(key(1)).unwrap().0, 30..470);
+    assert!(Arc::ptr_eq(&c.held_layout(key(1)).unwrap(), &c.layout(key(1), 0, || unreachable!()).unwrap()));
+    c.retain(|_| false);
+    assert!(!c.store_tones(key(1), &p, 0..10, make(0..10)));
+    assert!(c.held_layout(key(1)).is_none());
+    assert_eq!(c.held(), 0);
+}
+
+/// Tones with no room but what their own view's highlighting holds (or
+/// not even then): refused, the view plain (no job asks again), nothing
+/// charged.
+#[test]
+fn tones_with_no_room_are_refused_and_the_view_is_plain() {
+    let text = rust(600);
+    let l = Layout::whole(&text);
+    let lay = std::mem::size_of::<Entry>() + l.bytes();
+    let pb = prepared(&text, &l).bytes();
+    for rows in [0..10, 0..240] {
+        let mut c = ViewCache::with_cap(lay + pb + 64);
+        c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+        c.set_shown(HashSet::from([key(1)]));
+        assert!(c.pend(key(1), pb));
+        assert!(c.ready(key(1), prepared(&text, &l)));
+        let p = c.prepared(key(1)).unwrap();
+        let tones = filetext::highlight(&p, &l, &text, rows.clone());
+        let tb = tones_bytes(&tones);
+        assert!(tb > 64 && (tb <= pb + 64) == (rows.end == 10), "{rows:?}: {tb} B of {pb}");
+        assert!(!c.store_tones(key(1), &p, rows.clone(), tones));
+        assert!(matches!(c.hl(key(1)), Some(Hl::Plain)));
+        assert_eq!((c.held(), c.refused, c.window(key(1)).is_none()), (lay, 1, true), "{rows:?}");
+        books(&c);
+    }
+}
+
+/// Room for a view's tones is made from the others' highlighting first,
+/// its own last.
+#[test]
+fn room_for_tones_is_made_from_the_others_first() {
+    let text = rust(600);
+    let l = Layout::whole(&text);
+    let lay = std::mem::size_of::<Entry>() + l.bytes();
+    let p0 = prepared(&text, &l);
+    let (pb, tb) = (p0.bytes(), tones_bytes(&filetext::highlight(&p0, &l, &text, 0..240)));
+    // Room for the tones only once the other's highlighting goes.
+    let mut c = ViewCache::with_cap(2 * lay + 2 * pb + tb - 1);
+    for n in [1, 2] {
+        c.layout(key(n), l.bytes(), || l.clone()).unwrap();
+    }
+    c.set_shown(HashSet::from([key(1), key(2)]));
+    for n in [2, 1] {
+        assert!(c.pend(key(n), pb));
+        assert!(c.ready(key(n), prepared(&text, &l)));
+    }
+    let p = c.prepared(key(1)).unwrap();
+    let tones = filetext::highlight(&p, &l, &text, 0..240);
+    assert!(c.store_tones(key(1), &p, 0..240, tones));
+    assert!(matches!(c.hl(key(2)), Some(Hl::Plain)), "the other's let go");
+    assert!(matches!(c.hl(key(1)), Some(Hl::Ready(_))) && c.window(key(1)).is_some());
+    books(&c);
+}
+
+/// A preparation landing with no room for it: refused, plain, its
+/// reservation given back.
+#[test]
+fn a_preparation_landing_with_no_room_is_refused() {
+    let text = rust(600);
+    let l = Layout::whole(&text);
+    let lay = std::mem::size_of::<Entry>() + l.bytes();
+    let mut c = ViewCache::with_cap(lay + 100);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    c.set_shown(HashSet::from([key(1)]));
+    assert!(c.pend(key(1), 100));
+    assert_eq!(c.held(), lay + 100);
+    assert!(c.ready(key(1), prepared(&text, &l)));
+    assert!(matches!(c.hl(key(1)), Some(Hl::Plain)));
+    assert_eq!((c.held(), c.refused), (lay, 1));
+    // A view plain while its job was pending: its reservation given back.
+    c.layout(key(2), 0, || Layout::whole("")).unwrap();
+    let mut c = ViewCache::with_cap(1 << 20);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.pend(key(1), 1000));
+    c.plain(key(1));
+    assert_eq!(c.bytes_of(key(1)), Some(lay), "given back");
+    books(&c);
+}
+
+/// What a window's tones hold is what [`tones_bytes`] says (the heap's
+/// own count).
+#[test]
+fn tones_hold_what_they_are_charged() {
+    crate::heap::mine();
+    // Perl's grammar (no other test's: its regexes' caches this thread's
+    // alone).
+    let text = rust(600);
+    let l = Layout::whole(&text);
+    let p = filetext::prepare("/w/a.pl", &text, &l, &|| false);
+    for want in [0..0, 0..1, 0..240, 100..600] {
+        let before = crate::heap::here();
+        let tones = filetext::highlight(&p, &l, &text, want.clone());
+        let held = (crate::heap::here() - before) as usize;
+        assert_eq!(tones_bytes(&tones), std::mem::size_of_val(&tones) + held, "{want:?}");
+    }
+}
+
+/// Views highlighted in more than [`LANGUAGES_HELD`] languages: the
+/// least recently used off screen of another language goes plain (its
+/// grammar with it); on screen, none.
+#[test]
+fn views_of_more_languages_than_held_go_plain_off_screen() {
+    let files = [
+        ("/w/a.hs", "main = print 1 -- c\n"),
+        ("/w/a.erl", "-module(a). % c\n"),
+        ("/w/a.lua", "local a = 1 -- c\n"),
+        ("/w/a.clj", "(def a 1) ; c\n"),
+        ("/w/b.hs", "f x = x -- c\n"),
+    ];
+    let mut c = ViewCache::with_cap(64 << 20);
+    let lang = |c: &ViewCache, n: u64| c.prepared(key(n)).and_then(|p| p.language().map(str::to_string));
+    let add = |c: &mut ViewCache, n: u64| {
+        let (path, line) = files[n as usize];
+        let text = line.repeat(3);
+        let l = Layout::whole(&text);
+        c.layout(key(n), l.bytes(), || l.clone()).unwrap();
+        assert!(c.pend(key(n), 1 << 20));
+        assert!(c.ready(key(n), filetext::prepare(path, &text, &l, &|| false)));
+    };
+    for n in 0..3 {
+        add(&mut c, n);
+    }
+    assert_eq!((0..3).filter_map(|n| lang(&c, n)).count(), 3);
+    assert!(filetext::grammar_held("Haskell"));
+    // A fourth language: the oldest off screen (Haskell's) goes, and its grammar.
+    add(&mut c, 3);
+    assert!(matches!(c.hl(key(0)), Some(Hl::Plain)));
+    assert_eq!((1..4).filter_map(|n| lang(&c, n)).count(), 3);
+    assert!(!filetext::grammar_held("Haskell"), "its last view went: so did its grammar");
+    // On screen, none goes: four held.
+    c.set_shown(HashSet::from([key(1), key(2), key(3)]));
+    add(&mut c, 4);
+    assert_eq!((1..5).filter_map(|n| lang(&c, n)).count(), 4, "on screen: kept");
+    books(&c);
+    // Of the language landing: never one that goes.
+    let mut c = ViewCache::with_cap(64 << 20);
+    for n in [1, 2, 3] {
+        add(&mut c, n);
+    }
+    c.set_shown(HashSet::from([key(1), key(2), key(3)]));
+    add(&mut c, 0);
+    add(&mut c, 4);
+    assert!(matches!((c.hl(key(0)), c.hl(key(4))), (Some(Hl::Ready(_)), Some(Hl::Ready(_)))), "Haskell's, as the one landing: kept");
+    books(&c);
+}
+
+/// §7.1's gate: nine panes of an 8 MiB newline-dense file share one
+/// view, within [`FILE_VIEW_STATE_BYTES`] (the index: 512 KiB).
+#[test]
+fn nine_panes_of_an_8_mib_newline_file_hold_one_view_within_the_cap() {
+    let text = "\n".repeat(8 << 20);
+    let mut c = ViewCache::default();
+    let mut built = 0;
+    for _pane in 0..9 {
+        c.layout(key(1), Layout::estimate(text.len()), || {
+            built += 1;
+            Layout::whole(&text)
+        })
+        .unwrap();
+    }
+    c.set_shown(HashSet::from([key(1)]));
+    eprintln!("VIEWSTATE nine panes of 8 MiB of newlines: {} B held, {} B at peak (cap {})", c.held(), c.peak(), FILE_VIEW_STATE_BYTES);
+    assert_eq!(built, 1);
+    assert!(c.peak() <= (512 << 10) + 4096, "{}", c.peak());
+    books(&c);
+}
+
+/// §9.1: a preparation's estimate is reserved before its job is queued;
+/// with no room for it (nothing to evict or downgrade), it's refused and
+/// the view is plain: nothing queued, nothing reserved.
+#[test]
+fn a_preparation_with_no_room_is_refused_before_it_runs() {
+    let text = rust(300);
+    let l = Layout::whole(&text);
+    let lay = std::mem::size_of::<Entry>() + l.bytes();
+    let mut c = ViewCache::with_cap(lay + 100);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    c.set_shown(HashSet::from([key(1)]));
+    assert!(!c.pend(key(1), 101), "no room");
+    assert!(matches!(c.hl(key(1)), Some(Hl::Plain)));
+    assert_eq!((c.held(), c.refused), (lay, 1), "nothing reserved");
+    assert!(!c.ready(key(1), prepared(&text, &l)), "a late landing: dropped");
+    books(&c);
+    // Room for it: reserved, then settled to what it holds.
+    let mut c = ViewCache::with_cap(8 << 20);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    let est = Prepared::estimate(l.lines(), l.run_count());
+    assert!(c.pend(key(1), est));
+    assert_eq!(c.held(), lay + est);
+    let p = prepared(&text, &l);
+    let bytes = p.bytes();
+    assert!(bytes <= est, "the estimate is never below it");
+    assert!(c.ready(key(1), p));
+    assert_eq!(c.held(), lay + bytes);
+    books(&c);
+}
+
+/// A row's tones are its window's, by its place in the window; a row
+/// outside it has none (drawn plain until the next window lands).
+#[test]
+fn a_rows_tones_are_its_windows() {
+    let t = |n: usize| vec![(0..n, crate::filetext::Tone::Keyword)];
+    let window: (Range<usize>, Tones) = (100..103, Arc::new(vec![t(1), t(2), t(3)]));
+    assert_eq!(row_tones(Some(&window), 100), &t(1)[..]);
+    assert_eq!(row_tones(Some(&window), 102), &t(3)[..]);
+    assert!(row_tones(Some(&window), 99).is_empty() && row_tones(Some(&window), 103).is_empty() && row_tones(None, 100).is_empty());
+}
