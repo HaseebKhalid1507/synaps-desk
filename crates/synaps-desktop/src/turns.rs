@@ -2360,7 +2360,6 @@ impl AppView {
                     .id(("tool-file-link", id))
                     .cursor_pointer()
                     .hover(|d| d.underline())
-                    .debug_selector(move || format!("tool-file-link {id}"))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;

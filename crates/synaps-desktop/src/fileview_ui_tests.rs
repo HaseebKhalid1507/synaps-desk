@@ -118,7 +118,7 @@ fn a_click_on_a_rows_path_opens_the_file_tab_and_the_row_still_folds(cx: &mut Te
     let id = row(cx, &view, WRITE);
     let chose = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panes.cur.toggled.chose(id));
     let before = chose(cx);
-    press(cx, w, &format!("tool-file-link {id}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {id}"), MouseButton::Left, Modifiers::default());
     assert_eq!(files(cx, &view), [(path("crates/relay/tests/refresh_race.rs"), false)]);
     assert_eq!(view.read_with(cx, |v, _| v.model.tabs.view()), Some(Kind::File), "on screen");
     assert_eq!(view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.label.clone())).as_deref(), Some("refresh_race.rs"));
@@ -148,15 +148,15 @@ fn a_click_on_a_rows_path_opens_the_file_tab_and_the_row_still_folds(cx: &mut Te
 fn middle_and_ctrl_clicks_open_tabs_of_their_own(cx: &mut TestAppContext) {
     let (w, view, _e) = demo(cx);
     let (read, edit, write) = (row(cx, &view, READ), row(cx, &view, EDIT), row(cx, &view, WRITE));
-    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
     back(cx, w, &view);
-    press(cx, w, &format!("tool-file-link {edit}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {edit}"), MouseButton::Left, Modifiers::default());
     assert_eq!(files(cx, &view), [(path("crates/relay/src/session.rs"), false)], "the same tab, another file");
     back(cx, w, &view);
-    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Middle, Modifiers::default());
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Middle, Modifiers::default());
     back(cx, w, &view);
     let ctrl = cx.update(|cx| Modifiers::secondary_key(cx));
-    press(cx, w, &format!("tool-file-link {read}"), MouseButton::Left, ctrl);
+    press(cx, w, &format!("tool-target {read}"), MouseButton::Left, ctrl);
     assert_eq!(
         files(cx, &view),
         [
@@ -167,7 +167,7 @@ fn middle_and_ctrl_clicks_open_tabs_of_their_own(cx: &mut TestAppContext) {
     );
     assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/src/token_store.rs")));
     back(cx, w, &view);
-    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Middle, Modifiers::default());
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Middle, Modifiers::default());
     assert_eq!(files(cx, &view).len(), 3, "its own tab, focused");
     assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/tests/refresh_race.rs")));
     // Never saved, never reopened: closed, they're gone.
@@ -192,7 +192,7 @@ fn middle_and_ctrl_clicks_open_tabs_of_their_own(cx: &mut TestAppContext) {
 fn a_reads_lines_have_their_numbers_and_gaps_and_copy_whole(cx: &mut TestAppContext) {
     let (w, view, _e) = demo(cx);
     let read = row(cx, &view, READ);
-    press(cx, w, &format!("tool-file-link {read}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {read}"), MouseButton::Left, Modifiers::default());
     for sel in ["file-gap 1", "file-line 41", "file-line 50", "file-gap 51"] {
         assert!(bounds(cx, w, sel.into()).is_some(), "{sel} drawn");
     }
@@ -227,7 +227,7 @@ fn a_reads_lines_have_their_numbers_and_gaps_and_copy_whole(cx: &mut TestAppCont
 fn a_file_only_edited_says_what_the_wire_has(cx: &mut TestAppContext) {
     let (w, view, _e) = demo(cx);
     let edit = row(cx, &view, EDIT);
-    press(cx, w, &format!("tool-file-link {edit}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {edit}"), MouseButton::Left, Modifiers::default());
     assert!(bounds(cx, w, "file-note 0".into()).is_some(), "its line");
     assert!(bounds(cx, w, "file-line 1".into()).is_none(), "no lines");
     assert!(bounds(cx, w, "file-mode Raw".into()).is_none(), "nothing raw to show");
@@ -261,7 +261,7 @@ fn the_files_rows_open_their_files(cx: &mut TestAppContext) {
 fn a_file_tab_is_highlighted_once_then_nothing_runs(cx: &mut TestAppContext) {
     let (w, view, _e) = demo(cx);
     let write = row(cx, &view, WRITE);
-    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
     highlighted(cx, w, &view);
     let (tab, _) = shown(cx, &view).unwrap();
     let state = |cx: &mut TestAppContext| {
@@ -298,7 +298,7 @@ fn a_file_tab_splits_and_drags_between_panes(cx: &mut TestAppContext) {
     let (w, view, _e) = demo(cx);
     view.update(cx, |v, _| v.app_settings.split = true);
     let write = row(cx, &view, WRITE);
-    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
     let _ = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.move_tab_to_new_pane(window, cx)));
     cx.run_until_parked();
     play(cx, w, &view);
@@ -314,7 +314,7 @@ fn a_file_tab_splits_and_drags_between_panes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     settle(cx, w, 8);
     let read = row(cx, &view, READ);
-    press(cx, w, &format!("tool-file-link {read}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {read}"), MouseButton::Left, Modifiers::default());
     let (moving, _) = shown(cx, &view).unwrap();
     // Its tab in place (a new tab grows into the strip).
     play(cx, w, &view);
@@ -370,13 +370,13 @@ fn panes_on_one_version_share_its_view_with_their_own_modes(cx: &mut TestAppCont
     let (w, view, _e) = demo(cx);
     split(cx, w, &view, 0.5);
     let write = row(cx, &view, WRITE);
-    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
     press(cx, w, "file-mode Raw", MouseButton::Left, Modifiers::default());
     view.update(cx, |v, cx| v.focus_nth(0, cx));
     cx.run_until_parked();
     settle(cx, w, 8);
     let write = row(cx, &view, WRITE);
-    press(cx, w, &format!("tool-file-link {write}"), MouseButton::Left, Modifiers::default());
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
     highlighted(cx, w, &view);
     let modes = view.read_with(cx, |v, _| {
         let cur = v.panes.cur.id;
