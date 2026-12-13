@@ -428,3 +428,29 @@ fn evictions_follow_the_order_views_were_last_used() {
     }
     books(&c);
 }
+
+/// R178-10: a preparation that declined its version (a line too long):
+/// plain, too complex (its caption says so), never no room; a version
+/// plain by what it is (no language) is neither; one highlighted, neither.
+#[test]
+fn a_declined_preparation_is_plain_and_too_complex() {
+    let mut c = ViewCache::with_cap(8 << 20);
+    let cases = [
+        ("/w/a.rs", format!("// {}\n", "x".repeat(filetext::HL_LINE_MAX)), true),
+        ("/w/a.txt", "plain\n".to_string(), false),
+        ("/w/a.rs", "fn a() {}\n".to_string(), false),
+    ];
+    for (n, (path, text, declined)) in cases.into_iter().enumerate() {
+        let k = key(n as u64 + 1);
+        let l = Layout::whole(&text);
+        c.layout(k, Layout::estimate(text.len()), || l.clone()).unwrap();
+        let p = filetext::prepare(path, &text, &l, &|| false);
+        assert_eq!(p.declined(), declined, "{path}");
+        assert!(c.pend(k, Prepared::estimate(l.lines(), l.run_count())));
+        assert!(c.ready(k, p));
+        assert_eq!((c.too_complex(k), c.no_room(k)), (declined, false), "{path}");
+        assert_eq!(matches!(c.hl(k), Some(Hl::Plain)), n < 2, "{path}");
+        books(&c);
+    }
+    assert!(!c.too_complex(key(9)), "none held");
+}
