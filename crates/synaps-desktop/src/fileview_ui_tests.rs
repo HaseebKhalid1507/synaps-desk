@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use serde_json::json;
 
-use super::answer_tests::play;
+use super::answer_tests::{land, play};
 use super::images_ui_tests::{bounds, open, split};
 use super::{open_at, settle};
 use crate::app::AppView;
@@ -607,4 +607,147 @@ fn nine_real_panes_of_one_version_hold_one_view_and_settle(cx: &mut TestAppConte
     assert_eq!((views, started2), (1, started), "one view of it, no job (plain)");
     assert!(held <= crate::viewcache::FILE_VIEW_STATE_BYTES, "{held}");
     eprintln!("NINE-PANES 8 MiB newline-dense: one view, {held} B held in all");
+}
+
+/// R178-06: a path is the wire's: its tab's title and its caption drop
+/// its bidi marks and controls (one line), its key and Copy path keep it
+/// as it came.
+#[gpui_kit::test]
+fn a_hostile_paths_title_and_caption_are_one_safe_line(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let name = "crates/relay/src/report\u{202E}txt.exe\nfake\u{7}.rs";
+    let raw = wrote(cx, &view, name, "evil1", "x\n");
+    view.update(cx, |v, cx| assert!(v.open_file(SID, &raw, false, None, cx)));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let (label, shown_label, kept) = view.read_with(cx, |v, _| {
+        let t = v.model.tabs.visible().unwrap();
+        (t.label.clone(), v.tab_label(t).0.to_string(), t.file.as_ref().unwrap().raw.to_string())
+    });
+    assert_eq!(label, "reporttxt.exe fake.rs");
+    assert_eq!(shown_label, label);
+    assert_eq!(kept, raw, "what it is: as it came");
+    assert!(bounds(cx, w, "file-caption".into()).is_some());
+    assert_eq!(crate::fileview::shown("/w/a\u{202E}b/"), "/w/ab/");
+}
+
+/// R178-07 (Shady's repro): a line of 200 x's has more bytes than one of
+/// 100 tabs and `END`, but the tabs' is drawn four times as wide: the view
+/// scrolls across all of it (its row holds its text, to the end).
+#[gpui_kit::test]
+fn a_view_scrolls_across_its_widest_row_as_drawn(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let text = format!("{}\n{}END\n", "x".repeat(200), "\t".repeat(100));
+    let raw = wrote(cx, &view, "crates/relay/src/tabs.txt", "tabs1", &text);
+    view.update(cx, |v, cx| assert!(v.open_file(SID, &raw, false, None, cx)));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    // How far its rows scroll across: to each line's end, not short of it.
+    let (tab, _) = shown(cx, &view).unwrap();
+    let list = bounds(cx, w, format!("file-rows {tab}")).unwrap();
+    let across = view.read_with(cx, |v, _| v.file_scroll_max(tab)).unwrap().x;
+    for n in [1, 2] {
+        let text = bounds(cx, w, format!("file-text {n}")).unwrap();
+        assert!(
+            text.right() <= list.right() + across + px(0.5),
+            "line {n}: its text ends at {:?}, the rows scroll to {:?}",
+            text.right(),
+            list.right() + across
+        );
+    }
+    let (one, two) = (bounds(cx, w, "file-text 1".into()).unwrap(), bounds(cx, w, "file-text 2".into()).unwrap());
+    assert!(two.size.width > one.size.width * 1.9, "the tabs' line is the wide one: {one:?} {two:?}");
+}
+
+/// R178-08: two reads of one long file at different lines (then a write
+/// of all of it, the version shown): a click on the first's path opens
+/// the file tab at its line; back in the session, a click on the second's
+/// takes the same tab to its line.
+#[gpui_kit::test]
+fn a_second_reads_path_takes_the_tab_to_its_lines(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = path("crates/relay/src/long.rs");
+    let all: String = (1..=3000).map(|i| format!("let v{i} = {i};\n")).collect();
+    let read = |id: &str, from: u64| {
+        let body: String = (from..from + 10).map(|i| format!("{i}\tlet v{i} = {i};\n")).collect();
+        [
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "read", "input": {"path": raw, "offset": from - 1, "limit": 10}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": format!("{body}\n... (2980 more lines)")}]}),
+        ]
+    };
+    let mut messages: Vec<serde_json::Value> = read("toolu_r1", 101).into_iter().chain(read("toolu_r2", 2001)).collect();
+    messages.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_w9", "name": "write", "input": {"path": raw, "content": all}}]}));
+    messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_w9", "content": "ok"}]}));
+    land(cx, w, &view, messages);
+    // The new rows in place (they grow in).
+    play(cx, w, &view);
+    let first = row(cx, &view, "toolu_r1");
+    press(cx, w, &format!("tool-target {first}"), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let (tab, _) = shown(cx, &view).unwrap();
+    assert!(
+        bounds(cx, w, "file-line 101".into()).is_some() && bounds(cx, w, "file-line 2001".into()).is_none(),
+        "at the first read's lines"
+    );
+    back(cx, w, &view);
+    let second = row(cx, &view, "toolu_r2");
+    press(cx, w, &format!("tool-target {second}"), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(shown(cx, &view).map(|s| s.0), Some(tab), "the same tab");
+    assert!(bounds(cx, w, "file-line 2001".into()).is_some(), "at the second read's lines");
+}
+
+/// R178-05 (§5): a tool row's path, dragged to a pane's edge, opens its
+/// file in a new pane there; so do a FILES row (a write's) and a shell's
+/// `$` row; dropped on a pane's centre, a tab of its own there. A click
+/// on the path still opens it, the row still folds (D6).
+#[gpui_kit::test]
+fn a_rows_path_and_files_rows_drag_into_panes(cx: &mut TestAppContext) {
+    // Wide enough for the FILES panel beside three panes.
+    let (w, view, _e) = roomy(cx);
+    // The focused pane's right edge, or its bottom.
+    let edge = |cx: &mut TestAppContext, view: &Entity<AppView>, down: bool| {
+        let id = view.read_with(cx, |v, _| v.panes.focused.index());
+        let b = bounds(cx, w, format!("pane {id}")).or_else(|| bounds(cx, w, "pane-centre".into())).expect("the pane drawn");
+        if down { point(b.center().x, b.bottom() - px(10.)) } else { point(b.right() - px(10.), b.center().y) }
+    };
+    let session_pane = |cx: &mut TestAppContext| {
+        view.update(cx, |v, cx| v.focus_nth(0, cx));
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    };
+    // A write's path to the right edge: a second pane, its file there.
+    let write = row(cx, &view, WRITE);
+    let (from, to) = (at(cx, w, &format!("tool-target {write}")), edge(cx, &view, false));
+    drag(cx, w, from, to);
+    play(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 2, "split off");
+    assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/tests/refresh_race.rs")), "its file, in the new pane");
+    assert!(bounds(cx, w, "file-line 14".into()).is_some());
+    // In the session's pane, a FILES row (the edit's file) to its bottom
+    // edge: a third.
+    session_pane(cx);
+    let (from, to) = (at(cx, w, "files-row crates/relay/src/session.rs"), edge(cx, &view, true));
+    drag(cx, w, from, to);
+    play(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 3);
+    assert_eq!(shown(cx, &view).map(|s| s.1).as_deref(), Some("crates/relay/src/session.rs"), "as FILES spells it");
+    // A shell's row onto the session's pane's centre: a tab of its own
+    // there.
+    session_pane(cx);
+    let centre = view.read_with(cx, |v, _| v.panes.focused.index());
+    let to = bounds(cx, w, format!("pane {centre}")).unwrap().center();
+    let from = at(cx, w, "files-row crates/relay/src/lib.rs");
+    drag(cx, w, from, to);
+    play(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 3, "the centre: no new pane");
+    let own =
+        view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| Some((t.file.as_ref()?.raw.to_string(), t.file.as_ref()?.own))));
+    assert_eq!(own, Some(("crates/relay/src/lib.rs".to_string(), true)), "a tab of its own");
+    // Its drag on it, a click on the path still opens its file.
+    back(cx, w, &view);
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
+    assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/tests/refresh_race.rs")));
 }

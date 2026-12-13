@@ -2356,8 +2356,11 @@ impl AppView {
         let target = match link {
             Some(((path, anchor), session)) => {
                 let (path2, session2) = (path.clone(), session.clone());
+                // Dragged: to a pane's edge, a split with it (§5, R178-05).
+                let drag = self.split_on().then(|| self.file_drag(&session, &path, anchor, p)).flatten();
                 target
                     .id(("tool-file-link", id))
+                    .when_some(drag, |d, drag| d.on_drag(drag, crate::dnd::FileDrag::start(cx.weak_entity())))
                     .cursor_pointer()
                     .hover(|d| d.underline())
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {

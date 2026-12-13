@@ -59,6 +59,9 @@ pub(crate) enum GapWhy {
     NotSent,
     /// Outside the range the read asked for, or past where it stopped.
     NotRead,
+    /// Past where its result was cut (by the history, or the desk kept an
+    /// excerpt): read or not, it isn't known (R178-09).
+    NotKept,
 }
 
 /// Lines not in the text: `first..=last` (`last` unknown: to the end).
@@ -75,6 +78,7 @@ impl Gap {
         let what = match self.why {
             GapWhy::NotSent => "sent",
             GapWhy::NotRead => "read",
+            GapWhy::NotKept => "kept",
         };
         match self.last {
             Some(l) if l == self.first => format!("line {} wasn't {what}", grouped(self.first)),
@@ -107,7 +111,8 @@ struct Run {
     numbered: bool,
     /// The offset (from `bytes.start`) of every [`INDEX_STRIDE`]th line.
     index: Vec<u32>,
-    /// Its longest line (bytes, its number `N\t` too): `(bytes, k)`.
+    /// Its widest line as drawn (at least its columns, [`drawn_cols`]):
+    /// `(columns, k)`.
     widest: (usize, u64),
 }
 
@@ -118,9 +123,12 @@ impl Run {
         let body = text.get(bytes.clone()).unwrap_or("");
         let mut line = 0usize;
         let (mut from, mut widest) = (0usize, (0usize, 0u64));
+        // As drawn: after a read's number.
+        let cols = |l: &str| drawn_cols(if numbered { l.split_once('\t').map_or("", |(_, l)| l) } else { l });
         for (i, _) in body.match_indices('\n') {
-            if i - from > widest.0 {
-                widest = (i - from, line as u64);
+            let c = cols(&body[from..i]);
+            if c > widest.0 {
+                widest = (c, line as u64);
             }
             line += 1;
             from = i + 1;
@@ -132,8 +140,8 @@ impl Run {
             }
         }
         // The last line, with no newline after it.
-        if (line as u64) < count && body.len() - from > widest.0 {
-            widest = (body.len() - from, line as u64);
+        if (line as u64) < count && cols(&body[from..]) > widest.0 {
+            widest = (cols(&body[from..]), line as u64);
         }
         Run { first, count, bytes, numbered, index, widest }
     }
@@ -208,9 +216,11 @@ impl Layout {
         Layout::of(segs, false)
     }
 
-    /// A read's spans of `text` (its result), and its gaps: between its
-    /// head and tail, before a range, after it to the total if said (else,
-    /// if it stopped or was cut, to the end).
+    /// A read's spans of `text` (its result), and its gaps: before its
+    /// first, lines it didn't read (its range began later); between its
+    /// head and tail, lines it didn't send; after its last, lines it didn't
+    /// read to the total if said (else, if it stopped, to the end), or, its
+    /// result cut, lines not kept (read or not: not known).
     pub(crate) fn read(text: &str, lines: &ReadLines) -> Self {
         let body = |s: &synaps_client::transcript::reads::Span| text.get(s.bytes.clone()).unwrap_or("");
         if lines.spans.iter().any(|s| body(s).contains('\0')) {
@@ -220,17 +230,17 @@ impl Layout {
         let mut next = 1u64;
         for s in lines.spans.iter().filter(|s| s.count > 0) {
             if s.first > next {
-                let why = if lines.gap.is_some_and(|(a, _)| a == next) { GapWhy::NotSent } else { GapWhy::NotRead };
+                // A read is one range: a hole after a span is its middle.
+                let why = if segs.is_empty() { GapWhy::NotRead } else { GapWhy::NotSent };
                 segs.push(Seg::Gap(Gap { first: next, last: Some(s.first - 1), why }));
             }
             segs.push(Seg::Lines(Run::new(text, s.first, s.count, s.bytes.clone(), true)));
             next = s.last() + 1;
         }
+        let why = if lines.cut { GapWhy::NotKept } else { GapWhy::NotRead };
         match lines.total {
-            Some(t) if t >= next => segs.push(Seg::Gap(Gap { first: next, last: Some(t), why: GapWhy::NotRead })),
-            None if (lines.stopped || lines.cut) && next > 1 => {
-                segs.push(Seg::Gap(Gap { first: next, last: None, why: GapWhy::NotRead }));
-            }
+            Some(t) if t >= next => segs.push(Seg::Gap(Gap { first: next, last: Some(t), why })),
+            None if (lines.stopped || lines.cut) && next > 1 => segs.push(Seg::Gap(Gap { first: next, last: None, why })),
             _ => {}
         }
         Layout::of(segs, false)
@@ -252,18 +262,19 @@ impl Layout {
         }
     }
 
-    /// The row of its longest line (its bytes), else 0: what sets the
-    /// width a view scrolls across.
-    pub(crate) fn widest_row(&self) -> usize {
+    /// Its widest row as drawn, a line's or a gap's words (at least its
+    /// columns, [`drawn_cols`]), and that row (else 0): what sets the width
+    /// a view scrolls across (R178-07).
+    pub(crate) fn widest(&self) -> (usize, usize) {
         self.segs
             .iter()
             .zip(&self.starts)
-            .filter_map(|(s, &st)| match s {
-                Seg::Lines(r) => Some((r.widest.0, st + r.widest.1 as usize)),
-                Seg::Gap(_) => None,
+            .map(|(s, &st)| match s {
+                Seg::Lines(r) => (r.widest.0, st + r.widest.1 as usize),
+                Seg::Gap(g) => (drawn_cols(&g.words()), st),
             })
             .max_by_key(|&(w, row)| (w, std::cmp::Reverse(row)))
-            .map_or(0, |(_, row)| row)
+            .unwrap_or_default()
     }
 
     /// The row line `n` is drawn on, if it is.
@@ -375,6 +386,34 @@ fn visible(c: char) -> Option<String> {
 
 /// Columns a tab advances to.
 const TAB: usize = 4;
+
+/// At least the columns `line` is drawn in ([`styled`]): what it draws
+/// (its tabs to their stops, controls as their labels, at most
+/// [`LINE_DRAW_MAX`] chars, then `…+N`, N at most the bytes left), a column
+/// an ASCII char and two any other (a wide char, a fallback font's
+/// glyph). Never shaped: printable ASCII is a column a byte.
+pub(crate) fn drawn_cols(line: &str) -> usize {
+    let w = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
+    let more = |rest: usize| w("…+") + grouped(rest as u64).len();
+    if line.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        return line.len().min(LINE_DRAW_MAX) + if line.len() > LINE_DRAW_MAX { more(line.len() - LINE_DRAW_MAX) } else { 0 };
+    }
+    let (mut col, mut cols) = (0, 0);
+    for (n, (i, c)) in line.char_indices().enumerate() {
+        if n == LINE_DRAW_MAX {
+            return cols + more(line.len() - i);
+        }
+        if c == '\t' {
+            let n = TAB - col % TAB;
+            (col, cols) = (col + n, cols + n);
+        } else if let Some(v) = visible(c) {
+            (col, cols) = (col + v.chars().count(), cols + w(&v));
+        } else {
+            (col, cols) = (col + 1, cols + w(c.encode_utf8(&mut [0; 4])));
+        }
+    }
+    cols
+}
 
 /// `line` as drawn, its `tones` (byte ranges of `line`, in order) carried
 /// over: tabs to the next stop, controls and bidi marks visible, at most

@@ -93,6 +93,9 @@ pub(crate) enum Carry {
     Tab { tab: u64, from: PaneId, moves: bool },
     /// A rail row: it opens, never moves anything (split.md §2).
     Row { action: RowAction },
+    /// A file (a tool row's path, a FILES row): it opens, as a row does
+    /// (DESIGN §5, R178-05).
+    File { file: Box<crate::tabs::FileTab>, label: SharedString },
 }
 
 /// The window's drag and drop: the drag in flight, the drop under the
@@ -187,7 +190,48 @@ impl RailDrag {
     }
 }
 
+/// GPUI's drag value for a file (a tool row's path, a FILES row): the
+/// file, its tab's name, and the chip it draws ([`RailDrag`]'s).
+#[derive(Clone)]
+pub(crate) struct FileDrag {
+    pub file: crate::tabs::FileTab,
+    pub label: SharedString,
+    pub bg: Hsla,
+    pub fg: Hsla,
+    pub edge: Hsla,
+}
+
+impl FileDrag {
+    /// Its drag's constructor ([`RailDrag::start`]'s).
+    pub(crate) fn start(
+        me: gpui_kit::WeakEntity<AppView>,
+    ) -> impl Fn(&FileDrag, gpui_kit::Point<gpui_kit::Pixels>, &mut Window, &mut gpui_kit::App) -> gpui_kit::Entity<FileDrag> + 'static
+    {
+        move |d, _, _, cx| {
+            let _ = me.update(cx, |v, cx| v.drag_started(d.carry(), cx));
+            cx.new(|_| d.clone())
+        }
+    }
+
+    pub(crate) fn carry(&self) -> Carry {
+        Carry::File { file: Box::new(self.file.clone()), label: self.label.clone() }
+    }
+}
+
+impl Render for FileDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        chip(self.label.clone(), self.bg, self.fg, self.edge)
+    }
+}
+
 impl AppView {
+    /// A file's drag value: session `session`'s `raw` (as its calls spelled
+    /// it), at line `anchor`; none if its files aren't here.
+    pub(crate) fn file_drag(&self, session: &str, raw: &str, anchor: Option<u64>, p: &crate::theme::Palette) -> Option<FileDrag> {
+        let (file, label) = self.file_tab_for(session, raw, false, anchor)?;
+        Some(FileDrag { file, label: label.into(), bg: p.raised, fg: p.ink, edge: p.edge })
+    }
+
     /// A rail row's drag value.
     pub(crate) fn rail_drag(&self, row: &crate::rail::Row, p: &crate::theme::Palette) -> RailDrag {
         RailDrag { action: row.action.clone(), label: SharedString::from(row.title.to_string()), bg: p.raised, fg: p.ink, edge: p.edge }
@@ -196,21 +240,28 @@ impl AppView {
 
 impl Render for RailDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        chip(self.label.clone(), self.bg, self.fg, self.edge)
+    }
+}
+
+/// The chip a row's or a file's drag draws at the pointer (a tab's look).
+fn chip(label: SharedString, bg: Hsla, fg: Hsla, edge: Hsla) -> impl IntoElement {
+    {
         div()
             .h(px(crate::tabstrip::TAB_H - 6.))
             .max_w(px(crate::tabstrip::TAB_MAX))
             .px(px(12.))
             .flex()
             .items_center()
-            .bg(self.bg)
+            .bg(bg)
             .border_1()
-            .border_color(self.edge)
+            .border_color(edge)
             .text_px(crate::fonts::size::TITLE)
-            .text_color(self.fg)
+            .text_color(fg)
             .whitespace_nowrap()
             .overflow_hidden()
             .text_ellipsis()
-            .child(self.label.clone())
+            .child(label)
     }
 }
 
@@ -266,7 +317,7 @@ impl AppView {
                 let copies = strip.and_then(|s| s.iter().find(|t| t.id == *tab)).is_some_and(|t| t.kind.attaches());
                 (*moves, *from == pane, strip.map_or(0, |s| s.len()), copy && copies)
             }
-            Carry::Row { .. } => (true, false, 0, copy),
+            Carry::Row { .. } | Carry::File { .. } => (true, false, 0, copy),
         };
         if !moves {
             return (None, None);
@@ -468,6 +519,29 @@ impl AppView {
                 self.focus_composer(cx);
             }
             (Carry::Tab { moves: false, .. }, _) => {}
+            (Carry::File { file, label }, side) => {
+                // A tab of its own in that pane, or the file tab of a new
+                // one on that edge (it copies, as a row does).
+                let own = match side {
+                    None => {
+                        self.focus_pane(pane, KeysTo::Pane, cx);
+                        true
+                    }
+                    Some(side) => {
+                        if self.split_at(pane, Some(side), None, window, cx).is_none() {
+                            return;
+                        }
+                        self.panes.cur.hold_rows = self.panes.flight.is_some();
+                        false
+                    }
+                };
+                let file = crate::tabs::FileTab { own, ..*file };
+                if self.model.tabs.open_file(file, &label) {
+                    self.model.rail_gen += 1;
+                    self.reconcile(None);
+                }
+                self.focus_composer(cx);
+            }
         }
     }
 
@@ -555,6 +629,17 @@ impl AppView {
         cx.notify();
     }
 
+    /// A file dropped on a tab: it opens in that tab's pane, a tab of its
+    /// own (the centre's drop).
+    pub(crate) fn drop_file_on_tab(&mut self, d: &FileDrag, onto: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let to = self.pane_of_tab(onto);
+        self.dnd.end();
+        if let Some(to) = to.filter(|_| self.split_on()) {
+            self.drop_into(to, Zone::Center, d.carry(), false, window, cx);
+        }
+        cx.notify();
+    }
+
     /// A drag's start (its constructor): what it carries, the readout
     /// hover off (split/architecture.md §4.4).
     pub(crate) fn drag_started(&mut self, carry: Carry, cx: &mut Context<Self>) {
@@ -602,6 +687,10 @@ impl AppView {
                         }))
                         .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<RailDrag>, window, cx| {
                             let carry = Carry::Row { action: ev.drag(cx).action.clone() };
+                            this.drag_over(id, carry, ev.bounds, &ev.event, window, cx);
+                        }))
+                        .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<FileDrag>, window, cx| {
+                            let carry = ev.drag(cx).carry();
                             this.drag_over(id, carry, ev.bounds, &ev.event, window, cx);
                         }))
                         .into_any_element(),

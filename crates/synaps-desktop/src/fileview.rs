@@ -66,6 +66,14 @@ fn clock(at: &str) -> Option<String> {
     crate::times::Stamp::local(at).map(|s| s.hhmm.to_string())
 }
 
+/// `s` as one line of display text (the cards' sanitizer, §10: controls,
+/// bidi marks and other invisibles dropped, newlines and tabs spaces): a
+/// path is the wire's, never trusted to draw as it is (R178-06). What it
+/// is (its key, Copy path) stays as it came.
+pub(crate) fn shown(s: &str) -> String {
+    cards_spec::ui_sanitize(s, cards_spec::Lines::Single)
+}
+
 /// `path`'s folder (with its separator) and its name.
 fn split(path: &str) -> (&str, &str) {
     match path.rfind(['/', '\\']) {
@@ -85,9 +93,22 @@ struct Rows {
     size: f32,
     colors: [Hsla; 8],
     tab: u64,
+    /// The row the list measures its width from, and a ruler for it: at
+    /// least as wide as any row draws ([`Layout::widest`], R178-07).
+    ruler: (usize, SharedString),
 }
 
 impl Rows {
+    /// Row `ix`'s text; the measured row's with the ruler under it (no
+    /// height, not seen): the list scrolls across the widest row drawn.
+    fn ruled(&self, ix: usize, text: Div) -> AnyElement {
+        if ix != self.ruler.0 {
+            return text.into_any_element();
+        }
+        let ruler = div().h(px(0.)).overflow_hidden().text_color(gpui_kit::transparent_black()).child(self.ruler.1.clone());
+        v_flex().flex_none().child(text).child(ruler).into_any_element()
+    }
+
     fn row(&self, ix: usize, view: &WeakEntity<AppView>) -> AnyElement {
         let [fg, dim, sel_bg, kw, string, num, com, warn] = self.colors;
         let tone_ink = |t: Tone| match t {
@@ -128,14 +149,23 @@ impl Rows {
                             })
                             .child(n.to_string()),
                     )
-                    .child(div().flex_none().text_color(fg).child(StyledText::new(d.text).with_highlights(runs)))
+                    .child(
+                        self.ruled(
+                            ix,
+                            div()
+                                .flex_none()
+                                .text_color(fg)
+                                .debug_selector(move || format!("file-text {n}"))
+                                .child(StyledText::new(d.text).with_highlights(runs)),
+                        ),
+                    )
                     .into_any_element()
             }
             Some(Row::Gap(g)) => {
                 let first = g.first;
                 base.debug_selector(move || format!("file-gap {first}"))
                     .child(div().flex_none().w(px(self.gutter)).pr(px(12.)).flex().justify_end().text_color(dim).child("⋯"))
-                    .child(div().flex_none().text_color(dim).child(g.words()))
+                    .child(self.ruled(ix, div().flex_none().text_color(dim).child(g.words())))
                     .into_any_element()
             }
             None => base.into_any_element(),
@@ -148,17 +178,26 @@ impl AppView {
     /// tab, or (`own`) a tab of its own, at line `anchor`. `false`: its
     /// session's files aren't here (nothing of it was folded).
     pub(crate) fn open_file(&mut self, session: &str, raw: &str, own: bool, anchor: Option<u64>, cx: &mut Context<Self>) -> bool {
-        let of = &self.model.open_files;
-        let (Some(lineage), Some(cwd)) = (of.lineage(session), of.cwd(session)) else { return false };
-        let key = PathKey::new(&cwd, raw);
-        let label = split(raw).1.to_string();
-        let tab = FileTab { lineage, key, raw: raw.into(), mode: FileMode::Source, own, anchor, sel: None };
-        if self.model.tabs.open_file(tab, if label.is_empty() { raw } else { &label }) {
+        let Some((tab, label)) = self.file_tab_for(session, raw, own, anchor) else { return false };
+        if self.model.tabs.open_file(tab, &label) {
             self.model.rail_gen += 1;
             self.reconcile(None);
         }
         cx.notify();
         true
+    }
+
+    /// The file tab for `raw` (as session `session`'s calls spelled it),
+    /// and its title; none if its session's files aren't here.
+    pub(crate) fn file_tab_for(&self, session: &str, raw: &str, own: bool, anchor: Option<u64>) -> Option<(FileTab, String)> {
+        let of = &self.model.open_files;
+        let (lineage, cwd) = (of.lineage(session)?, of.cwd(session)?);
+        let key = PathKey::new(&cwd, raw);
+        let label = shown(match split(raw).1 {
+            "" => raw,
+            name => name,
+        });
+        Some((FileTab { lineage, key, raw: raw.into(), mode: FileMode::Source, own, anchor, sel: None }, label))
     }
 
     /// The session the focused pane shows its own calls of (not a
@@ -169,6 +208,12 @@ impl AppView {
             return None;
         }
         live.active.as_ref().map(|a| a.session_id.clone())
+    }
+
+    /// Tests: how far file tab `tab`'s rows scroll, across and down.
+    #[cfg(test)]
+    pub(crate) fn file_scroll_max(&self, tab: u64) -> Option<Point<Pixels>> {
+        self.file_views.scroll.get(&tab).map(|s| s.0.borrow().base_handle.max_offset())
     }
 
     /// File tab `tab`'s file, in whichever pane it is.
@@ -422,13 +467,13 @@ impl AppView {
         };
         let raw_ok = look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_)))
             || matches!(look.attempt, Some((_, Attempt::Unrecognized(Held::Kept(_) | Held::Excerpt(..)))));
-        let caption = self.file_caption(tab, &f, says, raw_ok, p, m, cx);
+        let caption = self.file_caption(tab, &f, shown(&says), raw_ok, p, m, cx);
         let cap_h = m.mono_line + 16.;
         let banners: Vec<AnyElement> = lines
             .into_iter()
             .enumerate()
             .map(|(k, l)| {
-                mono(l, m.meta, p.dim)
+                mono(shown(&l), m.meta, p.dim)
                     .px(px(16.))
                     .py(px(4.))
                     .w_full()
@@ -464,7 +509,7 @@ impl AppView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let (dir, name) = split(&f.raw);
-        let (dir, name) = (dir.to_string(), name.to_string());
+        let (dir, name) = (shown(dir), shown(name));
         let mode = |which: FileMode, words: &'static str| {
             let on = f.mode == which;
             let ink = if on { p.ink } else { p.dim };
@@ -594,6 +639,7 @@ impl AppView {
         if layout.binary {
             return mono(filetext::BINARY, m.meta, p.dim).px(px(16.)).py(px(8.)).into_any_element();
         }
+        let widest = layout.widest();
         let digits = layout.last_number().max(1).to_string().len().max(3) as f32;
         let gutter = (digits * m.mono * 0.62).ceil() + 24.;
         let r = Rows {
@@ -606,11 +652,12 @@ impl AppView {
             size: m.mono,
             colors: [p.code_fg, p.dim, p.sel, p.kw, p.string, p.num, p.com, p.warn],
             tab,
+            ruler: (widest.1, "0".repeat(widest.0).into()),
         };
         let view = cx.entity().downgrade();
         uniform_list(("file-rows", tab), rows, move |range, _, _| range.map(|ix| r.row(ix, &view)).collect::<Vec<_>>())
             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-            .with_width_from_item(Some(layout.widest_row()))
+            .with_width_from_item(Some(widest.1))
             .track_scroll(&scroll)
             .flex_1()
             .w(px(room.0))

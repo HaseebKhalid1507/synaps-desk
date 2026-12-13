@@ -39,19 +39,44 @@ fn a_whole_text_is_its_lines_from_one() {
     assert_eq!(styled("x\r", &[]).text, "x␍");
 }
 
-/// The row a view's width is measured from: the longest line's, the
-/// first of equals; a gap is never it.
+/// The row a view's width is measured from, and at least its columns:
+/// the widest as drawn (R178-07), not the longest in bytes: tabs to
+/// their stops, controls as labels, wide chars two, a long line its cut
+/// and `…+N`, a gap its words; the first of equals.
 #[test]
-fn the_widest_row_is_the_longest_lines() {
-    assert_eq!(Layout::whole("ab\nabcd\nabc\nabcd\n").widest_row(), 1);
-    assert_eq!(Layout::whole("a\nb\nlonger at the end").widest_row(), 2, "no newline after it");
-    assert_eq!(Layout::whole("").widest_row(), 0);
+fn the_widest_row_is_the_widest_drawn() {
+    assert_eq!(Layout::whole("ab\nabcd\nabc\nabcd\n").widest(), (4, 1));
+    assert_eq!(Layout::whole("a\nb\nlonger at the end").widest(), (17, 2), "no newline after it");
+    assert_eq!(Layout::whole("").widest(), (0, 0));
+    // Shady's: 200 x's, then 100 tabs and END (fewer bytes, 403 columns).
+    let text = format!("{}\n{}END\n", "x".repeat(200), "\t".repeat(100));
+    assert_eq!(Layout::whole(&text).widest(), (403, 1));
+    assert_eq!(styled(&format!("{}END", "\t".repeat(100)), &[]).text.chars().count(), 403);
+    // Controls as their labels; wide chars two; a tab from where it is.
+    assert_eq!(drawn_cols("a\u{202E}b"), 2 + 2 * 2 + 3);
+    assert_eq!(drawn_cols("\u{1}x"), 2 + 1);
+    assert_eq!(drawn_cols("日本\tx"), 4 + 2 + 1, "the tab at styled's column 2: two to its stop");
+    // Past the cap: what's drawn, then `…+N` (N at most the bytes left).
+    let long = "y".repeat(LINE_DRAW_MAX + 1234);
+    assert_eq!(drawn_cols(&long), LINE_DRAW_MAX + 2 + 1 + "1,234".len());
+    assert_eq!(styled(&long, &[]).text.chars().count(), LINE_DRAW_MAX + 2 + "1,234".len());
+    // Never under what's drawn, whatever it is.
+    for line in ["\t\u{7f}\u{85}x\u{200B}", "é\tü\u{FEFF}", &"\u{1}".repeat(LINE_DRAW_MAX + 3)] {
+        let d = styled(line, &[]);
+        let drawn: usize = d.text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+        assert!(drawn_cols(line) >= drawn, "{line:?}: {} < {drawn}", drawn_cols(line));
+    }
+    // A read's: after its number; a gap's words count too.
     let (head, h) = numbered(1, &["a"]);
-    let (tail, t) = numbered(9, &["the longest line"]);
+    let (tail, t) = numbered(9, &["the longest line of them all"]);
     let text = format!("{head}\n... [lines 2-8 not shown] ...\n{tail}");
     let t = Span { bytes: text.len() - tail.len()..text.len(), ..t };
     let lines = ReadLines { spans: vec![h, t], total: Some(9), gap: Some((2, 8)), stopped: false, cut: false };
-    assert_eq!(Layout::read(&text, &lines).widest_row(), 2, "after the gap's row");
+    assert_eq!(Layout::read(&text, &lines).widest(), (28, 2), "after the gap's row");
+    let lines = ReadLines { spans: vec![numbered(9, &["short"]).1], total: Some(1_000_000), gap: None, stopped: false, cut: false };
+    let (text, _) = numbered(9, &["short"]);
+    let l = Layout::read(&text, &lines);
+    assert_eq!(l.widest(), (drawn_cols("lines 10–1,000,000 weren't read"), 2), "a gap's words wider than its lines");
 }
 
 #[test]
@@ -104,6 +129,40 @@ fn a_range_has_what_it_didnt_read_around_it() {
     // No lines: no rows.
     let none = ReadLines { spans: Vec::new(), total: Some(0), gap: None, stopped: false, cut: false };
     assert_eq!(Layout::read("", &none).rows(), 0);
+}
+
+/// R178-09: a result cut (the history's legacy cut, or the desk's
+/// excerpt) says the lines past what's kept weren't kept, never that they
+/// weren't read; a hole between a head and a tail is always "not sent",
+/// whatever its trailer said; before a range, "not read".
+#[test]
+fn a_cut_result_says_not_kept_not_not_read() {
+    // A read that reached the end (9 lines), kept to its 4th line.
+    let all: Vec<String> = (1..=9).map(|n| format!("l{n}")).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let (text, s) = numbered(1, &all);
+    let mut lines = ReadLines { spans: vec![s], total: Some(9), gap: None, stopped: false, cut: false };
+    assert_eq!(Layout::read(&text, &lines).rows(), 9, "whole: no gap");
+    let at = text.match_indices('\n').nth(3).unwrap().0 + 3;
+    lines.clip(&text, at);
+    let l = Layout::read(&text, &lines);
+    let gap = Gap { first: 5, last: None, why: GapWhy::NotKept };
+    assert_eq!((l.rows(), l.row(&text, 4)), (5, Some(Row::Gap(gap))));
+    assert_eq!(gap.words(), "lines from 5 weren't kept");
+    // The legacy cut, its total said: to it, not kept.
+    let (text, s) = numbered(40, &["forty"]);
+    let cut = ReadLines { spans: vec![s.clone()], total: Some(90), gap: None, stopped: false, cut: true };
+    let l = Layout::read(&text, &cut);
+    assert_eq!(l.row(&text, 2), Some(Row::Gap(Gap { first: 41, last: Some(90), why: GapWhy::NotKept })));
+    assert_eq!(l.row(&text, 0), Some(Row::Gap(Gap { first: 1, last: Some(39), why: GapWhy::NotRead })), "before its range: not read");
+    // Stopped and cut: not kept (its trailer may be what was cut).
+    let both = ReadLines { spans: vec![s], total: None, gap: None, stopped: true, cut: true };
+    assert_eq!(Layout::read(&text, &both).row(&text, 2), Some(Row::Gap(Gap { first: 41, last: None, why: GapWhy::NotKept })));
+    // A head and a tail whose trailer named another hole: still not sent.
+    let (text, mut lines) = head_and_tail(&["a", "b"], 9, &["z"], 9);
+    lines.gap = Some((4, 8));
+    let l = Layout::read(&text, &lines);
+    assert_eq!(l.row(&text, 2), Some(Row::Gap(Gap { first: 3, last: Some(8), why: GapWhy::NotSent })));
 }
 
 /// Every row of a text of many lines is the line it says, wherever the
