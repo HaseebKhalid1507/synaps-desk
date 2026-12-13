@@ -308,7 +308,7 @@ impl Clock {
     }
 
     /// The root's port at a draw: the top bar's place `shown` or not.
-    /// Whether to draw the clock there.
+    /// Whether to draw the clock there (off, the bar keeps no place).
     fn seen(&mut self, shown: bool, cx: &mut Context<Self>) -> bool {
         if shown && !self.shown {
             // Back in sight: the time moved on while it was not.
@@ -320,7 +320,7 @@ impl Clock {
         } else {
             self.stop();
         }
-        shown && self.mode != Mode::Off
+        shown
     }
 
     /// The window shown or hidden: hidden, no timer; shown, the time now

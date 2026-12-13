@@ -255,8 +255,9 @@ fn a_hidden_window_runs_no_clock(cx: &mut TestAppContext) {
 }
 
 /// A window too narrow for it drops the clock (`fit_top`'s order) and
-/// its timer with it; wide again, the clock is back, the time read at
-/// once, ticking.
+/// its timer with it: while dropped it reads nothing, not even in the
+/// app's frames; wide again, the clock is back, the time read at once,
+/// ticking.
 #[gpui_kit::test]
 fn a_bar_too_narrow_drops_the_clock_and_its_timer(cx: &mut TestAppContext) {
     let (w, view, _events) = at_rest(cx, NARROW);
@@ -265,10 +266,14 @@ fn a_bar_too_narrow_drops_the_clock_and_its_timer(cx: &mut TestAppContext) {
     settle(cx, w, 8);
     assert!(bounds(cx, w, "top-clock").is_none(), "no room: no clock");
     assert!(!clock.read_with(cx, |c, _| c.ticking()), "dropped: no timer");
-    let m0 = meters(cx, &view, &clock);
+    let (m0, before) = (meters(cx, &view, &clock), text(cx, &clock));
     cx.executor().advance_clock(Duration::from_secs(5));
     cx.run_until_parked();
     assert_eq!(delta(m0, meters(cx, &view, &clock))[4], 0, "dropped: no wake");
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(delta(m0, meters(cx, &view, &clock))[1], 1, "an app frame");
+    assert_eq!(text(cx, &clock), before, "dropped: an app frame reads nothing");
     VisualTestContext::from_window(w, cx).simulate_resize(size(px(1440.), px(900.)));
     settle(cx, w, 8);
     assert!(bounds(cx, w, "top-clock").is_some(), "room again: the clock");
