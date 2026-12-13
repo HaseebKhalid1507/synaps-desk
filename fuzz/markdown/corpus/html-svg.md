@@ -1,0 +1,1 @@
+<svg><image href="file:///etc/passwd"/></svg>

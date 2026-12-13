@@ -71,6 +71,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # code blocks go with it.
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-onig"] }
 two-face = { version = "0.4.5", default-features = false, features = ["syntect-onig"] }
+# Markdown links, parsed before one is opened (`src/render_policy.rs`): only
+# `http(s)` opens, its host in ASCII in the tooltip. Already in the tree
+# through GPUI, the same version.
+url = "2.5"
+# The parser the kit renders with, the vendored copy (`[patch.crates-io]`,
+# D14): a source is parsed and its tree measured before the kit converts it
+# (`src/md_tree.rs`). Already in the tree through the kit, the same version.
+markdown = "1.0.0"
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the

@@ -109,6 +109,8 @@ mod images;
 mod lease;
 mod live;
 mod lock;
+mod md_prepass;
+mod md_tree;
 #[cfg(all(test, feature = "measure"))]
 mod measure;
 mod mem;
@@ -140,6 +142,7 @@ mod rail_workers_stills;
 mod recall;
 #[cfg(test)]
 mod receipt_tests;
+mod render_policy;
 mod revisions;
 mod scroll;
 mod scrollbar;
@@ -214,6 +217,13 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--b5-desk") {
         std::process::exit(b5_desk::main(std::env::args().skip(2)));
     }
+    // The desk's Markdown entry, headless (`scripts/md-survival.py`).
+    if std::env::args().nth(1).as_deref() == Some("--md-survival") {
+        std::process::exit(render_policy::survival_main(std::env::args().skip(2)));
+    }
+    // Markdown safe mode: a marker left by a parser panic makes Markdown
+    // plain text; the hook leaves one (file-viewer DESIGN §7.2).
+    render_policy::safe::init(render_policy::safe::default_dir());
     let t_main = Instant::now();
     diag::init(t_main);
     let exec_to_main_ms = mem::process_age_ms();
@@ -461,10 +471,18 @@ fn main() {
     let wishes = rail_wishes::Home::take(desires::path(), presentation::path());
     let wishes_home = wishes.clone();
     diag::mark("before_application");
+    // Markdown safe mode's launch sentinel: a launch that died before it ran
+    // clean (a stack overflow: no hook sees it) makes the next one safe. Not
+    // for a bench, which may end sooner by design.
+    if !bench && !diag_mode {
+        render_policy::safe::launch();
+    }
     // The assets: the stroked glyphs' sprites (`glyph::Sprites`).
     gpui_kit::application().with_assets(glyph::Sprites).run(move |cx| {
         diag::mark("app_run_callback");
         wishes_home.on_quit(cx);
+        // A clean quit is a clean run, however soon.
+        cx.on_app_quit(|_| async { render_policy::safe::ran_clean() }).detach();
         house(motion_setting, choice, cx);
         cx.set_global(clock_view::Setting(clock_mode));
         app::bind_keys(cx);

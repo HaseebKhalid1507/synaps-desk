@@ -40,6 +40,7 @@ use crate::app::{AppView, RowCache, mono};
 use crate::find::{self, Entry, Found, Hit, Hits, Mark, Opts, Query, Slot, Toggle};
 use crate::fonts::{self, TextPx as _};
 use crate::pane::PaneId;
+use crate::render_policy::Plan;
 use crate::theme::{self, Metrics, Palette};
 use crate::turns::Kind;
 
@@ -258,7 +259,11 @@ pub(crate) struct MdReveal {
 /// `r`, a range of `text` (the entry's string), in the markdown view's
 /// last parse (`rendered`): only where the text it parsed is the same up
 /// to the range's end (a parse still to land is of other text).
-fn rendered_range(rendered: &gpui_kit::base::text::RenderedText, text: &str, r: Range<usize>) -> Option<Range<usize>> {
+/// `r`, a range of the searched `text`, in what a markdown view drew of it:
+/// through its row's plan ([`crate::render_policy::Plan::map`]: the
+/// allowlist may have rewritten its text), where its parse is of that text.
+fn rendered_range(rendered: &gpui_kit::base::text::RenderedText, text: &str, r: Range<usize>, plan: Option<&Plan>) -> Option<Range<usize>> {
+    let (text, r) = plan.map_or((text, r.clone()), |p| (p.source(text), p.map(r)));
     let common = common_prefix(rendered.source(), text);
     (r.end <= common).then(|| rendered.range_for_source(r)).flatten()
 }
@@ -1537,11 +1542,8 @@ impl AppView {
         let entry = self.panes.cur.search.corpus.get(self.panes.cur.search.ids.get(&m.id).copied().unwrap_or(usize::MAX)).cloned();
         let slot = entry.as_ref().and_then(|e| e.fields.get(m.field as usize)).map(|f| f.0);
         // A row drawn as markdown (its view made as it is drawn).
-        let md_kind = match self.panes.cur.disp[ix].kind {
-            Kind::User => true,
-            Kind::Prose => !self.plain_rows,
-            _ => false,
-        };
+        let md_kind =
+            crate::turns::found_in_view(self.panes.cur.disp[ix].kind, self.plain_rows, self.panes.cur.texts.borrow().plan_of(m.id));
         let markdown = slot == Some(Slot::Body) && md_kind && spot.is_none();
         let (top, bottom) = match spot {
             Some(s) => s,
@@ -1574,7 +1576,8 @@ impl AppView {
                     .find(|h| h.field == m.field && h.range.start == m.start)
                     .map(|h| h.range.start as usize..h.range.end as usize)
             });
-            let ready = hit.clone().is_some_and(|r| rendered_range(&view.read(cx).rendered_text(), &text, r).is_some());
+            let plan = self.panes.cur.texts.borrow().plan_of(m.id).cloned();
+            let ready = hit.clone().is_some_and(|r| rendered_range(&view.read(cx).rendered_text(), &text, r, plan.as_ref()).is_some());
             match hit {
                 // Its parse has the match: handed over at the next frame's
                 // start ([`Self::find_md_handoff`]).
@@ -1600,7 +1603,10 @@ impl AppView {
         let Some((Slot::Body, text)) = s.corpus.get(e).and_then(|e| e.fields.get(m.field as usize)) else { return false };
         let Some(view) = self.markdown_row(m.id) else { return false };
         let hit = s.hits.per.get(e).and_then(|f| f.hits().iter().find(|h| h.field == m.field && h.range.start == m.start).cloned());
-        hit.is_some_and(|h| rendered_range(&view.read(cx).rendered_text(), text, h.range.start as usize..h.range.end as usize).is_none())
+        let plan = self.panes.cur.texts.borrow().plan_of(m.id).cloned();
+        hit.is_some_and(|h| {
+            rendered_range(&view.read(cx).rendered_text(), text, h.range.start as usize..h.range.end as usize, plan.as_ref()).is_none()
+        })
     }
 
     /// The current match's line, drawn from `top` to `bottom` (window y),
@@ -1640,8 +1646,9 @@ impl AppView {
         }
         let Some(view) = self.markdown_row(md.id) else { return };
         self.panes.cur.search.md_line.set(None);
+        let plan = self.panes.cur.texts.borrow().plan_of(md.id).cloned();
         let ok = view.update(cx, |v, cx| {
-            let r = rendered_range(&v.rendered_text(), &md.text, md.source.clone())?;
+            let r = rendered_range(&v.rendered_text(), &md.text, md.source.clone(), plan.as_ref())?;
             v.reveal_range(r, cx).ok()
         });
         if ok.is_some() {
@@ -1720,6 +1727,7 @@ impl AppView {
         let (other, cur) = washes(&p);
         let text = marks.as_ref().and_then(|m| m.entry.field(Slot::Body)).map(|(_, t)| t.clone()).unwrap_or_default();
         let ranges: Vec<(Range<usize>, bool)> = marks.map(|m| m.of(Slot::Body)).unwrap_or_default();
+        let plan = self.panes.cur.texts.borrow().plan_of(id).cloned();
         view.update(cx, |v, cx| {
             let rendered = v.rendered_text();
             // Only where its parse is of the text searched: a parse still to
@@ -1727,7 +1735,7 @@ impl AppView {
             let lit: Vec<RangeHighlight> = ranges
                 .iter()
                 .filter_map(|(r, c)| {
-                    let r = rendered_range(&rendered, &text, r.clone())?;
+                    let r = rendered_range(&rendered, &text, r.clone(), plan.as_ref())?;
                     Some(RangeHighlight::new(r, if *c { cur } else { other }))
                 })
                 .collect();
