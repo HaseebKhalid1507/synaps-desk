@@ -138,15 +138,16 @@ fn paste(cx: &mut TestAppContext, w: AnyWindowHandle, text: &str) {
 
 // ── the scope bar (§1.3, §1.7) ────────────────────────────────────────
 
-/// The scope bar counts each scope's rows: `All 115 · App 15 · Session 11
-/// · Daemon 89` (the plan's 14 app rows are before #121's Spinner row).
-/// Each scope's count is the rows the list holds when it is chosen.
-/// Searching, each is its match count: the rows found in it.
+/// The scope bar counts each scope's rows: `All 116 · App 16 · Session 11
+/// · Daemon 89` (the plan's 14 app rows are before #121's Spinner row and
+/// the top bar's Clock row). Each scope's count is the rows the list holds
+/// when it is chosen. Searching, each is its match count: the rows found
+/// in it.
 #[gpui_kit::test]
-fn counts_are_15_11_89(cx: &mut TestAppContext) {
+fn counts_are_16_11_89(cx: &mut TestAppContext) {
     let pg = page(cx, "counts", NARROW);
     let w = pg.w;
-    let counts = [("All", 115), ("App", 15), ("Session", 11), ("Daemon", 89)];
+    let counts = [("All", 116), ("App", 16), ("Session", 11), ("Daemon", 89)];
     for (tab, n) in counts {
         assert!(drawn(cx, w, &format!("settings-scope-count {tab} = {n}")), "the scope bar: {tab} {n}");
     }
@@ -181,7 +182,7 @@ fn scope_narrows_and_typing_widens(cx: &mut TestAppContext) {
     click(cx, w, "settings-scope App");
     assert_eq!(chosen(cx, w), ["App"], "App chosen");
     let (rows, groups) = listed(cx, &pg);
-    assert!(rows.len() == 15 && rows.iter().all(|r| scope_of(r) == "app"), "App's 15 rows alone: {rows:?}");
+    assert!(rows.len() == 16 && rows.iter().all(|r| scope_of(r) == "app"), "App's 16 rows alone: {rows:?}");
     assert_eq!(groups, vec![1], "This app alone");
     // Typing widens.
     find(cx, w, "bash");

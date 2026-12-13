@@ -21,7 +21,7 @@ use crate::theme;
 
 // ── the keys and their values ─────────────────────────────────────────
 
-/// THIS APP's keys (PLAN §1.1's 14 rows), one slot each in a batch. The
+/// THIS APP's keys (PLAN §1.1's 14 rows, the spinner and the clock), one slot each in a batch. The
 /// folds and the text size are the panels' writer's; the model picker's
 /// source is read-only. Both keep their slots, so a key's slot is fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,7 @@ pub(crate) enum AppKey {
     TextSize,
     Motion,
     Spinner,
+    Clock,
     Notify,
     Remember,
     Rail,
@@ -43,7 +44,7 @@ pub(crate) enum AppKey {
     PickersSource,
 }
 
-pub(crate) const APP_KEYS: usize = 15;
+pub(crate) const APP_KEYS: usize = 16;
 
 impl AppKey {
     pub(crate) const ALL: [AppKey; APP_KEYS] = [
@@ -52,6 +53,7 @@ impl AppKey {
         AppKey::TextSize,
         AppKey::Motion,
         AppKey::Spinner,
+        AppKey::Clock,
         AppKey::Notify,
         AppKey::Remember,
         AppKey::Rail,
@@ -72,6 +74,7 @@ impl AppKey {
             AppKey::TextSize => theme::Panels::TEXT_SIZE,
             AppKey::Motion => "motion",
             AppKey::Spinner => crate::spinner::SETTING,
+            AppKey::Clock => crate::clock::SETTING,
             AppKey::Notify => crate::settings_view::NOTIFY,
             AppKey::Remember => crate::recall::SETTING,
             AppKey::Rail => theme::Panels::RAIL,
@@ -868,6 +871,7 @@ impl AppView {
             AppKey::TextSize => AppValue::Num(self.panels.text_size.into()),
             AppKey::Motion => AppValue::of(cx.try_global::<crate::motion::Setting>().and_then(|s| s.level).map(|l| l.key().to_string())),
             AppKey::Spinner => AppValue::Str(crate::spinner::style().key().into()),
+            AppKey::Clock => AppValue::Str(crate::clock_view::mode(cx).key().into()),
             AppKey::Notify => AppValue::Str(if s.quiet { "off" } else { "on" }.into()),
             AppKey::Remember => AppValue::Str(if self.recall.on() { "on" } else { "off" }.into()),
             AppKey::Rail => AppValue::Bool(self.panels.rail_collapsed),

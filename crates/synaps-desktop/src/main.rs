@@ -68,6 +68,10 @@ mod cards;
 mod chart;
 mod choice;
 mod chrome;
+mod clock;
+#[cfg(all(test, feature = "stills"))]
+mod clock_stills;
+mod clock_view;
 mod contents;
 mod dash;
 mod deliver;
@@ -349,6 +353,16 @@ fn main() {
     // The run's own (Settings shows it read-only, as `--motion`'s).
     spinner::set_pinned(spinner_env.as_deref().and_then(spinner::SpinnerStyle::parse).is_some());
     warnings.extend(spinner_warnings);
+    // The top bar's clock: the saved choice, else HH:MM:SS (a bench too:
+    // it measures the default).
+    let saved_clock = if bench { None } else { settings.as_deref().and_then(|p| theme::load_str(p, clock::SETTING)) };
+    let clock_mode = match saved_clock.as_deref() {
+        Some(v) => clock::Mode::parse(v).unwrap_or_else(|| {
+            warnings.push(format!("settings' {} takes {}: {v}", clock::SETTING, clock::Mode::ALL.map(clock::Mode::key).join(", ")));
+            clock::Mode::default()
+        }),
+        None => clock::Mode::default(),
+    };
     for w in warnings {
         eprintln!("synaps-desktop: {w}");
     }
@@ -444,6 +458,7 @@ fn main() {
         diag::mark("app_run_callback");
         wishes_home.on_quit(cx);
         house(motion_setting, choice, cx);
+        cx.set_global(clock_view::Setting(clock_mode));
         app::bind_keys(cx);
         let mut options = window_options(window_size, bench, cx);
         if bench {

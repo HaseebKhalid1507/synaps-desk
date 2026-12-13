@@ -1402,6 +1402,13 @@ pub(crate) struct Motion {
     /// A view pane drawn uncached, its cache broken by a replay (tests).
     #[cfg(test)]
     pub(crate) pane_uncached: Cell<u64>,
+    /// Window draws after the top bar's clock ticked that the app did not
+    /// render in (its tick's draws; tests): [`Motion::clock_drew`].
+    #[cfg(test)]
+    pub(crate) clock_alone: Cell<u64>,
+    /// The clock's ticks as the last window draw saw them.
+    #[cfg(test)]
+    clock_seen: Cell<u64>,
     /// Settings pane renders, and the list items it built (tests).
     pub(crate) pane_renders: Cell<u64>,
     /// Usage's effects, painted by the beat layer ([`crate::usage_fx`]).
@@ -1793,6 +1800,10 @@ impl Motion {
             pane_cache: Cell::new(false),
             #[cfg(test)]
             pane_uncached: Cell::new(0),
+            #[cfg(test)]
+            clock_alone: Cell::new(0),
+            #[cfg(test)]
+            clock_seen: Cell::new(0),
             pane_renders: Cell::new(0),
             usage: Default::default(),
             item_builds: Cell::new(0),
@@ -2281,6 +2292,18 @@ impl Motion {
     /// goes, and the next frame records it afresh.
     pub(crate) fn pane_cache_holds(&self) -> bool {
         self.pane_cache.get()
+    }
+
+    /// Tests: this window draw, about to count itself, with the top bar's
+    /// clock's ticks at `ticks`: one the clock ticked for and the app did
+    /// not render in is the clock's alone ([`Motion::clock_alone`]).
+    #[cfg(test)]
+    pub(crate) fn clock_drew(&self, ticks: u64) {
+        let clock = self.clock_seen.replace(ticks) != ticks;
+        let app = self.app_drew_at.get() == Some(self.window_paints.get());
+        if clock && !app {
+            self.clock_alone.set(self.clock_alone.get() + 1);
+        }
     }
 
     /// Something in view pane `slot` moved as it drew: its next frame (it

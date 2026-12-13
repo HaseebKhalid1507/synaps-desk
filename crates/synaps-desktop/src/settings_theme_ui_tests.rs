@@ -549,8 +549,8 @@ fn enter_commits_once_and_stamps(cx: &mut TestAppContext) {
 
 /// A preview's cross-fade ends, and then nothing draws: 0 window paints
 /// with the picker still open (past its field's caret rest), over
-/// Settings (a session's transcript has its own running glyphs). Red on
-/// the parent: no such command.
+/// Settings (a session's transcript has its own running glyphs), but the
+/// top bar clock's, one a second. Red on the parent: no such command.
 #[gpui_kit::test]
 fn preview_settles_to_zero_frames(cx: &mut TestAppContext) {
     let pg = page(cx, "settles", NARROW);
@@ -567,7 +567,8 @@ fn preview_settles_to_zero_frames(cx: &mut TestAppContext) {
     assert!(sites.is_empty(), "nothing on screen beats: {sites:?}");
     let m0 = meters(cx, &pg.view);
     idle_for(cx, &pg.view, 5_000);
-    assert_eq!(delta(m0, meters(cx, &pg.view))[0], 0, "settled: no window paints");
+    let d = delta(m0, meters(cx, &pg.view));
+    assert_eq!((d[0], d[5]), (0, 5), "settled: no window paints but the clock's");
     press(cx, pg.w, "escape");
 }
 

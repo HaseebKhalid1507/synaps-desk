@@ -1,5 +1,5 @@
 //! The window's frame around the session: the mark strip, the top bar (what
-//! needs you, connection, the running subagents), the sessions rail (find, the
+//! needs you, connection, the running subagents, the clock's place), the sessions rail (find, the
 //! count chips, PINNED / OPEN / HISTORY, the hover readout) and the
 //! right-hand numbers.
 
@@ -878,6 +878,7 @@ impl AppView {
             jump: jump_to.is_some(),
             conn: conn.chars().count(),
             badge: if subagents > 9 { subagents.ilog10() as usize + 1 } else { 1 },
+            clock: crate::clock_view::mode(cx).chars(),
         };
         let fit = self.top_words.map(|w| crate::fit::fit_top(&w, &input)).unwrap_or(crate::fit::TopFit {
             brand: input.brand,
@@ -887,6 +888,7 @@ impl AppView {
             gist: 0.,
             conn: 0.,
             systems: true,
+            clock: false,
         });
         // Fitted: every part flex_none at its width, nothing overlaps.
         let cut = |d: Div, w: f32| d.flex_none().max_w(px(w)).overflow_hidden().text_ellipsis();
@@ -1003,7 +1005,11 @@ impl AppView {
                                     .bg(if subagents > 0 { p.ink } else { p.edge })
                                     .child(mono(count(subagents), size::META, if subagents > 0 { p.chrome } else { p.dim_ch })),
                             ),
-                    ),
+                    )
+                    // The clock, at the right end: its place only (the
+                    // window's root draws it there, `clock_view`), so its
+                    // second is no frame of the app.
+                    .when(fit.clock, |d| d.child(self.clock_place(input.clock))),
             )
     }
 

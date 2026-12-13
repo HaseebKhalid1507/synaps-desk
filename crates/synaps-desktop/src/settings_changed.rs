@@ -34,6 +34,7 @@ fn app_default(k: AppKey) -> Option<String> {
         AppKey::TextSize => format!("default {}", theme::DEFAULT_TEXT),
         AppKey::Motion => "default follows the OS".into(),
         AppKey::Spinner => format!("default {}", crate::spinner::SpinnerStyle::default().key()),
+        AppKey::Clock => format!("default {}", crate::clock::Mode::default().key()),
         AppKey::Notify | AppKey::Split | AppKey::Remember => "default on".into(),
         AppKey::Rail | AppKey::Right => "default shown".into(),
         AppKey::DaemonLabel | AppKey::DashUrl => "default none".into(),
@@ -79,6 +80,7 @@ impl AppView {
             AppKey::TextSize => self.panels.text_size == theme::DEFAULT_TEXT,
             AppKey::Motion => cx.try_global::<crate::motion::Setting>().and_then(|s| s.level) == Some(os_level(cx)),
             AppKey::Spinner => crate::spinner::style() == crate::spinner::SpinnerStyle::default(),
+            AppKey::Clock => crate::clock_view::mode(cx) == crate::clock::Mode::default(),
             AppKey::Notify => !s.quiet,
             AppKey::Split => s.split_chosen,
             AppKey::Remember => self.recall.on(),
@@ -199,6 +201,11 @@ impl AppView {
                 }
                 null(self, cx);
                 cx.refresh_windows();
+            }
+            AppKey::Clock => {
+                // Every window's clock and top bar follow the global.
+                cx.set_global(crate::clock_view::Setting(crate::clock::Mode::default()));
+                null(self, cx);
             }
             AppKey::Notify => {
                 self.app_settings.quiet = false;

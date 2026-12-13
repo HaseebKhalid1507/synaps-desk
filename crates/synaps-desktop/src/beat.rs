@@ -33,12 +33,16 @@ use crate::motion::Motion;
 
 /// The window root's view: the app, cached, the right panel's LIVE
 /// section where the app keeps its place ([`crate::rail_stats::port`]),
-/// and the beat layer.
+/// the top bar's clock where the bar keeps its place
+/// ([`crate::clock_view::port`]), and the beat layer.
 pub(crate) struct Shell {
     app: Entity<AppView>,
     beat: Entity<BeatLayer>,
     stats: Entity<crate::rail_stats::RailStats>,
     slot: Rc<crate::rail_stats::Slot>,
+    /// The top bar's clock, drawn where the bar keeps its place.
+    clock: Entity<crate::clock_view::Clock>,
+    clock_slot: Rc<crate::clock_view::Slot>,
     fx: Rc<Motion>,
 }
 
@@ -52,6 +56,11 @@ impl Shell {
     /// The beat layer (tests: a beat-only frame).
     pub(crate) fn beat(&self) -> Entity<BeatLayer> {
         self.beat.clone()
+    }
+
+    /// The top bar's clock.
+    pub(crate) fn clock(&self) -> Entity<crate::clock_view::Clock> {
+        self.clock.clone()
     }
 }
 
@@ -70,9 +79,13 @@ impl Render for Shell {
         // for each mouse event first too, and hears it first.
         let fx = self.fx.clone();
         let app = self.app.downgrade();
+        #[cfg(test)]
+        let clock = self.clock.clone();
         let meter = canvas(
             |_, _, _| {},
-            move |_, _, window, _| {
+            move |_, _, window, _cx| {
+                #[cfg(test)]
+                fx.clock_drew(clock.read(_cx).ticks);
                 fx.window_paints.set(fx.window_paints.get() + 1);
                 crate::motion::hold_on_input(window);
                 crate::motion::watch_input(&fx, window);
@@ -106,6 +119,9 @@ impl Render for Shell {
             // After the app: drawn over its panel, at the place it keeps,
             // as a view of its own (the app is not its parent).
             .child(crate::rail_stats::port(&self.stats, &self.slot))
+            // The top bar's clock, over the place the bar keeps (its tick
+            // draws it alone: the app is not its parent).
+            .child(crate::clock_view::port(&self.clock, &self.clock_slot))
             // Usage's Live now, over the place its pane keeps: a deferred
             // draw after the pane's own ([`z::APART`], in the order
             // deferred), under the beat layer; only while Usage is on
@@ -193,7 +209,9 @@ pub(crate) fn open_window(
         let slot = app.read(cx).stats_slot.clone();
         let stats = cx.new(|cx| crate::rail_stats::RailStats::new(&app, slot.clone(), cx));
         app.update(cx, |v, _| v.rail_stats = Some(stats.clone()));
-        cx.new(|_| Shell { app, beat, stats, slot, fx })
+        let clock_slot = app.read(cx).clock_slot.clone();
+        let clock = cx.new(|cx| crate::clock_view::Clock::new(window, cx));
+        cx.new(|_| Shell { app, beat, stats, slot, clock, clock_slot, fx })
     })?;
     Ok((window, built.expect("open_window ran its build closure")))
 }

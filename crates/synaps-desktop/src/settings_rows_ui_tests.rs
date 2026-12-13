@@ -385,16 +385,19 @@ fn settings_has_no_tracked_caps() {
 
 // ── the budget gates (§4, "From PR 6") ────────────────────────────────
 
-/// The meters: window paints, the app's frames, the beat layer's paints,
-/// Settings pane renders and list item builds.
-pub(super) fn meters(cx: &mut TestAppContext, view: &Entity<AppView>) -> [u64; 5] {
+/// The meters: window paints (the top bar clock's own draws aside), the
+/// app's frames, the beat layer's paints, Settings pane renders and list
+/// item builds; and the clock's own draws: its tick's, the clock alone
+/// rendered (BRIEF-clock: the one draw at rest, once a second).
+pub(super) fn meters(cx: &mut TestAppContext, view: &Entity<AppView>) -> [u64; 6] {
     view.read_with(cx, |v, _| {
         let fx = &v.fx;
-        [fx.window_paints.get(), fx.frames(), fx.layer_paints.get(), fx.pane_renders.get(), fx.item_builds.get()]
+        let clock = fx.clock_alone.get();
+        [fx.window_paints.get() - clock, fx.frames(), fx.layer_paints.get(), fx.pane_renders.get(), fx.item_builds.get(), clock]
     })
 }
 
-pub(super) fn delta(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+pub(super) fn delta(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
     std::array::from_fn(|i| b[i] - a[i])
 }
 
@@ -444,10 +447,18 @@ pub(super) fn idle_for(cx: &mut TestAppContext, view: &Entity<AppView>, ms: u64)
     }
 }
 
+/// The top bar's clock's wakes so far, and its renders.
+fn clock_ticks(cx: &mut TestAppContext, w: AnyWindowHandle) -> (u64, u64) {
+    let clock = shell(cx, w).read_with(cx, |s, _| s.clock());
+    clock.read_with(cx, |c, _| (c.ticks, c.renders))
+}
+
 /// Settings open, its find focused, at `level`: past the caret's rest and
 /// every glow, then 70 s across the 60 s dash poll (identical replies).
-/// Nothing draws: no window paint, no pane render. A control in the same
-/// span: one `notify` on a timer, one window paint.
+/// Nothing draws but the top bar's clock (the one timer at rest, by
+/// design: BRIEF-clock): one wake a second, 70, each a window draw that
+/// renders the clock alone, no app frame, no pane render, no other paint.
+/// A control in the same span: one `notify` on a timer, one window paint.
 fn settings_idle(cx: &mut TestAppContext, level: Level) {
     // No running turn anywhere: every demo session at rest, before
     // Settings opens.
@@ -470,12 +481,22 @@ fn settings_idle(cx: &mut TestAppContext, level: Level) {
     click(cx, pg.w, "settings-find");
     pg.view.update(cx, |v, cx| v.start_dash_poll(cx));
     super::wait(cx, pg.w, &pg.view, 12_000);
-    let m0 = meters(cx, &pg.view);
+    let (m0, k0) = (meters(cx, &pg.view), clock_ticks(cx, pg.w));
     let sites: Vec<String> = pg.view.read_with(cx, |v, _| v.fx.sites().iter().map(|s| format!("{s:?}")).collect());
     assert!(sites.is_empty(), "{level:?}: nothing on screen beats: {sites:?}");
     idle_for(cx, &pg.view, 70_000);
-    let d = delta(m0, meters(cx, &pg.view));
-    assert_eq!((d[0], d[3]), (0, 0), "{level:?}: 70 s at rest drew {} window paints, {} pane renders", d[0], d[3]);
+    let (d, k) = (delta(m0, meters(cx, &pg.view)), clock_ticks(cx, pg.w));
+    let (ticks, renders) = (k.0 - k0.0, k.1 - k0.1);
+    assert_eq!(ticks, 70, "{level:?}: the clock's wakes in 70 s: one a second");
+    assert_eq!(
+        (d[0], d[1], d[3], d[5], renders),
+        (0, 0, 0, ticks, ticks),
+        "{level:?}: 70 s at rest drew {} window paints, {} app frames, {} pane renders, {} clock draws ({ticks} clock wakes, {renders} clock renders)",
+        d[0],
+        d[1],
+        d[3],
+        d[5]
+    );
     // The control: a timer's notify, inside such a span, is seen.
     pg.view.update(cx, |_, cx| {
         let timer = cx.background_executor().timer(std::time::Duration::from_millis(300));
@@ -485,9 +506,11 @@ fn settings_idle(cx: &mut TestAppContext, level: Level) {
         })
         .detach();
     });
-    let m1 = meters(cx, &pg.view);
+    let (m1, k1) = (meters(cx, &pg.view), clock_ticks(cx, pg.w));
     idle_for(cx, &pg.view, 1_000);
-    assert_eq!(delta(m1, meters(cx, &pg.view))[0], 1, "{level:?}: the control's notify, one window paint");
+    let (ticks, d) = (clock_ticks(cx, pg.w).0 - k1.0, delta(m1, meters(cx, &pg.view)));
+    assert_eq!((ticks, d[5]), (1, 1), "{level:?}: the clock's one wake and draw in the second");
+    assert_eq!(d[0], 1, "{level:?}: the control's notify, one window paint");
 }
 
 #[gpui_kit::test]
@@ -745,7 +768,7 @@ fn drag_thumb(cx: &mut TestAppContext, pg: &Page, y: f32) -> (u64, u64) {
 
 /// Items built since `m0`.
 #[cfg(unix)]
-fn built(cx: &mut TestAppContext, pg: &Page, m0: [u64; 5]) -> u64 {
+fn built(cx: &mut TestAppContext, pg: &Page, m0: [u64; 6]) -> u64 {
     delta(m0, meters(cx, &pg.view))[4]
 }
 
@@ -1228,8 +1251,8 @@ fn settings_view_state_holds_its_ceiling(cx: &mut TestAppContext) {
             "every reference value ≤ 256 B"
         );
         let writes = s.writes.retained();
-        assert_eq!(writes, 37 * 24 + 37 * 256, "the writes: 37 slots (the spinner's the 37th) and their 256 B payloads");
-        assert_eq!(writes, 10_360);
+        assert_eq!(writes, 38 * 24 + 38 * 256, "the writes: 38 slots (the clock's the 38th) and their 256 B payloads");
+        assert_eq!(writes, 10_640);
         let held = s.retained();
         eprintln!(
             "RETAINED-VIEW {held} B (writes {writes}, rows {}, items {}; RowState {} B, Inventory {} B, SettingsView {} B)",

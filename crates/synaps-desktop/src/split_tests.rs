@@ -6347,6 +6347,13 @@ fn reduced_and_off_land_splits_closes_and_equalise_in_one_frame_with_nothing_arm
     // move's, and a split's one more (its new pane's keys follow at the
     // next frame: `apply_keys`).
     const OFF_DRAWS: (usize, usize, usize) = (2, 1, 1);
+    // The top bar's clock off: its tick would be the first draw at rest,
+    // and an equalise's or a close's last frame (at Reduced) leaves the
+    // app's view notified in the draw, no draw asked for: on main too, the
+    // window's next draw, whatever draws it, renders the app once (a beat
+    // layer's notify shows it, the clock off). This case counts the move's
+    // own frames and paints, nothing else's.
+    cx.update(|cx| cx.set_global(crate::clock_view::Setting(crate::clock::Mode::Off)));
     let (window, view, client, _a, _attaches, _events) = on_a(cx, "step6-levels", None);
     let _ = cx.update_window(window, |_, window, _| window.activate_window());
     for l in [crate::motion::Level::Reduced, crate::motion::Level::Off] {
