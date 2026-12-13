@@ -739,7 +739,8 @@ fn streamed(name: &str, text: &str, cuts: &[usize], whole_first: bool) -> Vec<bo
             fed = None;
             continue;
         };
-        let source = plan.source(&md_tree::normalize(piece)).to_string();
+        // What the view is handed: the text as written, or its rewrite.
+        let source = plan.source(piece).to_string();
         let (kit, whole) = match fed.take() {
             Some((old, _, kit, whole)) if old == source => (kit, whole),
             Some((old, _, mut kit, whole)) if md_tree::appends(&old, &source) => {

@@ -182,27 +182,79 @@ pub(crate) fn parse_raw(text: &str) -> Result<usize, String> {
 /// GCD's (macOS); Linux's are 2 MiB, Windows' and every UI thread 8 MB.
 pub(crate) const SMALLEST_STACK_KIB: usize = 512;
 
-/// `synaps-desktop --md-survival [--state DIR] [--stack KIB] [--raw] FILE`:
-/// the desk's Markdown entry on `FILE`, on a thread of `KIB` (else
-/// [`SMALLEST_STACK_KIB`]), the release build's panic hook installed
-/// ([`safe`], its marker in `DIR`, else the desk's own). `--raw`: the
-/// parse and tree with no pre-pass and no bound (what the caps rest on).
-/// Prints `tree N` (`--raw`: `tree N depth D`, the tree's levels) or
-/// `text WHY` and exits 0; an error is 2; a crash is the process's.
+/// `FILE` streamed: handed to a view `piece` bytes at a time, as the
+/// transcript hands a streamed reply ([`plan_stream`], each call timed);
+/// for each piece rendered, each parse the kit makes of it (from where
+/// [`md_tree::Stream`] has it parse) through the kit. Its pieces, how
+/// many rendered, and the plan's time a piece (µs): p50, p99, max.
+pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String> {
+    let ext = Arc::new(extensions());
+    let (mut fed, mut times, mut rendered): (Option<(String, md_tree::Stream, bool)>, Vec<u128>, usize) = (None, Vec::new(), 0);
+    let mut cuts: Vec<usize> = (piece..text.len()).step_by(piece.max(1)).filter(|&i| text.is_char_boundary(i)).collect();
+    cuts.push(text.len());
+    for &c in &cuts {
+        let at = std::time::Instant::now();
+        let (plan, stream) = plan_stream(&text[..c], false, fed.as_ref().map(|(source, stream, _)| Fed { source, stream, tagless: false }));
+        times.push(at.elapsed().as_micros());
+        let (Plan::Render(_), Some(stream)) = (&plan, stream) else {
+            fed = None;
+            continue;
+        };
+        rendered += 1;
+        // What the view is handed: the text as written, or its rewrite.
+        let source = plan.source(&text[..c]).to_string();
+        // What the kit parses: from each state's last block, and the whole
+        // text with the first append; else the whole text.
+        let mut parses: Vec<usize> = Vec::new();
+        let whole = match &fed {
+            Some((old, _, whole)) if *old == source => *whole,
+            Some((old, before, whole)) if md_tree::appends(old, &source) => {
+                parses.extend(before.from().into_iter().map(|f| f.unwrap_or(old.len())));
+                if *whole {
+                    parses.push(0);
+                }
+                false
+            }
+            _ => {
+                parses.push(0);
+                true
+            }
+        };
+        for from in parses {
+            editor_host::parse_markdown(&source[from..], ext.clone()).map_err(|e| e.to_string())?;
+        }
+        fed = Some((source, stream, whole));
+    }
+    times.sort_unstable();
+    let at = |q: f64| times.get(((times.len() as f64 - 1.) * q).round() as usize).copied().unwrap_or(0);
+    Ok(format!("stream {} pieces {rendered} rendered plan p50 {}us p99 {}us max {}us", cuts.len(), at(0.5), at(0.99), at(1.)))
+}
+
+/// `synaps-desktop --md-survival [--state DIR] [--stack KIB] [--raw |
+/// --stream N] FILE`: the desk's Markdown entry on `FILE`, on a thread of
+/// `KIB` (else [`SMALLEST_STACK_KIB`]), the release build's panic hook
+/// installed ([`safe`], its marker in `DIR`, else the desk's own).
+/// `--raw`: the parse and tree with no pre-pass and no bound (what the
+/// caps rest on). `--stream N`: `FILE` streamed `N` bytes a piece
+/// ([`stream_survival`]). Prints `tree N` (`--raw`: `tree N depth D`, the
+/// tree's levels), `text WHY` or the stream's line and exits 0; an error
+/// is 2; a crash is the process's.
 pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
-    const USAGE: &str = "usage: synaps-desktop --md-survival [--state DIR] [--stack KIB] [--raw] FILE";
+    const USAGE: &str = "usage: synaps-desktop --md-survival [--state DIR] [--stack KIB] [--raw | --stream N] FILE";
     let (mut state, mut stack, mut raw, mut file) = (None, SMALLEST_STACK_KIB, false, None);
+    let mut streamed = None;
     let mut args = args.peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--raw" => raw = true,
-            "--state" | "--stack" => {
+            "--state" | "--stack" | "--stream" => {
                 let Some(v) = args.next() else {
                     eprintln!("{USAGE}");
                     return 2;
                 };
                 match (a.as_str(), v.parse::<usize>()) {
                     ("--state", _) => state = Some(PathBuf::from(v)),
+                    ("--stream", Ok(n)) if n > 0 => streamed = Some(n),
                     (_, Ok(k)) if k >= 64 => stack = k,
                     _ => {
                         eprintln!("{USAGE}");
@@ -232,6 +284,20 @@ pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
     // `--raw`: the tree's levels too ([`md_tree::measure`]), what the caps
     // are in.
     let depth = raw.then(|| md_tree::measure(&text).depth);
+    if let Some(n) = streamed {
+        let run = std::thread::Builder::new().name("md-survival".into()).stack_size(stack << 10).spawn(move || stream_survival(&text, n));
+        return match run.map(|t| t.join()) {
+            Ok(Ok(Ok(line))) => {
+                println!("{line}");
+                0
+            }
+            Ok(Ok(Err(e))) => {
+                println!("error {e}");
+                2
+            }
+            _ => 2,
+        };
+    }
     let parse = move || if raw { parse_raw(&text).map(Survived::Tree) } else { survive(&text, safe::on()) };
     let run = std::thread::Builder::new().name("md-survival".into()).stack_size(stack << 10).spawn(parse);
     match run.map(|t| t.join()) {

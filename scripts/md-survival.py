@@ -15,6 +15,14 @@ child process, and requires a clean exit and the expected answer:
   pre-pass and no bound, each shape as deep as the bound lets reach the
   kit (`TREE_DEPTH_MAX` tree levels), on the smallest stack.
 
+Then the corpus streamed (`--stream N`): each file handed to a view a
+piece at a time, as the transcript hands a streamed reply, and every parse
+the kit makes of a piece rendered (an append, from its document's last
+block) run through the kit on the smallest stack; a clean exit is
+required. And the plan's time a streamed piece (the UI thread's share:
+the allowlist, and each parse the kit will make measured) on a long
+generated reply, 256 KiB and 1 MiB: p50, p99 and max, reported.
+
 Then each shape's limit: the deepest tree it parses into with no pre-pass
 on the smallest stack (bisected, `--raw`), in tree levels as the binary
 measures them (`tree N depth D`: the root one, each node one below its
@@ -42,13 +50,15 @@ ROOT = Path(__file__).resolve().parent.parent
 SHADY = "shady-r2-01.md"
 
 
-def run(binary, path, state, stack=None):
+def run(binary, path, state, stack=None, stream=None):
     args = [binary, "--md-survival", "--state", str(state)]
     if stack:
         args += ["--stack", str(stack)]
-    if Path(path).name.startswith("raw-"):
+    if stream:
+        args += ["--stream", str(stream)]
+    elif Path(path).name.startswith("raw-"):
         args += ["--raw"]
-    p = subprocess.run(args + [str(path)], capture_output=True, text=True, timeout=120)
+    p = subprocess.run(args + [str(path)], capture_output=True, text=True, timeout=600)
     return p.returncode, p.stdout.strip(), p.stderr.strip()
 
 
@@ -79,6 +89,54 @@ def survival(binary, corpus):
     for b in bad:
         print("  FAIL", b)
     return not bad
+
+
+def streamed(binary, corpus):
+    files = [f for f in sorted(corpus.glob("*.md")) if not f.name.startswith("raw-")]
+    bad, pieces = [], 0
+    with tempfile.TemporaryDirectory() as state:
+        for f in files:
+            n = 16 if f.stat().st_size <= 4096 else 512
+            code, out, err = run(binary, f, state, stream=n)
+            if code != 0 or not out.startswith("stream "):
+                why = f"signal {-code} ({signal.Signals(-code).name})" if code < 0 else f"exit {code}"
+                bad.append(f"{f.name}: {why}, {out!r} {err[-300:]}")
+            else:
+                pieces += int(out.split()[1])
+    print(f"{len(files)} files streamed: {pieces} pieces, {len(bad)} failed")
+    for b in bad:
+        print("  FAIL", b)
+    return not bad
+
+
+def reply(size):
+    """A long agent reply: prose with emphasis, links and code, headings,
+    lists, fenced code and tables, as a reply has them."""
+    parts, k = [], 0
+    while sum(map(len, parts)) < size:
+        k += 1
+        parts.append(f"## Step {k}\n\nThe *change* in `src/mod{k}.rs` keeps **every** caller working; "
+                     f"see [the notes](https://example.com/{k}) and the test `t{k}`. "
+                     + "It reads the input once, keeps what it needs and drops the rest, so the "
+                       "work it does grows with what it is given and nothing else; the caller "
+                       "sees the same answers as before, in the same order, and the tests that "
+                       "pinned the old behaviour still pass without a change to any of them.\n\n"
+                     f"- first, the {k}th item\n- then *another* one\n  - nested, with `code`\n\n"
+                     f"```rust\nfn f{k}(x: u32) -> u32 {{\n    x * {k}\n}}\n```\n\n"
+                     f"| name | value |\n|---|---|\n| a{k} | {k} |\n| b{k} | {k * 2} |\n\n")
+    return "".join(parts)[:size]
+
+
+def timing(binary):
+    with tempfile.TemporaryDirectory() as d:
+        for size, n in [(256 << 10, 48), (1 << 20, 256)]:
+            f = Path(d) / f"reply-{size}.md"
+            f.write_text(reply(size), newline="")
+            code, out, err = run(binary, f, d, stream=n)
+            print(f"a {size >> 10} KiB reply, {n} bytes a piece: {out if code == 0 else f'exit {code} {err[-300:]}'}")
+            if code != 0:
+                return False
+    return True
 
 
 def cap():
@@ -185,6 +243,8 @@ def main():
         ok = safe_gate(binary, unpatched, corpus)
     else:
         ok = survival(binary, corpus)
+        ok &= streamed(binary, corpus)
+        ok &= timing(binary)
         ok &= limits(binary)
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
