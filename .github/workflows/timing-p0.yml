@@ -1,0 +1,46 @@
+# Throwaway (branch timing/files-p0 only, never merged): the plan's time a
+# streamed piece in the release build, on the worst shapes the caps let
+# through (Shady's #176 review, round 3, P2-R3-1), before the fix.
+name: Timing (Files P0)
+on:
+  push:
+    branches: ["timing/files-p0"]
+
+permissions:
+  contents: read
+
+jobs:
+  timing:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
+      - name: Linux system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - name: Build release
+        run: cargo build --release --locked -p synaps-desktop
+      - name: Timing (scripts/md-survival.py's timing)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import importlib.util, sys
+          spec = importlib.util.spec_from_file_location("s", "scripts/md-survival.py"); s = importlib.util.module_from_spec(spec); spec.loader.exec_module(s)
+          exe = "target/release/synaps-desktop" + (".exe" if sys.platform == "win32" else "")
+          sys.exit(0 if s.timing(exe) else 1)
+          PY
