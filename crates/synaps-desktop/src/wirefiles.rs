@@ -1350,10 +1350,14 @@ impl Files {
                     let h = match store.admit(len, Prov::Projection) {
                         // Its one build copy is work (§9.1, Shady #175 P3):
                         // reserved before it's made, refused for room.
-                        Admission::Keep => {
-                            let _ = &work;
-                            Held::Kept(store.hold(vec![replaced(text, i..i + old.len(), new, len)], lineage))
-                        }
+                        Admission::Keep => match work.reserve(len) {
+                            Some(job) => {
+                                let made = replaced(text, i..i + old.len(), new, len);
+                                work.release(job);
+                                Held::Kept(store.hold(vec![made], lineage))
+                            }
+                            None => Held::Refused(Refused::NoRoom, len),
+                        },
                         Admission::Refuse(why) => Held::Refused(why, len),
                         Admission::Excerpt(_) => Held::Refused(Refused::OverMax, len),
                     };

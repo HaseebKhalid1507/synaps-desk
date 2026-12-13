@@ -413,8 +413,7 @@ impl Tabs {
     /// File tab `id`'s file, to move its mode or selection (no change of
     /// the tabs: nothing is saved for it).
     pub fn file_mut(&mut self, id: u64) -> Option<&mut FileTab> {
-        let _ = id;
-        todo!()
+        self.tabs.iter_mut().find(|t| t.id == id)?.file.as_mut()
     }
 
     /// The view on screen, if one is.
@@ -501,8 +500,28 @@ impl Tabs {
     /// click opened (in its place), else in a new one at the end of the
     /// strip. `false`: it was on screen there already.
     pub fn open_file(&mut self, file: FileTab, label: &str) -> bool {
-        let _ = (file, label);
-        todo!()
+        let at = if file.own {
+            self.tabs.iter().position(|t| t.file.as_ref().is_some_and(|f| f.same(&file)))
+        } else {
+            self.tabs.iter().position(|t| t.file.as_ref().is_some_and(|f| !f.own))
+        };
+        if let Some(ix) = at {
+            let t = &mut self.tabs[ix];
+            let same = t.file.as_ref().is_some_and(|f| f.same(&file));
+            if !same {
+                t.file = Some(file);
+                t.label = label.to_string();
+                self.changed();
+            }
+            return self.focus(ix) || !same;
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut t = Tab::new(id, Kind::File, None, label.to_string());
+        t.file = Some(file);
+        self.tabs.push(t);
+        self.show(id);
+        true
     }
 
     /// The session tab holding `session`.

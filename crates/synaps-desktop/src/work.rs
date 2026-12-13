@@ -9,7 +9,6 @@
 //!   turn in order; one queued for a version no longer wanted is dropped
 //!   before it starts ([`Work::cancel`]).
 //! - **At rest** nothing is held: every reservation is given back.
-#![allow(dead_code, unused_variables, unused_imports, unused_mut, reason = "red: P1b's stubs")]
 
 use std::collections::VecDeque;
 
@@ -26,7 +25,7 @@ pub(crate) struct Job {
 impl Job {
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
-        todo!()
+        self.bytes
     }
 }
 
@@ -60,60 +59,82 @@ impl<K: PartialEq + Clone> Work<K> {
     /// Scratch held now.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        todo!()
+        self.held
     }
 
     /// The most held at once.
     #[cfg(test)]
     pub(crate) fn peak(&self) -> usize {
-        todo!()
+        self.peak
     }
 
     /// `bytes` of scratch for a job starting now, or `None`: refused (it
     /// doesn't fit beside what other jobs hold).
     pub(crate) fn reserve(&mut self, bytes: usize) -> Option<Job> {
-        todo!()
+        if bytes > self.cap - self.held {
+            self.refused += 1;
+            return None;
+        }
+        self.held += bytes;
+        self.peak = self.peak.max(self.held);
+        Some(Job { bytes })
     }
 
     /// A job ended: its scratch given back.
     pub(crate) fn release(&mut self, job: Job) {
-        todo!()
+        self.held -= job.bytes;
     }
 
     /// A background job for `key` (its scratch `bytes`), queued unless the
     /// same is queued or running.
     pub(crate) fn queue(&mut self, key: K, bytes: usize) {
-        todo!()
+        if self.running.as_ref() == Some(&key) || self.queue.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        self.queue.push_back((key, bytes));
     }
 
     /// The next background job to start, its scratch reserved: none while
     /// one runs. One the budget can't take now is refused and dropped
     /// (`Err`), so the queue never stalls behind it.
     pub(crate) fn next(&mut self) -> Option<Result<(K, Job), K>> {
-        todo!()
+        if self.running.is_some() {
+            return None;
+        }
+        let (key, bytes) = self.queue.pop_front()?;
+        Some(match self.reserve(bytes) {
+            Some(job) => {
+                self.running = Some(key.clone());
+                Ok((key, job))
+            }
+            None => Err(key),
+        })
     }
 
     /// The background job for `key` ended (or was dropped): its scratch
     /// given back, the next may start.
     pub(crate) fn done(&mut self, key: &K, job: Job) {
-        todo!()
+        if self.running.as_ref() == Some(key) {
+            self.running = None;
+        }
+        self.release(job);
     }
 
     /// Queued jobs no longer wanted go before they start.
     pub(crate) fn cancel(&mut self, wanted: impl Fn(&K) -> bool) {
-        todo!()
+        self.queue.retain(|(k, _)| wanted(k));
     }
 
     /// Jobs waiting (tests).
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
-        todo!()
+        self.queue.len()
     }
 
     /// The job running (tests).
     #[cfg(test)]
     pub(crate) fn running(&self) -> Option<&K> {
-        todo!()
+        self.running.as_ref()
     }
 }
 

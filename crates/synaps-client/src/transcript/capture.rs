@@ -413,8 +413,7 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
 /// The paths file tool `name`'s call names (raw, as spelled), each once,
 /// in order: none if it isn't a file tool's (a tool row's link, the desk).
 pub fn file_paths(name: &str, input: &Value) -> Vec<Arc<str>> {
-    let _ = (name, input, paths);
-    Vec::new()
+    FileOp::of(name, input).map_or_else(Vec::new, |op| paths(op, input))
 }
 
 /// The paths a file call's input names, each once, in order.

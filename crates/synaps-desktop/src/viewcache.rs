@@ -17,7 +17,6 @@
 //! - **Grammars:** views of at most [`LANGUAGES_HELD`] languages are kept
 //!   highlighted off screen ([`ViewCache::ready`]): a language's grammar
 //!   (megabytes, compiled as it parses) goes with its last view.
-#![allow(dead_code, unused_variables, unused_imports, unused_mut, reason = "red: P1b's stubs")]
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -44,18 +43,20 @@ pub(crate) enum FileJob {
 
 impl FileJob {
     pub(crate) fn view(&self) -> ViewKey {
-        todo!()
+        match self {
+            FileJob::Prepare(k) | FileJob::Tones(k) => *k,
+        }
     }
 }
 
 /// Row `ix`'s tones in a window, if it holds them (else none: plain).
 pub(crate) fn row_tones(window: Option<&(Range<usize>, Tones)>, ix: usize) -> &[(Range<usize>, Tone)] {
-    todo!()
+    window.filter(|(r, _)| r.contains(&ix)).and_then(|(r, t)| t.get(ix - r.start)).map_or(&[], Vec::as_slice)
 }
 
 /// Whether a window of rows holds every row on screen.
 pub(crate) fn covers(window: &Range<usize>, shown: &Range<usize>) -> bool {
-    todo!()
+    window.start <= shown.start && shown.end <= window.end
 }
 
 /// A version as a tab draws it: its source, as lines or (`raw`) as the
@@ -115,7 +116,9 @@ impl Default for ViewCache {
 /// What a window's tones hold (their capacities: a `Vec`'s, not a slice's).
 #[allow(clippy::ptr_arg)]
 fn tones_bytes(t: &Vec<Vec<(Range<usize>, Tone)>>) -> usize {
-    todo!()
+    std::mem::size_of::<Vec<Vec<(Range<usize>, Tone)>>>()
+        + t.capacity() * std::mem::size_of::<Vec<(Range<usize>, Tone)>>()
+        + t.iter().map(|r| r.capacity() * std::mem::size_of::<(Range<usize>, Tone)>()).sum::<usize>()
 }
 
 impl ViewCache {
@@ -126,91 +129,189 @@ impl ViewCache {
     /// View state held now.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        todo!()
+        self.held
     }
 
     /// The most held at once.
     #[cfg(test)]
     pub(crate) fn peak(&self) -> usize {
-        todo!()
+        self.peak
     }
 
     /// Views held.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        todo!()
+        self.entries.len()
     }
 
     /// The views on screen now (a frame's): kept before any other.
     pub(crate) fn set_shown(&mut self, shown: HashSet<ViewKey>) {
-        todo!()
+        self.shown = shown;
     }
 
     fn charge(&mut self, bytes: usize) {
-        todo!()
+        self.held += bytes;
+        self.peak = self.peak.max(self.held);
     }
 
     /// Room for `need` more: off-screen views first (least recently used),
     /// then on-screen views' highlighting (least recently used, `keep`'s
     /// last). `false`: none could be made.
     fn make_room(&mut self, need: usize, keep: ViewKey) -> bool {
-        todo!()
+        let fits = |c: &Self| need <= c.cap.saturating_sub(c.held);
+        while !fits(self) {
+            let gone =
+                self.entries.iter().filter(|(k, _)| !self.shown.contains(k) && **k != keep).min_by_key(|(_, e)| e.used).map(|(k, _)| *k);
+            let Some(k) = gone else { break };
+            let e = self.entries.remove(&k).expect("present");
+            self.held -= e.bytes;
+        }
+        while !fits(self) {
+            let light = self
+                .entries
+                .iter()
+                .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || e.window.is_some())
+                .min_by_key(|(k, e)| (**k == keep, e.used))
+                .map(|(k, _)| *k);
+            let Some(k) = light else { return false };
+            self.plain(k);
+        }
+        true
     }
 
     /// `key` drawn plain from now on (over the cap, no language, its job
     /// refused, room made): its highlighting, its tones and any
     /// reservation for them let go.
     pub(crate) fn plain(&mut self, key: ViewKey) {
-        todo!()
+        let Some(e) = self.entries.get_mut(&key) else { return };
+        let before = e.bytes;
+        e.hl = Hl::Plain;
+        e.window = None;
+        e.reserved = 0;
+        e.bytes = std::mem::size_of::<Entry>() + e.layout.bytes();
+        self.held -= before - e.bytes;
     }
 
     /// `key`'s layout, built by `build` if it isn't held: `estimate` (at
     /// least what it will hold) is reserved first, what it holds charged
     /// after. `None`: refused, there's no room.
     pub(crate) fn layout(&mut self, key: ViewKey, estimate: usize, build: impl FnOnce() -> Layout) -> Option<Arc<Layout>> {
-        todo!()
+        self.clock += 1;
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.used = self.clock;
+            return Some(e.layout.clone());
+        }
+        let reserve = std::mem::size_of::<Entry>() + estimate;
+        if !self.make_room(reserve, key) {
+            self.refused += 1;
+            return None;
+        }
+        self.charge(reserve);
+        let layout = Arc::new(build());
+        let bytes = std::mem::size_of::<Entry>() + layout.bytes();
+        self.held -= reserve;
+        self.charge(bytes);
+        self.entries.insert(key, Entry { layout: layout.clone(), hl: Hl::Unasked, window: None, reserved: 0, bytes, used: self.clock });
+        Some(layout)
     }
 
     /// `key`'s layout, if it's held (a job's: nothing is built).
     pub(crate) fn held_layout(&self, key: ViewKey) -> Option<Arc<Layout>> {
-        todo!()
+        self.entries.get(&key).map(|e| e.layout.clone())
     }
 
     /// `key`'s highlighting, if it's held.
     pub(crate) fn hl(&self, key: ViewKey) -> Option<&Hl> {
-        todo!()
+        self.entries.get(&key).map(|e| &e.hl)
     }
 
     /// `key`'s highlighting is asked for (its job queued): `estimate` (at
     /// least what its preparation holds) reserved now, settled when it
     /// lands. `false`: no room (it's plain), or not asked for now.
     pub(crate) fn pend(&mut self, key: ViewKey, estimate: usize) -> bool {
-        todo!()
+        if !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Unasked)) {
+            return false;
+        }
+        if !self.make_room(estimate, key) {
+            self.refused += 1;
+            self.plain(key);
+            return false;
+        }
+        self.charge(estimate);
+        let e = self.entries.get_mut(&key).expect("present");
+        e.hl = Hl::Pending;
+        e.reserved = estimate;
+        e.bytes += estimate;
+        true
     }
 
     /// `key`'s preparation landed: kept if `key` still is and there's
     /// room (else it's plain). `false`: dropped, `key` isn't held (a
     /// version let go of, or replaced, while its job ran).
     pub(crate) fn ready(&mut self, key: ViewKey, p: Prepared) -> bool {
-        todo!()
+        if !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Pending)) {
+            return false;
+        }
+        // Its reservation settled: what it holds is charged instead.
+        let e = self.entries.get_mut(&key).expect("present");
+        let reserved = std::mem::take(&mut e.reserved);
+        e.bytes -= reserved;
+        self.held -= reserved;
+        if p.language().is_none() {
+            self.plain(key);
+            return true;
+        }
+        let bytes = p.bytes();
+        if !self.make_room(bytes, key) {
+            self.refused += 1;
+            self.plain(key);
+            return true;
+        }
+        self.charge(bytes);
+        let e = self.entries.get_mut(&key).expect("present");
+        e.hl = Hl::Ready(Arc::new(p));
+        e.bytes += bytes;
+        self.languages(key);
+        true
     }
 
     /// Views highlighted in more than [`LANGUAGES_HELD`] languages: the
     /// least recently used off screen of a language not `keep`'s drawn
     /// plain, until they aren't (or all of them are on screen).
     fn languages(&mut self, keep: ViewKey) {
-        todo!()
+        let lang = |e: &Entry| match &e.hl {
+            Hl::Ready(p) => p.language().map(str::to_string),
+            _ => None,
+        };
+        let mine = self.entries.get(&keep).and_then(lang);
+        loop {
+            let held: HashSet<String> = self.entries.values().filter_map(lang).collect();
+            if held.len() <= LANGUAGES_HELD {
+                return;
+            }
+            let other = self
+                .entries
+                .iter()
+                .filter(|(k, e)| !self.shown.contains(k) && lang(e).is_some_and(|l| Some(&l) != mine.as_ref()))
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| *k);
+            let Some(k) = other else { return };
+            self.plain(k);
+        }
     }
 
     /// `key`'s tones: the rows of its window and theirs.
     pub(crate) fn window(&self, key: ViewKey) -> Option<(Range<usize>, Tones)> {
-        todo!()
+        self.entries.get(&key)?.window.clone()
     }
 
     /// `key`'s preparation, if it's highlighted (what a tones job makes
     /// its tones from).
     pub(crate) fn prepared(&self, key: ViewKey) -> Option<Arc<Prepared>> {
-        todo!()
+        match &self.entries.get(&key)?.hl {
+            Hl::Ready(p) => Some(p.clone()),
+            _ => None,
+        }
     }
 
     /// The tones of rows `want` made from `p` (a job's) landed: `key`'s
@@ -225,24 +326,47 @@ impl ViewCache {
         want: Range<usize>,
         tones: Vec<Vec<(Range<usize>, Tone)>>,
     ) -> bool {
-        todo!()
+        let Some(e) = self.entries.get_mut(&key) else { return false };
+        if !matches!(&e.hl, Hl::Ready(q) if Arc::ptr_eq(q, p)) {
+            return false;
+        }
+        let old = e.window.take().map_or(0, |(_, t)| tones_bytes(&t));
+        e.bytes -= old;
+        self.held -= old;
+        let bytes = tones_bytes(&tones);
+        if !self.make_room(bytes, key) || !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Ready(_))) {
+            self.refused += 1;
+            self.plain(key);
+            return false;
+        }
+        self.charge(bytes);
+        let e = self.entries.get_mut(&key).expect("present");
+        e.window = Some((want, Arc::new(tones)));
+        e.bytes += bytes;
+        true
     }
 
     /// Views whose source is gone (`keep` says no) let go.
     pub(crate) fn retain(&mut self, keep: impl Fn(&ViewKey) -> bool) {
-        todo!()
+        let gone: Vec<ViewKey> = self.entries.keys().filter(|k| !keep(k)).copied().collect();
+        for k in gone {
+            let e = self.entries.remove(&k).expect("present");
+            self.held -= e.bytes;
+        }
     }
 
     /// Every view held (tests).
     #[cfg(test)]
     pub(crate) fn keys(&self) -> Vec<ViewKey> {
-        todo!()
+        let mut k: Vec<ViewKey> = self.entries.keys().copied().collect();
+        k.sort();
+        k
     }
 
     /// What `key` holds (tests, measurements).
     #[cfg(test)]
     pub(crate) fn bytes_of(&self, key: ViewKey) -> Option<usize> {
-        todo!()
+        self.entries.get(&key).map(|e| e.bytes)
     }
 }
 
