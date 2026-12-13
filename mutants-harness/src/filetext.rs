@@ -1,0 +1,617 @@
+//! A file version's text as a file tab draws it (DESIGN §7.1, view B).
+//! No GPUI: what is drawn is decided here, and drawn by
+//! [`crate::fileview`].
+//!
+//! - **Rows** ([`Layout`]): each line with its true number in the file,
+//!   and a gap row where lines weren't sent or read (a read's head and
+//!   tail, a range). Separate reads are never merged: a layout is one
+//!   version's text. A read's line is drawn without its `N\t`.
+//! - **No copy:** a row is found in the version's own text (the ledger's)
+//!   through a sparse index, one `u32` offset every [`INDEX_STRIDE`] lines
+//!   (8 MiB of bare newlines: 512 KiB), and only the rows on screen are
+//!   shaped.
+//! - **Hostile text** ([`styled`]): controls and bidi marks are drawn
+//!   visibly (`␛`, `⟮RLO⟯`: a Trojan Source defence), a line longer than
+//!   [`LINE_DRAW_MAX`] chars is drawn that far, then `…+N`. A NUL byte is
+//!   binary: not drawn as text ([`Layout::binary`]).
+//! - **Highlighting** (syntect, the two-face set the kit brings): the
+//!   language from the extension, then the first line. A version up to
+//!   [`HL_MAX`] is prepared off the UI thread ([`prepare`]): its parse
+//!   states at most every max(256, lines ÷ [`HL_CHECKPOINTS`]) lines; the
+//!   rows on screen ± [`HL_MARGIN`] are then highlighted from the nearest
+//!   ([`highlight`]). Above [`HL_MAX`], plain.
+
+use std::ops::Range;
+use std::sync::LazyLock;
+
+use synaps_client::transcript::reads::ReadLines;
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
+
+/// The sparse line index: one offset every this many lines.
+pub(crate) const INDEX_STRIDE: usize = 64;
+/// The most of one line that is shaped and drawn (chars).
+pub(crate) const LINE_DRAW_MAX: usize = 2000;
+/// Above this, a version is drawn plain.
+pub(crate) const HL_MAX: usize = 1 << 20;
+/// Parse states kept per version (at least every 256 lines).
+pub(crate) const HL_CHECKPOINTS: usize = 256;
+/// Rows highlighted around the ones on screen.
+pub(crate) const HL_MARGIN: usize = 200;
+/// The least distance between two parse states (lines).
+const HL_EVERY_MIN: usize = 256;
+
+/// What a version with a NUL byte says instead of its text.
+pub(crate) const BINARY: &str = "this text has a NUL byte: binary, not drawn as text";
+
+// ── rows ──────────────────────────────────────────────────────────────
+
+/// Why lines aren't in a version's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GapWhy {
+    /// The read's virtualised middle: it sent its head and tail.
+    NotSent,
+    /// Outside the range the read asked for, or past where it stopped.
+    NotRead,
+}
+
+/// Lines not in the text: `first..=last` (`last` unknown: to the end).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gap {
+    pub(crate) first: u64,
+    pub(crate) last: Option<u64>,
+    pub(crate) why: GapWhy,
+}
+
+impl Gap {
+    /// Its row's words: `lines 121–480 weren't sent`.
+    pub(crate) fn words(&self) -> String {
+        let what = match self.why {
+            GapWhy::NotSent => "sent",
+            GapWhy::NotRead => "read",
+        };
+        match self.last {
+            Some(l) if l == self.first => format!("line {} wasn't {what}", grouped(self.first)),
+            Some(l) => format!("lines {}–{} weren't {what}", grouped(self.first), grouped(l)),
+            None => format!("lines from {} weren't {what}", grouped(self.first)),
+        }
+    }
+}
+
+/// `1,204`.
+pub(crate) fn grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `count` lines of the text from line `first`, in `bytes`; `numbered`:
+/// each starts `N\t` (a read's), not drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Run {
+    first: u64,
+    count: u64,
+    bytes: Range<usize>,
+    numbered: bool,
+    /// The offset (from `bytes.start`) of every [`INDEX_STRIDE`]th line.
+    index: Vec<u32>,
+    /// Its longest line (bytes, its number `N\t` too): `(bytes, k)`.
+    widest: (usize, u64),
+}
+
+impl Run {
+    fn new(text: &str, first: u64, count: u64, bytes: Range<usize>, numbered: bool) -> Self {
+        let mut index = Vec::with_capacity(count as usize / INDEX_STRIDE + 1);
+        index.push(0);
+        let body = text.get(bytes.clone()).unwrap_or("");
+        let mut line = 0usize;
+        let (mut from, mut widest) = (0usize, (0usize, 0u64));
+        for (i, _) in body.match_indices('\n') {
+            if i - from > widest.0 {
+                widest = (i - from, line as u64);
+            }
+            line += 1;
+            from = i + 1;
+            if line as u64 >= count {
+                break;
+            }
+            if line.is_multiple_of(INDEX_STRIDE) {
+                index.push((i + 1) as u32);
+            }
+        }
+        // The last line, with no newline after it.
+        if (line as u64) < count && body.len() - from > widest.0 {
+            widest = (body.len() - from, line as u64);
+        }
+        Run { first, count, bytes, numbered, index, widest }
+    }
+
+    /// Its line `k` (from 0): the bytes after its number, if numbered.
+    fn line<'a>(&self, text: &'a str, k: u64) -> &'a str {
+        let body = text.get(self.bytes.clone()).unwrap_or("");
+        let k = k as usize;
+        let mut at = self.index.get(k / INDEX_STRIDE).map_or(body.len(), |&o| o as usize);
+        for _ in 0..k % INDEX_STRIDE {
+            at = body[at..].find('\n').map_or(body.len(), |i| at + i + 1);
+        }
+        let rest = &body[at..];
+        let line = rest.split('\n').next().unwrap_or("");
+        if self.numbered { line.split_once('\t').map_or("", |(_, l)| l) } else { line }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Seg {
+    Lines(Run),
+    Gap(Gap),
+}
+
+impl Seg {
+    fn rows(&self) -> usize {
+        match self {
+            Seg::Lines(r) => r.count as usize,
+            Seg::Gap(_) => 1,
+        }
+    }
+}
+
+/// One row as drawn: a line (its number in the file and its text) or a gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Row<'a> {
+    Line { n: u64, text: &'a str },
+    Gap(Gap),
+}
+
+/// A version's rows: its runs of lines and the gaps around them, found in
+/// its text through a sparse index (the text is never copied).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Layout {
+    segs: Vec<Seg>,
+    /// The row each seg starts at.
+    starts: Vec<usize>,
+    rows: usize,
+    /// A NUL byte: not drawn as text.
+    pub(crate) binary: bool,
+}
+
+impl Layout {
+    fn of(segs: Vec<Seg>, binary: bool) -> Self {
+        let mut starts = Vec::with_capacity(segs.len());
+        let mut rows = 0;
+        for s in &segs {
+            starts.push(rows);
+            rows += s.rows();
+        }
+        Layout { segs, starts, rows, binary }
+    }
+
+    /// A whole text (a write's payload, a projection, a Raw view): its
+    /// lines from 1 (a final newline ends the last; it starts none).
+    pub(crate) fn whole(text: &str) -> Self {
+        if text.contains('\0') {
+            return Layout { binary: true, ..Default::default() };
+        }
+        let count = text.match_indices('\n').count() as u64 + u64::from(!text.is_empty() && !text.ends_with('\n'));
+        let segs = if count == 0 { Vec::new() } else { vec![Seg::Lines(Run::new(text, 1, count, 0..text.len(), false))] };
+        Layout::of(segs, false)
+    }
+
+    /// A read's spans of `text` (its result), and its gaps: between its
+    /// head and tail, before a range, after it to the total if said (else,
+    /// if it stopped or was cut, to the end).
+    pub(crate) fn read(text: &str, lines: &ReadLines) -> Self {
+        let body = |s: &synaps_client::transcript::reads::Span| text.get(s.bytes.clone()).unwrap_or("");
+        if lines.spans.iter().any(|s| body(s).contains('\0')) {
+            return Layout { binary: true, ..Default::default() };
+        }
+        let mut segs = Vec::new();
+        let mut next = 1u64;
+        for s in lines.spans.iter().filter(|s| s.count > 0) {
+            if s.first > next {
+                let why = if lines.gap.is_some_and(|(a, _)| a == next) { GapWhy::NotSent } else { GapWhy::NotRead };
+                segs.push(Seg::Gap(Gap { first: next, last: Some(s.first - 1), why }));
+            }
+            segs.push(Seg::Lines(Run::new(text, s.first, s.count, s.bytes.clone(), true)));
+            next = s.last() + 1;
+        }
+        match lines.total {
+            Some(t) if t >= next => segs.push(Seg::Gap(Gap { first: next, last: Some(t), why: GapWhy::NotRead })),
+            None if (lines.stopped || lines.cut) && next > 1 => {
+                segs.push(Seg::Gap(Gap { first: next, last: None, why: GapWhy::NotRead }));
+            }
+            _ => {}
+        }
+        Layout::of(segs, false)
+    }
+
+    /// Rows drawn.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Row `ix` of `text` (the version's own).
+    pub(crate) fn row<'a>(&self, text: &'a str, ix: usize) -> Option<Row<'a>> {
+        let s = self.starts.partition_point(|&st| st <= ix).checked_sub(1)?;
+        let k = ix - self.starts[s];
+        match &self.segs[s] {
+            Seg::Lines(r) if (k as u64) < r.count => Some(Row::Line { n: r.first + k as u64, text: r.line(text, k as u64) }),
+            Seg::Gap(g) if k == 0 => Some(Row::Gap(*g)),
+            _ => None,
+        }
+    }
+
+    /// The row of its longest line (its bytes), else 0: what sets the
+    /// width a view scrolls across.
+    pub(crate) fn widest_row(&self) -> usize {
+        self.segs
+            .iter()
+            .zip(&self.starts)
+            .filter_map(|(s, &st)| match s {
+                Seg::Lines(r) => Some((r.widest.0, st + r.widest.1 as usize)),
+                Seg::Gap(_) => None,
+            })
+            .max_by_key(|&(w, row)| (w, std::cmp::Reverse(row)))
+            .map_or(0, |(_, row)| row)
+    }
+
+    /// The row line `n` is drawn on, if it is.
+    pub(crate) fn row_of_line(&self, n: u64) -> Option<usize> {
+        self.segs.iter().zip(&self.starts).find_map(|(s, &st)| match s {
+            Seg::Lines(r) if (r.first..r.first + r.count).contains(&n) => Some(st + (n - r.first) as usize),
+            _ => None,
+        })
+    }
+
+    /// Lines in its text (not gaps).
+    pub(crate) fn lines(&self) -> u64 {
+        self.runs().map(|r| r.count).sum()
+    }
+
+    /// The widest line number it draws (the gutter's width).
+    pub(crate) fn last_number(&self) -> u64 {
+        self.segs
+            .iter()
+            .map(|s| match s {
+                Seg::Lines(r) => r.first + r.count - 1,
+                Seg::Gap(g) => g.last.unwrap_or(g.first),
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Its runs of lines (a preparation keeps states per run).
+    pub(crate) fn run_count(&self) -> usize {
+        self.runs().count()
+    }
+
+    fn runs(&self) -> impl Iterator<Item = &Run> {
+        self.segs.iter().filter_map(|s| match s {
+            Seg::Lines(r) => Some(r),
+            Seg::Gap(_) => None,
+        })
+    }
+
+    /// What it holds (view state, §9.1): its index, segs and starts.
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.segs.capacity() * std::mem::size_of::<Seg>()
+            + self.starts.capacity() * std::mem::size_of::<usize>()
+            + self.runs().map(|r| r.index.capacity() * 4).sum::<usize>()
+    }
+
+    /// At most what a layout of a `len`-byte text holds: an index offset
+    /// per [`INDEX_STRIDE`] one-byte lines, and a few segs.
+    pub(crate) fn estimate(len: usize) -> usize {
+        std::mem::size_of::<Self>() + 8 * (std::mem::size_of::<Seg>() + std::mem::size_of::<usize>()) + (len / INDEX_STRIDE + 2) * 4
+    }
+}
+
+// ── a line as drawn ───────────────────────────────────────────────────
+
+/// What a run of a drawn line is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Tone {
+    Plain,
+    Keyword,
+    Str,
+    Number,
+    Comment,
+    /// A control or bidi mark, drawn visibly.
+    Control,
+}
+
+/// A line as drawn: its text, its tones' runs (byte ranges of `text`),
+/// and the chars past [`LINE_DRAW_MAX`] not drawn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Drawn {
+    pub(crate) text: String,
+    pub(crate) runs: Vec<(Range<usize>, Tone)>,
+    pub(crate) more: usize,
+}
+
+/// How a char is drawn visibly, if it isn't drawn as itself.
+fn visible(c: char) -> Option<String> {
+    let name = match c {
+        '\u{202A}' => "LRE",
+        '\u{202B}' => "RLE",
+        '\u{202C}' => "PDF",
+        '\u{202D}' => "LRO",
+        '\u{202E}' => "RLO",
+        '\u{2066}' => "LRI",
+        '\u{2067}' => "RLI",
+        '\u{2068}' => "FSI",
+        '\u{2069}' => "PDI",
+        '\u{200E}' => "LRM",
+        '\u{200F}' => "RLM",
+        '\u{061C}' => "ALM",
+        '\u{200B}' => "ZWSP",
+        '\u{FEFF}' => "BOM",
+        '\u{7F}' => return Some("␡".into()),
+        c if (c as u32) < 0x20 => return char::from_u32(0x2400 + c as u32).map(String::from),
+        c if (0x80..0xA0).contains(&(c as u32)) => return Some(format!("⟮U+{:04X}⟯", c as u32)),
+        _ => return None,
+    };
+    Some(format!("⟮{name}⟯"))
+}
+
+/// Columns a tab advances to.
+const TAB: usize = 4;
+
+/// `line` as drawn, its `tones` (byte ranges of `line`, in order) carried
+/// over: tabs to the next stop, controls and bidi marks visible, at most
+/// [`LINE_DRAW_MAX`] chars of it, then the count of the rest.
+pub(crate) fn styled(line: &str, tones: &[(Range<usize>, Tone)]) -> Drawn {
+    let mut out = Drawn::default();
+    let mut t = tones.iter().peekable();
+    let mut col = 0usize;
+    let push = |out: &mut Drawn, s: &str, tone: Tone| {
+        let at = out.text.len();
+        out.text.push_str(s);
+        match out.runs.last_mut() {
+            Some((r, last)) if *last == tone && r.end == at => r.end = out.text.len(),
+            _ => out.runs.push((at..out.text.len(), tone)),
+        }
+    };
+    let mut buf = [0u8; 4];
+    for (n, (i, c)) in line.char_indices().enumerate() {
+        if n == LINE_DRAW_MAX {
+            out.more = line[i..].chars().count();
+            break;
+        }
+        while t.peek().is_some_and(|(r, _)| r.end <= i) {
+            t.next();
+        }
+        let tone = t.peek().filter(|(r, _)| r.start <= i).map_or(Tone::Plain, |(_, tone)| *tone);
+        if c == '\t' {
+            let n = TAB - col % TAB;
+            push(&mut out, &" ".repeat(n), tone);
+            col += n;
+        } else if let Some(v) = visible(c) {
+            col += v.chars().count();
+            push(&mut out, &v, Tone::Control);
+        } else {
+            col += 1;
+            push(&mut out, c.encode_utf8(&mut buf), tone);
+        }
+    }
+    if out.more > 0 {
+        let more = format!("…+{}", grouped(out.more as u64));
+        push(&mut out, &more, Tone::Control);
+    }
+    out
+}
+
+// ── highlighting ──────────────────────────────────────────────────────
+
+/// The two-face syntaxes (with newlines), loaded once, off the UI thread
+/// (the first [`prepare`] loads them).
+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
+
+/// The syntax for `path` (its extension, else its name), else for its
+/// first line (a shebang, `<?xml`); `None`: plain text.
+pub(crate) fn syntax_for(path: &str, first_line: &str) -> Option<&'static SyntaxReference> {
+    let set = &*SYNTAXES;
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let ext = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty());
+    ext.and_then(|e| set.find_syntax_by_extension(e))
+        .or_else(|| set.find_syntax_by_extension(name))
+        .or_else(|| set.find_syntax_by_first_line(first_line))
+        .filter(|s| s.name != "Plain Text")
+}
+
+/// A parse's state at the start of a line.
+#[derive(Clone, Debug)]
+struct State {
+    parse: ParseState,
+    scopes: ScopeStack,
+}
+
+/// A version prepared for highlighting: its syntax, and its parse states
+/// every `every` lines of each run (a gap starts the parse over).
+#[derive(Clone, Debug)]
+pub(crate) struct Prepared {
+    syntax: Option<&'static SyntaxReference>,
+    every: usize,
+    states: Vec<Vec<State>>,
+}
+
+/// The measured heap of one parse state (a test pins it,
+/// `a_parse_state_is_measured`): what [`Prepared::bytes`] charges each.
+pub(crate) const STATE_BYTES: usize = 2048;
+
+impl Prepared {
+    /// Its language's name, if it has one.
+    pub(crate) fn language(&self) -> Option<&'static str> {
+        self.syntax.map(|s| s.name.as_str())
+    }
+
+    /// Parse states kept.
+    pub(crate) fn states(&self) -> usize {
+        self.states.iter().map(Vec::len).sum()
+    }
+
+    /// What it holds (view state, §9.1).
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.states() * STATE_BYTES
+    }
+
+    /// At most what preparing a layout's `lines` holds, before it runs.
+    pub(crate) fn estimate(lines: u64, runs: usize) -> usize {
+        std::mem::size_of::<Self>() + (HL_CHECKPOINTS + runs + 1) * STATE_BYTES + lines.min(1) as usize
+    }
+}
+
+/// The work a [`prepare`] of a `len`-byte text reserves (§9.1's parse
+/// scratch: 16 × its source, at most).
+pub(crate) fn prepare_scratch(len: usize) -> usize {
+    16 * len
+}
+
+/// The distance between two parse states for `lines` lines.
+fn every(lines: u64) -> usize {
+    HL_EVERY_MIN.max(lines as usize / HL_CHECKPOINTS)
+}
+
+/// Prepare `text` (laid out as `layout`, named `path`) for highlighting:
+/// its syntax and its parse states. Off the UI thread; `stop` is asked
+/// between lines (a version no longer wanted). Above [`HL_MAX`], or a
+/// language not known: no syntax, plain.
+pub(crate) fn prepare(path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -> bool) -> Prepared {
+    let first = layout.runs().next().map_or("", |r| r.line(text, 0));
+    let syntax = (text.len() <= HL_MAX && !layout.binary).then(|| syntax_for(path, first)).flatten();
+    let every = every(layout.lines());
+    let mut states = Vec::new();
+    let Some(syntax) = syntax else { return Prepared { syntax: None, every, states } };
+    let set = &*SYNTAXES;
+    for r in layout.runs() {
+        let mut s = State { parse: ParseState::new(syntax), scopes: ScopeStack::new() };
+        let mut kept = Vec::with_capacity(r.count as usize / every + 1);
+        let mut line = String::new();
+        for k in 0..r.count {
+            if (k as usize).is_multiple_of(every) {
+                if stop() {
+                    return Prepared { syntax: None, every, states: Vec::new() };
+                }
+                kept.push(s.clone());
+            }
+            line.clear();
+            line.push_str(r.line(text, k));
+            line.push('\n');
+            step(&mut s, &line, set, |_, _| {});
+        }
+        states.push(kept);
+    }
+    Prepared { syntax: Some(syntax), every, states }
+}
+
+/// One line through the parse: each run of it, with the scopes over it.
+fn step(s: &mut State, line: &str, set: &SyntaxSet, mut each: impl FnMut(Range<usize>, &ScopeStack)) {
+    // A line syntect can't parse keeps the scopes it began with.
+    let Ok(ops) = s.parse.parse_line(line, set) else { return };
+    let mut at = 0;
+    for (i, op) in ops {
+        if i > at {
+            each(at..i, &s.scopes);
+        }
+        let _ = s.scopes.apply(&op);
+        at = i;
+    }
+    if line.len() > at {
+        each(at..line.len(), &s.scopes);
+    }
+}
+
+/// A scope's tone, or `None`: an enclosing scope decides.
+fn tone_of(scope: Scope) -> Option<Tone> {
+    static TONES: LazyLock<Vec<(Scope, Option<Tone>)>> = LazyLock::new(|| {
+        [
+            // What delimits belongs to what it delimits; containers have no tone.
+            ("punctuation", None),
+            ("meta", None),
+            ("source", None),
+            ("text", None),
+            ("invalid", None),
+            ("comment", Some(Tone::Comment)),
+            ("string", Some(Tone::Str)),
+            ("constant.character.escape", Some(Tone::Number)),
+            ("constant", Some(Tone::Number)),
+            ("support.constant", Some(Tone::Number)),
+            ("keyword.operator", Some(Tone::Plain)),
+            ("keyword", Some(Tone::Keyword)),
+            ("storage", Some(Tone::Keyword)),
+            ("entity.name.tag", Some(Tone::Keyword)),
+            ("entity.name.section", Some(Tone::Keyword)),
+            ("markup.heading", Some(Tone::Keyword)),
+        ]
+        .into_iter()
+        .filter_map(|(s, t)| Some((Scope::new(s).ok()?, t)))
+        .collect()
+    });
+    // The longest prefix decides (`keyword.operator` before `keyword`).
+    TONES.iter().filter(|(p, _)| p.is_prefix_of(scope)).max_by_key(|(p, _)| p.len()).and_then(|(_, t)| *t)
+}
+
+/// The innermost scope's tone that says one.
+fn tone(scopes: &ScopeStack) -> Tone {
+    scopes.scopes.iter().rev().find_map(|s| tone_of(*s)).unwrap_or(Tone::Plain)
+}
+
+/// The tones of `rows` of `text` (laid out as `layout`), from `p`'s
+/// nearest parse state: each row's runs (byte ranges of its line as
+/// [`Layout::row`] gives it), empty for a gap or a plain version.
+pub(crate) fn highlight(p: &Prepared, layout: &Layout, text: &str, rows: Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>> {
+    let mut out = vec![Vec::new(); rows.len()];
+    if p.syntax.is_none() {
+        return out;
+    }
+    let set = &*SYNTAXES;
+    let mut line = String::new();
+    let mut ri = 0;
+    for (seg, &start) in layout.segs.iter().zip(&layout.starts) {
+        let Seg::Lines(r) = seg else { continue };
+        let states = p.states.get(ri);
+        ri += 1;
+        let end = start + r.count as usize;
+        let (a, b) = (rows.start.max(start), rows.end.min(end));
+        let Some(states) = states.filter(|_| a < b) else { continue };
+        let k0 = a - start;
+        let c = (k0 / p.every).min(states.len().saturating_sub(1));
+        let Some(mut s) = states.get(c).cloned() else { continue };
+        for k in c * p.every..b - start {
+            line.clear();
+            line.push_str(r.line(text, k as u64));
+            line.push('\n');
+            let keep = k >= k0;
+            let mut runs: Vec<(Range<usize>, Tone)> = Vec::new();
+            let n = line.len() - 1;
+            step(&mut s, &line, set, |range, scopes| {
+                if keep && range.start < n {
+                    let t = tone(scopes);
+                    let range = range.start..range.end.min(n);
+                    match runs.last_mut() {
+                        Some((last, lt)) if *lt == t && last.end == range.start => last.end = range.end,
+                        _ => runs.push((range, t)),
+                    }
+                }
+            });
+            if keep {
+                out[start + k - rows.start] = runs.into_iter().filter(|(_, t)| *t != Tone::Plain).collect();
+            }
+        }
+    }
+    out
+}
+
+/// The rows to highlight around `shown` (the rows on screen) in `rows`.
+pub(crate) fn margin(shown: Range<usize>, rows: usize) -> Range<usize> {
+    shown.start.saturating_sub(HL_MARGIN)..(shown.end + HL_MARGIN).min(rows)
+}
+
+#[cfg(test)]
+#[path = "filetext_tests.rs"]
+mod tests;

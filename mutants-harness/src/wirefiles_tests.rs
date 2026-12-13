@@ -1,0 +1,1813 @@
+//! Files on the wire (DESIGN §3, §9; P1a): the ledger, identity, versions
+//! and their honest lines, and the P1 acceptance cases that hold without
+//! UI (1, 2, 3, 4, 5's retained sources, 8).
+
+use serde_json::{Value, json};
+use synaps_client::protocol::{SessionEvent, decode_event};
+
+use super::*;
+
+const CWD: &str = "/w";
+
+fn lineage(session: &str, history_gen: u64) -> Lineage {
+    Lineage { endpoint: "unix:/run/synaps/daemon.sock".into(), session: session.into(), history_gen }
+}
+
+fn at(m: u32) -> String {
+    format!("2026-12-12T14:{m:02}:00Z")
+}
+
+/// The time as a line shows it: UTC here, local in the desk.
+fn clock(at: &str) -> Option<String> {
+    at.get(11..16).map(str::to_string)
+}
+
+fn calls(m: u32, blocks: Value) -> Value {
+    json!({"role": "assistant", "content": blocks, "_synaps_at": at(m)})
+}
+
+fn results(m: u32, blocks: Value) -> Value {
+    json!({"role": "user", "content": blocks, "_synaps_at": at(m)})
+}
+
+fn call(id: &str, name: &str, input: Value) -> Value {
+    json!({"type": "tool_use", "id": id, "name": name, "input": input})
+}
+
+fn ok(id: &str, content: &str) -> Value {
+    json!({"type": "tool_result", "tool_use_id": id, "content": content})
+}
+
+fn write(path: &str, content: &str) -> Value {
+    json!({"path": path, "content": content})
+}
+
+fn edit(path: &str, old: &str, new: &str) -> Value {
+    json!({"path": path, "old_string": old, "new_string": new})
+}
+
+fn read(path: &str) -> Value {
+    json!({"path": path})
+}
+
+/// A read's result: `lines` numbered from 1, then `more` not shown.
+fn lines(lines: &[impl AsRef<str>], more: usize) -> String {
+    let mut s: String = lines.iter().enumerate().map(|(i, l)| format!("{}\t{}\n", i + 1, l.as_ref())).collect();
+    if more > 0 {
+        s.push_str(&format!("\n... ({more} more lines)"));
+    }
+    s
+}
+
+fn ev(v: Value) -> SessionEvent {
+    decode_event(&json!({"ev": "stream", "event": v})).unwrap()
+}
+
+fn live(wire: &mut Wire, l: &Lineage, v: Value) {
+    wire.event(l, CWD, &ev(v), &at(30));
+}
+
+fn text(wire: &Wire, v: &Version) -> String {
+    match v.content {
+        Content::Kept(id) => wire.store.get(id).unwrap().concat(),
+        other => panic!("not kept: {other:?}"),
+    }
+}
+
+fn caption_of(v: &Version) -> String {
+    caption(v, &clock)
+}
+
+fn stale_of(v: &Version) -> Option<String> {
+    stale_line(v, &clock)
+}
+
+/// One session's wire with `history`.
+fn wired(history: &[Value]) -> (Wire, Lineage) {
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    wire.history(&l, CWD, history);
+    (wire, l)
+}
+
+// ── the ledger ────────────────────────────────────────────────────────
+
+#[test]
+fn the_constants_are_the_contract() {
+    assert_eq!((FILE_SOURCE_BYTES, FILE_KEEP_BYTES, FILE_PAYLOAD_MAX, PATHS_MAX), (32 << 20, 16 << 20, 8 << 20, 4096));
+    let s = SourceStore::default();
+    assert_eq!((s.budget, s.keep, s.payload_max), (FILE_SOURCE_BYTES, FILE_KEEP_BYTES, FILE_PAYLOAD_MAX));
+    const { assert!(FILE_KEEP_BYTES < FILE_SOURCE_BYTES && FILE_PAYLOAD_MAX <= FILE_KEEP_BYTES) };
+}
+
+#[test]
+fn admission_answers_before_anything_is_copied() {
+    let mut s = SourceStore::with_caps(100, 50, 40);
+    // Over the payload cap: text that excerpts keeps its start; the rest
+    // is refused.
+    assert_eq!(s.admit(60, Prov::ReadResult), Admission::Excerpt(40));
+    assert_eq!(s.used(), 40, "reserved at once");
+    assert_eq!(s.admit(41, Prov::EditStrings), Admission::Refuse(Refused::OverMax));
+    assert_eq!(s.admit(41, Prov::MultiEditOps), Admission::Refuse(Refused::OverMax));
+    assert_eq!(s.admit(41, Prov::Projection), Admission::Refuse(Refused::OverMax));
+    assert_eq!(s.admit(40, Prov::Projection), Admission::Keep);
+    assert_eq!(s.used(), 80);
+    // No room beside what is reserved, and nothing to evict.
+    assert_eq!(s.admit(21, Prov::WriteContent), Admission::Refuse(Refused::NoRoom));
+    assert_eq!(s.admit(20, Prov::WriteContent), Admission::Keep);
+    assert_eq!((s.used(), s.peak()), (100, 100));
+    // A batch settles: what was reserved and not held is let go.
+    s.settle();
+    assert_eq!(s.used(), 0);
+}
+
+/// A store with one source in each eviction class, oldest first within
+/// each: returns them by class.
+fn classes() -> (SourceStore, Vec<SourceId>) {
+    let shown = lineage("shown", 0);
+    let cached = lineage("cached", 0);
+    let mut s = SourceStore::with_caps(1000, 1000, 100);
+    s.set_shown(&shown.endpoint, &shown.session, true);
+    let hold = |s: &mut SourceStore, owner: &Lineage| {
+        assert_eq!(s.admit(10, Prov::ReadResult), Admission::Keep);
+        s.hold(vec!["0123456789".into()], owner)
+    };
+    // Made newest-class first, so age never orders across classes.
+    let shown_old = hold(&mut s, &shown);
+    let shown_new = hold(&mut s, &shown);
+    let cached_row = hold(&mut s, &cached);
+    let orphan_bg = hold(&mut s, &cached);
+    s.open(orphan_bg, false);
+    s.drop_row(orphan_bg);
+    let orphan = hold(&mut s, &cached);
+    s.open(orphan, false);
+    s.close(orphan, false);
+    s.drop_row(orphan);
+    // Never: on screen, borrowed, a row's payload open in a tab.
+    let on_screen = hold(&mut s, &cached);
+    s.open(on_screen, true);
+    s.drop_row(on_screen);
+    let borrowed = hold(&mut s, &cached);
+    s.borrow(borrowed).unwrap();
+    let open_row = hold(&mut s, &shown);
+    s.open(open_row, false);
+    s.settle();
+    (s, vec![orphan, orphan_bg, cached_row, shown_old, shown_new, on_screen, borrowed, open_row])
+}
+
+#[test]
+fn eviction_follows_its_order_and_never_takes_what_is_on_screen() {
+    let (mut s, ids) = classes();
+    assert_eq!(s.used(), 80);
+    s.budget = 80;
+    let mut gone = Vec::new();
+    for _ in 0..5 {
+        assert_eq!(s.admit(10, Prov::ReadResult), Admission::Keep);
+        let next = s.hold(vec!["0123456789".into()], &lineage("cached", 0));
+        s.settle();
+        gone.push(ids.iter().copied().find(|id| !s.contains(*id) && !gone.contains(id)).unwrap());
+        // What came in is a cached row now: open it so it isn't next.
+        s.open(next, false);
+        let _ = gone.len();
+        for id in &gone {
+            assert!(!s.contains(*id));
+        }
+        let still: Vec<_> = ids.iter().filter(|id| s.contains(**id)).copied().collect();
+        assert_eq!(still.len(), ids.len() - gone.len());
+    }
+    assert_eq!(gone, ids[..5].to_vec(), "orphans, orphans in background tabs, cached rows, then the shown session's oldest first");
+    // Only on-screen, borrowed and open rows are left: no room is made.
+    assert_eq!(s.admit(10, Prov::ReadResult), Admission::Refuse(Refused::NoRoom));
+    for id in &ids[5..] {
+        assert!(s.contains(*id));
+    }
+}
+
+#[test]
+fn a_refusal_evicts_nothing() {
+    let (mut s, ids) = classes();
+    s.budget = 80;
+    // The evictable bytes (50) can't make room for 60.
+    assert_eq!(s.admit(60, Prov::ReadResult), Admission::Refuse(Refused::NoRoom));
+    assert!(ids.iter().all(|id| s.contains(*id)));
+    assert_eq!(s.used(), 80);
+    // Exactly what eviction can make is made.
+    assert_eq!(s.admit(50, Prov::ReadResult), Admission::Keep);
+    assert_eq!(ids.iter().filter(|id| s.contains(**id)).count(), 3);
+}
+
+#[test]
+fn orphans_stay_within_the_keep_cap_and_a_late_job_brings_nothing_back() {
+    let owner = lineage("s1", 0);
+    let mut s = SourceStore::with_caps(1000, 25, 100);
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        assert_eq!(s.admit(10, Prov::ReadResult), Admission::Keep);
+        let id = s.hold(vec!["0123456789".into()], &owner);
+        s.open(id, false);
+        s.close(id, false);
+        ids.push(id);
+    }
+    // A row's payload never opened goes with its row.
+    assert_eq!(s.admit(10, Prov::ReadResult), Admission::Keep);
+    let plain = s.hold(vec!["0123456789".into()], &owner);
+    let job = s.borrow(ids[3]).unwrap();
+    s.settle();
+    s.drop_rows(&owner);
+    assert!(!s.contains(plain));
+    // Opened this run: orphans, the oldest let go past 25 bytes; the
+    // borrowed one is charged until its job lets go.
+    assert_eq!(ids.iter().map(|id| s.contains(*id)).collect::<Vec<_>>(), vec![false, false, true, true]);
+    assert_eq!(s.orphans(), 20);
+    s.give_back(ids[3]);
+    assert_eq!(&*job[0], "0123456789");
+    drop(job);
+    s.evict(ids[3]);
+    // A late job's return finds nothing and makes nothing.
+    s.give_back(ids[3]);
+    assert!(!s.contains(ids[3]) && s.get(ids[3]).is_none());
+    assert_eq!(s.orphans(), 10);
+}
+
+#[test]
+fn closing_one_lineage_lets_go_of_its_rows_only() {
+    let (a, b) = (lineage("a", 0), lineage("b", 0));
+    let mut s = SourceStore::with_caps(1000, 10, 100);
+    let hold = |s: &mut SourceStore, owner: &Lineage| {
+        assert_eq!(s.admit(10, Prov::ReadResult), Admission::Keep);
+        s.hold(vec!["0123456789".into()], owner)
+    };
+    let (mine, theirs) = (hold(&mut s, &a), hold(&mut s, &b));
+    // An orphan of b's, opened this run: kept, exactly at the keep cap.
+    let orphan = hold(&mut s, &b);
+    s.open(orphan, false);
+    s.close(orphan, false);
+    s.drop_row(orphan);
+    s.settle();
+    assert_eq!(s.orphans(), 10);
+    assert!(s.contains(orphan), "at the cap is within it");
+    s.drop_rows(&a);
+    assert!(!s.contains(mine));
+    assert!(s.contains(theirs) && s.contains(orphan));
+    assert_eq!(s.used(), 20);
+}
+
+#[test]
+fn a_job_letting_go_keeps_what_another_holder_has() {
+    let owner = lineage("s1", 0);
+    let mut s = SourceStore::with_caps(1000, 1000, 100);
+    let hold = |s: &mut SourceStore| {
+        assert_eq!(s.admit(10, Prov::ReadResult), Admission::Keep);
+        let id = s.hold(vec!["0123456789".into()], &owner);
+        s.borrow(id).unwrap();
+        id
+    };
+    // A row still holds it; a tab has it; opened this run; another job.
+    let row = hold(&mut s);
+    let tab = hold(&mut s);
+    s.open(tab, false);
+    s.drop_row(tab);
+    let opened = hold(&mut s);
+    s.open(opened, false);
+    s.close(opened, false);
+    s.drop_row(opened);
+    let two = hold(&mut s);
+    s.borrow(two).unwrap();
+    s.drop_row(two);
+    s.settle();
+    for id in [row, tab, opened, two] {
+        s.give_back(id);
+    }
+    assert!([row, tab, opened, two].iter().all(|id| s.contains(*id)));
+    // The second job lets go: nothing else holds it.
+    s.give_back(two);
+    assert!(!s.contains(two));
+}
+
+#[test]
+fn an_edits_strings_not_kept_are_said_and_never_replayed() {
+    let l = lineage("s1", 0);
+    let mut wire = Wire { store: SourceStore::with_caps(100, 50, 20), ..Wire::default() };
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "x\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a", "x", &"y".repeat(30)))])),
+        results(4, json!([ok("e1", "ok")])),
+    ];
+    wire.history(&l, CWD, &history);
+    let f = wire.files.values().next().unwrap();
+    assert_eq!(f.input("e1"), Some(Held::Refused(Refused::OverMax, 31)));
+    assert!(matches!(f.input("w1"), Some(Held::Kept(_))));
+    assert_eq!(f.input("nope"), None);
+    let view = wire.view(&l, "/w/a");
+    assert_eq!(view.versions.len(), 1, "no replay without its strings");
+    assert_eq!(stale_of(&view.versions[0]).as_deref(), Some("older snapshot (14:02) · edited at 14:04"));
+}
+
+#[test]
+fn a_payload_over_the_budget_is_said_on_its_row() {
+    let big = lines(&vec!["x".repeat(99); 120], 0);
+    let l = lineage("s1", 0);
+    let mut wire = Wire { store: SourceStore::with_caps(300, 200, 200), ..Wire::default() };
+    wire.history(&l, CWD, &[calls(1, json!([call("r1", "read", read("/w/big.txt"))])), results(2, json!([ok("r1", &big)]))]);
+    // On screen: never evicted to make room.
+    let pin = wire.open(&l, "/w/big.txt", true).unwrap();
+    let history = [calls(3, json!([call("w1", "write", write("/w/big.txt", &"y".repeat(300)))])), results(4, json!([ok("w1", "ok")]))];
+    wire.history(&l, CWD, &history);
+    assert!(wire.store.contains(pin.source.unwrap()));
+    let view = wire.view(&l, "/w/big.txt");
+    // The read: an excerpt within the payload cap, its whole lines only.
+    let r = &view.versions[0];
+    assert_eq!((r.kind, r.completeness, r.len), (Kind::ReadSnapshot, Completeness::Excerpt, big.len()));
+    let kept = text(&wire, r);
+    assert!(kept.len() <= 200 && kept.ends_with('\n'));
+    assert_eq!(r.lines.as_ref().unwrap().shown(), kept.matches('\n').count() as u64);
+    // The write: refused (a write's content excerpts, but there's no room
+    // for its 200 beside the read's).
+    let w = &view.versions[1];
+    assert_eq!(w.content, Content::NotKept(Refused::NoRoom, 300));
+    assert_eq!(content_line(w).as_deref(), Some("not kept: too large with the other open files"));
+    assert!(!w.seeds);
+    assert_eq!(
+        content_line(&Version { content: Content::NotKept(Refused::OverMax, 9 << 20), ..w.clone() }).as_deref(),
+        Some("not kept: over 8 MiB")
+    );
+    assert!(wire.store.used() <= 300);
+}
+
+// ── identity ──────────────────────────────────────────────────────────
+
+#[test]
+fn path_keys_merge_only_what_is_surely_one_file() {
+    let k = |cwd: &str, raw: &str| PathKey::new(cwd, raw).as_str().to_string();
+    // POSIX: `.` and repeated separators go; `..` stays; `~` is opaque.
+    assert_eq!(k("/w", "src/./a.rs"), "/w/src/a.rs");
+    assert_eq!(k("/w/", "src//a.rs"), "/w/src/a.rs");
+    assert_eq!(k("/x", "/w/src/a.rs"), "/w/src/a.rs");
+    assert_eq!(k("/w", "./src/a.rs/"), "/w/src/a.rs");
+    assert_eq!(k("/w", "src/../a.rs"), "/w/src/../a.rs");
+    assert_ne!(k("/w", "src/../a.rs"), k("/w", "a.rs"));
+    assert_eq!(k("/w", "~/a.rs"), "~/a.rs");
+    assert_eq!(k("/w", "~bob/./a.rs"), "~bob/a.rs");
+    assert_ne!(k("/home/me", "~/a.rs"), k("/home/me", "/home/me/a.rs"));
+    // Case is kept.
+    assert_ne!(k("/w", "A.rs"), k("/w", "a.rs"));
+    // Windows, from the cwd's form: both separators; drive and UNC.
+    assert_eq!(k(r"C:\w", r"src\.\a.rs"), r"C:\w\src\a.rs");
+    assert_eq!(k(r"C:\w", "src/a.rs"), r"C:\w\src\a.rs");
+    assert_eq!(k(r"C:\w", r"D:\x\\y"), r"D:\x\y");
+    assert_eq!(k(r"\\srv\share", r"a\b"), r"\\srv\share\a\b");
+    assert_eq!(k(r"C:\w", r"\\srv\share\.\a"), r"\\srv\share\a");
+    assert_ne!(k(r"C:\w", "a.rs"), k(r"c:\w", "a.rs"));
+    // Unsure: apart from every normal key, and from each other.
+    for (cwd, raw) in [(r"C:\w", r"D:x"), (r"C:\w", r"\x"), (r"C:\w", r"\\?\C:\w\a"), ("", "a.rs"), ("relative", "a.rs")] {
+        assert!(k(cwd, raw).starts_with('?'), "{cwd} {raw}: {}", k(cwd, raw));
+    }
+    assert_eq!(k("", "/w/a.rs"), "/w/a.rs");
+    assert_ne!(k("", "a.rs"), k("/w", "a.rs"));
+}
+
+#[test]
+fn spellings_of_one_path_are_one_file() {
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/src/a.rs", "one\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("r1", "read", read("src/./a.rs"))])),
+        results(4, json!([ok("r1", "1\tone\n")])),
+        calls(5, json!([call("r2", "read", read("src/../src/a.rs"))])),
+        results(6, json!([ok("r2", "1\tone\n")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    assert_eq!(wire.view(&l, "/w/src/a.rs").versions.len(), 2);
+    assert_eq!(wire.view(&l, "src//a.rs").versions.len(), 2);
+    assert_eq!(wire.view(&l, "src/../src/a.rs").versions.len(), 1);
+    assert_eq!(wire.files.values().next().unwrap().path_count(), 2);
+}
+
+#[test]
+fn past_paths_max_the_index_forgets_and_learns_again() {
+    let mut blocks = Vec::new();
+    let mut res = Vec::new();
+    for i in 0..=PATHS_MAX {
+        blocks.push(call(&format!("w{i}"), "write", write(&format!("/w/f{i}"), "x")));
+        res.push(ok(&format!("w{i}"), "ok"));
+    }
+    let (mut wire, l) = wired(&[calls(1, Value::Array(blocks)), results(2, Value::Array(res))]);
+    let f = wire.files.values().next().unwrap();
+    assert_eq!((f.forgot, f.path_count(), f.call_count()), (1, 1, 1));
+    // The forgotten calls' payloads went with them; the newest is kept.
+    assert_eq!(wire.store.used(), 1);
+    assert!(wire.view(&l, "/w/f0").versions.is_empty());
+    assert_eq!(wire.view(&l, &format!("/w/f{PATHS_MAX}")).versions.len(), 1);
+}
+
+// ── versions (§3.5) ───────────────────────────────────────────────────
+
+#[test]
+fn a_write_then_its_read_are_both_latest() {
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a.rs", "one\ntwo\n"))])),
+        results(2, json!([ok("w1", "Wrote 8 bytes")])),
+        calls(3, json!([call("r1", "read", read("/w/a.rs"))])),
+        results(4, json!([ok("r1", &lines(&["one", "two"], 0))])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a.rs");
+    let [w, r] = view.versions.as_slice() else { panic!("{view:?}") };
+    assert_eq!((w.kind, w.completeness, &w.status, w.seeds), (Kind::WritePayload, Completeness::Complete, &Status::Latest, true));
+    assert_eq!((text(&wire, w), w.len, r.len), ("one\ntwo\n".to_string(), 8, 12));
+    assert_eq!(caption_of(w), "write payload · reported successful · 14:02");
+    assert_eq!((r.kind, r.completeness, &r.status), (Kind::ReadSnapshot, Completeness::Complete, &Status::Latest));
+    assert_eq!(caption_of(r), "read snapshot · 2 lines · 14:04");
+    assert_eq!(view.newest(), Some(r));
+    assert_eq!((stale_of(w), content_line(r)), (None, None));
+}
+
+#[test]
+fn an_edit_on_a_complete_write_is_replayed_once() {
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a.rs", "fn a() {}\nfn b() {}\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a.rs", "fn b() {}", "fn b() {\n    1\n}"))])),
+        results(5, json!([ok("e1", "ok")])),
+        calls(6, json!([call("e2", "edit", edit("/w/a.rs", "1", "2"))])),
+        results(7, json!([ok("e2", "ok")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a.rs");
+    let [w, p1, p2] = view.versions.as_slice() else { panic!("{view:?}") };
+    assert_eq!(stale_of(w).as_deref(), Some("older snapshot (14:02) · edited at 14:05"));
+    assert_eq!((p1.kind, p1.chain.len()), (Kind::EditProjection, 2));
+    assert_eq!(text(&wire, p1), "fn a() {}\nfn b() {\n    1\n}\n");
+    assert_eq!(text(&wire, p2), "fn a() {}\nfn b() {\n    2\n}\n");
+    assert_eq!((&p2.status, p2.seeds), (&Status::Latest, true));
+    assert_eq!(caption_of(p2), "reconstructed from tool inputs · disk state unverified · 14:07");
+    // Viewing again makes no second projection: the ledger holds each once.
+    let used = wire.store.used();
+    let again = wire.view(&l, "/w/a.rs");
+    assert_eq!((again, wire.store.used()), (view, used));
+}
+
+/// Shady #175 P3: a projection's one build copy is work (§9.1): reserved
+/// from the window's work budget before it's made and given back after;
+/// with no room there, refused for room (said, and asked again later),
+/// never made outside the budget.
+#[test]
+fn a_projections_build_copy_is_reserved_from_the_work_budget() {
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a.rs", "fn a() {}\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a.rs", "a", "bb"))])),
+        results(5, json!([ok("e1", "ok")])),
+    ];
+    let len = "fn bb() {}\n".len();
+    let (mut wire, l) = wired(&history);
+    wire.work = crate::work::Work::with_cap(len - 1);
+    let v = wire.view(&l, "/w/a.rs");
+    let p = v.newest().unwrap();
+    assert_eq!((p.kind, p.content), (Kind::EditProjection, Content::NotKept(Refused::NoRoom, len)));
+    assert_eq!(content_line(p).as_deref(), Some("not kept: too large with the other open files"));
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (0, 0, 1));
+    // Room: made, its copy reserved while it was made, nothing held after.
+    wire.work = crate::work::Work::with_cap(len);
+    let v = wire.view(&l, "/w/a.rs");
+    let p = v.newest().unwrap();
+    assert_eq!(text(&wire, p), "fn bb() {}\n");
+    assert_eq!((wire.work.held(), wire.work.peak()), (0, len));
+}
+
+#[test]
+fn an_edit_that_doesnt_match_once_marks_it_stale() {
+    for old in ["x", "absent", ""] {
+        let history = [
+            calls(1, json!([call("w1", "write", write("/w/a", "x\nx\n"))])),
+            results(2, json!([ok("w1", "ok")])),
+            calls(3, json!([call("e1", "edit", edit("/w/a", old, "y"))])),
+            results(5, json!([ok("e1", "ok")])),
+        ];
+        let (mut wire, l) = wired(&history);
+        let view = wire.view(&l, "/w/a");
+        assert_eq!(view.versions.len(), 1, "{old:?}: no projection");
+        assert_eq!(
+            stale_of(&view.versions[0]).as_deref(),
+            Some("older snapshot (14:02) · this edit doesn't match the version shown: the file changed in a way the desk didn't see")
+        );
+    }
+}
+
+#[test]
+fn an_edit_on_a_read_snapshot_never_patches_it() {
+    // A partial read (head and trailer) and a complete one: no replay.
+    for result in [lines(&["fn a() {}", "fn b() {}"], 40), lines(&["fn a() {}", "fn b() {}"], 0)] {
+        let history = [
+            calls(1, json!([call("r1", "read", read("/w/a.rs"))])),
+            results(2, json!([ok("r1", &result)])),
+            calls(3, json!([call("e1", "edit", edit("/w/a.rs", "fn b() {}", "fn c() {}"))])),
+            results(5, json!([ok("e1", "ok")])),
+        ];
+        let (mut wire, l) = wired(&history);
+        let view = wire.view(&l, "/w/a.rs");
+        let [r] = view.versions.as_slice() else { panic!("{view:?}") };
+        assert_eq!(text(&wire, r), result, "unpatched");
+        assert_eq!(stale_of(r).as_deref(), Some("older snapshot (14:02) · edited at 14:05"));
+    }
+}
+
+#[test]
+fn an_edit_crossing_a_gap_never_patches_either_side() {
+    let full: String = (1..=600).map(|i| format!("{i}\tline {i}\n")).collect();
+    let head: String = full.lines().take(100).map(|l| format!("{l}\n")).collect();
+    let tail: String = full.lines().skip(550).map(|l| format!("{l}\n")).collect();
+    let virtualised = format!(
+        "{head}[... file lines 101-550 omitted ...]\n{tail}\n[Output virtualised: {} bytes; file lines 101-550 are omitted above. Read /w/a with offset=100 limit=450 to see them.]",
+        full.len()
+    );
+    let history = [
+        calls(1, json!([call("r1", "read", read("/w/a"))])),
+        results(2, json!([ok("r1", &virtualised)])),
+        calls(3, json!([call("e1", "edit", edit("/w/a", "line 100\nline 101", "x"))])),
+        results(5, json!([ok("e1", "ok")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a");
+    let [r] = view.versions.as_slice() else { panic!("{view:?}") };
+    assert_eq!((r.completeness, text(&wire, r) == virtualised), (Completeness::Partial, true));
+    assert_eq!(caption_of(r), "lines 1–100, 551–600 of 600 · read snapshot · 14:02");
+    assert_eq!(content_line(r).as_deref(), Some("lines 101–550 weren't sent: the read sent its head and tail"));
+    assert!(matches!(r.status, Status::Stale(Stale::Changed { by: Cause::Edit, .. })));
+}
+
+#[test]
+fn outcomes_that_change_nothing_and_those_that_may_have() {
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "base\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        // A built-in write's or edit's error: the target wasn't replaced.
+        calls(3, json!([call("w2", "write", write("/w/a", "other\n")), call("e1", "edit", edit("/w/a", "zzz", "y"))])),
+        results(
+            4,
+            json!([
+                ok("w2", "Tool execution failed: Permission denied (os error 13)"),
+                ok("e1", "Tool execution failed: old_string not found in '/w/a'.")
+            ]),
+        ),
+        // Denied, blocked, a parse error: nothing ran.
+        calls(
+            5,
+            json!([
+                call("w3", "write", write("/w/a", "x")),
+                call("w4", "write", write("/w/a", "x")),
+                call("m1", "multi_edit", json!({"edits": [{"path": "/w/a", "op": "append", "text": "z"}]}))
+            ]),
+        ),
+        results(
+            6,
+            json!([ok("w3", "Tool call denied: by the user"), ok("w4", "Tool call blocked by extension: policy"), {"type": "tool_result", "tool_use_id": "m1", "content": "Tool execution failed: invalid params", "is_error": true}]),
+        ),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a");
+    let [w] = view.versions.as_slice() else { panic!("{view:?}") };
+    assert_eq!((&w.status, w.seeds), (&Status::Latest, true));
+    let attempts: Vec<&Attempt> = view.attempts.iter().map(|(_, a)| a).collect();
+    assert_eq!(attempts, vec![&Attempt::Unchanged, &Attempt::Unchanged, &Attempt::NotRun, &Attempt::NotRun, &Attempt::NotRun]);
+    assert!(attempts.iter().all(|a| attempt_line(a, "/w/a").is_none()));
+    // Still a seed: the next edit replays.
+    let more = [calls(7, json!([call("e2", "edit", edit("/w/a", "base", "next"))])), results(8, json!([ok("e2", "ok")]))];
+    wire.history(&l, CWD, &more);
+    let view = wire.view(&l, "/w/a");
+    assert_eq!(text(&wire, view.newest().unwrap()), "next\n");
+}
+
+#[test]
+fn a_cancelled_or_unclassified_change_may_or_may_not_have_landed() {
+    for (result, words) in [
+        ("Canceled by user", "edit at 14:04 may or may not have landed"),
+        ("Canceled (Synaps restarted). It may have changed files before it stopped.", "edit at 14:04 may or may not have landed"),
+        // Unclassified (a hook's words; the daemon says it of bash).
+        ("partial\n[output truncated at 262144]", "edit at 14:04 may or may not have landed"),
+    ] {
+        let history = [
+            calls(1, json!([call("w1", "write", write("/w/a", "base\n"))])),
+            results(2, json!([ok("w1", "ok")])),
+            calls(3, json!([call("e1", "edit", edit("/w/a", "base", "x"))])),
+            results(4, json!([ok("e1", result)])),
+        ];
+        let (mut wire, l) = wired(&history);
+        let view = wire.view(&l, "/w/a");
+        let [w] = view.versions.as_slice() else { panic!("{view:?}") };
+        assert_eq!(stale_of(w), Some(format!("older snapshot (14:02) · {words}")), "{result}");
+        assert!(!w.latest());
+    }
+}
+
+#[test]
+fn a_shell_write_of_the_path_makes_it_stale_whatever_its_outcome() {
+    for result in ["", "Tool execution failed: exit status 1"] {
+        let history = [
+            calls(1, json!([call("r1", "read", read("/w/a.rs"))])),
+            results(2, json!([ok("r1", "1\tx\n")])),
+            calls(4, json!([call("b1", "bash", json!({"command": "sed -i 's/x/y/' a.rs && echo done > /w/log"}))])),
+            results(5, json!([ok("b1", result)])),
+        ];
+        let (mut wire, l) = wired(&history);
+        let view = wire.view(&l, "/w/a.rs");
+        assert_eq!(stale_of(&view.versions[0]).as_deref(), Some("older snapshot (14:02) · changed after it by bash: sed -i … at 14:05"));
+        // Its other target is stale too; a path it didn't name isn't.
+        assert!(wire.view(&l, "/w/log").versions.is_empty());
+    }
+    // A denied command ran nothing.
+    let history = [
+        calls(1, json!([call("r1", "read", read("/w/a.rs"))])),
+        results(2, json!([ok("r1", "1\tx\n")])),
+        calls(4, json!([call("b1", "bash", json!({"command": "rm a.rs"}))])),
+        results(5, json!([ok("b1", "Tool call denied: by the user")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    assert_eq!(wire.view(&l, "/w/a.rs").versions[0].status, Status::Latest);
+}
+
+// ── P1 acceptance 8 (R2-02): a failed multi_edit ──────────────────────
+
+#[test]
+fn a_failed_multi_edit_leaves_every_path_it_names_stale_and_seeding_nothing() {
+    // Two targets: the first published, the second failed to finalize, the
+    // first's restore failed. Rollback reports aren't parsed: any error.
+    let ops = json!({"edits": [{"path": "/w/a", "op": "append", "text": "A"}, {"path": "b", "op": "append", "text": "B"}]});
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "a\n")), call("w2", "write", write("/w/b", "b\n"))])),
+        results(2, json!([ok("w1", "ok"), ok("w2", "ok")])),
+        calls(3, json!([call("m1", "multi_edit", ops)])),
+        results(
+            5,
+            json!([ok(
+                "m1",
+                "Tool execution failed: commit failed: /w/b: rename: Permission denied; rollback of /w/a failed: Permission denied"
+            )]),
+        ),
+        // An edit after it: no replay from the old snapshot.
+        calls(6, json!([call("e1", "edit", edit("/w/a", "a", "z"))])),
+        results(7, json!([ok("e1", "ok")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    for path in ["/w/a", "/w/b"] {
+        let view = wire.view(&l, path);
+        let w = &view.versions[0];
+        assert_eq!(view.versions.len(), 1, "{path}: no projection");
+        assert_eq!(text(&wire, w), format!("{}\n", &path[3..]), "still visible");
+        assert_eq!(
+            stale_of(w).as_deref(),
+            Some("older snapshot (14:02) · multi_edit at 14:05 may have changed it before the operation failed"),
+            "{path}"
+        );
+    }
+    // A fresh successful read starts a new latest.
+    let more = [calls(8, json!([call("r1", "read", read("/w/a"))])), results(9, json!([ok("r1", "1\tz\n")]))];
+    wire.history(&l, CWD, &more);
+    let view = wire.view(&l, "/w/a");
+    assert_eq!((view.versions.len(), &view.newest().unwrap().status), (2, &Status::Latest));
+    assert!(!view.versions[0].latest());
+    // Companion: a successful multi_edit is a change too (its ops in Changes).
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "a\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("m1", "multi_edit", json!({"edits": [{"path": "/w/a", "op": "append", "text": "A"}]}))])),
+        results(5, json!([ok("m1", "ok")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    assert_eq!(
+        stale_of(&wire.view(&l, "/w/a").versions[0]).as_deref(),
+        Some("older snapshot (14:02) · changed after it by multi_edit at 14:05")
+    );
+}
+
+// ── P1 acceptance 2: order within a step ──────────────────────────────
+
+fn one_step() -> [Value; 4] {
+    [
+        calls(1, json!([call("w0", "write", write("/w/a", "base\n"))])),
+        results(2, json!([ok("w0", "ok")])),
+        calls(
+            3,
+            json!([
+                call("x", "edit", edit("/w/a", "base", "one")),
+                call("y", "edit", edit("/w/a", "one", "two")),
+                call("r", "read", read("/w/a"))
+            ]),
+        ),
+        results(4, json!([ok("x", "ok"), ok("y", "ok"), ok("r", "1\ttwo\n")])),
+    ]
+}
+
+#[test]
+fn two_changes_in_one_step_unwatched_end_stale() {
+    let (mut wire, l) = wired(&one_step());
+    let view = wire.view(&l, "/w/a");
+    // No projection; the step's read is kept, never latest.
+    let [w, r] = view.versions.as_slice() else { panic!("{view:?}") };
+    assert_eq!((w.kind, r.kind), (Kind::WritePayload, Kind::ReadSnapshot));
+    let words = "2 changes in one step; the order they ran in isn't known";
+    assert_eq!(stale_of(w), Some(format!("older snapshot (14:02) · {words}")));
+    assert_eq!(stale_of(r), Some(format!("older snapshot (14:04) · {words}")));
+    assert!(!r.seeds && !w.seeds);
+}
+
+#[test]
+fn two_touches_need_an_order_as_three_do() {
+    // A change and a read; two changes and no read: unwatched, stale.
+    for step in [
+        json!([call("x", "edit", edit("/w/a", "base", "one")), call("r", "read", read("/w/a"))]),
+        json!([call("x", "edit", edit("/w/a", "base", "one")), call("y", "write", write("/w/a", "two\n"))]),
+    ] {
+        let history = [
+            calls(1, json!([call("w0", "write", write("/w/a", "base\n"))])),
+            results(2, json!([ok("w0", "ok")])),
+            calls(3, step),
+            results(4, json!([ok("x", "ok"), ok("y", "ok"), ok("r", "1\tone\n")])),
+        ];
+        let (mut wire, l) = wired(&history);
+        let view = wire.view(&l, "/w/a");
+        assert_eq!(view.versions.len(), 2, "{view:?}");
+        assert!(view.versions.iter().all(|v| !v.latest()), "{view:?}");
+    }
+}
+
+#[test]
+fn a_single_touch_per_step_is_latest_without_evidence() {
+    // A reopened session: one change, or one read, per step.
+    let history = [
+        calls(1, json!([call("w0", "write", write("/w/a", "base\n")), call("w1", "write", write("/w/b", "b\n"))])),
+        results(2, json!([ok("w0", "ok"), ok("w1", "ok")])),
+        calls(3, json!([call("r", "read", read("/w/a")), call("r2", "read", read("/w/a"))])),
+        results(4, json!([ok("r", "1\tbase\n"), ok("r2", "1\tbase\n")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    assert!(wire.view(&l, "/w/a").versions.iter().all(Version::latest));
+    assert!(wire.view(&l, "/w/b").versions.iter().all(Version::latest));
+}
+
+/// `one_step` heard live: x leads its lane (no start), y and r queued.
+fn heard(wire: &mut Wire, l: &Lineage, order: &[(&str, &str)]) {
+    live(wire, l, json!({"kind": "llm", "llm": "response_start"}));
+    for (id, input) in [("x", edit("/w/a", "base", "one")), ("y", edit("/w/a", "one", "two")), ("r", read("/w/a"))] {
+        let name = if id == "r" { "read" } else { "edit" };
+        live(wire, l, json!({"kind": "llm", "llm": "tool_use", "tool_name": name, "tool_id": id, "input": input}));
+    }
+    for (what, id) in order {
+        let v = match *what {
+            "result" => json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"}),
+            kind => json!({"kind": "llm", "llm": kind, "tool_id": id}),
+        };
+        live(wire, l, v);
+    }
+}
+
+#[test]
+fn order_proved_live_is_the_order_applied() {
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    let [w0, r0, c, r] = one_step();
+    wire.history(&l, CWD, &[w0, r0]);
+    heard(
+        &mut wire,
+        &l,
+        &[
+            ("tool_queued", "y"),
+            ("tool_queued", "r"),
+            ("result", "x"),
+            ("tool_started", "y"),
+            ("result", "y"),
+            ("tool_started", "r"),
+            ("result", "r"),
+        ],
+    );
+    wire.history(&l, CWD, &[c, r]);
+    let view = wire.view(&l, "/w/a");
+    let kinds: Vec<Kind> = view.versions.iter().map(|v| v.kind).collect();
+    assert_eq!(kinds, vec![Kind::WritePayload, Kind::EditProjection, Kind::EditProjection, Kind::ReadSnapshot]);
+    assert_eq!(text(&wire, &view.versions[2]), "two\n");
+    assert!(view.versions[2].latest() && view.versions[3].latest());
+    assert!(!view.versions[1].latest());
+}
+
+#[test]
+fn order_unproved_live_is_stale() {
+    for order in [
+        // y started before x's result: they overlapped.
+        vec![("tool_started", "y"), ("result", "x"), ("result", "y"), ("tool_started", "r"), ("result", "r")],
+        // Two leaders: neither is proved to follow the other.
+        vec![("result", "x"), ("result", "y"), ("tool_started", "r"), ("result", "r")],
+        // r never heard to start.
+        vec![("result", "x"), ("tool_started", "y"), ("result", "y"), ("result", "r")],
+    ] {
+        let l = lineage("s1", 0);
+        let mut wire = Wire::default();
+        let [w0, r0, c, r] = one_step();
+        wire.history(&l, CWD, &[w0, r0]);
+        heard(&mut wire, &l, &order);
+        wire.history(&l, CWD, &[c, r]);
+        let view = wire.view(&l, "/w/a");
+        assert!(view.versions.iter().all(|v| matches!(v.status, Status::Stale(Stale::Order { changes: 2 }))), "{order:?}: {view:?}");
+    }
+}
+
+#[test]
+fn a_proved_order_against_model_order_is_applied_as_it_ran() {
+    // y (model second) ran first: its edit doesn't match the base, which
+    // is evidence of what the desk didn't see.
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    let [w0, r0, c, r] = one_step();
+    wire.history(&l, CWD, &[w0, r0]);
+    heard(&mut wire, &l, &[("result", "y"), ("tool_started", "x"), ("result", "x"), ("tool_started", "r"), ("result", "r")]);
+    wire.history(&l, CWD, &[c, r]);
+    let view = wire.view(&l, "/w/a");
+    assert!(matches!(view.versions[0].status, Status::Stale(Stale::Mismatch { .. })), "{view:?}");
+    assert!(view.newest().unwrap().latest());
+}
+
+// ── P1 acceptance 3: lines, stubs, consumed once ──────────────────────
+
+#[test]
+fn a_read_says_lines_not_bytes() {
+    let history = [calls(1, json!([call("r1", "read", read("/w/a"))])), results(2, json!([ok("r1", "1\tone\n2\ttwo\n")]))];
+    let (mut wire, l) = wired(&history);
+    let r = wire.view(&l, "/w/a").versions[0].clone();
+    assert_eq!(caption_of(&r), "read snapshot · 2 lines · 14:02");
+    assert!(LINES_NOT_BYTES.contains("CRLF") && LINES_NOT_BYTES.contains("final newline"));
+    // Never a seed: a read is lines, and an edit is bytes.
+    assert!(!r.seeds);
+}
+
+#[test]
+fn a_stub_shows_its_read_as_that_read_showed_it() {
+    let history = [
+        calls(1, json!([call("r1", "read", json!({"path": "/w/a", "limit": 2}))])),
+        results(2, json!([ok("r1", &lines(&["one", "two"], 3))])),
+        calls(6, json!([call("r2", "read", json!({"path": "/w/a", "limit": 2}))])),
+        results(
+            7,
+            json!([ok(
+                "r2",
+                &format!("{}r1{}", synaps_client::transcript::reads::UNCHANGED.0, synaps_client::transcript::reads::UNCHANGED.1)
+            )]),
+        ),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a");
+    let [first, stub] = view.versions.as_slice() else { panic!("{view:?}") };
+    // Partial stays partial, its own time kept, confirmed at the stub's.
+    assert_eq!((stub.completeness, stub.content), (Completeness::Partial, first.content));
+    assert_eq!(caption_of(stub), "lines 1–2 of 5 · read snapshot · 14:02 · confirmed 14:07 (as that read showed it)");
+    assert_eq!(content_line(stub).as_deref(), Some("only lines 1–2 were read (of 5)"));
+    assert_eq!(stub.chain.len(), 2);
+}
+
+#[test]
+fn a_stub_whose_read_is_gone_is_gone_never_a_guess() {
+    let stub = format!("{}toolu_elsewhere{}", synaps_client::transcript::reads::UNCHANGED.0, synaps_client::transcript::reads::UNCHANGED.1);
+    let history = [
+        // Another file's read with that id is no match: it is by call.
+        calls(1, json!([call("r0", "read", read("/w/a"))])),
+        results(2, json!([ok("r0", "1\tone\n")])),
+        calls(3, json!([call("r1", "read", read("/w/a"))])),
+        results(4, json!([ok("r1", &stub)])),
+        calls(5, json!([call("r2", "read", read("/w/a"))])),
+        results(6, json!([ok("r2", synaps_client::transcript::reads::DROPPED_STUB)])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a");
+    let [_, gone] = view.versions.as_slice() else { panic!("{view:?}") };
+    assert_eq!(gone.content, Content::Lost);
+    assert_eq!(content_line(gone).as_deref(), Some(NOT_KEPT_HISTORY));
+    assert_eq!(view.attempts.last().map(|(_, a)| a), Some(&Attempt::Dropped));
+    assert_eq!(attempt_line(&Attempt::Dropped, "/w/a").as_deref(), Some(NOT_KEPT_HISTORY));
+}
+
+#[test]
+fn live_and_history_hold_one_copy() {
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    let content = "x".repeat(1000);
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "response_start"}));
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w1", "input": write("/w/a", &content)}));
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_result", "tool_id": "w1", "result": "ok"}));
+    assert_eq!(wire.store.used(), 1000);
+    // Its live result decides its outcome: a version before the history.
+    assert_eq!(wire.view(&l, "/w/a").versions.len(), 1);
+    let history = [calls(1, json!([call("w1", "write", write("/w/a", &content))])), results(2, json!([ok("w1", "ok")]))];
+    wire.history(&l, CWD, &history);
+    assert_eq!(wire.store.used(), 1000, "one copy");
+    assert_eq!(wire.view(&l, "/w/a").versions.len(), 1);
+    // A hook rewrote it: the history's input replaces the live one's.
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "response_start"}));
+    live(
+        &mut wire,
+        &l,
+        json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w2", "input": write("/w/a", "as sent")}),
+    );
+    let history = [calls(3, json!([call("w2", "write", write("/w/a", "as hooked"))])), results(4, json!([ok("w2", "ok")]))];
+    wire.history(&l, CWD, &history);
+    let view = wire.view(&l, "/w/a");
+    let chains: Vec<&str> = view.versions.iter().map(|v| &*v.chain[0]).collect();
+    assert_eq!(chains, vec!["w1", "w2"]);
+    assert_eq!(text(&wire, &view.versions[1]), "as hooked");
+    assert_eq!(wire.store.used(), 1000 + "as hooked".len(), "the replaced input let go");
+}
+
+/// An attach: `history`, then `replay` (stream events of the turn in flight).
+fn attached(history: &[Value], replay: &[Value]) -> synaps_client::protocol::Attached {
+    let replay: Vec<Value> = replay
+        .iter()
+        .enumerate()
+        .map(|(k, e)| json!({"session_id": "s1", "seq": 100 + k, "ts": at(30), "event": {"ev": "stream", "event": e}}))
+        .collect();
+    let a = json!({
+        "type": "attached", "client": 2,
+        "meta": {"id": "s1", "name": null, "model": "m", "cwd": CWD, "created_at": at(0), "lifecycle": "live", "clients": 0, "input_owner": null, "busy": true, "journal_id": "s1"},
+        "view": {},
+        "conversation": {"header": {"id": "s1"}, "api_messages": history, "messages_len": history.len(), "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}, "cost": 0.0, "pending_events_len": 0},
+        "streaming": true,
+        "replay": replay,
+    });
+    let synaps_client::protocol::DaemonFrame::Attached(a) = synaps_client::protocol::decode_frame(&a.to_string()).unwrap() else {
+        panic!()
+    };
+    *a
+}
+
+#[test]
+fn an_attach_and_its_replay_consume_each_call_once() {
+    let w1 = write("/w/a", &"a".repeat(100));
+    let history = [
+        calls(1, json!([call("w1", "write", w1.clone()), call("r1", "read", read("/w/b"))])),
+        results(2, json!([ok("w1", "ok"), ok("r1", "1\tb\n")])),
+    ];
+    // The turn in flight, again: w1 and r1 (already in the history) and w2.
+    let replay = [
+        json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w1", "input": w1}),
+        json!({"kind": "llm", "llm": "tool_use", "tool_name": "read", "tool_id": "r1", "input": read("/w/b")}),
+        json!({"kind": "llm", "llm": "tool_result", "tool_id": "w1", "result": "ok"}),
+        // Its live preview never replaces the history's content.
+        json!({"kind": "llm", "llm": "tool_result", "tool_id": "r1", "result": "1\tb"}),
+        json!({"kind": "llm", "llm": "response_start"}),
+        json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w2", "input": write("/w/a", &"b".repeat(10))}),
+    ];
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    let a = attached(&history, &replay);
+    wire.attach(&l, &a);
+    assert_eq!(wire.store.used(), 114, "w1 once, r1's text once, w2 once");
+    let r = wire.view(&l, "/w/b").versions[0].clone();
+    assert_eq!((text(&wire, &r), &r.status), ("1\tb\n".to_string(), &Status::Latest));
+    // A reload: the same snapshot folds anew, nothing twice.
+    wire.attach(&l, &a);
+    assert_eq!(wire.store.used(), 114);
+    assert_eq!(wire.files.values().next().unwrap().call_count(), 3);
+    // w2's result, then its history copy: one call.
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_result", "tool_id": "w2", "result": "ok"}));
+    wire.history(&l, CWD, &[calls(3, json!([call("w2", "write", write("/w/a", &"b".repeat(10)))])), results(4, json!([ok("w2", "ok")]))]);
+    assert_eq!(wire.store.used(), 114);
+    let view = wire.view(&l, "/w/a");
+    assert_eq!(view.versions.len(), 2);
+    assert!(view.newest().unwrap().latest() && !view.versions[0].latest());
+}
+
+#[test]
+fn a_version_id_names_its_kind_calls_spans_status_and_content() {
+    let history = [
+        calls(
+            1,
+            json!([
+                call("w1", "write", write("/w/a", "x\n")),
+                call("w2", "write", write("/w/b", "x\n")),
+                call("w3", "write", write("/w/c", "y\n"))
+            ]),
+        ),
+        results(2, json!([ok("w1", "ok"), ok("w2", "ok"), ok("w3", "ok")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let a = wire.view(&l, "/w/a").versions[0].clone();
+    let c = wire.view(&l, "/w/c").versions[0].clone();
+    let b = wire.view(&l, "/w/b").versions[0].clone();
+    assert_eq!(a.id(&wire.store), wire.view(&l, "/w/a").versions[0].id(&wire.store), "stable");
+    // The same bytes from another call are another version.
+    assert_ne!(a.id(&wire.store), b.id(&wire.store));
+    let ids: Vec<u64> = [
+        Version { status: Status::Stale(Stale::Order { changes: 2 }), ..a.clone() },
+        Version { kind: Kind::ReadSnapshot, ..a.clone() },
+        Version { completeness: Completeness::Excerpt, ..a.clone() },
+        Version { confirmed: Some(at(9).into()), ..a.clone() },
+        Version { content: Content::Gone, ..a.clone() },
+        Version { content: Content::Lost, ..a.clone() },
+        Version { content: Content::Empty, ..a.clone() },
+        Version { content: Content::NotKept(Refused::NoRoom, 2), ..a.clone() },
+        Version { lines: Some(ReadLines { spans: Vec::new(), total: Some(1), gap: None, stopped: false, cut: false }), ..a.clone() },
+        Version { lines: Some(ReadLines { spans: Vec::new(), total: Some(2), gap: None, stopped: false, cut: false }), ..a.clone() },
+    ]
+    .iter()
+    .map(|v| v.id(&wire.store))
+    .collect();
+    let mut all = ids.clone();
+    all.push(a.id(&wire.store));
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), ids.len() + 1, "each differs");
+    // Its content's bytes count, not where they are.
+    assert_eq!(Version { content: b.content, ..a.clone() }.id(&wire.store), a.id(&wire.store));
+    assert_ne!(Version { content: c.content, ..a.clone() }.id(&wire.store), a.id(&wire.store));
+}
+
+#[test]
+fn a_tab_off_screen_can_be_evicted_and_on_screen_cannot() {
+    let owner = lineage("s1", 0);
+    let mut s = SourceStore::with_caps(20, 20, 20);
+    assert_eq!(s.admit(10, Prov::ReadResult), Admission::Keep);
+    let id = s.hold(vec!["0123456789".into()], &owner);
+    s.open(id, false);
+    s.drop_row(id);
+    s.show(id, true);
+    s.settle();
+    assert_eq!(s.admit(20, Prov::ReadResult), Admission::Refuse(Refused::NoRoom));
+    s.show(id, false);
+    s.show(id, false);
+    assert_eq!(s.admit(20, Prov::ReadResult), Admission::Keep);
+    assert!(!s.contains(id));
+}
+
+#[test]
+fn an_empty_file_is_a_complete_snapshot_of_nothing() {
+    let history = [calls(1, json!([call("r1", "read", read("/w/e"))])), results(2, json!([ok("r1", "")]))];
+    let (mut wire, l) = wired(&history);
+    let v = wire.view(&l, "/w/e").versions[0].clone();
+    assert_eq!((v.content, v.completeness, v.len), (Content::Empty, Completeness::Complete, 0));
+    assert_eq!(caption_of(&v), "read snapshot · empty file · 14:02");
+    assert_eq!(content_line(&v), None);
+}
+
+#[test]
+fn a_stub_of_a_stale_read_is_latest_as_of_the_stub() {
+    let stub = format!("{}r1{}", synaps_client::transcript::reads::UNCHANGED.0, synaps_client::transcript::reads::UNCHANGED.1);
+    let history = [
+        calls(1, json!([call("r1", "read", read("/w/a"))])),
+        results(2, json!([ok("r1", "1\tx\n")])),
+        calls(3, json!([call("b1", "bash", json!({"command": "touch /w/a"}))])),
+        results(4, json!([ok("b1", "")])),
+        calls(5, json!([call("r2", "read", read("/w/a"))])),
+        results(6, json!([ok("r2", &stub)])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a");
+    let [r1, r2] = view.versions.as_slice() else { panic!("{view:?}") };
+    assert!(matches!(r1.status, Status::Stale(Stale::Changed { by: Cause::Shell("bash", "touch"), .. })));
+    assert_eq!((&r2.status, r2.content), (&Status::Latest, r1.content));
+}
+
+#[test]
+fn a_projection_is_measured_and_said_when_not_kept() {
+    // Kept: its length is the edit's arithmetic, and its bytes.
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "aaaabbbb"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a", "bbbb", "cc"))])),
+        results(4, json!([ok("e1", "ok")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a");
+    assert_eq!((view.versions[0].len, view.versions[1].len), (8, 6));
+    // Evicted, it is made again when viewed: the same text, a new source.
+    let Content::Kept(first) = view.versions[1].content else { panic!() };
+    wire.store.evict(first);
+    let again = wire.view(&l, "/w/a").versions[1].clone();
+    assert!(matches!(again.content, Content::Kept(id) if id != first));
+    assert_eq!(text(&wire, &again), "aaaacc");
+    // Over the payload cap: refused, said, and seeding nothing.
+    let l = lineage("s1", 0);
+    let mut wire = Wire { store: SourceStore::with_caps(1000, 500, 10), ..Wire::default() };
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "aaaabbbc"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a", "c", "cccc"))])),
+        results(4, json!([ok("e1", "ok")])),
+        calls(5, json!([call("e2", "edit", edit("/w/a", "aaaa", "d"))])),
+        results(6, json!([ok("e2", "ok")])),
+    ];
+    wire.history(&l, CWD, &history);
+    let view = wire.view(&l, "/w/a");
+    assert_eq!(view.versions.len(), 2, "{view:?}");
+    let p = &view.versions[1];
+    assert_eq!((p.content, p.len, p.seeds), (Content::NotKept(Refused::OverMax, 11), 11, false));
+    assert_eq!(content_line(p).as_deref(), Some("not kept: over 8 MiB"));
+    // A cap at its length keeps it.
+    let mut wire = Wire { store: SourceStore::with_caps(1000, 500, 10), ..Wire::default() };
+    wire.history(&l, CWD, &history[..2]);
+    wire.history(&l, CWD, &[calls(3, json!([call("e1", "edit", edit("/w/a", "c", "ccc"))])), results(4, json!([ok("e1", "ok")]))]);
+    let p = wire.view(&l, "/w/a").versions[1].clone();
+    assert_eq!(text(&wire, &p), "aaaabbbccc");
+}
+
+#[test]
+fn queued_calls_all_started_prove_their_order_too() {
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    let [w0, r0, c, r] = one_step();
+    wire.history(&l, CWD, &[w0, r0]);
+    heard(
+        &mut wire,
+        &l,
+        &[("tool_started", "x"), ("result", "x"), ("tool_started", "y"), ("result", "y"), ("tool_started", "r"), ("result", "r")],
+    );
+    wire.history(&l, CWD, &[c, r]);
+    assert!(wire.view(&l, "/w/a").newest().unwrap().latest());
+}
+
+#[test]
+fn a_closed_tab_lets_its_row_be_evicted() {
+    let history = [calls(1, json!([call("w1", "write", write("/w/a", "0123456789"))])), results(2, json!([ok("w1", "ok")]))];
+    let l = lineage("s1", 0);
+    let mut wire = Wire { store: SourceStore::with_caps(15, 15, 15), ..Wire::default() };
+    wire.history(&l, CWD, &history);
+    let pin = wire.open(&l, "/w/a", false).unwrap();
+    assert_eq!(wire.store.admit(10, Prov::ReadResult), Admission::Refuse(Refused::NoRoom), "a row open in a tab stays");
+    wire.close_tab(&pin);
+    assert_eq!(wire.store.admit(10, Prov::ReadResult), Admission::Keep);
+    assert!(!wire.store.contains(pin.source.unwrap()));
+}
+
+#[test]
+fn a_read_of_no_lines_or_one_says_so() {
+    let history = [
+        calls(1, json!([call("r1", "read", json!({"path": "/w/a", "limit": 0})), call("r2", "read", json!({"path": "/w/b", "limit": 1}))])),
+        results(2, json!([ok("r1", "\n... (3 more lines)"), ok("r2", "1\tx\n\n... (2 more lines)")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let none = wire.view(&l, "/w/a").versions[0].clone();
+    assert_eq!((caption_of(&none), content_line(&none).as_deref()), ("read snapshot · 14:02".into(), Some("no lines were read (of 3)")));
+    let one = wire.view(&l, "/w/b").versions[0].clone();
+    assert_eq!(
+        (caption_of(&one), content_line(&one).as_deref()),
+        ("lines 1 of 3 · read snapshot · 14:02".into(), Some("only line 1 was read (of 3)"))
+    );
+    // A one-line gap: an enormous line both cuts fell in.
+    let big = format!("1\t{}", "a".repeat(9000));
+    let v = format!(
+        "{}\n[... file lines 1-1 omitted ...]\n{}\n\n[Output virtualised: {} bytes; file lines 1-1 are omitted above. Read /w/c with offset=0 limit=1 to see them.]",
+        &big[..4000],
+        &big[7000..],
+        big.len() + 1
+    );
+    let history = [calls(1, json!([call("r3", "read", read("/w/c"))])), results(2, json!([ok("r3", &v)]))];
+    let (mut wire, l) = wired(&history);
+    let c = wire.view(&l, "/w/c").versions[0].clone();
+    assert_eq!(content_line(&c).as_deref(), Some("line 1 wasn't sent: the read sent its head and tail"));
+}
+
+#[test]
+fn sizes_and_counts_read_as_the_house_writes_them() {
+    assert_eq!([0, 512, 1023, 1024, 832 << 10, (1 << 20) - 1].map(size), ["0 B", "512 B", "1023 B", "1 KiB", "832 KiB", "1023 KiB"]);
+    assert_eq!([1 << 20, 8 << 20, (12 << 20) + (1 << 19), (1 << 20) + 1].map(size), ["1 MiB", "8 MiB", "12.5 MiB", "1.0 MiB"]);
+    assert_eq!([0, 7, 999, 1000, 1204, 12345, 1234567].map(grouped), ["0", "7", "999", "1,000", "1,204", "12,345", "1,234,567"]);
+    let body: Vec<String> = (1..=1204).map(|i| i.to_string()).collect();
+    let history = [calls(1, json!([call("r1", "read", read("/w/a"))])), results(2, json!([ok("r1", &lines(&body, 0))]))];
+    let (mut wire, l) = wired(&history);
+    assert_eq!(caption_of(&wire.view(&l, "/w/a").versions[0]), "read snapshot · 1,204 lines · 14:02");
+    let history = [
+        calls(1, json!([call("r1", "read", json!({"path": "/w/a", "limit": 1000}))])),
+        results(2, json!([ok("r1", &lines(&body[..1000], 204))])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let v = wire.view(&l, "/w/a").versions[0].clone();
+    assert_eq!(caption_of(&v), "lines 1–1,000 of 1,204 · read snapshot · 14:02");
+    assert_eq!(content_line(&v).as_deref(), Some("only lines 1–1,000 were read (of 1,204)"));
+}
+
+// ── P1 acceptance 1: no claim about the disk ──────────────────────────
+
+#[test]
+fn no_caption_or_line_claims_the_disk() {
+    let mut words = Vec::new();
+    let mut every = |wire: &mut Wire, l: &Lineage, path: &str| {
+        let view = wire.view(l, path);
+        for v in &view.versions {
+            words.push(caption_of(v));
+            words.extend(stale_of(v));
+            words.extend(content_line(v));
+        }
+        for (_, a) in &view.attempts {
+            words.extend(attempt_line(a, path));
+        }
+    };
+    let (mut wire, l) = wired(&one_step());
+    every(&mut wire, &l, "/w/a");
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "a\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a", "a", "b"))])),
+        results(4, json!([ok("e1", "ok")])),
+        calls(5, json!([call("r1", "read", read("/w/doc.pdf")), call("r2", "read", read("/w/x")), call("r3", "read", read("/w/y"))])),
+        results(
+            6,
+            json!([
+                ok(
+                    "r1",
+                    "Tool execution failed: File '/w/doc.pdf' appears to be binary (not valid UTF-8). Use `bash` with `xxd` or `file` to inspect binary files. Image files (png/jpg/gif/webp) are returned as images automatically."
+                ),
+                ok("r2", "Tool execution failed: No such file or directory (os error 2)"),
+                ok("r3", "hooked: not a read")
+            ]),
+        ),
+    ];
+    let (mut wire, l) = wired(&history);
+    for p in ["/w/a", "/w/doc.pdf", "/w/x", "/w/y"] {
+        every(&mut wire, &l, p);
+    }
+    words.extend([NOT_ON_WIRE, EVICTED, UNRECOGNIZED, LINES_NOT_BYTES].map(String::from));
+    assert!(words.contains(&"a read of this file sends no bytes: Synaps reads text and images. It opens here when it's attached, or (when available) from this machine.".to_string()), "{words:#?}");
+    assert!(words.contains(&"the agent's read failed: No such file or directory (os error 2)".to_string()));
+    assert!(words.contains(&UNRECOGNIZED.to_string()));
+    for w in &words {
+        let lower = w.to_lowercase();
+        assert!(
+            !lower.contains("current") && !lower.contains("on disk") && !lower.contains("disk contents") && !lower.contains("now "),
+            "{w}"
+        );
+    }
+    assert_eq!(
+        attempt_line(&Attempt::Binary, "/w/a.txt").as_deref(),
+        Some("a read of this file sends no bytes: Synaps reads text and images.")
+    );
+}
+
+// ── P1 acceptance 4: replaced, closed, evicted ────────────────────────
+
+#[test]
+fn replaced_closed_or_evicted_leaves_no_current_state_claim() {
+    let history = [calls(1, json!([call("w1", "write", write("/w/a", "a\n"))])), results(2, json!([ok("w1", "ok")]))];
+    let (mut wire, l) = wired(&history);
+    let pin = wire.open(&l, "/w/a", true).unwrap();
+    assert_eq!(wire.pin_state(&pin), PinState::Latest);
+    // A later change elsewhere in the lineage: stale.
+    wire.history(&l, CWD, &[calls(3, json!([call("b1", "bash", json!({"command": "rm /w/a"}))])), results(4, json!([ok("b1", "")]))]);
+    assert!(matches!(wire.pin_state(&pin), PinState::Stale(Stale::Changed { by: Cause::Shell("bash", "rm"), .. })));
+    // The history replaced (clear, resume, compaction): a new generation.
+    let next = lineage("s1", 1);
+    wire.history(&next, CWD, &history);
+    assert_eq!(wire.pin_state(&pin), PinState::Replaced);
+    // The tab's text stays its own (an orphan), and claims nothing.
+    assert!(wire.store.contains(pin.source.unwrap()));
+    // Closed.
+    let pin2 = wire.open(&next, "/w/a", false).unwrap();
+    wire.closed(&next.endpoint, &next.session);
+    assert_eq!(wire.pin_state(&pin2), PinState::Closed);
+    // Evicted: its text let go of.
+    let (mut wire, l) = wired(&history);
+    let pin = wire.open(&l, "/w/a", false).unwrap();
+    wire.close_tab(&pin);
+    wire.store.evict(pin.source.unwrap());
+    assert_eq!(wire.pin_state(&pin), PinState::Gone);
+    assert_eq!(content_line(&wire.view(&l, "/w/a").versions[0]).as_deref(), Some(EVICTED));
+}
+
+/// A prompt (the user's message): stamped before its round's calls ran.
+fn prompt(m: u32) -> Value {
+    json!({"role": "user", "content": "go", "_synaps_at": at(m)})
+}
+
+#[test]
+fn another_session_on_the_endpoint_marks_it_stale() {
+    let mut wire = Wire::default();
+    let (a, b, c) = (lineage("a", 0), lineage("b", 0), lineage("c", 0));
+    let other = Lineage { endpoint: "unix:/elsewhere.sock".into(), ..lineage("d", 0) };
+    // C's write ran by 14:00; A's read, after 14:01.
+    wire.history(&c, CWD, &[prompt(0), calls(0, json!([call("w0", "write", write("a", "y"))])), results(0, json!([ok("w0", "ok")]))]);
+    wire.history(&a, CWD, &[prompt(1), calls(2, json!([call("r1", "read", read("/w/a"))])), results(2, json!([ok("r1", "1\tx\n")]))]);
+    // Another endpoint's change, a read in another session, and changes
+    // that never ran: nothing.
+    wire.history(
+        &other,
+        CWD,
+        &[prompt(3), calls(3, json!([call("w1", "write", write("/w/a", "y"))])), results(4, json!([ok("w1", "ok")]))],
+    );
+    let b_history = [
+        prompt(3),
+        calls(3, json!([call("r9", "read", read("/w/a"))])),
+        results(4, json!([ok("r9", "1\tx\n")])),
+        calls(5, json!([call("w3", "write", write("a", "y")), call("w4", "write", write("a", "y"))])),
+        results(
+            6,
+            json!([
+                ok("w3", "Tool call not executed: the turn's tool budget is spent"),
+                ok("w4", "Tool execution failed: Permission denied")
+            ]),
+        ),
+    ];
+    wire.history(&b, CWD, &b_history);
+    assert_eq!(wire.view(&a, "/w/a").versions[0].status, Status::Latest);
+    wire.history(&b, CWD, &[calls(7, json!([call("w2", "write", write("./a", "z"))])), results(8, json!([ok("w2", "ok")]))]);
+    let v = wire.view(&a, "/w/a").versions[0].clone();
+    assert_eq!(stale_of(&v).as_deref(), Some("older snapshot (14:02) · changed in another session at 14:08"));
+    assert!(!v.seeds);
+}
+
+/// Shady's R175-02: A writes, B changes the file, A edits it. A's write
+/// can't seed the edit's replay: the file it was is not the file the edit
+/// ran on. Asked between, or after A's edit but before B was heard, the
+/// same.
+#[test]
+fn another_sessions_change_between_a_base_and_an_edit_stops_the_replay() {
+    let (a, b) = (lineage("a", 0), lineage("b", 0));
+    let a_write = [prompt(0), calls(1, json!([call("w1", "write", write("/w/a", "foo\n"))])), results(2, json!([ok("w1", "ok")]))];
+    let b_write =
+        [prompt(3), calls(3, json!([call("wb", "write", write("/w/a", "foo\nexternal\n"))])), results(4, json!([ok("wb", "ok")]))];
+    let b_failed = [
+        prompt(3),
+        calls(3, json!([call("mb", "multi_edit", json!({"edits": [{"path": "/w/a", "op": "append", "text": "B"}]}))])),
+        results(4, json!([ok("mb", "Tool execution failed: commit failed: /w/a: rename: Permission denied")])),
+    ];
+    let a_edit = [calls(5, json!([call("e1", "edit", edit("/w/a", "foo", "bar"))])), results(6, json!([ok("e1", "ok")]))];
+    let only_a_stale = |v: &FileView, why: &str| {
+        assert_eq!(v.versions.len(), 1, "{why}: {v:?}");
+        let w = &v.versions[0];
+        assert_eq!(
+            (w.kind, &w.status, w.seeds),
+            (Kind::WritePayload, &Status::Stale(Stale::Elsewhere { at: Some(at(4).into()) }), false),
+            "{why}"
+        );
+        assert_eq!(stale_of(w).as_deref(), Some("older snapshot (14:02) · changed in another session at 14:04"), "{why}");
+    };
+    for (b_history, between) in [(&b_write, false), (&b_write, true), (&b_failed, false), (&b_failed, true)] {
+        let mut wire = Wire::default();
+        wire.history(&a, CWD, &a_write);
+        wire.history(&b, CWD, b_history);
+        if between {
+            let v = wire.view(&a, "/w/a");
+            assert!(!v.versions[0].seeds && v.versions[0].status != Status::Latest, "stale before the edit, seeding nothing");
+        }
+        wire.history(&a, CWD, &a_edit);
+        let used = wire.store.used();
+        only_a_stale(&wire.view(&a, "/w/a"), &format!("between {between}"));
+        assert_eq!(wire.store.used(), used, "no projection made");
+    }
+    // A projection made before B was heard is not one once it is.
+    let mut wire = Wire::default();
+    wire.history(&a, CWD, &a_write);
+    wire.history(&a, CWD, &a_edit);
+    let v = wire.view(&a, "/w/a");
+    assert_eq!((v.versions[1].kind, &v.versions[1].status), (Kind::EditProjection, &Status::Latest));
+    wire.history(&b, CWD, &b_write);
+    only_a_stale(&wire.view(&a, "/w/a"), "heard after");
+}
+
+#[test]
+fn a_fresh_write_or_read_after_another_sessions_change_is_latest_again() {
+    let (a, b) = (lineage("a", 0), lineage("b", 0));
+    let mut wire = Wire::default();
+    wire.history(
+        &a,
+        CWD,
+        &[prompt(0), calls(1, json!([call("w1", "write", write("/w/a", "foo\n"))])), results(2, json!([ok("w1", "ok")]))],
+    );
+    wire.history(
+        &b,
+        CWD,
+        &[prompt(3), calls(3, json!([call("wb", "write", write("/w/a", "foo\nexternal\n"))])), results(4, json!([ok("wb", "ok")]))],
+    );
+    let a_after = [
+        calls(5, json!([call("e1", "edit", edit("/w/a", "foo", "bar"))])),
+        results(6, json!([ok("e1", "ok")])),
+        calls(7, json!([call("w2", "write", write("/w/a", "foo\nexternal\n"))])),
+        results(8, json!([ok("w2", "ok")])),
+        calls(9, json!([call("e2", "edit", edit("/w/a", "foo", "bar"))])),
+        results(10, json!([ok("e2", "ok")])),
+    ];
+    wire.history(&a, CWD, &a_after);
+    let v = wire.view(&a, "/w/a");
+    let kinds: Vec<(Kind, bool)> = v.versions.iter().map(|v| (v.kind, v.latest())).collect();
+    assert_eq!(kinds, vec![(Kind::WritePayload, false), (Kind::WritePayload, false), (Kind::EditProjection, true)]);
+    let p = v.newest().unwrap();
+    assert_eq!((text(&wire, p), p.seeds, &p.chain), ("bar\nexternal\n".to_string(), true, &vec![Arc::from("w2"), Arc::from("e2")]));
+    wire.history(&a, CWD, &[calls(11, json!([call("r3", "read", read("/w/a"))])), results(12, json!([ok("r3", "1\tbar\n2\texternal\n")]))]);
+    let v = wire.view(&a, "/w/a");
+    assert_eq!((v.newest().unwrap().kind, v.newest().unwrap().latest()), (Kind::ReadSnapshot, true));
+}
+
+/// A call ran after the last stamp before its message, by its result's
+/// stamp (the CLI stamps a round's messages together, after they ran). B's
+/// change is before A's version only when B's result is stamped before A's
+/// round began, after it only when B's round began after A's result; else
+/// neither is proved, and A's version is stale and seeds nothing.
+#[test]
+fn another_sessions_change_is_ordered_only_by_what_the_stamps_prove() {
+    let (a, b) = (lineage("a", 0), lineage("b", 0));
+    let a_read = |p: u32, c: u32| [prompt(p), calls(c, json!([call("r1", "read", read("/w/a"))])), results(c, json!([ok("r1", "1\tx\n")]))];
+    let b_write =
+        |p: u32, c: u32| [prompt(p), calls(c, json!([call("wb", "write", write("/w/a", "y"))])), results(c, json!([ok("wb", "ok")]))];
+    let status = |a_history: &[Value], b_history: &[Value]| {
+        let mut wire = Wire::default();
+        wire.history(&a, CWD, a_history);
+        wire.history(&b, CWD, b_history);
+        wire.view(&a, "/w/a").versions[0].status.clone()
+    };
+    let elsewhere = |m: u32| Status::Stale(Stale::Elsewhere { at: Some(at(m).into()) });
+    // B's result at 14:01, A's round from 14:02: before it.
+    assert_eq!(status(&a_read(2, 3), &b_write(0, 1)), Status::Latest);
+    // A round of two reads of it: from the earlier start to the later end.
+    let two = |first: u32| {
+        [
+            prompt(2),
+            calls(3, json!([call("r1", "read", read("/w/a"))])),
+            results(first, json!([ok("r1", "1\tx\n")])),
+            calls(5, json!([call("r2", "read", read("/w/a")), call("r3", "read", read("/w/a"))])),
+            results(6, json!([ok("r2", "1\tx\n"), ok("r3", "1\tx\n")])),
+        ]
+    };
+    assert_eq!(status(&two(4), &b_write(0, 1)), Status::Latest);
+    let mut wire = Wire::default();
+    wire.history(&a, CWD, &two(4));
+    wire.history(&b, CWD, &b_write(5, 7));
+    assert!(wire.view(&a, "/w/a").versions.iter().all(|v| v.status == elsewhere(7)), "after the first, not proved after the two");
+    // B's round from 14:02, A's result at 14:01: after it.
+    assert_eq!(status(&a_read(0, 1), &b_write(2, 3)), elsewhere(3));
+    // The same minute, or overlapping rounds: not proved either way.
+    assert_eq!(status(&a_read(1, 1), &b_write(1, 1)), elsewhere(1));
+    // B's result stamped in the second A's round began: not proved before.
+    assert_eq!(status(&a_read(2, 3), &b_write(1, 2)), elsewhere(2));
+    assert_eq!(status(&a_read(1, 3), &b_write(2, 4)), elsewhere(4));
+    assert_eq!(status(&a_read(2, 4), &b_write(1, 3)), elsewhere(3));
+    // A round with nothing stamped before it, or stamped later than it ran
+    // (a history out of order): its start is unknown.
+    let unstamped = [calls(3, json!([call("r1", "read", read("/w/a"))])), results(3, json!([ok("r1", "1\tx\n")]))];
+    assert_eq!(status(&unstamped, &b_write(0, 1)), elsewhere(1));
+    let backwards = [prompt(9), calls(3, json!([call("r1", "read", read("/w/a"))])), results(3, json!([ok("r1", "1\tx\n")]))];
+    assert_eq!(status(&backwards, &b_write(0, 1)), elsewhere(1));
+    // B's change with no time at all: never proved before anything.
+    let legacy = [
+        json!({"role": "assistant", "content": [call("wb", "write", write("/w/a", "y"))]}),
+        json!({"role": "user", "content": [ok("wb", "ok")]}),
+    ];
+    let mut wire = Wire::default();
+    wire.history(&a, CWD, &a_read(2, 3));
+    wire.history(&b, CWD, &legacy);
+    let v = wire.view(&a, "/w/a").versions[0].clone();
+    assert_eq!(v.status, Status::Stale(Stale::Elsewhere { at: None }));
+    assert_eq!(stale_of(&v).as_deref(), Some("older snapshot (14:03) · changed in another session"));
+    // After A's edit: its projection is made, then stale.
+    let a_edit = [
+        prompt(0),
+        calls(1, json!([call("w1", "write", write("/w/a", "foo\n"))])),
+        results(1, json!([ok("w1", "ok")])),
+        calls(2, json!([call("e1", "edit", edit("/w/a", "foo", "bar"))])),
+        results(2, json!([ok("e1", "ok")])),
+    ];
+    let mut wire = Wire::default();
+    wire.history(&a, CWD, &a_edit);
+    wire.history(&b, CWD, &b_write(5, 6));
+    let v = wire.view(&a, "/w/a");
+    let p = v.newest().unwrap();
+    assert_eq!((p.kind, &p.status, p.seeds), (Kind::EditProjection, &elsewhere(6), false));
+    assert_eq!(text(&wire, p), "bar\n");
+    // A live call: its time (14:30 here) is its forwarding's, no start;
+    // once its history lands, the stamp before it is (14:02, after B's).
+    let mut wire = Wire::default();
+    wire.history(&b, CWD, &b_write(0, 1));
+    wire.history(&a, CWD, &[prompt(2)]);
+    live(&mut wire, &a, json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w9", "input": write("/w/a", "live\n")}));
+    live(&mut wire, &a, json!({"kind": "llm", "llm": "tool_result", "tool_id": "w9", "result": "ok"}));
+    assert_eq!(wire.view(&a, "/w/a").versions[0].status, elsewhere(1));
+    wire.history(&a, CWD, &[calls(31, json!([call("w9", "write", write("/w/a", "live\n"))])), results(31, json!([ok("w9", "ok")]))]);
+    assert_eq!(wire.view(&a, "/w/a").versions[0].status, Status::Latest);
+}
+
+/// Shady's R175-02, round 2: a live event's time is when A's session actor
+/// forwarded it, which can be after the call ran. A writes at 14:01, B
+/// changes the file (its result at 14:04), and A's write is forwarded at
+/// 14:05 (or replayed by an attach at 14:30); A's round is stamped at 14:07
+/// (a slow tool kept it open), then A edits. A's write is never proved
+/// after B's change: before its history, after it, and after the edit, it
+/// is stale and nothing replays through it.
+#[test]
+fn a_live_events_time_never_proves_its_call_ran_after_another_sessions_change() {
+    let (a, b) = (lineage("a", 0), lineage("b", 0));
+    let b_write =
+        [prompt(3), calls(4, json!([call("wb", "write", write("/w/a", "foo\nexternal\n"))])), results(4, json!([ok("wb", "ok")]))];
+    let forwarded = [
+        json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "wa", "input": write("/w/a", "foo\n")}),
+        json!({"kind": "llm", "llm": "tool_result", "tool_id": "wa", "result": "ok"}),
+    ];
+    let landed = [calls(7, json!([call("wa", "write", write("/w/a", "foo\n"))])), results(7, json!([ok("wa", "ok")]))];
+    let a_edit = [calls(8, json!([call("ea", "edit", edit("/w/a", "foo", "bar"))])), results(9, json!([ok("ea", "ok")]))];
+    let only_the_write_stale = |wire: &mut Wire, why: &str| {
+        let v = wire.view(&a, "/w/a");
+        assert_eq!(v.versions.len(), 1, "{why}: no replay through B's change: {v:?}");
+        let w = &v.versions[0];
+        let b_at = Status::Stale(Stale::Elsewhere { at: Some(at(4).into()) });
+        assert_eq!((w.kind, &w.status, w.seeds), (Kind::WritePayload, &b_at, false), "{why}");
+    };
+    for attach in [false, true] {
+        let mut wire = Wire::default();
+        wire.history(&b, CWD, &b_write);
+        if attach {
+            wire.attach(&a, &attached(&[prompt(0)], &forwarded));
+        } else {
+            wire.history(&a, CWD, &[prompt(0)]);
+            for e in &forwarded {
+                wire.event(&a, CWD, &ev(e.clone()), &at(5));
+            }
+        }
+        only_the_write_stale(&mut wire, &format!("attach {attach}: live"));
+        wire.history(&a, CWD, &landed);
+        only_the_write_stale(&mut wire, &format!("attach {attach}: its history"));
+        wire.history(&a, CWD, &a_edit);
+        let used = wire.store.used();
+        only_the_write_stale(&mut wire, &format!("attach {attach}: the edit"));
+        assert_eq!(wire.store.used(), used, "no projection made");
+    }
+}
+
+/// The history's copy of a live call: its times replace the live ones,
+/// whatever they were (none kept, a known one or none).
+#[test]
+fn a_calls_history_copy_replaces_its_live_times() {
+    let l = lineage("a", 0);
+    let mut wire = Wire::default();
+    wire.history(&l, CWD, &[prompt(0)]);
+    let f = wire.files.get_mut(&l.session_key()).unwrap();
+    let cases = [(Some(at(2)), Some(at(3))), (None, None), (Some(at(2)), None), (None, Some(at(3)))];
+    for (k, (since, at_)) in cases.into_iter().enumerate() {
+        let id: Arc<str> = format!("w{k}").into();
+        let live = capture::FileCall {
+            call: id.clone(),
+            op: FileOp::Write,
+            paths: vec!["/w/a".into()],
+            input: Input::None,
+            step: capture::LIVE_STEP,
+            place: 0,
+            at: Some(at(5).into()),
+            since: Some(at(5).into()),
+            replaces: false,
+        };
+        f.take(FileEvent::Call(live), &mut wire.store);
+        let (since, at_): (Option<Arc<str>>, Option<Arc<str>>) = (since.map(Into::into), at_.map(Into::into));
+        f.take(FileEvent::Again { call: id.clone(), step: 1, place: 0, at: at_.clone(), since: since.clone() }, &mut wire.store);
+        let c = &f.calls[&id];
+        assert_eq!((&c.since, &c.at, c.step), (&since, &at_, 1));
+    }
+}
+
+/// The ledger's books: what it says it holds is what its sources hold, and
+/// nothing outside it holds a source's text but a job it charged.
+fn audit(s: &SourceStore) {
+    assert_eq!(s.held, s.sources.values().map(|x| x.bytes).sum::<usize>(), "held");
+    for (id, x) in &s.sources {
+        assert_eq!(x.bytes, x.parts.iter().map(|p| p.len()).sum::<usize>(), "{id:?}'s bytes");
+        for p in x.parts.iter() {
+            assert!(Arc::strong_count(p) <= 1 + x.jobs as usize, "{id:?}: held outside the ledger");
+        }
+    }
+}
+
+/// The ids of `call`'s input in `l`'s index.
+fn input_id(wire: &Wire, l: &Lineage, call: &str) -> SourceId {
+    wire.files[&l.session_key()].input(call).and_then(Held::id).unwrap()
+}
+
+/// Shady's R175-03: a projection reads its base and its edit's strings;
+/// they stay charged and are never evicted to make room for it.
+#[test]
+fn a_projection_never_evicts_what_it_reads() {
+    let l = lineage("s1", 0);
+    let base = format!("{}{}", "X".repeat(11), "a".repeat(29));
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", &base))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("w2", "write", write("/w/b", &"b".repeat(38)))])),
+        results(4, json!([ok("w2", "ok")])),
+        calls(5, json!([call("e1", "edit", edit("/w/a", &"X".repeat(11), &"Y".repeat(11)))])),
+        results(6, json!([ok("e1", "ok")])),
+    ];
+    // 100 bytes held of 100: only the other write (38) could go, too few.
+    let mut wire = Wire { store: SourceStore::with_caps(100, 50, 40), ..Wire::default() };
+    wire.history(&l, CWD, &history);
+    let ids = [input_id(&wire, &l, "w1"), input_id(&wire, &l, "e1"), input_id(&wire, &l, "w2")];
+    assert_eq!(wire.store.used(), 100);
+    let v = wire.view(&l, "/w/a");
+    assert_eq!(v.versions[1].content, Content::NotKept(Refused::NoRoom, 40));
+    assert_eq!(content_line(&v.versions[1]).as_deref(), Some("not kept: too large with the other open files"));
+    assert!(ids.iter().all(|&id| wire.store.contains(id)), "nothing evicted for a refusal");
+    assert_eq!((wire.store.used(), wire.store.peak()), (100, 100));
+    audit(&wire.store);
+    // With room from the other write, it goes; the base and edit stay.
+    let mut wire = Wire { store: SourceStore::with_caps(110, 50, 40), ..Wire::default() };
+    wire.history(&l, CWD, &history);
+    let v = wire.view(&l, "/w/a");
+    assert_eq!(text(&wire, &v.versions[1]), format!("{}{}", "Y".repeat(11), "a".repeat(29)));
+    assert_eq!([0, 1, 2].map(|i| wire.store.contains(ids[i])), [true, true, false]);
+    assert!(wire.store.peak() <= 110);
+    audit(&wire.store);
+    // Refused for room is asked again: once a tab lets go, it is made.
+    let mut wire = Wire { store: SourceStore::with_caps(102, 50, 40), ..Wire::default() };
+    wire.history(&l, CWD, &history);
+    let pin = wire.open(&l, "/w/b", true).unwrap();
+    assert_eq!(wire.view(&l, "/w/a").versions[1].content, Content::NotKept(Refused::NoRoom, 40));
+    wire.close_tab(&pin);
+    let v = wire.view(&l, "/w/a");
+    assert!(matches!(v.versions[1].content, Content::Kept(_)) && v.versions[1].seeds);
+    audit(&wire.store);
+}
+
+/// A projection over the payload cap is refused for good: it says so
+/// even once what it was made from is gone.
+#[test]
+fn a_projection_over_the_cap_stays_refused() {
+    let l = lineage("s1", 0);
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", &format!("XX{}", "a".repeat(28))))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a", "XX", &"Y".repeat(22)))])),
+        results(4, json!([ok("e1", "ok")])),
+    ];
+    let mut wire = Wire { store: SourceStore::with_caps(100, 50, 40), ..Wire::default() };
+    wire.history(&l, CWD, &history);
+    assert_eq!(wire.view(&l, "/w/a").versions[1].content, Content::NotKept(Refused::OverMax, 50));
+    wire.store.drop_row(input_id(&wire, &l, "w1"));
+    let v = wire.view(&l, "/w/a");
+    assert_eq!((v.versions[0].content, v.versions[1].content), (Content::Gone, Content::NotKept(Refused::OverMax, 50)));
+}
+
+#[test]
+fn a_lease_keeps_its_sources_charged_until_its_job_ends() {
+    let o = lineage("s1", 0);
+    let mut s = SourceStore::with_caps(100, 50, 60);
+    let held = |s: &mut SourceStore, c: &str| {
+        assert_eq!(s.admit(40, Prov::WriteContent), Admission::Keep);
+        s.hold(vec![c.repeat(40).into()], &o)
+    };
+    let (a, b) = (held(&mut s, "a"), held(&mut s, "b"));
+    s.settle();
+    let got = s.lease(&[a], |s, parts| {
+        assert_eq!(&*parts[0][0], "a".repeat(40));
+        assert_eq!(Arc::strong_count(&parts[0][0]), 2, "the job's clone, charged");
+        // Room is made from what isn't leased: b, though a is older.
+        assert_eq!(s.admit(30, Prov::Projection), Admission::Keep);
+        assert!(s.contains(a) && !s.contains(b));
+        // Only the lease is left to evict: refused, nothing evicted.
+        assert_eq!(s.admit(60, Prov::Projection), Admission::Refuse(Refused::NoRoom));
+        assert!(s.contains(a));
+        audit(s);
+        7
+    });
+    assert_eq!(got, Some(7));
+    s.settle();
+    assert_eq!((s.sources[&a].jobs, Arc::strong_count(&s.get(a).unwrap()[0])), (0, 1), "given back, its clone dropped");
+    // A lease of a source no longer kept is none, and borrows nothing.
+    assert_eq!(s.lease(&[a, SourceId(99)], |_, _| ()), None);
+    assert_eq!(s.sources[&a].jobs, 0);
+    // An orphan nothing else keeps goes when its lease ends.
+    s.drop_row(a);
+    assert!(!s.contains(a));
+    let c = held(&mut s, "c");
+    s.settle();
+    s.lease(&[c], |s, _| {
+        s.drop_row(c);
+        assert!(s.contains(c), "leased: kept");
+    });
+    assert!(!s.contains(c), "let go with its lease");
+    assert_eq!(s.used(), 0);
+}
+
+/// Shady's R175-04: an orphan that leaves the screen is evictable again,
+/// so the orphans are trimmed back under the keep cap then. While on
+/// screen they may hold more (never evicted); admission still caps the
+/// whole.
+#[test]
+fn hiding_orphans_trims_them_back_under_the_keep_cap() {
+    let o = lineage("s1", 0);
+    let mut s = SourceStore::with_caps(100, 25, 40);
+    let mut ids = Vec::new();
+    for c in ["a", "b"] {
+        assert_eq!(s.admit(20, Prov::WriteContent), Admission::Keep);
+        ids.push(s.hold(vec![c.repeat(20).into()], &o));
+    }
+    s.settle();
+    for &id in &ids {
+        assert!(s.open(id, true));
+        s.drop_row(id);
+    }
+    assert_eq!(s.orphans(), 40, "on screen: kept past the cap");
+    // The whole is still capped: 40 held, 40 more admitted, 21 more not.
+    assert_eq!(s.admit(40, Prov::WriteContent), Admission::Keep);
+    assert_eq!(s.admit(21, Prov::WriteContent), Admission::Refuse(Refused::NoRoom));
+    s.settle();
+    s.show(ids[0], false);
+    assert_eq!((s.orphans(), s.contains(ids[0]), s.contains(ids[1])), (20, false, true), "the hidden one goes");
+    s.show(ids[1], false);
+    assert_eq!((s.orphans(), s.contains(ids[1])), (20, true), "within the cap: kept");
+    // Back on screen and off again: within the cap, nothing goes.
+    s.show(ids[1], true);
+    s.show(ids[1], false);
+    assert!(s.contains(ids[1]));
+    audit(&s);
+}
+
+#[test]
+fn a_late_job_cannot_bring_old_content_back() {
+    let history = [calls(1, json!([call("w1", "write", write("/w/a", "old\n"))])), results(2, json!([ok("w1", "ok")]))];
+    let (mut wire, l) = wired(&history);
+    let id = wire.view(&l, "/w/a").versions[0].content;
+    let Content::Kept(id) = id else { panic!() };
+    let job = wire.store.borrow(id).unwrap();
+    // Replaced while the job runs: its bytes stay charged, unowned.
+    wire.history(&lineage("s1", 1), CWD, &[]);
+    assert!(wire.store.contains(id));
+    wire.store.give_back(id);
+    assert!(!wire.store.contains(id), "let go once the job is");
+    drop(job);
+    wire.store.give_back(id);
+    assert!(wire.store.get(id).is_none());
+    assert!(wire.view(&lineage("s1", 1), "/w/a").versions.is_empty());
+    assert_eq!(wire.store.used(), 0);
+}
+
+// ── measured (P1a's numbers) ──────────────────────────────────────────
+
+/// R175-03, measured: a projection made under pressure holds no byte the
+/// ledger doesn't charge. Its heap rises by the ledger's rise and the one
+/// copy the projection is built in (§9's work, let go before it returns);
+/// the bytes it evicts for room are freed, not just uncounted.
+#[test]
+fn a_projection_under_pressure_holds_only_what_the_ledger_charges() {
+    crate::heap::mine();
+    let mib = 1usize << 20;
+    let l = lineage("s1", 0);
+    let base = format!("{}{}", "X".repeat(11), "a".repeat(mib - 11));
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", &base))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("w2", "write", write("/w/b", &"b".repeat(mib)))])),
+        results(4, json!([ok("w2", "ok")])),
+        calls(5, json!([call("e1", "edit", edit("/w/a", &"X".repeat(11), &"Y".repeat(11)))])),
+        results(6, json!([ok("e1", "ok")])),
+    ];
+    let mut wire = Wire { store: SourceStore::with_caps(5 * mib / 2, mib, 2 * mib), ..Wire::default() };
+    wire.history(&l, CWD, &history);
+    let (base_id, other_id) = (input_id(&wire, &l, "w1"), input_id(&wire, &l, "w2"));
+    let used = wire.store.used();
+    let before = crate::heap::here();
+    let (v, rise) = crate::heap::rise(|| wire.view(&l, "/w/a"));
+    let held = crate::heap::here() - before;
+    let p = v.newest().unwrap();
+    assert_eq!((p.kind, p.len, p.seeds), (Kind::EditProjection, mib, true));
+    assert!(wire.store.contains(base_id) && !wire.store.contains(other_id), "room from the other write only");
+    let charged = wire.store.peak().saturating_sub(used) as isize;
+    eprintln!(
+        "PROJECT under pressure: ledger {used} -> {} bytes (cap {}), its rise {charged}; heap peak rise {rise} (the projection's one build copy: {}), held after {held}",
+        wire.store.used(),
+        5 * mib / 2,
+        p.len
+    );
+    let slack = 128 << 10;
+    assert!(rise <= charged + p.len as isize + slack, "heap rose {rise}: bytes held the ledger doesn't charge");
+    assert!(held <= (wire.store.used() as isize - used as isize) + slack, "held {held}");
+    audit(&wire.store);
+}
+
+#[test]
+fn the_ledger_holds_its_caps() {
+    crate::heap::mine();
+    // 48 reads of 1 MiB of distinct files, then one of 20 MiB: the
+    // window's sources never pass FILE_SOURCE_BYTES, and the heap holds
+    // what the ledger says (plus the history itself, made before).
+    let mib = lines(&vec!["x".repeat(1018); 1024], 0);
+    let big = lines(&vec!["y".repeat(1018); 20 * 1024], 0);
+    let mut history = Vec::new();
+    for i in 0..48 {
+        history.push(calls(1, json!([call(&format!("r{i}"), "read", read(&format!("/w/f{i}")))])));
+        history.push(results(2, json!([ok(&format!("r{i}"), &mib)])));
+    }
+    history.push(calls(3, json!([call("big", "read", read("/w/big"))])));
+    history.push(results(4, json!([ok("big", &big)])));
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    let before = crate::heap::here();
+    let ((), rise) = crate::heap::rise(|| wire.history(&l, CWD, &history));
+    let held = crate::heap::here() - before;
+    let used = wire.store.used();
+    assert!(used <= FILE_SOURCE_BYTES && wire.store.peak() <= FILE_SOURCE_BYTES, "{used}");
+    // The big read: an excerpt of FILE_PAYLOAD_MAX, the oldest let go.
+    let v = wire.view(&l, "/w/big").versions[0].clone();
+    assert_eq!((v.completeness, v.len), (Completeness::Excerpt, big.len()));
+    assert!(wire.view(&l, "/w/f0").versions[0].content == Content::Gone);
+    assert_eq!(wire.view(&l, "/w/f47").versions[0].completeness, Completeness::Complete);
+    let mib_f = |n: isize| n as f64 / f64::from(1 << 20);
+    eprintln!(
+        "LEDGER sources {:.2} MiB (cap {} MiB), peak {:.2} MiB; heap held {:.2} MiB, peak rise {:.2} MiB over {:.1} MiB of payloads",
+        mib_f(used as isize),
+        FILE_SOURCE_BYTES >> 20,
+        mib_f(wire.store.peak() as isize),
+        mib_f(held),
+        mib_f(rise),
+        mib_f((48 * mib.len() + big.len()) as isize)
+    );
+    // Within a MiB of the ledger: indexes and metadata only.
+    assert!(held < (used + (1 << 20)) as isize && rise < (FILE_SOURCE_BYTES + (2 << 20)) as isize, "held {held} rise {rise}");
+}

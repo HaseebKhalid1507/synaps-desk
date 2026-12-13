@@ -1,0 +1,22 @@
+# TEMPORARY (side branch only, never the PR): a harness: synaps-desktop's GPUI-free open-files modules (wirefiles, filetext,
+# viewcache, work, openfiles, with shell.rs and a shim of tabs.rs's FileTab) built, tested and mutated on
+# their own, against the worktree's synaps-client.
+[package]
+name = "openfiles-harness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+synaps-client = { path = "../crates/synaps-client" }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
+
+[workspace]
+
+# The dependencies (syntect's parser above all) built optimized, the harness not: each mutant
+# rebuilds only the harness, and its tests don't wait on an unoptimized regex engine.
+[profile.dev.package."*"]
+opt-level = 2

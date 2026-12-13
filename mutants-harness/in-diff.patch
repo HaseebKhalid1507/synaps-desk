@@ -1,0 +1,1701 @@
+diff --git a/src/filetext.rs b/src/filetext.rs
+new file mode 100644
+index 0000000..539d092
+--- /dev/null
++++ b/src/filetext.rs
+@@ -0,0 +1,617 @@
++//! A file version's text as a file tab draws it (DESIGN §7.1, view B).
++//! No GPUI: what is drawn is decided here, and drawn by
++//! [`crate::fileview`].
++//!
++//! - **Rows** ([`Layout`]): each line with its true number in the file,
++//!   and a gap row where lines weren't sent or read (a read's head and
++//!   tail, a range). Separate reads are never merged: a layout is one
++//!   version's text. A read's line is drawn without its `N\t`.
++//! - **No copy:** a row is found in the version's own text (the ledger's)
++//!   through a sparse index, one `u32` offset every [`INDEX_STRIDE`] lines
++//!   (8 MiB of bare newlines: 512 KiB), and only the rows on screen are
++//!   shaped.
++//! - **Hostile text** ([`styled`]): controls and bidi marks are drawn
++//!   visibly (`␛`, `⟮RLO⟯`: a Trojan Source defence), a line longer than
++//!   [`LINE_DRAW_MAX`] chars is drawn that far, then `…+N`. A NUL byte is
++//!   binary: not drawn as text ([`Layout::binary`]).
++//! - **Highlighting** (syntect, the two-face set the kit brings): the
++//!   language from the extension, then the first line. A version up to
++//!   [`HL_MAX`] is prepared off the UI thread ([`prepare`]): its parse
++//!   states at most every max(256, lines ÷ [`HL_CHECKPOINTS`]) lines; the
++//!   rows on screen ± [`HL_MARGIN`] are then highlighted from the nearest
++//!   ([`highlight`]). Above [`HL_MAX`], plain.
++
++use std::ops::Range;
++use std::sync::LazyLock;
++
++use synaps_client::transcript::reads::ReadLines;
++use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
++
++/// The sparse line index: one offset every this many lines.
++pub(crate) const INDEX_STRIDE: usize = 64;
++/// The most of one line that is shaped and drawn (chars).
++pub(crate) const LINE_DRAW_MAX: usize = 2000;
++/// Above this, a version is drawn plain.
++pub(crate) const HL_MAX: usize = 1 << 20;
++/// Parse states kept per version (at least every 256 lines).
++pub(crate) const HL_CHECKPOINTS: usize = 256;
++/// Rows highlighted around the ones on screen.
++pub(crate) const HL_MARGIN: usize = 200;
++/// The least distance between two parse states (lines).
++const HL_EVERY_MIN: usize = 256;
++
++/// What a version with a NUL byte says instead of its text.
++pub(crate) const BINARY: &str = "this text has a NUL byte: binary, not drawn as text";
++
++// ── rows ──────────────────────────────────────────────────────────────
++
++/// Why lines aren't in a version's text.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum GapWhy {
++    /// The read's virtualised middle: it sent its head and tail.
++    NotSent,
++    /// Outside the range the read asked for, or past where it stopped.
++    NotRead,
++}
++
++/// Lines not in the text: `first..=last` (`last` unknown: to the end).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Gap {
++    pub(crate) first: u64,
++    pub(crate) last: Option<u64>,
++    pub(crate) why: GapWhy,
++}
++
++impl Gap {
++    /// Its row's words: `lines 121–480 weren't sent`.
++    pub(crate) fn words(&self) -> String {
++        let what = match self.why {
++            GapWhy::NotSent => "sent",
++            GapWhy::NotRead => "read",
++        };
++        match self.last {
++            Some(l) if l == self.first => format!("line {} wasn't {what}", grouped(self.first)),
++            Some(l) => format!("lines {}–{} weren't {what}", grouped(self.first), grouped(l)),
++            None => format!("lines from {} weren't {what}", grouped(self.first)),
++        }
++    }
++}
++
++/// `1,204`.
++pub(crate) fn grouped(n: u64) -> String {
++    let s = n.to_string();
++    let mut out = String::with_capacity(s.len() + s.len() / 3);
++    for (i, c) in s.chars().enumerate() {
++        if i > 0 && (s.len() - i).is_multiple_of(3) {
++            out.push(',');
++        }
++        out.push(c);
++    }
++    out
++}
++
++/// `count` lines of the text from line `first`, in `bytes`; `numbered`:
++/// each starts `N\t` (a read's), not drawn.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Run {
++    first: u64,
++    count: u64,
++    bytes: Range<usize>,
++    numbered: bool,
++    /// The offset (from `bytes.start`) of every [`INDEX_STRIDE`]th line.
++    index: Vec<u32>,
++    /// Its longest line (bytes, its number `N\t` too): `(bytes, k)`.
++    widest: (usize, u64),
++}
++
++impl Run {
++    fn new(text: &str, first: u64, count: u64, bytes: Range<usize>, numbered: bool) -> Self {
++        let mut index = Vec::with_capacity(count as usize / INDEX_STRIDE + 1);
++        index.push(0);
++        let body = text.get(bytes.clone()).unwrap_or("");
++        let mut line = 0usize;
++        let (mut from, mut widest) = (0usize, (0usize, 0u64));
++        for (i, _) in body.match_indices('\n') {
++            if i - from > widest.0 {
++                widest = (i - from, line as u64);
++            }
++            line += 1;
++            from = i + 1;
++            if line as u64 >= count {
++                break;
++            }
++            if line.is_multiple_of(INDEX_STRIDE) {
++                index.push((i + 1) as u32);
++            }
++        }
++        // The last line, with no newline after it.
++        if (line as u64) < count && body.len() - from > widest.0 {
++            widest = (body.len() - from, line as u64);
++        }
++        Run { first, count, bytes, numbered, index, widest }
++    }
++
++    /// Its line `k` (from 0): the bytes after its number, if numbered.
++    fn line<'a>(&self, text: &'a str, k: u64) -> &'a str {
++        let body = text.get(self.bytes.clone()).unwrap_or("");
++        let k = k as usize;
++        let mut at = self.index.get(k / INDEX_STRIDE).map_or(body.len(), |&o| o as usize);
++        for _ in 0..k % INDEX_STRIDE {
++            at = body[at..].find('\n').map_or(body.len(), |i| at + i + 1);
++        }
++        let rest = &body[at..];
++        let line = rest.split('\n').next().unwrap_or("");
++        if self.numbered { line.split_once('\t').map_or("", |(_, l)| l) } else { line }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum Seg {
++    Lines(Run),
++    Gap(Gap),
++}
++
++impl Seg {
++    fn rows(&self) -> usize {
++        match self {
++            Seg::Lines(r) => r.count as usize,
++            Seg::Gap(_) => 1,
++        }
++    }
++}
++
++/// One row as drawn: a line (its number in the file and its text) or a gap.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Row<'a> {
++    Line { n: u64, text: &'a str },
++    Gap(Gap),
++}
++
++/// A version's rows: its runs of lines and the gaps around them, found in
++/// its text through a sparse index (the text is never copied).
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Layout {
++    segs: Vec<Seg>,
++    /// The row each seg starts at.
++    starts: Vec<usize>,
++    rows: usize,
++    /// A NUL byte: not drawn as text.
++    pub(crate) binary: bool,
++}
++
++impl Layout {
++    fn of(segs: Vec<Seg>, binary: bool) -> Self {
++        let mut starts = Vec::with_capacity(segs.len());
++        let mut rows = 0;
++        for s in &segs {
++            starts.push(rows);
++            rows += s.rows();
++        }
++        Layout { segs, starts, rows, binary }
++    }
++
++    /// A whole text (a write's payload, a projection, a Raw view): its
++    /// lines from 1 (a final newline ends the last; it starts none).
++    pub(crate) fn whole(text: &str) -> Self {
++        if text.contains('\0') {
++            return Layout { binary: true, ..Default::default() };
++        }
++        let count = text.match_indices('\n').count() as u64 + u64::from(!text.is_empty() && !text.ends_with('\n'));
++        let segs = if count == 0 { Vec::new() } else { vec![Seg::Lines(Run::new(text, 1, count, 0..text.len(), false))] };
++        Layout::of(segs, false)
++    }
++
++    /// A read's spans of `text` (its result), and its gaps: between its
++    /// head and tail, before a range, after it to the total if said (else,
++    /// if it stopped or was cut, to the end).
++    pub(crate) fn read(text: &str, lines: &ReadLines) -> Self {
++        let body = |s: &synaps_client::transcript::reads::Span| text.get(s.bytes.clone()).unwrap_or("");
++        if lines.spans.iter().any(|s| body(s).contains('\0')) {
++            return Layout { binary: true, ..Default::default() };
++        }
++        let mut segs = Vec::new();
++        let mut next = 1u64;
++        for s in lines.spans.iter().filter(|s| s.count > 0) {
++            if s.first > next {
++                let why = if lines.gap.is_some_and(|(a, _)| a == next) { GapWhy::NotSent } else { GapWhy::NotRead };
++                segs.push(Seg::Gap(Gap { first: next, last: Some(s.first - 1), why }));
++            }
++            segs.push(Seg::Lines(Run::new(text, s.first, s.count, s.bytes.clone(), true)));
++            next = s.last() + 1;
++        }
++        match lines.total {
++            Some(t) if t >= next => segs.push(Seg::Gap(Gap { first: next, last: Some(t), why: GapWhy::NotRead })),
++            None if (lines.stopped || lines.cut) && next > 1 => {
++                segs.push(Seg::Gap(Gap { first: next, last: None, why: GapWhy::NotRead }));
++            }
++            _ => {}
++        }
++        Layout::of(segs, false)
++    }
++
++    /// Rows drawn.
++    pub(crate) fn rows(&self) -> usize {
++        self.rows
++    }
++
++    /// Row `ix` of `text` (the version's own).
++    pub(crate) fn row<'a>(&self, text: &'a str, ix: usize) -> Option<Row<'a>> {
++        let s = self.starts.partition_point(|&st| st <= ix).checked_sub(1)?;
++        let k = ix - self.starts[s];
++        match &self.segs[s] {
++            Seg::Lines(r) if (k as u64) < r.count => Some(Row::Line { n: r.first + k as u64, text: r.line(text, k as u64) }),
++            Seg::Gap(g) if k == 0 => Some(Row::Gap(*g)),
++            _ => None,
++        }
++    }
++
++    /// The row of its longest line (its bytes), else 0: what sets the
++    /// width a view scrolls across.
++    pub(crate) fn widest_row(&self) -> usize {
++        self.segs
++            .iter()
++            .zip(&self.starts)
++            .filter_map(|(s, &st)| match s {
++                Seg::Lines(r) => Some((r.widest.0, st + r.widest.1 as usize)),
++                Seg::Gap(_) => None,
++            })
++            .max_by_key(|&(w, row)| (w, std::cmp::Reverse(row)))
++            .map_or(0, |(_, row)| row)
++    }
++
++    /// The row line `n` is drawn on, if it is.
++    pub(crate) fn row_of_line(&self, n: u64) -> Option<usize> {
++        self.segs.iter().zip(&self.starts).find_map(|(s, &st)| match s {
++            Seg::Lines(r) if (r.first..r.first + r.count).contains(&n) => Some(st + (n - r.first) as usize),
++            _ => None,
++        })
++    }
++
++    /// Lines in its text (not gaps).
++    pub(crate) fn lines(&self) -> u64 {
++        self.runs().map(|r| r.count).sum()
++    }
++
++    /// The widest line number it draws (the gutter's width).
++    pub(crate) fn last_number(&self) -> u64 {
++        self.segs
++            .iter()
++            .map(|s| match s {
++                Seg::Lines(r) => r.first + r.count - 1,
++                Seg::Gap(g) => g.last.unwrap_or(g.first),
++            })
++            .max()
++            .unwrap_or(0)
++    }
++
++    /// Its runs of lines (a preparation keeps states per run).
++    pub(crate) fn run_count(&self) -> usize {
++        self.runs().count()
++    }
++
++    fn runs(&self) -> impl Iterator<Item = &Run> {
++        self.segs.iter().filter_map(|s| match s {
++            Seg::Lines(r) => Some(r),
++            Seg::Gap(_) => None,
++        })
++    }
++
++    /// What it holds (view state, §9.1): its index, segs and starts.
++    pub(crate) fn bytes(&self) -> usize {
++        std::mem::size_of::<Self>()
++            + self.segs.capacity() * std::mem::size_of::<Seg>()
++            + self.starts.capacity() * std::mem::size_of::<usize>()
++            + self.runs().map(|r| r.index.capacity() * 4).sum::<usize>()
++    }
++
++    /// At most what a layout of a `len`-byte text holds: an index offset
++    /// per [`INDEX_STRIDE`] one-byte lines, and a few segs.
++    pub(crate) fn estimate(len: usize) -> usize {
++        std::mem::size_of::<Self>() + 8 * (std::mem::size_of::<Seg>() + std::mem::size_of::<usize>()) + (len / INDEX_STRIDE + 2) * 4
++    }
++}
++
++// ── a line as drawn ───────────────────────────────────────────────────
++
++/// What a run of a drawn line is.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) enum Tone {
++    Plain,
++    Keyword,
++    Str,
++    Number,
++    Comment,
++    /// A control or bidi mark, drawn visibly.
++    Control,
++}
++
++/// A line as drawn: its text, its tones' runs (byte ranges of `text`),
++/// and the chars past [`LINE_DRAW_MAX`] not drawn.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Drawn {
++    pub(crate) text: String,
++    pub(crate) runs: Vec<(Range<usize>, Tone)>,
++    pub(crate) more: usize,
++}
++
++/// How a char is drawn visibly, if it isn't drawn as itself.
++fn visible(c: char) -> Option<String> {
++    let name = match c {
++        '\u{202A}' => "LRE",
++        '\u{202B}' => "RLE",
++        '\u{202C}' => "PDF",
++        '\u{202D}' => "LRO",
++        '\u{202E}' => "RLO",
++        '\u{2066}' => "LRI",
++        '\u{2067}' => "RLI",
++        '\u{2068}' => "FSI",
++        '\u{2069}' => "PDI",
++        '\u{200E}' => "LRM",
++        '\u{200F}' => "RLM",
++        '\u{061C}' => "ALM",
++        '\u{200B}' => "ZWSP",
++        '\u{FEFF}' => "BOM",
++        '\u{7F}' => return Some("␡".into()),
++        c if (c as u32) < 0x20 => return char::from_u32(0x2400 + c as u32).map(String::from),
++        c if (0x80..0xA0).contains(&(c as u32)) => return Some(format!("⟮U+{:04X}⟯", c as u32)),
++        _ => return None,
++    };
++    Some(format!("⟮{name}⟯"))
++}
++
++/// Columns a tab advances to.
++const TAB: usize = 4;
++
++/// `line` as drawn, its `tones` (byte ranges of `line`, in order) carried
++/// over: tabs to the next stop, controls and bidi marks visible, at most
++/// [`LINE_DRAW_MAX`] chars of it, then the count of the rest.
++pub(crate) fn styled(line: &str, tones: &[(Range<usize>, Tone)]) -> Drawn {
++    let mut out = Drawn::default();
++    let mut t = tones.iter().peekable();
++    let mut col = 0usize;
++    let push = |out: &mut Drawn, s: &str, tone: Tone| {
++        let at = out.text.len();
++        out.text.push_str(s);
++        match out.runs.last_mut() {
++            Some((r, last)) if *last == tone && r.end == at => r.end = out.text.len(),
++            _ => out.runs.push((at..out.text.len(), tone)),
++        }
++    };
++    let mut buf = [0u8; 4];
++    for (n, (i, c)) in line.char_indices().enumerate() {
++        if n == LINE_DRAW_MAX {
++            out.more = line[i..].chars().count();
++            break;
++        }
++        while t.peek().is_some_and(|(r, _)| r.end <= i) {
++            t.next();
++        }
++        let tone = t.peek().filter(|(r, _)| r.start <= i).map_or(Tone::Plain, |(_, tone)| *tone);
++        if c == '\t' {
++            let n = TAB - col % TAB;
++            push(&mut out, &" ".repeat(n), tone);
++            col += n;
++        } else if let Some(v) = visible(c) {
++            col += v.chars().count();
++            push(&mut out, &v, Tone::Control);
++        } else {
++            col += 1;
++            push(&mut out, c.encode_utf8(&mut buf), tone);
++        }
++    }
++    if out.more > 0 {
++        let more = format!("…+{}", grouped(out.more as u64));
++        push(&mut out, &more, Tone::Control);
++    }
++    out
++}
++
++// ── highlighting ──────────────────────────────────────────────────────
++
++/// The two-face syntaxes (with newlines), loaded once, off the UI thread
++/// (the first [`prepare`] loads them).
++static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
++
++/// The syntax for `path` (its extension, else its name), else for its
++/// first line (a shebang, `<?xml`); `None`: plain text.
++pub(crate) fn syntax_for(path: &str, first_line: &str) -> Option<&'static SyntaxReference> {
++    let set = &*SYNTAXES;
++    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
++    let ext = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty());
++    ext.and_then(|e| set.find_syntax_by_extension(e))
++        .or_else(|| set.find_syntax_by_extension(name))
++        .or_else(|| set.find_syntax_by_first_line(first_line))
++        .filter(|s| s.name != "Plain Text")
++}
++
++/// A parse's state at the start of a line.
++#[derive(Clone, Debug)]
++struct State {
++    parse: ParseState,
++    scopes: ScopeStack,
++}
++
++/// A version prepared for highlighting: its syntax, and its parse states
++/// every `every` lines of each run (a gap starts the parse over).
++#[derive(Clone, Debug)]
++pub(crate) struct Prepared {
++    syntax: Option<&'static SyntaxReference>,
++    every: usize,
++    states: Vec<Vec<State>>,
++}
++
++/// The measured heap of one parse state (a test pins it,
++/// `a_parse_state_is_measured`): what [`Prepared::bytes`] charges each.
++pub(crate) const STATE_BYTES: usize = 2048;
++
++impl Prepared {
++    /// Its language's name, if it has one.
++    pub(crate) fn language(&self) -> Option<&'static str> {
++        self.syntax.map(|s| s.name.as_str())
++    }
++
++    /// Parse states kept.
++    pub(crate) fn states(&self) -> usize {
++        self.states.iter().map(Vec::len).sum()
++    }
++
++    /// What it holds (view state, §9.1).
++    pub(crate) fn bytes(&self) -> usize {
++        std::mem::size_of::<Self>() + self.states() * STATE_BYTES
++    }
++
++    /// At most what preparing a layout's `lines` holds, before it runs.
++    pub(crate) fn estimate(lines: u64, runs: usize) -> usize {
++        std::mem::size_of::<Self>() + (HL_CHECKPOINTS + runs + 1) * STATE_BYTES + lines.min(1) as usize
++    }
++}
++
++/// The work a [`prepare`] of a `len`-byte text reserves (§9.1's parse
++/// scratch: 16 × its source, at most).
++pub(crate) fn prepare_scratch(len: usize) -> usize {
++    16 * len
++}
++
++/// The distance between two parse states for `lines` lines.
++fn every(lines: u64) -> usize {
++    HL_EVERY_MIN.max(lines as usize / HL_CHECKPOINTS)
++}
++
++/// Prepare `text` (laid out as `layout`, named `path`) for highlighting:
++/// its syntax and its parse states. Off the UI thread; `stop` is asked
++/// between lines (a version no longer wanted). Above [`HL_MAX`], or a
++/// language not known: no syntax, plain.
++pub(crate) fn prepare(path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -> bool) -> Prepared {
++    let first = layout.runs().next().map_or("", |r| r.line(text, 0));
++    let syntax = (text.len() <= HL_MAX && !layout.binary).then(|| syntax_for(path, first)).flatten();
++    let every = every(layout.lines());
++    let mut states = Vec::new();
++    let Some(syntax) = syntax else { return Prepared { syntax: None, every, states } };
++    let set = &*SYNTAXES;
++    for r in layout.runs() {
++        let mut s = State { parse: ParseState::new(syntax), scopes: ScopeStack::new() };
++        let mut kept = Vec::with_capacity(r.count as usize / every + 1);
++        let mut line = String::new();
++        for k in 0..r.count {
++            if (k as usize).is_multiple_of(every) {
++                if stop() {
++                    return Prepared { syntax: None, every, states: Vec::new() };
++                }
++                kept.push(s.clone());
++            }
++            line.clear();
++            line.push_str(r.line(text, k));
++            line.push('\n');
++            step(&mut s, &line, set, |_, _| {});
++        }
++        states.push(kept);
++    }
++    Prepared { syntax: Some(syntax), every, states }
++}
++
++/// One line through the parse: each run of it, with the scopes over it.
++fn step(s: &mut State, line: &str, set: &SyntaxSet, mut each: impl FnMut(Range<usize>, &ScopeStack)) {
++    // A line syntect can't parse keeps the scopes it began with.
++    let Ok(ops) = s.parse.parse_line(line, set) else { return };
++    let mut at = 0;
++    for (i, op) in ops {
++        if i > at {
++            each(at..i, &s.scopes);
++        }
++        let _ = s.scopes.apply(&op);
++        at = i;
++    }
++    if line.len() > at {
++        each(at..line.len(), &s.scopes);
++    }
++}
++
++/// A scope's tone, or `None`: an enclosing scope decides.
++fn tone_of(scope: Scope) -> Option<Tone> {
++    static TONES: LazyLock<Vec<(Scope, Option<Tone>)>> = LazyLock::new(|| {
++        [
++            // What delimits belongs to what it delimits; containers have no tone.
++            ("punctuation", None),
++            ("meta", None),
++            ("source", None),
++            ("text", None),
++            ("invalid", None),
++            ("comment", Some(Tone::Comment)),
++            ("string", Some(Tone::Str)),
++            ("constant.character.escape", Some(Tone::Number)),
++            ("constant", Some(Tone::Number)),
++            ("support.constant", Some(Tone::Number)),
++            ("keyword.operator", Some(Tone::Plain)),
++            ("keyword", Some(Tone::Keyword)),
++            ("storage", Some(Tone::Keyword)),
++            ("entity.name.tag", Some(Tone::Keyword)),
++            ("entity.name.section", Some(Tone::Keyword)),
++            ("markup.heading", Some(Tone::Keyword)),
++        ]
++        .into_iter()
++        .filter_map(|(s, t)| Some((Scope::new(s).ok()?, t)))
++        .collect()
++    });
++    // The longest prefix decides (`keyword.operator` before `keyword`).
++    TONES.iter().filter(|(p, _)| p.is_prefix_of(scope)).max_by_key(|(p, _)| p.len()).and_then(|(_, t)| *t)
++}
++
++/// The innermost scope's tone that says one.
++fn tone(scopes: &ScopeStack) -> Tone {
++    scopes.scopes.iter().rev().find_map(|s| tone_of(*s)).unwrap_or(Tone::Plain)
++}
++
++/// The tones of `rows` of `text` (laid out as `layout`), from `p`'s
++/// nearest parse state: each row's runs (byte ranges of its line as
++/// [`Layout::row`] gives it), empty for a gap or a plain version.
++pub(crate) fn highlight(p: &Prepared, layout: &Layout, text: &str, rows: Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>> {
++    let mut out = vec![Vec::new(); rows.len()];
++    if p.syntax.is_none() {
++        return out;
++    }
++    let set = &*SYNTAXES;
++    let mut line = String::new();
++    let mut ri = 0;
++    for (seg, &start) in layout.segs.iter().zip(&layout.starts) {
++        let Seg::Lines(r) = seg else { continue };
++        let states = p.states.get(ri);
++        ri += 1;
++        let end = start + r.count as usize;
++        let (a, b) = (rows.start.max(start), rows.end.min(end));
++        let Some(states) = states.filter(|_| a < b) else { continue };
++        let k0 = a - start;
++        let c = (k0 / p.every).min(states.len().saturating_sub(1));
++        let Some(mut s) = states.get(c).cloned() else { continue };
++        for k in c * p.every..b - start {
++            line.clear();
++            line.push_str(r.line(text, k as u64));
++            line.push('\n');
++            let keep = k >= k0;
++            let mut runs: Vec<(Range<usize>, Tone)> = Vec::new();
++            let n = line.len() - 1;
++            step(&mut s, &line, set, |range, scopes| {
++                if keep && range.start < n {
++                    let t = tone(scopes);
++                    let range = range.start..range.end.min(n);
++                    match runs.last_mut() {
++                        Some((last, lt)) if *lt == t && last.end == range.start => last.end = range.end,
++                        _ => runs.push((range, t)),
++                    }
++                }
++            });
++            if keep {
++                out[start + k - rows.start] = runs.into_iter().filter(|(_, t)| *t != Tone::Plain).collect();
++            }
++        }
++    }
++    out
++}
++
++/// The rows to highlight around `shown` (the rows on screen) in `rows`.
++pub(crate) fn margin(shown: Range<usize>, rows: usize) -> Range<usize> {
++    shown.start.saturating_sub(HL_MARGIN)..(shown.end + HL_MARGIN).min(rows)
++}
++
++#[cfg(test)]
++#[path = "filetext_tests.rs"]
++mod tests;
+diff --git a/src/openfiles.rs b/src/openfiles.rs
+new file mode 100644
+index 0000000..ac7bb96
+--- /dev/null
++++ b/src/openfiles.rs
+@@ -0,0 +1,361 @@
++//! A window's open files (DESIGN §3, §6, §9): what the wire carried of
++//! each attached session's files, fed as its transcript is, and what each
++//! file tab shows of it. No GPUI ([`crate::fileview`] draws it).
++//!
++//! - **Fed** by the model with the transcript's own inputs: an attach (its
++//!   history and replay), a live tool event, a history update. A session's
++//!   history is one [`Lineage`] until its conversation is another (a
++//!   compaction, `/clear`, `/resume`: its header's id); an update that
++//!   rewrites the same conversation (retention, a resync) is folded anew
++//!   in the same lineage.
++//! - **A tab** ([`OpenFiles::look`]) follows its path's newest version
++//!   while its lineage is the session's. It holds no source: this window
++//!   holds the source of what each tab shows ([`SourceStore::open`]), on
++//!   screen or not, so the ledger never evicts what's drawn and keeps an
++//!   open tab's orphan last. Its lineage replaced, it shows the version it
++//!   last showed, if still kept, as an older snapshot; its session closed,
++//!   nothing ([`EVICTED`]).
++//! - **Views** of each version are found again only when the wire changed
++//!   ([`OpenFiles::wire_gen`]).
++
++use std::collections::{HashMap, HashSet};
++use std::sync::Arc;
++
++use serde_json::Value;
++use synaps_client::history::HistoryUpdate;
++use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
++
++use crate::tabs::FileTab;
++use crate::viewcache::ViewCache;
++use crate::wirefiles::{Attempt, Content, FileView, Held as Payload, Lineage, PathKey, SourceId, Version, Wire};
++
++/// The endpoint every lineage of a window has: a window is one daemon's.
++const ENDPOINT: &str = "daemon";
++
++/// A session as its files are folded: its lineage's generation, its
++/// folder, and its conversation (the header's id) when it was made.
++#[derive(Clone, Debug)]
++struct Session {
++    lineage_gen: u64,
++    cwd: Arc<str>,
++    conversation: Option<String>,
++}
++
++/// A tab's hold on the source it shows, and the version it last showed.
++#[derive(Clone, Debug)]
++struct Held {
++    source: Option<SourceId>,
++    shown: bool,
++    version: Option<Version>,
++}
++
++/// Where a tab's lineage is now.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Now {
++    /// The session's history is still this lineage.
++    Current,
++    /// Its conversation was replaced (a compaction, `/clear`, `/resume`).
++    Replaced,
++    /// Its session closed (or never was folded in this window).
++    Closed,
++}
++
++/// What a file tab shows.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct Look {
++    pub(crate) now: Now,
++    /// The version drawn: its path's newest, or (replaced) the last shown.
++    pub(crate) version: Option<Version>,
++    /// No version: the newest call that made none (a failed read, a
++    /// binary file, a result not recognized).
++    pub(crate) attempt: Option<(Arc<str>, Attempt)>,
++    /// Versions of its path in its lineage.
++    pub(crate) versions: usize,
++}
++
++#[derive(Debug)]
++pub(crate) struct OpenFiles {
++    pub(crate) wire: Wire,
++    pub(crate) views: ViewCache,
++    endpoint: Arc<str>,
++    sessions: HashMap<Arc<str>, Session>,
++    /// The last generation given (window-wide: a lineage never comes back).
++    gens: u64,
++    /// Each session's conversation as last heard (an attach's header, a
++    /// `Conversation` digest).
++    conversations: HashMap<Arc<str>, String>,
++    /// Bumped by every change of what the wire holds.
++    pub(crate) wire_gen: u64,
++    /// Paths' versions as last found, and the [`OpenFiles::wire_gen`] they were.
++    looked: HashMap<(Lineage, PathKey), (u64, Arc<FileView>)>,
++    /// What each file tab (by id) holds and last showed.
++    held: HashMap<u64, Held>,
++    /// The sessions shown in a pane (their rows are live).
++    shown_sessions: HashSet<Arc<str>>,
++}
++
++impl Default for OpenFiles {
++    fn default() -> Self {
++        OpenFiles {
++            wire: Wire::default(),
++            views: ViewCache::default(),
++            endpoint: ENDPOINT.into(),
++            sessions: HashMap::new(),
++            gens: 0,
++            conversations: HashMap::new(),
++            wire_gen: 0,
++            looked: HashMap::new(),
++            held: HashMap::new(),
++            shown_sessions: HashSet::new(),
++        }
++    }
++}
++
++/// A conversation's id, from its header.
++fn header_id(header: &Value) -> Option<String> {
++    header.get("id").and_then(Value::as_str).map(str::to_string)
++}
++
++impl OpenFiles {
++    /// `session`'s lineage now, if its history was folded here.
++    pub(crate) fn lineage(&self, session: &str) -> Option<Lineage> {
++        let s = self.sessions.get(session)?;
++        Some(Lineage { endpoint: self.endpoint.clone(), session: session.into(), history_gen: s.lineage_gen })
++    }
++
++    /// `session`'s folder, if its history was folded here.
++    pub(crate) fn cwd(&self, session: &str) -> Option<Arc<str>> {
++        self.sessions.get(session).map(|s| s.cwd.clone())
++    }
++
++    /// A new lineage for `session` (its conversation is another, or it's new).
++    fn renew(&mut self, session: &str, cwd: Arc<str>) -> Lineage {
++        self.gens += 1;
++        let conversation = self.conversations.get(session).cloned();
++        self.sessions.insert(session.into(), Session { lineage_gen: self.gens, cwd, conversation });
++        self.lineage(session).expect("made")
++    }
++
++    /// `session`'s lineage for a history that is its conversation now: the
++    /// same while the conversation is (its folder `cwd`), else a new one.
++    fn lineage_for(&mut self, session: &str, cwd: Option<Arc<str>>) -> Lineage {
++        let now = self.conversations.get(session).cloned();
++        match self.sessions.get(session) {
++            Some(s) if s.conversation == now => {
++                let cwd = cwd.unwrap_or_else(|| s.cwd.clone());
++                self.sessions.get_mut(session).expect("present").cwd = cwd;
++                self.lineage(session).expect("present")
++            }
++            Some(s) => {
++                let cwd = cwd.unwrap_or_else(|| s.cwd.clone());
++                self.renew(session, cwd)
++            }
++            None => self.renew(session, cwd.unwrap_or_default()),
++        }
++    }
++
++    /// An attach: its snapshot is the session's whole history (and the
++    /// turn in flight), folded anew.
++    pub(crate) fn attached(&mut self, a: &Attached) {
++        let session = a.meta.id.as_str();
++        if let Some(id) = header_id(&a.conversation.header) {
++            self.conversations.insert(session.into(), id);
++        }
++        let cwd = a.meta.cwd.clone().map(Arc::from);
++        let lineage = self.lineage_for(session, cwd);
++        self.wire.attach(&lineage, a);
++        self.wire_gen += 1;
++    }
++
++    /// A live event of `session`'s: a tool's (its call, what was heard of
++    /// it, its result), a response reset; the rest isn't the files'.
++    pub(crate) fn event(&mut self, session: &str, ev: &SessionEvent, ts: &str) {
++        if let SessionEvent::Conversation { digest } = ev
++            && let Some(id) = header_id(&digest.header)
++        {
++            self.conversations.insert(session.into(), id);
++            return;
++        }
++        let SessionEvent::Stream { event: StreamEvent::Llm(llm) } = ev else { return };
++        let files = matches!(
++            llm,
++            LlmEvent::ToolUse { .. }
++                | LlmEvent::ToolQueued { .. }
++                | LlmEvent::ToolStarted { .. }
++                | LlmEvent::ToolResult { .. }
++                | LlmEvent::ResponseStart
++                | LlmEvent::ResponseReset
++        );
++        let Some(lineage) = self.lineage(session).filter(|_| files) else { return };
++        let cwd = self.sessions[session].cwd.clone();
++        self.wire.event(&lineage, &cwd, ev, ts);
++        self.wire_gen += 1;
++    }
++
++    /// A history update of `session`'s: an append folds what wasn't
++    /// folded (one with a gap folds nothing: a resync's replace follows);
++    /// a replace folds the whole history anew, in a new lineage if the
++    /// conversation is another.
++    pub(crate) fn history(&mut self, session: &str, update: &HistoryUpdate) {
++        match update {
++            HistoryUpdate::Append { base_len, messages } => {
++                let Some(lineage) = self.lineage(session) else { return };
++                let Some(folded) = self.wire.folded(&lineage) else { return };
++                let Some(from) = (folded as usize).checked_sub(*base_len).filter(|&k| k <= messages.len()) else { return };
++                if from == messages.len() {
++                    return;
++                }
++                let cwd = self.sessions[session].cwd.clone();
++                self.wire.history(&lineage, &cwd, &messages[from..]);
++            }
++            HistoryUpdate::Replace { messages } => {
++                let lineage = self.lineage_for(session, None);
++                let cwd = self.sessions[session].cwd.clone();
++                self.wire.closed(&lineage.endpoint, &lineage.session);
++                self.wire.history(&lineage, &cwd, messages);
++            }
++            // A kind of update this desk doesn't know: nothing folded.
++            _ => return,
++        }
++        self.wire_gen += 1;
++    }
++
++    /// The sessions listed (the daemon's live ones): the others' files go,
++    /// unless a store holds them (`held`).
++    pub(crate) fn listed(&mut self, listed: &HashSet<&str>, held: &HashSet<&str>) {
++        let gone: Vec<Arc<str>> = self.sessions.keys().filter(|s| !listed.contains(&***s) && !held.contains(&***s)).cloned().collect();
++        for s in gone {
++            self.wire.closed(&self.endpoint, &s);
++            self.sessions.remove(&s);
++            self.wire_gen += 1;
++        }
++    }
++
++    /// Where `lineage` is now.
++    pub(crate) fn now(&self, lineage: &Lineage) -> Now {
++        match self.sessions.get(&lineage.session) {
++            None => Now::Closed,
++            Some(s) if s.lineage_gen != lineage.history_gen => Now::Replaced,
++            Some(_) => Now::Current,
++        }
++    }
++
++    /// `key`'s versions in `lineage`, found again only if the wire changed.
++    fn versions(&mut self, lineage: &Lineage, key: &PathKey) -> Arc<FileView> {
++        let k = (lineage.clone(), key.clone());
++        if let Some((g, v)) = self.looked.get(&k)
++            && *g == self.wire_gen
++        {
++            return v.clone();
++        }
++        let v = Arc::new(self.wire.view_key(lineage, key));
++        self.looked.insert(k, (self.wire_gen, v.clone()));
++        v
++    }
++
++    /// What file tab `tab` (showing `file`; `shown`: on screen) shows, and
++    /// the source it shows held for it.
++    pub(crate) fn look(&mut self, tab: u64, file: &FileTab, shown: bool) -> Look {
++        let now = self.now(&file.lineage);
++        let mut look = Look { now, version: None, attempt: None, versions: 0 };
++        if now == Now::Current {
++            let fv = self.versions(&file.lineage, &file.key);
++            look.versions = fv.versions.len();
++            look.version = fv.newest().cloned();
++            if look.version.is_none() {
++                look.attempt = fv.attempts.last().cloned();
++            }
++        } else if now == Now::Replaced {
++            look.version = self.held.get(&tab).and_then(|h| h.version.clone());
++        }
++        // What the ledger let go of is gone, whatever showed it.
++        if let Some(v) = look.version.as_mut()
++            && let Content::Kept(id) = v.content
++            && !self.wire.store.contains(id)
++        {
++            v.content = Content::Gone;
++        }
++        // What it shows: its version's text, else a result not recognized
++        // (Raw shows it).
++        let source = match (look.version.as_ref().map(|v| v.content), &look.attempt) {
++            (Some(Content::Kept(id)), _) => Some(id),
++            (None, Some((_, Attempt::Unrecognized(Payload::Kept(id) | Payload::Excerpt(id, _))))) => Some(*id),
++            _ => None,
++        };
++        self.hold(tab, source, shown, look.version.clone().filter(|_| now == Now::Current));
++        look
++    }
++
++    /// Tab `tab` holds `source` (`shown`: on screen), its version kept to
++    /// show when its lineage is replaced.
++    fn hold(&mut self, tab: u64, source: Option<SourceId>, shown: bool, version: Option<Version>) {
++        let store = &mut self.wire.store;
++        let h = self.held.entry(tab).or_insert(Held { source: None, shown: false, version: None });
++        if h.source != source {
++            if let Some(old) = h.source {
++                store.close(old, h.shown);
++            }
++            if let Some(new) = source {
++                store.open(new, shown);
++            }
++            (h.source, h.shown) = (source, shown);
++        } else if h.shown != shown {
++            if let Some(id) = h.source {
++                store.show(id, shown);
++            }
++            h.shown = shown;
++        }
++        if version.is_some() {
++            h.version = version;
++        }
++    }
++
++    /// A frame's file tabs (ids, and whether each is on screen) and the
++    /// sessions on screen: what a tab no longer open held is let go, what
++    /// one off screen held may go.
++    pub(crate) fn frame(&mut self, tabs: &[(u64, bool)], sessions: &HashSet<Arc<str>>) {
++        let open: HashMap<u64, bool> = tabs.iter().copied().collect();
++        let gone: Vec<u64> = self.held.keys().filter(|t| !open.contains_key(t)).copied().collect();
++        for t in gone {
++            let h = self.held.remove(&t).expect("present");
++            if let Some(id) = h.source {
++                self.wire.store.close(id, h.shown);
++            }
++        }
++        for (t, shown) in open {
++            if let Some(h) = self.held.get_mut(&t)
++                && h.shown != shown
++            {
++                if let Some(id) = h.source {
++                    self.wire.store.show(id, shown);
++                }
++                h.shown = shown;
++            }
++        }
++        if *sessions != self.shown_sessions {
++            for s in self.shown_sessions.difference(sessions) {
++                self.wire.store.set_shown(&self.endpoint, s, false);
++            }
++            for s in sessions.difference(&self.shown_sessions) {
++                self.wire.store.set_shown(&self.endpoint, s, true);
++            }
++            self.shown_sessions = sessions.clone();
++        }
++        // Views of sources let go of go too.
++        let store = &self.wire.store;
++        self.views.retain(|k| store.contains(k.source));
++        // Paths' versions of lineages no longer here go.
++        let sessions = &self.sessions;
++        self.looked.retain(|(l, _), _| sessions.get(&l.session).is_some_and(|s| s.lineage_gen == l.history_gen));
++    }
++
++    /// Tabs holding a source (tests).
++    #[cfg(test)]
++    pub(crate) fn holds(&self) -> usize {
++        self.held.values().filter(|h| h.source.is_some()).count()
++    }
++}
++
++#[cfg(test)]
++#[path = "openfiles_tests.rs"]
++mod tests;
+diff --git a/src/viewcache.rs b/src/viewcache.rs
+new file mode 100644
+index 0000000..4d37602
+--- /dev/null
++++ b/src/viewcache.rs
+@@ -0,0 +1,312 @@
++//! Open files' view state (DESIGN §9.1): every file tab's line index,
++//! parse states and highlighted rows in one budget per window,
++//! [`FILE_VIEW_STATE_BYTES`], shared per version across panes (nine panes
++//! of one version hold it once). No GPUI.
++//!
++//! - **Reserved before it is built**, from an estimate that is never below
++//!   what it holds ([`Layout::estimate`], [`Prepared::estimate`]), settled
++//!   to what it holds after.
++//! - **Room** ([`ViewCache::make_room`]): views off screen go first, least
++//!   recently used; then views on screen are downgraded, highlighted to
++//!   plain (being on screen is no exemption). Past that, refused: the tab
++//!   says so.
++//! - **Late jobs:** a version's preparation landing after it is no longer
++//!   held is dropped ([`ViewCache::ready`]), never brought back.
++
++use std::collections::{HashMap, HashSet};
++use std::ops::Range;
++use std::sync::Arc;
++
++use crate::filetext::{Layout, Prepared, Tone};
++use crate::wirefiles::SourceId;
++
++/// Per window: all open files' view state.
++pub(crate) const FILE_VIEW_STATE_BYTES: usize = 32 << 20;
++
++/// A version as a tab draws it: its source, as lines or (`raw`) as the
++/// text the wire carried.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
++pub(crate) struct ViewKey {
++    pub(crate) source: SourceId,
++    pub(crate) raw: bool,
++}
++
++/// Rows' tones, by row from a window's start.
++pub(crate) type Tones = Arc<Vec<Vec<(Range<usize>, Tone)>>>;
++
++/// A view's highlighting.
++#[derive(Clone, Debug)]
++pub(crate) enum Hl {
++    /// Not asked for yet.
++    Unasked,
++    /// Its preparation is queued or running.
++    Pending,
++    Ready(Arc<Prepared>),
++    /// Plain: over the cap, no language, refused or downgraded for room.
++    Plain,
++}
++
++#[derive(Debug)]
++struct Entry {
++    layout: Arc<Layout>,
++    hl: Hl,
++    /// The rows highlighted last, and their tones.
++    window: Option<(Range<usize>, Tones)>,
++    /// Reserved for its preparation while it's pending (its estimate).
++    reserved: usize,
++    bytes: usize,
++    used: u64,
++}
++
++#[derive(Debug)]
++pub(crate) struct ViewCache {
++    cap: usize,
++    held: usize,
++    peak: usize,
++    entries: HashMap<ViewKey, Entry>,
++    /// The views on screen (the last frame's): evicted never, downgraded last.
++    shown: HashSet<ViewKey>,
++    clock: u64,
++    /// Views refused for room (tests, measurements).
++    pub(crate) refused: u64,
++}
++
++impl Default for ViewCache {
++    fn default() -> Self {
++        Self::with_cap(FILE_VIEW_STATE_BYTES)
++    }
++}
++
++/// What a window's tones hold (their capacities: a `Vec`'s, not a slice's).
++#[allow(clippy::ptr_arg)]
++fn tones_bytes(t: &Vec<Vec<(Range<usize>, Tone)>>) -> usize {
++    std::mem::size_of::<Vec<Vec<(Range<usize>, Tone)>>>()
++        + t.capacity() * std::mem::size_of::<Vec<(Range<usize>, Tone)>>()
++        + t.iter().map(|r| r.capacity() * std::mem::size_of::<(Range<usize>, Tone)>()).sum::<usize>()
++}
++
++impl ViewCache {
++    pub(crate) fn with_cap(cap: usize) -> Self {
++        ViewCache { cap, held: 0, peak: 0, entries: HashMap::new(), shown: HashSet::new(), clock: 0, refused: 0 }
++    }
++
++    /// View state held now.
++    #[cfg(test)]
++    pub(crate) fn held(&self) -> usize {
++        self.held
++    }
++
++    /// The most held at once.
++    #[cfg(test)]
++    pub(crate) fn peak(&self) -> usize {
++        self.peak
++    }
++
++    /// Views held.
++    #[cfg(test)]
++    pub(crate) fn len(&self) -> usize {
++        self.entries.len()
++    }
++
++    /// The views on screen now (a frame's): kept before any other.
++    pub(crate) fn set_shown(&mut self, shown: HashSet<ViewKey>) {
++        self.shown = shown;
++    }
++
++    fn charge(&mut self, bytes: usize) {
++        self.held += bytes;
++        self.peak = self.peak.max(self.held);
++    }
++
++    /// Room for `need` more: off-screen views first (least recently used),
++    /// then on-screen views' highlighting (least recently used, `keep`'s
++    /// last). `false`: none could be made.
++    fn make_room(&mut self, need: usize, keep: ViewKey) -> bool {
++        let fits = |c: &Self| need <= c.cap.saturating_sub(c.held);
++        while !fits(self) {
++            let gone =
++                self.entries.iter().filter(|(k, _)| !self.shown.contains(k) && **k != keep).min_by_key(|(_, e)| e.used).map(|(k, _)| *k);
++            let Some(k) = gone else { break };
++            let e = self.entries.remove(&k).expect("present");
++            self.held -= e.bytes;
++        }
++        while !fits(self) {
++            let light = self
++                .entries
++                .iter()
++                .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || e.window.is_some())
++                .min_by_key(|(k, e)| (**k == keep, e.used))
++                .map(|(k, _)| *k);
++            let Some(k) = light else { return false };
++            self.downgrade(k);
++        }
++        true
++    }
++
++    /// `key` drawn plain from now on: its highlighting let go.
++    fn downgrade(&mut self, key: ViewKey) {
++        let Some(e) = self.entries.get_mut(&key) else { return };
++        let before = e.bytes;
++        e.hl = Hl::Plain;
++        e.window = None;
++        e.reserved = 0;
++        e.bytes = std::mem::size_of::<Entry>() + e.layout.bytes();
++        self.held -= before - e.bytes;
++    }
++
++    /// `key`'s layout, built by `build` if it isn't held: `estimate` (at
++    /// least what it will hold) is reserved first, what it holds charged
++    /// after. `None`: refused, there's no room.
++    pub(crate) fn layout(&mut self, key: ViewKey, estimate: usize, build: impl FnOnce() -> Layout) -> Option<Arc<Layout>> {
++        self.clock += 1;
++        if let Some(e) = self.entries.get_mut(&key) {
++            e.used = self.clock;
++            return Some(e.layout.clone());
++        }
++        let reserve = std::mem::size_of::<Entry>() + estimate;
++        if !self.make_room(reserve, key) {
++            self.refused += 1;
++            return None;
++        }
++        self.charge(reserve);
++        let layout = Arc::new(build());
++        let bytes = std::mem::size_of::<Entry>() + layout.bytes();
++        self.held -= reserve;
++        self.charge(bytes);
++        self.entries.insert(key, Entry { layout: layout.clone(), hl: Hl::Unasked, window: None, reserved: 0, bytes, used: self.clock });
++        Some(layout)
++    }
++
++    /// `key`'s layout, if it's held (a job's: nothing is built).
++    pub(crate) fn held_layout(&self, key: ViewKey) -> Option<Arc<Layout>> {
++        self.entries.get(&key).map(|e| e.layout.clone())
++    }
++
++    /// `key`'s highlighting, if it's held.
++    pub(crate) fn hl(&self, key: ViewKey) -> Option<&Hl> {
++        self.entries.get(&key).map(|e| &e.hl)
++    }
++
++    /// `key`'s highlighting is asked for (its job queued): `estimate` (at
++    /// least what its preparation holds) reserved now, settled when it
++    /// lands. `false`: no room (it's plain), or not asked for now.
++    pub(crate) fn pend(&mut self, key: ViewKey, estimate: usize) -> bool {
++        if !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Unasked)) {
++            return false;
++        }
++        if !self.make_room(estimate, key) {
++            self.refused += 1;
++            self.plain(key);
++            return false;
++        }
++        self.charge(estimate);
++        let e = self.entries.get_mut(&key).expect("present");
++        e.hl = Hl::Pending;
++        e.reserved = estimate;
++        e.bytes += estimate;
++        true
++    }
++
++    /// `key` is drawn plain (over the cap, no language, its job refused).
++    pub(crate) fn plain(&mut self, key: ViewKey) {
++        if let Some(e) = self.entries.get_mut(&key) {
++            e.hl = Hl::Plain;
++        }
++    }
++
++    /// `key`'s preparation landed: kept if `key` still is and there's
++    /// room (else it's plain). `false`: dropped, `key` isn't held (a
++    /// version let go of, or replaced, while its job ran).
++    pub(crate) fn ready(&mut self, key: ViewKey, p: Prepared) -> bool {
++        if !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Pending)) {
++            return false;
++        }
++        // Its reservation settled: what it holds is charged instead.
++        let e = self.entries.get_mut(&key).expect("present");
++        let reserved = std::mem::take(&mut e.reserved);
++        e.bytes -= reserved;
++        self.held -= reserved;
++        if p.language().is_none() {
++            self.plain(key);
++            return true;
++        }
++        let bytes = p.bytes();
++        if !self.make_room(bytes, key) {
++            self.refused += 1;
++            self.plain(key);
++            return true;
++        }
++        self.charge(bytes);
++        let e = self.entries.get_mut(&key).expect("present");
++        e.hl = Hl::Ready(Arc::new(p));
++        e.bytes += bytes;
++        true
++    }
++
++    /// The tones of the rows around `shown` (`want`, at least `shown`):
++    /// the window held if it has them, else `make` highlights `want` and
++    /// it's held instead (room made). `None`: not highlighted.
++    pub(crate) fn tones(
++        &mut self,
++        key: ViewKey,
++        shown: Range<usize>,
++        want: Range<usize>,
++        make: impl FnOnce(&Prepared, Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>>,
++    ) -> Option<(Range<usize>, Tones)> {
++        let e = self.entries.get(&key)?;
++        let Hl::Ready(p) = &e.hl else { return None };
++        if let Some((r, t)) = &e.window
++            && r.start <= shown.start
++            && shown.end <= r.end
++        {
++            return Some((r.clone(), t.clone()));
++        }
++        let p = p.clone();
++        let old = e.window.as_ref().map_or(0, |(_, t)| tones_bytes(t));
++        let tones = make(&p, want.clone());
++        let bytes = tones_bytes(&tones);
++        // The old window goes first: its room is the new one's.
++        let e = self.entries.get_mut(&key).expect("present");
++        e.window = None;
++        e.bytes -= old;
++        self.held -= old;
++        // Room made by downgrading this one too: plain now, no window.
++        if !self.make_room(bytes, key) || !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Ready(_))) {
++            self.refused += 1;
++            return None;
++        }
++        self.charge(bytes);
++        let tones: Tones = Arc::new(tones);
++        let e = self.entries.get_mut(&key)?;
++        e.window = Some((want.clone(), tones.clone()));
++        e.bytes += bytes;
++        Some((want, tones))
++    }
++
++    /// Views whose source is gone (`keep` says no) let go.
++    pub(crate) fn retain(&mut self, keep: impl Fn(&ViewKey) -> bool) {
++        let gone: Vec<ViewKey> = self.entries.keys().filter(|k| !keep(k)).copied().collect();
++        for k in gone {
++            let e = self.entries.remove(&k).expect("present");
++            self.held -= e.bytes;
++        }
++    }
++
++    /// Every view held (tests).
++    #[cfg(test)]
++    pub(crate) fn keys(&self) -> Vec<ViewKey> {
++        let mut k: Vec<ViewKey> = self.entries.keys().copied().collect();
++        k.sort();
++        k
++    }
++
++    /// What `key` holds (tests, measurements).
++    #[cfg(test)]
++    pub(crate) fn bytes_of(&self, key: ViewKey) -> Option<usize> {
++        self.entries.get(&key).map(|e| e.bytes)
++    }
++}
++
++#[cfg(test)]
++#[path = "viewcache_tests.rs"]
++mod tests;
+diff --git a/src/wirefiles.rs b/src/wirefiles.rs
+index dd455fc..57c566e 100644
+--- a/src/wirefiles.rs
++++ b/src/wirefiles.rs
+@@ -35,6 +35,8 @@ use synaps_client::transcript::capture::{
+ use synaps_client::transcript::reads::{ReadLines, ReadView};
+ 
+ use crate::shell;
++use crate::viewcache::ViewKey;
++use crate::work::Work;
+ 
+ // ── the ledger's contracts ────────────────────────────────────────────
+ 
+@@ -157,6 +159,14 @@ fn win_key(cwd: &str, raw: &str) -> Option<String> {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+ pub(crate) struct SourceId(u64);
+ 
++#[cfg(test)]
++impl SourceId {
++    /// A handle of no source (tests of what keys by it).
++    pub(crate) fn of(n: u64) -> Self {
++        SourceId(n)
++    }
++}
++
+ /// A retained source: its text (an edit's two strings are two parts) and
+ /// who holds it, by class.
+ #[derive(Debug)]
+@@ -246,6 +256,7 @@ impl SourceStore {
+         self.held + self.reserved
+     }
+ 
++    #[cfg(test)]
+     pub(crate) fn peak(&self) -> usize {
+         self.peak
+     }
+@@ -652,16 +663,19 @@ impl Files {
+     }
+ 
+     /// Path keys held.
++    #[cfg(test)]
+     pub(crate) fn path_count(&self) -> usize {
+         self.paths.len()
+     }
+ 
+     /// Calls held (each consumed once).
++    #[cfg(test)]
+     pub(crate) fn call_count(&self) -> usize {
+         self.calls.len()
+     }
+ 
+     /// A call's input as held (P1c's Changes shows it, or says it isn't kept).
++    #[cfg(test)]
+     pub(crate) fn input(&self, call: &str) -> Option<Held> {
+         self.calls.get(call).map(|c| c.input)
+     }
+@@ -907,6 +921,7 @@ pub(crate) struct Version {
+ impl Version {
+     /// Its id: kind, chain, spans, completeness, status and content. Any
+     /// change is another version, even with the same bytes.
++    #[cfg_attr(not(test), expect(dead_code, reason = "P1c: a tab's last-seen version (DESIGN §6 `seen`) is this"))]
+     pub(crate) fn id(&self, store: &SourceStore) -> u64 {
+         let mut h = DefaultHasher::new();
+         (self.kind, &self.chain, self.completeness, &self.status, &self.confirmed).hash(&mut h);
+@@ -987,7 +1002,7 @@ impl Files {
+     /// of it, each placed in the walk where its stamps allow. One not proved
+     /// after a step comes before it (so it stops any replay through it),
+     /// one not proved before it either comes after it too.
+-    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, theirs: &[Theirs]) -> FileView {
++    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, work: &mut Work<ViewKey>, theirs: &[Theirs]) -> FileView {
+         let mut keys: Vec<Arc<str>> = self.paths.get(key).cloned().unwrap_or_default();
+         keys.sort_by_key(|k| self.calls.get(k).map(|c| (c.step, c.place)));
+         let mut out = FileView::default();
+@@ -1015,7 +1030,7 @@ impl Files {
+                     *placed = true;
+                 }
+             }
+-            self.step(touches, &mut out, &mut base, store);
++            self.step(touches, &mut out, &mut base, store, work);
+             for t in theirs.iter().filter(|t| !t.ran.before(ran) && !ran.before(t.ran)) {
+                 apply_theirs(&mut out, &mut base, t);
+             }
+@@ -1081,12 +1096,19 @@ impl Files {
+     }
+ 
+     /// One step's touches of a path.
+-    fn step(&mut self, touches: Vec<Touch>, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore) {
++    fn step(
++        &mut self,
++        touches: Vec<Touch>,
++        out: &mut FileView,
++        base: &mut Option<usize>,
++        store: &mut SourceStore,
++        work: &mut Work<ViewKey>,
++    ) {
+         let changes = touches.iter().filter(|t| matches!(t, Touch::Change(..))).count();
+         let reads = touches.iter().filter(|t| matches!(t, Touch::Read(..))).count();
+         if changes + reads < 2 || changes == 0 {
+             for t in touches {
+-                self.apply(t, out, base, store);
++                self.apply(t, out, base, store, work);
+             }
+             return;
+         }
+@@ -1106,7 +1128,7 @@ impl Files {
+                 }
+             }
+             for t in sorted.into_iter().chain(touches) {
+-                self.apply(t, out, base, store);
++                self.apply(t, out, base, store, work);
+             }
+             return;
+         }
+@@ -1135,7 +1157,7 @@ impl Files {
+         }
+     }
+ 
+-    fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore) {
++    fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore, work: &mut Work<ViewKey>) {
+         match t {
+             Touch::Read(k) => {
+                 if let Some(v) = self.read_version(&k, out, store) {
+@@ -1155,7 +1177,7 @@ impl Files {
+                         out.versions.push(v);
+                     }
+                     Effect::Edit => {
+-                        let projected = base.and_then(|b| self.project(&out.versions[b], &k, store));
++                        let projected = base.and_then(|b| self.project(&out.versions[b], &k, store, work));
+                         match projected {
+                             Some(Ok(v)) => {
+                                 stale_all(out, &Stale::Changed { by: Cause::Edit, at });
+@@ -1281,7 +1303,13 @@ impl Files {
+     ///
+     /// It reads them leased ([`SourceStore::lease`]): charged, and never
+     /// evicted to make room for it.
+-    fn project(&mut self, seed: &Version, edit: &Arc<str>, store: &mut SourceStore) -> Option<Result<Version, ()>> {
++    fn project(
++        &mut self,
++        seed: &Version,
++        edit: &Arc<str>,
++        store: &mut SourceStore,
++        work: &mut Work<ViewKey>,
++    ) -> Option<Result<Version, ()>> {
+         let Content::Kept(base) = seed.content else { return None };
+         let c = &self.calls[edit];
+         let strings = c.input.id()?;
+@@ -1314,7 +1342,16 @@ impl Files {
+                     let Some(i) = once else { return Some(Err(())) };
+                     let len = text.len() - old.len() + new.len();
+                     let h = match store.admit(len, Prov::Projection) {
+-                        Admission::Keep => Held::Kept(store.hold(vec![replaced(text, i..i + old.len(), new, len)], lineage)),
++                        // Its one build copy is work (§9.1, Shady #175 P3):
++                        // reserved before it's made, refused for room.
++                        Admission::Keep => match work.reserve(len) {
++                            Some(job) => {
++                                let made = replaced(text, i..i + old.len(), new, len);
++                                work.release(job);
++                                Held::Kept(store.hold(vec![made], lineage))
++                            }
++                            None => Held::Refused(Refused::NoRoom, len),
++                        },
+                         Admission::Refuse(why) => Held::Refused(why, len),
+                         Admission::Excerpt(_) => Held::Refused(Refused::OverMax, len),
+                     };
+@@ -1392,11 +1429,15 @@ fn proved(touches: &[(Arc<str>, Evidence)]) -> Option<Vec<usize>> {
+ #[derive(Debug, Default)]
+ pub(crate) struct Wire {
+     pub(crate) store: SourceStore,
++    /// The window's work budget: a projection's build copy, a view's
++    /// highlighting ([`crate::work`]).
++    pub(crate) work: Work<ViewKey>,
+     files: HashMap<(Arc<str>, Arc<str>), Files>,
+ }
+ 
+ /// A tab's hold on a version: the lineage it came from, the path, the
+ /// calls it came from (its identity, whatever its status) and its source.
++#[cfg(test)]
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub(crate) struct Pin {
+     pub(crate) lineage: Lineage,
+@@ -1407,6 +1448,7 @@ pub(crate) struct Pin {
+ }
+ 
+ /// What a pinned version is now.
++#[cfg(test)]
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub(crate) enum PinState {
+     Latest,
+@@ -1455,6 +1497,11 @@ impl Wire {
+         f.attach(a, &mut self.store);
+     }
+ 
++    /// History messages `lineage`'s index has folded, if it's here.
++    pub(crate) fn folded(&self, lineage: &Lineage) -> Option<u64> {
++        self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage).map(|f| f.fold.folded())
++    }
++
+     /// A session closed: its rows let go.
+     pub(crate) fn closed(&mut self, endpoint: &Arc<str>, session: &Arc<str>) {
+         if let Some(f) = self.files.remove(&(endpoint.clone(), session.clone())) {
+@@ -1464,15 +1511,17 @@ impl Wire {
+ 
+     /// A path's versions in a session (`raw` as spelled there), other
+     /// sessions' changes on the same endpoint in its walk ([`Files::view_key`]).
++    #[cfg(test)]
+     pub(crate) fn view(&mut self, lineage: &Lineage, raw: &str) -> FileView {
+         let Some(cwd) = self.files.get(&lineage.session_key()).map(|f| f.cwd.clone()) else { return FileView::default() };
+         self.view_key(lineage, &PathKey::new(&cwd, raw))
+     }
+ 
+-    fn view_key(&mut self, lineage: &Lineage, key: &PathKey) -> FileView {
++    /// A path's versions in a lineage, by its key ([`Wire::view`]).
++    pub(crate) fn view_key(&mut self, lineage: &Lineage, key: &PathKey) -> FileView {
+         let theirs = self.elsewhere(lineage, key);
+         let Some(f) = self.files.get_mut(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return FileView::default() };
+-        f.view_key(key, &mut self.store, &theirs)
++        f.view_key(key, &mut self.store, &mut self.work, &theirs)
+     }
+ 
+     /// Other sessions on `lineage`'s endpoint changing `key` (a change, as
+@@ -1494,6 +1543,7 @@ impl Wire {
+     }
+ 
+     /// A tab opens a path at its newest version.
++    #[cfg(test)]
+     pub(crate) fn open(&mut self, lineage: &Lineage, raw: &str, shown: bool) -> Option<Pin> {
+         let cwd = self.files.get(&lineage.session_key())?.cwd.clone();
+         let key = PathKey::new(&cwd, raw);
+@@ -1506,6 +1556,7 @@ impl Wire {
+         Some(Pin { lineage: lineage.clone(), key, chain: v.chain.clone(), source, shown })
+     }
+ 
++    #[cfg(test)]
+     pub(crate) fn close_tab(&mut self, pin: &Pin) {
+         if let Some(id) = pin.source {
+             self.store.close(id, pin.shown);
+@@ -1514,6 +1565,7 @@ impl Wire {
+ 
+     /// What a tab's version is now: no current-state claim once its
+     /// lineage is replaced or closed, or its text let go of.
++    #[cfg(test)]
+     pub(crate) fn pin_state(&mut self, pin: &Pin) -> PinState {
+         match self.files.get(&pin.lineage.session_key()) {
+             None => return PinState::Closed,
+diff --git a/src/work.rs b/src/work.rs
+new file mode 100644
+index 0000000..2eb0dd1
+--- /dev/null
++++ b/src/work.rs
+@@ -0,0 +1,143 @@
++//! Open files' work (DESIGN §9.1): every job's scratch in one budget per
++//! window, [`FILE_WORK_BYTES`], reserved from its input's size before the
++//! job allocates and given back when it ends. A job the budget can't take
++//! is refused, never started (its caller says so honestly). No GPUI.
++//!
++//! - **Jobs:** an edit's projection (its one build copy, Shady #175 P3) and
++//!   a version's highlight preparation ([`crate::filetext::prepare`]).
++//! - **One at a time** off the UI thread ([`Work::next`]): a job waits its
++//!   turn in order; one queued for a version no longer wanted is dropped
++//!   before it starts ([`Work::cancel`]).
++//! - **At rest** nothing is held: every reservation is given back.
++
++use std::collections::VecDeque;
++
++/// Per window: all open files' scratch at once.
++pub(crate) const FILE_WORK_BYTES: usize = 64 << 20;
++
++/// A reservation: given back by [`Work::release`], once.
++#[derive(Debug, PartialEq, Eq)]
++#[must_use = "a reservation is given back with `Work::release`"]
++pub(crate) struct Job {
++    bytes: usize,
++}
++
++impl Job {
++    #[cfg(test)]
++    pub(crate) fn bytes(&self) -> usize {
++        self.bytes
++    }
++}
++
++/// The window's work budget and its queue of background jobs, by key
++/// (`K`: what the job is for, so a queued one can be cancelled).
++#[derive(Debug)]
++pub(crate) struct Work<K> {
++    cap: usize,
++    held: usize,
++    peak: usize,
++    /// Background jobs waiting their turn: what each is for, and its
++    /// reservation's size.
++    queue: VecDeque<(K, usize)>,
++    /// The background job running, if one is.
++    running: Option<K>,
++    /// Jobs refused for room (tests, measurements).
++    pub(crate) refused: u64,
++}
++
++impl<K: PartialEq + Clone> Default for Work<K> {
++    fn default() -> Self {
++        Self::with_cap(FILE_WORK_BYTES)
++    }
++}
++
++impl<K: PartialEq + Clone> Work<K> {
++    pub(crate) fn with_cap(cap: usize) -> Self {
++        Work { cap, held: 0, peak: 0, queue: VecDeque::new(), running: None, refused: 0 }
++    }
++
++    /// Scratch held now.
++    #[cfg(test)]
++    pub(crate) fn held(&self) -> usize {
++        self.held
++    }
++
++    /// The most held at once.
++    #[cfg(test)]
++    pub(crate) fn peak(&self) -> usize {
++        self.peak
++    }
++
++    /// `bytes` of scratch for a job starting now, or `None`: refused (it
++    /// doesn't fit beside what other jobs hold).
++    pub(crate) fn reserve(&mut self, bytes: usize) -> Option<Job> {
++        if bytes > self.cap - self.held {
++            self.refused += 1;
++            return None;
++        }
++        self.held += bytes;
++        self.peak = self.peak.max(self.held);
++        Some(Job { bytes })
++    }
++
++    /// A job ended: its scratch given back.
++    pub(crate) fn release(&mut self, job: Job) {
++        self.held -= job.bytes;
++    }
++
++    /// A background job for `key` (its scratch `bytes`), queued unless the
++    /// same is queued or running.
++    pub(crate) fn queue(&mut self, key: K, bytes: usize) {
++        if self.running.as_ref() == Some(&key) || self.queue.iter().any(|(k, _)| *k == key) {
++            return;
++        }
++        self.queue.push_back((key, bytes));
++    }
++
++    /// The next background job to start, its scratch reserved: none while
++    /// one runs. One the budget can't take now is refused and dropped
++    /// (`Err`), so the queue never stalls behind it.
++    pub(crate) fn next(&mut self) -> Option<Result<(K, Job), K>> {
++        if self.running.is_some() {
++            return None;
++        }
++        let (key, bytes) = self.queue.pop_front()?;
++        Some(match self.reserve(bytes) {
++            Some(job) => {
++                self.running = Some(key.clone());
++                Ok((key, job))
++            }
++            None => Err(key),
++        })
++    }
++
++    /// The background job for `key` ended (or was dropped): its scratch
++    /// given back, the next may start.
++    pub(crate) fn done(&mut self, key: &K, job: Job) {
++        if self.running.as_ref() == Some(key) {
++            self.running = None;
++        }
++        self.release(job);
++    }
++
++    /// Queued jobs no longer wanted go before they start.
++    pub(crate) fn cancel(&mut self, wanted: impl Fn(&K) -> bool) {
++        self.queue.retain(|(k, _)| wanted(k));
++    }
++
++    /// Jobs waiting (tests).
++    #[cfg(test)]
++    pub(crate) fn queued(&self) -> usize {
++        self.queue.len()
++    }
++
++    /// The job running (tests).
++    #[cfg(test)]
++    pub(crate) fn running(&self) -> Option<&K> {
++        self.running.as_ref()
++    }
++}
++
++#[cfg(test)]
++#[path = "work_tests.rs"]
++mod tests;
