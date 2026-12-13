@@ -923,3 +923,19 @@ fn an_append_over_render_max_is_large() {
     let st = md_tree::Stream::whole(vec![md_tree::Block { start: max - 1, nodes: 2 }]).append(max - 1, &at).expect("at the cap");
     assert_eq!(st.append(max, &(at + "a")), Err(Refusal::Large(max + 1)));
 }
+
+/// A text with a lone CR: the view is handed it as written and decides on
+/// that whether it appends, so the desk does too (the bytes it measures
+/// have the CR made a line ending). Found by the fuzz target's stream
+/// oracle (CI run 49081813104): P1-R2-1's repro, its blank line two lone
+/// CRs, was planned whole each piece while the kit appended.
+#[test]
+fn a_text_with_a_lone_cr_is_appended_as_the_view_appends_it() {
+    let (d, p) = defined_then(100);
+    let whole = d.replace('\n', "\r") + &p;
+    let cuts: Vec<usize> = (d.len() + 1..whole.len()).step_by(5).filter(|&i| whole.is_char_boundary(i)).collect();
+    for whole_first in [false, true] {
+        let rendered = streamed("P1-R2-1, lone CRs", &whole, &cuts, whole_first);
+        assert!(rendered[0] && rendered.contains(&false), "rendered, then text: {rendered:?}");
+    }
+}
