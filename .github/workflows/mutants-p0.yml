@@ -1,0 +1,70 @@
+# Throwaway (branch mutants/files-p0 only, never merged): cargo-mutants on
+# round 4 on #176 (the plan off the UI thread): the lines changed in
+# render_policy.rs and turns.rs since 3ac3554 (--in-diff), in 4 shards,
+# debug info off, each mutant's build then the tests that read it.
+name: Mutants (Files P0)
+on:
+  push:
+    branches: ["mutants/files-p0"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CM: https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+
+jobs:
+  desk:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Room on the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+      - name: Toolchain and cargo-mutants
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          curl -sSL "$CM" | tar -xz -C "$HOME/.cargo/bin"
+          cargo mutants --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - name: The changed lines
+        run: |
+          git diff b1643af HEAD~1 -- \
+            crates/synaps-desktop/src/render_policy.rs crates/synaps-desktop/src/turns.rs > p0.diff
+          wc -l p0.diff
+          cargo mutants --in-diff p0.diff -p synaps-desktop --list | tee list.txt | wc -l
+      # The tests that read the new code: the pre-pass's, the policy's and
+      # the bound's (logic and UI), turns.rs's own, and find's in a window.
+      - name: Mutants (shard ${{ matrix.shard }} of 4)
+        env:
+          CARGO_INCREMENTAL: 1
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          cargo mutants --in-place --in-diff p0.diff -p synaps-desktop \
+            --shard ${{ matrix.shard }}/4 --timeout 900 --build-timeout 2400 \
+            -- -- md_ render_policy turns:: find_ui_tests split_tests || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-desk-${{ matrix.shard }}
+          path: |
+            mutants.out
+            list.txt
