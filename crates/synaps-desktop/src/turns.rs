@@ -281,9 +281,16 @@ impl Views {
     /// its plan, the kept one for the text it has, else made. A plan that
     /// is not the kept one's kind makes the row again.
     fn plan(&mut self, id: u64, text: &SharedString, keep: Keep, safe: bool) -> (Plan, bool) {
-        // Not yet planned (red).
-        let _ = (text, safe);
-        (Plan::Render(None), keep == Keep::Fresh || !self.kept.contains_key(&id))
+        let kept = self.kept.get(&id).filter(|_| keep != Keep::Fresh).map(|k| &k.view);
+        if let Some(k) = kept.filter(|_| keep == Keep::Same) {
+            return (k.plan.clone(), false);
+        }
+        let plan = render_policy::plan(text, safe);
+        let again = !kept.is_some_and(|k| k.view.is_some() == matches!(plan, Plan::Render(_)));
+        if let Some(k) = self.kept.get_mut(&id).filter(|_| !again) {
+            k.view.plan = plan.clone();
+        }
+        (plan, again)
     }
 }
 
@@ -1697,34 +1704,90 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Md, Pixels) {
-        // Not yet (red): main's, the view made with its text, no policy.
-        let _ = window;
         let now = Instant::now();
-        let keep = self.panes.cur.texts.borrow_mut().take(id, text);
-        let kept = self.panes.cur.texts.borrow().view_of(id);
-        let view = match (keep, kept) {
-            (Keep::Same, Some(v)) => v,
-            (Keep::Append, Some(v)) => {
-                let motion = if self.fx.fluid() { motion::text_motion() } else { Default::default() };
-                v.update(cx, |s, cx| {
-                    s.set_motion(motion);
-                    s.set_text(text, cx)
-                });
-                v
+        let (plan, again, keep) = {
+            let mut rows = self.panes.cur.texts.borrow_mut();
+            let keep = rows.take(id, text);
+            let (plan, again) = rows.plan(id, text, keep, render_policy::safe::on());
+            (plan, again, keep)
+        };
+        if let Plan::Text(why) = plan {
+            if again {
+                self.panes.cur.texts.borrow_mut().put(id, text.clone(), MdRow { plan, view: None, tagless: false }, now);
             }
-            _ => {
-                let v = cx.new(|cx| TextViewState::markdown(text, cx));
+            return (Md::Text(why), px(0.));
+        }
+        let source = plan.source(text);
+        let tagless = render_policy::tagless(source);
+        // A tagless view whose text gained a `<`: made again, with the desk's.
+        let kept = if again {
+            None
+        } else {
+            self.panes.cur.texts.borrow().kept.get(&id).and_then(|k| Some((k.view.view.as_ref()?.0.clone(), k.view.tagless)))
+        };
+        let (view, made_tagless) = match kept.filter(|&(_, was)| !was || tagless) {
+            Some((v, was)) => {
+                // Text streamed in (or its plan changed with it): its words
+                // start at 70 % and reach full colour (fluid.md §3.4;
+                // `motion::text_motion`, the one policy). Not in low power
+                // (the agent's motion stops).
+                if keep != Keep::Same {
+                    let motion = if self.fx.fluid() { motion::text_motion() } else { Default::default() };
+                    v.update(cx, |s, cx| {
+                        s.set_motion(motion);
+                        s.set_text(source, cx)
+                    });
+                }
+                (v, was)
+            }
+            None if tagless => {
+                // No `<`: made with its text, as before the policy. A view
+                // made for a row (history, a new one) has no motion policy:
+                // what it starts with is not streamed, and history never
+                // animates.
+                let v = cx.new(|cx| TextViewState::markdown(source, cx));
                 let redraw = cx.observe(&v, |_, _, cx| cx.notify());
-                let row = MdRow { plan: Plan::Render(None), view: Some((v.clone(), redraw)), tagless: true };
+                let row = MdRow { plan: plan.clone(), view: Some((v.clone(), redraw)), tagless: true };
                 self.panes.cur.texts.borrow_mut().put(id, text.clone(), row, now);
-                v
+                (v, true)
+            }
+            None => {
+                // Made empty and laid out once, now, as a root of its own:
+                // that installs the desk's extensions (raw HTML off). Then
+                // its text, parsed with them, in this frame: it draws now,
+                // as a view made with its text does ([`MdRow`]).
+                let v = cx.new(|cx| TextViewState::markdown("", cx));
+                let redraw = cx.observe(&v, |_, _, cx| cx.notify());
+                TextView::new(&v).markdown_extensions(render_policy::extensions()).into_any_element().layout_as_root(
+                    size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                    window,
+                    cx,
+                );
+                #[cfg(test)]
+                let frame = self.panes.cur.texts.borrow().frame;
+                #[cfg(test)]
+                crate::wakes::note(|| format!("markdown view {id} made in frame {frame}"));
+                #[cfg(test)]
+                crate::wakes::note(|| format!("markdown view {id} fed after frame {frame}"));
+                v.update(cx, |s, cx| s.set_text(source, cx));
+                let row = MdRow { plan: plan.clone(), view: Some((v.clone(), redraw)), tagless: false };
+                self.panes.cur.texts.borrow_mut().put(id, text.clone(), row, now);
+                (v, false)
             }
         };
+        // Its matches lit, when find has any here (or had).
         self.find_paint_markdown(item, id, &view, cx);
         let mut rows = self.panes.cur.texts.borrow_mut();
         let wait = rows.wait(ix, id, now, |k| k.view.as_ref().is_none_or(|(v, _)| !v.read(cx).rendered_text().source().is_empty()));
         let h = if wait { text_lines(text, rows.cpl) * m.body_line } else { 0. };
-        (Md::View(Box::new(render_policy::text_view(&view, true, &self.pictures, |_, _, _| {}))), px(h))
+        let this = cx.entity().downgrade();
+        let tv = render_policy::text_view(&view, made_tagless, &self.pictures, move |url, _, cx| {
+            let _ = this.update(cx, |v, cx| {
+                v.link_refused = Some(url);
+                cx.notify();
+            });
+        });
+        (Md::View(Box::new(tv)), px(h))
     }
 
     /// A row's Markdown drawn as plain text ([`render_policy::Plan::Text`]):
