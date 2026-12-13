@@ -172,6 +172,7 @@ impl<V> TextRows<V> {
     }
 
     /// Row `id` is drawn with `text`: what its kept view does with it.
+    #[cfg(test)]
     fn take(&mut self, id: u64, text: &SharedString) -> Keep {
         let keep = self.peek(id, text);
         if keep != Keep::Fresh {
@@ -317,8 +318,8 @@ impl Views {
         let kept = self.kept.get(&id).filter(|_| keep != Keep::Fresh);
         if let Some(k) = kept {
             let row = &k.view;
-            let (held, streamed) = (false, false);
-            let _ = (busy, row);
+            let held = keep == Keep::Append && row.stream.is_some() && busy(row, row.plan.source(&k.text).len());
+            let streamed = keep == Keep::Append && matches!(row.plan, Plan::Text(render_policy::Why::Complex(Refusal::Streamed { .. })));
             if keep == Keep::Same || held || streamed {
                 let plan = row.plan.clone();
                 self.took(id, (!held).then_some(text));
@@ -344,14 +345,14 @@ impl Views {
 
 /// Whether a row of `kind` is drawn as Markdown: a user's message always,
 /// the agent's prose unless rows are plain.
-pub(crate) fn markdown_kind(_kind: Kind, _plain_rows: bool) -> bool {
-    false
+pub(crate) fn markdown_kind(kind: Kind, plain_rows: bool) -> bool {
+    kind == Kind::User || kind == Kind::Prose && !plain_rows
 }
 
 /// Whether find shows a match in a row of `kind` through the row's
 /// Markdown view: the row drawn as Markdown, its plan not plain text.
-pub(crate) fn found_in_view(_kind: Kind, _plain_rows: bool, _plan: Option<&Plan>) -> bool {
-    false
+pub(crate) fn found_in_view(kind: Kind, plain_rows: bool, plan: Option<&Plan>) -> bool {
+    markdown_kind(kind, plain_rows) && !matches!(plan, Some(Plan::Text(_)))
 }
 
 /// What a transcript row's Markdown is drawn as.
@@ -1924,7 +1925,7 @@ impl AppView {
         // Its markdown in its kept view, as tall as its text while the
         // view's parse is pending ([`TextRows`]).
         let (md, min_h) = match d.kind {
-            Kind::User | Kind::Prose if d.kind == Kind::User || !self.plain_rows => {
+            Kind::User | Kind::Prose if markdown_kind(d.kind, self.plain_rows) => {
                 let (v, h) = self.markdown(ix, d.item, d.id, &row.text, &m, window, cx);
                 (Some(v), h)
             }
