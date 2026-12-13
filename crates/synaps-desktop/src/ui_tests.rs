@@ -3755,7 +3755,7 @@ fn beats_repaint_only_the_layer(cx: &mut TestAppContext) {
     // Each its own clock (its key's, not its place's).
     let clocks: std::collections::HashSet<(u32, u64)> = sites.iter().map(|s| (s.clock.phase, s.clock.rate.to_bits())).collect();
     assert!(clocks.len() >= 20, "{} clocks for {} sites", clocks.len(), sites.len());
-    let (f0, l0) = frames(cx, &view);
+    let (f0, l0, k0) = (frames(cx, &view).0, frames(cx, &view).1, clock_wakes(cx, w));
     let p0 = view.read_with(cx, |v, _| v.fx.painted.borrow().len());
     // The timers armed (each once, however many ticks it waits): the
     // indicators' pose changes (the default style's; Lock's are 6 a 5-beat
@@ -3775,8 +3775,10 @@ fn beats_repaint_only_the_layer(cx: &mut TestAppContext) {
     assert!(armed.len() - layer_only <= 3 && layer_only >= 5, "the timer woke only the layer on {layer_only} of {} wakes", armed.len());
     // Every beat paints it, once (Shady N2: a beat painted twice is the
     // regression the layer exists to prevent): a beat is painted again
-    // only by an app frame inside it.
-    assert_painted_once(cx, &view, p0, l1 - l0, f1 - f0);
+    // only by an app frame inside it, or the top bar clock's second (its
+    // frame draws the window's root, the layer with it: BRIEF-clock).
+    let ticks = clock_wakes(cx, w) - k0;
+    assert_painted_once(cx, &view, p0, l1 - l0, f1 - f0 + ticks);
     assert!(f1 - f0 <= 3, "16 beats drew the app {} times: only the clocks' second may", f1 - f0);
     // Spinners (NOTES): 25 running indicators stay within their family's
     // budget, one paint a pose change for all of them (Lock: the 6 turning
@@ -4109,12 +4111,14 @@ fn running_without_a_clock(cx: &mut TestAppContext, w: AnyWindowHandle, view: &E
 }
 
 /// Shady N2: with no clock on screen, 16 beats draw the app's view not
-/// once: each is one paint of the layer.
+/// once: each is one paint of the layer. (The top bar's clock is no
+/// worker's clock: its second draws the window's root, the layer again
+/// with it, and never the app: BRIEF-clock.)
 #[gpui_kit::test]
 fn beats_without_a_clock_draw_no_app_frame(cx: &mut TestAppContext) {
     let (w, view, _events) = open(cx);
     running_without_a_clock(cx, w, &view, 3);
-    let (f0, l0) = frames(cx, &view);
+    let (f0, l0, k0) = (frames(cx, &view).0, frames(cx, &view).1, clock_wakes(cx, w));
     let p0 = view.read_with(cx, |v, _| v.fx.painted.borrow().len());
     for _ in 0..16 {
         assert_eq!(view.read_with(cx, |v, _| v.fx.wakes()), Some(crate::motion::Wake::Beat), "the timer wakes the layer");
@@ -4122,7 +4126,18 @@ fn beats_without_a_clock_draw_no_app_frame(cx: &mut TestAppContext) {
     }
     let (f1, l1) = frames(cx, &view);
     assert_eq!(f1, f0, "16 beats drew the app's view {} times", f1 - f0);
-    assert_painted_once(cx, &view, p0, l1 - l0, 0);
+    let ticks = clock_wakes(cx, w) - k0;
+    assert_painted_once(cx, &view, p0, l1 - l0, ticks);
+}
+
+/// The top bar clock's wakes so far (its second: [`crate::clock_view`]).
+fn clock_wakes(cx: &mut TestAppContext, w: AnyWindowHandle) -> u64 {
+    cx.update_window(w, |root, _, cx| {
+        let root = root.downcast::<gpui_kit::base::Root>().unwrap_or_else(|_| panic!("a Base root"));
+        let shell = root.read(cx).view().clone().downcast::<crate::beat::Shell>().unwrap_or_else(|_| panic!("the app's shell"));
+        shell.read(cx).clock().read(cx).ticks
+    })
+    .expect("the window")
 }
 
 /// The `paints` the layer made since its `p0`th: each a beat of its own
@@ -4134,7 +4149,7 @@ fn assert_painted_once(cx: &mut TestAppContext, view: &Entity<AppView>, p0: usiz
     assert_eq!(painted.len() as u64, paints, "every paint had the beat's sites to paint");
     assert!(painted.windows(2).all(|w| w[1] >= w[0]), "in order: {painted:?}");
     let twice = painted.windows(2).filter(|w| w[1] == w[0]).count() as u64;
-    assert!(twice <= again, "{twice} beats painted twice ({again} app frames): {painted:?}");
+    assert!(twice <= again, "{twice} beats painted twice ({again} app and clock frames): {painted:?}");
     // The style (Lock) repaints where a pose changes: running, the 6
     // turning ticks of each 5-beat step.
     assert!(painted.len() >= 7, "a paint a pose change: {painted:?}");
@@ -4154,11 +4169,18 @@ fn low_power_stops_the_beat_layer(cx: &mut TestAppContext) {
     assert!(frames(cx, &view).0 > f0, "the layer drew the app's view");
     assert!(view.read_with(cx, |v, _| v.fx.sites().is_empty()), "drawn still: nothing on the layer");
     assert_eq!(motion_pending(cx, &view), (false, None), "no beat armed, no frame asked for");
-    let (f1, l1) = frames(cx, &view);
+    // The top bar clock's draws apart: its second goes on (it is no
+    // ambient motion: BRIEF-clock).
+    let still = |cx: &mut TestAppContext| {
+        let (f, l) = frames(cx, &view);
+        (f, l - view.read_with(cx, |v, _| v.fx.clock_alone.get()))
+    };
+    let (s1, k1) = (still(cx), clock_wakes(cx, w));
     for _ in 0..8 {
         beat(cx, w, &view);
     }
-    assert_eq!(frames(cx, &view), (f1, l1), "a second of beats: nothing drawn, nothing painted");
+    assert_eq!(still(cx), s1, "a second of beats: nothing drawn, nothing painted but the clock");
+    assert!(clock_wakes(cx, w) - k1 <= 1, "the clock: a second's tick at most");
     // Out of low power, the next frame scans again.
     view.read_with(cx, |v, _| v.fx.force_low_power.set(false));
     frame(cx, &view);

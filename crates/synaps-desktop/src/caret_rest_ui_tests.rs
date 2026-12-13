@@ -18,7 +18,10 @@
 //! what woke it. Two counts: the app's frames (`fx.frames()`:
 //! [`AppView`]'s renders) and the window's paints (`fx.layer_paints`: the
 //! beat layer, under the window's root, paints in every draw of the window,
-//! the app's cached frame replayed or not).
+//! the app's cached frame replayed or not), less the top bar clock's own:
+//! its tick draws the window, the clock alone (`fx.clock_alone`), once a
+//! second, the one thing that may draw at rest (BRIEF-clock); at rest,
+//! those are counted too, one a second and no more.
 //!
 //! One route fails, so ignored: the composer as the focus comes back to it
 //! from the palette draws no caret for its first second
@@ -91,9 +94,15 @@ fn caret_on(cx: &mut TestAppContext, w: AnyWindowHandle) -> bool {
     n == 1
 }
 
-/// The app's frames and the window's paints so far.
+/// The app's frames and the window's paints so far, the clock's alone
+/// aside.
 fn drawn(cx: &mut TestAppContext, view: &Entity<AppView>) -> (u64, u64) {
-    view.read_with(cx, |v, _| (v.fx.frames(), v.fx.layer_paints.get()))
+    view.read_with(cx, |v, _| (v.fx.frames(), v.fx.layer_paints.get() - v.fx.clock_alone.get()))
+}
+
+/// The window draws the top bar's clock made alone so far.
+fn clock_alone(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
+    view.read_with(cx, |v, _| v.fx.clock_alone.get())
 }
 
 /// `n` steps at rest: the app's frames and the window's paints, and at
@@ -159,8 +168,10 @@ fn blinks_then_rests(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<
     let changes = want.windows(2).filter(|p| p[0] != p[1]).count() as u64;
     assert_eq!(changes, 20, "a 10 s blink: 20 changes of the caret");
     assert_eq!((frames, paints), (changes + extra, changes + extra), "{what}: a frame and a paint for each change, and {extra} more");
+    let k0 = clock_alone(cx, view);
     let ((frames, paints), seen) = watch(cx, w, view, 400);
-    assert_eq!((frames, paints), (0, 0), "{what}: at rest: no frame, no paint in 20 s");
+    assert_eq!((frames, paints), (0, 0), "{what}: at rest: no frame, no paint in 20 s but the clock's");
+    assert_eq!(clock_alone(cx, view) - k0, 20, "{what}: at rest: the clock's draw, one a second");
     assert!(seen.iter().all(|on| *on), "{what}: the caret rests on, drawn: {}", runs(&seen));
 }
 
@@ -552,8 +563,10 @@ fn no_field_focused_draws_no_frame_at_rest(cx: &mut TestAppContext) {
     settle(cx, w, 8);
     // The focus move's own frame, a second at most.
     let _ = watch(cx, w, &view, 20);
+    let k0 = clock_alone(cx, &view);
     let (drawn, seen) = watch(cx, w, &view, 400);
-    assert_eq!(drawn, (0, 0), "no field: no frame, no paint in 20 s");
+    assert_eq!(drawn, (0, 0), "no field: no frame, no paint in 20 s but the clock's");
+    assert_eq!(clock_alone(cx, &view) - k0, 20, "the clock's draw, one a second");
     assert!(seen.iter().all(|on| !on), "and no caret");
 }
 
@@ -684,6 +697,9 @@ const KIT: &[&str] = &[
     "TextViewMotion",
     "TextViewState",
     "TextViewStyle",
+    // The window's root: the top bar clock's stills reach the app's shell
+    // through it. No field.
+    "Root",
     // Settings' Motion reset hands the reduced-motion flag back to the OS
     // (PR 8): no field.
     "apply_system_reduce_motion",

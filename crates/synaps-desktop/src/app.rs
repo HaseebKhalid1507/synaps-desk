@@ -2609,6 +2609,9 @@ pub struct AppView {
     pub(crate) rail_stats: Option<Entity<crate::rail_stats::RailStats>>,
     pub(crate) stats_slot: Rc<crate::rail_stats::Slot>,
     pub(crate) stats_ui: crate::rail_stats::Ui,
+    /// The top bar's clock's place, where the window's root draws the
+    /// clock's own view ([`crate::clock_view`]).
+    pub(crate) clock_slot: Rc<crate::clock_view::Slot>,
     /// The right panel's WORKERS' folds ([`crate::rail_workers`]).
     pub(crate) workers_ui: crate::rail_workers::Ui,
     /// Usage's Live now ([`crate::usage_live_view::LiveBand`]): its view,
@@ -3201,6 +3204,8 @@ impl AppView {
         }));
         // A worker's view polls only while the window shows.
         subs.push(cx.observe_window_visibility(window, |this, v, _, cx| this.visibility_changed(v.is_visible(), cx)));
+        // The clock turned on, off or to another width: the top bar fits again.
+        subs.push(cx.observe_global::<crate::clock_view::Setting>(|_, cx| cx.notify()));
         // Every key-down, before any binding: an agent card's keys act on
         // new presses only, a key held from before entry too (Shady #86 R3-1).
         subs.push(Self::intercept_keys(window, cx));
@@ -3423,6 +3428,7 @@ impl AppView {
             rail_stats: None,
             stats_slot: Default::default(),
             stats_ui: Default::default(),
+            clock_slot: Default::default(),
             workers_ui: Default::default(),
             usage_live: None,
             live_place: Default::default(),
@@ -10907,6 +10913,8 @@ impl Render for AppView {
         // The LIVE section's place is this frame's panel's, if it draws one;
         // its folded line fitted beside NOW's title as drawn.
         self.stats_slot.clear();
+        // The clock's too: none until the top bar lays it out.
+        self.clock_slot.clear();
         // Live now's place is the Usage pane's, kept while it replays; no
         // Usage on screen, none.
         if !self.visible_on_screen(crate::tabs::Kind::Usage) {

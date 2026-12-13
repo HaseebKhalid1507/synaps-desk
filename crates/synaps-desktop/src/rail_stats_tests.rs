@@ -70,7 +70,8 @@ fn quiet_at(cx: &mut TestAppContext, size: (f32, f32), level: Level) -> (AnyWind
 }
 
 /// App frames, transcript rows built, window paints, and the section's
-/// renders and ticks so far.
+/// renders and ticks so far; the top bar clock's draws alone (its second:
+/// BRIEF-clock) apart from the window's paints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Meters {
     frames: u64,
@@ -78,6 +79,12 @@ struct Meters {
     paints: u64,
     renders: u64,
     ticks: u64,
+    clock: u64,
+}
+
+/// `s` seconds at rest: nothing but the clock's draw, once a second.
+fn at_rest(s: u64) -> Meters {
+    Meters { frames: 0, rows: 0, paints: 0, renders: 0, ticks: 0, clock: s }
 }
 
 fn meters(cx: &mut TestAppContext, view: &Entity<AppView>) -> Meters {
@@ -86,9 +93,10 @@ fn meters(cx: &mut TestAppContext, view: &Entity<AppView>) -> Meters {
         Meters {
             frames: v.fx.frames(),
             rows: crate::app::ROWS_BUILT.with(|n| n.get()),
-            paints: v.fx.window_paints.get(),
+            paints: v.fx.window_paints.get() - v.fx.clock_alone.get(),
             renders: s.renders,
             ticks: s.ticks,
+            clock: v.fx.clock_alone.get(),
         }
     })
 }
@@ -100,6 +108,7 @@ fn since(a: Meters, b: Meters) -> Meters {
         paints: b.paints - a.paints,
         renders: b.renders - a.renders,
         ticks: b.ticks - a.ticks,
+        clock: b.clock - a.clock,
     }
 }
 
@@ -132,7 +141,7 @@ fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
 /// the same, summed over the steps between deltas that drew no app frame.
 fn stream(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> (Meters, Meters) {
     let m = meters(cx, view);
-    let mut quiet = Meters { frames: 0, rows: 0, paints: 0, renders: 0, ticks: 0 };
+    let mut quiet = at_rest(0);
     let mut step = |cx: &mut TestAppContext| {
         let s = meters(cx, view);
         wait(cx, w, view, 125);
@@ -164,7 +173,7 @@ fn the_sections_tick_draws_no_app_frame_and_no_transcript_row(cx: &mut TestAppCo
     let (w, view) = quiet(cx, Level::Off);
     let m0 = meters(cx, &view);
     wait(cx, w, &view, 2000);
-    assert_eq!(since(m0, meters(cx, &view)), Meters { frames: 0, rows: 0, paints: 0, renders: 0, ticks: 0 }, "quiet to start");
+    assert_eq!(since(m0, meters(cx, &view)), at_rest(2), "quiet to start");
     assert!(!ticking(cx, &view), "no timer at rest");
     heard(cx, w, &view, vec![started()]);
     let m = meters(cx, &view);
@@ -173,7 +182,7 @@ fn the_sections_tick_draws_no_app_frame_and_no_transcript_row(cx: &mut TestAppCo
     }
     assert!(!ticking(cx, &view), "a turn waiting for its first token: still");
     let d = since(m, meters(cx, &view));
-    assert_eq!((d.renders, d.ticks, d.paints), (0, 0, 0), "2 s of waiting draws nothing: {d:?}");
+    assert_eq!((d.renders, d.ticks, d.paints, d.clock), (0, 0, 0, 2), "2 s of waiting draws nothing but the clock: {d:?}");
     let (open, between) = stream(cx, w, &view);
     assert!(open.ticks >= 10 && open.renders >= 10, "streaming: the section ticks and draws: {open:?}");
     assert!(between.ticks >= 8 && between.renders >= 8, "most ticks are between the app's frames: {between:?}");
@@ -185,7 +194,7 @@ fn the_sections_tick_draws_no_app_frame_and_no_transcript_row(cx: &mut TestAppCo
     for _ in 0..40 {
         wait(cx, w, &view, 250);
     }
-    assert_eq!(since(m2, meters(cx, &view)), Meters { frames: 0, rows: 0, paints: 0, renders: 0, ticks: 0 }, "10 s at rest: nothing");
+    assert_eq!(since(m2, meters(cx, &view)), at_rest(10), "10 s at rest: nothing but the clock");
     // The control: the panel folded, the same stream.
     view.update(cx, |v, cx| v.toggle_panel(false, cx));
     for _ in 0..8 {
@@ -2305,7 +2314,7 @@ fn the_cache_flips_once(cx: &mut TestAppContext, level: Level) {
     let after = since(m, meters(cx, &view));
     assert!(after.frames <= before.frames, "{level:?}: no pulse after the wipe: {after:?}, before the flip {before:?}");
     if level == Level::Off {
-        assert_eq!((after.frames, after.paints), (0, 0), "Off: nothing draws or paints");
+        assert_eq!((after.frames, after.paints, after.clock), (0, 0, 2), "Off: nothing draws or paints but the clock");
     }
 }
 

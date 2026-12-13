@@ -362,7 +362,7 @@ pub(crate) struct TopWords {
     pub(crate) jump: f32,
     pub(crate) systems: f32,
     /// A mono cell at 12 px: the ticker, the connection, the SYSTEMS
-    /// badge.
+    /// badge, the clock.
     pub(crate) cell: f32,
     pub(crate) cell_conn: f32,
     pub(crate) cell_badge: f32,
@@ -384,6 +384,8 @@ pub(crate) struct TopIn {
     /// The connection text's characters, the SYSTEMS badge's digits.
     pub(crate) conn: usize,
     pub(crate) badge: usize,
+    /// The clock's characters (0: off, [`crate::clock::Mode::chars`]).
+    pub(crate) clock: usize,
 }
 
 /// What the top bar draws ([`fit_top`]): each text's width (0: not drawn),
@@ -397,6 +399,8 @@ pub(crate) struct TopFit {
     pub(crate) gist: f32,
     pub(crate) conn: f32,
     pub(crate) systems: bool,
+    /// The clock, at the bar's right end (when it is on).
+    pub(crate) clock: bool,
 }
 
 /// The bar's padding (22 left, 24 right) and some slack, and the least
@@ -429,7 +433,8 @@ impl TopFit {
             + on(i.more > 0, 12. + (1 + i.more) as f32 * w.cell)
             + on(i.jump, 12. + 8. + w.jump + 6. + w.cell);
         let badge = (10. + i.badge as f32 * w.cell_badge).max(18.);
-        let right = text(self.conn, 18.) + on(self.systems, w.systems + 10.) + badge;
+        let clock = on(self.clock, 18. + i.clock as f32 * w.cell);
+        let right = text(self.conn, 18.) + on(self.systems, w.systems + 10.) + badge + clock;
         self.brand + TOP_SPACE + ticker + TOP_SPACE + right
     }
 
@@ -442,9 +447,11 @@ impl TopFit {
 /// this order, each only as far as needed: the brand block stops lining up
 /// with the rail; DESKTOP; the prompt's gist and the connection text
 /// shorten (ellipsized); the gist goes; the session label shortens;
-/// SYSTEMS goes (its count stays); the connection text goes (the disc
-/// keeps its colour); SYNAPS; the label. The count, NEED YOU, "+N", JUMP
-/// and the badge always show. Then a shortened text grows into what a
+/// SYSTEMS goes (its count stays); the clock goes (whole: it is never
+/// cut; the OS shows the time too, while the connection text and the
+/// label are the desk's own); the connection text goes (the disc keeps
+/// its colour); SYNAPS; the label. The count, NEED YOU, "+N", JUMP and
+/// the badge always show. Then a shortened text grows into what a
 /// later step freed. Nothing else comes back: a narrower window never
 /// shows a word or a text a wider one did not. (THEME and its swatch, the
 /// theme picker's control, went to Settings with PR 11a.)
@@ -458,6 +465,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
         gist: (i.gist as f32 * w.cell).min(GIST_MAX),
         conn: (i.conn as f32 * w.cell_conn).min(CONN_MAX),
         systems: true,
+        clock: i.clock > 0,
     };
     f.brand = f.brand.max(f.brand_content(w));
     type Step = fn(&mut TopFit, &TopWords, f32);
@@ -466,7 +474,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
             *v = (*v - over).max(min);
         }
     }
-    let steps: [Step; 10] = [
+    let steps: [Step; 11] = [
         |f, w, _| f.brand = f.brand_content(w),
         |f, w, _| {
             f.word2 = false;
@@ -477,6 +485,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
         |f, _, _| f.gist = 0.,
         |f, _, over| shrink(&mut f.label, LABEL_MIN, over),
         |f, _, _| f.systems = false,
+        |f, _, _| f.clock = false,
         |f, _, _| f.conn = 0.,
         |f, w, _| {
             f.word = false;
@@ -485,7 +494,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
         |f, _, _| f.label = 0.,
     ];
     // Each step taken: what it changed from.
-    let mut taken: [Option<TopFit>; 10] = [None; 10];
+    let mut taken: [Option<TopFit>; 11] = [None; 11];
     for (k, step) in steps.iter().enumerate() {
         let over = f.width(w, i) - room;
         if over <= 0. {
@@ -730,32 +739,38 @@ mod tests {
         TopWords { word: 58., word2: 66., need: 76., digit: 7., jump: 37., systems: 63., cell: 7.2, cell_conn: 7.2, cell_badge: 7.2 };
 
     /// The right side's room is what `render_top` draws there: the
-    /// connection text, 18 px, SYSTEMS, 10 px and the badge. THEME and its
-    /// swatch went to Settings (PR 11a), and none of their room is kept.
-    /// Added with the mutations (`theme-11a` A1): the order test reads
-    /// `width` back, so room kept for nothing passed it.
+    /// connection text, 18 px, SYSTEMS, 10 px and the badge, then 18 px and
+    /// the clock at the bar's right end, one mono cell a character (none
+    /// when it is off). THEME and its swatch went to Settings (PR 11a), and
+    /// none of their room is kept. Added with the mutations (`theme-11a`
+    /// A1): the order test reads `width` back, so room kept for nothing
+    /// passed it.
     #[test]
-    fn the_right_side_is_the_connection_systems_and_the_badge() {
-        let i = TopIn { width: 2560., brand: 260., conn: 20, badge: 1, ..TopIn::default() };
-        let f = fit_top(&WORDS, &i);
-        assert!(f.systems && (f.conn - 20. * WORDS.cell_conn).abs() < 0.01, "everything, uncut: {f:?}");
-        // The count's one digit and NEED YOU: nothing else is asked for.
-        let ticker = 10. + 12. + WORDS.need + WORDS.digit;
-        let right = f.conn + 18. + WORDS.systems + 10. + 18.;
-        let want = f.brand + 2. * TOP_SPACE + ticker + right;
-        assert!((f.width(&WORDS, &i) - want).abs() < 0.01, "{} != {want}", f.width(&WORDS, &i));
+    fn the_right_side_is_the_connection_systems_the_badge_and_the_clock() {
+        for (clock, room) in [(0, 0.), (5, 18. + 5. * WORDS.cell), (8, 18. + 8. * WORDS.cell)] {
+            let i = TopIn { width: 2560., brand: 260., conn: 20, badge: 1, clock, ..TopIn::default() };
+            let f = fit_top(&WORDS, &i);
+            assert!(f.systems && (f.conn - 20. * WORDS.cell_conn).abs() < 0.01, "everything, uncut: {f:?}");
+            assert_eq!(f.clock, clock > 0, "the clock, when it is on: {f:?}");
+            // The count's one digit and NEED YOU: nothing else is asked for.
+            let ticker = 10. + 12. + WORDS.need + WORDS.digit;
+            let right = f.conn + 18. + WORDS.systems + 10. + 18. + room;
+            let want = f.brand + 2. * TOP_SPACE + ticker + right;
+            assert!((f.width(&WORDS, &i) - want).abs() < 0.01, "clock {clock}: {} != {want}", f.width(&WORDS, &i));
+        }
     }
 
     /// The top bar never overflows, from the smallest window up; what it
     /// drops goes in its order and never comes back as the window narrows;
     /// a shortened text grows into what a later drop frees. Every mix of
-    /// counts and text lengths.
+    /// counts and text lengths, the clock off, HH:MM and HH:MM:SS. The
+    /// clock goes after SYSTEMS and before the connection text, whole.
     #[test]
     fn the_top_bar_degrades_in_order() {
         let busy = TopIn { brand: 260., need: 12, label: 24, gist: 60, more: 2, jump: true, conn: 60, badge: 2, ..TopIn::default() };
         let mut mixes = Vec::new();
-        for b in 0..128u32 {
-            let bit = |n: u32| b >> n & 1 != 0;
+        for b in 0..384u32 {
+            let bit = |n: u32| (b % 128) >> n & 1 != 0;
             let need = [0, 1, 12, 123][(b & 3) as usize];
             mixes.push(TopIn {
                 brand: 254.,
@@ -766,6 +781,7 @@ mod tests {
                 jump: need > 0,
                 conn: if bit(5) { 60 } else { 12 },
                 badge: if bit(6) { 3 } else { 1 },
+                clock: [0, 5, 8][(b / 128) as usize],
                 ..TopIn::default()
             });
         }
@@ -786,6 +802,17 @@ mod tests {
                         "{width} {i:?}: {f:?} after {o:?}"
                     );
                     assert!(words(&f) <= words(&o), "{width} {i:?}: {f:?} after {o:?}");
+                    assert!(!f.clock || o.clock, "{width} {i:?}: the clock came back: {f:?} after {o:?}");
+                }
+                // The clock's place: it goes only once SYSTEMS has (and
+                // so the gist and DESKTOP), and before the connection
+                // text, SYNAPS and the label do.
+                assert!(!f.clock || i.clock > 0, "{width}: no clock asked for: {f:?}");
+                if i.clock > 0 && !f.clock {
+                    assert!(!f.systems && f.gist == 0. && !f.word2, "{width} {i:?}: the clock went first: {f:?}");
+                }
+                if f.conn == 0. || !f.word || (i.label > 0 && f.label == 0.) {
+                    assert!(!f.clock, "{width} {i:?}: the clock outlived a later step: {f:?}");
                 }
                 // L3: a shortened text has grown into what was left.
                 let left = i.width - TOP_PAD - f.width(&WORDS, &i);
@@ -820,5 +847,20 @@ mod tests {
         let one = TopIn { need: 1, more: 0, conn: 12, ..busy };
         assert!(!fit_top(&WORDS, &TopIn { width: 1099., ..one }).word2);
         assert!((757..1099).all(|w| !fit_top(&WORDS, &TopIn { width: w as f32, ..one }).word2));
+        // The clock (HH:MM:SS), busy: wide, everything; at 710 SYSTEMS has
+        // gone and the clock stays, down to 638; at 637 it goes, and the
+        // connection text is still there (at its floor).
+        let timed = TopIn { clock: 8, ..busy };
+        let at = |w: f32| fit_top(&WORDS, &TopIn { width: w, ..timed });
+        assert!(at(2560.).clock && at(2560.).systems);
+        assert!(at(711.).systems && at(711.).clock);
+        assert!(!at(710.).systems && at(710.).clock);
+        assert!(at(638.).clock && at(638.).conn == CONN_MIN, "{:?}", at(638.));
+        assert!(!at(637.).clock && at(637.).conn == CONN_MIN, "{:?}", at(637.));
+        // No attention (the bar most of the time): the whole clock, with
+        // SYSTEMS and the connection text, in the smallest window (640).
+        let idle = TopIn { brand: 254., conn: 12, badge: 1, clock: 8, ..TopIn::default() };
+        let f = fit_top(&WORDS, &TopIn { width: 640., ..idle });
+        assert!(f.clock && f.systems && f.conn > 0., "{f:?}");
     }
 }

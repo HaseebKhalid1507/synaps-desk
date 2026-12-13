@@ -297,6 +297,8 @@ pub(crate) enum Pick {
     Remember,
     /// The spinner style ([`crate::spinner`]): applied to every window at once.
     Spinner,
+    /// The top bar's clock ([`crate::clock`]): every window's at once.
+    Clock,
     Range,
     Host,
 }
@@ -1163,6 +1165,13 @@ impl AppView {
                     cx.refresh_windows();
                 }
             }
+            Pick::Clock => {
+                if let Some(m) = crate::clock::Mode::parse(value) {
+                    // Every window's clock and top bar follow the global.
+                    cx.set_global(crate::clock_view::Setting(m));
+                    self.save_app(AppKey::Clock, AppValue::Str(m.key().into()), cx);
+                }
+            }
             Pick::Rail | Pick::Right => {
                 let rail = what == Pick::Rail;
                 let folded = if rail { self.panels.rail_collapsed } else { self.panels.right_collapsed };
@@ -1694,6 +1703,7 @@ impl AppView {
             (self.panels.text_size.to_string(), None),
             motion,
             spinner,
+            (crate::clock_view::mode(cx).key().to_string(), None),
             (on(!s.quiet), None),
             (on(self.recall.on()), None),
             (if self.panels.rail_collapsed { "folded" } else { "shown" }.into(), None),
@@ -2133,7 +2143,7 @@ impl AppView {
             .into_any_element()
     }
 
-    /// The scope bar (PLAN §1.3): `All 115 · App 15 · Session 11 · Daemon
+    /// The scope bar (PLAN §1.3): `All 116 · App 16 · Session 11 · Daemon
     /// 89`, each count its settings' (searching, what it found), the one
     /// chosen in ink over its 2 px `you_bar`. The bar springs to a newly
     /// chosen tab (the segmented recipe, §3.5: each tab's place last frame,
@@ -3046,6 +3056,10 @@ impl AppView {
                 let k = self.saved_glow(r.id, &shown, false);
                 self.value_button(crate::spinner::SETTING, r.slot(), shown.clone(), k, false, p, cx)
             }
+            (AppKey::Clock, None) => {
+                let modes: Vec<SharedString> = crate::clock::Mode::ALL.iter().map(|m| SharedString::from(m.key())).collect();
+                self.segmented(crate::clock::SETTING, Pick::Clock, &modes, Some(&shown), None, p, cx)
+            }
             (AppKey::Notify, None) => self.segmented(NOTIFY, Pick::Notify, &on_off, Some(&shown), None, p, cx),
             (AppKey::Split, None) => self.segmented("panes.split", Pick::Split, &on_off, Some(&shown), None, p, cx),
             (AppKey::Remember, None) => {
@@ -3683,6 +3697,7 @@ pub(crate) fn row_name(r: &RowState) -> String {
             Some(AppKey::TextSize) => "app-text".into(),
             Some(AppKey::Motion) => "app-motion".into(),
             Some(AppKey::Spinner) => "app-spinner".into(),
+            Some(AppKey::Clock) => "app-clock".into(),
             Some(AppKey::Notify) => "app-notify".into(),
             Some(AppKey::Remember) => "app-recall".into(),
             Some(AppKey::Rail) => "app-rail".into(),

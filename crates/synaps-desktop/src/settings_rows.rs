@@ -25,7 +25,7 @@ use crate::settings::{self, Cat};
 use crate::settings_effect::{Effect, Evidence};
 use crate::settings_find::{Fields, Found, Rank, Search};
 
-/// The rows' cap: 15 app, 11 session, 89 daemon, 9 facts, 64 providers
+/// The rows' cap: 16 app, 11 session, 89 daemon, 9 facts, 64 providers
 /// and 128 plugins ([`crate::settings_find::MAX_ROWS`]).
 pub(crate) const MAX_ROWS: usize = crate::settings_find::MAX_ROWS;
 pub(crate) const MAX_PROVIDERS: usize = 64;
@@ -124,7 +124,7 @@ impl Sub {
     fn of_app(k: crate::settings_saved::AppKey) -> Sub {
         use crate::settings_saved::AppKey as K;
         match k {
-            K::Theme | K::Accent | K::TextSize | K::Motion | K::Spinner => Sub::Look,
+            K::Theme | K::Accent | K::TextSize | K::Motion | K::Spinner | K::Clock => Sub::Look,
             K::Notify | K::Remember => Sub::Cards,
             K::Rail | K::Right | K::Split => Sub::Layout,
             K::DaemonLabel | K::DashUrl => Sub::Remote,
@@ -656,6 +656,11 @@ pub(crate) const APP_ROWS: [(&str, &str, &str); crate::settings_saved::APP_KEYS]
         "Spinner",
         crate::spinner::SETTING,
         "How every running, queued and waiting indicator draws: lock (a reticle), phosphor (an LED matrix) or trace (light round a square track).",
+    ),
+    (
+        "Clock",
+        crate::clock::SETTING,
+        "The time at the top bar's right end, this machine's local time, 24-hour: HH:MM:SS, HH:MM, or off (no clock, no timer).",
     ),
     (
         "Card notifications",

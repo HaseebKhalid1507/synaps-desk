@@ -356,9 +356,11 @@ fn usage_growing_takes_nothing_past_its_share(cx: &mut TestAppContext) {
 /// as they come due (each control the pane built, as it built it): 1, ⅔,
 /// ⅓, 0 at Full; 1, 0 at Reduced; none at Off. The pane draws for those
 /// steps, and for the stream only where a beat's draw came between two of
-/// the app's frames (Full: the rail's sessions spin), which breaks its
-/// cache: once uncached, and at most once more to record it (bella
-/// `6b5c34c`, `pane_cache_tests`). Reduced and Off: no beat, never.
+/// the app's frames (Full: the rail's sessions spin), or the top bar
+/// clock's (its second: it replays the app's frame as a beat does), which
+/// breaks its cache: once uncached, and at most once more to record it
+/// (bella `6b5c34c`, `pane_cache_tests`). Reduced and Off: no beat, so
+/// only the clock's draws, at most one a second.
 fn glow_steps_through_a_stream(cx: &mut TestAppContext, level: Level) {
     let (pg, dash) = daemon_page(cx, &format!("glow-{level:?}"), json!({"bash_timeout": "120"}));
     motion_level(cx, &pg.view, level);
@@ -373,7 +375,8 @@ fn glow_steps_through_a_stream(cx: &mut TestAppContext, level: Level) {
     changed(cx, &pg, |v| v.dash.config = Some(dash.snapshot()));
     let renders = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.fx.pane_renders.get());
     let uncached = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.fx.pane_uncached.get());
-    let (r0, u0) = (renders(cx), uncached(cx));
+    let clock = |cx: &mut TestAppContext| pg.view.read_with(cx, |v, _| v.fx.clock_alone.get());
+    let (r0, u0, k0) = (renders(cx), uncached(cx), clock(cx));
     for k in 0..60 {
         // Both clocks on from the frame's (`test_kit`'s `wait`).
         super::wait(cx, pg.w, &pg.view, 20);
@@ -397,8 +400,9 @@ fn glow_steps_through_a_stream(cx: &mut TestAppContext, level: Level) {
     };
     let close = steps.len() == want.len() && steps.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3);
     assert!(close, "{level:?}: the glow as painted, step by step: {steps:?}, not {want:?}");
-    let (drew, broke) = (renders(cx) - r0, uncached(cx) - u0);
-    assert!(level == Level::Full || broke == 0, "{level:?}: no beat, the cache never broken ({broke})");
+    let (drew, broke, ticks) = (renders(cx) - r0, uncached(cx) - u0, clock(cx) - k0);
+    assert!(ticks <= 2, "{level:?}: the clock's draws in the 1.2 s: {ticks}");
+    assert!(level == Level::Full || broke <= ticks, "{level:?}: no beat, the cache broken by the clock's draws alone ({broke}, {ticks})");
     assert!(
         drew < want.len() as u64 + 1 + 2 * broke,
         "{level:?}: 60 stream events drew the pane {drew} times ({} steps, its cache broken {broke} times)",

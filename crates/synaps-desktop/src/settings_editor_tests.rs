@@ -13,12 +13,24 @@ use gpui_kit::{
 };
 
 use super::keys_tests::press;
-use super::settings_continuity_tests::{NARROW, Page, click, drawn, find, open_settings, page};
+use super::settings_continuity_tests::{NARROW, Page, click, drawn, find, open_settings};
 use super::settle;
 use crate::app::AppView;
 use crate::settings_editor::{CLEARED, COMPOSED, EditGuard, FIND_BUDGET, FIND_CAP, Field, VALUE_BUDGET, VALUE_CAP};
 
 // ── the fixture ───────────────────────────────────────────────────────
+
+/// Settings open (`settings_continuity_tests`' `page`), the top bar's
+/// clock off. These cases read the test thread's heap account a second of
+/// the test clock apart, to the KiB, and hold it level: the clock's tick
+/// draws the window each second, its text new each time, and moves that
+/// account by a few KiB either way (no growth: on, the close cases'
+/// controls wander between -5 and +20 KiB and never climb). What they
+/// measure is the fields' histories.
+fn page(cx: &mut TestAppContext, name: &str, size: (f32, f32)) -> Page {
+    cx.update(|cx| cx.set_global(crate::clock_view::Setting(crate::clock::Mode::Off)));
+    super::settings_continuity_tests::page(cx, name, size)
+}
 
 fn act(cx: &mut TestAppContext, w: AnyWindowHandle, a: impl Action) {
     cx.update_window(w, |_, window, cx| window.dispatch_action(Box::new(a), cx)).expect("the window");
