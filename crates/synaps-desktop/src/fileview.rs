@@ -200,6 +200,11 @@ impl AppView {
         Some((FileTab { lineage, key, raw: raw.into(), mode: FileMode::Source, own, anchor, sel: None }, label))
     }
 
+    /// Whether a file tab's job runs (a trim waits for it).
+    pub(crate) fn files_busy(&self) -> bool {
+        self.file_views.running.is_some()
+    }
+
     /// The session the focused pane shows its own calls of (not a
     /// worker's: its files are P4's).
     pub(crate) fn files_session(&self) -> Option<String> {
@@ -296,7 +301,7 @@ impl AppView {
     /// This frame's file tabs (every pane's, and whether each is on
     /// screen) and the sessions on screen: what the window's open files
     /// hold follows them; views and jobs no longer wanted go.
-    pub(crate) fn files_frame(&mut self) {
+    pub(crate) fn files_frame(&mut self, cx: &Context<Self>) {
         let cur = self.panes.cur.id;
         let on_screen: HashSet<u64> = self.tabs_on_screen().filter_map(|t| t.visible()).map(|t| t.id).collect();
         let mut tabs: Vec<(u64, bool)> = Vec::new();
@@ -316,7 +321,12 @@ impl AppView {
             }
         }
         let of = &mut self.model.open_files;
-        of.frame(&tabs, &sessions);
+        // Tabs closed, views let go: a trim once the window is quiet
+        // (§9.1's one-shot, as an image decode's).
+        if of.frame(&tabs, &sessions) {
+            self.decode_ended(cx);
+        }
+        let of = &mut self.model.open_files;
         let fv = &mut self.file_views;
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
@@ -407,6 +417,10 @@ impl AppView {
                     }
                     v.file_views.running = None;
                     v.file_pump(cx);
+                    // The burst's last job: a trim once the window is quiet.
+                    if v.file_views.running.is_none() {
+                        v.decode_ended(cx);
+                    }
                     cx.notify();
                 });
             })

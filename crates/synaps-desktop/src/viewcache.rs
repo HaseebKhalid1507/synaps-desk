@@ -344,13 +344,14 @@ impl ViewCache {
         true
     }
 
-    /// Views whose source is gone (`keep` says no) let go.
-    pub(crate) fn retain(&mut self, keep: impl Fn(&ViewKey) -> bool) {
+    /// Views whose source is gone (`keep` says no) let go: how many.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&ViewKey) -> bool) -> usize {
         let gone: Vec<ViewKey> = self.entries.keys().filter(|k| !keep(k)).copied().collect();
-        for k in gone {
-            let e = self.entries.remove(&k).expect("present");
+        for k in &gone {
+            let e = self.entries.remove(k).expect("present");
             self.held -= e.bytes;
         }
+        gone.len()
     }
 
     /// Every view held (tests).

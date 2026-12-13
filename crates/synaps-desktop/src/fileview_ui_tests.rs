@@ -607,6 +607,26 @@ fn nine_real_panes_of_one_version_hold_one_view_and_settle(cx: &mut TestAppConte
     assert_eq!((views, started2), (1, started), "one view of it, no job (plain)");
     assert!(held <= crate::viewcache::FILE_VIEW_STATE_BYTES, "{held}");
     eprintln!("NINE-PANES 8 MiB newline-dense: one view, {held} B held in all");
+    // A single 8 MiB line, in the nine: each pane draws it up to
+    // `LINE_DRAW_MAX` (and how much more); one view, within the cap, no job.
+    let line = "y".repeat(crate::wirefiles::FILE_PAYLOAD_MAX - 4096);
+    let raw = wrote(cx, &view, "crates/relay/src/one.txt", "one1", &line);
+    for p in &ids {
+        open_in(cx, &view, *p, &raw, 1);
+    }
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let drawn = bounds(cx, w, "file-text 1".into()).expect("its line drawn");
+    let (views, held, started3) = view.read_with(cx, |v, _| {
+        let of = &v.model.open_files;
+        let one = of.views.keys().into_iter().filter(|k| of.views.held_layout(*k).is_some_and(|l| l.lines() == 1)).count();
+        (one, of.views.held(), v.file_views.started)
+    });
+    assert_eq!((views, started3), (1, started), "one view of it, no job");
+    assert!(held <= crate::viewcache::FILE_VIEW_STATE_BYTES, "{held}");
+    let max = cx.update(|cx| crate::theme::metrics(cx).mono) * (crate::filetext::LINE_DRAW_MAX as f32 + 12.);
+    assert!(f32::from(drawn.size.width) <= max, "drawn up to its cap: {:?}", drawn.size.width);
+    eprintln!("NINE-PANES 8 MiB single line: one view, {held} B held in all");
 }
 
 /// R178-06: a path is the wire's: its tab's title and its caption drop
@@ -750,4 +770,104 @@ fn a_rows_path_and_files_rows_drag_into_panes(cx: &mut TestAppContext) {
     back(cx, w, &view);
     press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
     assert_eq!(shown(cx, &view).map(|s| s.1), Some(path("crates/relay/tests/refresh_race.rs")));
+}
+
+/// §9.1's one-shot trim, for files too (G178-01): a file tab's burst of
+/// jobs ending, and its view let go when it closes, each trim the heap
+/// once the window is quiet; nothing after, no recurring poll.
+#[gpui_kit::test]
+fn a_file_tabs_jobs_and_its_closing_trim_once_each(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let c = count.clone();
+    view.update(cx, |v, _| {
+        v.fx.pin_clock();
+        v.images.borrow_mut().trim.op = std::sync::Arc::new(move || {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    let trims = |_: &mut TestAppContext| count.load(std::sync::atomic::Ordering::SeqCst);
+    let later = |cx: &mut TestAppContext, ms: u64| {
+        let d = std::time::Duration::from_millis(ms);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        cx.run_until_parked();
+    };
+    let idle = crate::images::TRIM_IDLE.as_millis() as u64;
+    // Whatever the demo's own decodes ask, over.
+    later(cx, 5 * idle);
+    let before = trims(cx);
+    let write = row(cx, &view, WRITE);
+    press(cx, w, &format!("tool-target {write}"), MouseButton::Left, Modifiers::default());
+    highlighted(cx, w, &view);
+    assert_eq!(trims(cx), before, "not before the wait");
+    later(cx, idle);
+    assert_eq!(trims(cx), before + 1, "its jobs' burst over: trimmed once");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), before + 1, "nothing since: never again");
+    // Closed: its view let go, one trim more.
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::File).unwrap();
+        v.model.tabs.close(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.views.len()), 0, "let go");
+    later(cx, idle);
+    assert_eq!(trims(cx), before + 2, "its view gone: trimmed once");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), before + 2);
+}
+
+/// §7.1's hostile set (G178-01): 50 changes to the open file, each drawn,
+/// while its jobs pend (none runs between them). Only the latest version's
+/// view is held and prepared; what was queued for the others goes before
+/// it starts, what ran lands on nothing; then nothing runs.
+#[gpui_kit::test]
+fn fifty_rapid_changes_while_jobs_pend_install_only_the_latest(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let version = |n: usize| -> String { (0..3000).map(|i| format!("fn v{n}_{i}() -> u32 {{ {i} }}\n")).collect() };
+    let raw = wrote(cx, &view, "crates/relay/src/churn.rs", "churn0", &version(0));
+    // Opened and drawn: its preparation queued, started, not yet run.
+    view.update(cx, |v, cx| {
+        assert!(v.open_file(SID, &raw, false, None, cx));
+        cx.notify();
+    });
+    let started0 = view.read_with(cx, |v, _| v.file_views.started);
+    assert!(started0 >= 1, "its preparation started");
+    for n in 1..=50 {
+        let (raw2, id) = (raw.clone(), format!("churn{n}"));
+        view.update(cx, |v, cx| {
+            let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
+            let of = &mut v.model.open_files;
+            let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": id, "input": {"path": raw2, "content": version(n)}});
+            of.event(SID, &ev(call), "2026-12-12T14:31:00Z");
+            of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:31:01Z");
+            cx.notify();
+        });
+    }
+    cx.run_until_parked();
+    highlighted(cx, w, &view);
+    let (views, started, held_work, latest) = view.update(cx, |v, _| {
+        let tab = v.model.tabs.visible().cloned().expect("the file tab");
+        let look = v.model.open_files.look(tab.id, tab.file.as_ref().unwrap(), true);
+        let latest = match look.version.map(|x| x.content) {
+            Some(crate::wirefiles::Content::Kept(id)) => Some(id),
+            _ => None,
+        };
+        let of = &v.model.open_files;
+        (of.views.keys(), v.file_views.started, of.wire.work.held(), latest)
+    });
+    assert_eq!(views.len(), 1, "one view held: {views:?}");
+    assert_eq!(Some(views[0].source), latest, "the latest version's");
+    let ready = view.read_with(cx, |v, _| matches!(v.model.open_files.views.hl(views[0]), Some(crate::viewcache::Hl::Ready(_))));
+    assert!(ready, "it is highlighted");
+    assert!(started - started0 <= 3, "the queued jobs of versions gone went before they started: {} more", started - started0);
+    assert_eq!(held_work, 0);
+    for _ in 0..4 {
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    }
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.started), started, "then nothing runs");
 }
