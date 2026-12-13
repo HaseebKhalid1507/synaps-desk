@@ -448,6 +448,34 @@ fn an_edit_on_a_complete_write_is_replayed_once() {
     assert_eq!((again, wire.store.used()), (view, used));
 }
 
+/// Shady #175 P3: a projection's one build copy is work (§9.1): reserved
+/// from the window's work budget before it's made and given back after;
+/// with no room there, refused for room (said, and asked again later),
+/// never made outside the budget.
+#[test]
+fn a_projections_build_copy_is_reserved_from_the_work_budget() {
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a.rs", "fn a() {}\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a.rs", "a", "bb"))])),
+        results(5, json!([ok("e1", "ok")])),
+    ];
+    let len = "fn bb() {}\n".len();
+    let (mut wire, l) = wired(&history);
+    wire.work = crate::work::Work::with_cap(len - 1);
+    let v = wire.view(&l, "/w/a.rs");
+    let p = v.newest().unwrap();
+    assert_eq!((p.kind, p.content), (Kind::EditProjection, Content::NotKept(Refused::NoRoom, len)));
+    assert_eq!(content_line(p).as_deref(), Some("not kept: too large with the other open files"));
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (0, 0, 1));
+    // Room: made, its copy reserved while it was made, nothing held after.
+    wire.work = crate::work::Work::with_cap(len);
+    let v = wire.view(&l, "/w/a.rs");
+    let p = v.newest().unwrap();
+    assert_eq!(text(&wire, p), "fn bb() {}\n");
+    assert_eq!((wire.work.held(), wire.work.peak()), (0, len));
+}
+
 #[test]
 fn an_edit_that_doesnt_match_once_marks_it_stale() {
     for old in ["x", "absent", ""] {
@@ -1363,6 +1391,38 @@ fn a_fresh_write_or_read_after_another_sessions_change_is_latest_again() {
     assert_eq!((v.newest().unwrap().kind, v.newest().unwrap().latest()), (Kind::ReadSnapshot, true));
 }
 
+/// The same with B gone before A's later calls are heard (R178-03): B's
+/// change, kept, still stops the edit's replay from A's old write; A's
+/// fresh write after is latest again.
+#[test]
+fn a_fresh_write_after_a_gone_sessions_change_is_latest_again() {
+    let (a, b) = (lineage("a", 0), lineage("b", 0));
+    let mut wire = Wire::default();
+    wire.history(
+        &a,
+        CWD,
+        &[prompt(0), calls(1, json!([call("w1", "write", write("/w/a", "foo\n"))])), results(2, json!([ok("w1", "ok")]))],
+    );
+    wire.history(
+        &b,
+        CWD,
+        &[prompt(3), calls(3, json!([call("wb", "write", write("/w/a", "foo\nexternal\n"))])), results(4, json!([ok("wb", "ok")]))],
+    );
+    wire.closed(&b.endpoint, &b.session);
+    let a_after = [
+        calls(5, json!([call("e1", "edit", edit("/w/a", "foo", "bar"))])),
+        results(6, json!([ok("e1", "ok")])),
+        calls(7, json!([call("w2", "write", write("/w/a", "foo\nexternal\n"))])),
+        results(8, json!([ok("w2", "ok")])),
+    ];
+    wire.history(&a, CWD, &a_after);
+    let v = wire.view(&a, "/w/a");
+    let kinds: Vec<(Kind, bool)> = v.versions.iter().map(|v| (v.kind, v.latest())).collect();
+    assert_eq!(kinds, vec![(Kind::WritePayload, false), (Kind::WritePayload, true)], "no projection of e1 over w1");
+    assert!(matches!(v.versions[0].status, Status::Stale(Stale::Elsewhere { .. })));
+    assert_eq!(text(&wire, v.newest().unwrap()), "foo\nexternal\n");
+}
+
 /// A call ran after the last stamp before its message, by its result's
 /// stamp (the CLI stamps a round's messages together, after they ran). B's
 /// change is before A's version only when B's result is stamped before A's
@@ -1782,4 +1842,55 @@ fn the_ledger_holds_its_caps() {
     );
     // Within a MiB of the ledger: indexes and metadata only.
     assert!(held < (used + (1 << 20)) as isize && rise < (FILE_SOURCE_BYTES + (2 << 20)) as isize, "held {held} rise {rise}");
+}
+
+/// What sessions gone changed is kept by path, a session's changes of one
+/// path one span; never the viewer's own; past [`GONE_MAX`] spans, an
+/// endpoint's are one wall over every path on it, the others' untouched.
+#[test]
+fn changes_by_sessions_gone_are_kept_bounded() {
+    let (e, f) = (Arc::<str>::from("e"), Arc::<str>::from("f"));
+    let (s, u) = (Arc::<str>::from("s"), Arc::<str>::from("u"));
+    let t = |from: i64, to: i64| Theirs { ran: Ran { from: Some(from), to: Some(to) }, at: None };
+    let key = |n: usize| PathKey::new("/w", &format!("/w/{n}"));
+    let mut g = Gone::default();
+    g.add(&e, &u, &key(0), t(10, 20));
+    g.add(&e, &u, &key(0), t(30, 40));
+    g.add(&f, &u, &key(0), t(5, 6));
+    let spans: Vec<Ran> = g.of(&e, &s, &key(0)).map(|t| t.ran).collect();
+    assert_eq!(spans, [Ran { from: Some(10), to: Some(40) }], "one span from the first start to the last end");
+    assert_eq!(g.of(&e, &u, &key(0)).count(), 0, "never the viewer's own");
+    assert_eq!(g.of(&e, &s, &key(1)).count(), 0, "another path: nothing");
+    // An unknown start is unknown merged.
+    g.add(&e, &u, &key(0), Theirs { ran: Ran { from: None, to: Some(41) }, at: None });
+    assert_eq!(g.of(&e, &s, &key(0)).next().unwrap().ran, Ran { from: None, to: Some(41) });
+    // Past the cap: e's spans one wall, over every path; f's kept.
+    // (f's span one of them.)
+    for n in 1..GONE_MAX - 1 {
+        g.add(&e, &u, &key(n), t(50, 60));
+    }
+    assert_eq!(g.spans, GONE_MAX);
+    assert!(g.walls.is_empty());
+    g.add(&e, &s, &key(GONE_MAX), t(70, 80));
+    assert_eq!((g.spans, g.walls.len()), (1, 1), "only f's span left apart");
+    let wall: Vec<Ran> = g.of(&e, &s, &key(GONE_MAX + 5)).map(|t| t.ran).collect();
+    assert_eq!(wall, [Ran { from: None, to: Some(80) }], "every path on e, the viewer's own sessions' too");
+    assert_eq!(g.of(&f, &s, &key(0)).count(), 1);
+    // Another change on e: into its wall.
+    g.add(&e, &u, &key(3), t(90, 95));
+    assert_eq!((g.spans, g.walls[&e].ran.to), (1, Some(95)));
+}
+
+/// Two of a session's changes merged into one span keep the time of the
+/// one that ended later (the first's on a tie; whichever has one).
+#[test]
+fn a_merged_span_keeps_the_later_changes_time() {
+    let t = |to: i64, at: Option<&str>| Theirs { ran: Ran { from: Some(to - 1), to: Some(to) }, at: at.map(Arc::from) };
+    let at = |x: &Theirs| x.at.as_deref().map(str::to_string);
+    assert_eq!(at(&t(10, Some("10")).merge(&t(20, Some("20")))), Some("20".into()), "the other ended later");
+    assert_eq!(at(&t(20, Some("20")).merge(&t(10, Some("10")))), Some("20".into()), "this one did");
+    assert_eq!(at(&t(20, Some("a")).merge(&t(20, Some("b")))), Some("a".into()), "a tie: this one's");
+    assert_eq!(at(&t(20, None).merge(&t(10, Some("10")))), Some("10".into()), "the only time");
+    let open = Theirs { ran: Ran { from: Some(1), to: None }, at: Some(Arc::from("o")) };
+    assert_eq!(at(&open.merge(&t(10, Some("10")))), Some("o".into()), "an end unknown: this one's");
 }

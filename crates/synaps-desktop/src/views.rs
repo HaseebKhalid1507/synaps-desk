@@ -888,7 +888,7 @@ impl Render for ViewPane {
         let el = match self.kind {
             Kind::Settings => a.render_settings(width, height, &p, &vc),
             Kind::Usage => a.render_usage(width, &p, &vc),
-            Kind::Session | Kind::Worker | Kind::Image => div().into_any_element(),
+            Kind::Session | Kind::Worker | Kind::Image | Kind::File => div().into_any_element(),
         };
         a.fx.in_pane(None);
         #[cfg(test)]
@@ -1265,7 +1265,7 @@ impl AppView {
                 self.model.sessions.iter().for_each(|s| s.id.hash(&mut h));
                 self.usage_live_key(&mut h);
             }
-            Kind::Session | Kind::Worker | Kind::Image => {}
+            Kind::Session | Kind::Worker | Kind::Image | Kind::File => {}
         }
         h.finish()
     }

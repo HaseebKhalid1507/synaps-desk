@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 
 use synaps_client::protocol::SessionMeta;
 
+use crate::wirefiles::{Lineage, PathKey};
+
 /// Tabs Ctrl+Shift+T can bring back (closed ones, newest last).
 pub const CLOSED_MAX: usize = 10;
 /// Session lists (the first, then the 3 s polls) a restored tab waits for
@@ -58,6 +60,11 @@ pub enum Kind {
     /// a left click's goes to the one such tab opened so, a middle (or
     /// Ctrl/Cmd) click's to a tab of its own. Never saved or reopened.
     Image,
+    /// A file of a session's history (open files, DESIGN §6:
+    /// [`Tab::file`], [`crate::fileview`]): a left click's goes to the one
+    /// such tab opened so, a middle (or Ctrl/Cmd) click's to a tab of its
+    /// own. Never saved or reopened.
+    File,
 }
 
 impl Kind {
@@ -68,6 +75,7 @@ impl Kind {
             Kind::Settings => "Settings",
             Kind::Usage => "Usage",
             Kind::Image => "Image",
+            Kind::File => "File",
         }
     }
 
@@ -142,6 +150,61 @@ impl std::fmt::Debug for ImageTab {
     }
 }
 
+/// How a file tab shows its version (DESIGN §6; Changes and Rendered come
+/// later).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FileMode {
+    /// Its lines, with their numbers in the file and its gaps.
+    #[default]
+    Source,
+    /// The text the wire carried, as it came.
+    Raw,
+}
+
+/// What a file tab shows (DESIGN §6): a path of a session's history, by
+/// its lineage and key. It holds no content and no source, not even a
+/// handle: its version is found on the wire when it is drawn (the
+/// window's [`crate::wirefiles::Wire`], [`crate::fileview`]), so tabs keep
+/// nothing past the ledger's caps (the [`ImageTab`] rule, Shady #155
+/// R2-02). It follows its path's newest version.
+#[derive(Clone)]
+pub struct FileTab {
+    pub lineage: Lineage,
+    pub key: PathKey,
+    /// As the call spelled it: the tab's name and the path it says.
+    pub raw: Arc<str>,
+    pub mode: FileMode,
+    /// Opened in a tab of its own (a middle or Ctrl/Cmd click): a left
+    /// click's file never takes its place.
+    pub own: bool,
+    /// The line it opens at (a range read's first), until it's shown.
+    pub anchor: Option<u64>,
+    /// Its lines selected (whole lines, first and last): the tab's while
+    /// it's open; not what the tab is (never compared).
+    pub sel: Option<(u64, u64)>,
+}
+
+impl FileTab {
+    /// The same file: its lineage and its path.
+    pub fn same(&self, o: &FileTab) -> bool {
+        (&self.lineage, &self.key) == (&o.lineage, &o.key)
+    }
+}
+
+impl PartialEq for FileTab {
+    fn eq(&self, o: &Self) -> bool {
+        (&self.lineage, &self.key, &self.raw, self.mode, self.own) == (&o.lineage, &o.key, &o.raw, o.mode, o.own)
+    }
+}
+
+impl Eq for FileTab {}
+
+impl std::fmt::Debug for FileTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FileTab({} {} {:?} own={})", self.lineage.session, self.key.as_str(), self.mode, self.own)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
     /// Unique in this window, never reused (element ids, drags).
@@ -161,6 +224,8 @@ pub struct Tab {
     pub worker: Option<WorkerRef>,
     /// An image tab's image.
     pub image: Option<ImageTab>,
+    /// A file tab's file.
+    pub file: Option<FileTab>,
     /// A session tab left while its view showed a worker in place: that
     /// worker's handle and name, shown again when the tab is. A hand-off,
     /// taken when the tab comes back on screen ([`Tabs::take_watching`]),
@@ -170,7 +235,7 @@ pub struct Tab {
 
 impl Tab {
     fn new(id: u64, kind: Kind, session: Option<String>, label: String) -> Self {
-        Tab { id, kind, session, label, journal: None, cwd: None, worker: None, watching: None, image: None }
+        Tab { id, kind, session, label, journal: None, cwd: None, worker: None, watching: None, image: None, file: None }
     }
 
     /// A session tab whose create or resume has not attached yet.
@@ -345,6 +410,12 @@ impl Tabs {
         self.tabs.iter_mut().filter_map(|t| t.image.as_mut())
     }
 
+    /// File tab `id`'s file, to move its mode or selection (no change of
+    /// the tabs: nothing is saved for it).
+    pub fn file_mut(&mut self, id: u64) -> Option<&mut FileTab> {
+        self.tabs.iter_mut().find(|t| t.id == id)?.file.as_mut()
+    }
+
     /// The view on screen, if one is.
     pub fn view(&self) -> Option<Kind> {
         self.visible().map(|t| t.kind).filter(|k| !k.attaches())
@@ -419,6 +490,40 @@ impl Tabs {
         let id = self.next_id;
         let mut t = Tab::new(id, Kind::Image, None, label.to_string());
         t.image = Some(image);
+        self.tabs.push(t);
+        self.show(id);
+        true
+    }
+
+    /// Show `file` (its tab called `label`): a tab of its own if it says
+    /// so (focused if one shows it already), else in the file tab a left
+    /// click opened (in its place), else in a new one at the end of the
+    /// strip. A tab showing it already takes its anchor, if it has one (its
+    /// mode and selection stay, R178-08). `false`: it was on screen there
+    /// already, nothing new to show.
+    pub fn open_file(&mut self, file: FileTab, label: &str) -> bool {
+        let at = if file.own {
+            self.tabs.iter().position(|t| t.file.as_ref().is_some_and(|f| f.same(&file)))
+        } else {
+            self.tabs.iter().position(|t| t.file.as_ref().is_some_and(|f| !f.own))
+        };
+        if let Some(ix) = at {
+            let t = &mut self.tabs[ix];
+            let same = t.file.as_ref().is_some_and(|f| f.same(&file));
+            let anchor = file.anchor;
+            if !same {
+                t.file = Some(file);
+                t.label = label.to_string();
+                self.changed();
+            } else if let (Some(f), Some(n)) = (t.file.as_mut(), anchor) {
+                f.anchor = Some(n);
+            }
+            return self.focus(ix) || !same || anchor.is_some();
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut t = Tab::new(id, Kind::File, None, label.to_string());
+        t.file = Some(file);
         self.tabs.push(t);
         self.show(id);
         true
@@ -795,7 +900,7 @@ impl Tabs {
         if self.same_open(&t).is_some() {
             return false;
         }
-        let t = self.image_kept_apart(t);
+        let t = self.kept_apart(t);
         self.tabs.push(t);
         if self.active.is_none() {
             self.active = Some(self.tabs.len() - 1);
@@ -818,20 +923,30 @@ impl Tabs {
                 let i = t.image.as_ref()?;
                 self.tabs.iter().position(|x| x.image.as_ref().is_some_and(|o| o.key == i.key && o.hash == i.hash))
             }
+            Kind::File => {
+                let f = t.file.as_ref()?;
+                self.tabs.iter().position(|x| x.file.as_ref().is_some_and(|o| o.same(f)))
+            }
             k => self.tabs.iter().position(|x| x.kind == k),
         }
     }
 
-    /// An image tab coming in from another pane, kept apart: if this strip
-    /// has its left click's image tab already, the one coming in is a tab
-    /// of its own from now on (a strip has one tab a left click reuses,
-    /// and neither image is lost).
-    fn image_kept_apart(&self, mut t: Tab) -> Tab {
+    /// An image or file tab coming in from another pane, kept apart: if
+    /// this strip has its left click's tab of that kind already, the one
+    /// coming in is a tab of its own from now on (a strip has one tab a
+    /// left click reuses, and no image or file is lost).
+    fn kept_apart(&self, mut t: Tab) -> Tab {
         if let Some(i) = t.image.as_mut()
             && !i.own
             && self.tabs.iter().any(|x| x.image.as_ref().is_some_and(|o| !o.own))
         {
             i.own = true;
+        }
+        if let Some(f) = t.file.as_mut()
+            && !f.own
+            && self.tabs.iter().any(|x| x.file.as_ref().is_some_and(|o| !o.own))
+        {
+            f.own = true;
         }
         t
     }
@@ -850,7 +965,7 @@ impl Tabs {
             None => {
                 self.next_id += 1;
                 let id = self.next_id;
-                let t = self.image_kept_apart(t.clone());
+                let t = self.kept_apart(t.clone());
                 self.insert_after_visible(Tab { id, ..t });
                 self.settle_restore();
                 id
@@ -1442,6 +1557,21 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view's tab says what it is (a file's and an image's say their
+    /// names instead: `tabstrip`'s `tab_label`).
+    #[test]
+    fn a_views_tab_says_its_kind() {
+        let mut t = Tabs::default();
+        for (kind, says) in [(Kind::Settings, "Settings"), (Kind::Usage, "Usage"), (Kind::Image, "Image"), (Kind::File, "File")] {
+            assert_eq!(kind.label(), says);
+            if matches!(kind, Kind::Settings | Kind::Usage) {
+                t.open_view(kind);
+                assert_eq!(t.visible().map(|v| v.label.as_str()), Some(says));
+            }
+        }
+        assert_eq!((Kind::Session.label(), Kind::Worker.label()), ("", ""));
+    }
 
     fn ids(t: &Tabs) -> Vec<&str> {
         t.iter().map(|t| t.session.as_deref().unwrap_or("…")).collect()
@@ -2477,6 +2607,113 @@ mod tests {
         t.close(ix);
         assert!(!t.reopen(), "nothing to reopen");
         assert_eq!(t.iter().filter(|x| x.kind == Kind::Image).count(), 1);
+        unique(&t);
+    }
+
+    fn file(session: &str, raw: &str, own: bool) -> FileTab {
+        let lineage = Lineage { endpoint: "unix:/d.sock".into(), session: session.into(), history_gen: 0 };
+        FileTab { lineage, key: PathKey::new("/w", raw), raw: raw.into(), mode: FileMode::Source, own, anchor: None, sel: None }
+    }
+
+    fn files(t: &Tabs) -> Vec<(String, String, bool)> {
+        t.iter().filter_map(|x| x.file.as_ref().map(|f| (f.lineage.session.to_string(), f.raw.to_string(), f.own))).collect()
+    }
+
+    /// DESIGN §6: a left click's file takes the file tab, a middle or
+    /// Ctrl/Cmd click's a tab of its own; the same file is focused, never
+    /// opened twice; another session's same path is another file.
+    #[test]
+    fn a_left_clicks_file_takes_the_file_tab_a_middle_clicks_its_own() {
+        let mut t = Tabs::default();
+        t.open("a", "a", Place::Current);
+        assert!(t.open_file(file("a", "src/x.rs", false), "x.rs"));
+        assert_eq!((t.len(), t.view(), t.current_session()), (2, Some(Kind::File), Some("a")), "the session stays current");
+        t.focus(0);
+        assert!(t.open_file(file("a", "/w/src/y.rs", false), "y.rs"), "another file: the same tab, focused");
+        assert_eq!((t.len(), t.visible().map(|v| v.label.as_str())), (2, Some("y.rs")));
+        assert!(!t.open_file(file("a", "./src/y.rs", false), "y.rs"), "the same file, another spelling: on screen already");
+        assert!(t.open_file(file("a", "src/z.rs", true), "z.rs"), "its own tab");
+        assert_eq!(t.len(), 3);
+        t.focus(0);
+        assert!(t.open_file(file("a", "src/z.rs", true), "z.rs"), "its tab, focused");
+        assert!(t.open_file(file("a", "src/y.rs", true), "y.rs"), "a middle click on the left click's file: that tab, focused");
+        assert_eq!(t.len(), 3);
+        assert!(t.open_file(file("b", "src/z.rs", true), "z.rs"), "another session's: another file");
+        assert!(t.open_file(file("a", "src/w.rs", false), "w.rs"));
+        assert_eq!(
+            files(&t),
+            [("a".into(), "src/w.rs".into(), false), ("a".into(), "src/z.rs".into(), true), ("b".into(), "src/z.rs".into(), true)],
+            "a left click's never takes a middle click's tab"
+        );
+        // A tab's mode and selection are the tab's, not what it is.
+        let id = t.iter().find(|x| x.file.as_ref().is_some_and(|f| !f.own)).map(|x| x.id).unwrap();
+        t.file_mut(id).unwrap().sel = Some((3, 9));
+        let g0 = t.generation;
+        assert!(t.file_mut(id).is_some_and(|f| *f == file("a", "src/w.rs", false)));
+        assert_eq!(t.generation, g0);
+        // Closed: never on the reopen stack, never saved.
+        let ix = t.iter().position(|x| x.kind == Kind::File).unwrap();
+        t.close(ix);
+        assert!(!t.reopen(), "nothing to reopen");
+        assert_eq!(t.saved().sessions, ["a"]);
+        unique(&t);
+    }
+
+    /// R178-08: the same file opened again from another call (another
+    /// read's line) takes that line, in a left click's tab and in a tab of
+    /// its own; its mode and selection stay; with no line, nothing moves.
+    #[test]
+    fn the_same_file_opened_again_takes_its_new_anchor() {
+        let at = |own: bool, n: Option<u64>| FileTab { anchor: n, ..file("a", "src/x.rs", own) };
+        let mut t = Tabs::default();
+        t.open("a", "a", Place::Current);
+        assert!(t.open_file(at(false, Some(101)), "x.rs"));
+        let id = t.visible().unwrap().id;
+        // Shown, its anchor consumed (as a frame does); a mode and lines set.
+        let f = t.file_mut(id).unwrap();
+        (f.anchor, f.mode, f.sel) = (None, FileMode::Raw, Some((3, 4)));
+        assert!(t.open_file(at(false, Some(2001)), "x.rs"), "on screen already, but a line to go to");
+        let f = t.visible().unwrap().file.clone().unwrap();
+        assert_eq!((f.anchor, f.mode, f.sel), (Some(2001), FileMode::Raw, Some((3, 4))));
+        assert!(!t.open_file(at(false, None), "x.rs"), "no line: nothing new");
+        assert_eq!(t.visible().unwrap().file.as_ref().unwrap().anchor, Some(2001), "and the one waiting stays");
+        // A tab of its own, focused from elsewhere: the same.
+        let z = |n: u64| FileTab { anchor: Some(n), ..file("a", "src/z.rs", true) };
+        assert!(t.open_file(z(7), "z.rs"));
+        let own = t.visible().unwrap().id;
+        t.file_mut(own).unwrap().anchor = None;
+        t.focus(0);
+        assert!(t.open_file(z(40), "z.rs"));
+        assert_eq!((t.visible().unwrap().id, t.visible().unwrap().file.as_ref().unwrap().anchor), (own, Some(40)));
+        assert_eq!(t.len(), 3);
+    }
+
+    /// A file tab coming in from another pane is the tab here only if this
+    /// one shows the same file; else it's kept, as a tab of its own if this
+    /// strip has its left click's file tab already.
+    #[test]
+    fn a_file_tab_coming_in_is_kept_apart_unless_its_file_is_here() {
+        let tab = |id: u64, f: FileTab| {
+            let mut t = Tab::new(id, Kind::File, None, f.raw.to_string());
+            t.file = Some(f);
+            t
+        };
+        let mut t = Tabs::default();
+        t.open("a", "a", Place::Current);
+        assert!(t.open_file(file("a", "x.rs", false), "x.rs"));
+        assert!(!t.adopt(tab(900, file("a", "x.rs", true))), "the same file: the tab here");
+        t.take_in(&tab(901, file("a", "/w/x.rs", false)), None);
+        assert_eq!(files(&t), [("a".into(), "x.rs".into(), false)]);
+        assert!(t.adopt(tab(902, file("a", "y.rs", false))));
+        t.take_in(&tab(903, file("b", "x.rs", false)), None);
+        let got = files(&t);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got.iter().filter(|g| !g.2).count(), 1, "one left click's tab: {got:?}");
+        // A strip with none: the one coming in stays a left click's.
+        let mut u = Tabs::default();
+        u.open("a", "a", Place::Current);
+        assert!(u.adopt(tab(904, file("a", "y.rs", false))));
+        assert_eq!(files(&u), [("a".into(), "y.rs".into(), false)]);
         unique(&t);
     }
 

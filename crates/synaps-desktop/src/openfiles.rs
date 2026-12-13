@@ -1,0 +1,371 @@
+//! A window's open files (DESIGN §3, §6, §9): what the wire carried of
+//! each attached session's files, fed as its transcript is, and what each
+//! file tab shows of it. No GPUI ([`crate::fileview`] draws it).
+//!
+//! - **Fed** by the model with the transcript's own inputs: an attach (its
+//!   history and replay), a live tool event, a history update. A session's
+//!   history is one [`Lineage`] until its conversation is another (a
+//!   compaction, `/clear`, `/resume`: its header's id); an update that
+//!   rewrites the same conversation (retention, a resync) is folded anew
+//!   in the same lineage.
+//! - **A tab** ([`OpenFiles::look`]) follows its path's newest version
+//!   while its lineage is the session's. It holds no source: this window
+//!   holds the source of what each tab shows ([`SourceStore::open`]), on
+//!   screen or not, so the ledger never evicts what's drawn and keeps an
+//!   open tab's orphan last. Its lineage replaced, it shows the version it
+//!   last showed, if still kept, as an older snapshot; its session closed,
+//!   nothing ([`EVICTED`]).
+//! - **Views** of each version are found again only when the wire changed
+//!   ([`OpenFiles::wire_gen`]).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use serde_json::Value;
+use synaps_client::history::HistoryUpdate;
+use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
+
+use crate::tabs::FileTab;
+use crate::viewcache::ViewCache;
+use crate::wirefiles::{Attempt, Content, FileView, Held as Payload, Lineage, PathKey, SourceId, Version, Wire};
+
+/// The endpoint every lineage of a window has: a window is one daemon's.
+const ENDPOINT: &str = "daemon";
+
+/// A session as its files are folded: its lineage's generation, its
+/// folder, and its conversation (the header's id) when it was made.
+#[derive(Clone, Debug)]
+struct Session {
+    lineage_gen: u64,
+    cwd: Arc<str>,
+    conversation: Option<String>,
+}
+
+/// A tab's hold on the source it shows, and the version it last showed.
+#[derive(Clone, Debug)]
+struct Held {
+    source: Option<SourceId>,
+    shown: bool,
+    version: Option<Version>,
+}
+
+/// Where a tab's lineage is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Now {
+    /// The session's history is still this lineage.
+    Current,
+    /// Its conversation was replaced (a compaction, `/clear`, `/resume`).
+    Replaced,
+    /// Its session closed (or never was folded in this window).
+    Closed,
+}
+
+/// What a file tab shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Look {
+    pub(crate) now: Now,
+    /// The version drawn: its path's newest, or (replaced) the last shown.
+    pub(crate) version: Option<Version>,
+    /// No version: the newest call that made none (a failed read, a
+    /// binary file, a result not recognized).
+    pub(crate) attempt: Option<(Arc<str>, Attempt)>,
+    /// Versions of its path in its lineage.
+    pub(crate) versions: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct OpenFiles {
+    pub(crate) wire: Wire,
+    pub(crate) views: ViewCache,
+    endpoint: Arc<str>,
+    sessions: HashMap<Arc<str>, Session>,
+    /// The last generation given (window-wide: a lineage never comes back).
+    gens: u64,
+    /// Each session's conversation as last heard (an attach's header, a
+    /// `Conversation` digest).
+    conversations: HashMap<Arc<str>, String>,
+    /// Bumped by every change of what the wire holds.
+    pub(crate) wire_gen: u64,
+    /// Paths' versions as last found, and the [`OpenFiles::wire_gen`] they were.
+    looked: HashMap<(Lineage, PathKey), (u64, Arc<FileView>)>,
+    /// What each file tab (by id) holds and last showed.
+    held: HashMap<u64, Held>,
+    /// The sessions shown in a pane (their rows are live).
+    shown_sessions: HashSet<Arc<str>>,
+}
+
+impl Default for OpenFiles {
+    fn default() -> Self {
+        OpenFiles {
+            wire: Wire::default(),
+            views: ViewCache::default(),
+            endpoint: ENDPOINT.into(),
+            sessions: HashMap::new(),
+            gens: 0,
+            conversations: HashMap::new(),
+            wire_gen: 0,
+            looked: HashMap::new(),
+            held: HashMap::new(),
+            shown_sessions: HashSet::new(),
+        }
+    }
+}
+
+/// A conversation's id, from its header.
+fn header_id(header: &Value) -> Option<String> {
+    header.get("id").and_then(Value::as_str).map(str::to_string)
+}
+
+impl OpenFiles {
+    /// `session`'s lineage now, if its history was folded here.
+    pub(crate) fn lineage(&self, session: &str) -> Option<Lineage> {
+        let s = self.sessions.get(session)?;
+        Some(Lineage { endpoint: self.endpoint.clone(), session: session.into(), history_gen: s.lineage_gen })
+    }
+
+    /// `session`'s folder, if its history was folded here.
+    pub(crate) fn cwd(&self, session: &str) -> Option<Arc<str>> {
+        self.sessions.get(session).map(|s| s.cwd.clone())
+    }
+
+    /// A new lineage for `session` (its conversation is another, or it's new).
+    fn renew(&mut self, session: &str, cwd: Arc<str>) -> Lineage {
+        self.gens += 1;
+        let conversation = self.conversations.get(session).cloned();
+        self.sessions.insert(session.into(), Session { lineage_gen: self.gens, cwd, conversation });
+        self.lineage(session).expect("made")
+    }
+
+    /// `session`'s lineage for a history that is its conversation now: the
+    /// same while the conversation is (its folder `cwd`), else a new one.
+    fn lineage_for(&mut self, session: &str, cwd: Option<Arc<str>>) -> Lineage {
+        let now = self.conversations.get(session).cloned();
+        match self.sessions.get(session) {
+            Some(s) if s.conversation == now => {
+                let cwd = cwd.unwrap_or_else(|| s.cwd.clone());
+                self.sessions.get_mut(session).expect("present").cwd = cwd;
+                self.lineage(session).expect("present")
+            }
+            Some(s) => {
+                let cwd = cwd.unwrap_or_else(|| s.cwd.clone());
+                self.renew(session, cwd)
+            }
+            None => self.renew(session, cwd.unwrap_or_default()),
+        }
+    }
+
+    /// An attach: its snapshot is the session's whole history (and the
+    /// turn in flight), folded anew.
+    pub(crate) fn attached(&mut self, a: &Attached) {
+        let session = a.meta.id.as_str();
+        if let Some(id) = header_id(&a.conversation.header) {
+            self.conversations.insert(session.into(), id);
+        }
+        let cwd = a.meta.cwd.clone().map(Arc::from);
+        let lineage = self.lineage_for(session, cwd);
+        self.wire.attach(&lineage, a);
+        self.wire_gen += 1;
+    }
+
+    /// A live event of `session`'s: a tool's (its call, what was heard of
+    /// it, its result), a response reset; the rest isn't the files'.
+    pub(crate) fn event(&mut self, session: &str, ev: &SessionEvent, ts: &str) {
+        if let SessionEvent::Conversation { digest } = ev
+            && let Some(id) = header_id(&digest.header)
+        {
+            self.conversations.insert(session.into(), id);
+            return;
+        }
+        let SessionEvent::Stream { event: StreamEvent::Llm(llm) } = ev else { return };
+        let files = matches!(
+            llm,
+            LlmEvent::ToolUse { .. }
+                | LlmEvent::ToolQueued { .. }
+                | LlmEvent::ToolStarted { .. }
+                | LlmEvent::ToolResult { .. }
+                | LlmEvent::ResponseStart
+                | LlmEvent::ResponseReset
+        );
+        let Some(lineage) = self.lineage(session).filter(|_| files) else { return };
+        let cwd = self.sessions[session].cwd.clone();
+        self.wire.event(&lineage, &cwd, ev, ts);
+        self.wire_gen += 1;
+    }
+
+    /// A history update of `session`'s: an append folds what wasn't
+    /// folded (one with a gap folds nothing: a resync's replace follows);
+    /// a replace folds the whole history anew, in a new lineage if the
+    /// conversation is another.
+    pub(crate) fn history(&mut self, session: &str, update: &HistoryUpdate) {
+        match update {
+            HistoryUpdate::Append { base_len, messages } => {
+                let Some(lineage) = self.lineage(session) else { return };
+                let Some(folded) = self.wire.folded(&lineage) else { return };
+                let Some(from) = (folded as usize).checked_sub(*base_len).filter(|&k| k <= messages.len()) else { return };
+                if from == messages.len() {
+                    return;
+                }
+                let cwd = self.sessions[session].cwd.clone();
+                self.wire.history(&lineage, &cwd, &messages[from..]);
+            }
+            HistoryUpdate::Replace { messages } => {
+                let lineage = self.lineage_for(session, None);
+                let cwd = self.sessions[session].cwd.clone();
+                self.wire.closed(&lineage.endpoint, &lineage.session);
+                self.wire.history(&lineage, &cwd, messages);
+            }
+            // A kind of update this desk doesn't know: nothing folded.
+            _ => return,
+        }
+        self.wire_gen += 1;
+    }
+
+    /// The sessions listed (the daemon's live ones): the others' files go,
+    /// unless a store holds them (`held`).
+    pub(crate) fn listed(&mut self, listed: &HashSet<&str>, held: &HashSet<&str>) {
+        let gone: Vec<Arc<str>> = self.sessions.keys().filter(|s| !listed.contains(&***s) && !held.contains(&***s)).cloned().collect();
+        for s in gone {
+            self.wire.closed(&self.endpoint, &s);
+            self.sessions.remove(&s);
+            self.wire_gen += 1;
+        }
+    }
+
+    /// Where `lineage` is now.
+    pub(crate) fn now(&self, lineage: &Lineage) -> Now {
+        match self.sessions.get(&lineage.session) {
+            None => Now::Closed,
+            Some(s) if s.lineage_gen != lineage.history_gen => Now::Replaced,
+            Some(_) => Now::Current,
+        }
+    }
+
+    /// `key`'s versions in `lineage`, found again only if the wire changed.
+    fn versions(&mut self, lineage: &Lineage, key: &PathKey) -> Arc<FileView> {
+        let k = (lineage.clone(), key.clone());
+        if let Some((g, v)) = self.looked.get(&k)
+            && *g == self.wire_gen
+        {
+            return v.clone();
+        }
+        let v = Arc::new(self.wire.view_key(lineage, key));
+        self.looked.insert(k, (self.wire_gen, v.clone()));
+        v
+    }
+
+    /// What file tab `tab` (showing `file`; `shown`: on screen) shows, and
+    /// the source it shows held for it.
+    pub(crate) fn look(&mut self, tab: u64, file: &FileTab, shown: bool) -> Look {
+        let now = self.now(&file.lineage);
+        let mut look = Look { now, version: None, attempt: None, versions: 0 };
+        if now == Now::Current {
+            let fv = self.versions(&file.lineage, &file.key);
+            look.versions = fv.versions.len();
+            look.version = fv.newest().cloned();
+            if look.version.is_none() {
+                look.attempt = fv.attempts.last().cloned();
+            }
+        } else if now == Now::Replaced {
+            look.version = self.held.get(&tab).and_then(|h| h.version.clone());
+        }
+        // What the ledger let go of is gone, whatever showed it.
+        if let Some(v) = look.version.as_mut()
+            && let Content::Kept(id) = v.content
+            && !self.wire.store.contains(id)
+        {
+            v.content = Content::Gone;
+        }
+        // What it shows: its version's text, else a result not recognized
+        // (Raw shows it).
+        let source = match (look.version.as_ref().map(|v| v.content), &look.attempt) {
+            (Some(Content::Kept(id)), _) => Some(id),
+            (None, Some((_, Attempt::Unrecognized(Payload::Kept(id) | Payload::Excerpt(id, _))))) => Some(*id),
+            _ => None,
+        };
+        self.hold(tab, source, shown, look.version.clone().filter(|_| now == Now::Current));
+        look
+    }
+
+    /// Tab `tab` holds `source` (`shown`: on screen), its version kept to
+    /// show when its lineage is replaced.
+    fn hold(&mut self, tab: u64, source: Option<SourceId>, shown: bool, version: Option<Version>) {
+        let store = &mut self.wire.store;
+        let h = self.held.entry(tab).or_insert(Held { source: None, shown: false, version: None });
+        if h.source != source {
+            if let Some(old) = h.source {
+                store.close(old, h.shown);
+            }
+            if let Some(new) = source {
+                store.open(new, shown);
+            }
+            (h.source, h.shown) = (source, shown);
+        } else if h.shown != shown {
+            if let Some(id) = h.source {
+                store.show(id, shown);
+            }
+            h.shown = shown;
+        }
+        if version.is_some() {
+            h.version = version;
+        }
+    }
+
+    /// A frame's file tabs (ids, and whether each is on screen) and the
+    /// sessions on screen: what a tab no longer open held is let go, what
+    /// one off screen held may go.
+    pub(crate) fn frame(&mut self, tabs: &[(u64, bool)], sessions: &HashSet<Arc<str>>) -> bool {
+        let open: HashMap<u64, bool> = tabs.iter().copied().collect();
+        let gone: Vec<u64> = self.held.keys().filter(|t| !open.contains_key(t)).copied().collect();
+        let closed = !gone.is_empty();
+        for t in gone {
+            let h = self.held.remove(&t).expect("present");
+            if let Some(id) = h.source {
+                self.wire.store.close(id, h.shown);
+            }
+        }
+        for (t, shown) in open {
+            if let Some(h) = self.held.get_mut(&t)
+                && h.shown != shown
+            {
+                if let Some(id) = h.source {
+                    self.wire.store.show(id, shown);
+                }
+                h.shown = shown;
+            }
+        }
+        if *sessions != self.shown_sessions {
+            for s in self.shown_sessions.difference(sessions) {
+                self.wire.store.set_shown(&self.endpoint, s, false);
+            }
+            for s in sessions.difference(&self.shown_sessions) {
+                self.wire.store.set_shown(&self.endpoint, s, true);
+            }
+            self.shown_sessions = sessions.clone();
+        }
+        // Views no tab holds go (a closed tab's, a version no longer
+        // shown: §9.1's after-close), and those of sources let go of.
+        let store = &self.wire.store;
+        let held: HashSet<SourceId> = self.held.values().filter_map(|h| h.source).collect();
+        let views = self.views.retain(|k| store.contains(k.source) && held.contains(&k.source));
+        // Paths' versions of lineages no longer here go.
+        let sessions = &self.sessions;
+        self.looked.retain(|(l, _), _| sessions.get(&l.session).is_some_and(|s| s.lineage_gen == l.history_gen));
+        closed || views > 0
+    }
+
+    /// Paths' versions found and kept (tests).
+    #[cfg(test)]
+    pub(crate) fn looked(&self) -> usize {
+        self.looked.len()
+    }
+
+    /// Tabs holding a source (tests).
+    #[cfg(test)]
+    pub(crate) fn holds(&self) -> usize {
+        self.held.values().filter(|h| h.source.is_some()).count()
+    }
+}
+
+#[cfg(test)]
+#[path = "openfiles_tests.rs"]
+mod tests;

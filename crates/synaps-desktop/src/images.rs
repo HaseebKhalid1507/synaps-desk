@@ -1800,11 +1800,13 @@ impl AppView {
         .detach();
     }
 
-    /// A decode ended: [`TRIM_IDLE`] later, if it was the last and none is
-    /// in flight, the heap is trimmed on a background thread, once the
-    /// window too has been quiet for [`TRIM_IDLE`] (asked again a wait
-    /// after its last activity: one timer outstanding per wait while it is
-    /// active, none once trimmed or superseded).
+    /// A decode ended (or a file tab's burst: its last job landed, views
+    /// let go, [`crate::fileview`]): [`TRIM_IDLE`] later, if it was the last
+    /// and none is in flight (nor a file job running), the heap is trimmed
+    /// on a background thread, once the window too has been quiet for
+    /// [`TRIM_IDLE`] (asked again a wait after its last activity: one timer
+    /// outstanding per wait while it is active, none once trimmed or
+    /// superseded).
     pub(crate) fn decode_ended(&self, cx: &Context<Self>) {
         let n = self.images.borrow_mut().trim.ended();
         cx.spawn(async move |this, cx| {
@@ -1812,8 +1814,9 @@ impl AppView {
             loop {
                 cx.background_executor().timer(wait).await;
                 let due = this.update(cx, |v, _| {
+                    let busy = v.files_busy();
                     let mut s = v.images.borrow_mut();
-                    let flying = !s.flight.is_empty();
+                    let flying = !s.flight.is_empty() || busy;
                     (s.trim.due(n, flying, v.fx.quiet()), s.trim.op.clone())
                 });
                 match due {
