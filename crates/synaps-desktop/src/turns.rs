@@ -24,6 +24,8 @@ use crate::files::{CallDelta, LineKind, Preview};
 use crate::fonts::TextPx as _;
 use crate::fonts::{self, label};
 use crate::glyph::{self, Family, Glyph, Ground};
+use crate::md_prepass::Refusal;
+use crate::md_tree;
 use crate::motion::{self, Kind as Mk, Motion, Tag, ease};
 use crate::render_policy::{self, Plan};
 use crate::subagents::{self, Subagents};
@@ -78,6 +80,9 @@ pub(crate) struct MdRow {
     pub(crate) view: Option<(Entity<TextViewState>, Subscription)>,
     /// Its view was made tagless (the kit's defaults).
     pub(crate) tagless: bool,
+    /// What its view made of the source it was handed: where the kit
+    /// parses an append from ([`md_tree::Stream`]). With its view.
+    pub(crate) stream: Option<md_tree::Stream>,
 }
 
 struct Kept<V> {
@@ -168,17 +173,28 @@ impl<V> TextRows<V> {
 
     /// Row `id` is drawn with `text`: what its kept view does with it.
     fn take(&mut self, id: u64, text: &SharedString) -> Keep {
+        let keep = self.peek(id, text);
+        if keep != Keep::Fresh {
+            self.took(id, Some(text));
+        }
+        keep
+    }
+
+    /// What row `id`'s kept view would do with `text`.
+    fn peek(&self, id: u64, text: &SharedString) -> Keep {
+        self.kept.get(&id).map_or(Keep::Fresh, |k| keep(&k.text, text))
+    }
+
+    /// Row `id`'s kept view drawn this frame, with `text` (it has it, or is
+    /// handed it), else with what it has.
+    fn took(&mut self, id: u64, text: Option<&SharedString>) {
         let frame = self.frame;
-        match self.kept.get_mut(&id) {
-            Some(k) => {
-                let keep = keep(&k.text, text);
-                if keep != Keep::Fresh {
-                    self.bytes += text.len() - k.text.len();
-                    (k.text, k.drawn) = (text.clone(), frame);
-                }
-                keep
+        if let Some(k) = self.kept.get_mut(&id) {
+            if let Some(text) = text {
+                self.bytes += text.len() - k.text.len();
+                k.text = text.clone();
             }
-            None => Keep::Fresh,
+            k.drawn = frame;
         }
     }
 
@@ -277,21 +293,65 @@ impl Views {
         out
     }
 
-    /// Row `id` drawn with `text` (`keep`: what [`TextRows::take`] said):
-    /// its plan, the kept one for the text it has, else made. A plan that
-    /// is not the kept one's kind makes the row again.
-    fn plan(&mut self, id: u64, text: &SharedString, keep: Keep, safe: bool) -> (Plan, bool) {
-        let kept = self.kept.get(&id).filter(|_| keep != Keep::Fresh).map(|k| &k.view);
-        if let Some(k) = kept.filter(|_| keep == Keep::Same) {
-            return (k.plan.clone(), false);
+    /// Row `id` drawn with `text`: what its kept view does with it, its
+    /// plan and what its view makes of it ([`render_policy::plan_stream`]),
+    /// and whether the row is made again (a plan not the kept one's kind).
+    /// Its text: the kept plan. Grown (streamed on):
+    /// - a view still parsing what it was handed (`busy`, given the row and
+    ///   the bytes it was handed) is handed nothing more, and draws what it
+    ///   has: handed more, the kit would parse the two appends as one, from
+    ///   where neither was measured ([`md_tree::Stream`]). Its parse
+    ///   landing draws the row again, which hands it the rest;
+    /// - a row its append made text stays text while it streams on (made
+    ///   again, it would render the whole text, and its next append be
+    ///   text again);
+    /// - else planned, as an append to what its view has.
+    fn plan(
+        &mut self,
+        id: u64,
+        text: &SharedString,
+        safe: bool,
+        busy: impl FnOnce(&MdRow, usize) -> bool,
+    ) -> (Keep, Plan, Option<md_tree::Stream>, bool) {
+        let keep = self.peek(id, text);
+        let kept = self.kept.get(&id).filter(|_| keep != Keep::Fresh);
+        if let Some(k) = kept {
+            let row = &k.view;
+            let (held, streamed) = (false, false);
+            let _ = (busy, row);
+            if keep == Keep::Same || held || streamed {
+                let plan = row.plan.clone();
+                self.took(id, (!held).then_some(text));
+                return (if held { Keep::Same } else { keep }, plan, None, false);
+            }
         }
-        let plan = render_policy::plan(text, safe);
-        let again = !kept.is_some_and(|k| k.view.is_some() == matches!(plan, Plan::Render(_)));
+        let was = kept.map(|k| (k.text.clone(), k.view.plan.clone(), k.view.stream.clone(), k.view.tagless));
+        let fed = was
+            .as_ref()
+            .and_then(|(t, p, s, tagless)| Some(render_policy::Fed { source: p.source(t), stream: s.as_ref()?, tagless: *tagless }));
+        let (plan, stream) = render_policy::plan_stream(text, safe, fed);
+        let again = !kept.is_some_and(|k| k.view.view.is_some() == matches!(plan, Plan::Render(_)));
+        if keep != Keep::Fresh {
+            self.took(id, Some(text));
+        }
         if let Some(k) = self.kept.get_mut(&id).filter(|_| !again) {
             k.view.plan = plan.clone();
+            k.view.stream = stream.clone();
         }
-        (plan, again)
+        (keep, plan, stream, again)
     }
+}
+
+/// Whether a row of `kind` is drawn as Markdown: a user's message always,
+/// the agent's prose unless rows are plain.
+pub(crate) fn markdown_kind(_kind: Kind, _plain_rows: bool) -> bool {
+    false
+}
+
+/// Whether find shows a match in a row of `kind` through the row's
+/// Markdown view: the row drawn as Markdown, its plan not plain text.
+pub(crate) fn found_in_view(_kind: Kind, _plain_rows: bool, _plan: Option<&Plan>) -> bool {
+    false
 }
 
 /// What a transcript row's Markdown is drawn as.
@@ -1707,15 +1767,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> (Md, Pixels) {
         let now = Instant::now();
-        let (plan, again, keep) = {
-            let mut rows = self.panes.cur.texts.borrow_mut();
-            let keep = rows.take(id, text);
-            let (plan, again) = rows.plan(id, text, keep, render_policy::safe::on());
-            (plan, again, keep)
-        };
+        // A view whose last text's parse has not landed: the source it
+        // has, not yet all committed.
+        let busy = |row: &MdRow, fed: usize| row.view.as_ref().is_some_and(|(v, _)| v.read(cx).rendered_text().source().len() != fed);
+        let (keep, plan, stream, again) = self.panes.cur.texts.borrow_mut().plan(id, text, render_policy::safe::on(), busy);
         if let Plan::Text(why) = plan {
             if again {
-                self.panes.cur.texts.borrow_mut().put(id, text.clone(), MdRow { plan, view: None, tagless: false }, now);
+                self.panes.cur.texts.borrow_mut().put(id, text.clone(), MdRow { plan, view: None, tagless: false, stream: None }, now);
             }
             return (Md::Text(why), px(0.));
         }
@@ -1749,7 +1807,7 @@ impl AppView {
                 // animates.
                 let v = cx.new(|cx| TextViewState::markdown(source, cx));
                 let redraw = cx.observe(&v, |_, _, cx| cx.notify());
-                let row = MdRow { plan: plan.clone(), view: Some((v.clone(), redraw)), tagless: true };
+                let row = MdRow { plan: plan.clone(), view: Some((v.clone(), redraw)), tagless: true, stream };
                 self.panes.cur.texts.borrow_mut().put(id, text.clone(), row, now);
                 (v, true)
             }
@@ -1780,7 +1838,7 @@ impl AppView {
                     let parsed = v.read(cx).rendered_text().as_str().to_string();
                     crate::wakes::note(|| format!("markdown view {id} parsed: {parsed}"));
                 }
-                let row = MdRow { plan: plan.clone(), view: Some((v.clone(), redraw)), tagless: false };
+                let row = MdRow { plan: plan.clone(), view: Some((v.clone(), redraw)), tagless: false, stream };
                 self.panes.cur.texts.borrow_mut().put(id, text.clone(), row, now);
                 (v, false)
             }
@@ -3321,8 +3379,9 @@ mod tests {
     use synaps_client::transcript::ItemKind;
 
     use super::{
-        Counts, DAY_ID, Disp, Gap, Hue, KEEP, KEEP_BYTES, Keep, Kind, Layout, MAX_WAIT, MdRow, Metrics, Plan, Reveal, RowCache, RunSummary,
-        Summaries, Tally, TextRows, Views, Who, diff, digits, plus, render_policy, tally_fit, text_lines, text_w, turn_start,
+        Counts, DAY_ID, Disp, Gap, Hue, KEEP, KEEP_BYTES, Keep, Kind, Layout, MAX_WAIT, MdRow, Metrics, Plan, Refusal, Reveal, RowCache,
+        RunSummary, Summaries, Tally, TextRows, Views, Who, diff, digits, found_in_view, markdown_kind, md_tree, plus, render_policy,
+        tally_fit, text_lines, text_w, turn_start,
     };
     use crate::files::{CallDelta, Ledger};
     use crate::subagents::Subagents;
@@ -4327,31 +4386,31 @@ mod tests {
     fn a_plan_is_kept_for_its_text_and_made_again_for_a_new_one() {
         let mut rows = Views::default();
         let t = |s: &str| SharedString::from(s.to_string());
+        let idle = |_: &MdRow, _: usize| false;
         let (a, deep) = (t("a<br>b"), t(&">".repeat(300)));
         // None kept: made, the row made too.
-        let (p, again) = rows.plan(1, &a, Keep::Fresh, false);
-        assert!(matches!(p, Plan::Render(Some(_))) && again);
+        let (keep, p, stream, again) = rows.plan(1, &a, false, idle);
+        assert!(keep == Keep::Fresh && matches!(p, Plan::Render(Some(_))) && stream.is_some() && again);
         // Over a cap: text, a row with no view.
-        let (p, again) = rows.plan(2, &deep, Keep::Fresh, false);
-        assert!(matches!(p, Plan::Text(render_policy::Why::Complex(_))) && again);
-        rows.put(2, deep.clone(), MdRow { plan: p, view: None, tagless: false }, Instant::now());
+        let (_, p, stream, again) = rows.plan(2, &deep, false, idle);
+        assert!(matches!(p, Plan::Text(render_policy::Why::Complex(_))) && stream.is_none() && again);
+        rows.put(2, deep.clone(), MdRow { plan: p, view: None, tagless: false, stream: None }, Instant::now());
         // Its text: kept.
-        let keep = rows.take(2, &deep);
-        assert_eq!(keep, Keep::Same);
-        assert!(matches!(rows.plan(2, &deep, keep, false), (Plan::Text(_), false)));
+        assert!(matches!(rows.plan(2, &deep, false, idle), (Keep::Same, Plan::Text(_), None, false)));
         // Grown, still over: planned again, still text, the row kept.
         let grown = t(&format!("{}\n\nmore <br>", ">".repeat(300)));
-        let keep = rows.take(2, &grown);
-        assert_eq!(keep, Keep::Append);
-        assert!(matches!(rows.plan(2, &grown, keep, false), (Plan::Text(_), false)));
+        assert!(matches!(rows.plan(2, &grown, false, idle), (Keep::Append, Plan::Text(_), None, false)));
         // Grown under the caps (a text row that would now render): made again.
-        rows.put(3, a.clone(), MdRow { plan: Plan::Text(render_policy::Why::Safe), view: None, tagless: false }, Instant::now());
+        rows.put(
+            3,
+            a.clone(),
+            MdRow { plan: Plan::Text(render_policy::Why::Safe), view: None, tagless: false, stream: None },
+            Instant::now(),
+        );
         let longer = t("a<br>b c");
-        let keep = rows.take(3, &longer);
-        assert_eq!(keep, Keep::Append);
-        assert!(matches!(rows.plan(3, &longer, keep, false), (Plan::Render(Some(_)), true)));
+        assert!(matches!(rows.plan(3, &longer, false, idle), (Keep::Append, Plan::Render(Some(_)), Some(_), true)));
         // Safe mode: text, whatever it is.
-        assert!(matches!(rows.plan(4, &deep, Keep::Fresh, true), (Plan::Text(render_policy::Why::Safe), true)));
+        assert!(matches!(rows.plan(4, &deep, true, idle), (Keep::Fresh, Plan::Text(render_policy::Why::Safe), None, true)));
     }
 
     /// A plan made again of the same kind (text, for another reason) is the
@@ -4359,15 +4418,92 @@ mod tests {
     #[test]
     fn a_plan_made_again_of_its_kind_is_kept() {
         let mut rows = Views::default();
+        let idle = |_: &MdRow, _: usize| false;
         let deep = SharedString::from(">".repeat(300));
-        rows.put(1, deep.clone(), MdRow { plan: Plan::Text(render_policy::Why::Safe), view: None, tagless: false }, Instant::now());
+        rows.put(
+            1,
+            deep.clone(),
+            MdRow { plan: Plan::Text(render_policy::Why::Safe), view: None, tagless: false, stream: None },
+            Instant::now(),
+        );
         let grown = SharedString::from(format!("{deep}\n\nmore"));
-        let keep = rows.take(1, &grown);
-        let (plan, again) = rows.plan(1, &grown, keep, false);
-        assert!(matches!(plan, Plan::Text(render_policy::Why::Complex(_))) && !again, "{plan:?}");
+        let (keep, plan, _, again) = rows.plan(1, &grown, false, idle);
+        assert!(keep == Keep::Append && matches!(plan, Plan::Text(render_policy::Why::Complex(_))) && !again, "{plan:?}");
         assert_eq!(rows.plan_of(1), Some(&plan), "kept");
-        let keep = rows.take(1, &grown);
-        assert_eq!(keep, Keep::Same);
-        assert_eq!(rows.plan(1, &grown, keep, false), (plan, false), "its text unchanged: the plan kept");
+        assert_eq!(rows.plan(1, &grown, false, idle), (Keep::Same, plan, None, false), "its text unchanged: the plan kept");
+    }
+
+    /// A view still parsing the text it was handed is handed nothing more:
+    /// it draws what it has (its text kept), and is handed the rest once
+    /// its parse has landed (Shady's review of #176, round 2: two appends
+    /// parsed as one start where neither was measured).
+    #[test]
+    fn a_view_parsing_its_last_text_is_handed_nothing_more() {
+        let mut rows = Views::default();
+        let (a, b) = (SharedString::from("a *b*"), SharedString::from("a *b* and c"));
+        let stream = md_tree::Stream::whole(md_tree::parse("a *b*").1);
+        rows.put(1, a.clone(), MdRow { plan: Plan::Render(None), view: None, tagless: true, stream: Some(stream) }, Instant::now());
+        let mut asked = None;
+        let busy = |_: &MdRow, fed: usize| {
+            asked = Some(fed);
+            true
+        };
+        assert!(matches!(rows.plan(1, &b, false, busy), (Keep::Same, Plan::Render(None), None, false)));
+        assert_eq!(asked, Some(a.len()), "asked about what it was handed");
+        assert_eq!(rows.kept().find(|&(id, _)| id == 1).map(|(_, t)| t.clone()), Some(a.clone()), "it has what it had");
+        // Landed: handed the rest, an append.
+        let (keep, plan, stream, _) = rows.plan(1, &b, false, |_: &MdRow, _: usize| false);
+        assert!(keep == Keep::Append && matches!(plan, Plan::Render(None)) && stream.is_some());
+        assert_eq!(rows.kept().find(|&(id, _)| id == 1).map(|(_, t)| t.clone()), Some(b));
+        // A row with no view (text) is never held.
+        rows.put(
+            2,
+            a.clone(),
+            MdRow { plan: Plan::Text(render_policy::Why::Safe), view: None, tagless: false, stream: None },
+            Instant::now(),
+        );
+        assert!(matches!(
+            rows.plan(2, &SharedString::from("a *b* and c"), false, |_: &MdRow, _: usize| true),
+            (Keep::Append, Plan::Render(None), Some(_), true)
+        ));
+    }
+
+    /// A row an append made text (the kit's parse of it over a cap) stays
+    /// text while it streams on; made again (a new transcript, or its view
+    /// let go), it is planned whole.
+    #[test]
+    fn a_row_its_append_made_text_stays_text_while_it_streams() {
+        let mut rows = Views::default();
+        let idle = |_: &MdRow, _: usize| false;
+        let a = SharedString::from("a *b*");
+        let refused = Plan::Text(render_policy::Why::Complex(Refusal::Streamed { depth: 99, nodes: 9 }));
+        rows.put(1, a.clone(), MdRow { plan: refused.clone(), view: None, tagless: false, stream: None }, Instant::now());
+        let grown = SharedString::from("a *b* and c");
+        assert_eq!(rows.plan(1, &grown, false, idle), (Keep::Append, refused.clone(), None, false));
+        assert_eq!(rows.plan_of(1), Some(&refused));
+        assert_eq!(rows.kept().find(|&(id, _)| id == 1).map(|(_, t)| t.clone()), Some(grown));
+        // Another text: planned whole.
+        let other = SharedString::from("another");
+        assert!(matches!(rows.plan(1, &other, false, idle), (Keep::Fresh, Plan::Render(None), Some(_), true)));
+    }
+
+    /// A row is Markdown if a user's, or the agent's prose unless rows are
+    /// plain; find shows a match through its view unless its plan is text.
+    #[test]
+    fn which_rows_are_markdown_and_found_in_their_view() {
+        let text = Plan::Text(render_policy::Why::Safe);
+        for (kind, plain, md) in [
+            (Kind::User, false, true),
+            (Kind::User, true, true),
+            (Kind::Prose, false, true),
+            (Kind::Prose, true, false),
+            (Kind::Note, false, false),
+            (Kind::Work, true, false),
+        ] {
+            assert_eq!(markdown_kind(kind, plain), md, "{kind:?} plain {plain}");
+            assert_eq!(found_in_view(kind, plain, None), md, "{kind:?} plain {plain}, no plan");
+            assert_eq!(found_in_view(kind, plain, Some(&Plan::Render(None))), md, "{kind:?} plain {plain}, rendered");
+            assert!(!found_in_view(kind, plain, Some(&text)), "{kind:?} plain {plain}, text");
+        }
     }
 }

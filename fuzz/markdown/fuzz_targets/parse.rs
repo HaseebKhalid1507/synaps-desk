@@ -37,7 +37,7 @@ fn check(text: &str) {
         }
     }
     let source = rw.as_ref().map_or(&*text, |r| r.text.as_str());
-    let Ok((_, tree)) = md_tree::check(source) else { return };
+    let Ok((tree, _)) = md_tree::check(source) else { return };
     assert!(tree.depth <= md_tree::TREE_DEPTH_MAX && tree.nodes <= md_tree::RENDER_NODES_MAX, "{tree:?}");
     let ext = Arc::new(MarkdownExtensions::default().raw_html(false));
     let blocks = editor_host::parse_markdown(source, ext);

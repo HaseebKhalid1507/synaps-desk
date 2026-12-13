@@ -99,6 +99,13 @@ cases.update({
   "shady176-cr-paragraphs-over-cap": "a\r\r" * 30000,
   "shady176-www-over-cap": "www.a.b " * 20000,
 })
+# Shady's review of #176, round 2 (P1-R2-1): whole, shallow; streamed, the
+# kit parses where the desk measured nothing. The first byte of each is
+# where the fuzz target cuts its stream (`parse.rs`).
+cases.update({
+  "shady176r2-defined-then-streamed": "[a*]: /u\n\n" + "\u24b6*\u200b " * 100 + "x" + " [a*]" * 100,
+  "shady176r2-unmade-fence": "`\n```x``\n" + one(80) + " `",
+})
 # The `raw-*` files (each shape at the tree's cap, no pre-pass) are written
 # by `render_policy::tests::write_the_raw_corpus`.
 os.makedirs(out, exist_ok=True)

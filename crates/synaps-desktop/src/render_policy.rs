@@ -120,15 +120,34 @@ impl Plan {
 /// the text or its rewrite: it parses a lone CR as the line ending it
 /// is, so the tree is the one measured.
 pub(crate) fn plan(text: &str, safe: bool) -> Plan {
+    plan_stream(text, safe, None).0
+}
+
+/// A view of the kit's that a row's Markdown was handed: its source, what
+/// it made of it ([`md_tree::Stream`]), and whether it was made tagless.
+pub(crate) struct Fed<'a> {
+    pub(crate) source: &'a str,
+    pub(crate) stream: &'a md_tree::Stream,
+    pub(crate) tagless: bool,
+}
+
+/// [`plan`], for a view that was handed a source (`fed`): if the new one
+/// extends it, the view appends it, and what is measured is each parse the
+/// kit makes of the append ([`md_tree::Stream::append`]). Otherwise it is
+/// planned whole. With what the view makes of the source when it is
+/// rendered.
+pub(crate) fn plan_stream(text: &str, safe: bool, fed: Option<Fed<'_>>) -> (Plan, Option<md_tree::Stream>) {
     if safe {
-        return Plan::Text(Why::Safe);
+        return (Plan::Text(Why::Safe), None);
     }
     let text = md_tree::normalize(text);
     let rw = md_prepass::rewrite(&text);
     let source = rw.as_ref().map_or(&*text, |r| r.text.as_str());
-    match md_tree::check(source) {
-        Ok(_) => Plan::Render(rw.map(Arc::new)),
-        Err(e) => Plan::Text(Why::Complex(e)),
+    // A tagless view handed a `<` is made again: handed it whole.
+    let fed = fed.filter(|f| !f.tagless || tagless(source)).map(|f| (f.source, f.stream));
+    match md_tree::Stream::hand(fed, source) {
+        Ok(s) => (Plan::Render(rw.map(Arc::new)), Some(s)),
+        Err(e) => (Plan::Text(Why::Complex(e)), None),
     }
 }
 
