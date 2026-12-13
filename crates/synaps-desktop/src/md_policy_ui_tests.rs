@@ -411,6 +411,60 @@ fn a_long_reply_streams_on_its_view_while_its_plan_is_made(cx: &mut TestAppConte
     assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(grown));
 }
 
+/// A plan landed for a text older than the row's catches the row up by
+/// itself (Shady's review of #176, round 4, P2-R4-1). Here the landed
+/// text's rewrite is what the view has (an unpaired `<details>` dropped):
+/// the view parses nothing and asks no frame, yet the text streamed in
+/// while it was made is planned and handed, with no frame but those the
+/// window asks for (motion off, no find).
+#[gpui_kit::test]
+fn a_landed_plan_older_than_its_row_catches_up_by_itself(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    settle(cx, w, 8);
+    let a = "word ".repeat(1000);
+    assert!(a.len() > render_policy::PLAN_SYNC_MAX);
+    let id = reply(cx, w, &view, &a);
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(a.clone()), "rendered");
+    // B's plan goes off the frame; C streams in while it is made, the
+    // pending frame drawn (each `grow` draws; nothing runs the job yet).
+    let b = format!("{a}<details>");
+    crate::wakes::start();
+    grow(cx, &view, id, &b);
+    let notes = crate::wakes::take();
+    assert!(notes.contains(&format!("markdown plan {id} off the frame, {} bytes", b.len())), "{notes:?}");
+    let c = format!("{b}VISIBLE TAIL");
+    grow(cx, &view, id, &c);
+    frame(cx, w);
+    assert_eq!(handed(cx, &view, id), Some(a.clone()), "its plan still made");
+    // B's plan lands: drawn with B, whose rewrite is the view's text.
+    cx.run_until_parked();
+    assert_eq!(handed(cx, &view, id), Some(b.clone()), "landed: drawn with the text it was made for");
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(a.clone()), "its rewrite: what the view has");
+    settle(cx, w, 8);
+    assert_eq!(handed(cx, &view, id), Some(c.clone()), "caught up");
+    let (source, shown) = drawn(cx, &view, id).expect("its view");
+    assert!(source.ends_with("VISIBLE TAIL") && shown.contains("VISIBLE TAIL"), "{:?}", &source[source.len() - 40..]);
+}
+
+/// A plan made off the UI thread holds its transcript's rows weakly: a
+/// pane let go while it is made is let go then, and the plan landing finds
+/// none.
+#[gpui_kit::test]
+fn a_plan_made_off_the_frame_holds_its_rows_weakly(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let text = "word ".repeat(1000);
+    let id = reply(cx, w, &view, &text);
+    crate::wakes::start();
+    grow(cx, &view, id, &format!("{text} more"));
+    let notes = crate::wakes::take();
+    assert!(notes.iter().any(|n| n.starts_with(&format!("markdown plan {id} off the frame"))), "{notes:?}");
+    let gone = view.update(cx, |v, _| std::rc::Rc::downgrade(&std::mem::take(&mut v.panes.cur.texts)));
+    assert!(gone.upgrade().is_none(), "let go while its plan is made");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
 /// A link in a reply answers the left button only: a refused one's line
 /// comes on a left click, never on a right or middle one.
 #[gpui_kit::test]

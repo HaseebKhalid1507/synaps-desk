@@ -241,8 +241,21 @@ pub(crate) const SMALLEST_STACK_KIB: usize = 512;
 /// parse) through the kit. Its pieces, how many rendered, the plans made
 /// off the UI thread; the UI thread's time a frame (the row's plan, and a
 /// job's landing) and each job's (µs): p50, p99, max.
+/// Whether the stream run's row is settled on its whole `text`, `last`
+/// its frame with it: kept as it was, nothing to plan, and its view
+/// handed what the plan draws (`has`, what it was handed), or text with
+/// no view.
+fn settled(last: &crate::turns::Drawn, text: &str, has: Option<&str>) -> bool {
+    last.keep == crate::turns::Keep::Same
+        && last.job.is_none()
+        && match &last.plan {
+            Plan::Render(_) => has == Some(last.plan.source(text)),
+            Plan::Text(why) => *why != Why::Pending && has.is_none(),
+        }
+}
+
 pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String> {
-    use crate::turns::{Keep, MdRow, Views};
+    use crate::turns::{MdRow, Views};
     let ext = Arc::new(extensions());
     let mut rows = Views::default();
     // What the view has: its source, what it made of it, and whether it
@@ -307,17 +320,8 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
         }
         fed = Some((source, stream, whole));
     }
-    // Settled: the whole text kept, nothing to plan, and its view handed
-    // it (or text, no view).
     let last = rows.plan(1, &SharedString::from(text.to_string()), false, idle);
-    let has = fed.as_ref().map(|f| f.0.as_str());
-    let settled = last.keep == Keep::Same
-        && last.job.is_none()
-        && match &last.plan {
-            Plan::Render(_) => has == Some(last.plan.source(text)),
-            Plan::Text(why) => *why != Why::Pending && has.is_none(),
-        };
-    if !settled {
+    if !settled(&last, text, fed.as_ref().map(|f| f.0.as_str())) {
         return Err(format!("the row never settled on the whole text: {:?}", last.plan));
     }
     let (u, o) = (

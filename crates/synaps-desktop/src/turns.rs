@@ -111,6 +111,11 @@ pub(crate) struct Drawn {
     pub(crate) text: SharedString,
     /// A plan to make off the UI thread ([`render_policy::Job`]).
     pub(crate) job: Option<render_policy::Job>,
+    /// Drawn with a plan landed for an older text than the row's: one
+    /// more frame catches it up. Nothing else need draw it again: a view
+    /// handed a text it has (a rewrite can drop what was added) parses
+    /// nothing, and asks no frame.
+    pub(crate) catch_up: bool,
 }
 
 impl Drawn {
@@ -361,7 +366,15 @@ impl Views {
             if !text.starts_with(job.text.as_str()) {
                 k.view.job = None;
             } else if job.landed.is_none() || k.view.stream.is_some() && busy(&k.view, k.view.plan.source(&k.text).len()) {
-                let d = Drawn { keep: Keep::Same, plan: k.view.plan.clone(), stream: None, again: false, text: k.text.clone(), job: None };
+                let d = Drawn {
+                    keep: Keep::Same,
+                    plan: k.view.plan.clone(),
+                    stream: None,
+                    again: false,
+                    text: k.text.clone(),
+                    job: None,
+                    catch_up: false,
+                };
                 self.took(id, None);
                 return d;
             } else if let Some(planned) = k.view.job.take().and_then(|j| j.landed) {
@@ -379,7 +392,7 @@ impl Views {
                 let plan = row.plan.clone();
                 self.took(id, (!held).then_some(text));
                 let keep = if held { Keep::Same } else { keep };
-                return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: None };
+                return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: None, catch_up: false };
             }
         }
         let was = kept.map(|k| (k.text.clone(), k.view.plan.clone(), k.view.stream.clone(), k.view.tagless));
@@ -392,8 +405,15 @@ impl Views {
             if let Some(k) = self.kept.get_mut(&id).filter(|k| keep != Keep::Fresh && k.view.stream.is_some()) {
                 // Its view, as it was.
                 k.view.job = Some(planning);
-                let d =
-                    Drawn { keep: Keep::Same, plan: k.view.plan.clone(), stream: None, again: false, text: k.text.clone(), job: Some(job) };
+                let d = Drawn {
+                    keep: Keep::Same,
+                    plan: k.view.plan.clone(),
+                    stream: None,
+                    again: false,
+                    text: k.text.clone(),
+                    job: Some(job),
+                    catch_up: false,
+                };
                 self.took(id, None);
                 return d;
             }
@@ -401,7 +421,7 @@ impl Views {
             let plan = Plan::Text(render_policy::Why::Pending);
             let row = MdRow { plan: plan.clone(), view: None, tagless: false, stream: None, job: Some(planning) };
             self.put(id, text.clone(), row, Instant::now());
-            return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: Some(job) };
+            return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: Some(job), catch_up: false };
         }
         let fed = was
             .as_ref()
@@ -416,7 +436,7 @@ impl Views {
             k.view.plan = plan.clone();
             k.view.stream = stream.clone();
         }
-        Drawn { keep, plan, stream, again, text: text.clone(), job: None }
+        Drawn { keep, plan, stream, again, text: text.clone(), job: None, catch_up: false }
     }
 
     /// Row `id` drawn with the plan landed for it: with the text it was
@@ -432,7 +452,7 @@ impl Views {
             k.view.plan = plan.clone();
             k.view.stream = stream.clone();
         }
-        Drawn { keep, plan, stream, again, text, job: None }
+        Drawn { keep, plan, stream, again, text, job: None, catch_up: false }
     }
 
     /// A plan made off the UI thread has landed for row `id`: kept if the
@@ -1877,7 +1897,7 @@ impl AppView {
         // has, not yet all committed.
         let busy = |row: &MdRow, fed: usize| row.view.as_ref().is_some_and(|(v, _)| v.read(cx).rendered_text().source().len() != fed);
         let drawn = self.panes.cur.texts.borrow_mut().plan(id, text, render_policy::safe::on(), busy);
-        let Drawn { keep, plan, stream, again, text, job } = drawn;
+        let Drawn { keep, plan, stream, again, text, job, catch_up: _ } = drawn;
         if let Some(job) = job {
             self.plan_off(job, cx);
         }
@@ -4746,11 +4766,12 @@ mod tests {
         assert_eq!(job.text, b);
         assert_eq!(job.fed.as_ref().map(|f| &f.0), Some(&a), "on what its view has");
         let d = rows.plan(1, &c, false, idle);
-        assert!(d.job.is_none() && d.keep == Keep::Same && d.text == a, "held: {d:?}");
+        assert!(d.job.is_none() && d.keep == Keep::Same && d.text == a && !d.catch_up, "held, its plan's landing a frame: {d:?}");
         assert!(rows.landed(1, job.seq, job.run()));
         let d = rows.plan(1, &c, false, idle);
         assert_eq!((d.keep, &d.text), (Keep::Append, &b), "the text it was made for");
         assert!(matches!(d.plan, Plan::Render(None)) && d.stream.is_some() && d.job.is_none(), "{d:?}");
+        assert!(d.catch_up, "the row's is newer: a frame to catch it up");
         rendered(&mut rows, 1, &b);
         let job = rows.plan(1, &c, false, idle).job.expect("the rest");
         assert_eq!((&job.text, job.fed.as_ref().map(|f| &f.0)), (&c, Some(&b)));
@@ -4817,10 +4838,11 @@ mod tests {
             true
         };
         let d = rows.plan(1, &b, false, busy);
-        assert_eq!((d.keep, &d.text, d.job.is_none()), (Keep::Same, &a, true), "held");
+        assert_eq!((d.keep, &d.text, d.job.is_none(), d.catch_up), (Keep::Same, &a, true, false), "held: its parse lands, a frame");
         assert_eq!(asked, Some(a.len()));
         let d = rows.plan(1, &b, false, |_: &MdRow, _: usize| false);
         assert_eq!((d.keep, &d.text), (Keep::Append, &b), "its parse landed: handed it");
+        assert!(!d.catch_up, "the row's own text");
     }
 
     /// A long row a cap made text, off the UI thread, stays text while it

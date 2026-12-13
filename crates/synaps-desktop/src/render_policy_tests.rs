@@ -1013,6 +1013,40 @@ fn the_stream_run_plans_as_the_transcript_does() {
     let over = format!("{first}{} x", ">".repeat(300));
     let line = stream_survival(&over, first.len()).expect("settled as text");
     assert_eq!((field(&line, "pieces"), field(&line, "rendered")), (2, 1), "{line}");
+    // Over a cap with its first piece, and streamed on: run to its end,
+    // text all the way (Shady's review of #176, round 4: a run stopped at
+    // the refused piece would not settle).
+    let early = ">".repeat(300) + " x\n\n" + &"word\n\n".repeat(600);
+    assert!(matches!(plan_stream(&early[..512], false, None).0, Plan::Text(Why::Complex(_))));
+    let line = stream_survival(&early, 512).expect("settled as text");
+    assert_eq!((field(&line, "pieces"), field(&line, "rendered")), (early.len().div_ceil(512), 0), "{line}");
+}
+
+/// The stream run's settle check holds each of its parts: the whole text
+/// kept as it was, nothing to plan, and its view handed what the plan
+/// draws, or text (its plan made) with no view.
+#[test]
+fn the_stream_runs_settle_check_holds_each_part() {
+    use crate::turns::{Drawn, Keep};
+    let text = "a *b*";
+    let d = |keep: Keep, plan: Plan, job: bool| Drawn {
+        keep,
+        plan,
+        stream: None,
+        again: false,
+        text: text.into(),
+        job: job.then(|| Job { id: 1, seq: 1, text: text.into(), safe: false, fed: None }),
+        catch_up: false,
+    };
+    let (render, safe) = (|| Plan::Render(None), || Plan::Text(Why::Safe));
+    assert!(settled(&d(Keep::Same, render(), false), text, Some(text)), "settled");
+    assert!(!settled(&d(Keep::Append, render(), false), text, Some(text)), "not kept as it was");
+    assert!(!settled(&d(Keep::Same, render(), true), text, Some(text)), "a plan to make");
+    assert!(!settled(&d(Keep::Same, render(), false), text, Some("a")), "its view not handed it");
+    assert!(!settled(&d(Keep::Same, render(), false), text, None), "no view");
+    assert!(settled(&d(Keep::Same, safe(), false), text, None), "text, no view");
+    assert!(!settled(&d(Keep::Same, Plan::Text(Why::Pending), false), text, None), "its plan still made");
+    assert!(!settled(&d(Keep::Same, safe(), false), text, Some(text)), "text, a view still held");
 }
 
 /// A run's times at a quantile: the nearest rank.
