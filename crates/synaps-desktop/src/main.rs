@@ -102,6 +102,7 @@ mod lease;
 mod live;
 mod lock;
 mod md_prepass;
+mod md_tree;
 #[cfg(all(test, feature = "measure"))]
 mod measure;
 mod mem;

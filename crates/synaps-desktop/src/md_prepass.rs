@@ -67,6 +67,9 @@ pub enum Refusal {
     /// Over [`RENDER_DEPTH_MAX`] ([`Assessment::depth`]) or [`NEST_MAX`]
     /// ([`Assessment::bound`]).
     Deep { depth: usize, bound: usize },
+    /// The parse's tree, measured (`md_tree::check`), over a cap: its
+    /// levels and nodes.
+    Tree { depth: usize, nodes: usize },
 }
 
 /// What [`assess`] counted.

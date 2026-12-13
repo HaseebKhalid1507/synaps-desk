@@ -66,6 +66,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # `http(s)` opens, its host in ASCII in the tooltip. Already in the tree
 # through GPUI, the same version.
 url = "2.5"
+# The parser the kit renders with, the vendored copy (`[patch.crates-io]`,
+# D14): a source is parsed and its tree measured before the kit converts it
+# (`src/md_tree.rs`). Already in the tree through the kit, the same version.
+markdown = "1.0.0"
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the
@@ -98,7 +102,3 @@ windows-sys = { version = "0.61", features = [
 gpui-pre = { version = "=0.3.15", features = ["test-support"] }
 # The disposer's test controls (`synaps_client::blocks::dispose`), tests only.
 synaps-client = { workspace = true, features = ["test-support"] }
-# The parser the kit renders with, the vendored copy (`[patch.crates-io]`):
-# the corpus through `to_mdast` with the desk's options, tests only
-# (`render_policy` tests).
-markdown = "1.0.0"

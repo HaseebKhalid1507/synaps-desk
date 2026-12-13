@@ -1,6 +1,7 @@
 import os, sys
 out = sys.argv[1]
-DEPTH_MAX, FRAME, NEST_MAX = 64, 4, 112
+# The pre-pass's caps (its early-out) and the tree's (md_tree.rs).
+DEPTH_MAX, FRAME, NEST_MAX, TREE_DEPTH_MAX = 64, 4, 112, 56
 at_cap = (DEPTH_MAX - FRAME - 1) // 2
 twice = DEPTH_MAX - 2
 def label(n): return "![" + "**" * n + "cat" + "**" * n + "](/image)"
@@ -50,9 +51,9 @@ cases = {
   "gh280-twice-cap": label(twice),
   "gh280-original-over-cap": "![" + "**" * 1000 + "x" + "**" * 1000 + "](y)",
   # Deep shapes at and over the caps.
-  "deep-quote-at-cap": ">" * (DEPTH_MAX - FRAME - 1) + " x",
+  "deep-quote-at-cap": ">" * (TREE_DEPTH_MAX - 3) + " x",
   "deep-quote-twice": ">" * (2 * DEPTH_MAX) + " x",
-  "deep-list-at-cap": "".join("  " * k + "- x\n" for k in range((DEPTH_MAX - FRAME) // 2 - 1)),
+  "deep-list-at-cap": "".join("  " * k + "- x\n" for k in range((TREE_DEPTH_MAX - 3) // 2)),
   "deep-list-twice": "".join("  " * k + "- x\n" for k in range(2 * DEPTH_MAX)),
   "deep-brackets-twice": "[" * (2 * DEPTH_MAX) + "x" + "](y)" * (2 * DEPTH_MAX),
   "deep-emphasis-at-cap": "*" * (DEPTH_MAX - FRAME - 1) + "x" + "*" * (DEPTH_MAX - FRAME - 1),
@@ -79,21 +80,27 @@ cases = {
   "images": "![a](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=) ![b](file:///etc/passwd) ![c](https://example.com/x.png) ![d](x.png)",
   "links": "[a](javascript:alert(1)) [b](file:///etc/passwd) [c](ms-msdt:x) [d](vscode://x) [e](mailto:a@b.c) [f](https://xn--80ak6aa92e.com) [g](#frag) <https://example.com>",
 }
-# The parse and tree with no pre-pass (`--raw` in the release-profile run;
-# `render_policy::tests::nest_max_shapes`): what the pre-pass lets reach the
-# parser at its deepest, NEST_MAX tree levels in all. Inline nesting alone
-# (the bound's cap: the model may count less), and containers as deep as the
-# model lets them be (it counts their levels as they are: a quote one, a
-# list item two) with emphasis inside.
-C = DEPTH_MAX - FRAME
-em = lambda k: "*" * k + "x" + "*" * k
+# The tree's cap (md_tree.rs), in its levels: one `*` a side a level.
+one = lambda n: "*a " * n + "x" + " a*" * n
 cases.update({
-  "raw-nest-max-emphasis": em(NEST_MAX),
-  "raw-nest-max-image-label": "![" + "**" * (NEST_MAX // 2) + "x" + "**" * (NEST_MAX // 2) + "](y)",
-  "raw-nest-max-brackets": "[" * NEST_MAX + "x" + "](y)" * NEST_MAX,
-  "raw-nest-max-quotes-emphasis": ">" * C + " " + em(NEST_MAX - C),
-  "raw-nest-max-list-emphasis": "".join("  " * k + "- x\n" for k in range(C // 2)) + "  " * (C // 2) + em(NEST_MAX - C),
+  "one-to-one-at-cap": one(TREE_DEPTH_MAX - 3),
+  "one-to-one-over-cap": one(TREE_DEPTH_MAX - 2),
 })
+# Shady's review of #176: what the pre-pass let through, deep.
+c, q = 15, 30
+indented = ["- " * c + "a"] + [" " * (2 * c) + (">" + " " * (2 * c + 1)) * (j - 1) + ">" + " -" * c + " a" for j in range(1, q + 1)]
+cases.update({
+  "shady176-cr-quotes-over-cap": "x\r" + ">" * 4000 + " y",
+  "shady176-dollar-meta-over-cap": "$$ $\n" + one(2000),
+  "shady176-fence-in-item-over-cap": "- a\n  ```\n" + one(2000),
+  "shady176-cr-fence-close-over-cap": "```\n```\r" + one(2000),
+  "shady176-indented-quotes-over-cap": "\n".join(indented),
+  "shady176-code-span-backslash-over-cap": "`\\` " + one(100) + " `",
+  "shady176-cr-paragraphs-over-cap": "a\r\r" * 30000,
+  "shady176-www-over-cap": "www.a.b " * 20000,
+})
+# The `raw-*` files (each shape at the tree's cap, no pre-pass) are written
+# by `render_policy::tests::write_the_raw_corpus`.
 os.makedirs(out, exist_ok=True)
 for k, v in cases.items():
     open(os.path.join(out, k + ".md"), "w", newline="").write(v)

@@ -38,6 +38,7 @@ use gpui_kit::*;
 use crate::app::AppView;
 use crate::images;
 use crate::md_prepass::{self, Refusal, Rewritten};
+use crate::md_tree;
 use crate::theme::{Metrics, Palette};
 
 /// A `data:` image's URI, at most, before anything of it is decoded.
@@ -112,15 +113,20 @@ impl Plan {
     }
 }
 
-/// How `text` is drawn: the allowlist applied, then the pre-pass on what
-/// the parser would be handed.
+/// How `text` is drawn: its lone CRs made line endings and the allowlist
+/// applied ([`md_tree::normalize`], [`md_prepass::rewrite`]), then the
+/// bound on what the parser would be handed ([`md_tree::check`]: the
+/// pre-pass as an early-out, then its tree measured). The kit is handed
+/// the text or its rewrite: it parses a lone CR as the line ending it
+/// is, so the tree is the one measured.
 pub(crate) fn plan(text: &str, safe: bool) -> Plan {
     if safe {
         return Plan::Text(Why::Safe);
     }
-    let rw = md_prepass::rewrite(text);
-    let source = rw.as_ref().map_or(text, |r| r.text.as_str());
-    match md_prepass::assess(source) {
+    let text = md_tree::normalize(text);
+    let rw = md_prepass::rewrite(&text);
+    let source = rw.as_ref().map_or(&*text, |r| r.text.as_str());
+    match md_tree::check(source) {
         Ok(_) => Plan::Render(rw.map(Arc::new)),
         Err(e) => Plan::Text(Why::Complex(e)),
     }
@@ -161,9 +167,9 @@ pub(crate) const SMALLEST_STACK_KIB: usize = 512;
 /// the desk's Markdown entry on `FILE`, on a thread of `KIB` (else
 /// [`SMALLEST_STACK_KIB`]), the release build's panic hook installed
 /// ([`safe`], its marker in `DIR`, else the desk's own). `--raw`: the
-/// parse and tree with no pre-pass (what the caps rest on). Prints
-/// `tree N` or `text WHY` and exits 0; an error is 2; a crash is the
-/// process's.
+/// parse and tree with no pre-pass and no bound (what the caps rest on).
+/// Prints `tree N` (`--raw`: `tree N depth D`, the tree's levels) or
+/// `text WHY` and exits 0; an error is 2; a crash is the process's.
 pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
     const USAGE: &str = "usage: synaps-desktop --md-survival [--state DIR] [--stack KIB] [--raw] FILE";
     let (mut state, mut stack, mut raw, mut file) = (None, SMALLEST_STACK_KIB, false, None);
@@ -204,10 +210,16 @@ pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
             return 2;
         }
     };
+    // `--raw`: the tree's levels too ([`md_tree::measure`]), what the caps
+    // are in.
+    let depth = raw.then(|| md_tree::measure(&text).depth);
     let parse = move || if raw { parse_raw(&text).map(Survived::Tree) } else { survive(&text, safe::on()) };
     let run = std::thread::Builder::new().name("md-survival".into()).stack_size(stack << 10).spawn(parse);
     match run.map(|t| t.join()) {
-        Ok(Ok(Ok(Survived::Tree(n)))) => println!("tree {n}"),
+        Ok(Ok(Ok(Survived::Tree(n)))) => match depth {
+            Some(d) => println!("tree {n} depth {d}"),
+            None => println!("tree {n}"),
+        },
         Ok(Ok(Ok(Survived::Text(why)))) => println!("text {why:?}"),
         Ok(Ok(Err(e))) => {
             println!("error {e}");
@@ -291,6 +303,24 @@ pub(crate) mod safe {
         set(false);
     }
 
+    /// A launch sentinel's file name's start, in the state directory: one a
+    /// running desk, `markdown-launch-PID`, locked while it runs and gone
+    /// once it has run clean ([`launch_in`], [`Launch::ran_clean`]).
+    pub(crate) const SENTINEL: &str = "markdown-launch";
+
+    /// A launch's sentinel, held.
+    pub(crate) struct Launch;
+
+    impl Launch {
+        /// It ran clean: its sentinel gone.
+        pub(crate) fn ran_clean(self) {}
+    }
+
+    /// At a launch, in `dir`: whether a launch died before it ran clean.
+    pub(crate) fn launch_in(_dir: &Path, _id: u32) -> (bool, Option<Launch>) {
+        (false, None)
+    }
+
     /// The marker written in `dir`: one line, where the panic was.
     pub(crate) fn mark(dir: &Path, at: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
@@ -299,7 +329,9 @@ pub(crate) mod safe {
     }
 
     /// A panic's file is the Markdown parser's (vendored or not) or the
-    /// kit's Markdown code.
+    /// kit's text code (its parse, tree, layout and document: a panic made
+    /// by content there loops as one in the parser does; a false one costs
+    /// a Render again).
     pub(crate) fn is_markdown(file: &str) -> bool {
         let f = file.replace('\\', "/");
         f.contains("vendor/markdown/src/")
