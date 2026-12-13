@@ -727,16 +727,14 @@ impl Files {
                 };
                 self.insert(s.call, call, store);
             }
+            // The history's times replace the live ones, never kept: a live
+            // event's time is its forwarding's.
             FileEvent::Again { call, step, place, at, since } => {
                 if let Some(c) = self.calls.get_mut(&call) {
                     c.step = step;
                     c.place = place;
-                    if c.at.is_none() {
-                        c.at = at;
-                    }
-                    if c.since.is_none() {
-                        c.since = since;
-                    }
+                    c.at = at;
+                    c.since = since;
                 }
             }
             FileEvent::Heard { call, what, n } => {

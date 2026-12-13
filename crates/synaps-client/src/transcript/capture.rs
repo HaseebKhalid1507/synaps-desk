@@ -236,9 +236,10 @@ pub struct FileCall {
     /// Its message's time, or the live event's (RFC 3339).
     pub at: Option<Arc<str>>,
     /// It ran no earlier than this (RFC 3339): the last time the history
-    /// stamped before its message, or its live `ToolUse`'s. The CLI stamps
-    /// a round's call and results together, after they ran, so `at` bounds
-    /// it only from above. `None`: unknown.
+    /// stamped before its message. The CLI stamps a round's call and
+    /// results together, after they ran, so `at` bounds it only from above.
+    /// `None`: unknown, as for every live call (a live event's time is its
+    /// forwarding's, which can follow the run).
     pub since: Option<Arc<str>>,
     /// The history's copy of a call heard live, with another input: it
     /// replaces that call's.
@@ -572,8 +573,9 @@ impl FileFold {
             LlmEvent::ToolUse { tool_name, tool_id, input } => {
                 let place = self.response.len() as u32;
                 let step = LIVE_STEP + self.live_step;
-                // It streams before it runs: its own time bounds it below.
-                self.call(tool_id, tool_name, input, step, place, (at.clone(), at), false, admit).into_iter().collect()
+                // Its time is when the session's actor forwarded it, which
+                // can follow the run: no bound below (its history's is).
+                self.call(tool_id, tool_name, input, step, place, (at, None), false, admit).into_iter().collect()
             }
             LlmEvent::ToolQueued { tool_id } => self.heard(tool_id, Heard::Queued).into_iter().collect(),
             LlmEvent::ToolStarted { tool_id } => self.heard(tool_id, Heard::Started).into_iter().collect(),
