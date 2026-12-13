@@ -54,6 +54,15 @@ pub const RENDER_DEPTH_MAX: usize = 64;
 /// delimiters: a `**` run nests half as deep): over it, refused unparsed.
 pub const NEST_MAX: usize = 112;
 
+/// The most the parser's emphasis resolver may walk ([`Assessment::walk`]):
+/// 2,000 delimiter runs in one block. Each closing run walks back over the
+/// runs before it in its block for an opener (markdown 1.0.0
+/// `attention::resolve`, no lower bound), so a block of n runs costs up
+/// to n² / 2 steps: a paragraph of close-only runs at the node cap
+/// (`a* ` × 24,999) is 312 million, about 0.6 s a parse (Shady's review
+/// of #176, round 3, P2-R3-1). At the cap, about 2 ms.
+pub const WALK_MAX: usize = 2_000 * 2_000;
+
 /// Why a source is shown as text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -64,6 +73,8 @@ pub enum Refusal {
     /// Over [`RENDER_DEPTH_MAX`] ([`Assessment::depth`]) or [`NEST_MAX`]
     /// ([`Assessment::bound`]).
     Deep { depth: usize, bound: usize },
+    /// Over [`WALK_MAX`] ([`Assessment::walk`]).
+    Walk(usize),
     /// The parse's tree, measured (`md_tree::check`), over a cap: its
     /// levels and nodes.
     Tree { depth: usize, nodes: usize },
@@ -83,6 +94,9 @@ pub struct Assessment {
     pub depth: usize,
     /// Its depth, an upper bound.
     pub bound: usize,
+    /// The emphasis resolver's walk, an upper bound: each block's
+    /// delimiter runs (of `*`, `_`, `~`), squared, summed.
+    pub walk: usize,
 }
 
 /// What is added to a block's nesting for the nodes round it: the root, a

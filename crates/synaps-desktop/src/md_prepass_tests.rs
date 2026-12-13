@@ -780,3 +780,33 @@ fn a_www_literal_counts_once() {
     assert_eq!(specials(b"wwww.a"), 0);
     assert_eq!(specials(b"www"), 0);
 }
+
+/// Shady's review of #176, round 3, P2-R3-1: a paragraph of close-only
+/// emphasis runs at the node cap passes every other cap, and its parse
+/// walks each run back to the first (312 million steps, about 0.6 s).
+#[test]
+fn close_only_runs_at_the_node_cap_are_refused_for_their_walk() {
+    let text = "a* ".repeat(24_999);
+    assert_eq!(count(text.as_bytes()).nodes, RENDER_NODES_MAX, "at the node cap");
+    assert_eq!(assess(&text), Err(Refusal::Walk(24_999 * 24_999)));
+}
+
+/// A block of 2,000 runs is at [`WALK_MAX`] and measured; one more is over.
+#[test]
+fn a_block_at_the_walk_cap_is_measured() {
+    assert_eq!(WALK_MAX, 2_000 * 2_000);
+    assert_eq!(ok(&"a* ".repeat(2_000)).walk, WALK_MAX);
+    assert_eq!(assess(&"a* ".repeat(2_001)), Err(Refusal::Walk(2_001 * 2_001)));
+}
+
+/// Runs are squared a block at a time: two paragraphs of 1,400 are
+/// measured; the same with no blank line between, one paragraph, is over.
+/// A run is counted once, whatever its length or marker.
+#[test]
+fn runs_are_squared_a_block_at_a_time() {
+    let half = "a* ".repeat(1_400);
+    assert_eq!(ok(&format!("{half}\n\n{half}")).walk, 2 * 1_400 * 1_400);
+    assert_eq!(assess(&format!("{half}\n{half}")), Err(Refusal::Walk(2_800 * 2_800)));
+    assert_eq!(ok("a** b_ c~~ d").walk, 9);
+    assert_eq!(ok("# a*\n- b* c*\n").walk, 1 + 4);
+}

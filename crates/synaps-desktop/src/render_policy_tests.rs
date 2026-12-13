@@ -939,3 +939,24 @@ fn a_text_with_a_lone_cr_is_appended_as_the_view_appends_it() {
         assert!(rendered[0] && rendered.contains(&false), "rendered, then text: {rendered:?}");
     }
 }
+
+/// An append whose last block starts off the text (past its end, or not
+/// on a character's boundary) is refused, not measured as nothing (Shady's
+/// review of #176, round 3, P3-R3-1).
+#[test]
+fn an_append_from_off_the_text_is_refused() {
+    let past = md_tree::Stream::whole(vec![md_tree::Block { start: 10, nodes: 1 }]);
+    assert!(matches!(past.append(1, "a b c"), Err(Refusal::Streamed { .. })), "past its end");
+    let inside = md_tree::Stream::whole(vec![md_tree::Block { start: 1, nodes: 1 }]);
+    assert!(matches!(inside.append(1, "é b c"), Err(Refusal::Streamed { .. })), "inside a character");
+}
+
+/// A streamed paragraph of close-only runs is refused once its walk is
+/// over the cap: the append's part is assessed (P2-R3-1).
+#[test]
+fn a_streamed_paragraph_of_close_only_runs_is_refused_for_its_walk() {
+    let old = "a* ".repeat(1_000);
+    let st = md_tree::Stream::whole(md_tree::parse(&old).1);
+    let new = "a* ".repeat(2_500);
+    assert_eq!(st.append(old.len(), &new), Err(Refusal::Walk(2_500 * 2_500)));
+}
