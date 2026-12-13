@@ -64,6 +64,12 @@ use crate::events::ExternalEvent;
 use crate::history::HistoryUpdate;
 use crate::protocol::*;
 
+/// File tools' payloads, captured before any preview cuts them, each
+/// admitted by the desk's ledger before it is copied (synaps-desk open files).
+pub mod capture;
+/// A `read`'s result as the history holds it, parsed strictly.
+pub mod reads;
+
 /// Bound on the tool input/result previews kept per tool row.
 const PREVIEW_MAX: usize = 4 * 1024;
 /// How much of a cut result's end a call keeps ([`ToolCall::tail`]).
