@@ -62,6 +62,10 @@ gpui-pre-platform = { version = "=0.3.15", features = ["test-support"], optional
 # the size they are drawn at. Already in the tree through GPUI, the same
 # version; these formats are a subset of the ones it brings.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Markdown links, parsed before one is opened (`src/render_policy.rs`): only
+# `http(s)` opens, its host in ASCII in the tooltip. Already in the tree
+# through GPUI, the same version.
+url = "2.5"
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the
@@ -94,3 +98,7 @@ windows-sys = { version = "0.61", features = [
 gpui-pre = { version = "=0.3.15", features = ["test-support"] }
 # The disposer's test controls (`synaps_client::blocks::dispose`), tests only.
 synaps-client = { workspace = true, features = ["test-support"] }
+# The parser the kit renders with, the vendored copy (`[patch.crates-io]`):
+# the corpus through `to_mdast` with the desk's options, tests only
+# (`render_policy` tests).
+markdown = "1.0.0"

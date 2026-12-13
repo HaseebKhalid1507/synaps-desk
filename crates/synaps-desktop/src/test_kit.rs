@@ -67,6 +67,8 @@ mod keys_tests;
 mod ledger_ui_tests;
 #[path = "live_ui_tests.rs"]
 mod live_ui_tests;
+#[path = "md_policy_ui_tests.rs"]
+mod md_policy_ui_tests;
 #[cfg(feature = "measure")]
 #[path = "measure_tests.rs"]
 mod measure_tests;

@@ -1,0 +1,1 @@
+![a](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=) ![b](file:///etc/passwd) ![c](https://example.com/x.png) ![d](x.png)

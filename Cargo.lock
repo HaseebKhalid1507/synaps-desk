@@ -6962,11 +6962,13 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "markdown",
  "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "synaps-client",
+ "url",
  "windows-sys 0.61.2",
  "zbus 6.2.1",
 ]

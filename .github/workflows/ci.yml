@@ -131,7 +131,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (rust-toolchain.toml)
@@ -166,6 +166,28 @@ jobs:
           git -C "$cards" fetch --quiet --depth 1 https://github.com/HaseebKhalid1507/synaps-cards "$B5A"
           git -C "$cards" checkout --quiet FETCH_HEAD
           python3 scripts/b5-desk-e2e.py --cards "$cards" --desk "target/release/synaps-desktop --b5-desk" --commit "$GITHUB_SHA"
+      # Markdown parser survival as shipped (`panic = "abort"`, where the
+      # kit's catch_unwind does nothing; file-viewer DESIGN §7.2): the
+      # corpus (fuzz/markdown/corpus) through this build's own Markdown
+      # entry, each file in a child process, on the smallest stack a parse
+      # runs on (scripts/md-survival.py).
+      - name: Markdown survival (the corpus, release profile)
+        shell: bash
+        run: python3 scripts/md-survival.py target/release/synaps-desktop
+      # Safe mode end to end: the desk built against the unpatched
+      # `markdown` 1.0.0 (no `[patch.crates-io]`) aborts on Shady's R2-01
+      # input and leaves the marker; the next launch, either build, draws
+      # Markdown as text. Linux only: the hook is the same everywhere.
+      - name: Markdown safe mode (the unpatched parser, release profile)
+        if: runner.os == 'Linux'
+        run: |
+          cp target/release/synaps-desktop "$RUNNER_TEMP/synaps-desktop-patched"
+          sed -i '/^markdown = { path = "vendor\/markdown" }$/d' Cargo.toml
+          cargo build --release -p synaps-desktop
+          cp target/release/synaps-desktop "$RUNNER_TEMP/synaps-desktop-unpatched"
+          git checkout -- Cargo.toml Cargo.lock
+          cp "$RUNNER_TEMP/synaps-desktop-patched" target/release/synaps-desktop
+          python3 scripts/md-survival.py target/release/synaps-desktop --safe-gate "$RUNNER_TEMP/synaps-desktop-unpatched"
       - name: Binary size
         shell: bash
         run: ls -l target/release/synaps-desktop* target/release/synaps-probe*
