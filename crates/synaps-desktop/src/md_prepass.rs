@@ -115,6 +115,9 @@ pub fn assess(text: &str) -> Result<Assessment, Refusal> {
     if a.depth > RENDER_DEPTH_MAX || a.bound > NEST_MAX {
         return Err(Refusal::Deep { depth: a.depth, bound: a.bound });
     }
+    if a.walk > WALK_MAX {
+        return Err(Refusal::Walk(a.walk));
+    }
     Ok(a)
 }
 
@@ -133,11 +136,13 @@ pub fn count(b: &[u8]) -> Assessment {
     // ends only at its closing fence). One in a container: for the model.
     let mut top: Option<(u8, usize)> = None;
     let mut nested: Option<(u8, usize)> = None;
-    let close = |block: &mut Option<(usize, bool)>, to: usize, inline: &mut (usize, usize)| {
+    let close = |block: &mut Option<(usize, bool)>, to: usize, inline: &mut (usize, usize), walk: &mut usize| {
         if let Some((s, code)) = block.take() {
             let bytes = &b[s..to];
             let model = if code { 0 } else { modelled(bytes) };
             *inline = max2(*inline, (model, bounded(bytes, defs)));
+            let n = runs(bytes);
+            *walk = walk.saturating_add(n.saturating_mul(n));
         }
     };
     let mut at = 0;
@@ -157,12 +162,12 @@ pub fn count(b: &[u8]) -> Assessment {
             && p.indent == 0
             && let Some(f) = fence(content).filter(|f| info_ok(content, *f))
         {
-            close(&mut block, at, &mut inline);
+            close(&mut block, at, &mut inline, &mut a.walk);
             top = Some(f);
         } else {
             let start = starts(line);
             if blank(line) || start.is_some() {
-                close(&mut block, at, &mut inline);
+                close(&mut block, at, &mut inline, &mut a.walk);
             }
             if let Some(f) = nested {
                 if closes(content, f) {
@@ -176,7 +181,7 @@ pub fn count(b: &[u8]) -> Assessment {
             }
             // A heading, a fence line: a block of one line.
             if matches!(start, Some(Start::Heading | Start::Fence)) {
-                close(&mut block, end, &mut inline);
+                close(&mut block, end, &mut inline, &mut a.walk);
             }
         }
         if end == b.len() {
@@ -184,7 +189,7 @@ pub fn count(b: &[u8]) -> Assessment {
         }
         at = end + 1;
     }
-    close(&mut block, b.len(), &mut inline);
+    close(&mut block, b.len(), &mut inline, &mut a.walk);
     a.nodes += specials(b);
     a.depth = containers + inline.0 + FRAME;
     a.bound = containers + inline.1 + FRAME;
@@ -343,6 +348,21 @@ fn specials(b: &[u8]) -> usize {
             b'w' if prev != b'w' && b[k..].starts_with(b"www.") => 2,
             _ => 0,
         };
+        prev = c;
+    }
+    n
+}
+
+/// A block's delimiter runs: each run of `*`, `_` or `~` once, whatever
+/// its length (the emphasis resolver's sequences, and more: escaped and
+/// code-span runs too).
+fn runs(b: &[u8]) -> usize {
+    let mut prev = 0u8;
+    let mut n = 0;
+    for &c in b {
+        if matches!(c, b'*' | b'_' | b'~') && c != prev {
+            n += 1;
+        }
         prev = c;
     }
     n

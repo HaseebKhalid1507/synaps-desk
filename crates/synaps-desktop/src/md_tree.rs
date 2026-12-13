@@ -83,8 +83,9 @@ pub fn normalize(text: &str) -> Cow<'_, str> {
             *c = b'\n';
         }
     }
-    // Only ASCII bytes changed: still UTF-8.
-    Cow::Owned(String::from_utf8(out).unwrap_or_default())
+    // Only ASCII bytes changed: still UTF-8 (else as written, which the
+    // parser reads alike: it takes a lone CR for a line ending too).
+    Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| text.to_owned()))
 }
 
 /// The tree the kit builds from `source`: parsed with [`options`], each
@@ -179,7 +180,7 @@ pub fn appends(old: &str, new: &str) -> bool {
 /// kept (one, once they agree). Each parse has the early-out first
 /// ([`md_prepass::assess`]): an append's is what the kit parses of it, so
 /// the UI thread scans and parses what the kit does, not the whole text.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stream {
     /// The view's document's blocks, in each state it may be in.
     states: Vec<Vec<Block>>,
@@ -211,7 +212,9 @@ impl Stream {
                 Some((last, kept)) => (kept, last.start),
                 None => (&blocks[..], fed),
             };
-            let part = source.get(from..).unwrap_or_default();
+            let Some(part) = source.get(from..) else {
+                return Err(Refusal::Streamed { depth: 0, nodes: 0 });
+            };
             md_prepass::assess(part).map_err(|r| match r {
                 Refusal::Deep { depth, bound } => Refusal::Streamed { depth: depth.max(bound), nodes: 0 },
                 Refusal::Nodes(nodes) => Refusal::Streamed { depth: 0, nodes },
