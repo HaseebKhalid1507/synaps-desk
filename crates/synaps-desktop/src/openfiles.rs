@@ -349,6 +349,12 @@ impl OpenFiles {
         self.looked.retain(|(l, _), _| sessions.get(&l.session).is_some_and(|s| s.lineage_gen == l.history_gen));
     }
 
+    /// Paths' versions found and kept (tests).
+    #[cfg(test)]
+    pub(crate) fn looked(&self) -> usize {
+        self.looked.len()
+    }
+
     /// Tabs holding a source (tests).
     #[cfg(test)]
     pub(crate) fn holds(&self) -> usize {

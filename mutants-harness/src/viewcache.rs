@@ -11,7 +11,12 @@
 //!   plain (being on screen is no exemption). Past that, refused: the tab
 //!   says so.
 //! - **Late jobs:** a version's preparation landing after it is no longer
-//!   held is dropped ([`ViewCache::ready`]), never brought back.
+//!   held is dropped ([`ViewCache::ready`]), never brought back; so are
+//!   tones made from a preparation it no longer has
+//!   ([`ViewCache::store_tones`]).
+//! - **Grammars:** views of at most [`LANGUAGES_HELD`] languages are kept
+//!   highlighted off screen ([`ViewCache::ready`]): a language's grammar
+//!   (megabytes, compiled as it parses) goes with its last view.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -22,6 +27,32 @@ use crate::wirefiles::SourceId;
 
 /// Per window: all open files' view state.
 pub(crate) const FILE_VIEW_STATE_BYTES: usize = 32 << 20;
+
+/// Languages whose views are kept highlighted off screen: past them, the
+/// least recently used off screen of another language is drawn plain, so
+/// its grammar can go ([`crate::filetext::Grammar`]).
+pub(crate) const LANGUAGES_HELD: usize = 3;
+
+/// A background job of a view's (one at a time, [`crate::work::Work`]):
+/// its preparation, or the tones of the rows around those on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FileJob {
+    Prepare(ViewKey),
+    Tones(ViewKey),
+}
+
+impl FileJob {
+    pub(crate) fn view(&self) -> ViewKey {
+        match self {
+            FileJob::Prepare(k) | FileJob::Tones(k) => *k,
+        }
+    }
+}
+
+/// Whether a window of rows holds every row on screen.
+pub(crate) fn covers(window: &Range<usize>, shown: &Range<usize>) -> bool {
+    window.start <= shown.start && shown.end <= window.end
+}
 
 /// A version as a tab draws it: its source, as lines or (`raw`) as the
 /// text the wire carried.
@@ -138,13 +169,15 @@ impl ViewCache {
                 .min_by_key(|(k, e)| (**k == keep, e.used))
                 .map(|(k, _)| *k);
             let Some(k) = light else { return false };
-            self.downgrade(k);
+            self.plain(k);
         }
         true
     }
 
-    /// `key` drawn plain from now on: its highlighting let go.
-    fn downgrade(&mut self, key: ViewKey) {
+    /// `key` drawn plain from now on (over the cap, no language, its job
+    /// refused, room made): its highlighting, its tones and any
+    /// reservation for them let go.
+    pub(crate) fn plain(&mut self, key: ViewKey) {
         let Some(e) = self.entries.get_mut(&key) else { return };
         let before = e.bytes;
         e.hl = Hl::Plain;
@@ -207,13 +240,6 @@ impl ViewCache {
         true
     }
 
-    /// `key` is drawn plain (over the cap, no language, its job refused).
-    pub(crate) fn plain(&mut self, key: ViewKey) {
-        if let Some(e) = self.entries.get_mut(&key) {
-            e.hl = Hl::Plain;
-        }
-    }
-
     /// `key`'s preparation landed: kept if `key` still is and there's
     /// room (else it's plain). `false`: dropped, `key` isn't held (a
     /// version let go of, or replaced, while its job ran).
@@ -240,47 +266,79 @@ impl ViewCache {
         let e = self.entries.get_mut(&key).expect("present");
         e.hl = Hl::Ready(Arc::new(p));
         e.bytes += bytes;
+        self.languages(key);
         true
     }
 
-    /// The tones of the rows around `shown` (`want`, at least `shown`):
-    /// the window held if it has them, else `make` highlights `want` and
-    /// it's held instead (room made). `None`: not highlighted.
-    pub(crate) fn tones(
+    /// Views highlighted in more than [`LANGUAGES_HELD`] languages: the
+    /// least recently used off screen of a language not `keep`'s drawn
+    /// plain, until they aren't (or all of them are on screen).
+    fn languages(&mut self, keep: ViewKey) {
+        let lang = |e: &Entry| match &e.hl {
+            Hl::Ready(p) => p.language().map(str::to_string),
+            _ => None,
+        };
+        let mine = self.entries.get(&keep).and_then(lang);
+        loop {
+            let held: HashSet<String> = self.entries.values().filter_map(lang).collect();
+            if held.len() <= LANGUAGES_HELD {
+                return;
+            }
+            let other = self
+                .entries
+                .iter()
+                .filter(|(k, e)| !self.shown.contains(k) && lang(e).is_some_and(|l| Some(&l) != mine.as_ref()))
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| *k);
+            let Some(k) = other else { return };
+            self.plain(k);
+        }
+    }
+
+    /// `key`'s tones: the rows of its window and theirs.
+    pub(crate) fn window(&self, key: ViewKey) -> Option<(Range<usize>, Tones)> {
+        self.entries.get(&key)?.window.clone()
+    }
+
+    /// `key`'s preparation, if it's highlighted (what a tones job makes
+    /// its tones from).
+    pub(crate) fn prepared(&self, key: ViewKey) -> Option<Arc<Prepared>> {
+        match &self.entries.get(&key)?.hl {
+            Hl::Ready(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    /// The tones of rows `want` made from `p` (a job's) landed: `key`'s
+    /// window from now on, if `key` is still highlighted from `p` and
+    /// there's room (its old window's first; then room made, this view
+    /// downgraded last). `false`: dropped (a late job's), or refused, the
+    /// view plain from now on (so no job asks again).
+    pub(crate) fn store_tones(
         &mut self,
         key: ViewKey,
-        shown: Range<usize>,
+        p: &Arc<Prepared>,
         want: Range<usize>,
-        make: impl FnOnce(&Prepared, Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>>,
-    ) -> Option<(Range<usize>, Tones)> {
-        let e = self.entries.get(&key)?;
-        let Hl::Ready(p) = &e.hl else { return None };
-        if let Some((r, t)) = &e.window
-            && r.start <= shown.start
-            && shown.end <= r.end
-        {
-            return Some((r.clone(), t.clone()));
+        tones: Vec<Vec<(Range<usize>, Tone)>>,
+    ) -> bool {
+        let Some(e) = self.entries.get_mut(&key) else { return false };
+        if !matches!(&e.hl, Hl::Ready(q) if Arc::ptr_eq(q, p)) {
+            return false;
         }
-        let p = p.clone();
-        let old = e.window.as_ref().map_or(0, |(_, t)| tones_bytes(t));
-        let tones = make(&p, want.clone());
-        let bytes = tones_bytes(&tones);
-        // The old window goes first: its room is the new one's.
-        let e = self.entries.get_mut(&key).expect("present");
-        e.window = None;
+        let old = e.window.take().map_or(0, |(_, t)| tones_bytes(&t));
         e.bytes -= old;
         self.held -= old;
-        // Room made by downgrading this one too: plain now, no window.
+        let bytes = tones_bytes(&tones);
         if !self.make_room(bytes, key) || !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Ready(_))) {
             self.refused += 1;
-            return None;
+            self.plain(key);
+            return false;
         }
         self.charge(bytes);
-        let tones: Tones = Arc::new(tones);
-        let e = self.entries.get_mut(&key)?;
-        e.window = Some((want.clone(), tones.clone()));
+        let e = self.entries.get_mut(&key).expect("present");
+        e.window = Some((want, Arc::new(tones)));
         e.bytes += bytes;
-        Some((want, tones))
+        true
     }
 
     /// Views whose source is gone (`keep` says no) let go.

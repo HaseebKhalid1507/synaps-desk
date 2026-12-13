@@ -18,6 +18,7 @@
 //!   copied with Ctrl/Cmd+C or the caption's Copy.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,7 +32,7 @@ use crate::fonts::{self, TextPx as _};
 use crate::openfiles::{Look, Now};
 use crate::tabs::{FileMode, FileTab, Kind};
 use crate::theme::{Metrics, Palette};
-use crate::viewcache::{Hl, Tones, ViewKey};
+use crate::viewcache::{self, FileJob, Hl, Tones, ViewKey};
 use crate::wirefiles::{self, Attempt, Content, Held, PathKey};
 
 /// What a tab whose lineage was replaced says (§3.6), with its time.
@@ -47,10 +48,12 @@ pub(crate) const EMPTY: &str = "an empty file";
 #[derive(Default)]
 pub(crate) struct FileViews {
     scroll: HashMap<u64, UniformListScrollHandle>,
-    /// The job running: its view, and what stops it.
-    running: Option<(ViewKey, Arc<AtomicBool>)>,
-    /// Each queued job's path (its language).
+    /// The job running, and what stops it (a preparation's).
+    running: Option<(FileJob, Arc<AtomicBool>)>,
+    /// Each queued preparation's path (its language).
     paths: HashMap<ViewKey, Arc<str>>,
+    /// Each queued tones job's rows: the latest asked for.
+    want: HashMap<ViewKey, Range<usize>>,
     /// Views drawn this frame (kept first, §9.1).
     drawn: HashSet<ViewKey>,
     /// Jobs started (tests).
@@ -284,10 +287,15 @@ impl AppView {
         // Jobs for views let go of: dropped before they start, stopped if
         // running (a late one lands on nothing).
         let views = &of.views;
-        of.wire.work.cancel(|k| views.hl(*k).is_some());
+        let wanted = |j: &FileJob| match j {
+            FileJob::Prepare(k) => views.hl(*k).is_some(),
+            FileJob::Tones(k) => views.prepared(*k).is_some(),
+        };
+        of.wire.work.cancel(wanted);
         fv.paths.retain(|k, _| views.hl(*k).is_some());
-        if let Some((k, stop)) = &fv.running
-            && views.hl(*k).is_none()
+        fv.want.retain(|k, _| views.prepared(*k).is_some());
+        if let Some((j, stop)) = &fv.running
+            && !wanted(j)
         {
             stop.store(true, Ordering::Relaxed);
         }
@@ -296,46 +304,69 @@ impl AppView {
     /// Start the next highlighting job, if none runs: its text borrowed
     /// from the ledger (charged, never evicted, until it lands), its
     /// scratch reserved from the work budget. One the budget refuses: its
-    /// view plain.
+    /// view plain. A preparation, or the tones of the rows around those on
+    /// screen: both off the UI thread.
     fn file_pump(&mut self, cx: &Context<Self>) {
         if self.file_views.running.is_some() {
             return;
         }
         let of = &mut self.model.open_files;
+        let fv = &mut self.file_views;
         while let Some(next) = of.wire.work.next() {
-            let (key, job) = match next {
-                Ok(k) => k,
-                Err(key) => {
-                    of.views.plain(key);
-                    self.file_views.paths.remove(&key);
+            let (job, budget) = match next {
+                Ok(j) => j,
+                Err(j) => {
+                    of.views.plain(j.view());
+                    fv.paths.remove(&j.view());
+                    fv.want.remove(&j.view());
                     continue;
                 }
             };
-            let path = self.file_views.paths.remove(&key).unwrap_or_default();
+            let key = job.view();
             let layout = of.views.held_layout(key);
-            let parts = layout.as_ref().and_then(|_| of.wire.store.borrow(key.source));
-            let (Some(layout), Some(parts)) = (layout, parts) else {
-                of.wire.work.done(&key, job);
-                of.views.plain(key);
+            let prepared = of.views.prepared(key);
+            let input = match job {
+                FileJob::Prepare(_) => fv.paths.remove(&key).map(Ok),
+                FileJob::Tones(_) => fv.want.remove(&key).zip(prepared).map(Err),
+            };
+            let parts = layout.as_ref().and(input.as_ref()).and_then(|_| of.wire.store.borrow(key.source));
+            let (Some(layout), Some(input), Some(parts)) = (layout, input, parts) else {
+                of.wire.work.done(&job, budget);
+                if let FileJob::Prepare(_) = job {
+                    of.views.plain(key);
+                }
                 continue;
             };
             let stop = Arc::new(AtomicBool::new(false));
-            self.file_views.running = Some((key, stop.clone()));
-            self.file_views.started += 1;
+            fv.running = Some((job, stop.clone()));
+            fv.started += 1;
             cx.spawn(async move |this, cx| {
-                let p = cx
+                let done = cx
                     .background_spawn(async move {
                         let text = parts.first().cloned().unwrap_or_default();
-                        let p = filetext::prepare(&path, &text, &layout, &|| stop.load(Ordering::Relaxed));
+                        let done = match input {
+                            Ok(path) => Ok(filetext::prepare(&path, &text, &layout, &|| stop.load(Ordering::Relaxed))),
+                            Err((want, p)) => {
+                                let tones = filetext::highlight(&p, &layout, &text, want.clone());
+                                Err((want, p, tones))
+                            }
+                        };
                         drop(parts);
-                        p
+                        done
                     })
                     .await;
                 let _ = this.update(cx, |v, cx| {
                     let of = &mut v.model.open_files;
                     of.wire.store.give_back(key.source);
-                    of.wire.work.done(&key, job);
-                    of.views.ready(key, p);
+                    of.wire.work.done(&job, budget);
+                    match done {
+                        Ok(p) => {
+                            of.views.ready(key, p);
+                        }
+                        Err((want, p, tones)) => {
+                            of.views.store_tones(key, &p, want, tones);
+                        }
+                    }
                     v.file_views.running = None;
                     v.file_pump(cx);
                     cx.notify();
@@ -539,7 +570,9 @@ impl AppView {
             if key.raw || layout.binary || text.len() > filetext::HL_MAX {
                 of.views.plain(key);
             } else if of.views.pend(key, filetext::Prepared::estimate(layout.lines(), layout.run_count())) {
-                of.wire.work.queue(key, filetext::prepare_scratch(text.len()));
+                // Its grammar compiled too if no view of its language holds it.
+                let compile = filetext::language(&f.raw, &text, &layout).is_some_and(|s| !filetext::grammar_held(&s.name));
+                of.wire.work.queue(FileJob::Prepare(key), filetext::prepare_scratch(layout.lines(), layout.run_count(), compile));
                 self.file_views.paths.insert(key, f.raw.clone());
                 self.file_pump(cx);
             }
@@ -547,9 +580,16 @@ impl AppView {
         // The rows on screen (from the scroll), and the tones around them.
         let top = (-f32::from(scroll.0.borrow().base_handle.offset().y) / row_h).max(0.) as usize;
         let shown = top.min(rows)..(top + (room.1 / row_h).ceil() as usize + 1).min(rows);
+        // Their tones: the window held; one around them made off the UI
+        // thread if it doesn't hold them all (meanwhile, what it holds).
         let of = &mut self.model.open_files;
-        let tones =
-            of.views.tones(key, shown.clone(), filetext::margin(shown, rows), |prep, want| filetext::highlight(prep, &layout, &text, want));
+        let tones = of.views.window(key);
+        if of.views.prepared(key).is_some() && !tones.as_ref().is_some_and(|(r, _)| viewcache::covers(r, &shown)) {
+            let want = filetext::margin(shown, rows);
+            of.wire.work.queue(FileJob::Tones(key), filetext::tones_scratch(want.len()));
+            self.file_views.want.insert(key, want);
+            self.file_pump(cx);
+        }
         if layout.binary {
             return mono(filetext::BINARY, m.meta, p.dim).px(px(16.)).py(px(8.)).into_any_element();
         }

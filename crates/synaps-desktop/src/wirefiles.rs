@@ -35,7 +35,7 @@ use synaps_client::transcript::capture::{
 use synaps_client::transcript::reads::{ReadLines, ReadView};
 
 use crate::shell;
-use crate::viewcache::ViewKey;
+use crate::viewcache::FileJob;
 use crate::work::Work;
 
 // ── the ledger's contracts ────────────────────────────────────────────
@@ -383,6 +383,12 @@ impl SourceStore {
             let Some(id) = self.victim(|s| !s.rows) else { return };
             self.evict(id);
         }
+    }
+
+    /// Its tabs, and those of them on screen (tests).
+    #[cfg(test)]
+    pub(crate) fn tabs_of(&self, id: SourceId) -> Option<(u32, u32)> {
+        self.sources.get(&id).map(|s| (s.tabs, s.shown))
     }
 
     /// A tab opened it (on screen or not).
@@ -1002,7 +1008,7 @@ impl Files {
     /// of it, each placed in the walk where its stamps allow. One not proved
     /// after a step comes before it (so it stops any replay through it),
     /// one not proved before it either comes after it too.
-    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, work: &mut Work<ViewKey>, theirs: &[Theirs]) -> FileView {
+    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, work: &mut Work<FileJob>, theirs: &[Theirs]) -> FileView {
         let mut keys: Vec<Arc<str>> = self.paths.get(key).cloned().unwrap_or_default();
         keys.sort_by_key(|k| self.calls.get(k).map(|c| (c.step, c.place)));
         let mut out = FileView::default();
@@ -1102,7 +1108,7 @@ impl Files {
         out: &mut FileView,
         base: &mut Option<usize>,
         store: &mut SourceStore,
-        work: &mut Work<ViewKey>,
+        work: &mut Work<FileJob>,
     ) {
         let changes = touches.iter().filter(|t| matches!(t, Touch::Change(..))).count();
         let reads = touches.iter().filter(|t| matches!(t, Touch::Read(..))).count();
@@ -1157,7 +1163,7 @@ impl Files {
         }
     }
 
-    fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore, work: &mut Work<ViewKey>) {
+    fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore, work: &mut Work<FileJob>) {
         match t {
             Touch::Read(k) => {
                 if let Some(v) = self.read_version(&k, out, store) {
@@ -1308,7 +1314,7 @@ impl Files {
         seed: &Version,
         edit: &Arc<str>,
         store: &mut SourceStore,
-        work: &mut Work<ViewKey>,
+        work: &mut Work<FileJob>,
     ) -> Option<Result<Version, ()>> {
         let Content::Kept(base) = seed.content else { return None };
         let c = &self.calls[edit];
@@ -1431,7 +1437,7 @@ pub(crate) struct Wire {
     pub(crate) store: SourceStore,
     /// The window's work budget: a projection's build copy, a view's
     /// highlighting ([`crate::work`]).
-    pub(crate) work: Work<ViewKey>,
+    pub(crate) work: Work<FileJob>,
     files: HashMap<(Arc<str>, Arc<str>), Files>,
 }
 

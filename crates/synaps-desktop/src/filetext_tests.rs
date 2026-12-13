@@ -351,3 +351,238 @@ fn a_parse_state_is_measured() {
     assert!(most > 0 && most as usize <= STATE_BYTES, "{most}");
     assert!(Prepared::estimate(l.lines(), 1) >= p.bytes());
 }
+
+#[test]
+fn a_count_is_grouped_in_thousands() {
+    let got: Vec<String> = [0, 7, 123, 1234, 123456, 1234567].into_iter().map(grouped).collect();
+    assert_eq!(got, ["0", "7", "123", "1,234", "123,456", "1,234,567"]);
+}
+
+/// A read's edges: a span of no lines is no run; one that stopped
+/// having shown none claims nothing after it; a row past a last gap is
+/// none; a total one line past the last read is that line, not read.
+#[test]
+fn a_reads_edges_are_what_it_says() {
+    let empty = Span { first: 5, count: 0, bytes: 0..0 };
+    let l = Layout::read("", &ReadLines { spans: vec![empty], total: Some(10), gap: None, stopped: false, cut: false });
+    assert_eq!(rows(&l, ""), [Row::Gap(Gap { first: 1, last: Some(10), why: GapWhy::NotRead })]);
+    assert_eq!(l.run_count(), 0);
+    for (stopped, cut) in [(true, false), (false, true)] {
+        let none = ReadLines { spans: Vec::new(), total: None, gap: None, stopped, cut };
+        assert_eq!(Layout::read("", &none).rows(), 0, "nothing shown: nothing claimed");
+    }
+    let (text, s) = numbered(1, &["a", "b"]);
+    let one_more = Layout::read(&text, &ReadLines { spans: vec![s], total: Some(3), gap: None, stopped: true, cut: false });
+    assert_eq!(rows(&one_more, &text)[2], Row::Gap(Gap { first: 3, last: Some(3), why: GapWhy::NotRead }));
+    assert_eq!((one_more.row(&text, 3), one_more.row(&text, 9)), (None, None), "past its last gap: none");
+    assert_eq!((one_more.run_count(), Layout::whole("a\nb").run_count(), Layout::whole("").run_count()), (1, 1, 0));
+}
+
+/// The rows of a read with its head and tail; `first` and `tail` lines.
+fn head_and_tail(head: &[&str], tail_first: u64, tail: &[&str], total: u64) -> (String, ReadLines) {
+    let (h_text, h) = numbered(1, head);
+    let (t_text, t) = numbered(tail_first, tail);
+    let text = format!("{h_text}\n... [lines {}-{} not shown] ...\n{t_text}", h.last() + 1, tail_first - 1);
+    let t = Span { bytes: text.len() - t_text.len()..text.len(), ..t };
+    let lines =
+        ReadLines { spans: vec![h, t], total: Some(total), gap: Some((head.len() as u64 + 1, tail_first - 1)), stopped: false, cut: false };
+    (text, lines)
+}
+
+/// What a layout holds is what [`Layout::bytes`] says (the heap's own
+/// count), and its estimate is never below it: the most segs a read
+/// makes (a range's head and tail, a gap before, between and after:
+/// five, in eight slots) and its index's offsets.
+#[test]
+fn a_layout_holds_what_it_says_and_its_estimate_is_never_below() {
+    crate::heap::mine();
+    let range = |first: u64, n: usize| {
+        let lines: Vec<String> = (0..n).map(|i| "x".repeat(i % 3)).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (text, s) = numbered(first, &refs);
+        (text, ReadLines { spans: vec![s], total: Some(first + n as u64 + 9), gap: None, stopped: true, cut: false })
+    };
+    let (tiny, five) = {
+        let (h_text, h) = numbered(3, &["a"]);
+        let (t_text, t) = numbered(6, &["b"]);
+        let text = format!("{h_text}\n... [lines 4-5 not shown] ...\n{t_text}");
+        let t = Span { bytes: text.len() - t_text.len()..text.len(), ..t };
+        (text, ReadLines { spans: vec![h, t], total: Some(9), gap: Some((4, 5)), stopped: false, cut: false })
+    };
+    let (big, long) = range(40, 5000);
+    let (ht, ht_lines) = head_and_tail(&["fn a() {"; 300], 900, &["}"; 300], 1500);
+    let nl = "\n".repeat(10_000);
+    let texts: [&str; 4] = ["", "a", "a\nb\n", &nl];
+    let reads = [
+        ("five segs", tiny.as_str(), Some(&five)),
+        ("a range", big.as_str(), Some(&long)),
+        ("head and tail", ht.as_str(), Some(&ht_lines)),
+    ];
+    for (name, text, lines) in reads.into_iter().chain(texts.iter().map(|t| ("whole", *t, None))) {
+        let before = crate::heap::here();
+        let l = match lines {
+            Some(r) => Layout::read(text, r),
+            None => Layout::whole(text),
+        };
+        let held = (crate::heap::here() - before) as usize;
+        assert_eq!(l.bytes(), std::mem::size_of::<Layout>() + held, "{name}");
+        assert!(Layout::estimate(text.len()) >= l.bytes(), "{name}: {} < {}", Layout::estimate(text.len()), l.bytes());
+    }
+    assert_eq!(Layout::read(&tiny, &five).rows(), 5, "the most segs a read makes");
+}
+
+/// A preparation keeps at most a state every [`every`] lines of each run
+/// and its first line's: its estimate, reached by runs a state's distance
+/// and a line long; what it holds is never above what it says.
+#[test]
+fn a_preparation_holds_at_most_its_estimate_and_reaches_it() {
+    crate::heap::mine();
+    // Go's grammar (no other test's: its regexes' caches this thread's
+    // alone), held warm: the same text prepared first (what parsing it
+    // compiles, compiled).
+    let warm = prepare("/w/a.go", &rust(2000), &Layout::whole(&rust(2000)), &|| false);
+    for n in [1, 256, 257, 3 * 256 + 1, 2000] {
+        let text = rust(n);
+        let l = Layout::whole(&text);
+        let _ = prepare("/w/a.go", &text, &l, &|| false);
+        let before = crate::heap::here();
+        let p = prepare("/w/a.go", &text, &l, &|| false);
+        let held = (crate::heap::here() - before) as usize;
+        assert!(p.bytes() >= std::mem::size_of::<Prepared>() + held, "{n}: {} < {held}", p.bytes());
+        assert!(Prepared::estimate(l.lines(), 1) >= p.bytes(), "{n}");
+        if n % 256 == 1 {
+            assert_eq!(Prepared::estimate(l.lines(), 1), p.bytes(), "{n}: reached");
+        }
+    }
+    // Two runs, each a state's distance and a line long: reached.
+    let (text, lines) = head_and_tail(&["let a = 1;"; 257], 1000, &["let b = 2;"; 257], 1300);
+    let l = Layout::read(&text, &lines);
+    let p = prepare("/w/a.rs", &text, &l, &|| false);
+    assert_eq!((l.run_count(), p.states()), (2, 4));
+    assert_eq!(Prepared::estimate(l.lines(), l.run_count()), p.bytes());
+    drop(warm);
+}
+
+/// A preparation's and a highlight's scratch (their work reservations):
+/// what they keep, the parse's own and, cold, the grammar's; the heap
+/// they rise to, measured, within it.
+#[test]
+fn a_preparation_stays_within_its_scratch() {
+    crate::heap::mine();
+    assert_eq!(prepare_scratch(1000, 2, false), PREP_FIXED + Prepared::estimate(1000, 2));
+    assert_eq!(prepare_scratch(1000, 2, true), prepare_scratch(1000, 2, false) + GRAMMAR_BYTES);
+    let row = std::mem::size_of::<Vec<(Range<usize>, Tone)>>() + LINE_DRAW_MAX * std::mem::size_of::<(Range<usize>, Tone)>();
+    assert_eq!((tones_scratch(0), tones_scratch(3)), (PREP_FIXED, PREP_FIXED + 3 * row));
+    // Languages no other test parses (their regexes' caches this
+    // thread's alone), each held warm while it's measured.
+    let samples = [
+        ("/w/a.md", "# T\n\nsome *text* `code` [l](u)\n```rust\nfn a() {}\n```\n> q\n"),
+        ("/w/a.java", "class A { String s = \"x\"; /* c */ }\n"),
+        ("/w/a.yaml", "a:\n  - b: [1, \"s\"] # c\n"),
+    ];
+    let mut most = (0, "");
+    for (path, src) in samples {
+        let warm = src.repeat(20);
+        let warm = prepare(path, &warm, &Layout::whole(&warm), &|| false);
+        for reps in [1, 100, 3000] {
+            let text = src.repeat(reps);
+            let l = Layout::whole(&text);
+            let (p, rose) = crate::heap::rise(|| prepare(path, &text, &l, &|| false));
+            let rose = rose as usize;
+            assert!(rose <= prepare_scratch(l.lines(), l.run_count(), false), "{path} ×{reps}: {rose}");
+            most = most.max((rose.saturating_sub(p.bytes()), path));
+            let rows = l.rows().min(450);
+            let (_, rose) = crate::heap::rise(|| highlight(&p, &l, &text, 0..rows));
+            assert!((rose as usize) <= tones_scratch(rows), "{path} ×{reps}: tones {rose}");
+        }
+        drop(warm);
+    }
+    eprintln!("PREP-SCRATCH the parse's own, at most {} B ({}); PREP_FIXED {PREP_FIXED}", most.0, most.1);
+}
+
+/// A language's grammar compiles as it parses, once, into its own set:
+/// held while a preparation of it is, gone with the last (measured: the
+/// first preparation's rise, within [`GRAMMAR_BYTES`]).
+#[test]
+fn a_grammar_is_compiled_once_and_goes_with_its_views() {
+    crate::heap::mine();
+    let text = "procedure A is begin null; end A; -- c\n".repeat(50);
+    let l = Layout::whole(&text);
+    assert!(!grammar_held("Ada"));
+    let (p, cold) = crate::heap::rise(|| prepare("/w/a.adb", &text, &l, &|| false));
+    assert_eq!(p.language(), Some("Ada"));
+    assert!(grammar_held("Ada"));
+    let (q, warm) = crate::heap::rise(|| prepare("/w/b.adb", &text, &l, &|| false));
+    eprintln!("GRAMMAR Ada: the first preparation rose {cold} B, the next {warm} B");
+    assert!(warm < cold && (cold as usize) <= GRAMMAR_BYTES + prepare_scratch(l.lines(), 1, false));
+    drop(p);
+    assert!(grammar_held("Ada"), "one still holds it");
+    drop(q);
+    assert!(!grammar_held("Ada"), "the last let go");
+}
+
+/// Tabs go to the next stop from the column they're at, whatever came
+/// before them (a control drawn as one char).
+#[test]
+fn a_tab_goes_to_the_next_stop() {
+    assert_eq!(styled("ab\tc", &[]).text, "ab  c");
+    assert_eq!(styled("a\t\tb", &[]).text, "a       b");
+    assert_eq!(styled("\u{1}\tx", &[]).text, "␁   x");
+    assert_eq!(styled("\u{202E}\tx", &[]).text, "⟮RLO⟯   x", "five chars: to column 8");
+}
+
+/// Every row's runs are of its line, in order, none empty, none touching
+/// one of its own tone; none past what's drawn.
+#[test]
+fn highlighted_runs_are_whole_and_in_order() {
+    let samples = [
+        ("/w/a.rs", rust(40)),
+        ("/w/a.py", "def f(x):\n    return f\"{x}\\n\"  # c\n@d\nclass A(B): pass\n".repeat(5)),
+        ("/w/a.json", "{\"a\": [1, 2.5e3, true, null, \"s\\\"\"]}\n".repeat(5)),
+        ("/w/a.rst", "Title\n=====\n\n*e* **b** ``c`` `l <u>`_\n".repeat(5)),
+        ("/w/a.html", "<a href=\"x\">t</a><script>var x = 1;</script>\n".repeat(5)),
+        ("/w/a.sh", "echo \"$x\" ${y:-z} # c\n".repeat(5)),
+    ];
+    let mut runs = 0;
+    for (path, text) in &samples {
+        let l = Layout::whole(text);
+        let p = prepare(path, text, &l, &|| false);
+        let h = highlight(&p, &l, text, 0..l.rows());
+        for (i, row) in h.iter().enumerate() {
+            let Some(Row::Line { text: line, .. }) = l.row(text, i) else { unreachable!() };
+            for (k, (r, t)) in row.iter().enumerate() {
+                assert!(r.start < r.end && r.end <= line.len(), "{path} row {i}: {r:?} of {}", line.len());
+                if let Some((prev, pt)) = k.checked_sub(1).map(|k| &row[k]) {
+                    assert!(prev.end <= r.start && !(prev.end == r.start && pt == t), "{path} row {i}: {prev:?} {r:?}");
+                }
+                runs += 1;
+            }
+        }
+    }
+    assert!(runs > 200, "{runs}");
+    // A line past what's drawn: its runs stop there.
+    let long = format!("let s = \"{}\";\n", "x".repeat(3 * LINE_DRAW_MAX));
+    let l = Layout::whole(&long);
+    let p = prepare("/w/a.rs", &long, &l, &|| false);
+    let h = highlight(&p, &l, &long, 0..1);
+    let drawn = long.char_indices().nth(LINE_DRAW_MAX).unwrap().0;
+    assert!(h[0].last().is_some_and(|(r, _)| r.end == drawn), "{:?}", h[0].last());
+}
+
+/// Each run of a read is highlighted from its own states: the tail's
+/// rows past its first state from the tail's, never the head's (an open
+/// comment there).
+#[test]
+fn each_run_is_highlighted_from_its_own_states() {
+    let head: Vec<&str> = std::iter::once("/*").chain(std::iter::repeat_n("still a comment", 599)).collect();
+    let (text, lines) = head_and_tail(&head, 1000, &["let a = 1;"; 600], 1599);
+    let l = Layout::read(&text, &lines);
+    let p = prepare("/w/a.rs", &text, &l, &|| false);
+    assert_eq!(l.run_count(), 2);
+    // The tail's row 300 (its second state's span): `let` a keyword.
+    let row = 600 + 1 + 300;
+    let h = highlight(&p, &l, &text, row..row + 1);
+    assert_eq!(h[0].first().map(|(r, t)| (r.clone(), *t)), Some((0..3, Tone::Keyword)));
+    let head_row = highlight(&p, &l, &text, 300..301);
+    assert_eq!(head_row[0].first().map(|(_, t)| *t), Some(Tone::Comment));
+}

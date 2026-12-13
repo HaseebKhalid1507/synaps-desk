@@ -1,9 +1,9 @@
 diff --git a/src/filetext.rs b/src/filetext.rs
 new file mode 100644
-index 0000000..539d092
+index 0000000..f84b346
 --- /dev/null
 +++ b/src/filetext.rs
-@@ -0,0 +1,617 @@
+@@ -0,0 +1,686 @@
 +//! A file version's text as a file tab draws it (DESIGN §7.1, view B).
 +//! No GPUI: what is drawn is decided here, and drawn by
 +//! [`crate::fileview`].
@@ -25,10 +25,16 @@ index 0000000..539d092
 +//!   [`HL_MAX`] is prepared off the UI thread ([`prepare`]): its parse
 +//!   states at most every max(256, lines ÷ [`HL_CHECKPOINTS`]) lines; the
 +//!   rows on screen ± [`HL_MARGIN`] are then highlighted from the nearest
-+//!   ([`highlight`]). Above [`HL_MAX`], plain.
++//!   ([`highlight`]), off the UI thread too. Above [`HL_MAX`], plain.
++//! - **Grammars** ([`Grammar`]): parsing compiles a language's regexes
++//!   into the set it parses with, and they stay there (measured: 0.4 MiB
++//!   for JSON, 16 MiB for Markdown, 42 MiB for TypeScript). Each language
++//!   parses with its own copy of the set, held by its preparations and let
++//!   go with the last, so what was compiled goes with the views it served.
 +
++use std::collections::HashMap;
 +use std::ops::Range;
-+use std::sync::LazyLock;
++use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 +
 +use synaps_client::transcript::reads::ReadLines;
 +use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
@@ -414,14 +420,61 @@ index 0000000..539d092
 +
 +// ── highlighting ──────────────────────────────────────────────────────
 +
-+/// The two-face syntaxes (with newlines), loaded once, off the UI thread
-+/// (the first [`prepare`] loads them).
-+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
++/// The two-face syntaxes (with newlines), to find a language by: loaded
++/// once (1 MiB), never parsed with (only its first-line patterns compile).
++static INDEX: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
++
++/// Each language's set while a preparation holds it ([`Grammar`]).
++static GRAMMARS: LazyLock<Mutex<HashMap<String, Weak<SyntaxSet>>>> = LazyLock::new(Default::default);
++
++/// The most a language's grammar compiles into its set as it parses
++/// (measured: TypeScript's 42 MiB the most of the languages tried,
++/// `a_grammar_is_compiled_once_and_goes_with_its_views`): what a
++/// preparation reserves when its language isn't held.
++pub(crate) const GRAMMAR_BYTES: usize = 48 << 20;
++
++/// The parse's own scratch beside the states it keeps (measured: 350 KiB
++/// at most, Markdown's; `a_preparation_stays_within_its_scratch`).
++pub(crate) const PREP_FIXED: usize = 1 << 20;
++
++/// A language to parse with: its own copy of the set (1 MiB, then what
++/// parsing compiles into it), shared by every preparation of the language
++/// and let go with the last.
++#[derive(Clone, Debug)]
++pub(crate) struct Grammar {
++    set: Arc<SyntaxSet>,
++    ix: usize,
++}
++
++impl Grammar {
++    /// Language `name`'s grammar: the set its preparations hold, else a
++    /// new one.
++    fn of(name: &str) -> Option<Self> {
++        let mut held = GRAMMARS.lock().unwrap_or_else(PoisonError::into_inner);
++        held.retain(|_, w| w.strong_count() > 0);
++        let set = held.get(name).and_then(Weak::upgrade).unwrap_or_else(|| {
++            let set = Arc::new(two_face::syntax::extra_newlines());
++            held.insert(name.to_string(), Arc::downgrade(&set));
++            set
++        });
++        let ix = set.syntaxes().iter().position(|s| s.name == name)?;
++        Some(Grammar { set, ix })
++    }
++
++    fn syntax(&self) -> &SyntaxReference {
++        &self.set.syntaxes()[self.ix]
++    }
++}
++
++/// Whether language `name`'s grammar is held (a preparation of it is).
++pub(crate) fn grammar_held(name: &str) -> bool {
++    GRAMMARS.lock().unwrap_or_else(PoisonError::into_inner).get(name).is_some_and(|w| w.strong_count() > 0)
++}
 +
 +/// The syntax for `path` (its extension, else its name), else for its
 +/// first line (a shebang, `<?xml`); `None`: plain text.
 +pub(crate) fn syntax_for(path: &str, first_line: &str) -> Option<&'static SyntaxReference> {
-+    let set = &*SYNTAXES;
++    let set = &*INDEX;
 +    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
 +    let ext = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty());
 +    ext.and_then(|e| set.find_syntax_by_extension(e))
@@ -441,7 +494,7 @@ index 0000000..539d092
 +/// every `every` lines of each run (a gap starts the parse over).
 +#[derive(Clone, Debug)]
 +pub(crate) struct Prepared {
-+    syntax: Option<&'static SyntaxReference>,
++    grammar: Option<Grammar>,
 +    every: usize,
 +    states: Vec<Vec<State>>,
 +}
@@ -452,8 +505,8 @@ index 0000000..539d092
 +
 +impl Prepared {
 +    /// Its language's name, if it has one.
-+    pub(crate) fn language(&self) -> Option<&'static str> {
-+        self.syntax.map(|s| s.name.as_str())
++    pub(crate) fn language(&self) -> Option<&str> {
++        self.grammar.as_ref().map(|g| g.syntax().name.as_str())
 +    }
 +
 +    /// Parse states kept.
@@ -466,16 +519,26 @@ index 0000000..539d092
 +        std::mem::size_of::<Self>() + self.states() * STATE_BYTES
 +    }
 +
-+    /// At most what preparing a layout's `lines` holds, before it runs.
++    /// What preparing `lines` lines in `runs` runs holds at most: a state
++    /// every [`every`] lines of each run, its first line's too (reached
++    /// when each run is a state's distance and a line long).
 +    pub(crate) fn estimate(lines: u64, runs: usize) -> usize {
-+        std::mem::size_of::<Self>() + (HL_CHECKPOINTS + runs + 1) * STATE_BYTES + lines.min(1) as usize
++        std::mem::size_of::<Self>() + (lines as usize / every(lines) + runs) * STATE_BYTES
 +    }
 +}
 +
-+/// The work a [`prepare`] of a `len`-byte text reserves (§9.1's parse
-+/// scratch: 16 × its source, at most).
-+pub(crate) fn prepare_scratch(len: usize) -> usize {
-+    16 * len
++/// The work a [`prepare`] of `lines` lines in `runs` runs reserves: what
++/// it keeps and the parse's scratch beside it, and (`compile`) what its
++/// language's grammar compiles if it isn't held.
++pub(crate) fn prepare_scratch(lines: u64, runs: usize, compile: bool) -> usize {
++    PREP_FIXED + Prepared::estimate(lines, runs) + if compile { GRAMMAR_BYTES } else { 0 }
++}
++
++/// The work a [`highlight`] of `rows` rows reserves: its tones (a run of
++/// at most every char drawn, [`LINE_DRAW_MAX`] a row) and the parse's
++/// scratch.
++pub(crate) fn tones_scratch(rows: usize) -> usize {
++    PREP_FIXED + rows * (std::mem::size_of::<Vec<(Range<usize>, Tone)>>() + LINE_DRAW_MAX * std::mem::size_of::<(Range<usize>, Tone)>())
 +}
 +
 +/// The distance between two parse states for `lines` lines.
@@ -483,25 +546,33 @@ index 0000000..539d092
 +    HL_EVERY_MIN.max(lines as usize / HL_CHECKPOINTS)
 +}
 +
++/// The language `text` (laid out as `layout`, named `path`) is
++/// highlighted in: by its path, else its first line; none above
++/// [`HL_MAX`] or binary.
++pub(crate) fn language(path: &str, text: &str, layout: &Layout) -> Option<&'static SyntaxReference> {
++    let first = layout.runs().next().map_or("", |r| r.line(text, 0));
++    (text.len() <= HL_MAX && !layout.binary).then(|| syntax_for(path, first)).flatten()
++}
++
 +/// Prepare `text` (laid out as `layout`, named `path`) for highlighting:
 +/// its syntax and its parse states. Off the UI thread; `stop` is asked
 +/// between lines (a version no longer wanted). Above [`HL_MAX`], or a
 +/// language not known: no syntax, plain.
 +pub(crate) fn prepare(path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -> bool) -> Prepared {
-+    let first = layout.runs().next().map_or("", |r| r.line(text, 0));
-+    let syntax = (text.len() <= HL_MAX && !layout.binary).then(|| syntax_for(path, first)).flatten();
 +    let every = every(layout.lines());
 +    let mut states = Vec::new();
-+    let Some(syntax) = syntax else { return Prepared { syntax: None, every, states } };
-+    let set = &*SYNTAXES;
++    let Some(grammar) = language(path, text, layout).and_then(|s| Grammar::of(&s.name)) else {
++        return Prepared { grammar: None, every, states };
++    };
++    let set = &*grammar.set;
 +    for r in layout.runs() {
-+        let mut s = State { parse: ParseState::new(syntax), scopes: ScopeStack::new() };
++        let mut s = State { parse: ParseState::new(grammar.syntax()), scopes: ScopeStack::new() };
 +        let mut kept = Vec::with_capacity(r.count as usize / every + 1);
 +        let mut line = String::new();
 +        for k in 0..r.count {
 +            if (k as usize).is_multiple_of(every) {
 +                if stop() {
-+                    return Prepared { syntax: None, every, states: Vec::new() };
++                    return Prepared { grammar: None, every, states: Vec::new() };
 +                }
 +                kept.push(s.clone());
 +            }
@@ -512,7 +583,7 @@ index 0000000..539d092
 +        }
 +        states.push(kept);
 +    }
-+    Prepared { syntax: Some(syntax), every, states }
++    Prepared { grammar: Some(grammar), every, states }
 +}
 +
 +/// One line through the parse: each run of it, with the scopes over it.
@@ -527,9 +598,8 @@ index 0000000..539d092
 +        let _ = s.scopes.apply(&op);
 +        at = i;
 +    }
-+    if line.len() > at {
-+        each(at..line.len(), &s.scopes);
-+    }
++    // The rest (at the newline, empty: nothing to say).
++    each(at..line.len(), &s.scopes);
 +}
 +
 +/// A scope's tone, or `None`: an enclosing scope decides.
@@ -572,10 +642,8 @@ index 0000000..539d092
 +/// [`Layout::row`] gives it), empty for a gap or a plain version.
 +pub(crate) fn highlight(p: &Prepared, layout: &Layout, text: &str, rows: Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>> {
 +    let mut out = vec![Vec::new(); rows.len()];
-+    if p.syntax.is_none() {
-+        return out;
-+    }
-+    let set = &*SYNTAXES;
++    let Some(grammar) = &p.grammar else { return out };
++    let set = &*grammar.set;
 +    let mut line = String::new();
 +    let mut ri = 0;
 +    for (seg, &start) in layout.segs.iter().zip(&layout.starts) {
@@ -594,9 +662,10 @@ index 0000000..539d092
 +            line.push('\n');
 +            let keep = k >= k0;
 +            let mut runs: Vec<(Range<usize>, Tone)> = Vec::new();
-+            let n = line.len() - 1;
++            // Up to what's drawn of it ([`LINE_DRAW_MAX`] chars).
++            let n = line[..line.len() - 1].char_indices().nth(LINE_DRAW_MAX).map_or(line.len() - 1, |(i, _)| i);
 +            step(&mut s, &line, set, |range, scopes| {
-+                if keep && range.start < n {
++                if range.start < n {
 +                    let t = tone(scopes);
 +                    let range = range.start..range.end.min(n);
 +                    match runs.last_mut() {
@@ -623,10 +692,10 @@ index 0000000..539d092
 +mod tests;
 diff --git a/src/openfiles.rs b/src/openfiles.rs
 new file mode 100644
-index 0000000..ac7bb96
+index 0000000..6f0e897
 --- /dev/null
 +++ b/src/openfiles.rs
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,367 @@
 +//! A window's open files (DESIGN §3, §6, §9): what the wire carried of
 +//! each attached session's files, fed as its transcript is, and what each
 +//! file tab shows of it. No GPUI ([`crate::fileview`] draws it).
@@ -978,6 +1047,12 @@ index 0000000..ac7bb96
 +        self.looked.retain(|(l, _), _| sessions.get(&l.session).is_some_and(|s| s.lineage_gen == l.history_gen));
 +    }
 +
++    /// Paths' versions found and kept (tests).
++    #[cfg(test)]
++    pub(crate) fn looked(&self) -> usize {
++        self.looked.len()
++    }
++
 +    /// Tabs holding a source (tests).
 +    #[cfg(test)]
 +    pub(crate) fn holds(&self) -> usize {
@@ -990,10 +1065,10 @@ index 0000000..ac7bb96
 +mod tests;
 diff --git a/src/viewcache.rs b/src/viewcache.rs
 new file mode 100644
-index 0000000..4d37602
+index 0000000..f4b0edd
 --- /dev/null
 +++ b/src/viewcache.rs
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,370 @@
 +//! Open files' view state (DESIGN §9.1): every file tab's line index,
 +//! parse states and highlighted rows in one budget per window,
 +//! [`FILE_VIEW_STATE_BYTES`], shared per version across panes (nine panes
@@ -1007,7 +1082,12 @@ index 0000000..4d37602
 +//!   plain (being on screen is no exemption). Past that, refused: the tab
 +//!   says so.
 +//! - **Late jobs:** a version's preparation landing after it is no longer
-+//!   held is dropped ([`ViewCache::ready`]), never brought back.
++//!   held is dropped ([`ViewCache::ready`]), never brought back; so are
++//!   tones made from a preparation it no longer has
++//!   ([`ViewCache::store_tones`]).
++//! - **Grammars:** views of at most [`LANGUAGES_HELD`] languages are kept
++//!   highlighted off screen ([`ViewCache::ready`]): a language's grammar
++//!   (megabytes, compiled as it parses) goes with its last view.
 +
 +use std::collections::{HashMap, HashSet};
 +use std::ops::Range;
@@ -1018,6 +1098,32 @@ index 0000000..4d37602
 +
 +/// Per window: all open files' view state.
 +pub(crate) const FILE_VIEW_STATE_BYTES: usize = 32 << 20;
++
++/// Languages whose views are kept highlighted off screen: past them, the
++/// least recently used off screen of another language is drawn plain, so
++/// its grammar can go ([`crate::filetext::Grammar`]).
++pub(crate) const LANGUAGES_HELD: usize = 3;
++
++/// A background job of a view's (one at a time, [`crate::work::Work`]):
++/// its preparation, or the tones of the rows around those on screen.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) enum FileJob {
++    Prepare(ViewKey),
++    Tones(ViewKey),
++}
++
++impl FileJob {
++    pub(crate) fn view(&self) -> ViewKey {
++        match self {
++            FileJob::Prepare(k) | FileJob::Tones(k) => *k,
++        }
++    }
++}
++
++/// Whether a window of rows holds every row on screen.
++pub(crate) fn covers(window: &Range<usize>, shown: &Range<usize>) -> bool {
++    window.start <= shown.start && shown.end <= window.end
++}
 +
 +/// A version as a tab draws it: its source, as lines or (`raw`) as the
 +/// text the wire carried.
@@ -1134,13 +1240,15 @@ index 0000000..4d37602
 +                .min_by_key(|(k, e)| (**k == keep, e.used))
 +                .map(|(k, _)| *k);
 +            let Some(k) = light else { return false };
-+            self.downgrade(k);
++            self.plain(k);
 +        }
 +        true
 +    }
 +
-+    /// `key` drawn plain from now on: its highlighting let go.
-+    fn downgrade(&mut self, key: ViewKey) {
++    /// `key` drawn plain from now on (over the cap, no language, its job
++    /// refused, room made): its highlighting, its tones and any
++    /// reservation for them let go.
++    pub(crate) fn plain(&mut self, key: ViewKey) {
 +        let Some(e) = self.entries.get_mut(&key) else { return };
 +        let before = e.bytes;
 +        e.hl = Hl::Plain;
@@ -1203,13 +1311,6 @@ index 0000000..4d37602
 +        true
 +    }
 +
-+    /// `key` is drawn plain (over the cap, no language, its job refused).
-+    pub(crate) fn plain(&mut self, key: ViewKey) {
-+        if let Some(e) = self.entries.get_mut(&key) {
-+            e.hl = Hl::Plain;
-+        }
-+    }
-+
 +    /// `key`'s preparation landed: kept if `key` still is and there's
 +    /// room (else it's plain). `false`: dropped, `key` isn't held (a
 +    /// version let go of, or replaced, while its job ran).
@@ -1236,47 +1337,79 @@ index 0000000..4d37602
 +        let e = self.entries.get_mut(&key).expect("present");
 +        e.hl = Hl::Ready(Arc::new(p));
 +        e.bytes += bytes;
++        self.languages(key);
 +        true
 +    }
 +
-+    /// The tones of the rows around `shown` (`want`, at least `shown`):
-+    /// the window held if it has them, else `make` highlights `want` and
-+    /// it's held instead (room made). `None`: not highlighted.
-+    pub(crate) fn tones(
++    /// Views highlighted in more than [`LANGUAGES_HELD`] languages: the
++    /// least recently used off screen of a language not `keep`'s drawn
++    /// plain, until they aren't (or all of them are on screen).
++    fn languages(&mut self, keep: ViewKey) {
++        let lang = |e: &Entry| match &e.hl {
++            Hl::Ready(p) => p.language().map(str::to_string),
++            _ => None,
++        };
++        let mine = self.entries.get(&keep).and_then(lang);
++        loop {
++            let held: HashSet<String> = self.entries.values().filter_map(lang).collect();
++            if held.len() <= LANGUAGES_HELD {
++                return;
++            }
++            let other = self
++                .entries
++                .iter()
++                .filter(|(k, e)| !self.shown.contains(k) && lang(e).is_some_and(|l| Some(&l) != mine.as_ref()))
++                .min_by_key(|(_, e)| e.used)
++                .map(|(k, _)| *k);
++            let Some(k) = other else { return };
++            self.plain(k);
++        }
++    }
++
++    /// `key`'s tones: the rows of its window and theirs.
++    pub(crate) fn window(&self, key: ViewKey) -> Option<(Range<usize>, Tones)> {
++        self.entries.get(&key)?.window.clone()
++    }
++
++    /// `key`'s preparation, if it's highlighted (what a tones job makes
++    /// its tones from).
++    pub(crate) fn prepared(&self, key: ViewKey) -> Option<Arc<Prepared>> {
++        match &self.entries.get(&key)?.hl {
++            Hl::Ready(p) => Some(p.clone()),
++            _ => None,
++        }
++    }
++
++    /// The tones of rows `want` made from `p` (a job's) landed: `key`'s
++    /// window from now on, if `key` is still highlighted from `p` and
++    /// there's room (its old window's first; then room made, this view
++    /// downgraded last). `false`: dropped (a late job's), or refused, the
++    /// view plain from now on (so no job asks again).
++    pub(crate) fn store_tones(
 +        &mut self,
 +        key: ViewKey,
-+        shown: Range<usize>,
++        p: &Arc<Prepared>,
 +        want: Range<usize>,
-+        make: impl FnOnce(&Prepared, Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>>,
-+    ) -> Option<(Range<usize>, Tones)> {
-+        let e = self.entries.get(&key)?;
-+        let Hl::Ready(p) = &e.hl else { return None };
-+        if let Some((r, t)) = &e.window
-+            && r.start <= shown.start
-+            && shown.end <= r.end
-+        {
-+            return Some((r.clone(), t.clone()));
++        tones: Vec<Vec<(Range<usize>, Tone)>>,
++    ) -> bool {
++        let Some(e) = self.entries.get_mut(&key) else { return false };
++        if !matches!(&e.hl, Hl::Ready(q) if Arc::ptr_eq(q, p)) {
++            return false;
 +        }
-+        let p = p.clone();
-+        let old = e.window.as_ref().map_or(0, |(_, t)| tones_bytes(t));
-+        let tones = make(&p, want.clone());
-+        let bytes = tones_bytes(&tones);
-+        // The old window goes first: its room is the new one's.
-+        let e = self.entries.get_mut(&key).expect("present");
-+        e.window = None;
++        let old = e.window.take().map_or(0, |(_, t)| tones_bytes(&t));
 +        e.bytes -= old;
 +        self.held -= old;
-+        // Room made by downgrading this one too: plain now, no window.
++        let bytes = tones_bytes(&tones);
 +        if !self.make_room(bytes, key) || !matches!(self.entries.get(&key).map(|e| &e.hl), Some(Hl::Ready(_))) {
 +            self.refused += 1;
-+            return None;
++            self.plain(key);
++            return false;
 +        }
 +        self.charge(bytes);
-+        let tones: Tones = Arc::new(tones);
-+        let e = self.entries.get_mut(&key)?;
-+        e.window = Some((want.clone(), tones.clone()));
++        let e = self.entries.get_mut(&key).expect("present");
++        e.window = Some((want, Arc::new(tones)));
 +        e.bytes += bytes;
-+        Some((want, tones))
++        true
 +    }
 +
 +    /// Views whose source is gone (`keep` says no) let go.
@@ -1307,14 +1440,14 @@ index 0000000..4d37602
 +#[path = "viewcache_tests.rs"]
 +mod tests;
 diff --git a/src/wirefiles.rs b/src/wirefiles.rs
-index dd455fc..57c566e 100644
+index dd455fc..e07e2b0 100644
 --- a/src/wirefiles.rs
 +++ b/src/wirefiles.rs
 @@ -35,6 +35,8 @@ use synaps_client::transcript::capture::{
  use synaps_client::transcript::reads::{ReadLines, ReadView};
  
  use crate::shell;
-+use crate::viewcache::ViewKey;
++use crate::viewcache::FileJob;
 +use crate::work::Work;
  
  // ── the ledger's contracts ────────────────────────────────────────────
@@ -1342,7 +1475,20 @@ index dd455fc..57c566e 100644
      pub(crate) fn peak(&self) -> usize {
          self.peak
      }
-@@ -652,16 +663,19 @@ impl Files {
+@@ -374,6 +385,12 @@ impl SourceStore {
+         }
+     }
+ 
++    /// Its tabs, and those of them on screen (tests).
++    #[cfg(test)]
++    pub(crate) fn tabs_of(&self, id: SourceId) -> Option<(u32, u32)> {
++        self.sources.get(&id).map(|s| (s.tabs, s.shown))
++    }
++
+     /// A tab opened it (on screen or not).
+     pub(crate) fn open(&mut self, id: SourceId, shown: bool) -> bool {
+         let Some(s) = self.sources.get_mut(&id) else { return false };
+@@ -652,16 +669,19 @@ impl Files {
      }
  
      /// Path keys held.
@@ -1362,7 +1508,7 @@ index dd455fc..57c566e 100644
      pub(crate) fn input(&self, call: &str) -> Option<Held> {
          self.calls.get(call).map(|c| c.input)
      }
-@@ -907,6 +921,7 @@ pub(crate) struct Version {
+@@ -907,6 +927,7 @@ pub(crate) struct Version {
  impl Version {
      /// Its id: kind, chain, spans, completeness, status and content. Any
      /// change is another version, even with the same bytes.
@@ -1370,16 +1516,16 @@ index dd455fc..57c566e 100644
      pub(crate) fn id(&self, store: &SourceStore) -> u64 {
          let mut h = DefaultHasher::new();
          (self.kind, &self.chain, self.completeness, &self.status, &self.confirmed).hash(&mut h);
-@@ -987,7 +1002,7 @@ impl Files {
+@@ -987,7 +1008,7 @@ impl Files {
      /// of it, each placed in the walk where its stamps allow. One not proved
      /// after a step comes before it (so it stops any replay through it),
      /// one not proved before it either comes after it too.
 -    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, theirs: &[Theirs]) -> FileView {
-+    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, work: &mut Work<ViewKey>, theirs: &[Theirs]) -> FileView {
++    fn view_key(&mut self, key: &PathKey, store: &mut SourceStore, work: &mut Work<FileJob>, theirs: &[Theirs]) -> FileView {
          let mut keys: Vec<Arc<str>> = self.paths.get(key).cloned().unwrap_or_default();
          keys.sort_by_key(|k| self.calls.get(k).map(|c| (c.step, c.place)));
          let mut out = FileView::default();
-@@ -1015,7 +1030,7 @@ impl Files {
+@@ -1015,7 +1036,7 @@ impl Files {
                      *placed = true;
                  }
              }
@@ -1388,7 +1534,7 @@ index dd455fc..57c566e 100644
              for t in theirs.iter().filter(|t| !t.ran.before(ran) && !ran.before(t.ran)) {
                  apply_theirs(&mut out, &mut base, t);
              }
-@@ -1081,12 +1096,19 @@ impl Files {
+@@ -1081,12 +1102,19 @@ impl Files {
      }
  
      /// One step's touches of a path.
@@ -1399,7 +1545,7 @@ index dd455fc..57c566e 100644
 +        out: &mut FileView,
 +        base: &mut Option<usize>,
 +        store: &mut SourceStore,
-+        work: &mut Work<ViewKey>,
++        work: &mut Work<FileJob>,
 +    ) {
          let changes = touches.iter().filter(|t| matches!(t, Touch::Change(..))).count();
          let reads = touches.iter().filter(|t| matches!(t, Touch::Read(..))).count();
@@ -1410,7 +1556,7 @@ index dd455fc..57c566e 100644
              }
              return;
          }
-@@ -1106,7 +1128,7 @@ impl Files {
+@@ -1106,7 +1134,7 @@ impl Files {
                  }
              }
              for t in sorted.into_iter().chain(touches) {
@@ -1419,16 +1565,16 @@ index dd455fc..57c566e 100644
              }
              return;
          }
-@@ -1135,7 +1157,7 @@ impl Files {
+@@ -1135,7 +1163,7 @@ impl Files {
          }
      }
  
 -    fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore) {
-+    fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore, work: &mut Work<ViewKey>) {
++    fn apply(&mut self, t: Touch, out: &mut FileView, base: &mut Option<usize>, store: &mut SourceStore, work: &mut Work<FileJob>) {
          match t {
              Touch::Read(k) => {
                  if let Some(v) = self.read_version(&k, out, store) {
-@@ -1155,7 +1177,7 @@ impl Files {
+@@ -1155,7 +1183,7 @@ impl Files {
                          out.versions.push(v);
                      }
                      Effect::Edit => {
@@ -1437,7 +1583,7 @@ index dd455fc..57c566e 100644
                          match projected {
                              Some(Ok(v)) => {
                                  stale_all(out, &Stale::Changed { by: Cause::Edit, at });
-@@ -1281,7 +1303,13 @@ impl Files {
+@@ -1281,7 +1309,13 @@ impl Files {
      ///
      /// It reads them leased ([`SourceStore::lease`]): charged, and never
      /// evicted to make room for it.
@@ -1447,12 +1593,12 @@ index dd455fc..57c566e 100644
 +        seed: &Version,
 +        edit: &Arc<str>,
 +        store: &mut SourceStore,
-+        work: &mut Work<ViewKey>,
++        work: &mut Work<FileJob>,
 +    ) -> Option<Result<Version, ()>> {
          let Content::Kept(base) = seed.content else { return None };
          let c = &self.calls[edit];
          let strings = c.input.id()?;
-@@ -1314,7 +1342,16 @@ impl Files {
+@@ -1314,7 +1348,16 @@ impl Files {
                      let Some(i) = once else { return Some(Err(())) };
                      let len = text.len() - old.len() + new.len();
                      let h = match store.admit(len, Prov::Projection) {
@@ -1470,13 +1616,13 @@ index dd455fc..57c566e 100644
                          Admission::Refuse(why) => Held::Refused(why, len),
                          Admission::Excerpt(_) => Held::Refused(Refused::OverMax, len),
                      };
-@@ -1392,11 +1429,15 @@ fn proved(touches: &[(Arc<str>, Evidence)]) -> Option<Vec<usize>> {
+@@ -1392,11 +1435,15 @@ fn proved(touches: &[(Arc<str>, Evidence)]) -> Option<Vec<usize>> {
  #[derive(Debug, Default)]
  pub(crate) struct Wire {
      pub(crate) store: SourceStore,
 +    /// The window's work budget: a projection's build copy, a view's
 +    /// highlighting ([`crate::work`]).
-+    pub(crate) work: Work<ViewKey>,
++    pub(crate) work: Work<FileJob>,
      files: HashMap<(Arc<str>, Arc<str>), Files>,
  }
  
@@ -1486,7 +1632,7 @@ index dd455fc..57c566e 100644
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub(crate) struct Pin {
      pub(crate) lineage: Lineage,
-@@ -1407,6 +1448,7 @@ pub(crate) struct Pin {
+@@ -1407,6 +1454,7 @@ pub(crate) struct Pin {
  }
  
  /// What a pinned version is now.
@@ -1494,7 +1640,7 @@ index dd455fc..57c566e 100644
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub(crate) enum PinState {
      Latest,
-@@ -1455,6 +1497,11 @@ impl Wire {
+@@ -1455,6 +1503,11 @@ impl Wire {
          f.attach(a, &mut self.store);
      }
  
@@ -1506,7 +1652,7 @@ index dd455fc..57c566e 100644
      /// A session closed: its rows let go.
      pub(crate) fn closed(&mut self, endpoint: &Arc<str>, session: &Arc<str>) {
          if let Some(f) = self.files.remove(&(endpoint.clone(), session.clone())) {
-@@ -1464,15 +1511,17 @@ impl Wire {
+@@ -1464,15 +1517,17 @@ impl Wire {
  
      /// A path's versions in a session (`raw` as spelled there), other
      /// sessions' changes on the same endpoint in its walk ([`Files::view_key`]).
@@ -1526,7 +1672,7 @@ index dd455fc..57c566e 100644
      }
  
      /// Other sessions on `lineage`'s endpoint changing `key` (a change, as
-@@ -1494,6 +1543,7 @@ impl Wire {
+@@ -1494,6 +1549,7 @@ impl Wire {
      }
  
      /// A tab opens a path at its newest version.
@@ -1534,7 +1680,7 @@ index dd455fc..57c566e 100644
      pub(crate) fn open(&mut self, lineage: &Lineage, raw: &str, shown: bool) -> Option<Pin> {
          let cwd = self.files.get(&lineage.session_key())?.cwd.clone();
          let key = PathKey::new(&cwd, raw);
-@@ -1506,6 +1556,7 @@ impl Wire {
+@@ -1506,6 +1562,7 @@ impl Wire {
          Some(Pin { lineage: lineage.clone(), key, chain: v.chain.clone(), source, shown })
      }
  
@@ -1542,7 +1688,7 @@ index dd455fc..57c566e 100644
      pub(crate) fn close_tab(&mut self, pin: &Pin) {
          if let Some(id) = pin.source {
              self.store.close(id, pin.shown);
-@@ -1514,6 +1565,7 @@ impl Wire {
+@@ -1514,6 +1571,7 @@ impl Wire {
  
      /// What a tab's version is now: no current-state claim once its
      /// lineage is replaced or closed, or its text let go of.

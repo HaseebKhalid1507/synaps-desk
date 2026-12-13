@@ -212,3 +212,78 @@ fn the_sessions_on_screen_are_the_ledgers_live_ones() {
     o.frame(&[], &HashSet::new());
     assert!(o.shown_sessions.is_empty());
 }
+
+fn kept(look: &Look) -> SourceId {
+    match look.version.as_ref().map(|v| v.content) {
+        Some(Content::Kept(id)) => id,
+        c => panic!("{c:?}"),
+    }
+}
+
+/// A tab's hold on what it shows follows it on and off screen, whether a
+/// draw (`look`) or a frame says so, and goes when it closes.
+#[test]
+fn a_tabs_hold_follows_it_on_and_off_screen() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    let t = tab(&o, "s", "/w/a");
+    let id = kept(&o.look(1, &t, true));
+    let tabs = |o: &OpenFiles| o.wire.store.tabs_of(id);
+    assert_eq!(tabs(&o), Some((1, 1)), "open, on screen");
+    o.look(1, &t, false);
+    assert_eq!(tabs(&o), Some((1, 0)), "drawn off screen");
+    o.look(1, &t, true);
+    assert_eq!(tabs(&o), Some((1, 1)));
+    o.frame(&[(1, false)], &HashSet::new());
+    assert_eq!(tabs(&o), Some((1, 0)), "a frame: off screen");
+    o.frame(&[(1, true)], &HashSet::new());
+    assert_eq!(tabs(&o), Some((1, 1)), "a frame: on screen");
+    o.frame(&[(1, true)], &HashSet::new());
+    assert_eq!(tabs(&o), Some((1, 1)), "the same: no change");
+    o.frame(&[], &HashSet::new());
+    assert_eq!(tabs(&o), Some((0, 0)), "closed");
+}
+
+/// A read whose result isn't recognized shows as it came (Raw): its tab
+/// holds that result as it would a version's text.
+#[test]
+fn an_unrecognized_results_tab_holds_it() {
+    let mut o = OpenFiles::default();
+    let read = [
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "read", "input": {"path": "/w/a"}}], "_synaps_at": at(1)}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "a hook rewrote this"}], "_synaps_at": at(1)}),
+    ];
+    o.attached(&attached("s", "c1", &read, &[]));
+    let look = o.look(1, &tab(&o, "s", "/w/a"), true);
+    let Some((_, Attempt::Unrecognized(Payload::Kept(id)))) = look.attempt else { panic!("{look:?}") };
+    assert_eq!((look.version, o.holds(), o.wire.store.tabs_of(id)), (None, 1, Some((1, 1))));
+}
+
+/// A path's versions are found again only when the wire changed, kept
+/// while their lineage is current, and found again after a session that
+/// changed them closes.
+#[test]
+fn versions_are_kept_while_their_lineage_is_current() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    let t = tab(&o, "s", "/w/a");
+    o.look(1, &t, true);
+    assert_eq!(o.looked(), 1);
+    o.frame(&[(1, true)], &HashSet::new());
+    assert_eq!(o.looked(), 1, "current: kept");
+    // Replaced (another conversation): its versions go.
+    o.attached(&attached("s", "c2", &write_call(2, "w2", "/w/b", "two\n"), &[]));
+    o.frame(&[(1, true)], &HashSet::new());
+    assert_eq!(o.looked(), 0, "replaced: let go");
+    // Another session's change on the same endpoint makes it stale; that
+    // session closing is a change on the wire: found again.
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    o.attached(&attached("u", "c9", &write_call(3, "w9", "/w/a", "nine\n"), &[]));
+    let t = tab(&o, "s", "/w/a");
+    let before = o.look(1, &t, true).version.unwrap().status;
+    assert_eq!(before, o.wire.view_key(&t.lineage, &t.key).newest().unwrap().status);
+    o.listed(&HashSet::from(["s"]), &HashSet::new());
+    let after = o.look(1, &t, true).version.unwrap().status;
+    assert_eq!(after, o.wire.view_key(&t.lineage, &t.key).newest().unwrap().status, "the wire's, found again");
+}

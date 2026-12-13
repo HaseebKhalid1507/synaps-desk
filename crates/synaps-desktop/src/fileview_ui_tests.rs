@@ -268,10 +268,12 @@ fn a_file_tab_is_highlighted_once_then_nothing_runs(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| {
             let of = &v.model.open_files;
             let ready = of.views.keys().iter().filter(|k| matches!(of.views.hl(**k), Some(crate::viewcache::Hl::Ready(_)))).count();
-            (v.file_views.started, ready, of.wire.work.held(), of.views.len())
+            let toned = of.views.keys().iter().filter(|k| of.views.window(**k).is_some()).count();
+            (v.file_views.started, ready + toned, of.wire.work.held(), of.views.len())
         })
     };
-    assert_eq!(state(cx), (1, 1, 0, 1), "one job, ready, nothing held after");
+    // Its preparation, then its rows' tones: two jobs off the UI thread.
+    assert_eq!(state(cx), (2, 2, 0, 1), "two jobs, ready and toned, nothing held after");
     // Tab switches: nothing again.
     back(cx, w, &view);
     view.update(cx, |v, cx| {
@@ -282,12 +284,12 @@ fn a_file_tab_is_highlighted_once_then_nothing_runs(cx: &mut TestAppContext) {
     cx.run_until_parked();
     settle(cx, w, 8);
     highlighted(cx, w, &view);
-    assert_eq!(state(cx), (1, 1, 0, 1), "the same view, no second job");
+    assert_eq!(state(cx), (2, 2, 0, 1), "the same view and tones, no other job");
     // Its source held while it's open; frames after (the demo's clocks
     // tick) start nothing.
     assert_eq!(view.read_with(cx, |v, _| v.model.open_files.holds()), 1);
     settle(cx, w, 8);
-    assert_eq!(state(cx), (1, 1, 0, 1), "frames start no job");
+    assert_eq!(state(cx), (2, 2, 0, 1), "frames start no job");
 }
 
 /// A file tab splits off to a new pane (the tab menu's Move to new pane),

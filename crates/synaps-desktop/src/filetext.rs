@@ -19,10 +19,16 @@
 //!   [`HL_MAX`] is prepared off the UI thread ([`prepare`]): its parse
 //!   states at most every max(256, lines ÷ [`HL_CHECKPOINTS`]) lines; the
 //!   rows on screen ± [`HL_MARGIN`] are then highlighted from the nearest
-//!   ([`highlight`]). Above [`HL_MAX`], plain.
+//!   ([`highlight`]), off the UI thread too. Above [`HL_MAX`], plain.
+//! - **Grammars** ([`Grammar`]): parsing compiles a language's regexes
+//!   into the set it parses with, and they stay there (measured: 0.4 MiB
+//!   for JSON, 16 MiB for Markdown, 42 MiB for TypeScript). Each language
+//!   parses with its own copy of the set, held by its preparations and let
+//!   go with the last, so what was compiled goes with the views it served.
 
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use synaps_client::transcript::reads::ReadLines;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
@@ -408,14 +414,61 @@ pub(crate) fn styled(line: &str, tones: &[(Range<usize>, Tone)]) -> Drawn {
 
 // ── highlighting ──────────────────────────────────────────────────────
 
-/// The two-face syntaxes (with newlines), loaded once, off the UI thread
-/// (the first [`prepare`] loads them).
-static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
+/// The two-face syntaxes (with newlines), to find a language by: loaded
+/// once (1 MiB), never parsed with (only its first-line patterns compile).
+static INDEX: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
+
+/// Each language's set while a preparation holds it ([`Grammar`]).
+static GRAMMARS: LazyLock<Mutex<HashMap<String, Weak<SyntaxSet>>>> = LazyLock::new(Default::default);
+
+/// The most a language's grammar compiles into its set as it parses
+/// (measured: TypeScript's 42 MiB the most of the languages tried,
+/// `a_grammar_is_compiled_once_and_goes_with_its_views`): what a
+/// preparation reserves when its language isn't held.
+pub(crate) const GRAMMAR_BYTES: usize = 48 << 20;
+
+/// The parse's own scratch beside the states it keeps (measured: 350 KiB
+/// at most, Markdown's; `a_preparation_stays_within_its_scratch`).
+pub(crate) const PREP_FIXED: usize = 1 << 20;
+
+/// A language to parse with: its own copy of the set (1 MiB, then what
+/// parsing compiles into it), shared by every preparation of the language
+/// and let go with the last.
+#[derive(Clone, Debug)]
+pub(crate) struct Grammar {
+    set: Arc<SyntaxSet>,
+    ix: usize,
+}
+
+impl Grammar {
+    /// Language `name`'s grammar: the set its preparations hold, else a
+    /// new one.
+    fn of(name: &str) -> Option<Self> {
+        let mut held = GRAMMARS.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|_, w| w.strong_count() > 0);
+        let set = held.get(name).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let set = Arc::new(two_face::syntax::extra_newlines());
+            held.insert(name.to_string(), Arc::downgrade(&set));
+            set
+        });
+        let ix = set.syntaxes().iter().position(|s| s.name == name)?;
+        Some(Grammar { set, ix })
+    }
+
+    fn syntax(&self) -> &SyntaxReference {
+        &self.set.syntaxes()[self.ix]
+    }
+}
+
+/// Whether language `name`'s grammar is held (a preparation of it is).
+pub(crate) fn grammar_held(name: &str) -> bool {
+    GRAMMARS.lock().unwrap_or_else(PoisonError::into_inner).get(name).is_some_and(|w| w.strong_count() > 0)
+}
 
 /// The syntax for `path` (its extension, else its name), else for its
 /// first line (a shebang, `<?xml`); `None`: plain text.
 pub(crate) fn syntax_for(path: &str, first_line: &str) -> Option<&'static SyntaxReference> {
-    let set = &*SYNTAXES;
+    let set = &*INDEX;
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty());
     ext.and_then(|e| set.find_syntax_by_extension(e))
@@ -435,7 +488,7 @@ struct State {
 /// every `every` lines of each run (a gap starts the parse over).
 #[derive(Clone, Debug)]
 pub(crate) struct Prepared {
-    syntax: Option<&'static SyntaxReference>,
+    grammar: Option<Grammar>,
     every: usize,
     states: Vec<Vec<State>>,
 }
@@ -446,8 +499,8 @@ pub(crate) const STATE_BYTES: usize = 2048;
 
 impl Prepared {
     /// Its language's name, if it has one.
-    pub(crate) fn language(&self) -> Option<&'static str> {
-        self.syntax.map(|s| s.name.as_str())
+    pub(crate) fn language(&self) -> Option<&str> {
+        self.grammar.as_ref().map(|g| g.syntax().name.as_str())
     }
 
     /// Parse states kept.
@@ -460,16 +513,26 @@ impl Prepared {
         std::mem::size_of::<Self>() + self.states() * STATE_BYTES
     }
 
-    /// At most what preparing a layout's `lines` holds, before it runs.
+    /// What preparing `lines` lines in `runs` runs holds at most: a state
+    /// every [`every`] lines of each run, its first line's too (reached
+    /// when each run is a state's distance and a line long).
     pub(crate) fn estimate(lines: u64, runs: usize) -> usize {
-        std::mem::size_of::<Self>() + (HL_CHECKPOINTS + runs + 1) * STATE_BYTES + lines.min(1) as usize
+        std::mem::size_of::<Self>() + (lines as usize / every(lines) + runs) * STATE_BYTES
     }
 }
 
-/// The work a [`prepare`] of a `len`-byte text reserves (§9.1's parse
-/// scratch: 16 × its source, at most).
-pub(crate) fn prepare_scratch(len: usize) -> usize {
-    16 * len
+/// The work a [`prepare`] of `lines` lines in `runs` runs reserves: what
+/// it keeps and the parse's scratch beside it, and (`compile`) what its
+/// language's grammar compiles if it isn't held.
+pub(crate) fn prepare_scratch(lines: u64, runs: usize, compile: bool) -> usize {
+    PREP_FIXED + Prepared::estimate(lines, runs) + if compile { GRAMMAR_BYTES } else { 0 }
+}
+
+/// The work a [`highlight`] of `rows` rows reserves: its tones (a run of
+/// at most every char drawn, [`LINE_DRAW_MAX`] a row) and the parse's
+/// scratch.
+pub(crate) fn tones_scratch(rows: usize) -> usize {
+    PREP_FIXED + rows * (std::mem::size_of::<Vec<(Range<usize>, Tone)>>() + LINE_DRAW_MAX * std::mem::size_of::<(Range<usize>, Tone)>())
 }
 
 /// The distance between two parse states for `lines` lines.
@@ -477,25 +540,33 @@ fn every(lines: u64) -> usize {
     HL_EVERY_MIN.max(lines as usize / HL_CHECKPOINTS)
 }
 
+/// The language `text` (laid out as `layout`, named `path`) is
+/// highlighted in: by its path, else its first line; none above
+/// [`HL_MAX`] or binary.
+pub(crate) fn language(path: &str, text: &str, layout: &Layout) -> Option<&'static SyntaxReference> {
+    let first = layout.runs().next().map_or("", |r| r.line(text, 0));
+    (text.len() <= HL_MAX && !layout.binary).then(|| syntax_for(path, first)).flatten()
+}
+
 /// Prepare `text` (laid out as `layout`, named `path`) for highlighting:
 /// its syntax and its parse states. Off the UI thread; `stop` is asked
 /// between lines (a version no longer wanted). Above [`HL_MAX`], or a
 /// language not known: no syntax, plain.
 pub(crate) fn prepare(path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -> bool) -> Prepared {
-    let first = layout.runs().next().map_or("", |r| r.line(text, 0));
-    let syntax = (text.len() <= HL_MAX && !layout.binary).then(|| syntax_for(path, first)).flatten();
     let every = every(layout.lines());
     let mut states = Vec::new();
-    let Some(syntax) = syntax else { return Prepared { syntax: None, every, states } };
-    let set = &*SYNTAXES;
+    let Some(grammar) = language(path, text, layout).and_then(|s| Grammar::of(&s.name)) else {
+        return Prepared { grammar: None, every, states };
+    };
+    let set = &*grammar.set;
     for r in layout.runs() {
-        let mut s = State { parse: ParseState::new(syntax), scopes: ScopeStack::new() };
+        let mut s = State { parse: ParseState::new(grammar.syntax()), scopes: ScopeStack::new() };
         let mut kept = Vec::with_capacity(r.count as usize / every + 1);
         let mut line = String::new();
         for k in 0..r.count {
             if (k as usize).is_multiple_of(every) {
                 if stop() {
-                    return Prepared { syntax: None, every, states: Vec::new() };
+                    return Prepared { grammar: None, every, states: Vec::new() };
                 }
                 kept.push(s.clone());
             }
@@ -506,7 +577,7 @@ pub(crate) fn prepare(path: &str, text: &str, layout: &Layout, stop: &dyn Fn() -
         }
         states.push(kept);
     }
-    Prepared { syntax: Some(syntax), every, states }
+    Prepared { grammar: Some(grammar), every, states }
 }
 
 /// One line through the parse: each run of it, with the scopes over it.
@@ -521,9 +592,8 @@ fn step(s: &mut State, line: &str, set: &SyntaxSet, mut each: impl FnMut(Range<u
         let _ = s.scopes.apply(&op);
         at = i;
     }
-    if line.len() > at {
-        each(at..line.len(), &s.scopes);
-    }
+    // The rest (at the newline, empty: nothing to say).
+    each(at..line.len(), &s.scopes);
 }
 
 /// A scope's tone, or `None`: an enclosing scope decides.
@@ -566,10 +636,8 @@ fn tone(scopes: &ScopeStack) -> Tone {
 /// [`Layout::row`] gives it), empty for a gap or a plain version.
 pub(crate) fn highlight(p: &Prepared, layout: &Layout, text: &str, rows: Range<usize>) -> Vec<Vec<(Range<usize>, Tone)>> {
     let mut out = vec![Vec::new(); rows.len()];
-    if p.syntax.is_none() {
-        return out;
-    }
-    let set = &*SYNTAXES;
+    let Some(grammar) = &p.grammar else { return out };
+    let set = &*grammar.set;
     let mut line = String::new();
     let mut ri = 0;
     for (seg, &start) in layout.segs.iter().zip(&layout.starts) {
@@ -588,9 +656,10 @@ pub(crate) fn highlight(p: &Prepared, layout: &Layout, text: &str, rows: Range<u
             line.push('\n');
             let keep = k >= k0;
             let mut runs: Vec<(Range<usize>, Tone)> = Vec::new();
-            let n = line.len() - 1;
+            // Up to what's drawn of it ([`LINE_DRAW_MAX`] chars).
+            let n = line[..line.len() - 1].char_indices().nth(LINE_DRAW_MAX).map_or(line.len() - 1, |(i, _)| i);
             step(&mut s, &line, set, |range, scopes| {
-                if keep && range.start < n {
+                if range.start < n {
                     let t = tone(scopes);
                     let range = range.start..range.end.min(n);
                     match runs.last_mut() {
