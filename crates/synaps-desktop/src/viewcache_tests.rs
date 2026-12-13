@@ -253,6 +253,9 @@ fn tones_hold_what_they_are_charged() {
     let text = rust(600);
     let l = Layout::whole(&text);
     let p = filetext::prepare("/w/a.pl", &text, &l, &|| false);
+    // The process's one-time tables (a scope's tone) made first: a test
+    // run alone (nextest) makes them here.
+    drop(filetext::highlight(&p, &l, &text, 0..600));
     for want in [0..0, 0..1, 0..240, 100..600] {
         let before = crate::heap::here();
         let tones = filetext::highlight(&p, &l, &text, want.clone());
