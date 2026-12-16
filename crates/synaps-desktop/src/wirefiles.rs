@@ -19,7 +19,6 @@
 //! - **Honest lines** ([`caption`], [`stale_line`], [`attempt_line`]):
 //!   none says "current" or "on disk". A hook can rewrite an input or a
 //!   result; what the CLI wrote is not proof of what ran.
-#![allow(dead_code, unused_variables, unused_imports, unused_mut, reason = "red: P1c's stubs")]
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -512,7 +511,10 @@ impl Held {
 
     /// Its whole text's length: an excerpt's, else `kept` (what it holds).
     pub(crate) fn whole_len(self, kept: usize) -> usize {
-        todo!()
+        match self {
+            Held::Excerpt(_, len) => len,
+            _ => kept,
+        }
     }
 }
 
@@ -831,7 +833,11 @@ impl Files {
                 }
                 // Its command, if it touched a file: what Changes shows of
                 // it, admitted as any payload is.
-                let input = Held::None;
+                let input = if paths.is_empty() {
+                    Held::None
+                } else {
+                    Held::of(capture::admitted(s.command, Prov::ShellCommand, &mut Admitter(store)), store, &self.lineage)
+                };
                 let id = s.call.split('#').next().unwrap_or(&s.call).into();
                 let call = Call {
                     op: Op::Shell(s.tool),
@@ -1057,7 +1063,17 @@ impl Version {
     /// Its whole text, if it has one kept: a complete write or projection,
     /// or a complete read (its one span's numbered lines).
     pub(crate) fn whole(&self) -> Option<Whole> {
-        None
+        let Content::Kept(source) = self.content else { return None };
+        if self.completeness != Completeness::Complete {
+            return None;
+        }
+        if self.kind != Kind::ReadSnapshot {
+            return Some(Whole { source, bytes: (0, self.len), numbered: false });
+        }
+        match self.lines.as_ref().map(|l| l.spans.as_slice()) {
+            Some([s]) => Some(Whole { source, bytes: (s.bytes.start, s.bytes.end), numbered: true }),
+            _ => None,
+        }
     }
 }
 
@@ -1073,7 +1089,7 @@ pub(crate) struct Whole {
 impl Whole {
     /// Its bytes' length.
     pub(crate) fn len(&self) -> usize {
-        todo!()
+        self.bytes.1 - self.bytes.0
     }
 }
 
@@ -1251,12 +1267,46 @@ impl Files {
                 v.seeds = false;
             }
         }
+        out.changing = keys.iter().any(|k| {
+            let c = &self.calls[k];
+            c.live && c.res.is_none() && !matches!(c.op, Op::File(FileOp::Read(_)))
+        });
+        let (orders, prevs) = (std::mem::take(&mut out.orders), std::mem::take(&mut out.prevs));
+        out.entries = keys.iter().map(|k| self.entry(k, key, &orders, &prevs)).collect();
         out
     }
 
     /// Call `k` on `key` as Changes lists it.
     fn entry(&self, k: &Arc<str>, key: &PathKey, orders: &HashMap<Arc<str>, Order>, prevs: &HashMap<Arc<str>, Whole>) -> Entry {
-        todo!()
+        let c = &self.calls[k];
+        let (tool, verb) = match c.op {
+            Op::Shell(tool) => (tool, c.paths.iter().position(|p| p == key).and_then(|i| c.verbs.get(i)).copied().unwrap_or("")),
+            Op::File(FileOp::Read(_)) => ("read", ""),
+            Op::File(FileOp::Write) => ("write", ""),
+            Op::File(FileOp::Edit) => ("edit", ""),
+            Op::File(FileOp::MultiEdit) => ("multi_edit", ""),
+        };
+        let outcome = match &c.res {
+            None => Outcome::Running,
+            Some(r) if !r.ran => Outcome::NotRun,
+            Some(r) => match r.outcome {
+                ToolOutcome::Ok => Outcome::Done,
+                ToolOutcome::Failed => Outcome::Failed(r.said.clone().unwrap_or_default()),
+                _ => Outcome::Unsure,
+            },
+        };
+        Entry {
+            call: k.clone(),
+            tool,
+            verb,
+            at: c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone()),
+            outcome,
+            live: c.res.as_ref().is_some_and(|r| r.live),
+            order: orders.get(k).copied(),
+            input: c.input,
+            prev: prevs.get(k).copied(),
+            read: c.res.as_ref().and_then(|r| r.view.clone()),
+        }
     }
 
     /// One call's touch of `key`; `None`: in flight, or not this viewer's.
@@ -1569,7 +1619,7 @@ impl Files {
                                 work.release(job);
                                 // The lines it changed, from the edit (§8:
                                 // no diff runs for a projection).
-                                let region: Option<Hunk> = None;
+                                let region = diff::region(text, i, old.len(), &made, new.len());
                                 (Held::Kept(store.hold(vec![made], lineage)), region)
                             }
                             None => (Held::Refused(Refused::NoRoom, len), None),

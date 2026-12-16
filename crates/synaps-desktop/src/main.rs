@@ -29,7 +29,7 @@
 //! else the settings file's `spinner`, else Lock.
 //! `--b5-desk` (first): the B5 eval's desk on stdin and stdout, no window
 //! ([`b5_desk`]).
-#![allow(dead_code, reason = "red: P1c's stubs leave the new code unreached")]
+
 // serde_json's `json!` in the synthetic transport and its tests nests deep.
 #![recursion_limit = "256"]
 // The view-level split tests (`split_tests`) need a unix socket, so they only

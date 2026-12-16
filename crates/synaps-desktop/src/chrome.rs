@@ -2700,8 +2700,10 @@ impl AppView {
         for (k, f) in ledger.files().iter().take(FILES_SHOWN).enumerate() {
             // A count, named for the tests by its row's path and its words.
             let count = |text: String, color| {
-                let sel = format!("files-count {} {text}", f.path);
-                mono(text, size::META, color).flex_none().debug_selector(move || sel)
+                // Its name made only when asked (a test's; never in a
+                // release build: Shady #178 round 3).
+                let named = div().debug_selector(|| format!("files-count {} {text}", f.path));
+                named.font_family(fonts::MONO).text_px(size::META).text_color(color).whitespace_nowrap().flex_none().child(text)
             };
             let row = h_flex()
                 .h(px(27.))

@@ -103,7 +103,7 @@ impl Provenance {
     /// Text whose first part means something alone: an excerpt of it is
     /// kept rather than nothing. Edits and ops are all or nothing.
     pub fn excerpts(self) -> bool {
-        matches!(self, Provenance::ReadResult | Provenance::WriteContent)
+        matches!(self, Provenance::ReadResult | Provenance::WriteContent | Provenance::ShellCommand)
     }
 }
 

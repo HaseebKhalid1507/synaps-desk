@@ -25,7 +25,6 @@
 //!   when its job lands ([`ViewCache::got`]; a late one's dropped), let go
 //!   of off screen first; one on screen there's no room for is said so,
 //!   never asked again while it's held.
-#![allow(dead_code, unused_variables, unused_imports, unused_mut, reason = "red: P1c's stubs")]
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -72,7 +71,11 @@ pub(crate) enum Extra {
 impl Extra {
     /// The sources it's made from.
     pub(crate) fn sources(&self) -> impl Iterator<Item = SourceId> {
-        std::iter::empty()
+        let (a, b) = match *self {
+            Extra::Body { input, prev, .. } => (Some(input), prev.map(|w| w.source)),
+            Extra::Diff(a, b) => (Some(a.source), Some(b.source)),
+        };
+        a.into_iter().chain(b)
     }
 }
 
@@ -301,68 +304,111 @@ impl ViewCache {
 
     /// `k` has no room: what it held let go, its slot says so.
     fn no_room_for(&mut self, k: Extra) {
-        todo!()
+        let x = self.extras.get_mut(&k).expect("present");
+        self.held -= x.bytes - EXTRA_SLOT;
+        (x.got, x.reserved, x.bytes) = (Got::NoRoom, 0, EXTRA_SLOT);
     }
 
     /// The extras on screen now (a frame's): let go of last.
     pub(crate) fn set_shown_extras(&mut self, shown: HashSet<Extra>) {
-        todo!()
+        self.shown_extras = shown;
     }
 
     /// `k`, if it's held (asked for, made, or refused).
     pub(crate) fn extra(&mut self, k: Extra) -> Option<Got> {
-        todo!()
+        self.clock += 1;
+        let x = self.extras.get_mut(&k)?;
+        x.used = self.clock;
+        Some(x.got.clone())
     }
 
     /// `k`, if it's held, as it is (nothing touched: a layout's look).
     pub(crate) fn peek(&self, k: Extra) -> Option<Got> {
-        todo!()
+        self.extras.get(&k).map(|x| x.got.clone())
     }
 
     /// Whether `k`'s job is wanted (it's pending).
     pub(crate) fn pending(&self, k: Extra) -> bool {
-        todo!()
+        self.extras.get(&k).is_some_and(|x| matches!(x.got, Got::Pending))
     }
 
     /// `k`'s job was refused (no room in the work budget): said so.
     pub(crate) fn no_room_extra(&mut self, k: Extra) {
-        todo!()
+        if self.pending(k) {
+            self.refused += 1;
+            self.no_room_for(k);
+        }
     }
 
     /// `k` is asked for (its job to be queued): `estimate` (at least what
     /// it holds) reserved now. `false`: held already, or no room (said).
     pub(crate) fn ask(&mut self, k: Extra, estimate: usize) -> bool {
-        todo!()
+        if self.extras.contains_key(&k) {
+            return false;
+        }
+        self.clock += 1;
+        let reserve = EXTRA_SLOT + estimate;
+        // Over the whole budget: refused before anything is let go of.
+        if reserve > self.cap || !self.room(reserve, None, None) {
+            self.refused += 1;
+            if self.room(EXTRA_SLOT, None, None) {
+                self.charge(EXTRA_SLOT);
+                self.extras.insert(k, Side { got: Got::NoRoom, reserved: 0, bytes: EXTRA_SLOT, used: self.clock });
+            }
+            return false;
+        }
+        self.charge(reserve);
+        self.extras.insert(k, Side { got: Got::Pending, reserved: estimate, bytes: reserve, used: self.clock });
+        true
     }
 
     /// `k` made now, without a job (a projection's change, known from its
     /// edit): kept if there's room.
     pub(crate) fn put(&mut self, k: Extra, got: Got, bytes: usize) -> bool {
-        todo!()
+        self.ask(k, bytes) && self.got(k, got, bytes)
     }
 
     /// `k`'s job landed with `got` (holding `bytes`): kept if `k` is still
     /// pending and there's room (else no room, said). `false`: dropped (a
     /// late job's: `k` let go of meanwhile) or refused.
     pub(crate) fn got(&mut self, k: Extra, got: Got, bytes: usize) -> bool {
-        todo!()
+        let Some(x) = self.extras.get_mut(&k).filter(|x| matches!(x.got, Got::Pending)) else { return false };
+        let reserved = std::mem::take(&mut x.reserved);
+        x.bytes -= reserved;
+        self.held -= reserved;
+        if !self.room(bytes, None, Some(k)) {
+            self.refused += 1;
+            let x = self.extras.get_mut(&k).expect("present");
+            x.got = Got::NoRoom;
+            return false;
+        }
+        self.charge(bytes);
+        let x = self.extras.get_mut(&k).expect("present");
+        (x.got, x.bytes) = (got, x.bytes + bytes);
+        true
     }
 
     /// Extras `keep` says no to (no tab draws them now, or their sources
     /// are gone) let go: how many.
     pub(crate) fn retain_extras(&mut self, keep: impl Fn(&Extra) -> bool) -> usize {
-        todo!()
+        let gone: Vec<Extra> = self.extras.keys().filter(|k| !keep(k)).copied().collect();
+        for k in &gone {
+            self.drop_extra(*k);
+        }
+        gone.len()
     }
 
     /// `k` let go of, if it's held.
     pub(crate) fn forget(&mut self, k: Extra) {
-        todo!()
+        if self.extras.contains_key(&k) {
+            self.drop_extra(k);
+        }
     }
 
     /// Extras held (tests, measurements).
     #[cfg(test)]
     pub(crate) fn extras(&self) -> usize {
-        todo!()
+        self.extras.len()
     }
 
     /// `key` drawn plain from now on (over the cap, no language, its job
