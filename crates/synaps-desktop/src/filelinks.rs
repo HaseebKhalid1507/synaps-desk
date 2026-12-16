@@ -457,8 +457,8 @@ impl Links {
     /// Row `id`'s `text`, linked: its code nodes whose path (`:line` aside)
     /// is a key of session `session`'s index (`is_key`), at the wire's
     /// generation `wire`. `None`: none is, or not yet. Read only when
-    /// `settled` (its plan at rest, not the reply being written; else its
-    /// links as made, if for this text); over
+    /// `settled` (not the reply being written; a long one, its plan at
+    /// rest. Else its links as made, if for this text); over
     /// [`render_policy::PLAN_SYNC_MAX`] bytes, off the frame: a job to run
     /// with a spare turn of `turns` ([`Turns::spare`]; none: drawn
     /// without, read when one is).

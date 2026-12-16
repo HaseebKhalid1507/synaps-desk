@@ -183,6 +183,8 @@ fn a_long_rows_codes_are_read_off_the_frame_by_one_admitted_parse() {
 fn a_panes_link_state_is_all_counted_and_bounded() {
     crate::heap::mine();
     let turns = Turns::with(2);
+    // The parser's own first-use state, made before anything is measured.
+    let _ = linked("`a.rs`", &codes("`a.rs`"));
     for (name, text, rows) in [
         ("short paragraphs", "`a`\n\n".repeat(819), ROWS_MAX + 50),
         ("long paragraphs", "`a`\n\n".repeat(52_428), 64),
