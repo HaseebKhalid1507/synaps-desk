@@ -128,6 +128,13 @@ fn a_plans_estimate_is_of_the_source_its_parser_is_handed() {
     }
     // Its lone CRs' blank line parts its blocks: 4 pieces, not 5 as written.
     assert_eq!((md_tree::block_pieces("one\r\rtwo three\n"), md_tree::block_pieces("one\n\ntwo three\n")), (5, 4));
+    // With no rewrite, its job is handed the document and the text its
+    // parser measures (its lone CRs made line endings): both held, both
+    // charged (Shady's round 5 on #179).
+    let doc = "one\r\rtwo three\n";
+    let Assessed::Plan { job, parse } = (Assess { text: doc.into(), lines: None, safe: false }).run() else { panic!("planned") };
+    assert_eq!((job.source.as_str(), job.normal.as_deref()), (doc, Some("one\n\ntwo three\n")));
+    assert_eq!((job.held(), job.scratch(parse)), (2 * doc.len(), parse + 2 * doc.len()));
 }
 
 /// Shady's round 4 on #179 (R179-R4-01): a byte that may start an inline
