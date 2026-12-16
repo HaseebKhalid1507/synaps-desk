@@ -10178,7 +10178,7 @@ impl AppView {
             }
             // A file tab: drawn here too (its rows are a list of their own).
             if k == crate::tabs::Kind::File {
-                return self.render_file(view_pane, g.win_h - crate::chrome::TOP - crate::tabstrip::TAB_H, &p, &m, cx);
+                return self.render_file(view_pane, g.win_h - crate::chrome::TOP - crate::tabstrip::TAB_H, &p, &m, window, cx);
             }
             self.view_width[crate::views::pane_slot(k)] = view_pane;
             self.view_height[crate::views::pane_slot(k)] = g.win_h - crate::chrome::TOP;

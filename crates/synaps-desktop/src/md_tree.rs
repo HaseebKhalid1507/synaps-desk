@@ -333,6 +333,12 @@ impl Stream {
         }
     }
 
+    /// The nodes of its tree: its first state's (a source handed whole:
+    /// its tree's).
+    pub fn nodes(&self) -> usize {
+        self.states.first().map_or(0, |b| b.iter().map(|b| b.nodes).sum())
+    }
+
     /// Where the kit's next append parses from, in each state the view may
     /// be in (none: what comes after).
     pub fn from(&self) -> Vec<Option<usize>> {

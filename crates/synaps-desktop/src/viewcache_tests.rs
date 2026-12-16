@@ -24,7 +24,7 @@ fn prepared(text: &str, l: &Layout) -> Prepared {
 
 /// What the cache charges is what its views hold.
 fn books(c: &ViewCache) {
-    assert_eq!(c.held(), c.keys().iter().map(|k| c.bytes_of(*k).unwrap()).sum::<usize>());
+    assert_eq!(c.held(), c.keys().iter().map(|k| c.bytes_of(*k).unwrap()).sum::<usize>() + c.pinned());
     assert!(c.held() <= c.cap);
 }
 
@@ -657,4 +657,132 @@ fn an_extra_forgotten_is_only_it() {
     assert!(c.peek(a).is_none() && c.peek(b).is_some());
     c.forget(a);
     assert_eq!((c.extras(), c.held()), (1, EXTRA_SLOT + 200));
+}
+
+// ── P1d: rendered views and their pins ───────────────────────────────────
+
+/// A rendered view (P1d) is charged to its version's entry by tab: held
+/// while it's rendered, given back when it's let go or its tab closes,
+/// kept when its highlighting goes plain; none without a view to charge.
+#[test]
+fn a_rendered_view_is_charged_by_tab_and_goes_with_it() {
+    let text = rust(60);
+    let l = Layout::whole(&text);
+    let mut c = ViewCache::with_cap(1 << 20);
+    assert!(!c.render(key(1), 7, 100), "no view of it held");
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    let lay = c.bytes_of(key(1)).unwrap();
+    assert!(c.render(key(1), 7, 1000) && c.render(key(1), 8, 2000));
+    assert!(c.rendered(key(1), 7) && c.rendered(key(1), 8) && !c.rendered(key(1), 9));
+    assert_eq!(c.bytes_of(key(1)), Some(lay + 3000));
+    books(&c);
+    // Again for the same tab: its new estimate, not both.
+    assert!(c.render(key(1), 7, 500));
+    assert_eq!(c.bytes_of(key(1)), Some(lay + 2500));
+    c.plain(key(1));
+    assert_eq!(c.bytes_of(key(1)), Some(lay + 2500), "plain keeps what it renders");
+    books(&c);
+    c.unrender(key(1), 7);
+    assert!(!c.rendered(key(1), 7));
+    c.keep_tabs(|t| t != 8);
+    assert!(!c.rendered(key(1), 8));
+    assert_eq!(c.bytes_of(key(1)), Some(lay), "the tabs' views given back");
+    books(&c);
+}
+
+/// Room on screen is made from rendered views first (Rendered → Source),
+/// then from highlighting (§9.1); one that can't be made is refused.
+#[test]
+fn room_is_made_from_rendered_views_before_highlighting() {
+    let text = rust(600);
+    let l = Layout::whole(&text);
+    let p = prepared(&text, &l);
+    let lay = std::mem::size_of::<Entry>() + l.bytes();
+    let mut c = ViewCache::with_cap(2 * lay + p.bytes() + 4096);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.pend(key(1), p.bytes()) && c.ready(key(1), p.clone()));
+    assert!(c.render(key(1), 7, 4160));
+    c.set_shown(HashSet::from([key(1), key(2)]));
+    // A second view on screen: room from the rendered view, not the tones.
+    c.layout(key(2), l.bytes(), || l.clone()).unwrap();
+    assert!(!c.rendered(key(1), 7), "Rendered → Source first");
+    assert!(matches!(c.hl(key(1)), Some(Hl::Ready(_))), "its highlighting kept");
+    books(&c);
+    // A plain view with a rendered view and no tones gives that up too.
+    let mut c = ViewCache::with_cap(2 * lay + lay / 2);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.render(key(1), 7, lay) && matches!(c.hl(key(1)), Some(Hl::Unasked)));
+    c.set_shown(HashSet::from([key(1), key(2)]));
+    c.layout(key(2), l.bytes(), || l.clone()).expect("room from the rendered view");
+    assert!(!c.rendered(key(1), 7));
+    books(&c);
+    // More than there is: refused, counted.
+    let refused = c.refused;
+    assert!(!c.render(key(2), 8, 1 << 30));
+    assert_eq!(c.refused, refused + 1);
+    assert!(!c.rendered(key(2), 8));
+    books(&c);
+}
+
+/// A rendered view let go while its parse may run (R179-01) is pinned: its
+/// charge kept, held apart from its version's entry (never evicted, never
+/// let go with its tab) until the parse lands and it's unpinned.
+#[test]
+fn a_view_let_go_while_it_parses_stays_charged_until_unpinned() {
+    let text = rust(60);
+    let l = Layout::whole(&text);
+    let mut c = ViewCache::with_cap(1 << 20);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    let lay = c.bytes_of(key(1)).unwrap();
+    assert!(c.render(key(1), 7, 3000));
+    let held = c.held();
+    let pin = c.pin(key(1), 7);
+    assert_eq!((pin, c.held(), c.bytes_of(key(1))), (3000, held, Some(lay)), "moved, not freed");
+    assert!(!c.rendered(key(1), 7));
+    books(&c);
+    // Its tab closed, its version evicted: still charged.
+    c.keep_tabs(|_| false);
+    assert_eq!(c.retain(|_| false), 1);
+    assert_eq!(c.held(), 3000);
+    books(&c);
+    // A view not rendered pins nothing.
+    assert_eq!(c.pin(key(2), 7), 0);
+    c.unpin(pin);
+    assert_eq!(c.held(), 0);
+    books(&c);
+    // Room is never made from it: a view that needs it is refused.
+    let mut c = ViewCache::with_cap(lay + 3000);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.render(key(1), 7, 3000));
+    let pin = c.pin(key(1), 7);
+    assert!(c.layout(key(2), l.bytes(), || l.clone()).is_some(), "room from the view, not the pin");
+    assert!(c.bytes_of(key(1)).is_none() && c.held() == lay + 3000);
+    c.set_shown(HashSet::from([key(2), key(3)]));
+    assert!(c.layout(key(3), l.bytes(), || l.clone()).is_none(), "{} held", c.held());
+    c.unpin(pin);
+    books(&c);
+}
+
+/// A pinned charge goes back on its entry as its parse lands, evictable
+/// as any rendered view's again; its entry gone meanwhile, it is given
+/// back (R179-R2-01).
+#[test]
+fn a_pinned_charge_goes_back_on_its_entry_or_is_given_back() {
+    let text = rust(60);
+    let l = Layout::whole(&text);
+    let mut c = ViewCache::with_cap(1 << 20);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    let lay = c.bytes_of(key(1)).unwrap();
+    assert!(c.render(key(1), 7, 3000));
+    let pin = c.pin(key(1), 7);
+    assert!(c.unpin_into(key(1), 7, pin));
+    assert!(c.rendered(key(1), 7));
+    assert_eq!((c.pinned(), c.bytes_of(key(1)), c.held()), (0, Some(lay + 3000), lay + 3000));
+    books(&c);
+    // Its entry gone meanwhile: given back.
+    let pin = c.pin(key(1), 7);
+    assert_eq!(c.retain(|_| false), 1);
+    assert!(!c.unpin_into(key(1), 7, pin));
+    assert_eq!((c.held(), c.pinned()), (0, 0));
+    books(&c);
 }
