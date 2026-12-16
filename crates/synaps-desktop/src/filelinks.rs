@@ -343,7 +343,10 @@ impl Linked {
     }
 
     fn bytes(&self) -> usize {
-        ARC + self.text.len() + ARC + size_of::<Rewritten>() + self.layer.edits.capacity() * size_of::<(Range<usize>, Range<usize>)>()
+        arc_str(self.text.len())
+            + 2 * size_of::<usize>()
+            + size_of::<Rewritten>()
+            + self.layer.edits.capacity() * size_of::<(Range<usize>, Range<usize>)>()
     }
 }
 
@@ -401,17 +404,19 @@ struct Row {
     drawn: u64,
 }
 
-/// An `Arc`'s counts, before what it holds.
-const ARC: usize = 2 * size_of::<usize>();
+/// An `Arc<str>` of `len` bytes: its counts, then its bytes, padded to
+/// the counts' alignment.
+fn arc_str(len: usize) -> usize {
+    (2 * size_of::<usize>() + len).next_multiple_of(size_of::<usize>())
+}
 
 impl Row {
     /// What it holds beyond its slot: its text (shared with the
     /// transcript's, counted as its own: it may outlive it here), its
     /// session, its codes, its links.
     fn bytes(&self) -> usize {
-        ARC + self.text.len()
-            + ARC
-            + self.session.len()
+        arc_str(self.text.len())
+            + arc_str(self.session.len())
             + self.codes.as_ref().map_or(0, |c| c.capacity() * size_of::<Code>() + c.iter().map(|c| c.text.len()).sum::<usize>())
             + self.on.capacity()
             + self.made.capacity()
