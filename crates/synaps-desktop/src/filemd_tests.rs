@@ -187,5 +187,11 @@ fn the_jobs_scratch_is_never_below_what_it_holds() {
     eprintln!("SCRATCH worst: assessment {:.0}%, plan and parse {:.0}% of their reservations", worst[0] * 100., worst[1] * 100.);
     assert!(over.is_empty(), "{over:#?}");
     assert!(planned >= 20, "measured on {planned} plans");
+    // One byte that opens a unit: the pre-pass's vector of them holds more
+    // than its byte's share (a vector's first room is for four), which the
+    // base covers.
+    let (_, one) = crate::heap::rise(|| (Assess { text: "[".into(), lines: None, safe: false }).run());
+    eprintln!("ASSESS one bracket: {one} B, {} B reserved", assess_scratch(1));
+    assert!(one as usize > ASSESS_PER_BYTE && one as usize <= assess_scratch(1), "{one} B");
     assert!(worst.iter().all(|w| *w > 0.5), "an estimate twice what is held: {worst:?}");
 }
