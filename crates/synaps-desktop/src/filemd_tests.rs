@@ -62,6 +62,7 @@ fn only_a_complete_version_within_the_cap_renders() {
     }
     // What each says.
     assert_eq!(NotRendered::Policy(Why::Safe).words(), Why::Safe.words().unwrap());
+    assert_eq!(NotRendered::SafeHtml.words(), "HTML is shown as its source after a renderer crash");
     assert!(NotRendered::Large.words().contains("over 1 MiB"), "{}", NotRendered::Large.words());
     for w in [NotRendered::Partial, NotRendered::Excerpt, NotRendered::Large, NotRendered::NoRoom] {
         assert!(w.words().starts_with("not rendered: ") && w.words().ends_with("showing the source"), "{w:?}");

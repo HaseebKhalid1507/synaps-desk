@@ -1239,3 +1239,25 @@ fn no_room_for_an_html_view_shows_the_source_and_says_so(cx: &mut TestAppContext
         assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.held()), 0, "{case}");
     }
 }
+
+/// Safe mode (after a renderer crash): an HTML file shows its Source and
+/// says so in HTML's words; a Markdown file in Markdown's. Neither planned.
+#[gpui_kit::test]
+fn safe_mode_shows_an_html_files_source_in_its_own_words(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    crate::render_policy::safe::set(true);
+    for (path, text, says) in [
+        ("docs/safe.html", PAGE, NotRendered::SafeHtml.words()),
+        ("docs/safe.md", GUIDE, NotRendered::Policy(crate::render_policy::Why::Safe).words()),
+    ] {
+        let raw = wrote(cx, &view, path, path, text);
+        let tab = show(cx, w, &view, &raw, true);
+        done(cx, w, &view);
+        let (shows, _, lines) = words(cx, &view);
+        assert_eq!((mode(cx, &view, tab), shows), (FileMode::Rendered, FileMode::Source), "{path}");
+        assert!(lines.contains(&says), "{path}: {lines:?}");
+        assert!(rendered(cx, &view, tab).is_none(), "{path}");
+    }
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.md.started), 0, "nothing planned");
+    crate::render_policy::safe::set(false);
+}

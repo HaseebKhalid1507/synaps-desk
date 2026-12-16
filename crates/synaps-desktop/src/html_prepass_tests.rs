@@ -115,6 +115,20 @@ fn a_document_over_render_max_is_refused_unread() {
     assert!(assess(&text[1..]).is_ok());
 }
 
+/// Red (Shady's review of #184): an element the builder reads as raw text
+/// but the model doesn't (`xmp`, `iframe`, `noembed`, `noframes`,
+/// `noscript`) holds a `<script>` the model reads as a start tag: its
+/// tokenizer switched to script data, the model reads every later tag as
+/// text, while the builder ends the raw text at its end tag and nests
+/// what follows. Refused, or covered.
+#[test]
+fn a_script_in_raw_text_the_model_doesnt_know_hides_nothing() {
+    for raw in ["xmp", "iframe", "noembed", "noframes", "noscript"] {
+        let text = format!("<{raw}><script></{raw}>{}x", "<div>".repeat(1000));
+        assert!(assess(&text).is_err() || covers(raw, &text), "{raw}");
+    }
+}
+
 #[test]
 fn a_mismatched_end_tag_closes_nothing() {
     let a = assess(&"<div></span>".repeat(20)).expect("admitted");

@@ -102,6 +102,8 @@ pub(crate) enum NotRendered {
     Policy(Why),
     /// No room for its view, or for its job.
     NoRoom,
+    /// An HTML file in safe mode (`Policy(Why::Safe)` says Markdown).
+    SafeHtml,
 }
 
 impl NotRendered {
@@ -113,6 +115,7 @@ impl NotRendered {
             NotRendered::Large => format!("not rendered: over {}; showing the source", wirefiles::size(RENDER_MAX)),
             NotRendered::Policy(why) => why.words().unwrap_or_default().into(),
             NotRendered::NoRoom => "not rendered: no room for it with the other open files; showing the source".into(),
+            NotRendered::SafeHtml => "HTML is shown as its source after a renderer crash".into(),
         }
     }
 }
@@ -478,7 +481,7 @@ impl AppView {
         // Safe mode (after a renderer crash) renders neither Markdown nor
         // HTML.
         if render_policy::safe::on() {
-            return source(Some(NotRendered::Policy(Why::Safe)));
+            return source(Some(if html(&f.raw) { NotRendered::SafeHtml } else { NotRendered::Policy(Why::Safe) }));
         }
         let md = &self.file_views.md;
         if let Some(why) = md.refused.get(&id) {
