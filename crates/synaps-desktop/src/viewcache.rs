@@ -474,6 +474,25 @@ impl ViewCache {
         self.pinned
     }
 
+    /// What `key`'s rendered view in tab `tab` is charged, if it's in its
+    /// entry (tests).
+    #[cfg(test)]
+    pub(crate) fn rendered_bytes(&self, key: ViewKey, tab: u64) -> Option<usize> {
+        self.entries.get(&key)?.rendered.get(&tab).copied()
+    }
+
+    /// The cap made `cap` (tests: pressure on what's held).
+    #[cfg(test)]
+    pub(crate) fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+    }
+
+    /// Whether what's held is its entries' and its pins', exactly (tests).
+    #[cfg(test)]
+    pub(crate) fn balanced(&self) -> bool {
+        self.held == self.entries.values().map(|e| e.bytes).sum::<usize>() + self.pinned
+    }
+
     /// Views whose source is gone (`keep` says no) let go: how many.
     pub(crate) fn retain(&mut self, keep: impl Fn(&ViewKey) -> bool) -> usize {
         let gone: Vec<ViewKey> = self.entries.keys().filter(|k| !keep(k)).copied().collect();

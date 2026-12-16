@@ -743,6 +743,12 @@ impl AppView {
         })
     }
 
+    /// Tests: the view key of file tab `tab`'s rendered view's source.
+    #[cfg(test)]
+    pub(crate) fn md_key(&self, tab: u64) -> Option<ViewKey> {
+        self.file_views.md.tabs.get(&tab).map(|t| ViewKey { source: t.source(), raw: false })
+    }
+
     /// Tests: file tab `tab`'s rendered view, if it has one.
     #[cfg(test)]
     pub(crate) fn md_view(&self, tab: u64) -> Option<Entity<TextViewState>> {
