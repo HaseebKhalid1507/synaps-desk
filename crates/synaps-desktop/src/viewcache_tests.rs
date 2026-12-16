@@ -502,6 +502,14 @@ fn room_is_made_from_rendered_views_before_highlighting() {
     assert!(!c.rendered(key(1), 7), "Rendered → Source first");
     assert!(matches!(c.hl(key(1)), Some(Hl::Ready(_))), "its highlighting kept");
     books(&c);
+    // A plain view with a rendered view and no tones gives that up too.
+    let mut c = ViewCache::with_cap(2 * lay + lay / 2);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.render(key(1), 7, lay) && matches!(c.hl(key(1)), Some(Hl::Unasked)));
+    c.set_shown(HashSet::from([key(1), key(2)]));
+    c.layout(key(2), l.bytes(), || l.clone()).expect("room from the rendered view");
+    assert!(!c.rendered(key(1), 7));
+    books(&c);
     // More than there is: refused, counted.
     let refused = c.refused;
     assert!(!c.render(key(2), 8, 1 << 30));
