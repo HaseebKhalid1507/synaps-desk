@@ -162,6 +162,9 @@ fn an_edits_region_is_its_lines() {
     assert_eq!(region(base, 2, 1, "x\nz", 1), Some(h(1..2, 1..2)));
     // After an empty first line.
     assert_eq!(region("\nab\n", 2, 1, "\naX\n", 1), Some(h(1..2, 1..2)));
+    // Shady #180: a line's text removed, its newline kept: a changed line,
+    // now empty, never a deletion.
+    assert_eq!(region("a\n", 0, 1, "\n", 0), Some(h(0..1, 0..1)));
 }
 
 /// The heap malloc has in use (Linux, glibc).

@@ -60,6 +60,13 @@ pub(crate) enum Mark {
 pub(crate) struct BodyRow {
     pub(crate) mark: Mark,
     pub(crate) text: Box<str>,
+    pub(crate) cut: usize,
+}
+
+impl BodyRow {
+    pub(crate) fn drawn(&self) -> crate::filetext::Drawn {
+        crate::filetext::styled(&self.text, &[])
+    }
 }
 
 /// An entry's body, as made.
@@ -83,14 +90,14 @@ impl Body {
             return false;
         }
         let cut = text.char_indices().nth(LINE_DRAW_MAX).map_or(text.len(), |(i, _)| i);
-        self.rows.push(BodyRow { mark, text: text[..cut].into() });
+        self.rows.push(BodyRow { mark, text: text[..cut].into(), cut: 0 });
         true
     }
 
     /// The last row: `more` lines past the cap.
     fn more(&mut self, more: usize) {
         if more > 0 {
-            self.rows.push(BodyRow { mark: Mark::Note, text: format!("… {} more lines", grouped(more as u64)).into() });
+            self.rows.push(BodyRow { mark: Mark::Note, text: format!("… {} more lines", grouped(more as u64)).into(), cut: 0 });
         }
     }
 }

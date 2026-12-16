@@ -154,7 +154,7 @@ fn a_body_stops_at_its_cap_and_says_how_many_more() {
 fn a_bodys_diff_is_bounded_and_stops() {
     let past = Instant::now().checked_sub(Duration::from_millis(1)).unwrap_or_else(Instant::now);
     let b = body(Made::Edit { old: "a\nb\nc\n", new: "a\nB\nC\n" }, past, &|| false).unwrap();
-    assert_eq!(b.rows[0], BodyRow { mark: Note, text: "lines 2–3 replaced".into() });
+    assert_eq!(b.rows[0], BodyRow { mark: Note, text: "lines 2–3 replaced".into(), cut: 0 });
     assert!(body(Made::Edit { old: "a\nb\n", new: "a\nc\n" }, later(), &|| true).is_none());
 }
 
@@ -368,4 +368,107 @@ fn changes_rows_are_found_by_entry_and_by_range() {
     assert_eq!(on(6..9), Vec::<usize>::new());
     assert_eq!(Starts::new(std::iter::empty()).at(0), None);
     assert_eq!([rows_in(100., 20.), rows_in(101., 20.), rows_in(0., 20.)], [6, 7, 1]);
+}
+
+// ── Shady round 1 (#180) ─────────────────────────────────────────────
+
+/// Shady R180-01: what a multi_edit's body takes, counted by the test
+/// binary's allocator ([`crate::heap`]), is within the work it reserves
+/// ([`asks`]): its ops read as it needs them, an `append_jsonl`'s value
+/// skipped unread (never built), dense or deep; an op's long strings,
+/// escaped; many small ops. A failed or denied call's body is its input's
+/// all the same.
+#[test]
+fn a_multi_edits_body_takes_no_more_than_it_reserves() {
+    crate::heap::mine();
+    let key = PathKey::new("/w", "a");
+    let jsonl = |value: String| format!(r#"{{"path":"a","op":"append_jsonl","value":{{"x":{value}}}}}"#);
+    let zeros = |n: usize| format!("[{}]", vec!["0"; n].join(","));
+    let cases = [
+        ("dense values", format!("[{}]", vec![jsonl(zeros(400_000)); 8].join(","))),
+        ("deep values", format!("[{}]", jsonl(format!("{}{}", "[".repeat(300_000), "]".repeat(300_000))))),
+        ("many ops", format!("[{}]", vec![r#"{"path":"a","op":"replace","anchor":"x","text":"y"}"#; 100_000].join(","))),
+        (
+            "long escaped strings",
+            serde_json::json!([{"path": "a", "op": "replace", "anchor": "x\n".repeat(600_000), "text": "y\n".repeat(700_000)}]).to_string(),
+        ),
+    ];
+    for (name, json) in cases {
+        let (_, scratch) = asks("multi_edit", json.len(), 0);
+        let (b, took) = crate::heap::rise(|| body(Made::Ops { json: &json, cwd: "/w", key: &key }, later(), &|| false).expect("made"));
+        eprintln!("OPS-SCRATCH {name}: {} B of JSON, at most {took} B taken, {scratch} B reserved, {} rows", json.len(), b.rows.len());
+        assert!(took.max(0) as usize <= scratch, "{name}: {took} B taken, {scratch} B reserved");
+        assert!(b.rows.len() <= BODY_ROWS_MAX && b.rows.len() > 1, "{name}: {} rows", b.rows.len());
+    }
+    // Its outcome isn't its body's: a failed or denied call's is its input's.
+    let mut e = entry("multi_edit", Outcome::Done);
+    e.input = Held::Kept(crate::wirefiles::SourceId::of(1));
+    let done = body_key(&e, &key, |_| true);
+    for o in [Outcome::Failed("no match".into()), Outcome::NotRun] {
+        e.outcome = o;
+        assert!(done.is_some() && body_key(&e, &key, |_| true) == done);
+    }
+}
+
+/// Shady R180-05: the cap is the whole body's. Ops past it aren't read
+/// into it; one last row says what isn't shown (the lines of the op it
+/// stopped in, the ops after it), never a note per op.
+#[test]
+fn a_multi_edits_body_stops_at_the_cap_across_its_ops() {
+    let key = PathKey::new("/w", "a");
+    let ops = |n: usize, lines: usize| {
+        let text: String = (0..lines).map(|i| format!("n{i}\n")).collect();
+        serde_json::Value::Array(
+            (0..n).map(|_| serde_json::json!({"path": "a", "op": "insert_after", "anchor": "x", "text": text})).collect(),
+        )
+        .to_string()
+    };
+    // 64 ops of 1,000 lines: the first fills it.
+    let rows = made(Made::Ops { json: &ops(64, 1000), cwd: "/w", key: &key });
+    assert_eq!(rows.len(), BODY_ROWS_MAX);
+    assert_eq!(rows[0], r(Note, "1. insert_after, exact: x"));
+    assert!(rows[1..BODY_ROWS_MAX - 1].iter().all(|x| x.0 == Added));
+    assert_eq!(rows[BODY_ROWS_MAX - 1], r(Note, &format!("… {} more lines, and 63 more ops", 1000 - (BODY_ROWS_MAX - 2))));
+    // Ops of two lines (three rows): 133 fill it to its last row; the
+    // 134th's heading doesn't fit, counted with the ops after it.
+    let rows = made(Made::Ops { json: &ops(200, 2), cwd: "/w", key: &key });
+    assert_eq!(rows.len(), BODY_ROWS_MAX);
+    assert_eq!(rows[BODY_ROWS_MAX - 4], r(Note, "133. insert_after, exact: x"));
+    assert_eq!(rows[BODY_ROWS_MAX - 1], r(Note, "… 67 more ops"));
+    // One line of one op past it: said as one.
+    let rows = made(Made::Ops { json: &ops(200, 1), cwd: "/w", key: &key });
+    assert_eq!(rows[BODY_ROWS_MAX - 2], r(Note, "200. insert_after, exact: x"));
+    assert_eq!(rows[BODY_ROWS_MAX - 1], r(Note, "… 1 more line"));
+    // Every body within it, notes and all.
+    for json in [ops(64, 1000), ops(200, 2), ops(500, 0), ops(3, 300)] {
+        assert!(made(Made::Ops { json: &json, cwd: "/w", key: &key }).len() <= BODY_ROWS_MAX);
+    }
+}
+
+/// Shady R180-06: a line past [`LINE_DRAW_MAX`] characters keeps the count
+/// of those it cut, drawn as the source view draws one (`…+N`): a
+/// difference past the cut is said, never the same line twice in silence.
+/// Counted in characters; a shell command's line and an op's heading
+/// alike; a short line as it is.
+#[test]
+fn a_line_past_the_cap_says_what_it_cut() {
+    let same = "é".repeat(LINE_DRAW_MAX);
+    let (old, new) = (format!("{same}a"), format!("{same}bç"));
+    let b = body(Made::Edit { old: &old, new: &new }, later(), &|| false).unwrap();
+    let [gone, added] = &b.rows[..] else { panic!("{:?}", b.rows) };
+    assert_eq!((gone.mark, gone.cut, added.mark, added.cut), (Gone, 1, Added, 2));
+    assert_eq!(gone.text, added.text, "the same up to the cut");
+    let (g, a) = (gone.drawn(), added.drawn());
+    assert!(g.text.ends_with("…+1") && a.text.ends_with("…+2"), "{:?} / {:?}", &g.text[g.text.len() - 8..], &a.text[a.text.len() - 8..]);
+    assert_eq!((g.text.chars().count(), g.more), (LINE_DRAW_MAX + 3, 1));
+    assert_eq!(g.toned().last().map(|(_, t)| *t), Some(crate::filetext::Tone::Control));
+    let cmd = format!("echo {}", "x".repeat(LINE_DRAW_MAX + 5));
+    let b = body(Made::Shell { command: &cmd, len: cmd.len() }, later(), &|| false).unwrap();
+    assert_eq!((b.rows[0].text.chars().count(), b.rows[0].cut), (LINE_DRAW_MAX, 10));
+    let ops =
+        serde_json::json!([{"path": "a", "op": "replace", "anchor_mode": "line_regex", "anchor": "y".repeat(LINE_DRAW_MAX), "text": "z"}]);
+    let b = body(Made::Ops { json: &ops.to_string(), cwd: "/w", key: &PathKey::new("/w", "a") }, later(), &|| false).unwrap();
+    assert_eq!((b.rows[0].mark, b.rows[0].cut), (Note, "replace, line_regex: ".len()));
+    let b = body(Made::Edit { old: "a\tb", new: "c" }, later(), &|| false).unwrap();
+    assert_eq!((b.rows[0].cut, b.rows[0].drawn()), (0, crate::filetext::styled("a\tb", &[])));
 }

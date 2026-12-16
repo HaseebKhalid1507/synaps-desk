@@ -504,7 +504,8 @@ fn fifty_rapid_writes_mark_only_the_last_change(cx: &mut TestAppContext) {
     }
     done(cx, w, &view);
     let made = made(cx, &view) - made0;
-    assert!(made <= 50, "{made}");
+    // Only the last wanted work starts (Shady #180: the measured level).
+    assert!(made <= 2, "{made}");
     // The last change: version 49's line and version 50's, no other.
     assert_eq!(marks(cx, &view, tab), Some(vec![(49, 51)]));
     let (extras, held, work, work_peak, views_peak) = view.read_with(cx, |v, _| {
@@ -705,4 +706,87 @@ fn a_waiting_body_whose_text_went_is_never_made(cx: &mut TestAppContext) {
     assert_eq!(held, (0, 0, 0));
     let (_, notes) = words(cx, &view);
     assert_eq!(notes, [HEADING, crate::wirefiles::NOT_ON_WIRE]);
+}
+
+// ── Shady round 1 (#180) ─────────────────────────────────────────────
+
+/// The history's copy of the session's call `id` of `tool` (its input
+/// `input`), appended, with its result.
+fn historied(cx: &mut TestAppContext, view: &Entity<AppView>, id: &str, tool: &str, input: serde_json::Value) {
+    view.update(cx, |v, cx| {
+        let messages = vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": tool, "input": input}], "_synaps_at": "2026-12-12T14:32:00Z"}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}], "_synaps_at": "2026-12-12T14:32:00Z"}),
+        ];
+        let of = &mut v.model.open_files;
+        let base_len = of.wire.folded(&of.lineage(SID).expect("its lineage")).expect("folded") as usize;
+        of.history(SID, &synaps_client::HistoryUpdate::Append { base_len, messages });
+        cx.notify();
+    });
+}
+
+/// Shady R180-04 on screen: history correcting the write a tab shows
+/// marks the text it draws, its diff asked for again, whether the first
+/// had landed or not; after Mark seen, the correction itself is marked.
+#[gpui_kit::test]
+fn a_corrected_write_is_marked_by_the_text_it_draws(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = path("crates/relay/src/hooked.rs");
+    let v = |n: &[usize]| lines(200, |i| if n.contains(&i) { format!("x{i}") } else { format!("l{i}") });
+    call(cx, &view, "w1", "write", json!({"path": raw, "content": v(&[])}), Some("ok"));
+    // Its history copy (the same): the corrections below are in order after it.
+    historied(cx, &view, "w1", "write", json!({"path": raw, "content": v(&[])}));
+    let tab = opened(cx, w, &view, &raw);
+    // Its diff under way when history corrects it.
+    call(cx, &view, "w2", "write", json!({"path": raw, "content": v(&[10])}), Some("ok"));
+    draw_once(cx, w);
+    historied(cx, &view, "w2", "write", json!({"path": raw, "content": v(&[50])}));
+    done(cx, w, &view);
+    assert_eq!(marks(cx, &view, tab), Some(vec![(50, 51)]), "the text drawn's");
+    // Its diff landed, then corrected.
+    call(cx, &view, "w3", "write", json!({"path": raw, "content": v(&[50, 100])}), Some("ok"));
+    done(cx, w, &view);
+    assert_eq!(marks(cx, &view, tab), Some(vec![(100, 101)]));
+    historied(cx, &view, "w3", "write", json!({"path": raw, "content": v(&[50, 150])}));
+    done(cx, w, &view);
+    assert_eq!(marks(cx, &view, tab), Some(vec![(150, 151)]));
+    // Seen, then corrected: the correction's own lines.
+    call(cx, &view, "w4", "write", json!({"path": raw, "content": v(&[50, 150, 180])}), Some("ok"));
+    done(cx, w, &view);
+    press(cx, w, "file-mark-seen");
+    assert_eq!(marks(cx, &view, tab), None);
+    historied(cx, &view, "w4", "write", json!({"path": raw, "content": v(&[50, 150, 190])}));
+    done(cx, w, &view);
+    assert_eq!(marks(cx, &view, tab), Some(vec![(180, 181), (190, 191)]));
+}
+
+/// Shady's `hold_top` waiver: a tab's top saved in Source, then two
+/// changes while it shows Raw (its version moved on twice): back in
+/// Source, its top isn't mapped through the last change, from a text it
+/// never drew there.
+#[gpui_kit::test]
+fn a_top_saved_before_raw_isnt_mapped_through_a_change_it_never_drew(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = path("crates/relay/src/modes.rs");
+    let a = lines(300, |i| format!("l{i}"));
+    call(cx, &view, "w1", "write", json!({"path": raw, "content": a}), Some("ok"));
+    let tab = opened(cx, w, &view, &raw);
+    view.update(cx, |v, cx| {
+        v.file_views.scroll[&tab].scroll_to_item_strict(100, gpui_kit::ScrollStrategy::Top);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let top = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.file_views.changes.top(tab));
+    assert_eq!(top(cx), Some(100));
+    press(cx, w, "file-mode Raw");
+    // Ten lines above, then ten more.
+    let b = format!("{}{a}", lines(10, |i| format!("b{i}")));
+    call(cx, &view, "w2", "write", json!({"path": raw, "content": b}), Some("ok"));
+    done(cx, w, &view);
+    let c = format!("{}{b}", lines(10, |i| format!("c{i}")));
+    call(cx, &view, "w3", "write", json!({"path": raw, "content": c}), Some("ok"));
+    done(cx, w, &view);
+    press(cx, w, "file-mode Source");
+    done(cx, w, &view);
+    assert_eq!(top(cx), Some(100), "where it was: not mapped through b → c (110)");
 }

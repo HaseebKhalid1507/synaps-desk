@@ -561,3 +561,60 @@ fn a_confirmed_read_is_no_change() {
     assert_eq!((v.chain.len(), v.confirmed.is_some()), (2, true), "{v:?}");
     assert_eq!(look.change, None, "the same text, confirmed");
 }
+
+// ── Shady round 1 (#180) ─────────────────────────────────────────────
+
+/// The history's copy of the session's write `id` (its input `input`),
+/// appended, with its result.
+fn corrected(o: &mut OpenFiles, id: &str, input: Value, m: u32) {
+    let base_len = o.wire.folded(&o.lineage("s").unwrap()).unwrap() as usize;
+    let messages = vec![
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "write", "input": input}], "_synaps_at": at(m)}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}], "_synaps_at": at(m)}),
+    ];
+    o.history("s", &HistoryUpdate::Append { base_len, messages });
+}
+
+/// Shady R180-04: history correcting the call a tab shows (the same call,
+/// another text: a hook rewrote it) is a change of what it shows. A change
+/// to it is now to the corrected text; with none (seen, or the tab's first
+/// look), it's from what the tab showed to that. Another input with the
+/// same text is none.
+#[test]
+fn a_history_correction_of_what_a_tab_shows_is_a_change_to_it() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    let t = tab(&o, "s", "/w/a");
+    o.look(1, &t, true);
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(2));
+    live(&mut o, "w2", "write", json!({"path": "/w/a", "content": "two\n"}), Some("ok"), 2);
+    assert!(o.look(1, &t, true).change.is_some(), "one → two");
+    corrected(&mut o, "w2", json!({"path": "/w/a", "content": "three\n"}), 3);
+    let look = o.look(1, &t, true);
+    let c = look.change.clone().expect("its change, to what it shows");
+    assert_eq!((text(&o, &c.from), text(&o, &c.to)), ("one\n".into(), "three\n".into()));
+    assert_eq!(Some(&c.to), look.version.as_ref(), "its target is what it draws");
+    // Seen, then another write corrected: from what it showed.
+    o.seen(1);
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(4));
+    live(&mut o, "w3", "write", json!({"path": "/w/a", "content": "four\n"}), Some("ok"), 4);
+    assert!(o.look(1, &t, true).change.is_some());
+    o.seen(1);
+    assert_eq!(o.look(2, &t, true).change, None, "a tab's first look: no change");
+    corrected(&mut o, "w3", json!({"path": "/w/a", "content": "five\n"}), 5);
+    for tab in [1, 2] {
+        let look = o.look(tab, &t, true);
+        let c = look.change.clone().unwrap_or_else(|| panic!("tab {tab}: a change"));
+        assert_eq!((text(&o, &c.from), text(&o, &c.to)), ("four\n".into(), "five\n".into()), "tab {tab}");
+        assert_eq!(Some(&c.to), look.version.as_ref());
+    }
+    // Another input, the same text: no change.
+    o.seen(1);
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(6));
+    live(&mut o, "w4", "write", json!({"path": "/w/a", "content": "six\n"}), Some("ok"), 6);
+    o.look(1, &t, true);
+    o.seen(1);
+    corrected(&mut o, "w4", json!({"path": "/w/a", "content": "six\n", "note": "hooked"}), 7);
+    let look = o.look(1, &t, true);
+    assert_eq!((look.change, text(&o, look.version.as_ref().unwrap())), (None, "six\n".to_string()));
+}

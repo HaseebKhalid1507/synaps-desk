@@ -2099,3 +2099,74 @@ fn a_holds_source_and_whole_length() {
     assert_eq!([Held::Kept(id(1)).whole_len(5), Held::None.whole_len(5), Held::Refused(Refused::OverMax, 9).whole_len(5)], [5, 5, 5]);
     assert_eq!(Whole { source: id(1), bytes: (3, 10), numbered: true }.len(), 7);
 }
+
+// ── Shady round 1 (#180) ─────────────────────────────────────────────
+
+/// Shady R180-02: an edit's projection is its input's. History correcting
+/// the edit (the same call, another input: a hook rewrote it) projects it
+/// anew on the same base, never the projection its live input made; that
+/// one is let go.
+#[test]
+fn an_edit_corrected_by_history_is_projected_from_its_new_input() {
+    let (mut wire, l) = wired(&[calls(1, json!([call("w1", "write", write("/w/a", "a\n"))])), results(2, json!([ok("w1", "ok")]))]);
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "response_start"}));
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_use", "tool_name": "edit", "tool_id": "e1", "input": edit("/w/a", "a", "b")}));
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_result", "tool_id": "e1", "result": "ok"}));
+    let view = wire.view(&l, "/w/a");
+    assert_eq!(text(&wire, view.newest().unwrap()), "b\n", "drawn: its projection made");
+    wire.history(&l, CWD, &[calls(3, json!([call("e1", "edit", edit("/w/a", "a", "c"))])), results(4, json!([ok("e1", "ok")]))]);
+    let view = wire.view(&l, "/w/a");
+    let p = view.newest().unwrap();
+    assert_eq!((p.kind, text(&wire, p)), (Kind::EditProjection, "c\n".to_string()));
+    assert_eq!(p.edit, Some(crate::diff::Hunk { old: 0..1, new: 0..1 }));
+    audit(&wire.store);
+    assert_eq!(wire.store.used(), "a\n".len() + "ac".len() + "c\n".len(), "the live input's projection let go");
+    // Asked again: the same one.
+    assert_eq!(wire.view(&l, "/w/a"), view);
+}
+
+/// Shady R180-03 (§3.5 3, 5): a read after a write is the newest version,
+/// so the edit after it isn't replayed on the write (the read may disprove
+/// it): the read stays, edited (stale), and there's no projection. A
+/// differing read, a partial one and one confirmed by a stub alike; a
+/// write after them seeds again.
+#[test]
+fn a_read_after_a_write_ends_the_writes_replay() {
+    let (a, b) = synaps_client::transcript::reads::UNCHANGED;
+    let reads = [
+        ("differing", json!({"path": "/w/a"}), lines(&["new", "x"], 0)),
+        ("partial", json!({"path": "/w/a", "limit": 1}), lines(&["old"], 1)),
+        ("confirmed", json!({"path": "/w/a"}), format!("{a}r0{b}")),
+    ];
+    for (name, input, result) in reads {
+        let (mut wire, l) = wired(&[
+            calls(1, json!([call("r0", "read", read("/w/a"))])),
+            results(2, json!([ok("r0", &lines(&["old", "x"], 0))])),
+            calls(3, json!([call("w1", "write", write("/w/a", "old\nx\n"))])),
+            results(4, json!([ok("w1", "ok")])),
+            calls(5, json!([call("r1", "read", input)])),
+            results(6, json!([ok("r1", &result)])),
+            calls(7, json!([call("e1", "edit", edit("/w/a", "x", "y"))])),
+            results(8, json!([ok("e1", "ok")])),
+        ]);
+        let view = wire.view(&l, "/w/a");
+        assert!(view.versions.iter().all(|v| v.kind != Kind::EditProjection), "{name}: {view:?}");
+        let newest = view.versions.last().unwrap();
+        assert_eq!((newest.kind, newest.chain[0].as_ref()), (Kind::ReadSnapshot, if name == "confirmed" { "r0" } else { "r1" }), "{name}");
+        assert_eq!(stale_of(newest).map(|s| s.ends_with("edited at 14:08")), Some(true), "{name}: {:?}", stale_of(newest));
+        // A write after them seeds again.
+        wire.history(
+            &l,
+            CWD,
+            &[
+                calls(9, json!([call("w2", "write", write("/w/a", "z\n"))])),
+                results(10, json!([ok("w2", "ok")])),
+                calls(11, json!([call("e2", "edit", edit("/w/a", "z", "q"))])),
+                results(12, json!([ok("e2", "ok")])),
+            ],
+        );
+        let view = wire.view(&l, "/w/a");
+        let p = view.newest().unwrap();
+        assert_eq!((p.kind, &p.status, text(&wire, p)), (Kind::EditProjection, &Status::Latest, "q\n".to_string()), "{name}");
+    }
+}
