@@ -14,6 +14,14 @@
 //!   held is dropped ([`ViewCache::ready`]), never brought back; so are
 //!   tones made from a preparation it no longer has
 //!   ([`ViewCache::store_tones`]).
+//! - **Rendered by tab:** a Markdown file's view in each tab that renders
+//!   it ([`ViewCache::render`], [`crate::filemd`]) is charged to its
+//!   version's entry, by tab, as its tones are; room is made for it as for
+//!   any view, and a view on screen gives up its rendered views first
+//!   (Rendered → Source), then its highlighting. One whose view is yet to
+//!   be made or parsed is pinned from its plan's landing: charged apart,
+//!   never evicted nor let go with its tab, until its parse lands
+//!   ([`ViewCache::pin`], [`ViewCache::unpin_into`]).
 //! - **Tones by tab:** each file tab showing a view has a window of its
 //!   own ([`ViewCache::store_tones`]), so panes far apart in one version
 //!   each keep theirs and settle (Shady #178 R178-02); a closed tab's goes
@@ -148,6 +156,8 @@ struct Entry {
     /// Plain: its preparation declined it, too complex (its caption says
     /// so; never asked again: R178-10).
     too_complex: bool,
+    /// By tab: what its rendered view holds (its estimate).
+    rendered: HashMap<u64, usize>,
     bytes: usize,
     used: u64,
 }
@@ -161,6 +171,8 @@ pub(crate) struct ViewCache {
     /// The views on screen (the last frame's): evicted never, downgraded last.
     shown: HashSet<ViewKey>,
     clock: u64,
+    /// Rendered views let go while their parse may run ([`ViewCache::pin`]).
+    pinned: usize,
     /// Views refused for room (tests, measurements).
     pub(crate) refused: u64,
     /// What's made beside the views, and those on screen (the last
@@ -201,10 +213,16 @@ impl ViewCache {
             entries: HashMap::new(),
             shown: HashSet::new(),
             clock: 0,
+            pinned: 0,
             refused: 0,
             extras: HashMap::new(),
             shown_extras: HashSet::new(),
         }
+    }
+
+    /// The most view state it holds.
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
     }
 
     /// View state held now.
@@ -272,11 +290,20 @@ impl ViewCache {
             let light = self
                 .entries
                 .iter()
-                .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || !e.windows.is_empty())
+                .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || !e.windows.is_empty() || !e.rendered.is_empty())
                 .min_by_key(|(k, e)| (Some(**k) == keep, e.used))
                 .map(|(k, _)| *k);
+            // None left: on to the extras on screen (Shady #180: `break`).
             let Some(k) = light else { break };
-            self.short(k);
+            // Rendered → Source first, then highlighted → plain.
+            let e = self.entries.get_mut(&k).expect("present");
+            if e.rendered.is_empty() {
+                self.short(k);
+            } else {
+                let freed: usize = e.rendered.drain().map(|(_, b)| b).sum();
+                e.bytes -= freed;
+                self.held -= freed;
+            }
         }
         while !fits(self) {
             // On screen too: said, not asked again while it's held.
@@ -420,7 +447,7 @@ impl ViewCache {
         e.hl = Hl::Plain;
         e.windows = HashMap::new();
         e.reserved = 0;
-        e.bytes = std::mem::size_of::<Entry>() + e.layout.bytes();
+        e.bytes = std::mem::size_of::<Entry>() + e.layout.bytes() + e.rendered.values().sum::<usize>();
         self.held -= before - e.bytes;
     }
 
@@ -472,6 +499,7 @@ impl ViewCache {
                 reserved: 0,
                 no_room: false,
                 too_complex: false,
+                rendered: HashMap::new(),
                 bytes,
                 used: self.clock,
             },
@@ -545,10 +573,19 @@ impl ViewCache {
         self.entries.get(&key)?.windows.get(&tab).cloned()
     }
 
-    /// Windows of tabs `keep` says no to (closed) let go.
+    /// Windows and rendered views of tabs `keep` says no to (closed) let
+    /// go.
     pub(crate) fn keep_tabs(&mut self, keep: impl Fn(u64) -> bool) {
         let mut freed = 0;
         for e in self.entries.values_mut() {
+            e.rendered.retain(|t, b| {
+                let kept = keep(*t);
+                if !kept {
+                    e.bytes -= *b;
+                    freed += *b;
+                }
+                kept
+            });
             e.windows.retain(|t, (_, tones)| {
                 let kept = keep(*t);
                 if !kept {
@@ -560,6 +597,37 @@ impl ViewCache {
             });
         }
         self.held -= freed;
+    }
+
+    /// `key` rendered in tab `tab` ([`crate::filemd`]): `bytes` (at least
+    /// what its view holds) charged, room made for it as for any view (its
+    /// own last). `false`: no room, or `key` isn't held.
+    pub(crate) fn render(&mut self, key: ViewKey, tab: u64, bytes: usize) -> bool {
+        self.unrender(key, tab);
+        if !self.entries.contains_key(&key) || !self.make_room(bytes, key) || !self.entries.contains_key(&key) {
+            self.refused += 1;
+            return false;
+        }
+        self.charge(bytes);
+        let e = self.entries.get_mut(&key).expect("present");
+        e.rendered.insert(tab, bytes);
+        e.bytes += bytes;
+        true
+    }
+
+    /// Whether `key` is rendered in tab `tab` (charged, not let go for
+    /// room).
+    pub(crate) fn rendered(&self, key: ViewKey, tab: u64) -> bool {
+        self.entries.get(&key).is_some_and(|e| e.rendered.contains_key(&tab))
+    }
+
+    /// `key`'s rendered view in tab `tab` let go.
+    pub(crate) fn unrender(&mut self, key: ViewKey, tab: u64) {
+        let Some(e) = self.entries.get_mut(&key) else { return };
+        if let Some(b) = e.rendered.remove(&tab) {
+            e.bytes -= b;
+            self.held -= b;
+        }
     }
 
     /// `key`'s preparation, if it's highlighted (what a tones job makes
@@ -603,6 +671,75 @@ impl ViewCache {
         e.windows.insert(tab, (want, Arc::new(tones)));
         e.bytes += bytes;
         true
+    }
+
+    /// `key`'s rendered view in tab `tab`, planned and yet to be made or
+    /// parsed ([`crate::filemd`]): its charge moved off its entry and held
+    /// apart (never evicted, never let go with its tab) until
+    /// [`ViewCache::unpin_into`] or [`ViewCache::unpin`]. The bytes pinned
+    /// (none if it wasn't rendered).
+    pub(crate) fn pin(&mut self, key: ViewKey, tab: u64) -> usize {
+        let Some(e) = self.entries.get_mut(&key) else { return 0 };
+        let Some(b) = e.rendered.remove(&tab) else { return 0 };
+        e.bytes -= b;
+        self.pinned += b;
+        b
+    }
+
+    /// `bytes` pinned for `key`'s rendered view in tab `tab`
+    /// ([`ViewCache::pin`]) charged to its entry again, evictable as any
+    /// rendered view's: its parse landed. Its entry gone meanwhile, given
+    /// back (`false`).
+    pub(crate) fn unpin_into(&mut self, key: ViewKey, tab: u64, bytes: usize) -> bool {
+        let Some(e) = self.entries.get_mut(&key) else {
+            self.unpin(bytes);
+            return false;
+        };
+        self.pinned -= bytes;
+        e.bytes += bytes;
+        // None other for its tab: rendered again only by its tab's next
+        // job, which waits for this one.
+        let old = e.rendered.insert(tab, bytes);
+        debug_assert!(old.is_none());
+        true
+    }
+
+    /// `bytes` pinned ([`ViewCache::pin`]) given back: its parse landed.
+    pub(crate) fn unpin(&mut self, bytes: usize) {
+        self.pinned -= bytes;
+        self.held -= bytes;
+    }
+
+    /// The bytes pinned (tests).
+    #[cfg(test)]
+    pub(crate) fn pinned(&self) -> usize {
+        self.pinned
+    }
+
+    /// What `key`'s rendered view in tab `tab` is charged, if it's in its
+    /// entry (tests).
+    #[cfg(test)]
+    pub(crate) fn rendered_bytes(&self, key: ViewKey, tab: u64) -> Option<usize> {
+        self.entries.get(&key)?.rendered.get(&tab).copied()
+    }
+
+    /// The cap made `cap` (tests: pressure on what's held).
+    #[cfg(test)]
+    pub(crate) fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+    }
+
+    /// Whether what's held is its entries', its extras' and its pins',
+    /// exactly (tests).
+    #[cfg(test)]
+    pub(crate) fn balanced(&self) -> bool {
+        self.held == self.entries.values().map(|e| e.bytes).sum::<usize>() + self.extra_bytes() + self.pinned
+    }
+
+    /// What its extras hold (tests).
+    #[cfg(test)]
+    pub(crate) fn extra_bytes(&self) -> usize {
+        self.extras.values().map(|x| x.bytes).sum()
     }
 
     /// Views whose source is gone (`keep` says no) let go: how many.

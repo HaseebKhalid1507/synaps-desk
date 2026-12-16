@@ -150,7 +150,7 @@ impl std::fmt::Debug for ImageTab {
     }
 }
 
-/// How a file tab shows its version (DESIGN §6; Rendered comes later).
+/// How a file tab shows its version (DESIGN §6).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FileMode {
     /// Its lines, with their numbers in the file and its gaps.
@@ -160,6 +160,9 @@ pub enum FileMode {
     Raw,
     /// Every call on its path, as the desk saw them (§7.6).
     Changes,
+    /// A Markdown file as a document (§7.3, [`crate::filemd`]): a complete
+    /// one within the caps, else its Source, saying why.
+    Rendered,
 }
 
 /// What a file tab shows (DESIGN §6): a path of a session's history, by

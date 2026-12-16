@@ -361,7 +361,8 @@ impl AppView {
                 }
                 v.file_views.running = None;
                 v.file_pump(cx);
-                if v.file_views.running.is_none() {
+                // The burst's last job (Markdown's too): a trim.
+                if !v.files_busy() {
                     v.decode_ended(cx);
                 }
                 cx.notify();
@@ -511,7 +512,7 @@ impl AppView {
             says = if says.is_empty() { CHANGING.into() } else { format!("{says} · {CHANGING}") };
         }
         let raw_ok = look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_)));
-        FileWords { says, lines, body: None, raw_ok, marks: None, walk: Some(look.walk.clone()) }
+        FileWords { says, lines, body: None, raw_ok, marks: None, walk: Some(look.walk.clone()), shows: FileMode::Changes }
     }
 
     /// A tab's caption chip for its last change's marks (`d`): how many,

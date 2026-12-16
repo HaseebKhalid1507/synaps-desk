@@ -10,7 +10,10 @@
 //!   (41–50, their numbers the file's), the gap rows around them, and its
 //!   honest lines (an older snapshot: edited after it; what it didn't read;
 //!   what a read can't show);
-//! - `file-raw`: the read in Raw, the result as the wire carried it.
+//! - `file-raw`: the read in Raw, the result as the wire carried it;
+//! - `file-md-rendered` and `file-md-source` (P1d): a Markdown file the
+//!   session wrote, Rendered (its view, through the render policy: a raw
+//!   tag as text, `<br>` a break) and as Source.
 //!
 //! `cargo test -p synaps-desktop --features stills -- file_stills::` (a GPU,
 //! no display needed).
@@ -19,6 +22,11 @@
 //! click on a 1 MiB source to its first frame drawn and rendered, cold and
 //! warm, run in release:
 //! `cargo test --release -p synaps-desktop --features stills -- file_stills::file_first_paint --nocapture`.
+//!
+//! And a 1 MiB Markdown file opened Rendered ([`file_md_open`], P1d): the
+//! click's frame, its plan off the UI thread, its landing (the view made
+//! and handed its source) on it, the kit's parse off it, and its first
+//! rendered frame.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,8 +53,8 @@ fn settle(cx: &mut HeadlessAppContext, w: AnyWindowHandle, view: &Entity<AppView
         let ran = cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
         cx.run_until_parked();
         let busy = cx.update(|cx| {
-            let work = &view.read(cx).model.open_files.wire.work;
-            work.queued() + usize::from(work.running().is_some())
+            let v = view.read(cx);
+            v.model.open_files.wire.work.queued() + usize::from(v.files_busy())
         });
         if ran == 0 && busy == 0 {
             break;
@@ -137,8 +145,168 @@ fn file_stills() {
     edited(&mut cx, &view, "crates/relay/tests/refresh_race.rs", "e1", old, new);
     settle(&mut cx, w, &view);
     shot(&mut cx, w, &view, "file-marks");
+    wrote(&mut cx, &view, "docs/RELAY.md", "md1", RELAY_MD);
+    show(&mut cx, w, &view, "docs/RELAY.md", crate::tabs::FileMode::Rendered);
+    shot(&mut cx, w, &view, "file-md-rendered");
+    show(&mut cx, w, &view, "docs/RELAY.md", crate::tabs::FileMode::Source);
+    shot(&mut cx, w, &view, "file-md-source");
     let work = cx.update(|cx| view.read(cx).model.open_files.wire.work.held());
     assert_eq!(work, 0, "nothing held at rest");
+}
+
+/// The Markdown file the stills show.
+const RELAY_MD: &str = "# Relay token refresh\n\n\
+The relay keeps one **token** per session and rotates it before it expires. \
+Two refreshes that race used to rotate twice; see [the fix](https://example.com/pr/42).<br>\
+Rotation is now serialized in `TokenStore`.\n\n\
+## What changed\n\n\
+- `TokenStore::rotate` holds the `rotation` lock\n\
+- `Session` no longer retries on `Expired`\n\
+  - its regression test: `tests/refresh_race.rs`\n\
+- a raw tag stays text: <script>alert(1)</script>\n\n\
+| Step | Before | After |\n|---|---|---|\n| 1 | rotate | lock, rotate |\n| 2 | rotate again | wait |\n\n\
+```rust\npub async fn rotate(&self, id: SessionId) -> Result<Token> {\n    let _turn = self.rotation.lock().await;\n    self.inner.lock().await.rotate(id).await\n}\n```\n\n\
+> Keep the public API unchanged.\n";
+
+/// A 1 MiB Markdown file opened (P1d): at the window's budgets, its
+/// Source. Then the longest prose of its sections that renders (what its
+/// parse would hold under what a parse may, `md_tree::PARSE_SCRATCH_MAX`
+/// since #181) opened Rendered: the click's frame (it draws a line, its
+/// plan's job started), the plan off the UI thread, its landing on it (the
+/// view made, laid out once, handed its source), the kit's parse off it,
+/// the first rendered frame (drawn and rendered by the GPU); each run's
+/// times, cold and warm.
+#[test]
+fn file_md_open() {
+    let mut cx = app();
+    let (w, view) = open(&mut cx);
+    let section = |i: usize| {
+        format!(
+            "## Section {i}\n\nThe relay keeps one token per session and rotates it before it expires; a refresh that races another waits its turn, as section {i} says. \
+             The words go on for a while so that each paragraph is a few hundred bytes long, as prose in a document is, with **one** span in it.\n\n"
+        )
+    };
+    let mut text = String::new();
+    let mut i = 0;
+    while text.len() < (1 << 20) - 512 {
+        text.push_str(&section(i));
+        i += 1;
+    }
+    let assess = |t: &str| (crate::filemd::Assess { text: t.into(), lines: None, safe: false }).run();
+    let (mut lo, mut hi) = (1, i);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if matches!(assess(&(0..mid).map(section).collect::<String>()), crate::filemd::Assessed::Plan { .. }) {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    let long: String = (0..lo).map(section).collect();
+    let nodes = match assess(&long) {
+        crate::filemd::Assessed::Plan { job, parse } => {
+            let scratch = job.scratch(parse);
+            match job.run() {
+                crate::filemd::Made::Render { nodes, .. } => (nodes, scratch),
+                crate::filemd::Made::Refused(why) => panic!("refused: {why:?}"),
+            }
+        }
+        crate::filemd::Assessed::Refused(why) => panic!("refused: {why:?}"),
+    };
+    // Its view's state is over the window's budget (`filemd::view_bytes`):
+    // with the window's budgets a 1 MiB file is shown as Source, saying so.
+    // Timed: the click to its Source drawn.
+    let (nodes, scratch) = nodes;
+    let need = (scratch, crate::filemd::view_bytes(long.len(), nodes));
+    let raw = wrote(&mut cx, &view, "docs/big.md", "big", &text);
+    let t = std::time::Instant::now();
+    view.update(&mut cx, |v, cx| {
+        assert!(v.open_file(SID, &raw, false, None, cx));
+        cx.notify();
+    });
+    let click = t.elapsed();
+    let mut source = None;
+    for _ in 0..2000 {
+        cx.run_until_parked();
+        let _ = cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx));
+        let idle = cx.update(|cx| !view.read(cx).files_busy());
+        let lines = view.update(&mut cx, |v, _| {
+            let t = v.model.tabs.visible().cloned().expect("its tab");
+            v.file_words(t.id, t.file.as_ref().expect("a file tab")).lines
+        });
+        if idle && lines.iter().any(|l| l.contains("no room")) {
+            source = Some(t.elapsed());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let source = source.expect("shown as Source, saying so");
+    // No job ran: its assessment's reservation (80 B a byte) is over the
+    // work budget, refused before it starts. The time is the Source's
+    // (laid out, highlighted, settled), not an assessment's.
+    assert_eq!(view.update(&mut cx, |v, _| v.file_views.md.started), 0, "no assessment at the window's budgets");
+    let f = std::time::Instant::now();
+    cx.capture_screenshot(w).expect("the frame rendered");
+    let budgets = format!(
+        "the window's budgets: no job (its assessment's reservation over the work budget), Source, saying no room: click's frame {:.1} ms, Source laid out, highlighted and settled {:.1} ms after the click, rendered {:.1} ms",
+        click.as_secs_f64() * 1e3,
+        source.as_secs_f64() * 1e3,
+        f.elapsed().as_secs_f64() * 1e3
+    );
+    view.update(&mut cx, |v, _| {
+        v.model.open_files.views = crate::viewcache::ViewCache::with_cap(1 << 30);
+        v.model.open_files.wire.work = crate::work::Work::with_cap(1 << 30);
+    });
+    let mut runs = Vec::new();
+    for (k, run) in ["cold", "warm"].into_iter().enumerate() {
+        let raw = wrote(&mut cx, &view, &format!("docs/big{k}.md"), &format!("big{k}"), &long);
+        crate::wakes::start();
+        let t = std::time::Instant::now();
+        let tab = view.update(&mut cx, |v, cx| {
+            assert!(v.open_file(SID, &raw, false, None, cx));
+            cx.notify();
+            v.model.tabs.visible().map(|t| t.id).expect("its tab")
+        });
+        let click = t.elapsed();
+        // Until its view's parse has landed.
+        let mut parsed = None;
+        for _ in 0..2000 {
+            cx.run_until_parked();
+            let _ = cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx));
+            let done = cx.update(|cx| view.read(cx).md_view(tab).is_some_and(|m| m.read(cx).rendered_text().source().len() == long.len()));
+            if done && !cx.update(|cx| view.read(cx).files_busy()) {
+                parsed = Some(t.elapsed());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let parsed = parsed.expect("its view parsed");
+        let f = std::time::Instant::now();
+        view.update(&mut cx, |_, cx| cx.notify());
+        let drawn = f.elapsed();
+        let f = std::time::Instant::now();
+        cx.capture_screenshot(w).expect("the frame rendered");
+        let rendered = f.elapsed();
+        let notes = crate::wakes::take();
+        let landed = notes.iter().find_map(|n| n.strip_prefix(&format!("markdown file view {tab} made in "))).unwrap_or("?").to_string();
+        let planned = notes.iter().find_map(|n| n.strip_prefix(&format!("markdown file plan {tab} made in "))).unwrap_or("?").to_string();
+        runs.push(format!(
+            "{run}: click's frame {:.1} ms; plan (off the UI thread) {planned}; landing (UI thread) {landed}; parsed {:.1} ms after the click; first rendered frame drawn {:.1} ms + rendered {:.1} ms",
+            click.as_secs_f64() * 1e3,
+            parsed.as_secs_f64() * 1e3,
+            drawn.as_secs_f64() * 1e3,
+            rendered.as_secs_f64() * 1e3
+        ));
+    }
+    let mode = if cfg!(debug_assertions) { "debug" } else { "release" };
+    eprintln!(
+        "MD-OPEN {mode} 1 MiB Markdown ({} bytes):\n  {budgets}\n  the longest of its prose that renders ({} bytes, {nodes} nodes; its plan reserves {} B of work, its view {} B of view state), with room for it:\n  {}",
+        text.len(),
+        long.len(),
+        need.0,
+        need.1,
+        runs.join("\n  ")
+    );
 }
 
 /// A write of `text` at `path` (under the demo's folder) by the demo's
