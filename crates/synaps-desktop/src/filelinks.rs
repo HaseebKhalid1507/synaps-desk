@@ -181,9 +181,8 @@ pub(crate) fn spans(text: &str) -> Vec<Span> {
         lines.push((start..start + body.len(), !indented && !def && !defined));
         defined = def;
     }
-    if !doubt && fence.is_none() && ifence.is_none() {
-        block(text, &lines, &mut out);
-    }
+    // (Past a fence or a doubt the block was ended there: none left.)
+    block(text, &lines, &mut out);
     out
 }
 

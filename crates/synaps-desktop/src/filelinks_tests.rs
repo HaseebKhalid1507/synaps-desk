@@ -90,6 +90,12 @@ fn a_span_is_taken_whatever_the_lines_around_it_are() {
         "[a](u\n'`src/x.rs`')",
         // A table's cell pairs it otherwise.
         "| `a | b` `src/x.rs` |\n|---|---|",
+        "x `a | b` `src/x.rs`",
+        // Code in an item, not a fence (4 columns past its indent).
+        "1. a\n\n       ```\n`src/x.rs`",
+        // No item: a `.` with no number, an empty item.
+        ". a\n  ```\n  x\n  ```\n`src/x.rs`",
+        "- \n  ```\n  x\n  ```\n`src/x.rs`",
         // An escaped backtick: read otherwise in a span than out of one.
         "`a\\` `src/x.rs`",
         // Fences that may be in a list or a quote.
@@ -131,6 +137,15 @@ fn a_span_is_taken_whatever_the_lines_around_it_are() {
         ("1. Run:\n   ```sh\n   cargo build\n   ```\n2. Then `src/x.rs`", &["src/x.rs"][..]),
         ("- ```\n  `a.rs`\n  ```\n- `src/x.rs`", &["src/x.rs"]),
         ("2. a\n   ```\n   x\n   ```\n`src/x.rs`", &["src/x.rs"]),
+        // Its list's next item (`2.`, as its `1.`): the fence is in it.
+        ("1. a\n2. ```\n   x\n   ```\n3. `src/x.rs`", &["src/x.rs"]),
+        // Indented code at the top: past it after a blank line.
+        ("    ```\n\n`src/x.rs`", &["src/x.rs"]),
+        // Text, not a fence or a table's row; lines closed.
+        (". ~~~\n`src/x.rs`", &["src/x.rs"]),
+        ("a-b\n`src/x.rs`", &["src/x.rs"]),
+        ("a <b> c\n`src/x.rs`", &["src/x.rs"]),
+        ("[a] b\n`src/x.rs`", &["src/x.rs"]),
         ("- a\n\n  ~~~\n  `a.rs`\n- `src/x.rs`", &["src/x.rs"]),
         ("> a\n```\n`a.rs`\n```\n\nThen open `src/x.rs`.", &["src/x.rs"]),
     ] {
@@ -140,6 +155,10 @@ fn a_span_is_taken_whatever_the_lines_around_it_are() {
     // A line's first span, no table beside it.
     let t = "- `src/a.rs`: the store\n- `src/b.rs` too\n\n`src/c.rs` is new\nand `src/d.rs`\n# `src/e.rs`\n> `src/f.rs`";
     assert_eq!(found(t), ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs", "src/f.rs"]);
+    agrees(t);
+    // An escaped pipe parts no cells.
+    let t = "| `a \\| b` `src/x.rs` |";
+    assert_eq!(found(t), ["src/x.rs"]);
     agrees(t);
     // A table's own spans, each in its cell.
     let t = "| File | What |\n|---|---|\n| `src/a.rs` | the `x` |\n";
