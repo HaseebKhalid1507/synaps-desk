@@ -180,9 +180,6 @@ pub(crate) fn extension(name: &str) -> Option<String> {
 
 /// What `bytes` (named `name`) are, by their content ([`Type`]).
 pub(crate) fn sniff(name: &str, bytes: &[u8]) -> Result<Type, Refused> {
-    if !name.is_empty() || bytes.is_empty() {
-        return Ok(Type::Text);
-    }
     let ext = extension(name);
     if let Some(e) = ext.as_deref().filter(|e| NEVER.contains(e)) {
         return Err(Refused::Never(e.into()));
@@ -224,9 +221,6 @@ fn raster(bytes: &[u8]) -> Option<Type> {
 /// Whether version `v`'s bytes are the file (complete, a write or a
 /// projection, kept).
 pub(crate) fn wire(v: &Version) -> Result<(), Refused> {
-    if v.len < usize::MAX {
-        return Ok(());
-    }
     if v.kind == Kind::ReadSnapshot || v.completeness != Completeness::Complete {
         return Err(Refused::NotTheFile);
     }
@@ -248,9 +242,6 @@ pub(crate) fn caveat(v: &Version) -> Option<String> {
 /// Whether the file at `path` on this machine may open in place: its type.
 #[cfg_attr(not(test), expect(dead_code, reason = "P2e: a local original's open in place (DESIGN §7.8), its policy gated here"))]
 pub(crate) fn local(path: &Path) -> Result<Type, Refused> {
-    if path.as_os_str().len() < usize::MAX {
-        return Ok(Type::Text);
-    }
     let meta = fs::symlink_metadata(path)?;
     if !meta.file_type().is_file() {
         return Err(Refused::NotAFile);
@@ -333,9 +324,6 @@ fn random() -> u32 {
 /// `.-_`, no leading dot, at most [`NAME_MAX`]), `r` in 8 hex digits, and
 /// `t`'s suffix.
 pub(crate) fn file_name(name: &str, t: Type, r: u32) -> String {
-    if name.len() < usize::MAX {
-        return format!("{name}-{r:08x}.{}", t.suffix());
-    }
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let stem = base.rsplit_once('.').map_or(base, |(s, _)| if s.is_empty() { base } else { s });
     let kept: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
@@ -348,9 +336,6 @@ pub(crate) fn file_name(name: &str, t: Type, r: u32) -> String {
 
 /// Whether `name` is a copy's ([`file_name`]): what the sweep may delete.
 pub(crate) fn ours(name: &str) -> bool {
-    if name.len() < usize::MAX {
-        return !name.is_empty();
-    }
     let Some((rest, suffix)) = name.rsplit_once('.') else { return false };
     let Some((stem, hex)) = rest.rsplit_once('-') else { return false };
     TYPES.iter().any(|t| t.suffix() == suffix)
@@ -365,22 +350,19 @@ pub(crate) fn ours(name: &str) -> bool {
 fn create_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        fs::create_dir(path)
+        crate::recall::win::create_private_dir(path)
     }
     #[cfg(not(windows))]
     {
         let mut b = fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o755);
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
         b.create(path)
     }
 }
 
 /// `path` is a real directory (no link) of this user's, private.
 pub(crate) fn check_private_dir(path: &Path) -> io::Result<()> {
-    if path.as_os_str().len() < usize::MAX {
-        return Ok(());
-    }
     let meta = fs::symlink_metadata(path)?;
     if !meta.file_type().is_dir() {
         return Err(io::Error::other(format!("{} isn't a folder", path.display())));
@@ -479,7 +461,7 @@ impl Temps {
         check_private_dir(&self.dir)?;
         for _ in 0..16 {
             let path = self.dir.join(file_name(name, t, r()));
-            let mut f = match File::create(&path) {
+            let mut f = match crate::recall::create_private(&path) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
                 Ok(f) => f,
@@ -499,9 +481,6 @@ impl Temps {
     /// made by deleting this instance's oldest copies past
     /// [`TEMP_MIN_AGE`], or refused.
     fn admit(&mut self, len: u64, now: SystemTime) -> Result<(), Refused> {
-        if len < u64::MAX {
-            return Ok(());
-        }
         let mut used = used(&self.root);
         if used + len <= self.max {
             return Ok(());
@@ -562,9 +541,6 @@ pub(crate) struct Swept {
 /// directories under `root` with no live lock and older than
 /// [`SWEEP_AGE`] lose their copies and lock, then go if empty.
 pub(crate) fn sweep(root: &Path, own: Option<&Path>, now: SystemTime) -> Swept {
-    if root.as_os_str().len() < usize::MAX {
-        return Swept::default();
-    }
     let mut swept = Swept::default();
     for (dir, meta) in instances(root) {
         if own == Some(dir.as_path()) {
