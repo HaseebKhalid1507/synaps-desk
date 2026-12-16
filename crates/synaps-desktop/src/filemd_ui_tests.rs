@@ -255,6 +255,16 @@ fn the_mode_chosen_for_a_markdown_file_is_the_next_ones(cx: &mut TestAppContext)
     assert_eq!(mode(cx, &view, tc), FileMode::Rendered, "Rendered, as chosen");
     let tx = show(cx, w, &view, &rs, true);
     assert_eq!(mode(cx, &view, tx), FileMode::Source);
+    // Raw, or another file's mode, is not a Markdown file's choice.
+    click(cx, w, "file-mode Source");
+    let d = wrote(cx, &view, "docs/d.md", "d1", "# D\n");
+    let td = show(cx, w, &view, &d, true);
+    assert_eq!(mode(cx, &view, td), FileMode::Rendered, "a .rs file's Source is not chosen for Markdown");
+    click(cx, w, "file-mode Raw");
+    assert_eq!(mode(cx, &view, td), FileMode::Raw);
+    let e = wrote(cx, &view, "docs/e.md", "e1", "# E\n");
+    let te = show(cx, w, &view, &e, true);
+    assert_eq!(mode(cx, &view, te), FileMode::Rendered, "Raw is not chosen for Markdown");
     done(cx, w, &view);
 }
 
