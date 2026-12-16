@@ -918,14 +918,16 @@ fn a_tagless_view_handed_a_tag_is_planned_whole() {
 }
 
 /// An append over [`md_prepass::RENDER_MAX`] bytes is `Large`; one at it
-/// is measured.
+/// is measured (its part; the whole text, parsed with the first append,
+/// would hold too much: `Scratch`).
 #[test]
 fn an_append_over_render_max_is_large() {
     let max = md_prepass::RENDER_MAX;
     let at = "a".repeat(max);
     // Its last block a byte from the end.
-    let st = md_tree::Stream::whole(vec![md_tree::Block { start: max - 1, nodes: 2 }]).append(max - 1, &at).expect("at the cap");
-    assert_eq!(st.append(max, &(at + "a")), Err(Refusal::Large(max + 1)));
+    let whole = md_tree::Stream::whole(vec![md_tree::Block { start: max - 1, nodes: 2 }]);
+    assert!(matches!(whole.append(max - 1, &at), Err(Refusal::Scratch(_))), "its part measured, the whole text's parse too large");
+    assert_eq!(whole.append(max, &(at + "a")), Err(Refusal::Large(max + 1)));
 }
 
 /// A text with a lone CR: the view is handed it as written and decides on
@@ -1036,6 +1038,7 @@ fn the_stream_runs_settle_check_holds_each_part() {
         again: false,
         text: text.into(),
         job: job.then(|| Job { id: 1, seq: 1, text: text.into(), safe: false, fed: None }),
+        turn: None,
         catch_up: false,
     };
     let (render, safe) = (|| Plan::Render(None), || Plan::Text(Why::Safe));
@@ -1056,4 +1059,96 @@ fn a_quantile_is_the_nearest_rank() {
     assert_eq!([0.5, 0.99, 1.].map(|q| quantile(&mut times, q)), [51, 99, 100]);
     assert_eq!(quantile(&mut [7], 0.99), 7);
     assert_eq!(quantile(&mut [], 0.5), 0);
+}
+
+// ── a parse's memory (Shady's review of #179, P0's follow-up) ─────────
+
+/// Texts of `len` bytes, each one shape repeated: what a parse holds goes
+/// by its bytes, its nodes (a heading, a list's items, a table's cells),
+/// and its words (plain prose: the parser's events).
+fn sized(len: usize) -> Vec<(&'static str, String)> {
+    let fill = |unit: &str| unit.repeat(len / unit.len() + 1);
+    vec![
+        ("prose", fill("Some words in a paragraph, and **bold** and `code`.\n\n")),
+        ("headings", fill("## A heading\n\nA line.\n\n")),
+        ("list", fill("- an item with [a link](https://example.com/a)\n  - nested *one*\n")),
+        ("table", format!("| a | b | c |\n|---|---|---|\n{}", fill("| x *y* | `z` | w |\n"))),
+        ("code", fill("```rust\nfn f() { let x = 1; }\n```\n\n")),
+        ("fence", format!("```rust\n{}```\n", fill("    let x = f(a, \"b\", 3) + y.z(); // c\n"))),
+        ("quotes", fill("> a quote with *one* word\n> - and a list\n\n")),
+        ("dense", fill("*a* ")),
+        ("lines", fill("x\n")),
+        ("line", fill("word ")),
+        ("letters", fill("a ")),
+        ("long words", fill("abcdefghijklmnopqrstuvwxyz ")),
+        ("runs", fill("*_")),
+        ("brackets", fill("[")),
+        ("tags", fill("<b><i><u><s><em><strong>")),
+    ]
+}
+
+/// What a parse is estimated to hold ([`md_tree::scratch`]) is never below
+/// what it holds at once: the plan's parse ([`md_tree::parse`]: the
+/// parser's events, its tree, counted and dropped) and the kit's of the
+/// same text (its tree made of the parser's). Measured on each shape at
+/// sizes to 256 KiB and of one unit; nor is it loose (the worst is over
+/// half of it).
+#[test]
+fn a_parses_estimate_is_never_below_what_it_holds() {
+    crate::heap::mine();
+    let ext = Arc::new(extensions());
+    let (mut worst, mut over, mut measured) = (0f64, Vec::new(), 0);
+    for len in [1, 1 << 10, 16 << 10, 64 << 10, 256 << 10] {
+        for (name, text) in sized(len) {
+            let Ok(a) = md_prepass::assess(&text) else { continue };
+            let est = md_tree::scratch(text.len(), a.nodes, md_tree::words(&text));
+            let (_, plan) = crate::heap::rise(|| md_tree::parse(&text));
+            let (parsed, kit) = crate::heap::rise(|| editor_host::parse_markdown(&text, ext.clone()));
+            assert!(parsed.is_ok(), "{name}");
+            measured += 1;
+            let most = plan.max(kit).max(0) as usize;
+            eprintln!(
+                "SCRATCH {name} {} B, {} nodes, {} words: plan {plan} B, kit {kit} B, est {est} B",
+                text.len(),
+                a.nodes,
+                md_tree::words(&text)
+            );
+            worst = worst.max(most as f64 / est.max(1) as f64);
+            over.extend((most > est).then(|| format!("{name} at {len}: {most} B held, {est} B estimated")));
+        }
+    }
+    eprintln!("SCRATCH worst {:.0}% of its estimate", worst * 100.);
+    assert!(over.is_empty(), "{over:#?}");
+    assert!(measured >= 40, "measured on {measured} parses");
+    assert!(worst > 0.5, "an estimate twice what is held: {worst}");
+}
+
+/// 1 MiB replies under P0's caps (P0's follow-up, rated P1): plain prose,
+/// words, one-letter words. Nothing bounded what their parses held (the
+/// red run prints it): now each is refused before any parse, whole or as
+/// an append to a view that has its first line. Text, saying it is too
+/// large; what the plan holds is the pre-pass's (an allocator witness).
+#[test]
+fn a_reply_too_large_to_parse_is_refused_before_any_parse() {
+    crate::heap::mine();
+    assert_eq!(Why::Complex(Refusal::Scratch(0)).words(), Some("too large to render here; showing the source"));
+    let mib = |unit: &str| unit.repeat((md_prepass::RENDER_MAX - 1024) / unit.len());
+    let prose = "Plain words in a paragraph of prose, as a reply has them, one after another. ".repeat(3) + "\n\n";
+    let refused = |p: &Plan| matches!(p, Plan::Text(Why::Complex(Refusal::Scratch(_))));
+    let mut bad = Vec::new();
+    for (name, text) in [("prose", mib(&prose)), ("words", mib("word ")), ("letters", mib("a "))] {
+        let (p, plan_held) = crate::heap::rise(|| plan(&text, false));
+        let (s, kit_held) = crate::heap::rise(|| survive(&text, false));
+        // Streamed: its view has its first line.
+        let first = &text[..text.find('\n').unwrap_or(5).max(5)];
+        let st = md_tree::Stream::whole(md_tree::parse(first).1);
+        let fed = Fed { source: first, stream: &st, tagless: false };
+        let ((sp, stream), stream_held) = crate::heap::rise(|| plan_stream(&text, false, Some(fed)));
+        eprintln!("1 MiB {name}: plan {plan_held} B, kit {kit_held} B, streamed plan {stream_held} B held");
+        bad.extend((!refused(&p) || plan_held >= 16 << 20).then(|| format!("{name}: plan {plan_held} B")));
+        let kit_refused = matches!(s, Ok(Survived::Text(Why::Complex(Refusal::Scratch(_)))));
+        bad.extend((!kit_refused || kit_held >= 16 << 20).then(|| format!("{name}: the kit's parse {kit_held} B")));
+        bad.extend((!refused(&sp) || stream.is_some() || stream_held >= 16 << 20).then(|| format!("{name} streamed: {stream_held} B")));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }

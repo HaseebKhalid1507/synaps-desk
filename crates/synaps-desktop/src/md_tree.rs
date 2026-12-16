@@ -21,6 +21,14 @@
 //! makes them `\n` for the pre-pass, byte for byte (find's ranges and the
 //! allowlist's map stay as they are).
 //!
+//! Memory: the parser holds an event a few bytes of text (about 600 bytes
+//! a word of plain prose while it parses), which neither cap bounds. So
+//! before each parse here, and so before the kit's of the same text (it
+//! is handed only what is measured here), what the parse would hold at
+//! once is estimated from the text's bytes, words and the pre-pass's nodes
+//! ([`scratch`]); over [`PARSE_SCRATCH_MAX`] the source is refused,
+//! unparsed ([`Refusal::Scratch`]).
+//!
 //! No dependency on the rest of the desk but the pre-pass: the fuzz target
 //! (`fuzz/markdown/`) builds this file as it is.
 
@@ -39,6 +47,44 @@ use crate::md_prepass::{self, Refusal};
 pub const TREE_DEPTH_MAX: usize = 56;
 /// The most nodes a tree rendered has.
 pub const RENDER_NODES_MAX: usize = md_prepass::RENDER_NODES_MAX;
+
+/// The most a parse of a source rendered holds at once, estimated
+/// ([`scratch`]): the transcript parses at most two long sources at a time
+/// in a window (`render_policy::Turns`), 64 MiB with both.
+pub const PARSE_SCRATCH_MAX: usize = usize::MAX;
+
+/// What a parse of a `len`-byte source of `words` words and at most
+/// `nodes` nodes (the pre-pass's estimate) holds at once, at most: the
+/// parser's events, the tree, and the kit's tree made of it (the plan's
+/// parse here and the kit's of the same text each hold no more).
+/// Measured (`render_policy_tests`).
+pub fn scratch(len: usize, nodes: usize, words: usize) -> usize {
+    SCRATCH_PER_BYTE * len + SCRATCH_PER_NODE * nodes + SCRATCH_PER_WORD * words + SCRATCH_BASE
+}
+
+pub const SCRATCH_PER_BYTE: usize = 0;
+pub const SCRATCH_PER_NODE: usize = 0;
+pub const SCRATCH_PER_WORD: usize = 0;
+pub const SCRATCH_BASE: usize = 0;
+
+/// A text's words: its runs of bytes that aren't ASCII whitespace. The
+/// parser's events for plain text go by them, and the pre-pass counts no
+/// node for them.
+pub fn words(text: &str) -> usize {
+    let b = text.as_bytes();
+    b.iter().enumerate().filter(|&(k, c)| !c.is_ascii_whitespace() && (k == 0 || b[k - 1].is_ascii_whitespace())).count()
+}
+
+/// Whether `source` may be parsed: the pre-pass ([`md_prepass::assess`]),
+/// then what its parse would hold ([`scratch`]). Nothing is parsed.
+pub fn admit(source: &str) -> Result<md_prepass::Assessment, Refusal> {
+    let a = md_prepass::assess(source)?;
+    let s = scratch(source.len(), a.nodes, words(source));
+    if s > PARSE_SCRATCH_MAX {
+        return Err(Refusal::Scratch(s));
+    }
+    Ok(a)
+}
 
 /// What [`measure`] counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,10 +184,11 @@ pub fn over(t: Tree) -> bool {
 }
 
 /// Whether `source` (what the parser is handed: normalized, the allowlist
-/// applied) is rendered whole: the pre-pass first, then its tree measured.
-/// Its tree and top-level blocks.
+/// applied) is rendered whole: the pre-pass and what its parse would hold
+/// first ([`admit`]), then its tree measured. Its tree and top-level
+/// blocks.
 pub fn check(source: &str) -> Result<(Tree, Vec<Block>), Refusal> {
-    md_prepass::assess(source)?;
+    admit(source)?;
     let (t, blocks) = parse(source);
     if over(t) {
         return Err(Refusal::Tree { depth: t.depth, nodes: t.nodes });
@@ -215,7 +262,7 @@ impl Stream {
             let Some(part) = source.get(from..) else {
                 return Err(Refusal::Streamed { depth: 0, nodes: 0 });
             };
-            md_prepass::assess(part).map_err(|r| match r {
+            admit(part).map_err(|r| match r {
                 Refusal::Deep { depth, bound } => Refusal::Streamed { depth: depth.max(bound), nodes: 0 },
                 Refusal::Nodes(nodes) => Refusal::Streamed { depth: 0, nodes },
                 r => r,

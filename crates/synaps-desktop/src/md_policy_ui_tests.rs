@@ -605,3 +605,103 @@ fn no_http_client_is_installed() {
     let main = std::fs::read_to_string(src.join("main.rs")).expect("main.rs");
     assert!(main.contains("gpui_kit::application()"), "the platform's application, NullHttpClient's");
 }
+
+/// A long reply's parses each hold one of the window's turns at a long
+/// parse (Shady's review of #179, P0's follow-up): its plan off the frame
+/// until it has run, then its view's parse of what it was handed until
+/// that lands; at rest, none. A view let go while it parses (a new
+/// transcript) is kept, its turn held, until its parse lands: the kit's
+/// parse runs on regardless.
+#[gpui_kit::test]
+fn a_long_replys_parses_hold_a_turn_until_they_land(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let text = "word ".repeat(1000);
+    let id = reply(cx, w, &view, &text);
+    let turns = view.read_with(cx, |v, _| v.md_turns.clone());
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(text.clone()), "rendered");
+    assert_eq!(turns.taken(), 0, "none at rest");
+    assert!(turns.peak() >= 1, "its plan and its view's parse took one");
+    let more = format!("{text} and *more*");
+    grow(cx, &view, id, &more);
+    assert_eq!(turns.taken(), 1, "its plan's, while it is made");
+    // Its plan lands and its view is handed the text (one task at a time).
+    for _ in 0..200 {
+        if handed(cx, &view, id).as_deref() == Some(more.as_str()) || !cx.executor().tick() {
+            break;
+        }
+    }
+    assert_eq!(handed(cx, &view, id).as_deref(), Some(more.as_str()), "handed");
+    let parsing = view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id)).expect("its view");
+    let source = |cx: &mut TestAppContext| parsing.read_with(cx, |s, _| s.rendered_text().source().len());
+    assert_ne!(source(cx), more.len(), "its parse not landed");
+    assert_eq!(turns.taken(), 1, "its view's parse's");
+    let owner = parsing.downgrade();
+    drop(parsing);
+    // A new transcript lets its view go: kept, its turn held.
+    view.update(cx, |v, cx| {
+        v.panes.cur.texts.borrow_mut().clear();
+        cx.notify();
+    });
+    frame(cx, w);
+    let lent = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.md_lent.borrow().len());
+    assert!(owner.upgrade().is_some(), "kept while it parses");
+    assert_eq!(lent(cx), 1, "its turn held while it parses");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!((lent(cx), turns.taken()), (0, 0), "given back as it landed; none at rest");
+    assert!(owner.upgrade().is_none(), "let go once it landed");
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(more), "the row made again");
+}
+
+/// A reply whose parse would hold too much (its words: P0's follow-up) is
+/// plain text, the line saying it is too large, and never reaches a
+/// parser: no view is made for it.
+#[gpui_kit::test]
+fn a_reply_too_large_to_parse_is_drawn_as_text(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let text = "a ".repeat(50_000);
+    crate::wakes::start();
+    let id = reply(cx, w, &view, &text);
+    let notes = crate::wakes::take();
+    assert!(matches!(plan(cx, &view, id), Some(Plan::Text(Why::Complex(Refusal::Scratch(_))))), "{:?}", plan(cx, &view, id));
+    assert!(has(cx, w, format!("md-as-text {id}")), "the line");
+    assert!(drawn(cx, &view, id).is_none(), "no view");
+    assert!(!notes.iter().any(|n| n.starts_with(&format!("markdown view {id} made"))), "{notes:?}");
+}
+
+/// A row rewritten while its view parses a long source it was lent a turn
+/// for: that view is handed nothing more (the kit would parse the two as
+/// one, and its turn never see what it covers land); a new view draws the
+/// rewrite, and the old one is kept, its turn held, until its parse lands.
+#[gpui_kit::test]
+fn a_view_parsing_is_handed_nothing_more(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let text = "word ".repeat(1000);
+    let id = reply(cx, w, &view, &text);
+    let turns = view.read_with(cx, |v, _| v.md_turns.clone());
+    let more = format!("{text} and *more*");
+    grow(cx, &view, id, &more);
+    for _ in 0..200 {
+        if handed(cx, &view, id).as_deref() == Some(more.as_str()) || !cx.executor().tick() {
+            break;
+        }
+    }
+    let parsing = view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id)).expect("its view");
+    assert_ne!(parsing.read_with(cx, |s, _| s.rendered_text().source().len()), more.len(), "its parse not landed");
+    assert_eq!(turns.taken(), 1, "its view's parse's");
+    let rewrite = "A *rewrite*.";
+    grow(cx, &view, id, rewrite);
+    frame(cx, w);
+    let now = view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id)).expect("its view");
+    assert!(now != parsing, "a new view for the rewrite");
+    assert_eq!(now.read_with(cx, |s, _| s.rendered_text().source().to_string()), rewrite);
+    let lent = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.md_lent.borrow().len());
+    assert_eq!((lent(cx), turns.taken()), (1, 1), "the old view's turn held while it parses");
+    let owner = parsing.downgrade();
+    drop((parsing, now));
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!((lent(cx), turns.taken()), (0, 0), "given back as it landed");
+    assert!(owner.upgrade().is_none(), "let go once it landed");
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s).as_deref(), Some(rewrite));
+}

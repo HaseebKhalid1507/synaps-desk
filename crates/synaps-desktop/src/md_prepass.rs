@@ -82,6 +82,9 @@ pub enum Refusal {
     /// (`md_tree::Stream::append`), measured, over a cap: its levels, and
     /// the nodes of the document it is part of.
     Streamed { depth: usize, nodes: usize },
+    /// What its parse would hold at once (`md_tree::scratch`, estimated
+    /// before it parses) over `md_tree::PARSE_SCRATCH_MAX`: the estimate.
+    Scratch(usize),
 }
 
 /// What [`assess`] counted.

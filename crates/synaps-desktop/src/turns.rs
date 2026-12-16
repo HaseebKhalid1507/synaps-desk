@@ -61,6 +61,9 @@ pub(crate) struct TextRows<V> {
     cpl: f32,
     /// The last plan job's generation ([`Planning`]).
     seq: u64,
+    /// The window's turns at a long parse ([`render_policy::Turns`]): its
+    /// own, unbounded, until a window's draws it.
+    pub(crate) turns: render_policy::Turns,
 }
 
 /// The transcript's: each row's Markdown ([`MdRow`]).
@@ -88,6 +91,14 @@ pub(crate) struct MdRow {
     pub(crate) job: Option<Planning>,
 }
 
+/// A view handed a long source, parsing it ([`AppView::md_lend`]).
+pub(crate) struct Lent {
+    _turn: render_policy::Turn,
+    view: Entity<TextViewState>,
+    fed: usize,
+    _parsed: Subscription,
+}
+
 /// A row's plan being made off the UI thread: the job's generation and
 /// the text it plans, and what it made once it has landed.
 pub(crate) struct Planning {
@@ -111,6 +122,9 @@ pub(crate) struct Drawn {
     pub(crate) text: SharedString,
     /// A plan to make off the UI thread ([`render_policy::Job`]).
     pub(crate) job: Option<render_policy::Job>,
+    /// The turn at a long parse ([`render_policy::Turns`]) its job runs on,
+    /// or (a plan landed, to render) its view's parse of what it is handed.
+    pub(crate) turn: Option<render_policy::Turn>,
     /// Drawn with a plan landed for an older text than the row's: one
     /// more frame catches it up. Nothing else need draw it again: a view
     /// handed a text it has (a rewrite can drop what was added) parses
@@ -190,7 +204,15 @@ pub(crate) fn waits(parsed: bool, empty: bool, age: Duration) -> bool {
 
 impl<V> Default for TextRows<V> {
     fn default() -> Self {
-        TextRows { kept: HashMap::new(), bytes: 0, waiting: Vec::new(), frame: 0, cpl: 16., seq: 0 }
+        TextRows {
+            kept: HashMap::new(),
+            bytes: 0,
+            waiting: Vec::new(),
+            frame: 0,
+            cpl: 16.,
+            seq: 0,
+            turns: render_policy::Turns::with(usize::MAX),
+        }
     }
 }
 
@@ -375,6 +397,7 @@ impl Views {
                     again: false,
                     text: k.text.clone(),
                     job: None,
+                    turn: None,
                     catch_up: false,
                 };
                 self.took(id, None);
@@ -396,7 +419,7 @@ impl Views {
                 let plan = row.plan.clone();
                 self.took(id, (!held).then_some(text));
                 let keep = if held { Keep::Same } else { keep };
-                return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: None, catch_up: false };
+                return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: None, turn: None, catch_up: false };
             }
         }
         let was = kept.map(|k| (k.text.clone(), k.view.plan.clone(), k.view.stream.clone(), k.view.tagless));
@@ -416,6 +439,7 @@ impl Views {
                     again: false,
                     text: k.text.clone(),
                     job: Some(job),
+                    turn: None,
                     catch_up: false,
                 };
                 self.took(id, None);
@@ -425,7 +449,7 @@ impl Views {
             let plan = Plan::Text(render_policy::Why::Pending);
             let row = MdRow { plan: plan.clone(), view: None, tagless: false, stream: None, job: Some(planning) };
             self.put(id, text.clone(), row, Instant::now());
-            return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: Some(job), catch_up: false };
+            return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: Some(job), turn: None, catch_up: false };
         }
         let fed = was
             .as_ref()
@@ -440,7 +464,7 @@ impl Views {
             k.view.plan = plan.clone();
             k.view.stream = stream.clone();
         }
-        Drawn { keep, plan, stream, again, text: text.clone(), job: None, catch_up: false }
+        Drawn { keep, plan, stream, again, text: text.clone(), job: None, turn: None, catch_up: false }
     }
 
     /// Row `id` drawn with the plan landed for it: with the text it was
@@ -456,7 +480,7 @@ impl Views {
             k.view.plan = plan.clone();
             k.view.stream = stream.clone();
         }
-        Drawn { keep, plan, stream, again, text, job: None, catch_up: false }
+        Drawn { keep, plan, stream, again, text, job: None, turn: None, catch_up: false }
     }
 
     /// A plan made off the UI thread has landed for row `id`: kept if the
@@ -1901,7 +1925,7 @@ impl AppView {
         // has, not yet all committed.
         let busy = |row: &MdRow, fed: usize| row.view.as_ref().is_some_and(|(v, _)| v.read(cx).rendered_text().source().len() != fed);
         let drawn = self.panes.cur.texts.borrow_mut().plan(id, text, render_policy::safe::on(), busy);
-        let Drawn { keep, plan, stream, again, text, job, catch_up } = drawn;
+        let Drawn { keep, plan, stream, again, text, job, catch_up, .. } = drawn;
         if let Some(job) = job {
             self.plan_off(job, cx);
         }
@@ -3582,9 +3606,9 @@ mod tests {
     use synaps_client::transcript::ItemKind;
 
     use super::{
-        Counts, DAY_ID, Disp, Gap, Hue, KEEP, KEEP_BYTES, Keep, Kind, Layout, MAX_WAIT, MdRow, Metrics, Plan, Reveal, RowCache, RunSummary,
-        Summaries, Tally, TextRows, Views, Who, diff, digits, found_in_view, markdown_kind, md_tree, plus, render_policy, tally_fit,
-        text_lines, text_w, turn_start,
+        Counts, DAY_ID, Disp, Drawn, Gap, Hue, KEEP, KEEP_BYTES, Keep, Kind, Layout, MAX_WAIT, MdRow, Metrics, Plan, Reveal, RowCache,
+        RunSummary, Summaries, Tally, TextRows, Views, Who, diff, digits, found_in_view, markdown_kind, md_tree, plus, render_policy,
+        tally_fit, text_lines, text_w, turn_start,
     };
     use crate::files::{CallDelta, Ledger};
     use crate::md_prepass::Refusal;
@@ -4759,6 +4783,46 @@ mod tests {
         // Safe mode: in the frame, whatever its length.
         let d = rows.plan(3, &text, true, idle);
         assert!(d.job.is_none() && d.plan == Plan::Text(Why::Safe), "{d:?}");
+    }
+
+    /// Long rows plan and parse at most as many at once as the window has
+    /// turns (Shady's review of #179, P0's follow-up): a row with none free
+    /// draws its source and asks for one; a plan landed to render waits for
+    /// one to hand its view the text, drawn as it was meanwhile; each takes
+    /// one in a frame after one is given back.
+    #[test]
+    fn long_rows_take_turns_at_their_parses() {
+        use render_policy::{Turns, Why};
+        let mut rows = Views { turns: Turns::with(2), ..Views::default() };
+        let idle = |_: &MdRow, _: usize| false;
+        let texts: Vec<SharedString> = (0..4).map(long).collect();
+        let mut drawn: Vec<Drawn> = (0..4).map(|k| rows.plan(k as u64 + 1, &texts[k], false, idle)).collect();
+        assert_eq!(
+            drawn.iter().map(|d| (d.job.is_some(), d.turn.is_some())).collect::<Vec<_>>(),
+            [(true, true), (true, true), (false, false), (false, false)]
+        );
+        assert!(drawn.iter().all(|d| d.plan == Plan::Text(Why::Pending)), "their source meanwhile");
+        assert!(rows.turns.wanted() && !rows.turns.wanted(), "one asked for, said once");
+        assert_eq!(rows.turns.taken(), 2);
+        // Row 1's plan has run: its turn given back, row 3's plan takes it.
+        let job = drawn[0].job.take().expect("its job");
+        assert!(rows.landed(1, job.seq, job.run()));
+        drawn[0].turn = None;
+        let three = rows.plan(3, &texts[2], false, idle);
+        assert!(three.job.is_some() && three.turn.is_some());
+        // Row 1's plan landed, to render: none free (rows 2's and 3's
+        // plans), it waits as it is.
+        let one = rows.plan(1, &texts[0], false, idle);
+        assert!(one.turn.is_none() && one.keep == Keep::Same && one.plan == Plan::Text(Why::Pending), "{one:?}");
+        assert!(rows.turns.wanted());
+        // Row 3's plan has run: row 1's view is handed its text, its parse
+        // holding the turn.
+        drop(three);
+        let one = rows.plan(1, &texts[0], false, idle);
+        assert!(matches!(one.plan, Plan::Render(_)) && one.again && one.turn.is_some(), "{one:?}");
+        assert_eq!((rows.turns.taken(), rows.turns.peak()), (2, 2));
+        drop((drawn, one));
+        assert_eq!(rows.turns.taken(), 0);
     }
 
     /// A rendered row streamed on draws its view, as it was, while the
