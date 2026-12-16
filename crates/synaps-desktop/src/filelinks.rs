@@ -468,7 +468,7 @@ impl Frame {
     /// is left of the frame; else it waits.
     fn take(&self, parses: usize, bytes: usize) -> bool {
         let (p, b) = (self.parses.get() + parses, self.bytes.get() + bytes);
-        let fits = true;
+        let fits = p <= FRAME_PARSES_MAX && b <= FRAME_BYTES_MAX;
         if fits {
             self.parses.set(p);
             self.bytes.set(b);
@@ -544,7 +544,7 @@ impl Links {
     ) -> (Option<Linked>, Option<(Job, Turn)>) {
         // Safe mode: the parser not entered (no read, no job), and no link
         // made before drawn (Shady's review of #183, R183-R2-01).
-        if text.len() > TEXT_MAX {
+        if text.len() > TEXT_MAX || render_policy::safe::on() {
             return (None, None);
         }
         if !settled {
@@ -559,7 +559,7 @@ impl Links {
                 text: text.clone(),
                 session: session.into(),
                 codes: None,
-                wire: Some(wire),
+                wire: None,
                 on: Vec::new(),
                 linked: None,
                 made: Vec::new(),
@@ -582,7 +582,6 @@ impl Links {
                     #[cfg(test)]
                     self.scans.set(self.scans.get() + 1);
                     row.codes = Some(codes(text));
-                    row.wire = Some(wire.wrapping_add(1));
                 }
             } else if let Some(turn) = turns.spare() {
                 #[cfg(test)]
@@ -628,10 +627,7 @@ impl Links {
         row.job = None;
         match done.made {
             // Its codes, not yet checked (its `wire` none).
-            Made::Codes(codes) => {
-                row.codes = Some(codes);
-                row.wire = row.wire.map(|w| w.wrapping_add(1));
-            }
+            Made::Codes(codes) => row.codes = Some(codes),
             Made::Linked(w, which) => {
                 row.linked = w.map(Linked::of);
                 row.made = which;
