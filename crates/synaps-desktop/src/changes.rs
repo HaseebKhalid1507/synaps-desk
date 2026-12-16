@@ -429,7 +429,7 @@ fn each_op<'a>(
                     self.stopped = true;
                     return Err(de::Error::custom("stopped"));
                 }
-                if PathKey::new(self.cwd, &op.path) == *self.key {
+                if self.key.is(self.cwd, &op.path) {
                     more = (self.f)(op);
                 }
             }

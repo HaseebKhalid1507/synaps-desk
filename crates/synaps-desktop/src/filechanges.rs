@@ -382,11 +382,10 @@ impl AppView {
         let Some(to) = c.to.whole() else { return Some(unmarked(c, ONLY_PART, clock)) };
         let x = Extra::Diff(from, to);
         let views = &mut self.model.open_files.views;
-        // A projection on what it showed: its change is its edit's (§8).
-        // (Only a projection has its edit's region.)
-        let edit = (c.to.chain.len() == c.from.chain.len() + 1 && c.to.chain.starts_with(&c.from.chain))
-            .then(|| c.to.edit.clone().map(|e| e.1))
-            .flatten();
+        // A projection on the very text it showed: its change is its
+        // edit's (§8). (Only a projection has its edit's region; the calls
+        // it's from aren't proof of the text, Shady #180 R180-04b.)
+        let edit = c.to.edit.as_ref().filter(|(on, _)| *on == from).map(|(_, h)| h.clone());
         let mut now = MarksNow { of: Some(x), from: Some(from.source), ..Default::default() };
         match views.extra(x) {
             Some(Got::Diff(d)) => now.diff = Some(d),
