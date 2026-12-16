@@ -702,6 +702,11 @@ struct Evidence {
     result: Option<u64>,
 }
 
+/// A projection's key: its base, its edit's call and the edit's strings.
+/// The strings' source is the input's identity: history correcting the
+/// edit holds another (Shady #180 R180-02).
+type Projected = (SourceId, Arc<str>, SourceId);
+
 /// One lineage's file calls, indexed by path.
 #[derive(Debug)]
 pub(crate) struct Files {
@@ -711,9 +716,9 @@ pub(crate) struct Files {
     calls: HashMap<Arc<str>, Call>,
     paths: HashMap<PathKey, Vec<Arc<str>>>,
     heard: HashMap<Arc<str>, Evidence>,
-    /// Projections made: (base, edit call) → the projection, and the
-    /// lines the edit changed ([`diff::region`]).
-    projections: HashMap<(SourceId, Arc<str>), (Held, Option<Hunk>)>,
+    /// Projections made → each, and the lines its edit changed
+    /// ([`diff::region`]).
+    projections: HashMap<Projected, (Held, Option<Hunk>)>,
     /// Times the index forgot every path ([`PATHS_MAX`]).
     forgot: u32,
     /// Folding a live event (its calls are heard live).
@@ -936,6 +941,26 @@ impl Files {
             }
         }
         release(&c, store);
+        let gone = [c.input.id(), c.res.as_ref().and_then(|r| r.text.id())].into_iter().flatten().collect();
+        self.forget_projections(gone, store);
+    }
+
+    /// The projections made from sources `gone` (a base, an edit's
+    /// strings), and those made from them in turn, let go: never found
+    /// again under their keys.
+    fn forget_projections(&mut self, mut gone: HashSet<SourceId>, store: &mut SourceStore) {
+        while !gone.is_empty() {
+            let mut next = HashSet::new();
+            self.projections.retain(|(base, _, strings), (p, _)| {
+                let keep = !gone.contains(base) && !gone.contains(strings);
+                if let (false, Some(id)) = (keep, p.id()) {
+                    store.drop_row(id);
+                    next.insert(id);
+                }
+                keep
+            });
+            gone = next;
+        }
     }
 
     /// Its rows let go of everything (closed, replaced).
@@ -1432,6 +1457,9 @@ impl Files {
         match t {
             Touch::Read(k) => {
                 if let Some(v) = self.read_version(&k, out, store) {
+                    // The newest version: an edit after it isn't replayed
+                    // on what came before it (§3.5 3; Shady #180 R180-03).
+                    *base = None;
                     out.versions.push(v);
                 }
             }
@@ -1606,7 +1634,7 @@ impl Files {
             seeds: false,
             edit: None,
         };
-        let (held, region) = match self.projections.get(&(base, edit.clone())).cloned() {
+        let (held, region) = match self.projections.get(&(base, edit.clone(), strings)).cloned() {
             // Made before and still kept, or over the cap: the same one.
             Some((h @ Held::Kept(id), r)) if store.contains(id) => (h, r),
             Some((h @ Held::Refused(Refused::OverMax, _), r)) => (h, r),
@@ -1642,7 +1670,7 @@ impl Files {
                 let Ok((h, region)) = made else { return Some(Err(())) };
                 // Refused for room: asked again next time.
                 if !matches!(h, Held::Refused(Refused::NoRoom, _)) {
-                    self.projections.insert((base, edit.clone()), (h, region.clone()));
+                    self.projections.insert((base, edit.clone(), strings), (h, region.clone()));
                 }
                 (h, region)
             }

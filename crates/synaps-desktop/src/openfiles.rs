@@ -355,15 +355,31 @@ impl OpenFiles {
         }
         // Another text than it last showed (another call made it, and it
         // has text): its last change, from that to this.
-        if let (Some(old), Some(new)) = (&h.version, &version)
-            && old.chain != new.chain
-        {
-            // An earlier version again (a projection withdrawn: its step's
-            // order unproved, §3.5): no change of the file, none marked.
-            if old.chain.starts_with(&new.chain) {
-                h.change = None;
-            } else if old.content != new.content && matches!(new.content, Content::Kept(_) | Content::Empty) {
-                h.change = Some(Change { from: old.clone(), to: new.clone() });
+        if let (Some(old), Some(new)) = (&h.version, &version) {
+            let drawn = matches!(new.content, Content::Kept(_) | Content::Empty);
+            if old.chain != new.chain {
+                // An earlier version again (a projection withdrawn: its
+                // step's order unproved, §3.5): no change of the file, none
+                // marked.
+                if old.chain.starts_with(&new.chain) {
+                    h.change = None;
+                } else if old.content != new.content && drawn {
+                    h.change = Some(Change { from: old.clone(), to: new.clone() });
+                }
+            } else if old.content != new.content {
+                // The same calls, another text: history corrected one of
+                // them (Shady #180 R180-04). A change to what it drew is
+                // to what it draws now; else, unless the text is the same,
+                // one from what it drew.
+                let same = match (old.content, new.content) {
+                    (Content::Kept(a), Content::Kept(b)) => store.get(a).zip(store.get(b)).is_some_and(|(a, b)| a == b),
+                    _ => false,
+                };
+                match h.change.as_mut() {
+                    Some(c) if c.to.chain == new.chain => c.to = new.clone(),
+                    _ if drawn && !same => h.change = Some(Change { from: old.clone(), to: new.clone() }),
+                    _ => {}
+                }
             }
         }
         // Nothing current shown: no change of it (a late diff lands on

@@ -251,22 +251,22 @@ impl ChangesRows {
                 .child(mono(head, meta, ink).min_w_0().overflow_hidden().text_ellipsis())
                 .into_any_element();
         }
-        let (sign, sign_ink, bg, text) = match &self.below[k] {
+        // Controls, bidi marks and tabs drawn visibly, a cut line's rest
+        // counted (the source view's way).
+        let (sign, sign_ink, bg, d) = match &self.below[k] {
             Below::Rows(b) => {
                 let r = &b.rows[i - 1];
                 match r.mark {
-                    Mark::Same => (" ", dim, None, r.text.to_string()),
-                    Mark::Gone => ("−", err, Some(del_bg), r.text.to_string()),
-                    Mark::Added => ("+", ok, Some(add_bg), r.text.to_string()),
-                    Mark::Note => ("", dim, None, r.text.to_string()),
+                    Mark::Same => (" ", dim, None, r.drawn()),
+                    Mark::Gone => ("−", err, Some(del_bg), r.drawn()),
+                    Mark::Added => ("+", ok, Some(add_bg), r.drawn()),
+                    Mark::Note => ("", dim, None, r.drawn()),
                 }
             }
-            Below::Note(n) => ("", dim, None, n.to_string()),
+            Below::Note(n) => ("", dim, None, filetext::styled(n, &[])),
             Below::Nothing => return base.into_any_element(),
         };
         let note = sign.is_empty();
-        // Controls, bidi marks and tabs drawn visibly (the source view's way).
-        let d = filetext::styled(&text, &[]);
         base.when_some(bg, |b, bg| b.bg(bg))
             .debug_selector(move || format!("changes-line {k} {i}"))
             .child(
