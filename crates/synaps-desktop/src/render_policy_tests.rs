@@ -1085,6 +1085,17 @@ fn sized(len: usize) -> Vec<(&'static str, String)> {
         ("brackets", fill("[")),
         ("tags", fill("<b><i><u><s><em><strong>")),
         ("paragraphs", fill("Plain words in a paragraph, one after another.\n\n")),
+        // What splits the parser's text where no node is (Shady's review
+        // of #181, R181-01): a construct's marker that starts none (MDX's
+        // `{`, a literal's `h`, `w`), and a line the parser does not take
+        // for blank (a form feed's).
+        ("braces", fill("{")),
+        ("h", fill("h")),
+        ("H", fill("H")),
+        ("w", fill("w")),
+        ("W", fill("W")),
+        ("marker words", fill("h{w}H[W]x")),
+        ("form feeds", fill("words and words\n\x0c\n")),
     ]
 }
 
@@ -1102,7 +1113,7 @@ fn a_parses_estimate_is_never_below_what_it_holds() {
     for len in [1, 1 << 10, 16 << 10, 64 << 10, 256 << 10] {
         for (name, text) in sized(len) {
             let Ok(a) = md_prepass::assess(&text) else { continue };
-            let est = md_tree::scratch(text.len(), a.nodes, md_tree::block_words(&text));
+            let est = md_tree::scratch(text.len(), a.nodes, md_tree::block_pieces(&text));
             let (_, plan) = crate::heap::rise(|| md_tree::parse(&text));
             let (parsed, kit) = crate::heap::rise(|| editor_host::parse_markdown(&text, ext.clone()));
             assert!(parsed.is_ok(), "{name}");
@@ -1112,7 +1123,7 @@ fn a_parses_estimate_is_never_below_what_it_holds() {
                 "SCRATCH {name} {} B, {} nodes, {} words: plan {plan} B, kit {kit} B, est {est} B",
                 text.len(),
                 a.nodes,
-                md_tree::block_words(&text)
+                md_tree::block_pieces(&text)
             );
             worst = worst.max(most as f64 / est.max(1) as f64);
             over.extend((most > est).then(|| format!("{name} at {len}: {most} B held, {est} B estimated")));
@@ -1122,6 +1133,45 @@ fn a_parses_estimate_is_never_below_what_it_holds() {
     assert!(over.is_empty(), "{over:#?}");
     assert!(measured >= 40, "measured on {measured} parses");
     assert!(worst > 0.5, "an estimate twice what is held: {worst}");
+}
+
+/// The longest source of each shape admitted ([`md_tree::admit`]): what
+/// its parses hold (the plan's, the kit's, and the plan of it streamed
+/// onto a view that has its first line) is never over its estimate; a
+/// unit more is refused, unparsed (Shady's review of #181, R181-01).
+#[test]
+fn a_parses_estimate_holds_at_the_cap() {
+    crate::heap::mine();
+    let ext = Arc::new(extensions());
+    let (mut over, mut measured) = (Vec::new(), 0);
+    for (k, (name, _)) in sized(1).into_iter().enumerate() {
+        let at = |len: usize| sized(len).swap_remove(k).1;
+        if md_tree::admit(&at(1)).is_err() {
+            continue;
+        }
+        // The longest admitted, to a byte of `len`.
+        let (mut lo, mut hi) = (1, md_prepass::RENDER_MAX);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if md_tree::admit(&at(mid)).is_ok() { lo = mid } else { hi = mid - 1 }
+        }
+        let text = at(lo);
+        let a = md_tree::admit(&text).expect("admitted");
+        let est = md_tree::scratch(text.len(), a.nodes, md_tree::block_pieces(&text));
+        let (_, plan) = crate::heap::rise(|| md_tree::parse(&text));
+        let (parsed, kit) = crate::heap::rise(|| editor_host::parse_markdown(&text, ext.clone()));
+        assert!(parsed.is_ok(), "{name}");
+        let first = &text[..text.find('\n').unwrap_or(5).clamp(1, 5.min(text.len()))];
+        let st = md_tree::Stream::whole(md_tree::parse(first).1);
+        let fed = Fed { source: first, stream: &st, tagless: false };
+        let (_, streamed) = crate::heap::rise(|| plan_stream(&text, false, Some(fed)));
+        measured += 1;
+        eprintln!("CAP {name} {} B: plan {plan} B, kit {kit} B, streamed {streamed} B, est {est} B", text.len());
+        let most = plan.max(kit).max(streamed).max(0) as usize;
+        over.extend((most > est).then(|| format!("{name} at {} B: {most} B held, {est} B estimated", text.len())));
+    }
+    assert!(over.is_empty(), "{over:#?}");
+    assert!(measured >= 20, "measured {measured} shapes");
 }
 
 /// 1 MiB replies under P0's caps (P0's follow-up, rated P1): plain prose,
@@ -1154,23 +1204,34 @@ fn a_reply_too_large_to_parse_is_refused_before_any_parse() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// A block's words, what its parse holds a word of: counted between blank
-/// lines, the most of any block.
+/// A block's pieces, what its parse holds one of: its words and its
+/// bytes that may start an inline construct (the parser's text splits at
+/// each), counted between blank lines (only spaces and tabs before the
+/// line's end, as the parser's), the most of any block.
 #[test]
-fn a_blocks_words_are_counted_between_blank_lines() {
+fn a_blocks_pieces_are_counted_between_blank_lines() {
     for (text, n) in [
+        ("{{{", 3),
+        ("hHwW", 4),
+        ("word", 1),
+        ("a{b", 2),
+        ("h{w}H[W]x", 7),
+        ("!$&*<HW[\\]_`hw{~", 16),
+        ("a b\n\x0c\nc", 3),
+        ("a b\n\x0b\nc", 3),
+        ("a b\n \r\nc", 2),
         ("", 0),
         ("a b", 2),
         ("a b\n\nc", 2),
         ("a\nb\nc", 3),
         ("a b c\n  \t\nd", 3),
         ("a\n\n\n\nb c d e", 4),
-        ("**x** y", 2),
+        ("**x** y", 5),
         ("a\r\rb", 2),
         ("  a\tb\n", 2),
         ("- a\n- b\n\n- c", 4),
     ] {
-        assert_eq!(md_tree::block_words(text), n, "{text:?}");
+        assert_eq!(md_tree::block_pieces(text), n, "{text:?}");
     }
 }
 
@@ -1178,7 +1239,7 @@ fn a_blocks_words_are_counted_between_blank_lines() {
 /// is refused, unparsed.
 #[test]
 fn a_source_estimated_at_the_cap_is_admitted() {
-    let est = |t: &str| md_tree::scratch(t.len(), md_prepass::assess(t).expect("assessed").nodes, md_tree::block_words(t));
+    let est = |t: &str| md_tree::scratch(t.len(), md_prepass::assess(t).expect("assessed").nodes, md_tree::block_pieces(t));
     // One word: its estimate grows by `SCRATCH_PER_BYTE` a byte.
     let len = 1 + (md_tree::PARSE_SCRATCH_MAX - est("a")) / md_tree::SCRATCH_PER_BYTE;
     let at = "a".repeat(len);

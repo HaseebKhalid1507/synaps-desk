@@ -26,7 +26,7 @@
 //! here, and so before the kit's of the same text (it is handed only what
 //! is measured here), what the parse would hold at once is estimated from
 //! the text's bytes, the pre-pass's nodes and the words of its largest
-//! block ([`scratch`], [`block_words`]); over [`PARSE_SCRATCH_MAX`] the
+//! block ([`scratch`], [`block_pieces`]); over [`PARSE_SCRATCH_MAX`] the
 //! source is refused, unparsed ([`Refusal::Scratch`]).
 //!
 //! No dependency on the rest of the desk but the pre-pass: the fuzz target
@@ -55,7 +55,7 @@ pub const PARSE_SCRATCH_MAX: usize = 32 << 20;
 
 /// What a parse of a `len`-byte source of at most `nodes` nodes (the
 /// pre-pass's estimate), `words` words in its largest block
-/// ([`block_words`]), holds at once, at most: the parser's events, the
+/// ([`block_pieces`]), holds at once, at most: the parser's events, the
 /// tree, and the kit's tree made of it (the plan's parse here and the
 /// kit's of the same text each hold no more). Measured
 /// (`render_policy_tests`).
@@ -73,7 +73,7 @@ pub const SCRATCH_BASE: usize = 64 << 10;
 /// or table spans one, so no block has more). The parser holds its events
 /// for a block's text while it parses that block, then lets them go; the
 /// pre-pass counts no node for them.
-pub fn block_words(text: &str) -> usize {
+pub fn block_pieces(text: &str) -> usize {
     let (mut most, mut now, mut blank, mut gap) = (0, 0, true, true);
     for &c in text.as_bytes() {
         if c == b'\n' {
@@ -98,7 +98,7 @@ pub fn block_words(text: &str) -> usize {
 /// then what its parse would hold ([`scratch`]). Nothing is parsed.
 pub fn admit(source: &str) -> Result<md_prepass::Assessment, Refusal> {
     let a = md_prepass::assess(source)?;
-    let s = scratch(source.len(), a.nodes, block_words(source));
+    let s = scratch(source.len(), a.nodes, block_pieces(source));
     if s > PARSE_SCRATCH_MAX {
         return Err(Refusal::Scratch(s));
     }

@@ -831,3 +831,68 @@ fn a_view_let_go_wakes_its_row_as_its_parse_lands(cx: &mut TestAppContext) {
     assert_eq!(handed(cx, &view, id).as_deref(), Some(more.as_str()), "woken as the turn came back");
     assert_eq!(lent(cx), 0);
 }
+
+/// A long row's rewrite as long as what its view has (`<i>` unpaired,
+/// then paired: `*…*`) is a parse the kit makes, so its turn is held until
+/// that lands, not given back as it is handed (Shady's review of #181,
+/// R181-02). A row waiting meanwhile starts only then; the view's other
+/// changes, and a new transcript, keep the turn and the view (motion off,
+/// one turn).
+#[gpui_kit::test]
+fn a_rewrite_as_long_as_its_views_text_holds_its_turn_until_it_lands(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, _| v.md_turns = render_policy::Turns::with(1));
+    settle(cx, w, 8);
+    // A few lines high (its links' text), so both rows are drawn.
+    let links = "[a](https://example.com/a) ".repeat(200);
+    let old = format!("<i>{}", links.trim_end());
+    let next = format!("{old}x</i>");
+    let source = |t: &str| render_policy::plan(t, false).source(t).to_string();
+    assert_eq!(source(&old), old, "unpaired: as written");
+    let rewritten = source(&next);
+    assert!(rewritten.len() == old.len() && rewritten != old, "paired: another text, as long");
+    let a = reply(cx, w, &view, &old);
+    let b = reply(cx, w, &view, &links);
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let turns = view.read_with(cx, |v, _| v.md_turns.clone());
+    let lent = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.md_lent.borrow().len());
+    let view_of = |cx: &mut TestAppContext, id| view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id)).expect("its view");
+    let has_text =
+        |cx: &mut TestAppContext, v: &Entity<gpui_kit::base::TextViewState>| v.read_with(cx, |s, _| s.rendered_text().source().to_string());
+    let parsing = view_of(cx, a);
+    assert_eq!((has_text(cx, &parsing), turns.taken()), (old.clone(), 0), "landed");
+    grow(cx, &view, a, &next);
+    for _ in 0..200 {
+        if handed(cx, &view, a).as_deref() == Some(next.as_str()) || !cx.executor().tick() {
+            break;
+        }
+    }
+    assert_eq!(handed(cx, &view, a).as_deref(), Some(next.as_str()), "handed its rewrite");
+    assert!(view_of(cx, a) == parsing, "the same view");
+    assert_eq!(has_text(cx, &parsing), old, "its parse not landed");
+    assert_eq!((lent(cx), turns.taken()), (1, 1), "its turn held while it parses");
+    // A row grown meanwhile waits as it was.
+    let more_b = format!("{links}\n\nand *b*");
+    grow(cx, &view, b, &more_b);
+    frame(cx, w);
+    assert_eq!(handed(cx, &view, b).as_deref(), Some(links.as_str()), "b waits");
+    // Its view's other changes keep the turn.
+    parsing.update(cx, |_, cx| cx.notify());
+    frame(cx, w);
+    assert_eq!((lent(cx), turns.taken()), (1, 1), "held while it parses");
+    // A new transcript: the view kept, its turn held, until it lands.
+    view.update(cx, |v, cx| {
+        v.panes.cur.texts.borrow_mut().clear();
+        cx.notify();
+    });
+    frame(cx, w);
+    assert_eq!((lent(cx), turns.taken()), (1, 1), "held until it lands");
+    let owner = parsing.downgrade();
+    drop(parsing);
+    cx.run_until_parked();
+    assert_eq!(handed(cx, &view, b).as_deref(), Some(more_b.as_str()), "b woken as the turn came back");
+    assert_eq!((lent(cx), turns.taken(), turns.peak()), (0, 0, 1));
+    assert!(owner.upgrade().is_none(), "let go once it landed");
+}
