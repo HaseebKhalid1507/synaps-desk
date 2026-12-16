@@ -1152,3 +1152,16 @@ fn a_reply_too_large_to_parse_is_refused_before_any_parse() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// A long reply of paragraphs is parsed a paragraph's words at a time: one
+/// of 256 KiB renders, while the same words in one paragraph would hold
+/// too much and are text.
+#[test]
+fn a_long_reply_of_paragraphs_renders_and_one_paragraph_of_it_is_text() {
+    let para = "Plain words in a paragraph of prose, as a reply has them, one after another. ".repeat(3);
+    let n = (256 << 10) / (para.len() + 2);
+    let paragraphs = format!("{para}\n\n").repeat(n);
+    let one = format!("{para} ").repeat(n);
+    assert!(matches!(plan(&paragraphs, false), Plan::Render(_)), "paragraphs");
+    assert!(matches!(plan(&one, false), Plan::Text(Why::Complex(Refusal::Scratch(_)))), "one paragraph");
+}
