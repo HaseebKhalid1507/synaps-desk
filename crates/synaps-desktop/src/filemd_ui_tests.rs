@@ -579,6 +579,9 @@ fn a_parse_let_go_holds_its_turn_until_it_lands(cx: &mut TestAppContext) {
         cx.notify();
     });
     for _ in 0..3 {
+        // The view saying it changed before its parse lands is not its
+        // parse landing.
+        owner.upgrade().expect("kept").update(cx, |_, cx| cx.notify());
         frame(cx, w, &view);
         let (busy, now, s) = view.read_with(cx, |v, _| (v.files_busy(), v.model.open_files.wire.work.held(), v.file_views.started));
         assert!(busy && now >= held, "its turn and its scratch held while its parse may run: {busy} {now} of {held}");
