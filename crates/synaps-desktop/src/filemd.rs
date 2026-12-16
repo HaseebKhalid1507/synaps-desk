@@ -1,7 +1,7 @@
 //! A Markdown file tab, Rendered (DESIGN §7.3, §12 P1d, D10): a complete
 //! source within the caps drawn as a document through the render policy
-//! (P0's [`render_policy::plan_stream`]: the allowlist, the pre-pass and
-//! the measured tree), anything else its Source with a line saying why.
+//! (P0's [`render_policy`]: the allowlist, the pre-pass and the measured
+//! tree), anything else its Source with a line saying why.
 //!
 //! - **Rendered or Source:** chosen per tab ([`FileMode`]); a Markdown file
 //!   (by its extension) opens Rendered, or in the mode last chosen for one
@@ -21,9 +21,10 @@
 //!   (the window's work budget) from its plan until its view's parse
 //!   lands. Its plan's is what its parse would hold, estimated as the
 //!   transcript's is ([`md_tree::scratch`], by its largest block's
-//!   pieces: its words and its bytes that may start an inline construct);
-//!   over what a parse may hold, its assessment refuses it, before any
-//!   plan. A late one (the tab closed, switched to Source,
+//!   pieces: its words and its bytes that may start an inline construct),
+//!   and the source its assessment made it, which it holds
+//!   ([`Job::scratch`]); over what a parse may hold, its assessment
+//!   refuses it, before any plan. A late one (the tab closed, switched to Source,
 //!   or shown another version) lands on nothing.
 //! - **Its view is the tab's** (its scroll and selection are the view's
 //!   own), charged to its version's view state ([`view_bytes`],
@@ -31,6 +32,7 @@
 //!   (Rendered → Source, the tab says so), with its version, or with the
 //!   tab.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -42,7 +44,7 @@ use synaps_client::transcript::reads::ReadLines;
 use crate::app::{AppView, mono};
 use crate::md_prepass::{self, RENDER_MAX};
 use crate::md_tree;
-use crate::render_policy::{self, Plan, Why};
+use crate::render_policy::{self, Why};
 use crate::tabs::{FileMode, FileTab};
 use crate::theme::{Metrics, Palette};
 use crate::viewcache::ViewKey;
@@ -143,7 +145,9 @@ pub(crate) enum Assessed {
 
 impl Assess {
     /// The document and its estimate (on whatever thread runs it): the
-    /// render policy's first steps (lone CRs, the allowlist, the pre-pass).
+    /// render policy's first steps (lone CRs, the allowlist, the pre-pass),
+    /// made once, here: its job is handed what they made (Shady's round 5
+    /// on #179, R179-R5-01), not the document to make it again.
     pub(crate) fn run(self) -> Assessed {
         if self.safe {
             return Assessed::Refused(Why::Safe);
@@ -158,15 +162,34 @@ impl Assess {
         match md_tree::admit(measured) {
             Ok(a) => {
                 let parse = md_tree::scratch(measured.len(), a.nodes, md_tree::block_pieces(measured));
-                drop((rw, normal));
-                Assessed::Plan { job: Job { source: doc, normal: None }, parse }
+                // The view's source: the rewrite (its edits dropped, its
+                // room for the document given back), else the document,
+                // and then what is measured if not that (its lone CRs).
+                let job = match rw {
+                    Some(r) => {
+                        let mut source = r.text;
+                        source.shrink_to_fit();
+                        Job { source, normal: None }
+                    }
+                    None => {
+                        let normal = match normal {
+                            Cow::Owned(n) => Some(n),
+                            Cow::Borrowed(_) => None,
+                        };
+                        Job { source: doc, normal }
+                    }
+                };
+                Assessed::Plan { job, parse }
             }
             Err(r) => Assessed::Refused(Why::Complex(r)),
         }
     }
 }
 
-/// A tab's job, then: the render policy's plan of its document.
+/// A tab's job, then: the render policy's plan of its document, its
+/// first steps made by its [`Assess`]: the source its view is handed (the
+/// document, or its rewrite), and the text its parser is (the source with
+/// its lone CRs made line endings: none if the source has none).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Job {
     pub(crate) source: String,
@@ -189,19 +212,21 @@ impl Job {
         self.source.capacity() + self.normal.as_ref().map_or(0, String::capacity)
     }
 
-    /// The work its plan reserves, its parse's estimate being `parse`.
+    /// The work its plan reserves, its parse's estimate being `parse`:
+    /// that, and what it is handed ([`Job::held`]), held while it runs and
+    /// then until its view is made.
     pub(crate) fn scratch(&self, parse: usize) -> usize {
-        parse
+        parse + self.held()
     }
 
-    /// The plan, made (on whatever thread runs it).
+    /// The plan, made (on whatever thread runs it): the bound on what its
+    /// parser is handed ([`md_tree::Stream::hand`], as
+    /// [`render_policy::plan_stream`] checks it), nothing made again.
     pub(crate) fn run(self) -> Made {
-        match render_policy::plan_stream(&self.source, false, None) {
-            (Plan::Text(why), _) => Made::Refused(why),
-            (Plan::Render(rw), stream) => {
-                let nodes = stream.map_or(0, |s| s.nodes());
-                Made::Render { source: rw.map_or(self.source, |r| r.text.clone()), nodes }
-            }
+        let measured = self.normal.as_deref().unwrap_or(&self.source);
+        match md_tree::Stream::hand(None, &self.source, measured).map(|s| s.nodes()) {
+            Ok(nodes) => Made::Render { source: self.source, nodes },
+            Err(e) => Made::Refused(Why::Complex(e)),
         }
     }
 }
