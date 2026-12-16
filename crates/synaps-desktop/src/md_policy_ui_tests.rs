@@ -624,6 +624,7 @@ fn a_long_replys_parses_hold_a_turn_until_they_land(cx: &mut TestAppContext) {
     let more = format!("{text} and *more*");
     grow(cx, &view, id, &more);
     assert_eq!(turns.taken(), 1, "its plan's, while it is made");
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(text.clone()), "its view as it was, while its plan is made");
     // Its plan lands and its view is handed the text (one task at a time).
     for _ in 0..200 {
         if handed(cx, &view, id).as_deref() == Some(more.as_str()) || !cx.executor().tick() {
@@ -635,6 +636,12 @@ fn a_long_replys_parses_hold_a_turn_until_they_land(cx: &mut TestAppContext) {
     let source = |cx: &mut TestAppContext| parsing.read_with(cx, |s, _| s.rendered_text().source().len());
     assert_ne!(source(cx), more.len(), "its parse not landed");
     assert_eq!(turns.taken(), 1, "its view's parse's");
+    // Drawn again, nothing new: the same view, handed nothing.
+    view.update(cx, |_, cx| cx.notify());
+    frame(cx, w);
+    let now = view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id)).expect("its view");
+    assert!(now == parsing, "the same view");
+    drop(now);
     let owner = parsing.downgrade();
     drop(parsing);
     // A new transcript lets its view go: kept, its turn held.
@@ -704,4 +711,123 @@ fn a_view_parsing_is_handed_nothing_more(cx: &mut TestAppContext) {
     assert_eq!((lent(cx), turns.taken()), (0, 0), "given back as it landed");
     assert!(owner.upgrade().is_none(), "let go once it landed");
     assert_eq!(drawn(cx, &view, id).map(|(s, _)| s).as_deref(), Some(rewrite));
+}
+
+/// A long rewrite's plan is made off the frame: meanwhile the row draws
+/// its new source (its plan pending), not its old view.
+#[gpui_kit::test]
+fn a_long_rewrite_draws_its_source_while_its_plan_is_made(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    let id = reply(cx, w, &view, &"word ".repeat(1000));
+    let other = "other ".repeat(1000);
+    crate::wakes::start();
+    grow(cx, &view, id, &other);
+    let notes = crate::wakes::take();
+    assert!(notes.contains(&format!("markdown plan {id} off the frame, {} bytes", other.len())), "{notes:?}");
+    assert!(matches!(plan(cx, &view, id), Some(Plan::Text(Why::Pending))), "{:?}", plan(cx, &view, id));
+    assert!(drawn(cx, &view, id).is_none(), "its source, no view");
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(drawn(cx, &view, id).map(|(s, _)| s), Some(other));
+}
+
+/// Only a view lent a turn is handed nothing more: another row's view is
+/// handed its append while that one parses.
+#[gpui_kit::test]
+fn a_view_is_handed_its_append_while_another_parses(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    // One line high, so both rows are drawn.
+    let text = format!("```\n{}\n```", "x".repeat(5000));
+    let a = reply(cx, w, &view, &text);
+    let short = "A *short* reply.";
+    let b = reply(cx, w, &view, short);
+    let view_of = |cx: &mut TestAppContext, id: u64| view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id));
+    let was = view_of(cx, b).expect("b's view");
+    let more = format!("{text}\n\nand *more*");
+    grow(cx, &view, a, &more);
+    for _ in 0..200 {
+        if handed(cx, &view, a).as_deref() == Some(more.as_str()) || !cx.executor().tick() {
+            break;
+        }
+    }
+    let parsing = view_of(cx, a).expect("a's view");
+    assert_ne!(parsing.read_with(cx, |s, _| s.rendered_text().source().len()), more.len(), "a's parse not landed");
+    assert_eq!(view.read_with(cx, |v, _| v.md_lent.borrow().len()), 1, "a's view lent a turn");
+    let longer = format!("{short} And *more*.");
+    grow(cx, &view, b, &longer);
+    frame(cx, w);
+    assert_eq!(handed(cx, &view, b).as_deref(), Some(longer.as_str()), "b handed its append");
+    assert!(view_of(cx, b).expect("b's view") == was, "b's own view");
+}
+
+/// The window's turns all taken, a long row waits: grown, as it was (its
+/// view); rewritten, as its source. A turn given back as a plan lands asks
+/// the frame it waits for: both rows planned and handed with no frame but
+/// those asked (motion off).
+#[gpui_kit::test]
+fn a_plan_landing_wakes_a_row_waiting_for_a_turn(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, _| v.md_turns = render_policy::Turns::with(1));
+    settle(cx, w, 8);
+    // A few lines high (its links' text), so both rows are drawn.
+    let text = "[a](https://example.com/a) ".repeat(200);
+    let a = reply(cx, w, &view, &text);
+    let b = reply(cx, w, &view, &text);
+    let turns = view.read_with(cx, |v, _| v.md_turns.clone());
+    let (more_a, more_b) = (format!("{text}\n\nand *a*"), format!("{text}\n\nand *b*"));
+    grow(cx, &view, a, &more_a);
+    grow(cx, &view, b, &more_b);
+    assert_eq!(turns.taken(), 1, "a's plan's; b waits");
+    assert_eq!(handed(cx, &view, b), Some(text.clone()), "b as it was");
+    assert!(drawn(cx, &view, b).is_some() && !has(cx, w, format!("md-pending {b}")), "b's view");
+    // Rewritten, its source; grown again, its view (its source is tall:
+    // drawn no longer than this, so a stays in view).
+    grow(cx, &view, b, &"other ".repeat(1000));
+    assert!(has(cx, w, format!("md-pending {b}")), "b rewritten: its source");
+    grow(cx, &view, b, &more_b);
+    assert!(!has(cx, w, format!("md-pending {b}")), "b grown: its view again");
+    cx.run_until_parked();
+    assert_eq!((handed(cx, &view, a), handed(cx, &view, b)), (Some(more_a), Some(more_b)), "each handed as a turn came back");
+    assert_eq!((turns.taken(), turns.peak()), (0, 1));
+}
+
+/// A view let go while it parses (a new transcript: its row made again,
+/// no turn free) gives its turn back as its parse lands, not before (its
+/// other changes keep it), and that asks the frame its row waits for: the
+/// view is no row's, so its landing asks none itself (motion off).
+#[gpui_kit::test]
+fn a_view_let_go_wakes_its_row_as_its_parse_lands(cx: &mut TestAppContext) {
+    let (w, view) = idle(cx);
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, _| v.md_turns = render_policy::Turns::with(1));
+    settle(cx, w, 8);
+    let text = "word ".repeat(1000);
+    let id = reply(cx, w, &view, &text);
+    let turns = view.read_with(cx, |v, _| v.md_turns.clone());
+    let more = format!("{text} and *more*");
+    grow(cx, &view, id, &more);
+    for _ in 0..200 {
+        if handed(cx, &view, id).as_deref() == Some(more.as_str()) || !cx.executor().tick() {
+            break;
+        }
+    }
+    let parsing = view.read_with(cx, |v, _| v.panes.cur.texts.borrow().view_of(id)).expect("its view");
+    assert_ne!(parsing.read_with(cx, |s, _| s.rendered_text().source().len()), more.len(), "its parse not landed");
+    let lent = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.md_lent.borrow().len());
+    assert_eq!((lent(cx), turns.taken()), (1, 1), "its view's parse's");
+    // A new transcript: its row made again waits, no turn free.
+    view.update(cx, |v, cx| {
+        v.panes.cur.texts.borrow_mut().clear();
+        cx.notify();
+    });
+    frame(cx, w);
+    assert_eq!(handed(cx, &view, id), None, "its row waits");
+    // Its view changes before its parse lands: its turn held.
+    parsing.update(cx, |_, cx| cx.notify());
+    assert_eq!((lent(cx), turns.taken()), (1, 1), "held until it lands");
+    drop(parsing);
+    cx.run_until_parked();
+    assert_eq!(handed(cx, &view, id).as_deref(), Some(more.as_str()), "woken as the turn came back");
+    assert_eq!(lent(cx), 0);
 }

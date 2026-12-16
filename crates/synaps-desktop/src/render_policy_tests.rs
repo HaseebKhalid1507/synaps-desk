@@ -1174,6 +1174,21 @@ fn a_blocks_words_are_counted_between_blank_lines() {
     }
 }
 
+/// A source estimated at the cap, to the byte, is admitted; a byte more
+/// is refused, unparsed.
+#[test]
+fn a_source_estimated_at_the_cap_is_admitted() {
+    let est = |t: &str| md_tree::scratch(t.len(), md_prepass::assess(t).expect("assessed").nodes, md_tree::block_words(t));
+    // One word: its estimate grows by `SCRATCH_PER_BYTE` a byte.
+    let len = 1 + (md_tree::PARSE_SCRATCH_MAX - est("a")) / md_tree::SCRATCH_PER_BYTE;
+    let at = "a".repeat(len);
+    assert_eq!(est(&at), md_tree::PARSE_SCRATCH_MAX, "at the cap");
+    assert!(md_tree::admit(&at).is_ok(), "admitted");
+    let over = format!("{at}a");
+    let refused = md_tree::admit(&over).err();
+    assert_eq!(refused, Some(Refusal::Scratch(md_tree::PARSE_SCRATCH_MAX + md_tree::SCRATCH_PER_BYTE)), "a byte over");
+}
+
 /// A long reply of paragraphs is parsed a paragraph's words at a time: one
 /// of 256 KiB renders, while the same words in one paragraph would hold
 /// too much and are text.
