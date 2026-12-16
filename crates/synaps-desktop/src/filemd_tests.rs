@@ -138,7 +138,7 @@ pub(crate) fn shapes(len: usize) -> Vec<(&'static str, String)> {
 fn the_jobs_scratch_is_never_below_what_it_holds() {
     crate::heap::mine();
     let ext = Arc::new(render_policy::extensions());
-    let (mut worst, mut over) = ([0f64; 2], Vec::new());
+    let (mut worst, mut over, mut planned) = ([0f64; 2], Vec::new(), 0);
     for len in [1 << 10, 16 << 10, 64 << 10, 256 << 10] {
         for (name, text) in shapes(len) {
             let text: Arc<str> = text.into();
@@ -152,6 +152,7 @@ fn the_jobs_scratch_is_never_below_what_it_holds() {
             let (made, plan) = crate::heap::rise(|| Job { doc }.run());
             let parse = match made {
                 Made::Render { source, .. } => {
+                    planned += 1;
                     let (parsed, parse) = crate::heap::rise(|| gpui_kit::base::text::editor_host::parse_markdown(&source, ext.clone()));
                     assert!(parsed.is_ok(), "{name}");
                     parse
@@ -169,4 +170,5 @@ fn the_jobs_scratch_is_never_below_what_it_holds() {
     }
     eprintln!("SCRATCH worst: assessment {:.0}%, plan and parse {:.0}% of their reservations", worst[0] * 100., worst[1] * 100.);
     assert!(over.is_empty(), "{over:#?}");
+    assert!(planned >= 20, "measured on {planned} plans");
 }

@@ -52,15 +52,14 @@ pub(crate) const RENDERING: &str = "rendering…";
 
 /// Whether `path` names a Markdown file (by its extension).
 pub(crate) fn markdown(path: &str) -> bool {
-    let _ = path;
-    false
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXTENSIONS.iter().any(|m| ext.eq_ignore_ascii_case(m)))
 }
 
 /// The mode a file tab of `path` opens in: a Markdown file's the one last
 /// chosen for one (`chosen`), else Rendered; any other's Source.
 pub(crate) fn mode_for(path: &str, chosen: Option<FileMode>) -> FileMode {
-    let _ = (path, chosen);
-    FileMode::Source
+    if markdown(path) { chosen.unwrap_or(FileMode::Rendered) } else { FileMode::Source }
 }
 
 /// Why a Markdown file chosen Rendered shows its Source.
@@ -95,16 +94,26 @@ impl NotRendered {
 /// source if so; else why not (none: nothing to render, its own lines say
 /// why). Its plan decides the rest ([`Job`]).
 pub(crate) fn renderable(v: &Version) -> Result<SourceId, Option<NotRendered>> {
-    let _ = v;
-    Err(None)
+    let Content::Kept(id) = v.content else { return Err(None) };
+    match v.completeness {
+        Completeness::Partial => Err(Some(NotRendered::Partial)),
+        Completeness::Excerpt => Err(Some(NotRendered::Excerpt)),
+        Completeness::Complete if v.len > RENDER_MAX => Err(Some(NotRendered::Large)),
+        Completeness::Complete => Ok(id),
+    }
 }
 
 /// A file's text as a document: a read's lines, one after another (its
 /// line endings and final newline unknown: `\n` each), else the text as
 /// written.
 pub(crate) fn document(text: &str, lines: Option<&ReadLines>) -> String {
-    let _ = (text, lines);
-    String::new()
+    let Some(l) = lines else { return text.to_string() };
+    let mut doc = String::with_capacity(text.len());
+    for (_, line) in l.lines(text) {
+        doc.push_str(line);
+        doc.push('\n');
+    }
+    doc
 }
 
 /// A tab's job, first: its version's document, and the pre-pass's upper
@@ -130,8 +139,19 @@ impl Assess {
     /// The document and its estimate (on whatever thread runs it): the
     /// render policy's first steps (lone CRs, the allowlist, the pre-pass).
     pub(crate) fn run(self) -> Assessed {
-        let _ = self;
-        Assessed::Refused(Why::Safe)
+        if self.safe {
+            return Assessed::Refused(Why::Safe);
+        }
+        let doc = document(&self.text, self.lines.as_ref());
+        let normal = md_tree::normalize(&doc);
+        let rw = md_prepass::rewrite(&normal);
+        match md_prepass::assess(rw.as_ref().map_or(&*normal, |r| r.text.as_str())) {
+            Ok(a) => {
+                drop((rw, normal));
+                Assessed::Plan { doc, nodes: a.nodes }
+            }
+            Err(r) => Assessed::Refused(Why::Complex(r)),
+        }
     }
 }
 
@@ -153,8 +173,13 @@ pub(crate) enum Made {
 impl Job {
     /// The plan, made (on whatever thread runs it).
     pub(crate) fn run(self) -> Made {
-        let _ = self;
-        Made::Refused(Why::Safe)
+        match render_policy::plan_stream(&self.doc, false, None) {
+            (Plan::Text(why), _) => Made::Refused(why),
+            (Plan::Render(rw), stream) => {
+                let nodes = stream.map_or(0, |s| s.nodes());
+                Made::Render { source: rw.map_or(self.doc, |r| r.text.clone()), nodes }
+            }
+        }
     }
 }
 
@@ -165,8 +190,7 @@ impl Job {
 /// old buffer is copied to its new). Measured (`filemd_tests`): 49 bytes a
 /// byte at worst, a run a byte.
 pub(crate) fn assess_scratch(len: usize) -> usize {
-    let _ = len;
-    0
+    ASSESS_PER_BYTE * len + ASSESS_BASE
 }
 
 pub(crate) const ASSESS_PER_BYTE: usize = 80;
@@ -178,8 +202,7 @@ pub(crate) const ASSESS_BASE: usize = 16 << 10;
 /// kit's parse of its source (the job holds its turn until that lands).
 /// Measured (`filemd_tests`).
 pub(crate) fn scratch(len: usize, nodes: usize) -> usize {
-    let _ = (len, nodes);
-    0
+    SCRATCH_PER_BYTE * len + SCRATCH_PER_NODE * nodes + SCRATCH_BASE
 }
 
 pub(crate) const SCRATCH_PER_BYTE: usize = 32;
@@ -192,8 +215,7 @@ pub(crate) const SCRATCH_BASE: usize = 64 << 10;
 /// (headings), 3.5 bytes a byte (one fence, one node). Its layout's shaped
 /// lines are the window's (as the transcript's are), not the view's.
 pub(crate) fn view_bytes(len: usize, nodes: usize) -> usize {
-    let _ = (len, nodes);
-    0
+    VIEW_PER_BYTE * len + VIEW_PER_NODE * nodes + VIEW_BASE
 }
 
 pub(crate) const VIEW_PER_BYTE: usize = 8;

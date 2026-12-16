@@ -389,7 +389,7 @@ fn a_rendered_file_is_still_at_rest(cx: &mut TestAppContext) {
 fn a_rendered_views_state_is_never_above_its_estimate(cx: &mut TestAppContext) {
     crate::heap::mine();
     let (_w, view, _e) = demo(cx);
-    let (mut worst, mut over) = (0f64, Vec::new());
+    let (mut worst, mut over, mut views) = (0f64, Vec::new(), 0);
     for len in [4 << 10, 16 << 10, 64 << 10, 256 << 10] {
         for (name, text) in crate::filemd::tests::shapes(len) {
             // At the largest, the shapes of few nodes (what each byte holds).
@@ -410,6 +410,7 @@ fn a_rendered_views_state_is_never_above_its_estimate(cx: &mut TestAppContext) {
             assert_eq!(v.read_with(cx, |s, _| s.rendered_text().source().len()), source.len(), "{name}: parsed");
             let held = (crate::heap::here() - before).max(0) as usize;
             let est = filemd::view_bytes(source.len(), nodes);
+            views += 1;
             eprintln!("VIEW {name} {} B, {nodes} nodes: held {held} B, estimated {est} B", source.len());
             worst = worst.max(held as f64 / est as f64);
             over.extend(
@@ -422,4 +423,5 @@ fn a_rendered_views_state_is_never_above_its_estimate(cx: &mut TestAppContext) {
     }
     eprintln!("VIEW worst {:.0}% of its estimate", worst * 100.);
     assert!(over.is_empty(), "{over:#?}");
+    assert!(views >= 20, "measured on {views} views");
 }

@@ -376,8 +376,16 @@ impl ViewCache {
     /// what its view holds) charged, room made for it as for any view (its
     /// own last). `false`: no room, or `key` isn't held.
     pub(crate) fn render(&mut self, key: ViewKey, tab: u64, bytes: usize) -> bool {
-        let _ = (key, tab, bytes);
-        false
+        self.unrender(key, tab);
+        if !self.entries.contains_key(&key) || !self.make_room(bytes, key) || !self.entries.contains_key(&key) {
+            self.refused += 1;
+            return false;
+        }
+        self.charge(bytes);
+        let e = self.entries.get_mut(&key).expect("present");
+        e.rendered.insert(tab, bytes);
+        e.bytes += bytes;
+        true
     }
 
     /// Whether `key` is rendered in tab `tab` (charged, not let go for
