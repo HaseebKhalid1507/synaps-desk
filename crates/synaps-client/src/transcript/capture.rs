@@ -94,13 +94,16 @@ pub enum Provenance {
     MultiEditOps,
     /// A projection the desk derives (a write and edits on it).
     Projection,
+    /// A `bash` or `powershell` command that touched a file (what Changes
+    /// shows of it: its effect isn't on the wire).
+    ShellCommand,
 }
 
 impl Provenance {
     /// Text whose first part means something alone: an excerpt of it is
     /// kept rather than nothing. Edits and ops are all or nothing.
     pub fn excerpts(self) -> bool {
-        matches!(self, Provenance::ReadResult | Provenance::WriteContent)
+        matches!(self, Provenance::ReadResult | Provenance::WriteContent | Provenance::ShellCommand)
     }
 }
 

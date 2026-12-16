@@ -150,8 +150,7 @@ impl std::fmt::Debug for ImageTab {
     }
 }
 
-/// How a file tab shows its version (DESIGN §6; Changes and Rendered come
-/// later).
+/// How a file tab shows its version (DESIGN §6; Rendered comes later).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FileMode {
     /// Its lines, with their numbers in the file and its gaps.
@@ -159,6 +158,8 @@ pub enum FileMode {
     Source,
     /// The text the wire carried, as it came.
     Raw,
+    /// Every call on its path, as the desk saw them (§7.6).
+    Changes,
 }
 
 /// What a file tab shows (DESIGN §6): a path of a session's history, by

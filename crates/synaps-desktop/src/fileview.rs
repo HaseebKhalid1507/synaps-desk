@@ -11,9 +11,12 @@
 //!   `multi_edit`): a click opens the file tab, Ctrl/Cmd or a middle click
 //!   a tab of its own, and the rest of the row still folds (D6). The right
 //!   rail's FILES rows the same.
-//! - **Modes:** Source (its lines, numbered as in the file, with its gaps)
-//!   and Raw (the text the wire carried, as it came). Changes and live
-//!   marks are P1c's, Rendered P1d's (Markdown is Source until P0 lands).
+//! - **Modes:** Source (its lines, numbered as in the file, with its gaps),
+//!   Raw (the text the wire carried, as it came) and Changes (every call
+//!   on its path, [`crate::filechanges`]). Rendered is P1d's.
+//! - **Live** (§8): a change heard and unanswered is said in the caption;
+//!   content moves only after a result; the last change is marked
+//!   ([`crate::filechanges`]), the view never scrolls by itself.
 //! - **Lines** are selected whole (a gutter click, Shift extends) and
 //!   copied with Ctrl/Cmd+C or the caption's Copy.
 
@@ -27,13 +30,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{AppView, mono};
+use crate::diff::Diff;
 use crate::filetext::{self, Layout, Row, Tone};
 use crate::fonts::{self, TextPx as _};
 use crate::openfiles::{Look, Now};
 use crate::tabs::{FileMode, FileTab, Kind};
 use crate::theme::{Metrics, Palette};
 use crate::viewcache::{self, FileJob, Hl, Tones, ViewKey};
-use crate::wirefiles::{self, Attempt, Content, Held, PathKey};
+use crate::wirefiles::{self, Attempt, Content, FileView, Held, PathKey};
 
 /// What a tab whose lineage was replaced says (§3.6), with its time.
 pub(crate) const REPLACED: &str = "older snapshot from before the conversation was replaced";
@@ -52,7 +56,15 @@ pub(crate) struct FileWords {
     pub(crate) body: Option<(ViewKey, Arc<str>, Arc<Layout>)>,
     /// Whether Raw has anything to show.
     pub(crate) raw_ok: bool,
+    /// Its last change's marks (Source), made and not seen.
+    pub(crate) marks: Option<Arc<Diff>>,
+    /// Changes: its path's calls.
+    pub(crate) walk: Option<Arc<FileView>>,
 }
+
+/// What a tab's caption says while a change of its file is under way
+/// (§8.1): content moves only after its result.
+pub(crate) const CHANGING: &str = "agent changing this file…";
 
 /// Its honest line when its highlighting was refused or let go for room
 /// (§9: plain, never over a budget).
@@ -67,9 +79,9 @@ pub(crate) const TOO_COMPLEX: &str = "not highlighted: a line too long, or too c
 /// the paths jobs are queued for.
 #[derive(Default)]
 pub(crate) struct FileViews {
-    scroll: HashMap<u64, UniformListScrollHandle>,
+    pub(crate) scroll: HashMap<u64, UniformListScrollHandle>,
     /// The job running, and what stops it (a preparation's).
-    running: Option<(FileJob, Arc<AtomicBool>)>,
+    pub(crate) running: Option<(FileJob, Arc<AtomicBool>)>,
     /// Each queued preparation's path (its language).
     paths: HashMap<ViewKey, Arc<str>>,
     /// Each queued tones job's rows (by view and tab): the latest asked
@@ -77,12 +89,20 @@ pub(crate) struct FileViews {
     want: HashMap<(ViewKey, u64), Range<usize>>,
     /// Views drawn this frame (kept first, §9.1).
     drawn: HashSet<ViewKey>,
-    /// Jobs started (tests).
+    /// Highlighting jobs started (tests; Changes' and marks': `changes.made`).
     pub(crate) started: u64,
+    /// Changes' and marks' state ([`crate::filechanges`]).
+    pub(crate) changes: crate::filechanges::ChangesViews,
+}
+
+/// The row at the top of a list scrolled by `scroll` (rows `row_h` high).
+pub(crate) fn top_row(scroll: &UniformListScrollHandle, row_h: f32) -> usize {
+    let y = -f32::from(scroll.0.borrow().base_handle.offset().y);
+    (y / row_h + 1e-3).max(0.) as usize
 }
 
 /// A time as the honest lines show it: local `HH:MM`.
-fn clock(at: &str) -> Option<String> {
+pub(crate) fn clock(at: &str) -> Option<String> {
     crate::times::Stamp::local(at).map(|s| s.hhmm.to_string())
 }
 
@@ -116,6 +136,11 @@ struct Rows {
     /// The row the list measures its width from, and a ruler for it: at
     /// least as wide as any row draws ([`Layout::widest`], R178-07).
     ruler: (usize, SharedString),
+    /// Its last change's marks (rows), and its wash now (1 → 0).
+    marks: Option<Arc<Diff>>,
+    wash: f32,
+    /// A mark's ground at rest, at its wash's height, and its bar.
+    mark: [Hsla; 3],
 }
 
 impl Rows {
@@ -129,8 +154,15 @@ impl Rows {
         v_flex().flex_none().child(text).child(ruler).into_any_element()
     }
 
+    /// Row `ix` is in its last change, or lines were cut before it.
+    fn marked(&self, ix: usize) -> (bool, bool) {
+        self.marks.as_ref().map_or((false, false), |d| d.at(ix as u32))
+    }
+
     fn row(&self, ix: usize, view: &WeakEntity<AppView>) -> AnyElement {
         let [fg, dim, sel_bg, kw, string, num, com, warn] = self.colors;
+        let (marked, cut) = self.marked(ix);
+        let [rest, washed, bar] = self.mark;
         let tone_ink = |t: Tone| match t {
             Tone::Plain => fg,
             Tone::Keyword => kw,
@@ -147,8 +179,18 @@ impl Rows {
                     d.toned().map(|(r, t)| (r.clone(), HighlightStyle { color: Some(tone_ink(*t)), ..Default::default() })).collect();
                 let selected = self.sel.is_some_and(|(a, b)| (a..=b).contains(&n));
                 let (tab, view) = (self.tab, view.clone());
-                base.when(selected, |d| d.bg(sel_bg))
+                base.when(marked && !selected, |d| d.bg(crate::motion::mix(rest, washed, self.wash)))
+                    .when(selected, |d| d.bg(sel_bg))
+                    .when(cut, |d| d.border_t_1().border_color(bar))
                     .debug_selector(move || format!("file-line {n}"))
+                    .child(
+                        div()
+                            .w(px(3.))
+                            .h_full()
+                            .flex_none()
+                            .when(marked, |d| d.bg(bar).debug_selector(move || format!("file-mark {n}")))
+                            .when(cut, |d| d.debug_selector(move || format!("file-cut {n}"))),
+                    )
                     .child(
                         div()
                             .id(("file-gutter", n))
@@ -184,6 +226,7 @@ impl Rows {
             Some(Row::Gap(g)) => {
                 let first = g.first;
                 base.debug_selector(move || format!("file-gap {first}"))
+                    .child(div().w(px(3.)).flex_none())
                     .child(div().flex_none().w(px(self.gutter)).pr(px(12.)).flex().justify_end().text_color(dim).child("⋯"))
                     .child(self.ruled(ix, div().flex_none().text_color(dim).child(g.words())))
                     .into_any_element()
@@ -350,6 +393,9 @@ impl AppView {
         let fv = &mut self.file_views;
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
+        // Changes' bodies and marks' diffs no open tab draws go, and those
+        // of sources let go of (§9.1's after-close).
+        fv.changes.frame(&tabs, &mut of.views, &of.wire.store);
         // A closed tab's tones go with it.
         of.views.keep_tabs(|t| tabs.iter().any(|(id, _)| *id == t));
         // Jobs for views let go of: dropped before they start, stopped if
@@ -358,10 +404,12 @@ impl AppView {
         let wanted = |j: &FileJob| match j {
             FileJob::Prepare(k) => views.hl(*k).is_some(),
             FileJob::Tones(k, _) => views.prepared(*k).is_some(),
+            FileJob::Make(x) => views.pending(*x),
         };
         of.wire.work.cancel(wanted);
         fv.paths.retain(|k, _| views.hl(*k).is_some());
         fv.want.retain(|(k, _), _| views.prepared(*k).is_some());
+        fv.changes.making.retain(|x, _| views.pending(*x));
         if let Some((j, stop)) = &fv.running
             && !wanted(j)
         {
@@ -374,29 +422,47 @@ impl AppView {
     /// scratch reserved from the work budget. One the budget refuses: its
     /// view plain. A preparation, or the tones of the rows around those on
     /// screen: both off the UI thread.
-    fn file_pump(&mut self, cx: &Context<Self>) {
+    pub(crate) fn file_pump(&mut self, cx: &Context<Self>) {
         if self.file_views.running.is_some() {
             return;
         }
-        let of = &mut self.model.open_files;
-        let fv = &mut self.file_views;
-        while let Some(next) = of.wire.work.next() {
+        loop {
+            let of = &mut self.model.open_files;
+            let fv = &mut self.file_views;
+            let Some(next) = of.wire.work.next() else { return };
             let (job, budget) = match next {
                 Ok(j) => j,
+                Err(FileJob::Make(x)) => {
+                    // No room in the work budget: not made, and it says so.
+                    of.views.no_room_extra(x);
+                    fv.changes.making.remove(&x);
+                    continue;
+                }
                 Err(j) => {
                     // No room in the work budget: plain, and it says so.
-                    of.views.short(j.view());
-                    fv.paths.remove(&j.view());
-                    fv.want.retain(|(k, _), _| *k != j.view());
+                    let key = j.view().expect("a view's");
+                    of.views.short(key);
+                    fv.paths.remove(&key);
+                    fv.want.retain(|(k, _), _| *k != key);
                     continue;
                 }
             };
-            let key = job.view();
+            let key = match job {
+                FileJob::Prepare(key) | FileJob::Tones(key, _) => key,
+                // A Changes body or a diff ([`crate::filechanges`]).
+                FileJob::Make(x) => {
+                    if self.start_make(x, budget, cx) {
+                        return;
+                    }
+                    continue;
+                }
+            };
             let layout = of.views.held_layout(key);
             let prepared = of.views.prepared(key);
             let input = match job {
                 FileJob::Prepare(_) => fv.paths.remove(&key).map(Ok),
                 FileJob::Tones(_, tab) => fv.want.remove(&(key, tab)).zip(prepared).map(|(w, p)| Err((tab, w, p))),
+                FileJob::Make(_) => None,
             };
             let parts = layout.as_ref().and(input.as_ref()).and_then(|_| of.wire.store.borrow(key.source));
             let (Some(layout), Some(input), Some(parts)) = (layout, input, parts) else {
@@ -455,6 +521,10 @@ impl AppView {
     /// anything to show.
     pub(crate) fn file_words(&mut self, tab: u64, f: &FileTab) -> FileWords {
         let look = self.model.open_files.look(tab, f, true);
+        self.file_views.changes.unmark(tab);
+        if f.mode == FileMode::Changes {
+            return self.changes_words(&look);
+        }
         let says = look.version.as_ref().map(|v| wirefiles::caption(v, &clock)).unwrap_or_default();
         // Its honest lines (§3.6): one banner each.
         let mut lines: Vec<String> = Vec::new();
@@ -505,7 +575,18 @@ impl AppView {
         };
         let raw_ok = look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_)))
             || matches!(look.attempt, Some((_, Attempt::Unrecognized(Held::Kept(_) | Held::Excerpt(..)))));
-        FileWords { says, lines, body, raw_ok }
+        // Its last change (§8): marked on its rows, or said why not.
+        let mut marks = None;
+        if f.mode == FileMode::Source {
+            lines.extend(self.file_marks(tab, &look, &clock));
+            marks = self.file_views.changes.marks(tab).and_then(|m| m.diff.clone()).filter(|d| !d.hunks.is_empty());
+        }
+        let says = if look.changing {
+            [says.as_str(), CHANGING].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ")
+        } else {
+            says
+        };
+        FileWords { says, lines, body, raw_ok, marks, walk: None }
     }
 
     /// The file tab on screen in this pane (`w` × `h`): its caption (its
@@ -515,8 +596,10 @@ impl AppView {
         let Some((tab, f)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.file.clone()?))) else {
             return div().into_any_element();
         };
-        let FileWords { says, lines, body, raw_ok } = self.file_words(tab, &f);
-        let caption = self.file_caption(tab, &f, shown(&says), raw_ok, p, m, cx);
+        // What it draws now is what it keeps (§9.1).
+        self.file_views.changes.begin(tab);
+        let FileWords { says, lines, body, raw_ok, marks, walk } = self.file_words(tab, &f);
+        let caption = self.file_caption(tab, &f, shown(&says), raw_ok, marks, p, m, cx);
         let cap_h = m.mono_line + 16.;
         let banners: Vec<AnyElement> = lines
             .into_iter()
@@ -533,7 +616,12 @@ impl AppView {
                     .into_any_element()
             })
             .collect();
-        let list = body.map(|(key, text, layout)| self.file_rows(tab, &f, key, text, layout, (w, h - cap_h), p, m, cx));
+        let list = match walk {
+            Some(walk) => Some(self.render_changes(tab, &f, walk, (w, h - cap_h), p, m, cx)),
+            None => body.map(|(key, text, layout)| self.file_rows(tab, &f, key, text, layout, (w, h - cap_h), p, m, cx)),
+        };
+        // What was asked for while it was found (a diff, a body): started.
+        self.file_pump(cx);
         v_flex()
             .size_full()
             .bg(p.code)
@@ -553,6 +641,7 @@ impl AppView {
         f: &FileTab,
         says: String,
         raw_ok: bool,
+        marks: Option<Arc<Diff>>,
         p: &Palette,
         m: &Metrics,
         cx: &Context<Self>,
@@ -582,6 +671,8 @@ impl AppView {
             .cursor_pointer()
             .debug_selector(|| "file-copy-path".into())
             .on_click(move |_: &ClickEvent, _, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())));
+        // Its last change's marks: a chip to the next, and Mark seen.
+        let marks = marks.map(|d| self.marks_chip(tab, &d, p, m, cx));
         let copy_lines = f.sel.map(|_| {
             mono("Copy lines", m.meta, p.dim)
                 .id("file-copy-lines")
@@ -615,8 +706,10 @@ impl AppView {
                     .child(mono(name, m.meta, p.ink).flex_none().debug_selector(|| "file-name".into())),
             )
             .child(mono(says, m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis().debug_selector(|| "file-says".into()))
+            .children(marks)
             .child(mode(FileMode::Source, "Source"))
             .when(raw_ok, |d| d.child(mode(FileMode::Raw, "Raw")))
+            .child(mode(FileMode::Changes, "Changes"))
             .children(copy_lines)
             .child(copy_path)
     }
@@ -649,6 +742,14 @@ impl AppView {
             scroll.scroll_to_item_strict(ix, ScrollStrategy::Top);
             if let Some(t) = self.file_tab_mut(tab) {
                 t.anchor = None;
+            }
+        }
+        // Its last change: its top line held where the change moved it
+        // (the view never scrolls by itself, §8).
+        if f.mode == FileMode::Source {
+            let top = top_row(&scroll, row_h);
+            if let Some(to) = self.hold_top(tab, key, top) {
+                scroll.scroll_to_item_strict(to, ScrollStrategy::Top);
             }
         }
         // Highlighting: asked for once (Source, up to its cap, not binary).
@@ -691,6 +792,12 @@ impl AppView {
         let widest = layout.widest();
         let digits = layout.last_number().max(1).to_string().len().max(3) as f32;
         let gutter = (digits * m.mono * 0.62).ceil() + 24.;
+        // Its last change's marks, and their wash (Source).
+        let now = self.file_views.changes.marks(tab).cloned().filter(|_| f.mode == FileMode::Source).unwrap_or_default();
+        let wash = match (&now.diff, now.of) {
+            (Some(_), Some(x)) => self.wash(tab, x),
+            _ => 0.,
+        };
         let r = Rows {
             text,
             layout: layout.clone(),
@@ -702,6 +809,9 @@ impl AppView {
             colors: [p.code_fg, p.dim, p.sel, p.kw, p.string, p.num, p.com, p.warn],
             tab,
             ruler: (widest.1, "0".repeat(widest.0).into()),
+            marks: now.diff,
+            wash,
+            mark: [p.add_bg, crate::motion::mix(p.add_bg, p.ok_o, 0.45), p.ok_o],
         };
         let view = cx.entity().downgrade();
         uniform_list(("file-rows", tab), rows, move |range, _, _| range.map(|ix| r.row(ix, &view)).collect::<Vec<_>>())

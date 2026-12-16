@@ -2687,20 +2687,23 @@ impl AppView {
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
-                    this.open_file(&session, &path, own, None, cx);
+                    // Its content if any, else its Changes (§5).
+                    this.open_listed(&session, &path, own, cx);
                 }))
                 .on_aux_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     if ev.is_middle_click() {
                         cx.stop_propagation();
-                        this.open_file(&s2, &p2, true, None, cx);
+                        this.open_listed(&s2, &p2, true, cx);
                     }
                 }))
         };
         for (k, f) in ledger.files().iter().take(FILES_SHOWN).enumerate() {
             // A count, named for the tests by its row's path and its words.
             let count = |text: String, color| {
-                let sel = format!("files-count {} {text}", f.path);
-                mono(text, size::META, color).flex_none().debug_selector(move || sel)
+                // Its name made only when asked (a test's; never in a
+                // release build: Shady #178 round 3).
+                let named = div().debug_selector(|| format!("files-count {} {text}", f.path));
+                named.font_family(fonts::MONO).text_px(size::META).text_color(color).whitespace_nowrap().flex_none().child(text)
             };
             let row = h_flex()
                 .h(px(27.))

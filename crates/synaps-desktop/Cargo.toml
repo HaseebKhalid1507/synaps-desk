@@ -79,6 +79,10 @@ url = "2.5"
 # D14): a source is parsed and its tree measured before the kit converts it
 # (`src/md_tree.rs`). Already in the tree through the kit, the same version.
 markdown = "1.0.0"
+# File tabs' diffs (`src/diff.rs`: a Changes entry's body, last-change
+# marks): the middle's line diff, Myers with a deadline. Already in the
+# tree through the kit, the same version and features.
+similar = { version = "2.7", features = ["unicode"] }
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the

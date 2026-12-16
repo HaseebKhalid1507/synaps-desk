@@ -17,6 +17,10 @@
 //!   nothing ([`EVICTED`]).
 //! - **Views** of each version are found again only when the wire changed
 //!   ([`OpenFiles::wire_gen`]).
+//! - **Its last change** (§8, D9): a tab whose newest version is another
+//!   text than the one it last showed keeps that change, from what to
+//!   what, until the next one or Mark seen ([`OpenFiles::seen`]): no
+//!   baseline for its lifetime, never one across a replaced lineage.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -44,9 +48,21 @@ struct Session {
 /// A tab's hold on the source it shows, and the version it last showed.
 #[derive(Clone, Debug)]
 struct Held {
+    /// The file it was of: another (a tab given another path) keeps
+    /// nothing of this one's.
+    of: (Lineage, PathKey),
     source: Option<SourceId>,
     shown: bool,
     version: Option<Version>,
+    /// Its last change (its lineage current), until the next or Mark seen.
+    change: Option<Change>,
+}
+
+/// A tab's last change: the version it showed, and the one after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub(crate) from: Version,
+    pub(crate) to: Version,
 }
 
 /// Where a tab's lineage is now.
@@ -71,6 +87,13 @@ pub(crate) struct Look {
     pub(crate) attempt: Option<(Arc<str>, Attempt)>,
     /// Versions of its path in its lineage.
     pub(crate) versions: usize,
+    /// Its last change, if not yet seen (its lineage current).
+    pub(crate) change: Option<Change>,
+    /// A change of it is under way (heard live, no result yet: §8.1).
+    pub(crate) changing: bool,
+    /// Its path's walk (its lineage current; else empty): Changes lists
+    /// its entries.
+    pub(crate) walk: Arc<FileView>,
 }
 
 #[derive(Debug)]
@@ -240,6 +263,12 @@ impl OpenFiles {
         }
     }
 
+    /// `key`'s versions in `lineage` (its walk: versions, attempts,
+    /// calls), found again only if the wire changed.
+    pub(crate) fn walk(&mut self, lineage: &Lineage, key: &PathKey) -> Arc<FileView> {
+        self.versions(lineage, key)
+    }
+
     /// `key`'s versions in `lineage`, found again only if the wire changed.
     fn versions(&mut self, lineage: &Lineage, key: &PathKey) -> Arc<FileView> {
         let k = (lineage.clone(), key.clone());
@@ -256,15 +285,25 @@ impl OpenFiles {
     /// What file tab `tab` (showing `file`; `shown`: on screen) shows, and
     /// the source it shows held for it.
     pub(crate) fn look(&mut self, tab: u64, file: &FileTab, shown: bool) -> Look {
+        // A tab given another file: what it showed of the last one (to show
+        // when its lineage is replaced, to mark a change from) isn't this
+        // one's.
+        if let Some(h) = self.held.get_mut(&tab)
+            && (h.of.0 != file.lineage || h.of.1 != file.key)
+        {
+            (h.of, h.version, h.change) = ((file.lineage.clone(), file.key.clone()), None, None);
+        }
         let now = self.now(&file.lineage);
-        let mut look = Look { now, version: None, attempt: None, versions: 0 };
+        let mut look = Look { now, version: None, attempt: None, versions: 0, change: None, changing: false, walk: Arc::default() };
         if now == Now::Current {
             let fv = self.versions(&file.lineage, &file.key);
             look.versions = fv.versions.len();
             look.version = fv.newest().cloned();
+            look.changing = fv.changing;
             if look.version.is_none() {
                 look.attempt = fv.attempts.last().cloned();
             }
+            look.walk = fv;
         } else if now == Now::Replaced {
             look.version = self.held.get(&tab).and_then(|h| h.version.clone());
         }
@@ -282,15 +321,24 @@ impl OpenFiles {
             (None, Some((_, Attempt::Unrecognized(Payload::Kept(id) | Payload::Excerpt(id, _))))) => Some(*id),
             _ => None,
         };
-        self.hold(tab, source, shown, look.version.clone().filter(|_| now == Now::Current));
+        self.hold(tab, file, source, shown, look.version.clone().filter(|_| now == Now::Current));
+        look.change = self.held.get(&tab).and_then(|h| h.change.clone()).filter(|_| now == Now::Current);
         look
+    }
+
+    /// Tab `tab`'s last change seen (Mark seen): its marks go.
+    pub(crate) fn seen(&mut self, tab: u64) {
+        if let Some(h) = self.held.get_mut(&tab) {
+            h.change = None;
+        }
     }
 
     /// Tab `tab` holds `source` (`shown`: on screen), its version kept to
     /// show when its lineage is replaced.
-    fn hold(&mut self, tab: u64, source: Option<SourceId>, shown: bool, version: Option<Version>) {
+    fn hold(&mut self, tab: u64, file: &FileTab, source: Option<SourceId>, shown: bool, version: Option<Version>) {
         let store = &mut self.wire.store;
-        let h = self.held.entry(tab).or_insert(Held { source: None, shown: false, version: None });
+        let of = (file.lineage.clone(), file.key.clone());
+        let h = self.held.entry(tab).or_insert(Held { of, source: None, shown: false, version: None, change: None });
         if h.source != source {
             if let Some(old) = h.source {
                 store.close(old, h.shown);
@@ -305,8 +353,40 @@ impl OpenFiles {
             }
             h.shown = shown;
         }
-        if version.is_some() {
-            h.version = version;
+        // Another text than it last showed (another call made it, and it
+        // has text): its last change, from that to this.
+        if let (Some(old), Some(new)) = (&h.version, &version) {
+            let drawn = matches!(new.content, Content::Kept(_) | Content::Empty);
+            if old.chain != new.chain {
+                // An earlier version again (a projection withdrawn: its
+                // step's order unproved, §3.5): no change of the file, none
+                // marked.
+                if old.chain.starts_with(&new.chain) {
+                    h.change = None;
+                } else if old.content != new.content && drawn {
+                    h.change = Some(Change { from: old.clone(), to: new.clone() });
+                }
+            } else if old.content != new.content {
+                // The same calls, another text: history corrected one of
+                // them (Shady #180 R180-04). Its change is to what it draws
+                // now; with none, unless the text is the same, one from
+                // what it drew.
+                let same = match (old.content, new.content) {
+                    (Content::Kept(a), Content::Kept(b)) => store.get(a).zip(store.get(b)).is_some_and(|(a, b)| a == b),
+                    _ => false,
+                };
+                match h.change.as_mut() {
+                    Some(c) => c.to = new.clone(),
+                    _ if drawn && !same => h.change = Some(Change { from: old.clone(), to: new.clone() }),
+                    _ => {}
+                }
+            }
+        }
+        // Nothing current shown: no change of it (a late diff lands on
+        // nothing, P1 acceptance 4).
+        match version {
+            Some(v) => h.version = Some(v),
+            None => h.change = None,
         }
     }
 

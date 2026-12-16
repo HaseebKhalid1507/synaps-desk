@@ -420,3 +420,201 @@ fn a_session_unlisted_is_seen_at_once_by_the_others() {
     assert!(matches!(now, Status::Stale(Stale::Elsewhere { .. })), "{now:?}");
     assert_eq!(now, wire, "what the wire says now");
 }
+
+// ── P1c: a tab's last change, a change under way, its path's walk ──────
+
+fn live(o: &mut OpenFiles, id: &str, tool: &str, input: Value, result: Option<&str>, m: u32) {
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_use", "tool_name": tool, "tool_id": id, "input": input})), &at(m));
+    if let Some(r) = result {
+        o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": r})), &at(m));
+    }
+}
+
+/// A tab's last change: from the text it showed to the next one (another
+/// call's), kept until the one after it (the last only, no baseline) or
+/// Mark seen; seen, it stays seen. Only while its lineage is current.
+#[test]
+fn a_tabs_last_change_is_from_what_it_showed_to_the_next() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    let t = tab(&o, "s", "/w/a");
+    assert_eq!(o.look(1, &t, true).change, None, "nothing shown before it");
+    live(&mut o, "w2", "write", json!({"path": "/w/a", "content": "two\n"}), Some("ok"), 2);
+    let c = o.look(1, &t, true).change.expect("a change");
+    assert_eq!((text(&o, &c.from), text(&o, &c.to)), ("one\n".into(), "two\n".into()));
+    assert_eq!(o.look(1, &t, true).change, Some(c.clone()), "kept until the next");
+    // Another tab of the path has its own: it showed only `two`.
+    assert_eq!(o.look(2, &t, true).change, None);
+    live(&mut o, "w3", "write", json!({"path": "/w/a", "content": "three\n"}), Some("ok"), 3);
+    let c = o.look(1, &t, true).change.expect("the last");
+    assert_eq!((text(&o, &c.from), text(&o, &c.to)), ("two\n".into(), "three\n".into()));
+    o.seen(1);
+    assert_eq!(o.look(1, &t, true).change, None);
+    assert_eq!(o.look(1, &t, true).change, None, "seen stays seen");
+    o.seen(99);
+    // Only part of the next kept (an excerpt): a change all the same (its
+    // tab says it can't be marked).
+    o.wire.store.set_payload_max(4);
+    live(&mut o, "w4", "write", json!({"path": "/w/a", "content": "a long fourth\n"}), Some("ok"), 4);
+    let c = o.look(1, &t, true).change.expect("a change");
+    assert_eq!((text(&o, &c.from), c.to.completeness), ("three\n".into(), crate::wirefiles::Completeness::Excerpt));
+    // Replaced: no change of it is claimed.
+    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6));
+    o.history("s", &HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
+    assert_eq!(o.look(1, &t, true).change, None);
+}
+
+/// A projection withdrawn (its step's order unproved after a second edit
+/// landed) shows the version before it again: no change of the file, none
+/// claimed.
+#[test]
+fn a_withdrawn_projection_is_no_change() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "a\nb\n"), &[]));
+    let t = tab(&o, "s", "/w/a");
+    assert!(o.look(1, &t, true).version.is_some());
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(2));
+    for id in ["x", "y"] {
+        let (old, new) = if id == "x" { ("a", "A") } else { ("b", "B") };
+        let input = json!({"path": "/w/a", "old_string": old, "new_string": new});
+        o.event("s", &ev(json!({"kind": "llm", "llm": "tool_use", "tool_name": "edit", "tool_id": id, "input": input})), &at(2));
+    }
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "x", "result": "ok"})), &at(3));
+    let look = o.look(1, &t, true);
+    assert_eq!(look.version.as_ref().map(|v| v.kind), Some(Kind::EditProjection));
+    assert!(look.change.is_some(), "x's projection: a change");
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "y", "result": "ok"})), &at(3));
+    let look = o.look(1, &t, true);
+    assert_eq!(look.version.as_ref().map(|v| v.kind), Some(Kind::WritePayload));
+    assert_eq!(look.change, None, "the write again: not a change");
+}
+
+/// A change heard live and not yet answered is under way (§8.1), and the
+/// look carries its path's calls (Changes lists them).
+#[test]
+fn a_look_says_a_change_is_under_way_and_carries_the_paths_calls() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    let t = tab(&o, "s", "/w/a");
+    let look = o.look(1, &t, true);
+    assert!(!look.changing);
+    assert_eq!(look.walk.entries.iter().map(|e| (&*e.call, e.tool)).collect::<Vec<_>>(), [("w1", "write")]);
+    live(&mut o, "e1", "edit", json!({"path": "/w/a", "old_string": "one", "new_string": "1"}), None, 2);
+    let look = o.look(1, &t, true);
+    assert!(look.changing);
+    assert_eq!(text(&o, look.version.as_ref().unwrap()), "one\n", "the content as it was");
+    assert_eq!(look.walk.entries.len(), 2);
+    assert!(Arc::ptr_eq(&look.walk, &o.walk(&t.lineage, &t.key)), "found once");
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "e1", "result": "ok"})), &at(3));
+    let look = o.look(1, &t, true);
+    assert!(!look.changing);
+    assert_eq!(text(&o, look.version.as_ref().unwrap()), "1\n");
+    // Replaced: no walk of it.
+    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6));
+    o.history("s", &HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
+    let look = o.look(1, &t, true);
+    assert!(look.walk.entries.is_empty() && !look.changing);
+}
+
+/// A tab given another file (a click on another path reuses it) keeps
+/// nothing of the last: no change from it, and, its lineage replaced, not
+/// its version as the new file's.
+#[test]
+fn a_tab_given_another_file_keeps_nothing_of_the_last() {
+    let mut o = OpenFiles::default();
+    let mut history = write_call(1, "w1", "/w/a", "one\n").to_vec();
+    history.extend(write_call(2, "w2", "/w/b", "bee\n"));
+    o.attached(&attached("s", "c1", &history, &[]));
+    let (a, b) = (tab(&o, "s", "/w/a"), tab(&o, "s", "/w/b"));
+    assert!(o.look(1, &a, true).version.is_some());
+    let look = o.look(1, &b, true);
+    assert_eq!(text(&o, look.version.as_ref().unwrap()), "bee\n");
+    assert_eq!(look.change, None, "another file: not a change");
+    // A path with no version: replaced, it shows nothing (never a's).
+    let c = tab(&o, "s", "/w/c");
+    assert!(o.look(1, &a, true).version.is_some());
+    assert_eq!(o.look(1, &c, true).version, None);
+    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6));
+    o.history("s", &HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
+    let look = o.look(1, &c, true);
+    assert_eq!((look.now, look.version), (Now::Replaced, None));
+}
+
+/// A read confirmed by a dedupe stub (another call, the same text): no
+/// change of the file is claimed.
+#[test]
+fn a_confirmed_read_is_no_change() {
+    let read = |m: u32, id: &str, result: &str| {
+        [
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "read", "input": {"path": "/w/a"}}], "_synaps_at": at(m)}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": result}], "_synaps_at": at(m)}),
+        ]
+    };
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &read(1, "r1", "1\tone\n"), &[]));
+    let t = tab(&o, "s", "/w/a");
+    assert!(o.look(1, &t, true).version.is_some());
+    let (a, b) = synaps_client::transcript::reads::UNCHANGED;
+    o.history("s", &HistoryUpdate::Append { base_len: 2, messages: read(2, "r2", &format!("{a}r1{b}")).to_vec() });
+    let look = o.look(1, &t, true);
+    let v = look.version.as_ref().unwrap();
+    assert_eq!((v.chain.len(), v.confirmed.is_some()), (2, true), "{v:?}");
+    assert_eq!(look.change, None, "the same text, confirmed");
+}
+
+// ── Shady round 1 (#180) ─────────────────────────────────────────────
+
+/// The history's copy of the session's write `id` (its input `input`),
+/// appended, with its result.
+fn corrected(o: &mut OpenFiles, id: &str, input: Value, m: u32) {
+    let base_len = o.wire.folded(&o.lineage("s").unwrap()).unwrap() as usize;
+    let messages = vec![
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "write", "input": input}], "_synaps_at": at(m)}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}], "_synaps_at": at(m)}),
+    ];
+    o.history("s", &HistoryUpdate::Append { base_len, messages });
+}
+
+/// Shady R180-04: history correcting the call a tab shows (the same call,
+/// another text: a hook rewrote it) is a change of what it shows. A change
+/// to it is now to the corrected text; with none (seen, or the tab's first
+/// look), it's from what the tab showed to that. Another input with the
+/// same text is none.
+#[test]
+fn a_history_correction_of_what_a_tab_shows_is_a_change_to_it() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    let t = tab(&o, "s", "/w/a");
+    o.look(1, &t, true);
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(2));
+    live(&mut o, "w2", "write", json!({"path": "/w/a", "content": "two\n"}), Some("ok"), 2);
+    assert!(o.look(1, &t, true).change.is_some(), "one → two");
+    corrected(&mut o, "w2", json!({"path": "/w/a", "content": "three\n"}), 3);
+    let look = o.look(1, &t, true);
+    let c = look.change.clone().expect("its change, to what it shows");
+    assert_eq!((text(&o, &c.from), text(&o, &c.to)), ("one\n".into(), "three\n".into()));
+    assert_eq!(Some(&c.to), look.version.as_ref(), "its target is what it draws");
+    // Seen, then another write corrected: from what it showed.
+    o.seen(1);
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(4));
+    live(&mut o, "w3", "write", json!({"path": "/w/a", "content": "four\n"}), Some("ok"), 4);
+    assert!(o.look(1, &t, true).change.is_some());
+    o.seen(1);
+    assert_eq!(o.look(2, &t, true).change, None, "a tab's first look: no change");
+    corrected(&mut o, "w3", json!({"path": "/w/a", "content": "five\n"}), 5);
+    for tab in [1, 2] {
+        let look = o.look(tab, &t, true);
+        let c = look.change.clone().unwrap_or_else(|| panic!("tab {tab}: a change"));
+        assert_eq!((text(&o, &c.from), text(&o, &c.to)), ("four\n".into(), "five\n".into()), "tab {tab}");
+        assert_eq!(Some(&c.to), look.version.as_ref());
+    }
+    // Another input, the same text: no change.
+    o.seen(1);
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(6));
+    live(&mut o, "w4", "write", json!({"path": "/w/a", "content": "six\n"}), Some("ok"), 6);
+    o.look(1, &t, true);
+    o.seen(1);
+    corrected(&mut o, "w4", json!({"path": "/w/a", "content": "six\n", "note": "hooked"}), 7);
+    let look = o.look(1, &t, true);
+    assert_eq!((look.change, text(&o, look.version.as_ref().unwrap())), (None, "six\n".to_string()));
+}

@@ -454,3 +454,207 @@ fn a_declined_preparation_is_plain_and_too_complex() {
     }
     assert!(!c.too_complex(key(9)), "none held");
 }
+
+// ── P1c: what's made beside the views (a Changes body, a diff) ──────────
+
+fn whole(n: u64) -> Whole {
+    Whole { source: SourceId::of(n), bytes: (0, 10), numbered: false }
+}
+
+fn diff_of(n: u64) -> Extra {
+    Extra::Diff(whole(n), whole(n + 1))
+}
+
+fn a_diff() -> Got {
+    Got::Diff(Arc::new(crate::diff::Diff { hunks: vec![crate::diff::Hunk { old: 0..1, new: 0..2 }], block: false }))
+}
+
+/// An extra is asked for once, its estimate reserved (with its slot);
+/// pending until its job lands; settled at what it holds; a second landing
+/// (a late job's) changes nothing.
+#[test]
+fn an_extra_is_reserved_once_and_settled_when_it_lands() {
+    let mut c = ViewCache::with_cap(1 << 20);
+    let x = diff_of(1);
+    assert!(c.extra(x).is_none() && !c.pending(x));
+    assert!(c.ask(x, 1000));
+    assert_eq!(c.held(), EXTRA_SLOT + 1000);
+    assert!(!c.ask(x, 1000), "held: not asked again");
+    assert_eq!(c.held(), EXTRA_SLOT + 1000);
+    assert!(matches!(c.extra(x), Some(Got::Pending)) && c.pending(x));
+    assert!(c.got(x, a_diff(), 300));
+    assert_eq!((c.held(), c.extras()), (EXTRA_SLOT + 300, 1));
+    assert!(matches!(c.extra(x), Some(Got::Diff(d)) if d.hunks.len() == 1));
+    assert!(!c.pending(x));
+    assert!(!c.got(x, a_diff(), 300), "landed already");
+    assert_eq!(c.held(), EXTRA_SLOT + 300);
+    assert!(c.peak() >= EXTRA_SLOT + 1000);
+    // Made without a job (a projection's change): kept at once.
+    let y = diff_of(5);
+    assert!(c.put(y, a_diff(), 200));
+    assert!(matches!(c.peek(y), Some(Got::Diff(_))));
+    assert_eq!(c.held(), 2 * EXTRA_SLOT + 500);
+}
+
+/// A late job lands on nothing: what it was for was let go of meanwhile
+/// (no tab draws it), its reservation with it.
+#[test]
+fn a_late_extra_lands_on_nothing() {
+    let mut c = ViewCache::with_cap(1 << 20);
+    let (x, y) = (diff_of(1), diff_of(3));
+    assert!(c.ask(x, 1000) && c.ask(y, 500));
+    assert_eq!(c.retain_extras(|k| *k == y), 1);
+    assert_eq!((c.held(), c.extras()), (EXTRA_SLOT + 500, 1));
+    assert!(!c.got(x, a_diff(), 300), "dropped");
+    assert_eq!((c.held(), c.extras()), (EXTRA_SLOT + 500, 1));
+    assert!(c.extra(x).is_none() && c.peek(x).is_none());
+    assert_eq!(c.retain_extras(|_| false), 1);
+    assert_eq!((c.held(), c.extras()), (0, 0));
+}
+
+/// Room for an extra: off-screen views and extras first, least recently
+/// used; then on-screen highlighting; then on-screen extras, each said
+/// (no room) and not asked again while it's held. One over the whole
+/// budget is refused before anything is let go of.
+#[test]
+fn room_for_an_extra_is_made_off_screen_first_then_on_screen_said() {
+    let unit = EXTRA_SLOT + 1000;
+    let mut c = ViewCache::with_cap(3 * unit);
+    let (a, b, d) = (diff_of(1), diff_of(3), diff_of(5));
+    assert!(c.ask(a, 1000) && c.ask(b, 1000) && c.ask(d, 1000));
+    assert_eq!(c.held(), 3 * unit);
+    // `a` on screen, then `b` used: `d` is the least recently used off it.
+    c.set_shown_extras(HashSet::from([a]));
+    c.extra(b);
+    assert!(c.ask(diff_of(7), 1000));
+    assert!(c.peek(d).is_none() && c.peek(b).is_some() && c.peek(a).is_some(), "the least recently used off screen went");
+    assert!(c.ask(diff_of(9), 1000));
+    assert!(c.peek(b).is_none() && c.peek(a).is_some());
+    // Only on-screen ones left (and the two asked): `a` said no room, and
+    // not asked again.
+    c.set_shown_extras(HashSet::from([a, diff_of(7), diff_of(9)]));
+    assert!(c.ask(diff_of(11), 1000));
+    assert!(matches!(c.peek(a), Some(Got::NoRoom)), "{:?}", c.peek(a));
+    assert!(!c.ask(a, 1000));
+    assert!(c.held() <= c.cap);
+    // Over the whole budget: refused, nothing else let go of.
+    let before = (c.held(), c.extras());
+    assert!(!c.ask(diff_of(13), 3 * unit));
+    assert!(matches!(c.peek(diff_of(13)), Some(Got::NoRoom)) || c.peek(diff_of(13)).is_none());
+    assert!(c.peek(diff_of(7)).is_some() && c.peek(diff_of(9)).is_some() && c.peek(diff_of(11)).is_some());
+    assert!(c.held() <= before.0 + EXTRA_SLOT && c.extras() <= before.1 + 1);
+}
+
+/// Views and extras are one budget: whichever was used longest ago goes
+/// first.
+#[test]
+fn views_and_extras_go_in_the_order_they_were_used() {
+    let text = "x\n".repeat(64 * 100);
+    let one = std::mem::size_of::<Entry>() + Layout::estimate(text.len());
+    // What a view holds once built (less than it reserves).
+    let mut m = ViewCache::with_cap(1 << 30);
+    m.layout(key(1), Layout::estimate(text.len()), || Layout::whole(&text)).unwrap();
+    let built = m.bytes_of(key(1)).unwrap();
+    assert!(built < one);
+    let unit = EXTRA_SLOT + 1000;
+    // Room for a view, the extra, and one more view's reservation.
+    let mut c = ViewCache::with_cap(built + unit + one);
+    let x = diff_of(1);
+    c.layout(key(1), Layout::estimate(text.len()), || Layout::whole(&text)).unwrap();
+    assert!(c.ask(x, 1000));
+    c.layout(key(2), Layout::estimate(text.len()), || Layout::whole(&text)).unwrap();
+    // A third view: the oldest (view 1) goes, not the extra.
+    c.layout(key(3), Layout::estimate(text.len()), || Layout::whole(&text)).unwrap();
+    assert_eq!(c.keys().len(), 2);
+    assert!(c.peek(x).is_some() && c.bytes_of(key(1)).is_none());
+    // The views used since: the extra goes next.
+    c.layout(key(2), Layout::estimate(text.len()), || unreachable!());
+    c.layout(key(3), Layout::estimate(text.len()), || unreachable!());
+    c.layout(key(4), Layout::estimate(text.len()), || Layout::whole(&text)).unwrap();
+    assert!(c.peek(x).is_none(), "the extra was used longest ago");
+    assert!(c.held() <= c.cap);
+}
+
+/// A job the work budget refused: its extra is said (no room), holding
+/// only its slot; one not pending is left as it is.
+#[test]
+fn an_extra_whose_job_was_refused_says_no_room() {
+    let mut c = ViewCache::with_cap(1 << 20);
+    let x = diff_of(1);
+    assert!(c.ask(x, 1000));
+    c.no_room_extra(x);
+    assert!(matches!(c.peek(x), Some(Got::NoRoom)));
+    assert_eq!((c.held(), c.refused), (EXTRA_SLOT, 1));
+    c.no_room_extra(x);
+    c.no_room_extra(diff_of(3));
+    assert_eq!((c.held(), c.refused, c.extras()), (EXTRA_SLOT, 1, 1));
+    // Landing with no room: said, its reservation given back.
+    let mut c = ViewCache::with_cap(EXTRA_SLOT + 1000);
+    assert!(c.ask(x, 1000));
+    assert!(!c.got(x, a_diff(), 5000));
+    assert!(matches!(c.peek(x), Some(Got::NoRoom)));
+    assert_eq!((c.held(), c.refused), (EXTRA_SLOT, 1));
+}
+
+/// An extra's sources: a diff's two, a body's input and the version it
+/// followed (if any).
+#[test]
+fn an_extras_sources_are_what_its_made_from() {
+    let s = |x: Extra| x.sources().collect::<Vec<_>>();
+    let id = SourceId::of;
+    assert_eq!(s(diff_of(1)), [id(1), id(2)]);
+    assert_eq!(s(Extra::Body { input: id(7), prev: None, path: 0 }), [id(7)]);
+    assert_eq!(s(Extra::Body { input: id(7), prev: Some(whole(3)), path: 0 }), [id(7), id(3)]);
+    assert_eq!(FileJob::Make(diff_of(1)).view(), None);
+    assert_eq!(FileJob::Prepare(key(1)).view(), Some(key(1)));
+}
+
+/// Each touch of an extra (asked, looked at) is its latest use; a refused
+/// ask is counted; what a landed extra holds is given back whole when it
+/// goes.
+#[test]
+fn an_extras_uses_refusals_and_bytes_are_kept_exactly() {
+    let mut c = ViewCache::with_cap(1 << 20);
+    let (a, b) = (diff_of(1), diff_of(3));
+    assert!(c.ask(a, 100) && c.ask(b, 100));
+    assert!(c.extras[&b].used > c.extras[&a].used, "asked later");
+    c.extra(a);
+    assert!(c.extras[&a].used > c.extras[&b].used, "looked at since");
+    assert!(c.got(a, a_diff(), 300));
+    assert_eq!(c.extras[&a].bytes, EXTRA_SLOT + 300);
+    assert_eq!(c.retain_extras(|k| *k == b), 1);
+    assert_eq!(c.held(), EXTRA_SLOT + 100, "all `a` held given back");
+    assert_eq!(c.refused, 0);
+    assert!(!c.ask(diff_of(5), 2 << 20));
+    assert_eq!(c.refused, 1);
+}
+
+/// An extra said to have no room holds only its slot, and room is never
+/// made by letting it go (it would be asked again): a new ask with no
+/// other room is refused too.
+#[test]
+fn an_extra_said_no_room_keeps_its_slot() {
+    let unit = EXTRA_SLOT + 1000;
+    let mut c = ViewCache::with_cap(EXTRA_SLOT + unit - 1);
+    let (a, b) = (diff_of(1), diff_of(3));
+    assert!(!c.ask(a, 1 << 20));
+    assert!(matches!(c.peek(a), Some(Got::NoRoom)));
+    assert_eq!(c.held(), EXTRA_SLOT);
+    assert!(!c.ask(b, 1000), "no room but `a`'s slot");
+    assert!(matches!(c.peek(a), Some(Got::NoRoom)) && matches!(c.peek(b), Some(Got::NoRoom)));
+    assert_eq!(c.held(), 2 * EXTRA_SLOT);
+}
+
+/// One extra let go of by its key: only it, and what it held given back;
+/// one not held, nothing.
+#[test]
+fn an_extra_forgotten_is_only_it() {
+    let mut c = ViewCache::with_cap(1 << 20);
+    let (a, b) = (diff_of(1), diff_of(3));
+    assert!(c.ask(a, 100) && c.ask(b, 200));
+    c.forget(a);
+    assert_eq!((c.extras(), c.held()), (1, EXTRA_SLOT + 200));
+    assert!(c.peek(a).is_none() && c.peek(b).is_some());
+    c.forget(a);
+    assert_eq!((c.extras(), c.held()), (1, EXTRA_SLOT + 200));
+}
