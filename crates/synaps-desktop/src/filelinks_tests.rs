@@ -484,3 +484,21 @@ fn a_frames_reads_are_capped_and_the_rest_wait_for_the_next() {
     assert!(Links::default().linked(1, &long, "s", 1, true, &turns, &frame, |_| true).1.is_some() && !frame.ask());
     assert!(!frame.take(1, 0) && frame.ask(), "then none");
 }
+
+/// A long row's codes' job for an earlier text, still running when its
+/// text changes, never lands on the later text's row (each job its own
+/// number: Shady's review of #183, round 2).
+#[test]
+fn a_codes_job_of_an_earlier_text_never_lands_on_the_later() {
+    let turns = Turns::with(4);
+    let mut l = Links::default();
+    let (t1, t2): (SharedString, SharedString) =
+        (format!("`a.rs` {}", "word ".repeat(1_000)).into(), format!("x `a.rs` {}", "other ".repeat(1_000)).into());
+    let (_, first) = l.linked(1, &t1, "s", 1, true, &turns, &Frame::default(), |_| true);
+    let (_, second) = l.linked(1, &t2, "s", 1, true, &turns, &Frame::default(), |_| true);
+    let ((first, _a), (second, _b)) = (first.expect("t1's codes' job"), second.expect("t2's codes' job"));
+    assert!(!l.landed(first.run()), "t1's codes never land on t2");
+    assert!(l.codes_of(1).is_none());
+    assert!(l.landed(second.run()));
+    assert_eq!(l.codes_of(1).expect("t2's codes")[0].at, 2..8);
+}
