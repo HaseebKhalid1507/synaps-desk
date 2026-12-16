@@ -442,6 +442,18 @@ impl SourceStore {
     ///
     /// [`borrow`]: SourceStore::borrow
     pub(crate) fn lease<R>(&mut self, ids: &[SourceId], job: impl FnOnce(&mut Self, &[Box<[Arc<str>]>]) -> R) -> Option<R> {
+        let parts = self.borrow_all(ids)?;
+        let done = job(self, &parts);
+        drop(parts);
+        ids.iter().for_each(|&id| self.give_back(id));
+        Some(done)
+    }
+
+    /// The text of `ids`, each borrowed ([`borrow`]): all, or (one of
+    /// them not kept) none.
+    ///
+    /// [`borrow`]: SourceStore::borrow
+    pub(crate) fn borrow_all(&mut self, ids: &[SourceId]) -> Option<Vec<Box<[Arc<str>]>>> {
         let mut parts = Vec::with_capacity(ids.len());
         for &id in ids {
             let Some(p) = self.borrow(id) else {
@@ -452,10 +464,7 @@ impl SourceStore {
             };
             parts.push(p);
         }
-        let done = job(self, &parts);
-        drop(parts);
-        ids.iter().for_each(|&id| self.give_back(id));
-        Some(done)
+        Some(parts)
     }
 
     /// A job let go of it. A late one changes nothing it can't find.

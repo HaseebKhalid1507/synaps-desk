@@ -306,24 +306,15 @@ impl AppView {
     /// reservation given back).
     pub(crate) fn start_make(&mut self, x: Extra, budget: Job, cx: &Context<Self>) -> bool {
         let of = &mut self.model.open_files;
-        let making = self.file_views.changes.making.remove(&x);
         let sources: Vec<wirefiles::SourceId> = x.sources().collect();
-        let mut parts: Vec<Box<[Arc<str>]>> = Vec::new();
-        for s in &sources {
-            match of.wire.store.borrow(*s) {
-                Some(p) => parts.push(p),
-                None => break,
-            }
-        }
-        if parts.len() < sources.len() || making.is_none() {
-            for s in sources.iter().take(parts.len()) {
-                of.wire.store.give_back(*s);
-            }
+        // No longer asked for, or its text let go of since: its
+        // reservations given back.
+        let making = self.file_views.changes.making.remove(&x);
+        let Some((making, parts)) = making.and_then(|m| Some((m, of.wire.store.borrow_all(&sources)?))) else {
             of.wire.work.done(&FileJob::Make(x), budget);
             of.views.forget(x);
             return false;
-        }
-        let making = making.expect("checked");
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let fv = &mut self.file_views;
         fv.running = Some((FileJob::Make(x), stop.clone()));
