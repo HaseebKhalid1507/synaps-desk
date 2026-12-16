@@ -77,10 +77,22 @@ fn a_reads_document_is_its_lines() {
     assert_eq!(document("", Some(&ReadLines { spans: Vec::new(), total: Some(0), gap: None, stopped: false, cut: false })), "");
 }
 
+/// A document's words, what the parser's events for plain text go by.
+#[test]
+fn words_are_runs_between_whitespace() {
+    for (doc, n) in [("", 0), ("a", 1), ("a b", 2), ("  a\tb\n", 2), ("ab  cd ", 2), ("\n\n", 0), ("**x** y", 2)] {
+        assert_eq!(words(doc), n, "{doc:?}");
+    }
+    let Assessed::Plan { words: w, .. } = (Assess { text: "one two\nthree\n".into(), lines: None, safe: false }).run() else {
+        panic!("planned")
+    };
+    assert_eq!(w, 3);
+}
+
 /// What a tab's job makes of `text`: its assessment, then its plan.
 fn plan(text: &str, lines: Option<ReadLines>, safe: bool) -> Made {
     match (Assess { text: text.into(), lines, safe }).run() {
-        Assessed::Plan { doc, nodes } => {
+        Assessed::Plan { doc, nodes, .. } => {
             let made = Job { doc }.run();
             if let Made::Render { nodes: n, .. } = &made {
                 assert!(*n <= nodes, "the estimate is an upper one: {n} > {nodes}");
@@ -125,6 +137,8 @@ pub(crate) fn shapes(len: usize) -> Vec<(&'static str, String)> {
         ("dense", fill("*a* ")),
         ("lines", fill("x\n")),
         ("line", fill("word ")),
+        ("letters", fill("a ")),
+        ("long words", fill("abcdefghijklmnopqrstuvwxyz ")),
         ("runs", fill("*_")),
         ("brackets", fill("[")),
     ]
@@ -149,8 +163,8 @@ fn the_jobs_scratch_is_never_below_what_it_holds() {
             eprintln!("ASSESS {name} {} B: {first} B, {est} B reserved", text.len());
             worst[0] = worst[0].max(first as f64 / est as f64);
             over.extend((first as usize > est).then(|| format!("{name} at {len}: assessed in {first} B, {est} B reserved")));
-            let Assessed::Plan { doc, nodes } = assessed else { continue };
-            let reserved = scratch(doc.len(), nodes);
+            let Assessed::Plan { doc, nodes, words } = assessed else { continue };
+            let reserved = scratch(doc.len(), nodes, words);
             let (made, plan) = crate::heap::rise(|| Job { doc }.run());
             let parse = match made {
                 Made::Render { source, .. } => {

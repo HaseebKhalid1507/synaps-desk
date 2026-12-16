@@ -499,7 +499,7 @@ fn a_rendered_views_state_is_never_above_its_estimate(cx: &mut TestAppContext) {
     for len in [1, 4 << 10, 16 << 10, 64 << 10, 256 << 10] {
         for (name, text) in crate::filemd::tests::shapes(len) {
             // At the largest, the shapes of few nodes (what each byte holds).
-            if len > 64 << 10 && !matches!(name, "fence" | "line" | "lines" | "prose") {
+            if len > 64 << 10 && !matches!(name, "fence" | "line" | "letters" | "long words" | "lines" | "prose") {
                 continue;
             }
             let filemd::Assessed::Plan { doc, .. } = (filemd::Assess { text: text.clone().into(), lines: None, safe: false }).run() else {

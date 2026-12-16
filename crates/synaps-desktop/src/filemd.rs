@@ -127,10 +127,12 @@ pub(crate) struct Assess {
 /// What an [`Assess`] made.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Assessed {
-    /// To plan: the document, and its tree's nodes (an upper estimate).
+    /// To plan: the document, its tree's nodes (an upper estimate) and its
+    /// words ([`words`]).
     Plan {
         doc: String,
         nodes: usize,
+        words: usize,
     },
     Refused(Why),
 }
@@ -148,7 +150,8 @@ impl Assess {
         match md_prepass::assess(rw.as_ref().map_or(&*normal, |r| r.text.as_str())) {
             Ok(a) => {
                 drop((rw, normal));
-                Assessed::Plan { doc, nodes: a.nodes }
+                let words = words(&doc);
+                Assessed::Plan { doc, nodes: a.nodes, words }
             }
             Err(r) => Assessed::Refused(Why::Complex(r)),
         }
@@ -196,17 +199,26 @@ pub(crate) fn assess_scratch(len: usize) -> usize {
 pub(crate) const ASSESS_PER_BYTE: usize = 80;
 pub(crate) const ASSESS_BASE: usize = 16 << 10;
 
+/// A document's words: its runs of bytes that aren't ASCII whitespace.
+/// The parser's events for plain text go by them (about 600 bytes a word,
+/// held while it parses), and the pre-pass counts no node for them.
+pub(crate) fn words(doc: &str) -> usize {
+    let b = doc.as_bytes();
+    b.iter().enumerate().filter(|&(k, c)| !c.is_ascii_whitespace() && (k == 0 || b[k - 1].is_ascii_whitespace())).count()
+}
+
 /// The work budget's reservation for a tab's [`Job`], a `len`-byte
-/// document of at most `nodes` nodes (the pre-pass's estimate): at least
-/// the most its plan holds at once (the tree it measures), and then the
-/// kit's parse of its source (the job holds its turn until that lands).
-/// Measured (`filemd_tests`).
-pub(crate) fn scratch(len: usize, nodes: usize) -> usize {
-    SCRATCH_PER_BYTE * len + SCRATCH_PER_NODE * nodes + SCRATCH_BASE
+/// document of at most `nodes` nodes (the pre-pass's estimate) and `words`
+/// words: at least the most its plan holds at once (the parser's events,
+/// the tree it measures), and then the kit's parse of its source (the job
+/// holds its turn until that lands). Measured (`filemd_tests`).
+pub(crate) fn scratch(len: usize, nodes: usize, words: usize) -> usize {
+    SCRATCH_PER_BYTE * len + SCRATCH_PER_NODE * nodes + SCRATCH_PER_WORD * words + SCRATCH_BASE
 }
 
 pub(crate) const SCRATCH_PER_BYTE: usize = 32;
 pub(crate) const SCRATCH_PER_NODE: usize = 1536;
+pub(crate) const SCRATCH_PER_WORD: usize = 768;
 pub(crate) const SCRATCH_BASE: usize = 64 << 10;
 
 /// The view state a tab's rendered view of a `len`-byte source of `nodes`
@@ -423,7 +435,7 @@ impl AppView {
     /// for it.
     fn md_assessed(&mut self, tab: u64, key: ViewKey, assessed: Assessed, spent: std::time::Duration, cx: &mut Context<Self>) {
         self.model.open_files.wire.store.give_back(key.source);
-        let (doc, nodes) = match assessed {
+        let (doc, nodes, words) = match assessed {
             _ if !self.md_waits(tab, key) => {
                 self.md_release(tab, cx);
                 cx.notify();
@@ -436,7 +448,7 @@ impl AppView {
                 cx.notify();
                 return;
             }
-            Assessed::Plan { doc, nodes } => (doc, nodes),
+            Assessed::Plan { doc, nodes, words } => (doc, nodes, words),
         };
         // A view the window's view state could never hold (its text alone
         // over it): no plan for it.
@@ -450,7 +462,7 @@ impl AppView {
         let Some(r) = self.file_views.md.running.take_if(|r| r.tab == tab) else { return };
         let work = &mut self.model.open_files.wire.work;
         work.release(r.budget);
-        let Some(budget) = work.reserve(scratch(doc.len(), nodes)) else {
+        let Some(budget) = work.reserve(scratch(doc.len(), nodes, words)) else {
             self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
             self.file_pump(cx);
             cx.notify();
