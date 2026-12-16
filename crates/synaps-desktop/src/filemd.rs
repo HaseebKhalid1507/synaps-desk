@@ -224,10 +224,10 @@ pub(crate) const VIEW_BASE: usize = 256 << 10;
 
 /// A tab's rendered view.
 enum TabMd {
-    /// Its plan is being made (its job's `seq`).
+    /// Its plan is being made: the job running (none other starts until
+    /// it lands, so it's the one).
     Planning {
         source: SourceId,
-        seq: u64,
     },
     /// Planned, its view's state reserved: the source to hand its view,
     /// made in the next frame that draws the tab (a layout needs one).
@@ -292,7 +292,6 @@ pub(crate) struct MdFiles {
     refused: HashMap<SourceId, Why>,
     /// The job running.
     running: Option<Running>,
-    seq: u64,
     /// The mode last chosen for a Markdown file (D10).
     pub(crate) chosen: Option<FileMode>,
     /// Jobs started (tests).
@@ -394,10 +393,8 @@ impl AppView {
             return None;
         };
         let md = &mut self.file_views.md;
-        md.seq += 1;
         md.started += 1;
-        let seq = md.seq;
-        md.tabs.insert(tab, TabMd::Planning { source: key.source, seq });
+        md.tabs.insert(tab, TabMd::Planning { source: key.source });
         md.running = Some(Running { tab, phase: Phase::Assess, budget });
         let job =
             Assess { text: parts.first().cloned().unwrap_or_default(), lines: version.lines.clone(), safe: render_policy::safe::on() };
@@ -409,25 +406,25 @@ impl AppView {
         });
         cx.spawn(async move |this, cx| {
             let (assessed, spent) = assessed.await;
-            let _ = this.update(cx, |v, cx| v.md_assessed(tab, seq, key, assessed, spent, cx));
+            let _ = this.update(cx, |v, cx| v.md_assessed(tab, key, assessed, spent, cx));
         })
         .detach();
         None
     }
 
-    /// Whether tab `tab` still waits for job `seq` of `key`'s.
-    fn md_waits(&self, tab: u64, seq: u64, key: ViewKey) -> bool {
-        matches!(self.file_views.md.tabs.get(&tab), Some(TabMd::Planning { source, seq: s }) if *source == key.source && *s == seq)
+    /// Whether tab `tab` still waits for its job of `key`'s.
+    fn md_waits(&self, tab: u64, key: ViewKey) -> bool {
+        matches!(self.file_views.md.tabs.get(&tab), Some(TabMd::Planning { source }) if *source == key.source)
     }
 
-    /// Tab `tab`'s assessment (`seq`'s, of `key`) landed: its plan's
+    /// Tab `tab`'s assessment (of `key`) landed: its plan's
     /// scratch reserved from its estimate, its plan off the UI thread; or
     /// the version refused; or no room. Dropped if the tab no longer waits
     /// for it.
-    fn md_assessed(&mut self, tab: u64, seq: u64, key: ViewKey, assessed: Assessed, spent: std::time::Duration, cx: &mut Context<Self>) {
+    fn md_assessed(&mut self, tab: u64, key: ViewKey, assessed: Assessed, spent: std::time::Duration, cx: &mut Context<Self>) {
         self.model.open_files.wire.store.give_back(key.source);
         let (doc, nodes) = match assessed {
-            _ if !self.md_waits(tab, seq, key) => {
+            _ if !self.md_waits(tab, key) => {
                 self.md_release(tab, cx);
                 cx.notify();
                 return;
@@ -471,18 +468,18 @@ impl AppView {
                 crate::wakes::note(|| format!("markdown file plan {tab} made in {:.1} ms", (spent + planned).as_secs_f64() * 1e3));
                 #[cfg(not(test))]
                 let _ = (spent, planned);
-                v.md_landed(tab, seq, key, made, cx)
+                v.md_landed(tab, key, made, cx)
             });
         })
         .detach();
     }
 
-    /// Tab `tab`'s plan (`seq`'s, of `key`) landed: its view's state
+    /// Tab `tab`'s plan (of `key`) landed: its view's state
     /// reserved, its source kept for the frame that makes it; or the
     /// version refused; or no room. Dropped if the tab no longer waits for
     /// it.
-    fn md_landed(&mut self, tab: u64, seq: u64, key: ViewKey, made: Made, cx: &mut Context<Self>) {
-        if !self.md_waits(tab, seq, key) {
+    fn md_landed(&mut self, tab: u64, key: ViewKey, made: Made, cx: &mut Context<Self>) {
+        if !self.md_waits(tab, key) {
             self.md_release(tab, cx);
             cx.notify();
             return;
@@ -671,6 +668,22 @@ impl AppView {
             .children(refused)
             .child(div().flex_1().min_h_0().px(px(16.)).py(px(8.)).debug_selector(move || format!("file-md {tab}")).child(tv))
             .into_any_element()
+    }
+
+    /// Tests: where file tab `tab`'s rendered view is, and whether its job
+    /// is in the phase that state needs.
+    #[cfg(test)]
+    pub(crate) fn md_state(&self, tab: u64) -> Option<&'static str> {
+        let md = &self.file_views.md;
+        let phase = md.running.as_ref().filter(|r| r.tab == tab).map(|r| r.phase);
+        Some(match (md.tabs.get(&tab)?, phase) {
+            (TabMd::Planning { .. }, Some(Phase::Assess | Phase::Plan)) => "planning",
+            (TabMd::Planned { .. }, Some(Phase::Planned)) => "planned",
+            (TabMd::Parsing { .. }, Some(Phase::Parse)) => "parsing",
+            (TabMd::Ready { .. }, None) => "ready",
+            (TabMd::NoRoom { .. }, None) => "no room",
+            _ => "out of step",
+        })
     }
 
     /// Tests: file tab `tab`'s rendered view, if it has one.

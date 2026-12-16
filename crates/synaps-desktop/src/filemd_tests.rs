@@ -124,6 +124,7 @@ pub(crate) fn shapes(len: usize) -> Vec<(&'static str, String)> {
         ("quotes", fill("> a quote with *one* word\n> - and a list\n\n")),
         ("dense", fill("*a* ")),
         ("lines", fill("x\n")),
+        ("line", fill("word ")),
         ("runs", fill("*_")),
         ("brackets", fill("[")),
     ]
@@ -133,13 +134,14 @@ pub(crate) fn shapes(len: usize) -> Vec<(&'static str, String)> {
 /// assessment, by the file's length; its plan, and then the kit's parse of
 /// its source (the job holds its turn until that lands), by the length
 /// and the assessment's estimate of nodes. Measured at sizes up to a
-/// quarter of the cap's.
+/// quarter of the cap's, and of one unit each (what a tiny file holds is
+/// the base). Nor is it loose: the worst is over half of it.
 #[test]
 fn the_jobs_scratch_is_never_below_what_it_holds() {
     crate::heap::mine();
     let ext = Arc::new(render_policy::extensions());
     let (mut worst, mut over, mut planned) = ([0f64; 2], Vec::new(), 0);
-    for len in [1 << 10, 16 << 10, 64 << 10, 256 << 10] {
+    for len in [1, 1 << 10, 16 << 10, 64 << 10, 256 << 10] {
         for (name, text) in shapes(len) {
             let text: Arc<str> = text.into();
             let (assessed, first) = crate::heap::rise(|| (Assess { text: text.clone(), lines: None, safe: false }).run());
@@ -171,4 +173,5 @@ fn the_jobs_scratch_is_never_below_what_it_holds() {
     eprintln!("SCRATCH worst: assessment {:.0}%, plan and parse {:.0}% of their reservations", worst[0] * 100., worst[1] * 100.);
     assert!(over.is_empty(), "{over:#?}");
     assert!(planned >= 20, "measured on {planned} plans");
+    assert!(worst.iter().all(|w| *w > 0.5), "an estimate twice what is held: {worst:?}");
 }

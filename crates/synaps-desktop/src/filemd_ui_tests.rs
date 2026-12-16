@@ -155,18 +155,22 @@ fn a_complete_markdown_file_opens_rendered_and_switches_to_source(cx: &mut TestA
     assert!(text.contains("Guide") && text.contains("bold") && !text.contains("# ") && !text.contains("**"), "{text:?}");
     assert!(has(cx, w, format!("file-md {tab}")), "its view drawn");
     assert!(!has(cx, w, "file-line 1".into()), "no Source rows");
+    assert!(has(cx, w, "file-mode on Rendered".into()) && !has(cx, w, "file-mode on Source".into()), "the caption says Rendered");
     let (shows, says, lines) = words(cx, &view);
     assert_eq!(shows, FileMode::Rendered);
     assert!(says.starts_with("write payload · reported successful") && !says.contains(" lines"), "{says}");
     assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.md.started), 1, "one job");
     click(cx, w, "file-mode Source");
     assert_eq!(mode(cx, &view, tab), FileMode::Source);
     assert!(has(cx, w, "file-text 1".into()) && !has(cx, w, format!("file-md {tab}")), "its lines");
+    assert!(has(cx, w, "file-mode on Source".into()) && !has(cx, w, "file-mode on Rendered".into()), "the caption says Source");
     assert!(rendered(cx, &view, tab).is_none(), "its view let go");
     assert!(words(cx, &view).1.ends_with(" · 6 lines"));
     click(cx, w, "file-mode Rendered");
     done(cx, w, &view);
     assert_eq!(rendered(cx, &view, tab).map(|r| r.0), Some(GUIDE.to_string()), "made again");
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.md.started), 2, "its second job");
     assert!(has(cx, w, format!("file-md {tab}")));
     // Not Markdown: no Rendered.
     let rs = wrote(cx, &view, "src/a.rs", "r1", "fn a() {}\n");
@@ -187,6 +191,7 @@ fn a_partial_read_shows_its_source_and_a_complete_one_renders(cx: &mut TestAppCo
     let (shows, _, lines) = words(cx, &view);
     assert_eq!((mode(cx, &view, tab), shows), (FileMode::Rendered, FileMode::Source), "chosen Rendered, shown as Source");
     assert!(lines.contains(&NotRendered::Partial.words()), "{lines:?}");
+    assert!(has(cx, w, "file-mode on Source".into()) && !has(cx, w, "file-mode on Rendered".into()), "the caption says what it draws");
     assert!(has(cx, w, "file-text 3".into()) && rendered(cx, &view, tab).is_none());
     assert_eq!(view.read_with(cx, |v, _| v.file_views.md.started), 0, "no job for it");
     let whole = read(cx, w, &view, "docs/whole.md", "toolu_p2", json!({}), "1\t# Title\n2\t\n3\tbody *x*\n");
@@ -262,6 +267,8 @@ fn no_room_for_its_view_or_its_job_shows_the_source_and_says_so(cx: &mut TestApp
     let cases = [
         // The view state under its text alone: no plan made.
         ("over", filemd::view_bytes(GUIDE.len(), 0) - 1, 64 << 20, false),
+        // Its text alone, exactly: planned, its tree refused on landing.
+        ("at", filemd::view_bytes(GUIDE.len(), 0), 64 << 20, true),
         // Room for its text, not for its tree: planned, refused on landing.
         ("short", filemd::view_bytes(GUIDE.len(), 0) + (4 << 10), 64 << 20, true),
     ];
@@ -284,6 +291,19 @@ fn no_room_for_its_view_or_its_job_shows_the_source_and_says_so(cx: &mut TestApp
         assert!(rendered(cx, &view, tab).is_none() && has(cx, w, "file-text 1".into()), "{case}");
         assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.held()), 0, "{case}");
     }
+    // No room for one version is not the next one's: with room, the file
+    // written again renders.
+    let (w, view, _e) = demo(cx);
+    view.update(cx, |v, _| v.model.open_files.views = crate::viewcache::ViewCache::with_cap(filemd::view_bytes(GUIDE.len(), 0)));
+    let raw = wrote(cx, &view, "docs/tight.md", "t1", GUIDE);
+    let tab = show(cx, w, &view, &raw, false);
+    done(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.md_state(tab)), Some("no room"));
+    view.update(cx, |v, _| v.model.open_files.views = crate::viewcache::ViewCache::default());
+    wrote(cx, &view, "docs/tight.md", "t3", "# Tight, again\n");
+    settle(cx, w, 8);
+    done(cx, w, &view);
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some("# Tight, again\n"), "its next version rendered");
     // The work budget's turn: none for its job.
     let (w2, view2, _e2) = demo(cx);
     view2.update(cx, |v, _| v.model.open_files.wire.work = crate::work::Work::with_cap(1 << 10));
@@ -335,13 +355,16 @@ fn a_late_plan_lands_on_nothing(cx: &mut TestAppContext) {
         v.model.tabs.visible().map(|t| t.id).expect("the tab")
     });
     // Its frame started the job; then Source, before it lands.
-    assert!(view.read_with(cx, |v, _| v.file_views.md.busy()), "its plan under way");
+    assert_eq!(view.read_with(cx, |v, _| v.md_state(tab)), Some("planning"), "its assessment under way");
+    crate::wakes::start();
     view.update(cx, |v, cx| {
         v.file_mode(tab, FileMode::Source);
         cx.notify();
     });
     done(cx, w, &view);
     assert!(rendered(cx, &view, tab).is_none(), "no view made");
+    let notes = crate::wakes::take();
+    assert!(!notes.iter().any(|n| n.starts_with(&format!("markdown file plan {tab} made"))), "its assessment landed on nothing: {notes:?}");
     let (work, busy) = view.read_with(cx, |v, _| (v.model.open_files.wire.work.held(), v.files_busy()));
     assert_eq!((work, busy), (0, false));
     // Closed while its plan is made: the same.
@@ -359,6 +382,89 @@ fn a_late_plan_lands_on_nothing(cx: &mut TestAppContext) {
     let (work, busy) = view.read_with(cx, |v, _| (v.model.open_files.wire.work.held(), v.files_busy()));
     assert_eq!((work, busy), (0, false));
     assert!(rendered(cx, &view, tab).is_none());
+}
+
+/// A frame, the window's jobs not run (no parking).
+fn frame(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    view.update(cx, |_, cx| cx.notify());
+    let _ = cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx));
+}
+
+/// Tab `raw` opened (a test draws a window as its update ends), its jobs
+/// run one task at a time, until its view is in `state`.
+fn until(cx: &mut TestAppContext, view: &Entity<AppView>, raw: &str, state: &str) -> u64 {
+    let tab = view.update(cx, |v, cx| {
+        assert!(v.open_file(SID, raw, false, None, cx));
+        v.model.tabs.visible().map(|t| t.id).expect("the tab")
+    });
+    for _ in 0..400 {
+        if view.read_with(cx, |v, _| v.md_state(tab)) == Some(state) {
+            return tab;
+        }
+        if !cx.executor().tick() {
+            break;
+        }
+    }
+    panic!("{raw} never {state}: {:?}", view.read_with(cx, |v, _| v.md_state(tab)));
+}
+
+/// A view's parse holds the job's turn until it lands: the frames after
+/// the one that hands it its source find it parsing, the turn and its
+/// scratch held; then ready, both given back. A source the allowlist
+/// empties (an unpaired `<details>`) is ready at once.
+#[gpui_kit::test]
+fn a_views_parse_holds_its_turn_until_it_lands(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/turn.md", "u1", GUIDE);
+    let tab = until(cx, &view, &raw, "parsing");
+    for _ in 0..2 {
+        frame(cx, w, &view);
+        let (state, busy, held) = view.read_with(cx, |v, _| (v.md_state(tab), v.files_busy(), v.model.open_files.wire.work.held()));
+        assert_eq!((state, busy), (Some("parsing"), true), "its turn held while it parses");
+        assert!(held > 0, "its scratch held");
+    }
+    done(cx, w, &view);
+    let (state, busy, held) = view.read_with(cx, |v, _| (v.md_state(tab), v.files_busy(), v.model.open_files.wire.work.held()));
+    assert_eq!((state, busy, held), (Some("ready"), false, 0));
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(GUIDE));
+    // Nothing to parse: ready as it is made.
+    let raw = wrote(cx, &view, "docs/fold.md", "u2", "<details>");
+    let tab = show(cx, w, &view, &raw, true);
+    done(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| (v.md_state(tab), v.files_busy())), (Some("ready"), false));
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(""), "the allowlist's rewrite, empty");
+}
+
+/// Its plan lands for a tab no longer on screen (its view would be made in
+/// the frame that draws it): the plan let go, the turn given back (the
+/// next job runs); shown again, it's planned again and rendered.
+#[gpui_kit::test]
+fn a_planned_view_off_screen_gives_its_turn_back(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/away.md", "a1", GUIDE);
+    let rs = wrote(cx, &view, "src/away.rs", "a2", "fn away() {}\n");
+    let tab = until(cx, &view, &raw, "planning");
+    // Frames meanwhile wait for it (no job again).
+    for _ in 0..2 {
+        frame(cx, w, &view);
+        assert_eq!(view.read_with(cx, |v, _| (v.md_state(tab), v.file_views.md.started)), (Some("planning"), 1));
+    }
+    // Off screen before its plan lands.
+    let other = view.update(cx, |v, cx| {
+        assert!(v.open_file(SID, &rs, true, None, cx));
+        v.model.tabs.visible().map(|t| t.id).expect("its tab")
+    });
+    assert_ne!(other, tab);
+    done(cx, w, &view);
+    let (state, busy, held) = view.read_with(cx, |v, _| (v.md_state(tab), v.files_busy(), v.model.open_files.wire.work.held()));
+    assert_eq!((state, busy, held), (None, false, 0), "let go, its turn given back");
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.id == tab).expect("its tab");
+        v.model.tabs.focus(ix);
+        cx.notify();
+    });
+    done(cx, w, &view);
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(GUIDE), "made again");
 }
 
 /// Rendered, then nothing: frames come (the demo's own motion asks for
@@ -390,10 +496,10 @@ fn a_rendered_views_state_is_never_above_its_estimate(cx: &mut TestAppContext) {
     crate::heap::mine();
     let (_w, view, _e) = demo(cx);
     let (mut worst, mut over, mut views) = (0f64, Vec::new(), 0);
-    for len in [4 << 10, 16 << 10, 64 << 10, 256 << 10] {
+    for len in [1, 4 << 10, 16 << 10, 64 << 10, 256 << 10] {
         for (name, text) in crate::filemd::tests::shapes(len) {
             // At the largest, the shapes of few nodes (what each byte holds).
-            if len > 64 << 10 && !matches!(name, "fence" | "lines" | "prose") {
+            if len > 64 << 10 && !matches!(name, "fence" | "line" | "lines" | "prose") {
                 continue;
             }
             let filemd::Assessed::Plan { doc, .. } = (filemd::Assess { text: text.clone().into(), lines: None, safe: false }).run() else {
@@ -424,4 +530,5 @@ fn a_rendered_views_state_is_never_above_its_estimate(cx: &mut TestAppContext) {
     eprintln!("VIEW worst {:.0}% of its estimate", worst * 100.);
     assert!(over.is_empty(), "{over:#?}");
     assert!(views >= 20, "measured on {views} views");
+    assert!(worst > 0.5, "an estimate twice what is held: {worst}");
 }
