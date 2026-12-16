@@ -640,6 +640,7 @@ fn read_call(m: u32, id: &str, path: &str, lines: u32, total: u32) -> [Value; 2]
 fn go_tos_files_are_every_sessions_paths_newest_first_one_row_a_path() {
     let mut o = OpenFiles::default();
     let mut h = write_call(1, "w1", "/w/old.rs", "x\n").to_vec();
+    h.extend(read_call(2, "r0", "/w/empty.rs", 0, 0));
     h.extend(read_call(3, "r1", "/w/part.rs", 2, 10));
     h.extend(read_call(5, "r2", "/w/whole.rs", 3, 3));
     h.extend(write_call(7, "w2", "/w/both.rs", "s\n"));
@@ -656,6 +657,7 @@ fn go_tos_files_are_every_sessions_paths_newest_first_one_row_a_path() {
             ("/w/both.rs", "s", Carried::Complete),
             ("/w/whole.rs", "s", Carried::Complete),
             ("/w/part.rs", "s", Carried::Partial),
+            ("/w/empty.rs", "s", Carried::Complete),
             ("/w/old.rs", "s", Carried::Complete),
         ]
     );

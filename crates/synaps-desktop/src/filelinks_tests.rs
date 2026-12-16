@@ -22,7 +22,7 @@ fn a_code_span_may_be_a_path_and_nothing_else_is() {
     assert_eq!(found("| a | `b.rs` |\n|---|---|\n| `c.rs` | d |"), ["b.rs", "c.rs"]);
     // Not a path's: spaces, a pipe, a backtick, too long, empty.
     let long = format!("`{}`", "a".repeat(SPAN_MAX + 1));
-    for t in ["`a b`", "`a|b`", "`` a`b ``", "` `", "``", long.as_str(), "`a\tb`"] {
+    for t in ["` a.rs`", "`a.rs `", "`a b`", "`a|b`", "`` a`b ``", "` `", "``", long.as_str(), "`a\tb`"] {
         assert!(found(t).is_empty(), "{t:?}: {:?}", found(t));
     }
 }
@@ -146,6 +146,19 @@ fn a_span_is_taken_whatever_the_lines_around_it_are() {
         ("a-b\n`src/x.rs`", &["src/x.rs"]),
         ("a <b> c\n`src/x.rs`", &["src/x.rs"]),
         ("[a] b\n`src/x.rs`", &["src/x.rs"]),
+        // A line 4 columns past the item's indent is its fence's text, not
+        // its close; a text line neither.
+        ("- ```\n      ```\n  x\n  `a.rs`\n  ```\n- `src/x.rs`", &["src/x.rs"]),
+        // A tab after a space: to column 4, in the item's fence's reach.
+        ("- a\n  \t```\n  `a.rs`\n  \t```\n- `src/x.rs`", &["src/x.rs"]),
+        // Five spaces after a marker: the item's indent is 2 (its code).
+        ("-     x\n  ```\n  `a.rs`\n  ```\n- `src/x.rs`", &["src/x.rs"]),
+        // A heading after a line's first span is read alike.
+        ("`src/x.rs` x\n# h", &["src/x.rs"]),
+        // A marker's fence; then its item's text, its list's next.
+        ("1. ```\n   x\n   ```\n   `a.rs`\n1. `src/x.rs`", &["a.rs", "src/x.rs"]),
+        // An item whose text has dashes is no thematic break.
+        ("- a --\n  ```\n  `a.rs`\n  ```\n- `src/x.rs`", &["src/x.rs"]),
         ("- a\n\n  ~~~\n  `a.rs`\n- `src/x.rs`", &["src/x.rs"]),
         ("> a\n```\n`a.rs`\n```\n\nThen open `src/x.rs`.", &["src/x.rs"]),
     ] {
@@ -181,7 +194,9 @@ fn backticks_are_paired_in_one_pass() {
     let math = t.replace('`', "$");
     let _ = pairs(&math, 0..math.len());
     assert!(at.elapsed() < std::time::Duration::from_secs(2), "{:?}", at.elapsed());
-    // Past the cap, nothing is looked for.
+    // At the cap, looked for; past it, nothing is.
+    let at_cap = format!("`a.rs`{}", " ".repeat(TEXT_MAX - 6));
+    assert_eq!(found(&at_cap), ["a.rs"]);
     assert!(spans(&"`a.rs` ".repeat(TEXT_MAX / 7 + 1)).is_empty());
 }
 
@@ -432,4 +447,18 @@ fn a_panes_links_are_bounded() {
     }
     // The row drawn now is never the one let go.
     assert!(l.of(ROWS_MAX as u64 + 99, &text).is_some());
+    // As many rows as the cap are all kept.
+    let mut l = Links::default();
+    let small: SharedString = "`a.rs`".into();
+    for id in 0..ROWS_MAX as u64 {
+        let _ = l.linked(id, &small, "s", 1, |k| k == "a.rs");
+    }
+    assert_eq!(l.rows.len(), ROWS_MAX);
+    // Its bytes are its linked texts', a link made, let go, made again.
+    let mut l = Links::default();
+    for (wire, on) in [(1, true), (2, false), (3, true), (4, true), (5, false)] {
+        let _ = l.linked(0, &small, "s", wire, |k| on && k == "a.rs");
+        let held: usize = l.rows.values().map(|r| r.linked.as_ref().map_or(0, |k| k.text.len())).sum();
+        assert_eq!(l.bytes, held, "wire {wire}");
+    }
 }
