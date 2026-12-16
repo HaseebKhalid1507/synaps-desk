@@ -87,6 +87,7 @@ mod events;
 mod favourites;
 #[cfg(all(test, feature = "stills"))]
 mod file_stills;
+mod filemd;
 mod files;
 mod filetext;
 mod fileview;

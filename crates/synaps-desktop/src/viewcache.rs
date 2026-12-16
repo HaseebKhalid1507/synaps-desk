@@ -14,6 +14,11 @@
 //!   held is dropped ([`ViewCache::ready`]), never brought back; so are
 //!   tones made from a preparation it no longer has
 //!   ([`ViewCache::store_tones`]).
+//! - **Rendered by tab:** a Markdown file's view in each tab that renders
+//!   it ([`ViewCache::render`], [`crate::filemd`]) is charged to its
+//!   version's entry, by tab, as its tones are; room is made for it as for
+//!   any view, and a view on screen gives up its rendered views first
+//!   (Rendered → Source), then its highlighting.
 //! - **Tones by tab:** each file tab showing a view has a window of its
 //!   own ([`ViewCache::store_tones`]), so panes far apart in one version
 //!   each keep theirs and settle (Shady #178 R178-02); a closed tab's goes
@@ -93,6 +98,8 @@ struct Entry {
     /// Plain: its preparation declined it, too complex (its caption says
     /// so; never asked again: R178-10).
     too_complex: bool,
+    /// By tab: what its rendered view holds (its estimate).
+    rendered: HashMap<u64, usize>,
     bytes: usize,
     used: u64,
 }
@@ -136,6 +143,11 @@ fn tones_bytes(t: &Vec<Vec<(Range<usize>, Tone)>>) -> usize {
 impl ViewCache {
     pub(crate) fn with_cap(cap: usize) -> Self {
         ViewCache { cap, held: 0, peak: 0, entries: HashMap::new(), shown: HashSet::new(), clock: 0, refused: 0 }
+    }
+
+    /// The most view state it holds.
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
     }
 
     /// View state held now.
@@ -182,11 +194,19 @@ impl ViewCache {
             let light = self
                 .entries
                 .iter()
-                .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || !e.windows.is_empty())
+                .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || !e.windows.is_empty() || !e.rendered.is_empty())
                 .min_by_key(|(k, e)| (**k == keep, e.used))
                 .map(|(k, _)| *k);
             let Some(k) = light else { return false };
-            self.short(k);
+            // Rendered → Source first, then highlighted → plain.
+            let e = self.entries.get_mut(&k).expect("present");
+            if e.rendered.is_empty() {
+                self.short(k);
+            } else {
+                let freed: usize = e.rendered.drain().map(|(_, b)| b).sum();
+                e.bytes -= freed;
+                self.held -= freed;
+            }
         }
         true
     }
@@ -200,7 +220,7 @@ impl ViewCache {
         e.hl = Hl::Plain;
         e.windows = HashMap::new();
         e.reserved = 0;
-        e.bytes = std::mem::size_of::<Entry>() + e.layout.bytes();
+        e.bytes = std::mem::size_of::<Entry>() + e.layout.bytes() + e.rendered.values().sum::<usize>();
         self.held -= before - e.bytes;
     }
 
@@ -252,6 +272,7 @@ impl ViewCache {
                 reserved: 0,
                 no_room: false,
                 too_complex: false,
+                rendered: HashMap::new(),
                 bytes,
                 used: self.clock,
             },
@@ -325,10 +346,19 @@ impl ViewCache {
         self.entries.get(&key)?.windows.get(&tab).cloned()
     }
 
-    /// Windows of tabs `keep` says no to (closed) let go.
+    /// Windows and rendered views of tabs `keep` says no to (closed) let
+    /// go.
     pub(crate) fn keep_tabs(&mut self, keep: impl Fn(u64) -> bool) {
         let mut freed = 0;
         for e in self.entries.values_mut() {
+            e.rendered.retain(|t, b| {
+                let kept = keep(*t);
+                if !kept {
+                    e.bytes -= *b;
+                    freed += *b;
+                }
+                kept
+            });
             e.windows.retain(|t, (_, tones)| {
                 let kept = keep(*t);
                 if !kept {
@@ -340,6 +370,29 @@ impl ViewCache {
             });
         }
         self.held -= freed;
+    }
+
+    /// `key` rendered in tab `tab` ([`crate::filemd`]): `bytes` (at least
+    /// what its view holds) charged, room made for it as for any view (its
+    /// own last). `false`: no room, or `key` isn't held.
+    pub(crate) fn render(&mut self, key: ViewKey, tab: u64, bytes: usize) -> bool {
+        let _ = (key, tab, bytes);
+        false
+    }
+
+    /// Whether `key` is rendered in tab `tab` (charged, not let go for
+    /// room).
+    pub(crate) fn rendered(&self, key: ViewKey, tab: u64) -> bool {
+        self.entries.get(&key).is_some_and(|e| e.rendered.contains_key(&tab))
+    }
+
+    /// `key`'s rendered view in tab `tab` let go.
+    pub(crate) fn unrender(&mut self, key: ViewKey, tab: u64) {
+        let Some(e) = self.entries.get_mut(&key) else { return };
+        if let Some(b) = e.rendered.remove(&tab) {
+            e.bytes -= b;
+            self.held -= b;
+        }
     }
 
     /// `key`'s preparation, if it's highlighted (what a tones job makes

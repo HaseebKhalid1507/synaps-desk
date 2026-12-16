@@ -12,8 +12,8 @@
 //!   a tab of its own, and the rest of the row still folds (D6). The right
 //!   rail's FILES rows the same.
 //! - **Modes:** Source (its lines, numbered as in the file, with its gaps)
-//!   and Raw (the text the wire carried, as it came). Changes and live
-//!   marks are P1c's, Rendered P1d's (Markdown is Source until P0 lands).
+//!   and Raw (the text the wire carried, as it came); a Markdown file's
+//!   Rendered is [`crate::filemd`]'s. Changes and live marks are P1c's.
 //! - **Lines** are selected whole (a gutter click, Shift extends) and
 //!   copied with Ctrl/Cmd+C or the caption's Copy.
 
@@ -52,6 +52,8 @@ pub(crate) struct FileWords {
     pub(crate) body: Option<(ViewKey, Arc<str>, Arc<Layout>)>,
     /// Whether Raw has anything to show.
     pub(crate) raw_ok: bool,
+    /// The mode it draws ([`AppView::md_shows`]).
+    pub(crate) shows: FileMode,
 }
 
 /// Its honest line when its highlighting was refused or let go for room
@@ -79,6 +81,8 @@ pub(crate) struct FileViews {
     drawn: HashSet<ViewKey>,
     /// Jobs started (tests).
     pub(crate) started: u64,
+    /// Markdown file tabs' rendered views, and their jobs.
+    pub(crate) md: crate::filemd::MdFiles,
 }
 
 /// A time as the honest lines show it: local `HH:MM`.
@@ -217,12 +221,13 @@ impl AppView {
             "" => raw,
             name => name,
         });
-        Some((FileTab { lineage, key, raw: raw.into(), mode: FileMode::Source, own, anchor, sel: None }, label))
+        let mode = crate::filemd::mode_for(raw, self.file_views.md.chosen);
+        Some((FileTab { lineage, key, raw: raw.into(), mode, own, anchor, sel: None }, label))
     }
 
     /// Whether a file tab's job runs (a trim waits for it).
     pub(crate) fn files_busy(&self) -> bool {
-        self.file_views.running.is_some()
+        self.file_views.running.is_some() || self.file_views.md.busy()
     }
 
     /// The session the focused pane shows its own calls of (not a
@@ -264,6 +269,8 @@ impl AppView {
     pub(crate) fn file_mode(&mut self, tab: u64, mode: FileMode) {
         if let Some(f) = self.file_tab_mut(tab) {
             f.mode = mode;
+            let f = f.clone();
+            self.md_mode(tab, &f, mode);
         }
     }
 
@@ -350,7 +357,7 @@ impl AppView {
         let fv = &mut self.file_views;
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
-        // A closed tab's tones go with it.
+        // A closed tab's tones and rendered views go with it.
         of.views.keep_tabs(|t| tabs.iter().any(|(id, _)| *id == t));
         // Jobs for views let go of: dropped before they start, stopped if
         // running (a late one lands on nothing).
@@ -367,6 +374,7 @@ impl AppView {
         {
             stop.store(true, Ordering::Relaxed);
         }
+        self.md_frame(&tabs, cx);
     }
 
     /// Start the next highlighting job, if none runs: its text borrowed
@@ -374,8 +382,8 @@ impl AppView {
     /// scratch reserved from the work budget. One the budget refuses: its
     /// view plain. A preparation, or the tones of the rows around those on
     /// screen: both off the UI thread.
-    fn file_pump(&mut self, cx: &Context<Self>) {
-        if self.file_views.running.is_some() {
+    pub(crate) fn file_pump(&mut self, cx: &Context<Self>) {
+        if self.files_busy() {
             return;
         }
         let of = &mut self.model.open_files;
@@ -455,6 +463,7 @@ impl AppView {
     /// anything to show.
     pub(crate) fn file_words(&mut self, tab: u64, f: &FileTab) -> FileWords {
         let look = self.model.open_files.look(tab, f, true);
+        let shows = self.md_shows(tab, f, look.version.as_ref());
         let says = look.version.as_ref().map(|v| wirefiles::caption(v, &clock)).unwrap_or_default();
         // Its honest lines (§3.6): one banner each.
         let mut lines: Vec<String> = Vec::new();
@@ -476,8 +485,10 @@ impl AppView {
             (Now::Current, None, Some((_, a))) => lines.extend(wirefiles::attempt_line(a, &f.raw)),
             (Now::Current, None, None) => lines.push(wirefiles::NOT_ON_WIRE.into()),
         }
+        // Rendered, showing its Source: why.
+        lines.extend(shows.why);
         // A read's lines: what it can't show (§12 P1 acceptance 3).
-        if f.mode == FileMode::Source
+        if shows.mode == FileMode::Source
             && look.now != Now::Closed
             && look.version.as_ref().is_some_and(|v| v.kind == wirefiles::Kind::ReadSnapshot && matches!(v.content, Content::Kept(_)))
         {
@@ -488,13 +499,13 @@ impl AppView {
         if body.is_none() && look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_))) {
             lines.push(VIEW_REFUSED.into());
         }
-        if f.mode == FileMode::Source && body.as_ref().is_some_and(|(key, ..)| self.model.open_files.views.no_room(*key)) {
+        if shows.mode == FileMode::Source && body.as_ref().is_some_and(|(key, ..)| self.model.open_files.views.no_room(*key)) {
             lines.push(NO_ROOM.into());
         }
-        if f.mode == FileMode::Source && body.as_ref().is_some_and(|(key, ..)| self.model.open_files.views.too_complex(*key)) {
+        if shows.mode == FileMode::Source && body.as_ref().is_some_and(|(key, ..)| self.model.open_files.views.too_complex(*key)) {
             lines.push(TOO_COMPLEX.into());
         }
-        let facts = body.as_ref().filter(|_| f.mode == FileMode::Source).map(|(_, _, l)| match l.lines() {
+        let facts = body.as_ref().filter(|_| shows.mode == FileMode::Source).map(|(_, _, l)| match l.lines() {
             1 => "1 line".to_string(),
             n => format!("{} lines", filetext::grouped(n)),
         });
@@ -505,18 +516,27 @@ impl AppView {
         };
         let raw_ok = look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_)))
             || matches!(look.attempt, Some((_, Attempt::Unrecognized(Held::Kept(_) | Held::Excerpt(..)))));
-        FileWords { says, lines, body, raw_ok }
+        FileWords { says, lines, body, raw_ok, shows: shows.mode }
     }
 
     /// The file tab on screen in this pane (`w` × `h`): its caption (its
     /// folder and name, what it is, its modes and Copy), its honest lines,
     /// then its rows.
-    pub(crate) fn render_file(&mut self, w: f32, h: f32, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_file(
+        &mut self,
+        w: f32,
+        h: f32,
+        p: &Palette,
+        m: &Metrics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some((tab, f)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.file.clone()?))) else {
             return div().into_any_element();
         };
-        let FileWords { says, lines, body, raw_ok } = self.file_words(tab, &f);
-        let caption = self.file_caption(tab, &f, shown(&says), raw_ok, p, m, cx);
+        let FileWords { says, lines, body, raw_ok, shows } = self.file_words(tab, &f);
+        let caption = self.file_caption(tab, &f, shows, shown(&says), raw_ok, p, m, cx);
         let cap_h = m.mono_line + 16.;
         let banners: Vec<AnyElement> = lines
             .into_iter()
@@ -533,7 +553,14 @@ impl AppView {
                     .into_any_element()
             })
             .collect();
-        let list = body.map(|(key, text, layout)| self.file_rows(tab, &f, key, text, layout, (w, h - cap_h), p, m, cx));
+        let list = match (shows, body) {
+            // Rendered: its view ([`crate::filemd`]), drawn this frame.
+            (FileMode::Rendered, Some((key, ..))) => {
+                self.file_views.drawn.insert(key);
+                Some(self.md_drawn(tab, &f, key, w, p, m, window, cx))
+            }
+            (_, body) => body.map(|(key, text, layout)| self.file_rows(tab, &f, key, text, layout, (w, h - cap_h), p, m, cx)),
+        };
         v_flex()
             .size_full()
             .bg(p.code)
@@ -551,6 +578,7 @@ impl AppView {
         &self,
         tab: u64,
         f: &FileTab,
+        shows: FileMode,
         says: String,
         raw_ok: bool,
         p: &Palette,
@@ -560,7 +588,7 @@ impl AppView {
         let (dir, name) = split(&f.raw);
         let (dir, name) = (shown(dir), shown(name));
         let mode = |which: FileMode, words: &'static str| {
-            let on = f.mode == which;
+            let on = shows == which;
             let ink = if on { p.ink } else { p.dim };
             mono(words, m.meta, ink)
                 .id(words)
@@ -615,6 +643,7 @@ impl AppView {
                     .child(mono(name, m.meta, p.ink).flex_none().debug_selector(|| "file-name".into())),
             )
             .child(mono(says, m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis().debug_selector(|| "file-says".into()))
+            .when(crate::filemd::markdown(&f.raw), |d| d.child(mode(FileMode::Rendered, "Rendered")))
             .child(mode(FileMode::Source, "Source"))
             .when(raw_ok, |d| d.child(mode(FileMode::Raw, "Raw")))
             .children(copy_lines)

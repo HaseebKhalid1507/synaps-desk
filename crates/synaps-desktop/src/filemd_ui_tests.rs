@@ -1,0 +1,425 @@
+//! Markdown file tabs in the window ([`crate::filemd`], DESIGN §7.3, §12
+//! P1d): a complete Markdown file opens Rendered and switches to Source
+//! and back; a partial read, an excerpt or a file its plan refuses shows
+//! its Source and says why; its plan is made off the UI thread and its
+//! view's parse on the kit's executor, never in a frame; the mode chosen
+//! is the next Markdown file's (D10); a view with no room shows the
+//! Source and says so; a late job lands on nothing; at rest nothing runs;
+//! a view holds no more than its estimate.
+
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+use serde_json::json;
+
+use super::answer_tests::{has, land, play};
+use super::images_ui_tests::{bounds, open};
+use super::settle;
+use crate::app::AppView;
+use crate::demo::{CWD, SID};
+use crate::filemd::{self, NotRendered};
+use crate::tabs::FileMode;
+
+type Window = (AnyWindowHandle, Entity<AppView>, async_channel::Receiver<synaps_client::Event>);
+
+fn demo(cx: &mut TestAppContext) -> Window {
+    open(cx, SID, 2400.)
+}
+
+/// The session's call `id` of `tool` on `name` (under the demo's folder)
+/// with `input` beside its path, and its result: the path.
+fn call(
+    cx: &mut TestAppContext,
+    view: &Entity<AppView>,
+    tool: &str,
+    name: &str,
+    id: &str,
+    input: serde_json::Value,
+    result: &str,
+) -> String {
+    let raw = format!("{CWD}/{name}");
+    let mut input = input;
+    input["path"] = json!(raw);
+    view.update(cx, |v, cx| {
+        let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
+        let of = &mut v.model.open_files;
+        let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": tool, "tool_id": id, "input": input});
+        of.event(SID, &ev(call), "2026-12-12T14:30:00Z");
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": result})), "2026-12-12T14:30:01Z");
+        cx.notify();
+    });
+    raw
+}
+
+/// The session's history gains a read of `name` (`input` beside its path)
+/// and its result `content`: the path.
+fn read(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    name: &str,
+    id: &str,
+    input: serde_json::Value,
+    content: &str,
+) -> String {
+    let raw = format!("{CWD}/{name}");
+    let mut input = input;
+    input["path"] = json!(raw);
+    land(
+        cx,
+        w,
+        view,
+        vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "read", "input": input}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": content}]}),
+        ],
+    );
+    play(cx, w, view);
+    raw
+}
+
+/// The session writes `text` to `name`: its path.
+fn wrote(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str, id: &str, text: &str) -> String {
+    call(cx, view, "write", name, id, json!({"content": text}), "ok")
+}
+
+/// `raw` opened (a left click's tab, or `own`), drawn: its tab's id.
+fn show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, raw: &str, own: bool) -> u64 {
+    let tab = view.update(cx, |v, cx| {
+        assert!(v.open_file(SID, raw, own, None, cx), "the session's files are here");
+        v.model.tabs.visible().map(|t| t.id).expect("the file tab")
+    });
+    settle(cx, w, 8);
+    tab
+}
+
+/// Until no file tab's job (a plan, a parse, highlighting) is queued or
+/// running.
+fn done(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    for _ in 0..40 {
+        cx.run_until_parked();
+        settle(cx, w, 8);
+        let busy = view.read_with(cx, |v, _| {
+            let work = &v.model.open_files.wire.work;
+            work.queued() + usize::from(v.files_busy())
+        });
+        if busy == 0 {
+            return;
+        }
+    }
+    panic!("file jobs still under way");
+}
+
+/// What the tab on screen says: its mode drawn, its caption, its lines.
+fn words(cx: &mut TestAppContext, view: &Entity<AppView>) -> (FileMode, String, Vec<String>) {
+    view.update(cx, |v, _| {
+        let t = v.model.tabs.visible().cloned().expect("a tab");
+        let w = v.file_words(t.id, t.file.as_ref().expect("a file tab"));
+        (w.shows, w.says, w.lines)
+    })
+}
+
+/// Tab `tab`'s rendered view: its source and what it renders.
+fn rendered(cx: &mut TestAppContext, view: &Entity<AppView>, tab: u64) -> Option<(String, String)> {
+    view.read_with(cx, |v, cx| {
+        let t = v.md_view(tab)?;
+        let r = t.read(cx).rendered_text();
+        Some((r.source().to_string(), r.as_str().to_string()))
+    })
+}
+
+fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
+    let at = bounds(cx, w, sel.into()).unwrap_or_else(|| panic!("{sel} drawn")).center();
+    let mut vcx = VisualTestContext::from_window(w, cx);
+    vcx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+fn mode(cx: &mut TestAppContext, view: &Entity<AppView>, tab: u64) -> FileMode {
+    view.read_with(cx, |v, _| v.model.tabs.iter().find(|t| t.id == tab).and_then(|t| t.file.as_ref()).map(|f| f.mode)).expect("its tab")
+}
+
+const GUIDE: &str = "# Guide\n\nSome **bold** text and a [link](https://example.com).\n\n- one\n- two\n";
+
+/// A complete Markdown file opens Rendered: its view, drawn, renders it
+/// (no `#`, no `**`), and no Source rows are drawn. Source shows its
+/// lines and lets the view go; Rendered makes it again.
+#[gpui_kit::test]
+fn a_complete_markdown_file_opens_rendered_and_switches_to_source(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/guide.md", "g1", GUIDE);
+    let tab = show(cx, w, &view, &raw, false);
+    assert_eq!(mode(cx, &view, tab), FileMode::Rendered, "a Markdown file opens Rendered");
+    done(cx, w, &view);
+    let (source, text) = rendered(cx, &view, tab).expect("its view");
+    assert_eq!(source, GUIDE);
+    assert!(text.contains("Guide") && text.contains("bold") && !text.contains("# ") && !text.contains("**"), "{text:?}");
+    assert!(has(cx, w, format!("file-md {tab}")), "its view drawn");
+    assert!(!has(cx, w, "file-line 1".into()), "no Source rows");
+    let (shows, says, lines) = words(cx, &view);
+    assert_eq!(shows, FileMode::Rendered);
+    assert!(says.starts_with("write payload · reported successful") && !says.contains(" lines"), "{says}");
+    assert!(lines.is_empty(), "{lines:?}");
+    click(cx, w, "file-mode Source");
+    assert_eq!(mode(cx, &view, tab), FileMode::Source);
+    assert!(has(cx, w, "file-text 1".into()) && !has(cx, w, format!("file-md {tab}")), "its lines");
+    assert!(rendered(cx, &view, tab).is_none(), "its view let go");
+    assert!(words(cx, &view).1.ends_with(" · 6 lines"));
+    click(cx, w, "file-mode Rendered");
+    done(cx, w, &view);
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0), Some(GUIDE.to_string()), "made again");
+    assert!(has(cx, w, format!("file-md {tab}")));
+    // Not Markdown: no Rendered.
+    let rs = wrote(cx, &view, "src/a.rs", "r1", "fn a() {}\n");
+    show(cx, w, &view, &rs, false);
+    assert!(!has(cx, w, "file-mode Rendered".into()) && has(cx, w, "file-mode Source".into()));
+}
+
+/// A partial read of a Markdown file shows its Source and says why (its
+/// spans are never joined into a whole document); no job runs for it. A
+/// complete read renders its lines, their numbers not in it.
+#[gpui_kit::test]
+fn a_partial_read_shows_its_source_and_a_complete_one_renders(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let part =
+        read(cx, w, &view, "docs/part.md", "toolu_p1", json!({"offset": 2, "limit": 2}), "3\t# Three\n4\tfour\n\n... (6 more lines)");
+    let tab = show(cx, w, &view, &part, false);
+    done(cx, w, &view);
+    let (shows, _, lines) = words(cx, &view);
+    assert_eq!((mode(cx, &view, tab), shows), (FileMode::Rendered, FileMode::Source), "chosen Rendered, shown as Source");
+    assert!(lines.contains(&NotRendered::Partial.words()), "{lines:?}");
+    assert!(has(cx, w, "file-text 3".into()) && rendered(cx, &view, tab).is_none());
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.md.started), 0, "no job for it");
+    let whole = read(cx, w, &view, "docs/whole.md", "toolu_p2", json!({}), "1\t# Title\n2\t\n3\tbody *x*\n");
+    let tab = show(cx, w, &view, &whole, false);
+    done(cx, w, &view);
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some("# Title\n\nbody *x*\n"), "its lines, as a document");
+    assert_eq!(words(cx, &view).0, FileMode::Rendered);
+}
+
+/// A Markdown file its plan refuses (over a cap) shows its Source and
+/// says so, and isn't planned again.
+#[gpui_kit::test]
+fn a_file_its_plan_refuses_shows_its_source_and_says_why(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/deep.md", "d1", &format!("{} x\n", ">".repeat(300)));
+    let tab = show(cx, w, &view, &raw, false);
+    done(cx, w, &view);
+    let (shows, _, lines) = words(cx, &view);
+    assert_eq!(shows, FileMode::Source);
+    assert!(lines.iter().any(|l| l == "too complex to render safely; showing the source"), "{lines:?}");
+    assert!(has(cx, w, "file-text 1".into()) && rendered(cx, &view, tab).is_none());
+    let started = view.read_with(cx, |v, _| v.file_views.md.started);
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.md.started), started, "planned once");
+}
+
+/// Never parsed on the UI thread: its plan is a job off it, and its view
+/// (even a short file's, which the kit would parse in the frame if handed
+/// it whole) has parsed nothing in the frame that hands it its source.
+#[gpui_kit::test]
+fn a_files_markdown_is_parsed_off_the_ui_thread(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let text = "# Short\n\nA *short* file.\n";
+    let raw = wrote(cx, &view, "docs/short.md", "s1", text);
+    crate::wakes::start();
+    let tab = show(cx, w, &view, &raw, false);
+    done(cx, w, &view);
+    let notes = crate::wakes::take();
+    assert!(notes.iter().any(|n| n.starts_with(&format!("markdown file plan {tab} off the frame"))), "{notes:?}");
+    let handed = format!("markdown file view {tab} handed {} bytes, parsed 0 in the frame", text.len());
+    assert!(notes.contains(&handed), "{notes:?}");
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0), Some(text.to_string()), "parsed on the executor");
+}
+
+/// D10: the mode chosen for a Markdown file is the next one's; other
+/// files open as Source whatever was chosen.
+#[gpui_kit::test]
+fn the_mode_chosen_for_a_markdown_file_is_the_next_ones(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let a = wrote(cx, &view, "docs/a.md", "a1", "# A\n");
+    let b = wrote(cx, &view, "docs/b.md", "b1", "# B\n");
+    let c = wrote(cx, &view, "docs/c.md", "c1", "# C\n");
+    let rs = wrote(cx, &view, "src/x.rs", "x1", "fn x() {}\n");
+    let ta = show(cx, w, &view, &a, false);
+    assert_eq!(mode(cx, &view, ta), FileMode::Rendered);
+    click(cx, w, "file-mode Source");
+    let tb = show(cx, w, &view, &b, true);
+    assert_eq!(mode(cx, &view, tb), FileMode::Source, "Source, as chosen");
+    click(cx, w, "file-mode Rendered");
+    let tc = show(cx, w, &view, &c, true);
+    assert_eq!(mode(cx, &view, tc), FileMode::Rendered, "Rendered, as chosen");
+    let tx = show(cx, w, &view, &rs, true);
+    assert_eq!(mode(cx, &view, tx), FileMode::Source);
+    done(cx, w, &view);
+}
+
+/// No room for its view (the view-state budget) or for its job (the work
+/// budget): its Source, saying so; nothing held for it. A view whose text
+/// alone is over the view state is never planned; one whose plan finds no
+/// room is refused when it lands.
+#[gpui_kit::test]
+fn no_room_for_its_view_or_its_job_shows_the_source_and_says_so(cx: &mut TestAppContext) {
+    let cases = [
+        // The view state under its text alone: no plan made.
+        ("over", filemd::view_bytes(GUIDE.len(), 0) - 1, 64 << 20, false),
+        // Room for its text, not for its tree: planned, refused on landing.
+        ("short", filemd::view_bytes(GUIDE.len(), 0) + (4 << 10), 64 << 20, true),
+    ];
+    for (case, views, work, planned) in cases {
+        let (w, view, _e) = demo(cx);
+        view.update(cx, |v, _| {
+            v.model.open_files.views = crate::viewcache::ViewCache::with_cap(views);
+            v.model.open_files.wire.work = crate::work::Work::with_cap(work);
+        });
+        let raw = wrote(cx, &view, "docs/tight.md", "t1", GUIDE);
+        crate::wakes::start();
+        let tab = show(cx, w, &view, &raw, false);
+        done(cx, w, &view);
+        let notes = crate::wakes::take();
+        let made = notes.iter().any(|n| n.starts_with(&format!("markdown file plan {tab} made in")));
+        assert_eq!(made, planned, "{case}: {notes:?}");
+        let (shows, _, lines) = words(cx, &view);
+        assert_eq!(shows, FileMode::Source, "{case}");
+        assert!(lines.contains(&NotRendered::NoRoom.words()), "{case}: {lines:?}");
+        assert!(rendered(cx, &view, tab).is_none() && has(cx, w, "file-text 1".into()), "{case}");
+        assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.held()), 0, "{case}");
+    }
+    // The work budget's turn: none for its job.
+    let (w2, view2, _e2) = demo(cx);
+    view2.update(cx, |v, _| v.model.open_files.wire.work = crate::work::Work::with_cap(1 << 10));
+    let raw = wrote(cx, &view2, "docs/tight.md", "t2", GUIDE);
+    show(cx, w2, &view2, &raw, false);
+    done(cx, w2, &view2);
+    assert!(words(cx, &view2).2.contains(&NotRendered::NoRoom.words()));
+    assert_eq!(view2.read_with(cx, |v, _| v.file_views.md.started), 0, "never started");
+}
+
+/// The session writes the file again: the tab shows its new version, its
+/// view made again with the new text (the old one let go).
+#[gpui_kit::test]
+fn a_new_version_is_rendered_in_its_place(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/again.md", "v1", GUIDE);
+    let tab = show(cx, w, &view, &raw, false);
+    done(cx, w, &view);
+    let old = view.read_with(cx, |v, _| v.md_view(tab).map(|t| t.entity_id())).expect("its view");
+    let next = "# Guide, again\n\nNew *words*.\n";
+    wrote(cx, &view, "docs/again.md", "v2", next);
+    settle(cx, w, 8);
+    done(cx, w, &view);
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(next), "its new version");
+    assert_ne!(view.read_with(cx, |v, _| v.md_view(tab).map(|t| t.entity_id())), Some(old), "made again");
+    assert_eq!(words(cx, &view).0, FileMode::Rendered);
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.held()), 0);
+    // Two more, the first's job under way when the second lands: the last
+    // one's text, the first's job landing on nothing.
+    let (b, c) = ("# B\n\nb\n", "# C\n\nc *c*\n");
+    wrote(cx, &view, "docs/again.md", "v3", b);
+    let _ = cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx));
+    assert!(view.read_with(cx, |v, _| v.file_views.md.busy()), "b's job under way");
+    wrote(cx, &view, "docs/again.md", "v4", c);
+    settle(cx, w, 8);
+    done(cx, w, &view);
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(c), "the last version's");
+    assert_eq!(view.read_with(cx, |v, _| (v.model.open_files.wire.work.held(), v.files_busy())), (0, false));
+}
+
+/// A tab switched to Source, or closed, while its plan is made: the plan
+/// lands on nothing (no view made), its scratch and its text given back.
+#[gpui_kit::test]
+fn a_late_plan_lands_on_nothing(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/late.md", "l1", GUIDE);
+    let tab = view.update(cx, |v, cx| {
+        assert!(v.open_file(SID, &raw, false, None, cx));
+        v.model.tabs.visible().map(|t| t.id).expect("the tab")
+    });
+    // Its frame started the job; then Source, before it lands.
+    assert!(view.read_with(cx, |v, _| v.file_views.md.busy()), "its plan under way");
+    view.update(cx, |v, cx| {
+        v.file_mode(tab, FileMode::Source);
+        cx.notify();
+    });
+    done(cx, w, &view);
+    assert!(rendered(cx, &view, tab).is_none(), "no view made");
+    let (work, busy) = view.read_with(cx, |v, _| (v.model.open_files.wire.work.held(), v.files_busy()));
+    assert_eq!((work, busy), (0, false));
+    // Closed while its plan is made: the same.
+    view.update(cx, |v, cx| {
+        v.file_mode(tab, FileMode::Rendered);
+        cx.notify();
+    });
+    assert!(view.read_with(cx, |v, _| v.file_views.md.busy()));
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.id == tab).expect("its tab");
+        v.model.tabs.close(ix);
+        cx.notify();
+    });
+    done(cx, w, &view);
+    let (work, busy) = view.read_with(cx, |v, _| (v.model.open_files.wire.work.held(), v.files_busy()));
+    assert_eq!((work, busy), (0, false));
+    assert!(rendered(cx, &view, tab).is_none());
+}
+
+/// Rendered, then nothing: frames come (the demo's own motion asks for
+/// them), and no job runs again, its view the same.
+#[gpui_kit::test]
+fn a_rendered_file_is_still_at_rest(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/rest.md", "r1", GUIDE);
+    let tab = show(cx, w, &view, &raw, false);
+    done(cx, w, &view);
+    let started = view.read_with(cx, |v, _| (v.file_views.md.started, v.file_views.started));
+    let made = view.read_with(cx, |v, _| v.md_view(tab).map(|t| t.entity_id())).expect("its view");
+    settle(cx, w, 8);
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| (v.file_views.md.started, v.file_views.started)), started, "nothing runs again");
+    assert_eq!(view.read_with(cx, |v, _| v.md_view(tab).map(|t| t.entity_id())), Some(made), "its view the same");
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.held()), 0);
+}
+
+/// A rendered view's state is never above its estimate
+/// ([`filemd::view_bytes`], charged to the view state): measured on the
+/// heap, made as a tab's is (empty, then handed its source) and parsed
+/// (the kit's executor runs on this thread in a test), for each shape of
+/// file and size. Its layout's shaped lines are the window's.
+#[gpui_kit::test]
+fn a_rendered_views_state_is_never_above_its_estimate(cx: &mut TestAppContext) {
+    crate::heap::mine();
+    let (_w, view, _e) = demo(cx);
+    let (mut worst, mut over) = (0f64, Vec::new());
+    for len in [4 << 10, 16 << 10, 64 << 10, 256 << 10] {
+        for (name, text) in crate::filemd::tests::shapes(len) {
+            // At the largest, the shapes of few nodes (what each byte holds).
+            if len > 64 << 10 && !matches!(name, "fence" | "lines" | "prose") {
+                continue;
+            }
+            let filemd::Assessed::Plan { doc, .. } = (filemd::Assess { text: text.clone().into(), lines: None, safe: false }).run() else {
+                continue;
+            };
+            let filemd::Made::Render { source, nodes } = filemd::Job { doc }.run() else { continue };
+            let before = crate::heap::here();
+            let v = view.update(cx, |_, cx| {
+                let v = cx.new(|cx| gpui_kit::base::TextViewState::markdown("", cx));
+                v.update(cx, |s, cx| s.push_str(&source, cx));
+                v
+            });
+            cx.run_until_parked();
+            assert_eq!(v.read_with(cx, |s, _| s.rendered_text().source().len()), source.len(), "{name}: parsed");
+            let held = (crate::heap::here() - before).max(0) as usize;
+            let est = filemd::view_bytes(source.len(), nodes);
+            eprintln!("VIEW {name} {} B, {nodes} nodes: held {held} B, estimated {est} B", source.len());
+            worst = worst.max(held as f64 / est as f64);
+            over.extend(
+                (held > est).then(|| format!("{name} at {len}: {held} B held, {est} B estimated ({} B, {nodes} nodes)", source.len())),
+            );
+            drop(v);
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+    }
+    eprintln!("VIEW worst {:.0}% of its estimate", worst * 100.);
+    assert!(over.is_empty(), "{over:#?}");
+}

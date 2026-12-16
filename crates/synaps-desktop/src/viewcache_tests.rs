@@ -454,3 +454,58 @@ fn a_declined_preparation_is_plain_and_too_complex() {
     }
     assert!(!c.too_complex(key(9)), "none held");
 }
+
+/// A rendered view (P1d) is charged to its version's entry by tab: held
+/// while it's rendered, given back when it's let go or its tab closes,
+/// kept when its highlighting goes plain; none without a view to charge.
+#[test]
+fn a_rendered_view_is_charged_by_tab_and_goes_with_it() {
+    let text = rust(60);
+    let l = Layout::whole(&text);
+    let mut c = ViewCache::with_cap(1 << 20);
+    assert!(!c.render(key(1), 7, 100), "no view of it held");
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    let lay = c.bytes_of(key(1)).unwrap();
+    assert!(c.render(key(1), 7, 1000) && c.render(key(1), 8, 2000));
+    assert!(c.rendered(key(1), 7) && c.rendered(key(1), 8) && !c.rendered(key(1), 9));
+    assert_eq!(c.bytes_of(key(1)), Some(lay + 3000));
+    books(&c);
+    // Again for the same tab: its new estimate, not both.
+    assert!(c.render(key(1), 7, 500));
+    assert_eq!(c.bytes_of(key(1)), Some(lay + 2500));
+    c.plain(key(1));
+    assert_eq!(c.bytes_of(key(1)), Some(lay + 2500), "plain keeps what it renders");
+    books(&c);
+    c.unrender(key(1), 7);
+    assert!(!c.rendered(key(1), 7));
+    c.keep_tabs(|t| t != 8);
+    assert!(!c.rendered(key(1), 8));
+    assert_eq!(c.bytes_of(key(1)), Some(lay), "the tabs' views given back");
+    books(&c);
+}
+
+/// Room on screen is made from rendered views first (Rendered → Source),
+/// then from highlighting (§9.1); one that can't be made is refused.
+#[test]
+fn room_is_made_from_rendered_views_before_highlighting() {
+    let text = rust(600);
+    let l = Layout::whole(&text);
+    let p = prepared(&text, &l);
+    let lay = std::mem::size_of::<Entry>() + l.bytes();
+    let mut c = ViewCache::with_cap(2 * lay + p.bytes() + 4096);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.pend(key(1), p.bytes()) && c.ready(key(1), p.clone()));
+    assert!(c.render(key(1), 7, 4160));
+    c.set_shown(HashSet::from([key(1), key(2)]));
+    // A second view on screen: room from the rendered view, not the tones.
+    c.layout(key(2), l.bytes(), || l.clone()).unwrap();
+    assert!(!c.rendered(key(1), 7), "Rendered → Source first");
+    assert!(matches!(c.hl(key(1)), Some(Hl::Ready(_))), "its highlighting kept");
+    books(&c);
+    // More than there is: refused, counted.
+    let refused = c.refused;
+    assert!(!c.render(key(2), 8, 1 << 30));
+    assert_eq!(c.refused, refused + 1);
+    assert!(!c.rendered(key(2), 8));
+    books(&c);
+}
