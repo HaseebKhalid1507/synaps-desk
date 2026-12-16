@@ -262,15 +262,23 @@ pub(crate) fn local(path: &Path) -> Result<Type, Refused> {
     if !opened.file_type().is_file() {
         return Err(Refused::NotAFile);
     }
-    let mut bytes = Vec::new();
-    (&f).take(LOCAL_CHECK_MAX + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LOCAL_CHECK_MAX {
-        return Err(Refused::Large);
-    }
+    let bytes = read_most(&f, LOCAL_CHECK_MAX)?;
     match sniff(&name, &bytes)? {
         got if got == want => Ok(want),
         got => Err(Refused::Disagrees(got)),
     }
+}
+
+/// What `r` holds, if no more than `max` (a file grown since its size was
+/// read is still bounded).
+#[cfg_attr(not(test), expect(dead_code, reason = "P2e: a local original's open in place (DESIGN §7.8), its policy gated here"))]
+fn read_most(r: impl Read, max: u64) -> Result<Vec<u8>, Refused> {
+    let mut bytes = Vec::new();
+    r.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(Refused::Large);
+    }
+    Ok(bytes)
 }
 
 /// `path` opened to read, never through a link at its end.

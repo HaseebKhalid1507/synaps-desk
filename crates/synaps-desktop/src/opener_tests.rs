@@ -37,8 +37,12 @@ fn the_wires_bytes_are_their_contents_type_never_their_names() {
         ("a.jpg", image(image::ImageFormat::Jpeg), Ok(Type::Jpeg)),
         ("a.gif", image(image::ImageFormat::Gif), Ok(Type::Gif)),
         ("a.webp", image(image::ImageFormat::WebP), Ok(Type::Webp)),
-        // A signature whose header doesn't decode is no raster.
+        // A signature whose header doesn't decode is no raster; nor is
+        // one of no pixels; nor a RIFF too short to say what it holds.
         ("bad.png", [&png[..8], b"\xff\xfe garbage"].concat(), Err(Refused::Binary)),
+        ("wide0.gif", b"GIF89a\x00\x00\x01\x00\x00\x00\x00;".to_vec(), Err(Refused::Binary)),
+        ("high0.gif", b"GIF89a\x01\x00\x00\x00\x00\x00\x00;".to_vec(), Err(Refused::Binary)),
+        ("a.txt", b"RIFF".to_vec(), Ok(Type::Text)),
         ("a.html", b"<!doctype html><p>x".to_vec(), Ok(Type::Html)),
         ("A.HTM", b"<p>x".to_vec(), Ok(Type::Html)),
         ("a.md", b"# x".to_vec(), Ok(Type::Markdown)),
@@ -75,6 +79,39 @@ fn version(kind: Kind, completeness: Completeness, content: Content, chain: usiz
         confirmed: None,
         seeds: false,
         edit: None,
+    }
+}
+
+#[test]
+fn an_extension_is_its_last_parts() {
+    for (name, want) in [
+        ("a.TXT", Some("txt")),
+        ("/w/x.tar.gz", Some("gz")),
+        ("C:\\w\\a.Md", Some("md")),
+        (".bashrc", None),
+        ("a.", None),
+        ("/w/d.d/file", None),
+        ("noext", None),
+    ] {
+        assert_eq!(extension(name).as_deref(), want, "{name}");
+    }
+}
+
+#[test]
+fn a_refusal_says_why() {
+    for (r, words) in [
+        (Refused::Never("sh".into()), "not opened outside: .sh files can run"),
+        (Refused::NotAllowed("docx".into()), "not opened outside: .docx isn't a type the desk opens"),
+        (Refused::Binary, "not opened outside: unknown binary content"),
+        (Refused::NotTheFile, "not opened outside: only lines of the file are here, not the file"),
+        (Refused::NotKept, "not opened outside: its bytes aren't kept"),
+        (Refused::NotAFile, "not opened outside: not a regular file"),
+        (Refused::Disagrees(Type::Png), "not opened outside: its content is png, not its extension's"),
+        (Refused::Large, "not opened outside: too large to check"),
+        (Refused::NoRoom, "not opened outside: temporary copies are full (256 MiB)"),
+        (Refused::Io("no fresh name".into()), "not opened outside: no fresh name"),
+    ] {
+        assert_eq!(r.words(), words);
     }
 }
 
@@ -148,6 +185,18 @@ fn a_local_original_needs_its_extension_and_its_content_to_agree() {
         fs::write(&p, bytes).unwrap();
         assert_eq!(local(&p), want, "{name}");
     }
+    // Its size checked before it is read: up to LOCAL_CHECK_MAX (sparse
+    // zeros, so binary), not a byte more.
+    let at = |n: u64, name: &str| {
+        let p = d.join(name);
+        File::create(&p).unwrap().set_len(n).unwrap();
+        local(&p)
+    };
+    assert_eq!(at(LOCAL_CHECK_MAX, "most.txt"), Err(Refused::Binary));
+    assert_eq!(at(LOCAL_CHECK_MAX + 1, "over.txt"), Err(Refused::Large));
+    // And as read: a file grown since is bounded.
+    assert_eq!(read_most(&b"abcd"[..], 4), Ok(b"abcd".to_vec()));
+    assert_eq!(read_most(&b"abcde"[..], 4), Err(Refused::Large));
     fs::create_dir(d.join("folder.txt")).unwrap();
     assert_eq!(local(&d.join("folder.txt")), Err(Refused::NotAFile));
     assert!(matches!(local(&d.join("missing.txt")), Err(Refused::Io(_))));
@@ -156,6 +205,13 @@ fn a_local_original_needs_its_extension_and_its_content_to_agree() {
         assert_eq!(local(&d.join("link.txt")), Err(Refused::NotAFile));
     }
     let _ = fs::remove_dir_all(&d);
+}
+
+/// Where copies go is read from this process's environment: absolute.
+#[test]
+fn the_copies_folder_is_this_processs() {
+    assert_eq!(root(), root_in(|k| std::env::var_os(k)));
+    assert!(root().is_some_and(|r| r.is_absolute() && r.ends_with("open")), "{:?}", root());
 }
 
 /// A symbolic link at `to` naming `target`: false where this OS or user
@@ -295,6 +351,22 @@ fn a_copy_is_created_exclusively_and_never_through_a_link() {
         assert!(t.copy("c.txt", Type::Text, b"mine", SystemTime::now()).is_err(), "a link in its folder's place");
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing written through it");
         fs::remove_file(&own).unwrap();
+        fs::rename(d.join("moved"), &own).unwrap();
+    }
+    // A create failing otherwise (Unix: its folder made read-only) is
+    // that failure, not a retry under another name.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(t.dir(), fs::Permissions::from_mode(0o500)).unwrap();
+        let mut asked = 0;
+        let r = t.copy_as("e.txt", Type::Text, b"mine", SystemTime::now(), &mut || {
+            asked += 1;
+            asked
+        });
+        fs::set_permissions(t.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(&r, Err(Refused::Io(e)) if e != "no fresh name"), "{r:?}");
+        assert_eq!(asked, 1, "one name tried");
     }
     // The folder for all as a link: not used.
     let root_link = d.join("root-link");
@@ -317,7 +389,7 @@ fn copies_stay_under_their_most_on_disk() {
     let t0 = SystemTime::now();
     let first = a.copy("a.txt", Type::Text, &[b'a'; 600], t0).unwrap();
     assert_eq!(used(&root), 600);
-    assert_eq!(a.copy("b.txt", Type::Text, &[b'b'; 600], t0 + Duration::from_secs(60)), Err(Refused::NoRoom), "its copy is too young");
+    assert_eq!(a.copy("b.txt", Type::Text, &[b'b'; 600], t0 + Duration::from_secs(9 * 60)), Err(Refused::NoRoom), "its copy is too young");
     assert!(first.exists());
     let second = a.copy("b.txt", Type::Text, &[b'b'; 600], t0 + TEMP_MIN_AGE).unwrap();
     assert!(!first.exists() && second.exists(), "its oldest, past the age, deleted");
@@ -332,6 +404,26 @@ fn copies_stay_under_their_most_on_disk() {
     assert!(!second.exists() && third.exists());
     assert_eq!(used(&root), 401);
     drop((a, b));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Room is made by deleting no more than it needs (two old copies, one
+/// goes for exactly the most); a copy over the most, nothing held, is
+/// refused.
+#[test]
+fn room_is_made_to_the_byte() {
+    let d = dir("room");
+    let root = d.join("open");
+    let mut a = Temps::new(&root).unwrap().with_max(1000);
+    let t0 = SystemTime::now();
+    assert_eq!(a.copy("big.txt", Type::Text, &[b'x'; 1001], t0), Err(Refused::NoRoom), "over the most");
+    assert_eq!(used(&root), 0);
+    let one = a.copy("a.txt", Type::Text, &[b'a'; 300], t0).unwrap();
+    let two = a.copy("b.txt", Type::Text, &[b'b'; 300], t0 + Duration::from_secs(1)).unwrap();
+    let three = a.copy("c.txt", Type::Text, &[b'c'; 700], t0 + HOUR).unwrap();
+    assert!(!one.exists() && two.exists() && three.exists(), "the oldest only");
+    assert_eq!(used(&root), 1000);
+    drop(a);
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -365,12 +457,15 @@ fn the_sweep_leaves_live_instances_and_what_isnt_the_desks() {
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("y-12345678.txt"), "y").unwrap();
     link(&outside, &root.join("i-0-linked"));
-    // Young: nothing goes.
+    // Young: nothing goes, at 59 minutes either.
     assert_eq!(sweep(&root, Some(a.dir()), now), Swept::default());
+    assert_eq!(sweep(&root, Some(a.dir()), now + Duration::from_secs(59 * 60)), Swept::default());
     assert!(dp.exists() && kp.exists());
-    // Past SWEEP_AGE (a launch two hours on): the dead ones only.
+    // At SWEEP_AGE exactly (the later dead one's): the dead ones only.
+    let at = fs::metadata(&kept_dir).unwrap().modified().unwrap().max(fs::metadata(&dead_dir).unwrap().modified().unwrap());
     let later = now + 2 * HOUR;
-    assert_eq!(sweep(&root, Some(a.dir()), later), Swept { dirs: 1, files: 2 });
+    assert!(at + SWEEP_AGE < later);
+    assert_eq!(sweep(&root, Some(a.dir()), at + SWEEP_AGE), Swept { dirs: 1, files: 2 });
     assert!(ap.exists() && bp.exists(), "the live instances' copies");
     assert!(!dp.exists() && !dead_dir.exists(), "a dead one, gone");
     assert!(!kp.exists() && kept_dir.join("notes.txt").exists(), "only the desk's files of the other");
@@ -380,6 +475,53 @@ fn the_sweep_leaves_live_instances_and_what_isnt_the_desks() {
     drop(b);
     assert_eq!(sweep(&root, Some(a.dir()), later), Swept { dirs: 1, files: 1 });
     assert!(!bp.exists() && ap.exists());
+    // A dead one with no lock is swept; one whose lock can't be opened
+    // (Unix: unreadable) is left.
+    let mut gone = Temps::new(&root).unwrap();
+    let gp = gone.copy("g.txt", Type::Text, b"g", now).unwrap();
+    let gone_dir = gone.dir().to_path_buf();
+    drop(gone);
+    fs::remove_file(gone_dir.join(LOCK)).unwrap();
+    assert_eq!(sweep(&root, Some(a.dir()), later), Swept { dirs: 1, files: 1 });
+    assert!(!gp.exists() && !gone_dir.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut shut = Temps::new(&root).unwrap();
+        let sp = shut.copy("s.txt", Type::Text, b"s", now).unwrap();
+        let shut_dir = shut.dir().to_path_buf();
+        drop(shut);
+        fs::set_permissions(shut_dir.join(LOCK), fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(sweep(&root, Some(a.dir()), later), Swept::default());
+        assert!(sp.exists());
+        fs::set_permissions(shut_dir.join(LOCK), fs::Permissions::from_mode(0o600)).unwrap();
+    }
     drop(a);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The first open makes this instance's folder and sweeps what a dead
+/// one left; the next is in the same folder. What isn't eligible, or
+/// has no folder for copies, is refused before any folder is made.
+#[test]
+fn an_export_makes_its_folder_and_sweeps_at_the_first() {
+    let d = dir("export");
+    let root = d.join("open");
+    let now = SystemTime::now();
+    let temps = Mutex::new(None);
+    assert_eq!(export(&temps, Some(&root), "run.sh", b"echo", now), Err(Refused::Never("sh".into())));
+    assert_eq!(export(&temps, None, "a.txt", b"a", now), Err(Refused::Io("no folder for copies".into())));
+    assert!(!root.exists() && temps.lock().unwrap().is_none(), "nothing made");
+    let mut dead = Temps::new(&root).unwrap();
+    let dp = dead.copy("d.txt", Type::Text, b"d", now).unwrap();
+    drop(dead);
+    let later = now + 2 * HOUR;
+    let a = export(&temps, Some(&root), "/w/a.md", b"# a", later).unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"# a");
+    assert!(!dp.exists(), "the dead one's copy, swept");
+    let b = export(&temps, Some(&root), "/w/b.txt", b"b", later).unwrap();
+    assert_eq!(a.parent(), b.parent());
+    assert_eq!(temps.lock().unwrap().as_ref().map(|t| t.dir().to_path_buf()).as_deref(), a.parent());
+    drop(temps);
     let _ = fs::remove_dir_all(&d);
 }
