@@ -265,7 +265,7 @@ impl AppView {
             "" => raw,
             name => name,
         });
-        let mode = crate::filemd::mode_for(raw, self.file_views.md.chosen);
+        let mode = crate::filemd::mode_for(raw, self.file_views.md.chosen_for(raw));
         Some((FileTab { lineage, key, raw: raw.into(), mode, own, anchor, sel: None }, label))
     }
 
@@ -742,7 +742,7 @@ impl AppView {
             )
             .child(mono(says, m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis().debug_selector(|| "file-says".into()))
             .children(marks)
-            .when(crate::filemd::markdown(&f.raw), |d| d.child(mode(FileMode::Rendered, "Rendered")))
+            .when(crate::filemd::renders(&f.raw), |d| d.child(mode(FileMode::Rendered, "Rendered")))
             .child(mode(FileMode::Source, "Source"))
             .when(raw_ok, |d| d.child(mode(FileMode::Raw, "Raw")))
             .child(mode(FileMode::Changes, "Changes"))

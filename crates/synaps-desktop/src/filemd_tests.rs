@@ -174,6 +174,7 @@ fn plan(text: &str, lines: Option<ReadLines>, safe: bool) -> Made {
             }
             made
         }
+        Assessed::Html { .. } => panic!("a Markdown file's job"),
         Assessed::Refused(why) => Made::Refused(why),
     }
 }

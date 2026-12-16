@@ -150,9 +150,32 @@ fn file_stills() {
     shot(&mut cx, w, &view, "file-md-rendered");
     show(&mut cx, w, &view, "docs/RELAY.md", crate::tabs::FileMode::Source);
     shot(&mut cx, w, &view, "file-md-source");
+    // P2c: an HTML file, Rendered (script and style dropped), and one its
+    // pre-pass refuses, as Source saying why.
+    wrote(&mut cx, &view, "docs/relay.html", "h1", RELAY_HTML);
+    show(&mut cx, w, &view, "docs/relay.html", crate::tabs::FileMode::Rendered);
+    shot(&mut cx, w, &view, "file-html-rendered");
+    wrote(&mut cx, &view, "docs/soup.html", "h2", &"<div></span>".repeat(200));
+    show(&mut cx, w, &view, "docs/soup.html", crate::tabs::FileMode::Rendered);
+    shot(&mut cx, w, &view, "file-html-refused");
     let work = cx.update(|cx| view.read(cx).model.open_files.wire.work.held());
     assert_eq!(work, 0, "nothing held at rest");
 }
+
+/// The HTML file the stills show.
+const RELAY_HTML: &str = "<!doctype html>\n<html><head><title>Relay</title>\n\
+<style>body { font: 14px sans-serif } .warn { color: red }</style>\n\
+<script>document.title = 'pwned'; fetch('https://example.com/x');</script></head>\n<body>\n\
+<h1>Relay token refresh</h1>\n\
+<p>The relay keeps one <b>token</b> per session and rotates it before it expires. \
+Two refreshes that race used to rotate twice; see <a href=\"https://example.com/pr/42\">the fix</a>.</p>\n\
+<h2>Rotation</h2>\n<ol>\n<li>Take the session's <code>rotation</code> lock.</li>\n\
+<li>Rotate, then <em>publish</em> the new token.</li>\n</ol>\n\
+<blockquote>Exactly one rotation wins.</blockquote>\n\
+<table><tr><th>Case</th><th>Before</th><th>After</th></tr>\n\
+<tr><td>two refreshes</td><td>2 rotations</td><td>1 rotation</td></tr></table>\n\
+<pre><code>let _turn = self.rotation.lock().await;</code></pre>\n\
+<img src=\"https://example.com/diagram.png\" alt=\"diagram\" onerror=\"alert(1)\">\n</body></html>\n";
 
 /// The Markdown file the stills show.
 const RELAY_MD: &str = "# Relay token refresh\n\n\
@@ -211,7 +234,7 @@ fn file_md_open() {
                 crate::filemd::Made::Refused(why) => panic!("refused: {why:?}"),
             }
         }
-        crate::filemd::Assessed::Refused(why) => panic!("refused: {why:?}"),
+        other => panic!("not planned: {other:?}"),
     };
     // Its view's state is over the window's budget (`filemd::view_bytes`):
     // with the window's budgets a 1 MiB file is shown as Source, saying so.

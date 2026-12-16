@@ -5,7 +5,8 @@
 //! view's parse on the kit's executor, never in a frame; the mode chosen
 //! is the next Markdown file's (D10); a view with no room shows the
 //! Source and says so; a late job lands on nothing; at rest nothing runs;
-//! a view holds no more than its estimate.
+//! a view holds no more than its estimate. An HTML file (§12 P2c) the
+//! same, its plan the pre-pass, refused shapes as Source.
 
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
 use serde_json::json;
@@ -1106,4 +1107,100 @@ fn a_rewrites_plan_is_handed_it_and_reserves_it(cx: &mut TestAppContext) {
         let (work, views) = (&v.model.open_files.wire.work, &v.model.open_files.views);
         assert_eq!((work.held(), v.file_views.md.started, views.pinned(), views.balanced()), (0, 1, 0, true), "all given back");
     });
+}
+
+const PAGE: &str = "<!doctype html><html><head><title>T</title><style>p { color: red }</style></head>\
+    <body><h1>Page</h1><script>alert(1)</script><p>Some <b>bold</b> and <a href=\"https://example.com\">a link</a>.</p></body></html>\n";
+
+/// A complete HTML file opens Rendered (DESIGN §7.4): its pre-pass a job
+/// off the UI thread, its view the kit's HTML reader, script and style
+/// dropped. Source shows its lines and lets the view go; Rendered makes
+/// it again.
+#[gpui_kit::test]
+fn a_complete_html_file_opens_rendered_and_switches_to_source(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/page.html", "h1", PAGE);
+    crate::wakes::start();
+    let tab = show(cx, w, &view, &raw, false);
+    assert_eq!(mode(cx, &view, tab), FileMode::Rendered, "an HTML file opens Rendered");
+    done(cx, w, &view);
+    let notes = crate::wakes::take();
+    assert!(notes.iter().any(|n| n.starts_with(&format!("html file plan {tab} reserved"))), "{notes:?}");
+    let handed = format!("markdown file view {tab} handed {} bytes, parsed 0 in the frame", PAGE.len());
+    assert!(notes.contains(&handed), "never parsed in a frame: {notes:?}");
+    let (source, text) = rendered(cx, &view, tab).expect("its view");
+    assert_eq!(source, PAGE);
+    assert!(text.contains("Page") && text.contains("bold") && text.contains("a link"), "{text:?}");
+    assert!(!text.contains("alert") && !text.contains("color") && !text.contains('<'), "script and style dropped, no tags: {text:?}");
+    assert!(has(cx, w, format!("file-md {tab}")) && !has(cx, w, "file-line 1".into()), "its view drawn, no Source rows");
+    assert!(has(cx, w, "file-mode on Rendered".into()));
+    click(cx, w, "file-mode Source");
+    assert_eq!(mode(cx, &view, tab), FileMode::Source);
+    assert!(has(cx, w, "file-text 1".into()) && rendered(cx, &view, tab).is_none(), "its lines, its view let go");
+    click(cx, w, "file-mode Rendered");
+    done(cx, w, &view);
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0), Some(PAGE.to_string()), "made again");
+    view.read_with(cx, |v, _| {
+        let (work, views) = (&v.model.open_files.wire.work, &v.model.open_files.views);
+        assert_eq!((work.held(), v.file_views.md.started), (0, 2), "its two jobs, their work given back");
+        assert!(views.balanced());
+    });
+}
+
+/// An HTML file its pre-pass refuses shows its Source and says why (D10):
+/// Shady's `<div></span>` family, formatting elements left open, a tag of
+/// too many attributes. So does a partial read; none is rendered.
+#[gpui_kit::test]
+fn an_html_file_its_prepass_refuses_shows_its_source_and_says_why(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let attrs = format!("<div {}>x</div>\n", (0..400).map(|i| format!("a{i}=1")).collect::<Vec<_>>().join(" "));
+    for (name, text) in [
+        ("div-span.html", format!("{}\n", "<div></span>".repeat(200))),
+        ("formatting.htm", format!("{}x\n", "<b><i>".repeat(200))),
+        ("attrs.html", attrs),
+    ] {
+        let raw = wrote(cx, &view, &format!("docs/{name}"), name, &text);
+        let tab = show(cx, w, &view, &raw, true);
+        done(cx, w, &view);
+        let (shows, _, lines) = words(cx, &view);
+        assert_eq!((mode(cx, &view, tab), shows), (FileMode::Rendered, FileMode::Source), "{name}: chosen Rendered, shown as Source");
+        assert!(lines.iter().any(|l| l == "too complex to render safely; showing the source"), "{name}: {lines:?}");
+        assert!(has(cx, w, "file-text 1".into()) && rendered(cx, &view, tab).is_none(), "{name}");
+        assert!(has(cx, w, "file-mode on Source".into()) && !has(cx, w, "file-mode on Rendered".into()), "{name}: the caption says Source");
+    }
+    let part = read(cx, w, &view, "docs/part.html", "toolu_h1", json!({"offset": 2, "limit": 1}), "3\t<p>three</p>\n\n... (6 more lines)");
+    show(cx, w, &view, &part, true);
+    done(cx, w, &view);
+    assert!(words(cx, &view).2.contains(&NotRendered::Partial.words()));
+    view.read_with(cx, |v, _| {
+        assert_eq!((v.model.open_files.wire.work.held(), v.file_views.md.started), (0, 3), "three planned, none rendered")
+    });
+}
+
+/// D10: the mode chosen for an HTML file is the next HTML file's, apart
+/// from a Markdown file's.
+#[gpui_kit::test]
+fn the_mode_chosen_for_an_html_file_is_the_next_ones(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let a = wrote(cx, &view, "docs/a.html", "a1", "<p>a</p>\n");
+    let b = wrote(cx, &view, "docs/b.htm", "b1", "<p>b</p>\n");
+    let m = wrote(cx, &view, "docs/m.md", "m1", "# M\n");
+    let c = wrote(cx, &view, "docs/c.HTML", "c1", "<p>c</p>\n");
+    let ta = show(cx, w, &view, &a, false);
+    assert_eq!(mode(cx, &view, ta), FileMode::Rendered);
+    click(cx, w, "file-mode Source");
+    let tb = show(cx, w, &view, &b, true);
+    assert_eq!(mode(cx, &view, tb), FileMode::Source, "Source, as chosen for HTML");
+    let tm = show(cx, w, &view, &m, true);
+    assert_eq!(mode(cx, &view, tm), FileMode::Rendered, "Markdown's own choice");
+    click(cx, w, "file-mode Source");
+    let tc = show(cx, w, &view, &c, true);
+    assert_eq!(mode(cx, &view, tc), FileMode::Source);
+    click(cx, w, "file-mode Rendered");
+    done(cx, w, &view);
+    assert_eq!(rendered(cx, &view, tc).map(|r| r.0).as_deref(), Some("<p>c</p>\n"));
+    let d = wrote(cx, &view, "docs/d.html", "d1", "<p>d</p>\n");
+    let td = show(cx, w, &view, &d, true);
+    assert_eq!(mode(cx, &view, td), FileMode::Rendered, "Rendered, as chosen");
+    done(cx, w, &view);
 }

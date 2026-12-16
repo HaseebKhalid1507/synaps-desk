@@ -85,6 +85,13 @@ pub enum Refusal {
     /// What its parse would hold at once (`md_tree::scratch`, estimated
     /// before it parses) over `md_tree::PARSE_SCRATCH_MAX`: the estimate.
     Scratch(usize),
+    /// HTML: over `html_prepass::ATTRS_MAX` attributes on a tag (or merged
+    /// into `html` or `body`), or a tag held open over
+    /// `html_prepass::PENDING_MAX`'s bound on them.
+    Attrs(usize),
+    /// HTML: over `html_prepass::FORMATTING_MAX` formatting elements
+    /// unclosed at once.
+    Formatting(usize),
 }
 
 /// What [`assess`] counted.

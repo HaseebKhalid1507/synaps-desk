@@ -62,6 +62,9 @@ gpui-pre-platform = { version = "=0.3.15", features = ["test-support"], optional
 # the size they are drawn at. Already in the tree through GPUI, the same
 # version; these formats are a subset of the ones it brings.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# The HTML pre-pass's tokenizer (`src/html_prepass.rs`, DESIGN §7.2):
+# already in the tree through the kit's HTML reader, the same version.
+html5ever = "=0.27.0"
 # File tabs' highlighting (`src/filetext.rs`): syntect with the two-face
 # syntaxes, already in the tree through the kit's `syntect` feature, on
 # Oniguruma (`onig`, BSD-2, built from its bundled C source) rather than
@@ -115,3 +118,6 @@ windows-sys = { version = "0.61", features = [
 gpui-pre = { version = "=0.3.15", features = ["test-support"] }
 # The disposer's test controls (`synaps_client::blocks::dispose`), tests only.
 synaps-client = { workspace = true, features = ["test-support"] }
+# The tree html5ever builds, the pre-pass's witness (`html_prepass_tests`):
+# already in the tree through the kit, the same version.
+markup5ever_rcdom = "=0.3.0"
