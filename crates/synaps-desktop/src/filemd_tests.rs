@@ -106,8 +106,8 @@ fn nodes(doc: &str) -> usize {
 fn a_plans_reservation_is_its_parses_estimate() {
     for (doc, pieces) in [("one two\nthree\n", 5), ("ab cd\n\nef {x}\n", 3), ("{{{{", 5), ("h w x\n\nab", 5), ("a\x0cb\n\x0c\nc", 3)] {
         assert_eq!(md_tree::block_pieces(doc), pieces, "{doc:?}");
-        let Assessed::Plan { scratch, .. } = (Assess { text: doc.into(), lines: None, safe: false }).run() else { panic!("planned") };
-        assert_eq!(scratch, md_tree::scratch(doc.len(), nodes(doc), pieces), "{doc:?}");
+        let Assessed::Plan { parse, .. } = (Assess { text: doc.into(), lines: None, safe: false }).run() else { panic!("planned") };
+        assert_eq!(parse, md_tree::scratch(doc.len(), nodes(doc), pieces), "{doc:?}");
     }
 }
 
@@ -123,8 +123,8 @@ fn a_plans_estimate_is_of_the_source_its_parser_is_handed() {
         let handed = rw.as_ref().map_or(&*normal, |r| r.text.as_str());
         assert_ne!(handed, doc, "{doc:?}: not as written");
         let est = md_tree::scratch(handed.len(), nodes(doc), md_tree::block_pieces(handed));
-        let Assessed::Plan { scratch, .. } = (Assess { text: doc.into(), lines: None, safe: false }).run() else { panic!("planned") };
-        assert_eq!(scratch, est, "{doc:?}");
+        let Assessed::Plan { parse, .. } = (Assess { text: doc.into(), lines: None, safe: false }).run() else { panic!("planned") };
+        assert_eq!(parse, est, "{doc:?}");
     }
     // Its lone CRs' blank line parts its blocks: 4 pieces, not 5 as written.
     assert_eq!((md_tree::block_pieces("one\r\rtwo three\n"), md_tree::block_pieces("one\n\ntwo three\n")), (5, 4));
@@ -158,10 +158,10 @@ fn a_file_of_markers_is_refused_by_its_assessment() {
 
 /// What a tab's job makes of `text`: its assessment, then its plan.
 fn plan(text: &str, lines: Option<ReadLines>, safe: bool) -> Made {
+    let nodes = nodes(&document(text, lines.as_ref()));
     match (Assess { text: text.into(), lines, safe }).run() {
-        Assessed::Plan { doc, .. } => {
-            let nodes = nodes(&doc);
-            let made = Job { doc }.run();
+        Assessed::Plan { job, .. } => {
+            let made = job.run();
             if let Made::Render { nodes: n, .. } = &made {
                 assert!(*n <= nodes, "the estimate is an upper one: {n} > {nodes}");
             }
@@ -186,7 +186,7 @@ fn the_job_plans_the_document_by_the_render_policy() {
     assert_eq!(source, "# T\nline *two*\n", "its lines, not the result");
     let deep = format!("{} x\n", ">".repeat(300));
     assert!(matches!((Assess { text: deep.as_str().into(), lines: None, safe: false }).run(), Assessed::Refused(Why::Complex(_))));
-    assert!(matches!(Job { doc: deep }.run(), Made::Refused(Why::Complex(_))), "the plan refuses it too");
+    assert!(matches!(Job { source: deep, normal: None }.run(), Made::Refused(Why::Complex(_))), "the plan refuses it too");
     assert_eq!((Assess { text: "# A\n".into(), lines: None, safe: true }).run(), Assessed::Refused(Why::Safe));
 }
 
@@ -234,6 +234,75 @@ fn markers(len: usize) -> Vec<(&'static str, String)> {
     MARKER_SHAPES.iter().map(|&(name, unit)| (name, unit.repeat(len / unit.len() + 1))).collect()
 }
 
+/// Files the allowlist rewrites (Shady's round 5 on #179, R179-R5-01), of
+/// `len` bytes or so: tags it takes away (`<u></u>`, nothing left), the
+/// same with a paragraph after them (a parse of what is left), and tags it
+/// makes Markdown of (strong, emphasis, code, a break and an escape: more
+/// to parse than the file as written). None is made longer: what the
+/// allowlist writes for a tag is never longer than the tag.
+pub(crate) fn rewrites(len: usize) -> Vec<(&'static str, String)> {
+    let fill = |unit: &str, len: usize| unit.repeat(len / unit.len() + 1);
+    let prose = "Some words in a paragraph, and **bold** and `code`.\n\n";
+    vec![
+        ("tags taken away", fill("<u></u>", len)),
+        ("tags taken away, then prose", format!("{}\n\n{}", fill("<u></u>", len / 2), fill(prose, len / 2))),
+        ("tags made markup", fill("a <b>bold</b> and <i>it</i>, <kbd>k</kbd><br>- next\n\n", len)),
+    ]
+}
+
+/// Shady's round 5 on #179 (R179-R5-01): the job is handed the source its
+/// assessment made (the allowlist applied once, there), not the file, and
+/// what its plan reserves is what it is handed as well as its parse's
+/// estimate (parser scratch is not the job's). Her file: 448 KiB of
+/// `<u></u>`, which the rewrite empties: its parse is estimated at
+/// 68,608 B, where a plan made again from the file held over 5 MB (the
+/// rewrite's edits alone: 131,072 of 40 B). Measured with an allocator,
+/// its assessment and its job apart, what the job is handed counted as
+/// held; and [`rewrites`] up to 512 KiB.
+#[test]
+fn a_rewrite_is_made_once_and_its_job_reserves_what_it_is_handed() {
+    crate::heap::mine();
+    let assess = |text: &str| crate::heap::rise(|| (Assess { text: text.into(), lines: None, safe: false }).run());
+    let text = "<u></u>".repeat(65_536);
+    assert_eq!((text.len(), assess_scratch(text.len())), (458_752, 36_716_544));
+    let (assessed, first) = assess(&text);
+    assert!(first as usize <= assess_scratch(text.len()), "assessed in {first} B");
+    let Assessed::Plan { job, parse } = assessed else { panic!("planned") };
+    assert_eq!((job.source.as_str(), parse), ("", 68_608), "its parse's estimate: the empty rewrite's");
+    let (handed, reserved) = (job.held(), job.scratch(parse));
+    assert_eq!(reserved, parse + handed, "the job's: its parse's and what it is handed");
+    let (made, planned) = crate::heap::rise(|| job.run());
+    assert!(matches!(&made, Made::Render { source, .. } if source.is_empty()), "{made:?}");
+    eprintln!("REWRITE Shady's {} B: assess {first} B, handed {handed} B, plan {planned} B, reserved {reserved} B", text.len());
+    assert!(handed as isize + planned <= reserved as isize, "{handed} B handed, {planned} B planned, {reserved} B reserved");
+    let mut over = Vec::new();
+    for len in [16 << 10, 256 << 10, 512 << 10] {
+        for (name, text) in rewrites(len) {
+            let once = md_prepass::rewrite(&text).expect("rewritten").text;
+            assert!(once.len() < text.len(), "{name}: rewritten shorter");
+            let (assessed, first) = assess(&text);
+            over.extend((first as usize > assess_scratch(text.len())).then(|| format!("{name} at {len}: assessed in {first} B")));
+            let Assessed::Plan { job, parse } = assessed else { continue };
+            assert_eq!(job.source, once, "{name}: the rewrite, made once");
+            let (handed, reserved) = (job.held(), job.scratch(parse));
+            let (made, planned) = crate::heap::rise(|| job.run());
+            assert!(matches!(&made, Made::Render { source, .. } if *source == once), "{name}: {made:?}");
+            eprintln!("REWRITE {name} {} B: assess {first} B, handed {handed} B, plan {planned} B, reserved {reserved} B", text.len());
+            over.extend(
+                (handed as isize + planned > reserved as isize)
+                    .then(|| format!("{name} at {len}: {handed} + {planned} B held, {reserved} B")),
+            );
+        }
+    }
+    assert!(over.is_empty(), "{over:#?}");
+    // Made Markdown, its parse is more than the file's as written.
+    let text = &rewrites(16 << 10)[2].1;
+    assert!(nodes(text) > md_prepass::assess(text).expect("assessed").nodes, "more to parse");
+    // Applied once: what a tag taken away leaves is not rewritten again.
+    let Made::Render { source, .. } = plan("a <<u></u>br> b\n", None, false) else { panic!("rendered") };
+    assert_eq!(source, "a <br> b\n");
+}
+
 /// What the job reserves is never below what it holds at once: its
 /// assessment, by the file's length; its plan, and then the kit's parse of
 /// its source (the job holds its turn until that lands), by the parse's
@@ -247,15 +316,18 @@ fn the_jobs_scratch_is_never_below_what_it_holds() {
     let ext = Arc::new(render_policy::extensions());
     let (mut worst, mut over, mut planned) = ([0f64; 2], Vec::new(), 0);
     for len in [1, 1 << 10, 16 << 10, 64 << 10, 256 << 10] {
-        for (name, text) in shapes(len).into_iter().chain(markers(len)) {
+        for (name, text) in shapes(len).into_iter().chain(markers(len)).chain(rewrites(len)) {
             let text: Arc<str> = text.into();
             let (assessed, first) = crate::heap::rise(|| (Assess { text: text.clone(), lines: None, safe: false }).run());
             let est = assess_scratch(text.len());
             eprintln!("ASSESS {name} {} B: {first} B, {est} B reserved", text.len());
             worst[0] = worst[0].max(first as f64 / est as f64);
             over.extend((first as usize > est).then(|| format!("{name} at {len}: assessed in {first} B, {est} B reserved")));
-            let Assessed::Plan { doc, scratch: reserved } = assessed else { continue };
-            let (made, plan) = crate::heap::rise(|| Job { doc }.run());
+            let Assessed::Plan { job, parse } = assessed else { continue };
+            // What it is handed is held while it runs: counted with what it
+            // allocates (Shady's round 5 on #179).
+            let (handed, reserved) = (job.held(), job.scratch(parse));
+            let (made, plan) = crate::heap::rise(|| job.run());
             let parse = match made {
                 Made::Render { source, .. } => {
                     planned += 1;
@@ -265,8 +337,11 @@ fn the_jobs_scratch_is_never_below_what_it_holds() {
                 }
                 Made::Refused(_) => 0,
             };
-            let most = plan.max(parse) as usize;
-            eprintln!("SCRATCH {name} {} B: assess {first} B, plan {plan} B, parse {parse} B, reserved {reserved} B", text.len());
+            let most = (handed as isize + plan).max(parse) as usize;
+            eprintln!(
+                "SCRATCH {name} {} B: assess {first} B, handed {handed} B, plan {plan} B, parse {parse} B, reserved {reserved} B",
+                text.len()
+            );
             worst[1] = worst[1].max(most as f64 / reserved as f64);
             over.extend((most > reserved).then(|| format!("{name} at {len}: {most} B held, {reserved} B reserved")));
         }
@@ -305,16 +380,17 @@ fn an_admitted_file_of_markers_holds_no_more_than_its_reservation() {
         }
         for step in 0..=4 {
             let text = at((lo as f64 * 2f64.powf(-f64::from(step) / 4.)) as usize);
-            let Assessed::Plan { doc, scratch } = assess(&text) else { panic!("{name} at {} B: refused", text.len()) };
-            let (made, plan) = crate::heap::rise(|| Job { doc }.run());
+            let Assessed::Plan { job, parse } = assess(&text) else { panic!("{name} at {} B: refused", text.len()) };
+            let (handed, scratch) = (job.held(), job.scratch(parse));
+            let (made, plan) = crate::heap::rise(|| job.run());
             let Made::Render { source, .. } = made else {
                 panic!("{name} at {} B: admitted, then refused by its plan: {made:?}", text.len())
             };
             let (parsed, parse) = crate::heap::rise(|| gpui_kit::base::text::editor_host::parse_markdown(&source, ext.clone()));
             assert!(parsed.is_ok(), "{name}");
             measured += 1;
-            let most = plan.max(parse).max(0) as usize;
-            eprintln!("CAP {name} {} B: plan {plan} B, parse {parse} B, reserved {scratch} B", text.len());
+            let most = (handed as isize + plan).max(parse).max(0) as usize;
+            eprintln!("CAP {name} {} B: handed {handed} B, plan {plan} B, parse {parse} B, reserved {scratch} B", text.len());
             worst = worst.max(most as f64 / scratch as f64);
             over.extend((most > scratch).then(|| format!("{name} at {} B: {most} B held, {scratch} B reserved", text.len())));
         }

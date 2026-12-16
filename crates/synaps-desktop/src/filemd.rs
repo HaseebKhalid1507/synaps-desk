@@ -131,11 +131,12 @@ pub(crate) struct Assess {
 /// What an [`Assess`] made.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Assessed {
-    /// To plan: the document and the work its plan reserves (what it and
-    /// the kit's parse of its source hold at once, at most).
+    /// To plan: its job, and what the parse of the source it is handed
+    /// would hold, estimated (`parse`, [`md_tree::scratch`]). The work its
+    /// plan reserves is [`Job::scratch`]: that and what it is handed.
     Plan {
-        doc: String,
-        scratch: usize,
+        job: Job,
+        parse: usize,
     },
     Refused(Why),
 }
@@ -156,9 +157,9 @@ impl Assess {
         // hold, refused here, before any plan is reserved or made.
         match md_tree::admit(measured) {
             Ok(a) => {
-                let scratch = md_tree::scratch(measured.len(), a.nodes, md_tree::block_pieces(measured));
+                let parse = md_tree::scratch(measured.len(), a.nodes, md_tree::block_pieces(measured));
                 drop((rw, normal));
-                Assessed::Plan { doc, scratch }
+                Assessed::Plan { job: Job { source: doc, normal: None }, parse }
             }
             Err(r) => Assessed::Refused(Why::Complex(r)),
         }
@@ -166,8 +167,10 @@ impl Assess {
 }
 
 /// A tab's job, then: the render policy's plan of its document.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Job {
-    pub(crate) doc: String,
+    pub(crate) source: String,
+    pub(crate) normal: Option<String>,
 }
 
 /// What a [`Job`] made.
@@ -181,13 +184,23 @@ pub(crate) enum Made {
 }
 
 impl Job {
+    /// The bytes it is handed, which it holds until its view is made.
+    pub(crate) fn held(&self) -> usize {
+        self.source.capacity() + self.normal.as_ref().map_or(0, String::capacity)
+    }
+
+    /// The work its plan reserves, its parse's estimate being `parse`.
+    pub(crate) fn scratch(&self, parse: usize) -> usize {
+        parse
+    }
+
     /// The plan, made (on whatever thread runs it).
     pub(crate) fn run(self) -> Made {
-        match render_policy::plan_stream(&self.doc, false, None) {
+        match render_policy::plan_stream(&self.source, false, None) {
             (Plan::Text(why), _) => Made::Refused(why),
             (Plan::Render(rw), stream) => {
                 let nodes = stream.map_or(0, |s| s.nodes());
-                Made::Render { source: rw.map_or(self.doc, |r| r.text.clone()), nodes }
+                Made::Render { source: rw.map_or(self.source, |r| r.text.clone()), nodes }
             }
         }
     }
@@ -447,7 +460,7 @@ impl AppView {
     /// for it.
     fn md_assessed(&mut self, tab: u64, key: ViewKey, assessed: Assessed, spent: std::time::Duration, cx: &mut Context<Self>) {
         self.model.open_files.wire.store.give_back(key.source);
-        let (doc, scratch) = match assessed {
+        let (job, parse) = match assessed {
             _ if !self.md_waits(tab, key) => {
                 self.md_release(tab, cx);
                 cx.notify();
@@ -460,11 +473,11 @@ impl AppView {
                 cx.notify();
                 return;
             }
-            Assessed::Plan { doc, scratch } => (doc, scratch),
+            Assessed::Plan { job, parse } => (job, parse),
         };
         // A view the window's view state could never hold (its text alone
         // over it): no plan for it.
-        if view_bytes(doc.len(), 0) > self.model.open_files.views.cap() {
+        if view_bytes(job.source.len(), 0) > self.model.open_files.views.cap() {
             self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
             self.md_release(tab, cx);
             cx.notify();
@@ -474,6 +487,9 @@ impl AppView {
         let Some(r) = self.file_views.md.running.take_if(|r| r.tab == tab) else { return };
         let work = &mut self.model.open_files.wire.work;
         work.release(r.budget);
+        let scratch = job.scratch(parse);
+        #[cfg(test)]
+        crate::wakes::note(|| format!("markdown file plan {tab} reserved {scratch} B: its parse {parse} B, handed {} B", job.held()));
         let Some(budget) = work.reserve(scratch) else {
             self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
             self.file_pump(cx);
@@ -483,7 +499,7 @@ impl AppView {
         self.file_views.md.running = Some(Running { tab, phase: Phase::Plan, budget });
         let made = cx.background_spawn(async move {
             let at = std::time::Instant::now();
-            (Job { doc }.run(), at.elapsed())
+            (job.run(), at.elapsed())
         });
         cx.spawn(async move |this, cx| {
             let (made, planned) = made.await;

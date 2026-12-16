@@ -514,10 +514,10 @@ fn a_rendered_views_state_is_never_above_its_estimate(cx: &mut TestAppContext) {
             if len > 64 << 10 && !matches!(name, "fence" | "line" | "letters" | "long words" | "lines" | "prose") {
                 continue;
             }
-            let filemd::Assessed::Plan { doc, .. } = (filemd::Assess { text: text.clone().into(), lines: None, safe: false }).run() else {
+            let filemd::Assessed::Plan { job, .. } = (filemd::Assess { text: text.clone().into(), lines: None, safe: false }).run() else {
                 continue;
             };
-            let filemd::Made::Render { source, nodes } = filemd::Job { doc }.run() else { continue };
+            let filemd::Made::Render { source, nodes } = job.run() else { continue };
             let before = crate::heap::here();
             let v = view.update(cx, |_, cx| {
                 let v = cx.new(|cx| gpui_kit::base::TextViewState::markdown("", cx));
@@ -1077,4 +1077,33 @@ fn a_file_of_markers_is_refused_before_its_plan_and_says_why(cx: &mut TestAppCon
         }
         assert_eq!(books(cx), (0, peak, 1, 0, true), "{name}: not assessed again, frame after frame");
     }
+}
+
+/// Shady's round 5 on #179 (R179-R5-01), in a window with its own
+/// budgets: a file the allowlist all but empties (448 KiB of `<u></u>`,
+/// then a paragraph). Its job is handed the rewrite its assessment made,
+/// not the file, and its plan's work is reserved for that as well as for
+/// its parse; the view is handed the same rewrite, and renders; all the
+/// work is given back.
+#[gpui_kit::test]
+fn a_rewrites_plan_is_handed_it_and_reserves_it(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let text = format!("{}\n\nA paragraph, **bold**.\n", "<u></u>".repeat(65_536));
+    let once = crate::render_policy::plan(&text, false).source(&text).to_string();
+    assert_eq!(once, "\n\nA paragraph, **bold**.\n");
+    let raw = wrote(cx, &view, "docs/tags.md", "m1", &text);
+    crate::wakes::start();
+    let tab = show(cx, w, &view, &raw, false);
+    done(cx, w, &view);
+    let notes = crate::wakes::take();
+    let reserved: Vec<_> = notes.iter().filter(|n| n.starts_with(&format!("markdown file plan {tab} reserved"))).collect();
+    let [note] = reserved.as_slice() else { panic!("one plan reserved: {notes:?}") };
+    let parse = note.split("its parse ").nth(1).and_then(|r| r.split(' ').next()?.parse::<usize>().ok()).expect("its parse");
+    assert_eq!(**note, format!("markdown file plan {tab} reserved {} B: its parse {parse} B, handed {} B", parse + once.len(), once.len()));
+    assert_eq!(words(cx, &view).0, FileMode::Rendered);
+    assert_eq!(rendered(cx, &view, tab).map(|(source, _)| source), Some(once));
+    view.read_with(cx, |v, _| {
+        let (work, views) = (&v.model.open_files.wire.work, &v.model.open_files.views);
+        assert_eq!((work.held(), v.file_views.md.started, views.pinned(), views.balanced()), (0, 1, 0, true), "all given back");
+    });
 }

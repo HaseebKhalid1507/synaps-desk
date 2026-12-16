@@ -204,10 +204,13 @@ fn file_md_open() {
     }
     let long: String = (0..lo).map(section).collect();
     let nodes = match assess(&long) {
-        crate::filemd::Assessed::Plan { doc, scratch, .. } => match (crate::filemd::Job { doc }).run() {
-            crate::filemd::Made::Render { nodes, .. } => (nodes, scratch),
-            crate::filemd::Made::Refused(why) => panic!("refused: {why:?}"),
-        },
+        crate::filemd::Assessed::Plan { job, parse } => {
+            let scratch = job.scratch(parse);
+            match job.run() {
+                crate::filemd::Made::Render { nodes, .. } => (nodes, scratch),
+                crate::filemd::Made::Refused(why) => panic!("refused: {why:?}"),
+            }
+        }
         crate::filemd::Assessed::Refused(why) => panic!("refused: {why:?}"),
     };
     // Its view's state is over the window's budget (`filemd::view_bytes`):
