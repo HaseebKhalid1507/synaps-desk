@@ -221,6 +221,17 @@ impl Turns {
         Some(Turn(self.clone()))
     }
 
+    /// A turn, if another is still free after it: what a row's links take
+    /// ([`crate::filelinks`]), never the last, so they never hold up a plan
+    /// or a view's parse. None: none, and one is wanted.
+    pub(crate) fn spare(&self) -> Option<Turn> {
+        if self.0.free.get() < 2 {
+            self.0.wanted.set(true);
+            return None;
+        }
+        self.take()
+    }
+
     /// Whether a turn was wanted when none was free (asked once: a frame
     /// to take it in).
     pub(crate) fn wanted(&self) -> bool {

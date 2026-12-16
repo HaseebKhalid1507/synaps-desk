@@ -431,10 +431,11 @@ impl Links {
     /// Row `id`'s `text`, linked: its code nodes whose path (`:line` aside)
     /// is a key of session `session`'s index (`is_key`), at the wire's
     /// generation `wire`. `None`: none is, or not yet. Read only when
-    /// `settled` (not the reply being written); over
+    /// `settled` (its plan at rest, not the reply being written; else its
+    /// links as made, if for this text); over
     /// [`render_policy::PLAN_SYNC_MAX`] bytes, off the frame: a job to run
-    /// with its turn of `turns` (none free: drawn without, read when one
-    /// is).
+    /// with a spare turn of `turns` ([`Turns::spare`]; none: drawn
+    /// without, read when one is).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn linked(
         &mut self,
@@ -446,8 +447,13 @@ impl Links {
         turns: &Turns,
         is_key: impl Fn(&str) -> bool,
     ) -> (Option<Linked>, Option<(Job, Turn)>) {
-        if !settled || text.len() > TEXT_MAX {
+        if text.len() > TEXT_MAX {
             return (None, None);
+        }
+        if !settled {
+            // Nothing read: its links, if made for this text.
+            let kept = self.rows.get(&id).filter(|r| &*r.session == session && same(&r.text, text));
+            return (kept.and_then(|r| r.linked.clone()), None);
         }
         self.tick += 1;
         let tick = self.tick;
@@ -479,7 +485,7 @@ impl Links {
                 self.scans.set(self.scans.get() + 1);
                 row.codes = Some(codes(text));
                 row.wire = wire.wrapping_add(1);
-            } else if let Some(turn) = turns.take() {
+            } else if let Some(turn) = turns.spare() {
                 #[cfg(test)]
                 self.scans.set(self.scans.get() + 1);
                 self.seq += 1;
@@ -498,7 +504,7 @@ impl Links {
                 if on.is_empty() || !long {
                     row.linked = linked(text, &on).map(Linked::of);
                     row.made = row.on.clone();
-                } else if let Some(turn) = turns.take() {
+                } else if let Some(turn) = turns.spare() {
                     self.seq += 1;
                     row.job = Some(self.seq);
                     job = Some((Job { id, seq: self.seq, text: text.clone(), on: Some((on, row.on.clone())) }, turn));

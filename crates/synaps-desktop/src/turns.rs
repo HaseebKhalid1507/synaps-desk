@@ -340,6 +340,14 @@ impl Views {
         self.kept.get(&id).and_then(|k| k.view.view.as_ref()).map(|v| v.0.clone())
     }
 
+    /// Whether row `id` is at rest with `text`: kept with it, no plan of
+    /// its being made, and its view's parse of it landed (`parsed`, given
+    /// the row: none, or its view has the source). A row's links are read
+    /// only then ([`crate::filelinks`]): never ahead of its plan.
+    pub(crate) fn at_rest(&self, id: u64, text: &str, parsed: impl FnOnce(&MdRow) -> bool) -> bool {
+        self.kept.get(&id).is_some_and(|k| *k.text == *text && k.view.job.is_none() && k.parsed && parsed(&k.view))
+    }
+
     /// Item `id`'s plan, if its row was drawn with this text.
     pub(crate) fn plan_of(&self, id: u64) -> Option<&Plan> {
         self.kept.get(&id).map(|k| &k.view.plan)
@@ -536,6 +544,12 @@ impl Views {
             _ => false,
         }
     }
+}
+
+/// Whether `row`'s view has parsed what it was handed for `text` (or it
+/// has none).
+fn md_landed(row: &MdRow, text: &str, cx: &App) -> bool {
+    row.view.as_ref().is_none_or(|(v, _)| v.read(cx).rendered_text().source() == row.plan.source(text))
 }
 
 /// Whether a row of `kind` is drawn as Markdown: a user's message always,
@@ -1965,13 +1979,20 @@ impl AppView {
         let now = Instant::now();
         // Its code nodes that are keys of the pane's session's index made
         // links (file-viewer DESIGN §5, [`crate::filelinks`]): the view is
-        // handed that text. Not the reply being written: read once it is.
+        // handed that text. Read only once its plan is at rest with what it
+        // was handed, and not the reply being written.
+        let mut deferred = false;
         let linked = self.files_session_of().and_then(|s| {
             let of = &self.model.open_files;
             let shown = self.model.lives[self.panes.cur.live].shown();
-            let settled = !(shown.busy() && item + 1 == shown.items().len());
-            let (linked, job) =
-                self.panes.cur.links.borrow_mut().linked(id, text, s, of.wire_gen, settled, &self.md_turns, |raw| of.is_key(s, raw));
+            let live = shown.busy() && item + 1 == shown.items().len();
+            let mut links = self.panes.cur.links.borrow_mut();
+            let had = links.of(id, text).map(|l| l.text);
+            let handed: &str = had.as_deref().unwrap_or(text);
+            let rest = self.panes.cur.texts.borrow().at_rest(id, handed, |row| md_landed(row, handed, cx));
+            deferred = !live && !rest;
+            let (linked, job) = links.linked(id, text, s, of.wire_gen, !live && rest, &self.md_turns, |raw| of.is_key(s, raw));
+            drop(links);
             if let Some((job, turn)) = job {
                 self.links_off(job, turn, cx);
             }
@@ -2094,6 +2115,14 @@ impl AppView {
         self.find_paint_markdown(item, id, &view, cx);
         let mut rows = self.panes.cur.texts.borrow_mut();
         let wait = rows.wait(ix, id, now, |k| k.view.as_ref().is_none_or(|(v, _)| !v.read(cx).rendered_text().source().is_empty()));
+        // Its links waited for its plan, now at rest (made in this frame):
+        // a frame to read them in (else its plan's landing draws one).
+        if deferred && rows.at_rest(id, text, |row| md_landed(row, text, cx)) {
+            let this = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            });
+        }
         let h = if wait { text_lines(text, rows.cpl) * m.body_line } else { 0. };
         let this = cx.entity().downgrade();
         let files = self.files_session();
