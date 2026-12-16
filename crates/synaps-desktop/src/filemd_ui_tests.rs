@@ -5,7 +5,9 @@
 //! view's parse on the kit's executor, never in a frame; the mode chosen
 //! is the next Markdown file's (D10); a view with no room shows the
 //! Source and says so; a late job lands on nothing; at rest nothing runs;
-//! a view holds no more than its estimate.
+//! a view holds no more than its estimate. A file tab's external open
+//! (§7.8, P2d): offered for the file's bytes only, a private copy handed
+//! to the system, HTML's warning beside its action, a refusal's line.
 
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
 use serde_json::json;
@@ -1106,4 +1108,76 @@ fn a_rewrites_plan_is_handed_it_and_reserves_it(cx: &mut TestAppContext) {
         let (work, views) = (&v.model.open_files.wire.work, &v.model.open_files.views);
         assert_eq!((work.held(), v.file_views.md.started, views.pinned(), views.balanced()), (0, 1, 0, true), "all given back");
     });
+}
+
+/// The folder for this test's copies, made fresh.
+fn copies(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("synaps-desktop-open-ui-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// A complete write opens outside as a private copy of its bytes, typed by
+/// its content (the desk's suffix), handed to the system once. HTML's
+/// action says what it runs, beside it.
+#[gpui_kit::test]
+fn a_written_file_opens_outside_as_a_copy_of_its_bytes(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let root = copies("written");
+    view.update(cx, |v, _| v.file_views.opener.root = Some(root.clone()));
+    let md = wrote(cx, &view, "docs/guide.md", "g1", GUIDE);
+    show(cx, w, &view, &md, false);
+    done(cx, w, &view);
+    assert!(has(cx, w, "file-open Open with default app".into()) && !has(cx, w, "file-open-warning".into()));
+    click(cx, w, "file-open Open with default app");
+    let html = wrote(cx, &view, "docs/page.html", "h1", "<p>hi</p>\n");
+    show(cx, w, &view, &html, true);
+    done(cx, w, &view);
+    assert!(has(cx, w, "file-open Open active HTML in browser".into()) && has(cx, w, "file-open-warning".into()), "the warning beside it");
+    click(cx, w, "file-open Open active HTML in browser");
+    let launched = view.read_with(cx, |v, _| v.file_views.opener.launched.clone());
+    let [a, b] = launched.as_slice() else { panic!("two opens: {launched:?}") };
+    assert_eq!(std::fs::read_to_string(a).unwrap(), GUIDE);
+    assert_eq!(std::fs::read_to_string(b).unwrap(), "<p>hi</p>\n");
+    for (p, suffix) in [(a, "md"), (b, "html")] {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(crate::opener::ours(&name) && name.ends_with(&format!(".{suffix}")), "{name}");
+        assert!(p.starts_with(&root), "{}", p.display());
+    }
+    assert_eq!(a.parent(), b.parent(), "one folder for the instance");
+    assert!(words(cx, &view).2.iter().all(|l| !l.starts_with("not opened outside")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Not offered where the bytes aren't the file (a read's lines) or the
+/// file can run (`.sh`); offered and refused, saying why, for content
+/// that's no eligible type, and with no folder for copies. Nothing is
+/// handed to the system.
+#[gpui_kit::test]
+fn an_open_outside_is_offered_for_the_file_only_and_says_why_not(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let root = copies("refused");
+    let part = read(cx, w, &view, "docs/notes.md", "toolu_o1", json!({}), "1\t# Notes\n2\tbody\n");
+    show(cx, w, &view, &part, false);
+    done(cx, w, &view);
+    assert!(!has(cx, w, "file-open Open with default app".into()), "a read's lines are not the file");
+    let sh = wrote(cx, &view, "tools/run.sh", "s1", "echo hi\n");
+    show(cx, w, &view, &sh, true);
+    done(cx, w, &view);
+    assert!(!has(cx, w, "file-open Open with default app".into()), "a script is never opened outside");
+    // No folder for copies (none given): refused, saying so.
+    let txt = wrote(cx, &view, "docs/a.txt", "t1", "plain\n");
+    show(cx, w, &view, &txt, true);
+    done(cx, w, &view);
+    click(cx, w, "file-open Open with default app");
+    assert!(words(cx, &view).2.contains(&"not opened outside: no folder for copies".to_string()), "{:?}", words(cx, &view).2);
+    // Binary content, whatever its name.
+    view.update(cx, |v, _| v.file_views.opener.root = Some(root.clone()));
+    let bin = wrote(cx, &view, "docs/b.txt", "b1", "a\u{0}b");
+    show(cx, w, &view, &bin, true);
+    done(cx, w, &view);
+    click(cx, w, "file-open Open with default app");
+    assert!(words(cx, &view).2.contains(&crate::opener::Refused::Binary.words()), "{:?}", words(cx, &view).2);
+    assert!(view.read_with(cx, |v, _| v.file_views.opener.launched.is_empty()), "nothing handed to the system");
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -1,0 +1,385 @@
+//! The opener's policy ([`super`], DESIGN §7.8, D4): the allowlist on
+//! both sources (the wire's bytes, a local original), the copies' folder
+//! and files private on every OS, created exclusively, never through a
+//! link put in their place, under their most on disk, and the sweep with
+//! two instances running.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use super::*;
+use crate::wirefiles::{SourceId, Status};
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("synaps-desktop-opener-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).expect("a test folder");
+    d
+}
+
+/// A 2×1 image in `format`, encoded.
+fn image(format: image::ImageFormat) -> Vec<u8> {
+    let mut out = io::Cursor::new(Vec::new());
+    image::RgbImage::new(2, 1).write_to(&mut out, format).expect("encoded");
+    out.into_inner()
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+#[test]
+fn the_wires_bytes_are_their_contents_type_never_their_names() {
+    let png = image(image::ImageFormat::Png);
+    let cases: Vec<(&str, Vec<u8>, Result<Type, Refused>)> = vec![
+        ("a.pdf", b"%PDF-1.7\n...".to_vec(), Ok(Type::Pdf)),
+        ("a.txt", b"%PDF-1.4".to_vec(), Ok(Type::Pdf)),
+        ("a.png", png.clone(), Ok(Type::Png)),
+        ("noext", png.clone(), Ok(Type::Png)),
+        ("a.jpg", image(image::ImageFormat::Jpeg), Ok(Type::Jpeg)),
+        ("a.gif", image(image::ImageFormat::Gif), Ok(Type::Gif)),
+        ("a.webp", image(image::ImageFormat::WebP), Ok(Type::Webp)),
+        // A signature whose header doesn't decode is no raster.
+        ("bad.png", [&png[..8], b"\xff\xfe garbage"].concat(), Err(Refused::Binary)),
+        ("a.html", b"<!doctype html><p>x".to_vec(), Ok(Type::Html)),
+        ("A.HTM", b"<p>x".to_vec(), Ok(Type::Html)),
+        ("a.md", b"# x".to_vec(), Ok(Type::Markdown)),
+        ("a.markdown", b"# x".to_vec(), Ok(Type::Markdown)),
+        ("a.rs", b"fn main() {}".to_vec(), Ok(Type::Text)),
+        // A text claiming to be an image is text: the desk's suffix.
+        ("a.png", b"not an image".to_vec(), Ok(Type::Text)),
+        ("empty.txt", Vec::new(), Ok(Type::Text)),
+        ("a.txt", b"a\0b".to_vec(), Err(Refused::Binary)),
+        ("a.bin", vec![0xff, 0xfe, 0x00, 0x01], Err(Refused::Binary)),
+        // Never, whatever the content.
+        ("run.sh", b"echo hi".to_vec(), Err(Refused::Never("sh".into()))),
+        ("x.SVG", b"<svg/>".to_vec(), Err(Refused::Never("svg".into()))),
+        ("setup.exe", b"%PDF-1.7".to_vec(), Err(Refused::Never("exe".into()))),
+        ("app.desktop", b"[Desktop Entry]".to_vec(), Err(Refused::Never("desktop".into()))),
+        ("x.lnk", png.clone(), Err(Refused::Never("lnk".into()))),
+        ("C:\\w\\tool.ps1", b"Get-Item".to_vec(), Err(Refused::Never("ps1".into()))),
+    ];
+    for (name, bytes, want) in cases {
+        assert_eq!(sniff(name, &bytes), want, "{name}");
+    }
+}
+
+fn version(kind: Kind, completeness: Completeness, content: Content, chain: usize) -> Version {
+    Version {
+        kind,
+        completeness,
+        status: Status::Latest,
+        chain: (0..chain).map(|i| format!("call{i}").into()).collect(),
+        at: None,
+        content,
+        lines: None,
+        len: 1,
+        confirmed: None,
+        seeds: false,
+        edit: None,
+    }
+}
+
+#[test]
+fn only_a_complete_write_or_projection_kept_is_the_file() {
+    let kept = Content::Kept(SourceId::of(1));
+    assert_eq!(wire(&version(Kind::WritePayload, Completeness::Complete, kept, 1)), Ok(()));
+    assert_eq!(wire(&version(Kind::EditProjection, Completeness::Complete, kept, 3)), Ok(()));
+    assert_eq!(wire(&version(Kind::WritePayload, Completeness::Complete, Content::Empty, 1)), Ok(()));
+    for (kind, c) in [
+        (Kind::ReadSnapshot, Completeness::Complete),
+        (Kind::ReadSnapshot, Completeness::Partial),
+        (Kind::WritePayload, Completeness::Partial),
+        (Kind::WritePayload, Completeness::Excerpt),
+        (Kind::EditProjection, Completeness::Excerpt),
+    ] {
+        assert_eq!(wire(&version(kind, c, kept, 1)), Err(Refused::NotTheFile), "{kind:?} {c:?}");
+    }
+    for content in [Content::Lost, Content::Gone] {
+        assert_eq!(wire(&version(Kind::WritePayload, Completeness::Complete, content, 1)), Err(Refused::NotKept), "{content:?}");
+    }
+    assert_eq!(caveat(&version(Kind::WritePayload, Completeness::Complete, kept, 1)), None);
+    assert_eq!(
+        caveat(&version(Kind::EditProjection, Completeness::Complete, kept, 3)).as_deref(),
+        Some("opens the reconstruction from the agent's write and 2 edits; disk state unverified")
+    );
+    assert_eq!(
+        caveat(&version(Kind::EditProjection, Completeness::Complete, kept, 2)).as_deref(),
+        Some("opens the reconstruction from the agent's write and 1 edit; disk state unverified")
+    );
+}
+
+#[test]
+fn the_html_action_says_what_it_runs() {
+    assert_eq!(action("/w/a.md", false), ("Open with default app", None));
+    let (words, beside) = action("/w/Page.HTML", false);
+    assert_eq!(words, "Open active HTML in browser");
+    assert_eq!(beside.as_deref(), Some("Runs its scripts and may load from the network. Files it links to aren't included."));
+    let (_, beside) = action("/w/a.htm", true);
+    assert_eq!(
+        beside.as_deref(),
+        Some("Runs its scripts and may load from the network. Opens the file on this machine; it may load files next to it.")
+    );
+}
+
+/// A local original opens in place only if it is a regular file, its own
+/// extension is on the allowlist and its content agrees.
+#[test]
+fn a_local_original_needs_its_extension_and_its_content_to_agree() {
+    let d = dir("local");
+    let png = image(image::ImageFormat::Png);
+    let files: Vec<(&str, Vec<u8>, Result<Type, Refused>)> = vec![
+        ("a.pdf", b"%PDF-1.7".to_vec(), Ok(Type::Pdf)),
+        ("a.png", png.clone(), Ok(Type::Png)),
+        ("a.jpeg", image(image::ImageFormat::Jpeg), Ok(Type::Jpeg)),
+        ("a.txt", b"text".to_vec(), Ok(Type::Text)),
+        ("a.md", b"# md".to_vec(), Ok(Type::Markdown)),
+        ("a.html", b"<p>x".to_vec(), Ok(Type::Html)),
+        ("b.png", b"text".to_vec(), Err(Refused::Disagrees(Type::Text))),
+        ("c.txt", png.clone(), Err(Refused::Disagrees(Type::Png))),
+        ("d.pdf", png.clone(), Err(Refused::Disagrees(Type::Png))),
+        ("e.txt", b"a\0b".to_vec(), Err(Refused::Binary)),
+        ("f.sh", b"echo".to_vec(), Err(Refused::Never("sh".into()))),
+        ("g.svg", b"<svg/>".to_vec(), Err(Refused::Never("svg".into()))),
+        ("h.docx", b"PK".to_vec(), Err(Refused::NotAllowed("docx".into()))),
+        ("noext", b"text".to_vec(), Err(Refused::NotAllowed(String::new()))),
+        ("i.rs", b"fn x() {}".to_vec(), Err(Refused::NotAllowed("rs".into()))),
+    ];
+    for (name, bytes, want) in files {
+        let p = d.join(name);
+        fs::write(&p, bytes).unwrap();
+        assert_eq!(local(&p), want, "{name}");
+    }
+    fs::create_dir(d.join("folder.txt")).unwrap();
+    assert_eq!(local(&d.join("folder.txt")), Err(Refused::NotAFile));
+    assert!(matches!(local(&d.join("missing.txt")), Err(Refused::Io(_))));
+    // A link, even to an allowed file, is not opened in place.
+    if link(&d.join("a.txt"), &d.join("link.txt")) {
+        assert_eq!(local(&d.join("link.txt")), Err(Refused::NotAFile));
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A symbolic link at `to` naming `target`: false where this OS or user
+/// may not make one (Windows without the privilege), said so.
+fn link(target: &Path, to: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, to);
+    #[cfg(windows)]
+    let made = if target.is_dir() { std::os::windows::fs::symlink_dir(target, to) } else { std::os::windows::fs::symlink_file(target, to) };
+    match made {
+        Ok(()) => true,
+        Err(e) => {
+            if !cfg!(windows) {
+                panic!("a link: {e}");
+            }
+            eprintln!("SKIP a link on Windows: {e}");
+            false
+        }
+    }
+}
+
+#[test]
+fn a_copys_name_is_sanitised_random_and_the_desks_suffix() {
+    assert_eq!(file_name("/w/docs/Report Q3.final.pdf", Type::Pdf, 0xab), "ReportQ3.final-000000ab.pdf");
+    assert_eq!(file_name("../../etc/passwd", Type::Text, 1), "passwd-00000001.txt");
+    assert_eq!(file_name("C:\\x\\..\\a.exe", Type::Text, 2), "a-00000002.txt");
+    assert_eq!(file_name("\u{202e}gnp.exe", Type::Png, 3), "gnp-00000003.png", "a bidi override is gone");
+    assert_eq!(file_name("a\u{7}\nb.md", Type::Markdown, 4), "ab-00000004.md", "controls gone");
+    assert_eq!(file_name(".bashrc", Type::Text, 5), "bashrc-00000005.txt", "never hidden");
+    assert_eq!(file_name("...", Type::Text, 6), "file-00000006.txt");
+    assert_eq!(file_name("日本語.html", Type::Html, 7), "file-00000007.html");
+    let long = file_name(&format!("{}.txt", "x".repeat(300)), Type::Text, 8);
+    assert_eq!(long, format!("{}-00000008.txt", "x".repeat(NAME_MAX)));
+    for name in ["ReportQ3.final-000000ab.pdf", "a-00000002.txt", "file-ffffffff.webp", &long] {
+        assert!(ours(name), "{name}");
+    }
+    for name in ["notes.txt", "a-1234567.txt", "a-ABCDEF12.txt", ".x-12345678.txt", "a-12345678.exe", "-12345678.txt", "a b-12345678.txt"] {
+        assert!(!ours(name), "{name}");
+    }
+    assert!(!ours(&format!("{}-12345678.txt", "x".repeat(NAME_MAX + 1))));
+}
+
+#[test]
+fn the_copies_folder_is_the_users_cache() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into());
+    if cfg!(windows) {
+        assert_eq!(root_in(env(&[("LOCALAPPDATA", "C:\\L")])), Some(PathBuf::from("C:\\L\\synaps-desktop\\cache\\open")));
+        assert_eq!(root_in(env(&[("LOCALAPPDATA", "rel")])), None, "never a relative folder");
+    } else if cfg!(target_os = "macos") {
+        assert_eq!(root_in(env(&[("HOME", "/u")])), Some(PathBuf::from("/u/Library/Caches/synaps-desktop/open")));
+    } else {
+        assert_eq!(root_in(env(&[("XDG_CACHE_HOME", "/c"), ("HOME", "/u")])), Some(PathBuf::from("/c/synaps-desktop/open")));
+        assert_eq!(root_in(env(&[("XDG_CACHE_HOME", "rel"), ("HOME", "/u")])), Some(PathBuf::from("/u/.cache/synaps-desktop/open")));
+        assert_eq!(root_in(env(&[])), None);
+    }
+}
+
+/// Whether `path` is this user's only: Unix, its mode is `mode` and it is
+/// this user's; Windows, a protected DACL allowing this user alone.
+fn private(path: &Path, mode: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(path).unwrap();
+        let _ = mode;
+        m.mode() & 0o777 == mode && m.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(windows)]
+    {
+        use crate::recall::win::acl;
+        let _ = mode;
+        let me = acl::Sid::of_this_process().unwrap();
+        let sd = acl::descriptor(path).unwrap();
+        acl::allows_only(sd.0, &me).unwrap()
+    }
+}
+
+/// On every OS: the folder for all instances, the instance's own and each
+/// copy are this user's only; the copy holds the bytes.
+#[test]
+fn the_copies_and_their_folders_are_this_users_only() {
+    let d = dir("private");
+    let root = d.join("cache").join("open");
+    let mut t = Temps::new(&root).expect("its folder");
+    assert!(private(&root, 0o700), "the folder for all");
+    assert!(private(t.dir(), 0o700), "the instance's");
+    let p = t.copy("/w/a.md", Type::Markdown, b"# hi", SystemTime::now()).expect("a copy");
+    assert_eq!(p.parent(), Some(t.dir()));
+    assert!(ours(&p.file_name().unwrap().to_string_lossy()), "{}", p.display());
+    assert!(private(&p, 0o600), "the copy");
+    assert_eq!(fs::read(&p).unwrap(), b"# hi");
+    // A folder for all left open to others is not used.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let open = d.join("open-root");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Temps::new(&open).is_err(), "a folder open to others");
+    }
+    drop(t);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Each copy is created, never opened: a file already at its name (or a
+/// link put there) is left as it is, and the next name is taken.
+#[test]
+fn a_copy_is_created_exclusively_and_never_through_a_link() {
+    let d = dir("exclusive");
+    let mut t = Temps::new(&d.join("open")).unwrap();
+    let target = d.join("target.txt");
+    fs::write(&target, "theirs").unwrap();
+    let first = t.dir().join(file_name("a.txt", Type::Text, 1));
+    fs::write(&first, "planted").unwrap();
+    let mut seq = [1, 1, 2].into_iter();
+    let p = t.copy_as("a.txt", Type::Text, b"mine", SystemTime::now(), &mut || seq.next().unwrap()).unwrap();
+    assert_eq!(p, t.dir().join(file_name("a.txt", Type::Text, 2)), "past the names taken");
+    assert_eq!(fs::read_to_string(&first).unwrap(), "planted", "what was there is left");
+    assert_eq!(fs::read_to_string(&p).unwrap(), "mine");
+    // A link at the next name, to a file outside: not followed.
+    let at = t.dir().join(file_name("b.txt", Type::Text, 3));
+    if link(&target, &at) {
+        let mut seq = [3, 4].into_iter();
+        let p = t.copy_as("b.txt", Type::Text, b"mine", SystemTime::now(), &mut || seq.next().unwrap()).unwrap();
+        assert_eq!(p, t.dir().join(file_name("b.txt", Type::Text, 4)));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "theirs", "the link's target untouched");
+    }
+    let elsewhere = d.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    // Its folder swapped for a link (Unix: a folder with a file open in
+    // it moves): no copy is made.
+    #[cfg(unix)]
+    {
+        let own = t.dir().to_path_buf();
+        fs::rename(&own, d.join("moved")).unwrap();
+        assert!(link(&elsewhere, &own));
+        assert!(t.copy("c.txt", Type::Text, b"mine", SystemTime::now()).is_err(), "a link in its folder's place");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing written through it");
+        fs::remove_file(&own).unwrap();
+    }
+    // The folder for all as a link: not used.
+    let root_link = d.join("root-link");
+    if link(&elsewhere, &root_link) {
+        assert!(Temps::new(&root_link).is_err(), "a link for the folder for all");
+    }
+    drop(t);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// All instances' copies stay under the most: past it an instance deletes
+/// its own oldest copies past `TEMP_MIN_AGE`, never another's, never a
+/// younger one; with no room left, refused.
+#[test]
+fn copies_stay_under_their_most_on_disk() {
+    let d = dir("max");
+    let root = d.join("open");
+    let mut a = Temps::new(&root).unwrap().with_max(1000);
+    let mut b = Temps::new(&root).unwrap().with_max(1000);
+    let t0 = SystemTime::now();
+    let first = a.copy("a.txt", Type::Text, &[b'a'; 600], t0).unwrap();
+    assert_eq!(used(&root), 600);
+    assert_eq!(a.copy("b.txt", Type::Text, &[b'b'; 600], t0 + Duration::from_secs(60)), Err(Refused::NoRoom), "its copy is too young");
+    assert!(first.exists());
+    let second = a.copy("b.txt", Type::Text, &[b'b'; 600], t0 + TEMP_MIN_AGE).unwrap();
+    assert!(!first.exists() && second.exists(), "its oldest, past the age, deleted");
+    assert_eq!(used(&root), 600);
+    // Another instance's copies count, and are never deleted by this one.
+    assert_eq!(b.copy("c.txt", Type::Text, &[b'c'; 500], t0 + HOUR), Err(Refused::NoRoom), "the other's copy is not its own");
+    assert!(second.exists());
+    b.copy("c.txt", Type::Text, &[b'c'; 400], t0 + HOUR).unwrap();
+    assert_eq!(used(&root), 1000, "exactly the most");
+    // Its own copy, past the age by now, makes room for its next.
+    let third = a.copy("d.txt", Type::Text, &[b'd'; 1], t0 + HOUR).unwrap();
+    assert!(!second.exists() && third.exists());
+    assert_eq!(used(&root), 401);
+    drop((a, b));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Two instances running and a third launching: the sweep leaves the
+/// live ones (their locks held) and young ones, and of a dead one older
+/// than `SWEEP_AGE` deletes only the desk's own files.
+#[test]
+fn the_sweep_leaves_live_instances_and_what_isnt_the_desks() {
+    let d = dir("sweep");
+    let root = d.join("open");
+    let now = SystemTime::now();
+    let mut a = Temps::new(&root).unwrap();
+    let mut b = Temps::new(&root).unwrap();
+    let ap = a.copy("a.txt", Type::Text, b"a", now).unwrap();
+    let bp = b.copy("b.txt", Type::Text, b"b", now).unwrap();
+    // Two dead instances: one with only its copies, one with a file of
+    // someone else's beside them.
+    let mut dead = Temps::new(&root).unwrap();
+    let dp = dead.copy("d.txt", Type::Text, b"d", now).unwrap();
+    let dead_dir = dead.dir().to_path_buf();
+    drop(dead);
+    let mut kept = Temps::new(&root).unwrap();
+    let kp = kept.copy("k.txt", Type::Text, b"k", now).unwrap();
+    let kept_dir = kept.dir().to_path_buf();
+    drop(kept);
+    fs::write(kept_dir.join("notes.txt"), "not the desk's").unwrap();
+    // A folder that isn't an instance's, and (Unix) a link named like one.
+    fs::create_dir(root.join("other")).unwrap();
+    fs::write(root.join("other").join("x-12345678.txt"), "x").unwrap();
+    let outside = d.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("y-12345678.txt"), "y").unwrap();
+    link(&outside, &root.join("i-0-linked"));
+    // Young: nothing goes.
+    assert_eq!(sweep(&root, Some(a.dir()), now), Swept::default());
+    assert!(dp.exists() && kp.exists());
+    // Past SWEEP_AGE (a launch two hours on): the dead ones only.
+    let later = now + 2 * HOUR;
+    assert_eq!(sweep(&root, Some(a.dir()), later), Swept { dirs: 1, files: 2 });
+    assert!(ap.exists() && bp.exists(), "the live instances' copies");
+    assert!(!dp.exists() && !dead_dir.exists(), "a dead one, gone");
+    assert!(!kp.exists() && kept_dir.join("notes.txt").exists(), "only the desk's files of the other");
+    assert!(root.join("other").join("x-12345678.txt").exists(), "not an instance's folder");
+    assert!(outside.join("y-12345678.txt").exists(), "never through a link");
+    // B's lock let go: swept by the next launch.
+    drop(b);
+    assert_eq!(sweep(&root, Some(a.dir()), later), Swept { dirs: 1, files: 1 });
+    assert!(!bp.exists() && ap.exists());
+    drop(a);
+    let _ = fs::remove_dir_all(&d);
+}

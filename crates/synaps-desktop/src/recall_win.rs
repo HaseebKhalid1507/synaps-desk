@@ -17,7 +17,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -111,6 +111,19 @@ pub(crate) fn create_private(path: &Path) -> io::Result<std::fs::File> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { std::fs::File::from_raw_handle(h) })
+}
+
+/// A new folder at `path` (never an existing one), created with a
+/// protected DACL of one entry, the current user's SID with full access,
+/// inherited by what is made in it (the opener's copies, `opener.rs`).
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    let sd = Descriptor::of(&format!("D:P(A;OICI;FA;;;{})", user_sid()?))?;
+    let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 };
+    let name = wide(path.as_os_str());
+    if unsafe { CreateDirectoryW(name.as_ptr(), &sa) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Tests: an object's DACL read back, and a folder's set; this user's
