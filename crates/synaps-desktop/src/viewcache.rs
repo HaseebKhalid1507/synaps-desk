@@ -18,7 +18,9 @@
 //!   it ([`ViewCache::render`], [`crate::filemd`]) is charged to its
 //!   version's entry, by tab, as its tones are; room is made for it as for
 //!   any view, and a view on screen gives up its rendered views first
-//!   (Rendered → Source), then its highlighting.
+//!   (Rendered → Source), then its highlighting. One let go while the kit
+//!   may still be parsing it is pinned: charged apart, never evicted,
+//!   until the parse lands ([`ViewCache::pin`]).
 //! - **Tones by tab:** each file tab showing a view has a window of its
 //!   own ([`ViewCache::store_tones`]), so panes far apart in one version
 //!   each keep theirs and settle (Shady #178 R178-02); a closed tab's goes
@@ -113,6 +115,8 @@ pub(crate) struct ViewCache {
     /// The views on screen (the last frame's): evicted never, downgraded last.
     shown: HashSet<ViewKey>,
     clock: u64,
+    /// Rendered views let go while their parse may run ([`ViewCache::pin`]).
+    pinned: usize,
     /// Views refused for room (tests, measurements).
     pub(crate) refused: u64,
 }
@@ -142,7 +146,7 @@ fn tones_bytes(t: &Vec<Vec<(Range<usize>, Tone)>>) -> usize {
 
 impl ViewCache {
     pub(crate) fn with_cap(cap: usize) -> Self {
-        ViewCache { cap, held: 0, peak: 0, entries: HashMap::new(), shown: HashSet::new(), clock: 0, refused: 0 }
+        ViewCache { cap, held: 0, peak: 0, entries: HashMap::new(), shown: HashSet::new(), clock: 0, pinned: 0, refused: 0 }
     }
 
     /// The most view state it holds.
@@ -446,18 +450,28 @@ impl ViewCache {
         true
     }
 
-    /// Red-first stub (R179-01).
-    pub(crate) fn pin(&mut self, _key: ViewKey, _tab: u64) -> usize {
-        0
+    /// `key`'s rendered view in tab `tab`, let go while the kit may still
+    /// be parsing it ([`crate::filemd`]): its charge moved off its entry and
+    /// held apart (never evicted, never let go with its tab) until
+    /// [`ViewCache::unpin`]. The bytes pinned (none if it wasn't rendered).
+    pub(crate) fn pin(&mut self, key: ViewKey, tab: u64) -> usize {
+        let Some(e) = self.entries.get_mut(&key) else { return 0 };
+        let Some(b) = e.rendered.remove(&tab) else { return 0 };
+        e.bytes -= b;
+        self.pinned += b;
+        b
     }
 
-    /// Red-first stub (R179-01).
-    pub(crate) fn unpin(&mut self, _bytes: usize) {}
+    /// `bytes` pinned ([`ViewCache::pin`]) given back: its parse landed.
+    pub(crate) fn unpin(&mut self, bytes: usize) {
+        self.pinned -= bytes;
+        self.held -= bytes;
+    }
 
-    /// Red-first stub (R179-01).
+    /// The bytes pinned (tests).
     #[cfg(test)]
     pub(crate) fn pinned(&self) -> usize {
-        0
+        self.pinned
     }
 
     /// Views whose source is gone (`keep` says no) let go: how many.

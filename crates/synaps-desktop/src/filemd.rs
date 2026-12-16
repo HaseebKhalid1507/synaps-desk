@@ -279,13 +279,27 @@ impl TabMd {
 
 /// Where a tab's job is: its assessment or its plan off the UI thread (a
 /// landing gives its turn back if the tab no longer waits), planned (its
-/// view to be made in a frame), or its view's parse.
+/// view to be made in a frame), its view's parse, or that view let go while
+/// the kit may still be parsing it ([`Draining`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Assess,
     Plan,
     Planned,
     Parse,
+    Drain,
+}
+
+/// A view let go while the kit may still be parsing it (R179-01): the kit
+/// parses on its executor in one poll that dropping the view can't stop,
+/// so the view (the parse's owner), its view state's charge (pinned) and
+/// the job's turn and scratch are kept until that parse lands; then all go.
+struct Draining {
+    tab: u64,
+    view: Entity<TextViewState>,
+    _redraw: Subscription,
+    len: usize,
+    pinned: usize,
 }
 
 /// A tab's job running, and its scratch.
@@ -304,6 +318,8 @@ pub(crate) struct MdFiles {
     refused: HashMap<SourceId, Why>,
     /// The job running.
     running: Option<Running>,
+    /// Its view let go while its parse may run (its phase [`Phase::Drain`]).
+    draining: Option<Draining>,
     /// The mode last chosen for a Markdown file (D10).
     pub(crate) chosen: Option<FileMode>,
     /// Jobs started (tests).
@@ -388,7 +404,12 @@ impl AppView {
                 return None;
             }
             Some(t) if t.source() == key.source => return None,
-            Some(_) => self.md_drop(tab),
+            // Another version's: let go now, a planned one's turn given
+            // back now (no frame may come to), a parse's as it lands.
+            Some(_) => {
+                self.md_drop(tab);
+                self.md_lost(cx);
+            }
             None => {}
         }
         if self.files_busy() {
@@ -553,8 +574,16 @@ impl AppView {
     /// Tab `tab`'s view changed: drawn again, and once its parse has landed
     /// (all of its source), it's ready and the next job may start.
     fn md_parsed(&mut self, tab: u64, view: &Entity<TextViewState>, cx: &mut Context<Self>) {
-        if let Some(TabMd::Parsing { len, .. }) = self.file_views.md.tabs.get(&tab)
-            && view.read(cx).rendered_text().source().len() == *len
+        let landed = |len: usize, cx: &Context<Self>| view.read(cx).rendered_text().source().len() == len;
+        let md = &self.file_views.md;
+        if md.draining.as_ref().is_some_and(|d| d.view == *view && landed(d.len, cx)) {
+            let d = self.file_views.md.draining.take().expect("draining");
+            self.model.open_files.views.unpin(d.pinned);
+            #[cfg(test)]
+            crate::wakes::note(|| format!("markdown file view {} let go, its parse of {} bytes landed", d.tab, d.len));
+            self.md_release(d.tab, cx);
+        } else if let Some(TabMd::Parsing { len, .. }) = md.tabs.get(&tab)
+            && landed(*len, cx)
         {
             self.md_ready(tab, cx);
         }
@@ -581,11 +610,21 @@ impl AppView {
     }
 
     /// Tab `tab`'s rendered view let go. A plan running for it keeps its
-    /// turn until it lands (on nothing); a view not made or parsing gives
-    /// it back in the frame ([`AppView::md_frame`]).
+    /// turn until it lands (on nothing); so does a view parsing, kept and
+    /// its view state pinned ([`Draining`]); a view not made gives it back
+    /// in the frame, or at once ([`AppView::md_lost`]).
     pub(crate) fn md_drop(&mut self, tab: u64) {
-        if let Some(t) = self.file_views.md.tabs.remove(&tab) {
-            self.model.open_files.views.unrender(ViewKey { source: t.source(), raw: false }, tab);
+        let md = &mut self.file_views.md;
+        let Some(t) = md.tabs.remove(&tab) else { return };
+        let key = ViewKey { source: t.source(), raw: false };
+        let views = &mut self.model.open_files.views;
+        match (t, md.running.as_mut().filter(|r| r.tab == tab && r.phase == Phase::Parse)) {
+            (TabMd::Parsing { view, _redraw, len, .. }, Some(r)) => {
+                r.phase = Phase::Drain;
+                let pinned = views.pin(key, tab);
+                md.draining = Some(Draining { tab, view, _redraw, len, pinned });
+            }
+            _ => views.unrender(key, tab),
         }
     }
 
@@ -603,8 +642,9 @@ impl AppView {
     /// A frame's open file tabs: rendered views of closed tabs, of
     /// versions let go, or evicted (off screen) go; one on screen let go
     /// for room says so. So do the refusals of sources gone. A plan whose
-    /// tab went lands on nothing; a parse whose view went gives its turn
-    /// back now.
+    /// tab went lands on nothing; a parse whose view went keeps its turn
+    /// until it lands ([`Draining`]); a planned view not made gives its
+    /// turn back now.
     pub(crate) fn md_frame(&mut self, open: &[(u64, bool)], cx: &Context<Self>) {
         let views = &self.model.open_files.views;
         let store = &self.model.open_files.wire.store;
@@ -631,13 +671,18 @@ impl AppView {
             self.md_drop(tab);
             self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source });
         }
-        // A job whose tab no longer waits for it: given back (a plan's
-        // landing gives its own back).
+        self.md_lost(cx);
+    }
+
+    /// A job whose tab no longer waits for it given back: a planned view
+    /// not to be made. A plan's or an assessment's landing gives its own
+    /// back, a parse let go its own as it lands ([`Draining`]).
+    fn md_lost(&mut self, cx: &Context<Self>) {
         let md = &self.file_views.md;
         let lost = |r: &&Running| {
             !matches!(
                 (r.phase, md.tabs.get(&r.tab)),
-                (Phase::Assess | Phase::Plan, _)
+                (Phase::Assess | Phase::Plan | Phase::Drain, _)
                     | (Phase::Planned, Some(TabMd::Planned { .. }))
                     | (Phase::Parse, Some(TabMd::Parsing { .. }))
             )

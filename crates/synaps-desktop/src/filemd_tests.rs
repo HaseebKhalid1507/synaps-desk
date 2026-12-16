@@ -77,6 +77,16 @@ fn a_reads_document_is_its_lines() {
     assert_eq!(document("", Some(&ReadLines { spans: Vec::new(), total: Some(0), gap: None, stopped: false, cut: false })), "");
 }
 
+/// At the window's work budget a file over 819 KiB is never assessed: its
+/// assessment's reservation is over the budget, refused before it starts
+/// (a 1 MiB file's is 84 MB).
+#[test]
+fn a_file_over_819_kib_is_refused_before_its_assessment() {
+    let budget = crate::work::FILE_WORK_BYTES;
+    assert!(assess_scratch(838_656) <= budget && assess_scratch(838_657) > budget);
+    assert_eq!(assess_scratch(1_048_295), 83_879_984);
+}
+
 /// A document's words, what the parser's events for plain text go by.
 #[test]
 fn words_are_runs_between_whitespace() {

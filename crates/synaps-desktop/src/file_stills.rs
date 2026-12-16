@@ -211,10 +211,14 @@ fn file_md_open() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let source = source.expect("shown as Source, saying so");
+    // No job ran: its assessment's reservation (80 B a byte) is over the
+    // work budget, refused before it starts. The time is the Source's
+    // (laid out, highlighted, settled), not an assessment's.
+    assert_eq!(view.update(&mut cx, |v, _| v.file_views.md.started), 0, "no assessment at the window's budgets");
     let f = std::time::Instant::now();
     cx.capture_screenshot(w).expect("the frame rendered");
     let budgets = format!(
-        "the window's budgets: Source, saying no room: click's frame {:.1} ms, said {:.1} ms after the click, rendered {:.1} ms",
+        "the window's budgets: no job (its assessment's reservation over the work budget), Source, saying no room: click's frame {:.1} ms, Source laid out, highlighted and settled {:.1} ms after the click, rendered {:.1} ms",
         click.as_secs_f64() * 1e3,
         source.as_secs_f64() * 1e3,
         f.elapsed().as_secs_f64() * 1e3
