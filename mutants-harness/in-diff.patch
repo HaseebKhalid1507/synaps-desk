@@ -1,0 +1,187 @@
+diff --git a/src/changes.rs b/src/changes.rs
+index 19421a84..366a4cd2 100644
+--- a/src/changes.rs
++++ b/src/changes.rs
+@@ -429,7 +429,7 @@ fn each_op<'a>(
+                     self.stopped = true;
+                     return Err(de::Error::custom("stopped"));
+                 }
+-                if PathKey::new(self.cwd, &op.path) == *self.key {
++                if self.key.is(self.cwd, &op.path) {
+                     more = (self.f)(op);
+                 }
+             }
+diff --git a/src/wirefiles.rs b/src/wirefiles.rs
+index 7e3514c0..998bf11d 100644
+--- a/src/wirefiles.rs
++++ b/src/wirefiles.rs
+@@ -93,16 +93,18 @@ pub(crate) struct PathKey(Arc<str>);
+ 
+ impl PathKey {
+     pub(crate) fn new(cwd: &str, raw: &str) -> Self {
+-        let windows = cwd.starts_with(r"\\") || drive(cwd);
+-        let key = if windows {
+-            win_key(cwd, raw)
+-        } else if cwd.starts_with('/') || raw.starts_with('/') {
+-            posix_key(cwd, raw)
+-        } else {
+-            None
+-        };
+         // Unsure: the raw spelling, apart from every normalized key.
+-        PathKey(key.unwrap_or_else(|| format!("?{raw}")).into())
++        PathKey(spelled(cwd, raw).map_or_else(|| format!("?{raw}"), |s| s.key()).into())
++    }
++
++    /// Whether `raw` (in `cwd`) is this key, read in place: nothing
++    /// allocated, however many its parts (a multi_edit's ops are matched
++    /// in its body's job, on the work it reserved: Shady #180 R180-01b).
++    pub(crate) fn is(&self, cwd: &str, raw: &str) -> bool {
++        match spelled(cwd, raw) {
++            Some(s) => s.is(&self.0),
++            None => self.0.strip_prefix('?') == Some(raw),
++        }
+     }
+ 
+     pub(crate) fn as_str(&self) -> &str {
+@@ -116,41 +118,104 @@ fn drive(s: &str) -> bool {
+     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+ }
+ 
++/// A path's key in pieces, borrowed from its spelling and the cwd: its
++/// head, then a separator, then the parts of its texts in turn (split at
++/// the grammar's separators, the empty and `.` ones gone), a separator
++/// between each. `None`: unsure.
++fn spelled<'a>(cwd: &'a str, raw: &'a str) -> Option<Spelled<'a>> {
++    if cwd.starts_with(r"\\") || drive(cwd) {
++        win_key(cwd, raw)
++    } else if cwd.starts_with('/') || raw.starts_with('/') {
++        posix_key(cwd, raw)
++    } else {
++        None
++    }
++}
++
++/// A path's key, unbuilt ([`spelled`]).
++struct Spelled<'a> {
++    head: &'a str,
++    windows: bool,
++    /// The texts whose parts follow the head: the cwd's, then the path's.
++    texts: [&'a str; 2],
++}
++
++impl<'a> Spelled<'a> {
++    fn sep(&self) -> char {
++        if self.windows { '\\' } else { '/' }
++    }
++
++    fn parts(&self) -> impl Iterator<Item = &'a str> {
++        let windows = self.windows;
++        self.texts
++            .into_iter()
++            .flat_map(move |t| t.split(move |c: char| c == '/' || (windows && c == '\\')))
++            .filter(|c| !c.is_empty() && *c != ".")
++    }
++
++    /// Its key, built.
++    fn key(&self) -> String {
++        let sep = self.sep();
++        let mut k = String::from(self.head);
++        k.push(sep);
++        for (i, p) in self.parts().enumerate() {
++            if i > 0 {
++                k.push(sep);
++            }
++            k.push_str(p);
++        }
++        k
++    }
++
++    /// Whether it's `key`, compared part by part.
++    fn is(&self, key: &str) -> bool {
++        let sep = self.sep();
++        let Some(mut k) = key.strip_prefix(self.head).and_then(|k| k.strip_prefix(sep)) else { return false };
++        for (i, p) in self.parts().enumerate() {
++            let at = if i > 0 { k.strip_prefix(sep) } else { Some(k) };
++            match at.and_then(|k| k.strip_prefix(p)) {
++                Some(rest) => k = rest,
++                None => return false,
++            }
++        }
++        k.is_empty()
++    }
++}
++
+ /// POSIX: absolute, or joined to an absolute cwd; `~…` its own.
+-fn posix_key(cwd: &str, raw: &str) -> Option<String> {
+-    let (root, rest) = if raw.starts_with('~') {
+-        ("~", raw.split_once('/').map_or("", |(_, r)| r))
++fn posix_key<'a>(cwd: &'a str, raw: &'a str) -> Option<Spelled<'a>> {
++    let (head, texts) = if raw.starts_with('~') {
++        let (head, rest) = raw.split_once('/').unwrap_or((raw, ""));
++        (head, [rest, ""])
+     } else if raw.starts_with('/') {
+-        ("", raw)
++        ("", [raw, ""])
+     } else if cwd.starts_with('/') {
+-        return posix_key("", &format!("{cwd}/{raw}"));
++        ("", [cwd, raw])
+     } else {
+         return None;
+     };
+-    let head = if raw.starts_with('~') { raw.split('/').next().unwrap_or("~") } else { root };
+-    let parts: Vec<&str> = rest.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+-    Some(format!("{head}/{}", parts.join("/")))
++    Some(Spelled { head, windows: false, texts })
+ }
+ 
+ /// Windows: `\` and `/` both separate; a drive's absolute path or a UNC
+ /// one, or a relative path joined to such a cwd. A drive-relative `C:x`,
+ /// a rooted `\x` and a verbatim `\\?\` path are unsure.
+-fn win_key(cwd: &str, raw: &str) -> Option<String> {
++fn win_key<'a>(cwd: &'a str, raw: &'a str) -> Option<Spelled<'a>> {
+     let sep = |c: char| c == '\\' || c == '/';
+     let abs = |p: &str| (drive(p) && p[2..].starts_with(sep)) || (p.starts_with(sep) && p[1..].starts_with(sep));
+     if raw.starts_with(r"\\?\") || cwd.starts_with(r"\\?\") {
+         return None;
+     }
+-    let path = if abs(raw) {
+-        raw.to_string()
++    // The path: its own, or the cwd's then its own.
++    let (path, more) = if abs(raw) {
++        (raw, "")
+     } else if drive(raw) || raw.starts_with(sep) || !abs(cwd) {
+         return None;
+     } else {
+-        format!("{cwd}\\{raw}")
++        (cwd, raw)
+     };
+-    let (head, rest) = if drive(&path) { (path[..2].to_string(), &path[2..]) } else { (r"\".to_string(), &path[1..]) };
+-    let parts: Vec<&str> = rest.split(sep).filter(|c| !c.is_empty() && *c != ".").collect();
+-    Some(format!("{head}\\{}", parts.join("\\")))
++    let (head, rest) = if drive(path) { path.split_at(2) } else { (r"\", &path[1..]) };
++    Some(Spelled { head, windows: true, texts: [rest, more] })
+ }
+ 
+ // ── the ledger ────────────────────────────────────────────────────────
+@@ -1063,8 +1128,10 @@ pub(crate) struct Version {
+     pub(crate) confirmed: Option<Arc<str>>,
+     /// It can seed a replay (a complete write or projection, kept).
+     pub(crate) seeds: bool,
+-    /// A projection: the lines its edit changed (from the edit: no diff).
+-    pub(crate) edit: Option<Hunk>,
++    /// A projection: the lines its edit changed (from the edit: no diff),
++    /// and the text it changed them in (its seed's then: history may
++    /// correct a seed's calls since, Shady #180 R180-04b).
++    pub(crate) edit: Option<(Whole, Hunk)>,
+ }
+ 
+ impl Version {
+@@ -1675,7 +1742,7 @@ impl Files {
+                 (h, region)
+             }
+         };
+-        v.edit = region;
++        v.edit = seed.whole().zip(region);
+         match held {
+             Held::Kept(id) => {
+                 (v.content, v.len, v.seeds) = (Content::Kept(id), bytes(store, id), true);

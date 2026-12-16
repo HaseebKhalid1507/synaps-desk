@@ -1,0 +1,82 @@
+# TEMPORARY, side branch only (never the PR): open files P1c's GPUI-free
+# modules (`mutants-harness/`: diff, changes, and the changed lines of
+# wirefiles, viewcache, openfiles) tested, then cargo-mutants over the PR's diff
+# of them, sharded; and the client's one new function.
+# The GPUI files' mutants: p1c-mutants-gui.yml (one instrumented build).
+name: P1c mutants (temporary)
+on:
+  push:
+    branches: ["mutants/**"]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Harness tests, measured lines shown
+        working-directory: mutants-harness
+        run: |
+          set -o pipefail
+          cargo test --lib --locked -- --nocapture 2>&1 | tee ../harness.log
+          grep -E "^[A-Z-]{3,}( |:)" ../harness.log >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Clippy (harness)
+        working-directory: mutants-harness
+        run: cargo clippy --all-targets --locked -- -D warnings -A dead_code
+
+  mutants-desk:
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Mutants (the PR's diff of the harness's files), shard ${{ matrix.shard }} of 8
+        working-directory: mutants-harness
+        run: |
+          # 0: all caught, 2: some missed, 3: some timed out; anything else is a failure.
+          rc=0; cargo mutants --in-place --no-shuffle --in-diff in-diff.patch \
+            --shard ${{ matrix.shard }}/8 --timeout 120 -- --lib || rc=$?
+          echo "cargo-mutants exit $rc"; case $rc in 0|2|3) ;; *) exit $rc ;; esac
+          for f in caught missed timeout unviable; do echo "$f $(wc -l < mutants.out/$f.txt)"; done | tee -a "$GITHUB_STEP_SUMMARY"
+          sed 's/^/MISSED /' mutants.out/missed.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-desk-${{ matrix.shard }}
+          path: mutants-harness/mutants.out/*.txt
+
+  mutants-client:
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Mutants (the PR's diff of synaps-client)
+        run: |
+          # Its lib tests and tests/files.rs (the capture contract's).
+          rc=0; cargo mutants --in-place --no-shuffle -p synaps-client --in-diff mutants-harness/client-in-diff.patch \
+            --timeout 120 -- --lib --test files || rc=$?
+          echo "cargo-mutants exit $rc"; case $rc in 0|2|3) ;; *) exit $rc ;; esac
+          for f in caught missed timeout unviable; do echo "$f $(wc -l < mutants.out/$f.txt)"; done | tee -a "$GITHUB_STEP_SUMMARY"
+          sed 's/^/MISSED /' mutants.out/missed.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-client
+          path: mutants.out/*.txt

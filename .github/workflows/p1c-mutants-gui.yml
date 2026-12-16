@@ -1,0 +1,103 @@
+# TEMPORARY, side branch only (never the PR): open files P1c's GPUI files'
+# mutants (filechanges.rs, and P1c's lines of fileview.rs and chrome.rs).
+# One instrumented build: each mutant's body behind SYNAPS_MUTANT=<its
+# index> (mutants-gui/instrument.py), the unviable dropped until it
+# compiles, its tests archived (nextest); then each mutant on in turn
+# against the open-files UI tests, sharded (mutants-gui/mutci.py).
+name: P1c GUI mutants (temporary)
+on:
+  push:
+    branches: ["mutants/**"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.152
+      - name: The mutants (the PR's diff of the GUI files)
+        run: |
+          cargo mutants --list --json --in-diff mutants-gui/gui-in-diff.patch -p synaps-desktop > mutants-gui/mutants.json
+          python3 -c "import json; m=json.load(open('mutants-gui/mutants.json')); print(len(m), 'mutants')" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Instrument; drop the unviable until it compiles
+        env:
+          MUTW: .
+          CARGO_TERM_COLOR: never
+        run: |
+          skip=""
+          for it in 1 2 3 4 5 6 7 8; do
+            git checkout -q -- crates && rm -f crates/synaps-desktop/src/mutant.rs
+            python3 mutants-gui/instrument.py mutants-gui/mutants.json filechanges.rs,fileview.rs,chrome.rs "$skip"
+            rc=0; cargo check -p synaps-desktop --tests --locked --message-format short > check.log 2>&1 || rc=$?
+            n=$(grep -c ": error" check.log || true); echo "iter $it errors $n rc $rc"
+            if [ "$rc" = 0 ]; then break; fi
+            new=$(python3 mutants-gui/unviable.py check.log)
+            if [ -z "$new" ]; then tail -40 check.log; exit 1; fi
+            skip="${skip:+$skip,}$new"
+          done
+          [ "$rc" = 0 ] || exit 1
+          echo "$skip" > mutants-gui/skip.txt
+          echo "unviable: $(echo "$skip" | tr ',' '\n' | grep -c . || true)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build the tests, archived
+        run: |
+          mkdir run
+          cargo nextest archive -p synaps-desktop --locked --archive-file run/tests.tar.zst
+          cp "${CARGO_HOME:-$HOME/.cargo}"/bin/cargo-nextest* run/
+          cp mutants-gui/mutants.json mutants-gui/skip.txt run/
+          ls -l run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-run
+          path: run/
+          retention-days: 2
+          compression-level: 0
+
+  run:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: gui-run
+          path: ${{ runner.temp }}/run
+      - name: Mutants, shard ${{ matrix.shard }} of 10
+        env:
+          FILTER: "test(/fileview_ui_tests::|filechanges_ui_tests::/)"
+          LIMIT: "900"
+        run: |
+          set -o pipefail
+          run="$RUNNER_TEMP/run"; chmod +x "$run"/cargo-nextest*
+          cp "$run/skip.txt" skip.txt
+          python3 mutants-gui/mutci.py "$run/cargo-nextest" "$run/tests.tar.zst" "$run/mutants.json" ${{ matrix.shard }} 10 | tee result.txt
+          grep -E "^(SUMMARY|SURVIVOR)" result.txt >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-result-${{ matrix.shard }}
+          path: result.txt
