@@ -542,3 +542,147 @@ fn a_rendered_views_state_is_never_above_its_estimate(cx: &mut TestAppContext) {
     assert!(views >= 20, "measured on {views} views");
     assert!(worst > 0.5, "an estimate twice what is held: {worst}");
 }
+
+// ── Shady round 1 (R179-01, R179-02, the two mutants) ───────────────────
+
+/// The session writes `text` to `name` and nothing draws (a display frame
+/// comes later): its path.
+fn heard(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str, id: &str, text: &str) -> String {
+    let raw = format!("{CWD}/{name}");
+    view.update(cx, |v, _| {
+        let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
+        let of = &mut v.model.open_files;
+        let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": id, "input": {"path": raw, "content": text}});
+        of.event(SID, &ev(call), "2026-12-12T14:30:00Z");
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:30:01Z");
+    });
+    raw
+}
+
+/// R179-01: a view let go while the kit may be parsing it (switched to
+/// Source) keeps the job's turn and its scratch, and the view that owns
+/// the parse, until that parse lands: no other job starts meanwhile, in
+/// any number of frames. Then both are given back, the view goes, and the
+/// next job (its Source's highlighting) runs.
+#[gpui_kit::test]
+fn a_parse_let_go_holds_its_turn_until_it_lands(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/drain.md", "d1", GUIDE);
+    let tab = until(cx, &view, &raw, "parsing");
+    let owner = view.read_with(cx, |v, _| v.md_view(tab)).expect("its view").downgrade();
+    let (held, started, state) =
+        view.read_with(cx, |v, _| (v.model.open_files.wire.work.held(), v.file_views.started, v.model.open_files.views.held()));
+    assert!(held > 0);
+    crate::wakes::start();
+    view.update(cx, |v, cx| {
+        v.file_mode(tab, FileMode::Source);
+        cx.notify();
+    });
+    for _ in 0..3 {
+        frame(cx, w, &view);
+        let (busy, now, s) = view.read_with(cx, |v, _| (v.files_busy(), v.model.open_files.wire.work.held(), v.file_views.started));
+        assert!(busy && now >= held, "its turn and its scratch held while its parse may run: {busy} {now} of {held}");
+        assert_eq!(s, started, "no other job started meanwhile");
+        assert!(owner.upgrade().is_some(), "the view that owns its parse kept");
+        assert!(view.read_with(cx, |v, _| v.model.open_files.views.held()) >= state, "and its view's state charged");
+    }
+    done(cx, w, &view);
+    let notes = crate::wakes::take();
+    let len = GUIDE.len();
+    assert!(notes.iter().any(|n| n == &format!("markdown file view {tab} let go, its parse of {len} bytes landed")), "{notes:?}");
+    let (busy, now, s) = view.read_with(cx, |v, _| (v.files_busy(), v.model.open_files.wire.work.held(), v.file_views.started));
+    assert_eq!((busy, now), (false, 0), "given back once it landed");
+    assert!(s > started, "then its Source's highlighting ran");
+    assert!(owner.upgrade().is_none(), "the view gone");
+    // Closed while it parses: the same.
+    view.update(cx, |v, cx| {
+        v.file_mode(tab, FileMode::Rendered);
+        cx.notify();
+    });
+    for _ in 0..400 {
+        if view.read_with(cx, |v, _| v.md_state(tab)) == Some("parsing") || !cx.executor().tick() {
+            break;
+        }
+    }
+    assert_eq!(view.read_with(cx, |v, _| v.md_state(tab)), Some("parsing"));
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.id == tab).expect("its tab");
+        v.model.tabs.close(ix);
+        cx.notify();
+    });
+    frame(cx, w, &view);
+    assert!(view.read_with(cx, |v, _| v.files_busy() && v.model.open_files.wire.work.held() > 0), "closed: held until it lands");
+    done(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| (v.files_busy(), v.model.open_files.wire.work.held())), (false, 0));
+}
+
+/// R179-02: a new version heard while the last one's view parses, and one
+/// frame drawn: the new one is rendered with no frame asked for again (its
+/// parse landing gives the turn back and draws), the queue drained.
+#[gpui_kit::test]
+fn a_new_version_while_one_parses_renders_with_no_frame_asked(cx: &mut TestAppContext) {
+    let (_w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/next.md", "n1", GUIDE);
+    let tab = until(cx, &view, &raw, "parsing");
+    let next = "# Next\n\nThe *new* one.\n";
+    // Its update ends with the window drawn once.
+    wrote(cx, &view, "docs/next.md", "n2", next);
+    cx.run_until_parked();
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(next), "{:?}", view.read_with(cx, |v, _| v.md_state(tab)));
+    let (busy, held, queued) =
+        view.read_with(cx, |v, _| (v.files_busy(), v.model.open_files.wire.work.held(), v.model.open_files.wire.work.queued()));
+    assert_eq!((busy, held, queued), (false, 0, 0));
+}
+
+/// R179-02 and `md_body`'s Planned guard: a version heard after the last
+/// one's plan was made and before it lands, no frame between (a display
+/// frame comes after both): the frame its landing draws makes no view of
+/// the old plan for the new version, gives the turn back and renders the
+/// new one, with no frame asked for again.
+#[gpui_kit::test]
+fn a_new_version_before_its_planned_view_is_made_is_rendered(cx: &mut TestAppContext) {
+    let (_w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/plan.md", "p1", GUIDE);
+    let tab = until(cx, &view, &raw, "planning");
+    let next = "# Planned\n\nAgain, *anew*.\n";
+    heard(cx, &view, "docs/plan.md", "p2", next);
+    crate::wakes::start();
+    cx.run_until_parked();
+    let notes = crate::wakes::take();
+    assert!(
+        !notes.iter().any(|n| n.starts_with(&format!("markdown file view {tab} handed {} bytes", GUIDE.len()))),
+        "no view of the old plan: {notes:?}"
+    );
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(next), "{:?}", view.read_with(cx, |v, _| v.md_state(tab)));
+    let (busy, held) = view.read_with(cx, |v, _| (v.files_busy(), v.model.open_files.wire.work.held()));
+    assert_eq!((busy, held), (false, 0));
+}
+
+/// `md_frame`: a view evicted off screen (its source kept, its tab open)
+/// is let go, not said to have no room: shown again, it's made again.
+#[gpui_kit::test]
+fn an_evicted_view_off_screen_is_made_again_when_shown(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/evict.md", "e1", GUIDE);
+    let rs = wrote(cx, &view, "src/evict.rs", "e2", "fn evict() {}\n");
+    let tab = show(cx, w, &view, &raw, false);
+    done(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.md_state(tab)), Some("ready"));
+    show(cx, w, &view, &rs, true);
+    done(cx, w, &view);
+    // Its view evicted (as room is made, least recently used first).
+    view.update(cx, |v, cx| {
+        v.model.open_files.views.retain(|_| false);
+        cx.notify();
+    });
+    frame(cx, w, &view);
+    assert_eq!(view.read_with(cx, |v, _| v.md_state(tab)), None, "let go, not no room");
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.id == tab).expect("its tab");
+        v.model.tabs.focus(ix);
+        cx.notify();
+    });
+    done(cx, w, &view);
+    assert_eq!(words(cx, &view).0, FileMode::Rendered);
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(GUIDE), "made again");
+}

@@ -24,7 +24,7 @@ fn prepared(text: &str, l: &Layout) -> Prepared {
 
 /// What the cache charges is what its views hold.
 fn books(c: &ViewCache) {
-    assert_eq!(c.held(), c.keys().iter().map(|k| c.bytes_of(*k).unwrap()).sum::<usize>());
+    assert_eq!(c.held(), c.keys().iter().map(|k| c.bytes_of(*k).unwrap()).sum::<usize>() + c.pinned());
     assert!(c.held() <= c.cap);
 }
 
@@ -515,5 +515,44 @@ fn room_is_made_from_rendered_views_before_highlighting() {
     assert!(!c.render(key(2), 8, 1 << 30));
     assert_eq!(c.refused, refused + 1);
     assert!(!c.rendered(key(2), 8));
+    books(&c);
+}
+
+/// A rendered view let go while its parse may run (R179-01) is pinned: its
+/// charge kept, held apart from its version's entry (never evicted, never
+/// let go with its tab) until the parse lands and it's unpinned.
+#[test]
+fn a_view_let_go_while_it_parses_stays_charged_until_unpinned() {
+    let text = rust(60);
+    let l = Layout::whole(&text);
+    let mut c = ViewCache::with_cap(1 << 20);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    let lay = c.bytes_of(key(1)).unwrap();
+    assert!(c.render(key(1), 7, 3000));
+    let held = c.held();
+    let pin = c.pin(key(1), 7);
+    assert_eq!((pin, c.held(), c.bytes_of(key(1))), (3000, held, Some(lay)), "moved, not freed");
+    assert!(!c.rendered(key(1), 7));
+    books(&c);
+    // Its tab closed, its version evicted: still charged.
+    c.keep_tabs(|_| false);
+    assert_eq!(c.retain(|_| false), 1);
+    assert_eq!(c.held(), 3000);
+    books(&c);
+    // A view not rendered pins nothing.
+    assert_eq!(c.pin(key(2), 7), 0);
+    c.unpin(pin);
+    assert_eq!(c.held(), 0);
+    books(&c);
+    // Room is never made from it: a view that needs it is refused.
+    let mut c = ViewCache::with_cap(lay + 3000);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.render(key(1), 7, 3000));
+    let pin = c.pin(key(1), 7);
+    assert!(c.layout(key(2), l.bytes(), || l.clone()).is_some(), "room from the view, not the pin");
+    assert!(c.bytes_of(key(1)).is_none() && c.held() == lay + 3000);
+    c.set_shown(HashSet::from([key(2), key(3)]));
+    assert!(c.layout(key(3), l.bytes(), || l.clone()).is_none(), "{} held", c.held());
+    c.unpin(pin);
     books(&c);
 }

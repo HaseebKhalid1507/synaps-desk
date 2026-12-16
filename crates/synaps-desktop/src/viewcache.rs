@@ -446,6 +446,20 @@ impl ViewCache {
         true
     }
 
+    /// Red-first stub (R179-01).
+    pub(crate) fn pin(&mut self, _key: ViewKey, _tab: u64) -> usize {
+        0
+    }
+
+    /// Red-first stub (R179-01).
+    pub(crate) fn unpin(&mut self, _bytes: usize) {}
+
+    /// Red-first stub (R179-01).
+    #[cfg(test)]
+    pub(crate) fn pinned(&self) -> usize {
+        0
+    }
+
     /// Views whose source is gone (`keep` says no) let go: how many.
     pub(crate) fn retain(&mut self, keep: impl Fn(&ViewKey) -> bool) -> usize {
         let gone: Vec<ViewKey> = self.entries.keys().filter(|k| !keep(k)).copied().collect();
