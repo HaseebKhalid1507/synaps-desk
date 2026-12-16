@@ -69,10 +69,6 @@ pub(crate) struct Span {
 /// A doubtful span is left as it is, never made a link.
 pub(crate) fn spans(text: &str) -> Vec<Span> {
     let mut out = Vec::new();
-    // Red: none found yet.
-    if !text.is_empty() {
-        return out;
-    }
     if text.len() > TEXT_MAX {
         return out;
     }

@@ -959,8 +959,17 @@ impl Link {
         if url.starts_with('#') {
             return Link::Nothing;
         }
+        if let Some(rest) = url.strip_prefix(crate::filelinks::SCHEME) {
+            return crate::filelinks::decode(rest).filter(|p| !p.is_empty()).map_or_else(|| Link::Refused(url.to_string()), Link::File);
+        }
         match url::Url::parse(url) {
             Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()) => Link::Open(u.to_string()),
+            // A drive (`C:\x`, `c:/x`) is a path's, not a scheme.
+            Ok(u) if u.scheme().len() == 1 => Link::File(url.to_string()),
+            // No scheme: a relative link or a path, its escapes read.
+            Err(url::ParseError::RelativeUrlWithoutBase) if !url.is_empty() => {
+                Link::File(crate::filelinks::decode(url).unwrap_or_else(|| url.to_string()))
+            }
             _ => Link::Refused(url.to_string()),
         }
     }

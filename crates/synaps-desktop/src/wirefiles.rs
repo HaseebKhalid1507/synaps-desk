@@ -1972,19 +1972,15 @@ impl Wire {
     /// Every index's path keys with their newest sightings ([`Sighting`]).
     pub(crate) fn sightings(&self) -> Vec<Sighting> {
         let mut out = Vec::new();
-        // Red: none listed yet.
-        if !out.is_empty() {
-            for f in self.files.values() {
-                f.sightings(&self.store, &mut out);
-            }
+        for f in self.files.values() {
+            f.sightings(&self.store, &mut out);
         }
         out
     }
 
     /// Whether `key` is a path of `lineage`'s index, if it's here.
     pub(crate) fn has(&self, lineage: &Lineage, key: &PathKey) -> bool {
-        // Red: no key yet.
-        self.files.get(&lineage.session_key()).is_some_and(|f| f.lineage == *lineage && f.has(key) && key.as_str().is_empty())
+        self.files.get(&lineage.session_key()).is_some_and(|f| f.lineage == *lineage && f.has(key))
     }
 
     /// History messages `lineage`'s index has folded, if it's here.

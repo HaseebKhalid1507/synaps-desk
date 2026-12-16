@@ -1290,8 +1290,7 @@ impl AppView {
     /// newest sighting first, made only when the wire changed
     /// ([`crate::openfiles::OpenFiles::goto_files`]).
     fn files_entries(&self, now: i64) -> Vec<Entry> {
-        // Red: none listed yet.
-        let rows: std::sync::Arc<[crate::wirefiles::Sighting]> = Vec::new().into();
+        let rows = self.model.open_files.goto_files();
         let mut out = Vec::with_capacity(rows.len());
         for (i, s) in rows.iter().enumerate() {
             let path = s.key.as_str().strip_prefix('?').unwrap_or(s.key.as_str());
