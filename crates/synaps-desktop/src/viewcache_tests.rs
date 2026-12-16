@@ -556,3 +556,27 @@ fn a_view_let_go_while_it_parses_stays_charged_until_unpinned() {
     c.unpin(pin);
     books(&c);
 }
+
+/// A pinned charge goes back on its entry as its parse lands, evictable
+/// as any rendered view's again; its entry gone meanwhile, it is given
+/// back (R179-R2-01).
+#[test]
+fn a_pinned_charge_goes_back_on_its_entry_or_is_given_back() {
+    let text = rust(60);
+    let l = Layout::whole(&text);
+    let mut c = ViewCache::with_cap(1 << 20);
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    let lay = c.bytes_of(key(1)).unwrap();
+    assert!(c.render(key(1), 7, 3000));
+    let pin = c.pin(key(1), 7);
+    assert!(c.unpin_into(key(1), 7, pin));
+    assert!(c.rendered(key(1), 7));
+    assert_eq!((c.pinned(), c.bytes_of(key(1)), c.held()), (0, Some(lay + 3000), lay + 3000));
+    books(&c);
+    // Its entry gone meanwhile: given back.
+    let pin = c.pin(key(1), 7);
+    assert_eq!(c.retain(|_| false), 1);
+    assert!(!c.unpin_into(key(1), 7, pin));
+    assert_eq!((c.held(), c.pinned()), (0, 0));
+    books(&c);
+}

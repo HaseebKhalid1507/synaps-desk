@@ -18,9 +18,10 @@
 //!   it ([`ViewCache::render`], [`crate::filemd`]) is charged to its
 //!   version's entry, by tab, as its tones are; room is made for it as for
 //!   any view, and a view on screen gives up its rendered views first
-//!   (Rendered → Source), then its highlighting. One let go while the kit
-//!   may still be parsing it is pinned: charged apart, never evicted,
-//!   until the parse lands ([`ViewCache::pin`]).
+//!   (Rendered → Source), then its highlighting. One whose view is yet to
+//!   be made or parsed is pinned from its plan's landing: charged apart,
+//!   never evicted nor let go with its tab, until its parse lands
+//!   ([`ViewCache::pin`], [`ViewCache::unpin_into`]).
 //! - **Tones by tab:** each file tab showing a view has a window of its
 //!   own ([`ViewCache::store_tones`]), so panes far apart in one version
 //!   each keep theirs and settle (Shady #178 R178-02); a closed tab's goes
@@ -450,16 +451,35 @@ impl ViewCache {
         true
     }
 
-    /// `key`'s rendered view in tab `tab`, let go while the kit may still
-    /// be parsing it ([`crate::filemd`]): its charge moved off its entry and
-    /// held apart (never evicted, never let go with its tab) until
-    /// [`ViewCache::unpin`]. The bytes pinned (none if it wasn't rendered).
+    /// `key`'s rendered view in tab `tab`, planned and yet to be made or
+    /// parsed ([`crate::filemd`]): its charge moved off its entry and held
+    /// apart (never evicted, never let go with its tab) until
+    /// [`ViewCache::unpin_into`] or [`ViewCache::unpin`]. The bytes pinned
+    /// (none if it wasn't rendered).
     pub(crate) fn pin(&mut self, key: ViewKey, tab: u64) -> usize {
         let Some(e) = self.entries.get_mut(&key) else { return 0 };
         let Some(b) = e.rendered.remove(&tab) else { return 0 };
         e.bytes -= b;
         self.pinned += b;
         b
+    }
+
+    /// `bytes` pinned for `key`'s rendered view in tab `tab`
+    /// ([`ViewCache::pin`]) charged to its entry again, evictable as any
+    /// rendered view's: its parse landed. Its entry gone meanwhile, given
+    /// back (`false`).
+    pub(crate) fn unpin_into(&mut self, key: ViewKey, tab: u64, bytes: usize) -> bool {
+        let Some(e) = self.entries.get_mut(&key) else {
+            self.unpin(bytes);
+            return false;
+        };
+        self.pinned -= bytes;
+        e.bytes += bytes;
+        // None other for its tab: rendered again only by its tab's next
+        // job, which waits for this one.
+        let old = e.rendered.insert(tab, bytes);
+        debug_assert!(old.is_none());
+        true
     }
 
     /// `bytes` pinned ([`ViewCache::pin`]) given back: its parse landed.

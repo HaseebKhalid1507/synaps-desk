@@ -243,9 +243,14 @@ enum TabMd {
     },
     /// Planned, its view's state reserved: the source to hand its view,
     /// made in the next frame that draws the tab (a layout needs one).
+    /// From here until its parse lands its view state's charge is pinned
+    /// (`pinned` bytes, [`ViewCache::pin`]): no close, eviction or room
+    /// made for another view can spend it while the job may still make or
+    /// parse the view (R179-R2-01).
     Planned {
         source: SourceId,
         text: String,
+        pinned: usize,
     },
     /// Handed its source (`len` bytes); its parse pending.
     Parsing {
@@ -253,6 +258,7 @@ enum TabMd {
         view: Entity<TextViewState>,
         _redraw: Subscription,
         len: usize,
+        pinned: usize,
     },
     Ready {
         source: SourceId,
@@ -398,8 +404,8 @@ impl AppView {
                 return None;
             }
             Some(TabMd::Planned { source, .. }) if *source == key.source => {
-                if let Some(TabMd::Planned { text, .. }) = self.file_views.md.tabs.remove(&tab) {
-                    self.md_make(tab, key.source, text, window, cx);
+                if let Some(TabMd::Planned { text, pinned, .. }) = self.file_views.md.tabs.remove(&tab) {
+                    self.md_make(tab, key.source, text, pinned, window, cx);
                 }
                 return None;
             }
@@ -524,9 +530,11 @@ impl AppView {
                 self.md_release(tab, cx);
             }
             Made::Render { source, nodes } => {
-                if self.model.open_files.views.render(key, tab, view_bytes(source.len(), nodes)) {
+                let views = &mut self.model.open_files.views;
+                if views.render(key, tab, view_bytes(source.len(), nodes)) {
+                    let pinned = views.pin(key, tab);
                     let md = &mut self.file_views.md;
-                    md.tabs.insert(tab, TabMd::Planned { source: key.source, text: source });
+                    md.tabs.insert(tab, TabMd::Planned { source: key.source, text: source, pinned });
                     if let Some(r) = md.running.as_mut().filter(|r| r.tab == tab) {
                         r.phase = Phase::Planned;
                     }
@@ -543,7 +551,7 @@ impl AppView {
     /// once, as a root of its own (that installs the desk's extensions:
     /// raw HTML off), then handed `text` as an append, which the kit
     /// parses on its executor.
-    fn md_make(&mut self, tab: u64, source: SourceId, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn md_make(&mut self, tab: u64, source: SourceId, text: String, pinned: usize, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(test)]
         let at = std::time::Instant::now();
         let view = cx.new(|cx| TextViewState::markdown("", cx));
@@ -562,7 +570,7 @@ impl AppView {
             crate::wakes::note(|| format!("markdown file view {tab} made in {:.1} ms", at.elapsed().as_secs_f64() * 1e3));
         }
         let md = &mut self.file_views.md;
-        md.tabs.insert(tab, TabMd::Parsing { source, view, _redraw: redraw, len });
+        md.tabs.insert(tab, TabMd::Parsing { source, view, _redraw: redraw, len, pinned });
         if let Some(r) = md.running.as_mut().filter(|r| r.tab == tab) {
             r.phase = Phase::Parse;
         }
@@ -590,9 +598,14 @@ impl AppView {
         cx.notify();
     }
 
+    /// Tab `tab`'s parse landed: its view state's charge on its entry
+    /// again, evictable as any rendered view's; its entry gone meanwhile
+    /// (evicted off screen), the view goes too (made again when shown).
     fn md_ready(&mut self, tab: u64, cx: &mut Context<Self>) {
         let md = &mut self.file_views.md;
-        if let Some(TabMd::Parsing { source, view, _redraw, .. }) = md.tabs.remove(&tab) {
+        if let Some(TabMd::Parsing { source, view, _redraw, pinned, .. }) = md.tabs.remove(&tab)
+            && self.model.open_files.views.unpin_into(ViewKey { source, raw: false }, tab, pinned)
+        {
             md.tabs.insert(tab, TabMd::Ready { source, view, _redraw });
         }
         self.md_release(tab, cx);
@@ -610,20 +623,23 @@ impl AppView {
     }
 
     /// Tab `tab`'s rendered view let go. A plan running for it keeps its
-    /// turn until it lands (on nothing); so does a view parsing, kept and
-    /// its view state pinned ([`Draining`]); a view not made gives it back
-    /// in the frame, or at once ([`AppView::md_lost`]).
+    /// turn until it lands (on nothing); so does a view parsing, kept, its
+    /// view state's charge still pinned ([`Draining`]); a view not made
+    /// gives its charge back now and its turn in the frame, or at once
+    /// ([`AppView::md_lost`]).
     pub(crate) fn md_drop(&mut self, tab: u64) {
         let md = &mut self.file_views.md;
         let Some(t) = md.tabs.remove(&tab) else { return };
         let key = ViewKey { source: t.source(), raw: false };
         let views = &mut self.model.open_files.views;
-        match (t, md.running.as_mut().filter(|r| r.tab == tab && r.phase == Phase::Parse)) {
-            (TabMd::Parsing { view, _redraw, len, .. }, Some(r)) => {
-                r.phase = Phase::Drain;
-                let pinned = views.pin(key, tab);
+        match t {
+            TabMd::Parsing { view, _redraw, len, pinned, .. } => {
+                if let Some(r) = md.running.as_mut().filter(|r| r.tab == tab) {
+                    r.phase = Phase::Drain;
+                }
                 md.draining = Some(Draining { tab, view, _redraw, len, pinned });
             }
+            TabMd::Planned { pinned, .. } => views.unpin(pinned),
             _ => views.unrender(key, tab),
         }
     }
@@ -659,7 +675,7 @@ impl AppView {
             let unmade = matches!(t, TabMd::Planned { .. }) && shown != Some(true);
             if shown.is_none() || unmade || !store.contains(key.source) || drawn && views.held_layout(key).is_none() {
                 gone.push(*tab);
-            } else if drawn && !views.rendered(key, *tab) {
+            } else if matches!(t, TabMd::Ready { .. }) && !views.rendered(key, *tab) {
                 short.push((*tab, key.source));
             }
         }

@@ -468,6 +468,8 @@ fn a_planned_view_off_screen_gives_its_turn_back(cx: &mut TestAppContext) {
     done(cx, w, &view);
     let (state, busy, held) = view.read_with(cx, |v, _| (v.md_state(tab), v.files_busy(), v.model.open_files.wire.work.held()));
     assert_eq!((state, busy, held), (None, false, 0), "let go, its turn given back");
+    let views = view.read_with(cx, |v, _| (v.model.open_files.views.pinned(), v.model.open_files.views.balanced()));
+    assert_eq!(views, (0, true), "its view state's charge given back");
     view.update(cx, |v, cx| {
         let ix = v.model.tabs.iter().position(|t| t.id == tab).expect("its tab");
         v.model.tabs.focus(ix);
@@ -659,6 +661,8 @@ fn a_new_version_before_its_planned_view_is_made_is_rendered(cx: &mut TestAppCon
     assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(next), "{:?}", view.read_with(cx, |v, _| v.md_state(tab)));
     let (busy, held) = view.read_with(cx, |v, _| (v.files_busy(), v.model.open_files.wire.work.held()));
     assert_eq!((busy, held), (false, 0));
+    let views = view.read_with(cx, |v, _| (v.model.open_files.views.pinned(), v.model.open_files.views.balanced()));
+    assert_eq!(views, (0, true), "the old plan's charge given back, the new one's on its entry");
 }
 
 /// `md_frame`: a view evicted off screen (its source kept, its tab open)
