@@ -168,26 +168,42 @@ Rotation is now serialized in `TokenStore`.\n\n\
 ```rust\npub async fn rotate(&self, id: SessionId) -> Result<Token> {\n    let _turn = self.rotation.lock().await;\n    self.inner.lock().await.rotate(id).await\n}\n```\n\n\
 > Keep the public API unchanged.\n";
 
-/// A 1 MiB Markdown file opened Rendered (P1d): the click's frame (it
-/// draws a line, its plan's job started), the plan off the UI thread, its
-/// landing on it (the view made, laid out once, handed its source), the
-/// kit's parse off it, the first rendered frame (drawn and rendered by the
-/// GPU); each run's times, cold and warm. The file is prose under the
-/// render policy's node cap (a denser 1 MiB file is refused: Source).
+/// A 1 MiB Markdown file opened (P1d): at the window's budgets, its
+/// Source. Then the longest prose of its sections that renders (what its
+/// parse would hold under what a parse may, `md_tree::PARSE_SCRATCH_MAX`
+/// since #181) opened Rendered: the click's frame (it draws a line, its
+/// plan's job started), the plan off the UI thread, its landing on it (the
+/// view made, laid out once, handed its source), the kit's parse off it,
+/// the first rendered frame (drawn and rendered by the GPU); each run's
+/// times, cold and warm.
 #[test]
 fn file_md_open() {
     let mut cx = app();
     let (w, view) = open(&mut cx);
+    let section = |i: usize| {
+        format!(
+            "## Section {i}\n\nThe relay keeps one token per session and rotates it before it expires; a refresh that races another waits its turn, as section {i} says. \
+             The words go on for a while so that each paragraph is a few hundred bytes long, as prose in a document is, with **one** span in it.\n\n"
+        )
+    };
     let mut text = String::new();
     let mut i = 0;
     while text.len() < (1 << 20) - 512 {
-        text.push_str(&format!(
-            "## Section {i}\n\nThe relay keeps one token per session and rotates it before it expires; a refresh that races another waits its turn, as section {i} says. \
-             The words go on for a while so that each paragraph is a few hundred bytes long, as prose in a document is, with **one** span in it.\n\n"
-        ));
+        text.push_str(&section(i));
         i += 1;
     }
-    let nodes = match (crate::filemd::Assess { text: text.clone().into(), lines: None, safe: false }).run() {
+    let assess = |t: &str| (crate::filemd::Assess { text: t.into(), lines: None, safe: false }).run();
+    let (mut lo, mut hi) = (1, i);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if matches!(assess(&(0..mid).map(section).collect::<String>()), crate::filemd::Assessed::Plan { .. }) {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    let long: String = (0..lo).map(section).collect();
+    let nodes = match assess(&long) {
         crate::filemd::Assessed::Plan { doc, scratch, .. } => match (crate::filemd::Job { doc }).run() {
             crate::filemd::Made::Render { nodes, .. } => (nodes, scratch),
             crate::filemd::Made::Refused(why) => panic!("refused: {why:?}"),
@@ -198,7 +214,7 @@ fn file_md_open() {
     // with the window's budgets a 1 MiB file is shown as Source, saying so.
     // Timed: the click to its Source drawn.
     let (nodes, scratch) = nodes;
-    let need = (scratch, crate::filemd::view_bytes(text.len(), nodes));
+    let need = (scratch, crate::filemd::view_bytes(long.len(), nodes));
     let raw = wrote(&mut cx, &view, "docs/big.md", "big", &text);
     let t = std::time::Instant::now();
     view.update(&mut cx, |v, cx| {
@@ -240,7 +256,7 @@ fn file_md_open() {
     });
     let mut runs = Vec::new();
     for (k, run) in ["cold", "warm"].into_iter().enumerate() {
-        let raw = wrote(&mut cx, &view, &format!("docs/big{k}.md"), &format!("big{k}"), &text);
+        let raw = wrote(&mut cx, &view, &format!("docs/big{k}.md"), &format!("big{k}"), &long);
         crate::wakes::start();
         let t = std::time::Instant::now();
         let tab = view.update(&mut cx, |v, cx| {
@@ -254,7 +270,7 @@ fn file_md_open() {
         for _ in 0..2000 {
             cx.run_until_parked();
             let _ = cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx));
-            let done = cx.update(|cx| view.read(cx).md_view(tab).is_some_and(|m| m.read(cx).rendered_text().source().len() == text.len()));
+            let done = cx.update(|cx| view.read(cx).md_view(tab).is_some_and(|m| m.read(cx).rendered_text().source().len() == long.len()));
             if done && !cx.update(|cx| view.read(cx).files_busy()) {
                 parsed = Some(t.elapsed());
                 break;
@@ -281,8 +297,9 @@ fn file_md_open() {
     }
     let mode = if cfg!(debug_assertions) { "debug" } else { "release" };
     eprintln!(
-        "MD-OPEN {mode} 1 MiB Markdown ({} bytes, {nodes} nodes; its plan reserves {} B of work, its view {} B of view state):\n  {budgets}\n  with room for it:\n  {}",
+        "MD-OPEN {mode} 1 MiB Markdown ({} bytes):\n  {budgets}\n  the longest of its prose that renders ({} bytes, {nodes} nodes; its plan reserves {} B of work, its view {} B of view state), with room for it:\n  {}",
         text.len(),
+        long.len(),
         need.0,
         need.1,
         runs.join("\n  ")

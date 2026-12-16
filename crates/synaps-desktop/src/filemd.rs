@@ -18,8 +18,12 @@
 //!   parses in the frame).
 //! - **One job at a time** with the file tabs' highlighting
 //!   ([`crate::fileview`]): a tab's job holds its turn and its scratch
-//!   ([`scratch`], the window's work budget) from its plan until its
-//!   view's parse lands. A late one (the tab closed, switched to Source,
+//!   (the window's work budget) from its plan until its view's parse
+//!   lands. Its plan's is what its parse would hold, estimated as the
+//!   transcript's is ([`md_tree::scratch`], by its largest block's
+//!   pieces: its words and its bytes that may start an inline construct);
+//!   over what a parse may hold, its assessment refuses it, before any
+//!   plan. A late one (the tab closed, switched to Source,
 //!   or shown another version) lands on nothing.
 //! - **Its view is the tab's** (its scroll and selection are the view's
 //!   own), charged to its version's view state ([`view_bytes`],
@@ -116,8 +120,8 @@ pub(crate) fn document(text: &str, lines: Option<&ReadLines>) -> String {
     doc
 }
 
-/// A tab's job, first: its version's document, and the pre-pass's upper
-/// estimate of its tree (what the plan's scratch is reserved from).
+/// A tab's job, first: its version's document, and what its parse would
+/// hold, estimated (what the plan's scratch is reserved from).
 pub(crate) struct Assess {
     pub(crate) text: Arc<str>,
     pub(crate) lines: Option<ReadLines>,
@@ -146,10 +150,14 @@ impl Assess {
         let doc = document(&self.text, self.lines.as_ref());
         let normal = md_tree::normalize(&doc);
         let rw = md_prepass::rewrite(&normal);
-        match md_prepass::assess(rw.as_ref().map_or(&*normal, |r| r.text.as_str())) {
+        let measured = rw.as_ref().map_or(&*normal, |r| r.text.as_str());
+        // The pre-pass, then what its parse would hold, as the
+        // transcript's are ([`md_tree::admit`]): over what a parse may
+        // hold, refused here, before any plan is reserved or made.
+        match md_tree::admit(measured) {
             Ok(a) => {
+                let scratch = md_tree::scratch(measured.len(), a.nodes, md_tree::block_pieces(measured));
                 drop((rw, normal));
-                let scratch = scratch(doc.len(), a.nodes, words(&doc));
                 Assessed::Plan { doc, scratch }
             }
             Err(r) => Assessed::Refused(Why::Complex(r)),
@@ -197,28 +205,6 @@ pub(crate) fn assess_scratch(len: usize) -> usize {
 
 pub(crate) const ASSESS_PER_BYTE: usize = 80;
 pub(crate) const ASSESS_BASE: usize = 16 << 10;
-
-/// A document's words: its runs of bytes that aren't ASCII whitespace.
-/// The parser's events for plain text go by them (about 600 bytes a word,
-/// held while it parses), and the pre-pass counts no node for them.
-pub(crate) fn words(doc: &str) -> usize {
-    let b = doc.as_bytes();
-    b.iter().enumerate().filter(|&(k, c)| !c.is_ascii_whitespace() && (k == 0 || b[k - 1].is_ascii_whitespace())).count()
-}
-
-/// The work budget's reservation for a tab's [`Job`], a `len`-byte
-/// document of at most `nodes` nodes (the pre-pass's estimate) and `words`
-/// words: at least the most its plan holds at once (the parser's events,
-/// the tree it measures), and then the kit's parse of its source (the job
-/// holds its turn until that lands). Measured (`filemd_tests`).
-pub(crate) fn scratch(len: usize, nodes: usize, words: usize) -> usize {
-    SCRATCH_PER_BYTE * len + SCRATCH_PER_NODE * nodes + SCRATCH_PER_WORD * words + SCRATCH_BASE
-}
-
-pub(crate) const SCRATCH_PER_BYTE: usize = 32;
-pub(crate) const SCRATCH_PER_NODE: usize = 1536;
-pub(crate) const SCRATCH_PER_WORD: usize = 768;
-pub(crate) const SCRATCH_BASE: usize = 64 << 10;
 
 /// The view state a tab's rendered view of a `len`-byte source of `nodes`
 /// nodes holds at most: the kit's copies of its text, its tree, and its
