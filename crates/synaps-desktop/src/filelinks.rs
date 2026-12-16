@@ -25,8 +25,14 @@
 //!   the wire changed; its layer made again only if which are keys
 //!   changed. At rest nothing runs. All a pane keeps is counted
 //!   ([`Links::bytes`]), at most [`LINKS_BYTES`] and [`ROWS_MAX`] rows.
+//! - **Per frame** ([`Frame`]): a short row's reads in the frame, all
+//!   rows' together, at most [`FRAME_PARSES_MAX`] parses and
+//!   [`FRAME_BYTES_MAX`] bytes; the rest wait for a frame asked for.
+//! - **Safe mode** ([`render_policy::safe`]): nothing is read, no job made,
+//!   no link drawn; the parser is not entered until Render again.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -53,6 +59,16 @@ pub(crate) const TEXT_MAX: usize = 256 * 1024;
 /// most (the rows drawn longest ago go first).
 pub(crate) const ROWS_MAX: usize = 256;
 pub(crate) const LINKS_BYTES: usize = 4 << 20;
+/// Reads of short rows' links in one frame, all rows' together, at most:
+/// their parses (a row's codes one, its proof two) and the bytes of text
+/// they read (its codes', its text; its proof's, its text and its linked
+/// text at most). The rest wait for the next frame (Shady's review of
+/// #183, round 2).
+pub(crate) const FRAME_PARSES_MAX: usize = 8;
+pub(crate) const FRAME_BYTES_MAX: usize = 24 << 10;
+// Any one read fits a frame: a proof's linked text is at most its text
+// and `3 × a code's text + 16` bytes a code.
+const _: () = assert!(FRAME_PARSES_MAX >= 2 && FRAME_BYTES_MAX >= 5 * render_policy::PLAN_SYNC_MAX + 16 * LINKS_MAX);
 
 /// A code node that may be a path: its whole in the text (backticks
 /// included), and its text (its `:line` included).
@@ -393,8 +409,9 @@ struct Row {
     session: Arc<str>,
     /// Its code nodes that may be paths, once read.
     codes: Option<Vec<Code>>,
-    /// The wire's generation its codes were checked at, and which are keys.
-    wire: u64,
+    /// The wire's generation its codes were checked at (none: not yet),
+    /// and which are keys.
+    wire: Option<u64>,
     on: Vec<bool>,
     /// Its links, and which codes they were made for.
     linked: Option<Linked>,
@@ -421,6 +438,51 @@ impl Row {
             + self.on.capacity()
             + self.made.capacity()
             + self.linked.as_ref().map_or(0, Linked::bytes)
+    }
+}
+
+/// One frame's reads of short rows' links, in the frame: what they cost,
+/// at most [`FRAME_PARSES_MAX`] parses and [`FRAME_BYTES_MAX`] bytes; and
+/// whether one waited (a frame to ask for, once).
+#[derive(Debug, Default)]
+pub(crate) struct Frame {
+    parses: Cell<usize>,
+    bytes: Cell<usize>,
+    waited: Cell<bool>,
+    asked: Cell<bool>,
+    /// The most a frame took (tests).
+    #[cfg(test)]
+    pub(crate) worst: Cell<(usize, usize)>,
+}
+
+impl Frame {
+    /// A frame begins: nothing read in it yet.
+    pub(crate) fn begin(&self) {
+        self.parses.set(0);
+        self.bytes.set(0);
+        self.waited.set(false);
+        self.asked.set(false);
+    }
+
+    /// A read of `parses` parses and `bytes` bytes: taken if it fits what
+    /// is left of the frame; else it waits.
+    fn take(&self, parses: usize, bytes: usize) -> bool {
+        let (p, b) = (self.parses.get() + parses, self.bytes.get() + bytes);
+        let fits = true;
+        if fits {
+            self.parses.set(p);
+            self.bytes.set(b);
+            #[cfg(test)]
+            self.worst.set((self.worst.get().0.max(p), self.worst.get().1.max(b)));
+        } else {
+            self.waited.set(true);
+        }
+        fits
+    }
+
+    /// Whether a read waited and no frame is asked for yet: then one is.
+    pub(crate) fn ask(&self) -> bool {
+        self.waited.get() && !self.asked.replace(true)
     }
 }
 
@@ -463,10 +525,11 @@ impl Links {
     /// is a key of session `session`'s index (`is_key`), at the wire's
     /// generation `wire`. `None`: none is, or not yet. Read only when
     /// `settled` (not the reply being written; a long one, its plan at
-    /// rest. Else its links as made, if for this text); over
-    /// [`render_policy::PLAN_SYNC_MAX`] bytes, off the frame: a job to run
-    /// with a spare turn of `turns` ([`Turns::spare`]; none: drawn
-    /// without, read when one is).
+    /// rest. Else its links as made, if for this text); up to
+    /// [`render_policy::PLAN_SYNC_MAX`] bytes, in the frame if it fits
+    /// `frame` (else drawn without, read in a later one); over, off the
+    /// frame: a job to run with a spare turn of `turns` ([`Turns::spare`];
+    /// none: drawn without, read when one is). In safe mode, nothing.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn linked(
         &mut self,
@@ -476,8 +539,11 @@ impl Links {
         wire: u64,
         settled: bool,
         turns: &Turns,
+        frame: &Frame,
         is_key: impl Fn(&str) -> bool,
     ) -> (Option<Linked>, Option<(Job, Turn)>) {
+        // Safe mode: the parser not entered (no read, no job), and no link
+        // made before drawn (Shady's review of #183, R183-R2-01).
         if text.len() > TEXT_MAX {
             return (None, None);
         }
@@ -493,7 +559,7 @@ impl Links {
                 text: text.clone(),
                 session: session.into(),
                 codes: None,
-                wire,
+                wire: Some(wire),
                 on: Vec::new(),
                 linked: None,
                 made: Vec::new(),
@@ -512,10 +578,12 @@ impl Links {
         let mut job = None;
         if row.codes.is_none() && row.job.is_none() {
             if !long {
-                #[cfg(test)]
-                self.scans.set(self.scans.get() + 1);
-                row.codes = Some(codes(text));
-                row.wire = wire.wrapping_add(1);
+                if frame.take(1, text.len()) {
+                    #[cfg(test)]
+                    self.scans.set(self.scans.get() + 1);
+                    row.codes = Some(codes(text));
+                    row.wire = Some(wire.wrapping_add(1));
+                }
             } else if let Some(turn) = turns.spare() {
                 #[cfg(test)]
                 self.scans.set(self.scans.get() + 1);
@@ -525,17 +593,21 @@ impl Links {
             }
         }
         if let Some(codes) = &row.codes {
-            if row.wire != wire {
-                row.wire = wire;
+            // Codes not yet checked (just read, or landed): checked now,
+            // whatever the wire did meanwhile (R183-R2-02).
+            if row.wire != Some(wire) {
+                row.wire = Some(wire);
                 let on: Vec<bool> = codes.iter().map(|c| resolve(&c.text, &is_key).is_some()).collect();
                 row.on = on;
             }
             if row.on != row.made && row.job.is_none() {
                 let on: Vec<Code> = codes.iter().zip(&row.on).filter(|(_, on)| **on).map(|(c, _)| c.clone()).take(LINKS_MAX).collect();
-                if on.is_empty() || !long {
+                // A proof reads its text and its linked text, at most this.
+                let proof = 2 * text.len() + on.iter().map(|c| 3 * c.text.len() + 16).sum::<usize>();
+                if on.is_empty() || (!long && frame.take(2, proof)) {
                     row.linked = linked(text, &on).map(Linked::of);
                     row.made = row.on.clone();
-                } else if let Some(turn) = turns.spare() {
+                } else if long && let Some(turn) = turns.spare() {
                     self.seq += 1;
                     row.job = Some(self.seq);
                     job = Some((Job { id, seq: self.seq, text: text.clone(), on: Some((on, row.on.clone())) }, turn));
@@ -555,9 +627,10 @@ impl Links {
         let before = row.bytes();
         row.job = None;
         match done.made {
+            // Its codes, not yet checked (its `wire` none).
             Made::Codes(codes) => {
                 row.codes = Some(codes);
-                row.wire = row.wire.wrapping_add(1);
+                row.wire = row.wire.map(|w| w.wrapping_add(1));
             }
             Made::Linked(w, which) => {
                 row.linked = w.map(Linked::of);

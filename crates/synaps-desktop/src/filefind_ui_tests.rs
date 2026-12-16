@@ -427,3 +427,66 @@ fn a_markdown_link_to_a_key_opens_it_and_any_other_path_says_not_opened(cx: &mut
     assert_eq!(files(cx, &view).len(), 1, "nothing more opened");
     assert_eq!(view.read_with(cx, |v, _| v.link_refused.clone()).as_deref(), Some("crates/relay/src/nowhere.rs"));
 }
+
+/// R183-R2-01: in safe mode no row's links are read, short or long: no
+/// parse of theirs, no job; Render again reads them.
+#[gpui_kit::test]
+fn safe_mode_reads_no_links_until_render_again(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    crate::render_policy::safe::set(true);
+    view.update(cx, |v, cx| {
+        *v.panes.cur.links.borrow_mut() = Default::default();
+        v.panes.cur.texts.borrow_mut().clear();
+        cx.notify();
+    });
+    crate::wakes::start();
+    let before = crate::filelinks::PARSES.with(|p| p.get());
+    let short = reply(cx, w, &view, "see `crates/relay/src/session.rs`");
+    let long = reply(cx, w, &view, &format!("`crates/relay/src/session.rs` {}", "word ".repeat(1_200)));
+    settle(cx, w, 8);
+    let notes = crate::wakes::take();
+    assert_eq!(crate::filelinks::PARSES.with(|p| p.get()) - before, 0, "no parse of theirs");
+    assert!(!notes.iter().any(|n| n.starts_with("links ")), "no job: {notes:?}");
+    assert_eq!(view.read_with(cx, |v, _| v.panes.cur.links.borrow().rows()), 0, "none read");
+    let mut vcx = VisualTestContext::from_window(w, cx);
+    let at = vcx.debug_bounds("md-render-again").expect("Render again").center();
+    vcx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!crate::render_policy::safe::on());
+    play(cx, w, &view);
+    settle(cx, w, 40);
+    assert!(drawn(cx, &view, short).0.starts_with("see [`crates/relay/src/session.rs`](synaps-file:"), "linked again");
+    assert!(drawn(cx, &view, long).0.starts_with("[`crates/relay/src/session.rs`](synaps-file:"), "linked again, off the frame");
+}
+
+/// A cold burst of rows, each with a link: no frame reads more of their
+/// links than its caps, the rest wait for frames asked for, and every row
+/// is linked.
+#[gpui_kit::test]
+fn a_burst_of_rows_is_linked_a_few_a_frame(cx: &mut TestAppContext) {
+    use crate::filelinks::{FRAME_BYTES_MAX, FRAME_PARSES_MAX};
+    let (w, view, _e) = demo(cx);
+    let n = 24;
+    let said =
+        (0..n).map(|i| json!({"role": "assistant", "content": [{"type": "text", "text": format!("`crates/relay/src/session.rs` {i}")}]}));
+    land(cx, w, &view, said.collect());
+    idle(cx, &view);
+    play(cx, w, &view);
+    let ids: Vec<u64> =
+        view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().iter().rev().take(n).map(|i| i.id).collect());
+    let linked = |cx: &mut TestAppContext| ids.iter().filter(|id| drawn(cx, &view, **id).0.contains("synaps-file:")).count();
+    assert_eq!(linked(cx), n);
+    // Cold: every row read again; frames drawn only as they are asked for.
+    crate::wakes::start();
+    view.update(cx, |v, cx| {
+        *v.panes.cur.links.borrow_mut() = Default::default();
+        v.links_frame.worst.set((0, 0));
+        cx.notify();
+    });
+    settle(cx, w, 200);
+    let worst = view.read_with(cx, |v, _| v.links_frame.worst.get());
+    eprintln!("BURST {n} rows: worst frame {worst:?}");
+    assert!(worst.0 == FRAME_PARSES_MAX && worst.1 <= FRAME_BYTES_MAX, "{worst:?}");
+    assert!(crate::wakes::take().iter().any(|m| m == "links wait a frame"), "a frame asked for");
+    assert_eq!(linked(cx), n, "all linked");
+}

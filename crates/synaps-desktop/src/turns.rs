@@ -1979,8 +1979,9 @@ impl AppView {
         let now = Instant::now();
         // Its code nodes that are keys of the pane's session's index made
         // links (file-viewer DESIGN §5, [`crate::filelinks`]): the view is
-        // handed that text. Not the reply being written. A long one's are
-        // read off the frame with a turn: only once its plan is at rest
+        // handed that text. Not the reply being written, nothing in safe
+        // mode; a short one's in the frame, so many a frame. A long one's
+        // are read off the frame with a turn: only once its plan is at rest
         // with what it was handed (its plan's and its view's parse's
         // landing draw the frames that read them).
         let linked = self.files_session_of().and_then(|s| {
@@ -1993,13 +1994,24 @@ impl AppView {
                 let handed: &str = had.as_deref().unwrap_or(text);
                 self.panes.cur.texts.borrow().at_rest(id, handed, |row| md_landed(row, handed, cx))
             };
-            let (linked, job) = links.linked(id, text, s, of.wire_gen, !live && rest, &self.md_turns, |raw| of.is_key(s, raw));
+            let (linked, job) =
+                links.linked(id, text, s, of.wire_gen, !live && rest, &self.md_turns, &self.links_frame, |raw| of.is_key(s, raw));
             drop(links);
             if let Some((job, turn)) = job {
                 self.links_off(job, turn, cx);
             }
             linked
         });
+        // A short row's read waited (a frame reads so much): a frame for
+        // it, asked for once a frame.
+        if self.links_frame.ask() {
+            #[cfg(test)]
+            crate::wakes::note(|| "links wait a frame".to_string());
+            let this = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            });
+        }
         let text = linked.as_ref().map_or(text, |l| &l.text);
         // A view whose last text's parse has not landed: the source it
         // has, not yet all committed.
