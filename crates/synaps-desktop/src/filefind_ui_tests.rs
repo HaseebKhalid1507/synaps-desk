@@ -220,11 +220,41 @@ fn go_tos_files_are_made_only_when_the_wire_changes(cx: &mut TestAppContext) {
 
 // ── transcript links ─────────────────────────────────────────────────
 
-/// A reply of `text` lands and plays out: its item id.
+/// A reply of `text` lands, its turn ends (the demo's session is mid-turn:
+/// its last reply would be the one being written), and it plays out: its
+/// item id.
 fn reply(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, text: &str) -> u64 {
     land(cx, w, view, vec![json!({"role": "assistant", "content": [{"type": "text", "text": text}]})]);
+    idle(cx, view);
     play(cx, w, view);
     view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().last().expect("an item").id)
+}
+
+/// The session's turn ends.
+fn idle(cx: &mut TestAppContext, view: &Entity<AppView>) {
+    view.update(cx, |v, cx| {
+        let live = v.panes.cur.live;
+        v.model.lives[live].transcript.set_busy(false);
+        cx.notify();
+    });
+}
+
+/// The reply being written (the last, mid-turn) is not read for links: it
+/// is linked once its turn ends.
+#[gpui_kit::test]
+fn the_reply_being_written_is_linked_once_its_turn_ends(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    view.update(cx, |v, _| {
+        let live = v.panes.cur.live;
+        v.model.lives[live].transcript.set_busy(true);
+    });
+    land(cx, w, &view, vec![json!({"role": "assistant", "content": [{"type": "text", "text": "see `crates/relay/src/session.rs`"}]})]);
+    play(cx, w, &view);
+    let id = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().last().expect("an item").id);
+    assert_eq!(drawn(cx, &view, id).0, "see `crates/relay/src/session.rs`", "not read while it is written");
+    idle(cx, &view);
+    play(cx, w, &view);
+    assert_eq!(drawn(cx, &view, id).0, "see [`crates/relay/src/session.rs`](synaps-file:crates/relay/src/session.rs)");
 }
 
 /// Item `id`'s view: the source it parsed, and the text it draws.

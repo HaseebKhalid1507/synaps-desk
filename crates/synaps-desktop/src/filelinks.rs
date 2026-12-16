@@ -261,34 +261,60 @@ fn canon(root: &mut Node, mut links: Option<&mut Vec<(String, String)>>) -> md_t
     t
 }
 
+/// A writer that reads what is written against `seen`: whether it is the
+/// same, made nothing.
+struct Against<'a> {
+    rest: &'a str,
+}
+
+impl std::fmt::Write for Against<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        match self.rest.strip_prefix(s) {
+            Some(rest) => {
+                self.rest = rest;
+                Ok(())
+            }
+            None => Err(std::fmt::Error),
+        }
+    }
+}
+
 /// Whether `linked` ([`link`] of `text`, `on`) is proven to draw as `text`
 /// does but for its links: the trees of what P0 hands the kit for each
-/// (both admitted, their parses' scratch at most
-/// [`md_tree::PARSE_SCRATCH_MAX`] together, each under the tree's caps)
-/// are the same, positions aside, once each link of the desk's around one
-/// code node is made that node; and those links are `on`'s, each with its
-/// code's URL.
+/// (each admitted, under the tree's caps) are the same, positions aside,
+/// once each link of the desk's around one code node is made that node;
+/// and those links are `on`'s, each with its code's URL. The trees are
+/// compared as written out whole (`Debug`: every field, each string
+/// quoted and escaped), one at a time: the text's tree is written out and
+/// let go before the linked text is parsed, which holds that and its parse
+/// ([`md_tree::scratch`]) at most [`md_tree::PARSE_SCRATCH_MAX`].
 pub(crate) fn verified(text: &str, linked: &str, on: &[Code]) -> bool {
-    let (ma, mb) = (measured(text), measured(linked));
-    let (Some(sa), Some(sb)) = (scratch(&ma), scratch(&mb)) else { return false };
-    if sa + sb > md_tree::PARSE_SCRATCH_MAX {
+    let seen = {
+        let ma = measured(text);
+        let Some(mut a) = scratch(&ma).and_then(|_| tree(&ma)) else { return false };
+        let ta = canon(&mut a, None);
+        // Written out only under the caps: `Debug` recurses a level a frame.
+        let seen = (!md_tree::over(ta)).then(|| format!("{a:?}"));
+        drop_tree(a);
+        let Some(seen) = seen else { return false };
+        seen
+    };
+    let mb = measured(linked);
+    let Some(sb) = scratch(&mb) else { return false };
+    if sb + seen.capacity() > md_tree::PARSE_SCRATCH_MAX {
         return false;
     }
-    let Some(mut a) = tree(&ma) else { return false };
-    let Some(mut b) = tree(&mb) else {
-        drop_tree(a);
-        return false;
-    };
+    let Some(mut b) = tree(&mb) else { return false };
     let mut made = Vec::new();
-    let ta = canon(&mut a, None);
     let tb = canon(&mut b, Some(&mut made));
     let tb = md_tree::Tree { depth: tb.depth + usize::from(!made.is_empty()), nodes: tb.nodes };
     let mut want: Vec<(String, String)> = on.iter().map(|c| (c.text.to_string(), url(&c.text))).collect();
     want.sort_unstable();
     made.sort_unstable();
-    // Compared only under the caps: `==` recurses a level a frame.
-    let same = !md_tree::over(ta) && !md_tree::over(tb) && made == want && a == b;
-    drop_tree(a);
+    let same = !md_tree::over(tb) && made == want && {
+        let mut w = Against { rest: &seen };
+        std::fmt::write(&mut w, format_args!("{b:?}")).is_ok() && w.rest.is_empty()
+    };
     drop_tree(b);
     same
 }
