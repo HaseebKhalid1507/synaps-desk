@@ -1293,10 +1293,17 @@ fn a_budget_crossing_wide_commit_keeps_its_caret_in_view(cx: &mut TestAppContext
 /// All runs share one window, after a churn and close that is not counted,
 /// and each starts once the window's account holds steady ([`steady`]), so
 /// what the window keeps of its draws is the same for both. A pair counts
-/// once its control ends within 1 KiB of the attempt before's (what the
+/// once its control ends within 1 KiB of the control before it (what the
 /// window keeps of its draws has stopped growing) and GPUI's frame profiler
-/// held its size through it ([`profiler_size`]). Two such pairs, at most
-/// 8 attempts, and the one whose close kept the least is held to it. The field is the daemon label's (a commit
+/// held its size through both runs ([`profiler_size`]). The profiler grows
+/// when the runner's real frame times set a new high, so an attempt it grew
+/// in is passed over: not counted, and not what the next is held to. The
+/// account steps a few KiB back and forth from one attempt to the next, the
+/// same steps on every machine (Linux, Windows, CI), so one attempt in two
+/// to four counts (two growths on those took one close from 4 attempts to
+/// 12 on jade).
+/// Two such pairs, at most 16 attempts, and the one whose close kept the
+/// least is held to it. The field is the daemon label's (a commit
 /// only saves it; the dash URL's also looks for the dash again), and the
 /// churn ends with the value it opened on pasted back, so both runs commit
 /// the same.
@@ -1364,13 +1371,15 @@ fn value_field_close_leaves_no_history(cx: &mut TestAppContext) {
     for how in [Close::Commit, Close::Esc, Close::Blur, Close::Tab] {
         let mut before: Option<isize> = None;
         let mut pairs = Vec::new();
-        for attempt in 0..8 {
+        for attempt in 0..16 {
             let p = profiler_size(cx, pg.w);
             let control = run(cx, how, false);
             let churned = run(cx, how, true);
             let grew = profiler_size(cx, pg.w) != p;
-            let level = before.is_some_and(|b| (control.1 - b).abs() <= 1024);
-            before = Some(control.1);
+            let level = !grew && before.is_some_and(|b| (control.1 - b).abs() <= 1024);
+            if !grew {
+                before = Some(control.1);
+            }
             eprintln!(
                 "CLOSE-HISTORY {how:?} attempt {attempt} (control {} B, level: {level}, the profiler grew: {grew}): open {} B over the control, closed {} B",
                 control.1,
