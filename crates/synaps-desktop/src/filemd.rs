@@ -74,7 +74,7 @@ pub(crate) fn markdown(path: &str) -> bool {
 /// Whether `path` names an HTML file (by its extension): rendered by the
 /// reader (DESIGN §7.4), its pre-pass [`html_prepass`].
 pub(crate) fn html(path: &str) -> bool {
-    extension(path, &HTML_EXTENSIONS) && false
+    extension(path, &HTML_EXTENSIONS)
 }
 
 /// Whether `path` names a file that may be Rendered: Markdown or HTML.

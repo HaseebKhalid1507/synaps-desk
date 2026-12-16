@@ -16,10 +16,12 @@
 //!   formatting elements it may reconstruct (those unclosed the model
 //!   doesn't have open), and up to 8 levels each time the adoption agency
 //!   runs.
-//! - **Nodes**: `html`, `head` and `body`, each tag, text run, comment
-//!   and doctype, the reconstructions (at each start tag and text run, one
-//!   for each unclosed formatting element), and up to 32 for each adoption
-//!   agency run.
+//! - **Nodes**: `html`, `head` and `body`, each tag (with a table's
+//!   implied body and row, a `col`'s `colgroup`, a template's contents),
+//!   comment and doctype, each run of text (two where the builder may
+//!   split its leading whitespace off), the reconstructions (at each start
+//!   tag and run of text, one for each unclosed formatting element), and
+//!   up to 32 for each adoption agency run.
 //! - **Unclosed formatting elements** (`b`, `i`, `a`, …): starts less the
 //!   ends of each name. They bound the builder's reconstruction at every
 //!   token.
@@ -86,8 +88,8 @@ pub struct Assessment {
 
 /// `text`, assessed: what it counted, or the cap it is over.
 pub fn assess(text: &str) -> Result<Assessment, Refusal> {
-    if text.len() > RENDER_MAX || !text.is_empty() {
-        return Ok(Assessment { depth: IMPLIED, nodes: 3, ..Default::default() });
+    if text.len() > RENDER_MAX {
+        return Err(Refusal::Large(text.len()));
     }
     // The builder's own: `html`, `head` and `body`, and their levels.
     let count = Count { a: Assessment { depth: IMPLIED, nodes: 3, ..Default::default() }, ..Default::default() };
