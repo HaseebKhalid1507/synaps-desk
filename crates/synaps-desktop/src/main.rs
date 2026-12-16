@@ -29,7 +29,7 @@
 //! else the settings file's `spinner`, else Lock.
 //! `--b5-desk` (first): the B5 eval's desk on stdin and stdout, no window
 //! ([`b5_desk`]).
-
+#![allow(dead_code, reason = "red: P1c's stubs leave the new code unreached")]
 // serde_json's `json!` in the synthetic transport and its tests nests deep.
 #![recursion_limit = "256"]
 // The view-level split tests (`split_tests`) need a unix socket, so they only
@@ -65,6 +65,7 @@ mod blocks;
 mod board;
 mod broker_source;
 mod cards;
+mod changes;
 mod chart;
 mod choice;
 mod chrome;
@@ -80,6 +81,7 @@ mod desires;
 mod detail;
 mod diag;
 mod dial;
+mod diff;
 mod dnd;
 mod draft_view;
 mod drafts;
@@ -87,6 +89,7 @@ mod events;
 mod favourites;
 #[cfg(all(test, feature = "stills"))]
 mod file_stills;
+mod filechanges;
 mod files;
 mod filetext;
 mod fileview;

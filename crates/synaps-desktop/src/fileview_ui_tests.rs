@@ -474,7 +474,7 @@ fn wrote(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str, id: &str, 
 }
 
 /// A window wide and tall enough for nine panes, the session open.
-fn roomy(cx: &mut TestAppContext) -> Window {
+pub(super) fn roomy(cx: &mut TestAppContext) -> Window {
     let (w, view, events) = open_at(cx, (2400., 2400.), crate::theme::Panels::default().text_size);
     view.update(cx, |v, cx| {
         v.client = None;
@@ -490,7 +490,7 @@ fn roomy(cx: &mut TestAppContext) -> Window {
 
 /// Split into `n` panes (at most nine: three across, each split down
 /// twice), the session in each: their ids, in the order made.
-fn panes(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, n: usize) -> Vec<crate::pane::PaneId> {
+pub(super) fn panes(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, n: usize) -> Vec<crate::pane::PaneId> {
     use crate::split::Side::{Down, Right};
     let session = view.read_with(cx, |v, _| v.model.tabs.current().map(|t| (SID.to_string(), t.label.to_string())));
     let split = |cx: &mut TestAppContext, at: crate::pane::PaneId, side| {
@@ -512,7 +512,7 @@ fn panes(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, n:
 }
 
 /// In pane `pane`: `raw`'s file opened at line `line` (its tab's id).
-fn open_in(cx: &mut TestAppContext, view: &Entity<AppView>, pane: crate::pane::PaneId, raw: &str, line: u64) -> u64 {
+pub(super) fn open_in(cx: &mut TestAppContext, view: &Entity<AppView>, pane: crate::pane::PaneId, raw: &str, line: u64) -> u64 {
     view.update(cx, |v, cx| {
         v.focus_pane(pane, crate::pane::KeysTo::Pane, cx);
         assert!(v.open_file(SID, raw, false, Some(line), cx));

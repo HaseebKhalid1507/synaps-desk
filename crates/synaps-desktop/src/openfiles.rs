@@ -17,6 +17,11 @@
 //!   nothing ([`EVICTED`]).
 //! - **Views** of each version are found again only when the wire changed
 //!   ([`OpenFiles::wire_gen`]).
+//! - **Its last change** (§8, D9): a tab whose newest version is another
+//!   text than the one it last showed keeps that change, from what to
+//!   what, until the next one or Mark seen ([`OpenFiles::seen`]): no
+//!   baseline for its lifetime, never one across a replaced lineage.
+#![allow(dead_code, unused_variables, unused_imports, unused_mut, reason = "red: P1c's stubs")]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -44,9 +49,21 @@ struct Session {
 /// A tab's hold on the source it shows, and the version it last showed.
 #[derive(Clone, Debug)]
 struct Held {
+    /// The file it was of: another (a tab given another path) keeps
+    /// nothing of this one's.
+    of: (Lineage, PathKey),
     source: Option<SourceId>,
     shown: bool,
     version: Option<Version>,
+    /// Its last change (its lineage current), until the next or Mark seen.
+    change: Option<Change>,
+}
+
+/// A tab's last change: the version it showed, and the one after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub(crate) from: Version,
+    pub(crate) to: Version,
 }
 
 /// Where a tab's lineage is now.
@@ -71,6 +88,13 @@ pub(crate) struct Look {
     pub(crate) attempt: Option<(Arc<str>, Attempt)>,
     /// Versions of its path in its lineage.
     pub(crate) versions: usize,
+    /// Its last change, if not yet seen (its lineage current).
+    pub(crate) change: Option<Change>,
+    /// A change of it is under way (heard live, no result yet: §8.1).
+    pub(crate) changing: bool,
+    /// Its path's walk (its lineage current; else empty): Changes lists
+    /// its entries.
+    pub(crate) walk: Arc<FileView>,
 }
 
 #[derive(Debug)]
@@ -240,6 +264,12 @@ impl OpenFiles {
         }
     }
 
+    /// `key`'s versions in `lineage` (its walk: versions, attempts,
+    /// calls), found again only if the wire changed.
+    pub(crate) fn walk(&mut self, lineage: &Lineage, key: &PathKey) -> Arc<FileView> {
+        todo!()
+    }
+
     /// `key`'s versions in `lineage`, found again only if the wire changed.
     fn versions(&mut self, lineage: &Lineage, key: &PathKey) -> Arc<FileView> {
         let k = (lineage.clone(), key.clone());
@@ -257,7 +287,7 @@ impl OpenFiles {
     /// the source it shows held for it.
     pub(crate) fn look(&mut self, tab: u64, file: &FileTab, shown: bool) -> Look {
         let now = self.now(&file.lineage);
-        let mut look = Look { now, version: None, attempt: None, versions: 0 };
+        let mut look = Look { now, version: None, attempt: None, versions: 0, change: None, changing: false, walk: Arc::default() };
         if now == Now::Current {
             let fv = self.versions(&file.lineage, &file.key);
             look.versions = fv.versions.len();
@@ -282,15 +312,21 @@ impl OpenFiles {
             (None, Some((_, Attempt::Unrecognized(Payload::Kept(id) | Payload::Excerpt(id, _))))) => Some(*id),
             _ => None,
         };
-        self.hold(tab, source, shown, look.version.clone().filter(|_| now == Now::Current));
+        self.hold(tab, file, source, shown, look.version.clone().filter(|_| now == Now::Current));
         look
+    }
+
+    /// Tab `tab`'s last change seen (Mark seen): its marks go.
+    pub(crate) fn seen(&mut self, tab: u64) {
+        todo!()
     }
 
     /// Tab `tab` holds `source` (`shown`: on screen), its version kept to
     /// show when its lineage is replaced.
-    fn hold(&mut self, tab: u64, source: Option<SourceId>, shown: bool, version: Option<Version>) {
+    fn hold(&mut self, tab: u64, file: &FileTab, source: Option<SourceId>, shown: bool, version: Option<Version>) {
         let store = &mut self.wire.store;
-        let h = self.held.entry(tab).or_insert(Held { source: None, shown: false, version: None });
+        let of = (file.lineage.clone(), file.key.clone());
+        let h = self.held.entry(tab).or_insert(Held { of, source: None, shown: false, version: None, change: None });
         if h.source != source {
             if let Some(old) = h.source {
                 store.close(old, h.shown);

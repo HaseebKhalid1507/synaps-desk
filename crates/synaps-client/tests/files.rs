@@ -142,9 +142,15 @@ fn what_a_payload_holds_and_what_may_be_excerpted() {
     assert_eq!([&kept, &part, &refused, &Payload::None].map(Payload::is_empty), [false, false, false, true]);
     assert_eq!((kept.text().map(|t| &**t), part.text().map(|t| &**t), refused.text()), (Some("abc"), Some("ab"), None));
     // Text whose start means something alone excerpts; the rest is all or nothing.
-    let kinds =
-        [Provenance::ReadResult, Provenance::WriteContent, Provenance::EditStrings, Provenance::MultiEditOps, Provenance::Projection];
-    assert_eq!(kinds.map(Provenance::excerpts), [true, true, false, false, false]);
+    let kinds = [
+        Provenance::ReadResult,
+        Provenance::WriteContent,
+        Provenance::EditStrings,
+        Provenance::MultiEditOps,
+        Provenance::Projection,
+        Provenance::ShellCommand,
+    ];
+    assert_eq!(kinds.map(Provenance::excerpts), [true, true, false, false, false, true]);
     let mut ledger = Ledger { answer: Some(Admission::Excerpt(3)), ..Default::default() };
     assert_eq!(admitted("ab\ncd\n", Provenance::WriteContent, &mut ledger), Payload::Excerpt { text: "ab\n".into(), len: 6 });
     assert_eq!(admitted("ab\ncd\n", Provenance::Projection, &mut ledger), Payload::Refused { len: 6, why: Refused::OverMax });

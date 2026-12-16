@@ -94,6 +94,9 @@ pub enum Provenance {
     MultiEditOps,
     /// A projection the desk derives (a write and edits on it).
     Projection,
+    /// A `bash` or `powershell` command that touched a file (what Changes
+    /// shows of it: its effect isn't on the wire).
+    ShellCommand,
 }
 
 impl Provenance {

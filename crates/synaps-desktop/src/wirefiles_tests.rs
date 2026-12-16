@@ -1894,3 +1894,208 @@ fn a_merged_span_keeps_the_later_changes_time() {
     let open = Theirs { ran: Ran { from: Some(1), to: None }, at: Some(Arc::from("o")) };
     assert_eq!(at(&open.merge(&t(10, Some("10")))), Some("o".into()), "an end unknown: this one's");
 }
+
+// ── P1c: Changes' entries, live changes, a projection's region ────────
+
+/// Every call on a path, once, in the order the desk saw them: its tool,
+/// time, outcome, where it was heard, what it carried (§7.6).
+#[test]
+fn changes_list_every_call_on_the_path_once_in_order() {
+    let ops = json!({"edits": [{"path": "/w/a", "op": "append", "text": "A"}]});
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "one\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("r1", "read", read("/w/a"))])),
+        results(4, json!([ok("r1", "1\tone\n")])),
+        calls(5, json!([call("e1", "edit", edit("/w/a", "one", "two"))])),
+        results(6, json!([ok("e1", "ok")])),
+        calls(7, json!([call("m1", "multi_edit", ops)])),
+        results(8, json!([ok("m1", "Tool execution failed: could not finalize")])),
+        calls(9, json!([call("b1", "bash", json!({"command": "sed -i 's/a/b/' /w/a"}))])),
+        results(10, json!([ok("b1", "")])),
+        calls(11, json!([call("d1", "edit", edit("/w/a", "x", "y"))])),
+        results(12, json!([ok("d1", "Tool call denied: by the user")])),
+        calls(13, json!([call("c1", "write", write("/w/a", "z\n"))])),
+        results(14, json!([ok("c1", "Canceled by user")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a");
+    let got: Vec<(&str, &str, Outcome, Option<String>)> =
+        view.entries.iter().map(|e| (&*e.call, e.tool, e.outcome.clone(), e.at.as_deref().and_then(clock))).collect();
+    let t = |m: u32| Some(format!("14:{m:02}"));
+    assert_eq!(
+        got,
+        vec![
+            ("w1", "write", Outcome::Done, t(2)),
+            ("r1", "read", Outcome::Done, t(4)),
+            ("e1", "edit", Outcome::Done, t(6)),
+            ("m1", "multi_edit", Outcome::Failed("could not finalize".into()), t(8)),
+            ("b1", "bash", Outcome::Done, t(10)),
+            ("d1", "edit", Outcome::NotRun, t(12)),
+            ("c1", "write", Outcome::Unsure, t(14)),
+        ]
+    );
+    let by = |id: &str| view.entries.iter().find(|e| &*e.call == id).unwrap();
+    assert_eq!(by("b1").verb, "sed -i");
+    assert!(matches!(by("r1").read, Some(ReadView::Lines(_))));
+    assert!(view.entries.iter().all(|e| !e.live && e.order.is_none()));
+    // What each carried is the ledger's: the edit's strings, the write's
+    // content, the ops, the command.
+    for id in ["w1", "e1", "m1", "b1"] {
+        let Held::Kept(src) = by(id).input else { panic!("{id}: {:?}", by(id).input) };
+        assert!(wire.store.contains(src));
+    }
+    let Held::Kept(cmd) = by("b1").input else { panic!() };
+    assert_eq!(wire.store.get(cmd).unwrap().concat(), "sed -i 's/a/b/' /w/a");
+}
+
+/// Live, then its history: one entry, heard live until the history's
+/// result replaces the live one's; nothing new held.
+#[test]
+fn a_calls_entry_is_one_whether_heard_live_or_read_from_history() {
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "response_start"}));
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w1", "input": write("/w/a", "x\n")}));
+    let view = wire.view(&l, "/w/a");
+    assert_eq!(view.entries.iter().map(|e| (&*e.call, e.outcome.clone())).collect::<Vec<_>>(), vec![("w1", Outcome::Running)]);
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_result", "tool_id": "w1", "result": "ok"}));
+    let view = wire.view(&l, "/w/a");
+    assert_eq!((view.entries.len(), view.entries[0].live, view.entries[0].outcome.clone()), (1, true, Outcome::Done));
+    let used = wire.store.used();
+    wire.history(&l, CWD, &[calls(1, json!([call("w1", "write", write("/w/a", "x\n"))])), results(2, json!([ok("w1", "ok")]))]);
+    let view = wire.view(&l, "/w/a");
+    assert_eq!((view.entries.len(), view.entries[0].live), (1, false));
+    assert_eq!(wire.store.used(), used, "one copy");
+}
+
+/// A write's entry names the version it followed while that is the latest
+/// and whole (a write, a projection, a complete read), never one an
+/// unseen change made stale.
+#[test]
+fn a_writes_entry_names_the_version_it_followed() {
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "one\ntwo\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a", "one", "1"))])),
+        results(4, json!([ok("e1", "ok")])),
+        calls(5, json!([call("w2", "write", write("/w/a", "1\n2\n"))])),
+        results(6, json!([ok("w2", "ok")])),
+        calls(7, json!([call("r1", "read", read("/w/a"))])),
+        results(8, json!([ok("r1", "1\t1\n2\t2\n")])),
+        calls(9, json!([call("w3", "write", write("/w/a", "x\n"))])),
+        results(10, json!([ok("w3", "ok")])),
+        calls(11, json!([call("b1", "bash", json!({"command": "echo y > /w/a"}))])),
+        results(12, json!([ok("b1", "")])),
+        calls(13, json!([call("w4", "write", write("/w/a", "z\n"))])),
+        results(14, json!([ok("w4", "ok")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a");
+    let by = |id: &str| view.entries.iter().find(|e| &*e.call == id).unwrap().prev;
+    let source = |k: usize| match view.versions[k].content {
+        Content::Kept(id) => id,
+        c => panic!("{c:?}"),
+    };
+    assert_eq!(by("w1"), None, "nothing before it");
+    // After the edit's projection: the projection's whole text.
+    assert_eq!(view.versions[1].kind, Kind::EditProjection);
+    assert_eq!(by("w2"), Some(Whole { source: source(1), bytes: (0, 6), numbered: false }));
+    // After a complete read: its numbered lines.
+    let r = &view.versions[3];
+    assert_eq!(r.kind, Kind::ReadSnapshot);
+    let span = &r.lines.as_ref().unwrap().spans[0];
+    assert_eq!(by("w3"), Some(Whole { source: source(3), bytes: (span.bytes.start, span.bytes.end), numbered: true }));
+    // After a shell's write: none (the desk didn't see what it made).
+    assert_eq!(by("w4"), None);
+}
+
+/// Two touches in one step: their order note, proved by what was heard
+/// or not.
+#[test]
+fn a_steps_order_note_says_whether_it_was_proved() {
+    let (mut wire, l) = wired(&one_step());
+    let view = wire.view(&l, "/w/a");
+    let notes = |v: &FileView| v.entries.iter().map(|e| (e.call.to_string(), e.order)).collect::<Vec<_>>();
+    let unknown = Some(Order::Unknown { changes: 2 });
+    assert_eq!(notes(&view), [("w0".into(), None), ("x".into(), unknown), ("y".into(), unknown), ("r".into(), unknown)]);
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    let [w0, r0, c, r] = one_step();
+    wire.history(&l, CWD, &[w0, r0]);
+    heard(&mut wire, &l, &[("result", "x"), ("tool_started", "y"), ("result", "y"), ("tool_started", "r"), ("result", "r")]);
+    wire.history(&l, CWD, &[c, r]);
+    let proved = Some(Order::Proved);
+    assert_eq!(notes(&wire.view(&l, "/w/a")), [("w0".into(), None), ("x".into(), proved), ("y".into(), proved), ("r".into(), proved)]);
+}
+
+/// A change of the path heard live and not yet answered: the agent is
+/// changing it (§8.1), until its result; a read in flight isn't a change,
+/// nor is a call the history holds with no result.
+#[test]
+fn a_change_heard_live_and_unanswered_is_under_way() {
+    let l = lineage("s1", 0);
+    let mut wire = Wire::default();
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "response_start"}));
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_use", "tool_name": "read", "tool_id": "r1", "input": read("/w/a")}));
+    assert!(!wire.view(&l, "/w/a").changing, "a read changes nothing");
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_use", "tool_name": "edit", "tool_id": "e1", "input": edit("/w/a", "a", "b")}));
+    let view = wire.view(&l, "/w/a");
+    assert!(view.changing);
+    assert!(view.versions.is_empty(), "content moves only after a result");
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_result", "tool_id": "e1", "result": "ok"}));
+    assert!(!wire.view(&l, "/w/a").changing);
+    // A shell command naming it, the same.
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": "b1", "input": {"command": "rm /w/a"}}));
+    assert!(wire.view(&l, "/w/a").changing);
+    // In the history with no result (an attach after the turn died): not.
+    let (mut wire, l) = wired(&[calls(1, json!([call("e2", "edit", edit("/w/a", "a", "b"))]))]);
+    assert!(!wire.view(&l, "/w/a").changing);
+}
+
+/// A projection knows the lines its edit changed (no diff runs for it),
+/// in its own numbers; the write it replays has none.
+#[test]
+fn a_projection_knows_the_lines_its_edit_changed() {
+    let history = [
+        calls(1, json!([call("w1", "write", write("/w/a", "a\nb\nc\nd\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a", "b\nc\n", "B\nnew\nC\n"))])),
+        results(4, json!([ok("e1", "ok")])),
+    ];
+    let (mut wire, l) = wired(&history);
+    let view = wire.view(&l, "/w/a");
+    assert_eq!(view.versions[0].edit, None);
+    assert_eq!(view.versions[1].edit, Some(Hunk { old: 1..3, new: 1..4 }));
+    assert_eq!(text(&wire, &view.versions[1]), "a\nB\nnew\nC\nd\n");
+}
+
+/// A shell command that touched a file is admitted as any payload (an
+/// excerpt over the cap, refused for room); one that touched none holds
+/// nothing.
+#[test]
+fn a_shell_command_is_admitted_only_when_it_touched_a_file() {
+    let history = [calls(1, json!([call("b1", "bash", json!({"command": "ls -la"}))])), results(2, json!([ok("b1", "")]))];
+    let (wire, _) = wired(&history);
+    assert_eq!(wire.store.used(), 0);
+    let long = format!("echo {} > /w/a", "x".repeat(100));
+    let l = lineage("s1", 0);
+    let mut wire = Wire { store: SourceStore::with_caps(1000, 500, 40), ..Wire::default() };
+    wire.history(&l, CWD, &[calls(1, json!([call("b2", "bash", json!({"command": long}))])), results(2, json!([ok("b2", "")]))]);
+    let e = wire.view(&l, "/w/a").entries.remove(0);
+    let Held::Excerpt(id, len) = e.input else { panic!("{:?}", e.input) };
+    assert_eq!((len, wire.store.get(id).unwrap().concat().len() <= 40), (long.len(), true));
+}
+
+/// What a payload's hold says of its text: its source if it holds one;
+/// its whole length (an excerpt's, else what it holds). A version's whole
+/// text's length.
+#[test]
+fn a_holds_source_and_whole_length() {
+    let id = SourceId::of;
+    assert_eq!([Held::Kept(id(1)).id(), Held::Excerpt(id(2), 9).id()], [Some(id(1)), Some(id(2))]);
+    assert_eq!([Held::None.id(), Held::Refused(Refused::NoRoom, 9).id()], [None, None]);
+    assert_eq!(Held::Excerpt(id(2), 99).whole_len(5), 99);
+    assert_eq!([Held::Kept(id(1)).whole_len(5), Held::None.whole_len(5), Held::Refused(Refused::OverMax, 9).whole_len(5)], [5, 5, 5]);
+    assert_eq!(Whole { source: id(1), bytes: (3, 10), numbered: true }.len(), 7);
+}

@@ -126,6 +126,17 @@ fn file_stills() {
     shot(&mut cx, w, &view, "file-read");
     show(&mut cx, w, &view, "crates/relay/src/token_store.rs", crate::tabs::FileMode::Raw);
     shot(&mut cx, w, &view, "file-raw");
+    // P1c: Changes (an edit's body, a read's line); a shell's; marks.
+    show(&mut cx, w, &view, "crates/relay/src/token_store.rs", crate::tabs::FileMode::Changes);
+    shot(&mut cx, w, &view, "file-changes");
+    show(&mut cx, w, &view, "crates/relay/src/lib.rs", crate::tabs::FileMode::Changes);
+    shot(&mut cx, w, &view, "file-changes-shell");
+    show(&mut cx, w, &view, "crates/relay/tests/refresh_race.rs", crate::tabs::FileMode::Source);
+    let old = "    for t in tasks {\n        t.await.unwrap();\n    }\n";
+    let new = "    // All at once: exactly one rotation wins.\n    for t in tasks {\n        let token = t.await.unwrap();\n        assert!(token.is_fresh());\n    }\n";
+    edited(&mut cx, &view, "crates/relay/tests/refresh_race.rs", "e1", old, new);
+    settle(&mut cx, w, &view);
+    shot(&mut cx, w, &view, "file-marks");
     let work = cx.update(|cx| view.read(cx).model.open_files.wire.work.held());
     assert_eq!(work, 0, "nothing held at rest");
 }
@@ -145,6 +156,22 @@ fn wrote(cx: &mut HeadlessAppContext, view: &Entity<AppView>, path: &str, id: &s
     });
     cx.run_until_parked();
     raw
+}
+
+/// An edit of `path` by the demo's session (its call, its result).
+fn edited(cx: &mut HeadlessAppContext, view: &Entity<AppView>, path: &str, id: &str, old: &str, new: &str) {
+    use serde_json::json;
+    let raw = format!("{CWD}/{path}");
+    view.update(cx, |v, cx| {
+        let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
+        let of = &mut v.model.open_files;
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "response_start"})), "2026-12-12T14:40:00Z");
+        let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "edit", "tool_id": id, "input": {"path": raw, "old_string": old, "new_string": new}});
+        of.event(SID, &ev(call), "2026-12-12T14:40:00Z");
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:40:01Z");
+        cx.notify();
+    });
+    cx.run_until_parked();
 }
 
 /// The process's RSS, in KiB (Linux; else 0).

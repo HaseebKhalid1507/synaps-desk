@@ -19,33 +19,85 @@
 //!   each keep theirs and settle (Shady #178 R178-02); a closed tab's goes
 //!   ([`ViewCache::keep_tabs`]). A grammar is no view's: it is a job's
 //!   ([`crate::filetext::grammar_bytes`]).
+//! - **Beside the views** ([`Extra`]): a Changes entry's body and a diff
+//!   (a tab's last-change marks), each by what it's made of, in the same
+//!   budget: asked for with a reservation ([`ViewCache::ask`]), settled
+//!   when its job lands ([`ViewCache::got`]; a late one's dropped), let go
+//!   of off screen first; one on screen there's no room for is said so,
+//!   never asked again while it's held.
+#![allow(dead_code, unused_variables, unused_imports, unused_mut, reason = "red: P1c's stubs")]
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::changes::Body;
+use crate::diff::Diff;
 use crate::filetext::{self, Layout, Prepared, Tone};
-use crate::wirefiles::SourceId;
+use crate::wirefiles::{SourceId, Whole};
 
 /// Per window: all open files' view state.
 pub(crate) const FILE_VIEW_STATE_BYTES: usize = 32 << 20;
 
 /// A background job of a view's (one at a time, [`crate::work::Work`]):
 /// its preparation, or the tones of the rows around those on screen in a
-/// tab (by its id).
+/// tab (by its id); or what's made beside views ([`Extra`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FileJob {
     Prepare(ViewKey),
     Tones(ViewKey, u64),
+    Make(Extra),
 }
 
 impl FileJob {
-    pub(crate) fn view(&self) -> ViewKey {
+    /// The view it's for (none: an extra's).
+    pub(crate) fn view(&self) -> Option<ViewKey> {
         match self {
-            FileJob::Prepare(k) | FileJob::Tones(k, _) => *k,
+            FileJob::Prepare(k) | FileJob::Tones(k, _) => Some(*k),
+            FileJob::Make(_) => None,
         }
     }
 }
+
+/// View state beside a version's view, by what it's made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Extra {
+    /// A Changes entry's body: its call's input, the version it followed
+    /// (a write's), the path (a multi_edit's ops: a hash of its key).
+    Body { input: SourceId, prev: Option<Whole>, path: u64 },
+    /// A diff from one whole text to another (a tab's last change).
+    Diff(Whole, Whole),
+}
+
+impl Extra {
+    /// The sources it's made from.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = SourceId> {
+        std::iter::empty()
+    }
+}
+
+/// What an [`Extra`] is now.
+#[derive(Clone, Debug)]
+pub(crate) enum Got {
+    /// Its job is queued or running.
+    Pending,
+    Body(Arc<Body>),
+    Diff(Arc<Diff>),
+    /// No room for it (said; not asked again while this is held).
+    NoRoom,
+}
+
+#[derive(Debug)]
+struct Side {
+    got: Got,
+    /// Reserved for it while it's pending.
+    reserved: usize,
+    bytes: usize,
+    used: u64,
+}
+
+/// What an extra's slot costs beside what it holds.
+pub(crate) const EXTRA_SLOT: usize = 96;
 
 /// Row `ix`'s tones in a window, if it holds them (else none: plain).
 pub(crate) fn row_tones(window: Option<&(Range<usize>, Tones)>, ix: usize) -> &[(Range<usize>, Tone)] {
@@ -108,6 +160,10 @@ pub(crate) struct ViewCache {
     clock: u64,
     /// Views refused for room (tests, measurements).
     pub(crate) refused: u64,
+    /// What's made beside the views, and those on screen (the last
+    /// frame's).
+    extras: HashMap<Extra, Side>,
+    shown_extras: HashSet<Extra>,
 }
 
 impl Default for ViewCache {
@@ -135,7 +191,17 @@ fn tones_bytes(t: &Vec<Vec<(Range<usize>, Tone)>>) -> usize {
 
 impl ViewCache {
     pub(crate) fn with_cap(cap: usize) -> Self {
-        ViewCache { cap, held: 0, peak: 0, entries: HashMap::new(), shown: HashSet::new(), clock: 0, refused: 0 }
+        ViewCache {
+            cap,
+            held: 0,
+            peak: 0,
+            entries: HashMap::new(),
+            shown: HashSet::new(),
+            clock: 0,
+            refused: 0,
+            extras: HashMap::new(),
+            shown_extras: HashSet::new(),
+        }
     }
 
     /// View state held now.
@@ -170,25 +236,133 @@ impl ViewCache {
     /// then on-screen views' highlighting (least recently used, `keep`'s
     /// last). `false`: none could be made.
     fn make_room(&mut self, need: usize, keep: ViewKey) -> bool {
+        self.room(need, Some(keep), None)
+    }
+
+    /// [`ViewCache::make_room`] for `need`, never taking `keep` (a view)
+    /// or `keep_extra`: off-screen views and extras first (least recently
+    /// used), then on-screen views' highlighting, then on-screen extras
+    /// (said: no room). `false`: none could be made.
+    fn room(&mut self, need: usize, keep: Option<ViewKey>, keep_extra: Option<Extra>) -> bool {
         let fits = |c: &Self| need <= c.cap.saturating_sub(c.held);
         while !fits(self) {
-            let gone =
-                self.entries.iter().filter(|(k, _)| !self.shown.contains(k) && **k != keep).min_by_key(|(_, e)| e.used).map(|(k, _)| *k);
-            let Some(k) = gone else { break };
-            let e = self.entries.remove(&k).expect("present");
-            self.held -= e.bytes;
+            let view = self
+                .entries
+                .iter()
+                .filter(|(k, _)| !self.shown.contains(k) && Some(**k) != keep)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, e)| (e.used, *k));
+            let extra = self
+                .extras
+                .iter()
+                .filter(|(k, x)| !self.shown_extras.contains(k) && Some(**k) != keep_extra && x.bytes > EXTRA_SLOT)
+                .min_by_key(|(_, x)| x.used)
+                .map(|(k, x)| (x.used, *k));
+            match (view, extra) {
+                (Some((a, k)), Some((b, _))) if a <= b => self.drop_view(k),
+                (Some((_, k)), None) => self.drop_view(k),
+                (_, Some((_, x))) => self.drop_extra(x),
+                (None, None) => break,
+            }
         }
         while !fits(self) {
             let light = self
                 .entries
                 .iter()
                 .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || !e.windows.is_empty())
-                .min_by_key(|(k, e)| (**k == keep, e.used))
+                .min_by_key(|(k, e)| (Some(**k) == keep, e.used))
                 .map(|(k, _)| *k);
-            let Some(k) = light else { return false };
+            let Some(k) = light else { break };
             self.short(k);
         }
+        while !fits(self) {
+            // On screen too: said, not asked again while it's held.
+            let x = self
+                .extras
+                .iter()
+                .filter(|(k, x)| Some(**k) != keep_extra && x.bytes > EXTRA_SLOT)
+                .min_by_key(|(_, x)| x.used)
+                .map(|(k, _)| *k);
+            let Some(x) = x else { return false };
+            self.no_room_for(x);
+        }
         true
+    }
+
+    fn drop_view(&mut self, k: ViewKey) {
+        let e = self.entries.remove(&k).expect("present");
+        self.held -= e.bytes;
+    }
+
+    fn drop_extra(&mut self, k: Extra) {
+        let x = self.extras.remove(&k).expect("present");
+        self.held -= x.bytes;
+    }
+
+    /// `k` has no room: what it held let go, its slot says so.
+    fn no_room_for(&mut self, k: Extra) {
+        todo!()
+    }
+
+    /// The extras on screen now (a frame's): let go of last.
+    pub(crate) fn set_shown_extras(&mut self, shown: HashSet<Extra>) {
+        todo!()
+    }
+
+    /// `k`, if it's held (asked for, made, or refused).
+    pub(crate) fn extra(&mut self, k: Extra) -> Option<Got> {
+        todo!()
+    }
+
+    /// `k`, if it's held, as it is (nothing touched: a layout's look).
+    pub(crate) fn peek(&self, k: Extra) -> Option<Got> {
+        todo!()
+    }
+
+    /// Whether `k`'s job is wanted (it's pending).
+    pub(crate) fn pending(&self, k: Extra) -> bool {
+        todo!()
+    }
+
+    /// `k`'s job was refused (no room in the work budget): said so.
+    pub(crate) fn no_room_extra(&mut self, k: Extra) {
+        todo!()
+    }
+
+    /// `k` is asked for (its job to be queued): `estimate` (at least what
+    /// it holds) reserved now. `false`: held already, or no room (said).
+    pub(crate) fn ask(&mut self, k: Extra, estimate: usize) -> bool {
+        todo!()
+    }
+
+    /// `k` made now, without a job (a projection's change, known from its
+    /// edit): kept if there's room.
+    pub(crate) fn put(&mut self, k: Extra, got: Got, bytes: usize) -> bool {
+        todo!()
+    }
+
+    /// `k`'s job landed with `got` (holding `bytes`): kept if `k` is still
+    /// pending and there's room (else no room, said). `false`: dropped (a
+    /// late job's: `k` let go of meanwhile) or refused.
+    pub(crate) fn got(&mut self, k: Extra, got: Got, bytes: usize) -> bool {
+        todo!()
+    }
+
+    /// Extras `keep` says no to (no tab draws them now, or their sources
+    /// are gone) let go: how many.
+    pub(crate) fn retain_extras(&mut self, keep: impl Fn(&Extra) -> bool) -> usize {
+        todo!()
+    }
+
+    /// `k` let go of, if it's held.
+    pub(crate) fn forget(&mut self, k: Extra) {
+        todo!()
+    }
+
+    /// Extras held (tests, measurements).
+    #[cfg(test)]
+    pub(crate) fn extras(&self) -> usize {
+        todo!()
     }
 
     /// `key` drawn plain from now on (over the cap, no language, its job

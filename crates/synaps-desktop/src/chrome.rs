@@ -2687,12 +2687,13 @@ impl AppView {
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
-                    this.open_file(&session, &path, own, None, cx);
+                    // Its content if any, else its Changes (§5).
+                    this.open_listed(&session, &path, own, cx);
                 }))
                 .on_aux_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     if ev.is_middle_click() {
                         cx.stop_propagation();
-                        this.open_file(&s2, &p2, true, None, cx);
+                        this.open_listed(&s2, &p2, true, cx);
                     }
                 }))
         };

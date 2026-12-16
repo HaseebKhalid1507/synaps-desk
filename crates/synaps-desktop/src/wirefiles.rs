@@ -19,6 +19,7 @@
 //! - **Honest lines** ([`caption`], [`stale_line`], [`attempt_line`]):
 //!   none says "current" or "on disk". A hook can rewrite an input or a
 //!   result; what the CLI wrote is not proof of what ran.
+#![allow(dead_code, unused_variables, unused_imports, unused_mut, reason = "red: P1c's stubs")]
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +35,7 @@ use synaps_client::transcript::capture::{
 };
 use synaps_client::transcript::reads::{ReadLines, ReadView};
 
+use crate::diff::{self, Hunk};
 use crate::shell;
 use crate::viewcache::FileJob;
 use crate::work::Work;
@@ -249,6 +251,12 @@ impl SourceStore {
             keep,
             payload_max,
         }
+    }
+
+    /// Tests: its payload cap.
+    #[cfg(test)]
+    pub(crate) fn set_payload_max(&mut self, n: usize) {
+        self.payload_max = n;
     }
 
     /// Bytes held (reservations included).
@@ -494,11 +502,17 @@ impl Held {
         }
     }
 
-    fn id(self) -> Option<SourceId> {
+    /// Its text's source, if it holds one.
+    pub(crate) fn id(self) -> Option<SourceId> {
         match self {
             Held::Kept(id) | Held::Excerpt(id, _) => Some(id),
             Held::None | Held::Refused(..) => None,
         }
+    }
+
+    /// Its whole text's length: an excerpt's, else `kept` (what it holds).
+    pub(crate) fn whole_len(self, kept: usize) -> usize {
+        todo!()
     }
 }
 
@@ -541,6 +555,9 @@ struct Call {
     res: Option<Res>,
     /// Its tool_use id (the stub names it), as the history spelled it.
     id: Arc<str>,
+    /// Heard live (its tool_use event, or the replay of the turn in
+    /// flight): while it has no result, the agent is at it.
+    live: bool,
 }
 
 impl Call {
@@ -683,10 +700,13 @@ pub(crate) struct Files {
     calls: HashMap<Arc<str>, Call>,
     paths: HashMap<PathKey, Vec<Arc<str>>>,
     heard: HashMap<Arc<str>, Evidence>,
-    /// Projections made: (base, edit call) → the projection.
-    projections: HashMap<(SourceId, Arc<str>), Held>,
+    /// Projections made: (base, edit call) → the projection, and the
+    /// lines the edit changed ([`diff::region`]).
+    projections: HashMap<(SourceId, Arc<str>), (Held, Option<Hunk>)>,
     /// Times the index forgot every path ([`PATHS_MAX`]).
     forgot: u32,
+    /// Folding a live event (its calls are heard live).
+    live_now: bool,
 }
 
 impl Files {
@@ -700,6 +720,7 @@ impl Files {
             heard: HashMap::new(),
             projections: HashMap::new(),
             forgot: 0,
+            live_now: false,
         }
     }
 
@@ -723,9 +744,11 @@ impl Files {
 
     fn llm(&mut self, ev: &LlmEvent, ts: &str, store: &mut SourceStore) {
         let events = self.fold.live(ev, ts, &mut Admitter(store));
+        self.live_now = true;
         for e in events {
             self.take(e, store);
         }
+        self.live_now = false;
         store.settle();
     }
 
@@ -788,6 +811,7 @@ impl Files {
                     since: c.since,
                     res: None,
                     id,
+                    live: self.live_now,
                 };
                 self.insert(c.call, call, store);
             }
@@ -805,18 +829,22 @@ impl Files {
                 if s.replaces {
                     self.remove(&s.call, store);
                 }
+                // Its command, if it touched a file: what Changes shows of
+                // it, admitted as any payload is.
+                let input = Held::None;
                 let id = s.call.split('#').next().unwrap_or(&s.call).into();
                 let call = Call {
                     op: Op::Shell(s.tool),
                     paths,
                     verbs,
-                    input: Held::None,
+                    input,
                     step: s.step,
                     place: s.place,
                     at: s.at,
                     since: s.since,
                     res: None,
                     id,
+                    live: self.live_now,
                 };
                 self.insert(s.call, call, store);
             }
@@ -876,7 +904,7 @@ impl Files {
         for (_, c) in self.calls.drain() {
             release(&c, store);
         }
-        for (_, p) in self.projections.drain() {
+        for (_, (p, _)) in self.projections.drain() {
             if let Some(id) = p.id() {
                 store.drop_row(id);
             }
@@ -995,6 +1023,8 @@ pub(crate) struct Version {
     pub(crate) confirmed: Option<Arc<str>>,
     /// It can seed a replay (a complete write or projection, kept).
     pub(crate) seeds: bool,
+    /// A projection: the lines its edit changed (from the edit: no diff).
+    pub(crate) edit: Option<Hunk>,
 }
 
 impl Version {
@@ -1023,6 +1053,28 @@ impl Version {
     fn latest(&self) -> bool {
         self.status == Status::Latest
     }
+
+    /// Its whole text, if it has one kept: a complete write or projection,
+    /// or a complete read (its one span's numbered lines).
+    pub(crate) fn whole(&self) -> Option<Whole> {
+        None
+    }
+}
+
+/// A version's whole text in the ledger: its source, the bytes of its
+/// lines in it, and whether they're a read's (numbered: [`diff::Side`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Whole {
+    pub(crate) source: SourceId,
+    pub(crate) bytes: (usize, usize),
+    pub(crate) numbered: bool,
+}
+
+impl Whole {
+    /// Its bytes' length.
+    pub(crate) fn len(&self) -> usize {
+        todo!()
+    }
 }
 
 /// A call on a path that made no version: what the row says.
@@ -1049,6 +1101,63 @@ pub(crate) enum Attempt {
 pub(crate) struct FileView {
     pub(crate) versions: Vec<Version>,
     pub(crate) attempts: Vec<(Arc<str>, Attempt)>,
+    /// Every call on the path, in the order the desk saw them (§7.6).
+    pub(crate) entries: Vec<Entry>,
+    /// A change of it heard live and not yet answered (§8.1).
+    pub(crate) changing: bool,
+    /// The walk's notes, by call: a touch's order in its step, the version
+    /// a write followed (made into [`FileView::entries`]).
+    orders: HashMap<Arc<str>, Order>,
+    prevs: HashMap<Arc<str>, Whole>,
+}
+
+/// A call on a path as Changes lists it (§7.6): metadata, kept while its
+/// lineage is; its body's text is the ledger's ([`Entry::input`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) call: Arc<str>,
+    /// `read`, `write`, `edit`, `multi_edit`, `bash`, `powershell`.
+    pub(crate) tool: &'static str,
+    /// A shell call's touch of the path ([`shell::Touch`]'s verb).
+    pub(crate) verb: &'static str,
+    /// Its result's time, else its call's.
+    pub(crate) at: Option<Arc<str>>,
+    pub(crate) outcome: Outcome,
+    /// Only its live preview's result heard (the history's not yet).
+    pub(crate) live: bool,
+    /// Its step touched the path more than once: whether their order is
+    /// proved.
+    pub(crate) order: Option<Order>,
+    /// What it carried: an edit's strings, a write's content, a
+    /// multi_edit's ops, a shell call's command.
+    pub(crate) input: Held,
+    /// A write: the version it followed (latest and whole, kept then).
+    pub(crate) prev: Option<Whole>,
+    /// A read: what it showed.
+    pub(crate) read: Option<ReadView>,
+}
+
+/// A call's outcome as Changes says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// No result yet.
+    Running,
+    Done,
+    /// Failed: its first line.
+    Failed(Arc<str>),
+    /// Refused or failed before it ran: nothing changed.
+    NotRun,
+    /// Cancelled, interrupted, or not classified.
+    Unsure,
+}
+
+/// A touch's order in a step that touched the path more than once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// Proved by what was heard live.
+    Proved,
+    /// Not proved: `changes` changes in the step.
+    Unknown { changes: usize },
 }
 
 impl FileView {
@@ -1145,6 +1254,11 @@ impl Files {
         out
     }
 
+    /// Call `k` on `key` as Changes lists it.
+    fn entry(&self, k: &Arc<str>, key: &PathKey, orders: &HashMap<Arc<str>, Order>, prevs: &HashMap<Arc<str>, Whole>) -> Entry {
+        todo!()
+    }
+
     /// One call's touch of `key`; `None`: in flight, or not this viewer's.
     fn touch(&self, k: &Arc<str>, key: &PathKey) -> Option<Touch> {
         let c = &self.calls[k];
@@ -1214,7 +1328,9 @@ impl Files {
                 Touch::Attempt(..) => None,
             })
             .collect();
+        let note = |o: Order| ordered.iter().map(move |(k, _)| (k.clone(), o));
         if let Some(order) = proved(&ordered) {
+            out.orders.extend(note(Order::Proved));
             let mut touches = touches;
             let mut sorted: Vec<Touch> = Vec::new();
             for k in order.iter().map(|&i| &ordered[i].0) {
@@ -1229,6 +1345,7 @@ impl Files {
         }
         // Unproved: stale after the step; its reads and writes are kept,
         // never latest.
+        out.orders.extend(note(Order::Unknown { changes }));
         let why = Stale::Order { changes };
         stale_all(out, &why);
         *base = None;
@@ -1266,6 +1383,10 @@ impl Files {
                 let at = c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone());
                 match effect {
                     Effect::Write => {
+                        // What it followed: Changes compares it with that.
+                        if let Some(w) = out.versions.iter().rev().find(|v| v.latest()).and_then(Version::whole) {
+                            out.prevs.insert(k.clone(), w);
+                        }
                         stale_all(out, &Stale::Changed { by: Cause::Write, at });
                         let v = self.write_version(&k, store);
                         *base = v.seeds.then_some(out.versions.len());
@@ -1326,6 +1447,7 @@ impl Files {
             len: 0,
             confirmed: None,
             seeds: false,
+            edit: None,
         };
         match r.view.as_ref()? {
             ReadView::Unchanged(id) => {
@@ -1388,6 +1510,7 @@ impl Files {
             len,
             confirmed: None,
             seeds,
+            edit: None,
         }
     }
 
@@ -1422,11 +1545,12 @@ impl Files {
             len: 0,
             confirmed: None,
             seeds: false,
+            edit: None,
         };
-        let held = match self.projections.get(&(base, edit.clone())) {
+        let (held, region) = match self.projections.get(&(base, edit.clone())).cloned() {
             // Made before and still kept, or over the cap: the same one.
-            Some(&h @ Held::Kept(id)) if store.contains(id) => h,
-            Some(&h @ Held::Refused(Refused::OverMax, _)) => h,
+            Some((h @ Held::Kept(id), r)) if store.contains(id) => (h, r),
+            Some((h @ Held::Refused(Refused::OverMax, _), r)) => (h, r),
             _ => {
                 let lineage = &self.lineage;
                 let made = store.lease(&[base, strings], |store, parts| {
@@ -1443,24 +1567,28 @@ impl Files {
                             Some(job) => {
                                 let made = replaced(text, i..i + old.len(), new, len);
                                 work.release(job);
-                                Held::Kept(store.hold(vec![made], lineage))
+                                // The lines it changed, from the edit (§8:
+                                // no diff runs for a projection).
+                                let region: Option<Hunk> = None;
+                                (Held::Kept(store.hold(vec![made], lineage)), region)
                             }
-                            None => Held::Refused(Refused::NoRoom, len),
+                            None => (Held::Refused(Refused::NoRoom, len), None),
                         },
-                        Admission::Refuse(why) => Held::Refused(why, len),
-                        Admission::Excerpt(_) => Held::Refused(Refused::OverMax, len),
+                        Admission::Refuse(why) => (Held::Refused(why, len), None),
+                        Admission::Excerpt(_) => (Held::Refused(Refused::OverMax, len), None),
                     };
                     store.settle();
                     Some(Ok(h))
                 })??;
-                let Ok(h) = made else { return Some(Err(())) };
+                let Ok((h, region)) = made else { return Some(Err(())) };
                 // Refused for room: asked again next time.
                 if !matches!(h, Held::Refused(Refused::NoRoom, _)) {
-                    self.projections.insert((base, edit.clone()), h);
+                    self.projections.insert((base, edit.clone()), (h, region.clone()));
                 }
-                h
+                (h, region)
             }
         };
+        v.edit = region;
         match held {
             Held::Kept(id) => {
                 (v.content, v.len, v.seeds) = (Content::Kept(id), bytes(store, id), true);
@@ -1711,7 +1839,7 @@ pub(crate) fn size(n: usize) -> String {
 }
 
 /// The spans a read showed: `1–500`, `1–120, 481–1,204`.
-fn spans(l: &ReadLines) -> String {
+pub(crate) fn spans(l: &ReadLines) -> String {
     l.spans
         .iter()
         .map(|s| if s.count == 1 { grouped(s.first) } else { format!("{}–{}", grouped(s.first), grouped(s.last())) })
