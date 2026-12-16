@@ -188,8 +188,8 @@ fn file_md_open() {
         i += 1;
     }
     let nodes = match (crate::filemd::Assess { text: text.clone().into(), lines: None, safe: false }).run() {
-        crate::filemd::Assessed::Plan { doc, words, .. } => match (crate::filemd::Job { doc }).run() {
-            crate::filemd::Made::Render { nodes, .. } => (nodes, words),
+        crate::filemd::Assessed::Plan { doc, scratch, .. } => match (crate::filemd::Job { doc }).run() {
+            crate::filemd::Made::Render { nodes, .. } => (nodes, scratch),
             crate::filemd::Made::Refused(why) => panic!("refused: {why:?}"),
         },
         crate::filemd::Assessed::Refused(why) => panic!("refused: {why:?}"),
@@ -197,8 +197,8 @@ fn file_md_open() {
     // Its view's state is over the window's budget (`filemd::view_bytes`):
     // with the window's budgets a 1 MiB file is shown as Source, saying so.
     // Timed: the click to its Source drawn.
-    let (nodes, words) = nodes;
-    let need = (crate::filemd::scratch(text.len(), nodes, words), crate::filemd::view_bytes(text.len(), nodes));
+    let (nodes, scratch) = nodes;
+    let need = (scratch, crate::filemd::view_bytes(text.len(), nodes));
     let raw = wrote(&mut cx, &view, "docs/big.md", "big", &text);
     let t = std::time::Instant::now();
     view.update(&mut cx, |v, cx| {

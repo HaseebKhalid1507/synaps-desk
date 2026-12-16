@@ -1036,3 +1036,45 @@ fn a_changes_bodys_job_ending_trims_once(cx: &mut TestAppContext) {
     later(cx, 5 * idle);
     assert_eq!(trims(cx), before + 1, "nothing since: never again");
 }
+
+// ── Shady round 4 (R179-R4-01) ──────────────────────────────────────────
+
+/// R179-R4-01: a complete Markdown file of 512 KiB of `{` (and one of
+/// mixed markers), under every other cap, with the window's own budgets:
+/// its assessment refuses it (what its parse would hold, by its pieces, is
+/// over what a parse may), so no plan is reserved, started or parsed. Its
+/// Source says why; it is assessed once, not again each frame; no more
+/// than the assessment's work is ever held, and all of it is given back.
+#[gpui_kit::test]
+fn a_file_of_markers_is_refused_before_its_plan_and_says_why(cx: &mut TestAppContext) {
+    for (name, unit) in [("braces", "{"), ("markers", "hHwW{")] {
+        let (w, view, _e) = demo(cx);
+        let text = unit.repeat((512 << 10) / unit.len());
+        let raw = wrote(cx, &view, &format!("docs/{name}.md"), "m1", &text);
+        crate::wakes::start();
+        let tab = show(cx, w, &view, &raw, false);
+        done(cx, w, &view);
+        let notes = crate::wakes::take();
+        assert!(notes.iter().any(|n| n.starts_with(&format!("markdown file plan {tab} off the frame"))), "{name}: assessed: {notes:?}");
+        let planned = notes.iter().filter(|n| n.starts_with(&format!("markdown file plan {tab} made in"))).count();
+        assert_eq!(planned, 0, "{name}: no plan made: {notes:?}");
+        let (shows, _, lines) = words(cx, &view);
+        assert_eq!(shows, FileMode::Source, "{name}");
+        assert!(lines.iter().any(|l| l == "too large to render here; showing the source"), "{name}: {lines:?}");
+        assert!(rendered(cx, &view, tab).is_none() && has(cx, w, "file-text 1".into()), "{name}");
+        let books = |cx: &mut TestAppContext| {
+            view.read_with(cx, |v, _| {
+                let (work, views) = (&v.model.open_files.wire.work, &v.model.open_files.views);
+                (work.held(), work.peak(), v.file_views.md.started, views.pinned(), views.balanced())
+            })
+        };
+        let (held, peak, started, pinned, balanced) = books(cx);
+        assert_eq!((held, started, pinned, balanced), (0, 1, 0, true), "{name}: all given back, assessed once");
+        assert!(peak <= filemd::assess_scratch(text.len()), "{name}: {peak} B held at once");
+        for _ in 0..6 {
+            frame(cx, w, &view);
+            cx.run_until_parked();
+        }
+        assert_eq!(books(cx), (0, peak, 1, 0, true), "{name}: not assessed again, frame after frame");
+    }
+}

@@ -127,12 +127,11 @@ pub(crate) struct Assess {
 /// What an [`Assess`] made.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Assessed {
-    /// To plan: the document, its tree's nodes (an upper estimate) and its
-    /// words ([`words`]).
+    /// To plan: the document and the work its plan reserves (what it and
+    /// the kit's parse of its source hold at once, at most).
     Plan {
         doc: String,
-        nodes: usize,
-        words: usize,
+        scratch: usize,
     },
     Refused(Why),
 }
@@ -150,8 +149,8 @@ impl Assess {
         match md_prepass::assess(rw.as_ref().map_or(&*normal, |r| r.text.as_str())) {
             Ok(a) => {
                 drop((rw, normal));
-                let words = words(&doc);
-                Assessed::Plan { doc, nodes: a.nodes, words }
+                let scratch = scratch(doc.len(), a.nodes, words(&doc));
+                Assessed::Plan { doc, scratch }
             }
             Err(r) => Assessed::Refused(Why::Complex(r)),
         }
@@ -462,7 +461,7 @@ impl AppView {
     /// for it.
     fn md_assessed(&mut self, tab: u64, key: ViewKey, assessed: Assessed, spent: std::time::Duration, cx: &mut Context<Self>) {
         self.model.open_files.wire.store.give_back(key.source);
-        let (doc, nodes, words) = match assessed {
+        let (doc, scratch) = match assessed {
             _ if !self.md_waits(tab, key) => {
                 self.md_release(tab, cx);
                 cx.notify();
@@ -475,7 +474,7 @@ impl AppView {
                 cx.notify();
                 return;
             }
-            Assessed::Plan { doc, nodes, words } => (doc, nodes, words),
+            Assessed::Plan { doc, scratch } => (doc, scratch),
         };
         // A view the window's view state could never hold (its text alone
         // over it): no plan for it.
@@ -489,7 +488,7 @@ impl AppView {
         let Some(r) = self.file_views.md.running.take_if(|r| r.tab == tab) else { return };
         let work = &mut self.model.open_files.wire.work;
         work.release(r.budget);
-        let Some(budget) = work.reserve(scratch(doc.len(), nodes, words)) else {
+        let Some(budget) = work.reserve(scratch) else {
             self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
             self.file_pump(cx);
             cx.notify();
