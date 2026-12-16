@@ -176,7 +176,7 @@ pub(crate) const PLAN_SYNC_MAX: usize = 4 * 1024;
 /// source over [`PLAN_SYNC_MAX`] bytes it was handed. Each holds at most
 /// [`md_tree::PARSE_SCRATCH_MAX`]; one in the frame (a text up to
 /// [`PLAN_SYNC_MAX`] bytes) at most that text's [`md_tree::scratch`].
-pub(crate) const PARSES: usize = usize::MAX;
+pub(crate) const PARSES: usize = 2;
 
 /// A window's turns at a long parse, [`PARSES`] of them: a plan off the UI
 /// thread holds one until it lands; a view handed a long source, until its

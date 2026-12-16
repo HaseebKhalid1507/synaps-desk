@@ -51,7 +51,7 @@ pub const RENDER_NODES_MAX: usize = md_prepass::RENDER_NODES_MAX;
 /// The most a parse of a source rendered holds at once, estimated
 /// ([`scratch`]): the transcript parses at most two long sources at a time
 /// in a window (`render_policy::Turns`), 64 MiB with both.
-pub const PARSE_SCRATCH_MAX: usize = usize::MAX;
+pub const PARSE_SCRATCH_MAX: usize = 32 << 20;
 
 /// What a parse of a `len`-byte source of `words` words and at most
 /// `nodes` nodes (the pre-pass's estimate) holds at once, at most: the
@@ -62,10 +62,10 @@ pub fn scratch(len: usize, nodes: usize, words: usize) -> usize {
     SCRATCH_PER_BYTE * len + SCRATCH_PER_NODE * nodes + SCRATCH_PER_WORD * words + SCRATCH_BASE
 }
 
-pub const SCRATCH_PER_BYTE: usize = 0;
-pub const SCRATCH_PER_NODE: usize = 0;
-pub const SCRATCH_PER_WORD: usize = 0;
-pub const SCRATCH_BASE: usize = 0;
+pub const SCRATCH_PER_BYTE: usize = 32;
+pub const SCRATCH_PER_NODE: usize = 1536;
+pub const SCRATCH_PER_WORD: usize = 768;
+pub const SCRATCH_BASE: usize = 64 << 10;
 
 /// A text's words: its runs of bytes that aren't ASCII whitespace. The
 /// parser's events for plain text go by them, and the pre-pass counts no

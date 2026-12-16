@@ -72,7 +72,10 @@ cases = {
   "html-img-onerror": "<img src=x onerror=alert(1)>",
   "html-iframe": "<iframe src=\"javascript:alert(1)\"></iframe>",
   "html-comment-cdata": "<!-- a --> <![CDATA[ <b> ]]> <?php x ?> <!DOCTYPE html>",
-  "html-unclosed-formatting": "<b><i><u><s><em><strong>" * 2000 + "x",
+  "html-unclosed-formatting": "<b><i><u><s><em><strong>" * 1000 + "x",
+  # A node a tag: at 48 KB its parse is estimated over the most one may
+  # hold (md_tree::scratch, PARSE_SCRATCH_MAX), shown as text.
+  "html-unclosed-formatting-over-cap": "<b><i><u><s><em><strong>" * 2000 + "x",
   "allowlist": "a<br>b<br/>c<br />d\n\n<kbd>Ctrl</kbd>+<kbd>C</kbd>\n\n<details>\n<summary>More</summary>\n\nbody <sub>2</sub> <sup>3</sup> <u>u</u>\n</details>\n\n<b>b</b> <i>i</i> <em>em</em> <strong>s</strong>",
   "allowlist-in-code": "`<br>`\n\n```\n<b>x</b>\n```\n\n    <kbd>x</kbd>",
   "allowlist-blocks-after-br": "a<br>- b\n\na<br># c\n\na<br>> d\n\na<br>1. e\n\na<br>```\n\n| a<br>b | c |\n|---|---|",

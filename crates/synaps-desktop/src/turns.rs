@@ -402,10 +402,31 @@ impl Views {
                 };
                 self.took(id, None);
                 return d;
-            } else if let Some(planned) = k.view.job.take().and_then(|j| j.landed) {
-                let mut d = self.land(id, planned);
-                d.catch_up = d.text.len() < text.len();
-                return d;
+            } else {
+                // A plan to render: its view's parse takes a turn; none
+                // free, it waits as it is ([`render_policy::Turns`]).
+                let render = matches!(job.landed.as_ref().map(|p| &p.plan), Some(Plan::Render(_)));
+                let turn = if render { self.turns.take() } else { None };
+                if render && turn.is_none() {
+                    let d = Drawn {
+                        keep: Keep::Same,
+                        plan: k.view.plan.clone(),
+                        stream: None,
+                        again: false,
+                        text: k.text.clone(),
+                        job: None,
+                        turn: None,
+                        catch_up: false,
+                    };
+                    self.took(id, None);
+                    return d;
+                }
+                if let Some(planned) = k.view.job.take().and_then(|j| j.landed) {
+                    let mut d = self.land(id, planned);
+                    d.catch_up = d.text.len() < text.len();
+                    d.turn = turn;
+                    return d;
+                }
             }
         }
         let keep = self.peek(id, text);
@@ -424,6 +445,26 @@ impl Views {
         }
         let was = kept.map(|k| (k.text.clone(), k.view.plan.clone(), k.view.stream.clone(), k.view.tagless));
         if long {
+            // Its plan takes a turn; none free, it is drawn as it was (its
+            // view, or its source) and planned when one is.
+            let Some(turn) = self.turns.take() else {
+                if let Some(k) = self.kept.get(&id).filter(|k| keep != Keep::Fresh && k.view.stream.is_some()) {
+                    let d = Drawn {
+                        keep: Keep::Same,
+                        plan: k.view.plan.clone(),
+                        stream: None,
+                        again: false,
+                        text: k.text.clone(),
+                        job: None,
+                        turn: None,
+                        catch_up: false,
+                    };
+                    self.took(id, None);
+                    return d;
+                }
+                let plan = Plan::Text(render_policy::Why::Pending);
+                return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: None, turn: None, catch_up: false };
+            };
             self.seq += 1;
             let seq = self.seq;
             let fed = was.and_then(|(t, p, s, tagless)| Some((t, p, s?, tagless)));
@@ -439,7 +480,7 @@ impl Views {
                     again: false,
                     text: k.text.clone(),
                     job: Some(job),
-                    turn: None,
+                    turn: Some(turn),
                     catch_up: false,
                 };
                 self.took(id, None);
@@ -449,7 +490,7 @@ impl Views {
             let plan = Plan::Text(render_policy::Why::Pending);
             let row = MdRow { plan: plan.clone(), view: None, tagless: false, stream: None, job: Some(planning) };
             self.put(id, text.clone(), row, Instant::now());
-            return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: Some(job), turn: None, catch_up: false };
+            return Drawn { keep, plan, stream: None, again: false, text: text.clone(), job: Some(job), turn: Some(turn), catch_up: false };
         }
         let fed = was
             .as_ref()
@@ -1924,10 +1965,17 @@ impl AppView {
         // A view whose last text's parse has not landed: the source it
         // has, not yet all committed.
         let busy = |row: &MdRow, fed: usize| row.view.as_ref().is_some_and(|(v, _)| v.read(cx).rendered_text().source().len() != fed);
-        let drawn = self.panes.cur.texts.borrow_mut().plan(id, text, render_policy::safe::on(), busy);
-        let Drawn { keep, plan, stream, again, text, job, catch_up, .. } = drawn;
+        let drawn = {
+            let mut rows = self.panes.cur.texts.borrow_mut();
+            // The window's turns at a long parse, whichever pane's rows.
+            if !rows.turns.same(&self.md_turns) {
+                rows.turns = self.md_turns.clone();
+            }
+            rows.plan(id, text, render_policy::safe::on(), busy)
+        };
+        let Drawn { keep, plan, stream, again, text, job, mut turn, catch_up } = drawn;
         if let Some(job) = job {
-            self.plan_off(job, cx);
+            self.plan_off(job, turn.take().expect("its job's turn"), cx);
         }
         // Drawn with a plan landed for an older text: a frame for the rest.
         if catch_up {
@@ -1956,8 +2004,15 @@ impl AppView {
         } else {
             self.panes.cur.texts.borrow().kept.get(&id).and_then(|k| Some((k.view.view.as_ref()?.0.clone(), k.view.tagless)))
         };
+        // A view parsing a long source it was lent a turn for is handed
+        // nothing more: the kit would parse the two as one, and its turn
+        // never see what it covers land. A new view takes the text; the
+        // old one is kept, its turn held, until its parse lands.
+        let kept = kept.filter(|(v, _)| keep == Keep::Same || !self.md_lent.borrow().iter().any(|l| l.view == *v));
+        let mut handed = true;
         let (view, made_tagless) = match kept.filter(|&(_, was)| !was || tagless) {
             Some((v, was)) => {
+                handed = keep != Keep::Same;
                 // Text streamed in (or its plan changed with it): its words
                 // start at 70 % and reach full colour (fluid.md §3.4;
                 // `motion::text_motion`, the one policy). Not in low power
@@ -2014,6 +2069,11 @@ impl AppView {
                 (v, false)
             }
         };
+        // A plan landed to render: its turn held until its view's parse of
+        // what it was handed lands.
+        if let Some(turn) = turn {
+            self.md_lend(turn, &view, handed.then_some(source.len()), cx);
+        }
         // Its matches lit, when find has any here (or had).
         self.find_paint_markdown(item, id, &view, cx);
         let mut rows = self.panes.cur.texts.borrow_mut();
@@ -2034,19 +2094,56 @@ impl AppView {
     /// for, if the row still waits for it ([`Views::landed`]), which draws
     /// again.
     /// The rows are held weakly: a pane let go meanwhile drops the plan.
-    fn plan_off(&self, job: render_policy::Job, cx: &mut Context<Self>) {
+    /// Its turn at a long parse is held until it has run, and given back
+    /// before it lands ([`render_policy::Turns`]); one wanted meanwhile
+    /// asks a frame.
+    fn plan_off(&self, job: render_policy::Job, turn: render_policy::Turn, cx: &mut Context<Self>) {
         let rows = Rc::downgrade(&self.panes.cur.texts);
+        let turns = self.md_turns.clone();
         let (id, seq) = (job.id, job.seq);
         #[cfg(test)]
         crate::wakes::note(|| format!("markdown plan {id} off the frame, {} bytes", job.text.len()));
         let made = cx.background_spawn(async move { job.run() });
         cx.spawn(async move |this, cx| {
             let planned = made.await;
-            if rows.upgrade().is_some_and(|rows| rows.borrow_mut().landed(id, seq, planned)) {
+            drop(turn);
+            let landed = rows.upgrade().is_some_and(|rows| rows.borrow_mut().landed(id, seq, planned));
+            if landed | turns.wanted() {
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
         })
         .detach();
+    }
+
+    /// `view` handed a long source of `fed` bytes (none: handed nothing):
+    /// `turn` held, and the view kept, until it has parsed them (its row
+    /// may let it go meanwhile: the kit's parse runs on regardless).
+    fn md_lend(&self, turn: render_policy::Turn, view: &Entity<TextViewState>, fed: Option<usize>, cx: &mut Context<Self>) {
+        match fed.filter(|&fed| view.read(cx).rendered_text().source().len() != fed) {
+            Some(fed) => {
+                let parsed = cx.observe(view, |this, view, cx| this.md_parsed(&view, cx));
+                self.md_lent.borrow_mut().push(Lent { _turn: turn, view: view.clone(), fed, _parsed: parsed });
+            }
+            None => {
+                drop(turn);
+                if self.md_turns.wanted() {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// A view lent a turn changed: once it has parsed what it was handed,
+    /// the turn is given back and the view let go (its row's, if kept).
+    fn md_parsed(&mut self, view: &Entity<TextViewState>, cx: &mut Context<Self>) {
+        let mut lent = self.md_lent.borrow_mut();
+        let before = lent.len();
+        lent.retain(|l| l.view != *view || l.view.read(cx).rendered_text().source().len() != l.fed);
+        let given = lent.len() < before;
+        drop(lent);
+        if given && self.md_turns.wanted() {
+            cx.notify();
+        }
     }
 
     /// A row's Markdown drawn as plain text ([`render_policy::Plan::Text`]):
