@@ -702,62 +702,74 @@ fn an_evicted_view_off_screen_is_made_again_when_shown(cx: &mut TestAppContext) 
 /// ledger has it, so no other view is admitted to its room; then released,
 /// once.
 #[gpui_kit::test]
-fn a_parsing_views_charge_outlives_close_and_eviction(cx: &mut TestAppContext) {
-    for case in ["the last tab", "one of two", "evicted"] {
-        let (w, view, _e) = demo(cx);
-        let raw = wrote(cx, &view, "docs/pin.md", "p1", GUIDE);
-        let rs = wrote(cx, &view, "src/pin.rs", "p2", &"fn pin() { let x = 1; }\n".repeat(2000));
-        if case == "one of two" {
-            show(cx, w, &view, &raw, true);
-            done(cx, w, &view);
-        }
-        let tab = until(cx, &view, &raw, "parsing");
-        let key = view.read_with(cx, |v, _| v.md_key(tab)).expect("its key");
-        let owner = view.read_with(cx, |v, _| v.md_view(tab)).expect("its view").downgrade();
-        let charge = view.read_with(cx, |v, _| {
-            let views = &v.model.open_files.views;
-            views.pinned() + views.rendered_bytes(key, tab).unwrap_or(0)
-        });
-        assert!(charge >= filemd::view_bytes(GUIDE.len(), 0), "{case}: charged {charge} B");
-        let base = view.read_with(cx, |v, _| v.model.open_files.views.held() - charge);
-        match case {
-            "evicted" => {
-                // Room for little more than what's held: another view's
-                // layout makes room from what's off screen.
-                view.update(cx, |v, _| {
-                    let views = &mut v.model.open_files.views;
-                    let cap = views.held() + (1 << 10);
-                    views.set_cap(cap);
-                });
-                view.update(cx, |v, cx| {
-                    assert!(v.open_file(SID, &rs, true, None, cx));
-                });
-            }
-            _ => view.update(cx, |v, cx| {
-                let ix = v.model.tabs.iter().position(|t| t.id == tab).expect("its tab");
-                v.model.tabs.close(ix);
-                cx.notify();
-            }),
-        }
-        for _ in 0..3 {
-            frame(cx, w, &view);
-            let (pinned, held, cap, balanced, busy) = view.read_with(cx, |v, _| {
-                let views = &v.model.open_files.views;
-                (views.pinned(), views.held(), views.cap(), views.balanced(), v.files_busy())
-            });
-            assert_eq!(pinned, charge, "{case}: its charge held while it parses");
-            assert!(held <= cap && balanced && busy, "{case}: {held} B held of {cap}, balanced {balanced}, busy {busy}");
-            assert!(owner.upgrade().is_some(), "{case}: its view kept");
-        }
+fn a_parsing_views_charge_outlives_closing_the_last_tab_on_its_source(cx: &mut TestAppContext) {
+    charge_outlives(cx, "the last tab");
+}
+
+#[gpui_kit::test]
+fn a_parsing_views_charge_outlives_closing_one_of_two_tabs(cx: &mut TestAppContext) {
+    charge_outlives(cx, "one of two");
+}
+
+#[gpui_kit::test]
+fn a_parsing_views_charge_outlives_eviction_for_another_view(cx: &mut TestAppContext) {
+    charge_outlives(cx, "evicted");
+}
+
+fn charge_outlives(cx: &mut TestAppContext, case: &str) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/pin.md", "p1", GUIDE);
+    let rs = wrote(cx, &view, "src/pin.rs", "p2", &"fn pin() { let x = 1; }\n".repeat(2000));
+    if case == "one of two" {
+        show(cx, w, &view, &raw, true);
         done(cx, w, &view);
-        let (pinned, balanced, work) = view.read_with(cx, |v, _| {
-            let views = &v.model.open_files.views;
-            (views.pinned(), views.balanced(), v.model.open_files.wire.work.held())
-        });
-        assert_eq!((pinned, balanced, work), (0, true, 0), "{case}: released once it landed");
-        assert!(owner.upgrade().is_none(), "{case}: its view gone");
-        if case != "evicted" {
-            assert!(view.read_with(cx, |v, _| v.model.open_files.views.held()) <= base, "{case}: its charge given back");
+    }
+    let tab = until(cx, &view, &raw, "parsing");
+    let key = view.read_with(cx, |v, _| v.md_key(tab)).expect("its key");
+    let owner = view.read_with(cx, |v, _| v.md_view(tab)).expect("its view").downgrade();
+    let charge = view.read_with(cx, |v, _| {
+        let views = &v.model.open_files.views;
+        views.pinned() + views.rendered_bytes(key, tab).unwrap_or(0)
+    });
+    assert!(charge >= filemd::view_bytes(GUIDE.len(), 0), "{case}: charged {charge} B");
+    let base = view.read_with(cx, |v, _| v.model.open_files.views.held() - charge);
+    match case {
+        "evicted" => {
+            // Room for little more than what's held: another view's
+            // layout makes room from what's off screen.
+            view.update(cx, |v, _| {
+                let views = &mut v.model.open_files.views;
+                let cap = views.held() + (1 << 10);
+                views.set_cap(cap);
+            });
+            view.update(cx, |v, cx| {
+                assert!(v.open_file(SID, &rs, true, None, cx));
+            });
         }
+        _ => view.update(cx, |v, cx| {
+            let ix = v.model.tabs.iter().position(|t| t.id == tab).expect("its tab");
+            v.model.tabs.close(ix);
+            cx.notify();
+        }),
+    }
+    for _ in 0..3 {
+        frame(cx, w, &view);
+        let (pinned, held, cap, balanced, busy) = view.read_with(cx, |v, _| {
+            let views = &v.model.open_files.views;
+            (views.pinned(), views.held(), views.cap(), views.balanced(), v.files_busy())
+        });
+        assert_eq!(pinned, charge, "{case}: its charge held while it parses");
+        assert!(held <= cap && balanced && busy, "{case}: {held} B held of {cap}, balanced {balanced}, busy {busy}");
+        assert!(owner.upgrade().is_some(), "{case}: its view kept");
+    }
+    done(cx, w, &view);
+    let (pinned, balanced, work) = view.read_with(cx, |v, _| {
+        let views = &v.model.open_files.views;
+        (views.pinned(), views.balanced(), v.model.open_files.wire.work.held())
+    });
+    assert_eq!((pinned, balanced, work), (0, true, 0), "{case}: released once it landed");
+    assert!(owner.upgrade().is_none(), "{case}: its view gone");
+    if case != "evicted" {
+        assert!(view.read_with(cx, |v, _| v.model.open_files.views.held()) <= base, "{case}: its charge given back");
     }
 }
