@@ -1204,3 +1204,38 @@ fn the_mode_chosen_for_an_html_file_is_the_next_ones(cx: &mut TestAppContext) {
     assert_eq!(mode(cx, &view, td), FileMode::Rendered, "Rendered, as chosen");
     done(cx, w, &view);
 }
+
+/// No room for an HTML view (the view-state budget): under its estimate,
+/// its Source, saying so, no plan reserved; at it exactly, planned (its
+/// plan reserving what its parse would hold and the source it is
+/// handed), then refused on landing (the window's other view state
+/// counts); with room, rendered.
+#[gpui_kit::test]
+fn no_room_for_an_html_view_shows_the_source_and_says_so(cx: &mut TestAppContext) {
+    let nodes = crate::html_prepass::assess(PAGE).expect("admitted").nodes;
+    let (bytes, parse) = (filemd::html_view_bytes(PAGE.len(), nodes), filemd::html_scratch(PAGE.len(), nodes));
+    for (case, views, planned, fits) in [("over", bytes - 1, false, false), ("at", bytes, true, false), ("room", 4 * bytes, true, true)] {
+        let (w, view, _e) = demo(cx);
+        view.update(cx, |v, _| v.model.open_files.views = crate::viewcache::ViewCache::with_cap(views));
+        let raw = wrote(cx, &view, "docs/tight.html", "t1", PAGE);
+        crate::wakes::start();
+        let tab = show(cx, w, &view, &raw, false);
+        done(cx, w, &view);
+        let notes = crate::wakes::take();
+        let reserved: Vec<_> = notes.iter().filter(|n| n.starts_with(&format!("html file plan {tab} reserved"))).collect();
+        if planned {
+            let want = format!("html file plan {tab} reserved {} B: its parse {parse} B, handed {} B", parse + PAGE.len(), PAGE.len());
+            assert_eq!(reserved, [&want], "{case}");
+        } else {
+            assert!(reserved.is_empty(), "{case}: never planned: {notes:?}");
+        }
+        if fits {
+            assert_eq!(rendered(cx, &view, tab).map(|r| r.0).as_deref(), Some(PAGE), "{case}");
+        } else {
+            let (shows, _, lines) = words(cx, &view);
+            assert_eq!(shows, FileMode::Source, "{case}");
+            assert!(lines.contains(&NotRendered::NoRoom.words()), "{case}: {lines:?}");
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.held()), 0, "{case}");
+    }
+}

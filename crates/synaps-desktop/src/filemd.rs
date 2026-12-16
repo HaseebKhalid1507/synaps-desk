@@ -658,16 +658,15 @@ impl AppView {
         let Some(r) = self.file_views.md.running.take_if(|r| r.tab == tab) else { return };
         let work = &mut self.model.open_files.wire.work;
         work.release(r.budget);
-        #[cfg(test)]
-        crate::wakes::note(|| {
-            format!("html file plan {tab} reserved {} B: its parse {parse} B, handed {} B", parse + source.capacity(), source.capacity())
-        });
-        let Some(budget) = work.reserve(parse + source.capacity()) else {
+        let held = source.capacity();
+        let Some(budget) = work.reserve(parse + held) else {
             self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
             self.file_pump(cx);
             cx.notify();
             return;
         };
+        #[cfg(test)]
+        crate::wakes::note(|| format!("html file plan {tab} reserved {} B: its parse {parse} B, handed {held} B", budget.bytes()));
         self.file_views.md.running = Some(Running { tab, phase: Phase::Plan, budget });
         self.md_landed(tab, key, Made::Render { source, nodes }, true, cx);
     }

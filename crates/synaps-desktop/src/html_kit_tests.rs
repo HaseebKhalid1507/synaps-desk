@@ -8,10 +8,13 @@
 use gpui_kit::base::TextViewState;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
-use super::{Assessed, HtmlAssess, html_scratch, html_view_bytes};
+use super::{Assessed, HTML_PER_BYTE, HtmlAssess, html_scratch, html_view_bytes};
 use crate::html_prepass::{self, tests::covers, tests::largest, tests::shapes};
 use crate::md_prepass::RENDER_MAX;
+use crate::md_prepass::Refusal;
+use crate::md_tree::PARSE_SCRATCH_MAX;
 use crate::render_policy::SMALLEST_STACK_KIB;
+use crate::render_policy::Why;
 
 /// `text` handed to an HTML view made empty (as a file tab's is) and
 /// parsed: the view.
@@ -44,6 +47,21 @@ fn at_caps() -> Vec<(&'static str, String, usize)> {
         out.push((name, text, nodes));
     }
     out
+}
+
+/// A source whose parse is estimated at [`PARSE_SCRATCH_MAX`] exactly is
+/// admitted; a byte more is refused before any parse, with its estimate.
+#[test]
+fn a_parse_estimated_at_the_cap_is_admitted_and_a_byte_more_refused() {
+    // 15,106 comments and a run of 242 bytes: 3 + 15,106 + 1 nodes.
+    let text = |m: usize| format!("{}{}", "<!---->".repeat(15_106), "x".repeat(m));
+    let nodes = html_prepass::assess(&text(242)).expect("admitted").nodes;
+    assert_eq!((nodes, html_scratch(text(242).len(), nodes)), (15_110, PARSE_SCRATCH_MAX));
+    assert!(matches!(admitted(&text(242)), Some(15_110)));
+    let over = (HtmlAssess { text: text(243).into(), lines: None, safe: false }).run();
+    assert_eq!(over, Assessed::Refused(Why::Complex(Refusal::Scratch(PARSE_SCRATCH_MAX + HTML_PER_BYTE))));
+    let safe = (HtmlAssess { text: text(1).into(), lines: None, safe: true }).run();
+    assert_eq!(safe, Assessed::Refused(Why::Safe), "safe mode parses no HTML");
 }
 
 /// On the smallest stack (in a debug build, four times it, as
