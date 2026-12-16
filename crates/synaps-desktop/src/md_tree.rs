@@ -22,11 +22,12 @@
 //! allowlist's map stay as they are).
 //!
 //! Memory: while it parses a block's text the parser holds up to about
-//! 600 bytes a word of it, which neither cap bounds. So before each parse
-//! here, and so before the kit's of the same text (it is handed only what
-//! is measured here), what the parse would hold at once is estimated from
-//! the text's bytes, the pre-pass's nodes and the words of its largest
-//! block ([`scratch`], [`block_pieces`]); over [`PARSE_SCRATCH_MAX`] the
+//! 600 bytes a word of it, and a pair of events for each byte of it that
+//! may start an inline construct, which neither cap bounds. So before
+//! each parse here, and so before the kit's of the same text (it is
+//! handed only what is measured here), what the parse would hold at once
+//! is estimated from the text's bytes, the pre-pass's nodes and the
+//! pieces of its largest block ([`scratch`], [`block_pieces`]); over [`PARSE_SCRATCH_MAX`] the
 //! source is refused, unparsed ([`Refusal::Scratch`]).
 //!
 //! No dependency on the rest of the desk but the pre-pass: the fuzz target
@@ -54,41 +55,52 @@ pub const RENDER_NODES_MAX: usize = md_prepass::RENDER_NODES_MAX;
 pub const PARSE_SCRATCH_MAX: usize = 32 << 20;
 
 /// What a parse of a `len`-byte source of at most `nodes` nodes (the
-/// pre-pass's estimate), `words` words in its largest block
+/// pre-pass's estimate), `pieces` pieces in its largest block
 /// ([`block_pieces`]), holds at once, at most: the parser's events, the
 /// tree, and the kit's tree made of it (the plan's parse here and the
 /// kit's of the same text each hold no more). Measured
 /// (`render_policy_tests`).
-pub fn scratch(len: usize, nodes: usize, words: usize) -> usize {
-    SCRATCH_PER_BYTE * len + SCRATCH_PER_NODE * nodes + SCRATCH_PER_WORD * words + SCRATCH_BASE
+pub fn scratch(len: usize, nodes: usize, pieces: usize) -> usize {
+    SCRATCH_PER_BYTE * len + SCRATCH_PER_NODE * nodes + SCRATCH_PER_PIECE * pieces + SCRATCH_BASE
 }
 
 pub const SCRATCH_PER_BYTE: usize = 32;
 pub const SCRATCH_PER_NODE: usize = 1536;
-pub const SCRATCH_PER_WORD: usize = 768;
+pub const SCRATCH_PER_PIECE: usize = 768;
 pub const SCRATCH_BASE: usize = 64 << 10;
 
-/// The most words a block of `text` has: its runs of bytes that aren't
-/// ASCII whitespace, counted between blank lines (no paragraph, heading
-/// or table spans one, so no block has more). The parser holds its events
-/// for a block's text while it parses that block, then lets them go; the
-/// pre-pass counts no node for them.
+/// The bytes that may start an inline construct (the vendored parser's
+/// text markers, `construct/text.rs`): its text's data ends at each, and
+/// one that starts nothing (`{` with MDX off, an `h` that starts no
+/// literal) is data of its own, its events held with the rest.
+const MARKERS: &[u8] = b"!$&*<HW[\\]_`hw{~";
+
+/// The most pieces a block of `text` has: its words (runs of bytes that
+/// aren't ASCII whitespace) and its bytes that may start an inline
+/// construct ([`MARKERS`], each a piece of its own), counted
+/// between blank lines (only spaces and tabs before the line's end, the
+/// parser's blank line: no paragraph, heading or table spans one, so no
+/// block has more). The parser holds its events for a block's text while
+/// it parses that block, then lets them go; the pre-pass counts no node
+/// for most of them.
 pub fn block_pieces(text: &str) -> usize {
     let (mut most, mut now, mut blank, mut gap) = (0, 0, true, true);
     for &c in text.as_bytes() {
-        if c == b'\n' {
-            if blank {
-                now = 0;
+        match c {
+            b'\n' => {
+                if blank {
+                    now = 0;
+                }
+                (blank, gap) = (true, true);
             }
-            (blank, gap) = (true, true);
-        } else if c.is_ascii_whitespace() {
-            gap = true;
-        } else {
-            if gap {
-                now += 1;
+            b' ' | b'\t' | b'\r' => gap = true,
+            // A form feed parts words, but makes no line blank.
+            b'\x0c' => (blank, gap) = (false, true),
+            _ => {
+                now += usize::from(gap) + usize::from(MARKERS.contains(&c));
                 most = most.max(now);
+                (blank, gap) = (false, false);
             }
-            (blank, gap) = (false, false);
         }
     }
     most

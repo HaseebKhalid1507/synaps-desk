@@ -1065,37 +1065,51 @@ fn a_quantile_is_the_nearest_rank() {
 
 /// Texts of `len` bytes, each one shape repeated: what a parse holds goes
 /// by its bytes, its nodes (a heading, a list's items, a table's cells),
-/// and its words (plain prose: the parser's events).
+/// and its pieces (plain prose, markers: the parser's events).
 fn sized(len: usize) -> Vec<(&'static str, String)> {
-    let fill = |unit: &str| unit.repeat(len / unit.len() + 1);
+    sized_shapes().into_iter().map(|(name, f)| (name, f(len))).collect()
+}
+
+/// A shape: its name, and its text of `n` bytes.
+type SizedShape = (&'static str, fn(usize) -> String);
+
+/// [`sized`]'s shapes.
+fn sized_shapes() -> Vec<SizedShape> {
+    fn fill(unit: &str, n: usize) -> String {
+        unit.repeat(n / unit.len() + 1)
+    }
     vec![
-        ("prose", fill("Some words in a paragraph, and **bold** and `code`.\n\n")),
-        ("headings", fill("## A heading\n\nA line.\n\n")),
-        ("list", fill("- an item with [a link](https://example.com/a)\n  - nested *one*\n")),
-        ("table", format!("| a | b | c |\n|---|---|---|\n{}", fill("| x *y* | `z` | w |\n"))),
-        ("code", fill("```rust\nfn f() { let x = 1; }\n```\n\n")),
-        ("fence", format!("```rust\n{}```\n", fill("    let x = f(a, \"b\", 3) + y.z(); // c\n"))),
-        ("quotes", fill("> a quote with *one* word\n> - and a list\n\n")),
-        ("dense", fill("*a* ")),
-        ("lines", fill("x\n")),
-        ("line", fill("word ")),
-        ("letters", fill("a ")),
-        ("long words", fill("abcdefghijklmnopqrstuvwxyz ")),
-        ("runs", fill("*_")),
-        ("brackets", fill("[")),
-        ("tags", fill("<b><i><u><s><em><strong>")),
-        ("paragraphs", fill("Plain words in a paragraph, one after another.\n\n")),
+        ("prose", |n| fill("Some words in a paragraph, and **bold** and `code`.\n\n", n)),
+        ("headings", |n| fill("## A heading\n\nA line.\n\n", n)),
+        ("list", |n| fill("- an item with [a link](https://example.com/a)\n  - nested *one*\n", n)),
+        ("table", |n| format!("| a | b | c |\n|---|---|---|\n{}", fill("| x *y* | `z` | w |\n", n))),
+        ("code", |n| fill("```rust\nfn f() { let x = 1; }\n```\n\n", n)),
+        ("fence", |n| format!("```rust\n{}```\n", fill("    let x = f(a, \"b\", 3) + y.z(); // c\n", n))),
+        ("quotes", |n| fill("> a quote with *one* word\n> - and a list\n\n", n)),
+        ("dense", |n| fill("*a* ", n)),
+        ("lines", |n| fill("x\n", n)),
+        ("line", |n| fill("word ", n)),
+        ("letters", |n| fill("a ", n)),
+        ("long words", |n| fill("abcdefghijklmnopqrstuvwxyz ", n)),
+        ("runs", |n| fill("*_", n)),
+        ("brackets", |n| fill("[", n)),
+        ("tags", |n| fill("<b><i><u><s><em><strong>", n)),
+        ("paragraphs", |n| fill("Plain words in a paragraph, one after another.\n\n", n)),
         // What splits the parser's text where no node is (Shady's review
         // of #181, R181-01): a construct's marker that starts none (MDX's
         // `{`, a literal's `h`, `w`), and a line the parser does not take
         // for blank (a form feed's).
-        ("braces", fill("{")),
-        ("h", fill("h")),
-        ("H", fill("H")),
-        ("w", fill("w")),
-        ("W", fill("W")),
-        ("marker words", fill("h{w}H[W]x")),
-        ("form feeds", fill("words and words\n\x0c\n")),
+        ("braces", |n| fill("{", n)),
+        ("h", |n| fill("h", n)),
+        ("H", |n| fill("H", n)),
+        ("w", |n| fill("w", n)),
+        ("W", |n| fill("W", n)),
+        ("marker words", |n| fill("h{w}H[W]x", n)),
+        ("form feeds", |n| fill("words and words\n\x0c\n", n)),
+        ("blank lines", |n| fill("\n", n)),
+        ("indented", |n| fill("    a\n\n", n)),
+        ("quoted lines", |n| fill(">\n", n)),
+        ("all markers", |n| fill("!$&*<HW[\\]_`hw{~ ", n)),
     ]
 }
 
@@ -1110,7 +1124,9 @@ fn a_parses_estimate_is_never_below_what_it_holds() {
     crate::heap::mine();
     let ext = Arc::new(extensions());
     let (mut worst, mut over, mut measured) = (0f64, Vec::new(), 0);
-    for len in [1, 1 << 10, 16 << 10, 64 << 10, 256 << 10] {
+    // 160 KiB: 32,769 `word `s, just past a doubling of the parser's
+    // events (what it holds steps up there; its estimate does not).
+    for len in [1, 1 << 10, 16 << 10, 64 << 10, 160 << 10, 256 << 10] {
         for (name, text) in sized(len) {
             let Ok(a) = md_prepass::assess(&text) else { continue };
             let est = md_tree::scratch(text.len(), a.nodes, md_tree::block_pieces(&text));
@@ -1120,7 +1136,7 @@ fn a_parses_estimate_is_never_below_what_it_holds() {
             measured += 1;
             let most = plan.max(kit).max(0) as usize;
             eprintln!(
-                "SCRATCH {name} {} B, {} nodes, {} words: plan {plan} B, kit {kit} B, est {est} B",
+                "SCRATCH {name} {} B, {} nodes, {} pieces: plan {plan} B, kit {kit} B, est {est} B",
                 text.len(),
                 a.nodes,
                 md_tree::block_pieces(&text)
@@ -1135,43 +1151,49 @@ fn a_parses_estimate_is_never_below_what_it_holds() {
     assert!(worst > 0.5, "an estimate twice what is held: {worst}");
 }
 
-/// The longest source of each shape admitted ([`md_tree::admit`]): what
-/// its parses hold (the plan's, the kit's, and the plan of it streamed
-/// onto a view that has its first line) is never over its estimate; a
-/// unit more is refused, unparsed (Shady's review of #181, R181-01).
+/// The longest source of each shape admitted ([`md_tree::admit`]), and
+/// sources over the octave below it: what their parses hold (the plan's,
+/// the kit's, and the plan of it streamed onto a view that has its first
+/// line) is never over the estimate (Shady's review of #181, R181-01).
 #[test]
 fn a_parses_estimate_holds_at_the_cap() {
     crate::heap::mine();
     let ext = Arc::new(extensions());
-    let (mut over, mut measured) = (Vec::new(), 0);
-    for (k, (name, _)) in sized(1).into_iter().enumerate() {
-        let at = |len: usize| sized(len).swap_remove(k).1;
+    let (mut over, mut measured, mut worst) = (Vec::new(), 0, 0f64);
+    for (name, at) in sized_shapes() {
         if md_tree::admit(&at(1)).is_err() {
             continue;
         }
-        // The longest admitted, to a byte of `len`.
+        // The longest admitted, to a byte.
         let (mut lo, mut hi) = (1, md_prepass::RENDER_MAX);
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
             if md_tree::admit(&at(mid)).is_ok() { lo = mid } else { hi = mid - 1 }
         }
-        let text = at(lo);
-        let a = md_tree::admit(&text).expect("admitted");
-        let est = md_tree::scratch(text.len(), a.nodes, md_tree::block_pieces(&text));
-        let (_, plan) = crate::heap::rise(|| md_tree::parse(&text));
-        let (parsed, kit) = crate::heap::rise(|| editor_host::parse_markdown(&text, ext.clone()));
-        assert!(parsed.is_ok(), "{name}");
-        let first = &text[..text.find('\n').unwrap_or(5).clamp(1, 5.min(text.len()))];
-        let st = md_tree::Stream::whole(md_tree::parse(first).1);
-        let fed = Fed { source: first, stream: &st, tagless: false };
-        let (_, streamed) = crate::heap::rise(|| plan_stream(&text, false, Some(fed)));
-        measured += 1;
-        eprintln!("CAP {name} {} B: plan {plan} B, kit {kit} B, streamed {streamed} B, est {est} B", text.len());
-        let most = plan.max(kit).max(streamed).max(0) as usize;
-        over.extend((most > est).then(|| format!("{name} at {} B: {most} B held, {est} B estimated", text.len())));
+        // What a parse holds steps up as its vectors double, while its
+        // estimate grows with the text: measured over the octave below
+        // the cap, at four points to the octave.
+        for step in 0..=4 {
+            let text = at((lo as f64 * 2f64.powf(-f64::from(step) / 4.)) as usize);
+            let a = md_tree::admit(&text).expect("admitted");
+            let est = md_tree::scratch(text.len(), a.nodes, md_tree::block_pieces(&text));
+            let (_, plan) = crate::heap::rise(|| md_tree::parse(&text));
+            let (parsed, kit) = crate::heap::rise(|| editor_host::parse_markdown(&text, ext.clone()));
+            assert!(parsed.is_ok(), "{name}");
+            let first = &text[..text.find('\n').unwrap_or(5).clamp(1, 5.min(text.len()))];
+            let st = md_tree::Stream::whole(md_tree::parse(first).1);
+            let fed = Fed { source: first, stream: &st, tagless: false };
+            let (_, streamed) = crate::heap::rise(|| plan_stream(&text, false, Some(fed)));
+            measured += 1;
+            eprintln!("CAP {name} {} B: plan {plan} B, kit {kit} B, streamed {streamed} B, est {est} B", text.len());
+            let most = plan.max(kit).max(streamed).max(0) as usize;
+            worst = worst.max(most as f64 / est as f64);
+            over.extend((most > est).then(|| format!("{name} at {} B: {most} B held, {est} B estimated", text.len())));
+        }
     }
+    eprintln!("CAP worst {:.0}% of its estimate", worst * 100.);
     assert!(over.is_empty(), "{over:#?}");
-    assert!(measured >= 20, "measured {measured} shapes");
+    assert!(measured >= 100, "measured {measured} parses");
 }
 
 /// 1 MiB replies under P0's caps (P0's follow-up, rated P1): plain prose,
@@ -1211,14 +1233,14 @@ fn a_reply_too_large_to_parse_is_refused_before_any_parse() {
 #[test]
 fn a_blocks_pieces_are_counted_between_blank_lines() {
     for (text, n) in [
-        ("{{{", 3),
-        ("hHwW", 4),
-        ("word", 1),
+        ("{{{", 4),
+        ("hHwW", 5),
+        ("word", 2),
         ("a{b", 2),
-        ("h{w}H[W]x", 7),
-        ("!$&*<HW[\\]_`hw{~", 16),
+        ("h{w}H[W]x", 8),
+        ("!$&*<HW[\\]_`hw{~", 17),
         ("a b\n\x0c\nc", 3),
-        ("a b\n\x0b\nc", 3),
+        ("a b\n\x0b\nc", 4),
         ("a b\n \r\nc", 2),
         ("", 0),
         ("a b", 2),
@@ -1226,7 +1248,7 @@ fn a_blocks_pieces_are_counted_between_blank_lines() {
         ("a\nb\nc", 3),
         ("a b c\n  \t\nd", 3),
         ("a\n\n\n\nb c d e", 4),
-        ("**x** y", 5),
+        ("**x** y", 6),
         ("a\r\rb", 2),
         ("  a\tb\n", 2),
         ("- a\n- b\n\n- c", 4),

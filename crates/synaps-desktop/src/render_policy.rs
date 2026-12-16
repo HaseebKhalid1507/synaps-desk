@@ -350,7 +350,7 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
     let pieces = cuts.len();
     // Then the whole text, until a frame changes nothing.
     cuts.extend([text.len(); 8]);
-    let idle = |_: &MdRow, _: usize| false;
+    let idle = |_: &MdRow, _: &str| false;
     for &c in &cuts {
         let now = SharedString::from(text[..c].to_string());
         let at = std::time::Instant::now();
