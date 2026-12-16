@@ -773,3 +773,223 @@ fn charge_outlives(cx: &mut TestAppContext, case: &str) {
         assert!(view.read_with(cx, |v, _| v.model.open_files.views.held()) <= base, "{case}: its charge given back");
     }
 }
+
+// ── Rebase onto #180 (Changes, marks, Make jobs): the seams ─────────────
+
+/// Tab `tab`'s last change's marks: each change's new rows (first, end).
+fn marks(cx: &mut TestAppContext, view: &Entity<AppView>, tab: u64) -> Option<Vec<(u32, u32)>> {
+    view.read_with(cx, |v, _| {
+        v.file_views.changes.marks(tab).and_then(|m| m.diff.clone()).map(|d| d.hunks.iter().map(|h| (h.new.start, h.new.end)).collect())
+    })
+}
+
+/// Changes' jobs started (bodies, diffs).
+fn made(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
+    view.read_with(cx, |v, _| v.file_views.changes.made)
+}
+
+fn numbered(n: usize, f: impl Fn(usize) -> String) -> String {
+    (0..n).map(|i| format!("{}\n", f(i))).collect()
+}
+
+/// D10 with Changes beside it: a Markdown file's Changes is not how the
+/// next one opens; the last Rendered or Source chosen is.
+#[gpui_kit::test]
+fn changes_on_a_markdown_file_is_not_the_next_ones_mode(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let a = wrote(cx, &view, "docs/a.md", "a1", "# A\n");
+    let b = wrote(cx, &view, "docs/b.md", "b1", "# B\n");
+    let c = wrote(cx, &view, "docs/c.md", "c1", "# C\n");
+    let ta = show(cx, w, &view, &a, false);
+    assert_eq!(mode(cx, &view, ta), FileMode::Rendered);
+    click(cx, w, "file-mode Changes");
+    assert_eq!(mode(cx, &view, ta), FileMode::Changes);
+    let tb = show(cx, w, &view, &b, true);
+    assert_eq!(mode(cx, &view, tb), FileMode::Rendered, "Changes is not Markdown's choice");
+    click(cx, w, "file-mode Source");
+    click(cx, w, "file-mode Changes");
+    let tc = show(cx, w, &view, &c, true);
+    assert_eq!(mode(cx, &view, tc), FileMode::Source, "the last Rendered or Source chosen");
+    done(cx, w, &view);
+}
+
+/// A Markdown file asked Rendered and showing its Source (its plan
+/// refused it) is Source as drawn: a new version's change is marked on its
+/// rows, and its top line is held where the change moved it (§8), as a
+/// Source tab's.
+#[gpui_kit::test]
+fn a_markdown_file_shown_as_its_source_is_marked_and_holds_its_line(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let deep = format!("{} x\n", ">".repeat(300));
+    let v1 = format!("{deep}{}", numbered(300, |i| format!("l{i}")));
+    let raw = wrote(cx, &view, "docs/fallback.md", "f1", &v1);
+    let tab = show(cx, w, &view, &raw, false);
+    done(cx, w, &view);
+    assert_eq!(mode(cx, &view, tab), FileMode::Rendered, "asked Rendered");
+    assert_eq!(words(cx, &view).0, FileMode::Source, "drawn as its Source");
+    view.update(cx, |v, cx| {
+        v.file_views.scroll[&tab].scroll_to_item_strict(100, gpui_kit::ScrollStrategy::Top);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let top = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.file_views.changes.top(tab));
+    assert_eq!(top(cx), Some(100));
+    // Ten lines in under its first: a diff, its marks, the line held.
+    let v2 = format!("{deep}{}{}", numbered(10, |i| format!("new {i}")), numbered(300, |i| format!("l{i}")));
+    wrote(cx, &view, "docs/fallback.md", "f2", &v2);
+    done(cx, w, &view);
+    assert_eq!(words(cx, &view).0, FileMode::Source);
+    assert_eq!(marks(cx, &view, tab), Some(vec![(1, 11)]), "marked on the Source it draws");
+    assert!(has(cx, w, "file-next-change".into()), "its chip");
+    assert_eq!(top(cx), Some(110), "its top line (l100) where it moved");
+}
+
+/// A Markdown file drawn Rendered is never marked as a Source: a new
+/// version is rendered, with no marks, no chip and no diff for them.
+#[gpui_kit::test]
+fn a_rendered_markdown_file_has_no_source_marks(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = wrote(cx, &view, "docs/drawn.md", "r1", GUIDE);
+    let tab = show(cx, w, &view, &raw, false);
+    done(cx, w, &view);
+    let next = format!("# Intro\n\n{GUIDE}- three\n");
+    wrote(cx, &view, "docs/drawn.md", "r2", &next);
+    done(cx, w, &view);
+    assert_eq!(words(cx, &view).0, FileMode::Rendered);
+    assert_eq!(rendered(cx, &view, tab).map(|r| r.0), Some(next));
+    assert_eq!(marks(cx, &view, tab), None);
+    assert!(!has(cx, w, "file-next-change".into()) && !has(cx, w, "file-mark 1".into()));
+    assert_eq!(made(cx, &view), 0, "no diff for marks it doesn't draw");
+}
+
+/// A parse let go for Changes (Rendered → Changes) drains as for Source:
+/// its turn held until it lands, so the Changes bodies asked for meanwhile
+/// wait in the queue (no Make job starts); then they're made.
+#[gpui_kit::test]
+fn changes_asked_while_a_parse_drains_wait_for_it_to_land(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    wrote(cx, &view, "docs/queue.md", "q1", "# Queue\n");
+    let raw = wrote(cx, &view, "docs/queue.md", "q2", GUIDE);
+    let tab = until(cx, &view, &raw, "parsing");
+    let made0 = made(cx, &view);
+    crate::wakes::start();
+    view.update(cx, |v, cx| {
+        v.file_mode(tab, FileMode::Changes);
+        cx.notify();
+    });
+    for _ in 0..3 {
+        frame(cx, w, &view);
+        let (busy, queued) = view.read_with(cx, |v, _| (v.files_busy(), v.model.open_files.wire.work.queued()));
+        assert!(busy && queued > 0, "its turn held, the bodies queued: {busy} {queued}");
+        assert_eq!(made(cx, &view), made0, "no Make job while it drains");
+    }
+    done(cx, w, &view);
+    let notes = crate::wakes::take();
+    let len = GUIDE.len();
+    assert!(notes.iter().any(|n| n == &format!("markdown file view {tab} let go, its parse of {len} bytes landed")), "{notes:?}");
+    assert!(made(cx, &view) > made0, "then the bodies made");
+    let held = view.read_with(cx, |v, _| (v.files_busy(), v.model.open_files.wire.work.held(), v.model.open_files.views.balanced()));
+    assert_eq!(held, (false, 0, true));
+}
+
+/// One scheduler for every file job: a `.rs` tab's highlighting, a
+/// Changes tab's bodies (Make) and a Markdown tab's plan and parse, all
+/// asked for in one frame across three panes, run one at a time, and all
+/// of them finish with nothing held.
+#[gpui_kit::test]
+fn highlighting_changes_and_markdown_in_three_panes_take_turns(cx: &mut TestAppContext) {
+    use super::fileview_ui_tests::{open_in, panes, roomy};
+    let (w, view, _e) = roomy(cx);
+    let rs = wrote(cx, &view, "src/turns.rs", "t1", &"fn turns() { let x = 1; }\n".repeat(200));
+    let ch = wrote(cx, &view, "src/walk.rs", "t2", &numbered(40, |i| format!("line {i}")));
+    wrote(cx, &view, "src/walk.rs", "t3", &numbered(41, |i| format!("line {i}")));
+    let md = wrote(cx, &view, "docs/turns.md", "t4", GUIDE);
+    let ids = panes(cx, w, &view, 3);
+    let (started, made0) = view.read_with(cx, |v, _| (v.file_views.started, v.file_views.changes.made));
+    let md_started = view.read_with(cx, |v, _| v.file_views.md.started);
+    let a = open_in(cx, &view, ids[0], &rs, 1);
+    let b = open_in(cx, &view, ids[1], &ch, 1);
+    view.update(cx, |v, cx| {
+        v.file_mode(b, FileMode::Changes);
+        cx.notify();
+    });
+    let c = open_in(cx, &view, ids[2], &md, 1);
+    let mut seen = (false, false);
+    for _ in 0..4000 {
+        let (hl, md_busy, rest) = view.read_with(cx, |v, _| {
+            let work = &v.model.open_files.wire.work;
+            (v.file_views.running.is_some(), v.file_views.md.busy(), work.queued() == 0 && !v.files_busy())
+        });
+        assert!(!(hl && md_busy), "two file jobs at once");
+        seen = (seen.0 || hl, seen.1 || md_busy);
+        if !cx.executor().tick() {
+            if rest && view.read_with(cx, |v, _| v.md_state(c)) == Some("ready") {
+                break;
+            }
+            frame(cx, w, &view);
+        }
+    }
+    assert!(seen.0 && seen.1, "both kinds ran: {seen:?}");
+    let (hl_started, made1, md_started1, state, work, balanced) = view.read_with(cx, |v, _| {
+        let of = &v.model.open_files;
+        (v.file_views.started, v.file_views.changes.made, v.file_views.md.started, v.md_state(c), of.wire.work.held(), of.views.balanced())
+    });
+    assert!(hl_started > started, "the .rs highlighted");
+    assert!(made1 > made0, "the Changes bodies made");
+    assert!(md_started1 > md_started && state == Some("ready"), "the Markdown rendered");
+    assert_eq!((work, balanced), (0, true), "nothing held, the ledger balanced");
+    assert!(has(cx, w, format!("file-changes {b}")) && has(cx, w, format!("file-tab {a}")));
+}
+
+/// One ladder across panes: a Changes tab's bodies asked for with no room
+/// left take it from the rendered view on screen in the other pane
+/// (Rendered → Source), which says so in its Source and isn't planned
+/// again; the ledger (views, extras, pins) balanced at every frame.
+#[gpui_kit::test]
+fn changes_bodies_with_no_room_take_it_from_a_rendered_view_on_screen(cx: &mut TestAppContext) {
+    use super::fileview_ui_tests::{open_in, panes, roomy};
+    let (w, view, _e) = roomy(cx);
+    let md = wrote(cx, &view, "docs/squeeze.md", "s1", GUIDE);
+    let rs = wrote(cx, &view, "src/squeeze.rs", "s2", &numbered(40, |i| format!("line {i}")));
+    wrote(cx, &view, "src/squeeze.rs", "s3", &numbered(41, |i| format!("line {i}")));
+    let ids = panes(cx, w, &view, 2);
+    let tab = open_in(cx, &view, ids[0], &md, 1);
+    done(cx, w, &view);
+    let key = view.read_with(cx, |v, _| v.md_key(tab)).expect("its key");
+    assert!(view.read_with(cx, |v, _| v.md_state(tab) == Some("ready") && v.model.open_files.views.rendered(key, tab)));
+    // No room left: the Changes tab opened straight into Changes.
+    view.update(cx, |v, _| {
+        let views = &mut v.model.open_files.views;
+        let held = views.held();
+        views.set_cap(held);
+    });
+    let b = view.update(cx, |v, cx| {
+        v.focus_pane(ids[1], crate::pane::KeysTo::Pane, cx);
+        assert!(v.open_file(SID, &rs, false, Some(1), cx));
+        let b = v.model.tabs.visible().map(|t| t.id).expect("its tab");
+        v.file_mode(b, FileMode::Changes);
+        cx.notify();
+        b
+    });
+    done(cx, w, &view);
+    let (state, kept) = view.read_with(cx, |v, _| (v.md_state(tab), v.model.open_files.views.rendered(key, tab)));
+    assert_eq!((state, kept), (Some("no room"), false), "Rendered → Source for the room");
+    assert!(has(cx, w, format!("file-changes {b}")));
+    let started = view.read_with(cx, |v, _| v.file_views.md.started);
+    for _ in 0..10 {
+        frame(cx, w, &view);
+        cx.run_until_parked();
+        let (s, held, cap, balanced) = view.read_with(cx, |v, _| {
+            let views = &v.model.open_files.views;
+            (v.file_views.md.started, views.held(), views.cap(), views.balanced())
+        });
+        assert_eq!(s, started, "not planned again");
+        assert!(held <= cap && balanced, "{held} B held of {cap}, balanced {balanced}");
+    }
+    // Its pane says why, in its Source.
+    view.update(cx, |v, cx| v.focus_pane(ids[0], crate::pane::KeysTo::Pane, cx));
+    settle(cx, w, 8);
+    let (shows, _, lines) = words(cx, &view);
+    assert_eq!(shows, FileMode::Source);
+    assert!(lines.contains(&NotRendered::NoRoom.words()), "{lines:?}");
+}
