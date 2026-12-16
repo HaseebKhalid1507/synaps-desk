@@ -111,6 +111,25 @@ fn a_plans_reservation_is_its_parses_estimate() {
     }
 }
 
+/// What is estimated is what the parser is handed (Shady's condition on
+/// the shared rule): the file's text with its lone CRs made line endings
+/// and the allowlist applied ([`md_tree::normalize`],
+/// [`md_prepass::rewrite`]), not the file as written.
+#[test]
+fn a_plans_estimate_is_of_the_source_its_parser_is_handed() {
+    for doc in ["one\r\rtwo three\n", "a<br>b <kbd>k</kbd> {x}\n", "a\rb<br>c\n"] {
+        let normal = md_tree::normalize(doc);
+        let rw = md_prepass::rewrite(&normal);
+        let handed = rw.as_ref().map_or(&*normal, |r| r.text.as_str());
+        assert_ne!(handed, doc, "{doc:?}: not as written");
+        let est = md_tree::scratch(handed.len(), nodes(doc), md_tree::block_pieces(handed));
+        let Assessed::Plan { scratch, .. } = (Assess { text: doc.into(), lines: None, safe: false }).run() else { panic!("planned") };
+        assert_eq!(scratch, est, "{doc:?}");
+    }
+    // Its lone CRs' blank line parts its blocks: 4 pieces, not 5 as written.
+    assert_eq!((md_tree::block_pieces("one\r\rtwo three\n"), md_tree::block_pieces("one\n\ntwo three\n")), (5, 4));
+}
+
 /// Shady's round 4 on #179 (R179-R4-01): a byte that may start an inline
 /// construct and starts none (`{` with MDX off, a literal's `h`, `w`) is
 /// data of its own in the parser's events while it parses its block,
