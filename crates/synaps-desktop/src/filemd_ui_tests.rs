@@ -993,3 +993,46 @@ fn changes_bodies_with_no_room_take_it_from_a_rendered_view_on_screen(cx: &mut T
     assert_eq!(shows, FileMode::Source);
     assert!(lines.contains(&NotRendered::NoRoom.words()), "{lines:?}");
 }
+
+/// §9.1's one-shot trim through the one scheduler: a Changes tab's body
+/// (a Make job), the burst's last job, trims the heap once the window is
+/// quiet, as highlighting's last job does; nothing after.
+#[gpui_kit::test]
+fn a_changes_bodys_job_ending_trims_once(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let c = count.clone();
+    view.update(cx, |v, _| {
+        v.fx.pin_clock();
+        v.images.borrow_mut().trim.op = std::sync::Arc::new(move || {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    let trims = |_: &mut TestAppContext| count.load(std::sync::atomic::Ordering::SeqCst);
+    let later = |cx: &mut TestAppContext, ms: u64| {
+        let d = std::time::Duration::from_millis(ms);
+        view.read_with(cx, |v, _| v.fx.set_clock(v.fx.tick() + d));
+        cx.executor().advance_clock(d);
+        cx.run_until_parked();
+    };
+    let idle = crate::images::TRIM_IDLE.as_millis() as u64;
+    let raw = wrote(cx, &view, "src/trim.rs", "t1", &numbered(40, |i| format!("line {i}")));
+    view.update(cx, |v, cx| {
+        assert!(v.open_file(SID, &raw, false, None, cx));
+        let tab = v.model.tabs.visible().map(|t| t.id).expect("its tab");
+        v.file_mode(tab, FileMode::Changes);
+        cx.notify();
+    });
+    done(cx, w, &view);
+    later(cx, 5 * idle);
+    let (before, made0) = (trims(cx), made(cx, &view));
+    // Written again: the new entry's body made, the burst's last job.
+    wrote(cx, &view, "src/trim.rs", "t2", &numbered(41, |i| format!("line {i}")));
+    done(cx, w, &view);
+    assert!(made(cx, &view) > made0, "its body made");
+    assert_eq!(trims(cx), before, "not before the wait");
+    later(cx, idle);
+    assert_eq!(trims(cx), before + 1, "its burst over: trimmed once");
+    later(cx, 5 * idle);
+    assert_eq!(trims(cx), before + 1, "nothing since: never again");
+}
