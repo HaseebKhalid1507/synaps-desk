@@ -2698,6 +2698,10 @@ pub struct AppView {
     /// A link a click did not open (not `http(s)`): the dock's line says
     /// so, with Copy link (file-viewer D12).
     pub(crate) link_refused: Option<String>,
+    /// The window's turns at a long Markdown parse ([`crate::render_policy::Turns`]),
+    /// and the views holding one while they parse ([`turns::Lent`]).
+    pub(crate) md_turns: crate::render_policy::Turns,
+    pub(crate) md_lent: std::cell::RefCell<Vec<crate::turns::Lent>>,
     /// The image viewers' zoom settles ([`crate::zoom::SETTLE`] after the
     /// last change of a scale): their decode boxes move then, not before.
     /// One for the window, put back by each change: none at rest.
@@ -3476,6 +3480,8 @@ impl AppView {
             file_views: Default::default(),
             pictures: Default::default(),
             link_refused: None,
+            md_turns: Default::default(),
+            md_lent: Default::default(),
             zoom_settle: None,
             ran: Default::default(),
             tray: crate::tray::TrayCache::default(),

@@ -95,6 +95,7 @@ impl Why {
     /// The line over the text (none while pending).
     pub(crate) fn words(self) -> Option<&'static str> {
         match self {
+            Why::Complex(Refusal::Scratch(_)) => Some("too large to render here; showing the source"),
             Why::Complex(_) => Some("too complex to render safely; showing the source"),
             Why::Safe => Some("Markdown is shown as text after a renderer crash"),
             Why::Pending => None,
@@ -169,6 +170,88 @@ pub(crate) fn plan_stream(text: &str, safe: bool, fed: Option<Fed<'_>>) -> (Plan
 /// millisecond at worst, and a view made with it draws in the frame that
 /// made it.
 pub(crate) const PLAN_SYNC_MAX: usize = 4 * 1024;
+
+/// The long parses a window makes at once (Shady's review of #179, P0's
+/// follow-up): a plan off the UI thread ([`Job`]), or a view's parse of a
+/// source over [`PLAN_SYNC_MAX`] bytes it was handed. Each holds at most
+/// [`md_tree::PARSE_SCRATCH_MAX`]; one in the frame (a text up to
+/// [`PLAN_SYNC_MAX`] bytes) at most that text's [`md_tree::scratch`].
+pub(crate) const PARSES: usize = 2;
+
+/// A window's turns at a long parse, [`PARSES`] of them: a plan off the UI
+/// thread holds one until it lands; a view handed a long source, until its
+/// parse lands (kept until then, if its row lets it go).
+#[derive(Clone, Debug)]
+pub(crate) struct Turns(std::rc::Rc<TurnsIn>);
+
+#[derive(Debug)]
+struct TurnsIn {
+    cap: usize,
+    free: std::cell::Cell<usize>,
+    /// One was asked for and none was free: whoever gives one back asks
+    /// for a frame.
+    wanted: std::cell::Cell<bool>,
+    /// The most taken at once (tests).
+    peak: std::cell::Cell<usize>,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Turns::with(PARSES)
+    }
+}
+
+impl Turns {
+    pub(crate) fn with(cap: usize) -> Self {
+        Turns(std::rc::Rc::new(TurnsIn { cap, free: cap.into(), wanted: false.into(), peak: 0.into() }))
+    }
+
+    /// A turn, if one is free; else none, and one is wanted.
+    pub(crate) fn take(&self) -> Option<Turn> {
+        let t = &self.0;
+        if t.free.get() == 0 {
+            t.wanted.set(true);
+            return None;
+        }
+        t.free.set(t.free.get() - 1);
+        t.peak.set(t.peak.get().max(t.cap - t.free.get()));
+        Some(Turn(self.clone()))
+    }
+
+    /// Whether a turn was wanted when none was free (asked once: a frame
+    /// to take it in).
+    pub(crate) fn wanted(&self) -> bool {
+        self.0.wanted.take()
+    }
+
+    /// Whether these are `other` (the same window's).
+    pub(crate) fn same(&self, other: &Turns) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Turns taken now.
+    #[cfg(test)]
+    pub(crate) fn taken(&self) -> usize {
+        self.0.cap - self.0.free.get()
+    }
+
+    /// The most taken at once.
+    #[cfg(test)]
+    pub(crate) fn peak(&self) -> usize {
+        self.0.peak.get()
+    }
+}
+
+/// A turn at a long parse ([`Turns`]), given back as it drops.
+#[derive(Debug)]
+pub(crate) struct Turn(Turns);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let t = &self.0.0;
+        t.free.set(t.free.get() + 1);
+    }
+}
 
 /// A row's plan to make off the UI thread, on the kit's executor:
 /// [`plan_stream`] on `text`, for a view handed `fed` (its text and plan,
@@ -267,7 +350,7 @@ pub(crate) fn stream_survival(text: &str, piece: usize) -> Result<String, String
     let pieces = cuts.len();
     // Then the whole text, until a frame changes nothing.
     cuts.extend([text.len(); 8]);
-    let idle = |_: &MdRow, _: usize| false;
+    let idle = |_: &MdRow, _: &str| false;
     for &c in &cuts {
         let now = SharedString::from(text[..c].to_string());
         let at = std::time::Instant::now();
