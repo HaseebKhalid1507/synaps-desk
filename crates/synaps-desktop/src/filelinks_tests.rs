@@ -272,3 +272,93 @@ fn a_panes_rows_are_bounded_and_a_stale_job_lands_on_nothing() {
     let _ = l.linked(7, &small, "s", 1, true, &turns, |_| true);
     assert!(!l.landed(job.run()));
 }
+
+/// A link of the text's own is kept as it is: only the desk's links, each
+/// around one code node, are made that node to compare (mutants).
+#[test]
+fn a_texts_own_links_are_compared_as_they_are() {
+    for text in ["[x](http://u) `a.rs`", "[`x.rs`](http://u) `a.rs`", "[`x.rs`](http://u \"t\") `a.rs`"] {
+        let on: Vec<Code> = codes(text).into_iter().filter(|c| &*c.text == "a.rs").collect();
+        assert_eq!(on.len(), 1, "{text}");
+        let w = linked(text, &on).expect(text);
+        assert_eq!(w.text.matches(SCHEME).count(), 1, "{}", w.text);
+    }
+}
+
+/// A tree is let go a node at a time: deeper than a small stack could
+/// drop it by recursion.
+#[test]
+fn a_tree_is_let_go_a_node_at_a_time() {
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(|| {
+            let mut root = Node::Blockquote(markdown::mdast::Blockquote { children: Vec::new(), position: None });
+            for _ in 0..200_000 {
+                root = Node::Blockquote(markdown::mdast::Blockquote { children: vec![root], position: None });
+            }
+            drop_tree(root);
+        })
+        .expect("a thread")
+        .join()
+        .expect("let go");
+}
+
+/// What a row counts is what the allocator holds for it, byte for byte.
+#[test]
+fn a_rows_count_is_what_it_holds() {
+    crate::heap::mine();
+    let _ = linked("`a.rs`", &codes("`a.rs`"));
+    for (text, keys) in [("`a.rs` and `b.rs:3` x", 2), ("`a.rs` and `b.rs`", 0), ("no code here", 0)] {
+        let at = crate::heap::here();
+        let text: SharedString = String::from(text).into();
+        let session: Arc<str> = Arc::from(String::from("session"));
+        let found = codes(&text);
+        let on: Vec<bool> = found.iter().map(|c| keys > 0 && c.text.starts_with(['a', 'b'])).collect();
+        let pick: Vec<Code> = found.iter().zip(&on).filter(|(_, on)| **on).map(|(c, _)| c.clone()).collect();
+        let made = on.clone();
+        let link = linked(&text, &pick).map(Linked::of);
+        drop(pick);
+        assert_eq!(link.is_some(), keys > 0, "{text}");
+        let row = Row { text, session, codes: Some(found), wire: 1, on, linked: link, made, job: None, drawn: 1 };
+        assert_eq!(row.bytes() as isize, crate::heap::here() - at, "{}", row.text);
+        drop(row);
+    }
+}
+
+/// A row not settled gets its links only if made for its very text; a row
+/// of exactly PLAN_SYNC_MAX bytes is read in the frame; a link job of a
+/// row let go never lands on the row made since, whatever its jobs.
+#[test]
+fn a_rows_links_are_its_texts_and_its_jobs_its_own() {
+    let turns = Turns::with(4);
+    let mut l = Links::default();
+    let one: SharedString = "`a.rs` one".into();
+    let two: SharedString = "`a.rs` two".into();
+    assert!(l.linked(1, &one, "s", 1, true, &turns, |_| true).0.is_some());
+    assert!(l.linked(1, &one, "s", 1, false, &turns, |_| true).0.is_some(), "its own, not read");
+    assert!(l.linked(1, &two, "s", 1, false, &turns, |_| true).0.is_none(), "not another text's");
+    assert!(l.linked(1, &one, "t", 1, false, &turns, |_| true).0.is_none(), "nor another session's");
+    let edge: SharedString = format!("`a.rs`{}", " ".repeat(render_policy::PLAN_SYNC_MAX - 6)).into();
+    assert_eq!(edge.len(), render_policy::PLAN_SYNC_MAX);
+    let (got, job) = l.linked(2, &edge, "s", 1, true, &turns, |_| true);
+    assert!(got.is_some() && job.is_none(), "in the frame");
+    // A long row: its codes' job, then its link job, kept in flight.
+    let long = |w: &str| -> SharedString { format!("`a.rs` {}", w.repeat(1_000)).into() };
+    let (t1, t2) = (long("word "), long("other "));
+    let (_, job) = l.linked(3, &t1, "s", 1, true, &turns, |_| true);
+    let (job, turn) = job.expect("its codes' job");
+    drop(turn);
+    assert!(l.landed(job.run()));
+    let (_, job) = l.linked(3, &t1, "s", 1, true, &turns, |_| true);
+    let (first, _held) = job.expect("its link job");
+    // Its text changes: the same again for the new one.
+    let (_, job) = l.linked(3, &t2, "s", 1, true, &turns, |_| true);
+    let (job, turn) = job.expect("its codes' job");
+    drop(turn);
+    assert!(l.landed(job.run()));
+    let (_, job) = l.linked(3, &t2, "s", 1, true, &turns, |_| true);
+    let (second, _turn) = job.expect("its link job");
+    assert!(!l.landed(first.run()), "the first text's links never land on the second");
+    assert!(l.landed(second.run()));
+    assert!(l.linked(3, &t2, "s", 1, true, &turns, |_| true).0.is_some_and(|w| w.text.starts_with("[`a.rs`](synaps-file:a.rs) other")));
+}
