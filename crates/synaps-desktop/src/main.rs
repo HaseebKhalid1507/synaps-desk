@@ -90,6 +90,7 @@ mod favourites;
 #[cfg(all(test, feature = "stills"))]
 mod file_stills;
 mod filechanges;
+mod filelinks;
 mod filemd;
 mod files;
 mod filetext;

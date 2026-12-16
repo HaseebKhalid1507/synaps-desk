@@ -413,7 +413,10 @@ impl AppView {
                 if self.model.open_files.views.rendered(key, tab) {
                     let view = view.clone();
                     let this = cx.entity().downgrade();
-                    let tv = render_policy::text_view(&view, false, &self.pictures, move |url, _, cx| {
+                    let tv = render_policy::text_view(&view, false, &self.pictures, move |clicked, _, cx| {
+                        // A file's own links (relative to it) aren't P2a's:
+                        // not opened, as any other.
+                        let (render_policy::Clicked::Refused(url) | render_policy::Clicked::File { url, .. }) = clicked;
                         let _ = this.update(cx, |v, cx| {
                             v.link_refused = Some(url);
                             cx.notify();

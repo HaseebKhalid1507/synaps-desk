@@ -258,15 +258,46 @@ impl AppView {
     /// The file tab for `raw` (as session `session`'s calls spelled it),
     /// and its title; none if its session's files aren't here.
     pub(crate) fn file_tab_for(&self, session: &str, raw: &str, own: bool, anchor: Option<u64>) -> Option<(FileTab, String)> {
-        let of = &self.model.open_files;
-        let (lineage, cwd) = (of.lineage(session)?, of.cwd(session)?);
-        let key = PathKey::new(&cwd, raw);
+        let cwd = self.model.open_files.cwd(session)?;
+        self.file_tab_keyed(session, PathKey::new(&cwd, raw), raw, own, anchor)
+    }
+
+    /// [`AppView::file_tab_for`], by its key (`raw`: how it's shown).
+    fn file_tab_keyed(&self, session: &str, key: PathKey, raw: &str, own: bool, anchor: Option<u64>) -> Option<(FileTab, String)> {
+        let lineage = self.model.open_files.lineage(session)?;
         let label = shown(match split(raw).1 {
             "" => raw,
             name => name,
         });
         let mode = crate::filemd::mode_for(raw, self.file_views.md.chosen);
         Some((FileTab { lineage, key, raw: raw.into(), mode, own, anchor, sel: None }, label))
+    }
+
+    /// Path key `key` of session `session`'s index (Go To's FILES, §5) in
+    /// the file tab, or (`own`) a tab of its own, at line `anchor`.
+    /// `false`: its session's files aren't here.
+    pub(crate) fn open_key(&mut self, session: &str, key: &PathKey, own: bool, anchor: Option<u64>, cx: &mut Context<Self>) -> bool {
+        // As the wire spelled it, or (a key not normalized) as it came.
+        let raw = key.as_str().strip_prefix('?').unwrap_or(key.as_str()).to_string();
+        let Some((tab, label)) = self.file_tab_keyed(session, key.clone(), &raw, own, anchor) else { return false };
+        if self.model.tabs.open_file(tab, &label) {
+            self.model.rail_gen += 1;
+            self.reconcile(None);
+        }
+        cx.notify();
+        true
+    }
+
+    /// A transcript link's path (`path`, maybe with `:line`) in session
+    /// `session`'s file tab, or (`own`) a tab of its own, if it is a key of
+    /// its index (§5, §7.2): nothing else opens, and nothing is probed.
+    pub(crate) fn open_spelled(&mut self, session: &str, path: &str, own: bool, cx: &mut Context<Self>) -> bool {
+        let of = &self.model.open_files;
+        let Some((raw, line)) = crate::filelinks::resolve(path, |raw| of.is_key(session, raw)) else { return false };
+        let Some(cwd) = of.cwd(session) else { return false };
+        // By its key, as Go To opens it: one tab, however it's spelled.
+        let key = PathKey::new(&cwd, raw);
+        self.open_key(session, &key, own, line, cx)
     }
 
     /// Whether a file tab's job runs (a trim waits for it).
@@ -277,11 +308,17 @@ impl AppView {
     /// The session the focused pane shows its own calls of (not a
     /// worker's: its files are P4's).
     pub(crate) fn files_session(&self) -> Option<String> {
+        self.files_session_of().map(str::to_string)
+    }
+
+    /// [`AppView::files_session`], borrowed (a row drawn asks it each
+    /// frame: nothing made).
+    pub(crate) fn files_session_of(&self) -> Option<&str> {
         let live = &self.model.lives[self.panes.cur.live];
         if live.watch.focused().is_some() {
             return None;
         }
-        live.active.as_ref().map(|a| a.session_id.clone())
+        live.active.as_ref().map(|a| a.session_id.as_str())
     }
 
     /// Tests: how far file tab `tab`'s rows scroll, across and down.

@@ -13,7 +13,9 @@
 //! - `file-raw`: the read in Raw, the result as the wire carried it;
 //! - `file-md-rendered` and `file-md-source` (P1d): a Markdown file the
 //!   session wrote, Rendered (its view, through the render policy: a raw
-//!   tag as text, `<br>` a break) and as Source.
+//!   tag as text, `<br>` a break) and as Source;
+//! - `goto-files` and `transcript-links` (P2a, [`file_find_stills`]): Go
+//!   To's FILES, and a reply whose code spans that are keys are links.
 //!
 //! `cargo test -p synaps-desktop --features stills -- file_stills::` (a GPU,
 //! no display needed).
@@ -152,6 +154,44 @@ fn file_stills() {
     shot(&mut cx, w, &view, "file-md-source");
     let work = cx.update(|cx| view.read(cx).model.open_files.wire.work.held());
     assert_eq!(work, 0, "nothing held at rest");
+}
+
+/// P2a: Go To's FILES (every path key, newest first, each with what its
+/// newest content carried) as `goto-files`; then a reply naming paths in
+/// code spans, those that are keys drawn as links, as `transcript-links`.
+#[test]
+fn file_find_stills() {
+    let mut cx = app();
+    let (w, view) = open(&mut cx);
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.open_palette(crate::palette::Mode::GoTo, window, cx)))
+        .expect("the window");
+    settle(&mut cx, w, &view);
+    cx.update_window(w, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.palette_input.update(cx, |s, cx| s.set_value("rs", window, cx));
+            if let Some(p) = v.palette.as_mut() {
+                p.set_query("rs");
+            }
+            cx.notify();
+        })
+    })
+    .expect("the window");
+    settle(&mut cx, w, &view);
+    shot(&mut cx, w, &view, "goto-files");
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.close_palette(window, cx))).expect("the window");
+    let text = "The race is pinned by `crates/relay/tests/refresh_race.rs:12`; the lock is in \
+                `crates/relay/src/token_store.rs`. `crates/relay/src/nowhere.rs` was never touched, so it stays code.";
+    view.update(&mut cx, |v, cx| {
+        let l = &v.model.lives[v.panes.cur.live];
+        let (seq, sid) = (l.attachment().expect("attached"), l.active.as_ref().expect("attached").session_id.clone());
+        let base_len = l.transcript.history_len();
+        let messages = vec![serde_json::json!({"role": "assistant", "content": [{"type": "text", "text": text}]})];
+        let update = synaps_client::HistoryUpdate::Append { base_len, messages };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+    });
+    cx.run_until_parked();
+    settle(&mut cx, w, &view);
+    shot(&mut cx, w, &view, "transcript-links");
 }
 
 /// The Markdown file the stills show.

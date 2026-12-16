@@ -857,6 +857,51 @@ impl Files {
         self.calls.len()
     }
 
+    /// Each path key's newest sighting ([`Sighting`]), onto `out`. A call
+    /// with no time of its own is as new as the newest time before it in
+    /// the session, so it is never older than the calls it came after.
+    pub(crate) fn sightings(&self, store: &SourceStore, out: &mut Vec<Sighting>) {
+        let stamp = |c: &Call| c.res.as_ref().and_then(|r| r.at.clone()).or_else(|| c.at.clone());
+        let mut order: Vec<(u64, u32, Option<i64>, &Arc<str>)> =
+            self.calls.iter().map(|(k, c)| (c.step, c.place, secs(stamp(c).as_deref()), k)).collect();
+        order.sort_unstable();
+        let mut time: HashMap<&Arc<str>, Option<i64>> = HashMap::with_capacity(order.len());
+        let mut latest = None;
+        for (_, _, own, k) in order {
+            latest = latest.max(own);
+            time.insert(k, latest);
+        }
+        for (key, calls) in &self.paths {
+            let mut newest: Option<(Option<i64>, u64, u32)> = None;
+            let mut at = None;
+            let mut content: Option<((u64, u32), Carried)> = None;
+            for (k, c) in calls.iter().filter_map(|k| self.calls.get(k).map(|c| (k, c))) {
+                let when = (time.get(k).copied().flatten(), c.step, c.place);
+                if newest.is_none_or(|n| when > n) {
+                    (newest, at) = (Some(when), stamp(c));
+                }
+                if let Some(got) = carried(c, store)
+                    && content.is_none_or(|(o, _)| (c.step, c.place) > o)
+                {
+                    content = Some(((c.step, c.place), got));
+                }
+            }
+            let Some(when) = newest else { continue };
+            out.push(Sighting {
+                lineage: self.lineage.clone(),
+                key: key.clone(),
+                at,
+                when,
+                carried: content.map_or(Carried::Nothing, |c| c.1),
+            });
+        }
+    }
+
+    /// Whether `key` is a path of this index (a call of it is held).
+    pub(crate) fn has(&self, key: &PathKey) -> bool {
+        self.paths.get(key).is_some_and(|calls| !calls.is_empty())
+    }
+
     /// A call's input as held (P1c's Changes shows it, or says it isn't kept).
     #[cfg(test)]
     pub(crate) fn input(&self, call: &str) -> Option<Held> {
@@ -1211,6 +1256,54 @@ pub(crate) enum Attempt {
     NotRun,
     /// A built-in write or edit failed: its target wasn't replaced.
     Unchanged,
+}
+
+/// What the newest call that carried a path's content carried, as Go To's
+/// FILES glyph shows it (§5): its text kept whole, kept in part (some
+/// lines, or cut by the desk's cap), or nothing kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Carried {
+    Complete,
+    Partial,
+    Nothing,
+}
+
+/// A path key's newest sighting in a lineage (Go To's FILES, §5): when
+/// (its newest call's time, if stamped, then its step and place), and
+/// what the newest call that carried its content carried. Read from the
+/// calls as they are: no version made, no projection, nothing admitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Sighting {
+    pub(crate) lineage: Lineage,
+    pub(crate) key: PathKey,
+    pub(crate) at: Option<Arc<str>>,
+    pub(crate) when: (Option<i64>, u64, u32),
+    pub(crate) carried: Carried,
+}
+
+/// What call `c` carried of its path's content: `None`, no content of its
+/// own (an edit, a shell touch, a stub, a failure, no result yet).
+fn carried(c: &Call, store: &SourceStore) -> Option<Carried> {
+    let r = c.res.as_ref().filter(|r| r.ran)?;
+    let kept = |h: Held| match h {
+        Held::Kept(id) if store.contains(id) => Some(true),
+        Held::Excerpt(id, _) if store.contains(id) => Some(false),
+        _ => None,
+    };
+    let whole = match (c.op, r.outcome) {
+        (Op::File(FileOp::Read(_)), ToolOutcome::Ok) => match r.view.as_ref()? {
+            ReadView::EmptyFile => Some(true),
+            ReadView::Lines(lines) => kept(r.text).map(|whole| whole && lines.complete()),
+            _ => return None,
+        },
+        (Op::File(FileOp::Write), ToolOutcome::Ok) => kept(c.input),
+        _ => return None,
+    };
+    Some(match whole {
+        Some(true) => Carried::Complete,
+        Some(false) => Carried::Partial,
+        None => Carried::Nothing,
+    })
 }
 
 /// A path's versions, oldest first, and the attempts that made none.
@@ -1874,6 +1967,24 @@ impl Wire {
         self.files(lineage, &cwd);
         let f = self.files.get_mut(&key).expect("made");
         f.attach(a, &mut self.store);
+    }
+
+    /// Every index's path keys with their newest sightings ([`Sighting`]).
+    pub(crate) fn sightings(&self) -> Vec<Sighting> {
+        let mut out = Vec::new();
+        // Red: none listed yet.
+        if !out.is_empty() {
+            for f in self.files.values() {
+                f.sightings(&self.store, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Whether `key` is a path of `lineage`'s index, if it's here.
+    pub(crate) fn has(&self, lineage: &Lineage, key: &PathKey) -> bool {
+        // Red: no key yet.
+        self.files.get(&lineage.session_key()).is_some_and(|f| f.lineage == *lineage && f.has(key) && key.as_str().is_empty())
     }
 
     /// History messages `lineage`'s index has folded, if it's here.

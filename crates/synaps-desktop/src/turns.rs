@@ -1963,6 +1963,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> (Md, Pixels) {
         let now = Instant::now();
+        // Its code spans that are keys of the pane's session's index made
+        // links (file-viewer DESIGN §5): the view is handed that text.
+        let linked = self.files_session_of().and_then(|s| {
+            let of = &self.model.open_files;
+            self.panes.cur.links.borrow_mut().linked(id, text, s, of.wire_gen, |raw| of.is_key(s, raw))
+        });
+        let text = linked.as_ref().map_or(text, |l| &l.text);
         // A view whose last text's parse has not landed: the source it
         // has, not yet all committed.
         let busy = |row: &MdRow, fed: &str| row.view.as_ref().is_some_and(|(v, _)| v.read(cx).rendered_text().source() != fed);
@@ -2081,9 +2088,19 @@ impl AppView {
         let wait = rows.wait(ix, id, now, |k| k.view.as_ref().is_none_or(|(v, _)| !v.read(cx).rendered_text().source().is_empty()));
         let h = if wait { text_lines(text, rows.cpl) * m.body_line } else { 0. };
         let this = cx.entity().downgrade();
-        let tv = render_policy::text_view(&view, made_tagless, &self.pictures, move |url, _, cx| {
+        let files = self.files_session();
+        let tv = render_policy::text_view(&view, made_tagless, &self.pictures, move |clicked, _, cx| {
             let _ = this.update(cx, |v, cx| {
-                v.link_refused = Some(url);
+                match clicked {
+                    render_policy::Clicked::Refused(url) => v.link_refused = Some(url),
+                    // A path: its file tab if it is a key of the pane's
+                    // session's index (§5, §7.2), else not opened.
+                    render_policy::Clicked::File { url, path, own } => {
+                        if !files.as_deref().is_some_and(|s| v.open_spelled(s, &path, own, cx)) {
+                            v.link_refused = Some(url);
+                        }
+                    }
+                }
                 cx.notify();
             });
         });
