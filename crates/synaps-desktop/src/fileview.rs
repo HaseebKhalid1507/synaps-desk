@@ -513,8 +513,9 @@ impl AppView {
                     }
                     v.file_views.running = None;
                     v.file_pump(cx);
-                    // The burst's last job: a trim once the window is quiet.
-                    if v.file_views.running.is_none() {
+                    // The burst's last job (Markdown's too): a trim once
+                    // the window is quiet.
+                    if !v.files_busy() {
                         v.decode_ended(cx);
                     }
                     cx.notify();
@@ -588,9 +589,11 @@ impl AppView {
         };
         let raw_ok = look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_)))
             || matches!(look.attempt, Some((_, Attempt::Unrecognized(Held::Kept(_) | Held::Excerpt(..)))));
-        // Its last change (§8): marked on its rows, or said why not.
+        // Its last change (§8): marked on its rows, or said why not; on
+        // the Source drawn (Rendered's too, showing its Source), never on
+        // a rendered document.
         let mut marks = None;
-        if f.mode == FileMode::Source {
+        if shows.mode == FileMode::Source {
             lines.extend(self.file_marks(tab, &look, &clock));
             marks = self.file_views.changes.marks(tab).and_then(|m| m.diff.clone()).filter(|d| !d.hunks.is_empty());
         }
@@ -646,7 +649,10 @@ impl AppView {
                 self.file_views.drawn.insert(key);
                 Some(self.md_drawn(tab, &f, key, w, p, m, window, cx))
             }
-            (None, _, body) => body.map(|(key, text, layout)| self.file_rows(tab, &f, key, text, layout, (w, h - cap_h), p, m, cx)),
+            // Source (asked, or Rendered's) or Raw: its rows.
+            (None, shows, body) => {
+                body.map(|(key, text, layout)| self.file_rows(tab, &f, shows, key, text, layout, (w, h - cap_h), p, m, cx))
+            }
         };
         // What was asked for while it was found (a diff, a body): started.
         self.file_pump(cx);
@@ -753,6 +759,7 @@ impl AppView {
         &mut self,
         tab: u64,
         f: &FileTab,
+        shows: FileMode,
         key: ViewKey,
         text: Arc<str>,
         layout: Arc<Layout>,
@@ -775,8 +782,9 @@ impl AppView {
             }
         }
         // Its last change: its top line held where the change moved it
-        // (the view never scrolls by itself, §8).
-        if f.mode == FileMode::Source {
+        // (the view never scrolls by itself, §8). Source as drawn: a
+        // Markdown file's Rendered showing its Source too.
+        if shows == FileMode::Source {
             let top = top_row(&scroll, row_h);
             if let Some(to) = self.hold_top(tab, key, top) {
                 scroll.scroll_to_item_strict(to, ScrollStrategy::Top);
@@ -823,7 +831,7 @@ impl AppView {
         let digits = layout.last_number().max(1).to_string().len().max(3) as f32;
         let gutter = (digits * m.mono * 0.62).ceil() + 24.;
         // Its last change's marks, and their wash (Source).
-        let now = self.file_views.changes.marks(tab).cloned().filter(|_| f.mode == FileMode::Source).unwrap_or_default();
+        let now = self.file_views.changes.marks(tab).cloned().filter(|_| shows == FileMode::Source).unwrap_or_default();
         let wash = match (&now.diff, now.of) {
             (Some(_), Some(x)) => self.wash(tab, x),
             _ => 0.,

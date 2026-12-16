@@ -650,7 +650,9 @@ impl AppView {
         if mode != FileMode::Rendered {
             self.md_drop(tab);
         }
-        if markdown(&f.raw) && mode != FileMode::Raw {
+        // Rendered or Source only: never Raw, nor Changes (a path's calls,
+        // not how its file reads).
+        if markdown(&f.raw) && matches!(mode, FileMode::Rendered | FileMode::Source) {
             self.file_views.md.chosen = Some(mode);
         }
     }
