@@ -560,7 +560,7 @@ impl AppView {
             window,
             cx,
         );
-        let redraw = cx.observe(&view, move |v, view, cx| v.md_parsed(tab, &view, cx));
+        let redraw = cx.observe(&view, move |v, view, cx| v.md_file_parsed(tab, &view, cx));
         let len = text.len();
         view.update(cx, |s, cx| s.push_str(&text, cx));
         #[cfg(test)]
@@ -581,7 +581,7 @@ impl AppView {
 
     /// Tab `tab`'s view changed: drawn again, and once its parse has landed
     /// (all of its source), it's ready and the next job may start.
-    fn md_parsed(&mut self, tab: u64, view: &Entity<TextViewState>, cx: &mut Context<Self>) {
+    fn md_file_parsed(&mut self, tab: u64, view: &Entity<TextViewState>, cx: &mut Context<Self>) {
         let landed = |len: usize, cx: &Context<Self>| view.read(cx).rendered_text().source().len() == len;
         let md = &self.file_views.md;
         if md.draining.as_ref().is_some_and(|d| d.view == *view && landed(d.len, cx)) {
