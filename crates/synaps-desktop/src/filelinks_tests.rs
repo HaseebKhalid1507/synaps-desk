@@ -1,203 +1,57 @@
-//! [`super`]: which code spans may be paths, the layer that links them,
-//! and that the parser reads the linked text as the text with links:
-//! every code span where it was, each linked one inside its link, no
-//! text more (fixtures, then a generated corpus); a row's links found
-//! again only when its text changes, checked again only when the wire did.
-
-use markdown::mdast::Node;
+//! [`super`]: a message's code nodes are the parser's, links are kept
+//! only when proven, and a pane's links are read off the frame when long,
+//! counted whole and bounded (Shady's review of #183: R183-01, -02, -03).
 
 use super::*;
 
-/// Each span's text as spelled.
-fn found(text: &str) -> Vec<&str> {
-    spans(text).into_iter().map(|s| &text[s.path]).collect()
+/// The text of each code node of `text` that may be a path.
+fn found(text: &str) -> Vec<String> {
+    codes(text).into_iter().map(|c| c.text.into()).collect()
+}
+
+/// The parses made here while `f` ran.
+fn parses<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = PARSES.with(|p| p.get());
+    let out = f();
+    (out, PARSES.with(|p| p.get()) - before)
 }
 
 #[test]
-fn a_code_span_may_be_a_path_and_nothing_else_is() {
-    assert_eq!(found("see `src/a.rs` and `src/b.rs:12`."), ["src/a.rs", "src/b.rs:12"]);
-    assert_eq!(found("`` a.rs `` and ```b.rs```"), ["a.rs", "b.rs"]);
-    assert_eq!(found("- one `a.rs`\n- two `b.rs`\n"), ["a.rs", "b.rs"]);
-    assert_eq!(found("> quoted `a.rs`"), ["a.rs"]);
-    assert_eq!(found("| a | `b.rs` |\n|---|---|\n| `c.rs` | d |"), ["b.rs", "c.rs"]);
-    // Not a path's: spaces, a pipe, a backtick, too long, empty.
-    let long = format!("`{}`", "a".repeat(SPAN_MAX + 1));
-    for t in ["` a.rs`", "`a.rs `", "`a b`", "`a|b`", "`` a`b ``", "` `", "``", long.as_str(), "`a\tb`"] {
-        assert!(found(t).is_empty(), "{t:?}: {:?}", found(t));
-    }
+fn a_code_node_may_be_a_path_and_nothing_else_is() {
+    let text = "See `src/a.rs:3`, `b.rs` and `` c.rs ``.\n\n`x y` `` `d` `` `a|b` *`e.rs`* [`f.rs`](http://x) [`g.rs`]\n\n\
+                ```\n`h.rs`\n```\n\n    `i.rs`\n\n| `j.rs` | k |\n|---|---|\n| `l.rs` | m |\n\n> - `n.rs`";
+    assert_eq!(found(text), ["src/a.rs:3", "b.rs", "c.rs", "e.rs", "g.rs", "j.rs", "l.rs", "n.rs"]);
+    // Its whole: where the parser read it, backticks and all.
+    let c = codes("x `` c.rs `` y");
+    assert_eq!(c[0].at, 2..12);
+    // Over TEXT_MAX, none; and no more than CODES_MAX.
+    assert!(codes(&format!("`a.rs` {}", " ".repeat(TEXT_MAX))).is_empty());
+    assert_eq!(codes(&"`a.rs`\n\n".repeat(CODES_MAX + 9)).len(), CODES_MAX);
 }
 
+/// R183-03: lone CRs are line endings to the parser, so to its reading
+/// here: a code block of any line endings has no code node in it.
 #[test]
-fn code_blocks_link_text_and_autolinks_are_left_be() {
-    let none = [
-        "```\n`a.rs`\n```",
-        "~~~rust\n`a.rs`\n~~~",
-        "    `a.rs` indented",
-        "\t`a.rs` tabbed",
-        "[see `a.rs`](https://example.com)",
-        "![`a.rs`](x.png)",
-        "[x]`a.rs`",
-        "<https://example.com/`a.rs`>",
-        "[label]: https://example.com \"`a.rs`\"",
-        "[label]:\n`a.rs`",
-        "[x](`a.rs`)",
-        "[x](u \"`a.rs`\")",
-        "\\`a.rs`",
-        "`a.rs",
-    ];
-    for t in none {
-        assert!(found(t).is_empty(), "{t:?}: {:?}", found(t));
-    }
-    // A fence closed: what follows is prose again.
-    assert_eq!(found("```\n`x.rs`\n```\nthen `a.rs`"), ["a.rs"]);
-    // A fence of four closes only with four or more.
-    assert_eq!(found("````\n```\n`x.rs`\n````\n`a.rs`"), ["a.rs"]);
-    // Backticks with a backtick in their info string: inline code.
-    assert_eq!(found("```a.rs``` and `b.rs`"), ["a.rs", "b.rs"]);
-    // Fences and indented code in containers; inline math's own text.
-    assert!(found("> ```\n> `a.rs`").is_empty());
-    assert!(found("- ```\n  `a.rs`\n  ```").is_empty());
-    assert!(found(">     `a.rs`").is_empty());
-    assert!(found("-     `a.rs`").is_empty());
-    assert_eq!(found("$`m.rs`$ and `a.rs` and $5"), ["a.rs"]);
-    // An indented line goes on a paragraph: its backticks pair with it.
-    assert!(found("x `y\n    `a.rs`\n`b.rs` z").is_empty());
-}
-
-#[test]
-fn a_span_its_block_and_its_line_pair_differently_is_left_be() {
-    // The block pairs the first line's backtick with the second's first:
-    // linking the second line's would move a span.
-    assert!(found("x `y\n`a.rs` z").is_empty());
-    // Both agree: the line's own spans.
-    assert_eq!(found("one `a.rs`\ntwo `b.rs`"), ["a.rs", "b.rs"]);
-}
-
-/// A span is one the parser reads whatever the lines around it are: a
-/// run left open before it, an unclosed line before it, a table's cells,
-/// a fence in a list or a quote (none taken past it until a block at
-/// column 0 after a blank line), math's fences.
-#[test]
-fn a_span_is_taken_whatever_the_lines_around_it_are() {
-    let none = [
-        // A run left open before it on its line may close on a later one.
-        "``a `src/x.rs`\n``",
-        // A heading's open run, then a paragraph: lines before it closed.
-        "# `a\n`b\n`src/x.rs`",
-        "`a\n- `b\n`src/x.rs`",
-        // A link's text or title over lines.
-        "[a\n`src/x.rs`](u)",
-        "[a](u\n'`src/x.rs`')",
-        // A table's cell pairs it otherwise.
-        "| `a | b` `src/x.rs` |\n|---|---|",
-        "x `a | b` `src/x.rs`",
-        // Code in an item, not a fence (4 columns past its indent).
-        "1. a\n\n       ```\n`src/x.rs`",
-        // No item: a `.` with no number, an empty item.
-        ". a\n  ```\n  x\n  ```\n`src/x.rs`",
-        "- \n  ```\n  x\n  ```\n`src/x.rs`",
-        // An escaped backtick: read otherwise in a span than out of one.
-        "`a\\` `src/x.rs`",
-        // Fences that may be in a list or a quote.
-        "- ~~~\n- \n\n<src/b.rs:3]*\n~~~\n)`$`\n|([(~~~\n> \\)        ```\n~~~\n",
-        "- a\n    ```\n\n  `src/x.rs`",
-        "  ```\n\nfoo `src/x.rs`\n```",
-        "* * *\n  ```\n\n`src/x.rs`",
-        // A `2.` going on a paragraph is its text: the fence may be top-level.
-        "p\n2. a\n   ```\n   x\n   ```\n`src/x.rs`",
-        "> ```\n> x\n```\n\n`src/x.rs`",
-        // A fence in a quote: its close isn't followed (nothing after).
-        "> ```\n> `a.rs`\n> ```\n\nThen open `src/x.rs`.",
-        // Math's fence.
-        "$$\n`src/x.rs`\n$$",
-        // Starting with a backtick, a line is no table's row; with a link,
-        // it may be.
-        "`src/x.rs`\n|---|",
-        "`src/x.rs`\n---",
-        "| a |\n|---|\n`src/x.rs` |",
-        "a\n-\nb\n`src/x.rs`",
-        // An indented line after it: its paragraph's after a link, not
-        // after a backtick (as the parser reads them).
-        "`src/x.rs` x\n\t```\n    y",
-        "`src/x.rs` x\n2. y",
-        "`src/x.rs` x\n-\n",
-        // A bracket left open before it, a `]` before that aside.
-        "a ][\t`src/x.rs`\n](u)",
-        // A space and a tab: four columns in, indented code.
-        " \t`src/x.rs`~~~",
-        "- `src/x.rs`\n  |---|",
-    ];
-    for t in none {
-        assert!(found(t).is_empty(), "{t:?}: {:?}", found(t));
-        agrees(t);
-    }
-    // A fence in a list's item, followed to its close; past a fence that
-    // may be in one, a block at column 0 after a blank line.
-    for (t, want) in [
-        ("1. Run:\n   ```sh\n   cargo build\n   ```\n2. Then `src/x.rs`", &["src/x.rs"][..]),
-        ("- ```\n  `a.rs`\n  ```\n- `src/x.rs`", &["src/x.rs"]),
-        ("2. a\n   ```\n   x\n   ```\n`src/x.rs`", &["src/x.rs"]),
-        // Its list's next item (`2.`, as its `1.`): the fence is in it.
-        ("1. a\n2. ```\n   x\n   ```\n3. `src/x.rs`", &["src/x.rs"]),
-        // Indented code at the top: past it after a blank line.
-        ("    ```\n\n`src/x.rs`", &["src/x.rs"]),
-        // Text, not a fence or a table's row; lines closed.
-        (". ~~~\n`src/x.rs`", &["src/x.rs"]),
-        ("a-b\n`src/x.rs`", &["src/x.rs"]),
-        ("a <b> c\n`src/x.rs`", &["src/x.rs"]),
-        ("[a] b\n`src/x.rs`", &["src/x.rs"]),
-        // A line 4 columns past the item's indent is its fence's text, not
-        // its close; a text line neither.
-        ("- ```\n      ```\n  x\n  `a.rs`\n  ```\n- `src/x.rs`", &["src/x.rs"]),
-        // A tab after a space: to column 4, in the item's fence's reach.
-        ("- a\n  \t```\n  `a.rs`\n  \t```\n- `src/x.rs`", &["src/x.rs"]),
-        // Five spaces after a marker: the item's indent is 2 (its code).
-        ("-     x\n  ```\n  `a.rs`\n  ```\n- `src/x.rs`", &["src/x.rs"]),
-        // A heading after a line's first span is read alike.
-        ("`src/x.rs` x\n# h", &["src/x.rs"]),
-        // A marker's fence; then its item's text, its list's next.
-        ("1. ```\n   x\n   ```\n   `a.rs`\n1. `src/x.rs`", &["a.rs", "src/x.rs"]),
-        // An item whose text has dashes is no thematic break.
-        ("- a --\n  ```\n  `a.rs`\n  ```\n- `src/x.rs`", &["src/x.rs"]),
-        ("- a\n\n  ~~~\n  `a.rs`\n- `src/x.rs`", &["src/x.rs"]),
-        ("> a\n```\n`a.rs`\n```\n\nThen open `src/x.rs`.", &["src/x.rs"]),
+fn lone_crs_end_lines_as_the_parser_reads_them() {
+    for text in [
+        "intro\r~~~\r`a.rs`\r~~~",
+        "intro\r\n~~~\r\n`a.rs`\r\n~~~",
+        "intro\n~~~\n`a.rs`\n~~~",
+        "intro\n~~~\r`a.rs`\r\n~~~",
+        "intro\r\r    `a.rs`\r",
+        "intro\r\n\r\n    `a.rs`\r\n",
     ] {
-        assert_eq!(found(t), want, "{t:?}");
-        agrees(t);
+        assert_eq!(found(text), Vec::<String>::new(), "{text:?}");
+        // Where a reading of lines by LF alone would see a code span: no
+        // link made there either.
+        let at = text.find('`').expect("a backtick");
+        assert_eq!(linked(text, &[Code { at: at..at + 6, text: "a.rs".into() }]), None, "{text:?}");
     }
-    // A line's first span, no table beside it.
-    let t = "- `src/a.rs`: the store\n- `src/b.rs` too\n\n`src/c.rs` is new\nand `src/d.rs`\n# `src/e.rs`\n> `src/f.rs`";
-    assert_eq!(found(t), ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs", "src/f.rs"]);
-    agrees(t);
-    // An escaped pipe parts no cells.
-    let t = "| `a \\| b` `src/x.rs` |";
-    assert_eq!(found(t), ["src/x.rs"]);
-    agrees(t);
-    // A table's own spans, each in its cell.
-    let t = "| File | What |\n|---|---|\n| `src/a.rs` | the `x` |\n";
-    assert_eq!(found(t), ["src/a.rs", "x"]);
-    agrees(t);
-}
-
-#[test]
-fn backticks_are_paired_in_one_pass() {
-    // Every run a different length, none closed: each looked up once.
-    let mut t = String::new();
-    for n in 1..=400 {
-        t.push_str(&"`".repeat(n));
-        t.push(' ');
-    }
-    let t = t.repeat(4);
-    assert!(t.len() > 300_000 / 2);
-    let at = std::time::Instant::now();
-    let _ = pairs(&t, 0..t.len());
-    let math = t.replace('`', "$");
-    let _ = pairs(&math, 0..math.len());
-    assert!(at.elapsed() < std::time::Duration::from_secs(2), "{:?}", at.elapsed());
-    // At the cap, looked for; past it, nothing is.
-    let at_cap = format!("`a.rs`{}", " ".repeat(TEXT_MAX - 6));
-    assert_eq!(found(&at_cap), ["a.rs"]);
-    assert!(spans(&"`a.rs` ".repeat(TEXT_MAX / 7 + 1)).is_empty());
+    // Before the block, it is one.
+    assert_eq!(found("`a.rs`\r~~~\rx\r~~~"), ["a.rs"]);
+    let text = "`a.rs`\r~~~\r`b.rs`\r~~~";
+    let w = linked(text, &codes(text)).expect("linked");
+    assert_eq!(w.text, "[`a.rs`](synaps-file:a.rs)\r~~~\r`b.rs`\r~~~", "the block as it was");
 }
 
 #[test]
@@ -230,235 +84,189 @@ fn a_destination_is_encoded_and_read_back() {
 }
 
 #[test]
-fn a_link_wraps_its_span_and_maps_find_through() {
+fn a_link_wraps_its_node_and_maps_find_through() {
     let text = "see `src/a.rs:3` and `b.rs` and `c.rs`";
-    let s = spans(text);
-    let w = link(text, &s, &[true, false, true]).expect("linked");
+    let c = codes(text);
+    let on = [c[0].clone(), c[2].clone()];
+    let w = linked(text, &on).expect("linked");
     assert_eq!(w.text, "see [`src/a.rs:3`](synaps-file:src/a.rs%3A3) and `b.rs` and [`c.rs`](synaps-file:c.rs)");
-    // A match in a linked span: the same letters.
+    // A match in a linked node: the same letters.
     let at = text.find("a.rs").unwrap();
-    let r = w.map(at..at + 4);
-    assert_eq!(&w.text[r], "a.rs");
+    assert_eq!(&w.text[w.map(at..at + 4)], "a.rs");
     let at = text.find("and `b").unwrap();
-    let r = w.map(at..at + 6);
-    assert_eq!(&w.text[r], "and `b");
-    // A match over a span's whole: its backticks, not the link's syntax.
+    assert_eq!(&w.text[w.map(at..at + 6)], "and `b");
+    // A match over a node's whole: its backticks, not the link's syntax.
     let at = text.find("`c.rs`").unwrap();
     assert_eq!(&w.text[w.map(at..at + 6)], "`c.rs`");
-    assert_eq!(link(text, &s, &[false, false, false]), None);
-    let many = "`a.rs` ".repeat(LINKS_MAX + 5);
-    let s = spans(&many);
-    let w = link(&many, &s, &vec![true; s.len()]).expect("linked");
-    assert_eq!(w.text.matches(SCHEME).count(), LINKS_MAX);
+    assert_eq!(linked(text, &[]), None);
 }
 
-// ── the parser agrees ────────────────────────────────────────────────
-
-/// The inline code values in `text`'s tree, each with whether it is the
-/// only child of a link to the desk's scheme; and its text nodes' words.
-fn read(text: &str) -> (Vec<(String, bool)>, String) {
-    fn walk(n: &Node, linked: bool, codes: &mut Vec<(String, bool)>, words: &mut String) {
-        match n {
-            Node::InlineCode(c) => codes.push((c.value.clone(), linked)),
-            Node::Text(t) => words.push_str(&t.value),
-            Node::Link(l) if l.url.starts_with(SCHEME) => {
-                assert!(matches!(l.children.as_slice(), [Node::InlineCode(_)]), "a link of one span: {l:?}");
-                for c in &l.children {
-                    walk(c, true, codes, words);
-                }
-            }
-            n => {
-                for c in n.children().into_iter().flatten() {
-                    walk(c, linked, codes, words);
-                }
-            }
-        }
-    }
-    let root = markdown::to_mdast(text, &crate::md_tree::options()).expect("parsed");
-    let (mut codes, mut words) = (Vec::new(), String::new());
-    walk(&root, false, &mut codes, &mut words);
-    (codes, words)
-}
-
-/// `text` with every span it finds linked, read as the parser reads it:
-/// the same spans and words, the linked ones in their links.
-fn agrees(text: &str) -> usize {
-    check(text).unwrap_or_else(|e| panic!("{e}"))
-}
-
-/// [`agrees`], said: the spans linked, or how the parser read otherwise.
-fn check(text: &str) -> Result<usize, String> {
-    let s = spans(text);
-    let on = vec![true; s.len()];
-    let Some(w) = link(text, &s, &on) else { return Ok(0) };
-    let (before, words) = read(text);
-    let (after, linked_words) = read(&w.text);
-    let codes = |c: &[(String, bool)]| c.iter().map(|c| c.0.clone()).collect::<Vec<_>>();
-    if codes(&before) != codes(&after) {
-        return Err(format!("the same code spans: {text:?} as {:?}", w.text));
-    }
-    if words != linked_words {
-        return Err(format!("no words more: {text:?} as {:?}: {words:?} then {linked_words:?}", w.text));
-    }
-    let n = after.iter().filter(|c| c.1).count();
-    if n != s.len().min(LINKS_MAX) {
-        return Err(format!("each found span linked: {text:?} as {:?}", w.text));
-    }
-    Ok(n)
-}
-
+/// A link is kept only if the parser reads the linked text as the text
+/// with it: one that would change the tree is not made.
 #[test]
-fn the_parser_reads_each_fixture_as_written_with_its_links() {
-    for t in [
-        "see `src/a.rs` and `src/b.rs:12`.",
-        "- one `a.rs`\n- two `b.rs`\n\n> `c.rs`",
-        "| a | `b.rs` |\n|---|---|\n| `c.rs` | d |",
-        "# `head.rs`\n\ntext `a.rs`(not a link) and *`em.rs`* and **`b.rs`**",
-        "```\n`x.rs`\n```\nthen `a.rs` and $`m.rs`$",
-        "x `y\n`a.rs` z",
-        "[see `a.rs`](https://example.com) and `b.rs`",
-        "a `b.rs`\nsetext `c.rs`\n===",
-        "1. `a.rs`\n   `b.rs`\n2. `c.rs`",
-        "<b>`a.rs`</b> and <`b.rs`>",
-    ] {
-        agrees(t);
-    }
+fn a_link_that_would_change_the_tree_is_not_made() {
+    // `[x]` then the link would be a full reference to `` `a.rs` ``.
+    let text = "[x]`a.rs`\n\n[`a.rs`]: /u";
+    assert_eq!(found(text), ["a.rs"]);
+    assert_eq!(linked(text, &codes(text)), None);
+    // Not where it was read: no node there, no link.
+    let text = "`a.rs` and `b.rs`";
+    assert_eq!(linked(text, &[Code { at: 3..9, text: "a.rs".into() }]), None);
+    // Its text not the node's: not its link.
+    assert_eq!(linked(text, &[Code { at: 0..6, text: "b.rs".into() }]), None);
+    // A text the desk already linked as it would: not made again.
+    let text = "[`a.rs`](synaps-file:a.rs) `a.rs`";
+    assert_eq!(found(text), ["a.rs"]);
+    assert_eq!(linked(text, &codes(text)), None);
+    // The links in emphasis, a table, a list, a heading: kept.
+    let text = "*`a.rs`* x\n\n| `b.rs` | y |\n|---|---|\n\n- `c.rs:2`\n\n# `d.rs`";
+    let w = linked(text, &codes(text)).expect("linked");
+    assert_eq!(w.text.matches(SCHEME).count(), 4, "{}", w.text);
 }
 
-/// A corpus made from the pieces that pair, nest and break blocks: every
-/// span found, linked, reads as written.
+/// R183-01: a long row's codes are read off the frame, by one parse
+/// admitted first, and none for a text P0 would not parse; never a pass
+/// a code node over the text before it.
 #[test]
-fn the_parser_reads_a_generated_corpus_as_written_with_its_links() {
-    const PIECES: [&str; 40] = [
-        "`",
-        "``",
-        "a.rs",
-        "src/b.rs:3",
-        " ",
-        "\n",
-        "\n\n",
-        "[",
-        "]",
-        "(",
-        ")",
-        "!",
-        "<",
-        ">",
-        "\\",
-        "```\n",
-        "~~~\n",
-        "    ",
-        "- ",
-        "> ",
-        "|",
-        "$",
-        "*",
-        "_",
-        "x",
-        "](u)",
-        "1. ",
-        "# ",
-        "\t",
-        "&amp;",
-        "  ",
-        "   ",
-        "2. ",
-        "* ",
-        "$$\n",
-        "  ```\n",
-        "---\n",
-        "|---|\n",
-        "`src/c.rs`",
-        "\\`",
+fn a_long_rows_codes_are_read_off_the_frame_by_one_admitted_parse() {
+    crate::heap::mine();
+    let turns = Turns::with(2);
+    let shapes = [
+        ("spans", "`a` ".repeat(65_536)),
+        ("one cell", format!("| {}", "`a` ".repeat(65_535))),
+        ("paragraphs", "`a`\n\n".repeat(52_428)),
+        ("prose", format!("`a.rs` {}", "word ".repeat(10_000))),
     ];
-    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let (mut cases, mut links, mut wrong) = (0, 0, Vec::new());
-    for _ in 0..40_000 {
-        let n = 1 + next() % 40;
-        let t: String = (0..n).map(|_| PIECES[(next() % PIECES.len() as u64) as usize]).collect();
-        match check(&t) {
-            Ok(k) => {
-                cases += usize::from(k > 0);
-                links += k;
-            }
-            Err(e) => wrong.push(e),
+    for (name, text) in shapes {
+        let text: SharedString = text.into();
+        let mut l = Links::default();
+        let ((got, job), n) = parses(|| l.linked(1, &text, "s", 1, true, &turns, |k| k == "a.rs"));
+        assert!(got.is_none() && n == 0, "{name}: nothing parsed in the frame");
+        let (job, turn) = job.expect("a job");
+        assert_eq!(turns.taken(), 1, "{name}: with its turn");
+        let ((done, n), peak) = crate::heap::rise(|| parses(|| job.run()));
+        drop(turn);
+        let admitted = md_tree::admit(&md_tree::normalize(&text)).is_ok();
+        assert_eq!(n, usize::from(admitted), "{name}: one parse, if admitted");
+        assert!(peak <= md_tree::PARSE_SCRATCH_MAX as isize, "{name}: {peak} B");
+        eprintln!("LONG {name} {} B: admitted {admitted}, peak {peak} B", text.len());
+        assert!(l.landed(done));
+        // Linked (off the frame again), and then at rest.
+        let (got, job) = l.linked(1, &text, "s", 1, true, &turns, |k| k == "a.rs");
+        assert!(got.is_none());
+        if let Some((job, _turn)) = job {
+            assert_eq!(name, "prose");
+            let (done, peak) = crate::heap::rise(|| job.run());
+            assert!(peak <= md_tree::PARSE_SCRATCH_MAX as isize, "{name}: {peak} B");
+            assert!(l.landed(done));
         }
+        let ((got, job), n) = parses(|| l.linked(1, &text, "s", 1, true, &turns, |k| k == "a.rs"));
+        assert!(job.is_none() && n == 0);
+        assert_eq!(got.is_some(), name == "prose", "{name}");
     }
-    eprintln!("CORPUS 40000 texts, {cases} with links, {links} links");
-    assert!(wrong.is_empty(), "{} read otherwise:\n{}", wrong.len(), wrong[..wrong.len().min(12)].join("\n"));
-    assert!(cases > 2000, "the corpus links: {cases}");
+    // No turn free: no job, drawn without; one later.
+    let text: SharedString = format!("`a.rs` {}", "word ".repeat(1_000)).into();
+    let (a, b) = (turns.take(), turns.take());
+    let mut l = Links::default();
+    assert!(l.linked(1, &text, "s", 1, true, &turns, |_| true).1.is_none());
+    drop((a, b));
+    assert!(l.linked(1, &text, "s", 1, true, &turns, |_| true).1.is_some());
+    // Not settled (the reply being written): not read at all.
+    let mut l = Links::default();
+    assert!(matches!(l.linked(1, &text, "s", 1, false, &turns, |_| true), (None, None)));
+    assert_eq!(l.rows(), 0);
 }
 
-// ── a row's links ────────────────────────────────────────────────────
-
+/// R183-02: all a pane keeps of its links is counted, a row with no key as
+/// any other, and stays under its bounds; what it counts is what it holds.
 #[test]
-fn a_rows_links_are_found_again_only_when_its_text_or_the_wire_changes() {
+fn a_panes_link_state_is_all_counted_and_bounded() {
+    crate::heap::mine();
+    let turns = Turns::with(2);
+    for (name, text, rows) in [
+        ("short paragraphs", "`a`\n\n".repeat(819), ROWS_MAX + 50),
+        ("long paragraphs", "`a`\n\n".repeat(52_428), 64),
+        ("keys", format!("`a.rs` {}\n\n", "x".repeat(SPAN_MAX)).repeat(3), ROWS_MAX + 50),
+    ] {
+        let at = crate::heap::here();
+        let mut l = Links::default();
+        for id in 0..rows as u64 {
+            let text: SharedString = text.clone().into();
+            let (_, job) = l.linked(id, &text, "s", 1, true, &turns, |k| k == "a.rs");
+            if let Some((job, _turn)) = job {
+                l.landed(job.run());
+            }
+            let _ = l.linked(id, &text, "s", 1, true, &turns, |k| k == "a.rs");
+            assert!(l.rows() <= ROWS_MAX && l.bytes() <= LINKS_BYTES, "{name}: {} rows, {} B", l.rows(), l.bytes());
+            assert_eq!(l.recount() + l.slots(), l.bytes(), "{name}: counted as held");
+            if let Some(c) = l.codes_of(id) {
+                assert!(c.len() <= CODES_MAX, "{name}");
+            }
+        }
+        // What it holds, measured, is no more than it counts.
+        let held = crate::heap::here() - at;
+        assert!(held <= l.bytes() as isize, "{name}: {held} B held, {} B counted", l.bytes());
+        eprintln!("HELD {name}: {} rows, {} B counted, {held} B held", l.rows(), l.bytes());
+        drop(l);
+    }
+}
+
+/// A row's codes are read again only when its text changes; checked
+/// against the index only when the wire did; linked again only if which
+/// are keys changed.
+#[test]
+fn a_rows_links_are_read_again_only_when_its_text_or_the_wire_changes() {
+    let turns = Turns::with(2);
     let mut l = Links::default();
-    let text: SharedString = "see `a.rs` and `b.rs`".into();
-    let asked = std::cell::Cell::new(0);
+    let text: SharedString = "`a.rs` and `b.rs`".into();
+    let checked = std::cell::Cell::new(0);
     let keys = std::cell::RefCell::new(vec!["a.rs"]);
-    let is = |k: &str| {
-        asked.set(asked.get() + 1);
+    let is_key = |k: &str| {
+        checked.set(checked.get() + 1);
         keys.borrow().contains(&k)
     };
-    let first = l.linked(1, &text, "s", 1, is).expect("a.rs is a key");
-    assert_eq!(&*first.text, "see [`a.rs`](synaps-file:a.rs) and `b.rs`");
-    assert_eq!((l.scans.get(), asked.get()), (1, 2));
-    // At rest: nothing looked for, nothing asked, the same text.
-    for _ in 0..10 {
-        let again = l.linked(1, &text, "s", 1, is).expect("kept");
-        assert!(std::ptr::eq(again.text.as_ptr(), first.text.as_ptr()));
-    }
-    assert_eq!((l.scans.get(), asked.get()), (1, 2));
-    // The wire changed, the keys didn't: asked, not made again.
-    let again = l.linked(1, &text, "s", 2, is).expect("kept");
-    assert!(std::ptr::eq(again.text.as_ptr(), first.text.as_ptr()));
-    assert_eq!((l.scans.get(), asked.get()), (1, 4));
-    // `b.rs` became a key: made again.
+    let (got, _) = l.linked(1, &text, "s", 1, true, &turns, is_key);
+    assert_eq!(&*got.expect("linked").text, "[`a.rs`](synaps-file:a.rs) and `b.rs`");
+    assert_eq!(l.scans.get(), 1);
+    let n = checked.get();
+    let (again, _) = l.linked(1, &text, "s", 1, true, &turns, is_key);
+    assert!(again.is_some());
+    assert_eq!((l.scans.get(), checked.get()), (1, n), "at rest: nothing read, nothing checked");
+    // The wire changed, the same keys: checked, not linked again.
+    let (_, p) = parses(|| l.linked(1, &text, "s", 2, true, &turns, is_key));
+    assert_eq!((l.scans.get(), p), (1, 0));
+    assert!(checked.get() > n);
+    // A key more: linked again.
     keys.borrow_mut().push("b.rs");
-    let both = l.linked(1, &text, "s", 3, is).expect("both");
-    assert_eq!(both.text.matches(SCHEME).count(), 2);
-    // Neither is now (its session's lineage replaced): no link.
-    keys.borrow_mut().clear();
-    assert!(l.linked(1, &text, "s", 4, is).is_none());
-    // Another session's row with the same id and text: found anew.
-    assert!(l.linked(1, &text, "t", 4, is).is_none());
-    assert_eq!(l.scans.get(), 2);
-    // Find reads the layer of the text as written, and only of it.
-    keys.borrow_mut().push("a.rs");
-    let _ = l.linked(1, &text, "t", 5, is);
-    assert!(l.of(1, &text).is_some());
-    assert!(l.of(1, "other").is_none());
+    let (got, _) = l.linked(1, &text, "s", 3, true, &turns, is_key);
+    assert_eq!(got.expect("linked").text.matches(SCHEME).count(), 2);
+    assert_eq!(l.scans.get(), 1);
+    // Its text changed, or its session: read again.
+    let grown: SharedString = "`a.rs` and `b.rs`!".into();
+    let _ = l.linked(1, &grown, "s", 3, true, &turns, is_key);
+    let _ = l.linked(1, &grown, "t", 3, true, &turns, is_key);
+    assert_eq!(l.scans.get(), 3);
+    assert!(l.of(1, &grown).is_some() && l.of(1, &text).is_none());
 }
 
+/// A pane keeps [`ROWS_MAX`] rows; past that, the drawn longest ago go,
+/// never the one drawn now; a job of a row let go lands on nothing.
 #[test]
-fn a_panes_links_are_bounded() {
-    let mut l = Links::default();
-    let text: SharedString = format!("`a.rs` {}", "x".repeat(64 * 1024)).into();
-    for id in 0..(ROWS_MAX as u64 + 100) {
-        let _ = l.linked(id, &text, "s", 1, |k| k == "a.rs");
-        assert!(l.rows.len() <= ROWS_MAX && l.bytes <= LINKED_BYTES, "{} rows, {} B", l.rows.len(), l.bytes);
-    }
-    // The row drawn now is never the one let go.
-    assert!(l.of(ROWS_MAX as u64 + 99, &text).is_some());
-    // As many rows as the cap are all kept.
+fn a_panes_rows_are_bounded_and_a_stale_job_lands_on_nothing() {
+    let turns = Turns::with(4);
     let mut l = Links::default();
     let small: SharedString = "`a.rs`".into();
     for id in 0..ROWS_MAX as u64 {
-        let _ = l.linked(id, &small, "s", 1, |k| k == "a.rs");
+        let _ = l.linked(id, &small, "s", 1, true, &turns, |k| k == "a.rs");
     }
-    assert_eq!(l.rows.len(), ROWS_MAX);
-    // Its bytes are its linked texts', a link made, let go, made again.
-    let mut l = Links::default();
-    for (wire, on) in [(1, true), (2, false), (3, true), (4, true), (5, false)] {
-        let _ = l.linked(0, &small, "s", wire, |k| on && k == "a.rs");
-        let held: usize = l.rows.values().map(|r| r.linked.as_ref().map_or(0, |k| k.text.len())).sum();
-        assert_eq!(l.bytes, held, "wire {wire}");
-    }
+    assert_eq!(l.rows(), ROWS_MAX);
+    let _ = l.linked(ROWS_MAX as u64, &small, "s", 1, true, &turns, |k| k == "a.rs");
+    assert_eq!(l.rows(), ROWS_MAX);
+    assert!(l.of(0, &small).is_none() && l.of(ROWS_MAX as u64, &small).is_some());
+    // A job whose row's text changed since lands on nothing.
+    let long: SharedString = format!("`a.rs` {}", "word ".repeat(1_000)).into();
+    let (_, job) = l.linked(7, &long, "s", 1, true, &turns, |_| true);
+    let (job, _turn) = job.expect("a job");
+    let _ = l.linked(7, &small, "s", 1, true, &turns, |_| true);
+    assert!(!l.landed(job.run()));
 }

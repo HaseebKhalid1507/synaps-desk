@@ -1963,11 +1963,19 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> (Md, Pixels) {
         let now = Instant::now();
-        // Its code spans that are keys of the pane's session's index made
-        // links (file-viewer DESIGN §5): the view is handed that text.
+        // Its code nodes that are keys of the pane's session's index made
+        // links (file-viewer DESIGN §5, [`crate::filelinks`]): the view is
+        // handed that text. Not the reply being written: read once it is.
         let linked = self.files_session_of().and_then(|s| {
             let of = &self.model.open_files;
-            self.panes.cur.links.borrow_mut().linked(id, text, s, of.wire_gen, |raw| of.is_key(s, raw))
+            let shown = self.model.lives[self.panes.cur.live].shown();
+            let settled = !(shown.busy() && item + 1 == shown.items().len());
+            let (linked, job) =
+                self.panes.cur.links.borrow_mut().linked(id, text, s, of.wire_gen, settled, &self.md_turns, |raw| of.is_key(s, raw));
+            if let Some((job, turn)) = job {
+                self.links_off(job, turn, cx);
+            }
+            linked
         });
         let text = linked.as_ref().map_or(text, |l| &l.text);
         // A view whose last text's parse has not landed: the source it
@@ -2126,6 +2134,25 @@ impl AppView {
             let planned = made.await;
             drop(turn);
             let landed = rows.upgrade().is_some_and(|rows| rows.borrow_mut().landed(id, seq, planned));
+            if landed | turns.wanted() {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
+    /// A row's links read off the frame ([`crate::filelinks::Job`]), with
+    /// its turn: the pane's, once landed, drawn again.
+    fn links_off(&self, job: crate::filelinks::Job, turn: render_policy::Turn, cx: &mut Context<Self>) {
+        let links = Rc::downgrade(&self.panes.cur.links);
+        let turns = self.md_turns.clone();
+        #[cfg(test)]
+        crate::wakes::note(|| format!("links of {} off the frame", job.id));
+        let made = cx.background_spawn(async move { job.run() });
+        cx.spawn(async move |this, cx| {
+            let done = made.await;
+            drop(turn);
+            let landed = links.upgrade().is_some_and(|l| l.borrow_mut().landed(done));
             if landed | turns.wanted() {
                 let _ = this.update(cx, |_, cx| cx.notify());
             }

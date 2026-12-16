@@ -327,6 +327,60 @@ fn a_path_that_becomes_a_key_becomes_a_link(cx: &mut TestAppContext) {
     );
 }
 
+/// Item `id`'s view's text, all of it selected: what a copy takes.
+fn copied(cx: &mut TestAppContext, view: &Entity<AppView>, id: u64) -> String {
+    view.update(cx, |v, cx| {
+        let t = v.panes.cur.texts.borrow().view_of(id).expect("its view");
+        t.update(cx, |t, cx| t.select_all(cx));
+        t.read(cx).selected_text()
+    })
+}
+
+/// R183-03 (Shady's review of #183): a reply whose lines end in lone CRs.
+/// Its fenced block's code is drawn and copied as written, never made a
+/// link; a key before the block is one, the block as it was.
+#[gpui_kit::test]
+fn a_code_block_of_lone_crs_is_drawn_and_copied_as_written(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let text = "intro\r~~~\r`crates/relay/src/session.rs`\r~~~";
+    let id = reply(cx, w, &view, text);
+    let (source, shown) = drawn(cx, &view, id);
+    assert_eq!(source, text, "handed as written");
+    assert!(shown.contains("`crates/relay/src/session.rs`") && !shown.contains("synaps-file"), "{shown:?}");
+    let copy = copied(cx, &view, id);
+    assert!(copy.contains("`crates/relay/src/session.rs`") && !copy.contains("synaps-file") && !copy.contains("]("), "{copy:?}");
+    for (text, linked) in [
+        (
+            "`crates/relay/src/session.rs`\r~~~\r`crates/relay/src/session.rs`\r~~~",
+            "[`crates/relay/src/session.rs`](synaps-file:crates/relay/src/session.rs)\r~~~\r`crates/relay/src/session.rs`\r~~~",
+        ),
+        (
+            "`crates/relay/src/session.rs`\r\n~~~\n`crates/relay/src/session.rs`\r~~~",
+            "[`crates/relay/src/session.rs`](synaps-file:crates/relay/src/session.rs)\r\n~~~\n`crates/relay/src/session.rs`\r~~~",
+        ),
+    ] {
+        let id = reply(cx, w, &view, text);
+        assert_eq!(drawn(cx, &view, id).0, linked);
+        let copy = copied(cx, &view, id);
+        assert_eq!(copy.matches("`crates/relay/src/session.rs`").count(), 1, "the block's code as written: {copy:?}");
+    }
+}
+
+/// R183-01: a long reply's links are read off the frame, with a turn; it
+/// is drawn without them until they land, then with them.
+#[gpui_kit::test]
+fn a_long_replys_links_are_read_off_the_frame(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    crate::wakes::start();
+    let text = format!("`crates/relay/src/session.rs` {}", "word ".repeat(1_200));
+    let id = reply(cx, w, &view, &text);
+    let notes = crate::wakes::take();
+    assert!(notes.iter().filter(|n| **n == format!("links of {id} off the frame")).count() >= 2, "read, then linked: {notes:?}");
+    let (source, _) = drawn(cx, &view, id);
+    assert!(source.starts_with("[`crates/relay/src/session.rs`](synaps-file:crates/relay/src/session.rs) word"), "{}", &source[..80]);
+    assert_eq!(view.read_with(cx, |v, _| v.md_turns.taken()), 0, "its turns given back");
+}
+
 /// A Markdown link to a key's path opens it; to any other path, it is not
 /// opened, and says so.
 #[gpui_kit::test]
