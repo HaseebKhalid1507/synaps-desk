@@ -105,6 +105,11 @@ impl PathKey {
         PathKey(key.unwrap_or_else(|| format!("?{raw}")).into())
     }
 
+    /// Whether `raw` (in `cwd`) is this key.
+    pub(crate) fn is(&self, cwd: &str, raw: &str) -> bool {
+        PathKey::new(cwd, raw) == *self
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -1063,8 +1068,9 @@ pub(crate) struct Version {
     pub(crate) confirmed: Option<Arc<str>>,
     /// It can seed a replay (a complete write or projection, kept).
     pub(crate) seeds: bool,
-    /// A projection: the lines its edit changed (from the edit: no diff).
-    pub(crate) edit: Option<Hunk>,
+    /// A projection: the lines its edit changed (from the edit: no diff),
+    /// and the text it changed them in.
+    pub(crate) edit: Option<(Whole, Hunk)>,
 }
 
 impl Version {
@@ -1675,7 +1681,7 @@ impl Files {
                 (h, region)
             }
         };
-        v.edit = region;
+        v.edit = seed.whole().zip(region);
         match held {
             Held::Kept(id) => {
                 (v.content, v.len, v.seeds) = (Content::Kept(id), bytes(store, id), true);

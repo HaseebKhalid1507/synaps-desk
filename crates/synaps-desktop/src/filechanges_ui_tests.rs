@@ -790,3 +790,48 @@ fn a_top_saved_before_raw_isnt_mapped_through_a_change_it_never_drew(cx: &mut Te
     done(cx, w, &view);
     assert_eq!(top(cx), Some(100), "where it was: not mapped through b → c (110)");
 }
+
+// ── Shady round 2 (#180) ─────────────────────────────────────────────
+
+/// Shady R180-04b: history correcting the write beneath an edit a tab
+/// drew: its marks are from the text it drew (the edit's line and the
+/// correction's), not the edit's region on the corrected write.
+#[gpui_kit::test]
+fn a_write_corrected_beneath_a_drawn_edit_is_marked_from_the_text_drawn(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = path("crates/relay/src/beneath.rs");
+    let v = |a: &str| lines(200, |i| [(10, a), (100, "x")].iter().find(|l| l.0 == i).map_or(format!("l{i}"), |l| l.1.to_string()));
+    call(cx, &view, "w1", "write", json!({"path": raw, "content": v("a")}), Some("ok"));
+    let tab = opened(cx, w, &view, &raw);
+    let e1 = json!({"path": raw, "old_string": "x\n", "new_string": "y\n"});
+    call(cx, &view, "e1", "edit", e1.clone(), Some("ok"));
+    done(cx, w, &view);
+    assert_eq!((marks(cx, &view, tab), made(cx, &view)), (Some(vec![(100, 101)]), 0), "from the edit: no diff");
+    historied(cx, &view, "w1", "write", json!({"path": raw, "content": v("b")}));
+    historied(cx, &view, "e1", "edit", e1);
+    done(cx, w, &view);
+    assert_eq!(marks(cx, &view, tab), Some(vec![(10, 11), (100, 101)]), "a → b and x → y, from what it drew");
+}
+
+/// Shady R180-04b: history correcting an earlier edit beneath the one a
+/// tab's change is to: its marks are from the text it drew, not the
+/// later edit's region on the corrected one.
+#[gpui_kit::test]
+fn an_edit_corrected_beneath_a_later_one_is_marked_from_the_text_drawn(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let raw = path("crates/relay/src/under.rs");
+    let a = lines(200, |i| [(100, "x"), (150, "p")].iter().find(|l| l.0 == i).map_or(format!("l{i}"), |l| l.1.to_string()));
+    call(cx, &view, "w1", "write", json!({"path": raw, "content": a}), Some("ok"));
+    historied(cx, &view, "w1", "write", json!({"path": raw, "content": a}));
+    let tab = opened(cx, w, &view, &raw);
+    call(cx, &view, "e1", "edit", json!({"path": raw, "old_string": "x\n", "new_string": "y\n"}), Some("ok"));
+    done(cx, w, &view);
+    let e2 = json!({"path": raw, "old_string": "p\n", "new_string": "q\n"});
+    call(cx, &view, "e2", "edit", e2.clone(), Some("ok"));
+    done(cx, w, &view);
+    assert_eq!((marks(cx, &view, tab), made(cx, &view)), (Some(vec![(150, 151)]), 0), "from the edit: no diff");
+    historied(cx, &view, "e1", "edit", json!({"path": raw, "old_string": "x\n", "new_string": "z\n"}));
+    historied(cx, &view, "e2", "edit", e2);
+    done(cx, w, &view);
+    assert_eq!(marks(cx, &view, tab), Some(vec![(100, 101), (150, 151)]), "y → z and p → q, from what it drew");
+}

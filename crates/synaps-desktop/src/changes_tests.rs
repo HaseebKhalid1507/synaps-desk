@@ -537,3 +537,30 @@ fn a_multi_edits_odd_ops_are_skipped_and_counting_reads_only_paths() {
     let (_, took) = crate::heap::rise(|| each_op(&op, "/w", &key, false, &|| false, &mut |_| true));
     assert!(took >= 4 * 100_000, "reading its strings: {took} B");
 }
+
+// ── Shady round 2 (#180) ─────────────────────────────────────────────
+
+/// Shady R180-01b: an op's path is matched in place, however many its
+/// parts. Before an ordinary op, an unmatched path of millions of
+/// components (POSIX, and Windows with either separator, under the
+/// payload cap) takes the body no more than it reserves, and matching it
+/// takes nothing at all.
+#[test]
+fn an_ops_path_is_matched_in_place_however_many_its_parts() {
+    crate::heap::mine();
+    let op = |path: &str| serde_json::json!({"path": path, "op": "append_jsonl", "value": {}});
+    for (cwd, sep, n) in [("/w", "/", 4_000_000), (r"C:\w", r"\", 2_700_000), (r"C:\w", "/", 4_000_000)] {
+        let key = PathKey::new(cwd, "a");
+        let long = format!("{}z", format!("a{sep}").repeat(n));
+        let json = serde_json::json!([op(&long), op("a")]).to_string();
+        assert!(json.len() < 8 << 20, "{cwd} {sep}: {} B, under the payload cap", json.len());
+        let (is, took) = crate::heap::rise(|| key.is(cwd, &long));
+        assert!(!is && took == 0, "{cwd} {sep}: matching it took {took} B");
+        let (_, scratch) = asks("multi_edit", json.len(), 0);
+        let (b, took) = crate::heap::rise(|| body(Made::Ops { json: &json, cwd, key: &key }, later(), &|| false).expect("made"));
+        eprintln!("PATH-SCRATCH {cwd} {sep}: {} B of JSON, at most {took} B taken, {scratch} B reserved", json.len());
+        assert!(took.max(0) as usize <= scratch, "{cwd} {sep}: {took} B taken, {scratch} B reserved");
+        let rows: Vec<_> = b.rows.iter().map(|r| (r.mark, &*r.text)).collect();
+        assert_eq!(rows, [(Note, "append_jsonl"), (Added, "{…}")], "{cwd} {sep}: the ordinary op's");
+    }
+}

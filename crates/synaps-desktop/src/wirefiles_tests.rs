@@ -2066,7 +2066,7 @@ fn a_projection_knows_the_lines_its_edit_changed() {
     let (mut wire, l) = wired(&history);
     let view = wire.view(&l, "/w/a");
     assert_eq!(view.versions[0].edit, None);
-    assert_eq!(view.versions[1].edit, Some(Hunk { old: 1..3, new: 1..4 }));
+    assert_eq!(view.versions[1].edit.clone().map(|e| e.1), Some(Hunk { old: 1..3, new: 1..4 }));
     assert_eq!(text(&wire, &view.versions[1]), "a\nB\nnew\nC\nd\n");
 }
 
@@ -2118,7 +2118,7 @@ fn an_edit_corrected_by_history_is_projected_from_its_new_input() {
     let view = wire.view(&l, "/w/a");
     let p = view.newest().unwrap();
     assert_eq!((p.kind, text(&wire, p)), (Kind::EditProjection, "c\n".to_string()));
-    assert_eq!(p.edit, Some(crate::diff::Hunk { old: 0..1, new: 0..1 }));
+    assert_eq!(p.edit.clone().map(|e| e.1), Some(crate::diff::Hunk { old: 0..1, new: 0..1 }));
     audit(&wire.store);
     assert_eq!(wire.store.used(), "a\n".len() + "ac".len() + "c\n".len(), "the live input's projection let go");
     // Asked again: the same one.
@@ -2189,4 +2189,61 @@ fn letting_a_call_go_keeps_the_projections_not_made_from_it() {
     wire.history(&l, CWD, &[calls(5, json!([call("w2", "write", write("/w/b", "two"))])), results(6, json!([ok("w2", "ok")]))]);
     assert_eq!(wire.view(&l, "/w/a"), before, "a's projection the same one");
     audit(&wire.store);
+}
+
+// ── Shady round 2 (#180) ─────────────────────────────────────────────
+
+/// Shady R180-01b: a path matched in place ([`PathKey::is`]) is its key
+/// exactly: every spelling here against every key here, the same as
+/// normalizing it and comparing.
+#[test]
+fn a_path_matched_in_place_is_its_key() {
+    let spelled = [
+        ("/w", "a"),
+        ("/w", "a/b"),
+        ("/w", "a//b/"),
+        ("/w", "./a/./b"),
+        ("/w/a", "b"),
+        ("/w", "/w/a/b"),
+        ("/w", "a/../b"),
+        ("/w", ""),
+        ("/w/", "."),
+        ("/", "w"),
+        ("/w", "/"),
+        ("/w", "ab"),
+        ("/w", "a/bc"),
+        ("/w", r"a\b"),
+        ("/w", "~"),
+        ("/w", "~/a"),
+        ("/w", "~bob/a"),
+        ("/w", "~bob"),
+        ("", "/w/a"),
+        ("", "a"),
+        ("relative", "a"),
+        ("/w", "?a"),
+        ("", "?a"),
+        (r"C:\w", "a"),
+        (r"C:\w", r"a\b"),
+        (r"C:\w", "a/b"),
+        (r"C:\w", r"a\\.\b\"),
+        (r"C:\", r"w\a"),
+        (r"C:\w", r"C:\w\a"),
+        (r"C:\w", r"D:\w\a"),
+        (r"c:\w", "a"),
+        (r"\\srv\share", "a"),
+        (r"C:\w", r"\\srv\share\a"),
+        (r"C:\w", "//srv/share/a"),
+        (r"C:\w", r"D:a"),
+        (r"C:\w", r"\a"),
+        (r"C:\w", r"\\?\C:\w\a"),
+        (r"\\?\C:\w", "a"),
+        ("C:w", "a"),
+    ];
+    for (cwd, raw) in spelled {
+        let k = PathKey::new(cwd, raw);
+        for (kc, kr) in spelled {
+            let other = PathKey::new(kc, kr);
+            assert_eq!(other.is(cwd, raw), other == k, "{raw:?} in {cwd:?} against {}", other.as_str());
+        }
+    }
 }
