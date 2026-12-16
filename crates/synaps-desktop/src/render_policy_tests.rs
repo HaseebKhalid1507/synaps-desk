@@ -1084,6 +1084,7 @@ fn sized(len: usize) -> Vec<(&'static str, String)> {
         ("runs", fill("*_")),
         ("brackets", fill("[")),
         ("tags", fill("<b><i><u><s><em><strong>")),
+        ("paragraphs", fill("Plain words in a paragraph, one after another.\n\n")),
     ]
 }
 
@@ -1101,7 +1102,7 @@ fn a_parses_estimate_is_never_below_what_it_holds() {
     for len in [1, 1 << 10, 16 << 10, 64 << 10, 256 << 10] {
         for (name, text) in sized(len) {
             let Ok(a) = md_prepass::assess(&text) else { continue };
-            let est = md_tree::scratch(text.len(), a.nodes, md_tree::words(&text));
+            let est = md_tree::scratch(text.len(), a.nodes, md_tree::block_words(&text));
             let (_, plan) = crate::heap::rise(|| md_tree::parse(&text));
             let (parsed, kit) = crate::heap::rise(|| editor_host::parse_markdown(&text, ext.clone()));
             assert!(parsed.is_ok(), "{name}");
@@ -1111,7 +1112,7 @@ fn a_parses_estimate_is_never_below_what_it_holds() {
                 "SCRATCH {name} {} B, {} nodes, {} words: plan {plan} B, kit {kit} B, est {est} B",
                 text.len(),
                 a.nodes,
-                md_tree::words(&text)
+                md_tree::block_words(&text)
             );
             worst = worst.max(most as f64 / est.max(1) as f64);
             over.extend((most > est).then(|| format!("{name} at {len}: {most} B held, {est} B estimated")));
@@ -1151,6 +1152,26 @@ fn a_reply_too_large_to_parse_is_refused_before_any_parse() {
         bad.extend((!refused(&sp) || stream.is_some() || stream_held >= 16 << 20).then(|| format!("{name} streamed: {stream_held} B")));
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A block's words, what its parse holds a word of: counted between blank
+/// lines, the most of any block.
+#[test]
+fn a_blocks_words_are_counted_between_blank_lines() {
+    for (text, n) in [
+        ("", 0),
+        ("a b", 2),
+        ("a b\n\nc", 2),
+        ("a\nb\nc", 3),
+        ("a b c\n  \t\nd", 3),
+        ("a\n\n\n\nb c d e", 4),
+        ("**x** y", 2),
+        ("a\r\rb", 2),
+        ("  a\tb\n", 2),
+        ("- a\n- b\n\n- c", 4),
+    ] {
+        assert_eq!(md_tree::block_words(text), n, "{text:?}");
+    }
 }
 
 /// A long reply of paragraphs is parsed a paragraph's words at a time: one

@@ -21,13 +21,13 @@
 //! makes them `\n` for the pre-pass, byte for byte (find's ranges and the
 //! allowlist's map stay as they are).
 //!
-//! Memory: the parser holds an event a few bytes of text (about 600 bytes
-//! a word of plain prose while it parses), which neither cap bounds. So
-//! before each parse here, and so before the kit's of the same text (it
-//! is handed only what is measured here), what the parse would hold at
-//! once is estimated from the text's bytes, words and the pre-pass's nodes
-//! ([`scratch`]); over [`PARSE_SCRATCH_MAX`] the source is refused,
-//! unparsed ([`Refusal::Scratch`]).
+//! Memory: while it parses a block's text the parser holds up to about
+//! 600 bytes a word of it, which neither cap bounds. So before each parse
+//! here, and so before the kit's of the same text (it is handed only what
+//! is measured here), what the parse would hold at once is estimated from
+//! the text's bytes, the pre-pass's nodes and the words of its largest
+//! block ([`scratch`], [`block_words`]); over [`PARSE_SCRATCH_MAX`] the
+//! source is refused, unparsed ([`Refusal::Scratch`]).
 //!
 //! No dependency on the rest of the desk but the pre-pass: the fuzz target
 //! (`fuzz/markdown/`) builds this file as it is.
@@ -53,11 +53,12 @@ pub const RENDER_NODES_MAX: usize = md_prepass::RENDER_NODES_MAX;
 /// in a window (`render_policy::Turns`), 64 MiB with both.
 pub const PARSE_SCRATCH_MAX: usize = 32 << 20;
 
-/// What a parse of a `len`-byte source of `words` words and at most
-/// `nodes` nodes (the pre-pass's estimate) holds at once, at most: the
-/// parser's events, the tree, and the kit's tree made of it (the plan's
-/// parse here and the kit's of the same text each hold no more).
-/// Measured (`render_policy_tests`).
+/// What a parse of a `len`-byte source of at most `nodes` nodes (the
+/// pre-pass's estimate), `words` words in its largest block
+/// ([`block_words`]), holds at once, at most: the parser's events, the
+/// tree, and the kit's tree made of it (the plan's parse here and the
+/// kit's of the same text each hold no more). Measured
+/// (`render_policy_tests`).
 pub fn scratch(len: usize, nodes: usize, words: usize) -> usize {
     SCRATCH_PER_BYTE * len + SCRATCH_PER_NODE * nodes + SCRATCH_PER_WORD * words + SCRATCH_BASE
 }
@@ -67,19 +68,37 @@ pub const SCRATCH_PER_NODE: usize = 1536;
 pub const SCRATCH_PER_WORD: usize = 768;
 pub const SCRATCH_BASE: usize = 64 << 10;
 
-/// A text's words: its runs of bytes that aren't ASCII whitespace. The
-/// parser's events for plain text go by them, and the pre-pass counts no
-/// node for them.
-pub fn words(text: &str) -> usize {
-    let b = text.as_bytes();
-    b.iter().enumerate().filter(|&(k, c)| !c.is_ascii_whitespace() && (k == 0 || b[k - 1].is_ascii_whitespace())).count()
+/// The most words a block of `text` has: its runs of bytes that aren't
+/// ASCII whitespace, counted between blank lines (no paragraph, heading
+/// or table spans one, so no block has more). The parser holds its events
+/// for a block's text while it parses that block, then lets them go; the
+/// pre-pass counts no node for them.
+pub fn block_words(text: &str) -> usize {
+    let (mut most, mut now, mut blank, mut gap) = (0, 0, true, true);
+    for &c in text.as_bytes() {
+        if c == b'\n' {
+            if blank {
+                now = 0;
+            }
+            (blank, gap) = (true, true);
+        } else if c.is_ascii_whitespace() {
+            gap = true;
+        } else {
+            if gap {
+                now += 1;
+                most = most.max(now);
+            }
+            (blank, gap) = (false, false);
+        }
+    }
+    most
 }
 
 /// Whether `source` may be parsed: the pre-pass ([`md_prepass::assess`]),
 /// then what its parse would hold ([`scratch`]). Nothing is parsed.
 pub fn admit(source: &str) -> Result<md_prepass::Assessment, Refusal> {
     let a = md_prepass::assess(source)?;
-    let s = scratch(source.len(), a.nodes, words(source));
+    let s = scratch(source.len(), a.nodes, block_words(source));
     if s > PARSE_SCRATCH_MAX {
         return Err(Refusal::Scratch(s));
     }
