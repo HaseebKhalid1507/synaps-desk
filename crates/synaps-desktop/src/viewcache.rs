@@ -293,7 +293,8 @@ impl ViewCache {
                 .filter(|(_, e)| matches!(e.hl, Hl::Ready(_)) || !e.windows.is_empty() || !e.rendered.is_empty())
                 .min_by_key(|(k, e)| (Some(**k) == keep, e.used))
                 .map(|(k, _)| *k);
-            let Some(k) = light else { return false };
+            // None left: on to the extras on screen (Shady #180: `break`).
+            let Some(k) = light else { break };
             // Rendered → Source first, then highlighted → plain.
             let e = self.entries.get_mut(&k).expect("present");
             if e.rendered.is_empty() {

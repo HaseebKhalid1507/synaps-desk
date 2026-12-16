@@ -361,7 +361,8 @@ impl AppView {
                 }
                 v.file_views.running = None;
                 v.file_pump(cx);
-                if v.file_views.running.is_none() {
+                // The burst's last job (Markdown's too): a trim.
+                if !v.files_busy() {
                     v.decode_ended(cx);
                 }
                 cx.notify();
