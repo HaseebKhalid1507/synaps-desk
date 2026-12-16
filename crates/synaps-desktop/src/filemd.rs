@@ -625,10 +625,13 @@ impl AppView {
         // A job whose tab no longer waits for it: given back (a plan's
         // landing gives its own back).
         let md = &self.file_views.md;
-        let lost = |r: &&Running| match (r.phase, md.tabs.get(&r.tab)) {
-            (Phase::Assess | Phase::Plan, _) => false,
-            (Phase::Planned, Some(TabMd::Planned { .. })) | (Phase::Parse, Some(TabMd::Parsing { .. })) => false,
-            _ => true,
+        let lost = |r: &&Running| {
+            !matches!(
+                (r.phase, md.tabs.get(&r.tab)),
+                (Phase::Assess | Phase::Plan, _)
+                    | (Phase::Planned, Some(TabMd::Planned { .. }))
+                    | (Phase::Parse, Some(TabMd::Parsing { .. }))
+            )
         };
         if let Some(r) = md.running.as_ref().filter(lost) {
             let tab = r.tab;
