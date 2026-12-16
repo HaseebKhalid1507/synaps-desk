@@ -22,9 +22,9 @@ fn prepared(text: &str, l: &Layout) -> Prepared {
     filetext::prepare("/w/a.rs", text, l, &|| false)
 }
 
-/// What the cache charges is what its views hold.
+/// What the cache charges is what its views, its extras and its pins hold.
 fn books(c: &ViewCache) {
-    assert_eq!(c.held(), c.keys().iter().map(|k| c.bytes_of(*k).unwrap()).sum::<usize>() + c.pinned());
+    assert_eq!(c.held(), c.keys().iter().map(|k| c.bytes_of(*k).unwrap()).sum::<usize>() + c.extra_bytes() + c.pinned());
     assert!(c.held() <= c.cap);
 }
 
@@ -784,5 +784,71 @@ fn a_pinned_charge_goes_back_on_its_entry_or_is_given_back() {
     assert_eq!(c.retain(|_| false), 1);
     assert!(!c.unpin_into(key(1), 7, pin));
     assert_eq!((c.held(), c.pinned()), (0, 0));
+    books(&c);
+}
+
+// ── Rebase onto #180: one ledger, one ladder ─────────────────────────────
+
+/// One ledger for views, extras and pins, and one ladder for room on
+/// screen (Shady #179/#180, the rebase): a rendered view gives its room
+/// first (Rendered → Source), then highlighting (→ plain), then, none of
+/// those left, an extra on screen is said no room (P1c's last tier, not
+/// skipped). A pin is never reached by any of it, and what's held is the
+/// entries', the extras' and the pins' at every step.
+#[test]
+fn room_on_screen_goes_rendered_then_highlighting_then_extras_pins_untouched() {
+    let text = rust(600);
+    let l = Layout::whole(&text);
+    let p = prepared(&text, &l);
+    let mut c = ViewCache::with_cap(64 << 20);
+    // A view let go while it parses: its charge pinned, its entry gone.
+    c.layout(key(3), l.bytes(), || l.clone()).unwrap();
+    assert!(c.render(key(3), 9, 5000));
+    assert_eq!(c.pin(key(3), 9), 5000);
+    assert_eq!(c.retain(|k| *k != key(3)), 1);
+    // On screen: a rendered view (used longest ago), a highlighted one,
+    // and an extra.
+    c.layout(key(1), l.bytes(), || l.clone()).unwrap();
+    assert!(c.render(key(1), 7, 4000));
+    c.layout(key(2), l.bytes(), || l.clone()).unwrap();
+    assert!(c.pend(key(2), p.bytes()) && c.ready(key(2), p.clone()));
+    let x = diff_of(20);
+    assert!(c.ask(x, 3000) && c.got(x, a_diff(), 3000));
+    c.set_shown(HashSet::from([key(1), key(2)]));
+    let mut shown = HashSet::from([x]);
+    c.set_shown_extras(shown.clone());
+    books(&c);
+    c.set_cap(c.held());
+    let full = |c: &ViewCache| c.cap - c.held();
+    // 1. Room for one: the rendered view's, its tones kept.
+    let y1 = diff_of(30);
+    assert!(c.ask(y1, 4000 - EXTRA_SLOT));
+    assert!(!c.rendered(key(1), 7), "Rendered → Source first");
+    assert!(matches!(c.hl(key(2)), Some(Hl::Ready(_))), "highlighting kept");
+    assert!(matches!(c.peek(x), Some(Got::Diff(_))), "the extra kept");
+    assert_eq!(c.pinned(), 5000);
+    books(&c);
+    shown.insert(y1);
+    c.set_shown_extras(shown.clone());
+    // 2. Room for another: no rendered view left, highlighting goes plain.
+    let y2 = diff_of(40);
+    assert!(c.ask(y2, full(&c) + 1));
+    assert!(matches!(c.hl(key(2)), Some(Hl::Plain)) && c.no_room(key(2)), "then highlighting");
+    assert!(matches!(c.peek(x), Some(Got::Diff(_))), "the extra still kept");
+    assert_eq!(c.pinned(), 5000);
+    books(&c);
+    shown.insert(y2);
+    c.set_shown_extras(shown);
+    // 3. Room again: none of those left, the extra on screen used longest
+    // ago is said no room (not refused for want of a view to downgrade).
+    let y3 = diff_of(50);
+    let need = (full(&c) + 1).saturating_sub(EXTRA_SLOT);
+    assert!(c.ask(y3, need), "on to the extras on screen");
+    assert!(matches!(c.peek(x), Some(Got::NoRoom)), "{:?}", c.peek(x));
+    assert!(c.peek(y1).is_some() && c.peek(y2).is_some() && c.keys() == vec![key(1), key(2)]);
+    assert_eq!(c.pinned(), 5000, "the pin never reached");
+    books(&c);
+    // The pin given back: all of it accounted for.
+    c.unpin(5000);
     books(&c);
 }

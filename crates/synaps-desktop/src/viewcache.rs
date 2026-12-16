@@ -728,10 +728,17 @@ impl ViewCache {
         self.cap = cap;
     }
 
-    /// Whether what's held is its entries' and its pins', exactly (tests).
+    /// Whether what's held is its entries', its extras' and its pins',
+    /// exactly (tests).
     #[cfg(test)]
     pub(crate) fn balanced(&self) -> bool {
-        self.held == self.entries.values().map(|e| e.bytes).sum::<usize>() + self.pinned
+        self.held == self.entries.values().map(|e| e.bytes).sum::<usize>() + self.extra_bytes() + self.pinned
+    }
+
+    /// What its extras hold (tests).
+    #[cfg(test)]
+    pub(crate) fn extra_bytes(&self) -> usize {
+        self.extras.values().map(|x| x.bytes).sum()
     }
 
     /// Views whose source is gone (`keep` says no) let go: how many.
