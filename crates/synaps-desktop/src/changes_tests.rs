@@ -472,3 +472,68 @@ fn a_line_past_the_cap_says_what_it_cut() {
     let b = body(Made::Edit { old: "a\tb", new: "c" }, later(), &|| false).unwrap();
     assert_eq!((b.rows[0].cut, b.rows[0].drawn()), (0, crate::filetext::styled("a\tb", &[])));
 }
+
+/// Round 1's mutants: wherever a full body stops (at a skip's `⋯`, at a
+/// line with its missing-newline note, at the trailing `⋯`), its last row
+/// is its rest; with room, a trailing `⋯` is said once.
+#[test]
+fn a_full_bodys_last_row_is_its_rest_wherever_it_stops() {
+    let lines = |r: std::ops::Range<usize>, p: &str| r.map(|i| format!("{p}{i}\n")).collect::<String>();
+    // 393 lines inserted after the third, then a change at 500: the skip's
+    // `⋯` doesn't fit, and the second change's 8 lines are the rest.
+    let old = lines(0..1000, "l");
+    let new = format!("{}{}{}x\n{}", lines(0..3, "l"), lines(0..393, "n"), lines(3..500, "l"), lines(501..1000, "l"));
+    let rows = made(Made::Edit { old: &old, new: &new });
+    assert_eq!(rows.len(), BODY_ROWS_MAX);
+    assert_eq!(rows[BODY_ROWS_MAX - 2..], [r(Same, "l5"), r(Note, "… 8 more lines")]);
+    // A write's last line, its newline missing, needs its note's row too:
+    // not shown, it's the rest.
+    let content = format!("{}last", lines(0..396, "x"));
+    let b = body(Made::Write { content: &content, len: content.len(), prev: Some(Side::whole("a\n")) }, later(), &|| false).unwrap();
+    let rows: Vec<(Mark, String)> = b.rows.iter().map(|x| (x.mark, x.text.to_string())).collect();
+    assert_eq!(rows.len(), BODY_ROWS_MAX - 1);
+    assert_eq!(rows[BODY_ROWS_MAX - 3..], [r(Added, "x395"), r(Note, "… 1 more line")]);
+    // Changes up to the cap, lines alike after them: the trailing `⋯` in
+    // its last slot.
+    let new = format!("{}{}", lines(0..396, "n"), lines(0..10, "l"));
+    let rows = made(Made::Edit { old: &lines(0..10, "l"), new: &new });
+    assert_eq!(rows.len(), BODY_ROWS_MAX);
+    assert_eq!(rows[BODY_ROWS_MAX - 2..], [r(Same, "l2"), r(Note, "⋯")]);
+    // Room left: one.
+    let rows = made(Made::Edit { old: &lines(0..10, "l"), new: &format!("x\n{}", lines(1..10, "l")) });
+    assert_eq!(rows, [r(Gone, "l0"), r(Added, "x"), r(Same, "l1"), r(Same, "l2"), r(Same, "l3"), r(Note, "⋯")]);
+}
+
+/// Round 1's mutants: an op with no anchor is its name alone; an op or a
+/// field that isn't what an op is (an array, a number) is none, and the
+/// ops after it are read all the same. Counting ops reads only their
+/// paths: nothing of a long escaped field is copied.
+#[test]
+fn a_multi_edits_odd_ops_are_skipped_and_counting_reads_only_paths() {
+    let key = PathKey::new("/w", "a");
+    let ops = serde_json::json!([
+        ["not", "an", "op"],
+        7,
+        {"path": ["a"], "op": "replace", "anchor": "x", "text": "y"},
+        {"path": "a", "op": "append", "text": "z", "anchor_mode": 3},
+        {"path": "a", "op": "replace", "anchor": "x", "text": "y"},
+    ])
+    .to_string();
+    let rows = made(Made::Ops { json: &ops, cwd: "/w", key: &key });
+    assert_eq!(rows, [r(Note, "1. append"), r(Added, "z"), r(Note, "2. replace"), r(Gone, "x"), r(Added, "y")]);
+    crate::heap::mine();
+    let long = |c: &str| format!("{c}\n").repeat(50_000);
+    let op =
+        serde_json::json!([{"path": "a", "op": long("o"), "anchor": long("x"), "anchor_mode": long("m"), "text": long("y")}]).to_string();
+    let (n, took) = crate::heap::rise(|| {
+        let mut n = 0;
+        each_op(&op, "/w", &key, true, &|| false, &mut |_| {
+            n += 1;
+            true
+        });
+        n
+    });
+    assert!(n == 1 && took < 4096, "counting: {n} ops, {took} B");
+    let (_, took) = crate::heap::rise(|| each_op(&op, "/w", &key, false, &|| false, &mut |_| true));
+    assert!(took >= 4 * 100_000, "reading its strings: {took} B");
+}

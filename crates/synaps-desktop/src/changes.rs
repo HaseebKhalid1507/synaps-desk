@@ -133,9 +133,9 @@ impl Body {
             (0, o) => format!("… {}", n(o, "op", "ops")),
             (l, o) => format!("… {}, and {}", n(l, "line", "lines"), n(o, "op", "ops")),
         };
-        if self.rows.len() < BODY_ROWS_MAX {
-            self.row(Mark::Note, &words);
-        }
+        // Its slot, kept by every row before it.
+        debug_assert!(self.rows.len() < BODY_ROWS_MAX);
+        self.row(Mark::Note, &words);
     }
 }
 

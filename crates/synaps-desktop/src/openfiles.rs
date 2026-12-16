@@ -368,15 +368,15 @@ impl OpenFiles {
                 }
             } else if old.content != new.content {
                 // The same calls, another text: history corrected one of
-                // them (Shady #180 R180-04). A change to what it drew is
-                // to what it draws now; else, unless the text is the same,
-                // one from what it drew.
+                // them (Shady #180 R180-04). Its change is to what it draws
+                // now; with none, unless the text is the same, one from
+                // what it drew.
                 let same = match (old.content, new.content) {
                     (Content::Kept(a), Content::Kept(b)) => store.get(a).zip(store.get(b)).is_some_and(|(a, b)| a == b),
                     _ => false,
                 };
                 match h.change.as_mut() {
-                    Some(c) if c.to.chain == new.chain => c.to = new.clone(),
+                    Some(c) => c.to = new.clone(),
                     _ if drawn && !same => h.change = Some(Change { from: old.clone(), to: new.clone() }),
                     _ => {}
                 }

@@ -2170,3 +2170,23 @@ fn a_read_after_a_write_ends_the_writes_replay() {
         assert_eq!((p.kind, &p.status, text(&wire, p)), (Kind::EditProjection, &Status::Latest, "q\n".to_string()), "{name}");
     }
 }
+
+/// Round 1's mutants: a call let go of lets go of the projections made
+/// from its sources only: another path's stays the same one.
+#[test]
+fn letting_a_call_go_keeps_the_projections_not_made_from_it() {
+    let (mut wire, l) = wired(&[
+        calls(1, json!([call("w1", "write", write("/w/a", "a\n"))])),
+        results(2, json!([ok("w1", "ok")])),
+        calls(3, json!([call("e1", "edit", edit("/w/a", "a", "b"))])),
+        results(4, json!([ok("e1", "ok")])),
+    ]);
+    let before = wire.view(&l, "/w/a");
+    assert_eq!(before.newest().map(|v| v.kind), Some(Kind::EditProjection));
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "response_start"}));
+    live(&mut wire, &l, json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w2", "input": write("/w/b", "one")}));
+    // History's copy of w2, another input: the live one's let go.
+    wire.history(&l, CWD, &[calls(5, json!([call("w2", "write", write("/w/b", "two"))])), results(6, json!([ok("w2", "ok")]))]);
+    assert_eq!(wire.view(&l, "/w/a"), before, "a's projection the same one");
+    audit(&wire.store);
+}
