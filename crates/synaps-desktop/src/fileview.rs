@@ -170,6 +170,9 @@ pub(crate) struct FileViews {
     pub(crate) skew: f32,
 }
 
+/// Where a row's own layout drew a byte, once it's prepainted ([`Reveal`]).
+type Seen = Rc<Cell<Option<Point<Pixels>>>>;
+
 /// A text tab's byte brought into view (its anchor's column, Shady #192
 /// R192-06): line `from.0`'s byte `from.1`, on row `ix`, byte `at` of the
 /// row as it draws it ([`filetext::styled`]'s); where the row's own layout
@@ -179,7 +182,7 @@ pub(crate) struct Reveal {
     from: (u64, usize),
     ix: usize,
     at: usize,
-    seen: Rc<Cell<Option<Point<Pixels>>>>,
+    seen: Seen,
     tries: u8,
     done: bool,
 }
@@ -203,15 +206,29 @@ pub(crate) fn shown(s: &str) -> String {
     cards_spec::ui_sanitize(s, cards_spec::Lines::Single)
 }
 
-/// `s`'s width (px) as a file row draws it ([`filetext::styled`]) at
-/// `size`: each char's advance in the mono face (one it lacks: its
-/// fallback's, near enough to put it in view).
-fn drawn_width(s: &str, size: f32, cx: &App) -> f32 {
-    let ts = cx.text_system();
-    let id = ts.resolve_font(&font(fonts::MONO));
-    let em = ts.em_advance(id, px(size)).map_or(0., f32::from);
-    filetext::styled(s, &[]).text.chars().map(|c| ts.advance(id, px(size), c).map_or(em, |a| f32::from(a.width))).sum()
+/// Where byte `at` of row text `s` is drawn, px from the row's text's
+/// start: `s` as its row draws it ([`filetext::styled`], the mono face at
+/// `size`), shaped by the window's text system, its fallback fonts and all
+/// (Shady #192 R192-06: never a sum of the mono face's advances, which a
+/// CJK or emoji glyph isn't drawn in). A row is at most
+/// [`filetext::LINE_DRAW_MAX`] chars: a part's, bounded.
+fn shaped_x(s: &str, at: usize, size: f32, window: &Window) -> f32 {
+    let d = filetext::styled(s, &[]).text;
+    let ix = filetext::styled(&s[..at], &[]).text.len();
+    let run = TextRun {
+        len: d.len(),
+        font: font(fonts::MONO),
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(window.text_system().shape_line(d.into(), px(size), &[run], None).x_for_index(ix))
 }
+
+/// The frames a byte brought into view is checked and put right in before
+/// its anchor is let go of anyway (a row never drawn: a pane too small).
+const REVEAL_TRIES: u8 = 4;
 
 /// The line `s` ends on (1-based): its line ends, and one.
 fn lines_to(s: &str) -> u64 {
@@ -247,7 +264,7 @@ struct Rows {
     mark: [Hsla; 3],
     /// The byte brought into view's row, its byte as drawn, and where
     /// its layout drew it ([`Reveal`]).
-    reveal: Option<(usize, usize, Rc<Cell<Option<Point<Pixels>>>>)>,
+    reveal: Option<(usize, usize, Seen)>,
 }
 
 impl Rows {
@@ -594,6 +611,34 @@ impl AppView {
     /// Whether a file tab's job runs (a trim waits for it).
     pub(crate) fn files_busy(&self) -> bool {
         self.file_views.running.is_some() || self.file_views.md.busy()
+    }
+
+    /// Tab `tab`'s byte placed ([`Reveal`]): where its row as drawn put it
+    /// (last frame's), in its list's bounds: its row's middle (rows `row_h`
+    /// high; its text's line, centred in it, can be taller), and a char's
+    /// room (`size`, the mono face's) after it? Done if so, or after
+    /// [`REVEAL_TRIES`] frames; else its row at the top again, a third of
+    /// the way in from where it was drawn, checked again next frame.
+    fn reveal_check(&mut self, tab: u64, scroll: &UniformListScrollHandle, (size, row_h): (f32, f32), window: &Window) -> bool {
+        let Some(r) = self.file_views.reveal.get_mut(&tab) else { return true };
+        let b = scroll.0.borrow().base_handle.bounds();
+        let seen = r.seen.take();
+        let down = seen.is_some_and(|p| (b.top()..b.bottom()).contains(&(p.y + px(row_h / 2.))));
+        let across = seen.is_some_and(|p| p.x >= b.left() && p.x + px(size) <= b.right());
+        if (down && across) || r.tries >= REVEAL_TRIES {
+            r.done = true;
+            return true;
+        }
+        r.tries += 1;
+        if let Some(p) = seen {
+            scroll.scroll_to_item_strict(r.ix, ScrollStrategy::Top);
+            let state = scroll.0.borrow();
+            let off = state.base_handle.offset();
+            let x = (off.x - (p.x - (b.left() + b.size.width / 3.))).min(px(0.));
+            state.base_handle.set_offset(point(x, off.y));
+        }
+        window.request_animation_frame();
+        false
     }
 
     /// Where tab `tab`'s byte brought into view was last drawn, its list's
@@ -1367,34 +1412,49 @@ impl AppView {
         window: &mut Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let _ = &window;
         self.file_views.drawn.insert(key);
         let row_h = m.mono_line;
         let rows = layout.rows();
         let scroll = self.file_views.scroll.entry(tab).or_default().clone();
         let digits = layout.last_number().max(1).to_string().len().max(3) as f32;
         let gutter = (digits * m.mono * 0.62).ceil() + 24.;
-        // Its anchor, once: the line it opened at, at the top. A byte of it
-        // (a text's): the row it's drawn on (its part's) at the top, and
-        // the view scrolled across to put it a third of the way in.
+        // Its anchor: the line it opened at, at the top. A byte of it (a
+        // text's, R192-06): the row it's drawn on (its part's) at the top,
+        // and the view scrolled across to put it a third of the way in, as
+        // that row shaped puts it; then, once the row is drawn, checked
+        // where its own layout drew it and put right. The anchor is let go
+        // of once it's in view.
         if let Some(n) = f.anchor {
+            let from = (n, f.col.unwrap_or(0));
             let at = f.col.and_then(|c| layout.row_at(&text, n, c));
-            if let Some(ix) = at.map(|(ix, _)| ix).or_else(|| layout.row_of_line(n)) {
+            let placed = self.file_views.reveal.get(&tab).is_some_and(|r| !r.done && r.from == from);
+            let mut done = false;
+            if placed && at.is_some() {
+                done = self.reveal_check(tab, &scroll, (m.mono, row_h), window);
+            } else if let Some(ix) = at.map(|(ix, _)| ix).or_else(|| layout.row_of_line(n)) {
                 scroll.scroll_to_item_strict(ix, ScrollStrategy::Top);
-                if let Some((ix, before)) = at {
-                    let x = 3. + gutter + drawn_width(before, m.mono, cx) - room.0 / 3.;
-                    #[cfg(test)]
-                    let x = x + self.file_views.skew;
-                    let state = scroll.0.borrow();
-                    state.base_handle.set_offset(point(px(-x.max(0.)), state.base_handle.offset().y));
-                    let from = (n, f.col.unwrap_or(0));
-                    let r = Reveal { from, ix, at: filetext::styled(before, &[]).text.len(), seen: Rc::default(), tries: 0, done: true };
-                    self.file_views.reveal.insert(tab, r);
+                let part = |ix| match layout.row(&text, ix) {
+                    Some(Row::Line { text, .. } | Row::More { text, .. }) => Some(text),
+                    _ => None,
+                };
+                match at.and_then(|(ix, before)| Some((ix, before, part(ix)?))) {
+                    Some((ix, before, part)) => {
+                        let x = 3. + gutter + shaped_x(part, before.len(), m.mono, window) - room.0 / 3.;
+                        #[cfg(test)]
+                        let x = x + self.file_views.skew;
+                        let state = scroll.0.borrow();
+                        state.base_handle.set_offset(point(px(-x.max(0.)), state.base_handle.offset().y));
+                        let r =
+                            Reveal { from, ix, at: filetext::styled(before, &[]).text.len(), seen: Rc::default(), tries: 0, done: false };
+                        self.file_views.reveal.insert(tab, r);
+                        window.request_animation_frame();
+                    }
+                    None => done = true,
                 }
-                if let Some(t) = self.file_tab_mut(tab) {
-                    t.anchor = None;
-                    t.col = None;
-                }
+            }
+            if done && let Some(t) = self.file_tab_mut(tab) {
+                t.anchor = None;
+                t.col = None;
             }
         }
         // Its last change: its top line held where the change moved it
