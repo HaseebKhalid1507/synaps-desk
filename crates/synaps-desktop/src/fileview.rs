@@ -884,7 +884,7 @@ impl AppView {
             }
             lines.extend(opener::caveat(v));
             let (words, warning) = opener::action(&f.raw, false);
-            let doc = opener::Doc { lineage: f.lineage.clone(), key: f.key.clone(), chain: v.chain.clone(), content: v.content };
+            let doc = opener::Doc { lineage: f.lineage.clone(), target: f.target.clone(), chain: v.chain.clone(), content: v.content };
             Some((words, warning, doc))
         });
         lines.extend(self.file_views.opener.said.get(&tab).cloned());
@@ -1108,7 +1108,7 @@ impl AppView {
                     // asked for (whichever tab asked) and this tab still
                     // shows it.
                     let asked = this.file_views.opener.asking.take();
-                    if go && asked.is_some_and(|(_, d)| d == doc) && this.open_doc(tab).as_ref() == Some(&doc) {
+                    if go && asked.is_some_and(|(_, d)| d == doc) && this.outside_doc(tab).as_ref() == Some(&doc) {
                         this.file_open_external(tab, cx);
                     }
                     cx.notify();
@@ -1136,10 +1136,10 @@ impl AppView {
     }
 
     /// The document tab `tab` would open outside now ([`opener::Doc`]).
-    fn open_doc(&mut self, tab: u64) -> Option<opener::Doc> {
+    fn outside_doc(&mut self, tab: u64) -> Option<opener::Doc> {
         let f = self.file_tab_mut(tab).map(|f| f.clone())?;
         let v = self.model.open_files.look(tab, &f, true).version?;
-        Some(opener::Doc { lineage: f.lineage, key: f.key, chain: v.chain, content: v.content })
+        Some(opener::Doc { lineage: f.lineage, target: f.target, chain: v.chain, content: v.content })
     }
 
     /// Tab `tab`'s file opened outside the desk (§7.8): its bytes, if they
