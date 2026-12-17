@@ -1054,3 +1054,39 @@ fn the_survival_entry_answers() {
     let _ = std::fs::remove_file(&f);
     assert_eq!(survival_main([f.to_string_lossy().into_owned()].into_iter()), 2);
 }
+
+/// ⌈log₂(n + 1)⌉ and a sort's cost, exactly.
+#[test]
+fn a_sorts_cost_is_its_formula() {
+    assert_eq!([0, 1, 2, 3, 4, 7, 8, 255, 256].map(log), [0, 1, 2, 2, 3, 3, 4, 8, 9]);
+    assert_eq!(sort_cost(0, 0), 1);
+    assert_eq!(sort_cost(1, 0), SORT_K + 1);
+    assert_eq!(sort_cost(256, 4), (SORT_K * 256 * 9 + 1) * 5);
+    assert_eq!(sort_cost(usize::MAX, usize::MAX), u64::MAX, "saturating");
+}
+
+/// The debit, exactly: `<b x=1><b y=2>`. The first is listed before the
+/// builder made anything (4); the second after 4 nodes (4 + 3·4), and
+/// compared with the first `b` twice (open, and in the active formatting
+/// list): each sort(1 of 1 byte) twice, 1 + 1 attributes, 2 bytes.
+#[test]
+fn the_comparison_debit_is_exact() {
+    let one = 2 * sort_cost(1, 1) + 1 + 1 + 2;
+    assert_eq!(parse("<b x=1><b y=2>").cmp, 4 + (4 + 3 * 4) + 2 * one);
+    // Other names cost the listing only.
+    assert_eq!(parse("<b x=1><i y=2>").cmp, 4 + (4 + 3 * 4));
+}
+
+/// The comparison cap at its last unit: a tag that brings the debit to
+/// the cap is forwarded; one unit more is refused before the builder.
+#[test]
+fn the_comparison_cap_is_exact() {
+    let tag = || html5ever::tokenizer::Tag { kind: TagKind::StartTag, name: local_name!("b"), self_closing: false, attrs: vec![] };
+    for (before, ok) in [(HTML_CMP_MAX - 4, true), (HTML_CMP_MAX - 3, false), (HTML_CMP_MAX + 1, false)] {
+        let (_, tb_opts) = opts();
+        let mut g = Gate { tb: TreeBuilder::new(Arena::new(false), tb_opts), made: false };
+        g.tb.sink.cmp = before;
+        assert_eq!(g.debit(&tag()), ok, "{before}");
+        assert_eq!(g.tb.sink.over().is_none(), ok);
+    }
+}

@@ -461,7 +461,13 @@ impl Arena {
     /// live depth passes the cap.
     #[cfg(test)]
     fn check(&mut self) {
+        // A few violations say it (and keep a broken bound from filling
+        // the heap with one per node per call).
         let Some(mut bad) = self.checked.take() else { return };
+        if bad.len() >= 8 {
+            self.checked = Some(bad);
+            return;
+        }
         // Live heights, children before parents (ids aren't ordered).
         let n = self.nodes.len();
         let mut height = vec![0usize; n];
@@ -731,7 +737,7 @@ fn log(n: u64) -> u64 {
 /// bytes.
 pub(crate) fn sort_cost(n: usize, m: usize) -> u64 {
     let n = n as u64;
-    SORT_K.saturating_mul(n).saturating_mul(log(n)).saturating_add(1).saturating_mul(1 + m as u64)
+    SORT_K.saturating_mul(n).saturating_mul(log(n)).saturating_add(1).saturating_mul((m as u64).saturating_add(1))
 }
 
 /// Same-name elements the builder lists, each costing its comparison with
@@ -813,6 +819,9 @@ impl TokenSink for Gate {
         self.tb.process_token(token, line_number)
     }
 
+    /// The builder's end pops its open elements, each a `pop` the arena
+    /// ignores (as RcDom does): forwarded while unpoisoned all the same,
+    /// so no other sink's end is ever skipped (no test can tell).
     fn end(&mut self) {
         if self.tb.sink.over().is_none() {
             self.tb.end();
