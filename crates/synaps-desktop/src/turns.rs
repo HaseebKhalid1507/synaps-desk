@@ -2276,7 +2276,7 @@ impl AppView {
             words.push_str(" · find's match is in them");
         }
         // A worker's view's rows too (R192-02).
-        let open = self.files_session_of().is_some().then(|| {
+        let open = self.texts_open().then(|| {
             div()
                 .id(("plain-open", id))
                 .debug_selector(move || format!("plain-open {id}"))

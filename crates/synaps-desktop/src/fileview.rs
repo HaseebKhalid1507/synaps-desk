@@ -386,8 +386,10 @@ impl AppView {
         // A worker's view's rows are its own (their ids its transcript's):
         // its texts are kept apart from the session's by the view's
         // generation (R192-02).
-        let worker = None;
-        let Some(lineage) = self.files_session_of().and_then(|s| self.model.open_files.lineage(s)) else { return false };
+        let live = &self.model.lives[self.panes.cur.live];
+        let worker = live.watch.focus_key().map(|(_, g)| g);
+        let Some(session) = live.active.as_ref().map(|a| a.session_id.clone()) else { return false };
+        let Some(lineage) = self.model.open_files.lineage(&session) else { return false };
         let Some(row) = self.panes.cur.rows.iter().find(|r| r.id_is(id)) else { return false };
         let Some((_, cut)) = row.head.as_ref() else { return false };
         let text: Arc<str> = row.text.clone().into();
@@ -638,12 +640,15 @@ impl AppView {
         let (a, b) = f.sel?;
         let look = self.model.open_files.look(tab, &f, true);
         let (_, text, layout) = self.file_text(&look, &f)?;
-        let mut out = Vec::new();
-        for n in a..=b {
-            let Some(Row::Line { text: line, .. }) = layout.row_of_line(n).and_then(|ix| layout.row(&text, ix)) else { continue };
-            out.push(line);
+        let lines: Vec<&str> = (a..=b).filter_map(|n| layout.line(&text, n)).collect();
+        if lines.is_empty() {
+            return None;
         }
-        (!out.is_empty()).then(|| out.join("\n"))
+        let mut out = lines.join("\n");
+        if layout.terminated(&text, b) {
+            out.push('\n');
+        }
+        Some(out)
     }
 
     /// The focused pane's file tab's keys: Ctrl/Cmd+C copies its selected
@@ -943,7 +948,7 @@ impl AppView {
             (Now::Current, None, Some((_, a))) => lines.extend(wirefiles::attempt_line(a, &f.raw)),
             // A document or a message's text no longer held: never "not on
             // the wire" (R192-04).
-            (Now::Current, None, None) if f.doc().is_some() => lines.push(wirefiles::EVICTED.into()),
+            (Now::Current, None, None) if f.path().is_none() => lines.push(wirefiles::EVICTED.into()),
             (Now::Current, None, None) => lines.push(wirefiles::NOT_ON_WIRE.into()),
         }
         // Rendered, showing its Source: why.
