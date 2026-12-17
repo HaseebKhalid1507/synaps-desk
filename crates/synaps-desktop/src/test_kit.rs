@@ -93,6 +93,8 @@ mod motion_owner_tests;
 mod narrow_tests;
 #[path = "pane_cache_tests.rs"]
 mod pane_cache_tests;
+#[path = "plain_ui_tests.rs"]
+mod plain_ui_tests;
 #[path = "rail_stats_tests.rs"]
 mod rail_stats_tests;
 #[path = "rail_wishes_ui_tests.rs"]

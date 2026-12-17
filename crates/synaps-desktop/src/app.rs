@@ -39,6 +39,10 @@ pub(crate) struct RowCache {
     pub(crate) id: u64,
     rev: u64,
     pub(crate) text: SharedString,
+    /// Drawn as plain text, its head and where it ends, when it's longer
+    /// than [`crate::plain`]'s caps (made once a revision: a frame never
+    /// scans the text).
+    pub(crate) head: Option<(SharedString, crate::plain::Cut)>,
     /// Tool rows: the tool's name (lower case, as sent) and its colour
     /// role, the one-line argument, the result's first lines and the diff
     /// of a file tool.
@@ -252,6 +256,7 @@ impl TabCache {
         let row = |r: &RowCache| {
             std::mem::size_of::<RowCache>()
                 + r.text.len()
+                + r.head.as_ref().map_or(0, |h| h.0.len())
                 + r.arg.len()
                 + r.result.len()
                 + r.card.bytes()
@@ -9625,6 +9630,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         id: item.id,
         rev: item.rev,
         text: SharedString::default(),
+        head: None,
         name: SharedString::default(),
         hue: turns::Hue::Gen,
         arg: SharedString::default(),
@@ -9707,6 +9713,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         }
         _ => r.text = item.text.clone().into(),
     }
+    r.head = crate::plain::cut(&r.text).map(|c| (SharedString::from(&r.text[..c.at]), c));
     r
 }
 

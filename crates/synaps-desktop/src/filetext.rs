@@ -326,6 +326,13 @@ impl Layout {
         })
     }
 
+    /// Its first and last lines (not gaps), if it has any.
+    pub(crate) fn span(&self) -> Option<(u64, u64)> {
+        let first = self.runs().map(|r| r.first).min()?;
+        let last = self.runs().map(|r| r.first + r.count - 1).max()?;
+        Some((first, last))
+    }
+
     /// Lines in its text (not gaps).
     pub(crate) fn lines(&self) -> u64 {
         self.runs().map(|r| r.count).sum()
