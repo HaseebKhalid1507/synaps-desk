@@ -110,7 +110,13 @@ fn ev(m: &mut Model, seq: u64, sid: &str, v: Value) -> Vec<Effect> {
 
 /// The history, as the client hands a resync's reply over.
 fn replace(m: &mut Model, seq: u64, sid: &str, msgs: Vec<Value>) {
-    m.apply(Event::History { attach_seq: seq, session_id: sid.into(), seq: 0, update: HistoryUpdate::Replace { messages: msgs } });
+    m.apply(Event::History {
+        attach_seq: seq,
+        session_id: sid.into(),
+        seq: 0,
+        update: HistoryUpdate::Replace { messages: msgs },
+        hashed: None,
+    });
 }
 
 /// The digest after a change: `msgs` and the slot `queued`.

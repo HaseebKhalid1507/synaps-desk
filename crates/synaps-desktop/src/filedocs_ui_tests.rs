@@ -58,7 +58,7 @@ fn docs(cx: &mut TestAppContext) -> Window {
     let (seq, sid) = attachment(cx, &view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages: history() };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     settle(cx, w, 8);
@@ -255,7 +255,7 @@ fn a_documents_tab_names_it_and_says_when_its_gone(cx: &mut TestAppContext) {
     let (seq, sid) = attachment(cx, &view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "read these"})] };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 1, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 1, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     settle(cx, w, 8);
@@ -306,7 +306,10 @@ fn every_chip_of_a_row_is_its_own_past_256(cx: &mut TestAppContext) {
     for prefix in 0..2 {
         view.update(cx, |v, cx| {
             let update = synaps_client::HistoryUpdate::Replace { messages: many(prefix, n) };
-            v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update }], cx);
+            v.apply_batch(
+                vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed: None }],
+                cx,
+            );
         });
         cx.run_until_parked();
         settle(cx, w, 8);
@@ -351,7 +354,7 @@ fn the_ui_thread_decodes_no_document(cx: &mut TestAppContext) {
     let t0 = std::time::Instant::now();
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     println!("MEASURE apply_batch of 4 x 8 MiB base64 text documents: {:?}", t0.elapsed());
     // Each consumer's chip (the transcript's, the index's): its first 12

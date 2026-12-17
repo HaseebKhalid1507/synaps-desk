@@ -11,6 +11,7 @@
 //! messages), classifies each new history as an append or a replacement,
 //! and says when a digest means "re-query `Messages`".
 
+use cards_spec::block::Generation;
 use serde_json::Value;
 
 use crate::protocol::ConversationDigest;
@@ -23,6 +24,7 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 fn feed(mut h: u64, messages: &[Value]) -> u64 {
     for m in messages {
         if let Ok(bytes) = serde_json::to_vec(m) {
+            HASHED.with(|n| n.set(n.get() + bytes.len() as u64));
             for b in bytes {
                 h ^= b as u64;
                 h = h.wrapping_mul(FNV_PRIME);
@@ -41,6 +43,62 @@ fn feed(mut h: u64, messages: &[Value]) -> u64 {
 /// way. Floats parse with `float_roundtrip`, as the daemon's do.
 pub fn messages_hash(messages: &[Value]) -> u64 {
     feed(FNV_OFFSET, messages)
+}
+
+/// Bytes of messages' JSON [`messages_hash`] (and the mirror) fed on this
+/// thread (tests: the UI thread hashes none of a history the client's
+/// reader hashed).
+pub fn hashed_here() -> u64 {
+    HASHED.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What the client's reader hashed of a history update or an attach's
+/// history, off the UI thread (`Event::History`, `Attached::hashed`): the
+/// transcript takes them from here instead of hashing the messages again
+/// (its mirror's hash: their JSON a byte at a time, 72 ms for a 44 MB
+/// message; their first's generation: its canonical JSON's SHA-256).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hashed {
+    /// The history's length after it.
+    pub len: usize,
+    /// The hash its messages were fed onto: an append's prefix's, a
+    /// replacement's the empty history's ([`messages_hash`] of none).
+    pub onto: u64,
+    /// The whole history's hash after it.
+    pub hash: u64,
+    /// The history's first message's block generation
+    /// (`cards_spec::block::Generation::of`), when it holds the first
+    /// message (a replacement, an append onto nothing); else `None`.
+    pub first: Option<Generation>,
+}
+
+impl Hashed {
+    /// What the reader hashed of a whole history, `messages`.
+    pub fn of(messages: &[Value]) -> Self {
+        Self { len: messages.len(), onto: FNV_OFFSET, hash: messages_hash(messages), first: first_generation(messages) }
+    }
+}
+
+/// `messages`' first one's block generation ([`Hashed::first`]).
+pub fn first_generation(messages: &[Value]) -> Option<Generation> {
+    messages.first().map(|m| {
+        GENERATIONS.with(|n| n.set(n.get() + 1));
+        Generation::of(m)
+    })
+}
+
+/// First messages' generations [`first_generation`] worked out on this
+/// thread (tests: the UI thread works out none the reader did).
+pub fn generations_here() -> u64 {
+    GENERATIONS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static GENERATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How the folded history changes. Crosses to the UI instead of the raw
@@ -121,6 +179,48 @@ impl HistoryMirror {
         self.hash = feed(self.hash, messages);
     }
 
+    /// The mirror of a history of `len` messages whose hash is `hash`,
+    /// worked out elsewhere (the client's reader, [`Hashed`]).
+    pub fn hashed(len: usize, hash: u64) -> Self {
+        Self { len, hash, hash_ok: true }
+    }
+
+    /// [`HistoryMirror::append`], its hash taken from `hashed` when it was
+    /// fed onto this mirror's and ends where these messages do; else
+    /// worked out here.
+    pub fn append_hashed(&mut self, messages: &[Value], hashed: Option<Hashed>) {
+        // Red: not taken yet.
+        let _ = hashed;
+        self.append(messages);
+    }
+
+    /// [`HistoryMirror::replaced`], its hash taken from `hashed` when it
+    /// is a whole history's of these messages' length; else worked out
+    /// here.
+    pub fn replaced_hashed(&mut self, messages: &[Value], digest: Option<&ConversationDigest>, hashed: Option<Hashed>) {
+        // Red: not taken yet.
+        let _ = hashed;
+        self.replaced(messages, digest);
+    }
+
+    /// [`HistoryMirror::update`], with what it hashed ([`Hashed`]).
+    pub fn update_hashed(&mut self, messages: Vec<Value>) -> (HistoryUpdate, Hashed) {
+        let onto = self.hash;
+        let update = self.update(messages);
+        let (onto, first) = match &update {
+            HistoryUpdate::Append { base_len, messages } => (onto, if *base_len == 0 { first_generation(messages) } else { None }),
+            HistoryUpdate::Replace { messages } => (FNV_OFFSET, first_generation(messages)),
+        };
+        (update, Hashed { len: self.len, onto, hash: self.hash, first })
+    }
+
+    /// [`HistoryMirror::resynced`], with what it hashed ([`Hashed`]).
+    pub fn resynced_hashed(&mut self, messages: Vec<Value>, digest: Option<&ConversationDigest>) -> (HistoryUpdate, Hashed) {
+        let first = first_generation(&messages);
+        let update = self.resynced(messages, digest);
+        (update, Hashed { len: self.len, onto: FNV_OFFSET, hash: self.hash, first })
+    }
+
     /// Whether `digest` describes the mirrored messages, as
     /// [`HistoryMirror::matches`] says, without re-arming a distrusted
     /// hash.
@@ -157,6 +257,13 @@ impl HistoryMirror {
     /// that still disagrees with it on the hash alone distrusts the hash.
     pub fn replaced(&mut self, messages: &[Value], digest: Option<&ConversationDigest>) {
         self.reset(messages);
+        self.distrust_if(digest);
+    }
+
+    /// A whole history just mirrored that `digest` (the one it was asked
+    /// for after) still disagrees with on the hash alone: the hash is
+    /// distrusted.
+    fn distrust_if(&mut self, digest: Option<&ConversationDigest>) {
         if let Some(d) = digest
             && d.messages_len == self.len
             && d.messages_hash != self.hash
@@ -226,6 +333,84 @@ mod tests {
         assert!(!mirror.hash_trusted());
         assert!(mirror.matches(&same_len_other));
         assert!(!mirror.matches(&ConversationDigest { messages_len: 4, ..Default::default() }));
+    }
+
+    /// Shady #187's follow-up: a hash the reader worked out ([`Hashed`]) is
+    /// taken only onto the hash it was fed onto, to the length it ends at:
+    /// then nothing is hashed here; else it's worked out here, as before.
+    #[test]
+    fn a_hash_handed_over_is_taken_only_onto_its_own() {
+        let m = msgs(4);
+        let mut reader = HistoryMirror::new(&m[..2]);
+        let (up, hashed) = reader.update_hashed(m.clone());
+        assert_eq!(hashed, Hashed { len: 4, onto: messages_hash(&m[..2]), hash: messages_hash(&m), first: None });
+        let HistoryUpdate::Append { messages: tail, .. } = &up else { panic!("{up:?}") };
+        let mut ui = HistoryMirror::new(&m[..2]);
+        let before = hashed_here();
+        ui.append_hashed(tail, Some(hashed));
+        assert_eq!((hashed_here() - before, ui.len(), ui.hash()), (0, 4, messages_hash(&m)));
+        // Onto another history of that length, or to another length:
+        // worked out here.
+        let two = [json!("x"), json!("y")];
+        for (mut other, h) in [
+            (HistoryMirror::new(&two), hashed),
+            (HistoryMirror::new(&m[..2]), Hashed { len: 5, ..hashed }),
+            (HistoryMirror::new(&m[..2]), Hashed { len: 3, ..hashed }),
+        ] {
+            let at = other.hash();
+            let before = hashed_here();
+            other.append_hashed(tail, Some(h));
+            assert!(hashed_here() > before, "{h:?}");
+            assert_eq!((other.len(), other.hash()), (4, feed(at, tail)));
+        }
+        let mut none = HistoryMirror::new(&m[..2]);
+        none.append_hashed(tail, None);
+        assert_eq!(none.hash(), messages_hash(&m));
+
+        // A replacement: fed onto nothing, taken at its length.
+        let three = msgs(3);
+        let (up, hashed) = reader.resynced_hashed(three.clone(), None);
+        assert_eq!(up, HistoryUpdate::Replace { messages: three.clone() });
+        assert_eq!(hashed, Hashed { len: 3, onto: FNV_OFFSET, hash: messages_hash(&three), first: Some(Generation::of(&three[0])) });
+        assert_eq!(hashed, Hashed::of(&three));
+        let before = hashed_here();
+        ui.replaced_hashed(&three, None, Some(hashed));
+        assert_eq!((hashed_here() - before, ui.len(), ui.hash()), (0, 3, messages_hash(&three)));
+        for h in [Hashed { onto: 7, ..hashed }, Hashed { len: 2, ..hashed }, Hashed { len: 4, ..hashed }] {
+            let mut other = HistoryMirror::new(&m);
+            let before = hashed_here();
+            other.replaced_hashed(&three, None, Some(h));
+            assert!(hashed_here() > before, "{h:?}");
+            assert_eq!((other.len(), other.hash()), (3, messages_hash(&three)));
+        }
+        // One that still disagrees with the digest it was asked for after:
+        // the hash distrusted, as [`HistoryMirror::replaced`] does.
+        let off = ConversationDigest { messages_len: 3, messages_hash: 7, ..Default::default() };
+        ui.replaced_hashed(&three, Some(&off), Some(hashed));
+        assert!(!ui.hash_trusted());
+        let longer = ConversationDigest { messages_len: 4, messages_hash: 7, ..Default::default() };
+        let mut ok = HistoryMirror::new(&three);
+        ok.replaced_hashed(&three, Some(&longer), Some(hashed));
+        assert!(ok.hash_trusted());
+
+        // A rewrite the reader classes as a replacement: onto nothing.
+        let mut rewritten = m.clone();
+        rewritten[0] = json!({"role": "user", "content": "rewritten"});
+        let (up, hashed) = reader.update_hashed(rewritten.clone());
+        assert!(matches!(up, HistoryUpdate::Replace { .. }));
+        assert_eq!(
+            hashed,
+            Hashed { len: 4, onto: FNV_OFFSET, hash: messages_hash(&rewritten), first: Some(Generation::of(&rewritten[0])) }
+        );
+        // Grown from nothing: an append that holds the first message.
+        let mut empty = HistoryMirror::default();
+        let (up, hashed) = empty.update_hashed(m.clone());
+        assert!(matches!(up, HistoryUpdate::Append { base_len: 0, .. }));
+        assert_eq!(hashed, Hashed { len: 4, onto: FNV_OFFSET, hash: messages_hash(&m), first: Some(Generation::of(&m[0])) });
+        assert_eq!(Hashed::of(&[]), Hashed { len: 0, onto: FNV_OFFSET, hash: FNV_OFFSET, first: None });
+        let before = generations_here();
+        assert_eq!(first_generation(&m[1..]), Some(Generation::of(&m[1])));
+        assert_eq!(generations_here() - before, 1);
     }
 
     /// N1: under distrust no history is append-shaped: a same-length or a

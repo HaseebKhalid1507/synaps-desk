@@ -224,7 +224,7 @@ fn a_retired_image_stays_as_this_desk_saw_it(cx: &mut TestAppContext) {
     let (seq, sid) = attachment(cx, &view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages: msgs };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     settle(cx, w, 8);
@@ -326,7 +326,7 @@ fn only_what_is_drawn_is_decoded(cx: &mut TestAppContext) {
     let (seq, sid) = attachment(cx, &view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages: reads(24) };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
         v.panes.cur.list.scroll_to_end();
     });
     cx.run_until_parked();
@@ -507,7 +507,7 @@ fn one_image_at_two_sizes_settles(cx: &mut TestAppContext) {
             json!({"role": "assistant", "content": "The same."}),
         ];
         let update = synaps_client::HistoryUpdate::Replace { messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     play(cx, w, &view);
@@ -629,7 +629,7 @@ fn an_image_tab_owns_no_source(cx: &mut TestAppContext) {
     let (seq, sid) = attachment(cx, &view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages: msgs };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     settle(cx, w, 8);
@@ -697,6 +697,7 @@ fn an_image_replaced_unseen_never_comes_back_as_the_old(cx: &mut TestAppContext)
                 session_id: sid.clone(),
                 seq: 0,
                 update: synaps_client::HistoryUpdate::Replace { messages },
+                hashed: None,
             })
             .collect();
         v.apply_batch(events, cx);
@@ -806,7 +807,7 @@ fn a_size_past_the_header_is_drawn_once_decoded(cx: &mut TestAppContext) {
             json!({"role": "assistant", "content": "Two."}),
         ];
         let update = synaps_client::HistoryUpdate::Replace { messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     play(cx, w, &view);
@@ -853,7 +854,7 @@ fn an_image_tab_draws_its_image_kept_from_another_row(cx: &mut TestAppContext) {
         let (seq, sid) = attachment(cx, &view);
         view.update(cx, |v, cx| {
             let update = synaps_client::HistoryUpdate::Replace { messages };
-            v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+            v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
         });
         cx.run_until_parked();
         settle(cx, w, 8);
@@ -918,7 +919,7 @@ fn a_size_learned_below_the_view_is_measured_again(cx: &mut TestAppContext) {
         let (seq, sid) = attachment(cx, &view);
         view.update(cx, |v, cx| {
             let update = synaps_client::HistoryUpdate::Replace { messages };
-            v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+            v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
             v.panes.cur.list.set_follow_mode(gpui_kit::FollowMode::Normal);
             v.panes.cur.list.scroll_to(gpui_kit::ListOffset { item_ix: 0, offset_in_item: px(0.) });
         });
@@ -989,7 +990,7 @@ fn an_image_tabs_source_is_freed_with_its_tab_open(cx: &mut TestAppContext) {
     // The history's copy of its source is this account's; all after, another's.
     let first = crate::heap::mine();
     view.update(cx, |v, cx| {
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed: None }], cx);
     });
     crate::heap::mine();
     assert!(crate::heap::held_by(first) >= size, "the history's copy: {} of {size}", crate::heap::held_by(first));
@@ -1015,7 +1016,7 @@ fn an_image_tabs_source_is_freed_with_its_tab_open(cx: &mut TestAppContext) {
     let (seq, sid) = attachment(cx, &view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages: msgs };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     settle(cx, w, 8);
@@ -1111,7 +1112,7 @@ fn a_viewer_waiting_for_its_decode_draws_a_placeholder(cx: &mut TestAppContext) 
     let (seq, sid) = attachment(cx, &view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages: msgs };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
         let live = v.panes.cur.live;
         let (data, hash) = v.model.lives[live]
             .transcript

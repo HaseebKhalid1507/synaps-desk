@@ -127,7 +127,7 @@ fn tall_reply(cx: &mut HeadlessAppContext, w: AnyWindowHandle, view: &Entity<App
         let base_len = l.transcript.history_len();
         let messages = vec![serde_json::json!({"role": "assistant", "content": [{"type": "text", "text": text}]})];
         let update = synaps_client::HistoryUpdate::Append { base_len, messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     settle(cx, w, view);

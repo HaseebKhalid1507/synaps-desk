@@ -1314,6 +1314,11 @@ pub struct Attached {
     /// actor was made anew (a reload, a restart), whatever its counters
     /// say. Default when the snapshot did not come from a `Client`.
     pub daemon: DaemonLife,
+    /// Not on the wire: what the `Client`'s reader hashed of
+    /// `conversation.api_messages` ([`crate::history::Hashed::of`]), off
+    /// the UI thread: a transcript attaching takes it instead of hashing
+    /// them again. `None` when the snapshot did not come from a `Client`.
+    pub hashed: Option<crate::history::Hashed>,
 }
 
 /// Per list, how many entries of an `Attached` snapshot did not decode.
@@ -1386,6 +1391,7 @@ impl From<RawAttached> for Attached {
             rejected: Rejected { pending_prompts: p, clients: c, roster: r },
             connection: 0,
             daemon: DaemonLife::default(),
+            hashed: None,
         }
     }
 }

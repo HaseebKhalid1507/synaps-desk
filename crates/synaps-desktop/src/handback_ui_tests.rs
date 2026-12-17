@@ -567,7 +567,7 @@ fn successor(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>
         let l = &v.model.lives[v.panes.cur.live];
         let (seq, sid) = (l.attachment().unwrap(), l.active.as_ref().unwrap().session_id.clone());
         let update = synaps_client::HistoryUpdate::Replace { messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     landed(cx, w, view);
     board(cx, w, view);
@@ -799,7 +799,7 @@ fn a_waiting_hand_back_whose_block_ends_sends_nothing_and_keeps_its_text(cx: &mu
     view.update(cx, |v, cx| {
         let update =
             synaps_client::HistoryUpdate::Replace { messages: vec![user("<context-summary>the plan p</context-summary>"), said_ok()] };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: s, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: s, seq: 0, update, hashed: None }], cx);
     });
     board(cx, w, &view);
     wait(cx, w, &view, 300);
@@ -1272,7 +1272,7 @@ fn late_successor(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<App
     let (seq, sid) = attachment(cx, view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     landed(cx, w, view);
     board(cx, w, view);

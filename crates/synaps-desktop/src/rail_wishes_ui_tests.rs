@@ -64,7 +64,7 @@ fn replace(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, 
     let (seq, sid) = attachment(cx, view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     super::settle(cx, w, 8);

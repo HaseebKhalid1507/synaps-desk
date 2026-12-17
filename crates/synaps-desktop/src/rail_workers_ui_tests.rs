@@ -134,7 +134,7 @@ fn append(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, m
         let (seq, sid) = (l.attachment().expect("attached"), l.active.as_ref().expect("a session").session_id.clone());
         let base_len = l.transcript.history_len();
         let update = synaps_client::HistoryUpdate::Append { base_len, messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     settle(cx, w, 8);

@@ -61,7 +61,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::events::ExternalEvent;
-use crate::history::HistoryUpdate;
+use crate::history::{Hashed, HistoryUpdate};
 use crate::protocol::*;
 
 /// File tools' payloads, captured before any preview cuts them, each
@@ -711,6 +711,10 @@ pub struct Transcript {
     /// The history index of the message being folded (a user message's
     /// images are keyed by it).
     fold_at: usize,
+    /// The first message's block generation the client's reader worked
+    /// out ([`Hashed::first`]), for the fold under way: taken by its first
+    /// message, so it isn't worked out again here.
+    first_given: Option<cards_spec::block::Generation>,
     /// The hash of the image last seen in each image place (by key), while
     /// the last thing seen there was an image: what an image gone from it
     /// was ([`ImageSource::Gone`]'s `was`). Any other source there (a URL,
@@ -1610,9 +1614,12 @@ impl Transcript {
         self.title = a.meta.title.clone().or_else(|| a.conversation.header.get("title").and_then(Value::as_str).map(str::to_string));
         self.cost_usd = a.conversation.cost;
         self.pending_prompts = a.pending_prompts.clone();
-        self.mirror = crate::history::HistoryMirror::new(&a.conversation.api_messages);
+        // The client's reader hashed it (off the UI thread), else here.
+        self.mirror = crate::history::HistoryMirror::default();
+        self.mirror.replaced_hashed(&a.conversation.api_messages, None, a.hashed);
         self.queued.clone_from(&a.conversation.queued_message);
         self.fold_with_notes(&a.conversation.api_messages, notes, &mut reuse);
+        self.first_given = None;
         self.busy = a.streaming;
         self.replaying = true;
         self.kept_notes = kept_notes;
@@ -1647,19 +1654,33 @@ impl Transcript {
 
     /// An `Event::History` update from the client.
     pub fn apply_update(&mut self, update: &HistoryUpdate) -> Result<(), TranscriptError> {
+        self.apply_hashed(update, None)
+    }
+
+    /// An `Event::History` update from the client, with what its reader
+    /// hashed of it ([`Hashed`]): the mirror's hash is taken from there
+    /// when it was fed onto this mirror's, so the messages aren't hashed
+    /// again here (the UI thread); else worked out here.
+    pub fn apply_hashed(&mut self, update: &HistoryUpdate, hashed: Option<Hashed>) -> Result<(), TranscriptError> {
+        let r = self.fold_update(update, hashed);
+        self.first_given = None;
+        r
+    }
+
+    fn fold_update(&mut self, update: &HistoryUpdate, hashed: Option<Hashed>) -> Result<(), TranscriptError> {
         match update {
             HistoryUpdate::Append { base_len, messages } => {
                 if *base_len != self.history_len {
                     return Err(TranscriptError::OutOfSync { have: self.history_len, base_len: *base_len });
                 }
-                self.mirror.append(messages);
+                self.mirror.append_hashed(messages, hashed);
                 self.rebuild(|t| t.append_history(messages));
             }
             HistoryUpdate::Replace { messages } => {
                 // The history asked for again: one that still disagrees with
                 // the digest on the hash alone is trusted by its length, as
                 // the client's mirror does.
-                self.mirror.replaced(messages, self.digest.as_ref());
+                self.mirror.replaced_hashed(messages, self.digest.as_ref(), hashed);
                 self.swap_pending = false;
                 self.resyncing = false;
                 self.rebuild(|t| t.replace_history(messages));
@@ -1969,6 +1990,12 @@ impl Transcript {
         (self.stamp, self.event_ts) = outer;
         // Its rows are the ones it just pushed (notes go between messages).
         self.cards.message(m, &self.items[first..]);
+        // The first's generation, if the client's reader worked it out.
+        if self.fold_at == 0
+            && let Some(g) = self.first_given.take()
+        {
+            self.blocks.first_is(g);
+        }
         self.blocks.message(m, &self.items[first..]);
         self.cards_dirty = true;
         self.recount = true;

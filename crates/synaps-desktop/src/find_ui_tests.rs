@@ -1502,7 +1502,9 @@ fn an_entry_gone_frees_the_bound_for_the_entry_it_stopped_in(cx: &mut TestAppCon
     assert_eq!(found(cx, &view, bid), 1, "B stopped in at its first");
     history.push(b);
     let update = synaps_client::HistoryUpdate::Replace { messages: history };
-    view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx));
+    view.update(cx, |v, cx| {
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx)
+    });
     cx.run_until_parked();
     settle(cx, w, 8);
     let items = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].shown().items().iter().map(|i| i.id).collect::<Vec<_>>());

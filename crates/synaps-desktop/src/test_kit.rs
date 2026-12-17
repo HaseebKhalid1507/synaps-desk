@@ -52,6 +52,8 @@ mod filemd_ui_tests;
 mod fileview_ui_tests;
 #[path = "find_ui_tests.rs"]
 mod find_ui_tests;
+#[path = "fold_ui_tests.rs"]
+mod fold_ui_tests;
 #[path = "frame_clock_tests.rs"]
 mod frame_clock_tests;
 #[path = "gate_clock_tests.rs"]

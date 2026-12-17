@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use synaps_client::history::{HistoryUpdate, messages_hash};
+use synaps_client::history::{Hashed, HistoryUpdate, first_generation, messages_hash};
 use synaps_client::{AttachMode, Client, ClientOptions, CreateOptions, Cwd, Endpoint, Error, Event, Identity, Status};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixListener;
@@ -400,6 +400,85 @@ async fn attached(fake: &mut Fake, events: &async_channel::Receiver<Event>, clie
     conn.send(attached_frame(client)).await;
     wait(events, "attached", |e| matches!(e, Event::Attached { .. }).then_some(())).await;
     conn
+}
+
+/// Shady #187's follow-up: the reader hashes what it hands over, off the
+/// UI thread: an attach's history (`Attached::hashed`), and each update's
+/// ([`Hashed`]: the history's length and hash after it, the hash it was
+/// fed onto (an append's prefix's, a replacement's nothing's), and its
+/// first message's generation when it holds it).
+#[tokio::test]
+async fn the_reader_hands_over_what_it_hashed() {
+    let mut fake = Fake::start("hashed").await;
+    let (client, events) = fake.client();
+    client.attach(SID, AttachMode::Mirror).unwrap();
+    let mut conn = fake.next_attach().await;
+    let frame = attached_frame(2);
+    let held: Vec<Value> = frame["conversation"]["api_messages"].as_array().unwrap().clone();
+    conn.send(frame).await;
+    let hash = wait(&events, "attached", |e| match e {
+        Event::Attached { attached, .. } => Some(attached.hashed),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        hash,
+        Some(Hashed { len: held.len(), onto: messages_hash(&[]), hash: messages_hash(&held), first: first_generation(&held) })
+    );
+    assert!(hash.unwrap().first.is_some());
+
+    // Append-shaped: its prefix's hash, then the whole history's.
+    let mut grown = held.clone();
+    grown.push(json!({"content": "and 3+3?", "role": "user"}));
+    conn.event(10, json!({"ev": "stream", "event": {"kind": "session", "session": "message_history", "messages": grown}})).await;
+    let up = wait(&events, "append", |e| match e {
+        Event::History { update, hashed, .. } => Some((update.clone(), *hashed)),
+        _ => None,
+    })
+    .await;
+    assert!(matches!(up.0, HistoryUpdate::Append { .. }), "{:?}", up.0);
+    assert_eq!(up.1, Some(Hashed { len: grown.len(), onto: messages_hash(&held), hash: messages_hash(&grown), first: None }));
+
+    // A rewrite: a replacement, fed onto nothing.
+    let other = vec![json!({"content": "another", "role": "user"})];
+    conn.event(11, json!({"ev": "stream", "event": {"kind": "session", "session": "message_history", "messages": other}})).await;
+    let up = wait(&events, "replace", |e| match e {
+        Event::History { update, hashed, .. } => Some((update.clone(), *hashed)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(up.0, HistoryUpdate::Replace { messages: other.clone() });
+    assert_eq!(up.1, Some(Hashed { len: 1, onto: messages_hash(&[]), hash: messages_hash(&other), first: first_generation(&other) }));
+
+    // /clear (an empty digest): the empty history's.
+    conn.event(12, json!({"ev": "conversation", "digest": {"messages_len": 0, "messages_hash": messages_hash(&[])}})).await;
+    let up = wait(&events, "clear", |e| match e {
+        Event::History { update, hashed, .. } => Some((update.clone(), *hashed)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        up,
+        (
+            HistoryUpdate::Replace { messages: vec![] },
+            Some(Hashed { len: 0, onto: messages_hash(&[]), hash: messages_hash(&[]), first: None })
+        )
+    );
+
+    // A resync's: the history asked for, fed onto nothing.
+    let resumed = vec![json!({"content": "What is 2+2?", "role": "user"})];
+    conn.event(13, json!({"ev": "resumed", "id": 7, "old_id": SID, "new_id": "r", "via": null, "clamp_notice": null})).await;
+    let q = conn.recv_cmd().await;
+    assert_eq!(q["query"]["query"], "messages");
+    let id = q["id"].as_u64().unwrap();
+    conn.event(14, json!({"ev": "query_result", "id": id, "value": resumed})).await;
+    let up = wait(&events, "resync", |e| match e {
+        Event::History { update, hashed, .. } => Some((update.clone(), *hashed)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(up, (HistoryUpdate::Replace { messages: resumed.clone() }, Some(Hashed::of(&resumed))));
+    client.shutdown().unwrap();
 }
 
 /// H1: `/resume` sends only a digest. The client re-queries `Messages`
