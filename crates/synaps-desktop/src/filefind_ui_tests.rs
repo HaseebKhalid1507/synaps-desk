@@ -428,6 +428,11 @@ fn a_markdown_link_to_a_key_opens_it_and_any_other_path_says_not_opened(cx: &mut
     assert_eq!(view.read_with(cx, |v, _| v.link_refused.clone()).as_deref(), Some("crates/relay/src/nowhere.rs"));
 }
 
+/// Whether a row's Render again is drawn.
+fn has_render_again(cx: &mut TestAppContext, w: AnyWindowHandle) -> bool {
+    VisualTestContext::from_window(w, cx).debug_bounds("md-render-again").is_some()
+}
+
 /// R183-R2-01: in safe mode no row's links are read, short or long: no
 /// parse of theirs, no job; Render again reads them.
 #[gpui_kit::test]
@@ -448,9 +453,9 @@ fn safe_mode_reads_no_links_until_render_again(cx: &mut TestAppContext) {
     assert_eq!(crate::filelinks::PARSES.with(|p| p.get()) - before, 0, "no parse of theirs");
     assert!(!notes.iter().any(|n| n.starts_with("links ")), "no job: {notes:?}");
     assert_eq!(view.read_with(cx, |v, _| v.panes.cur.links.borrow().rows()), 0, "none read");
-    let mut vcx = VisualTestContext::from_window(w, cx);
-    let at = vcx.debug_bounds("md-render-again").expect("Render again").center();
-    vcx.simulate_click(at, Modifiers::none());
+    // Render again (its rows' line's; the first may be off the screen).
+    assert!(has_render_again(cx, w), "its line drawn");
+    view.update(cx, |v, cx| v.render_again(cx));
     cx.run_until_parked();
     assert!(!crate::render_policy::safe::on());
     play(cx, w, &view);
