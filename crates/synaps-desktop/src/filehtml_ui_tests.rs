@@ -318,6 +318,116 @@ fn html_and_markdown_jobs_take_turns_and_the_aggregate_holds(cx: &mut TestAppCon
     }
 }
 
+/// R195-02: a Markdown tab waiting for its turn while an HTML pane keeps
+/// being written (each version heard as its job runs, which then lands on
+/// nothing), whichever pane is drawn first: each new version waits behind
+/// it, so it starts as the HTML job in hand lands, none ahead of it, and
+/// renders while the writes go on; the HTML file's last version renders.
+#[gpui_kit::test]
+fn a_waiting_markdown_tab_starts_while_an_html_pane_keeps_changing(cx: &mut TestAppContext) {
+    use super::fileview_ui_tests::{open_in, panes, roomy};
+    const WRITES: usize = 8;
+    let page = |n: usize| PAGE.replace("Title", &format!("Title {n}"));
+    for first in [0, 1] {
+        let (w, view, _e) = roomy(cx);
+        let html = wrote(cx, &view, "docs/live.html", "h0", &page(0));
+        let md = wrote(cx, &view, "docs/still.md", "m0", super::filemd_ui_tests::GUIDE);
+        let ids = panes(cx, w, &view, 2);
+        let h = open_in(cx, &view, ids[first], &html, 1);
+        for _ in 0..400 {
+            if view.read_with(cx, |v, _| v.md_phase(h)).is_some() {
+                break;
+            }
+            if !cx.executor().tick() {
+                frame(cx, w, &view);
+            }
+        }
+        assert!(view.read_with(cx, |v, _| v.md_phase(h)).is_some(), "{first}: its job runs");
+        let m = open_in(cx, &view, ids[1 - first], &md, 1);
+        frame(cx, w, &view);
+        assert_eq!(view.read_with(cx, |v, _| v.md_phase(m)), None, "{first}: it waits");
+        let from = view.read_with(cx, |v, _| v.file_views.md.started);
+        let (mut writes, mut written_at, mut ahead) = (0, None, None);
+        for _ in 0..8000 {
+            let (s, hp, phase, state) = view.read_with(cx, |v, _| (v.file_views.md.started, v.md_phase(h), v.md_phase(m), v.md_state(m)));
+            if ahead.is_none() && phase.is_some() {
+                ahead = Some(s - from - 1);
+            }
+            // Each HTML job in hand: its file written again.
+            if hp.is_some() && written_at != Some(s) && writes < WRITES {
+                writes += 1;
+                written_at = Some(s);
+                wrote(cx, &view, "docs/live.html", &format!("h{writes}"), &page(writes));
+                continue;
+            }
+            if writes == WRITES && state == Some("ready") {
+                break;
+            }
+            if !cx.executor().tick() {
+                frame(cx, w, &view);
+            }
+        }
+        let ahead = ahead.expect("it started");
+        assert_eq!(ahead, 0, "{first}: {ahead} HTML jobs started ahead of it");
+        assert_eq!(writes, WRITES, "{first}: the HTML pane went on changing");
+        done(cx, w, &view);
+        assert_eq!(view.read_with(cx, |v, _| v.md_state(m)), Some("ready"), "{first}");
+        assert_eq!(rendered(cx, &view, h).map(|r| r.0), Some(md_of(&page(WRITES))), "{first}: its last version");
+        assert_eq!(work(cx, &view).0, 0, "{first}");
+    }
+}
+
+/// R195-02: two Markdown tabs waiting behind an HTML file's job, in the
+/// order they asked, whichever pane is drawn first; the first written
+/// again while it waits keeps its place (its new version in it): it
+/// starts first, with its new version, then the other.
+#[gpui_kit::test]
+fn a_waiting_tabs_new_version_keeps_its_place(cx: &mut TestAppContext) {
+    use super::filemd_ui_tests::GUIDE;
+    use super::fileview_ui_tests::{open_in, panes, roomy};
+    for (pa, pb) in [(1, 2), (2, 1)] {
+        let (w, view, _e) = roomy(cx);
+        let html = wrote(cx, &view, "docs/first.html", "h0", PAGE);
+        let ma = wrote(cx, &view, "docs/a.md", "a0", GUIDE);
+        let mb = wrote(cx, &view, "docs/b.md", "b0", GUIDE);
+        let ids = panes(cx, w, &view, 3);
+        let h = open_in(cx, &view, ids[0], &html, 1);
+        for _ in 0..400 {
+            if view.read_with(cx, |v, _| v.md_phase(h)).is_some() {
+                break;
+            }
+            if !cx.executor().tick() {
+                frame(cx, w, &view);
+            }
+        }
+        assert!(view.read_with(cx, |v, _| v.md_phase(h)).is_some(), "{pa}: its job runs");
+        let a = open_in(cx, &view, ids[pa], &ma, 1);
+        frame(cx, w, &view);
+        let b = open_in(cx, &view, ids[pb], &mb, 1);
+        frame(cx, w, &view);
+        let next = "# A again\n\nWritten while it waited.\n";
+        wrote(cx, &view, "docs/a.md", "a1", next);
+        frame(cx, w, &view);
+        assert_eq!(view.read_with(cx, |v, _| (v.md_phase(a), v.md_phase(b))), (None, None), "{pa}: both wait");
+        let mut first = None;
+        for _ in 0..4000 {
+            let (sa, sb) = view.read_with(cx, |v, _| (v.md_phase(a), v.md_phase(b)));
+            if sa.is_some() || sb.is_some() {
+                first = Some(if sa.is_some() { a } else { b });
+                break;
+            }
+            if !cx.executor().tick() {
+                frame(cx, w, &view);
+            }
+        }
+        assert_eq!(first, Some(a), "{pa}: the first to ask starts first");
+        done(cx, w, &view);
+        assert_eq!(rendered(cx, &view, a).map(|r| r.0).as_deref(), Some(next), "{pa}: its new version");
+        assert_eq!(rendered(cx, &view, b).map(|r| r.0).as_deref(), Some(GUIDE), "{pa}: then the other");
+        assert_eq!(work(cx, &view).0, 0, "{pa}");
+    }
+}
+
 /// The closed path (DESIGN §7.2, A's gates): no source of the desk's names
 /// the kit's HTML path.
 #[test]

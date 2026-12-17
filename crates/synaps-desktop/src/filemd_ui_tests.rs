@@ -703,6 +703,120 @@ fn an_evicted_view_off_screen_is_made_again_when_shown(cx: &mut TestAppContext) 
 /// view. Held until the parse lands (the view and its job's turn too); the
 /// ledger has it, so no other view is admitted to its room; then released,
 /// once.
+/// R195-01: the window closed, the app alive, while a file's view parses
+/// for its tab or let go (`filemd`'s Draining). Releasing the view is no
+/// acknowledgement (the kit parses in one poll that it can't stop), so the
+/// view and its job's reservation outlive the window, read through the
+/// budget's own handle, until its parse lands: one task at a time, never
+/// given back before an observer of the test's own sees it land; then both
+/// go.
+#[gpui_kit::test]
+fn a_parse_outlives_its_window_until_it_lands(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    for drain in [false, true] {
+        let case = if drain { "let go" } else { "parsing" };
+        let (w, view, _e) = demo(cx);
+        let raw = wrote(cx, &view, "docs/gone.md", "g1", GUIDE);
+        let tab = until(cx, &view, &raw, "parsing");
+        let owner = view.read_with(cx, |v, _| v.md_view(tab)).expect("its view");
+        if drain {
+            view.update(cx, |v, cx| {
+                v.file_mode(tab, FileMode::Source);
+                cx.notify();
+            });
+            frame(cx, w, &view);
+            assert_eq!(view.read_with(cx, |v, _| v.md_phase(tab)), Some("drain"), "{case}");
+        }
+        let parsed = Rc::new(Cell::new(owner.read_with(cx, |s, _| s.rendered_text().source().len())));
+        assert_eq!(parsed.get(), 0, "{case}: its parse not landed");
+        let seen = parsed.clone();
+        cx.update(|cx| cx.observe(&owner, move |o, cx| seen.set(seen.get().max(o.read(cx).rendered_text().source().len()))).detach());
+        // The test holds no strong handle on it from here.
+        let weak = owner.downgrade();
+        drop(owner);
+        let owner = weak;
+        let budget = view.read_with(cx, |v, _| v.model.open_files.wire.work.witness());
+        let held = budget.held();
+        assert!(held > 0, "{case}");
+        let app = view.downgrade();
+        drop(view);
+        cx.update_window(w, |_, window, _| window.remove_window()).expect("the window");
+        cx.update(|_| {});
+        assert!(app.upgrade().is_none(), "{case}: the window's view released");
+        assert_eq!(parsed.get(), 0, "{case}: its parse not landed yet");
+        assert_eq!(budget.held(), held, "{case}: its reservation outlives the window");
+        assert!(owner.upgrade().is_some(), "{case}: so does the view that owns its parse");
+        let mut ticks = 0;
+        while cx.executor().tick() {
+            ticks += 1;
+            assert!(budget.held() == held || parsed.get() == GUIDE.len(), "{case}: given back before its parse landed ({ticks} tasks)");
+        }
+        cx.run_until_parked();
+        assert_eq!(parsed.get(), GUIDE.len(), "{case}: its parse landed");
+        assert_eq!(budget.held(), 0, "{case}: then its reservation given back");
+        assert!(owner.upgrade().is_none(), "{case}: and the view gone");
+    }
+}
+
+/// R195-02: a Markdown tab waiting for its turn while a Source pane's
+/// highlighting keeps coming (its file written again as each job runs),
+/// whichever pane is drawn first: it starts within one highlighting job,
+/// not after the writes stop; the highlighting goes on after it.
+#[gpui_kit::test]
+fn a_waiting_markdown_tab_starts_while_highlighting_keeps_coming(cx: &mut TestAppContext) {
+    use super::fileview_ui_tests::{open_in, panes, roomy};
+    const WRITES: usize = 8;
+    let body = |n: usize| format!("fn live_{n}() {{ let x = {n}; }}\n").repeat(200);
+    for first in [0, 1] {
+        let (w, view, _e) = roomy(cx);
+        let rs = wrote(cx, &view, "src/live.rs", "r0", &body(0));
+        let md = wrote(cx, &view, "docs/still.md", "m0", GUIDE);
+        let ids = panes(cx, w, &view, 2);
+        open_in(cx, &view, ids[first], &rs, 1);
+        for _ in 0..400 {
+            if view.read_with(cx, |v, _| v.file_views.running.is_some()) {
+                break;
+            }
+            if !cx.executor().tick() {
+                frame(cx, w, &view);
+            }
+        }
+        assert!(view.read_with(cx, |v, _| v.file_views.running.is_some()), "{first}: its highlighting runs");
+        let m = open_in(cx, &view, ids[1 - first], &md, 1);
+        frame(cx, w, &view);
+        assert_eq!(view.read_with(cx, |v, _| v.md_phase(m)), None, "{first}: it waits");
+        let from = view.read_with(cx, |v, _| v.file_views.started);
+        let (mut writes, mut written_at, mut ahead) = (0, None, None);
+        for _ in 0..8000 {
+            let (s, hl, phase, state) =
+                view.read_with(cx, |v, _| (v.file_views.started, v.file_views.running.is_some(), v.md_phase(m), v.md_state(m)));
+            if ahead.is_none() && phase.is_some() {
+                ahead = Some(s - from);
+            }
+            // Each highlighting job in hand: its file written again.
+            if hl && written_at != Some(s) && writes < WRITES {
+                writes += 1;
+                written_at = Some(s);
+                wrote(cx, &view, "src/live.rs", &format!("r{writes}"), &body(writes));
+                continue;
+            }
+            if writes == WRITES && state == Some("ready") {
+                break;
+            }
+            if !cx.executor().tick() {
+                frame(cx, w, &view);
+            }
+        }
+        let ahead = ahead.expect("it started");
+        assert!(ahead <= 1, "{first}: {ahead} highlighting jobs started ahead of it");
+        assert_eq!(writes, WRITES, "{first}: the highlighting went on");
+        done(cx, w, &view);
+        let (state, held) = view.read_with(cx, |v, _| (v.md_state(m), v.model.open_files.wire.work.held()));
+        assert_eq!((state, held), (Some("ready"), 0), "{first}");
+    }
+}
+
 #[gpui_kit::test]
 fn a_parsing_views_charge_outlives_closing_the_last_tab_on_its_source(cx: &mut TestAppContext) {
     charge_outlives(cx, "the last tab");

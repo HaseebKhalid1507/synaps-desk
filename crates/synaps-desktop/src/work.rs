@@ -102,6 +102,18 @@ impl Ledger {
     }
 }
 
+/// Tests: what a budget holds, read through a handle of its own (it
+/// outlives the window whose budget it is).
+#[cfg(test)]
+pub(crate) struct Witness(Arc<Ledger>);
+
+#[cfg(test)]
+impl Witness {
+    pub(crate) fn held(&self) -> usize {
+        self.0.held.load(Ordering::Acquire)
+    }
+}
+
 /// Tests: an account's heap ([`crate::heap::held_by`]) and what the
 /// budget held, after each change.
 #[cfg(test)]
@@ -147,6 +159,12 @@ impl<K: PartialEq + Clone> Work<K> {
     #[cfg(test)]
     pub(crate) fn peak(&self) -> usize {
         self.ledger.peak.load(Ordering::Acquire)
+    }
+
+    /// Tests: a handle on what it holds, of its own ([`Witness`]).
+    #[cfg(test)]
+    pub(crate) fn witness(&self) -> Witness {
+        Witness(self.ledger.clone())
     }
 
     /// Tests: from now on, after each change, `account`'s heap and what
