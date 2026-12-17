@@ -156,7 +156,8 @@ fn drawn(cx: &mut TestAppContext, view: &Entity<AppView>) -> (std::sync::Arc<str
 }
 
 /// Line `n`'s part `p` (`chars` long, ASCII) is drawn in the tab's rows,
-/// in view down; and its char `c` in view across, with a few after it.
+/// in view down; and its char `c` a third of the way across (the view
+/// scrolled to put it there).
 fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, (n, p): (u64, usize), chars: usize, c: usize) {
     let at = if p == 0 { n.to_string() } else { format!("{n}.{p}") };
     let text = bounds(cx, w, format!("file-text {at}")).unwrap_or_else(|| panic!("line {at} drawn"));
@@ -166,7 +167,8 @@ fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, 
     assert!(text.top() >= rows.top() - px(1.) && text.bottom() <= rows.bottom(), "line {at}: {text:?} in {rows:?} down");
     let advance = f32::from(text.size.width) / chars as f32;
     let x = text.left() + px(advance * c as f32);
-    assert!(x >= rows.left() && x + px(8. * advance) <= rows.right(), "line {at}'s char {c} at {x:?}: in {rows:?} across");
+    let third = rows.left() + rows.size.width / 3.;
+    assert!((x - third).abs() <= px(1.), "line {at}'s char {c} at {x:?}: a third of the way across {rows:?}");
 }
 
 fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
@@ -400,7 +402,13 @@ fn the_tabs_select_all_and_copy_take_all_of_it(cx: &mut TestAppContext) {
         let id = row(cx, &view, ItemKind::User);
         let whole = view.read_with(cx, |v, _| v.panes.cur.rows.iter().find(|r| r.id_is(id)).map(|r| r.text.to_string())).expect("its row");
         assert_eq!(whole.matches("\r\n").count(), text.matches("\r\n").count(), "text {k}: its CRs kept");
+        let shown = head(cx, &view, id).expect("cut").lines().count() as u64;
         open_row(cx, w, &view, id);
+        // At its first line left out (after a CRLF too), at the top.
+        assert!(
+            bounds(cx, w, format!("file-line {}", shown + 1)).is_some() && bounds(cx, w, format!("file-line {shown}")).is_none(),
+            "text {k}"
+        );
         if k == 0 {
             // Not with Alt or Shift too.
             cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
@@ -641,6 +649,12 @@ fn a_workers_long_rows_open_in_the_viewer_as_its_own(cx: &mut TestAppContext) {
     click(cx, w, &format!("plain-open {id}"));
     let reusable = |cx: &mut TestAppContext| files(cx, &view).into_iter().find(|t| !t.own).expect("the reusable tab");
     assert_eq!((key(&reusable(cx)), reusable(cx).sel), (k, Some((30_001, 30_001))), "its line selected");
+    // Its number (five digits) fits its gutter, snugly: its padding and
+    // a digit's room to spare at most.
+    let (number, gutter) =
+        (bounds(cx, w, "file-number 30001".into()).expect("its number"), bounds(cx, w, "file-gutter 30001".into()).expect("its gutter"));
+    assert!(number.left() >= gutter.left() && number.right() <= gutter.right() - px(12.), "{number:?} in {gutter:?}");
+    assert!(gutter.size.width - number.size.width <= px(12. + 24.) + number.size.width / 5., "{number:?} snug in {gutter:?}");
     // The worker in its own tab: the same view, the same text.
     to_session(cx);
     view.update(cx, |v, cx| v.open_worker_tab(&crate::wtabs::Who::new(2, "sleeper", None), cx));
@@ -682,4 +696,42 @@ fn a_text_let_go_of_says_it_is_no_longer_kept(cx: &mut TestAppContext) {
     let lines = words(cx);
     assert!(lines.iter().any(|l| l == crate::wirefiles::EVICTED), "{lines:?}");
     assert!(!lines.iter().any(|l| l == crate::wirefiles::NOT_ON_WIRE), "{lines:?}");
+}
+
+/// A message's text drawn in parts is never highlighted (its rows aren't
+/// lines): a Python script's, under the highlighting cap. Its long line
+/// second: the first byte left out is counted from that line's start.
+#[gpui_kit::test]
+fn a_parted_text_is_never_highlighted(cx: &mut TestAppContext) {
+    let shebang = "#!/usr/bin/env python3\n";
+    let text = format!("{shebang}{}\n", one_line(64 << 10));
+    let (w, view, _e) = window(cx, history(&text), tall());
+    let id = row(cx, &view, ItemKind::User);
+    let h = head(cx, &view, id).expect("cut").len();
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 8);
+    // The first byte left out: line 2's byte `h - 23`, its part at the top
+    // and it a third of the way across.
+    let col = h - shebang.len();
+    in_view(cx, w, &view, (2, col / LINE_DRAW_MAX), LINE_DRAW_MAX, col % LINE_DRAW_MAX);
+    let (parted, plain) = view.update(cx, |v, _| {
+        let t = v.model.tabs.visible().cloned().expect("a tab");
+        let (key, _, layout) = v.file_words(t.id, &t.file.expect("a file tab")).body.expect("drawn");
+        (layout.parted(), matches!(v.model.open_files.views.hl(key), Some(crate::viewcache::Hl::Plain)))
+    });
+    assert!(parted && plain, "parted {parted}, plain {plain}");
+    // At its top: the long line's number on its first row, not its parts'
+    // (the last drawn's bounds are kept).
+    view.update(cx, |v, cx| {
+        let tab = v.model.tabs.visible().map(|t| t.id).expect("a tab");
+        let s = v.file_views.scroll.get(&tab).expect("its scroll").0.borrow();
+        s.base_handle.set_offset(gpui_kit::point(px(0.), px(0.)));
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let number = bounds(cx, w, "file-number 2".into()).expect("its number");
+    let (first, part) = (bounds(cx, w, "file-text 2".into()).expect("line 2"), bounds(cx, w, "file-text 2.1".into()).expect("its part 1"));
+    assert!((number.top() - first.top()).abs() < px(1.) && part.top() > first.top(), "{number:?} on {first:?}");
+    let lang = crate::filetext::language("your message", &text, &Layout::whole(&text)).map(|l| l.name.as_str());
+    assert_eq!(lang, Some("Python"), "a file of it would be");
 }

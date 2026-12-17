@@ -2275,8 +2275,9 @@ impl AppView {
         if past {
             words.push_str(" · find's match is in them");
         }
-        // A worker's view's rows too (R192-02).
-        let open = self.texts_open().then(|| {
+        // With a session attached: its own rows, a worker's view's too
+        // ([`AppView::open_text`], R192-02).
+        let open = self.model.lives[self.panes.cur.live].active.is_some().then(|| {
             div()
                 .id(("plain-open", id))
                 .debug_selector(move || format!("plain-open {id}"))

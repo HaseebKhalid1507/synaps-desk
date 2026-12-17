@@ -187,7 +187,8 @@ pub(crate) fn shown(s: &str) -> String {
 fn drawn_width(s: &str, size: f32, cx: &App) -> f32 {
     let ts = cx.text_system();
     let id = ts.resolve_font(&font(fonts::MONO));
-    filetext::styled(s, &[]).text.chars().map(|c| ts.advance(id, px(size), c).map_or(size * 0.6, |a| f32::from(a.width))).sum()
+    let em = ts.em_advance(id, px(size)).map_or(0., f32::from);
+    filetext::styled(s, &[]).text.chars().map(|c| ts.advance(id, px(size), c).map_or(em, |a| f32::from(a.width))).sum()
 }
 
 /// The line `s` ends on (1-based): its line ends, and one.
@@ -309,7 +310,7 @@ impl Rows {
                             cx.notify();
                         });
                     })
-                    .when(part == 0, |d| d.child(n.to_string())),
+                    .when(part == 0, |d| d.child(div().debug_selector(move || format!("file-number {n}")).child(n.to_string()))),
             )
             .child(
                 self.ruled(
@@ -420,8 +421,7 @@ impl AppView {
             return false;
         }
         let label = shown(&raw);
-        let col = (col > 0).then_some(col);
-        let tab = FileTab { lineage, target: Target::Text(key), raw, mode: FileMode::Source, own, anchor: Some(line), col, sel };
+        let tab = FileTab { lineage, target: Target::Text(key), raw, mode: FileMode::Source, own, anchor: Some(line), col: Some(col), sel };
         if self.model.tabs.open_file(tab, &label) {
             self.model.rail_gen += 1;
             self.reconcile(None);
@@ -570,13 +570,6 @@ impl AppView {
     /// Whether a file tab's job runs (a trim waits for it).
     pub(crate) fn files_busy(&self) -> bool {
         self.file_views.running.is_some() || self.file_views.md.busy()
-    }
-
-    /// Whether the focused pane's plain-text rows open their texts in the
-    /// viewer ([`AppView::open_text`]): a session attached, its own rows or
-    /// a worker's view's.
-    pub(crate) fn texts_open(&self) -> bool {
-        self.model.lives[self.panes.cur.live].active.is_some()
     }
 
     /// The session the focused pane shows its own calls of (not a
@@ -1372,11 +1365,11 @@ impl AppView {
                 scroll.scroll_to_item_strict(to, ScrollStrategy::Top);
             }
         }
-        // Highlighting: asked for once (Source, up to its cap, not binary,
-        // a row a line: not parted).
+        // Highlighting: asked for once (Source, a row a line: not parted).
+        // Binary or over its cap, it has no language: plain below.
         let of = &mut self.model.open_files;
         if matches!(of.views.hl(key), Some(Hl::Unasked)) {
-            if key.raw || layout.binary || layout.parted() || text.len() > filetext::HL_MAX {
+            if key.raw || layout.parted() {
                 of.views.plain(key);
             } else if let Some(lang) = filetext::language(&f.raw, &text, &layout) {
                 if of.views.pend(key, filetext::Prepared::estimate(layout.lines(), layout.run_count())) {

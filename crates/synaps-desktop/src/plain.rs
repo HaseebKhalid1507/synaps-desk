@@ -96,18 +96,17 @@ pub(crate) fn cut_at(text: &str, bytes: usize, lines: usize) -> Option<Cut> {
     Some(cut)
 }
 
-/// Where a cut of `s` at `at` (a character boundary) lands: the start of
-/// the grapheme cluster `at` is in, if that's past `after` and within
-/// [`GRAPHEME_BACK`] bytes before it; else `at` itself (a cluster from
-/// `after` on, or longer: cut at a character, so a cut always moves on).
-/// What decides a cluster's start is the few characters around it: the
-/// text looked at is those bytes before and a character after.
+/// Where a cut of `s` at `at` (a character boundary, at or past `after`)
+/// lands: the start of the grapheme cluster `at` is in, if that's past
+/// `after` and within [`GRAPHEME_BACK`] bytes before it; else `at` itself
+/// (a cluster from `after` on, or longer: cut at a character, so a cut
+/// always moves on; the text's end is one). What decides a cluster's start
+/// is the few characters around it: the text looked at is those bytes
+/// before and the character after.
 pub(crate) fn grapheme_floor(s: &str, after: usize, at: usize) -> usize {
-    if at <= after || at >= s.len() {
-        return at;
-    }
+    let Some(next) = s[at..].chars().next() else { return at };
     let from = s.floor_char_boundary(at.saturating_sub(GRAPHEME_BACK).max(after));
-    let to = s.ceil_char_boundary(at + 4);
+    let to = at + next.len_utf8();
     let rel = at - from;
     let start = s[from..to].grapheme_indices(true).map(|(i, _)| i).take_while(|&i| i <= rel).last().unwrap_or(0);
     if start == 0 { at } else { from + start }
@@ -219,6 +218,7 @@ mod tests {
         assert_eq!(head("a\r\nb\r\nc", 100, 1), Some(("a", false, 2, 6)), "the lines cap");
         assert_eq!(head("a\r\nb\r\nc\r\n", 100, 2), Some(("a\r\nb", false, 1, 5)));
         assert_eq!(head("\r\n\r\n\r\n", 100, 1), Some(("", false, 2, 6)), "empty lines are lines");
+        assert_eq!((head("\nabc", 100, 1), head("\r\nabc", 100, 1)), (Some(("", false, 1, 4)), Some(("", false, 1, 5))), "the first");
         // A final CRLF past the byte cap hides nothing.
         assert_eq!(cut_at("abcdef\r\n", 6, 2), None);
         assert_eq!(cut_at("abcdef\r\n", 7, 2), None);
