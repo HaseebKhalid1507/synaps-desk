@@ -72,8 +72,8 @@ struct Long;
 ///   preprocessed values (≤ M).
 /// - **Per node,** the walk's frames (one a node at most: an element's or
 ///   a table part's start, then its end; doubling) and one stack of ids
-///   at a time (a table's captions found, a code's or `pre`'s text
-///   gathered; doubling); then the most a node is besides, as no node is
+///   at a time (a code's or `pre`'s text gathered; doubling); then the
+///   most a node is besides, as no node is
 ///   two of these: a span (the line's spans and openers, doubling; at
 ///   once, either the touching pass's two runs, doubling, or the render's
 ///   cut runs, doubling, their sums and each span's places twice; each
@@ -85,21 +85,47 @@ struct Long;
 /// - **The writer:** containers and lists (≤ depth each, doubling, a
 ///   marker each), and a few dozen blocks at once.
 pub fn reserve() -> usize {
+    let t = terms();
+    let node = t.frames + (t.span + t.touch.max(t.render).max(t.partners)).max(t.cell).max(t.row);
+    t.text + (HTML_NODES_MAX + 1) * node + t.writer + t.blocks
+}
+
+/// [`reserve`]'s terms (bytes): the text's; per node, the frames' and id
+/// stack's, a span's own, the most of its leaf's passes (the touching
+/// pass's runs, the render's cut runs and places, the partners'), a
+/// cell's, a row's; the
+/// writer's; the few dozen blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Terms {
+    pub text: usize,
+    pub frames: usize,
+    pub span: usize,
+    pub touch: usize,
+    pub render: usize,
+    pub partners: usize,
+    pub cell: usize,
+    pub row: usize,
+    pub writer: usize,
+    pub blocks: usize,
+}
+
+pub(crate) fn terms() -> Terms {
     let n = HTML_NODES_MAX + 1;
     let m = HTML_MD_MAX;
     let l = m + 4 * n;
-    let text = 3 * m + m + 3 * l + (m + l);
-    let frames = 3 * size_of::<Frame>() + 3 * size_of::<u32>();
-    let span = 3 * (size_of::<Span>() + size_of::<Opening>())
-        + size_of::<usize>()
-        + (2 * 3 * size_of::<(u32, usize, usize)>())
-            .max(2 * 3 * size_of::<(usize, usize)>() + 2 * size_of::<usize>() + 2 * size_of::<(usize, usize)>())
-            .max(2 * 2 * (size_of::<(u32, usize)>() + 1));
-    let cell = ALLOC + 3 * (2 * size_of::<String>() + size_of::<&str>());
-    let row = 3 * size_of::<Row>() + 2 * ALLOC;
     let depth = crate::html_tree::HTML_DEPTH_MAX + 1;
-    let writer = depth * 3 * (size_of::<Container>() + size_of::<List>() + 2 * ALLOC);
-    text + n * (frames + span.max(cell).max(row)) + writer + 64 * ALLOC
+    Terms {
+        text: 3 * m + m + 3 * l + (m + l),
+        frames: 3 * size_of::<Frame>() + 3 * size_of::<u32>(),
+        span: 3 * (size_of::<Span>() + size_of::<Opening>()) + size_of::<usize>(),
+        touch: 2 * 3 * size_of::<(u32, usize, usize)>(),
+        render: 2 * 3 * size_of::<(usize, usize)>() + 2 * size_of::<usize>() + 2 * size_of::<(usize, usize)>(),
+        partners: 2 * 2 * (size_of::<(u32, usize)>() + 1),
+        cell: ALLOC + 3 * (2 * size_of::<String>() + size_of::<&str>()),
+        row: 3 * size_of::<Row>() + 2 * ALLOC,
+        writer: depth * 3 * (size_of::<Container>() + size_of::<List>() + 2 * ALLOC),
+        blocks: 64 * ALLOC,
+    }
 }
 
 /// `a` written as GFM, at most [`HTML_MD_MAX`] bytes.
@@ -124,9 +150,8 @@ fn run(c: &mut Conv) -> Result<(String, Vec<String>), Refused> {
     Ok((std::mem::take(&mut c.w.out), c.w.model.take().unwrap_or_default()))
 }
 
-/// What a conversion did, for the tests: the most walks under way at once,
-/// and the most the output, the held cells and the lines came to after a
-/// step.
+/// What a conversion did, for the tests: the walks begun, and the most the
+/// output, the held cells and the lines came to after a step.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Probe {
@@ -359,17 +384,8 @@ impl Emph {
     }
 }
 
-/// The most passes over a line's touching runs ([`Line::finish`]).
-const TOUCH_PASSES: usize = 64;
-
 /// Unwritten: a span's run not in the text.
 const NO: u32 = u32::MAX;
-
-#[cfg(test)]
-thread_local! {
-    /// The most passes that changed a line's touching runs (the tests').
-    pub(crate) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
 #[derive(Clone, Copy, Debug)]
 struct Span {
@@ -717,8 +733,8 @@ impl Line {
     }
 
     /// The most [`Line::code`] of `value` grows the text by: what waits, a
-    /// space and the span, or (joined) the two spans as one less the one
-    /// written.
+    /// space and the span, or (joined: nothing waits) the two spans as one
+    /// less the one written.
     fn code_need(&self, value: &str) -> usize {
         let cell = self.mode == Mode::Cell;
         if value.is_empty() {
@@ -727,7 +743,7 @@ impl Line {
         match self.joins() {
             Some(c) => {
                 let both = Shape::of(decoded(&self.text[c.value.0..c.value.1], cell).chain(value.chars()));
-                (both.written(cell) + 1).saturating_sub(c.end - c.start)
+                both.written(cell).saturating_sub(c.end - c.start)
             }
             None => self.pending() + 1 + Shape::of(value.chars()).written(cell),
         }
@@ -756,15 +772,14 @@ impl Line {
             }
             None => {
                 // After a code span with only emphasis runs since (closers
-                // written, openers waiting), a space after the closers: a
-                // run cut later would leave the two fences touching, one
-                // run.
+                // written, openers waiting: not joining, one of the two), a
+                // space after the closers: a run cut later would leave the
+                // two fences touching, one run.
                 if let Some(c) = self.last_code
                     && self.text[c.end..].bytes().all(|b| b == b'*')
                     && self.breaks == 0
                     && !self.space
                     && !self.opening.contains(&Opening::Link)
-                    && (c.end < self.text.len() || !self.opening.is_empty())
                 {
                     self.text.push(' ');
                     self.model(" ");
@@ -859,15 +874,18 @@ impl Line {
     }
 
     /// Touching runs, other than a strong's directly around an em: the
-    /// later span plain, a plain run taking no room. Whether one changed.
-    fn touching(&mut self) -> bool {
+    /// later span plain, a plain run taking no room. One pass left to
+    /// right: the spans nest (the walk's), none inside one of its kind
+    /// (merged), so after it no live runs touch but those (the tests', on
+    /// random lines of that shape).
+    fn touching(&mut self) {
         let partner = self.pairs();
         let mut runs: Vec<(u32, usize, usize)> = Vec::new();
         for (id, s) in self.spans.iter().enumerate().filter(|(_, s)| s.live()) {
             runs.extend([(s.open, s.len(), id), (s.close, s.len(), id)]);
         }
         runs.sort_unstable();
-        let (mut prev, mut changed): (Option<(usize, usize)>, bool) = (None, false);
+        let mut prev: Option<(usize, usize)> = None;
         for (at, len, id) in runs {
             let at = at as usize;
             if self.spans[id].plain {
@@ -885,7 +903,6 @@ impl Line {
             {
                 let later = p.max(id);
                 self.spans[later].plain = true;
-                changed = true;
                 if later == id {
                     prev = Some((at + len, p));
                     continue;
@@ -893,7 +910,6 @@ impl Line {
             }
             prev = Some((at + len, id));
         }
-        changed
     }
 
     /// The text without its plain spans' runs, and where each live span's
@@ -924,18 +940,7 @@ impl Line {
     /// The line ended: its spans decided (touching, then flanking), and
     /// its lines (split at its hard breaks) and model.
     fn finish(mut self) -> (String, Option<String>) {
-        // Each pass settles a cluster's runs left to right; one made plain
-        // at its closer may free its opener's neighbours for the next.
-        // Past [`TOUCH_PASSES`] every span is plain (fidelity, not safety).
-        let mut passes = 0;
-        while self.touching() {
-            passes += 1;
-            if passes == TOUCH_PASSES {
-                self.spans.iter_mut().for_each(|s| s.plain = true);
-            }
-        }
-        #[cfg(test)]
-        PASSES.with(|p| p.set(p.get().max(passes)));
+        self.touching();
         let partner = self.pairs();
         let (text, at) = self.render();
         let before = |p: usize| text[..p].chars().next_back().filter(|&c| c != BREAK);
@@ -944,12 +949,13 @@ impl Line {
         for (id, s) in self.spans.iter().enumerate().filter(|(_, s)| s.live()) {
             let (o, c) = at[id];
             let ok = match (s.kind, partner[id]) {
-                // A strong around an em: one run of three each side.
+                // A strong around an em: one run of three each side. (Its em,
+                // between the strong's runs, passes its own check whenever
+                // the strong passes this.)
                 (Emph::Strong, e) if e != usize::MAX => {
                     let (eo, ec) = at[e];
                     left(before(o), after(eo + 1)) && right(before(ec), after(c + 2))
                 }
-                (Emph::Em, s) if s != usize::MAX => continue,
                 _ => left(before(o), after(o + s.len())) && right(before(c), after(c + s.len())),
             };
             if !ok {
@@ -1125,6 +1131,7 @@ impl Writer {
         write(&mut self.out);
         debug_assert_eq!(self.out.len() - at, len, "a line's length");
         self.out.push('\n');
+        debug_assert!(self.out.len() + self.held <= HTML_MD_MAX, "the output past its bound");
         Ok(())
     }
 
@@ -1139,6 +1146,7 @@ impl Writer {
             self.room(prefix.len() + 1)?;
             self.out.push_str(prefix.trim_end_matches(' '));
             self.out.push('\n');
+            debug_assert!(self.out.len() + self.held <= HTML_MD_MAX, "the output past its bound");
         }
         self.prev_list = None;
         Ok(())
@@ -1207,8 +1215,6 @@ struct Table {
     /// Whether its first row has a `th`; that row's alignments.
     th: bool,
     aligns: Vec<&'static str>,
-    /// What the writer held before it.
-    held: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1247,8 +1253,6 @@ struct Conv<'a> {
     table: Option<Table>,
     #[cfg(test)]
     probe: Probe,
-    #[cfg(test)]
-    walking: usize,
 }
 
 impl<'a> Conv<'a> {
@@ -1265,8 +1269,6 @@ impl<'a> Conv<'a> {
             table: None,
             #[cfg(test)]
             probe: Probe::default(),
-            #[cfg(test)]
-            walking: 0,
         }
     }
 
@@ -1314,8 +1316,7 @@ impl<'a> Conv<'a> {
     fn walk(&mut self) -> Result<(), Long> {
         #[cfg(test)]
         {
-            self.walking += 1;
-            self.probe.walks = self.probe.walks.max(self.walking);
+            self.probe.walks += 1;
         }
         let a = self.a;
         let mut stack: Vec<Frame> = Vec::new();
@@ -1339,8 +1340,9 @@ impl<'a> Conv<'a> {
                 },
                 Frame::Exit(id, undo) => self.exit(id, undo)?,
                 Frame::Rows(id) => {
-                    debug_assert!(self.table.is_none(), "a table in a table's rows");
-                    self.table = Some(Table { held: self.w.held, ..Table::default() });
+                    // One table's rows at a time: none held before them.
+                    debug_assert!(self.table.is_none() && self.w.held == 0, "a table in a table's rows");
+                    self.table = Some(Table::default());
                     stack.push(Frame::TableEnd);
                     self.push_children(&mut stack, id, |c| Some(Frame::Part(c)));
                 }
@@ -1372,10 +1374,6 @@ impl<'a> Conv<'a> {
             }
             #[cfg(test)]
             self.observe();
-        }
-        #[cfg(test)]
-        {
-            self.walking -= 1;
         }
         Ok(())
     }
@@ -1728,21 +1726,17 @@ impl<'a> Conv<'a> {
             .map(str::to_string)
     }
 
-    /// A table: its captions, each a paragraph, then a pipe table of its
-    /// rows (its own, through `thead`, `tbody` and `tfoot`): frames, its
-    /// rows' under its captions'.
+    /// A table: its captions (its children: the builder puts a caption
+    /// nowhere else), each a paragraph, then a pipe table of its rows (its
+    /// own, through `thead`, `tbody` and `tfoot`): frames, its rows' under
+    /// its captions'.
     fn table(&self, id: u32, stack: &mut Vec<Frame>) {
         stack.push(Frame::Rows(id));
-        // Its captions, found last first, so the first is on top.
-        let mut parts: Vec<u32> = self.children(id).collect();
-        while let Some(n) = parts.pop() {
-            let Data::Element(e) = &self.a.nodes[n as usize].data else { continue };
-            match e.name.local {
-                local_name!("caption") => stack.push(Frame::Enter(n)),
-                local_name!("thead") | local_name!("tbody") | local_name!("tfoot") => parts.extend(self.children(n)),
-                _ => {}
-            }
-        }
+        let a = self.a;
+        self.push_children(stack, id, |c| match &a.nodes[c as usize].data {
+            Data::Element(e) if e.name.local == local_name!("caption") => Some(Frame::Enter(c)),
+            _ => None,
+        });
     }
 
     /// A cell's start: its content into a line of its own (blocks spaces,
@@ -1782,8 +1776,8 @@ impl<'a> Conv<'a> {
     /// first the header if it has a `th` (else an empty one), the first
     /// row's `align`s the delimiter row's.
     fn table_end(&mut self) -> Result<(), Long> {
-        let Some(Table { rows, th, mut aligns, held, .. }) = self.table.take() else { return Ok(()) };
-        self.w.held = held;
+        let Some(Table { rows, th, mut aligns, .. }) = self.table.take() else { return Ok(()) };
+        self.w.held = 0;
         let cols = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
         if cols == 0 {
             return Ok(());

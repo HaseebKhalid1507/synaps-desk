@@ -152,6 +152,10 @@ fn each_rule_as_written() {
         ("<p><b>a</b> <b>c</b> <i>d</i> <i>e</i></p>", "**a** **c** *d* *e*\n"),
         ("a<b><i>x</i></b>b", "a***x***b\n"),
         ("<b><i>x.</i></b>b", "x\\.b\n"),
+        // A plain span's runs take no room: the strong after the em's
+        // closer meets the one before it.
+        ("<b>x</b><i>z<b>y</b></i><b>w</b>", "**x**z**y**w\n"),
+        ("<i>a</i><p>b</p><p>c</p>", "*a*\n\nb\n\nc\n"),
         // A neighbour the parser might class either way counts as each: a
         // symbol as punctuation or not, a Unicode space as a space too.
         ("<p>a<b>€x</b></p>", "a€x\n"),
@@ -170,6 +174,7 @@ fn each_rule_as_written() {
         ("<code>a</code><b><code>b</code></b>", "` a ` **` b `**\n"),
         ("x<i><code>a</code></i><code>b</code>y", "x` a ` ` b `y\n"),
         ("<code>a<br>b</code>", "` a b `\n"),
+        ("<code>a|b</code><code>c</code>", "` a|bc `\n"),
         // Links and images.
         ("<a href=\"http://x/(y)\">t</a>", "[t](http\\:\\/\\/x\\/\\(y\\))\n"),
         ("<a href=\"a b\">t</a>", "[t](<a b>)\n"),
@@ -182,6 +187,7 @@ fn each_rule_as_written() {
         ("<a href=\"details open x\">t</a>", "[t](<details open x>)\n"),
         ("<a href=details>t</a>", "[t](details)\n"),
         ("<p><a href=x>a</a></p><p>b</p>", "[a](x)\n\nb\n"),
+        ("<a href=x>a</a><p>b</p><p>c</p>", "[a](x)\n\nb\n\nc\n"),
         ("<a href=\"a&#1;b\">t</a>", "t\n"),
         ("<a>t</a>", "t\n"),
         ("<a href=x>a<a href=y>b</a></a>", "[a](x)[b](y)\n"),
@@ -236,6 +242,8 @@ fn each_rule_as_written() {
             "|  |  |  |  |\n| :--- | :---: | ---: | --- |\n| a | b | c | d |\n",
         ),
         ("<table><tr><td>a</td></tr></table><p>b</p><p>c</p>", "|  |\n| --- |\n| a |\n\nb\n\nc\n"),
+        // A row's script (the builder's, in it): not a cell.
+        ("<table><tr><script>x</script><td>a</td></tr></table>", "|  |\n| --- |\n| a |\n"),
         ("<table><caption>c</caption><tr><td>x<br>y<p>z</p></td></tr></table>", "c\n\n|  |\n| --- |\n| x y z |\n"),
         (
             "<table><tr><td><code>a|b</code></td><td><code>a\\|b</code></td></tr></table>",
@@ -283,6 +291,8 @@ fn the_writer_is_bounded() {
     assert_eq!(convert(&parse(&deep)), Err(Refused::Long));
     let cells = format!("<table>{}</table>", "<tr><td>x</td></tr>".repeat(5_000));
     assert!(convert(&parse(&cells)).is_ok());
+    // A block's blank line counts: the output at the bound, then a block.
+    assert_eq!(convert(&parse(&format!("<p>{}</p><p>b</p>", "x".repeat(HTML_MD_MAX - 1)))), Err(Refused::Long));
 }
 
 // ── fuzz ───────────────────────────────────────────────────────────
@@ -515,7 +525,6 @@ fn what_is_read_back_is_what_was_meant() {
     ];
     let mut r = Rng(0xc0de);
     let mut bad = Vec::new();
-    PASSES.with(|p| p.set(0));
     for _ in 0..3000 {
         let html: String = (0..1 + r.next(60)).map(|_| WORDS[r.next(WORDS.len())]).collect();
         if let Err(e) = round_trip(&html) {
@@ -525,7 +534,6 @@ fn what_is_read_back_is_what_was_meant() {
             }
         }
     }
-    eprintln!("the most passes that changed a line: {}", PASSES.with(|p| p.get()));
     assert!(bad.is_empty(), "{}", bad.join("\n\n"));
 }
 
@@ -731,6 +739,8 @@ fn code_spans_are_admitted_whole() {
         cases.push((format!("<p><code>{}</code><code>{}</code>", ticks(1000), ticks(v - 1000 + n)), over));
         cases.push((format!("<p><b>a</b> <code>{}</code>", ticks(v - 2 + n)), over));
         cases.push((format!("<table><tr><td><code>{}</code>", pipes(p + n)), over));
+        // A `\|` in a cell: the value as text, `\\\|`, then each `x`.
+        cases.push((format!("<table><tr><td><code>\\|{}</code>", "x".repeat(m - 22 + n)), over));
     }
     // Far over: written whole, these would leave a line half again the
     // bound.
@@ -747,6 +757,88 @@ fn code_spans_are_admitted_whole() {
         }
         assert!(probe.most <= m + 4 * a.nodes.len(), "{name}: {} > {m}", probe.most);
     }
+}
+
+/// A line's emphasis as the walk writes it: spans that nest, none inside
+/// one of its kind (merged), and one of a kind opened where one closed
+/// merged with it. Text is `x`.
+fn nested_line(r: &mut Rng) -> Line {
+    let mut l = Line::new(Mode::Flow, false);
+    let (mut open, mut last): (Vec<Option<usize>>, Option<usize>) = (Vec::new(), None);
+    let close = |l: &mut Line, at: Option<usize>| {
+        let i = at?;
+        l.spans[i].close = l.text.len() as u32;
+        l.text.push_str(l.spans[i].kind.run());
+        Some(i)
+    };
+    for _ in 0..1 + r.next(16) {
+        match r.next(20) {
+            0..8 if open.len() < 5 => {
+                let kind = if r.next(2) == 0 { Emph::Em } else { Emph::Strong };
+                if open.iter().flatten().any(|&i| l.spans[i].kind == kind) {
+                    open.push(None);
+                } else if let Some(i) = last.filter(|&i| l.spans[i].kind == kind) {
+                    l.text.truncate(l.spans[i].close as usize);
+                    l.spans[i].close = NO;
+                    open.push(Some(i));
+                } else {
+                    l.spans.push(Span { kind, open: l.text.len() as u32, close: NO, plain: false, into: NO, model_close: 0 });
+                    l.text.push_str(kind.run());
+                    open.push(Some(l.spans.len() - 1));
+                }
+                last = None;
+            }
+            8..15 if !open.is_empty() => last = close(&mut l, open.pop().flatten()).or(last),
+            _ => {
+                l.text.push('x');
+                last = None;
+            }
+        }
+    }
+    while let Some(at) = open.pop() {
+        close(&mut l, at);
+    }
+    l
+}
+
+/// Touching runs, settled in one pass: on random lines as the walk writes
+/// them, no two live runs touch once the plain runs are cut, but a strong's
+/// directly around its em (DESIGN §7.2 *The converter*). A strong's partner
+/// is a live em.
+#[test]
+fn touching_runs_are_settled_in_one_pass() {
+    let mut r = Rng(0x70c4);
+    let mut settled = 0;
+    for _ in 0..20_000 {
+        let mut l = nested_line(&mut r);
+        let before = l.text.clone();
+        l.touching();
+        settled += l.spans.iter().filter(|s| s.plain).count();
+        let partner = l.pairs();
+        let (_, places) = l.render();
+        let mut runs: Vec<(usize, usize, usize)> = places
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| l.spans[*i].live())
+            .flat_map(|(i, &(o, c))| [(o, l.spans[i].len(), i), (c, l.spans[i].len(), i)])
+            .collect();
+        runs.sort_unstable();
+        for w in runs.windows(2) {
+            let ((a, n, i), (b, _, j)) = (w[0], w[1]);
+            assert!(a + n != b || i == j || partner[i] == j, "{before:?}: {:?}", l.spans);
+        }
+    }
+    assert!(settled > 1000, "{settled}");
+    let line = |text: &str, spans: &[(Emph, u32, u32)]| {
+        let mut l = Line::new(Mode::Flow, false);
+        l.text = text.into();
+        l.spans = spans.iter().map(|&(kind, open, close)| Span { kind, open, close, plain: false, into: NO, model_close: 0 }).collect();
+        l
+    };
+    let mut l = line("***x***", &[(Emph::Strong, 0, 5), (Emph::Em, 2, 4)]);
+    assert_eq!(l.pairs(), [1, 0]);
+    l.spans[1].plain = true;
+    assert_eq!(l.pairs(), [usize::MAX, usize::MAX]);
 }
 
 /// Text, links' ends and images are admitted as written (punctuation and
@@ -806,6 +898,7 @@ fn values_over_their_room_are_not_copied() {
         ("a pre's text", format!("<pre>{}</pre>", "x".repeat(m + 1)), 0),
         ("an href", format!("<a href=\"{}\">t</a>", "x".repeat(m + 1)), 0),
         ("an image's alt and src", format!("<img src=\"{0}\" alt=\"{0}\">", "x".repeat(m / 2 + 1)), 0),
+        ("an image's src", format!("<img src=\"{}\">", "x".repeat(m + 1)), 0),
         // Seven cells fit (fifteen are there), each held made to size; the
         // line each was written in, and its render, at most twice one.
         ("a table's cells", format!("<table><tr>{}", cell.repeat(15)), m + m / 4),
@@ -842,7 +935,7 @@ fn the_conversion_holds_within_its_reservation() {
         ("a long align", format!("<table><tr><td align=\"{}\">a</table>", "r".repeat(900_000))),
         ("a long class", format!("<pre><code class=\"{}\">x</code></pre>", "language-".repeat(90_000))),
         ("an href over", format!("<a href=\"{}\">t</a>", "x".repeat(HTML_MD_MAX))),
-        // A line of touching runs, settled over passes.
+        // A line of touching runs.
         ("touching clusters", format!("<p>{}", "<b>a<i>b</i></b><i><b>c</b></i>".repeat(n / 8))),
         // Code spans at the bound: fences, joined, pipes in a cell.
         ("a code span at the bound", format!("<p><code>{}</code>", "`".repeat((HTML_MD_MAX - 5) / 3))),
@@ -894,9 +987,25 @@ fn each_phase_fits_the_work_budget() {
     for (phase, b) in [("tree and conversion", one), ("assessment", two), ("parse", three)] {
         assert!(b <= budget, "{phase}: {b} > {budget}");
     }
-    // The reservation as derived (DESIGN §7.2 *Memory*, the converter's).
+    // The reservation as derived (DESIGN §7.2 *Memory*, the converter's),
+    // each term.
+    assert_eq!(terms(), TERMS);
     assert_eq!(reserve(), RESERVE);
 }
+
+/// [`terms`] on a 64-bit target (DESIGN §7.2).
+const TERMS: Terms = Terms {
+    text: 4_980_752,
+    frames: 108,
+    span: 116,
+    touch: 144,
+    render: 144,
+    partners: 68,
+    cell: 224,
+    row: 208,
+    writer: 55_728,
+    blocks: 2_048,
+};
 
 /// [`reserve`] on a 64-bit target (DESIGN §7.2).
 const RESERVE: usize = 11_068_208;
