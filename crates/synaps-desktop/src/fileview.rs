@@ -365,8 +365,41 @@ impl AppView {
     /// match there, that line selected. `false`: no such row, or no index
     /// of its session.
     pub(crate) fn open_text(&mut self, id: u64, own: bool, cx: &mut Context<Self>) -> bool {
-        let _ = (id, own, cx);
-        false
+        let Some(lineage) = self.files_session_of().and_then(|s| self.model.open_files.lineage(s)) else { return false };
+        let Some(row) = self.panes.cur.rows.iter().find(|r| r.id_is(id)) else { return false };
+        let Some((_, cut)) = row.head.as_ref() else { return false };
+        let text: Arc<str> = row.text.clone().into();
+        // Its first line left out (1-based), or find's current match's
+        // line past the head, selected.
+        let head = &text[..cut.at];
+        let past = self.find_marks(id, crate::find::Slot::Body).into_iter().find(|(r, current)| *current && r.end > cut.at);
+        let (line, sel) = match past.filter(|(r, _)| text.is_char_boundary(r.start.min(text.len()))) {
+            Some((r, _)) => {
+                let n = lines_to(&text[..r.start.min(text.len())]);
+                (n, Some((n, n)))
+            }
+            None => (lines_to(head) + u64::from(!cut.mid), None),
+        };
+        let items = self.model.lives[self.panes.cur.live].shown().items();
+        let item = items.iter().find(|i| i.id == id);
+        let at = item.and_then(|i| i.at.clone());
+        let raw: Arc<str> = match item.map(|i| i.kind) {
+            Some(synaps_client::transcript::ItemKind::User) => "your message".into(),
+            Some(synaps_client::transcript::ItemKind::Thinking) => "thinking".into(),
+            _ => "reply".into(),
+        };
+        let key = wirefiles::TextKey::of(id, &text);
+        if !self.model.open_files.wire.keep_text(&lineage, key, text, at) {
+            return false;
+        }
+        let label = shown(&raw);
+        let tab = FileTab { lineage, target: Target::Text(key), raw, mode: FileMode::Source, own, anchor: Some(line), sel };
+        if self.model.tabs.open_file(tab, &label) {
+            self.model.rail_gen += 1;
+            self.reconcile(None);
+        }
+        cx.notify();
+        true
     }
 
     /// A row's documents as chips (P2b, §5): name, size and kind, under
@@ -603,8 +636,12 @@ impl AppView {
     /// Every line of the file tab on screen selected, its first to its
     /// last. `false`: no file tab on screen, or no lines.
     pub(crate) fn file_select_all(&mut self) -> bool {
-        let _ = self;
-        false
+        let Some((tab, f)) = self.model.tabs.visible().and_then(|t| Some((t.id, t.file.clone()?))) else { return false };
+        let look = self.model.open_files.look(tab, &f, true);
+        let Some((first, last)) = self.file_text(&look, &f).and_then(|(_, _, layout)| layout.span()) else { return false };
+        let Some(t) = self.file_tab_mut(tab) else { return false };
+        t.sel = Some((first, last));
+        true
     }
 
     /// The view a look shows in `f`'s mode: its key, its text and its

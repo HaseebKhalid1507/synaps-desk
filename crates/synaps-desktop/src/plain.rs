@@ -43,20 +43,61 @@ pub(crate) fn cut(text: &str) -> Option<Cut> {
 
 /// [`cut`] at `bytes` and `lines` (at least one of each).
 pub(crate) fn cut_at(text: &str, bytes: usize, lines: usize) -> Option<Cut> {
-    let _ = (text, bytes, lines);
-    None
+    let len = text.len();
+    if len <= bytes && lines_in(text) <= lines {
+        return None;
+    }
+    // The line ends in reach: up to the byte cap (one there ends a head
+    // of whole lines exactly that long).
+    let b = text.as_bytes();
+    let reach = &b[..len.min(bytes + 1)];
+    let mut ends = reach.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i);
+    let (mut n, mut last) = (0, None);
+    let by_lines = loop {
+        let Some(i) = ends.next() else { break None };
+        n += 1;
+        last = Some(i);
+        if n == lines {
+            break Some(i);
+        }
+    };
+    // Its first `lines` lines; else as many whole lines as fill at least
+    // half the cap; else cut in a line, at a character.
+    let at = by_lines.or(last.filter(|&i| 2 * i >= bytes));
+    let cut = match at {
+        Some(at) => {
+            let after = &text[at + 1..];
+            if after.is_empty() {
+                return None;
+            }
+            Cut { at, mid: false, more: lines_in(after), rest: len - at }
+        }
+        None => {
+            let at = (0..=bytes).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+            Cut { at, mid: true, more: lines_in(&text[at..]).saturating_sub(1), rest: len - at }
+        }
+    };
+    Some(cut)
 }
 
 /// Lines in `s`, as [`str::lines`] counts them.
 fn lines_in(s: &str) -> usize {
-    let _ = s;
-    0
+    let ends = s.bytes().filter(|&c| c == b'\n').count();
+    ends + usize::from(!s.is_empty() && !s.ends_with('\n'))
 }
 
 /// What's left out of a row cut at `c`, as its last line says it.
 pub(crate) fn words(c: &Cut) -> String {
-    let _ = c;
-    String::new()
+    let lines = |n: usize| match n {
+        1 => "1 more line".to_string(),
+        n => format!("{} more lines", crate::wirefiles::grouped(n as u64)),
+    };
+    let size = crate::wirefiles::size(c.rest);
+    match (c.mid, c.more) {
+        (false, n) => format!("… {} ({size})", lines(n)),
+        (true, 0) => format!("… this line goes on ({size})"),
+        (true, n) => format!("… this line goes on, then {} ({size})", lines(n)),
+    }
 }
 
 #[cfg(test)]
