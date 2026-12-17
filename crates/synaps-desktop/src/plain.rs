@@ -86,6 +86,13 @@ fn lines_in(s: &str) -> usize {
     ends + usize::from(!s.is_empty() && !s.ends_with('\n'))
 }
 
+/// Find's current match in a row cut at `c`, if it's past the head (ends
+/// after it): the row's last line is where it is, and the tab opens at it.
+/// One ending where the head does is the head's.
+pub(crate) fn current_past<'a>(marks: &'a [(std::ops::Range<usize>, bool)], c: &Cut) -> Option<&'a std::ops::Range<usize>> {
+    marks.iter().find(|(r, current)| *current && r.end > c.at).map(|(r, _)| r)
+}
+
 /// What's left out of a row cut at `c`, as its last line says it.
 pub(crate) fn words(c: &Cut) -> String {
     let lines = |n: usize| match n {
@@ -106,6 +113,16 @@ mod tests {
 
     fn head(text: &str, bytes: usize, lines: usize) -> Option<(&str, bool, usize, usize)> {
         cut_at(text, bytes, lines).map(|c| (&text[..c.at], c.mid, c.more, c.rest))
+    }
+
+    #[test]
+    fn finds_current_match_past_the_head_is_its_last_lines() {
+        let c = Cut { at: 10, mid: false, more: 1, rest: 5 };
+        assert_eq!(current_past(&[], &c), None);
+        assert_eq!(current_past(&[(2..4, true), (12..14, false)], &c), None, "the current in the head; another past it");
+        assert_eq!(current_past(&[(6..10, true)], &c), None, "ending where the head does");
+        assert_eq!(current_past(&[(2..4, false), (8..11, true)], &c), Some(&(8..11)), "ending past it");
+        assert_eq!(current_past(&[(12..14, false), (16..18, true)], &c), Some(&(16..18)), "the current, not the first");
     }
 
     #[test]

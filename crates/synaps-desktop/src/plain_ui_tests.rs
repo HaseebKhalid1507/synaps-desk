@@ -181,6 +181,11 @@ fn a_reply_in_plain_rows_and_thinking_are_bounded_too(cx: &mut TestAppContext) {
         assert!(h.len() <= HEAD_BYTES && text.starts_with(&h), "row {id}");
     }
     assert!(bounds(cx, w, format!("plain-more {reply}")).is_some(), "the reply's line drawn");
+    // Each opens all of it, named for what it is (in the reusable tab).
+    for (id, raw) in [(think, "thinking"), (reply, "reply")] {
+        view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+        assert_eq!(files(cx, &view).iter().map(|t| (key(t).row, t.raw.to_string())).collect::<Vec<_>>(), [(id, raw.to_string())]);
+    }
 }
 
 /// Open in viewer: a file tab of the message's text, all of it, at the
@@ -194,7 +199,9 @@ fn open_in_viewer_shows_all_of_it_in_the_same_tab_however_often(cx: &mut TestApp
     let (w, view, _e) = window(cx, history(&text), tall());
     let id = row(cx, &view, ItemKind::User);
     let shown = head(cx, &view, id).expect("cut").lines().count() as u64;
+    let drawn = view.read_with(cx, |v, _| v.model.rail_gen);
     view.update(cx, |v, cx| assert!(v.open_text(id, false, cx), "opened"));
+    assert!(view.read_with(cx, |v, _| v.model.rail_gen) > drawn, "the rail drawn again");
     let tabs = files(cx, &view);
     assert_eq!(tabs.len(), 1);
     let (k, first) = (key(&tabs[0]), tabs[0].clone());
@@ -207,8 +214,8 @@ fn open_in_viewer_shows_all_of_it_in_the_same_tab_however_often(cx: &mut TestApp
         v.file_words(t.id, &t.file.expect("a file tab")).says
     });
     assert!(says.starts_with("message text"), "{says}");
-    // At the first line left out (its anchor spent).
-    assert!(bounds(cx, w, format!("file-line {}", shown + 1)).is_some() && bounds(cx, w, "file-line 1".into()).is_none());
+    // At the first line left out, at the top (its anchor spent).
+    assert!(bounds(cx, w, format!("file-line {}", shown + 1)).is_some() && bounds(cx, w, format!("file-line {shown}")).is_none());
     // Back to the session, the row's line clicked: the same tab.
     let session = view.read_with(cx, |v, _| v.model.tabs.iter().position(|t| t.file.is_none()).expect("the session's tab"));
     let back = |cx: &mut TestAppContext| {
@@ -252,35 +259,74 @@ fn open_in_viewer_shows_all_of_it_in_the_same_tab_however_often(cx: &mut TestApp
     assert_eq!(shown_text(cx, &view).1, fixed);
 }
 
-/// Find reads all of the row: a match far past the head counts, and,
-/// current, find scrolls to the row's line saying what's left out; Open in
-/// viewer opens at its line, selected.
+/// Find reads all of the row: a match far past the head counts. The
+/// current match in the head is the head's (find shows it there, the
+/// row's last line far off); the next, past the head, is the last line's
+/// (find scrolls to it); Open in viewer opens at its line, selected.
 #[gpui_kit::test]
 fn find_reads_all_of_it_and_a_match_past_the_head_opens_at_its_line(cx: &mut TestAppContext) {
-    let text = big(8 << 20);
+    // `needle` on line 4 (in the head), ending line 512 (the head's last,
+    // its end the head's), and on line 100,001 (far past it).
+    let text = big(8 << 20)
+        .replacen("00000003 lorem", "00000003 needle", 1)
+        .replacen("00000511 lorem ipsum dolor\n", "00000511 lorem ipsum needle\n", 1)
+        .replacen("00100000 lorem", "00100000 needle", 1);
     let (w, view, _e) = window(cx, said_thrice(&text), 2400.);
     let id = row(cx, &view, ItemKind::User);
     from_top(cx, w, &view);
-    // The find key; the query: a line far past the head (line 100,001).
     super::keys_tests::press(cx, w, crate::find_view::find_key(cfg!(target_os = "macos")));
     cx.update_window(w, |_, window, cx| {
         let i = view.read(cx).panes.cur.search.input.clone().expect("the bar's field");
         i.update(cx, |i, cx| i.select_all(window, cx));
     })
     .expect("the window");
-    VisualTestContext::from_window(w, cx).simulate_input("00100000 lorem");
+    VisualTestContext::from_window(w, cx).simulate_input("needle");
     cx.run_until_parked();
     settle(cx, w, 8);
-    let (total, current) = view.read_with(cx, |v, _| (v.panes.cur.search.hits.total, v.panes.cur.search.cur.map(|m| m.id)));
-    assert_eq!(total, 3, "in the prompt, the thinking and the reply");
-    assert_eq!(current, Some(id), "the prompt's first");
-    // Find showed the row's last line, where the match is.
-    let more = bounds(cx, w, format!("plain-more {id}")).expect("the row's last line");
-    let vb = view.read_with(cx, |v, _| v.panes.cur.list.viewport_bounds());
-    assert!(more.top() >= vb.top() && more.bottom() <= vb.bottom(), "{more:?} in {vb:?}");
+    let found = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| (v.panes.cur.search.hits.total, v.panes.cur.search.cur.map(|m| (m.id, m.start as usize))))
+    };
+    let shown = |cx: &mut TestAppContext| {
+        let more = bounds(cx, w, format!("plain-more {id}")).expect("the row's last line");
+        let vb = view.read_with(cx, |v, _| v.panes.cur.list.viewport_bounds());
+        more.top() >= vb.top() && more.bottom() <= vb.bottom()
+    };
+    let at = |n: &str| text.find(n).expect("the line");
+    assert_eq!(found(cx), (9, Some((id, at("needle")))), "thrice in each of the prompt, the thinking and the reply");
+    assert!(!shown(cx), "the head's match: shown there, not on the last line");
+    // Open in viewer now: at the first line left out, as without find.
+    let lines = head(cx, &view, id).expect("cut").lines().count() as u64;
+    // What's selected; the first line left out at the top.
+    let opened = |cx: &mut TestAppContext| {
+        view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+        settle(cx, w, 8);
+        let top = bounds(cx, w, format!("file-line {}", lines + 1)).is_some() && bounds(cx, w, format!("file-line {lines}")).is_none();
+        (files(cx, &view).iter().map(|t| t.sel).collect::<Vec<_>>(), top)
+    };
+    assert_eq!(opened(cx), (vec![None], true));
+    // Back; the next match.
+    let next = |cx: &mut TestAppContext| {
+        view.update(cx, |v, cx| {
+            let session = v.model.tabs.iter().position(|t| t.file.is_none()).expect("the session's tab");
+            v.focus_tab(session);
+            cx.notify();
+        });
+        settle(cx, w, 8);
+        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.find_step(false, window, cx))).expect("the window");
+        cx.run_until_parked();
+        settle(cx, w, 8);
+    };
+    // One ending where the head does: the head's, not past it.
+    next(cx);
+    assert_eq!(found(cx).1, Some((id, at("00000511 lorem ipsum needle") + 21)));
+    assert_eq!(opened(cx), (vec![None], true), "the head's match: not the tab's");
+    // The next: past the head.
+    next(cx);
+    assert_eq!(found(cx).1, Some((id, at("00100000 needle") + 9)));
+    assert!(shown(cx), "find showed the row's last line, where the match is");
     click(cx, w, &format!("plain-open {id}"));
     let tabs = files(cx, &view);
-    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs.len(), 1, "the same tab");
     assert_eq!(tabs[0].sel, Some((100_001, 100_001)), "its line selected");
     assert!(bounds(cx, w, "file-line 100001".into()).is_some(), "and shown");
 }
@@ -295,11 +341,84 @@ fn the_tabs_select_all_and_copy_take_all_of_it(cx: &mut TestAppContext) {
     cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
     cx.run_until_parked();
     let mac = cfg!(target_os = "macos");
+    let sel = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| t.file.as_ref()?.sel));
+    // Not with Alt or Shift too.
+    for keys in [["cmd-alt-a", "ctrl-alt-a"], ["cmd-shift-a", "ctrl-shift-a"]] {
+        VisualTestContext::from_window(w, cx).simulate_keystrokes(keys[usize::from(!mac)]);
+        assert_eq!(sel(cx), None, "{keys:?}");
+    }
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
+    cx.run_until_parked();
     VisualTestContext::from_window(w, cx).simulate_keystrokes(if mac { "cmd-a" } else { "ctrl-a" });
-    let sel = view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| t.file.as_ref()?.sel));
-    assert_eq!(sel, Some((1, text.lines().count() as u64)));
+    assert_eq!(sel(cx), Some((1, text.lines().count() as u64)));
     VisualTestContext::from_window(w, cx).simulate_keystrokes(if mac { "cmd-c" } else { "ctrl-c" });
     let copied = cx.read_from_clipboard().and_then(|c| c.text()).expect("copied");
     assert_eq!(copied.len() + 1, text.len());
     assert!(copied + "\n" == text, "all of it, its lines");
+}
+
+/// A tab left keeps its rows' heads, counted ([`crate::app::TabCache::bytes`]):
+/// its text twice (the item's, the row's) and its head, at least; a few
+/// times its text (the history's journal and the rest), at most.
+#[gpui_kit::test]
+fn a_tab_left_counts_its_rows_heads(cx: &mut TestAppContext) {
+    let text = big(2 << 20);
+    let (w, view, _e) = window(cx, history(&text), tall());
+    let id = row(cx, &view, ItemKind::User);
+    let head = head(cx, &view, id).expect("cut").len();
+    // The row's head counted, as such.
+    let row = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panes.cur.rows.iter().find(|r| r.id == id).map(|r| r.bytes()));
+    let with = row(cx).expect("the row");
+    let kept = view.update(cx, |v, _| v.panes.cur.rows.iter_mut().find(|r| r.id == id).expect("the row").head.take());
+    assert_eq!(with - row(cx).expect("the row"), head);
+    view.update(cx, |v, _| v.panes.cur.rows.iter_mut().find(|r| r.id == id).expect("the row").head = kept);
+    let client = view.update(cx, |v, cx| {
+        let c = v.client.take();
+        v.open_tab(crate::app::Open::Attach { session_id: crate::demo::SID.into(), fallback: None, open: false }, crate::tabs::Place::New);
+        cx.notify();
+        c
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    view.update(cx, |v, _| v.client = client);
+    let (has, bytes) = view.read_with(cx, |v, _| (v.tab_cache.contains(&IMAGES.to_string()), v.tab_cache.bytes()));
+    assert!(has, "the tab left, cached");
+    assert!(bytes >= 2 * text.len() + head, "{bytes} for {} and its head {head}", text.len());
+    assert!(bytes < 8 * text.len(), "{bytes} for {}", text.len());
+}
+
+/// A row's bytes ([`crate::app::RowCache::bytes`]) are its parts, summed:
+/// its strings (its head too), its card's, each image's slot and name. On
+/// the images demo: calls with cards and results, images with names.
+#[gpui_kit::test]
+fn a_rows_bytes_are_its_parts(cx: &mut TestAppContext) {
+    let (_w, view, _e) = open(cx, IMAGES, 1200.);
+    let (sums, cards, images) = view.read_with(cx, |v, _| {
+        let (mut cards, mut images) = (0, 0);
+        let sums: Vec<(usize, usize)> = v
+            .panes
+            .cur
+            .rows
+            .iter()
+            .map(|r| {
+                let card = r.card.bytes();
+                let slots: usize = r.images.as_deref().map_or(0, |v| v.iter().map(|s| std::mem::size_of_val(s) + s.name.len()).sum());
+                cards += usize::from(card > 2 && r.result.len() > 2);
+                images += usize::from(r.images.as_deref().is_some_and(|v| v.iter().any(|s| s.name.len() > 2)));
+                let parts = std::mem::size_of::<crate::app::RowCache>()
+                    + r.text.len()
+                    + r.head.as_ref().map_or(0, |h| h.0.len())
+                    + r.arg.len()
+                    + r.result.len()
+                    + card
+                    + slots;
+                (r.bytes(), parts)
+            })
+            .collect();
+        (sums, cards, images)
+    });
+    assert!(cards > 0 && images > 0, "{cards} rows with a card and a result, {images} with named images");
+    for (k, (bytes, parts)) in sums.iter().enumerate() {
+        assert_eq!(bytes, parts, "row {k}");
+    }
 }

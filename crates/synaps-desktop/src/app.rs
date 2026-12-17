@@ -79,6 +79,18 @@ pub(crate) struct RowCache {
 }
 
 impl RowCache {
+    /// What it keeps, roughly (bytes): its strings (its head too), its
+    /// card's; a row's images' sources are its item's (counted there).
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<RowCache>()
+            + self.text.len()
+            + self.head.as_ref().map_or(0, |h| h.0.len())
+            + self.arg.len()
+            + self.result.len()
+            + self.card.bytes()
+            + self.images.as_deref().map_or(0, |v| v.iter().map(|s| std::mem::size_of_val(s) + s.name.len()).sum())
+    }
+
     /// Its item is item `id`.
     pub(crate) fn id_is(&self, id: u64) -> bool {
         self.id == id
@@ -252,19 +264,9 @@ impl TabCache {
                 + i.kept_bytes()
                 + i.images.as_deref().map_or(0, |v| v.iter().map(synaps_client::transcript::ImageBlock::bytes).sum())
         };
-        // A row's images' sources are its item's (counted there).
-        let row = |r: &RowCache| {
-            std::mem::size_of::<RowCache>()
-                + r.text.len()
-                + r.head.as_ref().map_or(0, |h| h.0.len())
-                + r.arg.len()
-                + r.result.len()
-                + r.card.bytes()
-                + r.images.as_deref().map_or(0, |v| v.iter().map(|s| std::mem::size_of_val(s) + s.name.len()).sum())
-        };
         self.transcript.items().iter().map(item).sum::<usize>()
             + self.transcript.len() * ITEM_OVERHEAD
-            + self.rows.iter().map(row).sum::<usize>()
+            + self.rows.iter().map(RowCache::bytes).sum::<usize>()
             + self.disp.len() * (std::mem::size_of::<Disp>() + 32)
             + self.stats.files.bytes()
             + self.stats.subagents.bytes()

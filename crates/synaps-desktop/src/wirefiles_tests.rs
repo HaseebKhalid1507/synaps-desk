@@ -2262,6 +2262,8 @@ fn a_message_text_is_kept_once_shared_and_charged() {
     assert_eq!(key, TextKey::of(7, "one\ntwo\n"), "its text's, not its string's");
     assert_ne!(key, TextKey::of(7, "one\ntwO\n"), "another text");
     assert_ne!(key, TextKey::of(8, "one\ntwo\n"), "another row");
+    // Another payload admitted, not yet held: its reservation stays its own.
+    assert_eq!(wire.store.admit(10, Prov::ReadResult), Admission::Keep);
     let before = wire.store.used();
     assert!(wire.keep_text(&l, key, text.clone(), Some("2026-12-12T14:00:00Z".into())));
     assert_eq!(wire.store.used(), before + 8);
@@ -2296,6 +2298,13 @@ fn a_message_text_is_kept_whole_whatever_its_length_and_one_with_no_room_is_said
     let Content::Kept(id) = v.content else { panic!("{:?}", v.content) };
     assert!(Arc::ptr_eq(&wire.store.get(id).unwrap()[0], &long), "shared");
     assert_eq!(wire.store.used(), 33, "charged whole");
+    // Let go of by the ledger (room made for another): gone; kept again
+    // once opened again.
+    assert!(wire.store.admit_shared(90));
+    assert_eq!(wire.text_version(&l, &key).map(|v| v.content), Some(Content::Gone));
+    wire.store.settle();
+    assert!(wire.keep_text(&l, key, long.clone(), None));
+    assert!(matches!(wire.text_version(&l, &key).map(|v| v.content), Some(Content::Kept(_))));
     // No room beside what's on screen: not kept, said; asked again (and
     // kept) once there's room.
     let mut wire = Wire { store: SourceStore::with_caps(100, 50, 20), ..Wire::default() };
