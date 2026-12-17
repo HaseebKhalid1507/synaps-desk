@@ -555,14 +555,15 @@ impl Layout {
     }
 
     /// At most what [`Layout::whole_parted`] of a `len`-byte text holds:
-    /// [`Layout::estimate`], and for each line parted (longer than
-    /// [`LINE_DRAW_MAX`] bytes) its entry and bounds: two, and one a part
-    /// after its first (a part is at least [`LINE_DRAW_MAX`] chars, less a
-    /// cluster's [`crate::plain::GRAPHEME_BACK`] bytes and a char).
+    /// [`Layout::estimate`], and a 32nd of it for its parted lines. Each is
+    /// more than [`LINE_DRAW_MAX`] bytes, its entry (48 bytes) and its first
+    /// and last bounds (8): 56 per 2,001 bytes at most; a part after its
+    /// first is at least [`LINE_DRAW_MAX`] chars less a cluster's
+    /// [`crate::plain::GRAPHEME_BACK`] bytes and a char, a bound (4): 4 per
+    /// 1,868. 0.0301 a byte, under 1/32 (0.0313); the most parted lines
+    /// come within 5% of it (`a_parted_layout_holds_at_most_its_estimate`).
     pub(crate) fn estimate_parted(len: usize) -> usize {
-        let longs = len / (LINE_DRAW_MAX + 1);
-        let parts = len / (LINE_DRAW_MAX - crate::plain::GRAPHEME_BACK - 4);
-        Layout::estimate(len) + longs * std::mem::size_of::<Long>() + (parts + 2 * longs) * 4
+        Layout::estimate(len) + len / 32
     }
 }
 

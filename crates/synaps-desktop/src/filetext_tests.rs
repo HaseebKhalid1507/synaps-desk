@@ -197,9 +197,11 @@ fn a_part_never_splits_a_grapheme() {
     assert!(parts.iter().all(|p| p.chars().count() <= LINE_DRAW_MAX));
 }
 
-/// What a parted layout holds is never above its estimate: the most
-/// parted lines (each just over the cap), the most parts (one line, the
-/// shortest parts: clusters cut back), wide chars.
+/// What a parted layout holds is never above its estimate, its parts'
+/// share (what it holds past a file's layout of the text) never above
+/// the estimate's: the most parted lines (each just over the cap: within
+/// 5% of it), the most parts (one line, the shortest parts: clusters cut
+/// back), wide chars.
 #[test]
 fn a_parted_layout_holds_at_most_its_estimate() {
     let just_over = format!("{}\n", "x".repeat(LINE_DRAW_MAX + 1)).repeat(400);
@@ -210,7 +212,14 @@ fn a_parted_layout_holds_at_most_its_estimate() {
         let l = Layout::whole_parted(t);
         assert!(l.parted(), "{name}");
         assert!(Layout::estimate_parted(t.len()) >= l.bytes(), "{name}: {} < {}", Layout::estimate_parted(t.len()), l.bytes());
+        let (held, room) = (l.bytes() - Layout::whole(t).bytes(), Layout::estimate_parted(t.len()) - Layout::estimate(t.len()));
+        assert!(held <= room, "{name}: its parts {held} > {room}");
+        if name == "just over" {
+            assert!(room <= held + held / 20, "{name}: {room} for {held}");
+        }
         let rows = l.rows();
+        // Its bounds counted: 4 bytes a part at least.
+        assert!(held >= 4 * (rows - t.matches('\n').count()), "{name}: {held} for {rows} rows");
         assert_eq!(
             (0..rows)
                 .filter_map(|ix| match l.row(t, ix) {
