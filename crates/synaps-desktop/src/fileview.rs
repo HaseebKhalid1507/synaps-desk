@@ -372,9 +372,10 @@ impl AppView {
         // Its first line left out (1-based), or find's current match's
         // line past the head, selected.
         let head = &text[..cut.at];
-        let past = self.find_marks(id, crate::find::Slot::Body).into_iter().find(|(r, current)| *current && r.end > cut.at);
-        let (line, sel) = match past.filter(|(r, _)| text.is_char_boundary(r.start.min(text.len()))) {
-            Some((r, _)) => {
+        let marks = self.find_marks(id, crate::find::Slot::Body);
+        let past = crate::plain::current_past(&marks, cut).filter(|r| text.is_char_boundary(r.start.min(text.len())));
+        let (line, sel) = match past {
+            Some(r) => {
                 let n = lines_to(&text[..r.start.min(text.len())]);
                 (n, Some((n, n)))
             }

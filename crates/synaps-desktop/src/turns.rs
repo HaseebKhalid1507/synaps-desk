@@ -2268,7 +2268,7 @@ impl AppView {
             return self.find_lit(id, crate::find::Slot::Body, row.text.clone(), p);
         };
         let marks = self.find_marks(id, crate::find::Slot::Body);
-        let past = marks.iter().any(|(r, current)| *current && r.end > cut.at);
+        let past = crate::plain::current_past(&marks, cut).is_some();
         let spot = &self.panes.cur.search.spot;
         let head = crate::find_view::lit_at(head.clone(), &marks, p, Some(spot));
         let mut words = crate::plain::words(cut);
