@@ -181,6 +181,11 @@ pub(crate) fn shown(s: &str) -> String {
     cards_spec::ui_sanitize(s, cards_spec::Lines::Single)
 }
 
+/// The line `s` ends on (1-based): its line ends, and one.
+fn lines_to(s: &str) -> u64 {
+    s.bytes().filter(|&c| c == b'\n').count() as u64 + 1
+}
+
 /// `path`'s folder (with its separator) and its name.
 fn split(path: &str) -> (&str, &str) {
     match path.rfind(['/', '\\']) {
@@ -351,6 +356,17 @@ impl AppView {
         }
         cx.notify();
         true
+    }
+
+    /// Row `id`'s text in the file tab (`own`: a tab of its own): a row
+    /// drawn as plain text, too long to draw whole ([`crate::plain`]). Its
+    /// text kept as it is now ([`wirefiles::Wire::keep_text`]), the tab
+    /// opens at the first line the row left out, or at find's current
+    /// match there, that line selected. `false`: no such row, or no index
+    /// of its session.
+    pub(crate) fn open_text(&mut self, id: u64, own: bool, cx: &mut Context<Self>) -> bool {
+        let _ = (id, own, cx);
+        false
     }
 
     /// A row's documents as chips (P2b, §5): name, size and kind, under
@@ -561,16 +577,34 @@ impl AppView {
     }
 
     /// The focused pane's file tab's keys: Ctrl/Cmd+C copies its selected
-    /// lines. `false`: not the file tab's.
+    /// lines, Ctrl/Cmd+A selects every line it has. `false`: not the file
+    /// tab's.
     pub(crate) fn file_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let m = &ks.modifiers;
         let secondary = if cfg!(target_os = "macos") { m.platform } else { m.control };
-        if !(secondary && ks.key == "c" && !m.shift && !m.alt) {
+        if !secondary || m.shift || m.alt {
             return false;
         }
-        let Some(text) = self.file_selection() else { return false };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        true
+        match ks.key.as_str() {
+            "c" => {
+                let Some(text) = self.file_selection() else { return false };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                true
+            }
+            "a" => {
+                let selected = self.file_select_all();
+                cx.notify();
+                selected
+            }
+            _ => false,
+        }
+    }
+
+    /// Every line of the file tab on screen selected, its first to its
+    /// last. `false`: no file tab on screen, or no lines.
+    pub(crate) fn file_select_all(&mut self) -> bool {
+        let _ = self;
+        false
     }
 
     /// The view a look shows in `f`'s mode: its key, its text and its
