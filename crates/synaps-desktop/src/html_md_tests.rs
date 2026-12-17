@@ -291,8 +291,11 @@ fn the_writer_is_bounded() {
     assert_eq!(convert(&parse(&deep)), Err(Refused::Long));
     let cells = format!("<table>{}</table>", "<tr><td>x</td></tr>".repeat(5_000));
     assert!(convert(&parse(&cells)).is_ok());
-    // A block's blank line counts: the output at the bound, then a block.
-    assert_eq!(convert(&parse(&format!("<p>{}</p><p>b</p>", "x".repeat(HTML_MD_MAX - 1)))), Err(Refused::Long));
+    // A block's blank line counts: the output at the bound, then a block
+    // (a paragraph's text refused first; a rule's blank line itself).
+    for next in ["<p>b</p>", "<hr>"] {
+        assert_eq!(convert(&parse(&format!("<p>{}</p>{next}", "x".repeat(HTML_MD_MAX - 1)))), Err(Refused::Long), "{next}");
+    }
 }
 
 // ── fuzz ───────────────────────────────────────────────────────────
