@@ -365,6 +365,12 @@ const TOUCH_PASSES: usize = 64;
 /// Unwritten: a span's run not in the text.
 const NO: u32 = u32::MAX;
 
+#[cfg(test)]
+thread_local! {
+    /// The most passes that changed a line's touching runs (the tests').
+    pub(crate) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Span {
     kind: Emph,
@@ -928,6 +934,8 @@ impl Line {
                 self.spans.iter_mut().for_each(|s| s.plain = true);
             }
         }
+        #[cfg(test)]
+        PASSES.with(|p| p.set(p.get().max(passes)));
         let partner = self.pairs();
         let (text, at) = self.render();
         let before = |p: usize| text[..p].chars().next_back().filter(|&c| c != BREAK);

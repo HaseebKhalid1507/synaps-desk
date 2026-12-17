@@ -242,6 +242,9 @@ fn each_rule_as_written() {
             "|  |  |\n| --- | --- |\n| ` a\\|b ` | a\\\\\\|b |\n",
         ),
         ("<table></table>", ""),
+        // Joined in a cell: the span before read back from its bytes.
+        ("<table><tr><td><code>a|b</code><code>c</code></table>", "|  |\n| --- |\n| ` a\\|bc ` |\n"),
+        ("<table><tr><td><code>a\\</code><code>|b</code></table>", "|  |\n| --- |\n| a\\\\\\|b |\n"),
         // Dropped; transparent; D13's.
         ("<script>x</script><style>y</style><p>z<!-- c --></p>", "z\n"),
         ("<p>a<svg><text>b</text></svg>c<math><mi>d</mi></math></p>", "ac\n"),
@@ -512,6 +515,7 @@ fn what_is_read_back_is_what_was_meant() {
     ];
     let mut r = Rng(0xc0de);
     let mut bad = Vec::new();
+    PASSES.with(|p| p.set(0));
     for _ in 0..3000 {
         let html: String = (0..1 + r.next(60)).map(|_| WORDS[r.next(WORDS.len())]).collect();
         if let Err(e) = round_trip(&html) {
@@ -521,6 +525,7 @@ fn what_is_read_back_is_what_was_meant() {
             }
         }
     }
+    eprintln!("the most passes that changed a line: {}", PASSES.with(|p| p.get()));
     assert!(bad.is_empty(), "{}", bad.join("\n\n"));
 }
 
@@ -740,6 +745,48 @@ fn code_spans_are_admitted_whole() {
         if let Ok(out) = &out {
             assert_eq!(out.len(), m, "{name}");
         }
+        assert!(probe.most <= m + 4 * a.nodes.len(), "{name}: {} > {m}", probe.most);
+    }
+}
+
+/// Text, links' ends and images are admitted as written (punctuation and
+/// destinations escaped, `<…>` included, a textless link's destination as
+/// its text): at the bound written, one byte over refused; far over,
+/// refused with the lines within the bound.
+#[test]
+fn text_links_and_images_are_admitted_as_written() {
+    let m = HTML_MD_MAX;
+    let x = |k: usize| "x".repeat(k);
+    let dots = |k: usize| ".".repeat(k);
+    let mut cases: Vec<(String, Option<usize>)> = Vec::new();
+    for n in [0, 1] {
+        let fits = |len: usize| (n == 0).then_some(len);
+        // `[t](` h `)`, a newline.
+        cases.push((format!("<a href=\"{}\">t</a>", x(m - 6 + n)), fits(m)));
+        // `[t](<y ` k `>)`.
+        cases.push((format!("<a href=\"y {}\">t</a>", x(m - 10 + n)), fits(m)));
+        // `[` h `](` h `)`.
+        cases.push((format!("<a href=\"{}\"></a>", x((m - 5) / 2 + n)), fits(m - 1)));
+        // `![a](` h `)`; no source, the alt as text.
+        cases.push((format!("<img src=\"{}\" alt=a>", x(m - 7 + n)), fits(m)));
+        cases.push((format!("<img alt=\"{}\">", x(m - 1 + n)), fits(m)));
+        // `\.` a dot.
+        cases.push((format!("<p>{}", dots((m - 1) / 2 + n)), fits(m - 1)));
+    }
+    for far in [
+        format!("<p>{}", x(m * 3 / 2)),
+        format!("<p>{}", dots(m * 3 / 4)),
+        format!("<a href=\"{}\"></a>", dots(m * 3 / 4)),
+        format!("<img alt=\"{}\">", dots(m * 3 / 4)),
+    ] {
+        cases.push((far, None));
+    }
+    for (html, len) in &cases {
+        let a = parse(html);
+        let (out, probe) = probe(&a);
+        let name = &html[..html.len().min(30)];
+        assert_eq!(out.as_ref().map(String::len).ok(), *len, "{name}");
+        assert!(len.is_some() || out == Err(Refused::Long), "{name}");
         assert!(probe.most <= m + 4 * a.nodes.len(), "{name}: {} > {m}", probe.most);
     }
 }
