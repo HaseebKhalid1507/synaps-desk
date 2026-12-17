@@ -1255,3 +1255,32 @@ fn the_open_fits_720_px(cx: &mut TestAppContext) {
 fn the_open_fits_720_px_at_the_largest_text(cx: &mut TestAppContext) {
     the_open_fits(cx, 720., *crate::theme::TEXT_STEPS.last().unwrap());
 }
+
+/// An open asked for is its document's: the reused tab (a left click's)
+/// showing another file drops it, so does a newer version of its own, and
+/// going back doesn't bring it back. Nothing is opened.
+#[gpui_kit::test]
+fn an_open_asked_for_stays_with_its_document(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let root = copies("asked");
+    view.update(cx, |v, _| v.file_views.opener.root = Some(root.clone()));
+    let page = wrote(cx, &view, "docs/page.html", "h1", "<p>one</p>\n");
+    let other = wrote(cx, &view, "docs/other.html", "h2", "<p>two</p>\n");
+    let tab = show(cx, w, &view, &page, false);
+    done(cx, w, &view);
+    click(cx, w, "file-open Open in browser…");
+    assert!(has(cx, w, "file-open-confirm".into()), "asked");
+    assert_eq!(show(cx, w, &view, &other, false), tab, "the left click's tab, reused");
+    done(cx, w, &view);
+    assert!(!has(cx, w, "file-open-confirm".into()), "not carried to another file");
+    show(cx, w, &view, &page, false);
+    done(cx, w, &view);
+    assert!(!has(cx, w, "file-open-confirm".into()), "dropped, not kept for its return");
+    click(cx, w, "file-open Open in browser…");
+    assert!(has(cx, w, "file-open-confirm".into()), "asked again");
+    wrote(cx, &view, "docs/page.html", "h3", "<p>three</p>\n");
+    done(cx, w, &view);
+    assert!(!has(cx, w, "file-open-confirm".into()), "a newer version: dropped");
+    assert!(view.read_with(cx, |v, _| v.file_views.opener.launched.is_empty()), "nothing opened");
+    let _ = std::fs::remove_dir_all(&root);
+}
