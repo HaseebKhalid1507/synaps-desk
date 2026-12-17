@@ -34,10 +34,9 @@ use crate::work::Guard;
 pub(crate) const EXTENSIONS: [&str; 2] = ["html", "htm"];
 
 /// Whether `path` names an HTML file (by its extension).
-pub(crate) fn html(_path: &str) -> bool {
-    // Red: no HTML file is Rendered yet.
-    let _ = EXTENSIONS;
-    false
+pub(crate) fn html(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXTENSIONS.iter().any(|m| ext.eq_ignore_ascii_case(m)))
 }
 
 /// The first phase's reservation for a `len`-byte file (≤ [`RENDER_MAX`]):
@@ -88,9 +87,25 @@ impl Convert {
     /// its reservation; the tree dropped, then the reservation exchanged
     /// for what's kept, or dropped with it.
     pub(crate) fn run(self) -> Converted {
-        // Red: not written yet.
-        let _ = (self.text, self.lines, self.guard);
-        Converted::Refused(Refused::Long)
+        let Convert { text, lines, mut guard } = self;
+        let written = {
+            let doc = lines.map(|l| filemd::document(&text, Some(&l)));
+            let arena = html_tree::parse(doc.as_deref().unwrap_or(&text));
+            html_md::convert(&arena)
+        };
+        drop(text);
+        match written {
+            Ok(md) => {
+                let md: Arc<str> = md.into();
+                let less = guard.exchange(kept(md.len()));
+                debug_assert!(less, "less always fits");
+                Converted::Markdown { text: md, guard }
+            }
+            Err(r) => {
+                drop(guard);
+                Converted::Refused(r)
+            }
+        }
     }
 }
 

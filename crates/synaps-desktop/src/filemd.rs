@@ -31,6 +31,13 @@
 //!   [`crate::viewcache::ViewCache::render`]) and let go for room
 //!   (Rendered → Source, the tab says so), with its version, or with the
 //!   tab.
+//! - **An HTML file** ([`filehtml`]) takes the same path after a first
+//!   phase of its own: its tree, written as Markdown, which is then
+//!   assessed, planned and parsed as a Markdown file's text is.
+//! - **Each reservation is a guard** ([`Guard`]) the job's memory owns:
+//!   it goes off the UI thread with the phase's input, comes back with
+//!   what the phase made, and is given back after what it covers is
+//!   dropped, not when the tab stops wanting it.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -42,6 +49,7 @@ use gpui_kit::*;
 use synaps_client::transcript::reads::ReadLines;
 
 use crate::app::{AppView, mono};
+use crate::filehtml::{self, Converted};
 use crate::md_prepass::{self, RENDER_MAX};
 use crate::md_tree;
 use crate::render_policy::{self, Why};
@@ -49,6 +57,7 @@ use crate::tabs::{FileMode, FileTab};
 use crate::theme::{Metrics, Palette};
 use crate::viewcache::ViewKey;
 use crate::wirefiles::{self, Completeness, Content, SourceId, Version};
+use crate::work::Guard;
 
 /// The extensions of a Markdown file.
 pub(crate) const EXTENSIONS: [&str; 6] = ["md", "markdown", "mdown", "mkd", "mkdn", "mdwn"];
@@ -62,21 +71,16 @@ pub(crate) fn markdown(path: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXTENSIONS.iter().any(|m| ext.eq_ignore_ascii_case(m)))
 }
 
-/// Red: whether `path` names a file that may be Rendered (Markdown only).
+/// Whether `path` names a file that may be Rendered: Markdown or HTML.
 pub(crate) fn rendered(path: &str) -> bool {
-    markdown(path)
+    markdown(path) || filehtml::html(path)
 }
 
-/// Red: what a phase off the UI thread made, and its reservation.
-pub(crate) struct Landed<T> {
-    pub(crate) made: T,
-    pub(crate) guard: crate::work::Guard,
-}
-
-/// The mode a file tab of `path` opens in: a Markdown file's the one last
-/// chosen for one (`chosen`), else Rendered; any other's Source.
+/// The mode a file tab of `path` opens in: a Markdown or HTML file's the
+/// one last chosen for its type (`chosen`), else Rendered; any other's
+/// Source.
 pub(crate) fn mode_for(path: &str, chosen: Option<FileMode>) -> FileMode {
-    if markdown(path) { chosen.unwrap_or(FileMode::Rendered) } else { FileMode::Source }
+    if rendered(path) { chosen.unwrap_or(FileMode::Rendered) } else { FileMode::Source }
 }
 
 /// Why a Markdown file chosen Rendered shows its Source.
@@ -90,8 +94,7 @@ pub(crate) enum NotRendered {
     Large,
     /// Its plan's: over a cap of the render policy, or safe mode.
     Policy(Why),
-    /// Red: an HTML file's tree or conversion.
-    #[allow(dead_code)]
+    /// An HTML file's tree or conversion: over a cap of its own.
     Html(crate::html_md::Refused),
     /// No room for its view, or for its job.
     NoRoom,
@@ -105,7 +108,7 @@ impl NotRendered {
             NotRendered::Excerpt => "not rendered: an excerpt of the file; showing the source".into(),
             NotRendered::Large => format!("not rendered: over {}; showing the source", wirefiles::size(RENDER_MAX)),
             NotRendered::Policy(why) => why.words().unwrap_or_default().into(),
-            NotRendered::Html(r) => crate::filehtml::words(r),
+            NotRendered::Html(r) => filehtml::words(r),
             NotRendered::NoRoom => "not rendered: no room for it with the other open files; showing the source".into(),
         }
     }
@@ -321,12 +324,14 @@ impl TabMd {
     }
 }
 
-/// Where a tab's job is: its assessment or its plan off the UI thread (a
+/// Where a tab's job is: an HTML file's tree and conversion, its
+/// assessment or its plan off the UI thread (a
 /// landing gives its turn back if the tab no longer waits), planned (its
 /// view to be made in a frame), its view's parse, or that view let go while
 /// the kit may still be parsing it ([`Draining`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    Convert,
     Assess,
     Plan,
     Planned,
@@ -346,11 +351,20 @@ struct Draining {
     pinned: usize,
 }
 
-/// A tab's job running, and its scratch.
+/// A tab's job running, and its reservation while the UI thread holds
+/// what it covers (from its plan's landing until its view's parse lands);
+/// none while a phase off the UI thread owns it ([`Landed`]).
 struct Running {
     tab: u64,
     phase: Phase,
-    budget: crate::work::Job,
+    budget: Option<Guard>,
+}
+
+/// What a phase off the UI thread made, and its reservation: given back
+/// after what it covers (a struct's fields drop in order).
+pub(crate) struct Landed<T> {
+    pub(crate) made: T,
+    pub(crate) guard: Guard,
 }
 
 /// The window's Markdown file tabs' state: each tab's rendered view, the
@@ -358,14 +372,17 @@ struct Running {
 #[derive(Default)]
 pub(crate) struct MdFiles {
     tabs: HashMap<u64, TabMd>,
-    /// Versions (by source) a plan refused: why.
-    refused: HashMap<SourceId, Why>,
+    /// Versions (by source) a plan, or an HTML file's tree or
+    /// conversion, refused: why.
+    refused: HashMap<SourceId, NotRendered>,
     /// The job running.
     running: Option<Running>,
     /// Its view let go while its parse may run (its phase [`Phase::Drain`]).
     draining: Option<Draining>,
     /// The mode last chosen for a Markdown file (D10).
     pub(crate) chosen: Option<FileMode>,
+    /// The mode last chosen for an HTML file (D10: per type).
+    pub(crate) chosen_html: Option<FileMode>,
     /// Jobs started (tests).
     pub(crate) started: u64,
 }
@@ -374,6 +391,17 @@ impl MdFiles {
     /// Whether a tab's job runs (highlighting waits its turn).
     pub(crate) fn busy(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// The mode last chosen for a file of `path`'s type, if any (D10).
+    pub(crate) fn chosen_for(&self, path: &str) -> Option<FileMode> {
+        if markdown(path) {
+            self.chosen
+        } else if filehtml::html(path) {
+            self.chosen_html
+        } else {
+            None
+        }
     }
 }
 
@@ -393,7 +421,7 @@ impl AppView {
         if f.mode != FileMode::Rendered {
             return Shows { mode: f.mode, why: None };
         }
-        let Some(v) = version.filter(|_| markdown(&f.raw)) else { return source(None) };
+        let Some(v) = version.filter(|_| rendered(&f.raw)) else { return source(None) };
         let id = match renderable(v) {
             Ok(id) => id,
             Err(why) => return source(why),
@@ -403,7 +431,7 @@ impl AppView {
         }
         let md = &self.file_views.md;
         if let Some(why) = md.refused.get(&id) {
-            return source(Some(NotRendered::Policy(*why)));
+            return source(Some(*why));
         }
         match md.tabs.get(&tab) {
             Some(TabMd::NoRoom { source: s }) if *s == id => source(Some(NotRendered::NoRoom)),
@@ -411,14 +439,15 @@ impl AppView {
         }
     }
 
-    /// File tab `tab`'s rendered view of `version` (its source `key`), if
-    /// made and parsed; else none (meanwhile a line says so), its job
-    /// started if it has none and none runs.
+    /// File tab `tab`'s rendered view of `version` (its source `key`; an
+    /// HTML file's if `html`), if made and parsed; else none (meanwhile a
+    /// line says so), its job started if it has none and none runs.
     pub(crate) fn md_body(
         &mut self,
         tab: u64,
         version: &Version,
         key: ViewKey,
+        html: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -463,33 +492,116 @@ impl AppView {
             return None;
         }
         let of = &mut self.model.open_files;
-        let Some(budget) = of.wire.work.reserve(assess_scratch(version.len)) else {
+        // An HTML file's first phase (its tree and conversion), else its
+        // assessment: reserved before it starts.
+        let need = if html { filehtml::scratch(version.len, version.lines.is_some()) } else { assess_scratch(version.len) };
+        let Some(budget) = of.wire.work.guard(need) else {
             self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
             cx.notify();
             return None;
         };
         let Some(parts) = of.wire.store.borrow(key.source) else {
-            of.wire.work.release(budget);
+            drop(budget);
             return None;
         };
+        let text = parts.first().cloned().unwrap_or_default();
         let md = &mut self.file_views.md;
         md.started += 1;
         md.tabs.insert(tab, TabMd::Planning { source: key.source });
-        md.running = Some(Running { tab, phase: Phase::Assess, budget });
-        let job =
-            Assess { text: parts.first().cloned().unwrap_or_default(), lines: version.lines.clone(), safe: render_policy::safe::on() };
+        let phase = if html { Phase::Convert } else { Phase::Assess };
+        md.running = Some(Running { tab, phase, budget: None });
+        if html {
+            let job = filehtml::Convert { text, lines: version.lines.clone(), guard: budget };
+            #[cfg(test)]
+            crate::wakes::note(|| format!("html file {tab} written off the frame, {} bytes", job.text.len()));
+            let converted = cx.background_spawn(async move {
+                let at = std::time::Instant::now();
+                (job.run(), at.elapsed())
+            });
+            cx.spawn(async move |this, cx| {
+                let (converted, spent) = converted.await;
+                let _ = this.update(cx, |v, cx| {
+                    v.model.open_files.wire.store.give_back(key.source);
+                    v.md_converted(tab, key, converted, spent, cx)
+                });
+            })
+            .detach();
+            return None;
+        }
+        let job = Landed { made: Assess { text, lines: version.lines.clone(), safe: render_policy::safe::on() }, guard: budget };
         #[cfg(test)]
-        crate::wakes::note(|| format!("markdown file plan {tab} off the frame, {} bytes", job.text.len()));
+        crate::wakes::note(|| format!("markdown file plan {tab} off the frame, {} bytes", job.made.text.len()));
+        self.md_assess(tab, key, job, true, std::time::Duration::ZERO, cx);
+        None
+    }
+
+    /// Tab `tab`'s HTML file (`key`) written as Markdown: its reservation
+    /// exchanged for its assessment's, which goes on as a Markdown file's
+    /// does; or refused, saying which cap; or no room. Dropped, with its
+    /// reservation, if the tab no longer waits for it.
+    fn md_converted(&mut self, tab: u64, key: ViewKey, converted: Converted, spent: std::time::Duration, cx: &mut Context<Self>) {
+        if !self.md_waits(tab, key) {
+            drop(converted);
+            self.md_release(tab, cx);
+            cx.notify();
+            return;
+        }
+        let (text, mut guard) = match converted {
+            Converted::Refused(r) => {
+                self.file_views.md.refused.insert(key.source, NotRendered::Html(r));
+                self.file_views.md.tabs.remove(&tab);
+                self.md_release(tab, cx);
+                cx.notify();
+                return;
+            }
+            Converted::Markdown { text, guard } => (text, guard),
+        };
+        #[cfg(test)]
+        crate::wakes::note(|| format!("html file {tab} written: {} bytes of Markdown, {} B kept", text.len(), guard.bytes()));
+        if !guard.exchange(filehtml::assessment(text.len())) {
+            drop(text);
+            drop(guard);
+            self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
+            self.md_release(tab, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(r) = self.file_views.md.running.as_mut().filter(|r| r.tab == tab) {
+            r.phase = Phase::Assess;
+        }
+        let job = Landed { made: Assess { text, lines: None, safe: render_policy::safe::on() }, guard };
+        self.md_assess(tab, key, job, false, spent, cx);
+    }
+
+    /// Tab `tab`'s assessment, off the UI thread with its reservation;
+    /// landing at [`AppView::md_assessed`], its text's borrow of the
+    /// store given back then if `borrowed` (a Markdown file's; an HTML
+    /// file's Markdown is its job's own).
+    fn md_assess(
+        &mut self,
+        tab: u64,
+        key: ViewKey,
+        job: Landed<Assess>,
+        borrowed: bool,
+        spent: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
         let assessed = cx.background_spawn(async move {
             let at = std::time::Instant::now();
-            (job.run(), at.elapsed())
+            let Landed { made: job, guard } = job;
+            let made = job.run();
+            (Landed { made, guard }, at.elapsed())
         });
         cx.spawn(async move |this, cx| {
-            let (assessed, spent) = assessed.await;
-            let _ = this.update(cx, |v, cx| v.md_assessed(tab, key, assessed, spent, cx));
+            let (landed, assessing) = assessed.await;
+            let _ = this.update(cx, |v, cx| {
+                if borrowed {
+                    v.model.open_files.wire.store.give_back(key.source);
+                }
+                v.md_assessed(tab, key, landed, spent + assessing, cx)
+            });
         })
         .detach();
-        None
     }
 
     /// Whether tab `tab` still waits for its job of `key`'s.
@@ -497,20 +609,22 @@ impl AppView {
         matches!(self.file_views.md.tabs.get(&tab), Some(TabMd::Planning { source }) if *source == key.source)
     }
 
-    /// Tab `tab`'s assessment (of `key`) landed: its plan's
-    /// scratch reserved from its estimate, its plan off the UI thread; or
-    /// the version refused; or no room. Dropped if the tab no longer waits
-    /// for it.
-    fn md_assessed(&mut self, tab: u64, key: ViewKey, assessed: Assessed, spent: std::time::Duration, cx: &mut Context<Self>) {
-        self.model.open_files.wire.store.give_back(key.source);
-        let (job, parse) = match assessed {
-            _ if !self.md_waits(tab, key) => {
-                self.md_release(tab, cx);
-                cx.notify();
-                return;
-            }
+    /// Tab `tab`'s assessment (of `key`) landed: its reservation
+    /// exchanged for its plan's (from its estimate), its plan off the UI
+    /// thread; or the version refused; or no room. Dropped, with its
+    /// reservation, if the tab no longer waits for it.
+    fn md_assessed(&mut self, tab: u64, key: ViewKey, landed: Landed<Assessed>, spent: std::time::Duration, cx: &mut Context<Self>) {
+        if !self.md_waits(tab, key) {
+            drop(landed);
+            self.md_release(tab, cx);
+            cx.notify();
+            return;
+        }
+        let Landed { made, mut guard } = landed;
+        let (job, parse) = match made {
             Assessed::Refused(why) => {
-                self.file_views.md.refused.insert(key.source, why);
+                drop(guard);
+                self.file_views.md.refused.insert(key.source, NotRendered::Policy(why));
                 self.file_views.md.tabs.remove(&tab);
                 self.md_release(tab, cx);
                 cx.notify();
@@ -519,39 +633,36 @@ impl AppView {
             Assessed::Plan { job, parse } => (job, parse),
         };
         // A view the window's view state could never hold (its text alone
-        // over it): no plan for it.
-        if view_bytes(job.source.len(), 0) > self.model.open_files.views.cap() {
+        // over it), or no room for its plan beside the rest: no plan.
+        let scratch = job.scratch(parse);
+        #[cfg(test)]
+        crate::wakes::note(|| format!("markdown file plan {tab} reserved {scratch} B: its parse {parse} B, handed {} B", job.held()));
+        if view_bytes(job.source.len(), 0) > self.model.open_files.views.cap() || !guard.exchange(scratch) {
+            drop(job);
+            drop(guard);
             self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
             self.md_release(tab, cx);
             cx.notify();
             return;
         }
-        // Its turn kept: the assessment's scratch for the plan's.
-        let Some(r) = self.file_views.md.running.take_if(|r| r.tab == tab) else { return };
-        let work = &mut self.model.open_files.wire.work;
-        work.release(r.budget);
-        let scratch = job.scratch(parse);
-        #[cfg(test)]
-        crate::wakes::note(|| format!("markdown file plan {tab} reserved {scratch} B: its parse {parse} B, handed {} B", job.held()));
-        let Some(budget) = work.reserve(scratch) else {
-            self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
-            self.file_pump(cx);
-            cx.notify();
-            return;
-        };
-        self.file_views.md.running = Some(Running { tab, phase: Phase::Plan, budget });
+        if let Some(r) = self.file_views.md.running.as_mut().filter(|r| r.tab == tab) {
+            r.phase = Phase::Plan;
+        }
+        let job = Landed { made: job, guard };
         let made = cx.background_spawn(async move {
             let at = std::time::Instant::now();
-            (job.run(), at.elapsed())
+            let Landed { made: job, guard } = job;
+            let made = job.run();
+            (Landed { made, guard }, at.elapsed())
         });
         cx.spawn(async move |this, cx| {
-            let (made, planned) = made.await;
+            let (landed, planned) = made.await;
             let _ = this.update(cx, |v, cx| {
                 #[cfg(test)]
                 crate::wakes::note(|| format!("markdown file plan {tab} made in {:.1} ms", (spent + planned).as_secs_f64() * 1e3));
                 #[cfg(not(test))]
                 let _ = (spent, planned);
-                v.md_landed(tab, key, made, cx)
+                v.md_landed(tab, key, landed, cx)
             });
         })
         .detach();
@@ -561,15 +672,18 @@ impl AppView {
     /// reserved, its source kept for the frame that makes it; or the
     /// version refused; or no room. Dropped if the tab no longer waits for
     /// it.
-    fn md_landed(&mut self, tab: u64, key: ViewKey, made: Made, cx: &mut Context<Self>) {
+    fn md_landed(&mut self, tab: u64, key: ViewKey, landed: Landed<Made>, cx: &mut Context<Self>) {
         if !self.md_waits(tab, key) {
+            drop(landed);
             self.md_release(tab, cx);
             cx.notify();
             return;
         }
+        let Landed { made, guard } = landed;
         match made {
             Made::Refused(why) => {
-                self.file_views.md.refused.insert(key.source, why);
+                drop(guard);
+                self.file_views.md.refused.insert(key.source, NotRendered::Policy(why));
                 self.file_views.md.tabs.remove(&tab);
                 self.md_release(tab, cx);
             }
@@ -579,10 +693,15 @@ impl AppView {
                     let pinned = views.pin(key, tab);
                     let md = &mut self.file_views.md;
                     md.tabs.insert(tab, TabMd::Planned { source: key.source, text: source, pinned });
+                    // From here its view (made in a frame, then the kit's
+                    // parse of it) is the UI thread's: so is its guard.
                     if let Some(r) = md.running.as_mut().filter(|r| r.tab == tab) {
                         r.phase = Phase::Planned;
+                        r.budget = Some(guard);
                     }
                 } else {
+                    drop(source);
+                    drop(guard);
                     self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
                     self.md_release(tab, cx);
                 }
@@ -633,7 +752,9 @@ impl AppView {
             self.model.open_files.views.unpin(d.pinned);
             #[cfg(test)]
             crate::wakes::note(|| format!("markdown file view {} let go, its parse of {} bytes landed", d.tab, d.len));
-            self.md_release(d.tab, cx);
+            let tab = d.tab;
+            drop(d);
+            self.md_release(tab, cx);
         } else if let Some(TabMd::Parsing { len, .. }) = md.tabs.get(&tab)
             && landed(*len, cx)
         {
@@ -655,13 +776,13 @@ impl AppView {
         self.md_release(tab, cx);
     }
 
-    /// Tab `tab`'s job, if it runs, ended: its scratch given back, the next
-    /// job (highlighting's too) may start.
+    /// Tab `tab`'s job, if it runs, ended: its turn given back (and its
+    /// reservation, if the UI thread holds it), the next job
+    /// (highlighting's too) may start.
     fn md_release(&mut self, tab: u64, cx: &Context<Self>) {
         let md = &mut self.file_views.md;
         if md.running.as_ref().is_some_and(|r| r.tab == tab) {
-            let r = md.running.take().expect("running");
-            self.model.open_files.wire.work.release(r.budget);
+            drop(md.running.take());
             self.file_pump(cx);
         }
     }
@@ -689,15 +810,21 @@ impl AppView {
     }
 
     /// File tab `tab` shows `mode`: leaving Rendered lets its view go; a
-    /// Markdown file's Rendered or Source is the next one's (D10).
+    /// Markdown or HTML file's Rendered or Source is the next one's of its
+    /// type (D10).
     pub(crate) fn md_mode(&mut self, tab: u64, f: &FileTab, mode: FileMode) {
         if mode != FileMode::Rendered {
             self.md_drop(tab);
         }
         // Rendered or Source only: never Raw, nor Changes (a path's calls,
         // not how its file reads).
-        if markdown(&f.raw) && matches!(mode, FileMode::Rendered | FileMode::Source) {
-            self.file_views.md.chosen = Some(mode);
+        if matches!(mode, FileMode::Rendered | FileMode::Source) {
+            let md = &mut self.file_views.md;
+            if markdown(&f.raw) {
+                md.chosen = Some(mode);
+            } else if filehtml::html(&f.raw) {
+                md.chosen_html = Some(mode);
+            }
         }
     }
 
@@ -744,7 +871,7 @@ impl AppView {
         let lost = |r: &&Running| {
             !matches!(
                 (r.phase, md.tabs.get(&r.tab)),
-                (Phase::Assess | Phase::Plan | Phase::Drain, _)
+                (Phase::Convert | Phase::Assess | Phase::Plan | Phase::Drain, _)
                     | (Phase::Planned, Some(TabMd::Planned { .. }))
                     | (Phase::Parse, Some(TabMd::Parsing { .. }))
             )
@@ -772,7 +899,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let look = self.model.open_files.look(tab, f, true);
-        let Some(tv) = look.version.as_ref().and_then(|v| self.md_body(tab, v, key, window, cx)) else {
+        let html = filehtml::html(&f.raw);
+        let Some(tv) = look.version.as_ref().and_then(|v| self.md_body(tab, v, key, html, window, cx)) else {
             return mono(RENDERING, m.meta, p.dim)
                 .px(px(16.))
                 .py(px(8.))
@@ -796,6 +924,7 @@ impl AppView {
         let md = &self.file_views.md;
         let phase = md.running.as_ref().filter(|r| r.tab == tab).map(|r| r.phase);
         Some(match (md.tabs.get(&tab)?, phase) {
+            (TabMd::Planning { .. }, Some(Phase::Convert)) => "converting",
             (TabMd::Planning { .. }, Some(Phase::Assess | Phase::Plan)) => "planning",
             (TabMd::Planned { .. }, Some(Phase::Planned)) => "planned",
             (TabMd::Parsing { .. }, Some(Phase::Parse)) => "parsing",

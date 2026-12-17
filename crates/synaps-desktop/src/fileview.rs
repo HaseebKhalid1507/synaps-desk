@@ -491,7 +491,7 @@ impl AppView {
             "" => raw,
             name => name,
         });
-        let mode = crate::filemd::mode_for(raw, self.file_views.md.chosen);
+        let mode = crate::filemd::mode_for(raw, self.file_views.md.chosen_for(raw));
         Some((FileTab { lineage, target: Target::Path(key), raw: raw.into(), mode, own, anchor, col: None, sel: None }, label))
     }
 
@@ -502,7 +502,7 @@ impl AppView {
     pub(crate) fn open_doc(&mut self, session: &str, chip: &DocChip, own: bool, cx: &mut Context<Self>) -> bool {
         let Some(lineage) = self.model.open_files.lineage(session) else { return false };
         let raw: Arc<str> = chip.name().into();
-        let mode = crate::filemd::mode_for(&raw, self.file_views.md.chosen);
+        let mode = crate::filemd::mode_for(&raw, self.file_views.md.chosen_for(&raw));
         let label = shown(&raw);
         let tab = FileTab { lineage, target: Target::Doc(chip.key), raw, mode, own, anchor: None, col: None, sel: None };
         if self.model.tabs.open_file(tab, &label) {
@@ -1383,7 +1383,7 @@ impl AppView {
                     .debug_selector(|| "file-says".into()),
             )
             .children(marks)
-            .when(crate::filemd::markdown(&f.raw), |d| d.child(mode(FileMode::Rendered, "Rendered")))
+            .when(crate::filemd::rendered(&f.raw), |d| d.child(mode(FileMode::Rendered, "Rendered")))
             .child(mode(FileMode::Source, "Source"))
             .when(raw_ok, |d| d.child(mode(FileMode::Raw, "Raw")))
             .when(!doc, |d| d.child(mode(FileMode::Changes, "Changes")))

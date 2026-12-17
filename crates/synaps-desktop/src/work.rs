@@ -9,8 +9,17 @@
 //!   turn in order; one queued for a version no longer wanted is dropped
 //!   before it starts ([`Work::cancel`]).
 //! - **At rest** nothing is held: every reservation is given back.
+//! - **A guard** ([`Guard`]) is a reservation that its job's memory owns:
+//!   given back when it is dropped, on whatever thread drops it, after
+//!   what it covers (a job's memory and its guard drop together, the
+//!   guard last), never when the UI stops wanting the job. Exchanged
+//!   between a job's phases at once ([`Guard::exchange`]): what the
+//!   budget holds never passes its cap, whichever thread takes or gives
+//!   back.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Per window: all open files' scratch at once.
 pub(crate) const FILE_WORK_BYTES: usize = 64 << 20;
@@ -29,22 +38,77 @@ impl Job {
     }
 }
 
-/// Red (slice 3's tests first): a guard in name only. Never exchanged,
-/// never given back.
+/// A reservation its job's memory owns: given back when dropped, on
+/// whatever thread drops it ([`Work::guard`]).
 #[derive(Debug)]
-#[must_use]
+#[must_use = "a guard holds its reservation until it is dropped"]
 pub(crate) struct Guard {
     bytes: usize,
+    cap: usize,
+    ledger: Arc<Ledger>,
 }
 
 impl Guard {
+    /// What it holds.
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 
-    pub(crate) fn exchange(&mut self, _bytes: usize) -> bool {
-        false
+    /// Exchanged for `bytes`, at once: what it holds given back and
+    /// `bytes` taken, if that fits beside what else is held (fewer bytes
+    /// always do); else nothing changes (`false`).
+    pub(crate) fn exchange(&mut self, bytes: usize) -> bool {
+        let ok = self.ledger.change(self.cap, self.bytes, bytes, 0);
+        if ok {
+            self.bytes = bytes;
+        }
+        ok
     }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.ledger.change(self.cap, self.bytes, 0, 0);
+    }
+}
+
+/// What a budget holds, and the most it held at once: shared with its
+/// guards, changed by whichever thread takes or gives back.
+#[derive(Debug, Default)]
+struct Ledger {
+    held: AtomicUsize,
+    peak: AtomicUsize,
+    /// Tests: each change's heap, as [`Work::watch`] asked.
+    #[cfg(test)]
+    watch: std::sync::Mutex<Option<Watch>>,
+}
+
+impl Ledger {
+    /// `back` given back and `add` taken at once, if what is held then,
+    /// with room for `then` more, fits in `cap` (else nothing changes).
+    fn change(&self, cap: usize, back: usize, add: usize, then: usize) -> bool {
+        let next = |h: usize| (h - back).checked_add(add).filter(|n| n.saturating_add(then) <= cap);
+        let Ok(was) = self.held.try_update(Ordering::AcqRel, Ordering::Acquire, next) else { return false };
+        let now = was - back + add;
+        self.peak.fetch_max(now, Ordering::AcqRel);
+        #[cfg(test)]
+        if let Some(w) = self.watch.lock().expect("the watch").as_mut()
+            && w.seen.len() < w.seen.capacity()
+        {
+            w.seen.push((crate::heap::held_by(w.account), now));
+        }
+        true
+    }
+}
+
+/// Tests: an account's heap ([`crate::heap::held_by`]) and what the
+/// budget held, after each change.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Watch {
+    pub(crate) account: usize,
+    pub(crate) seen: Vec<(isize, usize)>,
 }
 
 /// The window's work budget and its queue of background jobs, by key
@@ -52,8 +116,7 @@ impl Guard {
 #[derive(Debug)]
 pub(crate) struct Work<K> {
     cap: usize,
-    held: usize,
-    peak: usize,
+    ledger: Arc<Ledger>,
     /// Background jobs waiting their turn: what each is for, and its
     /// reservation's size.
     queue: VecDeque<(K, usize)>,
@@ -71,46 +134,51 @@ impl<K: PartialEq + Clone> Default for Work<K> {
 
 impl<K: PartialEq + Clone> Work<K> {
     pub(crate) fn with_cap(cap: usize) -> Self {
-        Work { cap, held: 0, peak: 0, queue: VecDeque::new(), running: None, refused: 0 }
+        Work { cap, ledger: Arc::default(), queue: VecDeque::new(), running: None, refused: 0 }
     }
 
     /// Scratch held now.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        self.held
+        self.ledger.held.load(Ordering::Acquire)
     }
 
     /// The most held at once.
     #[cfg(test)]
     pub(crate) fn peak(&self) -> usize {
-        self.peak
+        self.ledger.peak.load(Ordering::Acquire)
+    }
+
+    /// Tests: from now on, after each change, `account`'s heap and what
+    /// is held (at most `n` changes).
+    #[cfg(test)]
+    pub(crate) fn watch(&self, account: usize, n: usize) {
+        *self.ledger.watch.lock().expect("the watch") = Some(Watch { account, seen: Vec::with_capacity(n) });
+    }
+
+    /// Tests: what [`Work::watch`] saw.
+    #[cfg(test)]
+    pub(crate) fn seen(&self) -> Vec<(isize, usize)> {
+        self.ledger.watch.lock().expect("the watch").as_ref().map(|w| w.seen.clone()).unwrap_or_default()
     }
 
     /// `bytes` of scratch for a job starting now, or `None`: refused (it
     /// doesn't fit beside what other jobs hold).
     pub(crate) fn reserve(&mut self, bytes: usize) -> Option<Job> {
-        if bytes > self.cap - self.held {
+        if !self.ledger.change(self.cap, 0, bytes, 0) {
             self.refused += 1;
             return None;
         }
-        self.held += bytes;
-        self.peak = self.peak.max(self.held);
         Some(Job { bytes })
     }
 
-    /// Red: [`Work::reserve`] as a [`Guard`].
+    /// [`Work::reserve`], as a [`Guard`]: given back when dropped.
     pub(crate) fn guard(&mut self, bytes: usize) -> Option<Guard> {
-        self.reserve(bytes).map(|j| Guard { bytes: j.bytes })
-    }
-
-    /// Red: nothing watched.
-    #[cfg(test)]
-    pub(crate) fn watch(&self, _account: usize, _n: usize) {}
-
-    /// Red: nothing seen.
-    #[cfg(test)]
-    pub(crate) fn seen(&self) -> Vec<(isize, usize)> {
-        Vec::new()
+        if !self.ledger.change(self.cap, 0, bytes, 0) {
+            self.refused += 1;
+            return None;
+        }
+        Some(Guard { bytes, cap: self.cap, ledger: self.ledger.clone() })
     }
 
     /// `bytes` a job's input owns from the moment it's taken (a
@@ -118,18 +186,16 @@ impl<K: PartialEq + Clone> Work<K> {
     /// ends: taken only with room beside it for `then` more (the scratch
     /// it reserves as it starts). `None`: refused, nothing charged.
     pub(crate) fn hold(&mut self, bytes: usize, then: usize) -> Option<Job> {
-        if bytes.saturating_add(then) > self.cap - self.held {
+        if !self.ledger.change(self.cap, 0, bytes, then) {
             self.refused += 1;
             return None;
         }
-        self.held += bytes;
-        self.peak = self.peak.max(self.held);
         Some(Job { bytes })
     }
 
     /// A job ended: its scratch given back.
     pub(crate) fn release(&mut self, job: Job) {
-        self.held -= job.bytes;
+        self.ledger.change(self.cap, job.bytes, 0, 0);
     }
 
     /// A background job for `key` (its scratch `bytes`), queued unless the
